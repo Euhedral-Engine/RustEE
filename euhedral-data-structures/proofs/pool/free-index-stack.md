@@ -7,9 +7,12 @@ allocates no words, and padding bits in the final word stay clear.
 Construction binds each word's initial atomic message and index owners
 to its position in the allocated bitmap.
 
-A checked-out bit holds the exclusive link owner for its index. Checkout
-deposits that owner at the Release update. A return takes the owner at
-the Acquire-Release update and acquires its published link view. An
+A checked-out bit holds its exclusive link owner, slot actor, and idle
+raw-pin right. At the Release update, checkout recycles a returning actor
+and deposits all three resources. At the Acquire-Release update, return
+takes those resources, reserves the actor for the index, and acquires its
+published link view. The actor's phase carries the physical index. The
+actor ID identifies its raw-pin right. An
 out-of-range return reaches no bitmap word. A duplicate return observes
 a clear bit, acquires no owner, and leaves the word's value unchanged.
 The stack adapters bind each update to its physical word, index,
@@ -23,8 +26,10 @@ outside open invariants.
 
 [Construction](../../src/pool/free_index_stack.rs) keeps the linked stack
 head and bitmap on the same link directory. A full stack gives every
-initialized link owner to the head in ascending pop order. An empty
-stack gives every owner to its corresponding bitmap bit. The padded head
+initialized link owner to the head in ascending pop order and carries the
+actor permits in its startup receipt for head integration. An empty stack
+installs the link owner, actor, and idle raw-pin right at every eligible
+bitmap bit. The padded head
 contains the head produced by construction. The bitmap allocation checks
 that its word count fits the layout on the target. A constructor requests
 linked storage exactly when the capacity and bitmap layout checks pass,
@@ -47,8 +52,9 @@ result reflects the selected observation under concurrent updates.
 
 The [public mutation paths](../../src/pool/free_index_stack/stack.rs)
 use the checked bitmap adapters. Verification of the full operations
-depends on the linked stack pop supplying the exact owner for checkout
-and on linked push consuming the owner acquired by bitmap return.
+depends on linked pop supplying the link owner, returning actor, and
+idle raw-pin right for checkout. Linked push consumes the reserved
+custody acquired by bitmap return.
 
 The existing native integration tests exercise construction, word
 boundaries, duplicate and invalid returns, LIFO order, and concurrent

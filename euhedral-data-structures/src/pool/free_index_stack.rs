@@ -19,6 +19,8 @@ use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::cell::CellId;
 use vstd::invariant::InvariantPredicate;
 #[cfg(verus_keep_ghost)]
+use vstd::set_lib::range_set_properties;
+#[cfg(verus_keep_ghost)]
 use vstd::tokens::InstanceId;
 
 mod stack;
@@ -33,9 +35,9 @@ use super::trusted::free_index_bitmap as bitmap;
 
 #[cfg(verus_keep_ghost)]
 use bitmap::{
-    WordInitialization, WordMutation, bitmap_owners, carry_word, index, indexed_owners,
-    initial_bits, initial_owners, initial_value, install_owner, matches_word, set_bit,
-    withdraw_owner, word_count, word_width,
+    SlotCustody, WordInitialization, WordMutation, bitmap_owners, carry_word, index,
+    indexed_owners, initial_bits, initial_owners, initial_value, install_owner, matches_word,
+    outside, set_bit, slot_custody, withdraw_owner, word_count, word_width,
 };
 
 use crate::atomics::CachePadded;
@@ -47,13 +49,14 @@ use super::EMPTY_INDEX;
 #[cfg(verus_keep_ghost)]
 pub use super::banked_lifo::trusted::AvailabilityObservation;
 #[cfg(verus_keep_ghost)]
-use super::banked_lifo::trusted::{LinkOwner, owns_write};
+use super::banked_lifo::trusted::{ActorPhase, SlotActorCatalog, owns_write};
 use super::banked_lifo::{BankedLifo, LifoHead, StorageError};
 #[cfg(verus_keep_ghost)]
 use super::trusted::history::{advance, contiguous, last_is_unique, last_of};
 use super::trusted::{
-    FreeIndexBitmapDirectory as LinkDirectory, FreeIndexBitmapInstance, FreeIndexBitmapKey,
-    FreeIndexBitmapOwners as Owners, FreeIndexBitmapState, FreeIndexBitmapView as ViewSeen,
+    FreeIndexBitmapCatalog, FreeIndexBitmapDirectory as LinkDirectory, FreeIndexBitmapInstance,
+    FreeIndexBitmapKey, FreeIndexBitmapOwners as Owners, FreeIndexBitmapState,
+    FreeIndexBitmapView as ViewSeen,
 };
 
 verus! {
@@ -95,10 +98,11 @@ impl FreeIndexStack {
         let head = padded_inner(self.head);
         &&& self.slots() <= Self::MAX_CAPACITY
         &&& self.lifo.capacity() == self.slots()
+        &&& self.lifo.slot_actor_capacity() == self.slots()
         &&& head.uses(&self.lifo, namespaces.links)
         &&& self.lifo.debt_namespace() == namespaces.debt
         &&& head.links() == self.link_directory()
-        &&& self.in_use.wf(namespaces.bitmap, self.link_directory())
+        &&& self.in_use.wf(namespaces.bitmap, self.link_directory(), self.slot_actor_id())
     }
 
     /// The physical selector and its history identify this stack.
@@ -109,6 +113,11 @@ impl FreeIndexStack {
     /// The physical count observed when the selector uses the cohort.
     pub closed spec fn cohort_location(&self) -> CellId {
         padded_inner(self.head).cohort_location()
+    }
+
+    /// The actor catalog allocated for this stack.
+    pub closed spec fn slot_actor_id(&self) -> InstanceId {
+        self.lifo.slot_actor_id()
     }
 
     pub(super) closed spec fn link_directory(&self) -> LinkDirectory {
@@ -175,24 +184,92 @@ impl FreeIndexStack {
         }
     }
 
+    pub closed spec fn actor_startup(
+        &self, namespace: int, full: bool, startup: FreeIndexStackInitial, view: ThreadView,
+    ) -> bool {
+        &&& self.lifo.capacity() == self.slots()
+        &&& !self.lifo.has_initial_slot_actors(startup.lifo)
+        &&& startup.keeps_initial_slot_actors() == full
+        &&& full ==> self.lifo.fresh_slot_actors(startup.full_actors.unwrap())
+        &&& forall|idx: nat| #[trigger] startup.bitmap_owners.dom().contains(idx) <==> !full && idx < self.slots()
+        &&& forall|idx: nat| #[trigger] startup.bitmap_owners.dom().contains(idx) ==> {
+            &&& startup.bitmap_owners[idx].0 == startup.owners[idx]
+            &&& startup.bitmap_owners[idx].1.key() == idx
+        }
+        &&& self.in_use.wf(constructor_namespaces(namespace).bitmap, self.link_directory(), self.slot_actor_id())
+        &&& self.in_use.initialized(constructor_namespaces(namespace).bitmap, self.link_directory(),
+            self.slot_actor_id(), full, startup.bitmap_owners, view)
+    }
+
+    pub(in crate::pool) proof fn project_full_actor_startup(
+        &self, namespace: int, startup: FreeIndexStackInitial, view: ThreadView,
+    )
+        requires self.actor_startup(namespace, true, startup, view),
+        ensures
+            startup.full_actors.is_some(),
+            startup.full_actors.unwrap().0.instance_id() == self.slot_actor_id(),
+            startup.full_actors.unwrap().1.instance_id() == self.slot_actor_id(),
+            startup.full_actors.unwrap().0.map().dom() == Set::<nat>::range(0, self.slots() as nat),
+            startup.full_actors.unwrap().1.map().dom() == Set::<nat>::range(0, self.slots() as nat),
+            forall|idx: nat| #[trigger] startup.full_actors.unwrap().0.map().dom().contains(idx) ==>
+                startup.full_actors.unwrap().0.map()[idx] == ActorPhase::Outside(idx as u32)
+                && startup.full_actors.unwrap().1.map()[idx].is_none(),
+    {
+        startup.project_receipt();
+    }
+
+    pub(in crate::pool) closed spec fn initial_slot_custody(&self, idx: u32) -> Option<SlotCustody> {
+        let word = self.in_use.words@[(idx / 64) as int];
+        let bit = idx & 63;
+        if idx < self.slots() && word.initial().owners.dom().contains(bit) {
+            Some(word.initial().owners[bit])
+        } else {
+            None
+        }
+    }
+
+    pub(in crate::pool) proof fn project_initial_bitmap_slot(
+        &self, namespace: int, full: bool, startup: FreeIndexStackInitial, view: ThreadView, idx: u32,
+    )
+        requires self.actor_startup(namespace, full, startup, view), idx < self.slots(),
+        ensures
+            self.initial_slot_custody(idx).is_some() == !full,
+            !full ==> {
+                let owner = self.initial_slot_custody(idx).unwrap();
+                &&& owner == startup.bitmap_owners[idx as nat]
+                &&& owner.0 == startup.owners[idx as nat]
+                &&& owner.1.key() == idx
+                &&& outside(owner, self.link_directory(), self.slot_actor_id(), idx as nat, view)
+            },
+    {
+        let index = (idx as usize) >> 6;
+        let bit = idx & 63;
+        bitmap::word_for_index(self.slots() as nat, idx, index, bit);
+        let word = self.in_use.words@[index as int];
+        assert(word.initial().owners.dom().contains(bit) == !full);
+        if !full {
+            bitmap::carry_link(self.link_directory(), idx as nat, word.initial().owners[bit].0,
+                word.initial().view, view);
+        }
+    }
+
     spec fn initialized(
         &self, capacity: u32, full: bool, namespace: int, view: ThreadView, startup: FreeIndexStackInitial,
     ) -> bool {
         let namespaces = constructor_namespaces(namespace);
-        let directory = self.lifo.link_directory();
         let head = padded_inner(self.head);
-        let bitmap_owners = if full { Map::empty() } else { startup.owners };
+
         &&& self.in_use.capacity == capacity
         &&& self.wf(namespace)
         &&& self.identity() == startup.identity()
         &&& BankedLifo::storage_fits(capacity)
         &&& self.lifo.storage_ready(startup.lifo)
+        &&& self.actor_startup(namespace, full, startup, view)
         &&& word_count(capacity as nat) * size_of::<Word>() as nat <= isize::MAX as nat
         &&& view.contains(startup.headed)
         &&& startup.headed.contains(startup.allocated)
         &&& head.started(&self.lifo, startup.headed, startup.owners,
             namespaces.links, namespaces.head, namespaces.inline_epoch, full)
-        &&& self.in_use.initialized(namespaces.bitmap, directory, full, bitmap_owners, view)
     }
 }
 
@@ -218,6 +295,8 @@ impl FreeIndexStack {
             result.is_ok() ==> {
                 &&& result.unwrap().slots() == capacity && result.unwrap().wf(namespace)
                 &&& result.unwrap().identity() == publication@.1.unwrap().identity()
+                &&& publication@.1.unwrap().keeps_initial_slot_actors() == true
+                &&& result.unwrap().actor_startup(namespace, true, publication@.1.unwrap(), publication@.0@)
             },
             result.is_err() ==> result.unwrap_err().requested == capacity,
             capacity > Self::MAX_CAPACITY ==> result.is_err() && !publication@.2@,
@@ -253,6 +332,8 @@ impl FreeIndexStack {
             result.is_ok() ==> {
                 &&& result.unwrap().slots() == capacity && result.unwrap().wf(namespace)
                 &&& result.unwrap().identity() == publication@.1.unwrap().identity()
+                &&& publication@.1.unwrap().keeps_initial_slot_actors() == false
+                &&& result.unwrap().actor_startup(namespace, false, publication@.1.unwrap(), publication@.0@)
             },
             result.is_err() ==> result.unwrap_err().requested == capacity,
             capacity > Self::MAX_CAPACITY ==> result.is_err() && !publication@.2@,
@@ -356,9 +437,11 @@ impl FreeIndexStack {
             let ghost original = startup.owners();
             let ghost allocated = lifo_view@;
             let ghost directory = lifo.link_directory();
-            let tracked (owners, ready) = lifo.split_initial(
+            let tracked (owners, mut ready) = lifo.split_initial(
                 startup, allocated, ns.records, ns.epochs, ns.links, capacity, full,
             );
+            let tracked permits = lifo.take_slot_actors(&mut ready);
+            let ghost catalog = lifo.slot_actor_id();
             let tracked headed;
         }
         let head = {
@@ -371,11 +454,21 @@ impl FreeIndexStack {
         let head = CachePadded::new(head);
         proof_decl! {
             let ghost head_view = headed.1@;
-            assert(bitmap::pending_owners(headed.0, headed.0, directory, 0, len as nat, full, head_view));
+            if !full {
+                range_set_properties(0nat, capacity as nat);
+                assert(headed.0.dom() =~= Set::<nat>::range(0, capacity as nat));
+            }
+            let tracked (bitmap_owners, full_actors) = if full {
+                (Map::tracked_empty(), Some(permits))
+            } else {
+                (bitmap::join_initial_owners(headed.0, permits, catalog), None)
+            };
+            let ghost installed = bitmap_owners;
+            assert(bitmap::pending_owners(installed, installed, directory, catalog, 0, len as nat, full, head_view));
             let tracked initialized;
         }
         let in_use = {
-            proof_with! { Ghost(ns.bitmap), Ghost(directory), Tracked(headed.0), Tracked(headed.1) => Tracked(initialized) }
+            proof_with! { Ghost(ns.bitmap), Ghost(directory), Ghost(catalog), Tracked(bitmap_owners), Tracked(headed.1) => Tracked(initialized) }
             Bitmap::allocate(capacity, len, words, full)
         };
         if in_use.is_err() {
@@ -389,8 +482,9 @@ impl FreeIndexStack {
             let tracked startup = FreeIndexStackInitial {
                 lifo: ready, owners: original, allocated, headed: head_view,
                 identity: padded_inner(head).selector_identity(),
+                full_actors, bitmap_owners: installed,
             };
-            startup.project_identity();
+            startup.project_receipt();
             let tracked publication = (initialized, Some(startup), Ghost(storage_requested));
         }
         proof_with! { |= Tracked(publication) }
@@ -413,7 +507,7 @@ impl InvariantPredicate<FreeIndexBitmapKey, FreeIndexBitmapState> for WordPred {
         &&& contiguous(point.hist(), key.1, last)
         &&& point.hist().get(key.1) == Some((key.6.bits, key.6.view))
         &&& (last == key.1 ==> owners.value() == key.6.owners)
-        &&& matches_word(owners.value(), key.4, key.2, key.3, point.hist().value(last),
+        &&& matches_word(owners.value(), key.4, key.7, key.2, key.3, point.hist().value(last),
                 point.hist().thread_view(last))
     }
 }
@@ -441,7 +535,7 @@ impl Word {
         &&& receipt.point.loc() == self.loc()
         &&& receipt.point.hist().is_singleton(self.invariant@.constant().1, (receipt.bits, receipt.view))
         &&& receipt.bits == initial_value(self.width(), full)
-        &&& initial_owners(receipt.owners, self.directory(), self.word(), self.width(), full, receipt.view)
+        &&& initial_owners(receipt.owners, self.directory(), self.catalog(), self.word(), self.width(), full, receipt.view)
     }
 
     closed spec fn word(&self) -> nat {
@@ -454,6 +548,10 @@ impl Word {
 
     closed spec fn directory(&self) -> LinkDirectory {
         self.invariant@.constant().4
+    }
+
+    closed spec fn catalog(&self) -> InstanceId {
+        self.invariant@.constant().7
     }
 
     closed spec fn namespace(&self) -> int {
@@ -469,28 +567,31 @@ impl Word {
 impl Word {
     fn new(
         width: usize, full: bool, Ghost(namespace): Ghost<int>, Ghost(word): Ghost<nat>,
-        Ghost(directory): Ghost<LinkDirectory>, Tracked(owners): Tracked<Owners>,
-        Tracked(view): Tracked<ViewSeen>,
+        Ghost(directory_and_catalog): Ghost<(LinkDirectory, FreeIndexBitmapCatalog)>,
+        Tracked(owners): Tracked<Owners>, Tracked(view): Tracked<ViewSeen>,
     ) -> ((result, initialized): (Self, Tracked<ViewSeen>))
-        requires 0 < width <= 64, initial_owners(owners, directory, word, width as u32, full, view@),
+        requires 0 < width <= 64,
+            initial_owners(owners, directory_and_catalog.0, directory_and_catalog.1, word, width as u32, full, view@),
         ensures result.wf(), result.namespace() == namespace, result.word() == word,
-            result.width() == width, result.directory() == directory,
+            result.width() == width, result.directory() == directory_and_catalog.0,
+            result.catalog() == directory_and_catalog.1,
             result.initialized(full), result.initial().owners == owners,
             result.initial().view == initialized@@, initialized@@.contains(view@),
     {
+        let ghost (directory, catalog) = directory_and_catalog;
         let bits = if full { 0 } else { u64::MAX >> (64 - width) };
         let (atomic, Tracked(point), Tracked(initial_view), Ghost(first)) =
             PAtomicWeakU64::new_incl(bits, Tracked(view));
         let tracked (Tracked(storage), Tracked(resident)) =
             bitmap_owners::Instance::initialize(owners, owners);
         let ghost initialization = WordInitialization { point, bits, view: initial_view@, owners, full };
-        let ghost key = (atomic.loc(), first, word, width as u32, directory, storage.id(), initialization);
+        let ghost key = (atomic.loc(), first, word, width as u32, directory, storage.id(), initialization, catalog);
         proof {
             assert(contiguous(point.hist(), first, first));
             last_is_unique(point, first, first);
             initial_bits(bits, width as u32, full);
-            carry_word(owners, directory, word, width as u32, view@, initial_view@);
-            assert(matches_word(owners, directory, word, width as u32, bits, initial_view@));
+            carry_word(owners, directory, catalog, word, width as u32, view@, initial_view@);
+            assert(matches_word(owners, directory, catalog, word, width as u32, bits, initial_view@));
         }
         let tracked invariant = WordInvariant::new(key, (point, resident), namespace);
         (Self { atomic, invariant: Tracked(invariant), owners: Tracked(storage) }, Tracked(initial_view))
@@ -503,15 +604,18 @@ impl Word {
 impl Word {
     #[inline]
     #[verus_spec(
-        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(owner): Tracked<LinkOwner>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(owner): Tracked<SlotCustody>,
+            Tracked(catalog): Tracked<&SlotActorCatalog>
             -> mutation: Ghost<WordMutation>
         requires self.wf(), bit < self.width() <= 64,
-            owns_write(self.directory(), index(self.word(), bit), owner, old(view)@),
+            catalog.id() == self.catalog(), index(self.word(), bit) < catalog.capacity(),
+            slot_custody(owner, self.directory(), self.catalog(), index(self.word(), bit),
+                ActorPhase::Returning(index(self.word(), bit) as u32), old(view)@),
         ensures
             final(view)@.contains(old(view)@),
             mutation@.bit == bit,
             !set_bit(mutation@.observed, bit),
-            owns_write(self.directory(), index(self.word(), bit), owner, mutation@.event.store_message_view),
+            owns_write(self.directory(), index(self.word(), bit), owner.0, mutation@.event.store_message_view),
             mutation@.checks(self.loc(), old(view)@, final(view)@,
                 mutation@.observed | (1u64 << bit), Ordering::Release),
         opens_invariants [self.namespace()]
@@ -535,9 +639,12 @@ impl Word {
                     advance(before, point, first, last, _old_bits, _old_bits | mask, event);
                     last_is_unique(point, first, last + 1);
                     assert(event.store_message_view.contains(old(view)@));
-                    bitmap::carry_link(self.directory(), index(self.word(), bit), owner,
+                    let ghost slot = index(self.word(), bit) as u32;
+                    let tracked (link, actor, raw) = owner;
+                    bitmap::carry_link(self.directory(), index(self.word(), bit), link,
                         old(view)@, event.store_message_view);
-                    install_owner(self.owners.borrow(), &mut owners, owner, self.directory(), self.word(), self.width(),
+                    let tracked actor = catalog.recycle(actor.key(), slot, actor, &raw);
+                    install_owner(self.owners.borrow(), &mut owners, (link, actor, raw), self.directory(), self.catalog(), self.word(), self.width(),
                         bit, _old_bits, event.load_message_view, event.store_message_view);
                     mutation = WordMutation { before, after: point, event, bit, observed: _old_bits };
                     state = (point, owners);
@@ -550,16 +657,20 @@ impl Word {
 
     #[inline]
     #[verus_spec(returned_bit =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> evidence: Tracked<(Option<LinkOwner>, Ghost<WordMutation>)>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(catalog): Tracked<&SlotActorCatalog>
+            -> evidence: Tracked<(Option<SlotCustody>, Ghost<WordMutation>)>
         requires self.wf(), bit < self.width() <= 64,
+            catalog.id() == self.catalog(), index(self.word(), bit) < catalog.capacity(),
         ensures
             final(view)@.contains(old(view)@),
             evidence@.1@.bit == bit,
             returned_bit == set_bit(evidence@.1@.observed, bit),
             returned_bit == evidence@.0.is_some(),
             returned_bit ==> {
-                &&& owns_write(self.directory(), index(self.word(), bit), evidence@.0.unwrap(), final(view)@)
-                &&& owns_write(self.directory(), index(self.word(), bit), evidence@.0.unwrap(), evidence@.1@.event.load_message_view)
+                &&& slot_custody(evidence@.0.unwrap(), self.directory(), self.catalog(), index(self.word(), bit),
+                    ActorPhase::Reserved(index(self.word(), bit) as u32), final(view)@)
+                &&& owns_write(self.directory(), index(self.word(), bit), evidence@.0.unwrap().0,
+                    evidence@.1@.event.load_message_view)
             },
             evidence@.1@.checks(self.loc(), old(view)@, final(view)@,
                 evidence@.1@.observed & !(1u64 << bit), Ordering::AcqRel),
@@ -582,8 +693,15 @@ impl Word {
                     let ghost last = last_of(before, first);
                     advance(before, point, first, last, old_bits, old_bits & !mask, event);
                     last_is_unique(point, first, last + 1);
-                    returned = withdraw_owner(self.owners.borrow(), &mut owners, self.directory(), self.word(), self.width(),
-                        bit, old_bits, event.load_message_view, event.store_message_view, view@);
+                    let tracked outside = withdraw_owner(self.owners.borrow(), &mut owners, self.directory(),
+                        self.catalog(), self.word(), self.width(), bit, old_bits, event.load_message_view, event.store_message_view, view@);
+                    returned = if set_bit(old_bits, bit) {
+                        let tracked (link, actor, raw) = outside.tracked_unwrap();
+                        let tracked actor = catalog.reserve(actor.key(), index(self.word(), bit) as u32, actor);
+                        Some((link, actor, raw))
+                    } else {
+                        None
+                    };
                     mutation = WordMutation { before, after: point, event, bit, observed: old_bits };
                     state = (point, owners);
                 }
@@ -609,15 +727,15 @@ pub(super) struct Bitmap {
 }
 
 impl Bitmap {
-    closed spec fn wf(&self, namespace: int, directory: LinkDirectory) -> bool {
-        bitmap_wf(self.words@, self.capacity as nat, namespace, directory)
+    closed spec fn wf(&self, namespace: int, directory: LinkDirectory, catalog: InstanceId) -> bool {
+        bitmap_wf(self.words@, self.capacity as nat, namespace, directory, catalog)
     }
 
     closed spec fn initialized(
-        &self, namespace: int, directory: LinkDirectory, full: bool,
-        owners: Map<nat, LinkOwner>, view: ThreadView,
+        &self, namespace: int, directory: LinkDirectory, catalog: InstanceId, full: bool,
+        owners: Map<nat, SlotCustody>, view: ThreadView,
     ) -> bool {
-        initialized_prefix(self.words@, self.capacity as nat, namespace, directory, full, owners, view)
+        initialized_prefix(self.words@, self.capacity as nat, namespace, directory, catalog, full, owners, view)
     }
 
     closed spec fn word_location(&self, idx: u32) -> CellId {
@@ -625,15 +743,15 @@ impl Bitmap {
     }
 }
 
-spec fn bitmap_wf(words: Seq<Word>, capacity: nat, namespace: int, directory: LinkDirectory) -> bool {
-    words.len() == word_count(capacity) && shaped_words(words, capacity, namespace, directory)
+spec fn bitmap_wf(words: Seq<Word>, capacity: nat, namespace: int, directory: LinkDirectory, catalog: InstanceId) -> bool {
+    words.len() == word_count(capacity) && shaped_words(words, capacity, namespace, directory, catalog)
 }
 
 spec fn initialized_prefix(
-    words: Seq<Word>, capacity: nat, namespace: int, directory: LinkDirectory, full: bool,
-    owners: Map<nat, LinkOwner>, view: ThreadView,
+    words: Seq<Word>, capacity: nat, namespace: int, directory: LinkDirectory, catalog: InstanceId, full: bool,
+    owners: Map<nat, SlotCustody>, view: ThreadView,
 ) -> bool {
-    &&& shaped_words(words, capacity, namespace, directory)
+    &&& shaped_words(words, capacity, namespace, directory, catalog)
     &&& forall|i: int| 0 <= i < words.len() ==> {
         let cell = #[trigger] words[i];
         &&& cell.initialized(full)
@@ -642,7 +760,7 @@ spec fn initialized_prefix(
     }
 }
 
-spec fn shaped_words(words: Seq<Word>, capacity: nat, namespace: int, directory: LinkDirectory) -> bool {
+spec fn shaped_words(words: Seq<Word>, capacity: nat, namespace: int, directory: LinkDirectory, catalog: InstanceId) -> bool {
     forall|i: int| 0 <= i < words.len() ==> {
         let cell = #[trigger] words[i];
         &&& cell.wf()
@@ -650,6 +768,7 @@ spec fn shaped_words(words: Seq<Word>, capacity: nat, namespace: int, directory:
         &&& cell.width() == word_width(capacity, i as nat)
         &&& cell.namespace() == namespace
         &&& cell.directory() == directory
+        &&& cell.catalog() == catalog
     }
 }
 
@@ -672,15 +791,15 @@ fn words_for(len: usize) -> usize {
 #[verus_verify]
 impl Bitmap {
     #[verus_spec(result =>
-    with Ghost(namespace): Ghost<int>, Ghost(directory): Ghost<LinkDirectory>,
-        Tracked(owners): Tracked<Map<nat, LinkOwner>>, Tracked(initial): Tracked<ViewSeen>
+    with Ghost(namespace): Ghost<int>, Ghost(directory): Ghost<LinkDirectory>, Ghost(catalog): Ghost<InstanceId>,
+        Tracked(owners): Tracked<Map<nat, SlotCustody>>, Tracked(initial): Tracked<ViewSeen>
         -> initialized: Tracked<ViewSeen>
     requires words == word_count(len as nat), len == capacity,
-        bitmap::pending_owners(owners, owners, directory, 0, len as nat, full, initial@),
+        bitmap::pending_owners(owners, owners, directory, catalog, 0, len as nat, full, initial@),
     ensures initialized@@.contains(initial@),
-        result.is_ok() ==> result.unwrap().wf(namespace, directory)
+        result.is_ok() ==> result.unwrap().wf(namespace, directory, catalog)
             && result.unwrap().capacity == capacity
-            && result.unwrap().initialized(namespace, directory, full, owners, initialized@@),
+            && result.unwrap().initialized(namespace, directory, catalog, full, owners, initialized@@),
 )]
     #[allow(
         clippy::question_mark,
@@ -703,9 +822,9 @@ impl Bitmap {
             while word < words
                 invariant
                     words == word_count(len as nat), word <= words, in_use@.len() == word,
-                    initialized_prefix(in_use@, len as nat, namespace, directory, full, owners, view@),
+                    initialized_prefix(in_use@, len as nat, namespace, directory, catalog, full, owners, view@),
                     view@.contains(initial@),
-                    bitmap::pending_owners(remaining, owners, directory, index(word as nat, 0), len as nat, full, initial@),
+                    bitmap::pending_owners(remaining, owners, directory, catalog, index(word as nat, 0), len as nat, full, initial@),
                 decreases words - word,
             {
                 proof {
@@ -717,11 +836,11 @@ impl Bitmap {
                 let ghost before = in_use@;
                 let ghost previous_view = view@;
                 let tracked local = bitmap::extract_owners(
-                    &mut remaining, owners, directory, word as nat, len as nat, full, initial@, view@,
+                    &mut remaining, owners, directory, catalog, word as nat, len as nat, full, initial@, view@,
                 );
                 proof { assert(valid_bits == word_width(len as nat, word as nat)); }
                 let (cell, Tracked(updated)) = Word::new(
-                    valid_bits, full, Ghost(namespace), Ghost(word as nat), Ghost(directory),
+                    valid_bits, full, Ghost(namespace), Ghost(word as nat), Ghost((directory, catalog)),
                     Tracked(local), Tracked(view),
                 );
                 in_use.push(cell);
@@ -730,7 +849,7 @@ impl Bitmap {
                     assert forall|i: int| 0 <= i < in_use@.len() implies {
                         let entry = #[trigger] in_use@[i];
                         &&& entry.wf() && entry.word() == i && entry.width() == word_width(len as nat, i as nat)
-                        &&& entry.namespace() == namespace && entry.directory() == directory
+                        &&& entry.namespace() == namespace && entry.directory() == directory && entry.catalog() == catalog
                         &&& entry.initialized(full)
                         &&& indexed_owners(entry.initial().owners, owners, i as nat)
                         &&& view@.contains(entry.initial().view)
@@ -786,13 +905,14 @@ impl FreeIndexStack {
 
     #[inline]
     #[verus_spec(
-        with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<&mut ViewSeen>, Tracked(owner): Tracked<LinkOwner>
+        with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<&mut ViewSeen>, Tracked(owner): Tracked<SlotCustody>
             -> mutation: Ghost<WordMutation>
         requires self.wf(namespace), idx < self.slots(),
-            owns_write(self.link_directory(), idx as nat, owner, old(view)@),
+            slot_custody(owner, self.link_directory(), self.slot_actor_id(), idx as nat,
+                ActorPhase::Returning(idx), old(view)@),
         ensures final(view)@.contains(old(view)@),
             self.witnessed_checkout(idx, old(view)@, final(view)@, mutation@),
-            owns_write(self.link_directory(), idx as nat, owner, mutation@.event.store_message_view),
+            owns_write(self.link_directory(), idx as nat, owner.0, mutation@.event.store_message_view),
         no_unwind
     )]
     #[allow(
@@ -806,8 +926,8 @@ impl FreeIndexStack {
             bitmap::word_for_index(self.in_use.capacity as nat, idx, word, bit);
             assert(self.in_use.words@[word as int].word() == word);
         }
-        proof_decl! { let ghost mutation; }
-        proof_with! { Tracked(view), Tracked(owner) => Ghost(mutation) }
+        proof_decl! { let ghost mutation; let tracked catalog = self.lifo.slot_actor_catalog(); }
+        proof_with! { Tracked(view), Tracked(owner), Tracked(catalog) => Ghost(mutation) }
         self.in_use.words[word].checkout(bit);
         proof_with! { |= Ghost(mutation) }
         ()
@@ -816,13 +936,14 @@ impl FreeIndexStack {
     #[inline]
     #[verus_spec(returned_bit =>
         with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<&mut ViewSeen>
-            -> evidence: Tracked<(Option<LinkOwner>, Ghost<Option<WordMutation>>)>
+            -> evidence: Tracked<(Option<SlotCustody>, Ghost<Option<WordMutation>>)>
         requires self.wf(namespace),
         ensures final(view)@.contains(old(view)@),
             evidence@.0.is_some() == returned_bit,
             returned_bit ==> {
-                &&& owns_write(self.link_directory(), idx as nat, evidence@.0.unwrap(), final(view)@)
-                &&& owns_write(self.link_directory(), idx as nat, evidence@.0.unwrap(),
+                &&& slot_custody(evidence@.0.unwrap(), self.link_directory(), self.slot_actor_id(), idx as nat,
+                    ActorPhase::Reserved(idx), final(view)@)
+                &&& owns_write(self.link_directory(), idx as nat, evidence@.0.unwrap().0,
                     evidence@.1@.unwrap().event.load_message_view)
             },
             self.witnessed_return(idx, returned_bit, old(view)@, final(view)@, evidence@.1@),
@@ -841,9 +962,9 @@ impl FreeIndexStack {
             bitmap::word_for_index(self.in_use.capacity as nat, idx, word, bit);
             assert(self.in_use.words@[word as int].word() == word);
         }
-        proof_decl! { let tracked evidence; }
+        proof_decl! { let tracked evidence; let tracked catalog = self.lifo.slot_actor_catalog(); }
         let returned_bit = {
-            proof_with! { Tracked(view) => Tracked(evidence) }
+            proof_with! { Tracked(view), Tracked(catalog) => Tracked(evidence) }
             self.in_use.words[word].try_return(bit)
         };
         proof_decl! { let tracked result; }

@@ -12,7 +12,9 @@ use vstd::set_lib::range_set_properties;
 use vstd::tokens::InstanceId;
 use vstd::tokens::UniqueValueToken;
 
-use crate::pool::banked_lifo::trusted::{LinkDirectory, LinkOwner, owns_write};
+use crate::pool::banked_lifo::trusted::{
+    ActorPhase, LinkDirectory, LinkOwner, RawActorRight, SlotActor, SlotActorPermits, owns_write,
+};
 
 euhedral_weak_memory::objective_tokens!(bitmap_owners { Instance, resident });
 
@@ -20,9 +22,9 @@ tokenized_state_machine! {
     bitmap_owners {
         fields {
             #[sharding(variable)]
-            pub resident: Map<u32, LinkOwner>,
+            pub resident: Map<u32, SlotCustody>,
             #[sharding(storage_map)]
-            pub custody: Map<u32, LinkOwner>,
+            pub custody: Map<u32, SlotCustody>,
         }
 
         #[invariant]
@@ -31,14 +33,14 @@ tokenized_state_machine! {
         }
 
         init! {
-            initialize(owners: Map<u32, LinkOwner>) {
+            initialize(owners: Map<u32, SlotCustody>) {
                 init resident = owners;
                 init custody = owners;
             }
         }
 
         transition! {
-            deposit_owner(bit: u32, owner: LinkOwner) {
+            deposit_owner(bit: u32, owner: SlotCustody) {
                 require(!pre.resident.dom().contains(bit));
                 deposit custody += [bit => owner];
                 update resident = pre.resident.insert(bit, owner);
@@ -54,10 +56,10 @@ tokenized_state_machine! {
         }
 
         #[inductive(initialize)]
-        fn initialize_inductive(post: Self, owners: Map<u32, LinkOwner>) {}
+        fn initialize_inductive(post: Self, owners: Map<u32, SlotCustody>) {}
 
         #[inductive(deposit_owner)]
-        fn deposit_owner_inductive(pre: Self, post: Self, bit: u32, owner: LinkOwner) {
+        fn deposit_owner_inductive(pre: Self, post: Self, bit: u32, owner: SlotCustody) {
             assert(post.resident =~= post.custody);
         }
 
@@ -72,8 +74,9 @@ verus! {
 
 broadcast use group_view_history;
 
-pub(in crate::pool) type Owners = Map<u32, LinkOwner>;
-pub(in crate::pool) type Key = (CellId, nat, nat, u32, LinkDirectory, InstanceId, WordInitialization);
+pub(in crate::pool) type SlotCustody = (LinkOwner, SlotActor, RawActorRight);
+pub(in crate::pool) type Owners = Map<u32, SlotCustody>;
+pub(in crate::pool) type Key = (CellId, nat, nat, u32, LinkDirectory, InstanceId, WordInitialization, InstanceId);
 pub(in crate::pool) type State = (AtomicPointsTo<u64>, bitmap_owners::resident);
 
 pub(in crate::pool) open spec fn word_count(capacity: nat) -> nat {
@@ -110,25 +113,77 @@ pub(in crate::pool) open spec fn set_bit(bits: u64, bit: u32) -> bool {
     (bits >> bit) & 1 == 1
 }
 
+pub(in crate::pool) open spec fn slot_custody(
+    owner: SlotCustody, directory: LinkDirectory, catalog: InstanceId, slot: nat, phase: ActorPhase,
+    view: ThreadView,
+) -> bool {
+    &&& owns_write(directory, slot, owner.0, view)
+    &&& owner.1.instance_id() == catalog
+    &&& owner.1.value() == phase
+    &&& owner.2.instance_id() == catalog
+    &&& owner.2.key() == owner.1.key()
+    &&& owner.2.value().is_none()
+}
+
+pub(in crate::pool) open spec fn outside(
+    owner: SlotCustody, directory: LinkDirectory, catalog: InstanceId, slot: nat, view: ThreadView,
+) -> bool {
+    slot_custody(owner, directory, catalog, slot, ActorPhase::Outside(slot as u32), view)
+}
+
 pub(in crate::pool) open spec fn valid_owners(
-    owners: Owners, directory: LinkDirectory, word: nat, width: u32, view: ThreadView,
+    owners: Owners, directory: LinkDirectory, catalog: InstanceId, word: nat, width: u32, view: ThreadView,
 ) -> bool {
     forall|bit: u32| #[trigger] owners.dom().contains(bit) ==>
-        bit < width && owns_write(directory, index(word, bit), owners[bit], view)
+        bit < width && outside(owners[bit], directory, catalog, index(word, bit), view)
 }
 
 pub(in crate::pool) open spec fn matches_word(
-    owners: Owners, directory: LinkDirectory, word: nat, width: u32, bits: u64, view: ThreadView,
+    owners: Owners, directory: LinkDirectory, catalog: InstanceId, word: nat, width: u32, bits: u64,
+    view: ThreadView,
 ) -> bool {
-    &&& valid_owners(owners, directory, word, width, view)
+    &&& valid_owners(owners, directory, catalog, word, width, view)
     &&& forall|bit: u32| bit < 64 ==> #[trigger] set_bit(bits, bit) == owners.dom().contains(bit)
 }
 
 pub(in crate::pool) open spec fn initial_owners(
-    owners: Owners, directory: LinkDirectory, word: nat, width: u32, full: bool, view: ThreadView,
+    owners: Owners, directory: LinkDirectory, catalog: InstanceId, word: nat, width: u32, full: bool,
+    view: ThreadView,
 ) -> bool {
-    &&& valid_owners(owners, directory, word, width, view)
+    &&& valid_owners(owners, directory, catalog, word, width, view)
     &&& forall|bit: u32| #[trigger] owners.dom().contains(bit) == (!full && bit < width)
+}
+
+pub(in crate::pool) proof fn join_initial_owners(
+    tracked mut links: Map<nat, LinkOwner>, tracked mut permits: SlotActorPermits, catalog: InstanceId,
+) -> (tracked owners: Map<nat, SlotCustody>)
+    requires
+        permits.0.instance_id() == catalog, permits.1.instance_id() == catalog,
+        permits.0.dom() == links.dom(), permits.1.dom() == links.dom(),
+        forall|idx: nat| #[trigger] links.dom().contains(idx) ==>
+            permits.0.map()[idx] == ActorPhase::Outside(idx as u32) && permits.1.map()[idx].is_none(),
+    ensures
+        owners.dom() == links.dom(),
+        forall|idx: nat| #[trigger] owners.dom().contains(idx) ==> {
+            &&& owners[idx].0 == links[idx]
+            &&& owners[idx].1.instance_id() == catalog && owners[idx].1.key() == idx
+            &&& owners[idx].1.value() == ActorPhase::Outside(idx as u32)
+            &&& owners[idx].2.instance_id() == catalog && owners[idx].2.key() == idx
+            &&& owners[idx].2.value().is_none()
+        },
+    decreases links.dom().len(),
+{
+    if links.dom().is_empty() {
+        Map::tracked_empty()
+    } else {
+        let idx = links.dom().choose();
+        let tracked link = links.tracked_remove(idx);
+        let tracked actor = permits.0.remove(idx);
+        let tracked raw = permits.1.remove(idx);
+        let tracked mut remaining = join_initial_owners(links, permits, catalog);
+        remaining.tracked_insert(idx, (link, actor, raw));
+        remaining
+    }
 }
 
 pub(in crate::pool) ghost struct WordInitialization {
@@ -144,7 +199,7 @@ pub(in crate::pool) open spec fn initial_value(width: u32, full: bool) -> u64 {
 }
 
 pub(in crate::pool) open spec fn indexed_owners(
-    local: Owners, original: Map<nat, LinkOwner>, word: nat,
+    local: Owners, original: Map<nat, SlotCustody>, word: nat,
 ) -> bool {
     forall|bit: u32| #[trigger] local.dom().contains(bit) ==>
         original.dom().contains(index(word, bit)) && local[bit] == original[index(word, bit)]
@@ -160,50 +215,50 @@ pub(in crate::pool) proof fn carry_link(
 }
 
 pub(in crate::pool) proof fn carry_word(
-    owners: Owners, directory: LinkDirectory, word: nat, width: u32, before: ThreadView, after: ThreadView,
+    owners: Owners, directory: LinkDirectory, catalog: InstanceId, word: nat, width: u32, before: ThreadView, after: ThreadView,
 )
-    requires valid_owners(owners, directory, word, width, before), after.contains(before),
-    ensures valid_owners(owners, directory, word, width, after),
+    requires valid_owners(owners, directory, catalog, word, width, before), after.contains(before),
+    ensures valid_owners(owners, directory, catalog, word, width, after),
 {
     assert forall|bit: u32| #[trigger] owners.dom().contains(bit) implies
-        bit < width && owns_write(directory, index(word, bit), owners[bit], after) by {
-        carry_link(directory, index(word, bit), owners[bit], before, after);
+        bit < width && outside(owners[bit], directory, catalog, index(word, bit), after) by {
+        carry_link(directory, index(word, bit), owners[bit].0, before, after);
     }
 }
 
 pub(in crate::pool) proof fn install_owner(
     tracked storage: &bitmap_owners::Instance,
     tracked owners: &mut bitmap_owners::resident,
-    tracked mut owner: LinkOwner,
-    directory: LinkDirectory, word: nat, width: u32,
+    tracked mut owner: SlotCustody,
+    directory: LinkDirectory, catalog: InstanceId, word: nat, width: u32,
     bit: u32, before: u64, message: ThreadView, store: ThreadView,
 )
     requires
         width <= 64, bit < width,
         old(owners).instance_id() == storage.id(),
-        matches_word(old(owners).value(), directory, word, width, before, message),
+        matches_word(old(owners).value(), directory, catalog, word, width, before, message),
         store.contains(message),
-        owns_write(directory, index(word, bit), owner, store),
+        outside(owner, directory, catalog, index(word, bit), store),
     ensures
         !set_bit(before, bit),
         final(owners).value().dom().contains(bit),
         final(owners).value()[bit] == owner,
         final(owners).instance_id() == storage.id(),
-        matches_word(final(owners).value(), directory, word, width, before | (1u64 << bit), store),
+        matches_word(final(owners).value(), directory, catalog, word, width, before | (1u64 << bit), store),
 {
     if owners.value().dom().contains(bit) {
         let tracked duplicate = storage.withdraw_owner(bit, owners);
-        assert(owns_write(directory, index(word, bit), duplicate, message));
-        owner.write.unique(&duplicate.write);
+        assert(owns_write(directory, index(word, bit), duplicate.0, message));
+        owner.0.write.unique(&duplicate.0.write);
         assert(false);
     }
     let previous = owners.value();
     assert(!set_bit(before, bit));
-    carry_word(previous, directory, word, width, message, store);
+    carry_word(previous, directory, catalog, word, width, message, store);
     storage.deposit_owner(bit, owner, owners, owner);
     let after = before | (1u64 << bit);
     assert forall|other: u32| #[trigger] owners.value().dom().contains(other) implies
-        other < width && owns_write(directory, index(word, other), owners.value()[other], store) by {
+        other < width && outside(owners.value()[other], directory, catalog, index(word, other), store) by {
         if other != bit {
             assert(previous.dom().contains(other));
         }
@@ -218,37 +273,37 @@ pub(in crate::pool) proof fn install_owner(
 pub(in crate::pool) proof fn withdraw_owner(
     tracked storage: &bitmap_owners::Instance,
     tracked owners: &mut bitmap_owners::resident,
-    directory: LinkDirectory, word: nat, width: u32,
+    directory: LinkDirectory, catalog: InstanceId, word: nat, width: u32,
     bit: u32, before: u64, message: ThreadView, store: ThreadView, acquired: ThreadView,
-) -> (tracked owner: Option<LinkOwner>)
+) -> (tracked owner: Option<SlotCustody>)
     requires
         width <= 64, bit < width,
         old(owners).instance_id() == storage.id(),
-        matches_word(old(owners).value(), directory, word, width, before, message),
+        matches_word(old(owners).value(), directory, catalog, word, width, before, message),
         store.contains(message), acquired.contains(message),
     ensures
         owner.is_some() == set_bit(before, bit),
         owner.is_some() ==> {
             &&& old(owners).value().dom().contains(bit)
             &&& owner.unwrap() == old(owners).value()[bit]
-            &&& owns_write(directory, index(word, bit), owner.unwrap(), message)
-            &&& owns_write(directory, index(word, bit), owner.unwrap(), acquired)
+            &&& outside(owner.unwrap(), directory, catalog, index(word, bit), message)
+            &&& outside(owner.unwrap(), directory, catalog, index(word, bit), acquired)
         },
         final(owners).instance_id() == storage.id(),
-        matches_word(final(owners).value(), directory, word, width, before & !(1u64 << bit), store),
+        matches_word(final(owners).value(), directory, catalog, word, width, before & !(1u64 << bit), store),
 {
     let previous = owners.value();
-    carry_word(previous, directory, word, width, message, store);
+    carry_word(previous, directory, catalog, word, width, message, store);
     let tracked owner = if set_bit(before, bit) {
         let tracked owner = storage.withdraw_owner(bit, owners);
-        carry_link(directory, index(word, bit), owner, message, acquired);
+        carry_link(directory, index(word, bit), owner.0, message, acquired);
         Some(owner)
     } else {
         None
     };
     let after = before & !(1u64 << bit);
     assert forall|other: u32| #[trigger] owners.value().dom().contains(other) implies
-        other < width && owns_write(directory, index(word, other), owners.value()[other], store) by {
+        other < width && outside(owners.value()[other], directory, catalog, index(word, other), store) by {
         assert(previous.dom().contains(other));
     }
     assert forall|other: u32| other < 64 implies #[trigger] set_bit(after, other)
@@ -260,27 +315,28 @@ pub(in crate::pool) proof fn withdraw_owner(
 }
 
 pub(in crate::pool) open spec fn pending_owners(
-    remaining: Map<nat, LinkOwner>, original: Map<nat, LinkOwner>, directory: LinkDirectory, start: nat,
+    remaining: Map<nat, SlotCustody>, original: Map<nat, SlotCustody>, directory: LinkDirectory, catalog: InstanceId, start: nat,
     capacity: nat, full: bool, view: ThreadView,
 ) -> bool {
     &&& forall|idx: nat| #[trigger] remaining.dom().contains(idx) <==> !full && start <= idx < capacity
     &&& forall|idx: nat| #[trigger] remaining.dom().contains(idx) ==>
         original.dom().contains(idx) && remaining[idx] == original[idx]
-            && owns_write(directory, idx, remaining[idx], view)
+            && outside(remaining[idx], directory, catalog, idx, view)
 }
 
 pub(in crate::pool) proof fn extract_owners(
-    tracked remaining: &mut Map<nat, LinkOwner>, original: Map<nat, LinkOwner>, directory: LinkDirectory,
+    tracked remaining: &mut Map<nat, SlotCustody>, original: Map<nat, SlotCustody>, directory: LinkDirectory,
+    catalog: InstanceId,
     word: nat, capacity: nat, full: bool, initial: ThreadView, current: ThreadView,
 ) -> (tracked owners: Owners)
     requires
         word < word_count(capacity),
-        pending_owners(*old(remaining), original, directory, index(word, 0), capacity, full, initial),
+        pending_owners(*old(remaining), original, directory, catalog, index(word, 0), capacity, full, initial),
         current.contains(initial),
     ensures
-        initial_owners(owners, directory, word, word_width(capacity, word), full, current),
+        initial_owners(owners, directory, catalog, word, word_width(capacity, word), full, current),
         indexed_owners(owners, original, word),
-        pending_owners(*final(remaining), original, directory, index(word + 1, 0), capacity, full, initial),
+        pending_owners(*final(remaining), original, directory, catalog, index(word + 1, 0), capacity, full, initial),
 {
     let prior = *remaining;
     let width = word_width(capacity, word);
@@ -324,12 +380,12 @@ pub(in crate::pool) proof fn extract_owners(
     assert forall|bit: u32| #[trigger] owners.dom().contains(bit) implies
         bit < width && original.dom().contains(index(word, bit))
             && owners[bit] == original[index(word, bit)]
-            && owns_write(directory, index(word, bit), owners[bit], current) by {
+            && outside(owners[bit], directory, catalog, index(word, bit), current) by {
         assert(keys.dom().contains(bit));
         assert(owners[bit] == prior[index(word, bit)]);
-        carry_link(directory, index(word, bit), owners[bit], initial, current);
+        carry_link(directory, index(word, bit), owners[bit].0, initial, current);
     }
-    assert(pending_owners(*remaining, original, directory, index(word + 1, 0), capacity, full, initial));
+    assert(pending_owners(*remaining, original, directory, catalog, index(word + 1, 0), capacity, full, initial));
     owners
 }
 
