@@ -1,14 +1,12 @@
 // verus: proven
 //! Ownership and validation of the pending prefix and detached suffix.
 
-use super::super::super::link::NextLink;
-use super::super::super::word::{END, INIT};
-use super::super::chain::{LinkDirectory, OwnedChain, owns_write, top};
-use super::super::epoch_refs::EpochIdentity;
-use super::super::link_model::{
-    ChainWalk, LinkOwner, SeenLink, describes_links, matches_publication,
-};
-use super::super::pending::PendingBindingData;
+use super::super::link::NextLink;
+use super::super::word::{END, INIT};
+use super::chain::{LinkDirectory, OwnedChain, owns_write, top};
+use super::epoch_refs::EpochIdentity;
+use super::link_model::{ChainWalk, LinkOwner, SeenLink, describes_links, matches_publication};
+use super::pending::PendingBindingData;
 use euhedral_weak_memory::atomic_weak::group_view_history;
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use vstd::prelude::*;

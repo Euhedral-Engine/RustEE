@@ -1,9 +1,10 @@
 // verus: proven
 //! Generation-indexed custody of initialized detached epoch fields.
 
-use super::super::metadata::MetadataKey;
-use super::super::pending::PendingBinding;
-use super::{EpochReset, EpochSegments};
+use super::epoch_segments::EpochSegments;
+use super::epoch_word::EpochReset;
+use super::metadata::MetadataKey;
+use super::pending::PendingBinding;
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use verus_state_machines_macros::tokenized_state_machine;
 use vstd::cell::CellId;

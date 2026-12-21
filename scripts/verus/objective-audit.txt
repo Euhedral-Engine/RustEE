@@ -49,14 +49,14 @@ euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochPhase obj
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochPublication objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochZero objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_retirement.rs EpochRetirement objective
-euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word/mod.rs EpochAccess objective
+euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs EpochAccess objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word/links.rs EpochBinding objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word/links.rs EpochLinks objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word/segments.rs EpochNotices objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word/links.rs EpochPrefix objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word/presence.rs EpochPresence objective
-euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word/mod.rs EpochRegion objective
-euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word/mod.rs EpochReset objective
+euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs EpochRegion objective
+euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs EpochReset objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word/segments.rs EpochSegments objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word/links.rs SuffixWalk objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word/links.rs SuffixWitness objective

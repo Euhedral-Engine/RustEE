@@ -1,22 +1,21 @@
 // verus: proven
 //! Cursor and suffix transitions backed by live member custody.
 
-use super::super::super::epoch::Epoch;
-use super::super::super::link::NextLink;
-use super::super::super::word::{END, INIT};
-use super::super::backings::{
+use super::super::epoch::Epoch;
+use super::super::link::NextLink;
+use super::super::word::{END, INIT};
+use super::backings::{
     BackingPred, BackingState, MemberHandle, MemberId, ReleasedBacking, released_for,
 };
-use super::super::chain::{LinkDirectory, OwnedChain, owns_write, top};
-use super::super::epoch_refs::EpochIdentity;
-use super::super::link_model::{LinkOwner, SeenLink};
-use super::super::pending::{
+use super::chain::{LinkDirectory, OwnedChain, owns_write, top};
+use super::epoch_links::{EpochBinding, EpochLinks, SuffixWalk, SuffixWitness};
+use super::epoch_presence::epoch_presence;
+use super::epoch_refs::EpochIdentity;
+use super::epoch_word::{EpochAccess, EpochRegion, EpochReset, epoch_last};
+use super::link_model::{LinkOwner, SeenLink};
+use super::pending::{
     BackedDrain, DrainEntitlement, PendingBinding, PendingEpoch, PendingPop, PendingSeal,
     PendingSuffix,
-};
-use super::{
-    EpochAccess, EpochBinding, EpochLinks, EpochRegion, EpochReset, SuffixWalk, SuffixWitness,
-    epoch_last, epoch_presence,
 };
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::{

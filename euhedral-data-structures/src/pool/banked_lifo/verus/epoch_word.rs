@@ -1,15 +1,15 @@
 // verus: proven
 //! Dense physical histories between exclusive epoch resets.
 
-mod links;
-mod presence;
-mod segments;
-
-pub(in crate::pool::banked_lifo) use links::{EpochBinding, EpochLinks, SuffixWalk, SuffixWitness};
-pub(in crate::pool::banked_lifo) use presence::{
+pub(in crate::pool::banked_lifo) use super::epoch_links::{
+    EpochBinding, EpochLinks, SuffixWalk, SuffixWitness,
+};
+pub(in crate::pool::banked_lifo) use super::epoch_presence::{
     EpochAdoption, EpochFieldKey, EpochFields, epoch_presence,
 };
-pub(in crate::pool::banked_lifo) use segments::{CursorObservation, CursorUser, EpochSegments};
+pub(in crate::pool::banked_lifo) use super::epoch_segments::{
+    CursorObservation, CursorUser, EpochSegments,
+};
 
 use super::super::references::ReferenceCount;
 use super::super::word::INIT;
