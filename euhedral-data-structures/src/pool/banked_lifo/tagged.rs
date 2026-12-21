@@ -667,7 +667,7 @@ impl TaggedHead {
                     } else {
                         returned = input;
                         frozen = None;
-                        edited = ChainEditResult::Lost(edit);
+                        edited = ChainEditResult::lost(edit);
                     }
                     prior = before;
                     post = pt;

@@ -9,7 +9,9 @@ use fast::FastHead;
 use free_ids::FreeIds;
 use link::NextLink;
 pub(super) use word::END;
-use word::{CLOSED, COHORT, FROZEN, cursor};
+#[cfg(test)]
+use word::FROZEN;
+use word::{CLOSED, COHORT, cursor};
 
 mod banks;
 mod encoding;
@@ -87,23 +89,6 @@ pub(super) struct BankedLifo {
 }
 
 impl BankedLifo {
-    fn blind_head(&self, head: &LifoHead) -> Option<u64> {
-        let mut expected = head.fast.tagged.load();
-        loop {
-            match (expected >> 32) as u32 {
-                COHORT => {
-                    self.prepare_cohort(head, expected);
-                    return None;
-                }
-                FROZEN => {
-                    head.fast.change_bank(expected);
-                    expected = head.fast.tagged.sample();
-                }
-                _ => return Some(expected),
-            }
-        }
-    }
-
     pub(super) fn checked_lengths(capacity: u32) -> Result<(usize, usize, usize), StorageError> {
         let size = usize::try_from(capacity).map_err(|_| StorageError)?;
         let record_count = size.checked_mul(2).ok_or(StorageError)?;
@@ -332,13 +317,10 @@ impl BankedLifo {
 
     pub(super) fn push(&self, head: &LifoHead, slot: u32) {
         let node = &self.links[slot as usize];
-        while let Some(expected) = self.blind_head(head) {
-            node.store(expected as u32);
-            if head.fast.advance(expected, slot) {
-                return;
-            }
+        if let Err(cohort) = head.fast.push_tagged(node, slot) {
+            self.prepare_cohort(head, cohort);
+            self.push_cohort(head, slot);
         }
-        self.push_cohort(head, slot);
     }
 
     fn push_cohort(&self, head: &LifoHead, slot: u32) {
@@ -530,19 +512,13 @@ impl BankedLifo {
     }
 
     pub(super) fn detach(&self, head: &LifoHead) -> u32 {
-        while let Some(expected) = self.blind_head(head) {
-            let slot = expected as u32;
-            if slot == END {
-                if head.fast.tagged.sample() == expected {
-                    return END;
-                }
-                continue;
-            }
-            if head.fast.advance(expected, END) {
-                return slot;
+        match head.fast.detach_tagged() {
+            Ok(slot) => slot,
+            Err(cohort) => {
+                self.prepare_cohort(head, cohort);
+                self.detach_cohort(head)
             }
         }
-        self.detach_cohort(head)
     }
 
     fn detach_cohort(&self, head: &LifoHead) -> u32 {

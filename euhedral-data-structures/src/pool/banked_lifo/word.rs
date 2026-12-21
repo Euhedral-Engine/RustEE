@@ -34,6 +34,22 @@ pub(super) fn cursor(slot: u32, tag: u32) -> (word: u64)
 }
 
 #[inline]
+pub(super) fn low_index(word: u64) -> (slot: u32)
+    ensures slot == word as u32,
+    opens_invariants none
+    no_unwind
+{
+    let low = word & u32::MAX as u64;
+    proof {
+        assert(low <= u32::MAX as u64) by (bit_vector)
+            requires low == word & 0xffff_ffffu64,;
+        assert(low as u32 == word as u32) by (bit_vector)
+            requires low == word & 0xffff_ffffu64,;
+    }
+    low as u32
+}
+
+#[inline]
 pub(super) fn advance_tag(previous: u32) -> (next: u32)
     requires previous < FROZEN,
     ensures

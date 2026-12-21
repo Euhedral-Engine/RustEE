@@ -324,17 +324,24 @@ fn only_approved_pool_retry_loops_may_omit_their_decreases_clauses() {
         "guard_current() { #[cfg_attr(verus_keep_ghost, verus_spec(invariant self.wf()))] loop {} }",
     );
     assert!(check_retry(banks_path, &annotated_loop).is_empty());
-    assert!(
-        check_retry(
-            banks_path,
-            &annotated_loop.replace("guard_current", "pop_tagged")
-        )
-        .is_empty()
-    );
+    for method in ["pop_tagged", "push_tagged", "detach_tagged"] {
+        assert!(
+            check_retry(banks_path, &annotated_loop.replace("guard_current", method)).is_empty()
+        );
+    }
+    let blind = annotated_loop.replace("pub(super) fn guard_current", "fn current_tagged");
+    assert!(check_retry(banks_path, &blind).is_empty());
     assert!(names(
         &check_retry(
             banks_path,
-            &annotated_loop.replace("guard_current", "push_tagged")
+            &blind.replace("fn current_tagged", "pub(super) fn current_tagged")
+        ),
+        "unchecked code"
+    ));
+    assert!(names(
+        &check_retry(
+            banks_path,
+            &annotated_loop.replace("guard_current", "replace_guarded")
         ),
         "build switch"
     ));

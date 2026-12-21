@@ -177,7 +177,7 @@ pub(super) fn proven_problems(
             let guarded_retry = attribute == "exec_allows_no_decreases_clause"
                 && at
                     .checked_sub(6)
-                    .is_some_and(|start| allows_guarded_retry_attribute(path, tokens, start));
+                    .is_some_and(|start| allows_tagged_retry_attribute(path, tokens, start));
             let prophetic = attribute == "prophetic"
                 && at.checked_sub(2).is_some_and(|start| {
                     allows_owned_write_transition(path, tokens, start)
@@ -233,7 +233,7 @@ pub(super) fn proven_problems(
             if !lint_only
                 && !at.checked_sub(2).is_some_and(|start| {
                     allows_waiter_loop(path, tokens, start)
-                        || allows_guarded_retry_attribute(path, tokens, start)
+                        || allows_tagged_retry_attribute(path, tokens, start)
                         || allows_pool_loop_invariant(path, tokens, start)
                 })
             {
@@ -250,7 +250,7 @@ pub(super) fn proven_problems(
             if !keep_ghost
                 && !at.checked_sub(4).is_some_and(|start| {
                     allows_waiter_loop(path, tokens, start)
-                        || allows_guarded_retry_attribute(path, tokens, start)
+                        || allows_tagged_retry_attribute(path, tokens, start)
                         || allows_pool_loop_invariant(path, tokens, start)
                 })
             {
@@ -1061,13 +1061,19 @@ fn allows_atomic_cas_retry(path: &str, tokens: &[Token], start: usize) -> bool {
     }
 }
 
-const GUARDED_RETRIES: &[&str] = &["guard_current", "pop_tagged"];
+const TAGGED_RETRIES: &[&str] = &[
+    "current_tagged",
+    "guard_current",
+    "detach_tagged",
+    "pop_tagged",
+    "push_tagged",
+];
 
-fn allows_guarded_retry_attribute(path: &str, tokens: &[Token], start: usize) -> bool {
+fn allows_tagged_retry_attribute(path: &str, tokens: &[Token], start: usize) -> bool {
     if path != "euhedral-data-structures/src/pool/banked_lifo/banks.rs" {
         return false;
     }
-    let declaration = [
+    let prefix = [
         "#",
         "[",
         "cfg_attr",
@@ -1079,27 +1085,29 @@ fn allows_guarded_retry_attribute(path: &str, tokens: &[Token], start: usize) ->
         "exec_allows_no_decreases_clause",
         ")",
         "]",
-        "pub",
-        "(",
-        "super",
-        ")",
-        "fn",
     ];
-    tokens
-        .get(start..start + declaration.len())
-        .is_some_and(|head| {
-            head.iter().map(|token| token.text.as_str()).eq(declaration)
-                && tokens
-                    .get(start + declaration.len())
-                    .is_some_and(|method| GUARDED_RETRIES.contains(&method.text.as_str()))
-                && implementation_item(tokens, start, &["impl", "FastHead", "{"])
-        })
+    let Some(head) = tokens.get(start..start + prefix.len()) else {
+        return false;
+    };
+    if !head.iter().map(|token| token.text.as_str()).eq(prefix)
+        || !implementation_item(tokens, start, &["impl", "FastHead", "{"])
+    {
+        return false;
+    }
+    let declaration: Vec<_> = tokens[start + prefix.len()..]
+        .iter()
+        .take(6)
+        .map(|token| token.text.as_str())
+        .collect();
+    declaration.starts_with(&["fn", "current_tagged"])
+        || matches!(declaration.as_slice(),
+            ["pub", "(", "super", ")", "fn", method] if *method != "current_tagged" && TAGGED_RETRIES.contains(method))
 }
 
 /// These attributes attach invariants to the checked loops without changing their Rust bodies.
 fn allows_pool_loop_invariant(path: &str, tokens: &[Token], start: usize) -> bool {
     let methods = match path {
-        "euhedral-data-structures/src/pool/banked_lifo/banks.rs" => GUARDED_RETRIES,
+        "euhedral-data-structures/src/pool/banked_lifo/banks.rs" => TAGGED_RETRIES,
         "euhedral-data-structures/src/pool/banked_lifo/link.rs" => &["allocate"],
         _ => return false,
     };

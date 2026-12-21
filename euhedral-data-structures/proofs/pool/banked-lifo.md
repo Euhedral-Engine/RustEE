@@ -73,7 +73,8 @@ The [physical tagged head](../../src/pool/banked_lifo/tagged.rs) checks
 the actual Acquire observations and strong acquire-release CAS. It
 bounds the index of every recorded head word, distinguishes a historical
 observation from a latest RMW, and identifies the most recent word a
-successful CAS replaced. The [rollover operations](../../src/pool/banked_lifo/fast.rs) transfer a
+successful CAS replaced. The
+[rollover operations](../../src/pool/banked_lifo/fast.rs) transfer a
 new bank's receipt only on a successful activation CAS. A losing
 activator retains its receipt and closes its unused bank. A successful
 activation consumes the unused receipt and records the publication. Any
@@ -83,8 +84,8 @@ fallback consumes the head's right to publish further tagged words.
 Each physical head message carries a logical mutation identity. A no-op
 sample repeats that identity. Each active bank, generation and stamp
 identifies one mutation, and an Acquire load issues a persistent receipt
-for the message it read. A successful dependent CAS replaces the same mutation if its
-load receipt and the reader lease identify the same incarnation.
+for the message it read. A successful dependent CAS replaces the same
+mutation if its load receipt and reader lease identify the same incarnation.
 The terminal CAS supplies a persistent retirement witness for its tagged
 head and bank. Reopening and reader admission acquire the view containing
 the freeze. A reader's lease remembers the bank's preceding retirement,
@@ -92,10 +93,12 @@ even if its own generation closes while it still holds the lease. The
 fresh Acquire load reuses that view. A matching bank observation has the
 admitted generation because the physical history rules out earlier
 publications at or after their retirement, and the live lease rules out
-later generations. The [guarded retry loops](../../src/pool/banked_lifo/banks.rs) return
+later generations. The
+[guarded retry loops](../../src/pool/banked_lifo/banks.rs) return
 a live reader and a matching observation, or an observation of the
 permanent fallback. The guarded CAS uses that observation and checks
-the identity of the mutation it replaces. The [physical successor links](../../src/pool/banked_lifo/link.rs) keep
+the identity of the mutation it replaces. The
+[physical successor links](../../src/pool/banked_lifo/link.rs) keep
 their actual relaxed ordering and record the observed or stored history
 message. Each message holds a valid slot index or the end sentinel. The
 links retain their atomic layout. The tagged pop loop carries its head
@@ -108,14 +111,17 @@ successful guarded CAS checks that its observation names the current
 logical mutation. The existing top owner and the acquired view then
 bound the actual relaxed read from both sides. The installed successor
 is the one written by the removed slot's publisher, and the caller gets
-that slot's unique write authority. Verified tagged constructor and CAS
-contracts cover full and empty initial chains, push, pop, drain, and
-preservation across bank changes. The link constructor collects one
-write authority per allocated slot and a view covering its initial
-write. The production public constructors, blind push and drain paths,
-and the permanent cohort handoff still need to carry those authorities
-through their own interfaces.
+that slot's unique write authority.
 
+Verified tagged construction covers full and empty initial chains.
+The physical blind push writes the reserved link to the observed top.
+Its winning CAS publishes that owner. A failed attempt returns the
+write authority for retry, and a transition to cohort passes it to
+the cohort path. Tagged detach transfers the full chain on the winning
+CAS. The link constructor collects one write authority per allocated
+slot and a view covering its initial write. The public constructors,
+drain callbacks and permanent cohort handoff still need to carry
+these authorities through their interfaces.
 
 Verus checks the admission loops on return. A failed strong admission
 CAS observes a changed gate word. A frozen or saturated path attempts

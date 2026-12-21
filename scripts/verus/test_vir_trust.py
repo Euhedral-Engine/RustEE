@@ -90,6 +90,7 @@ class VirTrust(unittest.TestCase):
                 return vir_trust.uses_in_body(vir_trust.parse(raw)[0], set())
 
             self.assertEqual(uses(body), {})
+            self.assertEqual(uses(body, name="lost"), {})
             self.assertEqual(uses(body, name="pop"), {"assume": 1})
             self.assertEqual(uses(body, owner=MODULE), {"assume": 1})
             for forged in (
@@ -101,6 +102,7 @@ class VirTrust(unittest.TestCase):
                 body.replace(":msg None", ':msg "user assumption"'),
             ):
                 self.assertEqual(uses(forged), {"assume": 1})
+                self.assertEqual(uses(forged, name="lost"), {"assume": 1})
 
     def test_pool_moves_accept_only_the_inferred_enum_read_of_the_same_payload(self):
         cases = (

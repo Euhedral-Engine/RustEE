@@ -33,12 +33,9 @@ pub(in crate::pool::banked_lifo) tracked enum ChainEdit {
     Detach,
 }
 
-pub(in crate::pool::banked_lifo) tracked enum ChainEditResult {
-    Preserved,
-    Pushed,
-    Popped(tracked LinkOwner),
-    Detached(tracked OwnedChain),
-    Lost(tracked ChainEdit),
+pub(in crate::pool::banked_lifo) tracked struct ChainEditResult {
+    pub tracked owner: Option<LinkOwner>,
+    pub tracked chain: Option<OwnedChain>,
 }
 
 impl ChainEdit {
@@ -68,27 +65,41 @@ impl ChainEdit {
 }
 
 impl ChainEditResult {
-    pub(in crate::pool::banked_lifo) open spec fn popped(self) -> Option<LinkOwner> {
-        match self { Self::Popped(owner) => Some(owner), _ => None }
+    pub(in crate::pool::banked_lifo) proof fn lost(tracked edit: ChainEdit) -> (tracked result: Self)
+        ensures result.describes(edit, false, 0, Map::empty(), arbitrary()),
+    {
+        let tracked owner = match edit {
+            ChainEdit::Push(owner) => Some(owner),
+            _ => None,
+        };
+        Self { owner, chain: None }
     }
 
     pub(in crate::pool::banked_lifo) open spec fn describes(
         self, requested: ChainEdit, applied: bool, previous: u32, directory: LinkDirectory, view: ThreadView,
     ) -> bool {
         if applied {
-            match (requested, self) {
-                (ChainEdit::Preserve, Self::Preserved) => true,
-                (ChainEdit::Push(_), Self::Pushed) => true,
-                (ChainEdit::Pop(seen, _), Self::Popped(owner)) =>
-                    owns_write(directory, previous as nat, owner, view)
-                    && owner.write.value().at == seen.load.timestamp
-                    && owner.write.value().successor == seen.receipt.element().1,
-                (ChainEdit::Detach, Self::Detached(chain)) =>
-                    chain.valid(directory, view) && top(chain.order) == previous,
-                _ => false,
+            match requested {
+                ChainEdit::Preserve | ChainEdit::Push(_) => self.owner.is_none() && self.chain.is_none(),
+                ChainEdit::Pop(seen, _) => {
+                    let owner = self.owner.unwrap();
+                    &&& self.owner.is_some()
+                    &&& self.chain.is_none()
+                    &&& owns_write(directory, previous as nat, owner, view)
+                    &&& owner.write.value().at == seen.load.timestamp
+                    &&& owner.write.value().successor == seen.receipt.element().1
+                },
+                ChainEdit::Detach => {
+                    let detached = self.chain.unwrap();
+                    &&& self.owner.is_none()
+                    &&& self.chain.is_some()
+                    &&& detached.valid(directory, view)
+                    &&& top(detached.order) == previous
+                },
             }
         } else {
-            self == Self::Lost(requested)
+            &&& self.chain.is_none()
+            &&& self.owner == match requested { ChainEdit::Push(owner) => Some(owner), _ => None }
         }
     }
 }
@@ -303,10 +314,10 @@ impl OwnedChain {
             result.1.describes(edit, true, top(self.order), directory, after),
     {
         match edit {
-            ChainEdit::Preserve => (self, ChainEditResult::Preserved),
+            ChainEdit::Preserve => (self, ChainEditResult { owner: None, chain: None }),
             ChainEdit::Push(owner) => {
                 owner.publication().preserve(before, after);
-                (self.push(owner, next, directory, after), ChainEditResult::Pushed)
+                (self.push(owner, next, directory, after), ChainEditResult { owner: None, chain: None })
             }
             ChainEdit::Pop(seen, read_view) => {
                 let publication = self.top_publication().unwrap();
@@ -314,9 +325,9 @@ impl OwnedChain {
                 assert(owner.publication() == publication);
                 publication.point.get_timestamp_loc(seen.point, read_view);
                 matches_publication(&owner, &seen, read_view);
-                (remaining, ChainEditResult::Popped(owner))
+                (remaining, ChainEditResult { owner: Some(owner), chain: None })
             }
-            ChainEdit::Detach => (Self::empty(directory, after), ChainEditResult::Detached(self)),
+            ChainEdit::Detach => (Self::empty(directory, after), ChainEditResult { owner: None, chain: Some(self) }),
         }
     }
 

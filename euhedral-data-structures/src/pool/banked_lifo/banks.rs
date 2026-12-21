@@ -14,18 +14,25 @@ use super::link::valid_successor;
 #[cfg(verus_keep_ghost)]
 use super::tagged::{bank_of, in_range, tag};
 #[cfg(verus_keep_ghost)]
-use super::trusted::chain::{ChainEdit, ChainEditResult, owns_write};
+use super::trusted::chain::{ChainEdit, ChainEditResult, OwnedChain, owns_write, top};
 #[cfg(verus_keep_ghost)]
-use super::trusted::link_model::{SeenLink, TaggedPop};
+use super::trusted::link_model::{LinkOwner, SeenLink, TaggedPop};
 #[cfg(verus_keep_ghost)]
 use super::trusted::tags::{DependentRead, MarkObservation};
-use super::word::{CLOSED, COHORT, END, FROZEN, MAX_READERS};
+use super::word::{CLOSED, COHORT, END, FROZEN, MAX_READERS, low_index};
 
 verus! {
 
 broadcast use group_thread_view_axioms;
 
 impl FastHead {
+    pub(super) open spec fn uses_link(&self, link: &NextLink, index: u32) -> bool {
+        &&& link.wf()
+        &&& link.capacity() == self.capacity()
+        &&& self.tagged.directory().dom().contains(index as nat)
+        &&& self.tagged.directory()[index as nat] == (link.loc(), link.history_id())
+    }
+
     pub(super) open spec fn uses_links(&self, links: Seq<NextLink>, ns: int) -> bool {
         &&& links.len() == self.capacity()
         &&& forall|i: int| 0 <= i < links.len() ==> {
@@ -186,9 +193,9 @@ impl FastHead {
                     &&& replaced@.unwrap().seen.point.loc() == links@[slot as int].loc()
                     &&& replaced@.unwrap().seen.receipt.instance_id() == links@[slot as int].history_id()
                     &&& replaced@.unwrap().seen.witnessed()
-                    &&& replaced@.unwrap().effect.popped().is_some()
+                    &&& replaced@.unwrap().effect.owner.is_some()
                     &&& {
-                        let owner = replaced@.unwrap().effect.popped().unwrap();
+                        let owner = replaced@.unwrap().effect.owner.unwrap();
                         let seen = replaced@.unwrap().seen;
                         &&& owns_write(self.tagged.directory(), slot as nat, owner, final(vs)@)
                         &&& owner.publication().id == links@[slot as int].history_id()
@@ -234,14 +241,7 @@ impl FastHead {
                 assert(bank < 2) by (bit_vector) requires bank == tag(word) & 1,;
                 assert(reader.namespace() == self.banks[0].namespace() || reader.namespace() == self.banks[1].namespace());
             }
-            let index = word & u32::MAX as u64;
-            proof! {
-                assert(index <= u32::MAX as u64) by (bit_vector)
-                    requires index == word & 0xffff_ffffu64,;
-                assert(index as u32 == word as u32) by (bit_vector)
-                    requires index == word & 0xffff_ffffu64,;
-            }
-            let slot = index as u32;
+            let slot = low_index(word);
             if slot == END {
                 proof_decl! { let ghost _sample; }
                 let confirmed = {
@@ -285,7 +285,7 @@ impl FastHead {
             if changed {
                 proof_decl! {
                     let tracked effect = changed_at.1;
-                    let ghost owner = effect.popped().unwrap();
+                    let ghost owner = effect.owner.unwrap();
                     let ghost published = changed_at.0@.1;
                     owner.publication().preserve(published, vs@);
                     let tracked replaced = Some(TaggedPop { slot, revision: changed_at.0@.0.unwrap(), seen: observed, effect });
@@ -338,5 +338,208 @@ impl FastHead {
         };
         proof_with! { |= Tracked(result) }
         changed
+    }
+
+    #[verus_spec(out =>
+        with Tracked(vs): Tracked<&mut ViewSeen>
+        requires self.wf(),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            match out {
+                Ok(word) => tag(word) < FROZEN && in_range(word, self.capacity()),
+                Err(word) => tag(word) == COHORT && in_range(word, self.capacity()),
+            },
+        opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace()]
+        no_unwind
+    )]
+    #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
+    fn current_tagged(&self) -> Result<u64, u64> {
+        proof_decl! {
+            let ghost initial = vs@;
+            let tracked _loaded;
+        }
+        let mut word = {
+            proof_with! { Tracked(&mut *vs), Tracked(None) => Tracked(_loaded) }
+            self.tagged.load()
+        };
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                self.wf(),
+                initial == old(vs)@,
+                vs@.contains(initial),
+                in_range(word, self.capacity()),
+        ))]
+        loop {
+            proof! { assert((word >> 32) <= u32::MAX as u64) by (bit_vector); }
+            let tag = (word >> 32) as u32;
+            if tag == COHORT {
+                return Err(word);
+            }
+            if tag != FROZEN {
+                return Ok(word);
+            }
+            proof_with! { Tracked(&mut *vs) }
+            self.change_bank(word);
+            word = {
+                proof_decl! { let ghost _sample; }
+                proof_with! { Tracked(&mut *vs) => Ghost(_sample) }
+                self.tagged.sample()
+            };
+        }
+    }
+
+    #[verus_spec(out =>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(owner): Tracked<LinkOwner>
+            -> returned: Tracked<Option<LinkOwner>>
+        requires
+            self.wf(),
+            slot < self.capacity(),
+            self.uses_link(node, slot),
+            node.current_write_seen(owner, old(vs)@),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            out.is_err() == returned@.is_some(),
+            match out {
+                Ok(()) => true,
+                Err(word) => {
+                    &&& tag(word) == COHORT
+                    &&& in_range(word, self.capacity())
+                    &&& node.current_write_seen(returned@.unwrap(), final(vs)@)
+                },
+            },
+        opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace(), node.namespace()]
+        no_unwind
+    )]
+    #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
+    pub(super) fn push_tagged(&self, node: &NextLink, slot: u32) -> Result<(), u64> {
+        proof_decl! {
+            let ghost initial = vs@;
+            let tracked mut owner = owner;
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                self.wf(),
+                initial == old(vs)@,
+                vs@.contains(initial),
+                slot < self.capacity(),
+                self.uses_link(node, slot),
+                node.current_write_seen(owner, vs@),
+        ))]
+        loop {
+            proof_decl! { let ghost earlier = vs@; }
+            let current = {
+                proof_with! { Tracked(&mut *vs) }
+                self.current_tagged()
+            };
+            proof! { owner.publication().preserve(earlier, vs@); }
+            let word = match current {
+                Ok(word) => word,
+                Err(cohort) => {
+                    proof_decl! { let tracked remaining = Some(owner); }
+                    return {
+                        proof_with! { |= Tracked(remaining) }
+                        Err(cohort)
+                    };
+                }
+            };
+            let predecessor = low_index(word);
+            proof_decl! { let ghost _write; }
+            proof_with! { Tracked(&mut *vs), Tracked(&mut owner) => Ghost(_write) }
+            node.store(predecessor);
+            proof_decl! {
+                let ghost last_write_view = vs@;
+                let tracked edit = ChainEdit::Push(owner);
+                let tracked edited;
+            }
+            let placed = {
+                proof_with! { Tracked(&mut *vs), Tracked(None), Tracked(edit) => Tracked(edited) }
+                self.advance(word, slot)
+            };
+            if placed {
+                return {
+                    proof_with! { |= Tracked(None) }
+                    Ok(())
+                };
+            }
+            proof! {
+                owner = edited.1.owner.tracked_unwrap();
+                owner.publication().preserve(last_write_view, vs@);
+            }
+        }
+    }
+
+    #[verus_spec(out =>
+        with Tracked(vs): Tracked<&mut ViewSeen> -> removed: Tracked<Option<OwnedChain>>
+        requires self.wf(),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            match out {
+                Ok(slot) => {
+                    &&& (slot < self.capacity() || slot == END)
+                    &&& removed@.is_some() == (slot != END)
+                    &&& removed@.is_some() ==> {
+                        let chain = removed@.unwrap();
+                        chain.valid(self.tagged.directory(), final(vs)@) && top(chain.order) == slot
+                    }
+                },
+                Err(word) => removed@.is_none() && tag(word) == COHORT && in_range(word, self.capacity()),
+            },
+        opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace()]
+        no_unwind
+    )]
+    #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
+    pub(super) fn detach_tagged(&self) -> Result<u32, u64> {
+        proof_decl! { let ghost initial = vs@; }
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant self.wf(), initial == old(vs)@, vs@.contains(initial),
+        ))]
+        loop {
+            let current = {
+                proof_with! { Tracked(&mut *vs) }
+                self.current_tagged()
+            };
+            let word = match current {
+                Ok(word) => word,
+                Err(cohort) => {
+                    return {
+                        proof_with! { |= Tracked(None) }
+                        Err(cohort)
+                    };
+                }
+            };
+            let slot = low_index(word);
+            if slot == END {
+                proof_decl! { let ghost _sample; }
+                let confirmed = {
+                    proof_with! { Tracked(&mut *vs) => Ghost(_sample) }
+                    self.tagged.sample()
+                };
+                if confirmed == word {
+                    return {
+                        proof_with! { |= Tracked(None) }
+                        Ok(END)
+                    };
+                }
+                continue;
+            }
+            proof_decl! { let tracked edited; }
+            let detached = {
+                proof_with! { Tracked(&mut *vs), Tracked(None), Tracked(ChainEdit::Detach) => Tracked(edited) }
+                self.advance(word, END)
+            };
+            if detached {
+                proof_decl! {
+                    let tracked chain = edited.1.chain.tracked_unwrap();
+                    let tracked removed = Some(chain);
+                }
+                proof! {
+                    removed.unwrap().preserve_view(self.tagged.directory(), edited.0@.1, vs@);
+                }
+                return {
+                    proof_with! { |= Tracked(removed) }
+                    Ok(slot)
+                };
+            }
+        }
     }
 }

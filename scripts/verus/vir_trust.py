@@ -54,6 +54,7 @@ INFERRED_SPEC_READ = ["UnfinalizedReadKind", ":preliminary_kind", ["ReadKind", "
 POOL_ENUM_MOVES = {
     "euhedral_data_structures::pool::banked_lifo::trusted::chain": {
         "apply": ("chain_push", "chain_pop"),
+        "lost": ("chain_push", "chain_pop"),
     },
     "euhedral_data_structures::pool::banked_lifo::banks": {
         "_VERUS_VERIFIED_guard_current": ("bank_reader",),

@@ -29,12 +29,12 @@ bodies and partial-correctness contracts. The
 [allocator proof](../../euhedral-data-structures/proofs/pool/size-class-pool.md)
 states the remaining manual progress argument.
 
-The banked stack admits readers with checked retry loops in
-`FastHead::guard_current` and retries the tagged removal in
-`FastHead::pop_tagged`, both in `pool/banked_lifo/banks.rs`. The source
-check allows the decreases exception on these methods and the proof-only
-invariant attribute on their loops. Verus checks the executable bodies
-and their partial-correctness contracts. The
+The banked stack checks the head acquisition loops in
+`FastHead::guard_current` and `FastHead::current_tagged`, plus the
+`pop_tagged`, `push_tagged`, and `detach_tagged` retry loops. The source
+check allows the decreases exception and the proof-only loop attribute
+on those methods in `pool/banked_lifo/banks.rs`. Verus checks the executable
+bodies and their partial-correctness contracts. The
 [banked stack proof](../../euhedral-data-structures/proofs/pool/banked-lifo.md)
 records the remaining progress obligations.
 
@@ -113,7 +113,7 @@ matching payload and type, and use the verifier's inferred read kind for both re
 In `FastHead::guard_current`, the record must refer to the success payload of
 `attempt: Result<BankReader, u64>`. In `FastHead::pop_tagged`, it must
 refer to the success payload of `current: Result<(u64, BankReader), u64>`.
-In `OwnedChain::apply`, the record must refer to the first payload of
+In `OwnedChain::apply` and `ChainEditResult::lost`, the record must refer to the first payload of
 `edit` with the exact `Push` or `Pop` type. The proof covers the release
 build.
 The debug build can add code under `cfg(debug_assertions)`.
