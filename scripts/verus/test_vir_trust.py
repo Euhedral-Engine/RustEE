@@ -270,6 +270,71 @@ class VirTrust(unittest.TestCase):
             ["c/src/m.rs: `impl&%5::value` is `external_body`, which a proven file may not hold"],
         )
 
+    def test_inactive_machine_spellings_do_not_exempt_unchecked_output(self):
+        log = function("c::t%m::lemma", "c::t%m")
+        log += function("c::t%m::t%alt::unchecked_body", "c::t%m::t%alt", external_body=True)
+        log += "(external_fn (Fun :path c::t%m::t%alt::unchecked_fn))"
+        for inert in (
+            "/* tokenized_state_machine! { alt {} } */",
+            'const DOC: &str = r#"tokenized_state_machine! { alt {} }"#;',
+            "macro_rules! never_called { () => { tokenized_state_machine! { alt {} } }; }",
+            "other_macro! { tokenized_state_machine! { alt {} } }",
+            "macro_rules! tokenized_state_machine { ($t:tt) => {} } tokenized_state_machine! { alt {} }",
+            "macro_rules! verus { ($t:tt) => {} } verus! { tokenized_state_machine! { alt {} } }",
+            "const PAIR: ((), ()) = ({}, tokenized_state_machine! { alt {} });",
+            "#[cfg(any())] tokenized_state_machine! { alt {} }",
+            "#[cfg(test)] verus_state_machines_macros::tokenized_state_machine! { alt {} }",
+            "#[cfg(test)] verus! { tokenized_state_machine! { alt {} } }",
+            "#[cfg(not(verus_keep_ghost))] mod another { tokenized_state_machine! { alt {} } }",
+            "mod other { tokenized_state_machine! { alt {} } }",
+            "unknown::tokenized_state_machine! { alt {} }",
+        ):
+            with self.subTest(inert=inert):
+                source = "proof fn lemma() {}\n" + inert
+                files = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", source)]}
+                self.assertEqual(
+                    vir_trust.check({"c": log}, files),
+                    [
+                        "c/src/m.rs: `unchecked_body` is `external_body`, which a proven file may not hold",
+                        "c/src/m.rs: `unchecked_fn` is `external_fn`, which a proven file may not hold",
+                    ],
+                )
+
+    def test_active_machine_exemption_follows_its_inline_or_verus_scope(self):
+        source = """
+            proof fn lemma() {}
+            mod inner {
+                #[cfg_attr(verus_keep_ghost, cfg(not(test)))]
+                verus! {
+                    verus_state_machines_macros::tokenized_state_machine! { Example {} }
+                }
+            }
+        """
+        files = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", source)]}
+        log = function("c::t%m::lemma", "c::t%m")
+        log += function("c::t%m::t%inner::t%Example::known", "c::t%m::t%inner::t%Example", external_body=True)
+        log += function("c::t%m::t%Example::unrelated", "c::t%m::t%Example", external_body=True)
+        self.assertEqual(
+            vir_trust.check({"c": log}, files),
+            ["c/src/m.rs: `unrelated` is `external_body`, which a proven file may not hold"],
+        )
+
+    def test_objective_exemption_requires_an_active_invocation_in_the_owners_scope(self):
+        source = """
+            proof fn lemma() {}
+            /* objective_tokens! { Machine { Instance } } */
+            #[cfg(test)] objective_tokens! { Machine { Instance } }
+            mod inner { euhedral_weak_memory::objective_tokens! { Machine { Instance } } }
+        """
+        files = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", source)]}
+        log = function("c::t%m::lemma", "c::t%m")
+        log += "(external_fn (Fun :path c::t%m::t%inner::_))\n"
+        log += "(external_fn (Fun :path c::t%m::_))"
+        self.assertEqual(
+            vir_trust.check({"c": log}, files),
+            ["c/src/m.rs: `_` is `external_fn`, which a proven file may not hold"],
+        )
+
     def test_a_file_mounted_by_a_path_attribute_has_the_module_that_mounts_it(self):
         texts = {
             "src/lib.rs": "mod t;\n",
@@ -353,6 +418,7 @@ class VirTrust(unittest.TestCase):
             ("#[cfg(not(verus_keep_ghost))] mod alt;", ""),
             ("#[cfg_attr(verus_keep_ghost, cfg(test))] mod alt;", ""),
             ("mod alt;", "#![cfg(test)]"),
+            ("mod alt;", "\ufeff#![cfg(test)]"),
         ):
             with self.subTest(declaration=declaration, child=child):
                 source = "fn f() {}\n" + declaration
@@ -440,7 +506,7 @@ class VirTrust(unittest.TestCase):
     def test_an_unverified_function_in_a_proven_file_fails_but_the_objective_check_passes(self):
         log = function("c::t%m::f", "c::t%m") + "(external_fn (Fun :path c::t%m::impl&%1::drop))\n"
         log += "(external_fn (Fun :path c::t%m::_))\n"
-        files = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", "fn f() {}\nx::objective_tokens!(M { t });")]}
+        files = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", "fn f() {}\neuhedral_weak_memory::objective_tokens!(M { t });")]}
         self.assertEqual(
             vir_trust.check({"c": log}, files),
             ["c/src/m.rs: `impl&%1::drop` is `external_fn`, which a proven file may not hold"],

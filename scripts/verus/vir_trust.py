@@ -32,7 +32,7 @@ import tomllib
 
 # Scripts also run under python -I, which omits their directory from sys.path.
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from source_modules import modules_of  # noqa: E402
+from source_modules import IDENTIFIER, modules_of, source_macro_calls  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 FILE_LIST = "verus-files.toml"
@@ -140,7 +140,6 @@ POOL_ENUM_PAYLOAD = {
 }
 UNIT = ["Typ", "Datatype", ["Dt", "Tuple", "0"], [], []]
 
-MACHINE = re.compile(r"tokenized_state_machine!\s*[({]\s*(\w+)")
 FN = re.compile(r"\bfn\s+\w")
 
 
@@ -451,8 +450,13 @@ class ProvenFile:
         code = "\n".join(line.split("//", 1)[0] for line in text.splitlines())
         self.path = path
         self.module = module
-        self.machines = set(MACHINE.findall(code))
-        self.objective_tokens = "objective_tokens!" in code
+        self.machines, self.objective_modules = set(), set()
+        for owner, macro, prefix in source_macro_calls(text, module):
+            if macro in ("tokenized_state_machine", "verus_state_machines_macros::tokenized_state_machine"):
+                if len(prefix) == 2 and IDENTIFIER.fullmatch(prefix[0]) and prefix[1] == "{":
+                    self.machines.add(f"{owner}::{prefix[0].removeprefix('r#')}")
+            elif macro in ("objective_tokens", "euhedral_weak_memory::objective_tokens"):
+                self.objective_modules.add(owner)
         self.defines_fn = FN.search(code) is not None
 
 
@@ -500,8 +504,8 @@ def owner(files, module, sourced):
         ancestor = ancestor.rpartition("::")[0]
     for file in files:
         if file.module == ancestor:
-            below = module.removeprefix(ancestor + "::").split("::")[0] if module != ancestor else None
-            return file, below in file.machines
+            machine = any(module == name or module.startswith(name + "::") for name in file.machines)
+            return file, machine
     return None, False
 
 
@@ -511,7 +515,7 @@ def accepted(file, module, pattern, item, functions):
         parent, _, name = item.rpartition("::")
         twin = f"{parent}::{STUB}{name}" if parent else f"{STUB}{name}"
         return f"{module}::{twin}" in functions
-    return pattern == "external_fn" and item == "_" and file.objective_tokens
+    return pattern == "external_fn" and item == "_" and module in file.objective_modules
 
 
 def check(logs, proven, crates=(), sourced=None):

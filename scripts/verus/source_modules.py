@@ -26,6 +26,7 @@ PROOF_CFG = {
 def source_tokens(text):
     """Read tokens without treating comments or literal contents as declarations."""
     at = 0
+    text = text.removeprefix("\ufeff")
     while match := TOKEN.search(text, at):
         token = match[0]
         at = match.end()
@@ -132,43 +133,110 @@ def active_scope(tokens, ends, at):
     return active is not None
 
 
-def declarations(tokens, ends, start, stop):
-    """Yield direct module declarations, skipping unrelated groups such as macro bodies."""
+def macro_head(tokens, at, stop):
+    """Recognize an item-position macro path followed by its input group."""
+    path = []
+    if tokens[at:at + 2] == [":", ":"]:
+        at += 2
+    while at < stop and IDENTIFIER.fullmatch(tokens[at]):
+        path.append(tokens[at].removeprefix("r#"))
+        at += 1
+        if tokens[at:at + 2] != [":", ":"]:
+            break
+        at += 2
+    if path and at + 1 < stop and tokens[at] == "!" and tokens[at + 1] in GROUPS:
+        return "::".join(path), at + 1
+    return None
+
+
+def scope_items(tokens, ends, start, stop):
+    """Yield module declarations and macro items without entering other groups."""
     at, attributes = start, []
+    item_start, statement = True, False
     while at < stop:
-        if tokens[at:at + 2] in (["#", "["], ["!", "["]):
+        previous = at
+        token = tokens[at]
+        if item_start and tokens[at:at + 3] == ["#", "!", "["]:
+            at = ends[at + 2] + 1
+            continue
+        if item_start and tokens[at:at + 2] == ["#", "["]:
             end = ends[at + 1]
-            if tokens[at] == "#":
-                attributes.append(tokens[at + 2:end])
+            attributes.append(tokens[at + 2:end])
             at = end + 1
             continue
-        if tokens[at] == "pub":
+        if item_start and token == "pub":
             at += 1
             if tokens[at:at + 1] == ["("]:
                 at = ends[at] + 1
             continue
-        if tokens[at] == "mod" and at + 2 < stop:
+        if item_start and token == "mod" and at + 2 < stop:
             name, opening = tokens[at + 1:at + 3]
             if IDENTIFIER.fullmatch(name) and opening in (";", "{"):
-                active = proof_attributes(attributes)
-                if active is not None:
-                    paths = [attr for attr in active if attr[0] == "path"]
-                    if len(paths) > 1:
-                        raise ValueError(f"ambiguous module path for {name}")
-                    path = None
-                    if paths:
-                        attr = paths[0]
-                        match = PATH.fullmatch(attr[2]) if len(attr) == 3 and attr[1] == "=" else None
-                        if match is None:
-                            raise ValueError(f"unsupported module path for {name}")
-                        path = match[1] if match[1] is not None else match[3]
-                    body = (at + 3, ends[at + 2]) if opening == "{" else None
-                    yield name.removeprefix("r#"), path, body
-                at = ends.get(at + 2, at + 2) + 1
-                attributes.clear()
+                end = ends.get(at + 2, at + 2)
+                body = (at + 3, end) if opening == "{" else None
+                yield "module", name.removeprefix("r#"), attributes, body
+                at = end + 1
+        elif item_start and tokens[at:at + 2] == ["macro_rules", "!"] and at + 3 in ends:
+            yield "macro_rule", tokens[at + 2].removeprefix("r#"), attributes, None
+            at = ends[at + 3] + 1
+        elif item_start and (macro := macro_head(tokens, at, stop)):
+            name, opening = macro
+            end = ends[opening]
+            yield "macro", name, attributes, (opening + 1, end)
+            at = end + 1
+        if at == previous:
+            if item_start:
+                statement = token in ("use", "type", "static") or (
+                    token == "const" and tokens[at + 1:at + 2] != ["fn"]
+                )
+            at = ends.get(at, at) + 1
+            item_start = token == ";" or (token == "{" and not statement)
+        attributes = []
+
+
+def declarations(tokens, ends, start, stop):
+    """Resolve the direct module declarations retained by the proof build."""
+    for kind, name, attributes, body in scope_items(tokens, ends, start, stop):
+        if kind != "module" or (active := proof_attributes(attributes)) is None:
+            continue
+        paths = [attr for attr in active if attr[0] == "path"]
+        if len(paths) > 1:
+            raise ValueError(f"ambiguous module path for {name}")
+        path = None
+        if paths:
+            attr = paths[0]
+            match = PATH.fullmatch(attr[2]) if len(attr) == 3 and attr[1] == "=" else None
+            if match is None:
+                raise ValueError(f"unsupported module path for {name}")
+            path = match[1] if match[1] is not None else match[3]
+        yield name, path, body
+
+
+def source_macro_calls(text, module):
+    """Yield actual macro items in active source module scopes and Verus wrappers."""
+    tokens = list(source_tokens(text))
+    ends = group_ends(tokens)
+
+    def calls(start, stop, owner, shadowed):
+        if not active_scope(tokens, ends, start):
+            return
+        items = list(scope_items(tokens, ends, start, stop))
+        shadowed = shadowed | {
+            name for kind, name, attributes, _ in items
+            if kind == "macro_rule" and proof_attributes(attributes) is not None
+        }
+        for kind, name, attributes, body in items:
+            if body is None or proof_attributes(attributes) is None:
                 continue
-        at = ends.get(at, at) + 1
-        attributes.clear()
+            if kind == "module":
+                yield from calls(*body, f"{owner}::{name}", shadowed)
+            elif name == "verus" and name not in shadowed:
+                yield from calls(*body, owner, shadowed)
+            elif name not in shadowed:
+                first, end = body
+                yield owner, name, tokens[first:min(first + 2, end)]
+
+    yield from calls(0, len(tokens), module, set())
 
 
 def modules_of(crate, texts):
