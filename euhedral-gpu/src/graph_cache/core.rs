@@ -6,7 +6,7 @@ use std::hash::Hash;
 
 use euhedral_data_structures::collections::{ListHead, ListLink, Slab};
 
-use crate::Gpu;
+use crate::{Gpu, GpuError};
 
 use super::eviction::{EvictionPolicy, LruEviction};
 use super::key_state::KeyStates;
@@ -103,6 +103,7 @@ impl<G: Gpu, K: Copy + Eq + Hash> CacheCore<G, K, LruEviction<K>> {
             LruEviction::with_capacity(capacity),
             KeyStates::empty(),
         )
+        .expect("graph cache capacity must fit")
     }
 
     /// Creates a core with [`LruEviction`] and bounded key-state tracking (`capacity` and
@@ -114,23 +115,39 @@ impl<G: Gpu, K: Copy + Eq + Hash> CacheCore<G, K, LruEviction<K>> {
             LruEviction::with_capacity(capacity),
             KeyStates::new(capacity, failed_age_out_uses),
         )
+        .expect("graph cache capacity must fit")
     }
 }
 
 impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
     /// Creates a core with a caller-supplied eviction policy and key-state tracker (`capacity`
     /// clamped to at least 1).
-    pub fn with_policy(capacity: usize, policy: E, key_states: KeyStates<K>) -> Self {
+    pub fn with_policy(
+        capacity: usize,
+        mut policy: E,
+        key_states: KeyStates<K>,
+    ) -> Result<Self, GpuError> {
         let capacity = capacity.max(1);
-        Self {
-            entries: Slab::with_capacity(capacity),
+        let mut entries = Slab::new();
+        let mut by_key = HashMap::new();
+        entries
+            .reserve(capacity)
+            .map_err(|_| GpuError::Invalid(format!("cannot reserve {capacity} graph entries")))?;
+        by_key
+            .try_reserve(capacity)
+            .map_err(|_| GpuError::Invalid(format!("cannot reserve {capacity} graph keys")))?;
+        policy
+            .reserve_slots(capacity)
+            .map_err(|_| GpuError::Invalid(format!("cannot reserve {capacity} eviction slots")))?;
+        Ok(Self {
+            entries,
             idle: ListHead::new(),
-            by_key: HashMap::with_capacity(capacity),
+            by_key,
             recording: 0,
             capacity,
             policy,
             key_states,
-        }
+        })
     }
 
     /// Returns `true` if `key` has at least one instance (idle or checked out).
@@ -195,13 +212,16 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
         self.unlink_idle_slot(slot, entry.key)
     }
 
-    fn insert_idle(&mut self, key: K, graph: G::Graph) {
-        let slot = self.entries.insert(Entry {
+    fn insert_idle(&mut self, key: K, graph: G::Graph) -> Result<(), G::Graph> {
+        let slot = match self.entries.insert(Entry {
             key,
             graph: Some(graph),
             key_link: ListLink::new(),
             idle_link: ListLink::new(),
-        });
+        }) {
+            Ok(slot) => slot,
+            Err(entry) => return Err(entry.graph.expect("new entry owns its graph")),
+        };
         let pushed_idle = self
             .idle
             .push_back(&mut self.entries, slot, |e| &mut e.idle_link);
@@ -214,6 +234,7 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
                 .push_back(&mut self.entries, slot, |e| &mut e.key_link);
         debug_assert!(pushed_key, "new slot must link into key bucket");
         self.policy.on_insert(slot, &key);
+        Ok(())
     }
 
     /// Inserts a newly recorded graph for single-owner use, returning `Ok(evicted)` on success.
@@ -231,7 +252,7 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
             None
         };
         debug_assert!(self.len() < self.capacity);
-        self.insert_idle(key, graph);
+        self.insert_idle(key, graph)?;
         Ok(evicted)
     }
 
@@ -324,8 +345,8 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
         if self.recording == 0 || self.entries.len() >= self.capacity {
             return Err(graph);
         }
+        self.insert_idle(key, graph)?;
         self.recording -= 1;
-        self.insert_idle(key, graph);
         Ok(())
     }
 

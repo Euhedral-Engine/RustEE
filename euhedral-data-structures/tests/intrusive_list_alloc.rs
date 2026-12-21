@@ -41,11 +41,13 @@ fn list_operations_reuse_their_constructed_identities_without_allocating() {
     assert!(ALLOCATIONS.load(Ordering::Relaxed) > probe);
 
     let mut nodes = [ListLink::new(), ListLink::new(), ListLink::new()];
-    let mut original = ListHead::new();
-    let mut receiver = ListHead::new();
-    let mut other = ListHead::new();
+    let before_construction = ALLOCATIONS.load(Ordering::Relaxed);
+    let mut original = black_box(ListHead::new());
+    let mut receiver = black_box(ListHead::new());
+    let mut other = black_box(ListHead::new());
 
     let before = ALLOCATIONS.load(Ordering::Relaxed);
+    assert_eq!(before - before_construction, 3);
     assert!(original.push_back(&mut nodes[..], 0, |link| link));
     assert!(original.push_front(&mut nodes[..], 1, |link| link));
     assert!(original.move_to_front(&mut nodes[..], 0, |link| link));

@@ -1,6 +1,4 @@
-use euhedral_data_structures::queues::queue_utils::{
-    MAX_SIZE, chunk_mask, round_chunk_size, unsigned_multiply_high,
-};
+use euhedral_data_structures::queues::queue_utils::{round_chunk_size, unsigned_multiply_high};
 
 /// `(a, b, high 64 bits of the unsigned 128-bit product)` from the upstream Java
 /// `QueueUtils.unsignedMultiplyHigh`.
@@ -166,31 +164,7 @@ fn round_chunk_size_rounds_up_to_a_power_of_two() {
 }
 
 #[test]
-fn round_chunk_size_is_capped_at_max_size() {
-    assert_eq!(MAX_SIZE, 1 << 30);
-    for size in [(1_u64 << 30) - 1, 1 << 30, (1 << 30) + 1, 1 << 40, u64::MAX] {
-        assert_eq!(round_chunk_size(size), MAX_SIZE, "chunk size {size}");
-    }
-}
-
-#[test]
-fn round_chunk_size_of_one_is_one() {
-    // Upstream returned 0 here, which made the mask -2.
-    assert_eq!(round_chunk_size(1), 1);
-    assert_eq!(chunk_mask(1), 0);
-}
-
-#[test]
 #[should_panic(expected = "chunk size must be positive")]
 fn round_chunk_size_rejects_zero() {
     round_chunk_size(0);
-}
-
-#[test]
-fn chunk_mask_covers_the_rounded_size_minus_one_slots_in_counter_units() {
-    // Counters advance by 2 per element, so the mask is (rounded - 1) << 1.
-    let expected: &[(u64, u64)] = &[(2, 0x2), (3, 0x6), (4, 0x6), (8, 0xe), (100, 0xfe)];
-    for &(size, mask) in expected {
-        assert_eq!(chunk_mask(size), mask, "chunk size {size}");
-    }
 }

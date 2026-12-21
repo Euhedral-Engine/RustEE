@@ -404,13 +404,15 @@ fn vulkan_submodules_barriers_options_and_fault_classification_are_public() {
     let vk_lfu = euhedral_gpu::GraphCache::<VulkanGpu, u64, _>::with_capacity_and_eviction(
         4,
         LfuEviction::with_capacity(4),
-    );
+    )
+    .unwrap();
     let vk_shared_lru = euhedral_gpu::SharedGraphCache::<VulkanGpu, u64>::with_capacity(4);
     let vk_shared_lfu =
         euhedral_gpu::SharedGraphCache::<VulkanGpu, u64, _>::with_capacity_and_eviction(
             4,
             LfuEviction::with_capacity(4),
-        );
+        )
+        .unwrap();
     assert_eq!(vk_lru.capacity(), 4);
     assert_eq!(vk_lfu.capacity(), 4);
     assert_eq!(vk_shared_lru.capacity(), 4);

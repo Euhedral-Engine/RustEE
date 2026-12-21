@@ -236,6 +236,8 @@ pub enum DnsConfigError {
     NoServers,
     /// Attaching the resolver source to the `ControlPlaneLattice` failed.
     LatticeAttachFailed,
+    /// The configured attempt timer storage could not be reserved.
+    TimerCapacity(usize),
 }
 
 impl fmt::Display for DnsConfigError {
@@ -260,6 +262,7 @@ impl fmt::Display for DnsConfigError {
             Self::LatticeAttachFailed => {
                 f.write_str("failed to attach DNS resolver source to control-plane lattice")
             }
+            Self::TimerCapacity(limit) => write!(f, "cannot reserve {limit} DNS attempt timers"),
         }
     }
 }
@@ -714,6 +717,8 @@ pub struct DnsResolverConfig {
     pub query_timeout: Duration,
     /// Attempts per server before falling back to the next server (`>= 1`).
     pub max_attempts_per_server: u32,
+    /// Maximum slots reserved by network queries for attempt timers. `None` permits growth.
+    pub max_attempt_timers: Option<usize>,
     /// Address-family query and ordering preference.
     pub family_preference: IpFamilyPreference,
     /// EDNS0 UDP payload size advertised in `OPT` records (`512..=4096`, default `1232`).
@@ -738,6 +743,7 @@ impl Default for DnsResolverConfig {
             servers: Vec::new(),
             query_timeout: DEFAULT_QUERY_TIMEOUT,
             max_attempts_per_server: DEFAULT_MAX_ATTEMPTS_PER_SERVER,
+            max_attempt_timers: None,
             family_preference: IpFamilyPreference::DualStackPreferV6,
             edns_udp_payload_size: DEFAULT_EDNS_UDP_PAYLOAD_SIZE,
             max_cname_hops: DEFAULT_MAX_CNAME_HOPS,

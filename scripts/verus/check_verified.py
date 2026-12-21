@@ -7,7 +7,7 @@ Cargo prints a `Checking <crate> v<version>` line when it starts a crate, and Ve
 verified, M errors` once it has verified it. A run that only compiled the crates (Verus's driver variables lost on
 the way to `rust_verify`) exits 0 and prints no such line, so the exit status alone proves nothing. This fails when a
 required crate has no results line, has errors or verified nothing, or when the output holds more results lines than
-crates.
+crates. It also rejects Verus diagnostics about automatic trigger selection.
 
 Usage: check_verified.py <output file> <crate>...
 """
@@ -18,6 +18,11 @@ import sys
 CRATE = re.compile(r"^\s*(?:Checking|Compiling|Verifying)\s+(\S+)\s+v\d")
 RESULT = re.compile(r"^verification results::\s*(\d+) verified,\s*(\d+) errors?\s*$")
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
+AUTOMATIC_TRIGGER = re.compile(
+    r"^[ \t]*(?:note|warning): +(?:automatically chose triggers for this expression"
+    r"|Verus printed one or more automatically chosen quantifier triggers)\b",
+    re.MULTILINE,
+)
 
 
 def results(text, required):
@@ -42,6 +47,8 @@ def results(text, required):
 def problems(text, required):
     found, count = results(text, required)
     out = []
+    if AUTOMATIC_TRIGGER.search(ANSI.sub("", text)):
+        out.append("Verus reported automatic quantifier trigger selection")
     if count != len(required):
         names = ", ".join(required)
         out.append(f"{count} verification results lines, {len(required)} expected (one per crate: {names})")

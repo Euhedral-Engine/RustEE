@@ -23,6 +23,7 @@ use euhedral_io::{AsyncIo, Cancelled, IoFrame, OpId, OpOptions, OwnedSock, RawSo
 
 use crate::frame::HttpService;
 use crate::station::{Drive, Station};
+use crate::timeouts::Timeouts;
 #[cfg(feature = "tls")]
 use crate::tls::TlsServerConfig;
 
@@ -184,6 +185,7 @@ impl<H: HttpService> TcpListenerSource<H> {
         escalated_flag: Arc<AtomicBool>,
     ) -> io::Result<(Arc<Self>, SocketAddr)> {
         let local_addr = listener.local_addr()?;
+        let timeouts = Timeouts::with_capacity(1).map_err(io::Error::other)?;
         #[cfg(feature = "tls")]
         let current_tls = config.tls.clone();
 
@@ -210,7 +212,7 @@ impl<H: HttpService> TcpListenerSource<H> {
                 escalated: false,
                 completed: false,
             }),
-            station: Station::new(me.clone(), clock),
+            station: Station::with_timeouts(me.clone(), clock, timeouts),
         });
 
         Ok((source, local_addr))
@@ -261,12 +263,19 @@ impl<H: HttpService> TcpListenerSource<H> {
         if state.stop_policy.is_some() {
             return;
         }
-        let at = self.station.now() + state.config.accept_backoff;
-        state.backoff = Some(
-            self.station
-                .arm(at, ListenerEvent::BackoffElapsed)
-                .generation,
-        );
+        state.backoff = self
+            .station
+            .now()
+            .checked_add(state.config.accept_backoff)
+            .and_then(|at| {
+                self.station
+                    .arm_reserved(at, ListenerEvent::BackoffElapsed)
+                    .ok()
+            })
+            .map(|timer| timer.generation);
+        if state.backoff.is_none() {
+            self.finish_stop(state);
+        }
     }
 
     fn on_accepted(self: &Arc<Self>, state: &mut ListenerState<H>, result: io::Result<OwnedSock>) {
@@ -325,11 +334,7 @@ impl<H: HttpService> TcpListenerSource<H> {
         };
 
         let conn_id = state.next_conn_id;
-        state.next_conn_id = conn_id.wrapping_add(1);
-        state.barrier.add_intake();
-        state.barrier.add_component();
-
-        let conn = TcpConnSource::new(
+        let Ok(conn) = TcpConnSource::new(
             conn_id,
             Arc::clone(&state.config),
             #[cfg(feature = "tls")]
@@ -339,7 +344,16 @@ impl<H: HttpService> TcpListenerSource<H> {
             state.clock.clone(),
             Arc::clone(&state.counters),
             Arc::clone(&state.barrier),
-        );
+        ) else {
+            if let Some(io) = state.io.upgrade() {
+                io.forget_socket(raw_sock(&sock));
+            }
+            state.counters.release_tcp_connection();
+            return;
+        };
+        state.next_conn_id = conn_id.wrapping_add(1);
+        state.barrier.add_intake();
+        state.barrier.add_component();
         if lattice.add_upstream(conn.clone()).is_err() {
             if let Some(io) = state.io.upgrade() {
                 io.forget_socket(raw_sock(&sock));

@@ -131,6 +131,8 @@ pub enum HttpServerConfigError {
     ZeroMaxH1PipelinedRequests,
     /// `accept_backoff` was zero.
     ZeroAcceptBackoff,
+    /// `accept_backoff` exceeds the startup clock's instant range.
+    AcceptBackoffOutOfRange,
     /// Invalid HTTP/1.1 parser limits.
     InvalidH1Limits(H1LimitsError),
     /// Invalid HTTP/2 settings.
@@ -169,6 +171,7 @@ impl fmt::Display for HttpServerConfigError {
             Self::ZeroMaxH1PipelinedRequests => {
                 f.write_str("max_h1_pipelined_requests must be at least 1, got 0")
             }
+            Self::AcceptBackoffOutOfRange => f.write_str("accept_backoff exceeds the clock range"),
             Self::ZeroAcceptBackoff => f.write_str("accept_backoff must be greater than zero"),
             Self::InvalidH1Limits(err) => write!(f, "invalid H1Limits: {err}"),
             #[cfg(feature = "http2")]
@@ -999,6 +1002,13 @@ impl EuhedralHttpServer {
         config
             .validate_with_listener(has_prebound)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+
+        if clock.now().checked_add(config.accept_backoff).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                HttpServerConfigError::AcceptBackoffOutOfRange,
+            ));
+        }
 
         let counters = Arc::new(HttpServerCounters::new());
         let shared_config = Arc::new(config);

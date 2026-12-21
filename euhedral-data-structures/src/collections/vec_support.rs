@@ -2,6 +2,7 @@
 //! Standard vector capacities and operations that preserve reserved storage.
 
 use std::collections::TryReserveError;
+use std::vec::Drain;
 use vstd::prelude::*;
 
 verus! {
@@ -88,6 +89,36 @@ pub(super) fn vec_swap_remove<T>(values: &mut Vec<T>, index: usize) -> (removed:
     no_unwind
 {
     values.swap_remove(index)
+}
+
+#[verifier::external_body]
+#[verifier::reject_recursive_types(T)]
+pub(super) struct WholeVecDrain<'a, T>(Drain<'a, T>);
+
+pub(super) uninterp spec fn drain_items<T>(drain: WholeVecDrain<'_, T>) -> Seq<T>;
+
+#[verifier::external_body]
+#[inline]
+pub(super) fn vec_drain_all<T>(values: &mut Vec<T>) -> (drain: WholeVecDrain<'_, T>)
+    ensures
+        drain_items(drain) == old(values)@,
+        final(values)@.len() == 0,
+        allocated_capacity(*final(values)) == allocated_capacity(*old(values)),
+{
+    WholeVecDrain(values.drain(..))
+}
+
+#[verifier::external_body]
+#[inline]
+pub(super) fn vec_drain_next<T>(drain: &mut WholeVecDrain<'_, T>) -> (value: Option<T>)
+    ensures
+        value.is_some() == (drain_items(*old(drain)).len() > 0),
+        value is Some ==> value.unwrap() == drain_items(*old(drain))[0]
+            && drain_items(*final(drain)) == drain_items(*old(drain)).skip(1),
+        value is None ==> drain_items(*final(drain)) == drain_items(*old(drain)),
+    no_unwind
+{
+    drain.0.next()
 }
 
 } // verus!

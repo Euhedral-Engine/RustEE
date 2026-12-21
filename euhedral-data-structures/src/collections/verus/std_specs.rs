@@ -11,6 +11,7 @@ pub fn replace_value<T>(destination: &mut T, value: T) -> (previous: T)
     ensures
         previous == *old(destination),
         *final(destination) == value,
+    opens_invariants none
     no_unwind
 {
     replace(destination, value)

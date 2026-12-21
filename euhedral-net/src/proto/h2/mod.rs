@@ -1126,8 +1126,6 @@ impl H2Conn {
         if stream_id > MAX_STREAM_ID {
             return Err(H2SendError::StreamIdExhausted);
         }
-        self.next_local_stream_id = stream_id.saturating_add(2);
-
         let is_head = head.method.as_str() == "HEAD";
         let mut stream = H2Stream::new(
             stream_id,
@@ -1142,10 +1140,14 @@ impl H2Conn {
             end_stream,
         });
 
-        let slot = self.streams.insert(stream);
+        let slot = self
+            .streams
+            .insert(stream)
+            .map_err(|_| H2SendError::MaxConcurrentStreamsReached)?;
         self.stream_map
             .insert(stream_id, slot)
             .expect("capacity checked above");
+        self.next_local_stream_id = stream_id.saturating_add(2);
         self.link_writable(slot);
         Ok(stream_id)
     }
@@ -2143,14 +2145,7 @@ impl H2Conn {
         if self.streams.len() >= (self.config.max_concurrent_streams as usize)
             || self.stream_map.len() >= self.stream_map.max_entries()
         {
-            if !end_stream {
-                self.record_locally_reset_peer_open(stream_id);
-            }
-            let _ = self.encoder.encode_rst_stream(
-                stream_id,
-                H2ErrorCode::RefusedStream as u32,
-                &mut self.control_out,
-            );
+            self.refuse_request_stream(stream_id, end_stream);
             return Ok(());
         }
 
@@ -2203,7 +2198,10 @@ impl H2Conn {
         if end_stream {
             stream.mark_remote_end_stream();
         }
-        let slot = self.streams.insert(stream);
+        let Ok(slot) = self.streams.insert(stream) else {
+            self.refuse_request_stream(stream_id, end_stream);
+            return Ok(());
+        };
         self.stream_map
             .insert(stream_id, slot)
             .expect("capacity checked above");
@@ -2214,6 +2212,17 @@ impl H2Conn {
             end_stream,
         });
         Ok(())
+    }
+
+    fn refuse_request_stream(&mut self, stream_id: u32, end_stream: bool) {
+        if !end_stream {
+            self.record_locally_reset_peer_open(stream_id);
+        }
+        let _ = self.encoder.encode_rst_stream(
+            stream_id,
+            H2ErrorCode::RefusedStream as u32,
+            &mut self.control_out,
+        );
     }
 
     fn handle_priority(&mut self) -> Result<(), H2ConnError> {

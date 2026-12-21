@@ -467,11 +467,13 @@ struct EpollState {
 }
 
 impl EpollState {
-    fn new(epoll: Epoll) -> Self {
+    fn new(epoll: Epoll, max_ops: usize) -> io::Result<Self> {
         let batch = epoll.events.len();
-        Self {
+        let mut waiters = Slab::new();
+        waiters.reserve(max_ops).map_err(io::Error::other)?;
+        Ok(Self {
             epoll,
-            waiters: Slab::new(),
+            waiters,
             fd_table: HashMap::new(),
             spare_fd_entries: Vec::with_capacity(batch),
             non_epollable: Vec::new(),
@@ -480,7 +482,7 @@ impl EpollState {
             next_token: 2,
             timed_count: 0,
             earliest_deadline: None,
-        }
+        })
     }
 
     fn alloc_fd_gen(next: &mut u32) -> u32 {
@@ -742,7 +744,7 @@ impl EpollTransport {
             .into_boxed_slice();
         Ok(Self {
             id: ID_MARK | NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            state: SourceCell::new(Box::new(EpollState::new(epoll))),
+            state: SourceCell::new(Box::new(EpollState::new(epoll, max_ops)?)),
             cancel_words,
             cancel_pending: AtomicBool::new(false),
             busy_seen: AtomicBool::new(false),
@@ -1381,7 +1383,7 @@ impl Transport for EpollTransport {
         let state = &mut **guard;
 
         let slot = state.waiters.next_index();
-        if slot >= self.max_ops {
+        if slot >= state.waiters.capacity() {
             self.exit_state(guard, true);
             return Err(SubmitPrimitiveError::Busy { op, buf, target });
         }
@@ -1588,6 +1590,20 @@ impl Transport for EpollTransport {
             in_epoll: false,
             link: ListLink::new(),
         });
+        let inserted = match inserted {
+            Ok(inserted) => inserted,
+            Err(waiter) => {
+                self.clear_cancel_word(waiter.slot);
+                state.ready.push_back(ReadyCompletion {
+                    buf: waiter.buf,
+                    result: Err(io::Error::other("epoll waiter capacity exhausted")),
+                    target: waiter.target,
+                });
+                self.sync_counts(state);
+                self.exit_state(guard, true);
+                return Ok(tid);
+            }
+        };
         debug_assert_eq!(inserted, slot, "waiter inserted at precomputed next_index");
 
         if let Some(dl) = deadline {

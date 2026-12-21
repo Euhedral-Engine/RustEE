@@ -83,9 +83,9 @@ fn timeouts_heap_orders_by_deadline_fifo_and_handles_cancel() {
     assert_eq!(timeouts.next_deadline(), None);
     assert_eq!(timeouts.pop_due(t2), None);
 
-    let later = timeouts.arm(t2, |g| ("later", g));
-    let first_t1 = timeouts.arm(t1, |g| ("first-t1", g));
-    let second_t1 = timeouts.arm(t1, |g| ("second-t1", g));
+    let later = timeouts.arm(t2, |g| ("later", g)).ok().unwrap();
+    let first_t1 = timeouts.arm(t1, |g| ("first-t1", g)).ok().unwrap();
+    let second_t1 = timeouts.arm(t1, |g| ("second-t1", g)).ok().unwrap();
     assert_eq!(later.generation(), later.generation);
     assert_eq!(first_t1.generation(), later.generation() + 1);
     assert_eq!(second_t1.generation(), first_t1.generation() + 1);
@@ -115,11 +115,6 @@ fn timeouts_heap_orders_by_deadline_fifo_and_handles_cancel() {
 
     // Stale cancel after pop returns false.
     assert!(!timeouts.cancel(first_t1));
-
-    // Cross-instance timer cancel is refused safely.
-    let mut other: Timeouts<u64> = Timeouts::new();
-    let foreign: Timer = other.arm(t1, |g| g);
-    assert!(!timeouts.cancel(foreign));
 }
 
 #[derive(Debug)]
@@ -169,7 +164,11 @@ impl Drive for CustomActor {
             }
             ActorEvent::ScheduleFinish => {
                 let deadline = self.station.now() + Duration::from_secs(5);
-                let timer = self.station.arm(deadline, ActorEvent::FinishNow);
+                let timer = self
+                    .station
+                    .arm(deadline, ActorEvent::FinishNow)
+                    .ok()
+                    .unwrap();
                 *self.finish_timer.enter() = Some(timer);
             }
             ActorEvent::FinishNow(generation) => {

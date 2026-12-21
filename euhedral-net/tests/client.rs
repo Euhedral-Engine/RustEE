@@ -3201,3 +3201,63 @@ mod h2_goaway {
         rig.shutdown_and_verify();
     }
 }
+
+#[test]
+fn a_read_timeout_outside_the_startup_clock_range_refuses_client_startup() {
+    use euhedral_net::client::ClientConfigError;
+
+    let lattice = start_lattice();
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).unwrap();
+    let config = ClientConfig {
+        read_timeout: Some(Duration::MAX),
+        ..ClientConfig::default()
+    };
+    let result = EuhedralHttpClient::<NoRetryPolicy>::start(
+        config,
+        &lattice,
+        &io,
+        Clock::stepped(StepClock::new()),
+    );
+    let Err(err) = result else {
+        panic!("out-of-range timeout must refuse startup");
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(
+        err.get_ref()
+            .and_then(|err| err.downcast_ref::<ClientConfigError>()),
+        Some(&ClientConfigError::ReadTimeoutOutOfRange),
+    );
+    assert_eq!(io.pending(), 0);
+    lattice.close().wait();
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn zero_tracked_h3_streams_refuse_client_startup() {
+    use euhedral_net::client::ClientConfigError;
+    use euhedral_net::proto::h3::H3ConfigError;
+
+    let lattice = start_lattice();
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).unwrap();
+    let mut config = ClientConfig::default();
+    config.h3.max_tracked_streams = Some(0);
+    let result = EuhedralHttpClient::<NoRetryPolicy>::start(
+        config,
+        &lattice,
+        &io,
+        Clock::stepped(StepClock::new()),
+    );
+    let Err(err) = result else {
+        panic!("zero tracked streams must refuse startup");
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(
+        err.get_ref()
+            .and_then(|err| err.downcast_ref::<ClientConfigError>()),
+        Some(&ClientConfigError::InvalidH3Config(
+            H3ConfigError::ZeroMaxTrackedStreams
+        )),
+    );
+    assert_eq!(io.pending(), 0);
+    lattice.close().wait();
+}

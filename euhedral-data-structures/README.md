@@ -165,7 +165,7 @@ The padded atomics follow Java's access modes: `get`/`set` are sequentially cons
 
 ## Proofs
 
-[PROOFS.md](PROOFS.md) lists the crate's Verus guarantees, trusted dependencies, and runtime tests. Every user of this crate depends on `vstd` at the pinned version; a plain build needs no unstable feature.
+[PROOFS.md](PROOFS.md) lists the crate's Verus guarantees for its count, collections, queues, owned state, lifecycle locks, and waiters. It also records trusted dependencies and runtime tests. Every user of this crate depends on `vstd` at the pinned version; a plain build needs no unstable feature.
 
 ## Build and test
 
