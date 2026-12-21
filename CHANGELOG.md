@@ -32,6 +32,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Summary | Migration / Details |
 |---|---|---|---|
+| 2026-12-20 | data-structures | Require four-byte alignment for TakeAllStack nodes | Use `#[repr(align(4))]` for a node type with lower alignment. [Details](docs/changelog/2026-12.md#align-takeallstack-nodes-euhedral-data-structures-2026-12-20) |
 | 2026-12-20 | net, gpu, io | Make timer factories, multiplexed lease release, HTTP/3 admission, and GPU policy setup fallible | Handle returned factories and leases, update configuration literals, and reserve storage in supplied GPU policies. [Details](docs/changelog/2026-12.md#network-and-gpu-callers-reserve-collection-capacity-euhedral-net-euhedral-gpu-euhedral-io-2026-12-20) |
 | 2026-12-20 | net | Return ownership of foreign or stale permits and HTTP/1 connections on refusal | Use the returned permit, transport, or H1 handle to recover from a refusal. [Details](docs/changelog/2026-12.md#connection-pools-return-foreign-and-stale-handles-euhedral-net-2026-12-20) |
 | 2026-12-20 | data-structures, core | Check slab and partition access, return refused slab and heap insertions, report pipeline refusals, and tighten list iterator size claims | Use checked lookups, reserve slab and heap storage before inserting, handle partition admission errors, construct list heads at runtime, and use the upper size hint for list iterators. [Details](docs/changelog/2026-12.md#collections-and-partitioned-queues-return-refusals-euhedral-data-structures-euhedral-core-2026-12-20) |
@@ -141,6 +142,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-20 | data-structures | `breaking` | Breaking | Require four-byte alignment for TakeAllStack nodes and leave refused nodes untouched | [Details](docs/changelog/2026-12.md#align-takeallstack-nodes-euhedral-data-structures-2026-12-20) |
 | 2026-12-20 | data-structures | `build` | None | Check claim tokens and callback handoffs | [Details](docs/changelog/2026-12.md#check-claim-and-callback-handoffs-euhedral-data-structures-2026-12-20) |
 | 2026-12-20 | weak-memory | `build` | None | Verify Boolean publication and retries across a full fence | [Details](docs/changelog/2026-12.md#verify-boolean-publication-across-a-full-fence-euhedral-weak-memory-2026-12-20) |
 | 2026-12-20 | data-structures | `build` | None | Verify padded atomics and striped counters | [Details](docs/changelog/2026-12.md#verify-padded-atomics-and-striped-counters-euhedral-data-structures-2026-12-20) |

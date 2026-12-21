@@ -2251,7 +2251,8 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Run<Q, L> {
                 state.edge_armed.set(false);
                 state.out.write(Vec::clear);
             }
-            // SAFETY: the run is recycled: no thread uses it, and the seal at its end took the waiters.
+            // SAFETY: A recycled run's pool checkout acquires its previous users' accesses after
+            // the seal drained the waiters. This binding finishes before publishing the run again.
             unsafe { state.waiters.reopen() };
             state.gate.store(GATE_IDLE, Ordering::Relaxed);
         }

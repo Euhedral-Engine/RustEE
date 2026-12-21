@@ -5,7 +5,7 @@
 //! Lock-free; no call waits.
 //!
 //! - **Intrusive:** the nodes are the caller's own, pooled objects, each holding its link, so a push allocates nothing.
-//!   A node must stay where it is until the stack gives it back.
+//!   Nodes need at least four-byte alignment and stay in place until the stack gives them back.
 //! - **Sealed by a sentinel:** [`seal`](TakeAllStack::seal) swaps the head for a sentinel that names why the stack is
 //!   closed, and hands back everything pushed so far. A push after that fails and returns the sentinel, so the pusher
 //!   acts at once on what the sealing meant. Every node ends in exactly one place: in the list a seal returned, or
@@ -75,7 +75,7 @@ impl<N> Link<N> {
 
     /// # Safety
     ///
-    /// The calling thread took the list this node is in, and no thread writes the link.
+    /// The caller has exclusive access to the link before publishing the node or after taking its list.
     unsafe fn get(&self) -> *mut N {
         // SAFETY: the caller's contract.
         unsafe { self.0.get() }
@@ -92,7 +92,7 @@ impl<N> Default for Link<N> {
 ///
 /// # Safety
 ///
-/// [`link`](Self::link) returns a link that belongs to this node alone and that nothing but the stack uses. It is
+/// [`link`](Self::link) always returns the same link for this node, which only the stack uses. It is
 /// called on the pushing thread and on the sealing thread, so it must be safe to call from either.
 pub unsafe trait Linked: Sized {
     /// The node's link to the next node of the stack it is in.
@@ -107,7 +107,17 @@ pub struct TakeAllStack<N: Linked> {
 
 impl<N: Linked> TakeAllStack<N> {
     /// An open, empty stack.
+    ///
+    /// Node types need at least four-byte alignment. Use `#[repr(align(4))]` if the type
+    /// does not already meet that requirement.
+    #[doc = include_str!("../../tests/compile_fail/take_all_unaligned.md")]
     pub fn new() -> Self {
+        const {
+            assert!(
+                std::mem::align_of::<N>() >= 4,
+                "TakeAllStack nodes need at least four-byte alignment"
+            )
+        };
         Self {
             head: AtomicPtr::new(ptr::null_mut()),
         }
@@ -117,8 +127,8 @@ impl<N: Linked> TakeAllStack<N> {
     ///
     /// # Safety
     ///
-    /// No thread uses the stack meanwhile, no node is in it, and the seal that closed it has taken its nodes (a
-    /// node pushed before the reopen would be lost).
+    /// The stack is empty. All earlier uses of the stack happen before this call, and this call
+    /// happens before any later use. If a seal took a list, its nodes must have been handed back.
     pub unsafe fn reopen(&self) {
         self.head.store(ptr::null_mut(), Ordering::Release);
     }
@@ -128,7 +138,7 @@ impl<N: Linked> TakeAllStack<N> {
         sealed_by(self.head.load(Ordering::Acquire))
     }
 
-    /// Pushes `node`, or returns why the stack is sealed (the node is then not in it).
+    /// Pushes `node`, or returns why the stack is sealed and leaves the node untouched.
     ///
     /// # Safety
     ///
@@ -136,13 +146,16 @@ impl<N: Linked> TakeAllStack<N> {
     /// call's `Err`). It is in no stack.
     pub unsafe fn push(&self, node: NonNull<N>) -> Result<(), Sealed> {
         let mut head = self.head.load(Ordering::Acquire);
+        if let Some(sealed) = sealed_by(head) {
+            return Err(sealed);
+        }
+        // SAFETY: the node is valid and its link is exclusively available until a successful CAS.
+        let link = unsafe { node.as_ref().link() };
+        // SAFETY: this push still owns the node's link.
+        let previous = unsafe { link.get() };
         loop {
-            if let Some(sealed) = sealed_by(head) {
-                return Err(sealed);
-            }
-            // SAFETY: `node` is valid (the caller's contract), and no other thread can see it before the exchange
-            // below publishes it.
-            unsafe { node.as_ref().link().set(head) };
+            // SAFETY: no thread can see the link before the CAS publishes the node.
+            unsafe { link.set(head) };
             match self.head.compare_exchange_weak(
                 head,
                 node.as_ptr(),
@@ -150,7 +163,14 @@ impl<N: Linked> TakeAllStack<N> {
                 Ordering::Acquire,
             ) {
                 Ok(_) => return Ok(()),
-                Err(now) => head = now,
+                Err(now) => {
+                    if let Some(sealed) = sealed_by(now) {
+                        // SAFETY: the failed CAS left the node exclusively available to this push.
+                        unsafe { link.set(previous) };
+                        return Err(sealed);
+                    }
+                    head = now;
+                }
             }
         }
     }
