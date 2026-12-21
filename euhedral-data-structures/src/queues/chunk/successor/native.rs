@@ -51,10 +51,9 @@ impl<T> ChunkNext<T> {
 #[verus_verify]
 #[inline(always)]
 #[allow(
-    dead_code,
     clippy::extra_unused_type_parameters,
     clippy::unused_unit,
-    reason = "checked tag dispatch still requires native slot authority"
+    reason = "slot custody and receipts erase from the native tag access"
 )]
 #[verus_spec(
     with Tracked(point): Tracked<&mut AtomicPointsTo<u8>>, Tracked(view): Tracked<&mut ViewSeen>,
@@ -83,23 +82,26 @@ pub(in crate::queues) fn publish_byte_link<T>(tag: &PAtomicWeakU8) {
 #[verus_verify]
 #[inline(always)]
 #[allow(
-    dead_code,
     clippy::extra_unused_type_parameters,
-    reason = "checked tag dispatch still requires native slot authority"
+    reason = "slot custody and receipts erase from the native tag access"
 )]
 #[verus_spec(result =>
     with Tracked(point): Tracked<&AtomicPointsTo<u8>>, Tracked(view): Tracked<&mut ViewSeen>,
-        Tracked(published): Tracked<&LinkPublication<T, u8>>
+        Tracked(published): Tracked<Option<&LinkPublication<T, u8>>>
         -> observed: (Tracked<Option<LinkHandoff<T>>>, Ghost<LoadData>)
-    requires tag.loc() == point.loc(), published.recorded_by(*point),
+    requires
+        tag.loc() == point.loc(),
+        published matches Some(release) ==> release.recorded_by(*point),
     ensures
         observed.1@.order == Ordering::Acquire,
         load_acquire(*point, old(view)@, final(view)@, result, observed.1@.timestamp, observed.1@.message_view),
-        observed.0@.is_some() == (observed.1@.timestamp == published.receipt().timestamp),
+        observed.0@.is_some() == (
+            published matches Some(release) && observed.1@.timestamp == release.receipt().timestamp
+        ),
         observed.0@ matches Some(handoff) ==> {
-            &&& result == published.marker()
+            &&& result == published.unwrap().marker()
             &&& handoff.receipt() == observed.1@
-            &&& handoff.covers(published.successor(), final(view)@)
+            &&& handoff.covers(published.unwrap().successor(), final(view)@)
         },
     opens_invariants none
     no_unwind
@@ -109,7 +111,10 @@ pub(in crate::queues) fn observe_byte_link<T>(tag: &PAtomicWeakU8) -> u8 {
     let value = verus_exec_expr! {{
         let (value, Ghost(read)) = tag.load(Ordering::Acquire, Tracked(view), Tracked(point));
         proof {
-            handoff = acquired_link(published, *point, value, before, view@, read);
+            handoff = match published {
+                Some(release) => acquired_link(release, *point, value, before, view@, read),
+                None => None,
+            };
             observed = read;
         }
         value
@@ -121,10 +126,9 @@ pub(in crate::queues) fn observe_byte_link<T>(tag: &PAtomicWeakU8) -> u8 {
 #[verus_verify]
 #[inline(always)]
 #[allow(
-    dead_code,
     clippy::extra_unused_type_parameters,
     clippy::unused_unit,
-    reason = "checked tag dispatch still requires native slot authority"
+    reason = "slot custody and receipts erase from the native tag access"
 )]
 #[verus_spec(
     with Tracked(point): Tracked<&mut AtomicPointsTo<*mut u8>>, Tracked(view): Tracked<&mut ViewSeen>,
@@ -154,23 +158,26 @@ pub(in crate::queues) fn publish_pointer_link<T>(tag: &PAtomicWeakPtr<u8>, marke
 #[verus_verify]
 #[inline(always)]
 #[allow(
-    dead_code,
     clippy::extra_unused_type_parameters,
-    reason = "checked tag dispatch still requires native slot authority"
+    reason = "slot custody and receipts erase from the native tag access"
 )]
 #[verus_spec(result =>
     with Tracked(point): Tracked<&AtomicPointsTo<*mut u8>>, Tracked(view): Tracked<&mut ViewSeen>,
-        Tracked(published): Tracked<&LinkPublication<T, *mut u8>>
+        Tracked(published): Tracked<Option<&LinkPublication<T, *mut u8>>>
         -> observed: (Tracked<Option<LinkHandoff<T>>>, Ghost<LoadData>)
-    requires tag.loc() == point.loc(), published.recorded_by(*point),
+    requires
+        tag.loc() == point.loc(),
+        published matches Some(release) ==> release.recorded_by(*point),
     ensures
         observed.1@.order == Ordering::Acquire,
         load_acquire(*point, old(view)@, final(view)@, result, observed.1@.timestamp, observed.1@.message_view),
-        observed.0@.is_some() == (observed.1@.timestamp == published.receipt().timestamp),
+        observed.0@.is_some() == (
+            published matches Some(release) && observed.1@.timestamp == release.receipt().timestamp
+        ),
         observed.0@ matches Some(handoff) ==> {
-            &&& result == published.marker()
+            &&& result == published.unwrap().marker()
             &&& handoff.receipt() == observed.1@
-            &&& handoff.covers(published.successor(), final(view)@)
+            &&& handoff.covers(published.unwrap().successor(), final(view)@)
         },
     opens_invariants none
     no_unwind
@@ -180,7 +187,10 @@ pub(in crate::queues) fn observe_pointer_link<T>(tag: &PAtomicWeakPtr<u8>) -> *m
     let value = verus_exec_expr! {{
         let (value, Ghost(read)) = tag.load(Ordering::Acquire, Tracked(view), Tracked(point));
         proof {
-            handoff = acquired_link(published, *point, value, before, view@, read);
+            handoff = match published {
+                Some(release) => acquired_link(release, *point, value, before, view@, read),
+                None => None,
+            };
             observed = read;
         }
         value

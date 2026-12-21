@@ -1123,6 +1123,23 @@ mod weak_atomic_types {
 
     #[cfg(target_has_atomic_primitive_alignment = "8")]
     make_unsigned_integer_atomic!(PAtomicWeakU8, AtomicU8, u8, u8_specs);
+    verus! {
+    impl PAtomicWeakU8 {
+        /// Borrows the tag word for exclusive destruction and consumes its history authority.
+        #[inline(always)]
+        #[verifier::external_body]
+        pub fn word_for_drop<'a>(
+            &'a mut self, Tracked(point): Tracked<AtomicPointsTo<u8>>, Ghost(tip): Ghost<nat>,
+        ) -> (word: &'a mut u8)
+            requires old(self).loc() == point.loc(), point.hist().is_max_timestamp(tip),
+            ensures *word == point.hist().value(tip),
+            opens_invariants none
+            no_unwind
+        {
+            self.ato.get_mut()
+        }
+    }
+    }
 
     #[cfg(target_has_atomic_primitive_alignment = "16")]
     make_unsigned_integer_atomic!(PAtomicWeakU16, AtomicU16, u16, u16_specs);

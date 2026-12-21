@@ -12,6 +12,7 @@ use loom_access::{Cell, Cursor};
 
 mod reuse;
 mod ring;
+mod slot_link;
 pub(super) mod successor;
 
 use crate::atomics::CachePadded;
@@ -28,6 +29,7 @@ use super::sp_access::ChunkEntry;
 
 use reuse::ring_length;
 use ring::Ring;
+use slot_link::{ByteTag, PointerTag};
 use successor::ChunkNext;
 
 pub(crate) use super::queue_utils::{EMPTY, FULL, LINK};
@@ -43,6 +45,10 @@ const _: () = assert!(size_of::<Cell<()>>() == size_of::<AtomicPtr<()>>());
 const _: () = assert!(align_of::<Cell<()>>() == align_of::<AtomicPtr<()>>());
 const _: () = assert!(size_of::<ChunkNext<()>>() == size_of::<AtomicPtr<()>>());
 const _: () = assert!(align_of::<ChunkNext<()>>() == align_of::<AtomicPtr<()>>());
+const _: () = assert!(size_of::<ByteTag>() == size_of::<AtomicU8>());
+const _: () = assert!(align_of::<ByteTag>() == align_of::<AtomicU8>());
+const _: () = assert!(size_of::<PointerTag>() == size_of::<AtomicPtr<u8>>());
+const _: () = assert!(align_of::<PointerTag>() == align_of::<AtomicPtr<u8>>());
 
 /// Sentinel pointer stored in a [`PointerSlot`] to mark a `LINK` transition to `Chunk::next`.
 ///
@@ -64,6 +70,7 @@ const LINK_PTR: *mut u8 = ptr::without_provenance_mut(LINK_ADDRESS);
 ///   and preserves full provenance for the owned allocation.
 /// - [`from_raw`](Self::from_raw) reconstructs `Self` from a pointer previously returned by
 ///   [`into_raw`](Self::into_raw) without losing provenance.
+/// - Both conversions return normally on valid inputs.
 pub unsafe trait CompactPointer: Sized {
     /// Consumes `self` and returns its non-null, at-least-2-byte-aligned raw pointer.
     fn into_raw(self) -> *mut u8;
@@ -138,7 +145,7 @@ pub trait SlotStorage<T>: sealed::Sealed + Sized {
 /// A producer writes `value` and then release-stores `FULL`; a consumer acquire-loads the state
 /// before reading `value`.
 pub struct TaggedSlot<T> {
-    state: AtomicU8,
+    state: ByteTag,
     value: UnsafeCell<MaybeUninit<T>>,
 }
 
@@ -148,14 +155,14 @@ impl<T> SlotStorage<T> for TaggedSlot<T> {
     #[inline]
     fn new_empty() -> Self {
         Self {
-            state: AtomicU8::new(EMPTY),
+            state: ByteTag::new(EMPTY),
             value: UnsafeCell::new(MaybeUninit::uninit()),
         }
     }
 
     #[inline]
     fn state(&self) -> u8 {
-        self.state.load(Ordering::Acquire)
+        self.state.observe_link::<Chunk<T, Self>>()
     }
 
     #[inline]
@@ -166,7 +173,7 @@ impl<T> SlotStorage<T> for TaggedSlot<T> {
 
     #[inline]
     unsafe fn link(&self) {
-        self.state.store(LINK, Ordering::Release);
+        self.state.publish_link::<Chunk<T, Self>>();
     }
 
     #[inline]
@@ -190,8 +197,9 @@ impl<T> SlotStorage<T> for TaggedSlot<T> {
 
     #[inline]
     unsafe fn drop_if_full(&mut self) {
-        if *self.state.get_mut() == FULL {
-            *self.state.get_mut() = EMPTY;
+        let state = self.state.word_for_drop();
+        if *state == FULL {
+            *state = EMPTY;
             // SAFETY: slot state was `FULL`, so `value` is initialized and owned by this slot.
             run_quietly(|| unsafe { self.value.get_mut().assume_init_drop() });
         }
@@ -209,7 +217,7 @@ impl<T> SlotStorage<T> for TaggedSlot<T> {
 /// targets.
 #[repr(transparent)]
 pub struct PointerSlot<T: CompactPointer> {
-    ptr: AtomicPtr<u8>,
+    ptr: PointerTag,
     _marker: PhantomData<T>,
 }
 
@@ -219,14 +227,14 @@ impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {
     #[inline]
     fn new_empty() -> Self {
         Self {
-            ptr: AtomicPtr::new(ptr::null_mut()),
+            ptr: PointerTag::new(ptr::null_mut()),
             _marker: PhantomData,
         }
     }
 
     #[inline]
     fn state(&self) -> u8 {
-        compact_slot_state(self.ptr.load(Ordering::Acquire).addr())
+        compact_slot_state(self.ptr.observe_link::<Chunk<T, Self>>().addr())
     }
 
     #[inline]
@@ -241,7 +249,7 @@ impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {
 
     #[inline]
     unsafe fn link(&self) {
-        self.ptr.store(LINK_PTR, Ordering::Release);
+        self.ptr.publish_link::<Chunk<T, Self>>(LINK_PTR);
     }
 
     #[inline]
@@ -251,7 +259,8 @@ impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {
         //   this slot until `head` advances after `take`.
         // - `AtomicPtr<u8>` has the same in-memory layout as `*mut u8`, and `CompactPointer`
         //   guarantees `T` has the exact same layout and bit representation as the stored pointer.
-        unsafe { &*self.ptr.as_ptr().cast::<T>() }
+        let word = unsafe { self.ptr.borrow_word_for_peek() };
+        unsafe { &*ptr::from_ref(word).cast::<T>() }
     }
 
     #[inline]
@@ -271,9 +280,10 @@ impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {
 
     #[inline]
     unsafe fn drop_if_full(&mut self) {
-        let raw = *self.ptr.get_mut();
+        let word = self.ptr.word_for_drop();
+        let raw = *word;
         if !raw.is_null() && raw != LINK_PTR {
-            *self.ptr.get_mut() = ptr::null_mut();
+            *word = ptr::null_mut();
             // SAFETY: `raw` is neither null (`EMPTY`) nor `LINK_PTR` (`LINK`), so it came from
             // `T::into_raw` and is owned by this slot.
             run_quietly(|| drop(unsafe { T::from_raw(raw) }));

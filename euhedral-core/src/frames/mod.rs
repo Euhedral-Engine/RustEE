@@ -701,6 +701,7 @@ unsafe impl Send for FrameBox {}
 // SAFETY: `FrameBox` is `#[repr(transparent)]` over `NonNull<FrameHead>` and
 // `align_of::<FrameHead>() >= 2`, so `into_raw` returns a non-null, at-least-2-byte-aligned
 // pointer with full `FrameInner<F>` provenance matching `FrameBox`'s in-memory representation.
+// `ManuallyDrop`, the pointer casts, and reconstruction from a valid non-null pointer return normally.
 unsafe impl CompactPointer for FrameBox {
     #[inline]
     fn into_raw(self) -> *mut u8 {
@@ -876,6 +877,7 @@ pub struct TypedFrame<F> {
 // SAFETY: `TypedFrame<F>` is `#[repr(transparent)]` over `FrameBox` (plus zero-sized
 // `PhantomData<F>`), preserving the same non-null, at-least-2-byte-aligned pointer representation
 // and provenance.
+// Both conversions delegate to the non-unwinding `FrameBox` implementations.
 unsafe impl<F: Frame> CompactPointer for TypedFrame<F> {
     #[inline]
     fn into_raw(self) -> *mut u8 {

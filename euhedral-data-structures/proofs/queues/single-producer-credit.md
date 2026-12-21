@@ -65,10 +65,14 @@ model the byte tag `2` and the pointer sentinel at address `1`. Following
 the successor transfers the original lease and activation and a view
 covering the staged successor. It also yields the right to reset the
 predecessor's pointer to null with Relaxed.
-The native rotation and slot operations are source-audited. Core still
-has to supply the slot authority, the actual chunk-to-marker association,
-and the authority to recycle the predecessor with empty slots.
-Destruction walks the native pointer chain.
+Both native slot layouts dispatch through the checked
+[tag operations](../../src/queues/chunk/slot_link.rs). Compact peek borrows
+the stable pointer word for the lifetime of its history borrow. Exclusive
+slot cleanup consumes the tag history before borrowing the same word
+mutably. The native rotation is source-audited. Core still has to supply
+the slot authority, the actual chunk-to-marker association, and the
+authority to recycle the predecessor with empty slots. Destruction walks
+the native pointer chain.
 
 At renewal, the caller establishes that the latest logical head is
 at or below the producer's exhausted tail. That bound applies at

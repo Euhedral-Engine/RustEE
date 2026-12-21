@@ -758,9 +758,103 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
     required_effects(tokens, methods, "object pool effects")
 }
 
+fn slot_word_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
+    const CHUNK: &str = "euhedral-data-structures/src/queues/chunk.rs";
+    const TAGS: &str = "euhedral-data-structures/src/queues/chunk/slot_link.rs";
+    const BYTE: &str = "euhedral-weak-memory/src/atomic_weak.rs";
+    const POINTER: &str = "euhedral-weak-memory/src/atomic_weak/pointer.rs";
+    let (drop_sites, peek_sites) = match path {
+        CHUNK => (2, 1),
+        TAGS => (4, 2),
+        BYTE => (1, 0),
+        POINTER => (1, 1),
+        _ => (0, 0),
+    };
+    let mut problems = Vec::new();
+    for (name, sites) in [
+        ("word_for_drop", drop_sites),
+        ("borrow_word_for_peek", peek_sites),
+    ] {
+        if tokens.iter().filter(|token| token.text == name).count() != sites {
+            problems.push((1, format!("slot word access: unexpected use of {name}")));
+        }
+    }
+    match path {
+        BYTE => problems.extend(required_effects(
+            tokens,
+            &[("word_for_drop", "self.ato.get_mut()")],
+            "slot word access",
+        )),
+        POINTER => problems.extend(required_effects(
+            tokens,
+            &[
+                ("word_for_drop", "self.atomic.get_mut()"),
+                ("borrow_word_for_peek", "unsafe { &*self.atomic.as_ptr() }"),
+            ],
+            "slot word access",
+        )),
+        TAGS => {
+            for (tag, publish, observe) in [
+                (
+                    "ByteTag",
+                    "native::publish_byte_link::<T>(&self.atomic)",
+                    "native::observe_byte_link::<T>(&self.atomic)",
+                ),
+                (
+                    "PointerTag",
+                    "native::publish_pointer_link::<T>(&self.atomic, marker)",
+                    "native::observe_pointer_link::<T>(&self.atomic)",
+                ),
+            ] {
+                let implementation =
+                    unique_item_body(tokens, &format!("#[verus_verify] impl {tag} {{"))
+                        .unwrap_or(&[]);
+                problems.extend(required_effects(
+                    implementation,
+                    &[("word_for_drop", "verus_exec_expr! { self.atomic.word_for_drop(Tracked(point), Ghost(tip)) }"),
+                      ("publish_link", &format!("{{ {publish}; }} ()")),
+                      ("observe_link", &format!("let result = {{ {observe} }}; result"))],
+                    "checked slot tag dispatch",
+                ));
+            }
+            let pointer =
+                unique_item_body(tokens, "#[verus_verify] impl PointerTag {").unwrap_or(&[]);
+            problems.extend(required_effects(
+                pointer,
+                &[("borrow_word_for_peek", "verus_exec_expr! { unsafe { self.atomic.borrow_word_for_peek(Tracked(point), Tracked(view), Ghost(tip)) } }")],
+                "checked slot tag dispatch",
+            ));
+        }
+        "euhedral-core/src/frames/mod.rs" => {
+            for (head, into_raw, from_raw) in [
+                (
+                    "unsafe impl CompactPointer for FrameBox {",
+                    "let this = ManuallyDrop::new(self); this.ptr.as_ptr().cast::<u8>()",
+                    "Self { ptr: unsafe { NonNull::new_unchecked(ptr.cast::<FrameHead>()) }, }",
+                ),
+                (
+                    "unsafe impl<F: Frame> CompactPointer for TypedFrame<F> {",
+                    "self.raw.into_raw()",
+                    "Self { raw: unsafe { FrameBox::from_raw(ptr) }, _marker: PhantomData, }",
+                ),
+            ] {
+                let implementation = unique_item_body(tokens, head).unwrap_or(&[]);
+                problems.extend(required_effects(
+                    implementation,
+                    &[("into_raw", into_raw), ("from_raw", from_raw)],
+                    "compact frame conversions",
+                ));
+            }
+        }
+        _ => {}
+    }
+    problems
+}
+
 pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
+    let mut problems = slot_word_problems(path, tokens);
     let Some(file) = path.strip_prefix("euhedral-data-structures/src/") else {
-        return Vec::new();
+        return problems;
     };
     let implementations: &[(&str, &str)] = match file {
         "queues/chunk.rs" => &[
@@ -799,16 +893,17 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         ],
         _ => &[],
     };
-    let mut problems: Vec<_> = implementations
-        .iter()
-        .filter(|(head, body)| !one_pool_item(tokens, head, body))
-        .map(|(head, _)| {
-            (
-                1,
-                format!("cleanup effects: {head} must clean up every item"),
-            )
-        })
-        .collect();
+    problems.extend(
+        implementations
+            .iter()
+            .filter(|(head, body)| !one_pool_item(tokens, head, body))
+            .map(|(head, _)| {
+                (
+                    1,
+                    format!("cleanup effects: {head} must clean up every item"),
+                )
+            }),
+    );
     if file == "queues/chunk.rs" {
         let dispatch = super::tokens::tokens(
             "#[cfg(not(loom))]
@@ -821,6 +916,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
              use loom_access::{Cell, Cursor};
              mod reuse;
              mod ring;
+             mod slot_link;
              pub(super) mod successor;",
         );
         if !tokens.get(..dispatch.len()).is_some_and(|prefix| {
@@ -850,16 +946,18 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         for (head, expected) in [
             (
                 "impl<T> SlotStorage<T> for TaggedSlot<T> {",
-                "if *self.state.get_mut() == FULL {
-                *self.state.get_mut() = EMPTY;
+                "let state = self.state.word_for_drop();
+                if *state == FULL {
+                *state = EMPTY;
                 run_quietly(|| unsafe { self.value.get_mut().assume_init_drop() });
             }",
             ),
             (
                 "impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {",
-                "let raw = *self.ptr.get_mut();
+                "let word = self.ptr.word_for_drop();
+            let raw = *word;
             if !raw.is_null() && raw != LINK_PTR {
-                *self.ptr.get_mut() = ptr::null_mut();
+                *word = ptr::null_mut();
                 run_quietly(|| drop(unsafe { T::from_raw(raw) }));
             }",
             ),
@@ -889,14 +987,14 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         for (head, state, link, clear) in [
             (
                 "impl<T> SlotStorage<T> for TaggedSlot<T> {",
-                "self.state.load(Ordering::Acquire)",
-                "self.state.store(LINK, Ordering::Release);",
+                "self.state.observe_link::<Chunk<T, Self>>()",
+                "self.state.publish_link::<Chunk<T, Self>>();",
                 "self.state.store(EMPTY, Ordering::Relaxed);",
             ),
             (
                 "impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {",
-                "compact_slot_state(self.ptr.load(Ordering::Acquire).addr())",
-                "self.ptr.store(LINK_PTR, Ordering::Release);",
+                "compact_slot_state(self.ptr.observe_link::<Chunk<T, Self>>().addr())",
+                "self.ptr.publish_link::<Chunk<T, Self>>(LINK_PTR);",
                 "self.ptr.store(ptr::null_mut(), Ordering::Relaxed);",
             ),
         ] {
@@ -907,6 +1005,20 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 "chunk LINK handoff",
             ));
         }
+        let pointer_slot = unique_item_body(
+            tokens,
+            "impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {",
+        )
+        .unwrap_or(&[]);
+        problems.extend(required_effects(
+            pointer_slot,
+            &[(
+                "peek",
+                "let word = unsafe { self.ptr.borrow_word_for_peek() };
+                unsafe { &*ptr::from_ref(word).cast::<T>() }",
+            )],
+            "compact pointer storage",
+        ));
     }
     if file == "queues/core.rs" {
         problems.extend(required_effects(

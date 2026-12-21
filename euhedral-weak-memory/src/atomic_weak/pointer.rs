@@ -311,4 +311,41 @@ impl<T> PAtomicWeakPtr<T> {
     }
 }
 
+impl PAtomicWeakPtr<u8> {
+    /// Borrows the pointer word while a compact slot's consumer peeks at it.
+    ///
+    /// # Safety
+    /// No thread may write to the pointer word for the lifetime of the returned reference.
+    #[inline(always)]
+    #[verifier::external_body]
+    pub unsafe fn borrow_word_for_peek<'a>(
+        &'a self, Tracked(point): Tracked<&'a AtomicPointsTo<*mut u8>>,
+        Tracked(view): Tracked<&ViewSeen>, Ghost(tip): Ghost<nat>,
+    ) -> (word: &'a *mut u8)
+        requires
+            self.loc() == point.loc(), point.hist().is_max_timestamp(tip),
+            point.get_timestamp(view@) matches Some(seen) && tip <= seen,
+        ensures *word == point.hist().value(tip),
+        opens_invariants none
+        no_unwind
+    {
+        // SAFETY: The caller holds the word stable for this borrow.
+        unsafe { &*self.atomic.as_ptr() }
+    }
+
+    /// Borrows the pointer word for exclusive destruction and consumes its history authority.
+    #[inline(always)]
+    #[verifier::external_body]
+    pub fn word_for_drop<'a>(
+        &'a mut self, Tracked(point): Tracked<AtomicPointsTo<*mut u8>>, Ghost(tip): Ghost<nat>,
+    ) -> (word: &'a mut *mut u8)
+        requires old(self).loc() == point.loc(), point.hist().is_max_timestamp(tip),
+        ensures *word == point.hist().value(tip),
+        opens_invariants none
+        no_unwind
+    {
+        self.atomic.get_mut()
+    }
+}
+
 } // verus!
