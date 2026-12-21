@@ -787,11 +787,14 @@ impl Record {
             exchanged@.1.instance_id() == self.ref_count().id(),
             exchanged@.1.key() == attempt.key(),
             exchanged@.1.value() == (DebtResult { record: self.key(), birth: old(held).birth, value: previous, event: exchanged@.0@.2 }),
+            commit.value().installed(),
             exchanged@.2 == if previous == NO_DEBT as u64 { None } else { commit.value().units },
             exchanged@.2.is_some() ==> {
                 let units = exchanged@.2.unwrap();
                 let key = units.publication.value().binding.key;
                 &&& key.index as u64 == previous && key.registry == self.key().registry
+                &&& commit.value().install.previous_origin ==
+                    Some(((units.publication.instance_id(), units.birth), units.publication.value()))
                 &&& units.acquired_for(key, final(vs)@, commit.value().amount)
             },
             previous != NO_DEBT as u64 ==> {

@@ -154,6 +154,7 @@ impl DebtInstall {
 
 pub ghost struct DebtOrigin {
     pub candidate: RecordPublication,
+    pub install: DebtInstall,
     pub previous: usize,
     pub amount: u64,
     pub view: ThreadView,
@@ -161,8 +162,23 @@ pub ghost struct DebtOrigin {
 }
 
 impl DebtOrigin {
+    pub(in crate::pool::banked_lifo) open spec fn installed(self) -> bool {
+        &&& self.install.witnessed(self.candidate)
+        &&& self.previous == self.install.previous
+        &&& self.view == self.install.finished
+        &&& self.amount == self.install.available + 2
+        &&& 3 <= self.amount <= self.install.encoding.capacity() + 1
+        &&& self.install.previous_origin == if self.units.is_some() {
+            let units = self.units.unwrap();
+            Some(((units.publication.instance_id(), units.birth), units.publication.value()))
+        } else {
+            None
+        }
+    }
+
     pub closed spec fn valid(self, key: DebtKey, registry: InstanceId) -> bool {
         let candidate = self.candidate;
+        &&& self.installed()
         &&& candidate.binding.key.refs.1 == key.0 && candidate.binding.key.registry == registry
         &&& self.view.contains(candidate.view)
         &&& candidate.fields.debt.point.hist().get_value(candidate.fields.debt.last) == Some(self.previous as u64)
@@ -181,6 +197,7 @@ impl DebtOrigin {
     pub(in crate::pool::banked_lifo) proof fn facts(self, key: DebtKey, registry: InstanceId)
         requires self.valid(key, registry),
         ensures
+            self.installed(),
             self.candidate.binding.key.refs.1 == key.0 && self.candidate.binding.key.registry == registry,
             self.view.contains(self.candidate.view),
             self.candidate.fields.debt.point.hist().get_value(self.candidate.fields.debt.last) == Some(self.previous as u64),
@@ -384,13 +401,14 @@ impl DebtCustody {
             Self::inv((candidate.value().binding.key.registry, old(state).0.id()), *final(state)), final(state).0 == old(state).0,
             receipt.instance_id() == final(state).0.id(), receipt.key() == (candidate.instance_id(), candidate.key()),
             receipt.value().candidate == candidate.value(), receipt.value().units == predecessor,
+            receipt.value().install == commit, receipt.value().installed(),
             receipt.value().previous == commit.previous, receipt.value().amount == commit.available + 2,
             receipt.value().view == commit.finished,
     {
         let key = (candidate.instance_id(), candidate.key());
         let origin = DebtOrigin {
-            candidate: candidate.value(), previous: commit.previous, amount: (commit.available + 2) as u64,
-            view: commit.finished, units: predecessor,
+            candidate: candidate.value(), install: commit, previous: commit.previous,
+            amount: (commit.available + 2) as u64, view: commit.finished, units: predecessor,
         };
         if state.1.value().origins.dom().contains(key) {
             let tracked original = state.0.draft_for(key, state.1.value().drafts[key], &state.1);
@@ -406,9 +424,11 @@ impl DebtCustody {
         requires state.0.id() == state.1.instance_id(), state.1.value().origins.dom().contains(key),
         ensures
             commit.instance_id() == state.0.id(), commit.key() == key,
-            commit.value() == state.1.value().origins[key],
+            commit.value() == state.1.value().origins[key], commit.value().installed(),
     {
-        state.0.observe(key, state.1.value().origins[key], &state.1)
+        let tracked commit = state.0.observe(key, state.1.value().origins[key], &state.1);
+        Self::confirm(state, &commit);
+        commit
     }
 
     pub(in crate::pool::banked_lifo) proof fn confirm(tracked state: &DebtState, tracked commit: &DebtCommitted)
