@@ -508,19 +508,26 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
         "queue_boundary.rs" => &[
             (
                 "bounded_pair",
-                "let queue = Queue::<T, Multi, C>::bounded(capacity); (queue.consumer(), queue.producer())",
+                "let queue = Queue::<T, Multi, C>::bounded(capacity);
+                let consumer = queue.consumer(); let producer = queue.producer();
+                let tracked shared = Shared::new(QueueAuthority::new(producer_id(producer), capacity, namespace));
+                (consumer, producer, QueueAccess { #[cfg(verus_keep_ghost)] shared: Tracked(shared), _item: PhantomData, })",
             ),
             (
                 "refill",
-                "let ghost start = buffer@.len(); consumer.drain(|item| vec_push_reserved(buffer, item), limit as u64); Ghost(buffer@.skip(start as int))",
+                "consumer.drain(|item| vec_push_reserved(buffer, item), limit as u64); (Ghost::assume_new(), Tracked::assume_new())",
             ),
             (
                 "poll",
-                "let item = consumer.poll(); (item, Ghost((consumer_id(*consumer), item)))",
+                "let item = consumer.poll(); (item, Ghost::assume_new(), Tracked::assume_new())",
             ),
             (
                 "clear_single",
-                "let ghost id = consumer_id(*consumer); consumer.clear(); Ghost(id)",
+                "consumer.clear(); Ghost::assume_new()",
+            ),
+            (
+                "clear_shared_batch",
+                "let (cleared, observed) = clear_shared(consumer); (cleared, observed, Ghost::assume_new())",
             ),
             (
                 "clear_shared",
@@ -535,23 +542,37 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
             ("upgrade", "weak.0.upgrade()"),
             (
                 "offer",
-                "let ghost original = item; let result = producer.offer(item); (result, Ghost((*producer, original, result)))",
+                "let result = producer.offer(item); (result, Ghost::assume_new(), Tracked::assume_new())",
             ),
         ],
         "return_drop/native.rs" => &[
             (
                 "catch_reset",
-                "catch_unwind(AssertUnwindSafe(|| (reset.0)(value))).map_err(PanicPayload)",
+                "let ghost input = *value;
+                let result = catch_unwind(AssertUnwindSafe(|| (reset.0)(value))).map_err(PanicPayload);
+                let ghost failure = match result { Err(payload) => Some(payload), Ok(()) => None };
+                let ghost observed = ResetCall { callback: *reset, input, output: *value, failure };
+                (result, Ghost(observed))",
             ),
             ("unwinding", "panicking()"),
         ],
         "return_drop.rs" => &[
-            ("recycle_outcome", "finish_return(result, false)"),
+            ("recycle_outcome", "finish_return(result, false).0"),
             (
                 "finish_return",
-                "match result { Ok(()) => true, Err(rejected) => {
-                if automatic || unwinding() { drop_quietly(rejected); } else { drop_value(rejected); } false
-            } }",
+                "match result {
+                    Ok(()) => (true, Ghost(ReturnDisposition::Accepted)),
+                    Err(rejected) => {
+                        if automatic || unwinding() {
+                            let Ghost(dropped) = drop_and_record(rejected);
+                            (false, Ghost(ReturnDisposition::DiscardedQuietly(dropped)))
+                        } else {
+                            let ghost item = rejected;
+                            drop_value(rejected);
+                            (false, Ghost(ReturnDisposition::Discarded(item)))
+                        }
+                    }
+                }",
             ),
         ],
         "recycler.rs" => &[("close", "if let Some(live) = replace(&mut self.live, None) {
@@ -568,12 +589,52 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
                 let owner = unique_item_body(tokens, header).unwrap_or(&[]);
                 problems.extend(required_effects(owner, &[("close", body)], header));
             }
+            let boxed_entries = [
+                ("take_with_reset",
+                 "let item = { self.take() };
+                  let result = match item {
+                      Some(boxed) => {
+                          let recycler = self.recycler();
+                          let guard = { Pooled::with_occurrence(boxed, recycler, reset) };
+                          Some(guard)
+                      }
+                      None => None,
+                  };
+                  result"),
+                ("get_or_create_with_reset",
+                 "let item = { self.take() };
+                  let boxed = match item { Some(boxed) => boxed, None => Box::new(init()), };
+                  let recycler = self.recycler();
+                  let guard = { Pooled::with_occurrence(boxed, recycler, reset) };
+                  guard"),
+            ];
+            for header in [
+                "#[verus_verify] impl<T> SinglePool<Box<T>> {",
+                "#[verus_verify] impl<T> SharedPool<Box<T>> {",
+            ] {
+                let pool = unique_item_body(tokens, header).unwrap_or(&[]);
+                problems.extend(required_effects(pool, &boxed_entries, header));
+            }
             return problems;
         }
         "pooled.rs" => &[
             (
+                "with_occurrence",
+                "verus_exec_expr!(Self { value: Some(CheckedBox { boxed: value, owned: Tracked(owned), }), recycler, reset, })",
+            ),
+            (
+                "take_box",
+                "self.value.take().expect(\"Pooled holds a value until consumed or dropped\")",
+            ),
+            (
+                "into_box",
+                "let checked = self.take_box(); checked.boxed",
+            ),
+            (
                 "return_on_drop",
-                "if let Some(boxed) = self.value.take() { self.return_box(boxed, true); }",
+                "if let Some(boxed) = self.value.take() {
+                    let _returned = { self.return_box(boxed, true) }; ()
+                } else { () }",
             ),
             (
                 "recycle",
@@ -581,16 +642,18 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
             ),
             (
                 "return_box",
-                "match catch_reset(&mut *boxed, &self.reset) {
+                "let mut boxed = checked.boxed;
+                let (result, _reset) = catch_reset(&mut *boxed, &self.reset);
+                match result {
                 Ok(()) => {
-                    let offer = { self.recycler.try_recycle(boxed) };
-                    let returned = finish_return(offer, automatic);
+                    let offer = { self.recycler.try_recycle_owned(boxed) };
+                    let (returned, _disposal) = finish_return(offer, automatic);
                     returned
                 }
                 Err(panic) => {
-                    drop_quietly(boxed);
+                    let _dirty_box = drop_and_record(boxed);
                     if unwinding() {
-                        drop_quietly(panic);
+                        let _forgotten = discard_panic_and_record(panic);
                         false
                     } else { resume(panic) }
                 }
@@ -678,12 +741,28 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
     let methods: &[(&str, &str)] = match file {
         "cleanup.rs" => &[
             (
-                "drop_quietly",
-                "if let Err(payload) = catch_drop(value) { discard_panic(payload); }",
+                "drop_and_record",
+                "let ghost original = value;
+                match catch_drop(value) {
+                    Ok(()) => Ghost(QuietDrop { value: original, caught: None, forgotten: None }),
+                    Err(payload) => {
+                        let ghost caught = payload;
+                        let Ghost(forgotten) = discard_panic_and_record(payload);
+                        Ghost(QuietDrop { value: original, caught: Some(caught), forgotten })
+                    }
+                }",
             ),
             (
                 "discard_panic",
-                "if let Err(secondary) = catch_drop(payload) { forget_secondary(secondary); }",
+                "let _forgotten = discard_panic_and_record(payload);",
+            ),
+            (
+                "discard_panic_and_record",
+                "if let Err(secondary) = catch_drop(payload) {
+                    let ghost forgotten = secondary;
+                    forget_secondary(secondary);
+                    Ghost(Some(forgotten))
+                } else { Ghost(None) }",
             ),
             (
                 "discard_vec",

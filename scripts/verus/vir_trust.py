@@ -59,7 +59,7 @@ POOL_ENUM_MOVES = {
         "_VERUS_VERIFIED_get_or_create_with_reset": ("option_box",),
     },
     "euhedral_data_structures::pool::pooled": {
-        "_VERUS_VERIFIED_return_on_drop": ("option_box",),
+        "_VERUS_VERIFIED_return_on_drop": ("option_checked_box",),
         "_VERUS_VERIFIED_return_box": ("result_panic",),
     },
     "euhedral_data_structures::pool::recycler": {
@@ -69,8 +69,8 @@ POOL_ENUM_MOVES = {
         "finish_return": ("result_value",),
     },
     "euhedral_data_structures::cleanup": {
-        "drop_quietly": ("result_panic",),
-        "discard_panic": ("result_panic",),
+        "drop_and_record": ("result_panic",),
+        "discard_panic_and_record": ("result_panic",),
         "clear_remaining": ("result_panic",),
         "discard_remaining": ("result_panic",),
     },
@@ -91,6 +91,10 @@ POOL_PANIC_PAYLOAD = [
 POOL_ENUM_PAYLOAD = {
     "option_value": ('"Some"', POOL_PARAM),
     "option_box": ('"Some"', POOL_BOX),
+    "option_checked_box": ('"Some"', [
+        "Typ", "Datatype",
+        ["Dt", "Path", "euhedral_data_structures::t%pool::t%pooled::t%CheckedBox"], [POOL_PARAM], [],
+    ]),
     "option_owner": ('"Some"', [
         "Typ", "Datatype",
         ["Dt", "Path", "euhedral_data_structures::t%pool::t%recycler::t%LiveReturnOwner"], [POOL_PARAM], [],
@@ -225,11 +229,11 @@ def is_resolved_enum_temporary(expr, pool_moves=()):
         case ["@@", _, [">", "ReadPlace", ["@@", _, ["Place", "Field", field_op, ["@@", _, base, base_type]],
                                           payload_type], payload_kind], read_type]:
             old_form = (
-                "option_owner" not in pool_moves and variant != '"Err"' and temporary and isinstance(payload_type, list)
+                not {"option_owner", "option_checked_box"}.intersection(pool_moves) and variant != '"Err"' and temporary and isinstance(payload_type, list)
                 and len(payload_type) == 3 and payload_type[:2] == ["Typ", "MutRef"]
             )
             allowed_type = old_form or any(
-                POOL_ENUM_PAYLOAD.get(move) == (variant, payload_type) and (move != "option_owner" or temporary)
+                POOL_ENUM_PAYLOAD.get(move) == (variant, payload_type) and (move not in ("option_owner", "option_checked_box") or temporary)
                 for move in pool_moves
             )
             return (

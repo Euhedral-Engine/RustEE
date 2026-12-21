@@ -7,11 +7,14 @@ use vstd::resource::ghost_var::GhostVar;
 
 use crate::queues::{Multi, Producer};
 
+use super::queue_boundary::{OwnsOccurrence, QueueAccess};
 use super::return_gate::{self, ReturnGate};
 use native::{WeakReturn, clone_weak, downgrade, offer, upgrade};
 
 #[cfg(verus_keep_ghost)]
 use super::queue_boundary::{producer_id, queue_capacity};
+#[cfg(verus_keep_ghost)]
+use crate::queues::ownership::QueueAuthority;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(verus_keep_ghost)]
@@ -30,11 +33,19 @@ verus! {
 struct ReturnQueue<T> {
     producer: Producer<T, Multi>,
     gate: ReturnGate,
+    access: QueueAccess<T>,
 }
 
 impl<T> ReturnQueue<T> {
     closed spec fn snapshot(&self) -> Self {
         *self
+    }
+
+    #[verifier::type_invariant]
+    closed spec fn bound(&self) -> bool {
+        &&& self.access.id() == producer_id(self.producer)
+        &&& self.access.capacity() == queue_capacity(producer_id(self.producer))
+        &&& self.access.namespace() == self.gate.namespace()
     }
 }
 
@@ -69,6 +80,23 @@ pub ghost enum RecycleAttempt<T> {
     Offered { open_gate: CellId, observed: OfferObservation<T> },
 }
 
+#[allow(dead_code, reason = "return custody is used only by proofs")]
+#[verifier::reject_recursive_types(T)]
+pub tracked struct ReturnReceipt<T> {
+    pub ghost attempt: RecycleAttempt<T>,
+    pub rejected: Option<OwnsOccurrence<T>>,
+}
+
+impl<T> ReturnReceipt<T> {
+    pub open spec fn preserves(self, original: OwnsOccurrence<T>, result: Result<(), T>) -> bool {
+        &&& result.is_ok() == self.rejected.is_none()
+        &&& result matches Err(refused) ==> self.rejected == Some(original)
+            && refused == original.occurrence().value
+        &&& self.attempt matches RecycleAttempt::Offered { observed, .. }
+            ==> observed.original == original.occurrence()
+    }
+}
+
 impl<T> ReturnOwner<T> {
     pub(super) closed spec fn producer(&self) -> Producer<T, Multi> {
         self.queue_model@.producer
@@ -80,6 +108,10 @@ impl<T> ReturnOwner<T> {
 
     pub closed spec fn namespace(&self) -> int {
         self.queue_model@.gate.namespace()
+    }
+
+    pub(super) closed spec fn authority(&self) -> QueueAuthority {
+        self.queue_model@.access.authority()
     }
 
     pub closed spec fn is_closed(&self) -> bool {
@@ -139,15 +171,25 @@ impl<T> Clone for PoolRecycler<T> {
 
 #[verus_spec(owner =>
     with Ghost(namespace): Ghost<int>
-    ensures owner.namespace() == namespace, !owner.is_closed(), owner.producer() == producer,
+    requires access.id() == producer_id(producer), access.capacity() == queue_capacity(access.id()), access.namespace() == namespace,
+    ensures
+        owner.namespace() == namespace, !owner.is_closed(), owner.producer() == producer,
+        owner.authority() == access.authority(),
 )]
-pub(super) fn create_owner<T>(producer: Producer<T, Multi>) -> ReturnOwner<T> {
+pub(super) fn create_owner<T>(
+    producer: Producer<T, Multi>,
+    access: QueueAccess<T>,
+) -> ReturnOwner<T> {
     proof_decl! { let tracked right; }
     let gate = {
         proof_with! { Ghost(namespace) => Tracked(right) }
         return_gate::create()
     };
-    let queue = Arc::new(ReturnQueue { producer, gate });
+    let queue = Arc::new(ReturnQueue {
+        producer,
+        gate,
+        access,
+    });
     verus_exec_expr! {{
         let ghost queue_model = queue.snapshot();
         ReturnOwner { live: Some(LiveReturnOwner { queue, right: Tracked(right) }), queue_model: Ghost(queue_model) }
@@ -191,14 +233,19 @@ impl<T> ReturnOwner<T> {
         with -> observed: Ghost<OfferObservation<T>>
         requires !self.is_closed(),
         ensures
-            observed@ == (self.producer(), item, result),
+            observed@.producer == self.producer(), observed@.original.value == item, observed@.result == result,
             result matches Err(rejected) ==> rejected == item,
-        opens_invariants none
-        no_unwind
+        opens_invariants [self.namespace()]
     )]
     #[inline]
     pub(super) fn offer(&self, item: T) -> Result<(), T> {
-        let (result, _observed) = offer(&self.live_queue().producer, item);
+        let queue = self.live_queue();
+        proof_decl! {
+            use_type_invariant(&**queue);
+            let tracked owned = OwnsOccurrence::new(item);
+        }
+        let (result, _observed, _) =
+            verus_exec_expr!(offer(&queue.producer, item, &queue.access, Tracked(owned)));
         proof_with! { |= _observed }
         result
     }
@@ -251,23 +298,63 @@ impl<T> PoolRecycler<T> {
                 RecycleAttempt::NoProducer => result == Err(item) && final(view)@ == old(view)@,
                 RecycleAttempt::OwnerClosed { closed_gate } => closed_gate == self.gate_location() && result == Err(item),
                 RecycleAttempt::Offered { open_gate, observed } => open_gate == self.gate_location()
-                    && observed == (self.return_producer(), item, result) && closed is None,
+                    && observed.producer == self.return_producer() && observed.original.value == item
+                    && observed.result == result && closed is None,
             },
     )]
     #[inline]
     pub fn try_recycle(&self, item: T) -> Result<(), T> {
+        proof_decl! {
+            let tracked owned = OwnsOccurrence::new(item);
+            let tracked receipt;
+        }
+        let result = {
+            proof_with! { Tracked(view), Tracked(closed), Tracked(owned) => Tracked(receipt) }
+            self.try_recycle_owned(item)
+        };
+        proof_decl! { let ghost attempt = receipt.attempt; }
+        proof_with! { |= Ghost(attempt) }
+        result
+    }
+
+    #[verus_spec(result =>
+        with Tracked(view): Tracked<&mut ViewSeen>,
+             Tracked(closed): Tracked<Option<&GhostVar<bool>>>,
+             Tracked(owned): Tracked<OwnsOccurrence<T>>
+             -> receipt: Tracked<ReturnReceipt<T>>
+        requires
+            owned.occurrence().value == item,
+            closed is Some ==> closed.unwrap().id() == self.gate_id() && closed.unwrap()@,
+        ensures
+            receipt@.preserves(owned, result),
+            closed is Some ==> result == Err(item),
+            match receipt@.attempt {
+                RecycleAttempt::NoProducer => result == Err(item) && final(view)@ == old(view)@,
+                RecycleAttempt::OwnerClosed { closed_gate } => closed_gate == self.gate_location() && result == Err(item),
+                RecycleAttempt::Offered { open_gate, observed } => open_gate == self.gate_location()
+                    && observed.producer == self.return_producer()
+                    && observed.result == result && closed is None,
+            },
+    )]
+    #[inline]
+    pub(super) fn try_recycle_owned(&self, item: T) -> Result<(), T> {
         match upgrade(&self.producer) {
             Some(producer) => {
-                proof_decl! { let ghost receipt; }
+                proof_decl! { let tracked receipt; }
                 let result = {
-                    proof_with! { Tracked(&mut *view), Tracked(closed) => Ghost(receipt) }
+                    proof_with! { Tracked(&mut *view), Tracked(closed), Tracked(owned) => Tracked(receipt) }
                     self.try_recycle_with_producer(producer, item)
                 };
-                proof_with! { |= Ghost(receipt) }
+                proof_with! { |= Tracked(receipt) }
                 result
             }
             None => {
-                proof_with! { |= Ghost(RecycleAttempt::NoProducer) }
+                proof_decl! {
+                    let tracked receipt = ReturnReceipt {
+                        attempt: RecycleAttempt::NoProducer, rejected: Some(owned),
+                    };
+                }
+                proof_with! { |= Tracked(receipt) }
                 Err(item)
             }
         }
@@ -275,19 +362,22 @@ impl<T> PoolRecycler<T> {
 
     #[verus_spec(result =>
         with Tracked(view): Tracked<&mut ViewSeen>,
-             Tracked(closed): Tracked<Option<&GhostVar<bool>>>
-             -> receipt: Ghost<RecycleAttempt<T>>
+             Tracked(closed): Tracked<Option<&GhostVar<bool>>>,
+             Tracked(owned): Tracked<OwnsOccurrence<T>>
+             -> receipt: Tracked<ReturnReceipt<T>>
         requires
             *producer == weak_target(self.producer),
+            owned.occurrence().value == item,
             closed is Some ==> closed.unwrap().id() == self.gate_id() && closed.unwrap()@,
         ensures
-            result matches Err(rejected) ==> rejected == item,
+            receipt@.preserves(owned, result),
             closed is Some ==> result == Err(item),
-            match receipt@ {
+            match receipt@.attempt {
                 RecycleAttempt::NoProducer => false,
                 RecycleAttempt::OwnerClosed { closed_gate } => closed_gate == self.gate_location() && result == Err(item),
                 RecycleAttempt::Offered { open_gate, observed } => open_gate == self.gate_location()
-                    && observed == (self.return_producer(), item, result) && closed is None,
+                    && observed.producer == self.return_producer()
+                    && observed.result == result && closed is None,
             },
     )]
     #[inline]
@@ -298,13 +388,29 @@ impl<T> PoolRecycler<T> {
             producer.gate.accepts_return()
         };
         if accepted {
-            let (result, _offered) = offer(&producer.producer, item);
-            proof_decl! { let ghost receipt = RecycleAttempt::Offered { open_gate: admission.1, observed: _offered@ }; }
-            proof_with! { |= Ghost(receipt) }
+            proof_decl! { use_type_invariant(&*producer); }
+            let (result, _offered, _remaining) = verus_exec_expr!(offer(
+                &producer.producer,
+                item,
+                &producer.access,
+                Tracked(owned)
+            ));
+            proof_decl! {
+                let tracked receipt = ReturnReceipt {
+                    attempt: RecycleAttempt::Offered { open_gate: admission.1, observed: _offered@ },
+                    rejected: _remaining.get(),
+                };
+            }
+            proof_with! { |= Tracked(receipt) }
             result
         } else {
-            proof_decl! { let ghost receipt = RecycleAttempt::OwnerClosed { closed_gate: admission.1 }; }
-            proof_with! { |= Ghost(receipt) }
+            proof_decl! {
+                let tracked receipt = ReturnReceipt {
+                    attempt: RecycleAttempt::OwnerClosed { closed_gate: admission.1 },
+                    rejected: Some(owned),
+                };
+            }
+            proof_with! { |= Tracked(receipt) }
             Err(item)
         }
     }

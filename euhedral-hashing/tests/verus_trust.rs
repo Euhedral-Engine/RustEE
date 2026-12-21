@@ -637,13 +637,20 @@ fn an_object_pool_owner_closes_its_gate_once_on_drop() {
 #[test]
 fn object_pool_return_audit_requires_the_automatic_cleanup_policy() {
     let path = "euhedral-data-structures/src/pool/return_drop.rs";
-    let cleanup = "fn recycle_outcome(result: Result<(), T>) -> bool { finish_return(result, false) }
+    let cleanup =
+        "fn recycle_outcome(result: Result<(), T>) -> bool { finish_return(result, false).0 }
     fn finish_return(result: Result<(), T>, automatic: bool) -> bool {
         match result {
-            Ok(()) => true,
+            Ok(()) => (true, Ghost(ReturnDisposition::Accepted)),
             Err(rejected) => {
-                if automatic || unwinding() { drop_quietly(rejected); } else { drop_value(rejected); }
-                false
+                if automatic || unwinding() {
+                    let Ghost(dropped) = drop_and_record(rejected);
+                    (false, Ghost(ReturnDisposition::DiscardedQuietly(dropped)))
+                } else {
+                    let ghost item = rejected;
+                    drop_value(rejected);
+                    (false, Ghost(ReturnDisposition::Discarded(item)))
+                }
             }
         }
     }";
@@ -655,7 +662,7 @@ fn object_pool_return_audit_requires_the_automatic_cleanup_policy() {
             "finish_return(result, false)",
             "finish_return(result, true)",
         ),
-        cleanup.replace("drop_quietly(rejected);", "drop_value(rejected);"),
+        cleanup.replace("drop_and_record(rejected);", "drop_value(rejected);"),
     ] {
         assert_eq!(check(&changed).len(), 1);
     }

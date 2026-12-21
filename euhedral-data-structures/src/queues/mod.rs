@@ -8,6 +8,8 @@ pub mod queue;
 pub mod queue_utils;
 #[cfg(verus_keep_ghost)]
 mod verus;
+#[cfg(verus_keep_ghost)]
+pub(crate) use verus::ownership;
 
 pub use chunk::{CompactPointer, PointerSlot, SlotStorage, TaggedSlot};
 pub use partitioned::{

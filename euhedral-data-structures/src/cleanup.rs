@@ -14,12 +14,28 @@ mod native;
 
 verus! {
 
+#[allow(dead_code, reason = "disposal receipts are used only by proofs")]
+pub ghost struct QuietDrop<T> {
+    pub value: T,
+    pub caught: Option<PanicPayload>,
+    pub forgotten: Option<PanicPayload>,
+}
+
 #[cold]
-pub(crate) fn drop_quietly<T>(value: T)
+pub(crate) fn drop_and_record<T>(value: T) -> (receipt: Ghost<QuietDrop<T>>)
+    ensures
+        receipt@.value == value,
+        receipt@.caught.is_none() ==> receipt@.forgotten.is_none(),
     no_unwind
 {
-    if let Err(payload) = catch_drop(value) {
-        discard_panic(payload);
+    let ghost original = value;
+    match catch_drop(value) {
+        Ok(()) => Ghost(QuietDrop { value: original, caught: None, forgotten: None }),
+        Err(payload) => {
+            let ghost caught = payload;
+            let Ghost(forgotten) = discard_panic_and_record(payload);
+            Ghost(QuietDrop { value: original, caught: Some(caught), forgotten })
+        }
     }
 }
 
@@ -27,8 +43,19 @@ pub(crate) fn drop_quietly<T>(value: T)
 pub(crate) fn discard_panic(payload: PanicPayload)
     no_unwind
 {
+    let _forgotten = discard_panic_and_record(payload);
+}
+
+#[cold]
+pub(crate) fn discard_panic_and_record(payload: PanicPayload) -> Ghost<Option<PanicPayload>>
+    no_unwind
+{
     if let Err(secondary) = catch_drop(payload) {
+        let ghost forgotten = secondary;
         forget_secondary(secondary);
+        Ghost(Some(forgotten))
+    } else {
+        Ghost(None)
     }
 }
 
