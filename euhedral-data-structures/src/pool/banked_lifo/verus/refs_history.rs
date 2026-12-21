@@ -2,6 +2,7 @@
 //! History regions for private reference counts that can be reused.
 
 use super::super::references::ReferenceCount;
+use super::super::references::pin_limit;
 use super::metadata::MetadataKey;
 use super::refs_model::ReferenceUnits;
 use core::sync::atomic::Ordering;
@@ -161,7 +162,8 @@ impl PinUpdate {
     }
 }
 
-pub tracked struct RawRecordPin {
+pub tracked struct RawRecordPin<'a> {
+    pub tracked count: &'a ReferenceCount,
     pub ghost key: MetadataKey,
     pub ghost initial: PinLoad,
     pub ghost terminal: PinUpdate,
@@ -169,15 +171,18 @@ pub tracked struct RawRecordPin {
     pub tracked units: Option<ReferenceUnits>,
 }
 
-impl RawRecordPin {
+impl<'a> RawRecordPin<'a> {
     pub(in crate::pool::banked_lifo) open spec fn witnessed(
         self, count: &ReferenceCount, invoked: ThreadView, returned: ThreadView,
     ) -> bool {
         let step = self.terminal;
         let first = self.initial;
         let observed = self.read.count();
-        &&& self.key == count.key() && first.point.loc() == count.loc()
+        let limit = pin_limit(count.slot_catalog().1);
+        &&& count.wf()
+        &&& self.count == count && self.key == count.key() && first.point.loc() == count.loc()
         &&& first.event.order == Ordering::Relaxed
+        &&& first.count <= limit && observed <= limit
         &&& load_relaxed(first.point, invoked, first.returned, first.count, first.event.timestamp,
             first.event.message_view)
         &&& step.entered.contains(first.returned) && step.returned == returned
@@ -185,8 +190,10 @@ impl RawRecordPin {
         &&& first.event.timestamp <= step.event.load_timestamp
         &&& if self.units.is_some() {
             &&& 0 < observed < u64::MAX
+            &&& observed as nat + 1 <= limit
             &&& self.units.unwrap().acquired(count, returned, 1)
             &&& self.units.unwrap().point == step.after
+            &&& (RefRegion { first: self.units.unwrap().birth, last: step.event.load_timestamp }).covers(step.before.hist())
             &&& self.read.point == step.before && self.read.at() == step.event.load_timestamp
             &&& self.read.message() == step.event.load_message_view
             &&& step.before.loc() == count.loc() && step.after.loc() == count.loc()

@@ -1203,12 +1203,14 @@ const TAGGED_RETRIES: &[&str] = &[
     "push_tagged",
 ];
 
+const RECORD_PIN: &str = "euhedral-data-structures/src/pool/banked_lifo/pin.rs";
 const METADATA_BITMAP: &str = "euhedral-data-structures/src/pool/banked_lifo/free_ids.rs";
 
 fn allows_pool_retry_attribute(path: &str, tokens: &[Token], start: usize) -> bool {
     let owner = match path {
         "euhedral-data-structures/src/pool/banked_lifo/banks.rs" => "FastHead",
         METADATA_BITMAP => "FreeIds",
+        RECORD_PIN => "BankedLifo",
         _ => return false,
     };
     let prefix = [
@@ -1239,6 +1241,9 @@ fn allows_pool_retry_attribute(path: &str, tokens: &[Token], start: usize) -> bo
         .collect();
     if path == METADATA_BITMAP {
         return declaration.starts_with(&["fn", "claim_word"]);
+    }
+    if path == RECORD_PIN {
+        return declaration == ["pub", "(", "super", ")", "fn", "try_pin_record"];
     }
     declaration.starts_with(&["fn", "current_tagged"])
         || matches!(declaration.as_slice(),
@@ -1309,6 +1314,7 @@ fn allows_pool_loop_invariant(path: &str, tokens: &[Token], start: usize) -> boo
             &["allocate"]
         }
         METADATA_BITMAP if suffix.starts_with(&[")", ")", "]", "loop", "{"]) => &["claim_word"],
+        RECORD_PIN if suffix.starts_with(&[")", ")", "]", "loop", "{"]) => &["try_pin_record"],
         METADATA_BITMAP
             if suffix.starts_with(&[")", ")", "]", "while", "index", "<", "length"]) =>
         {

@@ -47,6 +47,7 @@ proven = [
     "src/pool/banked_lifo/free_ids/word.rs",
     "src/pool/banked_lifo/gate.rs",
     "src/pool/banked_lifo/link.rs",
+    "src/pool/banked_lifo/pin.rs",
     "src/pool/banked_lifo/record.rs",
     "src/pool/banked_lifo/record_allocate.rs",
     "src/pool/banked_lifo/references.rs",
