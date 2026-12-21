@@ -394,7 +394,7 @@ impl<T> SinglePool<T> {
         with Tracked(view): Tracked<&mut ViewSeen> -> witness: Tracked<GhostVar<bool>>
         requires self.valid(),
         ensures witness@.id() == self.gate_id(), witness@@,
-        opens_invariants [self.namespace()]
+        opens_invariants any
     )]
     #[allow(
         clippy::unused_unit,
@@ -599,6 +599,7 @@ impl<T> SinglePool<T> {
             final(self).queue_credential() == old(self).queue_credential(),
             final(self).namespace() == old(self).namespace(),
             final(self).batch_bound() == old(self).batch_bound(),
+        opens_invariants any
     )]
     #[allow(
         clippy::unused_unit,
@@ -706,7 +707,7 @@ impl<T> SharedPool<T> {
     #[verus_spec(_ =>
         with Tracked(view): Tracked<&mut ViewSeen> -> witness: Tracked<GhostVar<bool>>
         ensures witness@.id() == self.gate_id(), witness@@,
-        opens_invariants [self.namespace()]
+        opens_invariants any
     )]
     #[allow(
         clippy::unused_unit,
@@ -824,6 +825,7 @@ impl<T> SharedPool<T> {
             observed@.1.is_some() == cleared,
             observed@.1 matches Some(batch) ==> batch.ledger == self.ledger_id()
                 && batch.observes(self.queue_id(), self.queue_bound(), batch.steps.len() + 1),
+        opens_invariants any
     )]
     pub fn clear(&self) -> bool {
         proof_decl! { use_type_invariant(self); }

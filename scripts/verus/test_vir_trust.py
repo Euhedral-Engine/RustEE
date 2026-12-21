@@ -70,26 +70,36 @@ class VirTrust(unittest.TestCase):
     def test_pool_moves_accept_only_the_inferred_enum_read_of_the_same_payload(self):
         cases = (
             ("option::t%Option", "Some", '"item"', '(Typ TypParam "T")',
-             "euhedral_data_structures::pool::object", "_VERUS_VERIFIED_get_or_create"),
+             "euhedral_data_structures::pool::object", "impl&%7::_VERUS_VERIFIED_get_or_create"),
             ("option::t%Option", "Some", '"tmp"',
              '(Typ Datatype (Dt Path euhedral_data_structures::t%pool::t%recycler::t%LiveReturnOwner) ((Typ TypParam "T")) ())',
-             "euhedral_data_structures::pool::recycler", "_VERUS_VERIFIED_close"),
+             "euhedral_data_structures::pool::recycler", "impl&%0::_VERUS_VERIFIED_close"),
             ("option::t%Option", "Some", '"tmp"',
              '(Typ Datatype (Dt Path euhedral_data_structures::t%pool::t%pooled::t%CheckedBox) ((Typ TypParam "T")) ())',
-             "euhedral_data_structures::pool::pooled", "_VERUS_VERIFIED_return_on_drop"),
+             "euhedral_data_structures::pool::pooled", "impl&%3::_VERUS_VERIFIED_return_on_drop"),
             ("result::t%Result", "Err", '"result"', '(Typ TypParam "T")',
              "euhedral_data_structures::pool::return_drop", "finish_return"),
             ("result::t%Result", "Err", '"result"',
              "(Typ Datatype (Dt Path euhedral_data_structures::t%cleanup::t%native::t%PanicPayload) () ())",
              "euhedral_data_structures::cleanup", "clear_remaining"),
-            ("result::t%Result", "Err", '"result"',
+            ("result::t%Result", "Err", '"tmp"',
              "(Typ Datatype (Dt Path euhedral_data_structures::t%cleanup::t%native::t%PanicPayload) () ())",
-             "euhedral_data_structures::queues::plain_queue", "clear_items"),
+             "euhedral_data_structures::queues::plain_queue", "impl&%1::clear_items"),
+            ("option::t%Option", "Some", '"tmp"', '(Typ TypParam "T")',
+             "euhedral_data_structures::pool::object", "impl&%7::_VERUS_VERIFIED_take"),
+            ("result::t%Result", "Err", '"tmp"',
+             "(Typ Datatype (Dt Path euhedral_data_structures::t%cleanup::t%native::t%PanicPayload) () ())",
+             "euhedral_data_structures::cleanup", "drop_and_record"),
         )
         read = "(UnfinalizedReadKind :preliminary_kind (ReadKind Spec) :id 18446744073709551615)"
         for kind, variant, local, payload, module, method in cases:
             datatype = f"(Dt Path core::t%{kind})"
-            args = payload if variant == "Some" else f"(Typ Datatype (Dt Tuple 0) () ()) {payload}"
+            if variant == "Some":
+                args = payload
+            elif variant == "Ok":
+                args = f"{payload} (Typ Int (IntRange U 64))"
+            else:
+                args = f"(Typ Datatype (Dt Tuple 0) () ()) {payload}"
             enum_type = f"(Typ Datatype {datatype} ({args}) ())"
             origin = "ResInfTemp" if local == '"tmp"' else "RustcId"
             place = f'(@@ "span" (Place Local (VarIdent {local} (VarIdentDisambiguate {origin} 12))) {enum_type})'
@@ -110,9 +120,21 @@ class VirTrust(unittest.TestCase):
             self.assertEqual(uses(assumption), {})
             self.assertEqual(uses(assumption, owner=MODULE), {"assume": 1})
             self.assertEqual(uses(assumption, name="unreviewed"), {"assume": 1})
+            self.assertEqual(uses(assumption, name=f"impl&%99::{method.rsplit('::', 1)[-1]}"), {"assume": 1})
+            other_local, other_origin = (
+                ('"item"' if variant == "Some" else '"result"', "RustcId")
+                if origin == "ResInfTemp" else ('"tmp"', "ResInfTemp")
+            )
+            swapped = assumption.replace(f"{local} (VarIdentDisambiguate {origin}",
+                                         f"{other_local} (VarIdentDisambiguate {other_origin}")
+            self.assertEqual(uses(swapped), {"assume": 1})
             if variant == "Err":
                 wrong_ok = assumption.replace("(Typ Datatype (Dt Tuple 0) () ())", "(Typ Int (IntRange USize))")
                 self.assertEqual(uses(wrong_ok), {"assume": 1})
+            elif variant == "Ok":
+                wrong_err = assumption.replace("(Typ Int (IntRange U 64))", "(Typ Int (IntRange U 32))")
+                self.assertEqual(uses(wrong_err), {"assume": 1})
+                self.assertEqual(uses(assumption.replace(local, '"other"')), {"assume": 1})
             else:
                 self.assertEqual(uses(assumption, name="_VERUS_VERIFIED_take_with_reset"), {"assume": 1})
             for forged in (

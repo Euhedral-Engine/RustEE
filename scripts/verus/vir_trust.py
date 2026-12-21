@@ -51,31 +51,36 @@ ORDERING = "core::t%sync::t%atomic::t%Ordering"
 TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|[()]|[^\s()"]+')
 STUB = "_VERUS_VERIFIED_"
 INFERRED_SPEC_READ = ["UnfinalizedReadKind", ":preliminary_kind", ["ReadKind", "Spec"], ":id", "18446744073709551615"]
+# Each row pins the method's VIR impl and the origin of its enum scrutinee.
+# None is a verifier-created temporary. A string is a named Rust local.
 POOL_ENUM_MOVES = {
     "euhedral_data_structures::pool::object": {
-        "_VERUS_VERIFIED_take": ("option_value",),
-        "_VERUS_VERIFIED_get_or_create": ("option_value",),
-        "_VERUS_VERIFIED_take_with_reset": ("option_box",),
-        "_VERUS_VERIFIED_get_or_create_with_reset": ("option_box",),
+        "impl&%7::_VERUS_VERIFIED_take": (("option_value", None),),
+        "impl&%7::_VERUS_VERIFIED_get_or_create": (("option_value", "item"),),
+        "impl&%8::_VERUS_VERIFIED_get_or_create": (("option_value", "item"),),
+        "impl&%9::_VERUS_VERIFIED_take_with_reset": (("option_box", "item"),),
+        "impl&%9::_VERUS_VERIFIED_get_or_create_with_reset": (("option_box", "item"),),
+        "impl&%10::_VERUS_VERIFIED_take_with_reset": (("option_box", "item"),),
+        "impl&%10::_VERUS_VERIFIED_get_or_create_with_reset": (("option_box", "item"),),
     },
     "euhedral_data_structures::pool::pooled": {
-        "_VERUS_VERIFIED_return_on_drop": ("option_checked_box",),
-        "_VERUS_VERIFIED_return_box": ("result_panic",),
+        "impl&%3::_VERUS_VERIFIED_return_on_drop": (("option_checked_box", None),),
+        "impl&%3::_VERUS_VERIFIED_return_box": (("result_panic", "result"),),
     },
     "euhedral_data_structures::pool::recycler": {
-        "_VERUS_VERIFIED_close": ("option_owner",),
+        "impl&%0::_VERUS_VERIFIED_close": (("option_owner", None),),
     },
     "euhedral_data_structures::pool::return_drop": {
-        "finish_return": ("result_value",),
+        "finish_return": (("result_value", "result"),),
     },
     "euhedral_data_structures::cleanup": {
-        "drop_and_record": ("result_panic",),
-        "discard_panic_and_record": ("result_panic",),
-        "clear_remaining": ("result_panic",),
-        "discard_remaining": ("result_panic",),
+        "drop_and_record": (("result_panic", None),),
+        "discard_panic_and_record": (("result_panic", None),),
+        "clear_remaining": (("result_panic", "result"),),
+        "discard_remaining": (("result_panic", "result"),),
     },
     "euhedral_data_structures::queues::plain_queue": {
-        "clear_items": ("result_panic",),
+        "impl&%1::clear_items": (("result_panic", None),),
     },
 }
 POOL_PARAM = ["Typ", "TypParam", '"T"']
@@ -193,6 +198,7 @@ def is_resolved_enum_temporary(expr, pool_moves=()):
             pass
         case _:
             return False
+    move_kinds = {move for move, _ in pool_moves}
     match datatype, variant:
         case ["Dt", "Path", "core::t%option::t%Option"], '"Some"':
             arity = 1
@@ -210,11 +216,11 @@ def is_resolved_enum_temporary(expr, pool_moves=()):
                         guard_kind], read_type]:
             match scrutinee:
                 case ["Place", "Local", ["VarIdent", '"tmp"', ["VarIdentDisambiguate", "ResInfTemp", number]]]:
-                    temporary = True
+                    local = None
                 case ["Place", "Local", ["VarIdent", name, ["VarIdentDisambiguate", "RustcId", number]]] if (
-                    pool_moves and (variant, name) in {('"Some"', '"item"'), ('"Err"', '"result"')}
+                    any(expected is not None and name == f'"{expected}"' for _, expected in pool_moves)
                 ):
-                    temporary = False
+                    local = name[1:-1]
                 case _:
                     return False
             if not isinstance(number, str) or not re.fullmatch(r"0|[1-9][0-9]{0,19}", number):
@@ -229,12 +235,13 @@ def is_resolved_enum_temporary(expr, pool_moves=()):
         case ["@@", _, [">", "ReadPlace", ["@@", _, ["Place", "Field", field_op, ["@@", _, base, base_type]],
                                           payload_type], payload_kind], read_type]:
             old_form = (
-                not {"option_owner", "option_checked_box"}.intersection(pool_moves) and variant != '"Err"' and temporary and isinstance(payload_type, list)
+                not any(POOL_ENUM_PAYLOAD[move][0] == variant for move in move_kinds)
+                and variant != '"Err"' and local is None and isinstance(payload_type, list)
                 and len(payload_type) == 3 and payload_type[:2] == ["Typ", "MutRef"]
             )
             allowed_type = old_form or any(
-                POOL_ENUM_PAYLOAD.get(move) == (variant, payload_type) and (move not in ("option_owner", "option_checked_box") or temporary)
-                for move in pool_moves
+                local == expected and POOL_ENUM_PAYLOAD[move] == (variant, payload_type)
+                for move, expected in pool_moves
             )
             return (
                 allowed_type and base == scrutinee and base_type == scrutinee_type
@@ -269,10 +276,11 @@ def uses_in_body(function, views):
     found = {}
     module = field(function, ":owning_module")
     path = fun_path(field(function, ":name"))
-    pool_moves = (
-        POOL_ENUM_MOVES.get(module_name(module), {}).get(last(path), ())
-        if isinstance(module, str) and path is not None else ()
-    )
+    pool_moves = ()
+    if isinstance(module, str) and path is not None:
+        owner = module_name(module)
+        if module_name(path).startswith(owner + "::"):
+            pool_moves = POOL_ENUM_MOVES.get(owner, {}).get(within(path, module), ())
 
     def add(pattern):
         found[pattern] = found.get(pattern, 0) + 1

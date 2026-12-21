@@ -15,4 +15,4 @@ Correctness holds for any collisions. The
 [representation boundary](../../src/collections/u32_slot_map_support.rs)
 supplies the platform allocation limit and preserves slot order when
 converting the backing vector to a boxed slice. Runtime tests exercise the
-allocation behavior, invalid constructor limits, and colliding keys.
+allocation behavior, invalid constructor limits, and hash distribution.

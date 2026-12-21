@@ -82,8 +82,10 @@ succeeds, the receipt names the consumer whose published prefix was
 discarded and whose claim was released. A busy consumer produces neither
 effect in that call. SinglePool clear also accounts for the occurrences in
 its local buffer and preserves the queue, credential, and capacity for
-later checkouts. The Phase 5 proofs must connect these observations and
-token transfers to the native slots, cursors, and claims, including the
+later checkouts. Clear and close allow arbitrary invariant effects
+because releasing buffered items or the last queue owner can run
+object destructors. The Phase 5 proofs must connect these observations
+and token transfers to the native slots, cursors, and claims, including the
 remaining ticket rollover issue.
 
 The vector capacity contracts preserve the reserved local storage. An

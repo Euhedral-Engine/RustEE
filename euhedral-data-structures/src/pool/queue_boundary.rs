@@ -186,7 +186,7 @@ pub(super) fn clear_single<T>(consumer: &mut Consumer<T, Single>, _access: &Queu
         read is Fresh ==> observed@.items().len() == 0,
         *final(consumer) == *old(consumer),
         observed@.observes(_access.id(), _access.capacity(), observed@.steps.len() + 1),
-    opens_invariants [_access.namespace()]
+    opens_invariants any
 {
     consumer.clear();
     Ghost::assume_new()
@@ -200,6 +200,7 @@ pub(super) fn clear_shared<T>(consumer: &Consumer<T, Multi>)
         observed@.attempts == seq![(*consumer, cleared)],
         cleared ==> observed@.discarded == seq![*consumer] && observed@.released == seq![*consumer],
         !cleared ==> observed@.discarded.len() == 0 && observed@.released.len() == 0,
+    opens_invariants any
 {
     let (cleared, Ghost(claims)) = consumer.clear_single_observed();
     (cleared, Ghost(SharedClear {
@@ -221,7 +222,7 @@ pub(super) fn clear_shared_batch<T>(consumer: &Consumer<T, Multi>, _access: &Que
         !cleared ==> observed@.discarded.len() == 0 && observed@.released.len() == 0,
         batch@.is_some() == cleared,
         batch@ matches Some(read) ==> read.observes(_access.id(), _access.capacity(), read.steps.len() + 1),
-    opens_invariants [_access.namespace()]
+    opens_invariants any
 {
     let (cleared, observed) = clear_shared(consumer);
     (cleared, observed, Ghost::assume_new())
