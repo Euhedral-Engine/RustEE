@@ -69,6 +69,8 @@ pub(super) open spec fn reference_state(key: Key, state: State) -> bool {
         &&& model.value().publication.unwrap().view == model.value().start_view
         &&& lease.fields().same_publication(model.value().publication.unwrap().fields)
         &&& model.value().publication.unwrap().fields.seen(model.value().start_view)
+        &&& lease.epoch_identity() == model.value().publication.unwrap().epoch
+        &&& lease.owns_epoch(model.value().start_view)
         &&& debt_covered(lease.fields().debt, model.value().units, point.hist().thread_view(phase.last))
     }
 }
@@ -125,6 +127,7 @@ impl ReferenceCount {
             lease.writer_matches(), lease.registered(), lease.binding() == held.publication.value().binding,
             lease.fields().same_publication(held.publication.value().fields),
             held.publication.value().fields.seen(held.publication.value().view),
+            lease.epoch_identity() == held.publication.value().epoch, lease.owns_epoch(view),
     {
         let tracked (_, ledger) = reference;
         let publication = held.publication.value();
@@ -132,7 +135,9 @@ impl ReferenceCount {
         assert(held.token.multiset().count(held.token.multiset().choose()) > 0);
         model.live_refs(held.token.multiset(), held.birth, ledger, &held.token);
         model.current_publication(held.birth, publication, ledger, &held.publication);
-        model.guard_record(ledger.value().lease.unwrap(), ledger)
+        let tracked lease = model.guard_record(ledger.value().lease.unwrap(), ledger);
+        lease.forward_epoch(publication.view, view);
+        lease
     }
 }
 
@@ -175,6 +180,7 @@ impl ReferenceCount {
             self.wf(), zero.ready(self, old(vs)@), count > 0,
             lease.key() == self.key(), lease.writer_matches(), lease.registered(),
             lease.fields().seen(old(vs)@), lease.fields().first_debt == lease.fields().debt.last,
+            lease.owns_epoch(old(vs)@),
         ensures
             final(vs)@.contains(old(vs)@), references@.acquired(self, final(vs)@, count),
             references@.publication_view == final(vs)@,
@@ -200,6 +206,7 @@ impl ReferenceCount {
                     zero.point.get_timestamp_loc(old, before);
                     publish_region(old, point, state.value().region, count, event.timestamp, before, event.message_view);
                     lease.fields().forward(before, event.message_view);
+                    lease.forward_epoch(before, event.message_view);
                     let tracked registry = lease.registration().clone();
                     let tracked (Tracked(token), Tracked(publication)) = self.model.borrow().publish(
                         previous, event.timestamp, count as nat, event.message_view, lease, &mut state, zero.receipt, lease,
@@ -388,6 +395,8 @@ impl ReferenceCount {
                 &&& lease.registered()
                 &&& lease.fields().seen(final(vs)@)
                 &&& lease.fields().same_publication(held.publication.value().fields)
+                &&& lease.epoch_identity() == held.publication.value().epoch
+                &&& lease.owns_epoch(final(vs)@)
             }
         }),
         opens_invariants [self.namespace()]
@@ -445,6 +454,7 @@ impl ReferenceCount {
                         assert(lease == old_lease);
                         debt.forward(event.store_message_view, vs@);
                         published_fields.forward(published_view, vs@);
+                        lease.forward_epoch(published_view, vs@);
                         assert(lease.fields().seen(vs@));
                         zero = Some((ZeroReferenceCount { receipt, point }, lease));
                     } else {

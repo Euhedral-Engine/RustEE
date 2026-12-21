@@ -35,7 +35,7 @@ mod retirement;
 pub(super) use retirement::EpochRetirement;
 
 #[cfg(verus_keep_ghost)]
-use super::trusted::epoch_refs::{EpochLease, EpochZero};
+use super::trusted::epoch_refs::{EpochLease, EpochPublication, EpochZero};
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_word::{
     EpochAccess, EpochRegion, advance_epoch_word, epoch_last, reset_epoch_word, start_epoch_word,
@@ -55,7 +55,7 @@ pub(super) type Fields = (Points, GhostVarAuth<EpochReset>);
 pub(super) type FieldInvariant = ObjectiveInvariant<FieldKey, Fields, FieldsPred>;
 
 pub(super) struct Epoch {
-    pub(super) refs: EpochCount,
+    refs: EpochCount,
     cursor: PAtomicWeakU64,
     suffix: PAtomicWeakU32,
     #[allow(dead_code, reason = "only proofs open the reset and field history invariant")]
@@ -130,6 +130,16 @@ impl Epoch {
         &&& self.permanent@.unwrap()@.live()
     }
 
+    pub(super) proof fn inline_publication(&self, view: ThreadView) -> (publication: EpochPublication)
+        requires self.wf(), self.initial_seen(view),
+        ensures
+            publication.key == self.key(), publication.key.is_epoch,
+            publication.reset.initialized(), publication.reset.live(), publication.reset.seen(view),
+            publication.view == view,
+    {
+        EpochPublication { key: self.key(), reset: self.permanent@.unwrap()@, view }
+    }
+
     pub(super) open spec fn vacant(&self, zero: EpochZero, writer: EpochWriter, view: ThreadView) -> bool {
         &&& !self.permanent()
         &&& zero.acquired(self.key().refs, view)
@@ -177,6 +187,16 @@ pub(super) closed spec fn directory(
 
 #[verus_verify]
 impl Epoch {
+    #[inline]
+    #[verus_spec(count =>
+        ensures count == self.ref_count(), self.wf() ==> count.wf(),
+        opens_invariants none
+        no_unwind
+    )]
+    pub(super) fn count(&self) -> &EpochCount {
+        &self.refs
+    }
+
     #[inline]
     #[verus_spec(epoch =>
         with Ghost(ns): Ghost<int>, Ghost(refs_ns): Ghost<int>, Ghost(budget): Ghost<InstanceId>,

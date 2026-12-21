@@ -9,6 +9,8 @@ use vstd::prelude::*;
 use vstd::set_lib::range_set_properties;
 use vstd::tokens::InstanceId;
 
+use super::super::encoding::FIRST_EPOCH;
+use super::super::epoch::Epoch;
 use super::epoch_word::EpochReset;
 use super::metadata::{EpochSlot, MetadataKey};
 use super::refs_history::RefRegion;
@@ -47,7 +49,7 @@ impl EpochPublication {
     }
 }
 
-pub(in crate::pool::banked_lifo) tracked struct EpochLease {
+pub tracked struct EpochLease {
     pub tracked pin: epoch_refs::live,
     pub tracked origin: epoch_refs::publications,
     pub ghost point: AtomicPointsTo<u64>,
@@ -71,6 +73,105 @@ impl EpochLease {
         &&& view.contains(self.written())
         &&& self.origin.value().reset.initialized() && self.origin.value().reset.live()
         &&& self.origin.value().reset.seen(self.written())
+    }
+}
+
+pub ghost struct EpochIdentity {
+    pub key: MetadataKey,
+    pub birth: Option<nat>,
+}
+
+impl EpochIdentity {
+    pub(in crate::pool::banked_lifo) open spec fn index(self) -> usize {
+        if self.birth.is_some() { self.key.index } else { FIRST_EPOCH }
+    }
+}
+
+pub tracked struct EpochLifetime {
+    tracked counted: Option<EpochLease>,
+    ghost permanent: Option<EpochPublication>,
+}
+
+impl EpochLifetime {
+    pub closed spec fn pin(self) -> Option<EpochLease> { self.counted }
+
+    pub closed spec fn inline_origin(self) -> EpochPublication { self.permanent.unwrap() }
+
+    pub open spec fn identity(self) -> EpochIdentity {
+        if self.pin().is_some() {
+            let pin = self.pin().unwrap();
+            EpochIdentity { key: pin.origin.value().key, birth: Some(pin.pin.element().1) }
+        } else {
+            EpochIdentity { key: self.inline_origin().key, birth: None }
+        }
+    }
+
+    pub open spec fn charge(self) -> Option<int> {
+        if self.pin().is_some() { Some(self.pin().unwrap().pin.element().0) } else { None }
+    }
+
+    pub(in crate::pool::banked_lifo) closed spec fn seen(self, view: ThreadView) -> bool {
+        if self.counted.is_some() {
+            let pin = self.counted.unwrap();
+            pin.acquired(pin.origin.value().key, view)
+        } else {
+            let origin = self.inline_origin();
+            &&& self.permanent.is_some()
+            &&& origin.key.is_epoch
+            &&& origin.reset.initialized() && origin.reset.live() && origin.reset.seen(origin.view)
+            &&& view.contains(origin.view)
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn inline(epoch: &Epoch, view: ThreadView) -> (tracked result: Self)
+        requires epoch.wf(), epoch.initial_seen(view),
+        ensures
+            result.seen(view), result.identity().birth.is_none(),
+            result.identity().key == epoch.key(), result.identity().index() == FIRST_EPOCH,
+    {
+        let publication = epoch.inline_publication(view);
+        Self { counted: None, permanent: Some(publication) }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn counted(
+        tracked pin: EpochLease, key: MetadataKey, view: ThreadView,
+    ) -> (tracked retained: Self)
+        requires pin.acquired(key, view),
+        ensures retained.seen(view), retained.identity().key == key,
+            retained.identity().birth == Some(pin.pin.element().1), retained.charge() == Some(pin.pin.element().0),
+    {
+        Self { counted: Some(pin), permanent: None }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn clone_inline(tracked &self, view: ThreadView) -> (tracked copied: Self)
+        requires self.identity().birth.is_none(), self.seen(view),
+        ensures copied.identity() == self.identity(), copied.seen(view), copied.charge().is_none(),
+    {
+        Self { counted: None, permanent: self.permanent }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn borrow_pin(tracked &self, view: ThreadView) -> (tracked pin: &EpochLease)
+        requires self.identity().birth.is_some(), self.seen(view),
+        ensures pin.acquired(self.identity().key, view), pin.pin.element().1 == self.identity().birth.unwrap(),
+    {
+        self.counted.tracked_borrow()
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn into_pin(tracked self, view: ThreadView) -> (tracked pin: EpochLease)
+        requires self.identity().birth.is_some(), self.seen(view),
+        ensures pin.acquired(self.identity().key, view), pin.pin.element().1 == self.identity().birth.unwrap(),
+            self.charge() == Some(pin.pin.element().0),
+    {
+        self.counted.tracked_unwrap()
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn forward(&self, prior: ThreadView, later: ThreadView)
+        requires self.seen(prior), later.contains(prior),
+        ensures self.seen(later),
+    {
+        if self.pin().is_some() {
+            self.pin().unwrap().point.get_timestamp_monotonic(later, prior);
+        }
     }
 }
 

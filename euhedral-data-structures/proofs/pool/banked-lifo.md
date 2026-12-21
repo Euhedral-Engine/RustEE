@@ -125,6 +125,17 @@ code. This layout fits into 64 bits at the largest logical capacity
 can refuse insufficient storage. All operation storage is reserved before
 construction succeeds.
 
+The [record storage](../../src/pool/banked_lifo/custody.rs) retains a
+counted epoch before writing its ID into a record. Each record publication
+keeps that epoch's identity and owns a pin for it. The inline first epoch
+has a permanent identity and needs no count update. Speculative record pins
+and debt exchanges preserve the record's epoch ownership. The record's last
+reference withdraws that same pin. Metadata release finishes the epoch
+cleanup before making the record ID available. The record's epoch charge
+is available for reuse only after the record bitmap return. Caller proofs
+still need to tie the inline identity to its head and assign direct epoch
+charges to pending operations.
+
 The [metadata bitmap](../../src/pool/banked_lifo/free_ids.rs) reserves the
 full word vector up front and checks the mask of each initial word.
 Record and epoch bits share that allocator. Their registered keys

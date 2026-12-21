@@ -8,8 +8,8 @@ use encoding::{Encoding, FIRST_EPOCH};
 use epoch::Epoch;
 use epoch_count::EpochCount;
 use fast::FastHead;
+use free_ids::FreeWord;
 pub(super) use free_ids::StorageError;
-use free_ids::{FreeIds, FreeWord};
 use link::NextLink;
 use record::{NO_DEBT, Record};
 use references::ReferenceCount;
@@ -19,6 +19,8 @@ use word::{CLOSED, COHORT, INIT, cursor};
 use word::{FROZEN, UNINITIALIZED};
 
 mod banks;
+mod custody;
+pub(super) use custody::BankedLifo;
 mod encoding;
 mod epoch;
 mod epoch_count;
@@ -60,15 +62,6 @@ impl LifoHead {
             initial_epoch: Epoch::new(),
         }
     }
-}
-
-pub(super) struct BankedLifo {
-    encoding: Encoding,
-    free_records: FreeIds,
-    free_epochs: FreeIds,
-    records: Vec<Record>,
-    epochs: Vec<Epoch>,
-    links: Vec<NextLink>,
 }
 
 impl BankedLifo {
@@ -148,12 +141,6 @@ impl BankedLifo {
         }
     }
 
-    fn retain_epoch(&self, id: usize) {
-        if id != FIRST_EPOCH {
-            self.epochs[id].refs.retain();
-        }
-    }
-
     pub(super) fn is_empty(&self, head: &LifoHead) -> bool {
         let tagged = head.fast.tagged.sample();
         if (tagged >> 32) as u32 != COHORT {
@@ -174,37 +161,11 @@ impl BankedLifo {
         }
     }
 
-    fn release_epoch(&self, id: usize) {
-        if id == FIRST_EPOCH {
-            return;
-        }
-        self.epochs[id].release_pin(&self.free_epochs, id);
-    }
-
-    fn write_record(&self, id: usize, slot: u32, epoch: usize, available: u32, debt: usize) {
-        let record = &self.records[id];
-        self.retain_epoch(epoch);
-        record.write(slot, epoch, available, debt);
-    }
-
-    fn release_record(&self, id: usize, refs: u64) {
-        if id == FIRST_EPOCH {
-            return;
-        }
-        let record = &self.records[id];
-        let before = record.refs.release(refs);
-        debug_assert!(before >= refs);
-        if before == refs {
-            self.release_epoch(record.epoch() as usize);
-            record.return_slot(&self.free_records, id);
-        }
-    }
-
     fn pin(&self, head: &LifoHead, expected: u64, id: usize) -> bool {
         if id == FIRST_EPOCH {
             return head.fast.tagged.current() == expected;
         }
-        let refs = &self.records[id].refs;
+        let refs = self.records[id].count();
         let mut count = refs.load(Relaxed);
         loop {
             // A read-only zero can be stale. Confirm zero in modification order.

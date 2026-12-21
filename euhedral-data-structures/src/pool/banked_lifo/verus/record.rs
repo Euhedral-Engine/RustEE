@@ -16,6 +16,8 @@ use super::refs_model::{RecordLease, ReferenceUnits, ZeroReferenceCount};
 
 use super::super::record::{NO_DEBT, Record};
 
+use super::epoch_refs::EpochIdentity;
+
 verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};
@@ -59,8 +61,16 @@ impl<'a> EpochRead<'a> {
                 &&& lease.key() == record.key()
                 &&& lease.writer_matches()
                 &&& lease.fields().seen(view)
+                &&& lease.epoch_id_matches()
                 &&& zero.ready(record.ref_count(), view)
             },
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn identity(self) -> EpochIdentity {
+        match self {
+            Self::Live(held) => held.publication.value().epoch,
+            Self::Retired(lease, _) => lease.epoch_identity(),
         }
     }
 

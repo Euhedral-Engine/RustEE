@@ -13,6 +13,8 @@ use super::super::trusted::EpochRefs;
 use super::super::trusted::epoch_charges::epoch_charges;
 use super::super::trusted::id_model::IdRelease;
 
+use super::super::trusted::epoch_refs::EpochIdentity;
+
 verus! {
 
 pub(in crate::pool::banked_lifo) tracked struct EpochRetirement {
@@ -27,6 +29,17 @@ impl EpochRetirement {
     pub(in crate::pool::banked_lifo) closed spec fn origin(self) -> EpochRefs::publications { self.origin }
 
     pub(in crate::pool::banked_lifo) closed spec fn charge(self) -> epoch_charges::slots { self.charge }
+
+    pub(in crate::pool::banked_lifo) open spec fn matches(self, epoch: EpochIdentity, charge: int) -> bool {
+        epoch.birth == Some(self.origin().key()) && self.origin().value().key == epoch.key
+            && self.charge().element() == charge
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn into_charge(tracked self) -> (tracked charge: epoch_charges::slots)
+        ensures charge == self.charge(),
+    {
+        self.charge
+    }
 
     pub(in crate::pool::banked_lifo) closed spec fn witnessed(
         self, loc: CellId, ids: &FreeIds, id: usize, entered: ThreadView, finished: ThreadView,

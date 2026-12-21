@@ -18,6 +18,8 @@ use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_
 
 use super::END;
 #[cfg(verus_keep_ghost)]
+use super::epoch::EpochRetirement;
+#[cfg(verus_keep_ghost)]
 use super::free_ids::registered_keys;
 use super::free_ids::{FreeIds, StorageError};
 use super::references::ReferenceCount;
@@ -27,6 +29,10 @@ use super::trusted::IdStart;
 use super::trusted::MetadataKey;
 #[cfg(verus_keep_ghost)]
 use super::trusted::debt_calls::{DebtCheck, DebtResult};
+#[cfg(verus_keep_ghost)]
+use super::trusted::epoch_charges::epoch_charges;
+#[cfg(verus_keep_ghost)]
+use super::trusted::epoch_refs::EpochLifetime;
 #[cfg(verus_keep_ghost)]
 use super::trusted::id_model::{IdLease, IdRelease};
 #[cfg(verus_keep_ghost)]
@@ -149,6 +155,16 @@ pub(super) closed spec fn directory(records: Seq<Record>, keys: Map<nat, Metadat
 
 #[verus_verify]
 impl Record {
+    #[inline]
+    #[verus_spec(count =>
+        ensures count == self.ref_count(), self.wf() ==> count.wf(),
+        opens_invariants none
+        no_unwind
+    )]
+    pub(super) fn count(&self) -> &ReferenceCount {
+        &self.refs
+    }
+
     #[inline]
     #[verus_spec(record =>
         with Ghost(ns): Ghost<int>, Ghost(refs_ns): Ghost<int>, Ghost(debt_ns): Ghost<int>,
@@ -315,17 +331,21 @@ impl Record {
     #[inline]
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(vacant): Tracked<VacantRecord>, Tracked(ready): Tracked<&IdStart::ready>,
-            Tracked(bit): Tracked<IdLease>, Ghost(ids): Ghost<&FreeIds>, Ghost(id): Ghost<usize>
+            Tracked(bit): Tracked<IdLease>, Ghost(ids): Ghost<&FreeIds>, Ghost(id): Ghost<usize>,
+            Tracked(lifetime): Tracked<EpochLifetime>
             -> published: Tracked<(ReferenceUnits, Ghost<(FieldWrites, FieldState)>)>
         requires
             self.wf(), ids.wf(), ids.started(*ready), vacant.ready_at(self.key(), old(vs)@),
             ids.owns(id, bit), ids.keys().dom().contains(id as nat), ids.keys()[id as nat] == self.key(),
+            lifetime.seen(old(vs)@), lifetime.identity().index() == epoch,
+            lifetime.charge().is_some() ==> lifetime.charge().unwrap() == id,
         ensures
             final(vs)@.contains(old(vs)@),
             published@.0.acquired(self.ref_count(), final(vs)@, (available as nat + 1) as u64),
             published@.0.publication_view == final(vs)@,
             published@.0.publication.value().binding.matches(ids, id),
             published@.0.publication.value().fields == published@.1@.1,
+            published@.0.publication.value().epoch == lifetime.identity(),
             published@.1@.1.seen(final(vs)@),
             published@.1@.0.current(published@.1@.1),
             published@.1@.0.published(self, old(vs)@, published@.0.publication_view, slot, available, epoch, debt),
@@ -420,7 +440,8 @@ impl Record {
         proof_decl! {
             let ghost written_view = vs@;
             let ghost final_fields = writer@;
-            let tracked lease = RecordLease::from_claim(ids, id, bit, writer, ready.clone());
+            lifetime.forward(initial, vs@);
+            let tracked lease = RecordLease::from_claim(ids, id, bit, writer, ready.clone(), lifetime, vs@);
         }
         proof_with! { Tracked(&mut *vs), Tracked(zero), Tracked(lease) => Tracked(units) }
         self.refs.publish(available as u64 + 1);
@@ -441,16 +462,21 @@ impl Record {
     #[inline]
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(zero): Tracked<ZeroReferenceCount>,
-            Tracked(lease): Tracked<RecordLease>, Tracked(ready): Tracked<&IdStart::ready> -> released: Ghost<IdRelease>
+            Tracked(lease): Tracked<RecordLease>, Tracked(ready): Tracked<&IdStart::ready>,
+            Tracked(retired): Tracked<Option<EpochRetirement>>
+            -> returned: Tracked<(Ghost<IdRelease>, Option<epoch_charges::slots>)>
         requires
             self.wf(), ids.wf(), ids.started(*ready),
             self.key().registry == ids.start_id(), self.key().index == id,
             ids.keys().dom().contains(id as nat), ids.keys()[id as nat] == self.key(),
             lease.registered(), lease.key() == self.key(), lease.writer_matches(),
             zero.ready(self.ref_count(), old(vs)@), lease.fields().seen(old(vs)@),
+            lease.can_return_epoch(retired),
         ensures
             final(vs)@.contains(old(vs)@),
-            ids.released(id, released@, old(vs)@, final(vs)@),
+            ids.released(id, returned@.0@, old(vs)@, final(vs)@),
+            returned@.1.is_some() == retired.is_some(),
+            returned@.1.is_some() ==> returned@.1.unwrap() == retired.unwrap().charge(),
         no_unwind
     )]
     #[allow(
@@ -460,12 +486,12 @@ impl Record {
     pub(super) fn return_slot(&self, ids: &FreeIds, id: usize) {
         proof_decl! {
             lease.matches_directory(ids, id, ready);
-            let tracked (bit, vacant) = lease.for_return(ids, id, vs@, zero);
+            let tracked (bit, vacant, charge) = lease.for_return(ids, id, vs@, zero, retired);
             let ghost released;
         }
         proof_with! { Tracked(vs), Tracked(bit), Tracked(Some(MetadataVacancy::Record(vacant))) => Ghost(released) }
         ids.release(id);
-        proof_with! { |= Ghost(released) }
+        proof_with! { |= Tracked((Ghost(released), charge)) }
         ()
     }
 
@@ -648,6 +674,7 @@ impl Record {
             load_relaxed(seen@.0, old(vs)@, final(vs)@, value, seen@.1.timestamp, seen@.1.message_view),
             seen@.1.timestamp == right.stamp().last,
             value == right.stamp().point.hist().value(seen@.1.timestamp),
+            value == right.identity().index() as u64,
         opens_invariants [self.namespace(), self.ref_count().namespace()]
         no_unwind
     )]
