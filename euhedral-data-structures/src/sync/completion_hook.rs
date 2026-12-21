@@ -1,15 +1,17 @@
-use super::ClaimCell;
 use super::loom::{AtomicBool, Ordering};
+use super::{ClaimCell, ClaimGuard};
 
 /// What a [`CompletionHook`] runs.
 pub type Callback = Box<dyn FnOnce() + Send>;
 
-/// A callback that runs once, when something finishes, on whichever thread finishes it.
+/// A thread-safe hook that runs accepted callbacks once when it fires.
 ///
 /// Thread safe and lock-free: no call waits. The owner of the thing that finishes calls [`fire`](Self::fire) at
 /// its finishing point; whoever wants to hear of it calls [`register`](Self::register).
 ///
-/// - A callback registered before [`fire`](Self::fire) runs on the thread that fires.
+/// - The firing thread runs a stored callback when it claims the slot.
+/// - A registering thread that holds the slot during a concurrent fire may run the stored callback,
+///   including when its own callback is refused.
 /// - One registered after runs at once, on the registering thread.
 /// - A registration is refused, and the callback handed back unrun, while another callback is registered or
 ///   while another registration is in progress. There is no replacing.
@@ -44,7 +46,7 @@ impl CompletionHook {
             callback();
             return Ok(());
         }
-        let Some(mut slot) = self.slot.try_claim() else {
+        let Some(slot) = self.slot.try_claim() else {
             // The claim is held by a firing, or by another registration.
             if self.fired.load(Ordering::SeqCst) {
                 callback();
@@ -52,6 +54,15 @@ impl CompletionHook {
             }
             return Err(callback);
         };
+        self.register_claimed(slot, callback)
+    }
+
+    #[inline]
+    fn register_claimed(
+        &self,
+        mut slot: ClaimGuard<'_, Option<Callback>>,
+        callback: Callback,
+    ) -> Result<(), Callback> {
         if slot.is_some() {
             slot.release_seq_cst();
             self.run_if_fired();

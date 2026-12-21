@@ -172,3 +172,24 @@ fn a_wakeup_set_before_a_failed_claim_is_seen_after_the_holders_release() {
         assert_eq!(served.load(StdOrdering::SeqCst), 1, "the wakeup was lost");
     }
 }
+
+#[test]
+fn a_moved_guard_hands_off_its_writes_when_released() {
+    let cell = ClaimCell::new(String::from("claimed"));
+    let mut guard = cell.try_claim().expect("free");
+    guard.push_str(" here");
+    thread::scope(|scope| {
+        scope
+            .spawn(move || {
+                assert_eq!(*guard, "claimed here");
+                guard.push_str(" and released there");
+                guard.release_seq_cst();
+            })
+            .join()
+            .unwrap();
+    });
+    assert_eq!(
+        *cell.try_claim().expect("released"),
+        "claimed here and released there"
+    );
+}

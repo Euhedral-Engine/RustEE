@@ -119,3 +119,41 @@ fn a_registration_racing_a_fire_loses_nothing() {
         assert_eq!(count.load(StdOrdering::SeqCst), 1, "run once, never lost");
     }
 }
+
+#[test]
+fn an_occupied_slot_registrant_runs_the_stored_callback_after_a_concurrent_fire() {
+    let hook = CompletionHook::new();
+    let ran_on = Arc::new(OnceLock::new());
+    let recorded = Arc::clone(&ran_on);
+    assert!(
+        hook.register(Box::new(move || {
+            recorded.set(thread::current().id()).expect("runs once");
+        }))
+        .is_ok()
+    );
+
+    assert!(!hook.fired.load(Ordering::SeqCst));
+    let slot = hook
+        .slot
+        .try_claim()
+        .expect("the second registration claims the slot");
+    thread::scope(|scope| {
+        assert!(scope.spawn(|| hook.fire()).join().unwrap());
+    });
+    assert!(
+        ran_on.get().is_none(),
+        "the firing thread could not take the slot"
+    );
+
+    let refused_runs = Arc::new(AtomicUsize::new(0));
+    let callback = counting(&refused_runs);
+    let identity = &*callback as *const (dyn FnOnce() + Send);
+    let refused = hook
+        .register_claimed(slot, callback)
+        .expect_err("the slot is occupied");
+    assert_eq!(ran_on.get(), Some(&thread::current().id()));
+    assert!(std::ptr::addr_eq(identity, &*refused));
+    assert_eq!(refused_runs.load(StdOrdering::SeqCst), 0);
+    refused();
+    assert_eq!(refused_runs.load(StdOrdering::SeqCst), 1);
+}
