@@ -14,7 +14,7 @@ use super::super::encoding::{Encoding, FIRST_EPOCH};
 use super::super::references::ReferenceCount;
 use super::super::word::{END, UNINITIALIZED};
 use super::active_chain::{EpochRegistration, root_epoch};
-use super::backings::{BackingPred, BackingState, RootHold};
+use super::backings::{BackingPred, BackingState, MemberHandle, RootHold};
 use super::chain::{LinkDirectory, publication_in};
 use super::debt_calls::{DebtCommitted, DebtCustody, DebtInstall, DebtInvariant, DebtOrigin};
 use super::epoch_word::EpochAdoption;
@@ -270,18 +270,67 @@ impl CohortAction {
 
 pub(in crate::pool::banked_lifo) tracked struct RootDependency<'a> {
     pub tracked count: &'a ReferenceCount,
-    pub tracked units: &'a ReferenceUnits,
+    pub tracked raw: Option<&'a ReferenceUnits>,
+    pub tracked member: Option<&'a MemberHandle>,
     pub ghost amount: u64,
 }
 
-impl RootDependency<'_> {
+impl<'a> RootDependency<'a> {
+    pub(in crate::pool::banked_lifo) closed spec fn snapshot(self) -> Option<ReferenceUnits> {
+        if self.raw.is_some() {
+            Some(*self.raw.unwrap())
+        } else if self.member.is_some() {
+            self.member.unwrap().value().record()
+        } else {
+            None
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) closed spec fn for_backing(self, id: InstanceId) -> bool {
+        &&& !(self.raw.is_some() && self.member.is_some())
+        &&& self.member.is_some() ==> self.member.unwrap().instance_id() == id
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn acquired(
         self, registry: InstanceId, id: usize, view: ThreadView,
     ) -> bool {
         &&& self.count.wf()
         &&& self.count.key().registry == registry
         &&& self.count.key().index == id
-        &&& self.units.acquired(self.count, view, self.amount)
+        &&& self.snapshot().is_some()
+        &&& self.snapshot().unwrap().acquired(self.count, view, self.amount)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn raw(
+        tracked count: &'a ReferenceCount, tracked units: &'a ReferenceUnits, amount: u64,
+    ) -> (tracked dependency: Self)
+        ensures dependency.count == count, dependency.snapshot() == Some(*units),
+            dependency.amount == amount, forall|id: InstanceId| #[trigger] dependency.for_backing(id),
+    {
+        Self { count, raw: Some(units), member: None, amount }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn member(
+        tracked count: &'a ReferenceCount, tracked member: &'a MemberHandle, amount: u64,
+    ) -> (tracked dependency: Self)
+        ensures dependency.count == count, dependency.snapshot() == member.value().record(),
+            dependency.amount == amount, dependency.for_backing(member.instance_id()),
+    {
+        Self { count, raw: None, member: Some(member), amount }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn borrow_units<'b>(
+        tracked &'b self, tracked registered: &'b BackingState, registry: InstanceId,
+    ) -> (tracked units: &'b ReferenceUnits)
+        requires self.snapshot().is_some(), self.for_backing(registry),
+            BackingPred::well_formed(*registered, registry),
+        ensures Some(*units) == self.snapshot(),
+    {
+        if self.raw.is_some() {
+            *self.raw.tracked_borrow()
+        } else {
+            BackingPred::member_record(registered, *self.member.tracked_borrow())
+        }
     }
 }
 
@@ -1206,6 +1255,7 @@ impl cohort_roots::Instance {
             BackingPred::well_formed(*final(backing), final(state).value().backing), final(backing).0 == old(backing).0,
             final(state).value().matches(encoding, registry, next.1),
             final(state).value().messages == old(state).value().messages,
+            final(state).value().inline_tip == old(state).value().inline_tip,
             final(state).value().adoptions == old(state).value().adoptions,
             final(state).value().debt_registry == old(state).value().debt_registry,
             final(state).value().cohort_location == old(state).value().cohort_location,
@@ -1305,6 +1355,7 @@ impl cohort_roots::Instance {
             final(state).value().backing == old(state).value().backing,
             final(state).value().matches(encoding, registry, next.1),
             final(state).value().messages == old(state).value().messages,
+            final(state).value().inline_tip == old(state).value().inline_tip,
             final(state).value().adoptions == old(state).value().adoptions,
             final(state).value().debt_registry == old(state).value().debt_registry,
             final(state).value().cohort_location == old(state).value().cohort_location,

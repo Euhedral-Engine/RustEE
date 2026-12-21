@@ -130,6 +130,7 @@ proof fn describe_chain_tip(
         key.9.domain == (key.5, key.2), cohort_encoding(key.2).wf(),
         word != UNINITIALIZED, chain_at_word(key, chain, records, word, view),
     ensures
+        records.publication().is_some() ==> EpochRegistration::described_by(records.publication().unwrap()),
         records.snapshot(word, view).decoded_tip(cohort_encoding(key.2), key.9.domain),
         records.snapshot(word, view).decoded_closure(cohort_encoding(key.2), key.9),
 {
@@ -271,6 +272,12 @@ pub(super) proof fn advance_cohort(
         },
         observed.0.value().publication.is_some() ==> registered_publication(observed.0.value().publication.unwrap(), key.10.1),
         observed.1.value() == old(held).1.value().snapshot(next, step.store_message_view),
+        observed.0.value().publication.is_some() ==>
+            registered_epoch(observed.0.value().publication.unwrap(), key.15, key.9)
+            && EpochRegistration::described_by(observed.0.value().publication.unwrap()),
+        observed.1.value().publication.is_some() ==>
+            registered_epoch(observed.1.value().publication.unwrap(), key.15, key.9)
+            && EpochRegistration::described_by(observed.1.value().publication.unwrap()),
         observed.0.value().describes_debt(key.7), observed.1.value().describes_debt(key.7),
         final(held).1.value() == (CohortRecords { messages: final(held).1.value().messages, ..old(held).1.value() }),
         before.hist().is_max_timestamp(step.load_timestamp),
@@ -308,15 +315,21 @@ pub(super) proof fn advance_cohort(
     if current != UNINITIALIZED {
         prior.describe_word(cohort_encoding(key.2), key.10.0, current, step.load_message_view);
         describe_chain_tip(key, preceding.0.0.value().unwrap(), prior, current, step.load_message_view);
+    } else {
+        prior.before_initialization(cohort_encoding(key.2), key.10.0, step.load_message_view);
     }
     let tracked previous = roots.read_message(last, &held.1);
     let unlogged = held.1.value();
     if next != UNINITIALIZED {
         describe_chain_tip(key, held.0.0.value().unwrap(), unlogged, next, step.store_message_view);
+    } else {
+        unlogged.before_initialization(cohort_encoding(key.2), key.10.0, step.store_message_view);
     }
     let tracked updated = roots.write_message(last + 1, next, step.store_message_view, &mut held.1);
     held.1.value().preserve_after_message(unlogged, cohort_encoding(key.2), key.10.0, next, step.store_message_view);
     append_cohort_record(before, *after, prior, held.1.value(), last, next, step);
+    assert(previous.value().publication == prior.publication());
+    assert(updated.value().publication == unlogged.publication());
     (previous, updated)
 }
 

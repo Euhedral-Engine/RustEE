@@ -3,6 +3,7 @@
 use std::sync::atomic::Ordering::{AcqRel, Acquire};
 use std::sync::atomic::{AtomicU32, AtomicU64};
 
+#[cfg(test)]
 use encoding::FIRST_EPOCH;
 use epoch::Epoch;
 use epoch_count::EpochCount;
@@ -62,14 +63,6 @@ impl BankedLifo {
 
     fn chain_length(&self, slot: u32) -> Option<u32> {
         NextLink::chain_length(&self.links, slot)
-    }
-
-    fn record_slot(&self, head: &LifoHead, id: usize) -> u32 {
-        if id == FIRST_EPOCH {
-            head.fast.tagged.load() as u32
-        } else {
-            self.records[id].slot()
-        }
     }
 
     fn new_epoch(&self) -> usize {

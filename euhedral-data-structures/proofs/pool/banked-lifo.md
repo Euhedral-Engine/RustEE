@@ -94,9 +94,14 @@ Every counted reference carries the epoch allocator's startup witness.
 This identifies the correct epoch during final cleanup without using a
 head observation. The final record decrement returns the lease and
 writer with the zero receipt. Recycling uses directory agreement to
-identify the original bitmap word and bit. Slot and birth reads require
-a live reference for the exact published incarnation. The epoch read
-can also use the retired record's zero receipt and exclusive lease.
+identify the original bitmap word and bit. Slot and epoch reads can
+use a raw reference or the reference held by an admitted member. Both
+identify the exact published incarnation and its acquired view. The
+epoch read carries the actual record counter for subsequent validation
+and can also use the retired record's zero receipt and exclusive lease.
+The inline cohort retains its original selector tip and publication
+stamp after later root changes, so its slot read uses the immutable
+frozen selector.
 
 The Release store that publishes a record issues one affine root
 publication right tied to its exact count birth and physical metadata.

@@ -135,6 +135,19 @@ impl InvariantPredicate<Key, Contents> for TagPred {
         &&& cohort_valid(key, cohort)
         &&& stored.value().is_some() == cohort.1.0.1.value().is_none()
         &&& cohort.1.0.1.value().is_some() ==> tag(history.value(last)) == COHORT
+        &&& tag(history.value(last)) == COHORT ==> {
+            let mark = ledger.value().marks[last];
+            &&& mark.cohort_view.is_some()
+            &&& history.contains_timestamp(mark.revision)
+            &&& ledger.value().marks[mark.revision] == mark
+            &&& pt.get_timestamp(mark.cohort_view.unwrap()).is_some()
+            &&& pt.get_timestamp(mark.cohort_view.unwrap()).unwrap() >= mark.revision
+        }
+        &&& cohort.1.1.value().inline_tip.is_some() ==> {
+            let mark = ledger.value().marks[last];
+            &&& tag(mark.word) == COHORT
+            &&& cohort.1.1.value().inline_tip == Some((mark.word as u32, mark.successor))
+        }
         &&& tags::valid(ledger.value(), history, last, generations(recent))
         &&& linked_publications(key.5, ledger.value())
         &&& stored.value().is_some() ==> {
