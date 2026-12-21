@@ -92,8 +92,8 @@ impl<N> Default for Link<N> {
 ///
 /// # Safety
 ///
-/// [`link`](Self::link) always returns the same link for this node, which only the stack uses. It is
-/// called on the pushing thread and on the sealing thread, so it must be safe to call from either.
+/// [`link`](Self::link) always returns the same link for this node alone. No other node shares it,
+/// and only the stack uses it. The pushing and sealing threads can both call `link`.
 pub unsafe trait Linked: Sized {
     /// The node's link to the next node of the stack it is in.
     fn link(&self) -> &Link<Self>;
@@ -142,8 +142,9 @@ impl<N: Linked> TakeAllStack<N> {
     ///
     /// # Safety
     ///
-    /// `node` is valid, and stays valid and in place until the stack hands it back (in a seal's list, or by this
-    /// call's `Err`). It is in no stack.
+    /// `node` is valid, is in no stack, and has no other outstanding push. It stays valid and in
+    /// place until this call refuses it or a seal yields it. These handoffs order exclusive link
+    /// access before, during, and after the stack owns the node.
     pub unsafe fn push(&self, node: NonNull<N>) -> Result<(), Sealed> {
         let mut head = self.head.load(Ordering::Acquire);
         if let Some(sealed) = sealed_by(head) {
