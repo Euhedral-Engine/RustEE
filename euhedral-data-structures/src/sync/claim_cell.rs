@@ -25,7 +25,7 @@ mod flag;
 mod guard;
 
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
-pub(super) use self::flag_erased::{FailedRead, ReleasedMessage};
+pub(super) use self::flag_erased::{FailedRead, ReleaseOwner, ReleasedMessage};
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 use self::flag_erased::{ClaimToken, FlagInvariant, Instance};
 
@@ -35,8 +35,12 @@ mod flag_erased {
     pub(super) type ClaimToken = ();
     pub(in crate::sync) type FailedRead = ();
     pub(in crate::sync) type ReleasedMessage = ();
+    pub(in crate::sync) type ReleaseOwner = ();
     pub(super) type FlagInvariant<T> = std::marker::PhantomData<T>;
 }
+
+#[cfg(verus_keep_ghost)]
+pub(super) use ownership::ReleaseOwner;
 
 #[cfg(verus_keep_ghost)]
 type Instance = ownership::ClaimOwnership::Instance;

@@ -4,7 +4,7 @@
 #[cfg(verus_keep_ghost)]
 use super::Phase;
 use super::{fired::FiredFlag, progress::{Pending, Progress, Submission}, slot};
-use crate::sync::claim_cell::{FailedRead, ReleasedMessage};
+use crate::sync::claim_cell::{FailedRead, ReleaseOwner, ReleasedMessage};
 use crate::sync::{ClaimCell, ClaimGuard};
 use euhedral_weak_memory::atomic_weak::full_fence::{Event, LocalOrder};
 #[cfg(verus_keep_ghost)]
@@ -63,15 +63,17 @@ impl FireTrace {
             location: fired.loc(), timestamp: fired.initial() + 1, seq_cst: true,
         })
         &&& self.drained.is_some()
+        &&& self.drained.unwrap().message.element().owner.is_drain()
         &&& slot.witnesses_release(self.drained.unwrap().message, self.drained.unwrap().write)
-        &&& fired.timestamp(self.drained.unwrap().message.element().1).is_some()
-        &&& fired.initial() < fired.timestamp(self.drained.unwrap().message.element().1).unwrap()
+        &&& fired.timestamp(self.drained.unwrap().message.element().view).is_some()
+        &&& fired.initial() < fired.timestamp(self.drained.unwrap().message.element().view).unwrap()
     }
 }
 
 #[allow(dead_code, reason = "the trace is erased in native builds")]
 pub(super) tracked struct RecheckTrace {
     pub ghost unlock: Event,
+    pub tracked unlocked: ReleasedMessage,
     pub ghost fence: Event,
     pub ghost read: Event,
     pub ghost fired: bool,
@@ -82,6 +84,8 @@ pub(super) tracked struct RecheckTrace {
 
 impl RecheckTrace {
     pub(super) open spec fn matches<T>(self, fired: &FiredFlag, slot: &ClaimCell<T>) -> bool {
+        &&& self.unlocked.element().owner.is_registration()
+        &&& slot.witnesses_release(self.unlocked, self.unlock)
         &&& self.unlock.occurred()
         &&& self.fence.occurred()
         &&& self.read.occurred()
@@ -96,7 +100,10 @@ impl RecheckTrace {
             _ => false,
         }
         &&& match self.read.kind() {
-            EventKind::Load { location, source } => location == fired.loc() && (self.fired == (fired.initial() < source)),
+            EventKind::Load { location, source } =>
+                location == fired.loc() && (self.fired == (fired.initial() < source))
+                && (fired.timestamp(self.unlocked.element().acquired.1).is_some()
+                    ==> fired.timestamp(self.unlocked.element().acquired.1).unwrap() <= source),
             _ => false,
         }
         &&& !self.fired ==> self.failed.is_none() && self.drained.is_none()
@@ -116,7 +123,7 @@ impl RecheckTrace {
                 let drained = self.drained.unwrap();
                 &&& slot.witnesses_release(drained.message, drained.write)
                 &&& match self.unlock.kind() {
-                    EventKind::Write { timestamp, .. } => timestamp < drained.message.element().0,
+                    EventKind::Write { timestamp, .. } => timestamp < drained.message.element().stamp,
                     _ => false,
                 }
             }
@@ -233,18 +240,20 @@ pub(super) fn take_and_release<T>(
     mut guard: ClaimGuard<'_, Option<Entry<T>>>,
     order: &mut LocalOrder,
     Tracked(view): Tracked<ViewSeen>,
+    Ghost(owner): Ghost<ReleaseOwner>,
 ) -> ((taken, write, message): (Option<Entry<T>>, Ghost<Event>, Tracked<ReleasedMessage>))
     requires guard.active(), guard.ready(view@),
     ensures
         taken == *guard.payload_value(),
         guard.cell().witnesses_release(message@, write@),
-        guard.claim_timestamp() < message@.element().0,
-        message@.element().1.contains(view@),
+        message@.element().owner == owner,
+        guard.claim_timestamp() < message@.element().stamp,
+        message@.element().view.contains(view@),
     opens_invariants [guard.cell().namespace()]
     no_unwind
 {
     let taken = slot::take(guard.borrow_payload_mut_with_view(Tracked(view)));
-    let (write, message) = guard.release_with_view(order, Tracked(view));
+    let (write, message) = guard.release_with_view(order, Tracked(view), Ghost(owner));
     (taken, write, message)
 }
 
@@ -254,6 +263,7 @@ pub(super) fn take_after_fire<T>(
     guard: ClaimGuard<'_, Option<Entry<T>>>,
     order: &mut LocalOrder,
     Tracked(view): Tracked<ViewSeen>,
+    Ghost(owner): Ghost<ReleaseOwner>,
 ) -> ((taken, write, message): (Option<Entry<T>>, Ghost<Event>, Tracked<ReleasedMessage>))
     requires
         guard.active(),
@@ -263,16 +273,17 @@ pub(super) fn take_after_fire<T>(
     ensures
         taken == *guard.payload_value(),
         guard.cell().witnesses_release(message@, write@),
-        _fired.timestamp(message@.element().1).is_some(),
-        _fired.initial() < _fired.timestamp(message@.element().1).unwrap(),
+        message@.element().owner == owner,
+        _fired.timestamp(message@.element().view).is_some(),
+        _fired.initial() < _fired.timestamp(message@.element().view).unwrap(),
     opens_invariants [guard.cell().namespace()]
     no_unwind
 {
     let ghost acquired = guard.claim_view();
-    let (taken, write, message) = take_and_release(guard, order, Tracked(view));
+    let (taken, write, message) = take_and_release(guard, order, Tracked(view), Ghost(owner));
     proof {
-        ThreadView::contains_trans(message@.element().1, view@, acquired);
-        _fired.timestamp_monotone(acquired, message@.element().1);
+        ThreadView::contains_trans(message@.element().view, view@, acquired);
+        _fired.timestamp_monotone(acquired, message@.element().view);
     }
     (taken, write, message)
 }
@@ -296,7 +307,7 @@ pub(super) fn prepare_fire<T>(
     let tracked drained;
     let callback = match claim {
         Some(guard) => {
-            let (callback, _write, Tracked(message)) = take_after_fire(fired, guard, order, view);
+            let (callback, _write, Tracked(message)) = take_after_fire(fired, guard, order, view, Ghost(ReleaseOwner::drain(pending@.element().0)));
             proof { drained = Some(DrainRelease { write: _write@, message }); }
             callback
         }
@@ -337,16 +348,16 @@ pub(super) proof fn acquired_firing_message<T>(
     requires
         guard.active(),
         guard.cell().witnesses_release(*message, write),
-        message.element().0 < guard.claim_timestamp(),
-        fired.timestamp(message.element().1).is_some(),
-        fired.initial() < fired.timestamp(message.element().1).unwrap(),
+        message.element().stamp < guard.claim_timestamp(),
+        fired.timestamp(message.element().view).is_some(),
+        fired.initial() < fired.timestamp(message.element().view).unwrap(),
     ensures
         fired.timestamp(guard.claim_view()).is_some(),
         fired.initial() < fired.timestamp(guard.claim_view()).unwrap(),
     opens_invariants [guard.cell().namespace()]
 {
     guard.acquire_includes_release(credit, message, write);
-    fired.timestamp_monotone(message.element().1, guard.claim_view());
+    fired.timestamp_monotone(message.element().view, guard.claim_view());
 }
 
 #[inline]
@@ -381,12 +392,12 @@ pub(super) fn finish<'a, T>(
 {
     let result = install(&mut guard, offered, Tracked(view));
     let ticket = fired.progress().advance(ticket, Ghost(Phase::Rechecking));
-    let (_rechecked, claim, _unlock, _fence, _read, _retry, Tracked(failed), view, ticket) =
+    let (_rechecked, claim, _unlock, _fence, _read, _retry, Tracked(failed), view, ticket, Tracked(unlocked)) =
         fired.recheck_and_retry(slot, guard, order, Tracked(view), ticket);
     let tracked drained;
     let callback = match claim {
         Some(guard) => {
-            let (callback, _write, Tracked(message)) = take_and_release(guard, order, view);
+            let (callback, _write, Tracked(message)) = take_and_release(guard, order, view, Ghost(ReleaseOwner::drain(ticket@.element().0)));
             proof { drained = Some(DrainRelease { write: _write@, message }); }
             callback
         }
@@ -398,7 +409,7 @@ pub(super) fn finish<'a, T>(
     let ghost phase = if callback.is_some() { Phase::Invoking } else { Phase::Returning };
     let ticket = fired.progress().advance(ticket, Ghost(phase));
     proof { if failed.is_some() { slot.failed_source(failed.unwrap(), _retry@.unwrap()); } }
-    let tracked trace = RecheckTrace { unlock: _unlock@, fence: _fence@, read: _read@, fired: _rechecked, retry: _retry@, failed, drained };
+    let tracked trace = RecheckTrace { unlock: _unlock@, unlocked, fence: _fence@, read: _read@, fired: _rechecked, retry: _retry@, failed, drained };
     (result, callback, Ghost(_rechecked), ticket, Tracked(trace))
 }
 

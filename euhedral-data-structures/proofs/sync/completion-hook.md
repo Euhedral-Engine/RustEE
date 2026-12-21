@@ -36,7 +36,11 @@ publication view, even when the slot was empty. The release gives a
 persistent witness to that exact message. A later claim from the same
 slot includes the message when its claim timestamp follows the release.
 The registering thread retains that view through its unlock, fence and
-recheck, so the recheck observes the publication or a later write.
+recheck, so the recheck observes the publication or a later write. At a
+free cut that still ends at the actual registration unlock, the firing
+release has to precede the registration claim. The unlock token identifies
+the acquired message and proves there were no writes between the claim
+and unlock. The retry outcome then rules out that free cut.
 
 The native fire and registration recheck paths record the local order
 edges on their actual atomics. Each operation keeps a pending token through
@@ -45,7 +49,6 @@ operation ledger retains pending rechecks, retries, fire claims, and
 invocations. A normal return consumes the token. Each submission also
 gets its own permit, which follows the actual callback into and out of
 the slot. Normal invocation and refusal resolve that permit exactly once.
-Two equal callback values still represent separate submissions. Applying the final-cut implications to a
-whole execution still needs the identification of the final holder and of
-the matching modification history. The Rust guard lifetime and boxed
+Two equal callback values still represent separate submissions. Applying the final-cut implications to a whole execution still needs to
+associate the last slot release with the completed operation's receipt. The Rust guard lifetime and boxed
 callback dispatch are part of the reviewed boundary.

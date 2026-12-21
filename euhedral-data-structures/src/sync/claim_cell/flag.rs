@@ -4,7 +4,7 @@
 use super::IsThread;
 #[cfg(verus_keep_ghost)]
 use super::ownership::{
-    ClaimOwnership, append_message, claim_history, initialized, released_claim, successful_claim,
+    ClaimOwnership, ReleaseData, append_message, release_still_in_history, claim_history, initialized, released_claim, successful_claim,
 };
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::PAtomicWeakBool;
@@ -29,7 +29,7 @@ use vstd::open_atomic_invariant;
 use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 
-use super::{ClaimToken, FailedRead, FlagInvariant, Instance, PayloadPointsTo, ReleasedMessage};
+use super::{ClaimToken, FailedRead, FlagInvariant, Instance, PayloadPointsTo, ReleaseOwner, ReleasedMessage};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ViewAt;
 
@@ -114,22 +114,34 @@ impl<T> ClaimFlag<T> {
     pub(super) proof fn cut_with_attempts(
         tracked &self,
         tracked credit: OpenInvariantCredit,
-        tracked firing: &FailedRead,
+        tracked firing: Option<&FailedRead>,
         firing_claim: Event,
         tracked retry: Option<&FailedRead>,
         retry_claim: Event,
         tracked release: Option<&ReleasedMessage>,
         release_write: Event,
-    ) -> ((history, current, payload): (AtomicHistory<bool>, (nat, bool), Option<T>))
+        tracked first_release: Option<&ReleasedMessage>,
+        first_write: Event,
+    ) -> ((history, current, payload, last): (AtomicHistory<bool>, (nat, bool), Option<T>, Option<ReleaseData>))
         requires
             self.wf(),
-            self.witnesses_failure(*firing, firing_claim),
+            firing.is_some() ==> self.witnesses_failure(*firing.unwrap(), firing_claim),
             retry.is_some() ==> self.witnesses_failure(*retry.unwrap(), retry_claim),
             release.is_some() ==> self.witnesses_release(*release.unwrap(), release_write),
+            first_release.is_some() ==> self.witnesses_release(*first_release.unwrap(), first_write),
         ensures
-            history.get_value(firing.element()) == Some(true),
+            firing.is_some() ==> history.get_value(firing.unwrap().element()) == Some(true),
             retry.is_some() ==> history.get_value(retry.unwrap().element()) == Some(true),
-            release.is_some() ==> history.get(release.unwrap().element().0) == Some((false, release.unwrap().element().1)),
+            release.is_some() ==> release_still_in_history(history, release.unwrap().element()),
+            first_release.is_some() ==> {
+                let data = first_release.unwrap().element();
+                &&& release_still_in_history(history, data)
+                &&& last.is_some() && current.0 == data.stamp ==> last.unwrap() == data
+            },
+            last.is_some() ==> {
+                &&& current == (last.unwrap().stamp, false)
+                &&& release_still_in_history(history, last.unwrap())
+            },
             claim_history(history, current),
             super::ownership::ordered_messages(history),
             payload.is_some() == !current.1,
@@ -138,15 +150,21 @@ impl<T> ClaimFlag<T> {
         let snapshot;
         open_atomic_invariant_in_proof!(credit => self.inv.borrow().inner() => state => {
             let tracked (points_to, (current, stored)) = state;
-            self.instance.borrow().failure_is_in_history(firing.element(), &current, firing);
+            if let Some(failed) = firing {
+                self.instance.borrow().failure_is_in_history(failed.element(), &current, failed);
+            }
             if let Some(failed) = retry {
                 self.instance.borrow().failure_is_in_history(failed.element(), &current, failed);
             }
             if let Some(message) = release {
                 self.instance.borrow().release_is_in_history(message.element(), &current, message);
             }
+            if let Some(message) = first_release {
+                self.instance.borrow().release_is_in_history(message.element(), &current, message);
+            }
+            self.instance.borrow().latest_release(&current);
             let payload = if stored.is_some() { Some(*stored.unwrap().value().value()) } else { None };
-            snapshot = (points_to.hist(), (current.value().0, current.value().1), payload);
+            snapshot = (points_to.hist(), (current.value().0, current.value().1), payload, current.value().4);
             state = (points_to, (current, stored));
         });
         snapshot
@@ -156,8 +174,13 @@ impl<T> ClaimFlag<T> {
         &&& message.instance_id() == self.instance@.id()
         &&& write.occurred()
         &&& write.execution() == euhedral_weak_memory::atomic_weak::full_fence::execution()
-        &&& write.kind() == (EventKind::Write { location: self.loc(), timestamp: message.element().0, seq_cst: false })
+        &&& write.kind() == (EventKind::Write { location: self.loc(), timestamp: message.element().stamp, seq_cst: false })
     }
+
+    pub(super) proof fn release_stamp(&self, message: ReleasedMessage, write: Event)
+        requires self.witnesses_release(message, write),
+        ensures write.kind() == (EventKind::Write { location: self.loc(), timestamp: message.element().stamp, seq_cst: false }),
+    {}
 
     pub(super) proof fn acquire_includes_release(
         tracked &self,
@@ -170,9 +193,9 @@ impl<T> ClaimFlag<T> {
             self.wf(),
             self.owns(*held),
             self.witnesses_release(*message, write),
-            message.element().0 < held.value().0,
+            message.element().stamp < held.value().0,
         ensures
-            held.value().1.contains(message.element().1),
+            held.value().1.contains(message.element().view),
         opens_invariants [self.namespace()]
     {
         broadcast use group_view_history;
@@ -181,9 +204,9 @@ impl<T> ClaimFlag<T> {
             self.instance.borrow().guard_is_current(held.value(), &current, held);
             self.instance.borrow().release_is_in_history(message.element(), &current, message);
             let history = points_to.hist();
-            assert(history.get(message.element().0) == Some((false, message.element().1)));
+            assert(history.get(message.element().stamp) == Some((false, message.element().view)));
             assert(history.get(held.value().0) == Some((true, held.value().1)));
-            assert(history.thread_view(held.value().0).contains(history.thread_view(message.element().0)));
+            assert(history.thread_view(held.value().0).contains(history.thread_view(message.element().stamp)));
             state = (points_to, (current, payload));
         });
     }
@@ -340,6 +363,7 @@ impl<T> ClaimFlag<T> {
         Tracked(view): Tracked<&mut ViewSeen>,
         Tracked(held): Tracked<ClaimToken>,
         Tracked(payload): Tracked<PayloadPointsTo<T>>,
+        Ghost(owner): Ghost<ReleaseOwner>,
     ) -> ((unlock, thread, message): (Ghost<Event>, Tracked<IsThread>, Tracked<ReleasedMessage>))
         requires
             self.wf(),
@@ -351,8 +375,10 @@ impl<T> ClaimFlag<T> {
         ensures
             final(view)@.contains(old(view)@),
             self.witnesses_release(message@, unlock@),
-            held.value().0 < message@.element().0,
-            message@.element().1 == final(view)@,
+            held.value().0 < message@.element().stamp,
+            message@.element().owner == owner,
+            message@.element().acquired == held.value(),
+            message@.element().view == final(view)@,
             match unlock@.kind() {
                 EventKind::Write { location, timestamp, seq_cst } =>
                     location == self.loc() && held.value().0 < timestamp && !seq_cst
@@ -390,7 +416,8 @@ impl<T> ClaimFlag<T> {
             proof {
                 released_claim(before, claim.0, store.timestamp, store.message_view);
                 append_message(before, (claim.0, true), store.timestamp, false, store.message_view);
-                message = self.instance.borrow().release(claim, store.timestamp, store.message_view, &mut current, held);
+                let data = ReleaseData { stamp: store.timestamp, view: store.message_view, owner, acquired: claim };
+                message = self.instance.borrow().release(data, &mut current, held);
                 self.instance@.atomic().get_timestamp_loc(points_to, view@);
                 state = (points_to, (current, Some(frozen)));
             }

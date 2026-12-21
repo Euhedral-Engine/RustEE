@@ -18,19 +18,87 @@ use vstd::tokens::InstanceId;
 
 verus! {
 
+pub ghost enum ReleaseRole {
+    Standalone,
+    Registration,
+    Drain,
+}
+
+pub ghost struct ReleaseOwner {
+    pub role: ReleaseRole,
+    pub operation: nat,
+}
+
+impl ReleaseOwner {
+    pub open spec fn standalone() -> Self {
+        Self { role: ReleaseRole::Standalone, operation: 0 }
+    }
+
+    pub open spec fn registration(operation: nat) -> Self {
+        Self { role: ReleaseRole::Registration, operation }
+    }
+
+    pub open spec fn drain(operation: nat) -> Self {
+        Self { role: ReleaseRole::Drain, operation }
+    }
+
+    pub open spec fn is_registration(self) -> bool {
+        self.role == ReleaseRole::Registration
+    }
+
+    pub open spec fn is_drain(self) -> bool {
+        self.role == ReleaseRole::Drain
+    }
+}
+
+pub ghost struct ReleaseData {
+    pub stamp: nat,
+    pub view: ThreadView,
+    pub owner: ReleaseOwner,
+    pub acquired: (nat, ThreadView),
+}
+
+pub open spec fn release_still_in_history(history: AtomicHistory<bool>, release: ReleaseData) -> bool {
+    &&& history.get(release.stamp) == Some((false, release.view))
+    &&& history.get(release.acquired.0) == Some((true, release.acquired.1))
+    &&& release.acquired.0 < release.stamp
+    &&& forall|t: nat| #[trigger] history.contains_timestamp(t) && t < release.stamp
+        ==> t <= release.acquired.0
+}
+
+proof fn retain_release(
+    history: AtomicHistory<bool>,
+    release: ReleaseData,
+    at: nat,
+    value: bool,
+    view: ThreadView,
+)
+    requires
+        release_still_in_history(history, release),
+        release.stamp < at,
+    ensures release_still_in_history(history.insert(at, value, view), release),
+{
+    broadcast use group_view_history;
+    let updated = history.insert(at, value, view);
+    assert forall|t: nat| #[trigger] updated.contains_timestamp(t) && t < release.stamp
+        implies t <= release.acquired.0 by {
+        assert(history.contains_timestamp(t));
+    }
+}
+
 tokenized_state_machine!(ClaimOwnership {
     fields {
         #[sharding(constant)]
         pub atomic: AtomicPointsTo<bool>,
 
         #[sharding(variable)]
-        pub current: (nat, bool, ThreadView, AtomicHistory<bool>),
+        pub current: (nat, bool, ThreadView, AtomicHistory<bool>, Option<ReleaseData>),
 
         #[sharding(persistent_set)]
         pub failed_reads: Set<nat>,
 
         #[sharding(persistent_set)]
-        pub released_messages: Set<(nat, ThreadView)>,
+        pub released_messages: Set<ReleaseData>,
 
         #[sharding(option)]
         pub guard: Option<(nat, ThreadView)>,
@@ -39,7 +107,7 @@ tokenized_state_machine!(ClaimOwnership {
     init! {
         start(initial: nat, message: ThreadView, atomic: AtomicPointsTo<bool>) {
             init atomic = atomic;
-            init current = (initial, false, message, atomic.hist());
+            init current = (initial, false, message, atomic.hist(), None);
             init failed_reads = Set::empty();
             init released_messages = Set::empty();
             init guard = None;
@@ -50,19 +118,24 @@ tokenized_state_machine!(ClaimOwnership {
         claim(source: nat, message: ThreadView) {
             require pre.current.0 == source && !pre.current.1;
             require !pre.current.3.contains_timestamp(source + 1);
-            update current = (source + 1, true, message, pre.current.3.insert(source + 1, true, message));
+            require forall|t: nat| #[trigger] pre.current.3.contains_timestamp(t) ==> t <= source;
+            update current = (source + 1, true, message, pre.current.3.insert(source + 1, true, message), None);
             add guard += Some((source + 1, message));
         }
     }
 
     transition! {
-        release(claim: (nat, ThreadView), released: nat, message: ThreadView) {
-            require pre.current.0 == claim.0 && pre.current.1 && pre.current.2 == claim.1;
-            require claim.0 < released;
-            remove guard -= Some(claim);
-            require !pre.current.3.contains_timestamp(released);
-            update current = (released, false, message, pre.current.3.insert(released, false, message));
-            add released_messages (union)= set { (released, message) };
+        release(data: ReleaseData) {
+            require pre.current.0 == data.acquired.0 && pre.current.1 && pre.current.2 == data.acquired.1;
+            require data.acquired.0 < data.stamp;
+            require pre.current.3.get(data.acquired.0) == Some((true, data.acquired.1));
+            require forall|t: nat| #[trigger] pre.current.3.contains_timestamp(t) ==> t <= data.acquired.0;
+            remove guard -= Some(data.acquired);
+            require !pre.current.3.contains_timestamp(data.stamp);
+            update current = (
+                data.stamp, false, data.view, pre.current.3.insert(data.stamp, false, data.view), Some(data),
+            );
+            add released_messages (union)= set { data };
         }
     }
 
@@ -88,16 +161,37 @@ tokenized_state_machine!(ClaimOwnership {
     }
 
     property! {
-        release_is_in_history(released: (nat, ThreadView)) {
+        release_is_in_history(released: ReleaseData) {
             have released_messages >= set { released };
-            assert pre.current.3.get(released.0) == Some((false, released.1));
+            assert release_still_in_history(pre.current.3, released);
+            assert pre.current.4.is_some() && pre.current.0 == released.stamp ==> pre.current.4.unwrap() == released;
+        }
+    }
+
+    property! {
+        latest_release() {
+            assert pre.current.4.is_some() ==> {
+                &&& (pre.current.0, pre.current.1) == (pre.current.4.unwrap().stamp, false)
+                &&& release_still_in_history(pre.current.3, pre.current.4.unwrap())
+            };
         }
     }
 
     #[invariant]
     pub fn release_messages_stay_in_history(&self) -> bool {
-        forall|released: (nat, ThreadView)| #[trigger] self.released_messages.contains(released)
-            ==> self.current.3.get(released.0) == Some((false, released.1))
+        forall|released: ReleaseData| #[trigger] self.released_messages.contains(released)
+            ==> release_still_in_history(self.current.3, released)
+    }
+
+    #[invariant]
+    pub fn final_release(&self) -> bool {
+        &&& self.current.4.is_some() ==> {
+            &&& !self.current.1
+            &&& self.current.4.unwrap().stamp == self.current.0
+            &&& self.released_messages.contains(self.current.4.unwrap())
+        }
+        &&& forall|released: ReleaseData| #[trigger] self.released_messages.contains(released)
+            && self.current.4.is_some() && self.current.0 == released.stamp ==> self.current.4.unwrap() == released
     }
 
     #[invariant]
@@ -117,29 +211,33 @@ tokenized_state_machine!(ClaimOwnership {
     #[inductive(claim)]
     fn claim_inductive(pre: Self, post: Self, source: nat, message: ThreadView) {
         broadcast use group_view_history;
-        assert forall|old: (nat, ThreadView)| #[trigger] post.released_messages.contains(old)
-            implies post.current.3.get(old.0) == Some((false, old.1)) by {
-            assert(pre.current.3.get(old.0) == Some((false, old.1)));
-            assert(pre.current.3.contains_timestamp(old.0));
-            assert(old.0 != source + 1);
+        assert forall|old: ReleaseData| #[trigger] post.released_messages.contains(old)
+            implies release_still_in_history(post.current.3, old) by {
+            assert(pre.current.3.get(old.stamp).is_some());
+            assert(pre.current.3.contains_timestamp(old.stamp));
+            retain_release(pre.current.3, old, source + 1, true, message);
         }
     }
 
     #[inductive(release)]
-    fn release_inductive(pre: Self, post: Self, claim: (nat, ThreadView), released: nat, message: ThreadView) {
+    fn release_inductive(pre: Self, post: Self, data: ReleaseData) {
         broadcast use group_view_history;
         assert forall|source: nat| #[trigger] post.failed_reads.contains(source)
             implies post.current.3.get_value(source) == Some(true) by {
             assert(pre.current.3.get(source).is_some());
             assert(pre.current.3.contains_timestamp(source));
         }
-        assert forall|old: (nat, ThreadView)| #[trigger] post.released_messages.contains(old)
-            implies post.current.3.get(old.0) == Some((false, old.1)) by {
-            if old != (released, message) {
-                assert(pre.current.3.get(old.0) == Some((false, old.1)));
-                assert(pre.current.3.contains_timestamp(old.0));
-                assert(old.0 != released);
-            }
+        let history = post.current.3;
+        assert forall|t: nat| #[trigger] history.contains_timestamp(t) && t < data.stamp
+            implies t <= data.acquired.0 by {
+            assert(pre.current.3.contains_timestamp(t));
+        }
+        assert(release_still_in_history(history, data));
+        assert forall|old: ReleaseData| #[trigger] post.released_messages.contains(old) && old != data
+            implies release_still_in_history(history, old) && old.stamp < data.stamp by {
+            assert(pre.current.3.get(old.stamp).is_some());
+            assert(pre.current.3.contains_timestamp(old.stamp));
+            retain_release(pre.current.3, old, data.stamp, false, data.view);
         }
     }
 
