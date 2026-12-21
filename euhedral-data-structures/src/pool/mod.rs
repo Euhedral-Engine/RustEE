@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+mod banked_lifo;
 pub mod free_index_stack;
 pub mod size_class_pool;
 
@@ -14,16 +15,6 @@ pub use free_index_stack::{FreeIndexStack, FreeIndexStackCapacityError};
 pub use size_class_pool::{SizeClassPool, SizeClassPoolCapacityError};
 
 const EMPTY_INDEX: u32 = u32::MAX;
-
-#[inline]
-const fn pack_tagged(tag: u32, idx: u32) -> u64 {
-    ((tag as u64) << 32) | (idx as u64)
-}
-
-#[inline]
-const fn unpack_tagged(packed: u64) -> (u32, u32) {
-    ((packed >> 32) as u32, packed as u32)
-}
 
 use std::error::Error;
 use std::fmt;

@@ -4,28 +4,24 @@
 //! [`pop`](SizeClassPool::pop), and [`drain_class`](SizeClassPool::drain_class) may be called
 //! concurrently from any thread.
 
+use std::alloc::Layout;
 use std::array;
 use std::error::Error;
 use std::fmt;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::atomics::CachePadded;
 
-use super::{EMPTY_INDEX, pack_tagged, unpack_tagged};
+use super::EMPTY_INDEX;
+use super::banked_lifo::{BankedLifo, LifoHead, StorageError, allocate};
 use available_slots::AvailableSlots;
 
 mod available_slots;
 
-const EMPTY_HEAD: u64 = pack_tagged(0, EMPTY_INDEX);
-
-struct Node {
-    value: AtomicU64,
-    next: AtomicU32,
-}
-
 const fn max_supported_entries() -> usize {
-    let max_by_layout = (isize::MAX as usize) / size_of::<Node>();
+    // Preserve the public limit based on two words of per-entry storage.
+    let max_by_layout = (isize::MAX as usize) / size_of::<[AtomicU64; 2]>();
     let max_by_index = (EMPTY_INDEX - 1) as usize;
     if max_by_layout < max_by_index {
         max_by_layout
@@ -35,7 +31,7 @@ const fn max_supported_entries() -> usize {
 }
 
 /// Error returned when [`SizeClassPool::with_max_entries`] receives zero or a limit above
-/// [`SizeClassPool::MAX_ENTRIES`].
+/// [`SizeClassPool::MAX_ENTRIES`], or when the required storage cannot be reserved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SizeClassPoolCapacityError {
     /// The rejected `max_entries` argument.
@@ -46,12 +42,18 @@ impl fmt::Display for SizeClassPoolCapacityError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.requested == 0 {
             write!(f, "size-class pool max_entries must be at least 1, got 0")
-        } else {
+        } else if self.requested > max_supported_entries() {
             write!(
                 f,
                 "size-class pool max_entries {} exceeds maximum {}",
                 self.requested,
                 max_supported_entries()
+            )
+        } else {
+            write!(
+                f,
+                "cannot reserve storage for {} size-class entries",
+                self.requested
             )
         }
     }
@@ -66,16 +68,17 @@ impl Error for SizeClassPoolCapacityError {}
 ///
 /// Thread safe (`Send + Sync`).
 pub struct SizeClassPool<const CLASSES: usize> {
-    heads: [CachePadded<AtomicU64>; CLASSES],
+    heads: [CachePadded<LifoHead>; CLASSES],
+    lifo: BankedLifo,
     available: AvailableSlots,
-    nodes: Box<[Node]>,
+    values: Vec<AtomicU64>,
 }
 
 impl<const CLASSES: usize> SizeClassPool<CLASSES> {
     /// Default total entry capacity for [`new`](Self::new) and [`Default::default`].
     pub const DEFAULT_MAX_ENTRIES: usize = 65_536;
 
-    /// Maximum total entry capacity accepted by [`with_max_entries`](Self::with_max_entries).
+    /// Maximum logical entry capacity supported by [`with_max_entries`](Self::with_max_entries).
     pub const MAX_ENTRIES: usize = max_supported_entries();
 
     /// Creates an empty pool capped at [`DEFAULT_MAX_ENTRIES`](Self::DEFAULT_MAX_ENTRIES) entries.
@@ -83,7 +86,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
     /// Allocates storage for all entries at construction.
     pub fn new() -> Self {
         Self::with_max_entries(Self::DEFAULT_MAX_ENTRIES)
-            .expect("DEFAULT_MAX_ENTRIES is a valid size-class pool capacity")
+            .expect("cannot reserve storage for the default size-class pool")
     }
 
     /// Creates an empty pool capped at `max_entries` total stored values across all classes.
@@ -93,22 +96,29 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
     /// # Errors
     ///
     /// Returns [`SizeClassPoolCapacityError`] when `max_entries == 0` or
-    /// `max_entries > Self::MAX_ENTRIES`.
+    /// `max_entries > Self::MAX_ENTRIES`, or the required storage cannot be reserved.
     pub fn with_max_entries(max_entries: usize) -> Result<Self, SizeClassPoolCapacityError> {
+        let rejected = SizeClassPoolCapacityError {
+            requested: max_entries,
+        };
         if max_entries == 0 || max_entries > Self::MAX_ENTRIES {
-            return Err(SizeClassPoolCapacityError {
-                requested: max_entries,
-            });
+            return Err(rejected);
         }
+        Self::allocate(max_entries).map_err(|_| rejected)
+    }
+
+    fn allocate(max_entries: usize) -> Result<Self, StorageError> {
+        Layout::array::<AtomicU64>(max_entries).map_err(|_| StorageError)?;
+        AvailableSlots::check_layout(max_entries as u32)?;
+        let lifo = BankedLifo::new(max_entries as u32, false)?;
+        let heads = array::from_fn(|_| CachePadded::new(lifo.head(false)));
+        let available = AvailableSlots::try_new(max_entries as u32)?;
+        let values = allocate(max_entries, |_| AtomicU64::new(0))?;
         Ok(Self {
-            heads: array::from_fn(|_| CachePadded::new(AtomicU64::new(EMPTY_HEAD))),
-            available: AvailableSlots::new(max_entries as u32),
-            nodes: (0..max_entries)
-                .map(|_| Node {
-                    value: AtomicU64::new(0),
-                    next: AtomicU32::new(EMPTY_INDEX),
-                })
-                .collect(),
+            heads,
+            lifo,
+            available,
+            values,
         })
     }
 
@@ -125,58 +135,19 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
 
     #[inline]
     fn publish(&self, class: usize, idx: u32, value: u64) {
-        let node = self.node(idx);
-        node.value.store(value, Ordering::Relaxed);
-        let head_atomic = &self.heads[class];
-        let mut cur = head_atomic.load(Ordering::Acquire);
-        loop {
-            let (tag, old_head) = unpack_tagged(cur);
-            node.next.store(old_head, Ordering::Relaxed);
-            let new_head = pack_tagged(tag.wrapping_add(1), idx);
-            match head_atomic.compare_exchange_weak(
-                cur,
-                new_head,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return,
-                Err(actual) => cur = actual,
-            }
-        }
+        self.values[idx as usize].store(value, Ordering::Relaxed);
+        self.lifo.push(&self.heads[class], idx);
     }
 
     /// Pops one value from `class` in LIFO order, or returns `None` if `class >= CLASSES` or the
     /// class is empty.
     #[inline]
     pub fn pop(&self, class: usize) -> Option<u64> {
-        if class >= CLASSES {
-            return None;
-        }
-        let head_atomic = &self.heads[class];
-        let mut cur = head_atomic.load(Ordering::Acquire);
-        loop {
-            let (tag, idx) = unpack_tagged(cur);
-            if idx == EMPTY_INDEX {
-                return None;
-            }
-            let node = self.node(idx);
-            let next = node.next.load(Ordering::Relaxed);
-            let new_head = pack_tagged(tag.wrapping_add(1), next);
-            match head_atomic.compare_exchange_weak(
-                cur,
-                new_head,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    // Read `value` strictly after winning CAS so no concurrent push can reuse `idx`.
-                    let value = node.value.load(Ordering::Relaxed);
-                    self.available.release(idx);
-                    return Some(value);
-                }
-                Err(actual) => cur = actual,
-            }
-        }
+        let head = self.heads.get(class)?;
+        let idx = self.lifo.pop(head)?;
+        let value = self.values[idx as usize].load(Ordering::Relaxed);
+        self.available.release(idx);
+        Some(value)
     }
 
     /// Detaches all values currently in `class` and passes each one (LIFO order) to `f`.
@@ -184,37 +155,17 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
     /// Does nothing if `class >= CLASSES` or the class is empty. If `f` panics, any remaining
     /// detached entries are still recycled before unwinding.
     pub fn drain_class(&self, class: usize, mut f: impl FnMut(u64)) {
-        if class >= CLASSES {
+        let Some(head) = self.heads.get(class) else {
             return;
-        }
-        let head_atomic = &self.heads[class];
-        let mut cur = head_atomic.load(Ordering::Acquire);
-        let first = loop {
-            let (tag, idx) = unpack_tagged(cur);
-            if idx == EMPTY_INDEX {
-                return;
-            }
-            let new_head = pack_tagged(tag.wrapping_add(1), EMPTY_INDEX);
-            match head_atomic.compare_exchange_weak(
-                cur,
-                new_head,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break idx,
-                Err(actual) => cur = actual,
-            }
         };
-
         let mut guard = DrainGuard {
             pool: self,
-            next: first,
+            next: self.lifo.detach(head),
         };
         while guard.next != EMPTY_INDEX {
             let idx = guard.next;
-            let node = self.node(idx);
-            let value = node.value.load(Ordering::Relaxed);
-            guard.next = node.next.load(Ordering::Relaxed);
+            let value = self.values[idx as usize].load(Ordering::Relaxed);
+            guard.next = self.lifo.successor(idx);
             self.available.release(idx);
             f(value);
         }
@@ -229,12 +180,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
     /// Returns the maximum total number of stored entries across all classes.
     #[inline]
     pub fn max_entries(&self) -> usize {
-        self.nodes.len()
-    }
-
-    #[inline]
-    fn node(&self, idx: u32) -> &Node {
-        &self.nodes[idx as usize]
+        self.values.len()
     }
 }
 
@@ -247,7 +193,7 @@ impl<const CLASSES: usize> Drop for DrainGuard<'_, CLASSES> {
     fn drop(&mut self) {
         let mut idx = self.next;
         while idx != EMPTY_INDEX {
-            let next = self.pool.node(idx).next.load(Ordering::Relaxed);
+            let next = self.pool.lifo.successor(idx);
             self.pool.available.release(idx);
             idx = next;
         }

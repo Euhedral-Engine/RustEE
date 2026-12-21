@@ -30,7 +30,7 @@ fn claim_reserved(slots: &AvailableSlots, reservation: u32) -> u32 {
 
 #[test]
 fn a_slot_reservation_reduces_capacity_until_its_slot_is_returned() {
-    let slots = AvailableSlots::new(2);
+    let slots = AvailableSlots::try_new(2).unwrap();
 
     let reservation = reserve(&slots);
     assert_ne!(reservation, 0);
@@ -54,7 +54,7 @@ fn a_slot_reservation_reduces_capacity_until_its_slot_is_returned() {
 
 #[test]
 fn a_reservation_can_claim_a_returned_slot_before_its_credit_is_restored() {
-    let slots = AvailableSlots::new(2);
+    let slots = AvailableSlots::try_new(2).unwrap();
     let returned = acquire(&slots).unwrap();
     let reservation = reserve(&slots);
     assert_ne!(reservation, 0);
@@ -75,7 +75,7 @@ fn a_reservation_can_claim_a_returned_slot_before_its_credit_is_restored() {
 #[test]
 fn a_partial_bitmap_word_hands_out_only_configured_slots() {
     const CAPACITY: u32 = 65;
-    let slots = AvailableSlots::new(CAPACITY);
+    let slots = AvailableSlots::try_new(CAPACITY).unwrap();
     let mut claimed = [false; CAPACITY as usize];
 
     for _ in 0..CAPACITY {

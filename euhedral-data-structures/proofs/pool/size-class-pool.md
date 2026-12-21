@@ -47,6 +47,6 @@ interference the retry evidence establishes other operations changing the
 count or bitmap. Verus checks the safety contracts and the evidence used by
 this argument. The argument from that evidence to lock-free progress is manual.
 
-The class list still needs a proof that publication takes the lease from
-admission and that pop and drain produce it exactly once. That proof must cover
-indefinitely delayed readers and callback unwinding.
+The [class stack](banked-lifo.md) still needs a proof that publication takes
+the lease from admission and that pop and drain produce it exactly once.
+That proof must cover indefinitely delayed readers and callback unwinding.

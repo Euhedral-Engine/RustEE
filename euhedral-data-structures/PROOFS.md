@@ -16,9 +16,10 @@ cargo verus verify --locked --release -p euhedral-weak-memory -p euhedral-data-s
 cargo test -p euhedral-hashing --test verus_trust
 ```
 
-## Size-class pool admission
+## Bounded pools
 
-[Size-class pool admission and slot ownership](proofs/pool/size-class-pool.md)
+- [Size-class pool admission and slot ownership](proofs/pool/size-class-pool.md)
+- [Bounded pool stacks](proofs/pool/banked-lifo.md)
 
 ## ClosableCount
 

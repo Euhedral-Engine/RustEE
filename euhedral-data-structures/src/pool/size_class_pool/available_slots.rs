@@ -24,6 +24,7 @@ use vstd::prelude::*;
 
 mod bits;
 mod credits;
+mod storage;
 
 verus! {
 
@@ -188,12 +189,12 @@ impl AvailableSlots {
     #[verus_spec(result =>
         with Ghost(credit_ns): Ghost<int>, Ghost(bitmap_ns): Ghost<int>
             -> issuer: Tracked<CreditIssuer>
-        requires capacity != 0,
+        requires capacity != 0, words@.len() == 0,
         ensures result.wf(bitmap_ns), result.slots() == capacity as nat,
             result.credit_ns() == credit_ns, issuer@.instance_id() == result.identity(),
             issuer@.value() == 0,
     )]
-    pub(super) fn new(capacity: u32) -> Self {
+    fn initialize(capacity: u32, mut words: Vec<PhysicalWord>) -> Self {
         let word_count = (capacity - 1) / 64 + 1;
         let tail_bits = capacity & WORD_MASK;
         proof_decl! {
@@ -211,7 +212,6 @@ impl AvailableSlots {
         proof_decl! {
             let tracked (instance, mut tokens, mut stamps, issuer) = _state.get();
         }
-        let mut words = Vec::with_capacity(word_count as usize);
         let mut index = 0u32;
         verus_exec_expr! {
         while index < word_count

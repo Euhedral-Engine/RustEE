@@ -1,0 +1,57 @@
+# Bounded pool stacks
+
+Free-index and size-class pools share a linked stack implementation. The
+free-index pool owns each index's checked-out bit. The size-class pool owns
+each slot's reservation and its value. The stack takes an exclusively held
+index on push and hands it back on pop or drain. An unpublished push holds
+the slot out of circulation until publication.
+
+A fast head carries the top index, a bank and a stamp. A pop enters that
+bank's reader count, reads the head again, and keeps the reader count
+through the CAS that uses the successor. Push and drain use the index in
+the successful CAS. Push writes the link of its own slot. Drain detaches
+its chain before reading links.
+
+The terminal CAS publishes its operation and freezes the resulting head.
+Only the terminal winner closes its old bank. Other callers can activate
+a closed bank whose reader count is zero. Acquire-release transitions on
+the bank impose the close-before-reopen handoff. Taking a reader count
+before the fresh head read prevents another rollover from repeating that
+bank's stamps while the reader can still act on them. If neither bank
+can reopen, an operation can install the permanent fallback. The winner
+of the terminal CAS can stay paused without preventing that transition.
+
+The fallback uses immutable head snapshots and detached epochs. Admission
+consumes one of the available entries and its snapshot reference. When
+availability reaches zero, the admitted pops own the remaining prefix.
+A drain's CAS simultaneously commits outstanding pops and detaches the
+unreserved suffix. A helper can initialize the detached cursor and clear
+the closed head before the actor that closed it resumes. Cursor and suffix
+initialization are one-time publications. Competing late helpers only read
+atomic links, bound their traversal, and import the winning publication
+before dependent reuse. A closed head can be replaced by an empty head
+and a fresh list while the old prefix or drain suffix is still outstanding.
+
+The stack reserves at most two snapshot slots and three epoch slots per
+physical entry. Snapshot availability ranges narrow as more entries are
+available to a caller. A push, admitted pop, or drain must account for
+each retained snapshot, debt, and cleanup with its still-unreleased
+physical slots. A failed proposal never pays its speculative predecessor
+debt. A pop revalidates the current counted head before comparing its
+epoch to the epoch of its admission. Slot recycling happens after all
+of the operation's metadata cleanup.
+
+Positive availability rows admit the required prefix of snapshot IDs
+and the permanent transition ID. The zero row also contains the empty
+code. This layout fits into 64 bits at the largest logical capacity
+(`u32::MAX - 1`). The constructors check the target's array layouts and
+can refuse insufficient storage. All operation storage is reserved before
+construction succeeds.
+
+The executable bank and fallback protocols are pending Verus refinement.
+The checked [size-class bitmap](size-class-pool.md) supplies slot ownership
+and release views independently. The outstanding proof obligations include
+exact snapshot and epoch accounting through failed CAS and cleanup,
+per-class linearization, the acquired views of values and successors, and
+lock-free progress of both paths. Rollover, drain and paused-participant
+interleavings have deterministic coverage in the [stack tests](../../tests/unit/pool/banked_lifo.rs).

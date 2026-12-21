@@ -51,6 +51,7 @@ rust_library(
             "tests/unit/collections/slab.rs",
             "tests/unit/collections/u32_slot_map.rs",
             "tests/unit/pool.rs",
+            "tests/unit/pool/banked_lifo.rs",
             "tests/unit/pool/size_class_pool.rs",
             "tests/unit/pool/size_class_pool/available_slots.rs",
             "tests/unit/queues/chunk.rs",
