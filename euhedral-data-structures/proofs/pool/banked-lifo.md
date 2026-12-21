@@ -52,8 +52,8 @@ The [metadata bitmap](../../src/pool/banked_lifo/free_ids.rs) reserves the
 full word vector up front and checks the mask of each initial word. It
 returns a unique ID lease below the requested bound or a latest masked-zero
 receipt for each word in the prefix. Each receipt identifies its own word's
-Relaxed RMW. The individual samples do not establish a simultaneous empty
-prefix under interference. A successful AcqRel claim acquires the view
+Relaxed RMW. Simultaneous emptiness requires a no-interference argument.
+A successful AcqRel claim acquires the view
 published when its bit most recently became free. Return consumes that
 lease at the Release RMW. Record and epoch charges still need to carry
 these ownership proofs and establish progress across prefix misses.
@@ -127,6 +127,10 @@ Tagged pop and detach return an empty result only with a receipt for a
 matching latest head sample. The Acquire RMW records that sample in the
 same head's history. Its timestamp is newer than the invocation's entry
 view, and the view at return covers it.
+
+The tagged history keeps the same permanent cohort mark in all later
+samples. The push, pop, and detach paths forward the actual observation
+of that mark and the acquired publication view to the cohort boundary.
 
 Verified tagged construction covers full and empty initial chains.
 The physical blind push writes the reserved link to the observed top.

@@ -201,6 +201,13 @@ impl TaggedHead {
         self.atomic.loc()
     }
 
+    pub(super) open spec fn observes(&self, word: u64, stamp: MarkObservation, view: ThreadView) -> bool {
+        &&& stamp.instance_id() == self.history_id()
+        &&& stamp.element().1.word == word
+        &&& stamp.element().1.carries_links(view)
+        &&& publication_in(self.directory(), word as u32, stamp.element().1.successor)
+    }
+
     pub(super) open spec fn valid_dependency(&self, expected: u64, dependency: DependentRead<'_>) -> bool {
         &&& tag(expected) < FROZEN
         &&& dependency.lease.instance_id() == bank_of(self.banks(), expected)
@@ -470,6 +477,7 @@ impl TaggedHead {
             in_range(word, self.capacity()),
             final(vs)@.contains(old(vs)@),
             observation@.witnessed(self.loc(), self.history_id(), word, old(vs)@, final(vs)@),
+            self.observes(word, observation@.stamp, final(vs)@),
         opens_invariants [self.namespace()]
         no_unwind
     )]
@@ -502,6 +510,7 @@ impl TaggedHead {
                     register_top(self.directory(), previous, last + 1, mark, false);
                     self.stamp_log.borrow().append(tags::append(previous, last + 1, mark, false), &mut ledger);
                     let tracked stamp = self.stamp_log.borrow().observe(last + 1, mark, &ledger);
+                    mark.preserve_links(step.store_message_view, vs@);
                     observation = LatestSample { stamp, before, after: pt, update: step };
                     contents = (pt, ((design, ledger), stored));
                 }

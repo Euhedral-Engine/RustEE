@@ -17,7 +17,7 @@ use vstd::tokens::InstanceId;
 
 use super::super::gate::HeadIdentity;
 use super::super::tagged::{in_range, tag};
-use super::super::word::FROZEN;
+use super::super::word::{COHORT, FROZEN};
 use super::chain::{LinkDirectory, OwnedChain, top};
 use super::gate_model::ReaderLease;
 use super::link_model::LinkPublication;
@@ -143,6 +143,7 @@ pub(in crate::pool::banked_lifo) open spec fn valid(
             log.marks[left].revision <= log.marks[right].revision
             && (log.marks[left].revision == log.marks[right].revision ==> log.marks[left] == log.marks[right])
             && after_retirement(log.marks[left], log.marks[right])
+            && (tag(log.marks[left].word) == COHORT ==> log.marks[left] == log.marks[right])
 }
 
 pub(in crate::pool::banked_lifo) open spec fn initial(word: u64, at: nat, successor: Option<LinkPublication>) -> TagHistory {
@@ -261,7 +262,8 @@ pub(in crate::pool::banked_lifo) proof fn append_valid(
         valid(previous, history, last, old_known),
         current_generation(mark, new_known),
         bounded(previous.issued, mark, new_known),
-        publish ==> mark.revision == last + 1
+        publish ==> tag(previous.marks[last].word) < COHORT
+            && mark.revision == last + 1
             && (mark.generation.is_some() ==> !previous.issued.dom().contains(active_key(mark))),
         known_retirement(mark, new_known),
         mark.carries_links(view),
@@ -328,16 +330,25 @@ pub(in crate::pool::banked_lifo) proof fn append_valid(
         #[trigger] log.marks.dom().contains(left) && #[trigger] log.marks.dom().contains(right)
         && left <= right implies log.marks[left].revision <= log.marks[right].revision
             && (log.marks[left].revision == log.marks[right].revision ==> log.marks[left] == log.marks[right])
-            && after_retirement(log.marks[left], log.marks[right]) by {
+            && after_retirement(log.marks[left], log.marks[right])
+            && (tag(log.marks[left].word) == COHORT ==> log.marks[left] == log.marks[right]) by {
         if right == at && left != at {
             assert(previous.marks.dom().contains(left));
             assert(history.contains_timestamp(left));
             assert(left <= last);
             if publish {
+                assert(tag(previous.marks[left].word) != COHORT) by {
+                    if tag(previous.marks[left].word) == COHORT {
+                        assert(previous.marks[left] == previous.marks[last]);
+                    }
+                }
                 assert(previous.marks[left].revision <= left < mark.revision);
                 assert(after_retirement(previous.marks[left], mark));
             } else {
                 assert(after_retirement(previous.marks[left], previous.marks[last]));
+                if tag(previous.marks[left].word) == COHORT {
+                    assert(previous.marks[left] == previous.marks[last]);
+                }
             }
         } else if left == at && right != at {
             assert(previous.marks.dom().contains(right));
