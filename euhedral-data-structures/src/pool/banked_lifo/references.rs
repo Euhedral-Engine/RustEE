@@ -546,6 +546,7 @@ impl ReferenceCount {
             &&& match result {
                 Ok(word) => {
                     &&& word == expected
+                    &&& word as nat + 1 <= pin_limit(self.slot_catalog().1)
                     &&& observed@.0.unwrap().acquired(self, final(vs)@, 1)
                     &&& observed@.0.unwrap().point == after
                     &&& (super::trusted::refs_history::RefRegion {
