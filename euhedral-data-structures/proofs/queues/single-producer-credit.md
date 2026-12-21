@@ -23,11 +23,17 @@ seen the consumer enter the chunk.
   Acquire sample. A positive result publishes the calculated epoch and
   keeps the accepted sample as its next origin. A refusal leaves the
   epoch and cached origin intact.
-- The producer reads the latest tail and epoch writes when its view
-  covers both timestamps. A role release carries those timestamps to
-  the next producer that acquires it. A successful renewal or link
-  grants credit from the exhausted epoch and records the new epoch
-  timestamp. A tail commit publishes the advanced ticket with Release.
+- Initialization binds the producer's tail and epoch histories to the
+  queue's head and configured window. The producer reads the latest
+  tail and epoch writes when its view covers both timestamps. A
+  successful reacquisition of a released producer role reads its
+  Release and carries those timestamps into the incoming view. A renewal or
+  link grants credit from the exhausted epoch and records the new
+  epoch timestamp.
+- A tail commit requires both current write stamps from the same
+  producer authority. It publishes the advance with Release only
+  within the current epoch. A foreign word or a stale stamp cannot
+  justify the commit.
 - [Offer and fill arithmetic](../../src/queues/queue_utils.rs) detects
   exhaustion across signed wrap and reserves the smaller of the
   remaining slot credit and the requested count. Each slot advance
@@ -51,10 +57,10 @@ that the head history cannot advance beyond it. The access proof checks
 the lower bound and the resulting credit against the actual head
 sample. The initial chunk starts at the initial head. Bounded queues
 stay in that chunk. The caller continues to own chunk lifetime, slot
-publication, and the link boundary. The caller carries the tail and
-epoch positions with their actual write timestamps. It supplies whole
-slots within the configured window and commits the number of slots
-published by the batch.
+publication, and the link boundary. The caller owns the producer
+authority for the queue and transfers it only on successful role
+acquisition. It passes the read or renewal stamps for the batch and
+commits the number of slots already published.
 
 The [FIFO tests](../../tests/spsc_queue.rs) exercise stalled consumers,
 fill and offer, producer handoff, and chunk reuse.

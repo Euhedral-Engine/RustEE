@@ -49,6 +49,8 @@ euhedral-data-structures/src/queues/sp_access/verus/mod.rs EntryRight objective
 euhedral-data-structures/src/queues/sp_access/verus/mod.rs EntryWrite objective
 euhedral-data-structures/src/queues/sp_access/verus/mod.rs HeadFloor objective
 euhedral-data-structures/src/queues/sp_access/verus/mod.rs HeadRight objective
+euhedral-data-structures/src/queues/sp_access/verus/mod.rs ProducerPositions objective
+euhedral-data-structures/src/queues/sp_access/verus/mod.rs ProducerTickets objective
 euhedral-data-structures/src/queues/verus/chunk_access.rs CellLease objective
 euhedral-data-structures/src/queues/verus/chunk_history.rs CursorHistory objective
 euhedral-data-structures/src/queues/verus/chunk_history.rs CursorObservation objective

@@ -125,14 +125,15 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         let first = Chunk::new(config.ring().len());
         let pool = ChunkPool::new(max_pooled_chunks);
         let first = Box::into_raw(first);
+        let (tail, head, epoch) = QueueWord::new_tickets(&config);
         Self {
-            tail: CachePadded::new(QueueWord::new(0)),
+            tail: CachePadded::new(tail),
             consumer: CachePadded::new(ConsumerState {
-                head: QueueWord::new(0),
+                head,
                 head_chunk: UnsafeCell::new(first),
             }),
             producer: CachePadded::new(ProducerState {
-                epoch: QueueWord::new(config.window()),
+                epoch,
                 tail_chunk: AtomicPtr::new(first),
                 waiting_for_entry: UnsafeCell::new(false),
             }),
@@ -267,8 +268,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// At most one thread may call the `sp_*` methods at a time, and none may call the `mp_*` ones.
     #[inline]
     pub(crate) unsafe fn sp_offer(&self, item: T) -> Result<(), T> {
-        let tail = self.tail.sp_load_latest();
-        if sp_credit_exhausted(self.producer.epoch.sp_load_latest(), tail)
+        let tail = self.tail.sp_load_tail();
+        if sp_credit_exhausted(self.producer.epoch.sp_load_epoch(), tail)
             && unsafe { self.sp_make_room(tail) }.is_none()
         {
             return Err(item);
@@ -290,8 +291,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         }
         let mut drain = VecPrefixDrain::new(items);
         while drain.remaining() > 0 {
-            let tail = self.tail.sp_load_latest();
-            let mut room = sp_room(self.producer.epoch.sp_load_latest(), tail);
+            let tail = self.tail.sp_load_tail();
+            let mut room = sp_room(self.producer.epoch.sp_load_epoch(), tail);
             if room <= 0 {
                 let Some(epoch) = (unsafe { self.sp_make_room(tail) }) else {
                     break;

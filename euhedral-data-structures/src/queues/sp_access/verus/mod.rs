@@ -4,7 +4,7 @@ use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::cell::CellId;
 use vstd::prelude::*;
 
-use crate::queues::verus::sp_credit::represents;
+use crate::queues::verus::sp_credit::{represents, sees_latest};
 
 verus! {
 
@@ -30,23 +30,68 @@ impl HeadRight {
         self.tip@
     }
 
-    /// Releases the atomic word right for a tail or epoch.
-    pub(in crate::queues) proof fn into_word(tracked self) -> (tracked word: AtomicPointsTo<i64>)
-        ensures word == self.word(),
-    {
-        self.point
-    }
-
     pub(in crate::queues) open spec fn valid(self) -> bool {
         &&& self.word().hist().is_max_timestamp(self.tip())
         &&& self.positions().dom() == self.word().hist().dom()
-        &&& forall|stamp: nat| #[trigger] self.positions().contains_key(stamp) ==>
-            represents(self.word().hist().value(stamp), self.positions()[stamp])
+        &&& forall|stamp: nat| #[trigger] self.positions().contains_key(stamp) ==> {
+            &&& represents(self.word().hist().value(stamp), self.positions()[stamp])
+            &&& self.positions()[stamp] % 2 == 0
+        }
         &&& forall|older: nat, newer: nat|
             #![trigger self.positions()[older], self.positions()[newer]]
             0 <= older <= newer && self.positions().contains_key(older)
             && self.positions().contains_key(newer) ==>
                 self.positions()[older] <= self.positions()[newer]
+    }
+}
+
+/// The producer's current logical credit and its physical write stamps.
+pub(in crate::queues) ghost struct ProducerPositions {
+    pub head: CellId,
+    pub window: i64,
+    pub bounded: bool,
+    pub tail_stamp: nat,
+    pub epoch_stamp: nat,
+    pub tail: int,
+    pub epoch: int,
+}
+
+/// The sole producer's paired tail and epoch histories.
+pub(in crate::queues) tracked struct ProducerTickets {
+    pub(super) tail: AtomicPointsTo<i64>,
+    pub(super) epoch: AtomicPointsTo<i64>,
+    pub(super) ghost positions: ProducerPositions,
+}
+
+impl ProducerTickets {
+    pub(in crate::queues) closed spec fn tail_word(self) -> AtomicPointsTo<i64> {
+        self.tail
+    }
+
+    pub(in crate::queues) closed spec fn epoch_word(self) -> AtomicPointsTo<i64> {
+        self.epoch
+    }
+
+    pub(in crate::queues) closed spec fn positions(self) -> ProducerPositions {
+        self.positions
+    }
+
+    pub(in crate::queues) open spec fn valid(self) -> bool {
+        let p = self.positions();
+        &&& 0 < p.window
+        &&& p.window % 2 == 0
+        &&& p.tail % 2 == 0
+        &&& p.epoch % 2 == 0
+        &&& 0 <= p.epoch - p.tail <= p.window
+        &&& self.tail_word().hist().is_max_timestamp(p.tail_stamp)
+        &&& self.epoch_word().hist().is_max_timestamp(p.epoch_stamp)
+        &&& represents(self.tail_word().hist().value(p.tail_stamp), p.tail)
+        &&& represents(self.epoch_word().hist().value(p.epoch_stamp), p.epoch)
+    }
+
+    pub(in crate::queues) open spec fn visible(self, seen: ThreadView) -> bool {
+        &&& sees_latest(self.tail_word(), seen, self.positions().tail_stamp)
+        &&& sees_latest(self.epoch_word(), seen, self.positions().epoch_stamp)
     }
 }
 
@@ -273,8 +318,20 @@ pub(super) broadcast proof fn cache_fields(value: EntryCache)
 {
 }
 
+pub(super) broadcast proof fn ticket_fields(value: ProducerTickets)
+    ensures
+        #![trigger value.tail_word()]
+        #![trigger value.epoch_word()]
+        #![trigger value.positions()]
+        value.tail_word() == value.tail,
+        value.epoch_word() == value.epoch,
+        value.positions() == value.positions,
+{
+}
+
 pub(super) broadcast group group_access_fields {
     head_fields,
+    ticket_fields,
     marker_fields,
     cache_fields,
 }
