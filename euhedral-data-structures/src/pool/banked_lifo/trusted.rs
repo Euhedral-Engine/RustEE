@@ -8,8 +8,23 @@ mod encoding_model;
 #[path = "verus/gate.rs"]
 pub(super) mod gate_model;
 #[cfg(verus_keep_ghost)]
+#[path = "verus/tags.rs"]
+pub(super) mod tags;
+#[cfg(verus_keep_ghost)]
 #[path = "verus/wide.rs"]
 pub(super) mod wide_model;
+#[cfg(verus_keep_ghost)]
+pub(super) use tags::stamp_log as StampLog;
+#[cfg(not(verus_keep_ghost))]
+#[allow(
+    non_snake_case,
+    non_camel_case_types,
+    reason = "plain replacements for erased tagged history tokens"
+)]
+pub(super) mod StampLog {
+    pub type Instance = ();
+    pub type ledger = ();
+}
 
 #[cfg(verus_keep_ghost)]
 pub(super) use gate_model::{Activation, Admission, Published, gate_model as GateModel};

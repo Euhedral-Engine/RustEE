@@ -19,7 +19,9 @@ use euhedral_weak_memory::thread_view::ViewSeen;
 
 #[cfg(verus_keep_ghost)]
 use super::trusted::gate_model::publish_bank;
-use super::trusted::{Activation, GateModel, Published};
+#[cfg(verus_keep_ghost)]
+use super::trusted::tags::{self, Generations, HeadMark, MarkObservation};
+use super::trusted::{Activation, GateModel, Published, StampLog};
 use super::word::cursor;
 #[cfg(verus_keep_ghost)]
 use super::word::{COHORT, END, FROZEN};
@@ -27,10 +29,11 @@ use super::word::{COHORT, END, FROZEN};
 verus! {
 
 type BankIds = (InstanceId, InstanceId);
-type Key = (CellId, nat, u32, BankIds);
+type Key = (CellId, nat, u32, BankIds, InstanceId);
 type BankModels = (GateModel::Instance, GateModel::Instance);
 type Recent = (Option<Published>, Option<Published>);
-type Contents = (AtomicPointsTo<u64>, (Option<Activation>, Recent));
+type Design = (Option<Activation>, Recent);
+type Contents = (AtomicPointsTo<u64>, (Design, StampLog::ledger));
 type Inv = ObjectiveInvariant<Key, Contents, TagPred>;
 
 pub(super) struct TaggedHead {
@@ -39,17 +42,28 @@ pub(super) struct TaggedHead {
     invariant: Tracked<Inv>,
     #[allow(dead_code, reason = "bank state machines are used only in proofs")]
     models: Tracked<BankModels>,
+    #[allow(dead_code, reason = "physical head stamps are recorded only in proofs")]
+    stamp_log: Tracked<StampLog::Instance>,
+}
+
+spec fn generations(recent: Recent) -> Generations {
+    (
+        if recent.0.is_some() { Some(recent.0.unwrap().element()) } else { None },
+        if recent.1.is_some() { Some(recent.1.unwrap().element()) } else { None },
+    )
 }
 
 struct TagPred;
 
 impl InvariantPredicate<Key, Contents> for TagPred {
     closed spec fn inv(key: Key, contents: Contents) -> bool {
-        let (pt, (permit, recent)) = contents;
+        let (pt, ((permit, recent), ledger)) = contents;
         let history = pt.hist();
         let last = last_of(pt, key.1);
         &&& pt.loc() == key.0
         &&& contiguous(history, key.1, last)
+        &&& ledger.instance_id() == key.4
+        &&& tags::valid(ledger.value(), history, last, generations(recent))
         &&& recent.0.is_some() ==> recent.0.unwrap().instance_id() == key.3.0
         &&& recent.1.is_some() ==> recent.1.unwrap().instance_id() == key.3.1
         &&& tag(history.value(last)) < FROZEN ==> {
@@ -59,6 +73,7 @@ impl InvariantPredicate<Key, Contents> for TagPred {
             &&& permit.unwrap().instance_id() == bank_of(key.3, current)
             &&& published.is_some()
             &&& permit.unwrap().value() == (published.unwrap().element(), true)
+            &&& ledger.value().marks[last].generation == Some(permit.unwrap().value().0)
         }
         &&& tag(history.value(last)) == FROZEN ==> permit.is_none()
         &&& forall|at: nat| #[trigger] history.contains_timestamp(at) ==>
@@ -111,6 +126,7 @@ impl TaggedHead {
     pub(super) closed spec fn wf(&self) -> bool {
         &&& self.invariant@.constant().0 == self.atomic.loc()
         &&& self.invariant@.constant().3 == (self.models@.0.id(), self.models@.1.id())
+        &&& self.invariant@.constant().4 == self.stamp_log@.id()
     }
 
     pub(super) closed spec fn capacity(&self) -> u32 {
@@ -123,6 +139,10 @@ impl TaggedHead {
 
     pub(super) closed spec fn banks(&self) -> BankIds {
         self.invariant@.constant().3
+    }
+
+    pub(super) closed spec fn history_id(&self) -> InstanceId {
+        self.stamp_log@.id()
     }
 
     pub(super) closed spec fn loc(&self) -> CellId {
@@ -162,30 +182,46 @@ impl TaggedHead {
                 let initial_tag = tag(word);
                 assert(initial_tag & 1 == 0) by (bit_vector) requires initial_tag == 0,;
                 assert(bank_of(banks, word) == banks.0);
+                tags::initialize(pt.hist(), timestamp, word, view@);
                 assert forall|at: nat| #[trigger] pt.hist().contains_timestamp(at)
                     implies in_range(pt.hist().value(at), capacity) by {
                     assert(at == timestamp);
                 }
             }
             let tracked (Tracked(active), Tracked(published)) = models.0.publish(0, activation);
+            let tracked (Tracked(stamp_log), Tracked(ledger), _) =
+                StampLog::Instance::new(tags::initial(word, timestamp));
             let tracked invariant = Inv::new(
-                (atomic.loc(), timestamp, capacity, banks),
-                (pt, (Some(active), (Some(published), None))),
+                (atomic.loc(), timestamp, capacity, banks, stamp_log.id()),
+                (pt, ((Some(active), (Some(published), None)), ledger)),
                 ns,
             );
-            Self { atomic, invariant: Tracked(invariant), models: Tracked(models) }
+            Self {
+                atomic,
+                invariant: Tracked(invariant),
+                models: Tracked(models),
+                stamp_log: Tracked(stamp_log),
+            }
         }}
     }
 
     #[inline]
     #[verus_spec(word =>
         with Tracked(vs): Tracked<&mut ViewSeen>
-            -> observation: Ghost<(AtomicPointsTo<u64>, LoadData)>
+            -> receipt: Tracked<(Ghost<(AtomicPointsTo<u64>, LoadData)>, MarkObservation)>
         requires self.wf(),
-        ensures
-            in_range(word, self.capacity()),
-            observation@.0.loc() == self.loc(),
-            load_acquire(observation@.0, old(vs)@, final(vs)@, word, observation@.1.timestamp, observation@.1.message_view),
+        ensures ({
+            let observation = receipt@.0;
+            let mark = receipt@.1.element().1;
+            &&& in_range(word, self.capacity())
+            &&& observation@.0.loc() == self.loc()
+            &&& load_acquire(observation@.0, old(vs)@, final(vs)@, word, observation@.1.timestamp, observation@.1.message_view)
+            &&& receipt@.1.instance_id() == self.history_id()
+            &&& receipt@.1.element().0 == observation@.1.timestamp
+            &&& mark.word == word
+            &&& mark.revision <= observation@.1.timestamp
+            &&& mark.generation.is_some() == (tag(word) < FROZEN)
+        }),
         opens_invariants [self.namespace()]
         no_unwind
     )]
@@ -193,11 +229,12 @@ impl TaggedHead {
         proof_decl! {
             let ghost point;
             let ghost sample;
+            let tracked stamp;
         }
         let word = verus_exec_expr! {{
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked (pt, _) = &contents;
+                let tracked (pt, (_, ledger)) = &contents;
                 let (word, Ghost(event)) = self.atomic.load(
                     Ordering::Acquire, Tracked(vs), Tracked(pt),
                 );
@@ -205,11 +242,13 @@ impl TaggedHead {
                 proof {
                     point = *pt;
                     sample = event;
+                    let mark = ledger.value().marks[event.timestamp];
+                    stamp = self.stamp_log.borrow().observe(event.timestamp, mark, ledger);
                 }
             });
             result
         }};
-        proof_with! { |= Ghost((point, sample)) }
+        proof_with! { |= Tracked((Ghost((point, sample)), stamp)) }
         word
     }
 
@@ -237,7 +276,7 @@ impl TaggedHead {
         let word = verus_exec_expr! {{
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked (mut pt, permit) = contents;
+                let tracked (mut pt, (design, mut ledger)) = contents;
                 let ghost before = pt;
                 let (word, Ghost(step)) = self.atomic.fetch_or(
                     0, Ordering::Acquire, Tracked(vs), Tracked(&mut pt),
@@ -252,7 +291,12 @@ impl TaggedHead {
                     prior = before;
                     post = pt;
                     event = step;
-                    contents = (pt, permit);
+                    let previous = ledger.value();
+                    let mark = previous.marks[last];
+                    let known = generations(design.1);
+                    tags::append_valid(previous, before.hist(), last, known, mark, step.store_message_view, known, false);
+                    self.stamp_log.borrow().append(tags::append(previous, last + 1, mark, false), &mut ledger);
+                    contents = (pt, (design, ledger));
                 }
             });
             result
@@ -303,7 +347,7 @@ impl TaggedHead {
         let result = verus_exec_expr! {{
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked (mut pt, (mut permit, mut recent)) = contents;
+                let tracked (mut pt, ((mut permit, mut recent), mut ledger)) = contents;
                 let ghost before = pt;
                 let (out, Ghost(step)) = self.atomic.compare_exchange(
                     expected, new, Ordering::AcqRel, Ordering::Acquire, Tracked(vs), Tracked(&mut pt),
@@ -315,6 +359,8 @@ impl TaggedHead {
                         let last = last_of(before, first);
                         advance(before, pt, first, last, expected, new, step);
                         last_is_unique(pt, first, last + 1);
+                        let old_known = generations(recent);
+                        let previous = ledger.value();
                         if tag(new) == FROZEN {
                             returned = permit;
                             permit = None;
@@ -340,13 +386,23 @@ impl TaggedHead {
                         } else {
                             returned = None;
                         }
+                        let mark = HeadMark {
+                            word: new,
+                            generation: if tag(new) < FROZEN { Some(permit.unwrap().value().0) } else { None },
+                            revision: last + 1,
+                        };
+                        let known = generations(recent);
+                        tags::new_stamp(previous, before.hist(), last, old_known, mark, known);
+                        tags::append_valid(previous, before.hist(), last, old_known, mark, step.store_message_view, known, true);
+                        self.stamp_log.borrow().append(tags::append(previous, last + 1, mark, true), &mut ledger);
                     } else {
                         returned = input;
+
                     }
                     prior = before;
                     post = pt;
                     event = step;
-                    contents = (pt, (permit, recent));
+                    contents = (pt, ((permit, recent), ledger));
                 }
             });
             result

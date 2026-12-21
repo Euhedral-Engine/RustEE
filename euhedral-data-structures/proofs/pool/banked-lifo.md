@@ -78,8 +78,12 @@ activation consumes the unused receipt and records the publication. Any
 later activation of that bank uses a strictly larger generation. A successful
 terminal CAS takes the old receipt and closes that bank. A permanent
 fallback consumes the head's right to publish further tagged words.
-The guarded successor read still needs a proof that its refreshed head
-uses the admitted incarnation. The checked [size-class bitmap](size-class-pool.md)
+Each physical head message carries a logical mutation identity. A no-op
+sample repeats that identity. Each active bank, generation and stamp
+identifies one mutation, and an Acquire load issues a persistent receipt
+for the message it read. The guarded successor read still needs a
+proof that its refreshed head uses the admitted incarnation and that
+the successor is owned and observed through that publication. The checked [size-class bitmap](size-class-pool.md)
 supplies slot ownership and release views independently. The fallback
 protocol and pool contracts still need executable proofs of snapshot and
 epoch accounting, per-class linearization, acquired views of values and

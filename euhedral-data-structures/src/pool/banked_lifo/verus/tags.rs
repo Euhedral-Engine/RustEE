@@ -1,0 +1,332 @@
+// verus: proven
+//! Mutation identities for issued bank stamps.
+
+use euhedral_weak_memory::atomic_weak::AtomicHistory;
+use euhedral_weak_memory::atomic_weak::group_view_history;
+use euhedral_weak_memory::thread_view::ThreadView;
+use verus_state_machines_macros::tokenized_state_machine;
+use vstd::prelude::*;
+
+use super::super::tagged::tag;
+use super::super::word::FROZEN;
+
+verus! {
+
+broadcast use group_view_history;
+
+pub(in crate::pool::banked_lifo) type Generations = (Option<nat>, Option<nat>);
+
+pub ghost struct HeadMark {
+    pub word: u64,
+    pub generation: Option<nat>,
+    pub revision: nat,
+}
+
+type Stamp = (u32, nat, u32);
+
+pub ghost struct TagHistory {
+    pub marks: Map<nat, HeadMark>,
+    pub issued: Map<Stamp, nat>,
+}
+
+pub(in crate::pool::banked_lifo) open spec fn active_key(mark: HeadMark) -> Stamp {
+    (tag(mark.word) & 1, mark.generation.unwrap(), tag(mark.word))
+}
+
+pub(in crate::pool::banked_lifo) open spec fn recent_generation(published: Generations, bank: u32) -> Option<nat> {
+    if bank == 0 { published.0 } else { published.1 }
+}
+
+pub(in crate::pool::banked_lifo) open spec fn bounded_stamp(
+    stamp: Stamp, current: HeadMark, published: Generations,
+) -> bool {
+    let latest = recent_generation(published, stamp.0);
+    let key = active_key(current);
+    &&& stamp.0 < 2
+    &&& latest.is_some() && stamp.1 <= latest.unwrap()
+    &&& current.generation.is_some() && stamp.0 == key.0 && stamp.1 == key.1 ==> stamp.2 <= key.2
+}
+
+pub(in crate::pool::banked_lifo) open spec fn bounded(
+    issued: Map<Stamp, nat>, current: HeadMark, published: Generations,
+) -> bool {
+    forall|stamp: Stamp| #[trigger] issued.dom().contains(stamp) ==> bounded_stamp(stamp, current, published)
+}
+
+pub(in crate::pool::banked_lifo) open spec fn current_generation(current: HeadMark, published: Generations) -> bool {
+    &&& current.generation.is_some() == (tag(current.word) < FROZEN)
+    &&& current.generation.is_some() ==> current.generation == recent_generation(published, active_key(current).0)
+}
+
+pub(in crate::pool::banked_lifo) open spec fn valid(
+    log: TagHistory, actual: AtomicHistory<u64>, last: nat, published: Generations,
+) -> bool {
+    &&& actual.is_max_timestamp(last)
+    &&& log.marks.dom() == actual.dom()
+    &&& current_generation(log.marks[last], published)
+    &&& bounded(log.issued, log.marks[last], published)
+    &&& forall|at: nat| #[trigger] log.marks.dom().contains(at) ==> {
+        let mark = log.marks[at];
+        &&& mark.word == actual.value(at)
+        &&& mark.revision <= at
+        &&& mark.generation.is_some() == (tag(mark.word) < FROZEN)
+        &&& mark.generation.is_some() ==>
+            log.issued.dom().contains(active_key(mark))
+            && log.issued[active_key(mark)] == mark.revision
+    }
+    &&& forall|left: nat, right: nat|
+        #[trigger] log.marks.dom().contains(left) && #[trigger] log.marks.dom().contains(right)
+        && left <= right ==> log.marks[left].revision <= log.marks[right].revision
+}
+
+pub(in crate::pool::banked_lifo) open spec fn initial(word: u64, at: nat) -> TagHistory {
+    let mark = HeadMark { word, generation: Some(0), revision: at };
+    TagHistory {
+        marks: Map::empty().insert(at, mark),
+        issued: Map::empty().insert(active_key(mark), at),
+    }
+}
+
+pub(in crate::pool::banked_lifo) proof fn initialize(
+    actual: AtomicHistory<u64>, at: nat, word: u64, view: ThreadView,
+)
+    requires actual.is_singleton(at, (word, view)), tag(word) == 0,
+    ensures valid(initial(word, at), actual, at, (Some(0), None)),
+{
+    let log = initial(word, at);
+    let mark = log.marks[at];
+    assert(tag(word) & 1 == 0) by (bit_vector) requires tag(word) == 0,;
+    assert forall|time: nat| #[trigger] actual.contains_timestamp(time) <==> time == at by {}
+    assert(log.marks.dom() =~= actual.dom());
+    assert(log.issued.dom() =~= Set::empty().insert(active_key(mark)));
+}
+
+pub(in crate::pool::banked_lifo) open spec fn append(
+    previous: TagHistory, at: nat, mark: HeadMark, publish: bool,
+) -> TagHistory {
+    TagHistory {
+        marks: previous.marks.insert(at, mark),
+        issued: if publish && mark.generation.is_some() {
+            previous.issued.insert(active_key(mark), mark.revision)
+        } else {
+            previous.issued
+        },
+    }
+}
+
+pub(in crate::pool::banked_lifo) proof fn new_stamp(
+    previous: TagHistory, actual: AtomicHistory<u64>, last: nat,
+    old_known: Generations, mark: HeadMark, new_known: Generations,
+)
+    requires
+        valid(previous, actual, last, old_known),
+        current_generation(mark, new_known),
+        if mark.generation.is_none() {
+            new_known == old_known
+        } else {
+            let old = previous.marks[last];
+            let old_key = active_key(old);
+            let next = active_key(mark);
+            if old.generation.is_some() && old_key.0 == next.0 && old_key.1 == next.1 {
+                new_known == old_known && old_key.2 < next.2
+            } else {
+                &&& recent_generation(old_known, next.0).is_some() ==>
+                    recent_generation(old_known, next.0).unwrap() < next.1
+                &&& next.0 == 0 ==> new_known.1 == old_known.1
+                &&& next.0 == 1 ==> new_known.0 == old_known.0
+            }
+        },
+    ensures
+        bounded(previous.issued, mark, new_known),
+        mark.generation.is_some() ==> !previous.issued.dom().contains(active_key(mark)),
+{
+    let old = previous.marks[last];
+    let before = active_key(old);
+    let next = active_key(mark);
+    if mark.generation.is_some() {
+        let encoded = tag(mark.word);
+        assert(encoded & 1 < 2) by (bit_vector);
+    }
+    assert forall|stamp: Stamp| #[trigger] previous.issued.dom().contains(stamp)
+        implies bounded_stamp(stamp, mark, new_known)
+            && (mark.generation.is_some() ==> stamp != next) by {
+        assert(bounded_stamp(stamp, old, old_known));
+        if mark.generation.is_some() && stamp.0 == next.0 {
+            if old.generation.is_some() && before.0 == next.0 && before.1 == next.1 {
+                assert(before.2 < next.2);
+            } else {
+                assert(stamp.1 < next.1);
+            }
+        }
+    }
+    if mark.generation.is_some() && previous.issued.dom().contains(next) {
+        assert(next != next);
+    }
+}
+
+pub(in crate::pool::banked_lifo) proof fn append_valid(
+    previous: TagHistory, history: AtomicHistory<u64>, last: nat, old_known: Generations,
+    mark: HeadMark, view: ThreadView, new_known: Generations, publish: bool,
+)
+    requires
+        valid(previous, history, last, old_known),
+        current_generation(mark, new_known),
+        bounded(previous.issued, mark, new_known),
+        publish ==> mark.revision == last + 1
+            && (mark.generation.is_some() ==> !previous.issued.dom().contains(active_key(mark))),
+        !publish ==> mark == previous.marks[last],
+    ensures
+        valid(
+            append(previous, last + 1, mark, publish),
+            history.insert(last + 1, mark.word, view),
+            last + 1,
+            new_known,
+        ),
+        previous.marks.submap_of(append(previous, last + 1, mark, publish).marks),
+        previous.issued.submap_of(append(previous, last + 1, mark, publish).issued),
+{
+    let at = last + 1;
+    let actual = history.insert(at, mark.word, view);
+    let log = append(previous, at, mark, publish);
+    assert(!history.contains_timestamp(at));
+    assert forall|time: nat| #[trigger] actual.contains_timestamp(time)
+        <==> history.contains_timestamp(time) || time == at by {}
+    assert(actual.contains_timestamp(at));
+    assert forall|time: nat| #[trigger] actual.contains_timestamp(time) implies time <= at by {
+        if time != at {
+            assert(history.contains_timestamp(time));
+        }
+    }
+    assert(actual.is_max_timestamp(at));
+    assert(log.marks.dom() =~= actual.dom());
+    assert(previous.marks.submap_of(log.marks));
+    assert(previous.issued.submap_of(log.issued));
+    assert forall|time: nat| #[trigger] log.marks.dom().contains(time) implies {
+        let entry = log.marks[time];
+        &&& entry.word == actual.value(time)
+        &&& entry.revision <= time
+        &&& entry.generation.is_some() == (tag(entry.word) < FROZEN)
+        &&& entry.generation.is_some() ==>
+            log.issued.dom().contains(active_key(entry))
+            && log.issued[active_key(entry)] == entry.revision
+    } by {
+        if time != at {
+            assert(previous.marks.dom().contains(time));
+            let entry = previous.marks[time];
+            if entry.generation.is_some() {
+                assert(previous.issued.dom().contains(active_key(entry)));
+            }
+        }
+    }
+    assert forall|stamp: Stamp| #[trigger] log.issued.dom().contains(stamp)
+        implies bounded_stamp(stamp, mark, new_known) by {
+        if stamp == active_key(mark) && mark.generation.is_some() {
+            let encoded = tag(mark.word);
+            assert(encoded & 1 < 2) by (bit_vector);
+            assert(bounded_stamp(stamp, mark, new_known));
+        } else {
+            assert(previous.issued.dom().contains(stamp));
+        }
+    }
+    assert forall|left: nat, right: nat|
+        #[trigger] log.marks.dom().contains(left) && #[trigger] log.marks.dom().contains(right)
+        && left <= right implies log.marks[left].revision <= log.marks[right].revision by {
+        if right == at && left != at {
+            assert(previous.marks.dom().contains(left));
+            assert(history.contains_timestamp(left));
+            assert(left <= last);
+        } else if left == at && right != at {
+            assert(previous.marks.dom().contains(right));
+            assert(history.contains_timestamp(right));
+            assert(right <= last);
+        }
+    }
+}
+
+pub(in crate::pool::banked_lifo) proof fn reuse_same_stamp(
+    log: TagHistory, actual: AtomicHistory<u64>, last: nat, known: Generations,
+    earlier: nat, later: nat,
+)
+    requires
+        valid(log, actual, last, known),
+        log.marks.dom().contains(earlier),
+        log.marks.dom().contains(later),
+        log.marks[earlier].generation.is_some(),
+        log.marks[later].generation == log.marks[earlier].generation,
+        tag(log.marks[earlier].word) == tag(log.marks[later].word),
+    ensures
+        log.marks[earlier].revision == log.marks[later].revision,
+{
+    let left = log.marks[earlier];
+    let right = log.marks[later];
+    assert(active_key(left) == active_key(right));
+}
+
+} // verus!
+
+tokenized_state_machine! {
+    stamp_log {
+        fields {
+            #[sharding(variable)]
+            pub ledger: TagHistory,
+            #[sharding(persistent_set)]
+            pub observations: Set<(nat, HeadMark)>,
+        }
+
+        #[invariant]
+        pub fn observations_are_present(&self) -> bool {
+            forall|entry: (nat, HeadMark)| #[trigger] self.observations.contains(entry)
+                ==> self.ledger.marks.dom().contains(entry.0) && self.ledger.marks[entry.0] == entry.1
+        }
+
+        init! {
+            new(ledger: TagHistory) {
+                init ledger = ledger;
+                init observations = Set::empty();
+            }
+        }
+
+        transition! {
+            append(next: TagHistory) {
+                require(pre.ledger.marks.submap_of(next.marks));
+                require(pre.ledger.issued.submap_of(next.issued));
+                update ledger = next;
+            }
+        }
+
+        transition! {
+            observe(at: nat, mark: HeadMark) {
+                require(pre.ledger.marks.dom().contains(at) && pre.ledger.marks[at] == mark);
+                add observations (union)= set { (at, mark) };
+            }
+        }
+
+        property! {
+            observed(at: nat, mark: HeadMark) {
+                have observations >= set { (at, mark) };
+                assert(pre.ledger.marks.dom().contains(at) && pre.ledger.marks[at] == mark);
+            }
+        }
+
+        #[inductive(new)]
+        fn new_inductive(post: Self, ledger: TagHistory) {}
+
+        #[inductive(append)]
+        fn append_inductive(pre: Self, post: Self, next: TagHistory) {}
+
+        #[inductive(observe)]
+        fn observe_inductive(pre: Self, post: Self, at: nat, mark: HeadMark) {}
+    }
+}
+
+euhedral_weak_memory::objective_tokens!(stamp_log {
+    Instance,
+    ledger,
+    observations
+});
+
+verus! {
+
+pub(in crate::pool::banked_lifo) type MarkObservation = stamp_log::observations;
+
+} // verus!
