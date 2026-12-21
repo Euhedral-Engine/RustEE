@@ -61,6 +61,7 @@ fn publish_stop<'a, T, S>(
             &&& source@.unwrap().element().1.is_some() == removed.is_some()
             &&& source@.unwrap().element().1 == Some(published@.1.id()) ==> removed == Some(value)
         },
+    opens_invariants any
 {
     let mut order = LocalOrder::begin();
     let (published, _, Ghost(publication), Tracked(publisher), Tracked(mut view), _) =

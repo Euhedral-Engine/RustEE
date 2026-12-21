@@ -52,7 +52,7 @@ pub(super) fn replace<T, const SC: bool>(
             })
         },
         !SC ==> *final(order) == *old(order),
-    opens_invariants [head.namespace()]
+    opens_invariants any
 {
     let ghost contents = value;
     let (raw, Tracked(live), Tracked(mut view)) = boxes::allocate(value);
@@ -95,6 +95,7 @@ pub(super) fn take<T>(
             &&& source@.element().1 == Some(removed@.unwrap().id())
             &&& value.unwrap() == removed@.unwrap()@@
         },
+    opens_invariants any
 {
     let mut order = LocalOrder::begin();
     let tracked mut view = if prior.is_some() { prior.tracked_unwrap() } else { ViewSeen::new() };
@@ -141,7 +142,7 @@ pub(super) fn destroy<T>(head: &mut Head<T>, ready: Tracked<DropReady<T>>) -> ((
         final(head).history_id() == old(head).history_id(),
         last@ == ready@.last(),
         last@.element().1 == if disposed@.is_some() { Some(disposed@.unwrap().id()) } else { None },
-    opens_invariants none
+    opens_invariants any
 {
     let (raw, Tracked(contents), Tracked(seen), last) = head.take_for_drop(ready);
     let tracked disposed;
@@ -159,6 +160,7 @@ pub(super) fn destroy<T>(head: &mut Head<T>, ready: Tracked<DropReady<T>>) -> ((
 fn check_value_handoffs<T>(head: &mut Head<T>, first: T, second: T, last: T)
     requires old(head).wf(),
     ensures final(head).detached(),
+    opens_invariants any
 {
     let mut order = LocalOrder::begin();
     let (Tracked(original), _, _, _, _, _) =
@@ -202,6 +204,7 @@ fn check_value_handoffs<T>(head: &mut Head<T>, first: T, second: T, last: T)
 fn check_zst_handoffs(head: &mut Head<()>)
     requires old(head).wf(),
     ensures final(head).detached(),
+    opens_invariants any
 {
     check_value_handoffs(head, (), (), ());
 }

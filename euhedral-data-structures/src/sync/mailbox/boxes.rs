@@ -27,6 +27,7 @@ impl<T> BoxLease<T> {
     pub uninterp spec fn initialized_at(&self) -> ThreadView;
 }
 
+/// Allocation can call the global allocator with its own invariant effects.
 #[inline(always)]
 #[verifier::external_body]
 pub(super) fn allocate<T>(value: T) -> ((pointer, live, seen): (*mut T, Tracked<BoxLease<T>>, Tracked<ViewSeen>))
@@ -35,7 +36,7 @@ pub(super) fn allocate<T>(value: T) -> ((pointer, live, seen): (*mut T, Tracked<
         live@.pointer() == pointer,
         live@.value() == value,
         live@.initialized_at() == seen@@,
-    opens_invariants none
+    opens_invariants any
 {
     (Box::into_raw(Box::new(value)), Tracked::assume_new(), Tracked::assume_new())
 }
@@ -74,6 +75,7 @@ impl<T> Disposal<T> {
     }
 }
 
+/// Destruction can run arbitrary `T::drop` and the global deallocator.
 #[inline(always)]
 #[verifier::external_body]
 pub(super) fn dispose<T>(
@@ -88,7 +90,7 @@ pub(super) fn dispose<T>(
         seen@.contains(live.initialized_at()),
         authority@@ == live.value(),
     ensures receipt@.id() == authority.id(), receipt@.value() == live.value(),
-    opens_invariants none
+    opens_invariants any
 {
     drop(into_box(pointer, Tracked(live), Tracked(seen)));
     Tracked(Disposal { authority })

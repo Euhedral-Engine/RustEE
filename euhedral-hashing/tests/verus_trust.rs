@@ -31,8 +31,8 @@ use crates::crate_problems;
 use labels::{Label, label};
 use lists::{COMMITTED, FILE_LIST, render};
 use rules::{
-    atomic_effect_problems, callback_invocation_problems, ghost_mounts, plain_problems,
-    proven_problems,
+    atomic_effect_problems, callback_invocation_problems, ghost_mounts, has_unrestricted_mask,
+    plain_problems, proven_problems,
 };
 use sha256::sha256;
 use tokens::{Token, tokens};
@@ -201,6 +201,75 @@ fn every_file_keeps_the_rules_of_its_label() {
     let (root_manifest, manifests, sources) = read_workspace();
     let problems = check(&root_manifest, &manifests, &sources).problems;
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn synchronization_user_dispatch_allows_arbitrary_invariant_effects_and_unwind() {
+    let source = workspace().join("euhedral-data-structures/src");
+    let functions: &[(&str, &[&str])] = &[
+        ("sync/mailbox/boxes.rs", &["allocate", "dispose"]),
+        (
+            "sync/mailbox/checked.rs",
+            &[
+                "replace",
+                "take",
+                "destroy",
+                "check_value_handoffs",
+                "check_zst_handoffs",
+            ],
+        ),
+        ("sync/mailbox/protocol.rs", &["publish_stop"]),
+        ("sync/take_all/raw.rs", &["borrow_link"]),
+        (
+            "sync/take_all/checked.rs",
+            &["next_owned", "push", "check_handoff"],
+        ),
+        (
+            "sync/completion_hook/registration.rs",
+            &[
+                "register",
+                "fire",
+                "check_delivery",
+                "deliver",
+                "finish_registration",
+                "finish_fire",
+            ],
+        ),
+    ];
+    for &(path, names) in functions {
+        let parsed = tokens(&fs::read_to_string(source.join(path)).unwrap());
+        for name in names {
+            assert!(
+                has_unrestricted_mask(&parsed, name),
+                "{path}::{name} must declare `opens_invariants any` and allow unwind",
+            );
+        }
+    }
+}
+
+#[test]
+fn user_dispatch_mask_check_reads_the_designated_signature() {
+    let explicit = "fn invoke() ensures { true }, opens_invariants any {}";
+    assert!(has_unrestricted_mask(&tokens(explicit), "invoke"));
+    for other in [
+        "opens_invariants none",
+        "opens_invariants [head.namespace()]",
+        "",
+        "opens_invariants any no_unwind",
+    ] {
+        let text = explicit.replace("opens_invariants any", other);
+        assert!(!has_unrestricted_mask(&tokens(&text), "invoke"), "{text}");
+    }
+    for wrong_site in [
+        "fn invoke() {} fn other() opens_invariants any {}",
+        "fn invoke() ensures { opens_invariants any {} }, {}",
+        "fn invoke() { opens_invariants any {} }",
+    ] {
+        assert!(
+            !has_unrestricted_mask(&tokens(wrong_site), "invoke"),
+            "{wrong_site}"
+        );
+    }
 }
 
 #[test]

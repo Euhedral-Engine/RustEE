@@ -104,6 +104,7 @@ pub(super) unsafe fn incoming_link<N: Linked>(node: NonNull<N>)
 }
 
 /// The lease keeps the node's link alive and identifies the same cell used by its push.
+/// The caller's `Linked` implementation can open invariants and unwind.
 #[inline(always)]
 #[verifier::external_body]
 pub(super) unsafe fn borrow_link<'a, N: Linked>(
@@ -112,7 +113,7 @@ pub(super) unsafe fn borrow_link<'a, N: Linked>(
 ) -> (link: &'a Link<N>)
     requires owns_link(*lease), lease.0@.node == node.as_ptr(),
     ensures link.id() == lease.0@.cell,
-    opens_invariants none
+    opens_invariants any
 {
     // SAFETY: the push caller keeps the accepted node alive until the seal hands it back.
     unsafe { node.as_ref().link() }

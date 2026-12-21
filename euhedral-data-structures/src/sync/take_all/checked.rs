@@ -109,6 +109,7 @@ impl<N: Linked> Taken<N> {
                 &&& handed_back@.is_none()
                 &&& final(self).order() == old(self).order()
             },
+        opens_invariants any
     {
         broadcast use vstd::seq_lib::group_seq_properties;
         let Some(node) = NonNull::new(self.next) else {
@@ -257,6 +258,7 @@ pub(super) unsafe fn push<N: Linked>(
             &&& seen@.contains(returned.1.thread_view())
             &&& !attempted@.1 ==> returned == initial@
         },
+    opens_invariants any
 {
     broadcast use group_thread_view_axioms;
     let (mut access, Tracked(mut view)) = raw::begin(head);
@@ -437,6 +439,7 @@ unsafe fn check_handoff<N: Linked>(
         owns_link(input@),
         input@.0@.node == node.as_ptr(),
         seen@@.contains(input@.1.thread_view()),
+    opens_invariants any
 {
     let ghost original_link = next_pointer(input@);
     let ghost binding = input@.0@;
