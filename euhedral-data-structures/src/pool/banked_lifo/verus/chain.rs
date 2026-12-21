@@ -318,9 +318,11 @@ impl OwnedChain {
             top(result.0.order) == next,
             result.1.describes(edit, true, top(self.order), directory, after),
             match edit {
-                ChainEdit::Push(owner) => result.0.top_publication() == Some(owner.publication()),
-                ChainEdit::Detach => result.1.chain == Some(self),
-                _ => true,
+                ChainEdit::Push(owner) => result.0.top_publication() == Some(owner.publication())
+                    && result.0.order == seq![next] + self.order,
+                ChainEdit::Pop(_, _) => result.0.order == self.order.drop_first(),
+                ChainEdit::Preserve => result.0 == self,
+                ChainEdit::Detach => result.1.chain == Some(self) && result.0.order.len() == 0,
             },
     {
         match edit {

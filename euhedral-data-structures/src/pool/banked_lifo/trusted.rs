@@ -263,5 +263,24 @@ pub(super) mod startup;
 pub(in crate::pool) use startup::BankedReady;
 
 #[cfg(verus_keep_ghost)]
+#[path = "verus/active_chain.rs"]
+pub(super) mod active_chain;
+#[cfg(verus_keep_ghost)]
 #[path = "verus/metadata.rs"]
 pub(super) mod metadata;
+
+#[cfg(verus_keep_ghost)]
+pub(super) use active_chain::{EpochRegistration, root_chain_storage as RootChainStorage};
+#[cfg(not(verus_keep_ghost))]
+pub(super) type EpochRegistration = ();
+
+#[cfg(not(verus_keep_ghost))]
+#[allow(
+    non_snake_case,
+    non_camel_case_types,
+    reason = "erased root chain custody token names"
+)]
+pub(super) mod RootChainStorage {
+    pub type Instance = ();
+    pub type state = ();
+}

@@ -12,7 +12,11 @@ use super::record::Record;
 #[cfg(verus_keep_ghost)]
 use super::tagged::tag;
 #[cfg(verus_keep_ghost)]
+use super::trusted::active_chain::EpochRegistration;
+#[cfg(verus_keep_ghost)]
 use super::trusted::chain::{OwnedChain, initial_directory, initial_order, top};
+#[cfg(verus_keep_ghost)]
+use super::trusted::epoch_word::EpochAccess;
 #[cfg(verus_keep_ghost)]
 use super::trusted::link_model::describes_links;
 #[cfg(verus_keep_ghost)]
@@ -86,6 +90,12 @@ impl LifoHead {
         &&& self.fast.tagged.registered_records() == lifo.free_records.keys()
         &&& self.fast.uses_links(lifo.links@, link_ns)
         &&& self.fast.tagged.directory() == lifo.link_directory()
+        &&& self.initial_epoch.wf() && self.initial_epoch.permanent()
+        &&& self.fast.tagged.inline_registration() == EpochRegistration {
+            identity: EpochIdentity { key: self.initial_epoch.key(), birth: None },
+            pending: self.initial_epoch.access_pending_id(EpochAccess::Permanent).unwrap(),
+            domain: (lifo.link_directory(), lifo.capacity()),
+        }
     }
 
     pub(in crate::pool) closed spec fn witnessed_emptiness(
@@ -432,33 +442,40 @@ impl BankedLifo {
             let tracked (chain, remaining) =
                 OwnedChain::from_initial_links(self.links@, owners, initial@, capacity, full, link_ns);
             assert(top(chain.order) == slot);
-            let tracked fast_ready;
-        }
-        let fast = {
-            proof_with! { Ghost((self.free_records.start_id(), self.free_records.keys())), Ghost(capacity), Ghost(head_ns), Ghost(directory),
-            Tracked(chain), Tracked(initial) => Tracked(fast_ready) }
-            FastHead::new(slot)
-        };
-        proof_decl! {
             let ghost unused = arbitrary::<InstanceId>();
             let tracked epoch_ready;
         }
         let initial_epoch = {
             proof_with! { Ghost(epoch_ns.0), Ghost(epoch_ns.1), Ghost(unused), Ghost(0int), Ghost(true),
-            Ghost(unused), Ghost(FIRST_EPOCH), Ghost((directory, capacity)), Tracked(fast_ready) => Tracked(epoch_ready) }
+            Ghost(unused), Ghost(FIRST_EPOCH), Ghost((directory, capacity)), Tracked(initial) => Tracked(epoch_ready) }
             Epoch::new()
         };
         proof_decl! {
+            let tracked pending = epoch_ready.2.tracked_unwrap();
+            let ghost inline = EpochRegistration { identity: pending.epoch(), pending: pending.instance(), domain: pending.domain() };
+            let tracked ready_view = epoch_ready.1;
+            let tracked fast_ready;
+            chain.preserve_view(directory, initial@, ready_view@);
+        }
+        let fast = {
+            proof_with! { Ghost((self.free_records.start_id(), self.free_records.keys())), Ghost(capacity), Ghost(head_ns), Ghost(directory),
+            Ghost(inline), Tracked(pending), Tracked(chain), Tracked(ready_view) => Tracked(fast_ready) }
+            FastHead::new(slot)
+        };
+        proof! {
+            initial_epoch.forward_initial(ready_view@, fast_ready@);
+        }
+        proof_decl! {
             if !full {
-                keep_initialized_links_in_view(self.links@, remaining, initial@, epoch_ready.1@, capacity, false, link_ns);
+                keep_initialized_links_in_view(self.links@, remaining, initial@, fast_ready@, capacity, false, link_ns);
                 assert forall|index: nat| #[trigger] remaining.dom().contains(index) implies
-                    owns_write(self.link_directory(), index, remaining[index], epoch_ready.1@) by {
+                    owns_write(self.link_directory(), index, remaining[index], fast_ready@) by {
                     let link = self.links@[index as int];
-                    assert(link.current_write_seen(remaining[index], epoch_ready.1@));
+                    assert(link.current_write_seen(remaining[index], fast_ready@));
                     assert(self.link_directory()[index] == (link.loc(), link.history_id()));
                 }
             }
-            let tracked built = (remaining, epoch_ready.1);
+            let tracked built = (remaining, fast_ready);
         }
         proof_with! { |= Tracked(built) }
         LifoHead {

@@ -492,6 +492,13 @@ impl Epoch {
         &&& self.permanent@.unwrap()@.domain.is_some()
     }
 
+    pub(super) proof fn forward_initial(&self, before: ThreadView, after: ThreadView)
+        requires self.initial_seen(before), after.contains(before),
+        ensures self.initial_seen(after),
+    {
+        self.permanent@.unwrap()@.forward(before, after);
+    }
+
     pub(super) proof fn inline_publication(&self, view: ThreadView) -> (publication: EpochPublication)
         requires self.wf(), self.initial_seen(view),
         ensures

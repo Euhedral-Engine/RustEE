@@ -12,6 +12,11 @@ euhedral-data-structures/src/collections/intrusive_list.rs LinkProjection object
 euhedral-data-structures/src/collections/vec_support.rs WholeVecDrain objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs CursorObservation objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs CursorUser objective
+euhedral-data-structures/src/pool/banked_lifo/verus/active_chain.rs ActiveChain objective
+euhedral-data-structures/src/pool/banked_lifo/verus/active_chain.rs EpochRegistration objective
+euhedral-data-structures/src/pool/banked_lifo/verus/active_chain.rs RootChain objective
+euhedral-data-structures/src/pool/banked_lifo/verus/active_chain.rs RootEdit objective
+euhedral-data-structures/src/pool/banked_lifo/verus/active_chain.rs RootEffect objective
 euhedral-data-structures/src/pool/banked_lifo/verus/chain.rs ChainEdit objective
 euhedral-data-structures/src/pool/banked_lifo/verus/chain.rs ChainEditResult objective
 euhedral-data-structures/src/pool/banked_lifo/verus/chain.rs OwnedChain objective

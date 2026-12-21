@@ -10,14 +10,18 @@ use vstd::tokens::InstanceId;
 
 use super::super::encoding::Encoding;
 use super::super::references::ReferenceCount;
-use super::super::word::UNINITIALIZED;
+use super::super::word::{END, UNINITIALIZED};
+use super::active_chain::EpochRegistration;
+use super::link_model::LinkPublication;
 use super::metadata::MetadataKey;
+use super::pending::PendingBinding;
 use super::refs_model::{RecordPublication, ReferenceUnits, RootPublication, root_publication};
 
 euhedral_weak_memory::objective_tokens!(cohort_roots {
     Instance,
     state,
-    messages
+    messages,
+    adopted
 });
 
 verus! {
@@ -25,6 +29,8 @@ verus! {
 broadcast use group_thread_view_axioms;
 
 pub type PublicationKey = (InstanceId, nat);
+
+pub type CohortTip = (u32, Option<LinkPublication>);
 
 pub(in crate::pool::banked_lifo) tracked struct CohortCas {
     pub ghost before: AtomicPointsTo<u64>,
@@ -45,6 +51,8 @@ pub ghost struct CohortMessage {
     pub view: ThreadView,
     pub identity: Option<PublicationKey>,
     pub publication: Option<RecordPublication>,
+    pub tip: CohortTip,
+    pub inline: bool,
 }
 
 impl CohortMessage {
@@ -69,6 +77,7 @@ impl CohortMessage {
         self, encoding: Encoding, registry: InstanceId, pair: (u32, usize),
     ) -> bool {
         &&& self.word == encoding.word(pair.0, pair.1)
+        &&& self.inline == (pair.1 == super::super::encoding::FIRST_EPOCH)
         &&& self.identity.is_some() == encoding.record_id(pair.1)
         &&& self.publication.is_some() == self.identity.is_some()
         &&& self.identity.is_some() ==> {
@@ -136,6 +145,10 @@ pub ghost struct CohortRecords {
     pub used: Map<PublicationKey, RootPublication>,
     pub root: Option<PublicationKey>,
     pub budget: Option<ReferenceUnits>,
+    pub inline: bool,
+    pub inline_tip: Option<CohortTip>,
+    pub tips: Map<PublicationKey, CohortTip>,
+    pub adoptions: Map<EpochRegistration, (nat, PendingBinding)>,
     pub messages: Map<nat, CohortMessage>,
 }
 
@@ -258,8 +271,28 @@ impl CohortRecords {
         if self.root.is_some() { Some(self.used[self.root.unwrap()].value()) } else { None }
     }
 
+    pub open spec fn current_tip(self) -> CohortTip {
+        if self.root.is_some() { self.tips[self.root.unwrap()] }
+        else if self.inline { self.inline_tip.unwrap() }
+        else { (END, None) }
+    }
+
+    pub open spec fn binds_tip(self, message: CohortMessage) -> bool {
+        if message.identity.is_some() {
+            let key = message.identity.unwrap();
+            self.tips.dom().contains(key) && self.tips[key] == message.tip
+        } else if message.inline {
+            self.inline_tip == Some(message.tip)
+        } else {
+            message.tip == (END, None)
+        }
+    }
+
     pub open spec fn snapshot(self, word: u64, view: ThreadView) -> CohortMessage {
-        CohortMessage { word, view, identity: self.root, publication: self.publication() }
+        CohortMessage {
+            word, view, identity: self.root, publication: self.publication(),
+            inline: self.inline, tip: self.current_tip(),
+        }
     }
 
     pub(in crate::pool::banked_lifo) proof fn describe_word(
@@ -295,6 +328,8 @@ impl CohortRecords {
         self, encoding: Encoding, registry: InstanceId, id: usize,
     ) -> bool {
         &&& self.root.is_some() == encoding.record_id(id)
+        &&& self.inline == (id == super::super::encoding::FIRST_EPOCH)
+        &&& self.inline ==> self.inline_tip.is_some()
         &&& self.root.is_some() ==> {
             let key = self.root.unwrap();
             &&& self.used.dom().contains(key)
@@ -354,23 +389,20 @@ impl CohortRecords {
     {
     }
 
+    pub(in crate::pool::banked_lifo) proof fn before_initialization(self, encoding: Encoding, registry: InstanceId, view: ThreadView)
+        requires encoding.wf(), self.matches_word(encoding, registry, UNINITIALIZED), self.budget_matches(encoding, UNINITIALIZED, view),
+        ensures self.root.is_none(), self.budget.is_none(), !self.inline,
+    {
+    }
+
     pub(in crate::pool::banked_lifo) proof fn begin(
         &self, encoding: Encoding, registry: InstanceId, view: ThreadView,
     )
-        requires encoding.wf(), self.used.dom().is_empty(), self.root.is_none(), self.budget.is_none(),
+        requires encoding.wf(), self.used.dom().is_empty(), self.root.is_none(), self.budget.is_none(), !self.inline,
         ensures self.matches_word(encoding, registry, UNINITIALIZED), self.budget_matches(encoding, UNINITIALIZED, view),
     {
     }
 
-    pub(in crate::pool::banked_lifo) proof fn initialize(
-        &self, encoding: Encoding, registry: InstanceId, pair: (u32, usize), prior: ThreadView, view: ThreadView,
-    )
-        requires
-            encoding.wf(), self.matches_word(encoding, registry, UNINITIALIZED), !encoding.record_id(pair.1),
-            self.budget_matches(encoding, UNINITIALIZED, prior),
-        ensures self.matches(encoding, registry, pair.1), self.budget_matches_pair(encoding, pair, view),
-    {
-    }
 }
 
 } // verus!
@@ -386,6 +418,10 @@ tokenized_state_machine! {
             pub budget: Option<ReferenceUnits>,
             #[sharding(persistent_map)]
             pub messages: Map<nat, CohortMessage>,
+            #[sharding(persistent_map)]
+            pub adopted: Map<EpochRegistration, nat>,
+            #[sharding(storage_map)]
+            pub bindings: Map<EpochRegistration, PendingBinding>,
         }
 
         #[invariant]
@@ -393,32 +429,62 @@ tokenized_state_machine! {
             &&& self.consumed == self.state.used
             &&& self.budget == self.state.budget
             &&& self.messages == self.state.messages
+            &&& self.adopted.dom() == self.state.adoptions.dom()
+            &&& self.bindings.dom() == self.state.adoptions.dom()
+            &&& forall|epoch: EpochRegistration| #[trigger] self.adopted.dom().contains(epoch) ==>
+                self.state.adoptions[epoch] == (self.adopted[epoch], self.bindings[epoch])
+                && self.bindings[epoch].instance_id() == epoch.pending
+            &&& self.state.tips.dom() == self.consumed.dom()
+            &&& self.state.root.is_some() ==> self.state.tips.dom().contains(self.state.root.unwrap())
+            &&& (self.state.inline ==> self.state.inline_tip.is_some() && self.state.root.is_none())
             &&& forall|key: PublicationKey| #[trigger] self.consumed.dom().contains(key) ==>
                 candidate_key(self.consumed[key]) == key
         }
 
+        #[invariant]
+        pub fn tips_are_immutable(&self) -> bool {
+            forall|at: nat| #[trigger] self.messages.dom().contains(at) ==>
+                self.state.binds_tip(self.messages[at])
+        }
+
         init! {
             start() {
-                let records = CohortRecords { used: Map::empty(), root: None, budget: None, messages: Map::empty() };
+                let records = CohortRecords {
+                    used: Map::empty(), root: None, budget: None, messages: Map::empty(),
+                    inline: false, inline_tip: None, tips: Map::empty(), adoptions: Map::empty(),
+                };
                 init state = records;
                 init consumed = Map::empty();
                 init budget = None;
                 init messages = Map::empty();
+                init adopted = Map::empty();
+                init bindings = Map::empty();
             }
         }
 
         transition! {
-            publish(publication: RootPublication) {
+            publish(publication: RootPublication, tip: CohortTip) {
                 let key = candidate_key(publication);
                 require(!pre.state.used.dom().contains(key));
                 deposit consumed += [key => publication];
-                update state = CohortRecords { used: pre.state.used.insert(key, publication), root: Some(key), ..pre.state };
+                update state = CohortRecords {
+                    used: pre.state.used.insert(key, publication), root: Some(key),
+                    tips: pre.state.tips.insert(key, tip), inline: false, ..pre.state
+                };
+            }
+        }
+
+        transition! {
+            begin_inline(tip: CohortTip) {
+                require(!pre.state.inline && pre.state.inline_tip.is_none());
+                require(pre.state.root.is_none());
+                update state = CohortRecords { inline: true, inline_tip: Some(tip), ..pre.state };
             }
         }
 
         transition! {
             clear() {
-                update state = CohortRecords { root: None, ..pre.state };
+                update state = CohortRecords { root: None, inline: false, ..pre.state };
             }
         }
 
@@ -462,6 +528,10 @@ tokenized_state_machine! {
 
         #[inductive(write_message)]
         fn write_message_inductive(pre: Self, post: Self, at: nat, word: u64, view: ThreadView) {
+            if pre.state.root.is_some() {
+                assert(pre.state.tips.dom().contains(pre.state.root.unwrap()));
+            }
+            assert(pre.state.binds_tip(pre.state.snapshot(word, view)));
             assert(post.messages =~= post.state.messages);
         }
 
@@ -484,7 +554,65 @@ tokenized_state_machine! {
         fn start_inductive(post: Self) {}
 
         #[inductive(publish)]
-        fn publish_inductive(pre: Self, post: Self, publication: RootPublication) {}
+        fn publish_inductive(pre: Self, post: Self, publication: RootPublication, tip: CohortTip) {
+            assert(post.state.tips.dom() =~= post.consumed.dom());
+            assert forall|at: nat| #[trigger] post.messages.dom().contains(at) implies
+                post.state.binds_tip(post.messages[at]) by {
+                assert(pre.state.binds_tip(pre.messages[at]));
+                if pre.messages[at].identity.is_some() {
+                    assert(pre.state.tips.dom().contains(pre.messages[at].identity.unwrap()));
+                }
+            }
+        }
+
+        #[inductive(begin_inline)]
+        fn begin_inline_inductive(pre: Self, post: Self, tip: CohortTip) {}
+
+        transition! {
+            adopt(epoch: EpochRegistration, at: nat, binding: PendingBinding) {
+                require(!pre.state.adoptions.dom().contains(epoch));
+                require(binding.instance_id() == epoch.pending);
+                add adopted (union)= [epoch => at];
+                deposit bindings += [epoch => binding];
+                update state = CohortRecords { adoptions: pre.state.adoptions.insert(epoch, (at, binding)), ..pre.state };
+            }
+        }
+
+        #[inductive(adopt)]
+        fn adopt_inductive(pre: Self, post: Self, epoch: EpochRegistration, at: nat, binding: PendingBinding) {
+            assert(post.adopted.dom() =~= post.state.adoptions.dom());
+            assert(post.bindings.dom() =~= post.state.adoptions.dom());
+        }
+
+        property! {
+            adopted_binding(epoch: EpochRegistration, binding: PendingBinding) {
+                require(pre.state.adoptions.dom().contains(epoch));
+                require(pre.state.adoptions[epoch].1 == binding);
+                guard bindings >= [epoch => binding];
+                assert(binding.instance_id() == epoch.pending);
+            }
+        }
+
+        property! {
+            live_budget(units: ReferenceUnits) {
+                require(pre.state.budget == Some(units));
+                guard budget >= Some(units);
+            }
+        }
+
+        property! {
+            observed_adoption(epoch: EpochRegistration, at: nat) {
+                have adopted >= [epoch => at];
+                assert(pre.state.adoptions.dom().contains(epoch));
+            }
+        }
+
+        property! {
+            observed_tip(at: nat, message: CohortMessage) {
+                have messages >= [at => message];
+                assert(pre.state.binds_tip(message));
+            }
+        }
 
         #[inductive(clear)]
         fn clear_inductive(pre: Self, post: Self) {}
@@ -497,10 +625,11 @@ impl cohort_roots::Instance {
     pub(in crate::pool::banked_lifo) proof fn edit_root(
         tracked &self, tracked state: &mut cohort_roots::state, encoding: Encoding,
         registry: InstanceId, previous: (u32, usize), next: (u32, usize), action: CohortAction,
-        tracked proposal: Option<RootProposal>, before: ThreadView, after: ThreadView,
+        tracked proposal: Option<RootProposal>, tip: CohortTip, before: ThreadView, after: ThreadView,
     ) -> (tracked retired: Option<ReferenceUnits>)
         requires
             old(state).instance_id() == self.id(),
+            encoding.wf(), encoding.valid(previous.0, previous.1), encoding.valid(next.0, next.1),
             old(state).value().matches(encoding, registry, previous.1),
             old(state).value().budget_matches_pair(encoding, previous, before),
             old(state).value().seen(before), after.contains(before),
@@ -509,6 +638,9 @@ impl cohort_roots::Instance {
             final(state).instance_id() == self.id(),
             final(state).value().matches(encoding, registry, next.1),
             final(state).value().messages == old(state).value().messages,
+            final(state).value().adoptions == old(state).value().adoptions,
+            final(state).value().current_tip() == if proposal.is_some() { tip }
+                else if next.1 == encoding.empty_id() { (END, None) } else { old(state).value().current_tip() },
             final(state).value().budget_matches_pair(encoding, next, after),
             final(state).value().seen(after),
             proposal.is_some() ==> {
@@ -561,7 +693,10 @@ impl cohort_roots::Instance {
             right = None;
             budget = kept;
         }
-        self.change(state, encoding, registry, previous.1, next, right, before, after);
+        if next.1 == super::super::encoding::FIRST_EPOCH {
+            assert(previous.1 == super::super::encoding::FIRST_EPOCH);
+        }
+        self.change(state, encoding, registry, previous.1, next, right, tip, before, after);
         if budget.is_some() {
             let tracked units = budget.tracked_unwrap();
             self.put_budget(units, state, units);
@@ -573,10 +708,12 @@ impl cohort_roots::Instance {
     proof fn change(
         tracked &self, tracked state: &mut cohort_roots::state, encoding: Encoding,
         registry: InstanceId, previous: usize, next: (u32, usize), tracked proposed: Option<RootPublication>,
-        before: ThreadView, after: ThreadView,
+        tip: CohortTip, before: ThreadView, after: ThreadView,
     )
         requires
             old(state).instance_id() == self.id(),
+            encoding.wf(), encoding.valid(next.0, next.1),
+            next.1 == super::super::encoding::FIRST_EPOCH ==> previous == super::super::encoding::FIRST_EPOCH,
             old(state).value().matches(encoding, registry, previous),
             old(state).value().seen(before), after.contains(before),
             CohortRecords::new_record(encoding, previous, next, registry, proposed, after),
@@ -584,6 +721,9 @@ impl cohort_roots::Instance {
             final(state).instance_id() == self.id(),
             final(state).value().matches(encoding, registry, next.1),
             final(state).value().messages == old(state).value().messages,
+            final(state).value().adoptions == old(state).value().adoptions,
+            final(state).value().current_tip() == if proposed.is_some() { tip }
+                else if next.1 == encoding.empty_id() { (END, None) } else { old(state).value().current_tip() },
             final(state).value().budget == old(state).value().budget,
             final(state).value().seen(after),
             proposed.is_some() ==> {
@@ -605,8 +745,8 @@ impl cohort_roots::Instance {
                 publication.unique(earlier);
                 assert(false);
             }
-            self.publish(publication, state, publication);
-        } else if !encoding.record_id(next.1) {
+            self.publish(publication, tip, state, publication);
+        } else if next.1 == encoding.empty_id() {
             self.clear(state);
         } else {
             state.value().forward(before, after);

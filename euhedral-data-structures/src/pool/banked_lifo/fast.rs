@@ -26,6 +26,11 @@ use super::trusted::tags::{DependentRead, MarkObservation, TaggedMutation};
 use super::word::END;
 use super::word::{COHORT, FROZEN, advance_tag, cursor};
 
+#[cfg(verus_keep_ghost)]
+use super::trusted::active_chain::{EpochRegistration, pristine};
+#[cfg(verus_keep_ghost)]
+use super::trusted::pending::PendingEpoch;
+
 verus! {
 
 broadcast use group_thread_view_axioms;
@@ -75,18 +80,22 @@ impl FastHead {
 impl FastHead {
     #[verus_spec(head =>
         with Ghost(registry): Ghost<(InstanceId, Map<nat, MetadataKey>)>, Ghost(capacity): Ghost<u32>, Ghost(ns): Ghost<(int, int, int)>,
-            Ghost(directory): Ghost<LinkDirectory>, Tracked(chain): Tracked<OwnedChain>, Tracked(initial_view): Tracked<ViewSeen>
+            Ghost(directory): Ghost<LinkDirectory>, Ghost(inline): Ghost<EpochRegistration>,
+            Tracked(pending): Tracked<PendingEpoch>, Tracked(chain): Tracked<OwnedChain>, Tracked(initial_view): Tracked<ViewSeen>
             -> initialized: Tracked<ViewSeen>
         requires
             slot < capacity || slot == END,
             cohort_encoding(capacity).wf(),
             chain.valid(directory, initial_view@),
+            forall|slot: nat| #[trigger] directory.dom().contains(slot) ==> slot < capacity,
+            inline.registered(pending), pristine(pending), inline.identity.birth.is_none(),
+            inline.domain == (directory, capacity),
             top(chain.order) == slot,
         ensures
             head.wf(), head.tagged.record_registry() == registry.0, head.tagged.registered_records() == registry.1,
             head.capacity() == capacity,
             head.namespaces() === seq![ns.0, ns.1, ns.2],
-            head.tagged.directory() == directory,
+            head.tagged.directory() == directory, head.tagged.inline_registration() == inline,
             head.tagged.initial_chain() == chain,
             initialized@@.contains(initial_view@),
     )]
@@ -115,7 +124,7 @@ impl FastHead {
             let tracked models = (zero.model(), one.model());
         }
         let tagged = {
-            proof_with! { Ghost(registry), Ghost(ns.0), Ghost(capacity), Tracked(head_init), Tracked(models), Tracked(activation) }
+            proof_with! { Ghost(registry), Ghost(ns.0), Ghost(capacity), Ghost(inline), Tracked(pending), Tracked(head_init), Tracked(models), Tracked(activation) }
             TaggedHead::finish(atomic)
         };
         proof_with! { |= Tracked(initialized) }

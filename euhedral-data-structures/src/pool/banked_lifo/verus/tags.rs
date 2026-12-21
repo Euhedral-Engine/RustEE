@@ -68,7 +68,7 @@ pub ghost struct CohortOrigin {
     pub at: nat,
     pub word: u64,
     pub count: u32,
-    pub chain: OwnedChain,
+    pub order: Seq<u32>,
 }
 
 type Stamp = (u32, nat, u32);

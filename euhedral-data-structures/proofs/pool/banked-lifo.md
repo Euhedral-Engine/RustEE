@@ -99,8 +99,16 @@ root's references through the same registered count invariant. A winning
 comparison therefore identifies the exact protected birth, including
 after a numeric record ID recurs. Blind admission and drain transfer
 the references of the root selected by their own CAS.
-The operation proofs still need to connect these references to the
-epoch's admitted prefix, predecessor debt, and detached chains.
+The same CAS updates custody of the rooted chain. Publication records the
+actual first link's stamp for each root incarnation. A guarded comparison
+uses that link only after confirming the sampled incarnation with live
+references. Push gives the chain one slot owner. Removal consumes a
+pending admission and returns the observed first slot's owner. A failed
+comparison returns the proposed inputs intact. Blind admission issues a
+pending membership for the actual root, and closing for drain issues an
+entitlement to the remaining unreserved suffix. These proofs operate
+at the root RMW. The native callers still need to carry the memberships
+and predecessor debt to cleanup and transfer custody to the cursor.
 
 The relaxed debt read returns a same-incarnation observation of the
 published predecessor or a later cleared value. A precheck that sees a
