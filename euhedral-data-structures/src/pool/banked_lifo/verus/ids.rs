@@ -14,6 +14,7 @@ euhedral_weak_memory::objective_tokens!(word_ids {
     Instance,
     free,
     leased,
+    samples,
     stamps
 });
 
@@ -93,6 +94,8 @@ tokenized_state_machine! {
             pub leased: Set<u32>,
             #[sharding(variable)]
             pub stamps: IdStamps,
+            #[sharding(persistent_set)]
+            pub samples: Set<(nat, u64)>,
         }
 
         #[invariant]
@@ -109,6 +112,7 @@ tokenized_state_machine! {
                 init free = bits;
                 init leased = Set::empty();
                 init stamps = Seq::new(64, |_: int| first);
+                init samples = Set::empty();
             }
         }
 
@@ -125,6 +129,13 @@ tokenized_state_machine! {
                 remove leased -= set { bit };
                 update free = toggle(pre.free, bit, true);
                 update stamps = pre.stamps.update(bit as int, at);
+            }
+        }
+
+        transition! {
+            record_sample(at: nat, bits: u64) {
+                require(pre.free == bits);
+                add samples (union)= set { (at, bits) };
             }
         }
 
@@ -148,6 +159,9 @@ tokenized_state_machine! {
             assert(bit < 64 && has_bit(pre.allowed, bit));
             toggle_bit(pre.free, bit, true);
         }
+
+        #[inductive(record_sample)]
+        fn record_sample_inductive(pre: Self, post: Self, at: nat, bits: u64) {}
     }
 }
 

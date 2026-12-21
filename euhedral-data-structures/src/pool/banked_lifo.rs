@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64};
 
 use encoding::{Encoding, FIRST_EPOCH};
 use fast::FastHead;
-use free_ids::FreeIds;
+pub(super) use free_ids::StorageError;
+use free_ids::{FreeIds, FreeWord};
 use link::NextLink;
 pub(super) use word::END;
 #[cfg(test)]
@@ -29,11 +30,10 @@ const NO_DEBT: usize = usize::MAX;
 const UNINITIALIZED: u64 = u64::MAX;
 const _: () = assert!(size_of::<NextLink>() == size_of::<AtomicU32>());
 const _: () = assert!(align_of::<NextLink>() == align_of::<AtomicU32>());
+const _: () = assert!(size_of::<FreeWord>() == size_of::<AtomicU64>());
+const _: () = assert!(align_of::<FreeWord>() == align_of::<AtomicU64>());
 #[cfg(test)]
 const LAST_STAMP: u32 = (FROZEN - 2) >> 1;
-
-#[derive(Debug)]
-pub(super) struct StorageError;
 
 pub(super) fn allocate<T>(
     length: usize,

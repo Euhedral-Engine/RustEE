@@ -29,7 +29,7 @@ type Key = (CellId, nat, InstanceId, u64);
 type State = (AtomicPointsTo<u64>, (WordIds::free, WordIds::stamps));
 type WordInvariant = ObjectiveInvariant<Key, State, FreeWordPred>;
 
-pub(super) struct FreeWord {
+pub(in crate::pool::banked_lifo) struct FreeWord {
     atomic: PAtomicWeakU64,
     #[allow(dead_code, reason = "ID ownership is read only by the proofs")]
     ids: Tracked<WordIds::Instance>,
@@ -87,7 +87,7 @@ impl FreeWord {
         proof_decl! { let tracked installed; }
         let word = verus_exec_expr! {{
             let (atomic, Tracked(point), Tracked(new_view), Ghost(first)) = PAtomicWeakU64::new_incl(bits, Tracked(initial));
-            let tracked (Tracked(ids), Tracked(free), _, Tracked(stamps)) = WordIds::Instance::new(bits, first);
+            let tracked (Tracked(ids), Tracked(free), _, Tracked(stamps), _) = WordIds::Instance::new(bits, first);
             let ghost initial_stamps = stamps.value();
             proof {
                 assert(contiguous(point.hist(), first, first));
@@ -139,19 +139,25 @@ impl FreeWord {
 
     #[inline]
     #[verus_spec(bits =>
-        with Tracked(vs): Tracked<&mut ViewSeen> -> evidence: Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>
+        with Tracked(vs): Tracked<&mut ViewSeen>
+            -> seen: Tracked<(WordIds::samples, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>)>
         requires self.wf(),
-        ensures
-            final(vs)@.contains(old(vs)@),
-            evidence@.0.loc() == self.loc(), evidence@.1.loc() == self.loc(),
-            evidence@.0.hist().is_max_timestamp(evidence@.2.load_timestamp),
-            evidence@.1.hist().is_max_timestamp(evidence@.2.load_timestamp + 1),
-            update_success(evidence@.0, evidence@.1, old(vs)@, final(vs)@, bits, bits, Ordering::Relaxed, evidence@.2),
+        ensures ({
+            let evidence = seen@.1@;
+            &&& final(vs)@.contains(old(vs)@)
+            &&& evidence.0.loc() == self.loc()
+            &&& evidence.1.loc() == self.loc()
+            &&& evidence.0.hist().is_max_timestamp(evidence.2.load_timestamp)
+            &&& evidence.1.hist().is_max_timestamp(evidence.2.load_timestamp + 1)
+            &&& seen@.0.instance_id() == self.identity()
+            &&& seen@.0.element() == (evidence.2.load_timestamp + 1, bits)
+            &&& update_success(evidence.0, evidence.1, old(vs)@, final(vs)@, bits, bits, Ordering::Relaxed, evidence.2)
+        }),
         opens_invariants [self.namespace()]
         no_unwind
     )]
     pub(super) fn sample(&self) -> u64 {
-        proof_decl! { let ghost evidence; }
+        proof_decl! { let tracked receipt; let ghost evidence; }
         let bits = verus_exec_expr! {{
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => state => {
@@ -168,12 +174,13 @@ impl FreeWord {
                     ThreadView::contains_strict_contains(event.store_message_view, event.load_message_view);
                     advance_stamps(before, point, first, last, bits, bits, stamps.value(), None);
                     evidence = (before, point, event);
+                    receipt = self.ids.borrow().record_sample(last + 1, bits, &free);
                     state = (point, (free, stamps));
                 }
             });
             result
         }};
-        proof_with! { |= Ghost(evidence) }
+        proof_with! { |= Tracked((receipt, Ghost(evidence))) }
         bits
     }
 

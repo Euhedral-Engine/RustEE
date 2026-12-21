@@ -364,6 +364,32 @@ fn only_approved_pool_retry_loops_may_omit_their_decreases_clauses() {
         "build switch"
     ));
     assert!(names(&check_retry(bitmap_path, bank), "unchecked code"));
+    let metadata_path = "euhedral-data-structures/src/pool/banked_lifo/free_ids.rs";
+    let metadata = "impl FreeIds { #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] fn claim_word() { #[cfg_attr(verus_keep_ghost, verus_spec(invariant word.wf()))] loop {} } }";
+    assert!(check_retry(metadata_path, metadata).is_empty());
+    for wrong in [
+        metadata.replace("FreeIds", "FastHead"),
+        metadata.replace("claim_word", "take_below"),
+        metadata.replace("fn claim_word", "pub(super) fn claim_word"),
+    ] {
+        assert!(names(&check_retry(metadata_path, &wrong), "unchecked code"));
+    }
+    let bounded_metadata = "impl FreeIds { fn take_below() { #[cfg_attr(verus_keep_ghost, verus_spec(invariant index <= length, decreases length - index))] while index < length {} } }";
+    assert!(check_retry(metadata_path, bounded_metadata).is_empty());
+    assert!(
+        check_retry(
+            metadata_path,
+            &bounded_metadata.replace("take_below", "new")
+        )
+        .is_empty()
+    );
+    assert!(names(
+        &check_retry(
+            metadata_path,
+            &bounded_metadata.replace("take_below", "release")
+        ),
+        "build switch"
+    ));
     for wrong in [
         bank.replace("FastHead", "BankedLifo"),
         bank.replace("guard_current", "replace_guarded"),

@@ -48,13 +48,15 @@ code. This layout fits into 64 bits at the largest logical capacity
 can refuse insufficient storage. All operation storage is reserved before
 construction succeeds.
 
-The [metadata bitmap word](../../src/pool/banked_lifo/free_ids/word.rs)
-ties each free bit to its actual atomic history. A successful AcqRel claim
-takes the bit's exclusive lease and acquires the view published when that
-bit most recently became free. Return consumes the same lease at the
-Release RMW. The word exposes evidence for the latest Relaxed RMW used to
-confirm that a prefix contains no candidate. The outer scan and its record
-and epoch charges still need to carry these proofs.
+The [metadata bitmap](../../src/pool/banked_lifo/free_ids.rs) reserves the
+full word vector up front and checks the mask of each initial word. It
+returns a unique ID lease below the requested bound or a latest masked-zero
+receipt for each word in the prefix. Each receipt identifies its own word's
+Relaxed RMW. The individual samples do not establish a simultaneous empty
+prefix under interference. A successful AcqRel claim acquires the view
+published when its bit most recently became free. Return consumes that
+lease at the Release RMW. Record and epoch charges still need to carry
+these ownership proofs and establish progress across prefix misses.
 
 Verus checks the [live bank counter](../../src/pool/banked_lifo/gate.rs)
 on its actual acquire-release atomics. Entering issues one reader lease

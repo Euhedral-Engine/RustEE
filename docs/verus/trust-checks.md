@@ -38,6 +38,11 @@ bodies and their partial-correctness contracts. The
 [banked stack proof](../../euhedral-data-structures/proofs/pool/banked-lifo.md)
 records the remaining progress obligations.
 
+The metadata bitmap uses a checked `FreeIds::claim_word` retry loop. Its
+source exception covers the decreases clause and the proof-only loop
+attribute. The fixed-length initialization and prefix loops use checked
+decreases clauses.
+
 `NextLink::allocate` has one bounded initialization loop in
 `pool/banked_lifo/link.rs`. The source check permits the proof-only loop
 attribute there. The invariant and decreasing number of uninitialized

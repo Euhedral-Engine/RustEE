@@ -177,7 +177,7 @@ pub(super) fn proven_problems(
             let guarded_retry = attribute == "exec_allows_no_decreases_clause"
                 && at
                     .checked_sub(6)
-                    .is_some_and(|start| allows_tagged_retry_attribute(path, tokens, start));
+                    .is_some_and(|start| allows_pool_retry_attribute(path, tokens, start));
             let prophetic = attribute == "prophetic"
                 && at.checked_sub(2).is_some_and(|start| {
                     allows_owned_write_transition(path, tokens, start)
@@ -233,7 +233,7 @@ pub(super) fn proven_problems(
             if !lint_only
                 && !at.checked_sub(2).is_some_and(|start| {
                     allows_waiter_loop(path, tokens, start)
-                        || allows_tagged_retry_attribute(path, tokens, start)
+                        || allows_pool_retry_attribute(path, tokens, start)
                         || allows_pool_loop_invariant(path, tokens, start)
                 })
             {
@@ -250,7 +250,7 @@ pub(super) fn proven_problems(
             if !keep_ghost
                 && !at.checked_sub(4).is_some_and(|start| {
                     allows_waiter_loop(path, tokens, start)
-                        || allows_tagged_retry_attribute(path, tokens, start)
+                        || allows_pool_retry_attribute(path, tokens, start)
                         || allows_pool_loop_invariant(path, tokens, start)
                 })
             {
@@ -1069,10 +1069,14 @@ const TAGGED_RETRIES: &[&str] = &[
     "push_tagged",
 ];
 
-fn allows_tagged_retry_attribute(path: &str, tokens: &[Token], start: usize) -> bool {
-    if path != "euhedral-data-structures/src/pool/banked_lifo/banks.rs" {
-        return false;
-    }
+const METADATA_BITMAP: &str = "euhedral-data-structures/src/pool/banked_lifo/free_ids.rs";
+
+fn allows_pool_retry_attribute(path: &str, tokens: &[Token], start: usize) -> bool {
+    let owner = match path {
+        "euhedral-data-structures/src/pool/banked_lifo/banks.rs" => "FastHead",
+        METADATA_BITMAP => "FreeIds",
+        _ => return false,
+    };
     let prefix = [
         "#",
         "[",
@@ -1090,7 +1094,7 @@ fn allows_tagged_retry_attribute(path: &str, tokens: &[Token], start: usize) -> 
         return false;
     };
     if !head.iter().map(|token| token.text.as_str()).eq(prefix)
-        || !implementation_item(tokens, start, &["impl", "FastHead", "{"])
+        || !implementation_item(tokens, start, &["impl", owner, "{"])
     {
         return false;
     }
@@ -1099,6 +1103,9 @@ fn allows_tagged_retry_attribute(path: &str, tokens: &[Token], start: usize) -> 
         .take(6)
         .map(|token| token.text.as_str())
         .collect();
+    if path == METADATA_BITMAP {
+        return declaration.starts_with(&["fn", "claim_word"]);
+    }
     declaration.starts_with(&["fn", "current_tagged"])
         || matches!(declaration.as_slice(),
             ["pub", "(", "super", ")", "fn", method] if *method != "current_tagged" && TAGGED_RETRIES.contains(method))
@@ -1106,11 +1113,6 @@ fn allows_tagged_retry_attribute(path: &str, tokens: &[Token], start: usize) -> 
 
 /// These attributes attach invariants to the checked loops without changing their Rust bodies.
 fn allows_pool_loop_invariant(path: &str, tokens: &[Token], start: usize) -> bool {
-    let methods = match path {
-        "euhedral-data-structures/src/pool/banked_lifo/banks.rs" => TAGGED_RETRIES,
-        "euhedral-data-structures/src/pool/banked_lifo/link.rs" => &["allocate"],
-        _ => return false,
-    };
     let prefix = [
         "#",
         "[",
@@ -1128,12 +1130,6 @@ fn allows_pool_loop_invariant(path: &str, tokens: &[Token], start: usize) -> boo
     if !head.iter().map(|token| token.text.as_str()).eq(prefix) {
         return false;
     }
-    if !methods.iter().any(|method| {
-        method_body(tokens, method)
-            .is_some_and(|body| body.iter().any(|token| std::ptr::eq(token, &tokens[start])))
-    }) {
-        return false;
-    }
     let spec_end = close_of(tokens, start + prefix.len() - 2);
     let suffix = tokens.get(spec_end..).unwrap_or_default();
     let suffix: Vec<_> = suffix
@@ -1141,12 +1137,30 @@ fn allows_pool_loop_invariant(path: &str, tokens: &[Token], start: usize) -> boo
         .take(7)
         .map(|token| token.text.as_str())
         .collect();
-    if methods == ["allocate"] {
-        suffix.starts_with(&[")", ")", "]", "while", "index", "<", "capacity"])
-    } else {
-        suffix.starts_with(&[")", ")", "]", "loop", "{"])
-            || suffix.starts_with(&[")", ")", "]", "attempt", ":", "loop", "{"])
-    }
+    let methods: &[&str] = match path {
+        "euhedral-data-structures/src/pool/banked_lifo/banks.rs"
+            if suffix.starts_with(&[")", ")", "]", "loop", "{"])
+                || suffix.starts_with(&[")", ")", "]", "attempt", ":", "loop", "{"]) =>
+        {
+            TAGGED_RETRIES
+        }
+        "euhedral-data-structures/src/pool/banked_lifo/link.rs"
+            if suffix.starts_with(&[")", ")", "]", "while", "index", "<", "capacity"]) =>
+        {
+            &["allocate"]
+        }
+        METADATA_BITMAP if suffix.starts_with(&[")", ")", "]", "loop", "{"]) => &["claim_word"],
+        METADATA_BITMAP
+            if suffix.starts_with(&[")", ")", "]", "while", "index", "<", "length"]) =>
+        {
+            &["new", "take_below"]
+        }
+        _ => return false,
+    };
+    methods.iter().any(|method| {
+        method_body(tokens, method)
+            .is_some_and(|body| body.iter().any(|token| std::ptr::eq(token, &tokens[start])))
+    })
 }
 
 /// A public wake has one checked acquisition and one consuming transition.
