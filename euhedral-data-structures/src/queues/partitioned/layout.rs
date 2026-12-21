@@ -246,10 +246,11 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
                     producer_queue(#[trigger] producers@[i]) == configured[i],
             decreases len - producers@.len(),
         {
-            let Some(producer) = A::checkout(&self.queues[producers.len()]) else {
+            let producer = A::checkout(&self.queues[producers.len()]);
+            if producer.is_none() {
                 return self.pack_producer(producers);
-            };
-            producers.push(producer);
+            }
+            producers.push(producer.unwrap());
         }
         self.pack_producer(producers)
     }
@@ -307,10 +308,11 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
                     consumer_queue(#[trigger] consumers@[i]) == configured[i],
             decreases len - consumers@.len(),
         {
-            let Some(consumer) = A::checkout(&self.queues[consumers.len()]) else {
+            let consumer = A::checkout(&self.queues[consumers.len()]);
+            if consumer.is_none() {
                 return self.pack_consumer(consumers);
-            };
-            consumers.push(consumer);
+            }
+            consumers.push(consumer.unwrap());
         }
         self.pack_consumer(consumers)
     }
