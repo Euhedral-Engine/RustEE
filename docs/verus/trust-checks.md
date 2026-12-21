@@ -103,8 +103,10 @@ proven file: the stub `#[verus_spec]` writes beside each verified function, the 
 manifest sets `[package.metadata.verus] verify = true` with no log fails. The audit also
 recognizes the pinned verifier's inferred resolution records for enum moves. In the
 named pool methods, these records must test the exact enum variant, resolve its
-matching payload and type, and use the verifier's inferred read kind for both reads. Only the release build is proven; what a
-debug build adds under `cfg(debug_assertions)` is out of scope.
+matching payload and type, and use the verifier's inferred read kind for both reads.
+In `FastHead::guard_current`, the record must refer to the success payload of
+`attempt: Result<BankReader, u64>`. The proof covers the release build.
+The debug build can add code under `cfg(debug_assertions)`.
 
 `scripts/verus/check_verified.py` checks the output of the verify step itself: it fails unless Verus printed a
 `verification results` line with a nonzero count and no errors for vstd and each crate. The checker also rejects

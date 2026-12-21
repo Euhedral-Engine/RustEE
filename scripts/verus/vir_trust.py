@@ -52,6 +52,9 @@ TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|[()]|[^\s()"]+')
 STUB = "_VERUS_VERIFIED_"
 INFERRED_SPEC_READ = ["UnfinalizedReadKind", ":preliminary_kind", ["ReadKind", "Spec"], ":id", "18446744073709551615"]
 POOL_ENUM_MOVES = {
+    "euhedral_data_structures::pool::banked_lifo::banks": {
+        "_VERUS_VERIFIED_guard_current": ("bank_reader",),
+    },
     "euhedral_data_structures::pool::object": {
         "_VERUS_VERIFIED_take": ("option_value",),
         "_VERUS_VERIFIED_get_or_create": ("option_value",),
@@ -88,7 +91,13 @@ POOL_PANIC_PAYLOAD = [
     "Typ", "Datatype",
     ["Dt", "Path", "euhedral_data_structures::t%cleanup::t%native::t%PanicPayload"], [], [],
 ]
+BANK_READER = [
+    "Typ", "Datatype",
+    ["Dt", "Path", "euhedral_data_structures::t%pool::t%banked_lifo::t%gate::t%BankReader"], [], [],
+]
+U64 = ["Typ", "Int", ["IntRange", "U", "64"]]
 POOL_ENUM_PAYLOAD = {
+    "bank_reader": ('"Ok"', BANK_READER),
     "option_value": ('"Some"', POOL_PARAM),
     "option_box": ('"Some"', POOL_BOX),
     "option_owner": ('"Some"', [
@@ -196,6 +205,8 @@ def is_resolved_enum_temporary(expr, pool_moves=()):
             arity = 2
         case ["Dt", "Path", "core::t%result::t%Result"], '"Err"' if pool_moves:
             arity = 2
+        case ["Dt", "Path", "core::t%result::t%Result"], '"Ok"' if "bank_reader" in pool_moves:
+            arity = 2
         case _:
             return False
     # The ordinary path requires a verifier-created temporary. The scoped pool move path also
@@ -208,7 +219,9 @@ def is_resolved_enum_temporary(expr, pool_moves=()):
                 case ["Place", "Local", ["VarIdent", '"tmp"', ["VarIdentDisambiguate", "ResInfTemp", number]]]:
                     temporary = True
                 case ["Place", "Local", ["VarIdent", name, ["VarIdentDisambiguate", "RustcId", number]]] if (
-                    pool_moves and (variant, name) in {('"Some"', '"item"'), ('"Err"', '"result"')}
+                    pool_moves and (variant, name) in {
+                        ('"Some"', '"item"'), ('"Err"', '"result"'), ('"Ok"', '"attempt"'),
+                    }
                 ):
                     temporary = False
                 case _:
@@ -218,6 +231,8 @@ def is_resolved_enum_temporary(expr, pool_moves=()):
             if enum_type != datatype or len(type_arguments) != arity or scrutinee_type != read_type:
                 return False
             if variant == '"Err"' and type_arguments[0] != UNIT:
+                return False
+            if variant == '"Ok"' and (temporary or type_arguments != [BANK_READER, U64]):
                 return False
         case _:
             return False
@@ -235,7 +250,7 @@ def is_resolved_enum_temporary(expr, pool_moves=()):
             return (
                 allowed_type and base == scrutinee and base_type == scrutinee_type
                 and guard_kind == payload_kind == INFERRED_SPEC_READ
-                and resolved_type == read_type == payload_type == type_arguments[-1]
+                and resolved_type == read_type == payload_type == type_arguments[0 if variant == '"Ok"' else -1]
                 and field_op == ["FieldOpr", ":datatype", datatype, ":variant", variant, ":field", '"0"',
                                  ":get_variant", "false", ":check", ["VariantCheck", "None"]]
             )

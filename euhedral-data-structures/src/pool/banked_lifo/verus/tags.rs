@@ -14,6 +14,12 @@ use super::super::tagged::{in_range, tag};
 use super::super::word::FROZEN;
 use super::gate_model::ReaderLease;
 
+euhedral_weak_memory::objective_tokens!(stamp_log {
+    Instance,
+    ledger,
+    observations
+});
+
 verus! {
 
 broadcast use group_view_history;
@@ -385,12 +391,6 @@ tokenized_state_machine! {
         fn observe_inductive(pre: Self, post: Self, at: nat, mark: HeadMark) {}
     }
 }
-
-euhedral_weak_memory::objective_tokens!(stamp_log {
-    Instance,
-    ledger,
-    observations
-});
 
 verus! {
 

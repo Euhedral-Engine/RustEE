@@ -69,6 +69,9 @@ class VirTrust(unittest.TestCase):
 
     def test_pool_moves_accept_only_the_inferred_enum_read_of_the_same_payload(self):
         cases = (
+            ("result::t%Result", "Ok", '"attempt"',
+             '(Typ Datatype (Dt Path euhedral_data_structures::t%pool::t%banked_lifo::t%gate::t%BankReader) () ())',
+             "euhedral_data_structures::pool::banked_lifo::banks", "_VERUS_VERIFIED_guard_current"),
             ("option::t%Option", "Some", '"item"', '(Typ TypParam "T")',
              "euhedral_data_structures::pool::object", "_VERUS_VERIFIED_get_or_create"),
             ("option::t%Option", "Some", '"tmp"',
@@ -86,7 +89,12 @@ class VirTrust(unittest.TestCase):
         read = "(UnfinalizedReadKind :preliminary_kind (ReadKind Spec) :id 18446744073709551615)"
         for kind, variant, local, payload, module, method in cases:
             datatype = f"(Dt Path core::t%{kind})"
-            args = payload if variant == "Some" else f"(Typ Datatype (Dt Tuple 0) () ()) {payload}"
+            if variant == "Some":
+                args = payload
+            elif variant == "Ok":
+                args = f"{payload} (Typ Int (IntRange U 64))"
+            else:
+                args = f"(Typ Datatype (Dt Tuple 0) () ()) {payload}"
             enum_type = f"(Typ Datatype {datatype} ({args}) ())"
             origin = "ResInfTemp" if local == '"tmp"' else "RustcId"
             place = f'(@@ "span" (Place Local (VarIdent {local} (VarIdentDisambiguate {origin} 12))) {enum_type})'
@@ -110,6 +118,10 @@ class VirTrust(unittest.TestCase):
             if variant == "Err":
                 wrong_ok = assumption.replace("(Typ Datatype (Dt Tuple 0) () ())", "(Typ Int (IntRange USize))")
                 self.assertEqual(uses(wrong_ok), {"assume": 1})
+            elif variant == "Ok":
+                wrong_err = assumption.replace("(Typ Int (IntRange U 64))", "(Typ Int (IntRange U 32))")
+                self.assertEqual(uses(wrong_err), {"assume": 1})
+                self.assertEqual(uses(assumption.replace('"attempt"', '"other"')), {"assume": 1})
             else:
                 self.assertEqual(uses(assumption, name="_VERUS_VERIFIED_take_with_reset"), {"assume": 1})
             for forged in (
