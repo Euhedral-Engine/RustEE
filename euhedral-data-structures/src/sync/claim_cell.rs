@@ -11,6 +11,8 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::mem;
 use std::ops::{Deref, DerefMut};
+#[cfg(not(loom))]
+use vstd::cell::pcell::PointsTo as PayloadPointsTo;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
@@ -29,7 +31,7 @@ use self::flag_erased::{ClaimToken, FlagInvariant, Instance};
 mod flag_erased {
     pub(super) type Instance = ();
     pub(super) type ClaimToken = ();
-    pub(super) type FlagInvariant = ();
+    pub(super) type FlagInvariant<T> = std::marker::PhantomData<T>;
 }
 
 #[cfg(verus_keep_ghost)]
@@ -37,11 +39,18 @@ type Instance = ownership::ClaimOwnership::Instance;
 #[cfg(verus_keep_ghost)]
 type ClaimToken = ownership::ClaimOwnership::guard;
 #[cfg(verus_keep_ghost)]
-type FlagInvariant = euhedral_weak_memory::invariant::ObjectiveInvariant<
-    (vstd::cell::CellId, vstd::tokens::InstanceId),
+type FlagInvariant<T> = euhedral_weak_memory::invariant::ObjectiveInvariant<
+    (
+        vstd::cell::CellId,
+        vstd::tokens::InstanceId,
+        vstd::cell::CellId,
+    ),
     (
         euhedral_weak_memory::atomic_weak::AtomicPointsTo<bool>,
-        ownership::ClaimOwnership::current,
+        (
+            ownership::ClaimOwnership::current,
+            Option<euhedral_weak_memory::thread_view::ViewAt<PayloadPointsTo<T>>>,
+        ),
     ),
     ownership::FlagPredicate,
 >;
@@ -54,30 +63,102 @@ verus! {
 #[verifier::external_body]
 #[verifier::accept_recursive_types(T)]
 #[repr(transparent)]
-struct ClaimPayload<T>(UnsafeCell<T>);
+struct RawPayload<T>(UnsafeCell<T>);
+
+#[verifier::accept_recursive_types(T)]
+struct ClaimPayload<T> {
+    raw: RawPayload<T>,
+    #[cfg(not(loom))]
+    #[allow(dead_code, reason = "the constructor transfers this erased permission into the flag")]
+    initialized: Tracked<Option<PayloadPointsTo<T>>>,
+}
+
+#[cfg(not(loom))]
+impl<T> RawPayload<T> {
+    pub uninterp spec fn id(&self) -> vstd::cell::CellId;
+}
 
 impl<T> ClaimPayload<T> {
+    #[cfg(loom)]
     #[verifier::external_body]
     const fn new(value: T) -> Self
         opens_invariants none
         no_unwind
     {
-        Self(UnsafeCell::new(value))
+        Self { raw: RawPayload(UnsafeCell::new(value)) }
     }
 
+    #[cfg(loom)]
     #[verifier::external_body]
     fn get(&self) -> *mut T {
-        self.0.get()
+        self.raw.0.get()
+    }
+
+    #[cfg(not(loom))]
+    pub closed spec fn id(&self) -> vstd::cell::CellId {
+        self.raw.id()
+    }
+
+    #[cfg(not(loom))]
+    #[inline(always)]
+    #[verifier::external_body]
+    const fn initialize(value: T) -> (cell: Self)
+        ensures
+            cell.initialized@.is_some(),
+            cell.initialized@.unwrap().id() == cell.id(),
+            *cell.initialized@.unwrap().value() == value,
+        opens_invariants none
+        no_unwind
+    {
+        Self { raw: RawPayload(UnsafeCell::new(value)), initialized: Tracked::assume_new() }
+    }
+
+    #[cfg(not(loom))]
+    #[inline(always)]
+    #[verifier::external_body]
+    fn borrow<'a>(
+        &'a self,
+        Tracked(held): Tracked<&'a (ClaimToken, PayloadPointsTo<T>)>,
+        Tracked(view): Tracked<ViewSeen>,
+    ) -> (value: &'a T)
+        requires held.1.id() == self.id(), view@.contains(held.0.value().1),
+        ensures *value == *held.1.value(),
+        opens_invariants none
+        no_unwind
+    {
+        // SAFETY: the acquired permission owns this cell and forbids a mutable borrow.
+        unsafe { &*self.raw.0.get() }
+    }
+
+    #[cfg(not(loom))]
+    #[inline(always)]
+    #[verifier::external_body]
+    fn borrow_mut<'a>(
+        &'a self,
+        Tracked(held): Tracked<&'a mut (ClaimToken, PayloadPointsTo<T>)>,
+        Tracked(view): Tracked<ViewSeen>,
+    ) -> (value: &'a mut T)
+        requires old(held).1.id() == self.id(), view@.contains(old(held).0.value().1),
+        ensures
+            final(held).0 == old(held).0,
+            final(held).1.id() == self.id(),
+            *value == *old(held).1.value(),
+            *final(value) == *final(held).1.value(),
+        opens_invariants none
+        no_unwind
+    {
+        // SAFETY: the acquired permission is exclusive for the resulting borrow.
+        unsafe { &mut *self.raw.0.get() }
     }
 
     #[verifier::external_body]
     fn get_mut(&mut self) -> &mut T {
-        self.0.get_mut()
+        self.raw.0.get_mut()
     }
 
     #[verifier::external_body]
     fn into_inner(self) -> T {
-        self.0.into_inner()
+        self.raw.0.into_inner()
     }
 }
 
@@ -96,11 +177,12 @@ impl<T> ClaimPayload<T> {
 /// - [`ClaimGuard::release_seq_cst`] stores `false` with release ordering and then executes a
 ///   `SeqCst` fence, issuing a single StoreLoad barrier that orders subsequent reads (a queue's
 ///   emptiness, a completion flag) after the release across all architectures.
+#[verifier::reject_recursive_types(T)]
 pub struct ClaimCell<T> {
     #[cfg(loom)]
     claimed: AtomicBool,
     #[cfg(not(loom))]
-    claimed: flag::ClaimFlag,
+    claimed: flag::ClaimFlag<T>,
     value: ClaimPayload<T>,
 }
 
@@ -196,13 +278,14 @@ verus! {
 ///
 /// Like a mutex guard, it is `Send` when `T` is and `Sync` only when `T` is.
 #[must_use = "dropping the guard at once releases the claim"]
+#[verifier::reject_recursive_types(T)]
 pub struct ClaimGuard<'a, T> {
     cell: &'a ClaimCell<T>,
     /// Keeps the auto traits off; the impls below say exactly when the guard is `Send` and `Sync`.
     marker: PhantomData<*const ()>,
     #[cfg(not(loom))]
     #[allow(dead_code, reason = "the claim token is erased")]
-    token: Tracked<Option<ClaimToken>>,
+    token: Tracked<Option<(ClaimToken, PayloadPointsTo<T>)>>,
 }
 
 } // verus!
@@ -272,16 +355,30 @@ impl<T> Deref for ClaimGuard<'_, T> {
 
     #[inline]
     fn deref(&self) -> &T {
+        #[cfg(not(loom))]
+        {
+            self.borrow_payload()
+        }
+        #[cfg(loom)]
         // SAFETY: the guard holds the cell's claim, so it is the only access to the value.
-        unsafe { &*self.cell.value.get() }
+        unsafe {
+            &*self.cell.value.get()
+        }
     }
 }
 
 impl<T> DerefMut for ClaimGuard<'_, T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut T {
+        #[cfg(not(loom))]
+        {
+            self.borrow_payload_mut()
+        }
+        #[cfg(loom)]
         // SAFETY: as in `deref`, and `&mut self` makes the borrow exclusive.
-        unsafe { &mut *self.cell.value.get() }
+        unsafe {
+            &mut *self.cell.value.get()
+        }
     }
 }
 

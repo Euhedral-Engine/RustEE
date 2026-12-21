@@ -193,3 +193,24 @@ fn a_moved_guard_hands_off_its_writes_when_released() {
         "claimed here and released there"
     );
 }
+
+#[test]
+fn dropping_a_moved_guard_hands_its_payload_to_the_next_claim() {
+    let cell = ClaimCell::new(String::from("first"));
+    let guard = cell.try_claim().expect("first claim");
+    thread::scope(|scope| {
+        scope
+            .spawn(move || {
+                let mut guard = guard;
+                guard.push_str(" then moved");
+                drop(guard);
+            })
+            .join()
+            .unwrap();
+    });
+    let mut next = cell.try_claim().expect("released by the moved guard");
+    assert_eq!(*next, "first then moved");
+    next.push_str(" then reclaimed");
+    drop(next);
+    assert_eq!(cell.into_inner(), "first then moved then reclaimed");
+}

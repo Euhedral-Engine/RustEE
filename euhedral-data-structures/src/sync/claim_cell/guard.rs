@@ -16,7 +16,7 @@ verus! {
 
 impl<T> ClaimCell<T> {
     pub closed spec fn wf(&self) -> bool {
-        self.claimed.wf()
+        self.claimed.wf() && self.claimed.payload() == self.value.id()
     }
 
     pub closed spec fn namespace(&self) -> int {
@@ -46,13 +46,14 @@ impl<T> ClaimCell<T> {
         self.claimed.timestamp_monotone(before, after);
     }
 
+    #[allow(unused_mut, reason = "the constructor moves the erased permission into the flag")]
     pub(super) const fn new_with_namespace(value: T, Ghost(namespace): Ghost<int>) -> (cell: Self)
         ensures cell.wf(), cell.namespace() == namespace,
     {
-        Self {
-            claimed: ClaimFlag::new(Ghost(namespace)),
-            value: ClaimPayload::new(value),
-        }
+        let mut value = ClaimPayload::initialize(value);
+        let tracked permission = value.initialized.borrow_mut().tracked_take();
+        let claimed = ClaimFlag::new(Tracked(permission), Ghost(namespace));
+        Self { claimed, value }
     }
 
     #[inline]
@@ -102,21 +103,52 @@ impl<T> ClaimGuard<'_, T> {
     pub(in crate::sync) closed spec fn active(&self) -> bool {
         &&& self.cell.wf()
         &&& self.token@.is_some()
-        &&& self.cell.claimed.owns(self.token@.unwrap())
+        &&& self.cell.claimed.owns(self.token@.unwrap().0)
+        &&& self.token@.unwrap().1.id() == self.cell.value.id()
     }
 
     pub(in crate::sync) closed spec fn claim_timestamp(&self) -> nat {
-        self.token@.unwrap().value().0
+        self.token@.unwrap().0.value().0
     }
 
     pub(in crate::sync) closed spec fn claim_view(&self) -> ThreadView {
-        self.token@.unwrap().value().1
+        self.token@.unwrap().0.value().1
     }
 
     pub(in crate::sync) closed spec fn ready(&self, view: ThreadView) -> bool {
         &&& self.cell.claimed.timestamp(view).is_some()
-        &&& self.token@.unwrap().value().0 <= self.cell.claimed.timestamp(view).unwrap()
-        &&& view.contains(self.token@.unwrap().value().1)
+        &&& self.token@.unwrap().0.value().0 <= self.cell.claimed.timestamp(view).unwrap()
+        &&& view.contains(self.token@.unwrap().0.value().1)
+    }
+
+    #[inline]
+    pub(super) fn borrow_payload(&self) -> (value: &T)
+        requires self.active(),
+        ensures *value == *self.token@.unwrap().1.value(),
+        opens_invariants none
+        no_unwind
+    {
+        let view = self.use_view();
+        let tracked held = self.token.borrow().tracked_borrow();
+        self.cell.value.borrow(Tracked(held), view)
+    }
+
+    #[inline]
+    pub(super) fn borrow_payload_mut(&mut self) -> (value: &mut T)
+        requires old(self).active(),
+        ensures
+            final(self).active(),
+            final(self).cell() == old(self).cell(),
+            final(self).claim_timestamp() == old(self).claim_timestamp(),
+            final(self).claim_view() == old(self).claim_view(),
+            *value == *old(self).token@.unwrap().1.value(),
+            *final(value) == *final(self).token@.unwrap().1.value(),
+        opens_invariants none
+        no_unwind
+    {
+        let view = self.use_view();
+        let tracked held = self.token.borrow_mut().tracked_borrow_mut();
+        self.cell.value.borrow_mut(Tracked(held), view)
     }
 
     #[inline]
@@ -133,7 +165,7 @@ impl<T> ClaimGuard<'_, T> {
             match unlock@.kind() {
                 EventKind::Write { location, timestamp, seq_cst } =>
                     location == old(self).cell().claimed.loc()
-                    && old(self).token@.unwrap().value().0 < timestamp
+                    && old(self).token@.unwrap().0.value().0 < timestamp
                     && !seq_cst
                     && old(self).cell().timestamp(view@@).is_some()
                     && timestamp <= old(self).cell().timestamp(view@@).unwrap(),
@@ -143,13 +175,43 @@ impl<T> ClaimGuard<'_, T> {
         no_unwind
     {
         let Tracked(mut view) = self.use_view();
-        let tracked held = self.token.borrow_mut().tracked_take();
-        let (unlock, thread) = self.cell.claimed.release(order, Tracked(&mut view), Tracked(held));
+        let (unlock, thread) = self.release_inner_with_view(order, Tracked(&mut view));
         (unlock, thread, Tracked(view))
     }
 
     #[inline]
-    pub(in crate::sync) fn release_seq_cst_event(mut self, order: &mut LocalOrder)
+    fn release_inner_with_view(
+        &mut self,
+        order: &mut LocalOrder,
+        Tracked(view): Tracked<&mut ViewSeen>,
+    ) -> ((unlock, thread): (Ghost<Event>, Tracked<IsThread>))
+        requires old(self).active(), old(self).ready(old(view)@),
+        ensures
+            final(self).token@.is_none(),
+            final(view)@.contains(old(view)@),
+            final(self).cell() == old(self).cell(),
+            unlock@.occurred(),
+            unlock@.execution() == execution(),
+            unlock@.thread() == thread@@,
+            final(order).last() == Some(unlock@),
+            match unlock@.kind() {
+                EventKind::Write { location, timestamp, seq_cst } =>
+                    location == old(self).cell().claimed.loc()
+                    && old(self).token@.unwrap().0.value().0 < timestamp
+                    && !seq_cst
+                    && old(self).cell().timestamp(final(view)@).is_some()
+                    && timestamp <= old(self).cell().timestamp(final(view)@).unwrap(),
+                _ => false,
+            },
+        opens_invariants [old(self).cell().namespace()]
+        no_unwind
+    {
+        let tracked (held, payload) = self.token.borrow_mut().tracked_take();
+        self.cell.claimed.release(order, Tracked(view), Tracked(held), Tracked(payload))
+    }
+
+    #[inline]
+    pub(in crate::sync) fn release_seq_cst_event(self, order: &mut LocalOrder)
         -> ((unlock, fence, thread, view): (
             Ghost<Event>, Ghost<Event>, Tracked<IsThread>, Tracked<ViewSeen>,
         ))
@@ -175,16 +237,52 @@ impl<T> ClaimGuard<'_, T> {
         opens_invariants [self.cell().namespace()]
         no_unwind
     {
+        let view = self.use_view();
+        self.release_seq_cst_with_view(order, view)
+    }
+
+    #[inline]
+    pub(in crate::sync) fn release_seq_cst_with_view(
+        mut self,
+        order: &mut LocalOrder,
+        Tracked(view): Tracked<ViewSeen>,
+    )
+        -> ((unlock, fence, thread, view): (
+            Ghost<Event>, Ghost<Event>, Tracked<IsThread>, Tracked<ViewSeen>,
+        ))
+        requires self.active(), self.ready(view@),
+        ensures
+            unlock@.occurred(),
+            fence@.occurred(),
+            unlock@.execution() == fence@.execution(),
+            fence@.execution() == execution(),
+            fence@.kind() == EventKind::Fence,
+            fence@.thread() == thread@@,
+            final(order).last() == Some(fence@),
+            sequenced_before(unlock@, fence@),
+            match unlock@.kind() {
+                EventKind::Write { location, timestamp, seq_cst } =>
+                    location == self.cell().location()
+                    && self.claim_timestamp() < timestamp
+                    && !seq_cst
+                    && self.cell().timestamp(view@@).is_some()
+                    && timestamp <= self.cell().timestamp(view@@).unwrap(),
+                _ => false,
+            },
+        opens_invariants [self.cell().namespace()]
+        no_unwind
+    {
         broadcast use euhedral_weak_memory::atomic_weak::group_view_history;
-        let (unlock, _releasing, Tracked(mut view)) = self.release_inner(order);
-        let ghost released_at = view@;
-        let (barrier, _fencing) = fence_sc(order, Tracked(&mut view));
+        let tracked mut current_view = view;
+        let (unlock, _releasing) = self.release_inner_with_view(order, Tracked(&mut current_view));
+        let ghost released_at = current_view@;
+        let (barrier, _fencing) = fence_sc(order, Tracked(&mut current_view));
         proof {
             _releasing.get().agrees(_fencing.get());
-            self.cell.claimed.timestamp_monotone(released_at, view@);
+            self.cell.claimed.timestamp_monotone(released_at, current_view@);
         }
         self.finish_release();
-        (unlock, barrier, _fencing, Tracked(view))
+        (unlock, barrier, _fencing, Tracked(current_view))
     }
 
 

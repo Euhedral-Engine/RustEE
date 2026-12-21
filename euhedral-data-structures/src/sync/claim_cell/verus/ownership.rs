@@ -6,9 +6,10 @@
     reason = "the state machine macro names its module after the machine"
 )]
 
+use super::PayloadPointsTo;
 use euhedral_weak_memory::atomic_weak::{AtomicHistory, AtomicPointsTo, group_view_history};
 use euhedral_weak_memory::objective_tokens;
-use euhedral_weak_memory::thread_view::ThreadView;
+use euhedral_weak_memory::thread_view::{ThreadView, ViewAt};
 use verus_state_machines_macros::tokenized_state_machine;
 use vstd::cell::CellId;
 use vstd::invariant::InvariantPredicate;
@@ -80,13 +81,24 @@ objective_tokens!(ClaimOwnership { current, guard });
 
 pub struct FlagPredicate;
 
-impl InvariantPredicate<(CellId, InstanceId), (AtomicPointsTo<bool>, ClaimOwnership::current)> for FlagPredicate {
-    open spec fn inv(key: (CellId, InstanceId), state: (AtomicPointsTo<bool>, ClaimOwnership::current)) -> bool {
+impl<T> InvariantPredicate<
+    (CellId, InstanceId, CellId),
+    (AtomicPointsTo<bool>, (ClaimOwnership::current, Option<ViewAt<PayloadPointsTo<T>>>)),
+> for FlagPredicate {
+    open spec fn inv(
+        key: (CellId, InstanceId, CellId),
+        state: (AtomicPointsTo<bool>, (ClaimOwnership::current, Option<ViewAt<PayloadPointsTo<T>>>)),
+    ) -> bool {
         &&& key.0 == state.0.loc()
-        &&& key.1 == state.1.instance_id()
-        &&& claim_history(state.0.hist(), (state.1.value().0, state.1.value().1))
-        &&& state.0.hist().get_thread_view(state.1.value().0) == Some(state.1.value().2)
+        &&& key.1 == state.1.0.instance_id()
+        &&& claim_history(state.0.hist(), (state.1.0.value().0, state.1.0.value().1))
+        &&& state.0.hist().get_thread_view(state.1.0.value().0) == Some(state.1.0.value().2)
         &&& ordered_messages(state.0.hist())
+        &&& state.1.1.is_some() == !state.1.0.value().1
+        &&& state.1.1.is_some() ==> {
+            &&& state.1.1.unwrap().value().id() == key.2
+            &&& state.1.0.value().2.contains(state.1.1.unwrap().thread_view())
+        }
     }
 }
 

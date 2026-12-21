@@ -5,6 +5,12 @@ exclusive guard token. The token belongs to one flag and records the claim's
 write timestamp. A refusal carries no guard token. Its read can come from an
 older claimed modification.
 
+The free flag invariant holds the payload's permission at its release
+view. Acquiring the flag transfers that permission and its cell identity
+with the same exclusive claim token. The guard uses the permission for
+raw shared and mutable borrows. A mutable borrow updates the permission's
+record of the value, which the guard returns at release.
+
 The invariant identifies the latest flag modification. Each older free write
 has a claimed write at its immediate successor. A successful compare-and-
 exchange needs a fresh immediate successor, so it can acquire only the
@@ -19,11 +25,12 @@ sequentially consistent fence after that write. Dropping the guard calls the rel
 transition alone. A migrated guard begins a fresh local event sequence on
 the releasing thread.
 
-The Rust boundary supplies the releasing thread's claim view when it has
-the live guard. This relies on Rust's ownership and synchronization in the
-handoff, including when the receiving thread drops the guard. Verus checks the
-flag and the exclusive claim token. The native `UnsafeCell` borrow and Rust
-destructor dispatch remain part of the reviewed boundary. The Loom
+A checked caller can supply its acquired view to fenced release on the
+same thread. The native guard adapter supplies a local view when the live
+guard reaches a releasing thread by Rust synchronization, including when
+that thread drops it. The reviewed boundary binds initialization, the
+native `UnsafeCell` references, and Rust destructor dispatch to the
+points-to permission and its lifetime. The Loom
 configuration keeps the modeled atomic operations.
 
 The [weak-memory proof guide](../../../euhedral-weak-memory/PROOFS.md)

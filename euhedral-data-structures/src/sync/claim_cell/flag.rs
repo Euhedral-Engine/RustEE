@@ -25,26 +25,41 @@ use vstd::cell::CellId;
 use vstd::open_atomic_invariant;
 use vstd::prelude::*;
 
-use super::{ClaimToken, FlagInvariant, Instance};
+use super::{ClaimToken, FlagInvariant, Instance, PayloadPointsTo};
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::ViewAt;
 
 verus! {
 
-pub(super) struct ClaimFlag {
+type ClaimResult<T> = (
+    bool,
+    Tracked<Option<(ClaimToken, PayloadPointsTo<T>)>>,
+    Ghost<Event>,
+    Tracked<IsThread>,
+);
+
+#[verifier::reject_recursive_types(T)]
+pub(super) struct ClaimFlag<T> {
     atomic: PAtomicWeakBool,
     #[allow(dead_code, reason = "the fields carry erased proof state")]
     instance: Tracked<Instance>,
     #[allow(dead_code, reason = "the fields carry erased proof state")]
-    inv: Tracked<FlagInvariant>,
+    inv: Tracked<FlagInvariant<T>>,
 }
 
-impl ClaimFlag {
+impl<T> ClaimFlag<T> {
     pub closed spec fn wf(&self) -> bool {
-        &&& self.inv@.constant() == (self.loc(), self.instance@.id())
+        &&& self.inv@.constant().0 == self.loc()
+        &&& self.inv@.constant().1 == self.instance@.id()
         &&& self.instance@.atomic().loc() == self.loc()
     }
 
     pub closed spec fn loc(&self) -> CellId {
         self.atomic.loc()
+    }
+
+    pub closed spec fn payload(&self) -> CellId {
+        self.inv@.constant().2
     }
 
     pub closed spec fn namespace(&self) -> int {
@@ -71,12 +86,19 @@ impl ClaimFlag {
     }
 
     #[inline]
-    pub(super) const fn new(Ghost(namespace): Ghost<int>) -> (flag: Self)
+    pub(super) const fn new(
+        Tracked(payload): Tracked<PayloadPointsTo<T>>,
+        Ghost(namespace): Ghost<int>,
+    ) -> (flag: Self)
         ensures
             flag.wf(),
             flag.namespace() == namespace,
+            flag.payload() == payload.id(),
     {
-        let (atomic, Tracked(points_to), Tracked(view), Ghost(initial)) = PAtomicWeakBool::new(false);
+        let ghost payload_id = payload.id();
+        let tracked (frozen, initialized_at) = ViewAt::new(payload);
+        let (atomic, Tracked(points_to), Tracked(view), Ghost(initial)) =
+            PAtomicWeakBool::new_incl(false, Tracked(initialized_at));
         proof {
             initialized(points_to.hist(), initial, view@);
         }
@@ -85,7 +107,9 @@ impl ClaimFlag {
             Tracked(current),
             _,
         ) = ClaimOwnership::Instance::start(initial, view@, points_to);
-        let tracked inv = FlagInvariant::new((atomic.loc(), instance.id()), (points_to, current), namespace);
+        let tracked inv = FlagInvariant::<T>::new(
+            (atomic.loc(), instance.id(), payload_id), (points_to, (current, Some(frozen))), namespace,
+        );
         ClaimFlag { atomic, instance: Tracked(instance), inv: Tracked(inv) }
     }
 
@@ -109,24 +133,23 @@ impl ClaimFlag {
         &self,
         order: &mut LocalOrder,
         Tracked(view): Tracked<&mut ViewSeen>,
-    ) -> ((claimed, token, attempt, thread): (
-        bool, Tracked<Option<ClaimToken>>, Ghost<Event>, Tracked<IsThread>,
-    ))
+    ) -> ((claimed, token, attempt, thread): ClaimResult<T>)
         requires
             self.wf(),
         ensures
             final(view)@.contains(old(view)@),
             claimed == token@.is_some(),
             claimed ==> {
-                &&& self.owns(token@.unwrap())
-                &&& final(view)@.contains(token@.unwrap().value().1)
-                &&& token@.unwrap().value().1.contains(final(view)@)
+                &&& self.owns(token@.unwrap().0)
+                &&& token@.unwrap().1.id() == self.payload()
+                &&& final(view)@.contains(token@.unwrap().0.value().1)
+                &&& token@.unwrap().0.value().1.contains(final(view)@)
                 &&& self.timestamp(final(view)@).is_some()
-                &&& token@.unwrap().value().0 <= self.timestamp(final(view)@).unwrap()
+                &&& token@.unwrap().0.value().0 <= self.timestamp(final(view)@).unwrap()
                 &&& self.timestamp(old(view)@).is_some()
-                    ==> self.timestamp(old(view)@).unwrap() < token@.unwrap().value().0
+                    ==> self.timestamp(old(view)@).unwrap() < token@.unwrap().0.value().0
                 &&& attempt@.kind() == (EventKind::Write {
-                    location: self.loc(), timestamp: token@.unwrap().value().0, seq_cst: true,
+                    location: self.loc(), timestamp: token@.unwrap().0.value().0, seq_cst: true,
                 })
             },
             !claimed ==> match attempt@.kind() {
@@ -150,7 +173,7 @@ impl ClaimFlag {
         let attempt;
         let thread;
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
-            let tracked (mut points_to, mut current) = state;
+            let tracked (mut points_to, (mut current, mut payload)) = state;
             let ghost before = points_to.hist();
             proof { self.instance@.atomic().get_timestamp_loc(points_to, view@); }
             let (result, Ghost(update), observed, witness) = self.atomic.compare_exchange_sc_event(
@@ -165,7 +188,9 @@ impl ClaimFlag {
                         let tracked held = self.instance.borrow().claim(
                             update.load_timestamp, update.store_message_view, &mut current,
                         );
-                        token = Some(held);
+                        let tracked frozen = payload.tracked_take();
+                        let tracked acquired = frozen.into_inner(*view);
+                        token = Some((held, acquired));
                         self.instance@.atomic().get_timestamp_loc(points_to, view@);
                     }
                     claimed = true;
@@ -174,7 +199,7 @@ impl ClaimFlag {
                     claimed = false;
                 },
             }
-            proof { state = (points_to, current); }
+            proof { state = (points_to, (current, payload)); }
             attempt = observed;
             thread = witness;
         });
@@ -187,10 +212,12 @@ impl ClaimFlag {
         order: &mut LocalOrder,
         Tracked(view): Tracked<&mut ViewSeen>,
         Tracked(held): Tracked<ClaimToken>,
+        Tracked(payload): Tracked<PayloadPointsTo<T>>,
     ) -> ((unlock, thread): (Ghost<Event>, Tracked<IsThread>))
         requires
             self.wf(),
             self.owns(held),
+            payload.id() == self.payload(),
             self.timestamp(old(view)@).is_some(),
             held.value().0 <= self.timestamp(old(view)@).unwrap(),
             old(view)@.contains(held.value().1),
@@ -214,10 +241,12 @@ impl ClaimFlag {
         no_unwind
     {
         broadcast use group_view_history;
+        let tracked (frozen, publish_at) = ViewAt::new_incl(payload, *view);
+        proof { *view = publish_at; }
         let unlock;
         let thread;
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
-            let tracked (mut points_to, mut current) = state;
+            let tracked (mut points_to, (mut current, _)) = state;
             let ghost before = points_to.hist();
             let ghost claim = held.value();
             proof {
@@ -232,7 +261,7 @@ impl ClaimFlag {
                 append_message(before, (claim.0, true), store.timestamp, false, store.message_view);
                 self.instance.borrow().release(claim, store.timestamp, store.message_view, &mut current, held);
                 self.instance@.atomic().get_timestamp_loc(points_to, view@);
-                state = (points_to, current);
+                state = (points_to, (current, Some(frozen)));
             }
             unlock = observed;
             thread = witness;
