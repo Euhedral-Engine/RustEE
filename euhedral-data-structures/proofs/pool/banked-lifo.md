@@ -138,8 +138,12 @@ The [record storage](../../src/pool/banked_lifo/custody.rs) retains a
 counted epoch before writing its ID into a record. Each record publication
 keeps that epoch's identity and owns a pin for it. The inline first epoch
 has a permanent identity and needs no count update. Speculative record pins
-and debt exchanges preserve the record's epoch ownership. The record's last
-reference withdraws that same pin. Each record ID has a fixed charge in
+and debt exchanges preserve the record's epoch ownership. A continuing pop
+can retain the epoch from its recorded incarnation before releasing its
+admission reference. The retain borrows the pin protected by that live record
+reference and checks the exact epoch key alongside the acquire-release
+count increment. The record's last reference withdraws its original pin.
+Each record ID has a fixed charge in
 the registered catalog. A free record holds it in its bitmap entry with the
 zero receipt and field writer. An inline record keeps the charge. A
 counted record gives it to its epoch pin. Last release finishes epoch

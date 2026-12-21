@@ -248,7 +248,7 @@ impl BankedLifo {
             {
                 return Some(top);
             }
-            self.retain_epoch(epoch_id);
+            self.retain_epoch_from_record(id, epoch_id);
             self.release_record(id, 1);
             break epoch_id;
         };

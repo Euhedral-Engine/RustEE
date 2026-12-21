@@ -450,6 +450,61 @@ impl BankedLifo {
 
     #[inline]
     #[verus_spec(
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(inline): Tracked<Option<&EpochLifetime>>,
+            Tracked(held): Tracked<Option<&ReferenceUnits>>, Ghost(amount): Ghost<u64>,
+            Tracked(charge): Tracked<Option<epoch_charges::slots>> -> retained: Tracked<EpochLifetime>
+        requires
+            self.epoch_charge(id, charge),
+            inline.is_some() == (id == FIRST_EPOCH),
+            inline.is_some() ==> inline.unwrap().seen(old(vs)@) && inline.unwrap().identity().birth.is_none(),
+            held.is_none() == (record == FIRST_EPOCH),
+            record == FIRST_EPOCH ==> id == FIRST_EPOCH,
+            held.is_some() ==> {
+                let units = held.unwrap();
+                let snapshot = &self.records@[record as int];
+                &&& self.record_at(record) && units.acquired(snapshot.ref_count(), old(vs)@, amount)
+                &&& self.epoch_at(id, units.publication.value().epoch)
+                &&& if id == FIRST_EPOCH {
+                    units.publication.value().epoch == inline.unwrap().identity()
+                } else {
+                    snapshot.ref_count().namespace() != self.epochs@[id as int].ref_count().namespace()
+                }
+            },
+        ensures
+            final(vs)@.contains(old(vs)@), retained@.seen(final(vs)@),
+            if held.is_some() { retained@.identity() == held.unwrap().publication.value().epoch }
+            else { retained@.identity() == inline.unwrap().identity() },
+            retained@.charge() == if charge.is_some() { Some(charge.unwrap().element()) } else { None },
+        no_unwind
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "the proof attaches the retained pin to the unit return"
+    )]
+    pub(super) fn retain_epoch_from_record(&self, record: usize, id: usize) {
+        if id == FIRST_EPOCH {
+            return {
+                proof_decl! { let tracked retained = inline.tracked_unwrap().clone_inline(vs@); }
+                proof_with! { |= Tracked(retained) }
+                ()
+            };
+        }
+        let snapshot = &self.records[record];
+        let epoch = &self.epochs[id];
+        proof_decl! {
+            let tracked held = held.tracked_unwrap();
+            let tracked charge = charge.tracked_unwrap();
+            let tracked retained;
+        }
+        proof_with! { Tracked(vs), Tracked(held), Ghost(amount), Tracked(charge) => Tracked(retained) }
+        epoch.count().retain_from_record(snapshot.count());
+        proof_decl! { let tracked lifetime = retained.0; }
+        proof_with! { |= Tracked(lifetime) }
+        ()
+    }
+
+    #[inline]
+    #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(lifetime): Tracked<EpochLifetime>,
             Tracked(ready): Tracked<&IdStart::ready> -> retired: Tracked<Option<EpochRetirement>>
         requires

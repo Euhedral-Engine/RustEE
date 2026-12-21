@@ -167,6 +167,15 @@ impl RecordLease {
         epoch.forward(prior, later);
     }
 
+    pub(in crate::pool::banked_lifo) proof fn borrow_epoch(
+        tracked &self, view: ThreadView,
+    ) -> (tracked lifetime: &EpochLifetime)
+        requires self.owns_epoch(view),
+        ensures lifetime.seen(view), lifetime.identity() == self.epoch_identity(),
+    {
+        self.epoch.tracked_borrow()
+    }
+
     pub(in crate::pool::banked_lifo) proof fn take_epoch(
         tracked &mut self, tracked zero: &ZeroReferenceCount, view: ThreadView,
     ) -> (tracked lifetime: EpochLifetime)
