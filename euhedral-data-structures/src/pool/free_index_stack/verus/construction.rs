@@ -1,0 +1,39 @@
+// verus: proven
+//! Startup custody and invariant namespaces for a constructed free-index stack.
+
+use euhedral_weak_memory::thread_view::ThreadView;
+use vstd::prelude::*;
+
+use crate::pool::banked_lifo::trusted::BankedReady;
+use crate::pool::banked_lifo::trusted::LinkOwner;
+
+verus! {
+
+pub tracked struct FreeIndexStackInitial {
+    pub(in crate::pool) tracked lifo: BankedReady,
+    pub(in crate::pool) ghost owners: Map<nat, LinkOwner>,
+    pub(in crate::pool) ghost allocated: ThreadView,
+    pub(in crate::pool) ghost headed: ThreadView,
+}
+
+pub(in crate::pool) ghost struct StackNamespaces {
+    pub(in crate::pool) records: (int, int, int, int),
+    pub(in crate::pool) epochs: (int, int, int),
+    pub(in crate::pool) links: int,
+    pub(in crate::pool) head: (int, int, int),
+    pub(in crate::pool) inline_epoch: (int, int),
+    pub(in crate::pool) bitmap: int,
+}
+
+pub(in crate::pool) open spec fn constructor_namespaces(start: int) -> StackNamespaces {
+    StackNamespaces {
+        records: (start, start + 1, start + 2, start + 3),
+        epochs: (start + 4, start + 5, start + 6),
+        links: start + 7,
+        head: (start + 8, start + 9, start + 10),
+        inline_epoch: (start + 11, start + 12),
+        bitmap: start + 13,
+    }
+}
+
+} // verus!

@@ -72,6 +72,7 @@ proven = [
     "src/pool/capacity.rs",
     "src/pool/free_index_stack.rs",
     "src/pool/free_index_stack/verus/bitmap.rs",
+    "src/pool/free_index_stack/verus/construction.rs",
     "src/pool/object.rs",
     "src/pool/pooled.rs",
     "src/pool/recycler.rs",
@@ -135,7 +136,7 @@ proven = [
 "src/pool/recycler/native.rs" = "1af736b763b2fe22cb5a5c79edbb73bed609147eefa7f4553dee1f97af82b98d"
 "src/pool/return_drop/native.rs" = "81e19cc2416152ce83a751fae2485bb4643f149252e553fe80446c75470b63ba"
 "src/pool/size_class_pool/available_slots/credits/trusted.rs" = "fb3d192c8837dc505aa15cdd2bdb7c9774557381aefaca2de90037c55caf0945"
-"src/pool/trusted.rs" = "6665d3b0bf52b370b1b6837937887351c2dd6f227731dc0524124f7ad51226d2"
+"src/pool/trusted.rs" = "da471bb3bc52dffa7c4d1fc232a64fab66635a581a81879d3a2fc0af8b0df11c"
 "src/queues/mod.rs" = "1e01157b3ac1d1daf97b9ec5fc4623d05cbbe5afb88a0a81ff3d520dcb04d301"
 "src/queues/partitioned/trusted.rs" = "5cba46228546eb5de87f1bd057b310dd44d5c8a473fabb88df52896fb1602bc1"
 "src/queues/plain_queue/std_glue.rs" = "1cd745af1c12473f302c933cfd294c238913f3520595cdeeb2885ad9699f044a"

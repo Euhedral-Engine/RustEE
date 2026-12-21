@@ -1,5 +1,8 @@
 // verus: proven
-//! Physical checkout and return accounting for the free-index stack.
+//! Lock-free, fixed-capacity dense `u32` free-index stack with double-push refusal.
+//!
+//! Thread safe: [`FreeIndexStack`] is `Send + Sync`, and [`pop`](FreeIndexStack::pop) and
+//! [`push`](FreeIndexStack::push) may be called concurrently from any thread.
 
 use std::sync::atomic::Ordering;
 
@@ -18,7 +21,10 @@ use vstd::invariant::InvariantPredicate;
 
 mod stack;
 
-pub use stack::{FreeIndexStack, FreeIndexStackCapacityError};
+#[cfg(verus_keep_ghost)]
+pub use super::trusted::free_index_construction::FreeIndexStackInitial;
+#[cfg(verus_keep_ghost)]
+use super::trusted::free_index_construction::constructor_namespaces;
 
 #[cfg(verus_keep_ghost)]
 use super::trusted::free_index_bitmap as bitmap;
@@ -30,9 +36,14 @@ use bitmap::{
     withdraw_owner, word_count, word_width,
 };
 
-use super::banked_lifo::StorageError;
+use crate::atomics::CachePadded;
+#[cfg(verus_keep_ghost)]
+use crate::atomics::verus::padding::padded_inner;
+
+use super::EMPTY_INDEX;
 #[cfg(verus_keep_ghost)]
 use super::banked_lifo::trusted::{LinkOwner, owns_write};
+use super::banked_lifo::{BankedLifo, LifoHead, StorageError};
 #[cfg(verus_keep_ghost)]
 use super::trusted::history::{advance, contiguous, last_is_unique, last_of};
 use super::trusted::{
@@ -43,6 +54,250 @@ use super::trusted::{
 verus! {
 
 broadcast use group_view_history;
+
+/// Error returned when [`FreeIndexStack::new_full`] or [`FreeIndexStack::new_empty`] receives a
+/// capacity above [`FreeIndexStack::MAX_CAPACITY`] or cannot reserve the required storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FreeIndexStackCapacityError {
+    /// The rejected capacity argument.
+    pub requested: u32,
+}
+
+/// Lock-free, fixed-capacity LIFO stack of dense `u32` indices in `0..capacity`.
+///
+/// Reserves storage at construction and performs zero heap allocations on [`pop`](Self::pop) or
+/// [`push`](Self::push). Duplicate pushes of already-free indices and out-of-bounds indices are
+/// refused with `false` without corrupting the stack.
+///
+/// Thread safe (`Send + Sync`).
+pub struct FreeIndexStack {
+    head: CachePadded<LifoHead>,
+    lifo: BankedLifo,
+    in_use: Bitmap,
+}
+
+impl FreeIndexStack {
+    /// Largest logical index count supported by the stack.
+    pub const MAX_CAPACITY: u32 = EMPTY_INDEX - 1;
+
+    pub closed spec fn slots(&self) -> u32 {
+        self.in_use.capacity
+    }
+
+    /// Returns the fixed capacity of the stack.
+    #[inline]
+    pub fn capacity(&self) -> (capacity: u32)
+        ensures capacity == self.slots(),
+    {
+        self.in_use.capacity
+    }
+
+    pub closed spec fn construction_result(
+        result: Result<Self, FreeIndexStackCapacityError>, capacity: u32, full: bool, namespace: int,
+        initial_view: ThreadView, state: (ViewSeen, Option<FreeIndexStackInitial>),
+    ) -> bool {
+        &&& state.0@.contains(initial_view)
+        &&& state.1.is_some() == result.is_ok()
+        &&& match result {
+            Ok(stack) => capacity <= Self::MAX_CAPACITY && stack.initialized(capacity, full, namespace, state.0@, state.1.unwrap()),
+            Err(error) => error.requested == capacity,
+        }
+    }
+
+    spec fn initialized(
+        &self, capacity: u32, full: bool, namespace: int, view: ThreadView, startup: FreeIndexStackInitial,
+    ) -> bool {
+        let namespaces = constructor_namespaces(namespace);
+        let directory = self.lifo.link_directory();
+        let head = padded_inner(self.head);
+        let bitmap_owners = if full { Map::empty() } else { startup.owners };
+        &&& self.in_use.capacity == capacity
+        &&& self.lifo.capacity() == capacity
+        &&& BankedLifo::storage_fits(capacity)
+        &&& self.lifo.storage_ready(startup.lifo)
+        &&& word_count(capacity as nat) * size_of::<Word>() as nat <= isize::MAX as nat
+        &&& view.contains(startup.headed)
+        &&& startup.headed.contains(startup.allocated)
+        &&& head.links() == directory
+        &&& head.started(&self.lifo, startup.headed, startup.owners,
+            namespaces.links, namespaces.head, namespaces.inline_epoch, full)
+        &&& self.in_use.wf(namespaces.bitmap, directory)
+        &&& self.in_use.initialized(namespaces.bitmap, directory, full, bitmap_owners, view)
+    }
+}
+
+} // verus!
+
+#[verus_verify]
+impl FreeIndexStack {
+    /// Creates a stack containing indices `0..capacity` in ascending order (`0` pops first).
+    ///
+    /// A `capacity` of `0` succeeds with an empty stack.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FreeIndexStackCapacityError`] if the capacity exceeds the logical limit or
+    /// the required storage cannot be reserved.
+    #[verus_spec(result =>
+        with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<ViewSeen>
+            -> publication: Tracked<(ViewSeen, Option<FreeIndexStackInitial>)>
+        ensures Self::construction_result(result, capacity, true, namespace, view@, publication@),
+    )]
+    pub fn new_full(capacity: u32) -> Result<Self, FreeIndexStackCapacityError> {
+        proof_decl! { let tracked state; }
+        let result = {
+            proof_with! { Ghost(namespace), Tracked(view) => Tracked(state) }
+            Self::new(capacity, true)
+        };
+        proof_with! { |= Tracked(state) }
+        result
+    }
+
+    /// Creates an empty stack with all indices `0..capacity` marked checked out so callers may
+    /// [`push`](Self::push) each index as it becomes free.
+    ///
+    /// A `capacity` of `0` succeeds with an empty stack.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FreeIndexStackCapacityError`] if the capacity exceeds the logical limit or
+    /// the required storage cannot be reserved.
+    #[verus_spec(result =>
+        with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<ViewSeen>
+            -> publication: Tracked<(ViewSeen, Option<FreeIndexStackInitial>)>
+        ensures Self::construction_result(result, capacity, false, namespace, view@, publication@),
+    )]
+    pub fn new_empty(capacity: u32) -> Result<Self, FreeIndexStackCapacityError> {
+        proof_decl! { let tracked state; }
+        let result = {
+            proof_with! { Ghost(namespace), Tracked(view) => Tracked(state) }
+            Self::new(capacity, false)
+        };
+        proof_with! { |= Tracked(state) }
+        result
+    }
+
+    #[verus_spec(result =>
+        with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<ViewSeen>
+            -> publication: Tracked<(ViewSeen, Option<FreeIndexStackInitial>)>
+        ensures Self::construction_result(result, capacity, full, namespace, view@, publication@),
+    )]
+    fn new(capacity: u32, full: bool) -> Result<Self, FreeIndexStackCapacityError> {
+        let rejected = FreeIndexStackCapacityError {
+            requested: capacity,
+        };
+        if capacity > Self::MAX_CAPACITY {
+            return {
+                proof_with! { |= Tracked((view, None)) }
+                Err(rejected)
+            };
+        }
+        proof_decl! { let tracked publication; }
+        let stack = {
+            proof_with! { Ghost(namespace), Tracked(view) => Tracked(publication) }
+            Self::allocate(capacity, full)
+        };
+        proof_with! { |= Tracked(publication) }
+        match stack {
+            Ok(stack) => Ok(stack),
+            Err(_) => Err(rejected),
+        }
+    }
+
+    #[verus_spec(result =>
+        with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<ViewSeen>
+            -> publication: Tracked<(ViewSeen, Option<FreeIndexStackInitial>)>
+        requires capacity <= Self::MAX_CAPACITY,
+        ensures publication@.0@.contains(view@),
+            publication@.1.is_some() == result.is_ok(),
+            result.is_ok() ==> result.unwrap().initialized(capacity, full, namespace, publication@.0@, publication@.1.unwrap()),
+    )]
+    #[allow(
+        clippy::question_mark,
+        reason = "construction failures return the proof view"
+    )]
+    fn allocate(capacity: u32, full: bool) -> Result<Self, StorageError> {
+        let len = match usize::try_from(capacity) {
+            Ok(len) => len,
+            Err(_) => {
+                return {
+                    proof_with! { |= Tracked((view, None)) }
+                    Err(StorageError)
+                };
+            }
+        };
+        let words = words_for(len);
+        if !BankedLifo::array_fits::<Word>(words) {
+            return {
+                proof_with! { |= Tracked((view, None)) }
+                Err(StorageError)
+            };
+        }
+        proof_decl! {
+            let ghost ns = constructor_namespaces(namespace);
+            let tracked built;
+        }
+        let lifo = {
+            proof_with! { Ghost(ns.records), Ghost(ns.epochs), Ghost(ns.links), Tracked(view) => Tracked(built) }
+            BankedLifo::new(capacity, full)
+        };
+        let lifo = match lifo {
+            Ok(lifo) => lifo,
+            Err(error) => {
+                return {
+                    proof_decl! { let tracked failed = (built.0, None::<FreeIndexStackInitial>); }
+                    proof_with! { |= Tracked(failed) }
+                    Err(error)
+                };
+            }
+        };
+        proof_decl! {
+            let tracked (lifo_view, startup) = built;
+            let tracked startup = startup.tracked_unwrap();
+            let ghost original = startup.owners();
+            let ghost allocated = lifo_view@;
+            let ghost directory = lifo.link_directory();
+            let tracked (owners, ready) = lifo.split_initial(
+                startup, allocated, ns.records, ns.epochs, ns.links, capacity, full,
+            );
+            let tracked headed;
+        }
+        let head = {
+            proof_with! {
+                Ghost(ns.links), Ghost(ns.head), Ghost(ns.inline_epoch), Tracked(owners),
+                Tracked(lifo_view) => Tracked(headed)
+            }
+            lifo.head(full)
+        };
+        let head = CachePadded::new(head);
+        proof_decl! {
+            let ghost head_view = headed.1@;
+            assert(bitmap::pending_owners(headed.0, headed.0, directory, 0, len as nat, full, head_view));
+            let tracked initialized;
+        }
+        let in_use = {
+            proof_with! { Ghost(ns.bitmap), Ghost(directory), Tracked(headed.0), Tracked(headed.1) => Tracked(initialized) }
+            Bitmap::allocate(capacity, len, words, full)
+        };
+        let in_use = match in_use {
+            Ok(in_use) => in_use,
+            Err(error) => {
+                return {
+                    proof_with! { |= Tracked((initialized, None)) }
+                    Err(error)
+                };
+            }
+        };
+        proof_decl! {
+            let tracked startup = FreeIndexStackInitial { lifo: ready, owners: original, allocated, headed: head_view };
+            let tracked publication = (initialized, Some(startup));
+        }
+        proof_with! { |= Tracked(publication) }
+        Ok(Self { head, lifo, in_use })
+    }
+}
+
+verus! {
 
 type WordInvariant = ObjectiveInvariant<FreeIndexBitmapKey, FreeIndexBitmapState, WordPred>;
 
@@ -247,10 +502,6 @@ pub(super) struct Bitmap {
 }
 
 impl Bitmap {
-    pub(super) fn capacity(&self) -> u32 {
-        self.capacity
-    }
-
     closed spec fn wf(&self, namespace: int, directory: LinkDirectory) -> bool {
         bitmap_wf(self.words@, self.capacity as nat, namespace, directory)
     }

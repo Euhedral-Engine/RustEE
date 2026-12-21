@@ -10,6 +10,10 @@ pub(super) mod history;
 pub(super) mod free_index_bitmap;
 
 #[cfg(verus_keep_ghost)]
+#[path = "free_index_stack/verus/construction.rs"]
+pub(super) mod free_index_construction;
+
+#[cfg(verus_keep_ghost)]
 pub(super) use super::banked_lifo::trusted::LinkDirectory as FreeIndexBitmapDirectory;
 #[cfg(verus_keep_ghost)]
 pub(super) use euhedral_weak_memory::thread_view::ViewSeen as FreeIndexBitmapView;
