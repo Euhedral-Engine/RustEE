@@ -1,5 +1,5 @@
 // expect: verified
-use euhedral_data_structures::pool::{SharedPool, SinglePool};
+use euhedral_data_structures::pool::{Pooled, SharedPool, SinglePool};
 use euhedral_data_structures::queues::{OwnsOccurrence, QueueRead};
 use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::prelude::*;
@@ -60,6 +60,28 @@ pub fn shared_returns_the_original_after_close(
     let (result, Tracked(receipt)) = retained._VERUS_VERIFIED_try_recycle(original, Tracked(view), Tracked(Some(&closed)), Tracked(None), Tracked(owned));
     assert(receipt.rejected.unwrap().occurrence() == occurrence);
     result
+}
+
+pub fn boxed_return_preserves_the_queue_offer_evidence(
+    guard: Pooled<u64>,
+    Tracked(view): Tracked<&mut ViewSeen>,
+)
+    requires guard.boxed().is_some(),
+{
+    let ghost recycler = guard.return_recycler();
+    let ghost occurrence = guard.occurrence_id().unwrap();
+    let ghost input = guard.boxed().unwrap();
+    let ghost callback = guard.reset_callback();
+    let (returned, Ghost(receipt)) = guard._VERUS_VERIFIED_recycle(Tracked(view));
+    assert(receipt.reset.input == *input);
+    assert(receipt.reset.callback == callback);
+    assert(receipt.offer_observation() matches Some(observed) ==> {
+        &&& observed.original.id == occurrence
+        &&& observed.original.value == receipt.reset_box
+        &&& observed.accounts_for(recycler.return_queue(), recycler.return_capacity(), observed.original, observed.result)
+        &&& observed.result.is_ok() == returned
+        &&& (observed.result matches Err(rejected) ==> rejected == receipt.reset_box)
+    });
 }
 
 } // verus!

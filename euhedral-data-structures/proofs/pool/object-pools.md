@@ -36,18 +36,22 @@ Cloning a recycler preserves its producer identity, queue capacity, and gate.
 
 The [boxed guard](../../src/pool/pooled.rs) keeps the occurrence selected
 by checkout or factory creation, along with the originating queue,
-capacity, gate, and reset callback. Mutable access and reset can change
-the contents while keeping that occurrence. Detaching hands the caller
+capacity, gate, and reset callback. The guard keeps its own tracked
+credential so automatic return can run after the caller's credential
+goes out of scope. Mutable access preserves the callback, recycler, and
+occurrence while the contents can change. Detaching hands the caller
 custody of the same box. The return receipt carries the reset input,
-output, and callback, plus the resulting queue transfer or disposal.
+output, and callback, along with the queue's reservation and publication
+or refusal evidence, and any resulting disposal.
 The destructor processes an occupied guard and offers the box following
-a successful reset. After a reset panic it quietly drops the modified box, and resumes
-the reset payload when the thread was outside an existing unwind.
+a successful reset. After a reset panic it quietly drops the modified box
+and resumes the reset payload when the thread was outside an existing unwind.
 During an active unwind it quietly drops that payload. Disposal receipts
 record the actual caught payload and any secondary payload relinquished
 during cleanup. The panic disposal outcome is sealed at the catch and
-contains the original payload identity and the exact secondary outcome. Automatic return contains destructor panics when a
-successfully reset box is refused. The
+contains the original payload identity and the exact secondary outcome.
+Automatic return contains destructor panics when a successfully reset box
+is refused. The
 [automatic cleanup contract](../queues/automatic-cleanup.md) covers remaining
 buffered and queued items.
 
@@ -77,7 +81,8 @@ SharedPool clear attempts the actual consumer claim. If the claim
 succeeds, the receipt names the consumer whose published prefix was
 discarded and whose claim was released. A busy consumer produces neither
 effect in that call. SinglePool clear also accounts for the occurrences in
-its local buffer. The Phase 5 proofs must connect these observations and
+its local buffer and preserves the queue, credential, and capacity for
+later checkouts. The Phase 5 proofs must connect these observations and
 token transfers to the native slots, cursors, and claims, including the
 remaining ticket rollover issue.
 
@@ -87,8 +92,9 @@ the bounded return queue. A factory, a reset callback, or a destructor
 can have its own allocation effects. The native weak-handle contracts
 carry the identity and temporary strong lifetime of the producer. Rust
 dispatches the native destructor entries. The workspace source audit
-checks their exact delegation and the pool's cleanup call sites. Those
-checks also pin the native box moves at checkout, at the raw reset
+checks their exact delegation and the pool's cleanup call sites. It also
+checks that a factory runs only on a miss and that shared checkout polls
+once. The audit pins the native box moves at checkout, at the raw reset
 callback entry, and at destructor dispatch. The proof tracks logical
 custody and the source checks preserve the native box allocation. The
 [reset boundary](../../src/pool/return_drop/native.rs) supplies the native

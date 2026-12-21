@@ -489,6 +489,20 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
             ("ReturnOwner", "impl<T> Drop for ReturnOwner<T> {", "fn drop(&mut self) { self.close(); } }"),
             ("CheckoutBuffer", "impl<T> Drop for CheckoutBuffer<T> {", "fn drop(&mut self) { self.discard(); } }"),
             ("Pooled", "impl<T> Drop for Pooled<T> {", "fn drop(&mut self) { self.return_on_drop(); } }"),
+            ("Pooled::deref", "impl<T> Deref for Pooled<T> {",
+                "type Target = T; #[inline] fn deref(&self) -> &Self::Target { self.value_ref() } }"),
+            ("Pooled::deref_mut", "impl<T> DerefMut for Pooled<T> {",
+                "#[inline] fn deref_mut(&mut self) -> &mut Self::Target { self.value_mut() } }"),
+            ("Pooled::as_ref", "impl<T> AsRef<T> for Pooled<T> {",
+                "#[inline] fn as_ref(&self) -> &T { self } }"),
+            ("Pooled::as_mut", "impl<T> AsMut<T> for Pooled<T> {",
+                "#[inline] fn as_mut(&mut self) -> &mut T { self } }"),
+            ("SinglePool::recycle", "impl<T> SinglePool<T> {",
+                "#[inline] pub fn recycle(&self, item: T) -> bool { recycle_outcome(self.try_recycle(item)) } }"),
+            ("SharedPool::recycle", "impl<T> SharedPool<T> {",
+                "#[inline] pub fn recycle(&self, item: T) -> bool { recycle_outcome(self.try_recycle(item)) } }"),
+            ("PoolRecycler::recycle", "impl<T> PoolRecycler<T> {",
+                "#[inline] pub fn recycle(&self, item: T) -> bool { recycle_outcome(self.try_recycle(item)) } }"),
             ("Pooled::new", "impl<T> Pooled<T> {",
                 "#[inline] pub fn new(value: Box<T>, recycler: PoolRecycler<Box<T>>, reset: fn(&mut T)) -> Self {
                     Self::with_reset(value, recycler, Reset(reset))
@@ -583,20 +597,64 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
                 }",
             ),
         ],
-        "recycler.rs" => &[("close", "if let Some(live) = replace(&mut self.live, None) {
-            live.queue.gate.close(); ()
-        } else { () }")],
+        "recycler.rs" => &[
+            ("close", "if let Some(live) = replace(&mut self.live, None) {
+                live.queue.gate.close(); ()
+            } else { () }"),
+            ("offer", "let queue = self.live_queue();
+                let (result, _observed, _remaining) = verus_exec_expr!(offer(
+                    &queue.producer, item, &queue.access, Tracked(shared), Tracked(owned)
+                ));
+                result"),
+            ("try_recycle", "match upgrade(&self.producer) {
+                Some(producer) => {
+                    let result = { self.try_recycle_with_producer(producer, item) };
+                    result
+                }
+                None => { Err(item) }
+            }"),
+            ("try_recycle_with_producer", "let accepted = { producer.gate.accepts_return() };
+                if accepted {
+                    let (result, _offered, _remaining) = verus_exec_expr!(offer(
+                        &producer.producer, item, &producer.access, Tracked(credential), Tracked(owned)
+                    ));
+                    result
+                } else { Err(item) }"),
+        ],
         "object.rs" => {
             let mut problems = required_effects(tokens, &[("discard", "discard_vec(&mut self.0);")], "object pool effects");
-            for (header, body) in [
-                ("#[verus_verify] impl<T> SinglePool<T> {",
-                    "let Self { mut producer, consumer: _consumer, buffer: _buffer, .. } = self; producer.close(); ()"),
-                ("#[verus_verify] impl<T> SharedPool<T> {",
-                    "let Self { mut producer, consumer: _consumer, .. } = self; producer.close(); ()"),
-            ] {
-                let owner = unique_item_body(tokens, header).unwrap_or(&[]);
-                problems.extend(required_effects(owner, &[("close", body)], header));
-            }
+            let factory = ("get_or_create",
+                "let item = { self.take() };
+                 let value = match item { Some(item) => item, None => init(), };
+                 value");
+            let single_header = "#[verus_verify] impl<T> SinglePool<T> {";
+            let single = unique_item_body(tokens, single_header).unwrap_or(&[]);
+            problems.extend(required_effects(single, &[
+                factory,
+                ("close", "let Self { mut producer, consumer: _consumer, buffer: _buffer, .. } = self; producer.close(); ()"),
+                ("take", "match vec_pop_reserved(&mut self.buffer.0) {
+                    Some(item) => { Some(item) }
+                    None => { let item = { self.refill_and_pop() }; item }
+                }"),
+                ("refill_and_pop", "let (_batch, _owned) =
+                    verus_exec_expr!(refill(&mut self.consumer, &mut self.buffer.0, self.batch, &self.access, Tracked(read),));
+                    let result = vec_pop_reserved(&mut self.buffer.0);
+                    result"),
+                ("clear", "clear_vec(&mut self.buffer.0);
+                    let _observed = verus_exec_expr!(clear_single(&mut self.consumer, &self.access, Tracked(read)));
+                    ()"),
+            ], single_header));
+            let shared_header = "#[verus_verify] impl<T> SharedPool<T> {";
+            let shared = unique_item_body(tokens, shared_header).unwrap_or(&[]);
+            problems.extend(required_effects(shared, &[
+                factory,
+                ("close", "let Self { mut producer, consumer: _consumer, .. } = self; producer.close(); ()"),
+                ("take", "let (item, _observed, _owned) =
+                    verus_exec_expr!(poll(&self.consumer, &self.access, Tracked(read))); item"),
+                ("clear", "let (cleared, _claims, _batch) =
+                    verus_exec_expr!(clear_shared_batch(&self.consumer, &self.access, Tracked(read)));
+                    cleared"),
+            ], shared_header));
             let boxed_entries = [
                 ("take_with_reset",
                  "let item = { self.take() };
@@ -628,7 +686,7 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
         "pooled.rs" => &[
             (
                 "with_occurrence",
-                "verus_exec_expr!(Self { value: Some(CheckedBox { boxed: value, owned: Tracked(owned), }), recycler, reset, })",
+                "verus_exec_expr!(Self { value: Some(CheckedBox { boxed: value, owned: Tracked(owned), }), recycler, reset, shared: Tracked(credential), })",
             ),
             (
                 "take_box",
@@ -637,6 +695,17 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
             (
                 "into_box",
                 "let checked = self.take_box(); checked.boxed",
+            ),
+            (
+                "value_ref",
+                "match &self.value {
+                    Some(value) => &value.boxed,
+                    None => panic!(\"Pooled holds a value until consumed or dropped\"),
+                }",
+            ),
+            (
+                "value_mut",
+                "&mut self.value.as_mut().expect(\"Pooled holds a value until consumed or dropped\").boxed",
             ),
             (
                 "return_on_drop",

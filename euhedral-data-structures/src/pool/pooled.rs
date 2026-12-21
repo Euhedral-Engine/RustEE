@@ -4,9 +4,9 @@ use vstd::prelude::*;
 use super::PoolRecycler;
 #[cfg(verus_keep_ghost)]
 use super::object::CheckoutReceipt;
+use super::queue_boundary::{Occurrence, OwnsOccurrence, QueueShared};
 #[cfg(verus_keep_ghost)]
-use super::queue_boundary::QueueShared;
-use super::queue_boundary::{Occurrence, OwnsOccurrence};
+use super::recycler::OfferObservation;
 use super::recycler::RecycleAttempt;
 use super::return_drop::{
     Reset, ResetCall, ReturnDisposition, catch_reset, finish_return, unwinding,
@@ -42,6 +42,8 @@ pub struct Pooled<T> {
     value: Option<CheckedBox<T>>,
     recycler: PoolRecycler<Box<T>>,
     reset: Reset<T>,
+    #[allow(dead_code, reason = "return credential is used only by proofs")]
+    shared: Tracked<QueueShared>,
 }
 
 #[verifier::reject_recursive_types(T)]
@@ -78,6 +80,13 @@ pub ghost struct BoxReturn<T> {
 }
 
 impl<T> BoxReturn<T> {
+    pub open spec fn offer_observation(self) -> Option<OfferObservation<Box<T>>> {
+        match self.resolution {
+            BoxResolution::Offered { attempt: RecycleAttempt::Offered { observed, .. }, .. } => Some(observed),
+            _ => None,
+        }
+    }
+
     pub open spec fn matches(self, input: Box<T>, occurrence: Loc, origin: &Pooled<T>, returned: bool, automatic: bool) -> bool {
         &&& self.occurrence == occurrence
         &&& self.reset.callback == origin.reset_callback()
@@ -102,9 +111,14 @@ impl<T> BoxReturn<T> {
                         &&& open_gate == origin.return_recycler().gate_location()
                         &&& observed.producer == origin.return_recycler().return_producer()
                         &&& observed.ledger == origin.return_recycler().ledger_id()
-                        &&& observed.original.id == occurrence
-                        &&& observed.original.value == self.reset_box
+                        &&& observed.accounts_for(
+                            origin.return_recycler().return_queue(),
+                            origin.return_recycler().return_capacity(),
+                            Occurrence { id: occurrence, value: self.reset_box },
+                            observed.result,
+                        )
                         &&& observed.result.is_ok() == returned
+                        &&& (observed.result matches Err(rejected) ==> rejected == self.reset_box)
                         &&& disposal.matches(observed.result, automatic)
                     }
                 }
@@ -121,6 +135,11 @@ impl<T> BoxReturn<T> {
 }
 
 impl<T> Pooled<T> {
+    #[verifier::type_invariant]
+    spec fn custody(&self) -> bool {
+        self.shared@.id() == self.recycler.queue_credential()
+    }
+
     pub closed spec fn boxed(&self) -> Option<Box<T>> {
         match self.value {
             Some(checked) => Some(checked.boxed),
@@ -202,6 +221,7 @@ impl<T> Pooled<T> {
         recycler: PoolRecycler<Box<T>>,
         reset: Reset<T>,
     ) -> Self {
+        proof_decl! { let tracked credential = shared.duplicate(); }
         verus_exec_expr!(Self {
             value: Some(CheckedBox {
                 boxed: value,
@@ -209,6 +229,7 @@ impl<T> Pooled<T> {
             }),
             recycler,
             reset,
+            shared: Tracked(credential),
         })
     }
 
@@ -239,8 +260,8 @@ impl<T> Pooled<T> {
     /// Propagates a reset panic after dropping the box. During an existing unwind,
     /// quiets the reset panic and returns false.
     #[verus_spec(returned =>
-        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(shared): Tracked<&QueueShared> -> receipt: Ghost<BoxReturn<T>>
-        requires self.boxed() is Some, shared.id() == self.return_recycler().queue_credential(),
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<BoxReturn<T>>
+        requires self.boxed() is Some,
         ensures receipt@.matches(self.boxed().unwrap(), self.occurrence_id().unwrap(), &self, returned, false),
     )]
     #[inline]
@@ -248,7 +269,7 @@ impl<T> Pooled<T> {
         let boxed = self.take_box();
         proof_decl! { let ghost outcome; }
         let returned = {
-            proof_with! { Tracked(view), Tracked(shared) => Ghost(outcome) }
+            proof_with! { Tracked(view) => Ghost(outcome) }
             self.return_box(boxed, false)
         };
         proof_with! { |= Ghost(outcome) }
@@ -256,10 +277,11 @@ impl<T> Pooled<T> {
     }
 
     #[verus_spec(_ =>
-        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(shared): Tracked<&QueueShared> -> outcome: Ghost<Option<(bool, BoxReturn<T>)>>
-        requires shared.id() == old(self).return_recycler().queue_credential(),
+        with Tracked(view): Tracked<&mut ViewSeen> -> outcome: Ghost<Option<(bool, BoxReturn<T>)>>
         ensures
             final(self).boxed().is_none(),
+            final(self).return_recycler() == old(self).return_recycler(),
+            final(self).reset_callback() == old(self).reset_callback(),
             match old(self).boxed() {
                 None => outcome@.is_none(),
                 Some(input) => outcome@ matches Some((returned, receipt))
@@ -271,10 +293,11 @@ impl<T> Pooled<T> {
         reason = "Verus returns the destructor receipt alongside unit"
     )]
     pub(super) fn return_on_drop(&mut self) {
+        proof_decl! { use_type_invariant(&*self); }
         if let Some(boxed) = self.value.take() {
             proof_decl! { let ghost receipt; }
             let _returned = {
-                proof_with! { Tracked(view), Tracked(shared) => Ghost(receipt) }
+                proof_with! { Tracked(view) => Ghost(receipt) }
                 self.return_box(boxed, true)
             };
             proof_with! { |= Ghost(Some((_returned, receipt))) }
@@ -286,8 +309,7 @@ impl<T> Pooled<T> {
     }
 
     #[verus_spec(returned =>
-        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(shared): Tracked<&QueueShared> -> receipt: Ghost<BoxReturn<T>>
-        requires shared.id() == self.return_recycler().queue_credential(),
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<BoxReturn<T>>
         ensures receipt@.matches(checked.boxed, checked.owned@.occurrence().id, self, returned, automatic),
     )]
     #[inline]
@@ -304,13 +326,25 @@ impl<T> Pooled<T> {
         }
         match result {
             Ok(()) => {
-                proof_decl! { let tracked _offer; }
+                proof_decl! {
+                    use_type_invariant(self);
+                    let tracked shared = self.shared.borrow();
+                    let tracked _offer;
+                }
                 let offer = {
                     proof_with! { Tracked(&mut *view), Tracked(None), Tracked(Some(shared)), Tracked(owned) => Tracked(_offer) }
                     self.recycler.try_recycle(boxed)
                 };
+                proof_decl! { let ghost result = offer; }
                 let (returned, _disposal) = finish_return(offer, automatic);
                 proof_decl! {
+                    assert(result.is_ok() == returned);
+                    assert(result matches Err(rejected) ==> rejected == reset_box);
+                    assert(_offer.attempt matches RecycleAttempt::Offered { observed, .. }
+                        ==> observed.accounts_for(
+                            self.recycler.return_queue(), self.recycler.return_capacity(),
+                            Occurrence { id: occurrence, value: reset_box }, result,
+                        ));
                     let tracked rejected = _offer.rejected;
                     let ghost disposed_occurrence;
                     if rejected.is_some() {
@@ -360,6 +394,7 @@ impl<T> Pooled<T> {
             final(self).reset_callback() == old(self).reset_callback(),
     )]
     fn take_box(&mut self) -> CheckedBox<T> {
+        proof_decl! { use_type_invariant(&*self); }
         self.value
             .take()
             .expect("Pooled holds a value until consumed or dropped")
@@ -385,9 +420,12 @@ impl<T> Pooled<T> {
             *value == *old(self).boxed().unwrap(),
             *final(value) == *final(self).boxed().unwrap(),
             final(self).occurrence_id() == old(self).occurrence_id(),
+            final(self).return_recycler() == old(self).return_recycler(),
+            final(self).reset_callback() == old(self).reset_callback(),
     )]
     #[inline]
     pub(super) fn value_mut(&mut self) -> &mut T {
+        proof_decl! { use_type_invariant(&*self); }
         &mut self
             .value
             .as_mut()

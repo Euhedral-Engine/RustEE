@@ -591,8 +591,14 @@ impl<T> SinglePool<T> {
             observed@.1.ledger == old(self).ledger_id(),
             observed@.1.observes(old(self).queue_id(), old(self).queue_bound(), observed@.1.steps.len() + 1),
             final(self).buffer().len() == 0,
+            final(self).buffered_occurrences().len() == 0,
             final(self).gate_id() == old(self).gate_id(),
+            final(self).queue_id() == old(self).queue_id(),
             final(self).queue_bound() == old(self).queue_bound(),
+            final(self).ledger_id() == old(self).ledger_id(),
+            final(self).queue_credential() == old(self).queue_credential(),
+            final(self).namespace() == old(self).namespace(),
+            final(self).batch_bound() == old(self).batch_bound(),
     )]
     #[allow(
         clippy::unused_unit,
@@ -782,7 +788,6 @@ impl<T> SharedPool<T> {
         ensures
             observed@.checkout.on_ledger(self.ledger_id()),
             read is Fresh ==> observed@.hit.is_none(),
-
             observed@.matches(self.queue_id(), self.queue_bound(), self.gate_id(), result),
             observed@.checkout.shared(self.queue_id(), self.queue_bound()),
             observed@.hit.is_none() ==> call_ensures(init, (), result),
