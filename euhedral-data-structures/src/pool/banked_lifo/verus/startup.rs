@@ -3,14 +3,11 @@
 
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
-use vstd::tokens::MapToken;
 
 use super::super::BankedLifo;
 use super::super::link::initial_links;
 use super::super::trusted::epoch_charges::epoch_charges;
-use super::super::trusted::{
-    ActorPhase, IdStart, LinkOwner, RawActorRight, SlotActor, SlotActorCatalog,
-};
+use super::super::trusted::{ActorPhase, IdStart, LinkOwner, SlotActorCatalog, SlotActorPermits};
 use super::super::{epoch, record};
 use super::epoch_refs::{EpochIdentity, EpochLease, EpochStartPublication};
 use super::id_model::IdLease;
@@ -28,11 +25,6 @@ pub(in crate::pool) open spec fn backing_namespace(
     let epoch_max = if epochs.0 > epochs.1 { epochs.0 } else { epochs.1 };
     if records.1 > epoch_max { records.1 + 1 } else { epoch_max + 1 }
 }
-
-pub(in crate::pool) type SlotActorPermits = (
-    MapToken<nat, ActorPhase, SlotActor>,
-    MapToken<nat, Option<(InstanceId, nat)>, RawActorRight>,
-);
 
 pub(in crate::pool) tracked struct BankedInitial {
     pub(in crate::pool::banked_lifo) tracked actors: SlotActorPermits,

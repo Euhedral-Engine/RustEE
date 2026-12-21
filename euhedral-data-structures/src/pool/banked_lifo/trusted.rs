@@ -321,3 +321,13 @@ pub(super) mod slot_actors;
 pub(in crate::pool) use slot_actors::{ActorPhase, RawActorRight, SlotActor, SlotActorCatalog};
 #[cfg(not(verus_keep_ghost))]
 pub(super) type SlotActorCatalog = ();
+
+#[cfg(verus_keep_ghost)]
+pub(in crate::pool) type SlotActorPermits = (
+    vstd::tokens::MapToken<vstd::prelude::nat, ActorPhase, SlotActor>,
+    vstd::tokens::MapToken<
+        vstd::prelude::nat,
+        Option<(vstd::tokens::InstanceId, vstd::prelude::nat)>,
+        RawActorRight,
+    >,
+);
