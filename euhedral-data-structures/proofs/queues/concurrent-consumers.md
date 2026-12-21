@@ -29,20 +29,25 @@ when the sole consumer's view covers that write. A cursor ties the write to
 the physical head and tracks the completed slot count across signed
 ticket wrap. Peek leaves that count at zero. Poll advances after one
 successful take. Drain counts each taken slot within the requested limit
-and stops on an unavailable slot or a false keep callback. Transfer
-advances tentatively before calling the sink. Normal acceptance counts
-that slot. Normal refusal restores the slot and rolls the cursor back
-without counting it.
+and stops at an unavailable slot or before the first item for which
+`stop` returns true. Transfer advances tentatively before calling the
+sink and counts the slot on normal acceptance. The cursor proof checks
+that a rollback of the tentative advance restores the ticket and preserves
+the completed count.
 
 The checked head Release requires a current cursor with no tentative
-advance. At a chunk boundary, the Release publishes the successor's
-logical start before the successor marker is released. The cursor then
-carries the boundary write stamp forward to the next head publication.
+advance. At a chunk boundary, both producer modes publish the successor's
+logical start with a head Release, then read the successor's entry marker
+with Relaxed ordering. An awaiting single-producer successor then gets a
+marker Release. A pre-entered multi-producer successor gets only the
+Relaxed marker read. The cursor carries the boundary write stamp forward
+to the next head publication.
 
-The [queue core](../../src/queues/core.rs) supplies the sole consumer's
-head right and view, the successor link and marker custody, and the
-successful slot reads, takes, and restorations. The caller carries the
-latest write into a subsequent consumer's view via the role handoff.
-The checked head steps cover normal progress. Slot availability, callback
-and sink outcomes, slot and chunk lifetime, and implicit Drop during
-unwind remain caller obligations.
+The [queue core](../../src/queues/core.rs) supplies the requested limit,
+slot availability, successful slot reads and takes, and callback and sink
+outcomes. After a normal refusal, Core restores the returned item to its
+slot, rolls back the cursor, and exits the loop. The caller supplies the
+sole consumer's head right and view, holds the successor link and marker,
+and carries the latest write into a subsequent consumer's view via the
+role handoff. The checked head steps cover normal progress. Slot and
+chunk lifetime and implicit Drop during unwind remain caller obligations.
