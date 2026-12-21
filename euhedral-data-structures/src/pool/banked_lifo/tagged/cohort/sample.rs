@@ -2,22 +2,22 @@
 //! Physical cohort observations and live record revalidation.
 
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::backings::{BackingInvariant, BackingPred};
+use super::super::super::trusted::backings::{BackingInvariant, BackingPred};
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::create_open_invariant_credit;
+use super::super::super::trusted::create_open_invariant_credit;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::root_records::{
+use super::super::super::trusted::root_records::{
     CohortSample, RootDependency, debt_on_head, exact_debt, registered_publication,
 };
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::tags::CohortReady;
+use super::super::super::trusted::tags::CohortReady;
 #[cfg(verus_keep_ghost)]
-use super::super::word::UNINITIALIZED;
-use super::TaggedHead;
+use super::super::super::word::UNINITIALIZED;
+use super::super::TaggedHead;
 #[cfg(verus_keep_ghost)]
-use super::cohort_state::{advance_cohort, cohort_valid};
+use super::super::{CohortHeld, cohort_encoding};
 #[cfg(verus_keep_ghost)]
-use super::{CohortHeld, cohort_encoding};
+use super::verus::{advance_cohort, cohort_valid};
 #[cfg(verus_keep_ghost)]
 use crate::pool::trusted::history::last_of;
 use core::sync::atomic::Ordering;

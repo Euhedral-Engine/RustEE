@@ -34,16 +34,11 @@ use vstd::invariant::InvariantPredicate;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
-mod cohort_sample;
-mod cohort_start;
-#[cfg(verus_keep_ghost)]
-mod cohort_state;
-mod cohort_update;
-mod cursor_adopt;
+mod cohort;
 mod selector;
 
 #[cfg(verus_keep_ghost)]
-use cohort_state::{cohort_record_history, cohort_valid, observed_message};
+use cohort::verus::{cohort_record_history, cohort_valid, observed_message};
 
 verus! {
 

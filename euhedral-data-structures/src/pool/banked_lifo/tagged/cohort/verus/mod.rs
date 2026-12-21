@@ -2,18 +2,18 @@
 //! Cohort root history and linked-chain invariants.
 
 #[cfg(verus_keep_ghost)]
-use super::super::encoding::FIRST_EPOCH;
+use super::super::super::encoding::FIRST_EPOCH;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::active_chain::{RootChain, root_epoch};
+use super::super::super::trusted::active_chain::{RootChain, root_epoch};
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::root_records::{
+use super::super::super::trusted::root_records::{
     CohortRecords, registered_epoch, registered_publication,
 };
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::{CohortRoots, EpochRegistration};
+use super::super::super::trusted::{CohortRoots, EpochRegistration};
 #[cfg(verus_keep_ghost)]
-use super::super::word::{END, UNINITIALIZED};
-use super::{CohortHeld, CohortState, Key, cohort_encoding};
+use super::super::super::word::{END, UNINITIALIZED};
+use super::super::{CohortHeld, CohortState, Key, cohort_encoding};
 #[cfg(verus_keep_ghost)]
 use crate::pool::trusted::history::{advance, contiguous, last_is_unique, last_of};
 use euhedral_weak_memory::atomic_weak::*;
@@ -26,7 +26,7 @@ verus! {
 
 broadcast use group_view_history;
 
-pub(super) open spec fn observed_message(
+pub(in crate::pool::banked_lifo::tagged) open spec fn observed_message(
     records: CohortRecords, point: AtomicPointsTo<u64>, at: nat,
 ) -> bool {
     &&& records.messages.dom().contains(at)
@@ -35,13 +35,13 @@ pub(super) open spec fn observed_message(
     &&& records.messages[at].describes_debt(point.loc())
 }
 
-pub(super) open spec fn cohort_record_history(point: AtomicPointsTo<u64>, records: CohortRecords, last: nat) -> bool {
+pub(in crate::pool::banked_lifo::tagged) open spec fn cohort_record_history(point: AtomicPointsTo<u64>, records: CohortRecords, last: nat) -> bool {
     &&& records.messages.dom() == point.hist().dom()
     &&& forall|at: nat| #[trigger] point.hist().contains_timestamp(at) ==> observed_message(records, point, at)
     &&& records.messages[last] == records.snapshot(point.hist().value(last), point.hist().thread_view(last))
 }
 
-pub(super) proof fn append_cohort_record(
+pub(in crate::pool::banked_lifo::tagged) proof fn append_cohort_record(
     before: AtomicPointsTo<u64>, after: AtomicPointsTo<u64>, previous: CohortRecords,
     current: CohortRecords, last: nat, next: u64, step: UpdateData,
 )
@@ -61,7 +61,7 @@ pub(super) proof fn append_cohort_record(
     }
 }
 
-pub(super) open spec fn chain_at_word(
+pub(in crate::pool::banked_lifo::tagged) open spec fn chain_at_word(
     key: Key, chain: RootChain, records: CohortRecords, word: u64, view: ThreadView,
 ) -> bool {
     let encoding = cohort_encoding(key.2);
@@ -73,7 +73,7 @@ pub(super) open spec fn chain_at_word(
     }
 }
 
-pub(super) open spec fn chain_at_pair(
+pub(in crate::pool::banked_lifo::tagged) open spec fn chain_at_pair(
     key: Key, chain: RootChain, records: CohortRecords, pair: (u32, usize), view: ThreadView,
 ) -> bool {
     let encoding = cohort_encoding(key.2);
@@ -109,7 +109,7 @@ pub(super) open spec fn chain_at_pair(
     }
 }
 
-pub(super) proof fn recover_chain(
+pub(in crate::pool::banked_lifo::tagged) proof fn recover_chain(
     key: Key, chain: RootChain, records: CohortRecords, word: u64, pair: (u32, usize), view: ThreadView,
 )
     requires
@@ -179,7 +179,7 @@ proof fn forward_chain(
     }
 }
 
-pub(super) open spec fn cohort_valid(key: Key, state: CohortState) -> bool {
+pub(in crate::pool::banked_lifo::tagged) open spec fn cohort_valid(key: Key, state: CohortState) -> bool {
     let (point, ((stored, started), records)) = state;
     let held = stored.value().unwrap();
     let last = last_of(point, key.8);
@@ -221,7 +221,7 @@ pub(super) open spec fn cohort_valid(key: Key, state: CohortState) -> bool {
     }
 }
 
-pub(super) proof fn advance_cohort(
+pub(in crate::pool::banked_lifo::tagged) proof fn advance_cohort(
     tracked roots: &CohortRoots::Instance, key: Key, before: AtomicPointsTo<u64>,
     after: &AtomicPointsTo<u64>, tracked held: &mut CohortHeld,
     preceding: CohortHeld, current: u64, next: u64, step: UpdateData,

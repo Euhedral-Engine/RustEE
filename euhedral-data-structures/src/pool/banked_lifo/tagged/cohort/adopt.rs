@@ -1,29 +1,29 @@
 // verus: proven
 //! Transfer of a closed cohort root to the epoch cursor.
 
-use super::super::epoch::Epoch;
+use super::super::super::epoch::Epoch;
 #[cfg(verus_keep_ghost)]
-use super::super::epoch::FieldsPred;
+use super::super::super::epoch::FieldsPred;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::active_chain::RootChain;
+use super::super::super::trusted::active_chain::RootChain;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::epoch_word::{
+use super::super::super::trusted::epoch_word::{
     EpochAccess, EpochBinding, EpochRegion, advance_epoch_word, epoch_last,
 };
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::root_records::{CohortRecords, RootClosure};
+use super::super::super::trusted::root_records::{CohortRecords, RootClosure};
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::{CohortRoots, RootChainStorage};
+use super::super::super::trusted::{CohortRoots, RootChainStorage};
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::{EpochFieldKey, EpochFields, EpochReset};
-use super::super::word::INIT;
+use super::super::super::trusted::{EpochFieldKey, EpochFields, EpochReset};
+use super::super::super::word::INIT;
 #[cfg(verus_keep_ghost)]
-use super::super::word::{UNINITIALIZED, cursor};
-use super::TaggedHead;
+use super::super::super::word::{UNINITIALIZED, cursor};
+use super::super::TaggedHead;
 #[cfg(verus_keep_ghost)]
-use super::cohort_state::{chain_at_pair, chain_at_word, cohort_record_history, cohort_valid};
+use super::super::{CohortHeld, Key, cohort_encoding};
 #[cfg(verus_keep_ghost)]
-use super::{CohortHeld, Key, cohort_encoding};
+use super::verus::{chain_at_pair, chain_at_word, cohort_record_history, cohort_valid};
 #[cfg(verus_keep_ghost)]
 use crate::pool::trusted::history::last_of;
 use core::sync::atomic::Ordering;

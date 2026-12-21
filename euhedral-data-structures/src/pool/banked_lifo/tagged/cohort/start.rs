@@ -1,27 +1,29 @@
 // verus: proven
 //! Physical handoff of a frozen selector chain to cohort mode.
 
-use super::super::encoding::{Encoding, FIRST_EPOCH};
-use super::super::link::NextLink;
+use super::super::super::encoding::{Encoding, FIRST_EPOCH};
+use super::super::super::link::NextLink;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::chain::{OwnedChain, top};
+use super::super::super::trusted::chain::{OwnedChain, top};
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::link_model::{ChainWalk, describes_links};
+use super::super::super::trusted::link_model::{ChainWalk, describes_links};
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::tags::{self, CohortOrigin, CohortReady, Generations, MarkObservation};
+use super::super::super::trusted::tags::{
+    self, CohortOrigin, CohortReady, Generations, MarkObservation,
+};
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::{ChainStorage, StampLog};
+use super::super::super::trusted::{ChainStorage, StampLog};
 #[cfg(verus_keep_ghost)]
-use super::super::word::COHORT;
-use super::super::word::{END, UNINITIALIZED, low_index};
-use super::TaggedHead;
+use super::super::super::word::COHORT;
+use super::super::super::word::{END, UNINITIALIZED, low_index};
+use super::super::TaggedHead;
 #[cfg(verus_keep_ghost)]
-use super::cohort_state::{
+use super::super::{cohort_encoding, generations, tag};
+#[cfg(verus_keep_ghost)]
+use super::verus::{
     advance_cohort, append_cohort_record, chain_at_pair, chain_at_word, cohort_record_history,
     cohort_valid,
 };
-#[cfg(verus_keep_ghost)]
-use super::{cohort_encoding, generations, tag};
 #[cfg(verus_keep_ghost)]
 use crate::pool::trusted::history::{advance, last_is_unique, last_of};
 use core::sync::atomic::Ordering;

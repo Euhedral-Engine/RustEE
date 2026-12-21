@@ -2,45 +2,45 @@
 //! Physical cohort root replacement and ownership transfer.
 
 #[cfg(verus_keep_ghost)]
-use super::super::references::ReferenceCount;
+use super::super::super::references::ReferenceCount;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::DebtInvariant;
+use super::super::super::trusted::DebtInvariant;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::active_chain::{
+use super::super::super::trusted::active_chain::{
     RootChain, RootEdit, RootEffect, member_support, pristine, root_epoch,
 };
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::backings::{
+use super::super::super::trusted::backings::{
     BackingInvariant, BackingPred, BackingState, MemberHandle, MemberId, MemberKey, MemberMode,
     RootHold, released_for,
 };
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::chain::{ChainEdit, owns_write};
+use super::super::super::trusted::chain::{ChainEdit, owns_write};
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::create_open_invariant_credit;
+use super::super::super::trusted::create_open_invariant_credit;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::debt_calls::{DebtCommitted, DebtInstall};
+use super::super::super::trusted::debt_calls::{DebtCommitted, DebtInstall};
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::refs_model::ReferenceUnits;
+use super::super::super::trusted::refs_model::ReferenceUnits;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::refs_model::carries_raw;
+use super::super::super::trusted::refs_model::carries_raw;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::root_records::{
+use super::super::super::trusted::root_records::{
     CohortAction, CohortCas, CohortMessage, CohortRecords, RootClosure, RootDependency,
     RootProposal, candidate_key, commit_predecessor, debt_on_head, exact_debt, registered_epoch,
     registered_publication,
 };
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::{CohortRoots, EpochRegistration};
+use super::super::super::trusted::{CohortRoots, EpochRegistration};
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::{RawActorRight, SlotActorCatalog};
+use super::super::super::trusted::{RawActorRight, SlotActorCatalog};
 #[cfg(verus_keep_ghost)]
-use super::super::word::{END, UNINITIALIZED};
-use super::TaggedHead;
+use super::super::super::word::{END, UNINITIALIZED};
+use super::super::TaggedHead;
 #[cfg(verus_keep_ghost)]
-use super::cohort_state::{advance_cohort, chain_at_pair, recover_chain};
+use super::super::{Key, cohort_encoding};
 #[cfg(verus_keep_ghost)]
-use super::{Key, cohort_encoding};
+use super::verus::{advance_cohort, chain_at_pair, recover_chain};
 #[cfg(verus_keep_ghost)]
 use crate::pool::trusted::history::{advance, last_of};
 use core::sync::atomic::Ordering;

@@ -368,7 +368,7 @@ of that mark and the acquired publication view to the cohort boundary.
 The bounded link walk records the actual relaxed read at each visited
 index. A caller with ownership of the frozen chain and its publication
 view can prove the walk returns that chain's exact order and length.
-The [first cohort CAS](../../src/pool/banked_lifo/tagged/cohort_start.rs) checks that
+The [first cohort CAS](../../src/pool/banked_lifo/tagged/cohort/start.rs) checks that
 walk against the still-owned frozen chain and moves its exact authorities
 to shared cohort custody. An invalid speculative walk confirms the root
 with an AcqRel RMW. The ownership proof rules out a miss while the root
