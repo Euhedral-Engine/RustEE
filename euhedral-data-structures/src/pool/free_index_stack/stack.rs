@@ -42,7 +42,7 @@ impl FreeIndexStack {
     #[inline]
     pub fn pop(&self) -> Option<u32> {
         let idx = self.lifo.pop(&self.head)?;
-        self.in_use.check_out(idx);
+        self.check_out(idx);
         Some(idx)
     }
 
@@ -52,7 +52,7 @@ impl FreeIndexStack {
     /// `false` without mutating the stack if `idx >= capacity` or `idx` is already free.
     #[inline]
     pub fn push(&self, idx: u32) -> bool {
-        if !self.in_use.try_return(idx) {
+        if !self.try_return(idx) {
             return false;
         }
         self.lifo.push(&self.head, idx);

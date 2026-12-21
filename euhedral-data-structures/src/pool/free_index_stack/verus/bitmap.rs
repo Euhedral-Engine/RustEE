@@ -186,6 +186,8 @@ pub(in crate::pool) proof fn install_owner(
         owns_write(directory, index(word, bit), owner, store),
     ensures
         !set_bit(before, bit),
+        final(owners).value().dom().contains(bit),
+        final(owners).value()[bit] == owner,
         final(owners).instance_id() == storage.id(),
         matches_word(final(owners).value(), directory, word, width, before | (1u64 << bit), store),
 {
@@ -226,7 +228,12 @@ pub(in crate::pool) proof fn withdraw_owner(
         store.contains(message), acquired.contains(message),
     ensures
         owner.is_some() == set_bit(before, bit),
-        owner.is_some() ==> owns_write(directory, index(word, bit), owner.unwrap(), acquired),
+        owner.is_some() ==> {
+            &&& old(owners).value().dom().contains(bit)
+            &&& owner.unwrap() == old(owners).value()[bit]
+            &&& owns_write(directory, index(word, bit), owner.unwrap(), message)
+            &&& owns_write(directory, index(word, bit), owner.unwrap(), acquired)
+        },
         final(owners).instance_id() == storage.id(),
         matches_word(final(owners).value(), directory, word, width, before & !(1u64 << bit), store),
 {

@@ -84,6 +84,51 @@ impl FreeIndexStack {
         self.in_use.capacity
     }
 
+    /// The head and bitmap refer to the same allocated links and invariant namespaces.
+    pub closed spec fn wf(&self, namespace: int) -> bool {
+        let namespaces = constructor_namespaces(namespace);
+        let head = padded_inner(self.head);
+        &&& self.slots() <= Self::MAX_CAPACITY
+        &&& self.lifo.capacity() == self.slots()
+        &&& head.uses(&self.lifo, namespaces.links)
+        &&& head.links() == self.link_directory()
+        &&& self.in_use.wf(namespaces.bitmap, self.link_directory())
+    }
+
+    pub(super) closed spec fn link_directory(&self) -> LinkDirectory {
+        self.lifo.link_directory()
+    }
+
+    pub(super) closed spec fn bitmap_word_location(&self, idx: u32) -> CellId {
+        self.in_use.word_location(idx)
+    }
+
+    pub(super) open spec fn witnessed_checkout(
+        &self, idx: u32, entered: ThreadView, returned: ThreadView, mutation: WordMutation,
+    ) -> bool {
+        let bit = idx & 63;
+        &&& idx < self.slots()
+        &&& !set_bit(mutation.observed, bit)
+        &&& mutation.checks(self.bitmap_word_location(idx), entered, returned,
+            mutation.observed | (1u64 << bit), Ordering::Release)
+    }
+
+    pub(super) open spec fn witnessed_return(
+        &self, idx: u32, accepted: bool, entered: ThreadView, returned: ThreadView, event: Option<WordMutation>,
+    ) -> bool {
+        if idx >= self.slots() {
+            !accepted && event.is_none() && returned == entered
+        } else {
+            let mutation = event.unwrap();
+            let bit = idx & 63;
+            &&& event.is_some()
+            &&& accepted == set_bit(mutation.observed, bit)
+            &&& mutation.checks(self.bitmap_word_location(idx), entered, returned,
+                mutation.observed & !(1u64 << bit), Ordering::AcqRel)
+            &&& !accepted ==> mutation.observed & !(1u64 << bit) == mutation.observed
+        }
+    }
+
     /// Returns the fixed capacity of the stack.
     #[inline]
     pub fn capacity(&self) -> (capacity: u32)
@@ -120,16 +165,14 @@ impl FreeIndexStack {
         let head = padded_inner(self.head);
         let bitmap_owners = if full { Map::empty() } else { startup.owners };
         &&& self.in_use.capacity == capacity
-        &&& self.lifo.capacity() == capacity
+        &&& self.wf(namespace)
         &&& BankedLifo::storage_fits(capacity)
         &&& self.lifo.storage_ready(startup.lifo)
         &&& word_count(capacity as nat) * size_of::<Word>() as nat <= isize::MAX as nat
         &&& view.contains(startup.headed)
         &&& startup.headed.contains(startup.allocated)
-        &&& head.links() == directory
         &&& head.started(&self.lifo, startup.headed, startup.owners,
             namespaces.links, namespaces.head, namespaces.inline_epoch, full)
-        &&& self.in_use.wf(namespaces.bitmap, directory)
         &&& self.in_use.initialized(namespaces.bitmap, directory, full, bitmap_owners, view)
     }
 }
@@ -151,7 +194,7 @@ impl FreeIndexStack {
             -> publication: Tracked<(ViewSeen, Option<FreeIndexStackInitial>, Ghost<bool>)>
         ensures
             Self::construction_result(result, capacity, true, namespace, view@, publication@),
-            result.is_ok() ==> result.unwrap().slots() == capacity,
+            result.is_ok() ==> result.unwrap().slots() == capacity && result.unwrap().wf(namespace),
             result.is_err() ==> result.unwrap_err().requested == capacity,
             capacity > Self::MAX_CAPACITY ==> result.is_err() && !publication@.2@,
             capacity == 0 ==> publication@.2@,
@@ -181,7 +224,7 @@ impl FreeIndexStack {
             -> publication: Tracked<(ViewSeen, Option<FreeIndexStackInitial>, Ghost<bool>)>
         ensures
             Self::construction_result(result, capacity, false, namespace, view@, publication@),
-            result.is_ok() ==> result.unwrap().slots() == capacity,
+            result.is_ok() ==> result.unwrap().slots() == capacity && result.unwrap().wf(namespace),
             result.is_err() ==> result.unwrap_err().requested == capacity,
             capacity > Self::MAX_CAPACITY ==> result.is_err() && !publication@.2@,
             capacity == 0 ==> publication@.2@,
@@ -429,6 +472,7 @@ impl Word {
         ensures
             final(view)@.contains(old(view)@),
             !set_bit(mutation@.observed, bit),
+            owns_write(self.directory(), index(self.word(), bit), owner, mutation@.event.store_message_view),
             mutation@.checks(self.loc(), old(view)@, final(view)@,
                 mutation@.observed | (1u64 << bit), Ordering::Release),
         opens_invariants [self.namespace()]
@@ -473,7 +517,10 @@ impl Word {
             final(view)@.contains(old(view)@),
             returned_bit == set_bit(evidence@.1@.observed, bit),
             returned_bit == evidence@.0.is_some(),
-            returned_bit ==> owns_write(self.directory(), index(self.word(), bit), evidence@.0.unwrap(), final(view)@),
+            returned_bit ==> {
+                &&& owns_write(self.directory(), index(self.word(), bit), evidence@.0.unwrap(), final(view)@)
+                &&& owns_write(self.directory(), index(self.word(), bit), evidence@.0.unwrap(), evidence@.1@.event.load_message_view)
+            },
             evidence@.1@.checks(self.loc(), old(view)@, final(view)@,
                 evidence@.1@.observed & !(1u64 << bit), Ordering::AcqRel),
             !returned_bit ==> evidence@.1@.observed & !(1u64 << bit) == evidence@.1@.observed,
@@ -665,18 +712,19 @@ impl Bitmap {
             capacity,
         })
     }
+}
 
+#[verus_verify]
+impl FreeIndexStack {
     #[inline]
     #[verus_spec(
-        with Ghost(namespace): Ghost<int>, Ghost(directory): Ghost<LinkDirectory>,
-            Tracked(view): Tracked<&mut ViewSeen>, Tracked(owner): Tracked<LinkOwner>
+        with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<&mut ViewSeen>, Tracked(owner): Tracked<LinkOwner>
             -> mutation: Ghost<WordMutation>
-        requires self.wf(namespace, directory), idx < self.capacity,
-            owns_write(directory, idx as nat, owner, old(view)@),
+        requires self.wf(namespace), idx < self.slots(),
+            owns_write(self.link_directory(), idx as nat, owner, old(view)@),
         ensures final(view)@.contains(old(view)@),
-            !set_bit(mutation@.observed, idx & 63),
-            mutation@.checks(self.word_location(idx), old(view)@, final(view)@,
-                mutation@.observed | (1u64 << (idx & 63)), Ordering::Release),
+            self.witnessed_checkout(idx, old(view)@, final(view)@, mutation@),
+            owns_write(self.link_directory(), idx as nat, owner, mutation@.event.store_message_view),
         no_unwind
     )]
     #[allow(
@@ -687,38 +735,33 @@ impl Bitmap {
         let word = (idx as usize) >> 6;
         let bit = idx & 63;
         proof! {
-            bitmap::word_for_index(self.capacity as nat, idx, word, bit);
-            assert(self.words@[word as int].word() == word);
+            bitmap::word_for_index(self.in_use.capacity as nat, idx, word, bit);
+            assert(self.in_use.words@[word as int].word() == word);
         }
         proof_decl! { let ghost mutation; }
         proof_with! { Tracked(view), Tracked(owner) => Ghost(mutation) }
-        self.words[word].checkout(bit);
+        self.in_use.words[word].checkout(bit);
         proof_with! { |= Ghost(mutation) }
         ()
     }
 
     #[inline]
     #[verus_spec(returned_bit =>
-        with Ghost(namespace): Ghost<int>, Ghost(directory): Ghost<LinkDirectory>,
-            Tracked(view): Tracked<&mut ViewSeen> -> evidence: Tracked<(Option<LinkOwner>, Ghost<Option<WordMutation>>)>
-        requires self.wf(namespace, directory),
+        with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<&mut ViewSeen>
+            -> evidence: Tracked<(Option<LinkOwner>, Ghost<Option<WordMutation>>)>
+        requires self.wf(namespace),
         ensures final(view)@.contains(old(view)@),
             evidence@.0.is_some() == returned_bit,
-            returned_bit ==> owns_write(directory, idx as nat, evidence@.0.unwrap(), final(view)@),
-            evidence@.1@.is_some() == (idx < self.capacity),
-            idx >= self.capacity ==> !returned_bit && final(view)@ == old(view)@,
-            idx < self.capacity ==> {
-                let mutation = evidence@.1@.unwrap();
-                let bit = idx & 63;
-                &&& returned_bit == set_bit(mutation.observed, bit)
-                &&& mutation.checks(self.word_location(idx), old(view)@, final(view)@,
-                    mutation.observed & !(1u64 << bit), Ordering::AcqRel)
-                &&& !returned_bit ==> mutation.observed & !(1u64 << bit) == mutation.observed
+            returned_bit ==> {
+                &&& owns_write(self.link_directory(), idx as nat, evidence@.0.unwrap(), final(view)@)
+                &&& owns_write(self.link_directory(), idx as nat, evidence@.0.unwrap(),
+                    evidence@.1@.unwrap().event.load_message_view)
             },
+            self.witnessed_return(idx, returned_bit, old(view)@, final(view)@, evidence@.1@),
         no_unwind
     )]
     fn try_return(&self, idx: u32) -> bool {
-        if idx >= self.capacity {
+        if idx >= self.in_use.capacity {
             return {
                 proof_with! { |= Tracked((None, Ghost(None))) }
                 false
@@ -727,13 +770,13 @@ impl Bitmap {
         let word = (idx as usize) >> 6;
         let bit = idx & 63;
         proof! {
-            bitmap::word_for_index(self.capacity as nat, idx, word, bit);
-            assert(self.words@[word as int].word() == word);
+            bitmap::word_for_index(self.in_use.capacity as nat, idx, word, bit);
+            assert(self.in_use.words@[word as int].word() == word);
         }
         proof_decl! { let tracked evidence; }
         let returned_bit = {
             proof_with! { Tracked(view) => Tracked(evidence) }
-            self.words[word].try_return(bit)
+            self.in_use.words[word].try_return(bit)
         };
         proof_decl! { let tracked result; }
         proof! { result = (evidence.0, Ghost(Some(evidence.1@))); }
