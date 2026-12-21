@@ -119,6 +119,46 @@ impl FieldsPred {
 
     pub(super) open spec fn active(fields: Fields) -> Option<EpochSegments> { fields.1.1.1.0.value().active }
 
+    pub(super) open spec fn retirable(fields: Fields) -> bool {
+        let active = Self::active(fields);
+        active.is_some() ==> {
+            let pending = active.unwrap().pending;
+            pending.pending() == 0 && pending.suffix().is_none()
+        }
+    }
+
+    pub(super) proof fn project_retirement(key: FieldKey, fields: Fields)
+        requires Self::inv(key, fields),
+        ensures
+            Self::active(fields).is_none() ==> Self::retirable(fields),
+            Self::active(fields).is_some() ==> {
+                let state = Self::active(fields).unwrap();
+                let pending = state.pending;
+                let reset = Self::writer(fields);
+                &&& pending.wf()
+                &&& pending.epoch() == (EpochIdentity { key: key.3, birth: reset.birth })
+                &&& reset.pending == Some(pending.instance())
+                &&& reset.domain == Some(pending.domain())
+                &&& state.published == reset.cursor.last + 1
+                &&& EpochSegments::accounts_for(state.binding, state.links, pending)
+                &&& Self::retirable(fields) ==> {
+                    &&& state.empty_for_retirement()
+                    &&& state.drained()
+                    &&& state.links.owns_no_links()
+                }
+            },
+    {
+        if Self::active(fields).is_some() {
+            let state = Self::active(fields).unwrap();
+            let reset = Self::writer(fields);
+            let (cursor, suffix) = fields.0;
+            state.facts(cursor, suffix, reset);
+            if Self::retirable(fields) {
+                state.prove_drained(cursor, suffix, reset);
+            }
+        }
+    }
+
     pub(super) proof fn present(key: FieldKey, tracked fields: &Fields, tracked at: &epoch_presence::published)
         requires
             Self::inv(key, *fields), at.instance_id() == key.4,
@@ -973,6 +1013,7 @@ impl Epoch {
         proof_decl! { let ghost incoming = vs@; let ghost reset; }
         verus_exec_expr! {{
             open_atomic_invariant!(self.fields.borrow().inner() => state => {
+                let ghost departing = state;
                 let tracked ((mut cursor, other), (mut authority, (events, (mut live, _)))) = state;
                 let ghost entered = vs@;
                 let ghost before = cursor;
@@ -988,7 +1029,12 @@ impl Epoch {
                     previous.forward(entered, vs@);
                     authority.update(writer, reset);
                     assert(writer@.cursor.point.hist().value(writer@.cursor.last) == INIT as u64);
-                    events.reset(next.first, &mut live);
+                    if FieldsPred::retirable(departing) && live.value().active.is_some() {
+                        FieldsPred::project_retirement(self.fields@.constant(), departing);
+                        let tracked _empty = events.retire_empty(next.first, live.value().active.unwrap(), &mut live);
+                    } else {
+                        events.reset(next.first, &mut live);
+                    }
                     state = ((cursor, other), (authority, (events, (live, None))));
                 }
             });

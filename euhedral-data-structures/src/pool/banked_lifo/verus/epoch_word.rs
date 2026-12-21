@@ -73,6 +73,18 @@ tokenized_state_machine! {
         transition! {
             reset(generation: nat) {
                 require(pre.current.generation < generation);
+                // Rotation must preserve any state still holding link custody.
+                require(pre.current.present == pre.current.active.is_some());
+                update current = EpochPresence { generation, present: false, active: None };
+            }
+        }
+
+        transition! {
+            retire_empty(generation: nat, state: EpochSegments) {
+                require(pre.current.generation < generation);
+                require(pre.current.active == Some(state));
+                require(state.empty_for_retirement());
+                withdraw segments -= [pre.current.generation => state];
                 update current = EpochPresence { generation, present: false, active: None };
             }
         }
@@ -122,6 +134,9 @@ tokenized_state_machine! {
 
         #[inductive(reset)]
         fn reset_inductive(pre: Self, post: Self, generation: nat) {}
+
+        #[inductive(retire_empty)]
+        fn retire_empty_inductive(pre: Self, post: Self, generation: nat, state: EpochSegments) {}
 
         #[inductive(publish)]
         fn publish_inductive(pre: Self, post: Self, state: EpochSegments) {}
@@ -623,6 +638,12 @@ impl EpochLinks {
 
     pub(in crate::pool::banked_lifo) open spec fn suffix_custody(self) -> Option<OwnedChain> {
         self.suffix
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn owns_no_links(self) -> bool {
+        &&& self.whole.is_some() ==> self.whole.unwrap().owners.dom().is_empty()
+        &&& self.prefix.is_some() ==> self.prefix.unwrap().links.owners.dom().is_empty()
+        &&& self.suffix.is_none()
     }
 
     pub(in crate::pool::banked_lifo) open spec fn valid(self, binding: EpochBinding) -> bool {
@@ -1301,6 +1322,29 @@ impl EpochSegments {
         let tracked (remaining, chain) = links.take_suffix(binding);
         chain.preserve_view(binding.directory, binding.origin, view);
         (remaining, pending, chain)
+    }
+
+    pub closed spec fn empty_for_retirement(self) -> bool {
+        self.drained() && self.links.owns_no_links()
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn prove_drained(
+        self, cursor: AtomicPointsTo<u64>, suffix: AtomicPointsTo<u32>, reset: EpochReset,
+    )
+        requires
+            self.valid(cursor, suffix, reset),
+            self.pending.pending() == 0, self.pending.suffix().is_none(),
+        ensures self.empty_for_retirement(), self.drained(), self.links.owns_no_links(),
+    {
+        self.facts(cursor, suffix, reset);
+        let links = self.links;
+        assert(self.drained());
+        let chain = if links.whole.is_some() { links.whole.unwrap() } else { links.prefix.unwrap().links };
+        assert(chain.order.len() == 0);
+        assert forall|slot: nat| #[trigger] chain.owners.dom().contains(slot) implies false by {
+            assert(chain.order.contains(slot as u32));
+        }
+        assert(chain.owners.dom().is_empty());
     }
 
     pub(in crate::pool::banked_lifo) open spec fn drained(self) -> bool {
