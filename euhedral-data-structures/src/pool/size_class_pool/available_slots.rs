@@ -1,9 +1,9 @@
 // verus: proven
 //! Exact admission and lock-free checkout of reusable slots.
 
-use super::super::banked_lifo::StorageError;
 #[cfg(verus_keep_ghost)]
 use super::super::banked_lifo::trusted::owns_write;
+use super::super::banked_lifo::{BankedLifo, StorageError};
 use bits::low_bits;
 #[cfg(verus_keep_ghost)]
 pub(super) use credits::CreditIssuer;
@@ -119,6 +119,10 @@ impl AvailableSlots {
         self.credits.slots()
     }
 
+    pub(super) closed spec fn layout_fits(capacity: u32) -> bool {
+        ((capacity as nat + 63) / 64) * size_of::<PhysicalWord>() as nat <= isize::MAX
+    }
+
     pub closed spec fn value_locations(&self) -> Seq<CellId> {
         self.value_locations@
     }
@@ -224,6 +228,19 @@ impl AvailableSlots {
         };
         proof_with! { |= Tracked(witness) }
         result
+    }
+
+    #[verus_spec(result =>
+        requires capacity != 0,
+        ensures result.is_ok() == Self::layout_fits(capacity),
+    )]
+    pub(super) fn check_layout(capacity: u32) -> Result<(), StorageError> {
+        let words = (capacity - 1) / 64 + 1;
+        if BankedLifo::array_fits::<PhysicalWord>(words as usize) {
+            Ok(())
+        } else {
+            Err(StorageError)
+        }
     }
 
     #[verus_spec(result => requires capacity != 0, ensures result.is_ok() ==> result->Ok_0@.len() == 0)]

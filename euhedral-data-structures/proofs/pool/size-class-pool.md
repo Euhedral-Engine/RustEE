@@ -47,6 +47,26 @@ interference the retry evidence establishes other operations changing the
 count or bitmap. Verus checks the safety contracts and the evidence used by
 this argument. The argument from that evidence to lock-free progress is manual.
 
+## Construction
+
+Construction rejects unsupported limits before asking for shared banked
+storage. A storage failure returns the requested limit. On success, all
+classes start empty and refer to the same link directory. The proof keeps
+the original full map of link permissions outside the heads. Each head
+returns the exact map, including the case with zero classes. The
+constructor then passes the map to the slot bitmap and carries forward the
+covering view. The startup receipt holds the banked metadata readiness and
+the admission issuer at call zero.
+
+The class heads remain an inline fixed array. The
+[array initializer](../../src/pool/size_class_pool/construction/native.rs)
+uses the standard library's ordered calls and supplies a proof transcript
+of each callback and its exact returned head. The
+[checked constructor](../../src/pool/size_class_pool/construction.rs)
+composes the step contracts into the final ownership, view, and array facts.
+The source audit pins the adapter, the checked step, and the predicates that
+connect them.
+
 ## Physical values
 
 Every entry has a preallocated Relaxed atomic value word. Construction
