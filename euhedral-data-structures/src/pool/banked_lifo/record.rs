@@ -253,6 +253,11 @@ impl Record {
                 let (records, ids) = result.unwrap();
                 &&& records@.len() == count
                 &&& ids.wf() && ids.capacity() == count && ids.namespace() == bitmap_ns
+                &&& ids.inventory_namespace() == {
+                    let after_refs = if refs_ns > ns { refs_ns } else { ns };
+                    let after_debt = if debt_ns > after_refs { debt_ns } else { after_refs };
+                    1 + if bitmap_ns > after_debt { bitmap_ns } else { after_debt }
+                }
                 &&& directory(records@, ids.keys(), ns, refs_ns, debt_ns, (old(charges).instance_id(), limit))
                 &&& final(charges).instance_id() == old(charges).instance_id()
                 &&& final(charges).set() == Set::<int>::range(count as int, limit)
@@ -344,10 +349,15 @@ impl Record {
             }
             index += 1;
         }
-        proof_decl! { let tracked installed; }
+        proof_decl! {
+            let ghost after_refs = if refs_ns > ns { refs_ns } else { ns };
+            let ghost after_debt = if debt_ns > after_refs { debt_ns } else { after_refs };
+            let ghost inventory_ns = 1 + if bitmap_ns > after_debt { bitmap_ns } else { after_debt };
+            let tracked installed;
+        }
         let ids = {
             proof_with! { Ghost(bitmap_ns), Tracked(view), Ghost(keys), Tracked(zeroes),
-            Tracked(startup), Tracked(permit) => Tracked(installed) }
+            Tracked(startup), Tracked(permit), Ghost(inventory_ns) => Tracked(installed) }
             FreeIds::new(count)
         };
         if ids.is_err() {
@@ -526,11 +536,12 @@ impl Record {
         proof_decl! {
             lease.matches_directory(ids, id, ready);
             let tracked (bit, vacant) = lease.for_return(ids, id, vs@, zero, retired);
-            let ghost released;
+            let tracked released;
         }
-        proof_with! { Tracked(vs), Tracked(bit), Tracked(Some(MetadataVacancy::Record(vacant))) => Ghost(released) }
+        proof_with! { Tracked(vs), Tracked(bit), Tracked(Some(MetadataVacancy::Record(vacant))) => Tracked(released) }
         ids.release(id);
-        proof_with! { |= Ghost(released) }
+        proof_decl! { let ghost physical = released.0@; }
+        proof_with! { |= Ghost(physical) }
         ()
     }
 

@@ -905,6 +905,10 @@ impl Epoch {
                 let (epochs, ids) = result.unwrap();
                 &&& epochs@.len() == count
                 &&& ids.wf() && ids.capacity() == count && ids.namespace() == bitmap_ns
+                &&& ids.inventory_namespace() == {
+                    let after_refs = if refs_ns > ns { refs_ns } else { ns };
+                    1 + if bitmap_ns > after_refs { bitmap_ns } else { after_refs }
+                }
                 &&& directory(epochs@, ids.keys(), ns, refs_ns, budget, count as int, backing)
                 &&& installed@.1.unwrap().instance_id() == ids.start_id()
             },
@@ -982,10 +986,14 @@ impl Epoch {
             }
             index += 1;
         }
-        proof_decl! { let tracked installed; }
+        proof_decl! {
+            let ghost after_refs = if refs_ns > ns { refs_ns } else { ns };
+            let ghost inventory_ns = 1 + if bitmap_ns > after_refs { bitmap_ns } else { after_refs };
+            let tracked installed;
+        }
         let ids = {
             proof_with! { Ghost(bitmap_ns), Tracked(view), Ghost(keys), Tracked(zeroes),
-            Tracked(startup), Tracked(permit) => Tracked(installed) }
+            Tracked(startup), Tracked(permit), Ghost(inventory_ns) => Tracked(installed) }
             FreeIds::new(count)
         };
         if ids.is_err() {
@@ -1123,11 +1131,12 @@ impl Epoch {
     fn return_slot(&self, ids: &FreeIds, id: usize) {
         proof_decl! {
             let tracked (bit, vacancy) = slot.for_return(ids, id, ready, zero, vs@);
-            let ghost released;
+            let tracked released;
         }
-        proof_with! { Tracked(vs), Tracked(bit), Tracked(Some(vacancy)) => Ghost(released) }
+        proof_with! { Tracked(vs), Tracked(bit), Tracked(Some(vacancy)) => Tracked(released) }
         ids.release(id);
-        proof_with! { |= Ghost(released) }
+        proof_decl! { let ghost physical = released.0@; }
+        proof_with! { |= Ghost(physical) }
         ()
     }
 

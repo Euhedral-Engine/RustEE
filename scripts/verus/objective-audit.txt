@@ -53,6 +53,13 @@ euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs SuffixWitness 
 euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs Admission objective
 euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs GateState objective
 euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs Reopened objective
+euhedral-data-structures/src/pool/banked_lifo/free_ids/verus/inventory.rs Inventory objective
+euhedral-data-structures/src/pool/banked_lifo/free_ids/verus/inventory.rs InventoryChange objective
+euhedral-data-structures/src/pool/banked_lifo/free_ids/verus/inventory.rs InventorySample objective
+euhedral-data-structures/src/pool/banked_lifo/free_ids/verus/inventory.rs InventorySnapshot objective
+euhedral-data-structures/src/pool/banked_lifo/free_ids/verus/inventory.rs Revision objective
+euhedral-data-structures/src/pool/banked_lifo/free_ids/verus/inventory.rs SweepResult objective
+euhedral-data-structures/src/pool/banked_lifo/free_ids/verus/inventory.rs WordObservation objective
 euhedral-data-structures/src/pool/banked_lifo/verus/ids.rs IdLease objective
 euhedral-data-structures/src/pool/banked_lifo/verus/ids.rs IdRelease objective
 euhedral-data-structures/src/pool/banked_lifo/verus/link.rs ChainWalk objective
