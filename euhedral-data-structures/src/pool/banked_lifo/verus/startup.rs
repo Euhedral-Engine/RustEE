@@ -2,7 +2,8 @@
 //! Initial ownership of the allocated link and metadata directories.
 
 use vstd::prelude::*;
-use vstd::tokens::{InstanceId, MapToken};
+use vstd::tokens::InstanceId;
+use vstd::tokens::MapToken;
 
 use super::super::BankedLifo;
 use super::super::link::initial_links;

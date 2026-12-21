@@ -99,7 +99,7 @@ tokenized_state_machine! {
         }
 
         transition! {
-            admit(actor: nat, head: InstanceId, pending: InstanceId, member: MemberId) {
+            grant_pop(actor: nat, head: InstanceId, pending: InstanceId, member: MemberId) {
                 remove actors -= [actor => ActorPhase::Available(head)];
                 add actors += [actor => ActorPhase::Admitted(pending, member)];
             }
@@ -180,8 +180,8 @@ tokenized_state_machine! {
             assert(post.actors.dom() =~= pre.actors.dom());
         }
 
-        #[inductive(admit)]
-        fn admit_inductive(pre: Self, post: Self, actor: nat, head: InstanceId, pending: InstanceId, member: MemberId) {
+        #[inductive(grant_pop)]
+        fn grant_pop_inductive(pre: Self, post: Self, actor: nat, head: InstanceId, pending: InstanceId, member: MemberId) {
             assert(post.actors.dom() =~= pre.actors.dom());
         }
 
