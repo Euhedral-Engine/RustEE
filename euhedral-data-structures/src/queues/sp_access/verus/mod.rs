@@ -50,6 +50,9 @@ pub(in crate::queues) ghost struct ProducerPositions {
     pub head: CellId,
     pub window: i64,
     pub bounded: bool,
+    pub first: (CellId, nat),
+    pub current: Option<(CellId, nat)>,
+    pub pending: Option<(CellId, nat)>,
     pub tail_stamp: nat,
     pub epoch_stamp: nat,
     pub tail: int,
@@ -80,6 +83,8 @@ impl ProducerTickets {
         let p = self.positions();
         &&& 0 < p.window
         &&& p.window % 2 == 0
+        &&& p.bounded ==> p.current.is_none() && p.pending.is_none()
+        &&& p.pending.is_some() ==> p.tail == p.epoch
         &&& p.tail % 2 == 0
         &&& p.epoch % 2 == 0
         &&& 0 <= p.epoch - p.tail <= p.window
@@ -87,6 +92,28 @@ impl ProducerTickets {
         &&& self.epoch_word().hist().is_max_timestamp(p.epoch_stamp)
         &&& represents(self.tail_word().hist().value(p.tail_stamp), p.tail)
         &&& represents(self.epoch_word().hist().value(p.epoch_stamp), p.epoch)
+    }
+
+    pub(in crate::queues) open spec fn active(self) -> (CellId, nat) {
+        match self.positions().current {
+            Some(activation) => activation,
+            None => self.positions().first,
+        }
+    }
+
+    pub(in crate::queues) open spec fn ready_to_stage(self, start: int) -> bool {
+        let p = self.positions();
+        &&& self.valid()
+        &&& !p.bounded
+        &&& p.pending.is_none()
+        &&& p.tail == p.epoch == start
+    }
+
+    pub(in crate::queues) open spec fn staged(self, prior: Self, activation: (CellId, nat)) -> bool {
+        &&& self.valid()
+        &&& self.tail_word() == prior.tail_word()
+        &&& self.epoch_word() == prior.epoch_word()
+        &&& self.positions() == (ProducerPositions { pending: Some(activation), ..prior.positions() })
     }
 
     pub(in crate::queues) open spec fn visible(self, seen: ThreadView) -> bool {
@@ -158,6 +185,7 @@ pub(in crate::queues) ghost struct EntryWrite {
 /// Custody of the marker and its current activation.
 pub(in crate::queues) tracked struct EntryRight {
     pub(super) point: AtomicPointsTo<bool>,
+    pub(super) owner: Ghost<Option<CellId>>,
     pub(super) reset: Ghost<nat>,
     pub(super) reset_seen: Ghost<ThreadView>,
     pub(super) initial_entered: Ghost<bool>,
@@ -168,6 +196,10 @@ pub(in crate::queues) tracked struct EntryRight {
 impl EntryRight {
     pub(in crate::queues) closed spec fn word(self) -> AtomicPointsTo<bool> {
         self.point
+    }
+
+    pub(in crate::queues) closed spec fn owner(self) -> Option<CellId> {
+        self.owner@
     }
 
     pub(in crate::queues) closed spec fn reset(self) -> nat {
@@ -202,6 +234,7 @@ impl EntryRight {
     }
 
     pub(in crate::queues) open spec fn valid(self) -> bool {
+        &&& !self.initial_entered() ==> self.owner().is_some()
         &&& self.word().hist().get_value(self.reset()) == Some(self.initial_entered())
         &&& self.word().hist().is_max_timestamp(self.latest())
         &&& self.word().get_timestamp(self.reset_seen()).is_some()
@@ -213,6 +246,7 @@ impl EntryRight {
                 &&& !self.initial_entered()
                 &&& self.reset() < write.stamp
                 &&& write.floor.position == self.start()
+                &&& self.owner() == Some(write.floor.head)
                 &&& self.word().hist().get_value(write.stamp) == Some(true)
                 &&& self.word().hist().thread_view(write.stamp).contains(write.floor.seen)
             }
@@ -223,6 +257,7 @@ impl EntryRight {
 
 /// The sole producer's credit origin and cached entry for its current activation.
 pub(in crate::queues) tracked struct EntryCache {
+    pub(super) ghost owner: CellId,
     pub(super) ghost marker: Option<(CellId, nat)>,
     pub(super) ghost start: int,
     pub(super) ghost floor: Option<HeadFloor>,
@@ -230,6 +265,10 @@ pub(in crate::queues) tracked struct EntryCache {
 }
 
 impl EntryCache {
+    pub(in crate::queues) closed spec fn owner(self) -> CellId {
+        self.owner
+    }
+
     pub(in crate::queues) closed spec fn marker(self) -> Option<(CellId, nat)> {
         self.marker
     }
@@ -247,6 +286,7 @@ impl EntryCache {
     }
 
     pub(in crate::queues) open spec fn matches(self, entry: EntryRight, waiting: bool) -> bool {
+        &&& entry.owner() == Some(self.owner())
         &&& self.marker() == Some(entry.activation())
         &&& self.start() == entry.start()
         &&& !entry.initial_entered()
@@ -264,11 +304,14 @@ impl EntryCache {
         }
     }
 
-    pub(in crate::queues) open spec fn entered(self, head: HeadRight, entry: Option<&EntryRight>) -> bool {
-        &&& match entry {
-            Some(right) => right.valid() && self.matches(*right, false),
-            None => self.marker().is_none(),
-        }
+    pub(in crate::queues) open spec fn current_for(self, tickets: ProducerTickets) -> bool {
+        &&& self.owner() == tickets.positions().head
+        &&& self.marker() == tickets.positions().current
+        &&& tickets.positions().pending.is_none()
+    }
+
+    pub(in crate::queues) open spec fn entered(self, head: HeadRight) -> bool {
+        &&& self.owner() == head.word().loc()
         &&& self.floor().is_some()
         &&& self.floor().unwrap().position == self.start()
         &&& self.floor().unwrap().matches(head)
@@ -291,12 +334,14 @@ pub(super) broadcast proof fn head_fields(value: HeadRight)
 pub(super) broadcast proof fn marker_fields(value: EntryRight)
     ensures
         #![trigger value.word()]
+        #![trigger value.owner()]
         #![trigger value.reset()]
         #![trigger value.reset_seen()]
         #![trigger value.initial_entered()]
         #![trigger value.start()]
         #![trigger value.entry()]
         value.word() == value.point,
+        value.owner() == value.owner@,
         value.reset() == value.reset@,
         value.reset_seen() == value.reset_seen@,
         value.initial_entered() == value.initial_entered@,
@@ -307,10 +352,12 @@ pub(super) broadcast proof fn marker_fields(value: EntryRight)
 
 pub(super) broadcast proof fn cache_fields(value: EntryCache)
     ensures
+        #![trigger value.owner()]
         #![trigger value.marker()]
         #![trigger value.start()]
         #![trigger value.floor()]
         #![trigger value.renewed()]
+        value.owner() == value.owner,
         value.marker() == value.marker,
         value.start() == value.start,
         value.floor() == value.floor,

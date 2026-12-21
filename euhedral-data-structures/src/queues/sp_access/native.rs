@@ -57,8 +57,21 @@ impl QueueWord {
 #[verus_verify]
 impl ChunkEntry {
     #[verus_spec(result =>
-        with Ghost(start): Ghost<int> -> initial: (Tracked<EntryRight>, Tracked<ViewSeen>)
+        with Tracked(tickets): Tracked<&mut Option<ProducerTickets>>, Ghost(start): Ghost<int>
+            -> initial: (Tracked<EntryRight>, Tracked<ViewSeen>)
+        requires
+            if entered { old(tickets).is_none() } else {
+                old(tickets).is_some() && old(tickets).unwrap().ready_to_stage(start)
+            },
         ensures
+            if entered {
+                &&& *final(tickets) == *old(tickets)
+                &&& initial.0@.owner().is_none()
+            } else {
+                &&& final(tickets).is_some()
+                &&& final(tickets).unwrap().staged(old(tickets).unwrap(), initial.0@.activation())
+                &&& initial.0@.owner() == Some(old(tickets).unwrap().positions().head)
+            },
             initial.0@.valid(),
             initial.0@.word().loc() == result.loc(),
             initial.0@.initial_entered() == entered,
@@ -71,8 +84,19 @@ impl ChunkEntry {
     pub(in crate::queues) fn new(entered: bool) -> Self {
         let (atomic, _point, _view, _stamp) = PAtomicWeakBool::new(entered);
         proof_decl! {
+            let ghost owner;
+            if let Some(credit) = tickets {
+                owner = Some(credit.positions.head);
+                credit.positions = ProducerPositions {
+                    pending: Some((_point@.loc(), _stamp@)),
+                    ..credit.positions
+                };
+            } else {
+                owner = None;
+            }
             let tracked right = EntryRight {
                 point: _point.get(),
+                owner: Ghost(owner),
                 reset: _stamp,
                 reset_seen: Ghost(_view@@),
                 initial_entered: Ghost(entered),
@@ -87,14 +111,22 @@ impl ChunkEntry {
     #[inline(always)]
     #[verus_spec(
         with Tracked(right): Tracked<&mut EntryRight>, Tracked(view): Tracked<&mut ViewSeen>,
-            Ghost(start): Ghost<int> -> write: Ghost<StoreData>
+            Tracked(tickets): Tracked<&mut ProducerTickets>, Ghost(start): Ghost<int>
+            -> write: Ghost<StoreData>
         requires
             old(right).valid(),
+            old(tickets).ready_to_stage(start),
+            old(tickets).visible(old(view)@),
+            old(right).owner() == Some(old(tickets).positions().head),
             self.loc() == old(right).word().loc(),
+            self.loc() != old(tickets).active().0,
             old(right).word().get_timestamp(old(view)@).is_some(),
             old(right).latest() <= old(right).word().get_timestamp(old(view)@).unwrap(),
         ensures
             final(right).valid(),
+            final(tickets).staged(*old(tickets), final(right).activation()),
+            final(tickets).visible(final(view)@),
+            final(right).owner() == old(right).owner(),
             final(right).word().loc() == self.loc(),
             old(right).latest() < final(right).reset(),
             !final(right).initial_entered(),
@@ -116,14 +148,21 @@ impl ChunkEntry {
         proof_decl! { let ghost reset; }
         verus_exec_expr! {{
             let ghost prior = *right;
+            let ghost seen = view@;
             let Ghost(write) = self.0.store(false, Ordering::Relaxed, Tracked(view), Tracked(&mut right.point));
             proof {
                 assert(prior.latest() < write.timestamp);
+                tickets.tail.get_timestamp_monotonic(view@, seen);
+                tickets.epoch.get_timestamp_monotonic(view@, seen);
                 right.reset = Ghost(write.timestamp);
                 right.reset_seen = Ghost(view@);
                 right.initial_entered = Ghost(false);
                 right.start = Ghost(start);
                 right.entry = Ghost(None);
+                tickets.positions = ProducerPositions {
+                    pending: Some(right.activation()),
+                    ..tickets.positions
+                };
                 reset = write;
                 assert forall|stamp: nat| #[trigger] right.point.hist().contains_timestamp(stamp)
                     implies stamp <= write.timestamp by {
@@ -148,6 +187,7 @@ impl ChunkEntry {
             self.loc() == boundary.activation().0,
             old(right).reset() == boundary.activation().1,
             old(right).start() == boundary.floor().position,
+            old(right).owner().is_some() ==> old(right).owner() == Some(boundary.floor().head),
             old(view)@.contains(old(right).reset_seen()),
             old(view)@.contains(boundary.floor().seen),
             old(right).entry().is_none(),
@@ -155,6 +195,7 @@ impl ChunkEntry {
             final(right).valid(),
             final(right).word().loc() == self.loc(),
             final(right).reset() == old(right).reset(),
+            final(right).owner() == old(right).owner(),
             final(right).reset_seen() == old(right).reset_seen(),
             final(right).initial_entered() == old(right).initial_entered(),
             final(right).start() == old(right).start(),
@@ -215,8 +256,11 @@ impl ChunkEntry {
     #[inline(always)]
     #[verus_spec(
         with Tracked(right): Tracked<&EntryRight>, Tracked(view): Tracked<&mut ViewSeen>,
-            Tracked(cache): Tracked<&mut EntryCache> -> read: Ghost<LoadData>
+            Tracked(cache): Tracked<&mut EntryCache>, Tracked(tickets): Tracked<&ProducerTickets>
+            -> read: Ghost<LoadData>
         requires
+            tickets.valid(),
+            old(cache).current_for(*tickets),
             right.valid(),
             self.loc() == right.word().loc(),
             old(cache).matches(*right, *old(waiting)),
@@ -225,6 +269,7 @@ impl ChunkEntry {
             old(view)@.contains(right.reset_seen()),
         ensures
             final(cache).matches(*right, *final(waiting)),
+            final(cache).current_for(*tickets),
             final(cache).renewed().is_none(),
             final(view)@.contains(old(view)@),
             read@.order == Ordering::Acquire,
@@ -264,10 +309,13 @@ impl ChunkEntry {
 
     #[inline(always)]
     #[verus_spec(
-        with Tracked(right): Tracked<&EntryRight>, Tracked(cache): Tracked<&mut EntryCache>
-        requires right.valid(), !right.initial_entered(),
+        with Tracked(tickets): Tracked<&ProducerTickets>, Tracked(cache): Tracked<&mut EntryCache>
+        requires tickets.valid(), tickets.positions().pending.is_some(),
         ensures
-            final(cache).matches(*right, *final(waiting)),
+            final(cache).owner() == tickets.positions().head,
+            final(cache).marker() == tickets.positions().pending,
+            final(cache).start() == tickets.positions().tail,
+            final(cache).floor().is_none(),
             *final(waiting),
             final(cache).renewed().is_none(),
         opens_invariants none
@@ -277,8 +325,9 @@ impl ChunkEntry {
         *waiting = true;
         proof! {
             *cache = EntryCache {
-                marker: Some((right.point.loc(), right.reset@)),
-                start: right.start@,
+                owner: tickets.positions.head,
+                marker: tickets.positions.pending,
+                start: tickets.positions.tail,
                 floor: None,
                 renewed: None,
             };
@@ -290,8 +339,16 @@ impl ChunkEntry {
 impl QueueWord {
     #[inline(always)]
     #[verus_spec(result =>
-        with -> initial: (Tracked<ProducerTickets>, Tracked<HeadRight>, Tracked<EntryCache>, Tracked<ViewSeen>)
-        requires config.valid_credit_window(),
+        with Tracked(first): Tracked<&mut EntryRight>, Tracked(first_seen): Tracked<ViewSeen>
+            -> initial: (Tracked<ProducerTickets>, Tracked<HeadRight>, Tracked<EntryCache>, Tracked<ViewSeen>)
+        requires
+            config.valid_credit_window(),
+            old(first).valid(),
+            old(first).owner().is_none(),
+            old(first).initial_entered(),
+            old(first).entry().is_none(),
+            old(first).start() == 0,
+            first_seen@.contains(old(first).reset_seen()),
         ensures
             initial.0@.valid(),
             initial.0@.visible(initial.3@@),
@@ -300,6 +357,18 @@ impl QueueWord {
             initial.0@.positions().head == result.1.loc(),
             initial.0@.positions().window == config.credit_window(),
             initial.0@.positions().bounded == config.bounded_mode(),
+            initial.0@.positions().first == old(first).activation(),
+            initial.0@.active() == final(first).activation(),
+            initial.0@.positions().current.is_none(),
+            initial.0@.positions().pending.is_none(),
+            final(first).valid(),
+            final(first).owner() == Some(result.1.loc()),
+            final(first).word() == old(first).word(),
+            final(first).reset() == old(first).reset(),
+            final(first).reset_seen() == old(first).reset_seen(),
+            final(first).start() == 0,
+            final(first).initial_entered(),
+            final(first).entry().is_none(),
             initial.0@.positions().tail == 0,
             initial.0@.positions().epoch == config.credit_window() as int,
             initial.0@.tail_word().hist().is_singleton(initial.0@.positions().tail_stamp,
@@ -311,15 +380,17 @@ impl QueueWord {
             initial.1@.positions() == Map::empty().insert(initial.1@.tip(), 0),
             initial.1@.word().hist().is_singleton(initial.1@.tip(), (0, initial.2@.origin().seen)),
             sees_latest(initial.1@.word(), initial.3@@, initial.1@.tip()),
-            initial.2@.entered(initial.1@, None),
+            initial.2@.current_for(initial.0@),
+            initial.2@.entered(initial.1@),
             initial.2@.origin().position == 0,
             initial.3@@.contains(initial.2@.origin().seen),
+            initial.3@@.contains(final(first).reset_seen()),
     )]
     pub(in crate::queues) fn new_tickets(config: &Config) -> (Self, Self, Self) {
         let (tail, _tail, _tail_seen, _tail_stamp) = PAtomicWeakI64::new(0);
-        proof_decl! { let tracked head; let tracked head_seen; let tracked cache; }
+        proof_decl! { let tracked head; let tracked head_seen; let ghost floor; }
         let head_word = {
-            proof_with! { => (Tracked(head), Tracked(head_seen), Tracked(cache)) }
+            proof_with! { => (Tracked(head), Tracked(head_seen), Ghost(floor)) }
             Self::new_head()
         };
         let window = config.window();
@@ -327,7 +398,7 @@ impl QueueWord {
         proof_decl! {
             let tracked tail_point = _tail.get();
             let tracked epoch_point = _epoch.get();
-            let tracked view = _tail_seen.get().join(head_seen).join(_epoch_seen.get());
+            let tracked view = first_seen.join(_tail_seen.get()).join(head_seen).join(_epoch_seen.get());
             tail_point.get_timestamp_monotonic(view@, _tail_seen@@);
             epoch_point.get_timestamp_monotonic(view@, _epoch_seen@@);
             head.point.get_timestamp_monotonic(view@, head_seen@);
@@ -340,11 +411,18 @@ impl QueueWord {
                     head: head_word.loc(),
                     window,
                     bounded: config.bounded_mode(),
+                    first: first.activation(),
+                    current: None,
+                    pending: None,
                     tail_stamp: _tail_stamp@,
                     epoch_stamp: _epoch_stamp@,
                     tail: 0,
                     epoch: window as int,
                 },
+            };
+            first.owner = Ghost(Some(head_word.loc()));
+            let tracked cache = EntryCache {
+                owner: head_word.loc(), marker: None, start: 0, floor: Some(floor), renewed: None,
             };
         }
         proof_with! { |= (Tracked(tickets), Tracked(head), Tracked(cache), Tracked(view)) }
@@ -353,20 +431,17 @@ impl QueueWord {
 
     #[inline(always)]
     #[verus_spec(result =>
-        with -> initial: (Tracked<HeadRight>, Tracked<ViewSeen>, Tracked<EntryCache>)
+        with -> initial: (Tracked<HeadRight>, Tracked<ViewSeen>, Ghost<HeadFloor>)
         ensures
             initial.0@.valid(),
             initial.0@.word().loc() == result.loc(),
             initial.0@.word().hist().is_singleton(initial.0@.tip(), (0, initial.1@@)),
             initial.0@.word().get_timestamp(initial.1@@) == Some(initial.0@.tip()),
             initial.0@.positions() == Map::empty().insert(initial.0@.tip(), 0),
-            initial.2@.entered(initial.0@, None),
-            initial.2@.marker().is_none(),
-            initial.2@.renewed().is_none(),
-            initial.2@.start() == 0,
-            initial.2@.origin().stamp == initial.0@.tip(),
-            initial.2@.origin().position == 0,
-            initial.2@.origin().seen == initial.1@@,
+            initial.2@.matches(initial.0@),
+            initial.2@.stamp == initial.0@.tip(),
+            initial.2@.position == 0,
+            initial.2@.seen == initial.1@@,
     )]
     fn new_head() -> Self {
         let value = 0i64;
@@ -380,7 +455,6 @@ impl QueueWord {
                 logical: Ghost(Map::empty().insert(_stamp@, value as int)),
                 tip: _stamp,
             };
-            let tracked cache = EntryCache { marker: None, start: value as int, floor: Some(floor), renewed: None };
         }
         proof! {
             assert(right.point.hist().contains_timestamp(_stamp@));
@@ -394,7 +468,7 @@ impl QueueWord {
             assert(represents(value, value as int));
             assert(right.valid());
         }
-        proof_with! { |= (Tracked(right), _view, Tracked(cache)) }
+        proof_with! { |= (Tracked(right), _view, Ghost(floor)) }
         Self(atomic)
     }
 
@@ -516,6 +590,7 @@ impl QueueWord {
             self.loc() == old(tickets).tail_word().loc(),
             old(tickets).valid(),
             old(tickets).visible(old(view)@),
+            old(tickets).positions().pending.is_none(),
             stamps == (old(tickets).positions().tail_stamp, old(tickets).positions().epoch_stamp),
             0 < count,
             old(tickets).positions().tail + count as int * INCREMENT as int <= old(tickets).positions().epoch,
@@ -723,6 +798,7 @@ impl QueueWord {
             represents(value, position),
             position % 2 == 0,
             entry.valid(),
+            entry.owner().is_some() ==> entry.owner() == Some(self.loc()),
             position == entry.start(),
             old(right).word().get_timestamp(old(view)@).is_some(),
             old(right).tip() <= old(right).word().get_timestamp(old(view)@).unwrap(),
@@ -773,7 +849,9 @@ impl QueueWord {
             window == old(tickets).positions().window,
             old(tickets).positions().epoch == old(tickets).positions().tail,
             old(tickets).tail_word().hist().value(old(tickets).positions().tail_stamp) == tail,
-            cache.marker().is_some(),
+            old(tickets).positions().pending.is_some(),
+            cache.owner() == old(tickets).positions().head,
+            cache.marker() == old(tickets).positions().pending,
             cache.floor().is_none(),
             cache.renewed().is_none(),
             cache.start() == old(tickets).positions().tail,
@@ -783,9 +861,12 @@ impl QueueWord {
             final(tickets).tail_word() == old(tickets).tail_word(),
             final(tickets).positions() == (ProducerPositions {
                 epoch: old(tickets).positions().tail + window,
+                current: old(tickets).positions().pending,
+                pending: None,
                 epoch_stamp: write@.timestamp,
                 ..old(tickets).positions()
             }),
+            cache.current_for(*final(tickets)),
             represents(result, cache.start() + window),
             write@.order == Ordering::Relaxed,
             old(tickets).positions().epoch_stamp < write@.timestamp,
@@ -815,6 +896,8 @@ impl QueueWord {
             tickets.tail.get_timestamp_monotonic(view@, seen);
             tickets.positions = ProducerPositions {
                 epoch: tickets.positions.tail + window,
+                current: tickets.positions.pending,
+                pending: None,
                 epoch_stamp: write.timestamp,
                 ..tickets.positions
             };
@@ -826,8 +909,8 @@ impl QueueWord {
     #[inline(always)]
     #[verus_spec(result =>
         with Tracked(head): Tracked<&HeadRight>, Tracked(tickets): Tracked<&mut ProducerTickets>,
-            Tracked(view): Tracked<&mut ViewSeen>, Tracked(cache): Tracked<&mut EntryCache>,
-            Tracked(entry): Tracked<Option<&EntryRight>> -> renewal: Ghost<CreditRenewal>
+            Tracked(view): Tracked<&mut ViewSeen>, Tracked(cache): Tracked<&mut EntryCache>
+            -> renewal: Ghost<CreditRenewal>
         requires
             self.loc() == head.word().loc(),
             self.loc() == old(tickets).positions().head,
@@ -837,9 +920,9 @@ impl QueueWord {
             old(tickets).positions().epoch == old(tickets).positions().tail,
             old(tickets).tail_word().hist().value(old(tickets).positions().tail_stamp) == tail,
             window == old(tickets).positions().window,
-            old(tickets).positions().bounded ==> entry.is_none(),
             head.valid(),
-            old(cache).entered(*head, entry),
+            old(cache).current_for(*old(tickets)),
+            old(cache).entered(*head),
             old(view)@.contains(old(cache).origin().seen),
             old(tickets).positions().tail == old(cache).origin().position + window,
             head.positions()[head.tip()] <= old(tickets).positions().tail,
@@ -849,7 +932,9 @@ impl QueueWord {
             final(tickets).visible(final(view)@),
             final(tickets).tail_word() == old(tickets).tail_word(),
             final(tickets).epoch_word().loc() == epoch.loc(),
-            final(cache).entered(*head, entry),
+            final(cache).current_for(*final(tickets)),
+            final(cache).entered(*head),
+            final(cache).owner() == old(cache).owner(),
             final(cache).marker() == old(cache).marker(),
             final(cache).start() == old(cache).start(),
             final(cache).floor() == old(cache).floor(),
