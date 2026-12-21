@@ -18,6 +18,7 @@ use super::queue_utils::{
 use super::role_access::{RoleFlag, RoleFlags};
 use super::sp_access::{ChunkEntry, QueueWord};
 use crate::atomics::CachePadded;
+use crate::box_lease;
 use std::cell::UnsafeCell;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicUsize, Ordering};
@@ -234,7 +235,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             self.shared.chunks_allocated.fetch_add(1, Ordering::Relaxed);
             Chunk::with_consumer_entry(self.config.ring().len(), CONSUMER_ENTERED)
         };
-        Box::into_raw(chunk)
+        box_lease::into_raw(chunk).0
     }
 
     /// Hands a fully consumed chunk to the pool, or frees it.
@@ -255,7 +256,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     unsafe fn link(&self, old: *mut Chunk<T, S>, next: *mut Chunk<T, S>, position: i64) {
         let old = unsafe { &*old };
         // Published by the release store on the slot just below.
-        old.next.store(next, Ordering::Relaxed);
+        old.next.stage(next);
         unsafe { self.slot_at(old, position).link() };
     }
 
@@ -643,9 +644,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         let next = {
             let chunk = unsafe { &*chunk_ptr };
             // `next` was stored before the slot was published as LINK.
-            let next = chunk.next.load(Ordering::Acquire);
+            let next = chunk.next.follow();
             unsafe { self.slot_at(chunk, head).clear_link() };
-            chunk.next.store(std::ptr::null_mut(), Ordering::Relaxed);
+            chunk.next.clear();
             next
         };
         unsafe { *self.consumer.head_chunk.get() = next };

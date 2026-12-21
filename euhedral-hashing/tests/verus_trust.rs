@@ -996,6 +996,58 @@ fn chunk_reuse_audit_checks_each_native_dispatch_path() {
 }
 
 #[test]
+fn chunk_rotation_uses_the_published_successor_before_recycling() {
+    let (_, _, sources) = read_workspace();
+    for (file, original, replacement, diagnostic) in [
+        (
+            "core.rs",
+            "old.next.stage(next);",
+            "old.next.stage(std::ptr::null_mut());",
+            "chunk successor dispatch: link",
+        ),
+        (
+            "core.rs",
+            "chunk.next.clear();",
+            "",
+            "chunk successor dispatch: sc_advance_chunk",
+        ),
+        (
+            "core.rs",
+            "self.consumer.head.publish_boundary(head);",
+            "",
+            "chunk successor dispatch: sc_advance_chunk",
+        ),
+        (
+            "chunk.rs",
+            "self.state.store(LINK, Ordering::Release)",
+            "self.state.store(LINK, Ordering::Relaxed)",
+            "chunk LINK handoff: link",
+        ),
+        (
+            "chunk.rs",
+            "compact_slot_state(self.ptr.load(Ordering::Acquire).addr())",
+            "compact_slot_state(self.ptr.load(Ordering::Relaxed).addr())",
+            "chunk LINK handoff: state",
+        ),
+        (
+            "chunk/successor.rs",
+            "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point))",
+            "self.atomic.load(Ordering::Relaxed, Tracked(view), Tracked(point))",
+            "chunk successor follow",
+        ),
+    ] {
+        let path = format!("euhedral-data-structures/src/queues/{file}");
+        let source = sources.iter().find(|source| source.path == path).unwrap();
+        assert!(cleanup_effect_problems(&path, &tokens(&source.text)).is_empty());
+        assert_eq!(source.text.matches(original).count(), 1);
+        let mutant = source.text.replacen(original, replacement, 1);
+        let problems = cleanup_effect_problems(&path, &tokens(&mutant));
+        assert_eq!(problems.len(), 1, "{file}: {problems:?}");
+        assert!(problems[0].1.contains(diagnostic), "{file}: {problems:?}");
+    }
+}
+
+#[test]
 fn teardown_only_gates_the_decreasing_loop_specification() {
     let path = "euhedral-data-structures/src/queues/chunk/ring.rs";
     let ring = "impl<T> Ring<T> { fn destroy() {

@@ -820,7 +820,8 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
              #[cfg(loom)]
              use loom_access::{Cell, Cursor};
              mod reuse;
-             mod ring;",
+             mod ring;
+             mod successor;",
         );
         if !tokens.get(..dispatch.len()).is_some_and(|prefix| {
             prefix
@@ -870,6 +871,90 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 head,
             ));
         }
+
+        let chunk =
+            unique_item_body(tokens, "impl<T, S: SlotStorage<T>> Chunk<T, S> {").unwrap_or(&[]);
+        problems.extend(required_effects(
+            chunk,
+            &[(
+                "with_consumer_entry",
+                "Box::new(Self {
+                    slots: (0..len).map(|_| S::new_empty()).collect(),
+                    next: ChunkNext::new(), consumer_entered: ChunkEntry::new(entered),
+                    _marker: PhantomData,
+                })",
+            )],
+            "chunk successor initialization",
+        ));
+        for (head, state, link, clear) in [
+            (
+                "impl<T> SlotStorage<T> for TaggedSlot<T> {",
+                "self.state.load(Ordering::Acquire)",
+                "self.state.store(LINK, Ordering::Release);",
+                "self.state.store(EMPTY, Ordering::Relaxed);",
+            ),
+            (
+                "impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {",
+                "compact_slot_state(self.ptr.load(Ordering::Acquire).addr())",
+                "self.ptr.store(LINK_PTR, Ordering::Release);",
+                "self.ptr.store(ptr::null_mut(), Ordering::Relaxed);",
+            ),
+        ] {
+            let implementation = unique_item_body(tokens, head).unwrap_or(&[]);
+            problems.extend(required_effects(
+                implementation,
+                &[("state", state), ("link", link), ("clear_link", clear)],
+                "chunk LINK handoff",
+            ));
+        }
+    }
+    if file == "queues/core.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[
+                (
+                    "allocate_chunk",
+                    "let chunk = if let Some(chunk) = self.shared.pool.pop() {
+                        if !CONSUMER_ENTERED { chunk.consumer_entered.reset(); } chunk
+                    } else {
+                        self.shared.chunks_allocated.fetch_add(1, Ordering::Relaxed);
+                        Chunk::with_consumer_entry(self.config.ring().len(), CONSUMER_ENTERED)
+                    }; box_lease::into_raw(chunk).0",
+                ),
+                (
+                    "link",
+                    "let old = unsafe { &*old }; old.next.stage(next);
+                     unsafe { self.slot_at(old, position).link() };",
+                ),
+                (
+                    "sc_slot",
+                    "loop {
+                        let chunk_ptr = unsafe { *self.consumer.head_chunk.get() };
+                        let chunk = unsafe { &*chunk_ptr };
+                        let slot = unsafe { self.slot_at(chunk, head) };
+                        match slot.state() {
+                            FULL => return Some(slot),
+                            LINK => unsafe { self.sc_advance_chunk(chunk_ptr, head) },
+                            _ => return None,
+                        }
+                    }",
+                ),
+                (
+                    "sc_advance_chunk",
+                    "let next = {
+                        let chunk = unsafe { &*chunk_ptr };
+                        let next = chunk.next.follow();
+                        unsafe { self.slot_at(chunk, head).clear_link() };
+                        chunk.next.clear(); next
+                    };
+                    unsafe { *self.consumer.head_chunk.get() = next };
+                    self.consumer.head.publish_boundary(head);
+                    unsafe { &*next }.consumer_entered.publish();
+                    unsafe { self.release_chunk(chunk_ptr) };",
+                ),
+            ],
+            "chunk successor dispatch",
+        ));
     }
     if file == "queues/chunk/ring.rs" {
         let mut native = Vec::new();
@@ -966,27 +1051,41 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             "chunk reuse ring",
         ));
     }
-    if file == "queues/chunk/access.rs" {
-        let expected = super::tokens::tokens(
+    if file == "queues/chunk/access.rs"
+        && !one_pointer_effect(
+            tokens,
+            "observe",
             "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(&cursor.point))",
-        );
-        if !method_body(tokens, "observe").is_some_and(|body| {
-            body.windows(2)
-                .filter(|pair| {
-                    matches!(pair[0].text.as_str(), "load" | "store") && pair[1].text == "("
-                })
-                .count()
-                == 1
-                && body.windows(expected.len()).any(|site| {
-                    site.iter()
-                        .map(|token| &token.text)
-                        .eq(expected.iter().map(|token| &token.text))
-                })
-        }) {
-            problems.push((
-                1,
-                "chunk reuse observation must acquire its cursor once".to_owned(),
-            ));
+        )
+    {
+        problems.push((
+            1,
+            "chunk reuse observation must acquire its cursor once".to_owned(),
+        ));
+    }
+    if file == "queues/chunk/successor.rs" {
+        for (method, effect) in [
+            ("new", "PAtomicWeakPtr::new(ptr::null_mut())"),
+            (
+                "stage",
+                "self.atomic.store(raw, Ordering::Relaxed, Tracked(view), Tracked(point))",
+            ),
+            (
+                "follow",
+                "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point))",
+            ),
+            (
+                "clear",
+                "self.atomic.store(ptr::null_mut(), Ordering::Relaxed, Tracked(view), Tracked(point))",
+            ),
+            (
+                "load",
+                "self.atomic.load(order, Tracked(view), Tracked(point))",
+            ),
+        ] {
+            if !one_pointer_effect(tokens, method, effect) {
+                problems.push((1, format!("chunk successor {method} must perform exactly its recorded atomic operation")));
+            }
         }
     }
     let methods: &[(&str, &str)] = match file {
@@ -1113,6 +1212,23 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
     };
     problems.extend(required_effects(tokens, methods, "cleanup effects"));
     problems
+}
+
+fn one_pointer_effect(tokens: &[Token], method: &str, effect: &str) -> bool {
+    let expected = super::tokens::tokens(effect);
+    method_body(tokens, method).is_some_and(|body| {
+        body.windows(2)
+            .filter(|pair| {
+                matches!(pair[0].text.as_str(), "load" | "new" | "store") && pair[1].text == "("
+            })
+            .count()
+            == 1
+            && body.windows(expected.len()).any(|site| {
+                site.iter()
+                    .map(|token| &token.text)
+                    .eq(expected.iter().map(|token| &token.text))
+            })
+    })
 }
 
 fn required_effects(
