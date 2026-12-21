@@ -1,0 +1,271 @@
+// verus: proven
+//! Native consumer claims and their exclusive release permission.
+
+use core::sync::atomic::Ordering;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::AtomicHistory;
+use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, PAtomicWeakBool};
+use euhedral_weak_memory::invariant::ObjectiveInvariant;
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+use vstd::cell::CellId;
+use vstd::invariant::InvariantPredicate;
+use vstd::open_atomic_invariant;
+use vstd::prelude::*;
+use vstd::resource::Loc;
+use vstd::resource::ghost_var::GhostVar;
+use vstd::resource::ghost_var::GhostVarAuth;
+
+verus! {
+
+broadcast use euhedral_weak_memory::atomic_weak::group_view_history;
+
+type Latest = (nat, bool, ThreadView);
+type Claim = GhostVar<Latest>;
+type State = (AtomicPointsTo<bool>, (GhostVarAuth<Latest>, Option<Claim>));
+
+struct ClaimPredicate;
+
+impl InvariantPredicate<(CellId, Loc), State> for ClaimPredicate {
+    open spec fn inv(key: (CellId, Loc), state: State) -> bool {
+        let (points, (authority, available)) = state;
+        let (latest, locked, view) = authority@;
+        let history = points.hist();
+        &&& points.loc() == key.0
+        &&& authority.id() == key.1
+        &&& history.is_max_timestamp(latest)
+        &&& history.get(latest) == Some((locked, view))
+        &&& points.get_timestamp(view).is_some()
+        &&& points.get_timestamp(view).unwrap() >= latest
+        &&& closed_free_messages(history, latest)
+        &&& locked == available.is_none()
+        &&& available matches Some(token) ==> token.id() == key.1 && token@ == authority@
+    }
+}
+
+pub open spec fn closed_free_messages(history: AtomicHistory<bool>, latest: nat) -> bool {
+    forall|at: nat| #[trigger] history.get_value(at) == Some(false) && at != latest
+        ==> history.contains_timestamp(at + 1)
+}
+
+pub(super) struct ConsumerClaim {
+    native: PAtomicWeakBool,
+    #[allow(dead_code, reason = "only the proof accesses the claim invariant")]
+    invariant: Tracked<ObjectiveInvariant<(CellId, Loc), State, ClaimPredicate>>,
+}
+
+pub(crate) type ConsumerRight = (Claim, ViewSeen);
+
+pub(super) closed spec fn belongs_to(right: ConsumerRight, id: Loc) -> bool {
+    right.0.id() == id && right.0@.1 && right.1@.contains(right.0@.2)
+}
+
+pub(crate) struct ConsumerLock<'a> {
+    cell: &'a ConsumerClaim,
+    #[allow(dead_code, reason = "only the proof accesses the release right")]
+    right: Tracked<Option<ConsumerRight>>,
+}
+
+impl<'a> ConsumerLock<'a> {
+    #[verifier::type_invariant]
+    closed spec fn valid(&self) -> bool {
+        self.cell.wf() && (self.right@ is Some ==> belongs_to(self.right@.unwrap(), self.cell.id()))
+    }
+
+    pub(super) closed spec fn active(&self) -> bool {
+        self.right@ is Some
+    }
+
+    pub(super) closed spec fn id(&self) -> Loc {
+        self.cell.id()
+    }
+
+    pub(super) closed spec fn namespace(&self) -> int {
+        self.cell.namespace()
+    }
+
+    #[inline(always)]
+    pub(super) fn take_right(&mut self) -> (right: Tracked<ConsumerRight>)
+        requires old(self).active(),
+        ensures
+            belongs_to(right@, old(self).id()),
+            final(self).id() == old(self).id(),
+            final(self).namespace() == old(self).namespace(),
+            !final(self).active(),
+        opens_invariants none
+        no_unwind
+    {
+        proof { use_type_invariant(&*self); }
+        Tracked(self.right.borrow_mut().tracked_take())
+    }
+
+    #[inline(always)]
+    pub(super) fn release(&mut self)
+        requires old(self).active(),
+        ensures !final(self).active(),
+        opens_invariants [old(self).namespace()]
+        no_unwind
+    {
+        proof { use_type_invariant(&*self); }
+        let right = self.take_right();
+        self.cell.release_right(right);
+    }
+}
+
+impl ConsumerClaim {
+    #[verifier::type_invariant]
+    closed spec fn wf(&self) -> bool {
+        self.invariant@.constant().0 == self.native.loc()
+    }
+
+    pub closed spec fn id(&self) -> Loc {
+        self.invariant@.constant().1
+    }
+
+    pub closed spec fn namespace(&self) -> int {
+        self.invariant@.namespace()
+    }
+
+    pub(super) fn new() -> (claim: Self)
+        ensures claim.namespace() == 0,
+    {
+        let (native, Tracked(points), Tracked(view), Ghost(at)) = PAtomicWeakBool::new(false);
+        let ghost latest = (at, false, view@);
+        let tracked (authority, token) = GhostVarAuth::new(latest);
+        proof {
+            assert(points.hist().get(at) == Some((false, view@)));
+            assert(closed_free_messages(points.hist(), at));
+        }
+        let tracked invariant = ObjectiveInvariant::<(CellId, Loc), State, ClaimPredicate>::new(
+            (native.loc(), authority.id()),
+            (points, (authority, Some(token))),
+            0,
+        );
+        Self { native, invariant: Tracked(invariant) }
+    }
+
+    #[inline(always)]
+    pub(super) fn try_lock(&self) -> (guard: Option<ConsumerLock<'_>>)
+        ensures guard is Some ==> guard.unwrap().active(),
+        opens_invariants [self.namespace()]
+        no_unwind
+    {
+        proof { use_type_invariant(self); }
+        let tracked mut view = ViewSeen::new();
+        let (acquired, Tracked(claim)) = self.try_acquire(Tracked(&mut view));
+        if acquired {
+            let tracked claim = claim.tracked_unwrap();
+            let tracked right = (claim, view);
+            Some(ConsumerLock { cell: self, right: Tracked(Some(right)) })
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn release_right(&self, Tracked(right): Tracked<ConsumerRight>)
+        requires belongs_to(right, self.id()),
+        opens_invariants [self.namespace()]
+        no_unwind
+    {
+        proof { use_type_invariant(self); }
+        let tracked (claim, mut view) = right;
+        self.release(Tracked(claim), Tracked(&mut view));
+    }
+
+    #[inline(always)]
+    #[allow(clippy::redundant_pattern_matching, reason = "is_ok is not an atomic operation in Verus")]
+    fn try_acquire(&self, Tracked(view): Tracked<&mut ViewSeen>)
+        -> (out: (bool, Tracked<Option<Claim>>))
+        requires self.wf(),
+        ensures
+            out.0 == out.1@.is_some(),
+            out.0 ==> out.1@.unwrap().id() == self.id(),
+            out.0 ==> out.1@.unwrap()@.1,
+            out.0 ==> final(view)@.contains(out.1@.unwrap()@.2),
+        opens_invariants [self.namespace()]
+        no_unwind
+    {
+        let acquired: bool;
+        let tracked mut claim = None;
+        open_atomic_invariant!(self.invariant.borrow().inner() => state => {
+            let tracked (mut points, (mut authority, mut available)) = state;
+            let ghost before = points.hist();
+            let ghost latest = authority@.0;
+            let (result, Ghost(update)) = self.native.compare_exchange(
+                false, true, Ordering::Acquire, Ordering::Relaxed,
+                Tracked(view), Tracked(&mut points),
+            );
+            acquired = matches!(result, Ok(_));
+            proof {
+                if acquired {
+                    assert(before.get_value(update.load_timestamp) == Some(false));
+                    assert(!before.contains_timestamp(update.load_timestamp + 1));
+                    assert(closed_free_messages(before, latest));
+                    assert(update.load_timestamp == latest);
+                    assert(authority@.1 == false);
+                    let tracked mut token = available.tracked_unwrap();
+                    let ghost written = (latest + 1, true, update.store_message_view);
+                    authority.update(&mut token, written);
+                    assert forall|ts: nat| #[trigger] points.hist().contains_timestamp(ts) implies ts <= latest + 1 by {
+                        if ts != latest + 1 {
+                            assert(before.contains_timestamp(ts));
+                        }
+                    }
+                    assert forall|at: nat| #[trigger] points.hist().get_value(at) == Some(false)
+                        && at != latest + 1 implies points.hist().contains_timestamp(at + 1) by {
+                        assert(at != latest + 1);
+                        assert(before.get_value(at) == Some(false));
+                        if at != latest {
+                            assert(before.contains_timestamp(at + 1));
+                        }
+                    }
+                    assert(view@.contains(update.load_message_view));
+                    available = None;
+                    claim = Some(token);
+                }
+                state = (points, (authority, available));
+            }
+        });
+        (acquired, Tracked(claim))
+    }
+
+    #[inline(always)]
+    fn release(&self, Tracked(token): Tracked<Claim>, Tracked(view): Tracked<&mut ViewSeen>)
+        requires self.wf(), token.id() == self.id(), token@.1, old(view)@.contains(token@.2),
+        opens_invariants [self.namespace()]
+        no_unwind
+    {
+        open_atomic_invariant!(self.invariant.borrow().inner() => state => {
+            let tracked (mut points, (mut authority, _available)) = state;
+            let tracked mut token = token;
+            let ghost before = points.hist();
+            let ghost latest = authority@.0;
+            proof {
+                authority.agree(&token);
+                points.get_timestamp_monotonic(view@, token@.2);
+                assert(points.get_timestamp(view@).unwrap() >= latest);
+                assert(authority@.1);
+            }
+            let Ghost(store) = self.native.store(false, Ordering::Release, Tracked(view), Tracked(&mut points));
+            proof {
+                assert(latest < store.timestamp);
+                let ghost unlocked = (store.timestamp, false, store.message_view);
+                authority.update(&mut token, unlocked);
+                assert forall|ts: nat| #[trigger] points.hist().contains_timestamp(ts) implies ts <= store.timestamp by {
+                    if ts != store.timestamp {
+                        assert(before.contains_timestamp(ts));
+                    }
+                }
+                assert forall|at: nat| #[trigger] points.hist().get_value(at) == Some(false)
+                    && at != store.timestamp implies points.hist().contains_timestamp(at + 1) by {
+                    assert(before.get_value(at) == Some(false));
+                    assert(at != latest);
+                    assert(before.contains_timestamp(at + 1));
+                }
+                state = (points, (authority, Some(token)));
+            }
+        });
+    }
+}
+
+}

@@ -1,21 +1,16 @@
 // verus: trusted
 //! Atomic claim transfer and draining under an exclusive consumer claim.
 
+use super::super::super::consumer_claim::ConsumerRight;
 use super::super::{Consumer, Multi, SlotStorage};
 use vstd::prelude::*;
 
 verus! {
 
-#[verifier::reject_recursive_types(T)]
-#[verifier::reject_recursive_types(S)]
-pub(super) tracked struct Claim<T, S: SlotStorage<T>> {
-    ghost _consumer: Consumer<T, Multi, S>,
-}
+pub(super) type Claim<T, S> = (Ghost<Consumer<T, Multi, S>>, ConsumerRight);
 
-impl<T, S: SlotStorage<T>> Claim<T, S> {
-    pub(super) closed spec fn owner(&self) -> Consumer<T, Multi, S> {
-        self._consumer
-    }
+pub(super) open spec fn owner<T, S: SlotStorage<T>>(claim: Claim<T, S>) -> Consumer<T, Multi, S> {
+    claim.0@
 }
 
 #[verifier::reject_recursive_types(P)]
@@ -56,7 +51,7 @@ pub(super) proof fn start_clear<T, S: SlotStorage<T>>(
 ) -> (tracked progress: Progress<Consumer<T, Multi, S>>)
     requires
         forall|i: usize| i < expected.len() ==>
-            claims.dom().contains(i) && (#[trigger] claims[i]).owner() == expected[i as int],
+            claims.dom().contains(i) && owner(#[trigger] claims[i]) == expected[i as int],
     ensures progress.expected() == expected, progress.completed().len() == 0, progress.is_clearing(),
 {
     Progress { _expected: expected, _completed: Seq::empty(), _clearing: true }
@@ -68,15 +63,16 @@ pub(super) fn retain_claim<T, S: SlotStorage<T>>(consumer: &Consumer<T, Multi, S
     -> ((acquired, token): (bool, Tracked<Option<Claim<T, S>>>))
     ensures
         acquired == token@.is_some(),
-        acquired ==> token@.unwrap().owner() == *consumer,
+        acquired ==> owner(token@.unwrap()) == *consumer,
     opens_invariants none
     no_unwind
 {
-    let Some(guard) = consumer.core.try_lock_consumers() else {
+    let Some(mut guard) = consumer.core.try_lock_consumers() else {
         return (false, Tracked(None));
     };
+    let Tracked(right) = guard.take_right();
     std::mem::forget(guard);
-    (true, Tracked(Some(Claim { _consumer: *consumer })))
+    (true, Tracked(Some((Ghost(*consumer), right))))
 }
 
 #[verifier::external_body]
@@ -86,7 +82,7 @@ pub(super) fn release_claim<T, S: SlotStorage<T>>(
     _claim: Tracked<Claim<T, S>>,
     Tracked(progress): Tracked<&mut Progress<Consumer<T, Multi, S>>>,
 )
-    requires _claim@.owner() == *consumer, old(progress).next_is(*consumer), !old(progress).is_clearing(),
+    requires owner(_claim@) == *consumer, old(progress).next_is(*consumer), !old(progress).is_clearing(),
     ensures
         !final(progress).is_clearing(),
         final(progress).expected() == old(progress).expected(),
@@ -94,8 +90,7 @@ pub(super) fn release_claim<T, S: SlotStorage<T>>(
     opens_invariants none
     no_unwind
 {
-    // SAFETY: the claim was transferred out of this consumer's guard and cannot be released twice.
-    unsafe { consumer.core.release_consumer() };
+    consumer.core.consumer_claim().release_right(Tracked(_claim@.1));
     proof { progress._completed = progress._completed.push(*consumer); }
 }
 
@@ -106,7 +101,7 @@ pub(super) fn discard_claimed<T, S: SlotStorage<T>>(
     _claim: Tracked<&Claim<T, S>>,
     Tracked(progress): Tracked<&mut Progress<Consumer<T, Multi, S>>>,
 )
-    requires _claim@.owner() == *consumer, old(progress).next_is(*consumer), old(progress).is_clearing(),
+    requires owner(*_claim@) == *consumer, old(progress).next_is(*consumer), old(progress).is_clearing(),
     ensures
         final(progress).is_clearing(),
         final(progress).expected() == old(progress).expected(),

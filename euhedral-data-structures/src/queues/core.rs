@@ -8,6 +8,7 @@
 //! enforce: one single-producer (`sp_*`) caller at a time, one single-consumer (`sc_*`) caller at a time.
 
 use super::chunk::{Chunk, ChunkPool, FULL, LINK, SlotStorage, TaggedSlot};
+use super::consumer_claim::{ConsumerClaim, ConsumerLock};
 use super::queue::Sink;
 use super::queue_utils::{INCREMENT, MAX_SIZE, RESIZING, RingLayout, SHIFT};
 use crate::atomics::CachePadded;
@@ -77,7 +78,7 @@ pub(crate) struct Core<T, S: SlotStorage<T> = TaggedSlot<T>> {
     config: CachePadded<Config>,
     pub(crate) shared: CachePadded<Shared<T, S>>,
     /// Whether a consumer currently holds this multi-consumer queue.
-    mc_lock: CachePadded<AtomicBool>,
+    mc_lock: CachePadded<ConsumerClaim>,
 }
 
 unsafe impl<T: Send, S: SlotStorage<T>> Send for Core<T, S> {}
@@ -133,7 +134,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 capacity,
                 max_consume_batch: u64::MAX,
             }),
-            mc_lock: CachePadded::new(AtomicBool::new(false)),
+            mc_lock: CachePadded::new(ConsumerClaim::new()),
         }
     }
 
@@ -169,24 +170,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// Becomes the active consumer unless another one is, without waiting.
     #[inline]
     pub(crate) fn try_lock_consumers(&self) -> Option<ConsumerLock<'_>> {
-        self.mc_lock
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-            // Lazily: building the guard eagerly would drop it, and so unlock, when the attempt failed.
-            .then(|| ConsumerLock {
-                cell: &self.mc_lock,
-            })
+        self.mc_lock.try_lock()
     }
 
-    /// Releases a claim transferred out of an acquired guard.
-    ///
-    /// # Safety
-    ///
-    /// The caller owns this queue's active consumer claim, and no other guard can release it.
-    pub(super) unsafe fn release_consumer(&self) {
-        drop(ConsumerLock {
-            cell: &self.mc_lock,
-        });
+    pub(super) fn consumer_claim(&self) -> &ConsumerClaim {
+        &self.mc_lock
     }
 
     /// Reserved positions, which can include slots a producer has claimed but not yet published.
@@ -636,15 +624,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     }
 }
 
-/// Held while a multi-consumer queue's consumer operation runs; released on drop, including by unwind.
-pub(crate) struct ConsumerLock<'a> {
-    cell: &'a AtomicBool,
-}
-
 impl Drop for ConsumerLock<'_> {
     #[inline]
     fn drop(&mut self) {
-        self.cell.store(false, Ordering::Release);
+        self.release();
     }
 }
 

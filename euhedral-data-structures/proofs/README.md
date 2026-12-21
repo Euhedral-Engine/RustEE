@@ -28,6 +28,7 @@ which functions Verus verified.
 
 - [Queue sizing and indexing](queues/sizing-and-indexing.md)
 - [PlainQueue](queues/plain-queue.md)
+- [Concurrent consumers](queues/concurrent-consumers.md)
 - [Partitioned queues](queues/partitioned-queues.md)
 - [Automatic queue and pool cleanup](queues/automatic-cleanup.md)
 

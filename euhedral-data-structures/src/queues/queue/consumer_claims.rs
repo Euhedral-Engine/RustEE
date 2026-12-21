@@ -7,7 +7,7 @@ use std::mem::replace;
 pub(in crate::queues) use trusted::singleton;
 use trusted::{Claim, discard_claimed, release_claim, retain_claim};
 #[cfg(verus_keep_ghost)]
-use trusted::{Progress, start_clear};
+use trusted::{Progress, owner, start_clear};
 use vstd::prelude::*;
 
 mod trusted;
@@ -39,7 +39,7 @@ spec fn prefix_matches<T, S: SlotStorage<T>>(
 ) -> bool {
     &&& claimed <= consumers.len()
     &&& forall|i: usize| tokens.dom().contains(i) == (i < claimed)
-    &&& forall|i: usize| i < claimed ==> (#[trigger] tokens[i]).owner() == consumers[i as int]
+    &&& forall|i: usize| i < claimed ==> owner(#[trigger] tokens[i]) == consumers[i as int]
 }
 
 pub open spec fn attempted_claims<P>(consumers: Seq<P>, count: usize, attempts: Seq<ClaimAttempt<P>>) -> bool {
@@ -164,7 +164,7 @@ impl<T, S: SlotStorage<T>> ConsumerClaims<'_, T, S> {
                 released.completed() == expected.take(index as int),
                 forall|i: usize| tokens.dom().contains(i) == (index <= i < prefix.claimed),
                 forall|i: usize| index <= i < prefix.claimed ==>
-                    (#[trigger] tokens[i]).owner() == prefix.consumers@[i as int],
+                    owner(#[trigger] tokens[i]) == prefix.consumers@[i as int],
             decreases prefix.claimed - index,
         {
             let tracked token = tokens.tracked_remove(index);

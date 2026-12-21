@@ -56,8 +56,9 @@ It can start clearing only after acquiring every requested claim. On a
 refusal, the guard releases precisely the acquired prefix without dispatching
 a clear. The guard also releases those claims during unwinding. Its
 [concurrent boundary](../../src/queues/queue/consumer_claims/trusted.rs) supplies
-the linear claim from a successful atomic acquisition, releases the
-corresponding claim, and drains one queue under that exclusive claim. The
+the [native release right](concurrent-consumers.md) from a successful
+atomic acquisition. It associates that right with the partition, releases
+it through the native claim, and drains one queue under its exclusive claim. The
 proof records release and discard at those operations and checks their
 complete ordered sequences. Acquisition stores each claim in the guard as
 it succeeds. Normal completion and refusal explicitly release through the

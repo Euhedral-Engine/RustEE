@@ -1,5 +1,6 @@
 // verus: trusted
 mod chunk;
+mod consumer_claim;
 mod core;
 mod partition_traversal;
 pub mod partitioned;
