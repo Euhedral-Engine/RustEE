@@ -243,9 +243,17 @@ impl<T> SinglePool<T> {
         ensures witness@.id() == self.gate_id(), witness@@,
         opens_invariants [self.namespace()]
     )]
-    #[allow(clippy::unused_unit, reason = "Verus returns the close witness alongside unit")]
+    #[allow(
+        clippy::unused_unit,
+        reason = "Verus returns the close witness alongside unit"
+    )]
     pub fn close(self) {
-        let Self { mut producer, consumer: _consumer, buffer: _buffer, .. } = self;
+        let Self {
+            mut producer,
+            consumer: _consumer,
+            buffer: _buffer,
+            ..
+        } = self;
         proof_decl! { let tracked closed; }
         proof_with! { Tracked(view) => Tracked(closed) }
         producer.close();
@@ -453,13 +461,20 @@ impl<T> SharedPool<T> {
         ensures witness@.id() == self.gate_id(), witness@@,
         opens_invariants [self.namespace()]
     )]
-    #[allow(clippy::unused_unit, reason = "Verus returns the close witness alongside unit")]
+    #[allow(
+        clippy::unused_unit,
+        reason = "Verus returns the close witness alongside unit"
+    )]
     pub fn close(self) {
         proof_decl! {
             use_type_invariant(&self);
             let tracked closed;
         }
-        let Self { mut producer, consumer: _consumer, .. } = self;
+        let Self {
+            mut producer,
+            consumer: _consumer,
+            ..
+        } = self;
         proof_with! { Tracked(view) => Tracked(closed) }
         producer.close();
         proof_decl! { let tracked witness = closed.tracked_unwrap(); }

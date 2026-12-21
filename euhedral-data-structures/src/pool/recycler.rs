@@ -11,9 +11,9 @@ use super::return_gate::{self, ReturnGate};
 use native::{WeakReturn, clone_weak, downgrade, offer, upgrade};
 
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::ViewSeen;
-#[cfg(verus_keep_ghost)]
 use super::queue_boundary::{producer_id, queue_capacity};
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(verus_keep_ghost)]
 use native::weak_target;
 use vstd::cell::CellId;
@@ -211,8 +211,14 @@ impl<T> ReturnOwner<T> {
             closed@ matches Some(witness) ==> witness.id() == old(self).gate_id() && witness@,
         opens_invariants [old(self).namespace()]
     )]
-    #[allow(clippy::mem_replace_option_with_none, reason = "Verus specifies which invariants replacement can open")]
-    #[allow(clippy::unused_unit, reason = "Verus returns the close witness alongside unit")]
+    #[allow(
+        clippy::mem_replace_option_with_none,
+        reason = "Verus specifies which invariants replacement can open"
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "Verus returns the close witness alongside unit"
+    )]
     pub(super) fn close(&mut self) {
         proof_decl! { use_type_invariant(&*self); }
         if let Some(live) = replace(&mut self.live, None) {
