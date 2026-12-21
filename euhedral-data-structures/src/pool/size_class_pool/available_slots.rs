@@ -40,7 +40,7 @@ pub(super) struct AvailableSlots {
 #[allow(dead_code, reason = "the return receipt is used only in proofs")]
 pub tracked struct SlotReturn {
     pub tracked receipt: CreditReceipt,
-    pub ghost publication: SlotPublication,
+    pub tracked publication: SlotPublication,
 }
 
 #[allow(dead_code, reason = "admission evidence is used only in proofs")]
@@ -66,6 +66,25 @@ impl AvailableSlots {
             call.value() == request,
     {
         self.credits.issue(issuer, request)
+    }
+
+    pub proof fn acquire_covers_return(
+        tracked &self,
+        tracked lease: &SlotLease,
+        tracked publication: &SlotPublication,
+        bitmap_ns: int,
+    )
+        requires
+            self.wf(bitmap_ns),
+            lease.instance_id() == self.identity(),
+            publication.instance_id() == self.identity(),
+            lease.element() == publication.element().0,
+            lease.valid_publication(),
+        ensures
+            lease.released_at() >= publication.element().1.0,
+            lease.released_view().contains(publication.element().1.1),
+    {
+        self.credits.acquire_covers_return(lease, publication);
     }
 
     pub closed spec fn credit_ns(&self) -> int {
@@ -190,7 +209,7 @@ impl AvailableSlots {
         let (credits, _state) =
             verus_exec_expr! { Credits::new(capacity, Ghost(credit_ns), Ghost(layout)) };
         proof_decl! {
-            let tracked (instance, mut tokens, issuer) = _state.get();
+            let tracked (instance, mut tokens, mut stamps, issuer) = _state.get();
         }
         let mut words = Vec::with_capacity(word_count as usize);
         let mut index = 0u32;
@@ -204,6 +223,11 @@ impl AvailableSlots {
                 instance.id() == credits.identity(),
                 instance.capacity() == capacity,
                 tokens.instance_id() == credits.identity(),
+                stamps.instance_id() == credits.identity(),
+                forall|at: nat| index <= at < word_count
+                    ==> #[trigger] stamps.dom().contains(at),
+                forall|at: nat| index <= at < word_count
+                    ==> #[trigger] stamps[at] == Map::empty(),
                 index <= word_count,
                 words@.len() == index,
                 word_count as nat == (capacity as nat + 63) / 64,
@@ -228,9 +252,10 @@ impl AvailableSlots {
             assert(tokens[index as nat] == layout[index as nat]);
             assert(layout[index as nat] == word_value(capacity as nat, index as nat));
             let tracked word_token = tokens.remove(index as nat);
+            let tracked returns = stamps.remove(index as nat);
             assert(value == word_value(capacity as nat, index as nat));
             let word = PhysicalWord::new(
-                value, Ghost(bitmap_ns), Tracked(instance.clone()), Tracked(word_token),
+                value, Ghost(bitmap_ns), Tracked(instance.clone()), Tracked(word_token), Tracked(returns),
             );
             words.push(word);
             index += 1;
@@ -257,10 +282,9 @@ impl AvailableSlots {
             returned@.receipt.instance_id() == self.identity(),
             returned@.receipt.element().0 == call.key(),
             returned@.receipt.element().2.returned_slot == Some(idx as nat),
-            returned@.publication.instance == self.identity(),
-            returned@.publication.index == idx,
-            returned@.publication.view.contains(old(vs)@),
-            returned@.publication.valid(),
+            returned@.publication.instance_id() == self.identity(),
+            returned@.publication.element().0 == idx,
+            returned@.publication.element().1.1.contains(old(vs)@),
         no_unwind
     )]
     #[cfg_attr(
@@ -285,7 +309,7 @@ impl AvailableSlots {
         proof_with! { Tracked(vs), Tracked(credit), Ghost(idx as nat), Tracked(call) => Tracked(receipt) }
         self.credits.return_credit();
         proof_decl! {
-            let tracked witness = SlotReturn { receipt, publication: _publication@ };
+            let tracked witness = SlotReturn { receipt, publication: _publication.get() };
         }
         proof_with! { |= Tracked(witness) }
         ()

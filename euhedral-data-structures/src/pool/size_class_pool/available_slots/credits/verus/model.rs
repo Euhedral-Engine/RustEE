@@ -7,6 +7,7 @@
 )]
 
 use euhedral_weak_memory::objective_tokens;
+use euhedral_weak_memory::thread_view::ThreadView;
 use verus_state_machines_macros::tokenized_state_machine;
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -31,6 +32,13 @@ impl CreditEvent {
     pub open spec fn granted(self) -> bool {
         self.before != 0 && self.returned_slot.is_none()
     }
+}
+
+pub type Stamp = (nat, ThreadView);
+pub type WordStamps = Map<u64, Stamp>;
+
+pub open spec fn covers(stamp: Option<Stamp>, earlier: Stamp) -> bool {
+    stamp is Some && (stamp->0).0 >= earlier.0 && (stamp->0).1.contains(earlier.1)
 }
 
 pub open spec fn word_of(idx: nat) -> nat {
@@ -150,8 +158,8 @@ tokenized_state_machine! {
             #[sharding(count)]
             pub reserved: nat,
 
-            #[sharding(set)]
-            pub owned: Set<nat>,
+            #[sharding(map)]
+            pub owned: Map<nat, Option<Stamp>>,
 
             #[sharding(map)]
             pub words: Map<nat, u64>,
@@ -170,17 +178,23 @@ tokenized_state_machine! {
 
             #[sharding(map)]
             pub calls: Map<nat, Option<nat>>,
+
+            #[sharding(map)]
+            pub stamps: Map<nat, WordStamps>,
+
+            #[sharding(persistent_set)]
+            pub publications: Set<(nat, Stamp)>,
         }
 
         #[invariant]
         pub fn partition(&self) -> bool {
-            self.available + self.reserved + self.pending_credit.len() + self.owned.len()
+            self.available + self.reserved + self.pending_credit.len() + self.owned.dom().len()
                 == self.capacity
         }
 
         #[invariant]
         pub fn valid_slots(&self) -> bool {
-            forall|idx: nat| #[trigger] self.owned.contains(idx) ==> idx < self.capacity
+            forall|idx: nat| #[trigger] self.owned.dom().contains(idx) ==> idx < self.capacity
         }
 
         #[invariant]
@@ -192,7 +206,7 @@ tokenized_state_machine! {
         #[invariant]
         pub fn bits_are_ownership(&self) -> bool {
             forall|idx: nat| idx < self.capacity
-                ==> #[trigger] self.owned.contains(idx)
+                ==> #[trigger] self.owned.dom().contains(idx)
                     == !is_free(self.words[word_of(idx)], bit_of(idx))
         }
 
@@ -208,19 +222,33 @@ tokenized_state_machine! {
             forall|id: nat| #[trigger] self.calls.dom().contains(id) ==> id < self.issued
         }
 
+        #[invariant]
+        pub fn ownership_has_current_stamp(&self) -> bool {
+            forall|idx: nat| #[trigger] self.owned.dom().contains(idx) ==>
+                self.owned[idx] == self.stamps[word_of(idx)].get(bit_of(idx))
+        }
+
+        #[invariant]
+        pub fn publications_are_covered(&self) -> bool {
+            forall|entry: (nat, Stamp)| #[trigger] self.publications.contains(entry) ==>
+                covers(self.stamps[word_of(entry.0)].get(bit_of(entry.0)), entry.1)
+        }
+
         init! {
             new(capacity: nat, words: Map<nat, u64>, first: nat) {
                 require initial_words(words, capacity);
                 init capacity = capacity;
                 init available = capacity;
                 init reserved = 0;
-                init owned = Set::empty();
+                init owned = Map::empty();
                 init words = words;
                 init pending_credit = Multiset::empty();
                 init events = Set::empty();
                 init last_credit = first;
                 init issued = 0;
                 init calls = Map::empty();
+                init stamps = words.map_values(|_: u64| Map::empty());
+                init publications = Set::empty();
             }
         }
 
@@ -254,19 +282,25 @@ tokenized_state_machine! {
         }
 
         transition! {
-            claim(idx: nat, old: u64) {
+            claim(idx: nat, old: u64, stamped: WordStamps) {
                 require idx < pre.capacity;
+                have stamps >= [word_of(idx) => stamped];
                 require is_free(old, bit_of(idx));
                 remove words -= [word_of(idx) => old];
                 remove reserved -= (1);
-                add owned += set {idx};
+                add owned += [idx => stamped.get(bit_of(idx))];
                 add words += [word_of(idx) => old & !(1u64 << bit_of(idx))];
             }
         }
 
         transition! {
-            publish_return(idx: nat, old: u64) {
-                remove owned -= set {idx};
+            publish_return(idx: nat, old: u64, stamped: WordStamps, publication: Stamp) {
+                remove owned -= [idx => stamped.get(bit_of(idx))];
+                remove stamps -= [word_of(idx) => stamped];
+                require !stamped.dom().contains(bit_of(idx))
+                    || covers(Some(publication), stamped[bit_of(idx)]);
+                add stamps += [word_of(idx) => stamped.insert(bit_of(idx), publication)];
+                add publications (union)= set { (idx, publication) };
                 remove words -= [word_of(idx) => old];
                 add words += [word_of(idx) => old | (1u64 << bit_of(idx))];
                 add pending_credit += (Multiset::singleton(idx));
@@ -294,10 +328,26 @@ tokenized_state_machine! {
         }
 
         property! {
-            owned_bit_is_clear(idx: nat, word_value: u64) {
-                have owned >= set {idx};
+            owned_bit_is_clear(idx: nat, word_value: u64, stamp: Option<Stamp>) {
+                have owned >= [idx => stamp];
                 have words >= [word_of(idx) => word_value];
                 assert(!is_free(word_value, bit_of(idx)));
+            }
+        }
+
+        property! {
+            owned_stamp(idx: nat, current: Option<Stamp>, word: WordStamps) {
+                have owned >= [idx => current];
+                have stamps >= [word_of(idx) => word];
+                assert(current == word.get(bit_of(idx)));
+            }
+        }
+
+        property! {
+            owned_view_covers_publication(idx: nat, current: Option<Stamp>, previous: Stamp) {
+                have owned >= [idx => current];
+                have publications >= set { (idx, previous) };
+                assert(covers(current, previous));
             }
         }
 
@@ -330,14 +380,14 @@ tokenized_state_machine! {
         fn refuse_inductive(pre: Self, post: Self, call: nat, timestamp: nat) {}
 
         #[inductive(claim)]
-        fn claim_inductive(pre: Self, post: Self, idx: nat, old: u64) {
+        fn claim_inductive(pre: Self, post: Self, idx: nat, old: u64, stamped: WordStamps) {
             let word = word_of(idx);
             let new = old & !(1u64 << bit_of(idx));
             assert(post.words =~= pre.words.insert(word, new));
-            assert(post.owned =~= pre.owned.insert(idx));
-            assert(post.owned.len() == pre.owned.len() + 1);
+            assert(post.owned.dom() =~= pre.owned.dom().insert(idx));
+            assert(post.owned.dom().len() == pre.owned.dom().len() + 1);
             assert forall|other: nat| other < post.capacity implies
-                #[trigger] post.owned.contains(other)
+                #[trigger] post.owned.dom().contains(other)
                     == !is_free(post.words[word_of(other)], bit_of(other)) by {
                 if word_of(other) == word {
                     change_bit(old, new, idx, other, false);
@@ -355,15 +405,39 @@ tokenized_state_machine! {
         }
 
         #[inductive(publish_return)]
-        fn publish_return_inductive(pre: Self, post: Self, idx: nat, old: u64) {
+        fn publish_return_inductive(pre: Self, post: Self, idx: nat, old: u64,
+            stamped: WordStamps, publication: Stamp)
+        {
+            assert forall|entry: (nat, Stamp)| #[trigger] post.publications.contains(entry)
+                implies covers(post.stamps[word_of(entry.0)].get(bit_of(entry.0)), entry.1) by {
+                if entry == (idx, publication) {
+                    ThreadView::contains_refl(publication.1);
+                } else {
+                    assert(pre.publications.contains(entry));
+                    if entry.0 == idx {
+                        assert(covers(stamped.get(bit_of(idx)), entry.1));
+                        assert(covers(Some(publication), stamped[bit_of(idx)]));
+                        ThreadView::contains_trans(publication.1, stamped[bit_of(idx)].1, entry.1.1);
+                    } else if word_of(entry.0) == word_of(idx) {
+                        assert(bit_of(entry.0) != bit_of(idx));
+                    }
+                }
+            }
+            assert forall|other: nat| #[trigger] post.owned.dom().contains(other) implies
+                post.owned[other] == post.stamps[word_of(other)].get(bit_of(other)) by {
+                if word_of(other) == word_of(idx) {
+                    assert(other != idx);
+                    assert(bit_of(other) != bit_of(idx));
+                }
+            }
             assert(post.pending_credit.len() == pre.pending_credit.len() + 1);
             let word = word_of(idx);
             let new = old | (1u64 << bit_of(idx));
             assert(post.words =~= pre.words.insert(word, new));
-            assert(post.owned =~= pre.owned.remove(idx));
-            assert(post.owned.len() + 1 == pre.owned.len());
+            assert(post.owned.dom() =~= pre.owned.dom().remove(idx));
+            assert(post.owned.dom().len() + 1 == pre.owned.dom().len());
             assert forall|other: nat| other < post.capacity implies
-                #[trigger] post.owned.contains(other)
+                #[trigger] post.owned.dom().contains(other)
                     == !is_free(post.words[word_of(other)], bit_of(other)) by {
                 if word_of(other) == word {
                     change_bit(old, new, idx, other, true);
@@ -396,7 +470,9 @@ objective_tokens!(Availability {
     words,
     pending_credit,
     events,
-    last_credit
+    last_credit,
+    stamps,
+    publications
 });
 
 verus! {
@@ -416,14 +492,14 @@ pub proof fn reserved_has_free_bit(state: AvailabilityState)
     range_set_properties(0nat, state.capacity);
     if !(exists|idx: nat| idx < state.capacity
         && is_free(#[trigger] state.words[word_of(idx)], bit_of(idx))) {
-        assert forall|idx: nat| #[trigger] range.contains(idx) <==> state.owned.contains(idx) by {
+        assert forall|idx: nat| #[trigger] range.contains(idx) <==> state.owned.dom().contains(idx) by {
             if idx < state.capacity {
                 assert(!is_free(state.words[word_of(idx)], bit_of(idx)));
-                assert(state.owned.contains(idx));
+                assert(state.owned.dom().contains(idx));
             }
         }
-        assert(state.owned =~= range);
-        assert(state.owned.len() == state.capacity);
+        assert(state.owned.dom() =~= range);
+        assert(state.owned.dom().len() == state.capacity);
     }
 }
 

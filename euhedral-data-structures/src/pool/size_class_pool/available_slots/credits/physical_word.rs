@@ -11,8 +11,6 @@ use vstd::invariant::InvariantPredicate;
 use vstd::multiset::Multiset;
 use vstd::open_atomic_invariant;
 use vstd::prelude::*;
-use vstd::resource::ghost_var::GhostVar;
-use vstd::resource::ghost_var::GhostVarAuth;
 use vstd::tokens::InstanceId;
 
 use super::super::bits::take_low_bit;
@@ -21,7 +19,7 @@ use super::history::{
     contiguous, extend_read_log, last_is_unique, last_of, newer_failure, read_log, record_read,
 };
 #[cfg(verus_keep_ghost)]
-use super::model::{bit_of, is_free, word_of};
+use super::model::{WordStamps, bit_of, covers, is_free, word_of};
 #[cfg(verus_keep_ghost)]
 use super::reads::ReadHistory;
 use super::trusted::{Availability, ReadLog, Seen, ViewSeen};
@@ -31,7 +29,7 @@ verus! {
 
 broadcast use group_view_history;
 
-type ReturnStamps = (GhostVarAuth<Map<u64, nat>>, GhostVar<Map<u64, nat>>);
+type ReturnStamps = Availability::stamps;
 type WordState = (AtomicPointsTo<u64>, (Availability::words, (ReturnStamps, ReadLog)));
 type Key = (CellId, InstanceId, nat, nat, InstanceId);
 
@@ -50,24 +48,13 @@ type WordClaim = (
 );
 
 
-#[allow(dead_code, reason = "the release publication is used only in proofs")]
-pub ghost struct SlotPublication {
-    pub instance: InstanceId,
-    pub index: nat,
-    pub timestamp: nat,
-    pub view: ThreadView,
-    pub location: CellId,
-    pub history: AtomicHistory<u64>,
-}
+pub type SlotPublication = Availability::publications;
 
 #[allow(dead_code, reason = "the slot lease is used only in proofs")]
 pub tracked struct SlotLease {
     tracked token: Availability::owned,
     ghost released_at: nat,
     ghost released_view: ThreadView,
-    ghost location: CellId,
-    ghost first: nat,
-    ghost acquired_history: AtomicHistory<u64>,
 }
 
 impl SlotLease {
@@ -76,7 +63,7 @@ impl SlotLease {
     }
 
     pub closed spec fn element(self) -> nat {
-        self.token.element()
+        self.token.key()
     }
 
     pub closed spec fn released_at(self) -> nat {
@@ -87,51 +74,28 @@ impl SlotLease {
         self.released_view
     }
 
-    pub closed spec fn acquired_history(self) -> AtomicHistory<u64> {
-        self.acquired_history
-    }
-
-    pub closed spec fn location(self) -> CellId {
-        self.location
-    }
-
-    pub open spec fn observes(self, publication: SlotPublication) -> bool {
-        &&& self.instance_id() == publication.instance
-        &&& self.element() == publication.index
-        &&& self.location() == publication.location
-        &&& self.acquired_history().get(publication.timestamp)
-            == publication.history.get(publication.timestamp)
-        &&& self.acquired_history().get((publication.timestamp - 1) as nat)
-            == publication.history.get((publication.timestamp - 1) as nat)
-    }
-
     pub closed spec fn valid_publication(self) -> bool {
-        &&& latest_return(self.acquired_history, self.first, bit_of(self.element()), self.released_at())
-        &&& self.acquired_history.thread_view(self.released_at()) == self.released_view()
-        &&& chained_views(self.acquired_history)
+        self.token.value().is_some() ==>
+            self.token.value() == Some((self.released_at(), self.released_view()))
     }
 
-    pub proof fn observes_latest_return(tracked &self, publication: SlotPublication)
+    pub proof fn covers_return(
+        tracked &self,
+        tracked instance: &Availability::Instance,
+        tracked publication: &SlotPublication,
+    )
         requires
             self.valid_publication(),
-            self.observes(publication),
-            publication.valid(),
-        ensures publication.timestamp <= self.released_at(),
-            self.released_view().contains(publication.view),
-            publication.timestamp == self.released_at() ==> publication.view == self.released_view(),
+            self.instance_id() == instance.id(),
+            publication.instance_id() == instance.id(),
+            publication.element().0 == self.element(),
+        ensures
+            self.released_at() >= publication.element().1.0,
+            self.released_view().contains(publication.element().1.1),
     {
-        let bit = bit_of(self.element());
-        assert(rise(self.acquired_history, publication.timestamp, bit));
-        assert(self.acquired_history.get(publication.timestamp).is_some());
-        assert(self.acquired_history.get(self.released_at()).is_some());
-    }
-
-}
-
-impl SlotPublication {
-    pub open spec fn valid(self) -> bool {
-        &&& rise(self.history, self.timestamp, bit_of(self.index))
-        &&& self.history.thread_view(self.timestamp) == self.view
+        instance.owned_view_covers_publication(
+            self.element(), self.token.value(), publication.element().1, &self.token, publication,
+        );
     }
 }
 
@@ -153,8 +117,9 @@ impl InvariantPredicate<Key, WordState> for WordPred {
         &&& contiguous(state.0.hist(), key.3, last_of(state.0, key.3))
         &&& state.0.hist().value(last_of(state.0, key.3)) == state.1.0.value()
         &&& chained_views(state.0.hist())
-        &&& state.1.1.0.0.id() == state.1.1.0.1.id()
-        &&& known_returns(state.0.hist(), key.3, state.1.1.0.0@)
+        &&& state.1.1.0.instance_id() == key.1
+        &&& state.1.1.0.key() == key.2
+        &&& known_returns(state.0.hist(), key.3, state.1.1.0.value())
         &&& state.1.1.1.0.id() == key.4
         &&& read_log(state.0.hist(), state.1.1.1, |v: u64| v)
     }
@@ -174,14 +139,19 @@ closed spec fn latest_return(h: AtomicHistory<u64>, first: nat, bit: u64, stamp:
     &&& forall|later: nat| #[trigger] rise(h, later, bit) ==> later <= stamp
 }
 
-closed spec fn known_returns(h: AtomicHistory<u64>, first: nat, stamps: Map<u64, nat>) -> bool {
-    &&& forall|bit: u64| bit < 64 ==> #[trigger] stamps.dom().contains(bit)
-    &&& forall|bit: u64| bit < 64 ==> #[trigger] latest_return(h, first, bit, stamps[bit])
+spec fn stamp_time(stamps: WordStamps, bit: u64, first: nat) -> nat {
+    if stamps.dom().contains(bit) { stamps[bit].0 } else { first }
+}
+
+closed spec fn known_returns(h: AtomicHistory<u64>, first: nat, stamps: WordStamps) -> bool {
+    &&& forall|bit: u64| bit < 64 ==> #[trigger] latest_return(h, first, bit, stamp_time(stamps, bit, first))
+    &&& forall|bit: u64| #[trigger] stamps.dom().contains(bit) ==>
+        h.contains_timestamp(stamps[bit].0) && stamps[bit].1 == h.thread_view(stamps[bit].0)
 }
 
 proof fn extend_returns(
     old: AtomicHistory<u64>, new: AtomicHistory<u64>, first: nat, last: nat,
-    stamps: Map<u64, nat>, before: u64, after: u64, view: ThreadView, changed: Option<u64>,
+    stamps: WordStamps, before: u64, after: u64, view: ThreadView, changed: Option<u64>,
 )
     requires
         known_returns(old, first, stamps),
@@ -189,20 +159,26 @@ proof fn extend_returns(
         new == old.insert(last + 1, after, view),
         forall|bit: u64| bit < 64 ==> (#[trigger] is_free(after, bit) && !is_free(before, bit))
             == (changed == Some(bit)),
-    ensures known_returns(new, first, if changed is Some { stamps.insert(changed->0, last + 1) } else { stamps }),
+    ensures known_returns(new, first, if changed is Some { stamps.insert(changed->0, (last + 1, view)) } else { stamps }),
 {
     let next = last + 1;
-    let updated = if changed is Some { stamps.insert(changed->0, next) } else { stamps };
+    let updated = if changed is Some { stamps.insert(changed->0, (next, view)) } else { stamps };
+    assert(new.contains_timestamp(last));
+    assert(new.contains_timestamp(next));
     assert(new.value(last) == before);
     assert(new.value(next) == after);
-    assert forall|bit: u64| bit < 64 implies #[trigger] latest_return(new, first, bit, updated[bit]) by {
-        let stamp = updated[bit];
-        assert(latest_return(old, first, bit, stamps[bit]));
+    assert forall|bit: u64| bit < 64 implies #[trigger] latest_return(new, first, bit, stamp_time(updated, bit, first)) by {
+        let stamp = stamp_time(updated, bit, first);
+        let previous = stamp_time(stamps, bit, first);
+        assert(latest_return(old, first, bit, previous));
         if changed == Some(bit) {
             assert(stamp == next);
+            assert(is_free(after, bit));
+            assert(!is_free(before, bit));
+            assert(next > 0 && (next - 1) as nat == last);
             assert(rise(new, next, bit));
         } else {
-            assert(stamp == stamps[bit]);
+            assert(stamp == previous);
             assert(old.contains_timestamp(stamp));
             assert(stamp <= last);
             if stamp != first {
@@ -218,6 +194,16 @@ proof fn extend_returns(
                 assert(at <= last);
                 assert(rise(old, at, bit));
             }
+        }
+    }
+    assert forall|bit: u64| #[trigger] updated.dom().contains(bit) implies
+        new.contains_timestamp(updated[bit].0)
+            && updated[bit].1 == new.thread_view(updated[bit].0) by {
+        if changed != Some(bit) {
+            assert(stamps.dom().contains(bit));
+            assert(updated[bit] == stamps[bit]);
+            assert(old.contains_timestamp(updated[bit].0));
+            assert(updated[bit].0 != next);
         }
     }
 }
@@ -316,10 +302,14 @@ impl PhysicalWord {
         Ghost(ns): Ghost<int>,
         Tracked(owner): Tracked<Availability::Instance>,
         Tracked(word_token): Tracked<Availability::words>,
+        Tracked(word_stamps): Tracked<ReturnStamps>,
     ) -> (result: Self)
         requires
             word_token.instance_id() == owner.id(),
             word_token.value() == initial,
+            word_stamps.instance_id() == owner.id(),
+            word_stamps.key() == word_token.key(),
+            word_stamps.value() == Map::empty(),
         ensures
             result.wf(),
             result.namespace() == ns,
@@ -331,15 +321,14 @@ impl PhysicalWord {
             PAtomicWeakU64::new(initial);
         let tracked (Tracked(read_history), Tracked(entries), _) = ReadHistory::Instance::new();
         let ghost key: Key = (atomic.loc(), owner.id(), word_token.key(), first, read_history.id());
-        let ghost stamps = Map::new(Set::<u64>::range(0, 64), |bit: u64| first);
+        let ghost stamps = word_stamps.value();
         proof {
             assert forall|t: nat| #[trigger] permission.hist().contains_timestamp(t)
                 <==> first <= t <= first by {}
             assert(permission.hist().get(first) == Some((initial, view@)));
             assert forall|bit: u64| bit < 64
-                implies #[trigger] latest_return(permission.hist(), first, bit, stamps[bit]) by {
-                assert(stamps.dom().contains(bit));
-                assert(stamps[bit] == first);
+                implies #[trigger] latest_return(permission.hist(), first, bit, stamp_time(stamps, bit, first)) by {
+                assert(stamp_time(stamps, bit, first) == first);
                 assert forall|at: nat| #[trigger] rise(permission.hist(), at, bit) implies at <= first by {
                     assert(permission.hist().contains_timestamp(at));
                 }
@@ -354,8 +343,7 @@ impl PhysicalWord {
                 ThreadView::contains_refl(permission.hist().thread_view(first));
             }
         }
-        let tracked returns = GhostVarAuth::new(stamps);
-        let tracked invariant = WordInvariant::new(key, (permission, (word_token, (returns, (read_history, entries)))), ns);
+        let tracked invariant = WordInvariant::new(key, (permission, (word_token, (word_stamps, (read_history, entries)))), ns);
         Self { atomic, instance: Tracked(owner), invariant: Tracked(invariant) }
     }
 
@@ -399,8 +387,8 @@ impl PhysicalWord {
         let ghost before_view = vs@;
         let result;
         open_atomic_invariant!(self.invariant.borrow().inner() => state => {
-            let tracked (mut pt, (mut word_token, (returns, mut reads))) = state;
-            let ghost stamps = returns.0@;
+            let tracked (mut pt, (mut word_token, (word_stamps, mut reads))) = state;
+            let ghost stamps = word_stamps.value();
             let ghost key = self.invariant@.constant();
             let ghost latest = last_of(pt, key.3);
             let ghost prior = pt;
@@ -420,10 +408,9 @@ impl PhysicalWord {
                     assert(next == expected & !(1u64 << bit_of(idx)));
                     let tracked held = outcome.tracked_unwrap_err();
                     let tracked (Tracked(slot), Tracked(updated)) =
-                        self.instance.borrow().claim(idx, expected, held, word_token);
+                        self.instance.borrow().claim(idx, expected, stamps, held, word_token, &word_stamps);
                     word_token = updated;
-                    assert(stamps.dom().contains(bit as u64));
-                    let released_at = stamps[bit as u64];
+                    let released_at = stamp_time(stamps, bit as u64, key.3);
                     assert(latest_return(prior.hist(), key.3, bit as u64, released_at));
                     assert(prior.hist().contains_timestamp(released_at));
                     assert(released_at <= latest);
@@ -433,8 +420,7 @@ impl PhysicalWord {
                     assert(prior.hist().thread_view(latest) == step.load_message_view);
                     assert(step.load_message_view.contains(released_view));
                     ThreadView::contains_trans(vs@, step.load_message_view, released_view);
-                    outcome = Ok(SlotLease { token: slot, released_at, released_view,
-                        location: key.0, first: key.3, acquired_history: prior.hist() });
+                    outcome = Ok(SlotLease { token: slot, released_at, released_view });
                     let removed = bit as u64;
                     assert forall|b: u64| b < 64 && #[trigger] is_free(next, b)
                         implies is_free(expected, b) by {
@@ -454,7 +440,7 @@ impl PhysicalWord {
                         step.load_timestamp, actual));
                     assert(self.knows(failure->0, actual, vs@));
                 }
-                state = (pt, (word_token, (returns, reads)));
+                state = (pt, (word_token, (word_stamps, reads)));
             }
         });
         (result, Tracked(outcome), Tracked(failure))
@@ -473,13 +459,13 @@ impl PhysicalWord {
         let result;
         let tracked seen;
         open_atomic_invariant!(self.invariant.borrow().inner() => state => {
-            let tracked (pt, (word_token, (returns, mut reads))) = state;
+            let tracked (pt, (word_token, (word_stamps, mut reads))) = state;
             let (value, Ghost(ld)) = self.atomic.load(Ordering::Relaxed, Tracked(vs), Tracked(&pt));
             result = value;
             proof {
                 seen = record_read(pt, &mut reads, |v: u64| v, ld.timestamp, value);
                 assert(self.knows(seen, value, vs@));
-                state = (pt, (word_token, (returns, reads)));
+                state = (pt, (word_token, (word_stamps, reads)));
             }
         });
         (result, Tracked(seen))
@@ -506,8 +492,8 @@ impl PhysicalWord {
         let tracked seen;
         let ghost sample;
         open_atomic_invariant!(self.invariant.borrow().inner() => state => {
-            let tracked (mut pt, (word_token, (returns, mut reads))) = state;
-            let ghost stamps = returns.0@;
+            let tracked (mut pt, (word_token, (word_stamps, mut reads))) = state;
+            let ghost stamps = word_stamps.value();
             let ghost key = self.invariant@.constant();
             let ghost latest = last_of(pt, key.3);
             let ghost prior = pt;
@@ -526,7 +512,7 @@ impl PhysicalWord {
                 extend_returns(prior.hist(), pt.hist(), key.3, latest, stamps,
                     value, value, step.store_message_view, None);
                 last_is_unique(pt, key.3, step.load_timestamp + 1);
-                state = (pt, (word_token, (returns, reads)));
+                state = (pt, (word_token, (word_stamps, reads)));
             }
         });
         (result, Tracked(seen), Ghost(sample))
@@ -537,7 +523,7 @@ impl PhysicalWord {
         idx: u32,
         Tracked(vs): Tracked<&mut ViewSeen>,
         Tracked(slot): Tracked<SlotLease>,
-    ) -> (out: (Tracked<Availability::pending_credit_multiset>, Ghost<SlotPublication>))
+    ) -> (out: (Tracked<Availability::pending_credit_multiset>, Tracked<SlotPublication>))
         requires
             self.wf(),
             word_of(idx as nat) == self.word_index(),
@@ -548,10 +534,9 @@ impl PhysicalWord {
             final(vs)@.contains(old(vs)@),
             out.0@.instance_id() == self.identity(),
             out.0@.multiset() == Multiset::singleton(idx as nat),
-            out.1@.instance == self.identity(),
-            out.1@.index == idx,
-            out.1@.view.contains(old(vs)@),
-            out.1@.valid(),
+            out.1@.instance_id() == self.identity(),
+            out.1@.element().0 == idx,
+            out.1@.element().1.1.contains(old(vs)@),
         opens_invariants [self.namespace()]
         no_unwind
     {
@@ -563,10 +548,10 @@ impl PhysicalWord {
         }
         let mask = 1u64 << bit;
         let tracked returned;
-        let ghost publication;
+        let tracked publication;
         open_atomic_invariant!(self.invariant.borrow().inner() => state => {
-            let tracked (mut pt, (word_token, ((mut authority, mut handle), reads))) = state;
-            let ghost stamps = authority@;
+            let tracked (mut pt, (word_token, (word_stamps, reads))) = state;
+            let ghost stamps = word_stamps.value();
             let ghost key = self.invariant@.constant();
             let ghost latest = last_of(pt, key.3);
             let ghost prior = pt;
@@ -575,17 +560,26 @@ impl PhysicalWord {
             proof {
                 advance(prior, pt, key.3, latest, _value, _value | mask, step);
                 assert(step.store_message_view.contains(owner_view));
-                self.instance.borrow().owned_bit_is_clear(idx as nat, _value, &slot.token, &word_token);
-                let tracked (Tracked(updated), Tracked(credit)) =
-                    self.instance.borrow().publish_return(idx as nat, _value, slot.token, word_token);
-                returned = credit;
-                last_is_unique(pt, key.3, step.load_timestamp + 1);
                 let published = step.load_timestamp + 1;
-                publication = SlotPublication {
-                    instance: key.1, index: idx as nat, timestamp: published,
-                    view: step.store_message_view, location: key.0, history: pt.hist(),
-                };
-                let stamped = stamps.insert(bit, published);
+                let message = (published, step.store_message_view);
+                self.instance.borrow().owned_bit_is_clear(idx as nat, _value, slot.token.value(), &slot.token, &word_token);
+                self.instance.borrow().owned_stamp(idx as nat, slot.token.value(), stamps, &slot.token, &word_stamps);
+                if stamps.dom().contains(bit) {
+                    let previous = stamps[bit];
+                    assert(latest_return(prior.hist(), key.3, bit, stamp_time(stamps, bit, key.3)));
+                    assert(prior.hist().contains_timestamp(previous.0));
+                    assert(prior.hist().get(previous.0).is_some());
+                    assert(prior.hist().get(latest).is_some());
+                    assert(step.load_message_view.contains(previous.1));
+                    ThreadView::contains_trans(step.store_message_view, step.load_message_view, previous.1);
+                    assert(covers(Some(message), previous));
+                }
+                let tracked (Tracked(updated), Tracked(credit), Tracked(returned_stamps), Tracked(receipt)) =
+                    self.instance.borrow().publish_return(idx as nat, _value, stamps, message,
+                        slot.token, word_token, word_stamps);
+                returned = credit;
+                publication = receipt;
+                last_is_unique(pt, key.3, published);
                 let after = _value | mask;
                 assert forall|other: u64| other < 64 implies
                     (#[trigger] is_free(after, other) && !is_free(_value, other)) == (other == bit) by {
@@ -596,13 +590,12 @@ impl PhysicalWord {
                 assert(rise(pt.hist(), published, bit));
                 extend_returns(prior.hist(), pt.hist(), key.3, latest, stamps,
                     _value, after, step.store_message_view, Some(bit));
-                authority.update(&mut handle, stamped);
                 extend_read_log(prior.hist(), pt.hist(), reads, |v: u64| v,
                     published, _value | mask, step.store_message_view);
-                state = (pt, (updated, ((authority, handle), reads)));
+                state = (pt, (updated, (returned_stamps, reads)));
             }
         });
-        (Tracked(returned), Ghost(publication))
+        (Tracked(returned), Tracked(publication))
     }
 
 }

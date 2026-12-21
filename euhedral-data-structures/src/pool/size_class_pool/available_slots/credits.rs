@@ -40,8 +40,8 @@ pub(super) use model::{
 };
 #[cfg(verus_keep_ghost)]
 use reads::ReadHistory;
-use trusted::WordTokens;
 pub(super) use trusted::{Availability as SlotState, ViewSeen as SlotView};
+use trusted::{StampTokens, WordTokens};
 #[cfg(verus_keep_ghost)]
 use trusted::{history, model, reads};
 mod trusted;
@@ -52,6 +52,7 @@ broadcast use group_view_history;
 
 type Contents = (AtomicPointsTo<u32>, ((Availability::available, Availability::last_credit), ReadLog));
 type Key = (CellId, InstanceId, nat, InstanceId);
+type InitState = (Availability::Instance, WordTokens, StampTokens, CreditIssuer);
 type CountInvariant = ObjectiveInvariant<Key, Contents, CountPred>;
 
 pub type CreditCall = Availability::calls;
@@ -124,6 +125,23 @@ impl Credits {
         self.instance.borrow().issue(request, issuer)
     }
 
+    pub proof fn acquire_covers_return(
+        tracked &self,
+        tracked lease: &physical_word::SlotLease,
+        tracked publication: &physical_word::SlotPublication,
+    )
+        requires
+            self.wf(),
+            lease.instance_id() == self.identity(),
+            publication.instance_id() == self.identity(),
+            lease.element() == publication.element().0,
+            lease.valid_publication(),
+        ensures lease.released_at() >= publication.element().1.0,
+            lease.released_view().contains(publication.element().1.1),
+    {
+        lease.covers_return(self.instance.borrow(), publication);
+    }
+
     pub closed spec fn slots(&self) -> nat {
         self.instance@.capacity()
     }
@@ -193,7 +211,7 @@ impl Credits {
         capacity: u32,
         Ghost(ns): Ghost<int>,
         Ghost(initial): Ghost<Map<nat, u64>>,
-    ) -> (result: (Self, Tracked<(Availability::Instance, WordTokens, CreditIssuer)>))
+    ) -> (result: (Self, Tracked<InitState>))
         requires initial_words(initial, capacity as nat),
         ensures
             result.0.wf(),
@@ -204,13 +222,15 @@ impl Credits {
             result.1@.1.instance_id() == result.0.identity(),
             result.0.slots() == capacity as nat,
             result.1@.2.instance_id() == result.0.identity(),
-            result.1@.2.value() == 0,
+            result.1@.2.map() == initial.map_values(|_: u64| Map::empty()),
+            result.1@.3.instance_id() == result.0.identity(),
+            result.1@.3.value() == 0,
     {
         let (count, Tracked(pt), Tracked(view), Ghost(timestamp)) = PAtomicWeakU32::new(capacity);
         let tracked (Tracked(instance), Tracked(available), _, _, Tracked(words), _, _,
-            Tracked(last_credit), Tracked(issuer), _) =
+            Tracked(last_credit), Tracked(issuer), _, Tracked(stamps), _) =
             Availability::Instance::new(capacity as nat, initial, timestamp);
-        let tracked state = (instance.clone(), words, issuer);
+        let tracked state = (instance.clone(), words, stamps, issuer);
         let tracked (Tracked(read_history), Tracked(log), _) = ReadHistory::Instance::new();
         let ghost key: Key = (count.loc(), instance.id(), timestamp, read_history.id());
         proof {

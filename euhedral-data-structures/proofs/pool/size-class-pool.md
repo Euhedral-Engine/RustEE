@@ -24,10 +24,11 @@ return publishes the previous owner's view. Each remembered timestamp is the
 last transition that set that slot's bit from zero to one, or the initial
 timestamp before its first return. The next claimant acquires at least that
 view through the word's RMW chain and receives an exclusive, proof-only slot
-lease. The lease exposes its acquisition history and the return exposes its
-publication history. The comparison lemma uses the matching messages of a
-previous return to establish that the lease reaches that return or a later one.
-This handoff works even before the count reflects the return.
+lease. A return also supplies a persistent publication receipt. The lease
+and any receipt for the same pool and slot establish that the acquired view
+contains the return's view. The accounting model relates those capabilities
+through the slot's current publication, which cannot change while a lease
+is held. This handoff works even before the count reflects the return.
 The [bit operations](../../src/pool/size_class_pool/available_slots/bits.rs)
 exclude the unused tail bits from the initial bitmap.
 
