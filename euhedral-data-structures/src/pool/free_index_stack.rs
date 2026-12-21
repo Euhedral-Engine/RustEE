@@ -92,12 +92,20 @@ impl FreeIndexStack {
         self.in_use.capacity
     }
 
+    /// Whether the request passes the checks before linked storage construction.
+    pub closed spec fn requests_storage(capacity: u32) -> bool {
+        &&& capacity <= Self::MAX_CAPACITY
+        &&& capacity <= usize::MAX
+        &&& word_count(capacity as nat) * size_of::<Word>() as nat <= isize::MAX as nat
+    }
+
     pub closed spec fn construction_result(
         result: Result<Self, FreeIndexStackCapacityError>, capacity: u32, full: bool, namespace: int,
-        initial_view: ThreadView, state: (ViewSeen, Option<FreeIndexStackInitial>),
+        initial_view: ThreadView, state: (ViewSeen, Option<FreeIndexStackInitial>, Ghost<bool>),
     ) -> bool {
         &&& state.0@.contains(initial_view)
         &&& state.1.is_some() == result.is_ok()
+        &&& state.2@ == Self::requests_storage(capacity)
         &&& match result {
             Ok(stack) => capacity <= Self::MAX_CAPACITY && stack.initialized(capacity, full, namespace, state.0@, state.1.unwrap()),
             Err(error) => error.requested == capacity,
@@ -140,8 +148,14 @@ impl FreeIndexStack {
     /// the required storage cannot be reserved.
     #[verus_spec(result =>
         with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<ViewSeen>
-            -> publication: Tracked<(ViewSeen, Option<FreeIndexStackInitial>)>
-        ensures Self::construction_result(result, capacity, true, namespace, view@, publication@),
+            -> publication: Tracked<(ViewSeen, Option<FreeIndexStackInitial>, Ghost<bool>)>
+        ensures
+            Self::construction_result(result, capacity, true, namespace, view@, publication@),
+            result.is_ok() ==> result.unwrap().slots() == capacity,
+            result.is_err() ==> result.unwrap_err().requested == capacity,
+            capacity > Self::MAX_CAPACITY ==> result.is_err() && !publication@.2@,
+            capacity == 0 ==> publication@.2@,
+            publication@.2@ == Self::requests_storage(capacity),
     )]
     pub fn new_full(capacity: u32) -> Result<Self, FreeIndexStackCapacityError> {
         proof_decl! { let tracked state; }
@@ -164,8 +178,14 @@ impl FreeIndexStack {
     /// the required storage cannot be reserved.
     #[verus_spec(result =>
         with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<ViewSeen>
-            -> publication: Tracked<(ViewSeen, Option<FreeIndexStackInitial>)>
-        ensures Self::construction_result(result, capacity, false, namespace, view@, publication@),
+            -> publication: Tracked<(ViewSeen, Option<FreeIndexStackInitial>, Ghost<bool>)>
+        ensures
+            Self::construction_result(result, capacity, false, namespace, view@, publication@),
+            result.is_ok() ==> result.unwrap().slots() == capacity,
+            result.is_err() ==> result.unwrap_err().requested == capacity,
+            capacity > Self::MAX_CAPACITY ==> result.is_err() && !publication@.2@,
+            capacity == 0 ==> publication@.2@,
+            publication@.2@ == Self::requests_storage(capacity),
     )]
     pub fn new_empty(capacity: u32) -> Result<Self, FreeIndexStackCapacityError> {
         proof_decl! { let tracked state; }
@@ -179,7 +199,7 @@ impl FreeIndexStack {
 
     #[verus_spec(result =>
         with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<ViewSeen>
-            -> publication: Tracked<(ViewSeen, Option<FreeIndexStackInitial>)>
+            -> publication: Tracked<(ViewSeen, Option<FreeIndexStackInitial>, Ghost<bool>)>
         ensures Self::construction_result(result, capacity, full, namespace, view@, publication@),
     )]
     fn new(capacity: u32, full: bool) -> Result<Self, FreeIndexStackCapacityError> {
@@ -188,7 +208,7 @@ impl FreeIndexStack {
         };
         if capacity > Self::MAX_CAPACITY {
             return {
-                proof_with! { |= Tracked((view, None)) }
+                proof_with! { |= Tracked((view, None, Ghost(false))) }
                 Err(rejected)
             };
         }
@@ -208,10 +228,11 @@ impl FreeIndexStack {
 
     #[verus_spec(result =>
         with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<ViewSeen>
-            -> publication: Tracked<(ViewSeen, Option<FreeIndexStackInitial>)>
+            -> publication: Tracked<(ViewSeen, Option<FreeIndexStackInitial>, Ghost<bool>)>
         requires capacity <= Self::MAX_CAPACITY,
         ensures publication@.0@.contains(view@),
             publication@.1.is_some() == result.is_ok(),
+            publication@.2@ == Self::requests_storage(capacity),
             result.is_ok() ==> result.unwrap().initialized(capacity, full, namespace, publication@.0@, publication@.1.unwrap()),
     )]
     #[allow(
@@ -223,7 +244,7 @@ impl FreeIndexStack {
             Ok(len) => len,
             Err(_) => {
                 return {
-                    proof_with! { |= Tracked((view, None)) }
+                    proof_with! { |= Tracked((view, None, Ghost(false))) }
                     Err(StorageError)
                 };
             }
@@ -231,7 +252,7 @@ impl FreeIndexStack {
         let words = words_for(len);
         if !BankedLifo::array_fits::<Word>(words) {
             return {
-                proof_with! { |= Tracked((view, None)) }
+                proof_with! { |= Tracked((view, None, Ghost(false))) }
                 Err(StorageError)
             };
         }
@@ -243,9 +264,10 @@ impl FreeIndexStack {
             proof_with! { Ghost(ns.records), Ghost(ns.epochs), Ghost(ns.links), Tracked(view) => Tracked(built) }
             BankedLifo::new(capacity, full)
         };
+        proof_decl! { let ghost storage_requested = true; }
         if lifo.is_err() {
             return {
-                proof_decl! { let tracked failed = (built.0, None::<FreeIndexStackInitial>); }
+                proof_decl! { let tracked failed = (built.0, None::<FreeIndexStackInitial>, Ghost(storage_requested)); }
                 proof_with! { |= Tracked(failed) }
                 Err(StorageError)
             };
@@ -281,14 +303,14 @@ impl FreeIndexStack {
         };
         if in_use.is_err() {
             return {
-                proof_with! { |= Tracked((initialized, None)) }
+                proof_with! { |= Tracked((initialized, None, Ghost(storage_requested))) }
                 Err(StorageError)
             };
         }
         let in_use = in_use.unwrap();
         proof_decl! {
             let tracked startup = FreeIndexStackInitial { lifo: ready, owners: original, allocated, headed: head_view };
-            let tracked publication = (initialized, Some(startup));
+            let tracked publication = (initialized, Some(startup), Ghost(storage_requested));
         }
         proof_with! { |= Tracked(publication) }
         Ok(Self { head, lifo, in_use })

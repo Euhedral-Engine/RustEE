@@ -20,9 +20,16 @@ head and bitmap on the same link directory. A full stack gives every
 initialized link owner to the head in ascending pop order. An empty
 stack gives every owner to its corresponding bitmap bit. The padded head
 contains the head produced by construction. The bitmap allocation checks
-that its word count fits the layout on the target. A failed constructor returns
-the requested capacity in its error and publishes no stack or startup
-custody.
+that its word count fits the layout on the target. A constructor requests
+linked storage exactly when the capacity and bitmap layout checks pass,
+including at zero capacity. Successful construction returns the requested
+capacity. Every failure returns that capacity in its error and publishes
+no stack or startup custody.
+
+The pinned allocation specification allows a reservation to fail even
+when its requested length is zero. The admission proof covers the request
+for linked storage at zero capacity. The native tests check that both
+zero-capacity constructors succeed and yield empty stacks.
 
 The [public mutation adapter](../../src/pool/free_index_stack/stack.rs)
 still depends on the linked stack contracts. A pop must supply the exact
