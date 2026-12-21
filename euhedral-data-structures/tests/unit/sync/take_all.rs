@@ -2,7 +2,6 @@
 
 use super::*;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering as StdOrdering};
 
 struct Node {
     link: Link<Node>,
@@ -148,32 +147,37 @@ fn pushes_racing_a_seal_are_either_taken_or_handed_back() {
     for _ in 0..rounds {
         let stack = Arc::new(TakeAllStack::<Node>::new());
         let all = Arc::new(nodes(8 * per_thread));
-        let refused = Arc::new(AtomicUsize::new(0));
         let pushers: Vec<_> = (0..8)
-            .map(|t| {
-                let (stack, all, refused) = (stack.clone(), all.clone(), refused.clone());
+            .map(|thread| {
+                let (stack, all) = (stack.clone(), all.clone());
                 std::thread::spawn(move || {
-                    for i in 0..per_thread {
-                        let node = &all[t * per_thread + i];
-                        // SAFETY: the node lives in `all`, which outlives the threads, and is pushed once.
-                        if unsafe { stack.push(at(node)) }.is_err() {
-                            refused.fetch_add(1, StdOrdering::Relaxed);
-                        }
-                    }
+                    let start = thread * per_thread;
+                    all[start..start + per_thread]
+                        .iter()
+                        // SAFETY: each node in `all` outlives the threads and is pushed once.
+                        .map(|node| unsafe { stack.push(at(node)) })
+                        .collect::<Vec<_>>()
                 })
             })
             .collect();
-        let mut seen = vec![0u8; all.len()];
-        let mut taken = 0;
+        let mut taken = vec![false; all.len()];
         for node in stack.seal(Sealed::Delivered) {
             // SAFETY: the node is valid.
-            seen[unsafe { node.as_ref().id }] += 1;
-            taken += 1;
+            let id = unsafe { node.as_ref().id };
+            assert_eq!(node, at(&all[id]));
+            assert!(!taken[id], "node {id} was taken twice");
+            taken[id] = true;
         }
-        for pusher in pushers {
-            pusher.join().unwrap();
+        for (thread, pusher) in pushers.into_iter().enumerate() {
+            for (offset, result) in pusher.join().unwrap().into_iter().enumerate() {
+                let id = thread * per_thread + offset;
+                let expected = if taken[id] {
+                    Ok(())
+                } else {
+                    Err(Sealed::Delivered)
+                };
+                assert_eq!(result, expected, "push outcome for node {id}");
+            }
         }
-        assert_eq!(taken + refused.load(StdOrdering::Relaxed), all.len());
-        assert!(seen.iter().all(|&n| n <= 1), "no node is taken twice");
     }
 }
