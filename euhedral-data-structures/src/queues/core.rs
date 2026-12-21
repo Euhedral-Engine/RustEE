@@ -110,7 +110,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         capacity: u64,
         max_pooled_chunks: usize,
     ) -> Self {
-        let first = Box::into_raw(Chunk::new(ring.len()));
+        let first = Chunk::new(ring.len());
+        let pool = ChunkPool::new(max_pooled_chunks);
+        let first = Box::into_raw(first);
         Self {
             tail: CachePadded::new(AtomicI64::new(0)),
             consumer: CachePadded::new(ConsumerState {
@@ -122,7 +124,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 tail_chunk: AtomicPtr::new(first),
             }),
             shared: CachePadded::new(Shared {
-                pool: ChunkPool::new(max_pooled_chunks),
+                pool,
                 chunks_allocated: AtomicUsize::new(0),
                 producer_taken: AtomicBool::new(false),
                 consumer_taken: AtomicBool::new(false),
