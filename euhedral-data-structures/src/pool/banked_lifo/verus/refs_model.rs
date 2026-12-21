@@ -722,11 +722,16 @@ pub tracked struct ReferenceUnits {
 
 impl ReferenceUnits {
     pub(in crate::pool::banked_lifo) open spec fn acquired(self, cell: &ReferenceCount, view: ThreadView, count: u64) -> bool {
-        &&& self.token.instance_id() == cell.id()
-        &&& self.publication.instance_id() == cell.id()
+        &&& self.acquired_for(cell.key(), view, count)
+        &&& cell.key().refs == (cell.loc(), cell.id())
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn acquired_for(self, key: MetadataKey, view: ThreadView, count: u64) -> bool {
+        &&& self.token.instance_id() == key.refs.1
+        &&& self.publication.instance_id() == key.refs.1
         &&& self.publication.key() == self.birth
         &&& self.publication.value().view == self.publication_view
-        &&& self.publication.value().binding.key == cell.key()
+        &&& self.publication.value().binding.key == key
         &&& self.publication.value().binding.registered_by(self.registry)
         &&& {
             let published = self.publication.value();
@@ -735,7 +740,7 @@ impl ReferenceUnits {
         &&& view_covers(self.token.multiset(), self.birth, view)
         &&& self.token.multiset().len() == count
         &&& count > 0
-        &&& self.point.loc() == cell.loc()
+        &&& self.point.loc() == key.refs.0
         &&& self.point.get_timestamp(view).is_some()
         &&& self.point.get_timestamp(view).unwrap() >= self.birth
         &&& self.point.hist().contains_timestamp(self.birth)
@@ -748,6 +753,15 @@ impl ReferenceUnits {
     )
         requires self.acquired(cell, before, count), after.contains(before),
         ensures self.acquired(cell, after, count),
+    {
+        self.forward_for(cell.key(), before, after, count);
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn forward_for(
+        &self, key: MetadataKey, before: ThreadView, after: ThreadView, count: u64,
+    )
+        requires self.acquired_for(key, before, count), after.contains(before),
+        ensures self.acquired_for(key, after, count),
     {
         self.point.get_timestamp_monotonic(after, before);
         assert forall|unit: RefUnit| #[trigger] self.token.multiset().count(unit) > 0 implies
@@ -805,9 +819,21 @@ impl ReferenceUnits {
             final(self).birth == old(self).birth, part.birth == old(self).birth,
             final(self).publication == old(self).publication, part.publication == old(self).publication,
     {
+        self.split_for(cell.key(), view, total, moved)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn split_for(
+        tracked &mut self, key: MetadataKey, view: ThreadView, total: u64, moved: u64,
+    ) -> (tracked part: Self)
+        requires old(self).acquired_for(key, view, total), 0 < moved < total,
+        ensures final(self).acquired_for(key, view, (total - moved) as u64),
+            part.acquired_for(key, view, moved),
+            final(self).birth == old(self).birth, part.birth == old(self).birth,
+            final(self).publication == old(self).publication, part.publication == old(self).publication,
+    {
         let birth = self.birth;
         let old_units = self.token.multiset();
-        let tracked mut token = ref_model::refs_multiset::empty(cell.id());
+        let tracked mut token = ref_model::refs_multiset::empty(key.refs.1);
         move_units(&mut self.token, &mut token, moved as nat);
         assert(self.token.multiset().add(token.multiset()) =~= old_units);
         keep_coverage(old_units, Multiset::empty(), token.multiset(), birth, view);

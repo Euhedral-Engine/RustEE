@@ -84,8 +84,15 @@ positive holdings open the same count invariant, the ledger identifies
 their common birth and publication. A successful cohort CAS that installs
 a new record deposits its right and publishes the exact registered record
 incarnation and acquired publication view. A lost CAS hands the right
-back unchanged. The root and operation proofs still need to transfer the
-corresponding counted references and the epoch's admitted prefix.
+back unchanged. Each successful CAS carries two immutable messages
+indexed by its actual load and store timestamps. Both messages identify
+the registered record, its count birth, and the physical message view.
+A counted root holds its available count plus one
+structural reference. Admission transfers one reference, drain transfers
+the remaining availability, and removing the root transfers its full
+budget. A failed comparison hands back the proposal's own budget.
+The operation proofs still need to connect these references to the
+epoch's admitted prefix, predecessor debt, and detached chains.
 
 The relaxed debt read returns a same-incarnation observation of the
 published predecessor or a later cleared value. A precheck that sees a
