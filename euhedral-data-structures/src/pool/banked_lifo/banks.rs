@@ -18,7 +18,7 @@ use super::trusted::chain::{ChainEdit, ChainEditResult, OwnedChain, owns_write, 
 #[cfg(verus_keep_ghost)]
 use super::trusted::link_model::{LinkOwner, SeenLink, TaggedPop};
 #[cfg(verus_keep_ghost)]
-use super::trusted::tags::{DependentRead, LatestSample, MarkObservation};
+use super::trusted::tags::{DependentRead, LatestSample, MarkObservation, TaggedMutation};
 use super::word::{CLOSED, COHORT, END, FROZEN, MAX_READERS, low_index};
 
 verus! {
@@ -199,6 +199,12 @@ impl FastHead {
                     &&& outcome@.2.is_none()
                     &&& slot < self.capacity()
                     &&& outcome@.0.unwrap().slot == slot
+                    &&& {
+                        let pop = outcome@.0.unwrap();
+                        &&& pop.mutation.during(self.tagged.loc(), self.tagged.history_id(), old(vs)@, final(vs)@)
+                        &&& pop.mutation.previous.element().1.word as u32 == slot
+                        &&& pop.mutation.published.element().1.word as u32 == pop.seen.receipt.element().1
+                    }
                     &&& valid_successor(outcome@.0.unwrap().seen.receipt.element().1, self.capacity())
                     &&& outcome@.0.unwrap().seen.point.loc() == links@[slot as int].loc()
                     &&& outcome@.0.unwrap().seen.receipt.instance_id() == links@[slot as int].history_id()
@@ -309,19 +315,22 @@ impl FastHead {
                 let publication = stamp.element().1.successor.unwrap();
                 publication.point.get_timestamp_loc(observed.point, read_view);
             }
+            proof_decl! { let ghost before_change = vs@; }
             let changed = {
                 proof_with! { Tracked(&mut *vs), Tracked(stamp), Tracked(copied), Ghost(read_view) => Tracked(changed_at) }
                 self.replace_guarded(&reader, word, next)
             };
+            proof_decl! { let ghost after_change = vs@; }
             proof_with! { Tracked(&mut *vs) }
             reader.release();
             if changed {
                 proof_decl! {
                     let tracked effect = changed_at.1;
                     let ghost owner = effect.owner.unwrap();
-                    let ghost published = changed_at.0@.1;
-                    owner.publication().preserve(published, vs@);
-                    let tracked replaced = Some(TaggedPop { slot, revision: changed_at.0@.0.unwrap(), seen: observed, effect });
+                    let tracked mutation = changed_at.0.tracked_unwrap();
+                    mutation.extend(self.tagged.loc(), self.tagged.history_id(), before_change, after_change, initial, vs@);
+                    owner.publication().preserve(mutation.event.store_message_view, vs@);
+                    let tracked replaced = Some(TaggedPop { slot, mutation, seen: observed, effect });
                 }
                 return {
                     proof_with! { |= Tracked((replaced, None, None)) }
@@ -334,7 +343,7 @@ impl FastHead {
     #[verus_spec(changed =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(stamp): Tracked<MarkObservation>,
             Tracked(seen): Tracked<SeenLink>, Ghost(read_view): Ghost<ThreadView>
-            -> result: Tracked<(Ghost<(Option<nat>, ThreadView)>, ChainEditResult)>
+            -> result: Tracked<(Option<TaggedMutation>, ChainEditResult)>
         requires
             self.wf(), self.ready_for_pop(_reader, expected, stamp),
             slot == END || slot < self.capacity(),
@@ -342,10 +351,15 @@ impl FastHead {
                 stamp.element().1.successor),
         ensures
             final(vs)@.contains(old(vs)@),
-            changed == result@.0@.0.is_some(),
-            final(vs)@.contains(result@.0@.1),
-            changed ==> result@.0@.0 == Some(stamp.element().1.revision),
-            result@.1.describes(ChainEdit::Pop(seen, read_view), changed, expected as u32, self.tagged.directory(), result@.0@.1),
+            changed == result@.0.is_some(),
+            changed ==> {
+                let mutation = result@.0.unwrap();
+                &&& mutation.during(self.tagged.loc(), self.tagged.history_id(), old(vs)@, final(vs)@)
+                &&& mutation.previous.element().1 == stamp.element().1
+                &&& mutation.published.element().1.word as u32 == slot
+            },
+            result@.1.describes(ChainEdit::Pop(seen, read_view), changed, expected as u32,
+                self.tagged.directory(), if changed { result@.0.unwrap().event.store_message_view } else { final(vs)@ }),
         opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace()]
         no_unwind
     )]
@@ -431,19 +445,30 @@ impl FastHead {
     }
 
     #[verus_spec(out =>
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(owner): Tracked<LinkOwner>
-            -> returned: Tracked<(Option<LinkOwner>, Option<MarkObservation>)>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(input_owner): Tracked<LinkOwner>
+            -> returned: Tracked<(Option<LinkOwner>, Option<MarkObservation>, Option<TaggedMutation>)>
         requires
             self.wf(),
             slot < self.capacity(),
             self.uses_link(node, slot),
-            node.current_write_seen(owner, old(vs)@),
+            node.current_write_seen(input_owner, old(vs)@),
         ensures
             final(vs)@.contains(old(vs)@),
             out.is_err() == returned@.0.is_some(),
             out.is_err() == returned@.1.is_some(),
+            out.is_ok() == returned@.2.is_some(),
             match out {
-                Ok(()) => true,
+                Ok(()) => {
+                    let mutation = returned@.2.unwrap();
+                    let publication = mutation.published.element().1.successor.unwrap();
+                    &&& mutation.during(self.tagged.loc(), self.tagged.history_id(), old(vs)@, final(vs)@)
+                    &&& mutation.published.element().1.word as u32 == slot
+                    &&& mutation.published.element().1.successor.is_some()
+                    &&& publication.id == node.history_id()
+                    &&& publication.point.loc() == node.loc()
+                    &&& publication.write.successor == mutation.previous.element().1.word as u32
+                    &&& publication.write.at > input_owner.write.value().at
+                },
                 Err(word) => {
                     &&& tag(word) == COHORT
                     &&& in_range(word, self.capacity())
@@ -458,7 +483,8 @@ impl FastHead {
     pub(super) fn push_tagged(&self, node: &NextLink, slot: u32) -> Result<(), u64> {
         proof_decl! {
             let ghost initial = vs@;
-            let tracked mut owner = owner;
+            let ghost initial_write = input_owner.write.value().at;
+            let tracked mut owner = input_owner;
         }
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
@@ -468,6 +494,8 @@ impl FastHead {
                 slot < self.capacity(),
                 self.uses_link(node, slot),
                 node.current_write_seen(owner, vs@),
+                initial_write == input_owner.write.value().at,
+                owner.write.value().at >= initial_write,
         ))]
         loop {
             proof_decl! { let ghost earlier = vs@; }
@@ -482,7 +510,7 @@ impl FastHead {
                 Err(cohort) => {
                     proof_decl! { let tracked remaining = Some(owner); }
                     return {
-                        proof_with! { |= Tracked((remaining, Some(receipt))) }
+                        proof_with! { |= Tracked((remaining, Some(receipt), None)) }
                         Err(cohort)
                     };
                 }
@@ -493,6 +521,7 @@ impl FastHead {
             node.store(predecessor);
             proof_decl! {
                 let ghost last_write_view = vs@;
+                let ghost written = owner.publication();
                 let tracked edit = ChainEdit::Push(owner);
                 let tracked edited;
             }
@@ -501,8 +530,19 @@ impl FastHead {
                 self.advance(word, slot)
             };
             if placed {
+                proof_decl! { let tracked mutation = edited.0.tracked_unwrap(); }
+                proof! {
+                    mutation.extend(self.tagged.loc(), self.tagged.history_id(), last_write_view, vs@, initial, vs@);
+                    assert(mutation.published.element().1.successor == Some(written));
+                    assert(mutation.published.element().1.word as u32 == slot);
+                    assert(written.id == node.history_id());
+                    assert(written.point.loc() == node.loc());
+                    assert(written.write.successor == mutation.previous.element().1.word as u32);
+                    assert(written.write.at > input_owner.write.value().at);
+                    assert(mutation.during(self.tagged.loc(), self.tagged.history_id(), old(vs)@, vs@));
+                }
                 return {
-                    proof_with! { |= Tracked((None, None)) }
+                    proof_with! { |= Tracked((None, None, Some(mutation))) }
                     Ok(())
                 };
             }
@@ -514,7 +554,7 @@ impl FastHead {
     }
 
     #[verus_spec(out =>
-        with Tracked(vs): Tracked<&mut ViewSeen> -> outcome: Tracked<(Option<OwnedChain>, Option<LatestSample>, Option<MarkObservation>)>
+        with Tracked(vs): Tracked<&mut ViewSeen> -> outcome: Tracked<(Option<OwnedChain>, Option<LatestSample>, Option<MarkObservation>, Option<TaggedMutation>)>
         requires self.wf(),
         ensures
             final(vs)@.contains(old(vs)@),
@@ -524,9 +564,15 @@ impl FastHead {
                     &&& outcome@.0.is_some() == (slot != END)
                     &&& outcome@.1.is_some() == (slot == END)
                     &&& outcome@.2.is_none()
+                    &&& outcome@.3.is_some() == (slot != END)
                     &&& outcome@.0.is_some() ==> {
                         let chain = outcome@.0.unwrap();
-                        chain.valid(self.tagged.directory(), final(vs)@) && top(chain.order) == slot
+                        let mutation = outcome@.3.unwrap();
+                        &&& chain.valid(self.tagged.directory(), final(vs)@)
+                        &&& top(chain.order) == slot
+                        &&& mutation.during(self.tagged.loc(), self.tagged.history_id(), old(vs)@, final(vs)@)
+                        &&& mutation.previous.element().1.word as u32 == slot
+                        &&& mutation.published.element().1.word as u32 == END
                     }
                     &&& outcome@.1.is_some() ==> {
                         let empty = outcome@.1.unwrap();
@@ -540,6 +586,7 @@ impl FastHead {
                     &&& outcome@.0.is_none()
                     &&& outcome@.1.is_none()
                     &&& outcome@.2.is_some()
+                    &&& outcome@.3.is_none()
                     &&& tag(word) == COHORT
                     &&& in_range(word, self.capacity())
                     &&& self.tagged.observes(word, outcome@.2.unwrap(), final(vs)@)
@@ -564,7 +611,7 @@ impl FastHead {
                 Ok(word) => word,
                 Err(cohort) => {
                     return {
-                        proof_with! { |= Tracked((None, None, Some(receipt))) }
+                        proof_with! { |= Tracked((None, None, Some(receipt), None)) }
                         Err(cohort)
                     };
                 }
@@ -585,13 +632,13 @@ impl FastHead {
                             initial, before, vs@, vs@);
                     }
                     return {
-                        proof_with! { |= Tracked((None, Some(sample), None)) }
+                        proof_with! { |= Tracked((None, Some(sample), None, None)) }
                         Ok(END)
                     };
                 }
                 continue;
             }
-            proof_decl! { let tracked edited; }
+            proof_decl! { let tracked edited; let ghost prior = vs@; }
             let detached = {
                 proof_with! { Tracked(&mut *vs), Tracked(None), Tracked(ChainEdit::Detach) => Tracked(edited) }
                 self.advance(word, END)
@@ -600,12 +647,14 @@ impl FastHead {
                 proof_decl! {
                     let tracked chain = edited.1.chain.tracked_unwrap();
                     let tracked removed = Some(chain);
+                    let tracked mutation = edited.0.tracked_unwrap();
                 }
                 proof! {
-                    removed.unwrap().preserve_view(self.tagged.directory(), edited.0@.1, vs@);
+                    mutation.extend(self.tagged.loc(), self.tagged.history_id(), prior, vs@, initial, vs@);
+                    removed.unwrap().preserve_view(self.tagged.directory(), mutation.event.store_message_view, vs@);
                 }
                 return {
-                    proof_with! { |= Tracked((removed, None, None)) }
+                    proof_with! { |= Tracked((removed, None, None, Some(mutation))) }
                     Ok(slot)
                 };
             }

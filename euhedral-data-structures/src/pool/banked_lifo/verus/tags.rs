@@ -64,6 +64,13 @@ impl HeadMark {
     }
 }
 
+pub ghost struct CohortOrigin {
+    pub at: nat,
+    pub word: u64,
+    pub count: u32,
+    pub chain: OwnedChain,
+}
+
 type Stamp = (u32, nat, u32);
 
 pub ghost struct TagHistory {
@@ -397,9 +404,9 @@ tokenized_state_machine! {
             #[sharding(persistent_set)]
             pub observations: Set<(nat, HeadMark)>,
             #[sharding(variable)]
-            pub cohort_started: bool,
+            pub cohort_started: Option<CohortOrigin>,
             #[sharding(persistent_set)]
-            pub readiness: Set<()>,
+            pub readiness: Set<CohortOrigin>,
         }
 
         #[invariant]
@@ -410,14 +417,15 @@ tokenized_state_machine! {
 
         #[invariant]
         pub fn observed_initialization_is_sticky(&self) -> bool {
-            self.readiness.contains(()) ==> self.cohort_started
+            forall|origin: CohortOrigin| #[trigger] self.readiness.contains(origin)
+                ==> self.cohort_started == Some(origin)
         }
 
         init! {
             new(ledger: TagHistory) {
                 init ledger = ledger;
                 init observations = Set::empty();
-                init cohort_started = false;
+                init cohort_started = None;
                 init readiness = Set::empty();
             }
         }
@@ -445,32 +453,39 @@ tokenized_state_machine! {
         }
 
         transition! {
-            start_cohort() {
-                require(!pre.cohort_started);
-                update cohort_started = true;
-                add readiness (union)= set { () };
+            start_cohort(origin: CohortOrigin) {
+                require(pre.cohort_started.is_none());
+                update cohort_started = Some(origin);
+                add readiness (union)= set { origin };
             }
         }
 
         transition! {
-            observe_cohort() {
-                require(pre.cohort_started);
-                add readiness (union)= set { () };
+            observe_cohort(origin: CohortOrigin) {
+                require(pre.cohort_started == Some(origin));
+                add readiness (union)= set { origin };
             }
         }
 
         property! {
-            cohort_is_ready() {
-                have readiness >= set { () };
-                assert(pre.cohort_started);
+            cohort_is_ready(origin: CohortOrigin) {
+                have readiness >= set { origin };
+                assert(pre.cohort_started == Some(origin));
             }
         }
 
         #[inductive(start_cohort)]
-        fn start_cohort_inductive(pre: Self, post: Self) {}
+        fn start_cohort_inductive(pre: Self, post: Self, origin: CohortOrigin) {
+            assert(pre.readiness.is_empty()) by {
+                if !pre.readiness.is_empty() {
+                    let any = pre.readiness.choose();
+                    assert(pre.readiness.contains(any));
+                }
+            };
+        }
 
         #[inductive(observe_cohort)]
-        fn observe_cohort_inductive(pre: Self, post: Self) {}
+        fn observe_cohort_inductive(pre: Self, post: Self, origin: CohortOrigin) {}
 
         #[inductive(new)]
         fn new_inductive(post: Self, ledger: TagHistory) {}
@@ -502,7 +517,7 @@ impl HeadInit {
     pub(in crate::pool::banked_lifo) open spec fn matches(self, atomic: (PAtomicWeakU64, PAtomicWeakU64), capacity: u32) -> bool {
         &&& self.point.loc() == atomic.0.loc()
         &&& self.cohort_started.instance_id() == self.log.id()
-        &&& !self.cohort_started.value()
+        &&& self.cohort_started.value().is_none()
         &&& self.cohort_point.loc() == atomic.1.loc()
         &&& self.cohort_point.hist().is_max_timestamp(self.cohort_first)
         &&& forall|at: nat| #[trigger] self.cohort_point.hist().contains_timestamp(at) <==> at == self.cohort_first
@@ -577,6 +592,56 @@ impl LatestSample {
     {
         self.before.get_timestamp_monotonic(before, invoked);
         self.after.get_timestamp_monotonic(returned, after);
+    }
+}
+
+/// A successful update carries the two recorded head marks and the physical CAS.
+pub tracked struct TaggedMutation {
+    pub(in crate::pool::banked_lifo) tracked previous: MarkObservation,
+    pub(in crate::pool::banked_lifo) tracked published: MarkObservation,
+    pub(in crate::pool::banked_lifo) ghost before: AtomicPointsTo<u64>,
+    pub(in crate::pool::banked_lifo) ghost after: AtomicPointsTo<u64>,
+    pub(in crate::pool::banked_lifo) ghost event: UpdateData,
+    pub(in crate::pool::banked_lifo) ghost entered: ThreadView,
+    pub(in crate::pool::banked_lifo) ghost exited: ThreadView,
+}
+
+impl TaggedMutation {
+    pub(in crate::pool::banked_lifo) open spec fn during(
+        self, loc: CellId, history: InstanceId, invoked: ThreadView, returned: ThreadView,
+    ) -> bool {
+        let old = self.previous.element();
+        let new = self.published.element();
+        &&& self.previous.instance_id() == history
+        &&& self.published.instance_id() == history
+        &&& self.before.loc() == loc
+        &&& self.after.loc() == loc
+        &&& old.0 == self.event.load_timestamp
+        &&& new.0 == old.0 + 1
+        &&& old.1.revision <= old.0
+        &&& new.1.revision == new.0
+        &&& self.before.hist().is_max_timestamp(old.0)
+        &&& self.after.hist().is_max_timestamp(new.0)
+        &&& update_success(self.before, self.after, self.entered, self.exited, old.1.word, new.1.word,
+            Ordering::AcqRel, self.event)
+        &&& self.entered.contains(invoked)
+        &&& returned.contains(self.exited)
+        &&& (self.before.get_timestamp(invoked).is_none() || self.before.get_timestamp(invoked).unwrap() < new.0)
+        &&& self.after.get_timestamp(returned).is_some()
+        &&& self.after.get_timestamp(returned).unwrap() >= new.0
+        &&& returned.contains(self.event.store_message_view)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn extend(
+        &self, loc: CellId, history: InstanceId, earlier: ThreadView, later: ThreadView,
+        invoked: ThreadView, returned: ThreadView,
+    )
+        requires self.during(loc, history, earlier, later), earlier.contains(invoked), returned.contains(later),
+        ensures self.during(loc, history, invoked, returned),
+    {
+        broadcast use euhedral_weak_memory::thread_view::group_thread_view_axioms;
+        self.before.get_timestamp_monotonic(earlier, invoked);
+        self.after.get_timestamp_monotonic(returned, later);
     }
 }
 

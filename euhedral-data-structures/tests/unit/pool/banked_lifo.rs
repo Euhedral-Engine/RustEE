@@ -14,7 +14,7 @@ fn a_paused_guarded_bank_allows_other_bank_then_cohort_progress() {
     lifo.push(&head, 0);
     assert_eq!((head.fast.tagged.load() >> 32) as u32 & 1, 1);
     assert_ne!(head.fast.banks[0].load(), CLOSED);
-    assert_eq!(BankedLifo::current(&head), UNINITIALIZED);
+    assert_eq!(head.fast.tagged.read_cohort(), UNINITIALIZED);
 
     stage(&head, cursor(0, (LAST_STAMP << 1) | 1));
     let (_, paused_second) = head.fast.guard_current().ok().unwrap();
@@ -41,7 +41,7 @@ fn quiescent_banks_reuse_across_multiple_stamp_ranges() {
         assert_eq!(slot, 0);
         lifo.push(&head, slot);
     }
-    assert_eq!(BankedLifo::current(&head), UNINITIALIZED);
+    assert_eq!(head.fast.tagged.read_cohort(), UNINITIALIZED);
     assert_eq!(lifo.detach(&head), 0);
     assert_eq!(lifo.successor(0), 1);
     assert!(lifo.is_empty(&head));
@@ -130,7 +130,7 @@ fn canceling_a_proposal_leaves_the_predecessor_owned_by_the_stack() {
     stage(&head, cursor(super::END, COHORT));
     assert_eq!(lifo.pop(&head), None);
     lifo.push(&head, 0);
-    let expected = BankedLifo::current(&head);
+    let expected = head.fast.tagged.current();
     let (_, predecessor) = lifo.encoding.unpack(expected);
     assert!(lifo.pin(&head, expected, predecessor));
     let candidate = lifo

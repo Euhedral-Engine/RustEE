@@ -29,6 +29,8 @@ use super::trusted::{Admission, GateModel, MarkObservation, discard_released};
 #[cfg(verus_keep_ghost)]
 use super::word::MAX_READERS;
 
+mod guard_drop;
+
 verus! {
 
 pub(super) type HeadIdentity = (CellId, InstanceId, u32);
@@ -499,7 +501,7 @@ impl BankReader<'_> {
         opens_invariants [old(self).namespace()]
         no_unwind
     )]
-    pub(super) fn leave_now(&mut self) {
+    fn leave_now(&mut self) {
         proof_decl! { let tracked admission = self.admission.borrow_mut().tracked_take(); }
         proof_with! { Tracked(vs), Tracked(admission.lease) }
         self.gate.leave();

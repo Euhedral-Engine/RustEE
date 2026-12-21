@@ -10,6 +10,7 @@ use vstd::tokens::InstanceId;
 use super::super::link::NextLink;
 use super::super::word::END;
 use super::chain::{ChainEditResult, LinkDirectory, OwnedChain, owns_write, successor, top};
+use super::tags::TaggedMutation;
 
 verus! {
 
@@ -140,7 +141,7 @@ pub(in crate::pool::banked_lifo) tracked struct SeenLink {
 
 pub(in crate::pool::banked_lifo) tracked struct TaggedPop {
     pub ghost slot: u32,
-    pub ghost revision: nat,
+    pub tracked mutation: TaggedMutation,
     pub tracked seen: SeenLink,
     pub tracked effect: ChainEditResult,
 }

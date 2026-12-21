@@ -132,10 +132,6 @@ impl BankedLifo {
         self.encoding.pack(0, self.records.len())
     }
 
-    fn current(head: &LifoHead) -> u64 {
-        head.fast.tagged.sample_cohort(Acquire)
-    }
-
     fn replace(head: &LifoHead, old: u64, new: u64) -> bool {
         head.fast.tagged.compare_cohort(old, new).is_ok()
     }
@@ -186,7 +182,7 @@ impl BankedLifo {
             return tagged as u32 == END;
         }
         self.prepare_cohort(head, tagged);
-        self.encoding.unpack(Self::current(head)).0 == 0
+        self.encoding.unpack(head.fast.tagged.current()).0 == 0
     }
 
     fn new_epoch(&self) -> usize {
@@ -238,7 +234,7 @@ impl BankedLifo {
 
     fn pin(&self, head: &LifoHead, expected: u64, id: usize) -> bool {
         if id == FIRST_EPOCH {
-            return Self::current(head) == expected;
+            return head.fast.tagged.current() == expected;
         }
         let refs = &self.records[id].refs;
         let mut count = refs.load(Relaxed);
@@ -252,7 +248,7 @@ impl BankedLifo {
             }
             match refs.compare_exchange(count, count + 1, AcqRel, Relaxed) {
                 Ok(_) => {
-                    if Self::current(head) == expected {
+                    if head.fast.tagged.current() == expected {
                         return true;
                     }
                     self.release_record(id, 1);
@@ -300,7 +296,7 @@ impl BankedLifo {
     fn push_cohort(&self, head: &LifoHead, slot: u32) {
         let node = &self.links[slot as usize];
         loop {
-            let expected = Self::current(head);
+            let expected = head.fast.tagged.current();
             let (available, id) = self.encoding.unpack(expected);
             if expected == self.empty() {
                 let Some(proposed) = self.free_records.take_below(self.encoding.bound(1)) else {
@@ -356,7 +352,7 @@ impl BankedLifo {
 
     fn pop_cohort(&self, head: &LifoHead) -> Option<u32> {
         let epoch_id = loop {
-            let expected = Self::current(head);
+            let expected = head.fast.tagged.current();
             let (available, id) = self.encoding.unpack(expected);
             if available == 0 {
                 return None;
@@ -380,7 +376,7 @@ impl BankedLifo {
             break epoch_id;
         };
         loop {
-            let expected = Self::current(head);
+            let expected = head.fast.tagged.current();
             let (available, id) = self.encoding.unpack(expected);
             if expected == self.empty() {
                 break;
@@ -497,7 +493,7 @@ impl BankedLifo {
 
     fn detach_cohort(&self, head: &LifoHead) -> u32 {
         loop {
-            let expected = Self::current(head);
+            let expected = head.fast.tagged.current();
             let (available, id) = self.encoding.unpack(expected);
             if available == 0 {
                 return END;

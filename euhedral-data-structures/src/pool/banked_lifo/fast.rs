@@ -17,7 +17,7 @@ use super::trusted::chain::{
 #[cfg(verus_keep_ghost)]
 use super::trusted::gate_model::Activation;
 #[cfg(verus_keep_ghost)]
-use super::trusted::tags::{DependentRead, MarkObservation};
+use super::trusted::tags::{DependentRead, MarkObservation, TaggedMutation};
 #[cfg(verus_keep_ghost)]
 use super::word::END;
 use super::word::{COHORT, FROZEN, advance_tag, cursor};
@@ -246,7 +246,7 @@ impl FastHead {
     #[inline]
     #[verus_spec(changed =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(dependency): Tracked<Option<DependentRead<'_>>>,
-            Tracked(edit): Tracked<ChainEdit> -> replaced: Tracked<(Ghost<(Option<nat>, ThreadView)>, ChainEditResult)>
+            Tracked(edit): Tracked<ChainEdit> -> replaced: Tracked<(Option<TaggedMutation>, ChainEditResult)>
         requires
             self.wf(), tag(expected) < FROZEN, slot == END || slot < self.capacity(),
             dependency.is_some() ==> self.tagged.valid_dependency(expected, dependency.unwrap()),
@@ -254,11 +254,20 @@ impl FastHead {
                 if dependency.is_some() { dependency.unwrap().observation.element().1.successor } else { None }),
         ensures
             final(vs)@.contains(old(vs)@),
-            changed == replaced@.0@.0.is_some(),
-            final(vs)@.contains(replaced@.0@.1),
-            replaced@.1.describes(edit, changed, expected as u32, self.tagged.directory(), replaced@.0@.1),
-            changed && dependency.is_some() ==>
-                replaced@.0@.0 == Some(dependency.unwrap().observation.element().1.revision),
+            changed == replaced@.0.is_some(),
+            replaced@.1.describes(edit, changed, expected as u32, self.tagged.directory(),
+                if changed { replaced@.0.unwrap().event.store_message_view } else { final(vs)@ }),
+            changed ==> {
+                let mutation = replaced@.0.unwrap();
+                &&& mutation.during(self.tagged.loc(), self.tagged.history_id(), old(vs)@, final(vs)@)
+                &&& mutation.previous.element().1.word == expected
+                &&& mutation.published.element().1.word as u32 == slot
+                &&& dependency.is_some() ==> mutation.previous.element().1 == dependency.unwrap().observation.element().1
+                &&& (match edit {
+                    ChainEdit::Push(owner) => mutation.published.element().1.successor == Some(owner.publication()),
+                    _ => true,
+                })
+            },
         opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace()]
         no_unwind
     )]
@@ -266,22 +275,22 @@ impl FastHead {
         let previous = (expected >> 32) as u32;
         let next = advance_tag(previous);
         let proposed = cursor(slot, next);
-        proof_decl! { let tracked permit: Option<Activation> = None; }
+        proof_decl! { let tracked permit: Option<Activation> = None; let ghost caller = vs@; }
         proof_decl! { let tracked receipt; }
         let result = {
             proof_with! { Tracked(&mut *vs), Tracked(permit), Tracked(dependency), Tracked(edit) => Tracked(receipt) }
             self.tagged.replace(expected, proposed)
         };
         let Ok(_) = result else {
-            proof_decl! { let tracked finished = (Ghost((None, vs@)), receipt.3); }
+            proof_decl! { let tracked finished = (None, receipt.3); }
             return {
                 proof_with! { |= Tracked(finished) }
                 false
             };
         };
         proof_decl! {
-            let ghost revision = receipt.0@.3.revision;
-            let ghost message_view = receipt.0@.2.store_message_view;
+            let tracked mutation = receipt.4.tracked_unwrap();
+            let ghost changed_view = vs@;
         }
         if next == FROZEN {
             let bank = (previous & 1) as usize;
@@ -296,7 +305,8 @@ impl FastHead {
             proof_with! { Tracked(vs), Tracked(permit), Tracked(receipt.2) }
             gate.close()
         }
-        proof_decl! { let tracked finished = (Ghost((Some(revision), message_view)), receipt.3); }
+        proof! { mutation.extend(self.tagged.loc(), self.tagged.history_id(), caller, changed_view, caller, vs@); }
+        proof_decl! { let tracked finished = (Some(mutation), receipt.3); }
         proof_with! { |= Tracked(finished) }
         true
     }

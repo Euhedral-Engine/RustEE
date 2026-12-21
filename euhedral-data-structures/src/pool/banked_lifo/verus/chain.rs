@@ -313,6 +313,11 @@ impl OwnedChain {
             result.0.valid(directory, after),
             top(result.0.order) == next,
             result.1.describes(edit, true, top(self.order), directory, after),
+            match edit {
+                ChainEdit::Push(owner) => result.0.top_publication() == Some(owner.publication()),
+                ChainEdit::Detach => result.1.chain == Some(self),
+                _ => true,
+            },
     {
         match edit {
             ChainEdit::Preserve => (self, ChainEditResult { owner: None, chain: None }),
@@ -345,6 +350,7 @@ impl OwnedChain {
             owns_write(directory, slot as nat, owner, view),
             owner.write.value().successor == top(self.order),
         ensures updated.valid(directory, view), updated.order == seq![slot] + self.order,
+            updated.top_publication() == Some(owner.publication()),
     {
         let tracked mut owners = self.owners;
         let tracked mut owner = owner;

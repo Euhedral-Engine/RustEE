@@ -69,8 +69,9 @@ count to the exact set of readers and prevents two incarnations from
 holding live reader leases concurrently. A rejected refresh consumes
 its lease through the checked leave operation. The native guard shim
 discards the consumed guard to avoid invoking its destructor a second
-time. For guards that still carry a lease, Rust invokes the destructor
-once, including during unwinding.
+time. The decrement is private to the guard module, which contains both
+the checked consuming release and native drop. Rust invokes the destructor
+once for each guard that still carries a lease, including during unwinding.
 
 The [packed head arithmetic](../../src/pool/banked_lifo/word.rs) checks
 stamp advancement without overflow and preserves the bank on each
@@ -140,15 +141,24 @@ to shared cohort custody. An invalid speculative walk confirms the root
 with an AcqRel RMW. The ownership proof rules out a miss while the root
 remains uninitialized. The winning CAS issues a persistent readiness
 receipt. A losing contender or a later reader obtains that receipt from
-its observation of the initialized root.
-After initialization every root word fits the cohort encoding. The
-physical primitives distinguish a latest RMW from a failed CAS's
-historical observation and expose the actual replaced word on success.
+its observation of the initialized root. The witness records the first
+packed word and the precise transferred chain, including its authority
+map. The cohort invariant binds that witness to shared custody. Sampling
+the current cohort root requires the witness, which excludes the
+uninitialized sentinel from the latest sample. After initialization
+every root word fits the cohort encoding. The physical primitives
+distinguish a latest RMW from a failed CAS's historical observation and
+expose the actual replaced word on success.
 
 Verified tagged construction covers full and empty initial chains.
 The physical blind push writes the reserved link to the observed top.
-Its winning CAS publishes that owner. A failed attempt returns the
-write authority for retry, and a transition to cohort passes it to
+Its winning CAS returns a receipt for the actual mutation, including
+the exact link publication acquired by the new head. The receipt binds
+the old and new head marks to the physical update and places it within
+the call's entry and exit views. Guarded pop returns the same kind of
+mutation receipt together with the observed successor and its owner.
+A failed push attempt returns the write authority for retry, and a
+transition to cohort passes it to
 the cohort path. Tagged detach transfers the full chain on the winning
 CAS. The link constructor collects one write authority per allocated
 slot and a view covering its initial write. Public constructors, drain

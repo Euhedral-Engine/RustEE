@@ -299,6 +299,7 @@ impl NextLink {
             self.current_write_seen(*final(owner), final(vs)@),
             final(owner).write.value().successor == next,
             final(owner).write.value().at == event@.2.timestamp,
+            final(owner).write.value().at > old(owner).write.value().at,
             event@.0.loc() == self.loc(),
             event@.1.loc() == self.loc(),
             store_relaxed(event@.0, event@.1, old(vs)@, final(vs)@,

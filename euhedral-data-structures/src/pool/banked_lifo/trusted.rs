@@ -19,12 +19,6 @@ pub(super) fn discard_released(reader: BankReader<'_>)
 
 } // verus!
 
-impl Drop for BankReader<'_> {
-    fn drop(&mut self) {
-        self.leave_now();
-    }
-}
-
 #[cfg(verus_keep_ghost)]
 #[path = "verus/chain.rs"]
 pub(super) mod chain;
