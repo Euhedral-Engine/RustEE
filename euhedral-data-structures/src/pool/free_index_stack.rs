@@ -763,6 +763,7 @@ impl FreeIndexStack {
         requires self.wf(namespace),
         ensures final(view)@.contains(old(view)@),
             observation@.during(self.identity(), self.cohort_location(), empty, old(view)@, final(view)@),
+            observation@.cohort_decodes(self.slots()),
     )]
     pub fn is_empty(&self) -> bool {
         let head = padded_get(&self.head);
