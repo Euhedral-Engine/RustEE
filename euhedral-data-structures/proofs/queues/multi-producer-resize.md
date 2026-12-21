@@ -80,13 +80,16 @@ with that unready slot and the consumer keeps its chunk live.
 The [native queue core](../../src/queues/core.rs) freezes an exhausted
 tail with a strong AcqRel compare-and-exchange that sets its low bit.
 The checked access returns the exact read and write event on success.
-Failure returns the value and event of a Relaxed read and grants no
-resize claim.
+Success establishes that the sampled epoch and tail have the same
+logical position. Failure returns the value and event of a Relaxed
+read, preserves both prior samples, and grants no resize claim.
 
 The resizer installs the producer's new chunk pointer, stores the new
-epoch with Relaxed ordering, and publishes the old chunk's LINK. A
-sealed resize claim ties the epoch store to the physical queue words,
-the sampled tail ticket and write stamp, and the configured window.
+epoch with Release ordering, and publishes the old chunk's LINK. An
+Acquire that reads this epoch write receives the resizer's view of the
+head even if the tail is still frozen. A sealed resize claim ties the
+epoch store to the physical queue words, the sampled tail ticket and
+write stamp, and the configured window.
 It records the LINK Release for the successor at that boundary. The
 Release fetch-add that reopens the tail publishes a view covering both
 the epoch store and the LINK Release. This update reads the frozen
@@ -99,7 +102,9 @@ staged successor cell. The caller supplies the view
 covering the freeze through publication and establishes that the
 frozen write remains current when it stores the epoch and reopens the
 tail. It supplies LINK custody and the relation between the native
-producer chunk pointer and the published successor.
+producer chunk pointer and the published successor. The epoch Release
+carries the head floor the resizer has acquired. The caller establishes
+that the floor is sufficient for the logical credit calculation.
 
 A producer that acquires the reopened tail receives its publication
 view. A successful ordinary reservation carries that view forward to

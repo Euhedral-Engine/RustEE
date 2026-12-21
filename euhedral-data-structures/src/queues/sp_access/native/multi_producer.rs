@@ -84,8 +84,9 @@ impl QueueWord {
         no_unwind
     )]
     pub(in crate::queues) fn mp_observe(&self) -> i64 {
+        let atomic = &self.0;
         let (value, _read) = verus_exec_expr! {
-            self.0.load(Ordering::Acquire, Tracked(view), Tracked(point))
+            atomic.load(Ordering::Acquire, Tracked(view), Tracked(point))
         };
         proof_decl! {
             broadcast use ticket_observation;

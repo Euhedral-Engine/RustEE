@@ -21,7 +21,7 @@ use crate::queues::verus::sp_credit::{
 };
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{
-    AtomicPointsTo, StoreData, UpdateData, group_view_history, store_relaxed, update_fail,
+    AtomicPointsTo, StoreData, UpdateData, group_view_history, store_release, update_fail,
     update_success,
 };
 #[cfg(verus_keep_ghost)]
@@ -58,13 +58,14 @@ impl QueueWord {
     }
 
     /// The observed tail write must be within one counter period of the current write.
-    /// The caller ties both sample stamps to the same exhausted logical position.
+    /// A current tail sample needs an epoch at the same exhausted logical position.
     #[inline(always)]
     #[verus_spec(result =>
         with Tracked(tail): Tracked<&mut AtomicPointsTo<i64>>, Tracked(epoch): Tracked<&AtomicPointsTo<i64>>,
             Tracked(progress): Tracked<&mut MpTailHistory>, Tracked(epoch_history): Tracked<&MpEpochHistory>,
             Tracked(view): Tracked<&mut ViewSeen>,
-            Ghost(tail_read): Ghost<TicketEvidence>, Ghost(sample): Ghost<ResizeSample>,
+            Ghost(tail_read): Ghost<TicketEvidence>, Ghost(epoch_read): Ghost<TicketEvidence>,
+            Ghost(sample): Ghost<ResizeSample>,
             Ghost(config): Ghost<Config>, Ghost(words): Ghost<MpQueueWords>
             -> freeze: (Tracked<Option<ResizeClaim>>, Ghost<UpdateData>)
         requires
@@ -79,15 +80,18 @@ impl QueueWord {
             tail_read.observation().ticket == current, tail_read.observation().stamp == sample.tail_stamp,
             old(progress).before_recurrence(sample.tail_stamp),
             old(progress).positions()[sample.tail_stamp] == sample.logical_tail,
-            epoch.hist().get_value(sample.epoch_stamp) == Some(current),
-            epoch_history.valid(*epoch), epoch_history.positions()[sample.epoch_stamp] == sample.logical_tail,
-            epoch.get_timestamp(old(view)@) matches Some(seen) && sample.epoch_stamp <= seen,
+            epoch_read.recorded(*epoch, old(view)@),
+            epoch_read.observation().ticket == current, epoch_read.observation().stamp == sample.epoch_stamp,
+            epoch_history.valid(*epoch),
+            old(tail).hist().is_max_timestamp(sample.tail_stamp)
+                ==> epoch_history.positions()[sample.epoch_stamp] == sample.logical_tail,
         ensures
             freeze.1@.success_order == Ordering::AcqRel,
             freeze.1@.failure_order == Some(Ordering::Relaxed),
             freeze.1@.weak == Some(false),
             final(view)@.contains(old(view)@),
             final(progress).valid(*final(tail)),
+            epoch_read.recorded(*epoch, final(view)@),
             freeze.0@.is_some() == result.is_ok(),
             match result {
                 Ok(previous) => {
@@ -96,6 +100,7 @@ impl QueueWord {
                     &&& freeze.1@.load_timestamp == sample.tail_stamp
                     &&& old(tail).hist().is_max_timestamp(sample.tail_stamp)
                     &&& final(tail).hist().is_max_timestamp(sample.tail_stamp + 1)
+                    &&& epoch_history.positions()[sample.epoch_stamp] == sample.logical_tail
                     &&& final(progress).tip() == sample.tail_stamp + 1
                     &&& final(progress).positions()
                         == old(progress).positions().insert(final(progress).tip(), sample.logical_tail + RESIZING)
@@ -109,6 +114,7 @@ impl QueueWord {
                 Err(other) => {
                     &&& *final(progress) == *old(progress)
                     &&& other != current
+                    &&& tail_read.recorded(*final(tail), final(view)@)
                     &&& update_fail(*old(tail), *final(tail), old(view)@, final(view)@,
                         other, Ordering::Relaxed, freeze.1@)
                 },
@@ -129,6 +135,7 @@ impl QueueWord {
             )
         };
         proof_decl! {
+            epoch.get_timestamp_monotonic(view@, old(view)@);
             let tracked claim = if result.is_ok() {
                 assert(old(tail).hist().get_value(event.load_timestamp) == Some(current));
                 assert(old(tail).hist().contains_timestamp(event.load_timestamp));
@@ -141,6 +148,7 @@ impl QueueWord {
                 progress.append(*old(tail), *tail, current | RESIZING, event, sample.logical_tail + RESIZING);
                 Some(ResizeClaim::begin(sample, event))
             } else {
+                tail.get_timestamp_monotonic(view@, old(view)@);
                 None
             };
         }
@@ -176,10 +184,11 @@ impl QueueWord {
             final(epoch_history).positions() == old(epoch_history).positions().insert(
                 write@.timestamp, old(claim).sample().logical_tail + window),
             sees_latest(*final(point), final(view)@, write@.timestamp),
-            write@.order == Ordering::Relaxed,
+            write@.order == Ordering::Release,
+            write@.message_view.contains(old(view)@),
             old(claim).sample().epoch_stamp < write@.timestamp,
             represents(wrapping_add(ticket, window), old(claim).sample().logical_tail + window),
-            store_relaxed(*old(point), *final(point), old(view)@, final(view)@,
+            store_release(*old(point), *final(point), old(view)@, final(view)@,
                 wrapping_add(ticket, window), write@.timestamp, write@.message_view),
         opens_invariants none
         no_unwind
@@ -188,24 +197,20 @@ impl QueueWord {
         clippy::unused_unit,
         reason = "Verus returns the epoch receipt with unit"
     )]
-    #[allow(
-        clippy::unnecessary_operation,
-        reason = "the block captures the epoch receipt"
-    )]
     pub(in crate::queues) fn mp_install_epoch(&self, ticket: i64, window: i64) {
-        proof_decl! { let ghost event; let ghost before = view@; }
+        proof_decl! { let ghost before = view@; }
         let epoch = ticket.wrapping_add(window);
-        {
-            proof_with! { Tracked(point), Tracked(view) => Ghost(event) }
-            self.store_relaxed(epoch)
+        let atomic = &self.0;
+        let _event = verus_exec_expr! {
+            atomic.store(epoch, Ordering::Release, Tracked(view), Tracked(point))
         };
         proof! {
             exact_wrapping_credit(ticket, ticket, window, claim.sample.logical_tail, claim.sample.logical_tail);
             tail.get_timestamp_monotonic(view@, before);
-            epoch_history.record_install(*old(point), *point, before, view@, epoch, event, claim.sample.logical_tail + window);
-            claim.installed = Some((event, view@));
+            epoch_history.record_install(*old(point), *point, before, view@, epoch, _event@, claim.sample.logical_tail + window);
+            claim.installed = Some((_event@, view@));
         }
-        proof_with! { |= Ghost(event) }
+        proof_with! { |= _event }
         ()
     }
 

@@ -794,7 +794,7 @@ fn slot_word_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
             "slot word access",
         )),
         "euhedral-weak-memory/src/atomic_weak/pointer/peek.rs" => {
-            if !one_pointer_effect(
+            if !one_word_effect(
                 tokens,
                 "store_for_peek",
                 "self.store(value, Ordering::Release, Tracked(view), Tracked(point))",
@@ -906,6 +906,24 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
     let Some(file) = path.strip_prefix("euhedral-data-structures/src/") else {
         return problems;
     };
+    if let Some((operation, access)) = match file {
+        "queues/sp_access/native/resize.rs" => Some((
+            "mp_install_epoch",
+            "atomic.store(epoch, Ordering::Release, Tracked(view), Tracked(point))",
+        )),
+        "queues/sp_access/native/multi_producer.rs" => Some((
+            "mp_observe",
+            "atomic.load(Ordering::Acquire, Tracked(view), Tracked(point))",
+        )),
+        _ => None,
+    } {
+        if !one_word_effect(tokens, operation, access) {
+            problems.push((
+                1,
+                format!("resize epoch visibility: {operation} must use the recorded atomic access"),
+            ));
+        }
+    }
     let implementations: &[(&str, &str)] = match file {
         "queues/chunk.rs" => &[
             (
@@ -1230,7 +1248,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         ));
     }
     if file == "queues/chunk/access.rs"
-        && !one_pointer_effect(
+        && !one_word_effect(
             tokens,
             "observe",
             "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(&cursor.point))",
@@ -1277,7 +1295,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 "self.atomic.load(order, Tracked(view), Tracked(point))",
             ),
         ] {
-            if !one_pointer_effect(tokens, method, effect) {
+            if !one_word_effect(tokens, method, effect) {
                 problems.push((1, format!("chunk successor {method} must perform exactly its recorded atomic operation")));
             }
         }
@@ -1408,7 +1426,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
     problems
 }
 
-fn one_pointer_effect(tokens: &[Token], method: &str, effect: &str) -> bool {
+fn one_word_effect(tokens: &[Token], method: &str, effect: &str) -> bool {
     let expected = super::tokens::tokens(effect);
     method_body(tokens, method).is_some_and(|body| {
         body.windows(2)
