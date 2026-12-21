@@ -212,6 +212,8 @@ impl FreeIndexStack {
             -> publication: Tracked<(ViewSeen, Option<FreeIndexStackInitial>, Ghost<bool>)>
         ensures
             Self::construction_result(result, capacity, true, namespace, view@, publication@),
+            publication@.0@.contains(view@),
+            publication@.1.is_some() == result.is_ok(),
             result.is_ok() ==> {
                 &&& result.unwrap().slots() == capacity && result.unwrap().wf(namespace)
                 &&& result.unwrap().identity() == publication@.1.unwrap().identity()
@@ -245,6 +247,8 @@ impl FreeIndexStack {
             -> publication: Tracked<(ViewSeen, Option<FreeIndexStackInitial>, Ghost<bool>)>
         ensures
             Self::construction_result(result, capacity, false, namespace, view@, publication@),
+            publication@.0@.contains(view@),
+            publication@.1.is_some() == result.is_ok(),
             result.is_ok() ==> {
                 &&& result.unwrap().slots() == capacity && result.unwrap().wf(namespace)
                 &&& result.unwrap().identity() == publication@.1.unwrap().identity()
