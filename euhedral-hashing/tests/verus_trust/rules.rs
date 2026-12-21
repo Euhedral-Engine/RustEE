@@ -329,23 +329,11 @@ pub(super) fn atomic_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize
 
     const LOAD_STRIPE: &str = "let (value, Ghost(receipt)) = self.array.logical_slot(idx).load(Ordering::Acquire, Tracked(&mut *view));";
     const LOAD_FLOAT_STRIPE: &str = "let (value, Ghost(receipt)) = self.array.logical_slot(idx).load_with(Ordering::Acquire, Tracked(&mut *view));";
-    const INTEGER_LOAD: &str =
-        "let (previous, Ghost(load)) = self.load(load_order, Tracked(&mut *view));";
-    const FLOAT_LOAD: &str =
-        "let (word, Ghost(load)) = self.bits.load(load_order, Tracked(&mut *view));";
-    const TRANSFORM: &str = "let next = callable(previous);";
-    const COMBINE: &str = "let next = callable(previous, value);";
-    const INTEGER_EXCHANGE: &str = "let (outcome, Ghost(exchange)) = self.compare_exchange::<WEAK>(previous, next, Ordering::SeqCst, failure_order, Tracked(&mut *view),);";
-    const FLOAT_EXCHANGE: &str = "let (outcome, Ghost(exchange)) = self.bits.compare_exchange::<WEAK>(word, next.to_bits(), Ordering::SeqCst, Ordering::SeqCst, Tracked(&mut *view),);";
+    if matches!(file, "atomic_long.rs" | "atomic_double.rs") {
+        return atomic_callback_problems(tokens, file == "atomic_double.rs");
+    }
+
     let methods: &[(&str, &[&str])] = match file {
-        "atomic_long.rs" => &[
-            ("transform", &[INTEGER_LOAD, TRANSFORM, INTEGER_EXCHANGE]),
-            ("combine", &[INTEGER_LOAD, COMBINE, INTEGER_EXCHANGE]),
-        ],
-        "atomic_double.rs" => &[
-            ("transform", &[FLOAT_LOAD, TRANSFORM, FLOAT_EXCHANGE]),
-            ("combine", &[FLOAT_LOAD, COMBINE, FLOAT_EXCHANGE]),
-        ],
         "padded_atomic_long_array.rs" => &[(
             "fill_with",
             &[
@@ -398,6 +386,76 @@ pub(super) fn atomic_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize
         .collect()
 }
 
+fn atomic_callback_problems(tokens: &[Token], float: bool) -> Vec<(usize, String)> {
+    let (load, exchange, witness) = if float {
+        (
+            "let (word, Ghost(load)) = self.bits.load(load_order, Tracked(&mut *view));
+             let previous = f64::from_bits(word);",
+            "self.bits.compare_exchange::<WEAK>(word, next.to_bits(), Ordering::SeqCst,
+                Ordering::SeqCst, Tracked(&mut *view),)",
+            "FloatCallbackWitness",
+        )
+    } else {
+        (
+            "let (previous, Ghost(load)) = self.load(load_order, Tracked(&mut *view));",
+            "self.compare_exchange::<WEAK>(previous, next, Ordering::SeqCst,
+                failure_order, Tracked(&mut *view),)",
+            "CallbackWitness",
+        )
+    };
+
+    [("transform", "previous"), ("combine", "previous, value")]
+        .into_iter()
+        .filter_map(|(method, arguments)| {
+            let expected = super::tokens::tokens(&format!(
+                "{load}
+                let next = callable({arguments});
+                let (outcome, Ghost(exchange)) = {exchange};
+                if outcome.is_ok() {{
+                    return (previous, next, Ghost({witness} {{
+                        attempts, load, before_exchange, callback, previous, next, exchange,
+                    }}));
+                }}"
+            ));
+            let valid = method_body(tokens, method)
+                .is_some_and(|body| exact_atomic_callback_loop(body, &expected));
+            (!valid).then(|| {
+                (
+                    1,
+                    format!("atomic effects: {method} must execute one callback per CAS attempt"),
+                )
+            })
+        })
+        .collect()
+}
+
+fn exact_atomic_callback_loop(body: &[Token], expected: &[Token]) -> bool {
+    let Some(head) = body.iter().position(|token| token.text == "loop") else {
+        return false;
+    };
+    let prefix = super::tokens::tokens("let mut callable = update;");
+    if !executable_callback_body(&body[..head]).is_some_and(|body| {
+        body.into_iter()
+            .eq(prefix.iter().map(|token| token.text.as_str()))
+    }) {
+        return false;
+    }
+    let Some((open, _)) = body
+        .iter()
+        .enumerate()
+        .skip(head + 1)
+        .find(|(_, token)| token.text == "{")
+    else {
+        return false;
+    };
+    let end = close_of(body, open);
+    end + 1 == body.len()
+        && executable_callback_body(&body[open + 1..end]).is_some_and(|body| {
+            body.into_iter()
+                .eq(expected.iter().map(|token| token.text.as_str()))
+        })
+}
+
 fn method_body<'a>(tokens: &'a [Token], method: &str) -> Option<&'a [Token]> {
     let mut declarations = tokens
         .windows(2)
@@ -418,7 +476,6 @@ fn exact_effect_sites(body: &[Token], effects: &[&str]) -> bool {
         "ViewSeen",
         "advance",
         "add_with",
-        "callable",
         "compare_exchange",
         "compare_exchange_weak",
         "fetch_add",
@@ -499,10 +556,24 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
         return Vec::new();
     };
     if file == "mod.rs" {
-        return [
-            ("ReturnOwner", "impl<T> Drop for ReturnOwner<T> {", "fn drop(&mut self) { self.close(); } }"),
-            ("CheckoutBuffer", "impl<T> Drop for CheckoutBuffer<T> {", "fn drop(&mut self) { self.discard(); } }"),
-            ("Pooled", "impl<T> Drop for Pooled<T> {", "fn drop(&mut self) { self.return_on_drop(); } }"),
+        let drops = [
+            (
+                "ReturnOwner",
+                "impl<T> Drop for ReturnOwner<T> {",
+                "fn drop(&mut self) { self.close(); } }",
+            ),
+            (
+                "CheckoutBuffer",
+                "impl<T> Drop for CheckoutBuffer<T> {",
+                "fn drop(&mut self) { self.discard(); } }",
+            ),
+            (
+                "Pooled",
+                "impl<T> Drop for Pooled<T> {",
+                "fn drop(&mut self) { self.return_on_drop(); } }",
+            ),
+        ];
+        let delegates = [
             ("Pooled::deref", "impl<T> Deref for Pooled<T> {",
                 "type Target = T; #[inline] fn deref(&self) -> &Self::Target { self.value_ref() } }"),
             ("Pooled::deref_mut", "impl<T> DerefMut for Pooled<T> {",
@@ -531,9 +602,20 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
                  #[inline] pub fn get_or_create_pooled(&self, init: impl FnOnce() -> T, reset: fn(&mut T)) -> Pooled<T> {
                      self.get_or_create_with_reset(init, Reset(reset))
                  } }"),
-        ].iter().filter(|(_, head, body)| !one_pool_item(tokens, head, body))
-            .map(|(name, _, _)| (1, format!("object pool effects: {name} must delegate exactly once to the checked operation")))
-            .collect();
+        ];
+        let drop_problems = drops
+            .iter()
+            .filter(|(_, head, body)| !unconditional_module_item(tokens, head, body))
+            .map(|(name, _, _)| {
+                (
+                    1,
+                    format!("object pool effects: {name} must always run its cleanup on drop"),
+                )
+            });
+        let delegate_problems = delegates.iter()
+            .filter(|(_, head, body)| !one_pool_item(tokens, head, body))
+            .map(|(name, _, _)| (1, format!("object pool effects: {name} must delegate exactly once to the checked operation")));
+        return drop_problems.chain(delegate_problems).collect();
     }
 
     let methods: &[(&str, &str)] = match file {
@@ -795,7 +877,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
     };
     let mut problems: Vec<_> = implementations
         .iter()
-        .filter(|(head, body)| !one_pool_item(tokens, head, body))
+        .filter(|(head, body)| !unconditional_module_item(tokens, head, body))
         .map(|(head, _)| {
             (
                 1,
@@ -981,16 +1063,69 @@ fn executable_pool_tokens(tokens: &[Token]) -> impl Iterator<Item = &str> {
 }
 
 fn one_pool_item(tokens: &[Token], head: &str, body: &str) -> bool {
-    let expected = super::tokens::tokens(body);
-    unique_item_body(tokens, head).is_some_and(|body| {
-        body.iter()
-            .map(|token| &token.text)
-            .eq(expected.iter().map(|token| &token.text))
-    })
+    let head = super::tokens::tokens(head);
+    unique_item_start(tokens, &head)
+        .is_some_and(|start| item_body_matches(tokens, start + head.len() - 1, body))
+}
+
+fn item_body_matches(tokens: &[Token], open: usize, expected: &str) -> bool {
+    let expected = super::tokens::tokens(expected);
+    tokens
+        .get(open + 1..=close_of(tokens, open))
+        .is_some_and(|actual| {
+            actual
+                .iter()
+                .map(|token| &token.text)
+                .eq(expected.iter().map(|token| &token.text))
+        })
+}
+
+fn unconditional_module_item(tokens: &[Token], head: &str, body: &str) -> bool {
+    let head = super::tokens::tokens(head);
+    let Some(start) = unique_item_start(tokens, &head) else {
+        return false;
+    };
+    let mut at = 0;
+    let mut attributed = false;
+    while at < start {
+        let rest = &tokens[at..];
+        let matches = |prefix: &[&str]| {
+            rest.iter()
+                .take(prefix.len())
+                .map(|token| token.text.as_str())
+                .eq(prefix.iter().copied())
+        };
+        if matches(&["#", "!", "["]) {
+            if rest
+                .get(3)
+                .is_some_and(|name| matches!(name.text.as_str(), "cfg" | "cfg_attr"))
+            {
+                return false;
+            }
+            at = close_of(tokens, at + 2) + 1;
+        } else if matches(&["#", "["]) {
+            attributed = true;
+            at = close_of(tokens, at + 1) + 1;
+        } else {
+            attributed = false;
+            at = if matches!(tokens[at].text.as_str(), "(" | "[" | "{") {
+                close_of(tokens, at) + 1
+            } else {
+                at + 1
+            };
+        }
+    }
+    at == start && !attributed && item_body_matches(tokens, start + head.len() - 1, body)
 }
 
 fn unique_item_body<'a>(tokens: &'a [Token], head: &str) -> Option<&'a [Token]> {
     let head = super::tokens::tokens(head);
+    let start = unique_item_start(tokens, &head)?;
+    let open = start + head.len() - 1;
+    tokens.get(open + 1..=close_of(tokens, open))
+}
+
+fn unique_item_start(tokens: &[Token], head: &[Token]) -> Option<usize> {
     let mut declarations = tokens
         .windows(head.len())
         .enumerate()
@@ -1004,8 +1139,7 @@ fn unique_item_body<'a>(tokens: &'a [Token], head: &str) -> Option<&'a [Token]> 
     if declarations.next().is_some() {
         return None;
     }
-    let open = start + head.len() - 1;
-    tokens.get(open + 1..=close_of(tokens, open))
+    Some(start)
 }
 
 /// Each CAS retry can lose to another writer or fail spuriously.

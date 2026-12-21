@@ -108,13 +108,10 @@ pub(super) fn tokens(text: &str) -> Vec<Token> {
             let text: String = chars[start..i].iter().collect();
             out.push(Token { text, line });
         } else if c.is_ascii_digit() {
-            while i < chars.len() && (is_ident_continue(chars[i]) || chars[i] == '.') {
-                i += 1;
-            }
-            out.push(Token {
-                text: "0".to_owned(),
-                line,
-            });
+            let start = i;
+            i = number_end(&chars, start);
+            let text = chars[start..i].iter().collect();
+            out.push(Token { text, line });
         } else if c == ':' && chars.get(i + 1) == Some(&':') {
             out.push(Token {
                 text: "::".to_owned(),
@@ -130,4 +127,40 @@ pub(super) fn tokens(text: &str) -> Vec<Token> {
         }
     }
     out
+}
+
+/// Keep numeric spelling and leave range operators and field access as separate tokens.
+fn number_end(chars: &[char], start: usize) -> usize {
+    let mut end = start + 1;
+    let decimal = !(chars[start] == '0' && matches!(chars.get(end), Some('b' | 'o' | 'x')));
+    while chars
+        .get(end)
+        .is_some_and(|c| c.is_ascii_digit() || *c == '_')
+    {
+        end += 1;
+    }
+    if decimal
+        && chars.get(end) == Some(&'.')
+        && !chars
+            .get(end + 1)
+            .is_some_and(|c| *c == '.' || is_ident_start(*c))
+    {
+        end += 1;
+        while chars
+            .get(end)
+            .is_some_and(|c| c.is_ascii_digit() || *c == '_')
+        {
+            end += 1;
+        }
+    }
+    if decimal && matches!(chars.get(end), Some('e' | 'E')) {
+        end += 1;
+        if matches!(chars.get(end), Some('+' | '-')) {
+            end += 1;
+        }
+    }
+    while chars.get(end).is_some_and(|c| is_ident_continue(*c)) {
+        end += 1;
+    }
+    end
 }
