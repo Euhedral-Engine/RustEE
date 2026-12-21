@@ -46,81 +46,141 @@ fn drain_all_sc<T>(core: &Core<T>) -> Vec<T> {
     out
 }
 
-fn empty_bounded_core_at(position: u64) -> Core<u64> {
-    let core = Core::bounded(3);
+fn set_empty_tickets(core: &Core<u64>, position: i64) {
     core.consumer.head.store(position, Ordering::Relaxed);
     core.tail.store(position, Ordering::Relaxed);
-    core.producer.epoch.store(position, Ordering::Relaxed);
-    core
+    core.producer
+        .epoch
+        .store(position.wrapping_add(core.config.window), Ordering::Relaxed);
 }
+
+const WRAP_STARTS: [i64; 2] = [i64::MAX - 3, -4];
 
 #[test]
 fn single_producer_offers_keep_fifo_and_exact_capacity_across_ticket_wrap() {
-    let core = empty_bounded_core_at(u64::MAX - 3);
+    for position in WRAP_STARTS {
+        let core = Core::bounded(3);
+        set_empty_tickets(&core, position);
 
-    for item in [1, 2, 3] {
-        // SAFETY: this test is the queue's only producer.
-        assert_eq!(unsafe { core.sp_offer(item) }, Ok(()));
+        for item in [1, 2, 3] {
+            // SAFETY: this test is the queue's only producer.
+            assert_eq!(unsafe { core.sp_offer(item) }, Ok(()));
+        }
+        assert_eq!(core.size_long(), 3);
+        assert_eq!(unsafe { core.sp_offer(4) }, Err(4));
+
+        // SAFETY: this test is also the queue's only consumer.
+        assert_eq!(unsafe { core.sc_poll() }, Some(1));
+        assert_eq!(core.size_long(), 2);
+        assert_eq!(unsafe { core.sc_peek() }, Some(&2));
+        assert_eq!(unsafe { core.sp_offer(4) }, Ok(()));
+        assert_eq!(drain_all_sc(&core), [2, 3, 4]);
+        assert_eq!(core.size_long(), 0);
     }
-    assert_eq!(core.size_long(), 3);
-    assert_eq!(unsafe { core.sp_offer(4) }, Err(4));
-
-    // SAFETY: this test is also the queue's only consumer.
-    assert_eq!(unsafe { core.sc_poll() }, Some(1));
-    assert_eq!(core.size_long(), 2);
-    assert_eq!(unsafe { core.sc_peek() }, Some(&2));
-    assert_eq!(unsafe { core.sp_offer(4) }, Ok(()));
-    assert_eq!(drain_all_sc(&core), [2, 3, 4]);
-    assert_eq!(core.size_long(), 0);
 }
 
 #[test]
 fn size_is_empty_when_the_consumer_wraps_before_the_producer_commits_its_tail() {
-    let position = u64::MAX - 1;
-    let core = empty_bounded_core_at(position);
-    core.producer
-        .epoch
-        .store(position.wrapping_add(core.config.window), Ordering::Relaxed);
-    // SAFETY: this test owns both roles and runs the consumer between payload and tail publication.
-    let chunk = unsafe { &*core.producer.tail_chunk.load(Ordering::Relaxed) };
-    unsafe { core.slot_at(chunk, position).publish(42) };
+    for position in [i64::MAX - 1, -2] {
+        let core = Core::bounded(3);
+        set_empty_tickets(&core, position);
+        // SAFETY: this test owns both roles and runs the consumer between payload and tail publication.
+        let chunk = unsafe { &*core.producer.tail_chunk.load(Ordering::Relaxed) };
+        unsafe { core.slot_at(chunk, position).publish(42) };
 
-    assert_eq!(unsafe { core.sc_poll() }, Some(42));
-    assert_eq!(core.size_long(), 0);
+        assert_eq!(unsafe { core.sc_poll() }, Some(42));
+        assert_eq!(core.size_long(), 0);
 
-    core.tail.store(0, Ordering::Release);
-    assert_eq!(unsafe { core.sp_offer(43) }, Ok(()));
-    assert_eq!(unsafe { core.sc_poll() }, Some(43));
+        core.tail
+            .store(position.wrapping_add(INCREMENT), Ordering::Release);
+        assert_eq!(unsafe { core.sp_offer(43) }, Ok(()));
+        assert_eq!(unsafe { core.sc_poll() }, Some(43));
+    }
 }
 
 #[test]
 fn a_claimed_consumer_can_drain_and_clear_batches_across_ticket_wrap() {
-    let core = empty_bounded_core_at(u64::MAX - 3);
-    let mut items = vec![1, 2, 3, 4];
-    // SAFETY: this test is the queue's only producer.
-    assert_eq!(unsafe { core.sp_fill(&mut items) }, 3);
-    assert_eq!(items, [4]);
+    for position in WRAP_STARTS {
+        let core = Core::bounded(3);
+        set_empty_tickets(&core, position);
+        let mut items = vec![1, 2, 3, 4];
+        // SAFETY: this test is the queue's only producer.
+        assert_eq!(unsafe { core.sp_fill(&mut items) }, 3);
+        assert_eq!(items, [4]);
 
-    let claim = core.try_lock_consumers().expect("consumer claim");
-    assert!(core.try_lock_consumers().is_none());
-    let mut received = Vec::new();
-    // SAFETY: the consumer claim is held throughout the drain.
-    let drained =
-        unsafe { core.sc_drain(&mut |item| received.push(item), &mut |item| *item == 3, 3) };
-    assert_eq!(drained, 2);
-    assert_eq!(received, [1, 2]);
-    assert_eq!(core.size_long(), 1);
-    drop(claim);
+        let claim = core.try_lock_consumers().expect("consumer claim");
+        assert!(core.try_lock_consumers().is_none());
+        let mut received = Vec::new();
+        // SAFETY: the consumer claim is held throughout the drain.
+        let drained =
+            unsafe { core.sc_drain(&mut |item| received.push(item), &mut |item| *item == 3, 3) };
+        assert_eq!(drained, 2);
+        assert_eq!(received, [1, 2]);
+        assert_eq!(core.size_long(), 1);
+        drop(claim);
 
-    let _claim = core.try_lock_consumers().expect("next consumer claim");
-    assert_eq!(unsafe { core.sc_peek() }, Some(&3));
-    assert_eq!(
-        unsafe { core.sc_drain(&mut drop, &mut |_| false, u64::MAX) },
-        1
-    );
-    assert_eq!(core.size_long(), 0);
-    assert_eq!(unsafe { core.sp_fill(&mut items) }, 1);
-    assert_eq!(unsafe { core.sc_poll() }, Some(4));
+        let _claim = core.try_lock_consumers().expect("next consumer claim");
+        assert_eq!(unsafe { core.sc_peek() }, Some(&3));
+        assert_eq!(
+            unsafe { core.sc_drain(&mut drop, &mut |_| false, u64::MAX) },
+            1
+        );
+        assert_eq!(core.size_long(), 0);
+        assert_eq!(unsafe { core.sp_fill(&mut items) }, 1);
+        assert_eq!(unsafe { core.sc_poll() }, Some(4));
+    }
+}
+
+#[test]
+fn drain_takes_only_the_available_prefix_up_to_its_limit_across_ticket_wrap() {
+    for position in WRAP_STARTS {
+        for limit in [0, 1, 2, 3, 4, u64::MAX] {
+            let core = Core::bounded(3);
+            set_empty_tickets(&core, position);
+            let mut received = Vec::new();
+
+            // SAFETY: this test owns both queue roles and no producer runs during the drain.
+            assert_eq!(unsafe { core.sp_fill(&mut vec![1, 2, 3]) }, 3);
+            let moved =
+                unsafe { core.sc_drain(&mut |item| received.push(item), &mut |_| false, limit) };
+
+            let expected = limit.min(3);
+            assert_eq!(moved, expected);
+            assert_eq!(received, [1, 2, 3][..expected as usize]);
+            assert_eq!(core.size_long(), 3 - expected);
+        }
+    }
+}
+
+#[test]
+fn a_claimed_drain_stops_at_an_unpublished_slot_across_ticket_wrap() {
+    for position in [i64::MAX - 1, -2] {
+        let core = Core::bounded(3);
+        set_empty_tickets(&core, position);
+
+        // SAFETY: all offers use the multi-producer path, and only this test owns the reservation.
+        assert_eq!(unsafe { core.mp_offer(1) }, Ok(()));
+        let reservation = unsafe { core.mp_reserve::<true>(INCREMENT) };
+        let Reservation::Reserved { chunk, tail, .. } = reservation else {
+            panic!("expected room for the second item");
+        };
+        assert_eq!(unsafe { core.mp_offer(3) }, Ok(()));
+
+        let _claim = core.try_lock_consumers().expect("consumer claim");
+        let mut received = Vec::new();
+        // SAFETY: the claim protects both drains, and the reserved slot still belongs to its producer.
+        assert_eq!(
+            unsafe { core.sc_drain(&mut |item| received.push(item), &mut |_| false, 3) },
+            1
+        );
+        assert_eq!(received, [1]);
+        unsafe { core.slot_at(&*chunk, tail).publish(2) };
+        assert_eq!(
+            unsafe { core.sc_drain(&mut |item| received.push(item), &mut |_| false, 3) },
+            2
+        );
+        assert_eq!(received, [1, 2, 3]);
+    }
 }
 
 #[test]
@@ -137,22 +197,77 @@ fn a_transfer_refusal_at_ticket_wrap_keeps_the_item_at_the_front() {
         }
     }
 
-    let core = empty_bounded_core_at(u64::MAX - 3);
-    let mut sink = OneItem(None);
-    // SAFETY: this test is the only producer and consumer throughout both transfers.
-    assert_eq!(unsafe { core.sp_fill(&mut vec![1, 2, 3]) }, 3);
-    assert_eq!(unsafe { core.sc_transfer(&mut sink, &mut |_| {}, 3) }, 1);
-    assert_eq!(sink.0, Some(1));
-    assert_eq!(core.size_long(), 2);
-    assert_eq!(unsafe { core.sc_peek() }, Some(&2));
+    for position in WRAP_STARTS {
+        let core = Core::bounded(3);
+        set_empty_tickets(&core, position);
+        let mut sink = OneItem(None);
+        // SAFETY: this test is the only producer and consumer throughout both transfers.
+        assert_eq!(unsafe { core.sp_fill(&mut vec![1, 2, 3]) }, 3);
+        assert_eq!(unsafe { core.sc_transfer(&mut sink, &mut |_| {}, 3) }, 1);
+        assert_eq!(sink.0, Some(1));
+        assert_eq!(core.size_long(), 2);
+        assert_eq!(unsafe { core.sc_peek() }, Some(&2));
 
-    let mut remaining = Vec::new();
-    assert_eq!(
-        unsafe { core.sc_transfer(&mut remaining, &mut |_| {}, 3) },
-        2
-    );
-    assert_eq!(remaining, [2, 3]);
-    assert_eq!(core.size_long(), 0);
+        let mut remaining = Vec::new();
+        assert_eq!(
+            unsafe { core.sc_transfer(&mut remaining, &mut |_| {}, 3) },
+            2
+        );
+        assert_eq!(remaining, [2, 3]);
+        assert_eq!(core.size_long(), 0);
+    }
+}
+
+#[test]
+fn multi_producer_batches_keep_fifo_and_exact_capacity_across_ticket_wrap() {
+    for position in WRAP_STARTS {
+        let core = Core::bounded(3);
+        set_empty_tickets(&core, position);
+
+        // SAFETY: every producer call uses the multi-producer path.
+        assert_eq!(unsafe { core.mp_offer(1) }, Ok(()));
+        let mut items = vec![2, 3, 4];
+        assert_eq!(unsafe { core.mp_fill(&mut items) }, 2);
+        assert_eq!(items, [4]);
+        assert_eq!(unsafe { core.mp_offer(5) }, Err(5));
+        assert_eq!(core.size_long(), 3);
+
+        let claim = core.try_lock_consumers().expect("consumer claim");
+        // SAFETY: the consumer claim protects poll and peek.
+        assert_eq!(unsafe { core.sc_poll() }, Some(1));
+        assert_eq!(unsafe { core.sc_peek() }, Some(&2));
+        assert_eq!(unsafe { core.mp_fill(&mut items) }, 1);
+        assert_eq!(drain_all_sc(&core), [2, 3, 4]);
+        drop(claim);
+        assert_eq!(core.size_long(), 0);
+    }
+}
+
+#[test]
+fn a_linked_chunk_preserves_fifo_when_the_advanced_tail_wraps() {
+    for position in [i64::MAX - 7, -8] {
+        for multi_producer in [false, true] {
+            let core = Core::new(4, 2);
+            set_empty_tickets(&core, position);
+            let mut items = vec![1, 2, 3, 4];
+
+            // SAFETY: the test uses only one producer path and owns the consumer role.
+            let moved = unsafe {
+                if multi_producer {
+                    core.mp_fill(&mut items)
+                } else {
+                    core.sp_fill(&mut items)
+                }
+            };
+            assert_eq!(moved, 4);
+            assert!(items.is_empty());
+            assert_eq!(core.chunks_allocated(), 1);
+            assert_eq!(core.size_long(), 4);
+            assert_eq!(drain_all_sc(&core), [1, 2, 3, 4]);
+            assert_eq!(core.pooled_chunks(), 1);
+            assert_eq!(core.size_long(), 0);
+        }
+    }
 }
 
 #[test]
@@ -174,7 +289,7 @@ fn the_groups_follow_upstreams_order_each_alone_in_its_own_128_byte_block() {
 #[test]
 fn each_groups_data_fits_inside_its_block_so_dead_space_separates_it_from_the_next() {
     // What follows each group's data, up to the next group, is padding.
-    assert!(size_of::<AtomicU64>() <= 128);
+    assert!(size_of::<AtomicI64>() <= 128);
     assert!(size_of::<ConsumerState<u64>>() <= 128);
     assert!(size_of::<ProducerState<u64>>() <= 128);
     assert!(size_of::<Config>() <= 128);

@@ -13,17 +13,17 @@ use super::queue_utils::{INCREMENT, MAX_SIZE, RESIZING, RingLayout, SHIFT};
 use crate::atomics::CachePadded;
 use std::cell::UnsafeCell;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicUsize, Ordering};
 
 /// State only the consumer writes; producers read `head` to learn how much room there is.
 struct ConsumerState<T, S: SlotStorage<T> = TaggedSlot<T>> {
-    head: AtomicU64,
+    head: AtomicI64,
     head_chunk: UnsafeCell<*mut Chunk<T, S>>,
 }
 
 /// State only the producer (or, for multiple producers, the one resizing) writes.
 struct ProducerState<T, S: SlotStorage<T> = TaggedSlot<T>> {
-    epoch: AtomicU64,
+    epoch: AtomicI64,
     tail_chunk: AtomicPtr<Chunk<T, S>>,
 }
 
@@ -31,7 +31,7 @@ struct ProducerState<T, S: SlotStorage<T> = TaggedSlot<T>> {
 struct Config {
     ring: RingLayout,
     /// How far past `head` a producer may write, in counter units.
-    window: u64,
+    window: i64,
     bounded: bool,
     capacity: u64,
     /// The most a multi-consumer drain takes per hold of the consumer lock.
@@ -71,7 +71,7 @@ pub(crate) struct Shared<T, S: SlotStorage<T> = TaggedSlot<T>> {
 /// | 6     | `mc_lock`                       | `mcFlag` + the `MultiConsumer` padding |
 #[repr(C)]
 pub(crate) struct Core<T, S: SlotStorage<T> = TaggedSlot<T>> {
-    tail: CachePadded<AtomicU64>,
+    tail: CachePadded<AtomicI64>,
     consumer: CachePadded<ConsumerState<T, S>>,
     producer: CachePadded<ProducerState<T, S>>,
     config: CachePadded<Config>,
@@ -87,7 +87,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// An unbounded queue whose chunks hold `round_chunk_size(chunk_size)` ring slots.
     pub(crate) fn new(chunk_size: usize, max_pooled_chunks: usize) -> Self {
         let ring = RingLayout::new(chunk_size.max(2) as u64);
-        Self::build(ring.mask(), ring, false, u64::MAX, max_pooled_chunks)
+        Self::build(ring.mask() as i64, ring, false, u64::MAX, max_pooled_chunks)
     }
 
     /// A queue that holds exactly `capacity` elements and never allocates another chunk.
@@ -99,11 +99,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         );
         // One spare slot lets a full ring be told apart from an empty one.
         let ring = RingLayout::new(capacity as u64 + 1);
-        Self::build((capacity as u64) << SHIFT, ring, true, capacity as u64, 0)
+        Self::build((capacity as i64) << SHIFT, ring, true, capacity as u64, 0)
     }
 
     fn build(
-        window: u64,
+        window: i64,
         ring: RingLayout,
         bounded: bool,
         capacity: u64,
@@ -111,13 +111,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     ) -> Self {
         let first = Box::into_raw(Chunk::new(ring.len()));
         Self {
-            tail: CachePadded::new(AtomicU64::new(0)),
+            tail: CachePadded::new(AtomicI64::new(0)),
             consumer: CachePadded::new(ConsumerState {
-                head: AtomicU64::new(0),
+                head: AtomicI64::new(0),
                 head_chunk: UnsafeCell::new(first),
             }),
             producer: CachePadded::new(ProducerState {
-                epoch: AtomicU64::new(window),
+                epoch: AtomicI64::new(window),
                 tail_chunk: AtomicPtr::new(first),
             }),
             shared: CachePadded::new(Shared {
@@ -196,25 +196,22 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         let head = self.consumer.head.load(Ordering::Acquire);
         let tail = self.tail.load(Ordering::Acquire);
         let distance = tail.wrapping_sub(head);
-        if tail >= head && distance <= i64::MAX as u64 {
-            return distance >> SHIFT;
+        if distance >= 0 {
+            return (distance as u64) >> SHIFT;
         }
 
-        // A single producer publishes a slot before advancing tail. In a bounded ring a wrapped
-        // tail is within the window, while a tail still behind a consumed slot is outside it.
-        if self.config.bounded {
-            if distance <= self.config.window {
-                return distance >> SHIFT;
-            }
+        // A single producer can publish one window before it advances tail. A consumer that
+        // already took those slots can observe a small negative distance.
+        if self.config.bounded || distance >= -self.config.window {
             return 0;
         }
-        tail.saturating_sub(head) >> SHIFT
+        (distance as u64) >> SHIFT
     }
 
     /// The ring slot a counter position maps to.
     #[inline]
-    fn index(&self, position: u64) -> usize {
-        self.config.ring.index(position)
+    fn index(&self, position: i64) -> usize {
+        self.config.ring.index(position as u64)
     }
 
     /// Returns a reference to the slot at `position` in `chunk` without bounds checking.
@@ -223,7 +220,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     ///
     /// `chunk` must belong to this `Core` so `chunk.slots.len() == self.config.ring.len()`.
     #[inline]
-    unsafe fn slot_at<'a>(&self, chunk: &'a Chunk<T, S>, position: u64) -> &'a S {
+    unsafe fn slot_at<'a>(&self, chunk: &'a Chunk<T, S>, position: i64) -> &'a S {
         let idx = self.index(position);
         debug_assert!(idx < chunk.slots.len());
         // SAFETY: RingLayout::index proves the bound for the layout used to allocate this chunk.
@@ -253,7 +250,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// # Safety
     ///
     /// The caller must own that slot, which is free, and `next` must be a fresh chunk.
-    unsafe fn link(&self, old: *mut Chunk<T, S>, next: *mut Chunk<T, S>, position: u64) {
+    unsafe fn link(&self, old: *mut Chunk<T, S>, next: *mut Chunk<T, S>, position: i64) {
         let old = unsafe { &*old };
         // Published by the release store on the slot just below.
         old.next.store(next, Ordering::Relaxed);
@@ -270,11 +267,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     #[inline]
     pub(crate) unsafe fn sp_offer(&self, item: T) -> Result<(), T> {
         let tail = self.tail.load(Ordering::Relaxed);
-        loop {
-            let epoch = self.producer.epoch.load(Ordering::Relaxed);
-            if epoch > tail || (epoch != tail && self.config.bounded) {
-                break;
-            }
+        while self.producer.epoch.load(Ordering::Relaxed) == tail {
             if !unsafe { self.sp_make_room(tail) } {
                 return Err(item);
             }
@@ -298,15 +291,19 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         let mut drain = VecPrefixDrain::new(items);
         while drain.remaining() > 0 {
             let tail = self.tail.load(Ordering::Relaxed);
-            let epoch = self.producer.epoch.load(Ordering::Relaxed);
-            if epoch <= tail && (epoch == tail || !self.config.bounded) {
+            let room = self
+                .producer
+                .epoch
+                .load(Ordering::Relaxed)
+                .wrapping_sub(tail);
+            if room <= 0 {
                 if !unsafe { self.sp_make_room(tail) } {
                     break;
                 }
                 continue;
             }
 
-            let count = ((epoch.wrapping_sub(tail) >> SHIFT) as usize).min(drain.remaining());
+            let count = ((room >> SHIFT) as usize).min(drain.remaining());
             let chunk = unsafe { &*self.producer.tail_chunk.load(Ordering::Relaxed) };
             let mut position = tail;
             for _ in 0..count {
@@ -322,16 +319,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 
     /// The producer has caught up with `epoch`. Raises it if the consumer freed room, otherwise starts
     /// a new chunk; returns false only for a full bounded queue.
-    unsafe fn sp_make_room(&self, tail: u64) -> bool {
+    unsafe fn sp_make_room(&self, tail: i64) -> bool {
         let head = self.consumer.head.load(Ordering::Acquire);
-        let next_epoch = if self.config.bounded {
-            head.wrapping_add(self.config.window)
-        } else {
-            head + self.config.window
-        };
-        // The bounded producer reaches this branch only at its cached limit. Its next head sample
-        // advances by at most one window, so equal tickets are the only full case even across wrap.
-        if next_epoch > tail || (next_epoch != tail && self.config.bounded) {
+        let next_epoch = head.wrapping_add(self.config.window);
+        let room = next_epoch.wrapping_sub(tail);
+        if room > 0 && room <= self.config.window {
             self.producer.epoch.store(next_epoch, Ordering::Relaxed);
             return true;
         }
@@ -345,7 +337,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         self.producer.tail_chunk.store(next, Ordering::Relaxed);
         self.producer
             .epoch
-            .store(tail + self.config.window, Ordering::Relaxed);
+            .store(tail.wrapping_add(self.config.window), Ordering::Relaxed);
         true
     }
 
@@ -359,7 +351,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// used through the `sp_*` methods.
     #[inline]
     pub(crate) unsafe fn mp_offer(&self, item: T) -> Result<(), T> {
-        match unsafe { self.mp_reserve(INCREMENT) } {
+        match unsafe { self.mp_reserve::<true>(INCREMENT) } {
             Reservation::Reserved { chunk, tail, .. } => {
                 unsafe { self.slot_at(&*chunk, tail).publish(item) };
                 Ok(())
@@ -379,8 +371,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         }
         let mut drain = VecPrefixDrain::new(items);
         while drain.remaining() > 0 {
-            let wanted = (drain.remaining().min((u64::MAX >> SHIFT) as usize) as u64) << SHIFT;
-            match unsafe { self.mp_reserve(wanted) } {
+            let wanted = (drain.remaining().min((i64::MAX >> SHIFT) as usize) as i64) << SHIFT;
+            match unsafe { self.mp_reserve::<false>(wanted) } {
                 Reservation::Full => break,
                 Reservation::Reserved { chunk, tail, count } => {
                     let count = (count >> SHIFT) as usize;
@@ -391,7 +383,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                         // SAFETY: `mp_reserve` never reserves more than `wanted`, so
                         // `count <= drain.remaining()`.
                         let item = unsafe { drain.take_next() };
-                        let position = tail + (i as u64) * INCREMENT;
+                        let position = tail.wrapping_add((i as i64) << SHIFT);
                         unsafe { self.slot_at(chunk, position).publish(item) };
                     }
                 }
@@ -404,7 +396,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// current epoch allows. Starts a new chunk when the ring is full and the queue is unbounded; that
     /// producer claims the first slot of the new chunk.
     #[inline]
-    unsafe fn mp_reserve(&self, wanted: u64) -> Reservation<T, S> {
+    unsafe fn mp_reserve<const SINGLE: bool>(&self, wanted: i64) -> Reservation<T, S> {
         loop {
             let tail = self.tail.load(Ordering::Acquire);
             if tail & RESIZING != 0 {
@@ -414,18 +406,20 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 continue;
             }
             let epoch = self.producer.epoch.load(Ordering::Acquire);
-            // Java reads the tail chunk plain. The acquire load of `tail` above pairs with the release a resizing
-            // producer ends with, which follows its store of the chunk, so this load sees that chunk or a newer one;
-            // the compare-and-set of `tail` below fails if the chunk changed since.
+            // Acquiring tail sees its chunk publication. Claim CAS checks that the sampled ticket still owns it.
             let chunk = self.producer.tail_chunk.load(Ordering::Relaxed);
 
             let mut limit = epoch;
-            if epoch <= tail {
-                // Out of room for this epoch: see whether the consumer has freed some.
+            // Each published tail carries the epoch that authorized it.
+            if epoch == tail {
                 let head = self.consumer.head.load(Ordering::Acquire);
-                let next_epoch = head + self.config.window;
-                if next_epoch <= tail {
+                let used = tail.wrapping_sub(head) as u64;
+                if used >= self.config.window as u64 {
                     if self.config.bounded {
+                        if used > self.config.window as u64 {
+                            // Another producer advanced tail before the consumer passed this sample.
+                            continue;
+                        }
                         return Reservation::Full;
                     }
                     if self
@@ -438,10 +432,16 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                         )
                         .is_ok()
                     {
-                        return unsafe { self.mp_resize(chunk, tail) };
+                        let chunk = unsafe { self.mp_resize(chunk, tail) };
+                        return Reservation::Reserved {
+                            chunk,
+                            tail,
+                            count: INCREMENT,
+                        };
                     }
                     continue;
                 }
+                let next_epoch = head.wrapping_add(self.config.window);
                 if self
                     .producer
                     .epoch
@@ -453,10 +453,23 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 limit = next_epoch;
             }
 
-            let count = wanted.min(limit - tail);
+            let count = if SINGLE {
+                INCREMENT
+            } else {
+                let room = limit.wrapping_sub(tail);
+                if room <= 0 {
+                    continue;
+                }
+                wanted.min(room)
+            };
             if self
                 .tail
-                .compare_exchange(tail, tail + count, Ordering::AcqRel, Ordering::Relaxed)
+                .compare_exchange(
+                    tail,
+                    tail.wrapping_add(count),
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                )
                 .is_ok()
             {
                 return Reservation::Reserved { chunk, tail, count };
@@ -468,21 +481,17 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// other producer out, and `old` is the tail chunk: the tail has not moved since it was read.
     #[cold]
     #[inline(never)]
-    unsafe fn mp_resize(&self, old: *mut Chunk<T, S>, tail: u64) -> Reservation<T, S> {
+    unsafe fn mp_resize(&self, old: *mut Chunk<T, S>, tail: i64) -> *mut Chunk<T, S> {
         let next = self.allocate_chunk();
         self.producer.tail_chunk.store(next, Ordering::Relaxed);
         self.producer
             .epoch
-            .store(tail + self.config.window, Ordering::Relaxed);
+            .store(tail.wrapping_add(self.config.window), Ordering::Relaxed);
         unsafe { self.link(old, next, tail) };
         // Clears the flag and takes the first slot of `next` for this producer. The release makes the
         // new chunk, epoch and link visible to the producers waiting on the flag.
         self.tail.fetch_add(RESIZING, Ordering::Release);
-        Reservation::Reserved {
-            chunk: next,
-            tail,
-            count: INCREMENT,
-        }
+        next
     }
 
     // ----- Single consumer -----
@@ -591,7 +600,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 
     /// The slot at `head` if it holds a published element, retiring finished chunks on the way.
     #[inline]
-    unsafe fn sc_slot(&self, head: u64) -> Option<&S> {
+    unsafe fn sc_slot(&self, head: i64) -> Option<&S> {
         loop {
             let chunk_ptr = unsafe { *self.consumer.head_chunk.get() };
             let chunk = unsafe { &*chunk_ptr };
@@ -613,7 +622,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// caller must be the sole consumer.
     #[cold]
     #[inline(never)]
-    unsafe fn sc_advance_chunk(&self, chunk_ptr: *mut Chunk<T, S>, head: u64) {
+    unsafe fn sc_advance_chunk(&self, chunk_ptr: *mut Chunk<T, S>, head: i64) {
         let next = {
             let chunk = unsafe { &*chunk_ptr };
             // `next` was stored before the slot was published as LINK.
@@ -644,8 +653,8 @@ enum Reservation<T, S: SlotStorage<T>> {
     /// `count` counter units starting at `tail`, all in `chunk`.
     Reserved {
         chunk: *mut Chunk<T, S>,
-        tail: u64,
-        count: u64,
+        tail: i64,
+        count: i64,
     },
     /// A bounded queue is full.
     Full,
@@ -733,8 +742,8 @@ impl<T> Drop for VecPrefixDrain<'_, T> {
 
 /// Publishes the consumer's head when a drain finishes or unwinds.
 struct HeadCommit<'a> {
-    cell: &'a AtomicU64,
-    head: u64,
+    cell: &'a AtomicI64,
+    head: i64,
 }
 
 impl Drop for HeadCommit<'_> {
