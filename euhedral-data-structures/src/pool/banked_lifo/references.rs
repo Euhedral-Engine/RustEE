@@ -148,10 +148,10 @@ impl ReferenceCount {
     #[inline]
     #[verus_spec(cell =>
         with Ghost(ns): Ghost<int>, Ghost(writer): Ghost<Loc>, Ghost(debt_source): Ghost<InstanceId>,
-            Ghost(registry): Ghost<InstanceId>, Ghost(index): Ghost<usize>, Tracked(initial): Tracked<ViewSeen>
+            Ghost(registry): Ghost<InstanceId>, Ghost(index): Ghost<usize>, Ghost(budget): Ghost<(InstanceId, int)>, Tracked(initial): Tracked<ViewSeen>
             -> created: Tracked<(ZeroReferenceCount, ViewSeen)>
         ensures cell.wf(), cell.namespace() == ns, cell.key().writer == writer, cell.debt_source() == debt_source,
-            cell.key().registry == registry, cell.key().index == index, !cell.key().is_epoch,
+            cell.key().registry == registry, cell.key().index == index, !cell.key().is_epoch, cell.key().budget == budget,
             created@.0.ready(&cell, created@.1@), created@.1@.contains(initial@),
     )]
     pub(super) fn new() -> Self {
@@ -165,7 +165,7 @@ impl ReferenceCount {
                 let tracked receipt = zero.tracked_unwrap();
                 created = (ZeroReferenceCount { receipt, point }, view);
             }
-            let tracked invariant = Inv::new(MetadataKey { refs: (atomic.loc(), model.id()), writer, registry, index, is_epoch: false }, (point, state), ns);
+            let tracked invariant = Inv::new(MetadataKey { refs: (atomic.loc(), model.id()), writer, registry, index, is_epoch: false, budget }, (point, state), ns);
             Self { atomic, model: Tracked(model), invariant: Tracked(invariant) }
         }};
         proof_with! { |= Tracked(created) }

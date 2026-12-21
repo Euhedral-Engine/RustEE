@@ -10,7 +10,6 @@ euhedral-data-structures/src/cleanup/native.rs PanicPayload objective
 euhedral-data-structures/src/cleanup/native.rs VecDropRange objective
 euhedral-data-structures/src/collections/intrusive_list.rs LinkProjection objective
 euhedral-data-structures/src/collections/vec_support.rs WholeVecDrain objective
-euhedral-data-structures/src/pool/banked_lifo/epoch/retirement.rs EpochRetirement objective
 euhedral-data-structures/src/pool/banked_lifo/verus/chain.rs ChainEdit objective
 euhedral-data-structures/src/pool/banked_lifo/verus/chain.rs ChainEditResult objective
 euhedral-data-structures/src/pool/banked_lifo/verus/chain.rs OwnedChain objective
@@ -23,6 +22,7 @@ euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochLifetime 
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochPhase objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochPublication objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochZero objective
+euhedral-data-structures/src/pool/banked_lifo/verus/epoch_retirement.rs EpochRetirement objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs EpochAccess objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs EpochRegion objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs EpochReset objective

@@ -218,6 +218,10 @@ pub(super) mod DebtCalls {
 }
 
 #[cfg(verus_keep_ghost)]
+#[path = "verus/epoch_retirement.rs"]
+pub(super) mod epoch_retirement;
+
+#[cfg(verus_keep_ghost)]
 #[path = "verus/epoch_word.rs"]
 pub(super) mod epoch_word;
 

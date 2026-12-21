@@ -30,9 +30,7 @@ use super::trusted::{IdStart, MetadataKey};
 use super::word::INIT;
 
 #[cfg(verus_keep_ghost)]
-mod retirement;
-#[cfg(verus_keep_ghost)]
-pub(super) use retirement::EpochRetirement;
+pub(super) use super::trusted::epoch_retirement::EpochRetirement;
 
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_refs::{EpochLease, EpochPublication, EpochZero};
@@ -150,6 +148,10 @@ impl Epoch {
             EpochAccess::Permanent => self.initial_seen(view),
             EpochAccess::Counted(lease) => !self.permanent() && lease.acquired(self.key(), view),
         }
+    }
+
+    pub(super) closed spec fn owns_fields(&self, fields: FieldInvariant) -> bool {
+        self.fields@ == fields
     }
 
     pub(super) closed spec fn cursor_loc(&self) -> CellId { self.cursor.loc() }
@@ -459,7 +461,7 @@ impl Epoch {
         }
         proof_decl! {
             let tracked retired = EpochRetirement::new(
-                dropped.0, origin, self.key().refs.0, ids, id, entered, vs@, before, dropped.2@, returned,
+                self, self.fields.borrow(), dropped.0, origin, ids, id, entered, vs@, before, dropped.2@, returned,
             );
         }
         proof_with! { |= Tracked(retired) }

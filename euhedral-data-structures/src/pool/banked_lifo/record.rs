@@ -11,6 +11,8 @@ use vstd::open_atomic_invariant;
 use vstd::prelude::*;
 use vstd::resource::Loc;
 use vstd::resource::ghost_var::GhostVarAuth;
+#[cfg(verus_keep_ghost)]
+use vstd::set_lib::range_set_properties;
 use vstd::tokens::InstanceId;
 
 #[cfg(verus_keep_ghost)]
@@ -43,7 +45,8 @@ use super::trusted::record_fields::{
 };
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_model::{
-    RecordLease, RefUnit, ReferenceUnits, ZeroReferenceCount, debt_covered, view_covers,
+    RecordLease, RefUnit, ReferenceUnits, ZeroReferenceCount, debt_covered, record_epoch_charge,
+    view_covers,
 };
 use super::trusted::{DebtCalls, FieldState};
 #[cfg(verus_keep_ghost)]
@@ -139,7 +142,10 @@ impl Record {
     pub(super) closed spec fn epoch_loc(&self) -> CellId { self.epoch.loc() }
 }
 
-pub(super) closed spec fn directory(records: Seq<Record>, keys: Map<nat, MetadataKey>, ns: int, refs_ns: int, debt_ns: int) -> bool {
+pub(super) closed spec fn directory(
+    records: Seq<Record>, keys: Map<nat, MetadataKey>, ns: int, refs_ns: int, debt_ns: int,
+    budget: (InstanceId, int),
+) -> bool {
     &&& forall|id: nat| #[trigger] keys.dom().contains(id) <==> id < records.len()
     &&& forall|id: nat| #[trigger] keys.dom().contains(id) ==> {
         let record = records[id as int];
@@ -148,6 +154,7 @@ pub(super) closed spec fn directory(records: Seq<Record>, keys: Map<nat, Metadat
         &&& record.refs.namespace() == refs_ns
         &&& record.debt_namespace() == debt_ns
         &&& keys[id] == record.key()
+        &&& record.key().budget == budget
     }
 }
 
@@ -168,12 +175,15 @@ impl Record {
     #[inline]
     #[verus_spec(record =>
         with Ghost(ns): Ghost<int>, Ghost(refs_ns): Ghost<int>, Ghost(debt_ns): Ghost<int>,
-            Ghost(registry): Ghost<InstanceId>, Ghost(index): Ghost<usize>, Tracked(initial): Tracked<ViewSeen>
+            Ghost(registry): Ghost<InstanceId>, Ghost(index): Ghost<usize>, Ghost(limit): Ghost<int>,
+            Tracked(charge): Tracked<epoch_charges::slots>, Tracked(initial): Tracked<ViewSeen>
             -> created: Tracked<(VacantRecord, ViewSeen)>
-        requires ns != refs_ns && debt_ns != ns && debt_ns != refs_ns,
+        requires
+            ns != refs_ns && debt_ns != ns && debt_ns != refs_ns, charge.element() == index && index < limit,
         ensures
             record.wf(), record.namespace() == ns, record.refs.namespace() == refs_ns, record.debt_namespace() == debt_ns,
             record.key().registry == registry, record.key().index == index,
+            record.key().budget == (charge.instance_id(), limit),
             created@.0.ready_at(record.key(), created@.1@),
             created@.1@.contains(initial@),
 
@@ -187,7 +197,7 @@ impl Record {
             let tracked issuer = Issuer::new(calls.id(), next, debt_ns);
         }
         let refs = {
-            proof_with! { Ghost(refs_ns), Ghost(writer.id()), Ghost(calls.id()), Ghost(registry), Ghost(index), Tracked(initial) => Tracked(ready) }
+            proof_with! { Ghost(refs_ns), Ghost(writer.id()), Ghost(calls.id()), Ghost(registry), Ghost(index), Ghost((charge.instance_id(), limit)), Tracked(initial) => Tracked(ready) }
             ReferenceCount::new()
         };
         let record = verus_exec_expr! {{
@@ -212,7 +222,7 @@ impl Record {
             );
             proof {
                 zero.forward((refs.loc(), refs.id()), opened, view@);
-                created = (VacantRecord { zero, writer }, view);
+                created = (VacantRecord { zero, writer, charge: Some(charge) }, view);
             }
             Self {
                 refs, debt, slot, birth, epoch, metadata: Tracked(metadata),
@@ -224,9 +234,12 @@ impl Record {
     }
 
     #[verus_spec(result =>
-        with Ghost(ns): Ghost<int>, Ghost(refs_ns): Ghost<int>, Ghost(debt_ns): Ghost<int>, Ghost(bitmap_ns): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
+        with Ghost(ns): Ghost<int>, Ghost(refs_ns): Ghost<int>, Ghost(debt_ns): Ghost<int>, Ghost(bitmap_ns): Ghost<int>, Tracked(initial): Tracked<ViewSeen>,
+            Ghost(limit): Ghost<int>, Tracked(charges): Tracked<&mut epoch_charges::slots_set>
             -> installed: Tracked<(ViewSeen, Option<IdStart::unstarted>)>
-        requires ns != refs_ns && debt_ns != ns && debt_ns != refs_ns,
+        requires
+            ns != refs_ns && debt_ns != ns && debt_ns != refs_ns,
+            count <= limit, old(charges).set() == Set::<int>::range(0, limit),
         ensures
             installed@.0@.contains(initial@),
             installed@.1.is_some() == result.is_ok(),
@@ -234,7 +247,9 @@ impl Record {
                 let (records, ids) = result.unwrap();
                 &&& records@.len() == count
                 &&& ids.wf() && ids.capacity() == count && ids.namespace() == bitmap_ns
-                &&& directory(records@, ids.keys(), ns, refs_ns, debt_ns)
+                &&& directory(records@, ids.keys(), ns, refs_ns, debt_ns, (old(charges).instance_id(), limit))
+                &&& final(charges).instance_id() == old(charges).instance_id()
+                &&& final(charges).set() == Set::<int>::range(count as int, limit)
                 &&& installed@.1.unwrap().instance_id() == ids.start_id()
             },
     )]
@@ -256,7 +271,10 @@ impl Record {
         let mut index = 0;
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
-                index <= count, records@.len() == index, directory(records@, keys, ns, refs_ns, debt_ns),
+                index <= count <= limit, records@.len() == index,
+                directory(records@, keys, ns, refs_ns, debt_ns, (old(charges).instance_id(), limit)),
+                charges.instance_id() == old(charges).instance_id(),
+                charges.set() == Set::<int>::range(index as int, limit),
                 ns != refs_ns && debt_ns != ns && debt_ns != refs_ns,
                 super::free_ids::pending_zeroes(keys, zeroes, 0, count, view@),
                 view@.contains(initial@),
@@ -264,9 +282,17 @@ impl Record {
             decreases count - index,
         ))]
         while index < count {
-            proof_decl! { let ghost old_records = records@; let tracked created; }
+            proof_decl! {
+                let ghost old_records = records@;
+                let tracked created;
+                range_set_properties(index as int, limit);
+                let tracked charge = charges.remove(index as int);
+                range_set_properties(index as int + 1, limit);
+                assert(charges.set() =~= Set::<int>::range(index as int + 1, limit));
+            }
             let record = {
-                proof_with! { Ghost(ns), Ghost(refs_ns), Ghost(debt_ns), Ghost(startup.id()), Ghost(index), Tracked(view) => Tracked(created) }
+                proof_with! { Ghost(ns), Ghost(refs_ns), Ghost(debt_ns), Ghost(startup.id()), Ghost(index),
+                Ghost(limit), Tracked(charge), Tracked(view) => Tracked(created) }
                 Self::new()
             };
             proof_decl! { let ghost key = record.key(); }
@@ -289,6 +315,7 @@ impl Record {
                     &&& record.refs.namespace() == refs_ns
                     &&& record.debt_namespace() == debt_ns
                     &&& keys[id] == record.key()
+                    &&& record.key().budget == (old(charges).instance_id(), limit)
                 } by {
                     if id != index {
                         assert(previous_keys.dom().contains(id));
@@ -332,13 +359,13 @@ impl Record {
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(vacant): Tracked<VacantRecord>, Tracked(ready): Tracked<&IdStart::ready>,
             Tracked(bit): Tracked<IdLease>, Ghost(ids): Ghost<&FreeIds>, Ghost(id): Ghost<usize>,
-            Tracked(lifetime): Tracked<EpochLifetime>
+            Tracked(lifetime): Tracked<EpochLifetime>, Tracked(inline_charge): Tracked<Option<epoch_charges::slots>>
             -> published: Tracked<(ReferenceUnits, Ghost<(FieldWrites, FieldState)>)>
         requires
-            self.wf(), ids.wf(), ids.started(*ready), vacant.ready_at(self.key(), old(vs)@),
+            self.wf(), ids.wf(), ids.started(*ready), vacant.fields_ready(self.key(), old(vs)@), vacant.charge.is_none(),
             ids.owns(id, bit), ids.keys().dom().contains(id as nat), ids.keys()[id as nat] == self.key(),
             lifetime.seen(old(vs)@), lifetime.identity().index() == epoch,
-            lifetime.charge().is_some() ==> lifetime.charge().unwrap() == id,
+            record_epoch_charge(self.key(), lifetime, inline_charge),
         ensures
             final(vs)@.contains(old(vs)@),
             published@.0.acquired(self.ref_count(), final(vs)@, (available as nat + 1) as u64),
@@ -358,7 +385,7 @@ impl Record {
     )]
     pub(super) fn write(&self, slot: u32, epoch: usize, available: u32, debt: usize) {
         proof_decl! {
-            let tracked VacantRecord { zero, mut writer } = vacant;
+            let tracked VacantRecord { zero, mut writer, charge: _ } = vacant;
             let ghost initial = vs@;
             let ghost debt_write;
             let ghost slot_write;
@@ -441,7 +468,7 @@ impl Record {
             let ghost written_view = vs@;
             let ghost final_fields = writer@;
             lifetime.forward(initial, vs@);
-            let tracked lease = RecordLease::from_claim(ids, id, bit, writer, ready.clone(), lifetime, vs@);
+            let tracked lease = RecordLease::from_claim(ids, id, bit, writer, ready.clone(), lifetime, vs@, inline_charge);
         }
         proof_with! { Tracked(&mut *vs), Tracked(zero), Tracked(lease) => Tracked(units) }
         self.refs.publish(available as u64 + 1);
@@ -464,7 +491,7 @@ impl Record {
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(zero): Tracked<ZeroReferenceCount>,
             Tracked(lease): Tracked<RecordLease>, Tracked(ready): Tracked<&IdStart::ready>,
             Tracked(retired): Tracked<Option<EpochRetirement>>
-            -> returned: Tracked<(Ghost<IdRelease>, Option<epoch_charges::slots>)>
+            -> returned: Ghost<IdRelease>
         requires
             self.wf(), ids.wf(), ids.started(*ready),
             self.key().registry == ids.start_id(), self.key().index == id,
@@ -474,9 +501,7 @@ impl Record {
             lease.can_return_epoch(retired),
         ensures
             final(vs)@.contains(old(vs)@),
-            ids.released(id, returned@.0@, old(vs)@, final(vs)@),
-            returned@.1.is_some() == retired.is_some(),
-            returned@.1.is_some() ==> returned@.1.unwrap() == retired.unwrap().charge(),
+            ids.released(id, returned@, old(vs)@, final(vs)@),
         no_unwind
     )]
     #[allow(
@@ -486,12 +511,12 @@ impl Record {
     pub(super) fn return_slot(&self, ids: &FreeIds, id: usize) {
         proof_decl! {
             lease.matches_directory(ids, id, ready);
-            let tracked (bit, vacant, charge) = lease.for_return(ids, id, vs@, zero, retired);
+            let tracked (bit, vacant) = lease.for_return(ids, id, vs@, zero, retired);
             let ghost released;
         }
         proof_with! { Tracked(vs), Tracked(bit), Tracked(Some(MetadataVacancy::Record(vacant))) => Ghost(released) }
         ids.release(id);
-        proof_with! { |= Tracked((Ghost(released), charge)) }
+        proof_with! { |= Ghost(released) }
         ()
     }
 

@@ -79,12 +79,27 @@ pub ghost struct RecordPublication {
     pub view: ThreadView,
 }
 
+pub(in crate::pool::banked_lifo) open spec fn record_epoch_charge(
+    key: MetadataKey, epoch: EpochLifetime, inline_charge: Option<epoch_charges::slots>,
+) -> bool {
+    if epoch.identity().birth.is_some() {
+        &&& epoch.identity().key.budget == key.budget
+        &&& epoch.charge() == Some(key.index as int)
+        &&& inline_charge.is_none()
+    } else {
+        &&& epoch.charge().is_none()
+        &&& inline_charge.is_some()
+        &&& key.record_charge(inline_charge.unwrap())
+    }
+}
+
 pub tracked struct RecordLease {
     ghost key: MetadataKey,
     tracked token: IdLease,
     tracked writer: FieldWriter,
     tracked registry: IdStart::ready,
     tracked epoch: Option<EpochLifetime>,
+    tracked inline_charge: Option<epoch_charges::slots>,
     ghost epoch_identity: EpochIdentity,
     ghost epoch_charge: Option<int>,
 }
@@ -110,11 +125,14 @@ impl RecordLease {
 
     pub closed spec fn epoch_charge(self) -> Option<int> { self.epoch_charge }
 
+    pub closed spec fn inline_charge(self) -> Option<epoch_charges::slots> { self.inline_charge }
+
     pub(in crate::pool::banked_lifo) open spec fn owns_epoch(self, view: ThreadView) -> bool {
         &&& self.epoch().is_some()
         &&& self.epoch().unwrap().identity() == self.epoch_identity()
         &&& self.epoch().unwrap().charge() == self.epoch_charge()
         &&& self.epoch().unwrap().seen(view)
+        &&& record_epoch_charge(self.key(), self.epoch().unwrap(), self.inline_charge())
         &&& self.epoch_id_matches()
     }
 
@@ -127,9 +145,13 @@ impl RecordLease {
         &&& self.epoch().is_none()
         &&& retired.is_some() == self.epoch_charge().is_some()
         &&& if retired.is_some() {
-            retired.unwrap().matches(self.epoch_identity(), self.epoch_charge().unwrap())
+            &&& self.inline_charge().is_none()
+            &&& retired.unwrap().matches(self.epoch_identity(), self.epoch_charge().unwrap())
+            &&& self.key().record_charge(retired.unwrap().charge())
         } else {
-            self.epoch_identity().birth.is_none()
+            &&& self.epoch_identity().birth.is_none()
+            &&& self.inline_charge().is_some()
+            &&& self.key().record_charge(self.inline_charge().unwrap())
         }
     }
 
@@ -157,6 +179,7 @@ impl RecordLease {
             final(self).epoch().is_none(),
             final(self).epoch_identity() == old(self).epoch_identity(),
             final(self).epoch_charge() == old(self).epoch_charge(),
+            final(self).inline_charge() == old(self).inline_charge(),
             final(self).binding() == old(self).binding(),
             final(self).writer_matches() == old(self).writer_matches(),
             final(self).registered() == old(self).registered(),
@@ -192,12 +215,13 @@ impl RecordLease {
     pub(in crate::pool::banked_lifo) proof fn from_claim(
         ids: &FreeIds, id: usize, tracked lease: IdLease, tracked writer: FieldWriter,
         tracked ready: IdStart::ready, tracked epoch: EpochLifetime, view: ThreadView,
+        tracked inline_charge: Option<epoch_charges::slots>,
     ) -> (tracked result: Self)
         requires
             ids.wf(), ids.started(ready), ids.owns(id, lease), ids.keys().dom().contains(id as nat),
             !ids.keys()[id as nat].is_epoch,
             writer.id() == ids.keys()[id as nat].writer,
-            epoch.seen(view), epoch.charge().is_some() ==> epoch.charge().unwrap() == id,
+            epoch.seen(view), record_epoch_charge(ids.keys()[id as nat], epoch, inline_charge),
             writer@.epoch.point.hist().value(writer@.epoch.last) == epoch.identity().index() as u64,
         ensures
             result.matches(ids, id), result.key() == ids.keys()[id as nat],
@@ -207,7 +231,7 @@ impl RecordLease {
         ids.registered_key(id);
         ids.registered_word(id, ready);
         Self { key: ids.keys()[id as nat], token: lease, writer, registry: ready,
-            epoch: Some(epoch), epoch_identity: epoch.identity(), epoch_charge: epoch.charge() }
+            epoch: Some(epoch), epoch_identity: epoch.identity(), epoch_charge: epoch.charge(), inline_charge }
     }
 
     pub(in crate::pool::banked_lifo) proof fn writer(tracked &self) -> (tracked have: &FieldWriter)
@@ -231,6 +255,7 @@ impl RecordLease {
             final(self).epoch() == old(self).epoch(),
             final(self).epoch_identity() == old(self).epoch_identity(),
             final(self).epoch_charge() == old(self).epoch_charge(),
+            final(self).inline_charge() == old(self).inline_charge(),
             final(authority).id() == old(authority).id(),
             final(authority)@ == state,
     {
@@ -240,22 +265,20 @@ impl RecordLease {
     pub(in crate::pool::banked_lifo) proof fn for_return(
         tracked self, ids: &FreeIds, id: usize, view: ThreadView, tracked zero: ZeroReferenceCount,
         tracked retired: Option<EpochRetirement>,
-    ) -> (tracked result: (IdLease, VacantRecord, Option<epoch_charges::slots>))
+    ) -> (tracked result: (IdLease, VacantRecord))
         requires self.matches(ids, id), self.writer_matches(), self.fields().seen(view),
             !self.key().is_epoch, zero.ready_at(self.key().refs, view), self.can_return_epoch(retired),
         ensures
             ids.owns(id, result.0), result.1.ready_at(ids.keys()[id as nat], view),
-            result.2.is_some() == retired.is_some(),
-            result.2.is_some() ==> result.2.unwrap() == retired.unwrap().charge(),
     {
         let tracked charge;
         if retired.is_some() {
             let tracked value = retired.tracked_unwrap();
-            charge = Some(value.into_charge());
+            charge = value.into_charge();
         } else {
-            charge = None;
+            charge = self.inline_charge.tracked_unwrap();
         }
-        (self.token, VacantRecord { zero, writer: self.writer }, charge)
+        (self.token, VacantRecord { zero, writer: self.writer, charge: Some(charge) })
     }
 }
 
@@ -517,7 +540,7 @@ tokenized_state_machine! {
                 withdraw stored_lease -= Some(lease);
                 // Keep consumed rights for the lifetime of the record.
                 deposit consumed += [key => attempt];
-                let checkout = DebtCheckout { binding: lease.binding(), fields: lease.fields(), epoch: lease.epoch(), epoch_identity: lease.epoch_identity(), call: key };
+                let checkout = DebtCheckout { binding: lease.binding(), fields: lease.fields(), epoch: lease.epoch(), epoch_identity: lease.epoch_identity(), inline_charge: lease.inline_charge(), call: key };
                 update state = RefState {
                     lease: None, taking_debt: Some(checkout),
                     attempts: pre.state.attempts.insert(key, attempt), ..pre.state
@@ -531,6 +554,7 @@ tokenized_state_machine! {
                 let checkout = pre.state.taking_debt.unwrap();
                 require(checkout.binding == lease.binding() && checkout.epoch == lease.epoch());
                 require(checkout.epoch_identity == lease.epoch_identity());
+                require(checkout.inline_charge == lease.inline_charge());
                 let debt = checkout.fields.debt;
                 let replacement_debt = lease.fields().debt;
                 require(debt.last == result.event.load_timestamp);

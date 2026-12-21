@@ -10,6 +10,7 @@ use vstd::tokens::InstanceId;
 
 use super::super::free_ids::FreeIds;
 use super::IdStart;
+use super::epoch_charges::epoch_charges;
 use super::epoch_refs::EpochZero;
 use super::epoch_word::{EpochReset, EpochWriter};
 use super::id_model::IdLease;
@@ -23,6 +24,17 @@ pub ghost struct MetadataKey {
     pub registry: InstanceId,
     pub index: usize,
     pub is_epoch: bool,
+    pub budget: (InstanceId, int),
+}
+
+impl MetadataKey {
+    pub(in crate::pool::banked_lifo) open spec fn accepts_charge(self, charge: epoch_charges::slots) -> bool {
+        charge.instance_id() == self.budget.0 && 0 <= charge.element() < self.budget.1
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn record_charge(self, charge: epoch_charges::slots) -> bool {
+        !self.is_epoch && self.accepts_charge(charge) && charge.element() == self.index
+    }
 }
 
 pub ghost struct MetadataBinding {

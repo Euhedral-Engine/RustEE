@@ -139,11 +139,15 @@ counted epoch before writing its ID into a record. Each record publication
 keeps that epoch's identity and owns a pin for it. The inline first epoch
 has a permanent identity and needs no count update. Speculative record pins
 and debt exchanges preserve the record's epoch ownership. The record's last
-reference withdraws that same pin. Metadata release finishes the epoch
-cleanup before making the record ID available. The record's epoch charge
-is available for reuse only after the record bitmap return. Caller proofs
-still need to tie the inline identity to its head and assign direct epoch
-charges to pending operations.
+reference withdraws that same pin. Each record ID has a fixed charge in
+the registered catalog. A free record holds it in its bitmap entry with the
+zero receipt and field writer. An inline record keeps the charge. A
+counted record gives it to its epoch pin. Last release finishes epoch
+cleanup and publishes the record charge with the same bitmap return.
+A claimant withdraws all of that custody together. Startup allocates a
+disjoint range of charges for direct epoch pins. Caller proofs still need
+to associate those charges with pending operations and carry the head's
+inline identity into each record publication.
 
 The [metadata bitmap](../../src/pool/banked_lifo/free_ids.rs) reserves the
 full word vector up front and checks the mask of each initial word.

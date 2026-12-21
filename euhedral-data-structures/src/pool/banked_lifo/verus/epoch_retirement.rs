@@ -8,6 +8,7 @@ use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::cell::CellId;
 use vstd::prelude::*;
 
+use super::super::epoch::{Epoch, FieldInvariant};
 use super::super::free_ids::FreeIds;
 use super::super::trusted::EpochRefs;
 use super::super::trusted::epoch_charges::epoch_charges;
@@ -32,7 +33,7 @@ impl EpochRetirement {
 
     pub(in crate::pool::banked_lifo) open spec fn matches(self, epoch: EpochIdentity, charge: int) -> bool {
         epoch.birth == Some(self.origin().key()) && self.origin().value().key == epoch.key
-            && self.charge().element() == charge
+            && self.charge().element() == charge && epoch.key.accepts_charge(self.charge())
     }
 
     pub(in crate::pool::banked_lifo) proof fn into_charge(tracked self) -> (tracked charge: epoch_charges::slots)
@@ -47,22 +48,26 @@ impl EpochRetirement {
         valid(loc, ids, id, entered, finished, self.before, self.update, self.returned)
     }
 
-    pub(super) proof fn new(
+    pub(in crate::pool::banked_lifo) proof fn new(
+        epoch: &Epoch, tracked authority: &FieldInvariant,
         tracked charge: epoch_charges::slots, tracked origin: EpochRefs::publications,
-        loc: CellId, ids: &FreeIds, id: usize, entered: ThreadView, finished: ThreadView,
+        ids: &FreeIds, id: usize, entered: ThreadView, finished: ThreadView,
         before: u64, update: (AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData),
         returned: Option<(IdRelease, ThreadView)>,
     ) -> (tracked result: Self)
-        requires valid(loc, ids, id, entered, finished, before, update, returned),
+        requires
+            epoch.wf(), epoch.owns_fields(*authority), epoch.ref_count().accepts(charge),
+            origin.value().key == epoch.key(),
+            valid(epoch.key().refs.0, ids, id, entered, finished, before, update, returned),
         ensures
             result.charge() == charge, result.origin() == origin,
-            result.witnessed(loc, ids, id, entered, finished),
+            result.witnessed(epoch.key().refs.0, ids, id, entered, finished),
     {
         Self { charge, origin, before, update, returned }
     }
 }
 
-pub(super) open spec fn valid(
+pub(in crate::pool::banked_lifo) open spec fn valid(
     loc: CellId, ids: &FreeIds, id: usize, entered: ThreadView, finished: ThreadView,
     before: u64, update: (AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData),
     returned: Option<(IdRelease, ThreadView)>,

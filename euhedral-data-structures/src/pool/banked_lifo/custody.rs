@@ -280,10 +280,13 @@ impl BankedLifo {
         record_count: usize,
         epoch_count: usize,
     ) -> Result<Self, StorageError> {
-        proof_decl! { let tracked recorded; }
+        proof_decl! {
+            let tracked (Tracked(budget), Tracked(mut charges)) = epoch_charges::Instance::new(epoch_count as int);
+            let tracked recorded;
+        }
         let record_allocation = {
             proof_with! { Ghost(record_ns.0), Ghost(record_ns.1), Ghost(record_ns.2), Ghost(record_ns.3),
-            Tracked(initial) => Tracked(recorded) }
+            Tracked(initial), Ghost(epoch_count as int), Tracked(&mut charges) => Tracked(recorded) }
             Record::allocate(record_count)
         };
         if record_allocation.is_err() {
@@ -294,10 +297,7 @@ impl BankedLifo {
             };
         }
         let (records, free_records) = record_allocation.unwrap();
-        proof_decl! {
-            let tracked (Tracked(budget), Tracked(charges)) = epoch_charges::Instance::new(epoch_count as int);
-            let tracked epochs_ready;
-        }
+        proof_decl! { let tracked epochs_ready; }
         let epoch_allocation = {
             proof_with! { Ghost(epoch_ns.0), Ghost(epoch_ns.1), Ghost(budget.id()), Ghost(epoch_ns.2),
             Tracked(recorded.0) => Tracked(epochs_ready) }
@@ -458,6 +458,7 @@ impl BankedLifo {
         ensures
             final(vs)@.contains(old(vs)@), retired@.is_some() == (id != FIRST_EPOCH),
             retired@.is_some() ==> retired@.unwrap().matches(lifetime.identity(), lifetime.charge().unwrap()),
+            self.epoch_charge(id, if retired@.is_some() { Some(retired@.unwrap().charge()) } else { None }),
         no_unwind
     )]
     #[allow(
@@ -486,13 +487,13 @@ impl BankedLifo {
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(vacant): Tracked<VacantRecord>,
             Tracked(ready): Tracked<&IdStart::ready>, Tracked(bit): Tracked<IdLease>,
-            Tracked(origin): Tracked<&EpochLifetime>, Tracked(charge): Tracked<Option<epoch_charges::slots>>
+            Tracked(origin): Tracked<&EpochLifetime>
             -> published: Tracked<(ReferenceUnits, Ghost<(FieldWrites, FieldState)>)>
         requires
             self.record_at(id), vacant.ready_at(self.records@[id as int].key(), old(vs)@),
             self.free_records.started(*ready), self.free_records.owns(id, bit),
-            self.epoch_at(epoch, origin.identity()), self.epoch_charge(epoch, charge), origin.seen(old(vs)@),
-            charge.is_some() ==> charge.unwrap().element() == id,
+            self.epoch_at(epoch, origin.identity()), origin.seen(old(vs)@),
+            epoch != FIRST_EPOCH ==> origin.identity().key.budget == self.records@[id as int].key().budget,
         ensures
             final(vs)@.contains(old(vs)@),
             published@.0.acquired(self.records@[id as int].ref_count(), final(vs)@, (available as nat + 1) as u64),
@@ -520,15 +521,19 @@ impl BankedLifo {
             let ghost entered = vs@;
             let tracked lifetime;
             let tracked published;
+            let tracked mut vacant = vacant;
+            let tracked fixed = vacant.take_charge(record.key(), entered);
+            let tracked (charge, inline_charge) =
+                if epoch == FIRST_EPOCH { (None, Some(fixed)) } else { (Some(fixed), None) };
         }
         proof_with! { Tracked(&mut *vs), Tracked(origin), Tracked(charge) => Tracked(lifetime) }
         self.retain_epoch(epoch);
         proof_decl! {
             let ghost retained = vs@;
-            vacant.forward(record.key(), entered, retained);
+            vacant.forward_fields(record.key(), entered, retained);
         }
         proof_with! { Tracked(vs), Tracked(vacant), Tracked(ready), Tracked(bit), Ghost(&self.free_records), Ghost(id),
-        Tracked(lifetime) => Tracked(published) }
+        Tracked(lifetime), Tracked(inline_charge) => Tracked(published) }
         record.write(slot, epoch, available, debt);
         proof! {
             let writes = published.1@.0;
@@ -545,8 +550,7 @@ impl BankedLifo {
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<Option<ReferenceUnits>>,
             Tracked(records): Tracked<&IdStart::ready>, Tracked(epochs): Tracked<&IdStart::ready>
-            -> outcome: Tracked<(Ghost<Option<RecordDecrement>>,
-                Option<(Ghost<(IdRelease, ThreadView)>, Option<epoch_charges::slots>)>)>
+            -> outcome: Ghost<(Option<RecordDecrement>, Option<(IdRelease, ThreadView)>)>
         requires
             held.is_some() == (id != FIRST_EPOCH),
             self.free_records.started(*records), self.free_epochs.started(*epochs),
@@ -558,18 +562,15 @@ impl BankedLifo {
             },
         ensures
             final(vs)@.contains(old(vs)@),
-            outcome@.0@.is_some() == held.is_some(),
-            if outcome@.0@.is_some() {
-                let dec = outcome@.0@.unwrap();
+            outcome@.0.is_some() == held.is_some(),
+            if outcome@.0.is_some() {
+                let dec = outcome@.0.unwrap();
                 &&& dec.witnessed(self.records@[id as int].ref_count(), refs, old(vs)@)
                 &&& outcome@.1.is_some() == (dec.before == refs)
                 &&& if outcome@.1.is_some() {
-                    let (receipt, charge) = outcome@.1.unwrap();
-                    let (returned, entered) = receipt@;
+                    let (returned, entered) = outcome@.1.unwrap();
                     &&& entered.contains(dec.view)
                     &&& self.free_records.released(id, returned, entered, final(vs)@)
-                    &&& charge.is_some() == held.unwrap().publication.value().epoch.birth.is_some()
-                    &&& charge.is_some() ==> charge.unwrap().element() == id
                 } else { final(vs)@ == dec.view }
             } else { outcome@.1.is_none() && final(vs)@ == old(vs)@ },
         no_unwind
@@ -581,8 +582,7 @@ impl BankedLifo {
     pub(super) fn release_record(&self, id: usize, refs: u64) {
         if id == FIRST_EPOCH {
             return {
-                proof_decl! { let tracked result = (Ghost(None::<RecordDecrement>), None); }
-                proof_with! { |= Tracked(result) }
+                proof_with! { |= Ghost((None, None)) }
                 ()
             };
         }
@@ -607,7 +607,7 @@ impl BankedLifo {
                 slot.forward_epoch(decrement.view, vs@);
                 let tracked lifetime = slot.take_epoch(&zero, vs@);
                 let tracked retired;
-                let tracked returned;
+                let ghost returned;
             }
             proof_with! { Tracked(&mut *vs), Tracked(lifetime), Tracked(epochs) => Tracked(retired) }
             self.release_epoch(epoch);
@@ -616,18 +616,18 @@ impl BankedLifo {
                 slot.fields().forward(decrement.view, entered);
                 zero.forward(record.key().refs, decrement.view, entered);
             }
-            proof_with! { Tracked(vs), Tracked(zero), Tracked(slot), Tracked(records), Tracked(retired) => Tracked(returned) }
+            proof_with! { Tracked(vs), Tracked(zero), Tracked(slot), Tracked(records), Tracked(retired) => Ghost(returned) }
             record.return_slot(&self.free_records, id);
             proof_decl! {
-                let tracked result = (Ghost(Some(decrement)), Some((Ghost((returned.0@, entered)), returned.1)));
+                let ghost result = (Some(decrement), Some((returned, entered)));
             }
             return {
-                proof_with! { |= Tracked(result) }
+                proof_with! { |= Ghost(result) }
                 ()
             };
         }
-        proof_decl! { let tracked result = (Ghost(Some(decrement)), None); }
-        proof_with! { |= Tracked(result) }
+        proof_decl! { let ghost result = (Some(decrement), None); }
+        proof_with! { |= Ghost(result) }
         ()
     }
 }

@@ -76,6 +76,7 @@ impl EpochCount {
 
     pub(super) closed spec fn wf(&self) -> bool {
         self.key().0.refs == (self.atomic.loc(), self.model@.id()) && self.key().0.is_epoch
+        && self.key().0.budget == (self.key().1, self.key().2)
         && 0 <= self.key().2 <= u64::MAX
     }
 
@@ -104,7 +105,7 @@ impl EpochCount {
     }
 
     pub(super) open spec fn accepts(&self, charge: epoch_charges::slots) -> bool {
-        charge.instance_id() == self.key().1 && 0 <= charge.element() < self.key().2
+        self.key().0.accepts_charge(charge)
     }
 }
 
@@ -119,7 +120,7 @@ impl EpochCount {
         requires 0 <= limit <= u64::MAX,
         ensures
             count.wf(), count.namespace() == ns, count.key().1 == budget, count.key().2 == limit, count.key().0.writer == writer,
-            count.key().0.registry == registry, count.key().0.index == index, count.key().0.is_epoch,
+            count.key().0.registry == registry, count.key().0.index == index, count.key().0.is_epoch, count.key().0.budget == (budget, limit),
             created@.0.acquired(count.key().0.refs, created@.1@), created@.1@.contains(initial@),
     )]
     pub(super) fn new() -> Self {
@@ -131,7 +132,7 @@ impl EpochCount {
                 initial_ref_region(point, at, view@);
                 created = (EpochZero { zero: zero.tracked_unwrap(), retired: None, point }, view);
             }
-            let ghost key = MetadataKey { refs: (atomic.loc(), model.id()), writer, registry, index, is_epoch: true };
+            let ghost key = MetadataKey { refs: (atomic.loc(), model.id()), writer, registry, index, is_epoch: true, budget: (budget, limit) };
             let tracked state = Inv::new((key, budget, limit), (point, ledger), ns);
             Self { atomic, model: Tracked(model), state: Tracked(state) }
         }};

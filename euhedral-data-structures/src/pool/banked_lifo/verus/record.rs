@@ -16,6 +16,7 @@ use super::refs_model::{RecordLease, ReferenceUnits, ZeroReferenceCount};
 
 use super::super::record::{NO_DEBT, Record};
 
+use super::epoch_charges::epoch_charges;
 use super::epoch_refs::EpochIdentity;
 
 verus! {
@@ -27,22 +28,43 @@ pub(in crate::pool::banked_lifo) type FieldWriter = GhostVar<FieldState>;
 pub tracked struct VacantRecord {
     pub(in crate::pool::banked_lifo) tracked zero: ZeroReferenceCount,
     pub(in crate::pool::banked_lifo) tracked writer: FieldWriter,
+    pub(in crate::pool::banked_lifo) tracked charge: Option<epoch_charges::slots>,
 }
 
 impl VacantRecord {
-    pub(in crate::pool::banked_lifo) open spec fn ready_at(self, key: MetadataKey, view: ThreadView) -> bool {
+    pub(in crate::pool::banked_lifo) open spec fn fields_ready(self, key: MetadataKey, view: ThreadView) -> bool {
         &&& !key.is_epoch
         &&& self.zero.ready_at(key.refs, view)
         &&& self.writer.id() == key.writer
         &&& self.writer@.seen(view)
     }
 
+    pub(in crate::pool::banked_lifo) open spec fn ready_at(self, key: MetadataKey, view: ThreadView) -> bool {
+        self.fields_ready(key, view) && self.charge.is_some() && key.record_charge(self.charge.unwrap())
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn take_charge(
+        tracked &mut self, key: MetadataKey, view: ThreadView,
+    ) -> (tracked charge: epoch_charges::slots)
+        requires old(self).ready_at(key, view),
+        ensures key.record_charge(charge), final(self).fields_ready(key, view), final(self).charge.is_none(),
+    {
+        self.charge.tracked_take()
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn forward_fields(&self, key: MetadataKey, before: ThreadView, after: ThreadView)
+        requires self.fields_ready(key, before), after.contains(before),
+        ensures self.fields_ready(key, after),
+    {
+        self.zero.forward(key.refs, before, after);
+        self.writer@.forward(before, after);
+    }
+
     pub(in crate::pool::banked_lifo) proof fn forward(&self, key: MetadataKey, before: ThreadView, after: ThreadView)
         requires self.ready_at(key, before), after.contains(before),
         ensures self.ready_at(key, after),
     {
-        self.zero.forward(key.refs, before, after);
-        self.writer@.forward(before, after);
+        self.forward_fields(key, before, after);
     }
 }
 

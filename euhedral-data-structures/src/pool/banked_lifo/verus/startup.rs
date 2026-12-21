@@ -24,6 +24,7 @@ pub(in crate::pool) tracked struct BankedReady {
     pub(in crate::pool::banked_lifo) tracked epochs: IdStart::ready,
     pub(in crate::pool::banked_lifo) tracked charges: epoch_charges::slots_set,
     ghost epoch_ns: (int, int),
+    ghost record_ns: (int, int, int),
 }
 
 impl BankedInitial {
@@ -34,7 +35,9 @@ impl BankedLifo {
     pub(in crate::pool) closed spec fn storage_ready(&self, ready: BankedReady) -> bool {
         &&& self.free_records.started(ready.records)
         &&& self.free_epochs.started(ready.epochs)
-        &&& ready.charges.set() == Set::<int>::range(0, self.epochs@.len() as int)
+        &&& ready.charges.set() == Set::<int>::range(self.records@.len() as int, self.epochs@.len() as int)
+        &&& record::directory(self.records@, self.free_records.keys(), ready.record_ns.0, ready.record_ns.1, ready.record_ns.2,
+            (ready.charges.instance_id(), self.epochs@.len() as int))
         &&& epoch::directory(self.epochs@, self.free_epochs.keys(), ready.epoch_ns.0, ready.epoch_ns.1,
             ready.charges.instance_id(), self.epochs@.len() as int)
     }
@@ -52,7 +55,8 @@ impl BankedLifo {
         self.confirm_head_input(initial.owners(), view, link_ns, full);
         let tracked records = self.free_records.start(initial.record_start);
         let tracked epochs = self.free_epochs.start(initial.epoch_start);
-        (initial.owners, BankedReady { records, epochs, charges: initial.charges, epoch_ns: (epoch_ns.0, epoch_ns.1) })
+        (initial.owners, BankedReady { records, epochs, charges: initial.charges, epoch_ns: (epoch_ns.0, epoch_ns.1),
+            record_ns: (record_ns.0, record_ns.1, record_ns.2) })
     }
 
     pub(in crate::pool) closed spec fn prepared(
@@ -90,12 +94,13 @@ impl BankedLifo {
         &&& self.free_records.wf() && self.free_records.capacity() == record_count
         &&& self.free_epochs.wf() && self.free_epochs.capacity() == epoch_count
         &&& self.free_records.namespace() == record_ns.3 && self.free_epochs.namespace() == epoch_ns.2
-        &&& record::directory(self.records@, self.free_records.keys(), record_ns.0, record_ns.1, record_ns.2)
+        &&& record::directory(self.records@, self.free_records.keys(), record_ns.0, record_ns.1, record_ns.2,
+            (initial.charges.instance_id(), epoch_count))
         &&& epoch::directory(self.epochs@, self.free_epochs.keys(), epoch_ns.0, epoch_ns.1,
             initial.charges.instance_id(), epoch_count)
         &&& initial.record_start.instance_id() == self.free_records.start_id()
         &&& initial.epoch_start.instance_id() == self.free_epochs.start_id()
-        &&& initial.charges.set() == Set::<int>::range(0, epoch_count)
+        &&& initial.charges.set() == Set::<int>::range(record_count, epoch_count)
     }
 }
 

@@ -6,6 +6,7 @@ use verus_state_machines_macros::tokenized_state_machine;
 use vstd::prelude::*;
 
 use super::super::record::NO_DEBT;
+use super::epoch_charges::epoch_charges;
 use super::epoch_refs::{EpochIdentity, EpochLifetime};
 use super::metadata::{MetadataBinding, MetadataKey};
 use super::record_fields::FieldState;
@@ -35,6 +36,7 @@ pub ghost struct DebtCheckout {
     pub fields: FieldState,
     pub epoch: Option<EpochLifetime>,
     pub epoch_identity: EpochIdentity,
+    pub inline_charge: Option<epoch_charges::slots>,
     pub call: nat,
 }
 
