@@ -1,0 +1,65 @@
+# Object pools
+
+The [capacity check](../../src/pool/capacity.rs) returns the original
+unsupported request. An admitted request rounds to the smallest fitting
+power of two and reserves that many return-queue slots.
+
+[SinglePool](../../src/pool/object.rs) has one checkout owner. A refill
+transfers a prefix of published returns into its reserved local buffer.
+The owner then serves that batch from the back. The return queue can
+hold up to the configured capacity while the local batch holds up to
+the smaller of that capacity and the maximum batch size. The checked
+buffer transition accounts for the returned item and the remaining
+buffered items. [SharedPool](../../src/pool/object.rs) polls once. A miss can
+observe contention or an unpublished head. Both pools return the
+original item on a refused try-recycle.
+
+Dropping a pool closes its [return gate](../../src/pool/return_gate.rs).
+An operation that holds a temporary strong producer must still pass the
+gate before publishing a return. The successful admission checks the
+word at its compare-and-exchange. Closure permanently rejects later
+admission. An earlier admitted return can finish while holding its
+strong producer. The checked [weak recycler](../../src/pool/recycler.rs)
+distinguishes absence of a live producer, a closed gate, and the actual
+offer result. The offer receipt records the exact producer, input, and result.
+
+The [boxed guard](../../src/pool/pooled.rs) detaches its box or consumes it
+for reset and possible return. Its destructor processes only an occupied
+guard. The checked return path offers the box following a successful
+reset. After a reset panic it quietly drops the modified box, and resumes
+the reset payload when the thread was outside an existing unwind.
+During an active unwind it quietly drops that payload. Quiet destruction
+catches one error from destroying the supplied value and one error from
+destroying that error's payload. It forgets only the final secondary
+payload.
+
+## Dependencies and runtime coverage
+
+The [bounded queue contracts](../../src/pool/queue_boundary.rs) and the
+[offer contract](../../src/pool/recycler/native.rs) are trusted pending
+the concurrent queue proofs. They supply the matched roles and usable
+capacity, reservation and publication bounds, exact transfer of each
+item occurrence, the bounded ordered refill, and the native clear
+outcomes. The clear contract concerns the published items observed by
+that invocation. Concurrent returns can publish more items. The pool's
+item uniqueness depends on those transfer contracts and Rust ownership.
+The queue ownership proof remains a dependency of the pool proof.
+
+The vector capacity contracts preserve the reserved local storage. An
+object checkout and return need no steady allocation in that storage or
+the bounded return queue. A factory, a reset callback, or a destructor
+can have its own allocation effects. The native weak-handle contracts
+carry the identity and temporary strong lifetime of the producer. Rust
+dispatches the two native destructor entries. The workspace source audit
+checks their exact delegation and the pool's cleanup call sites. The
+[panic boundary](../../src/pool/return_drop/native.rs) supplies the native
+catch, drop, resume, and forget operations and the reset function
+pointer.
+
+The [object pool tests](../../tests/object_pool.rs) cover live handle
+handoff, contention, exact refusal, partial reset, and nested unwinding.
+The [owner-drop regression](../../tests/unit/pool/recycler.rs) keeps one
+admitted producer live while dropping the pool and verifies a subsequent
+refusal for both pool kinds. The [allocator test](../../tests/object_pool_alloc.rs)
+checks steady-state reuse. Miri retains the owner-drop regression and
+the existing native cases.

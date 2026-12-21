@@ -6,6 +6,12 @@ euhedral-data-structures/src/atomics/thread_random/state.rs RandomStep objective
 euhedral-data-structures/src/atomics/verus/padding.rs ExCachePadded objective
 euhedral-data-structures/src/collections/intrusive_list.rs LinkProjection objective
 euhedral-data-structures/src/collections/vec_support.rs WholeVecDrain objective
+euhedral-data-structures/src/pool/object.rs Checkout objective
+euhedral-data-structures/src/pool/pooled.rs BoxReturn objective
+euhedral-data-structures/src/pool/recycler.rs RecycleAttempt objective
+euhedral-data-structures/src/pool/recycler/native.rs WeakReturn objective
+euhedral-data-structures/src/pool/return_drop/native.rs PanicPayload objective
+euhedral-data-structures/src/pool/return_drop/native.rs Reset objective
 euhedral-data-structures/src/queues/partitioned/layout.rs DispatchIssuer objective
 euhedral-data-structures/src/queues/partitioned/trusted.rs CallbackHistory objective
 euhedral-data-structures/src/queues/partitioned/trusted.rs CallbackReceipt objective

@@ -7,11 +7,11 @@ use vstd::prelude::*;
 
 verus! {
 
-pub(in crate::collections) uninterp spec fn allocated_capacity<T>(values: Vec<T>) -> usize;
+pub(crate) uninterp spec fn allocated_capacity<T>(values: Vec<T>) -> usize;
 
 #[verifier::external_body]
 #[inline]
-pub(super) fn vec_with_capacity<T>(capacity: usize) -> (values: Vec<T>)
+pub(crate) fn vec_with_capacity<T>(capacity: usize) -> (values: Vec<T>)
     ensures values@.len() == 0, allocated_capacity(values) >= capacity,
 {
     Vec::with_capacity(capacity)
@@ -31,7 +31,7 @@ pub(super) fn vec_try_reserve<T>(values: &mut Vec<T>, additional: usize) -> (res
 
 #[verifier::external_body]
 #[inline]
-pub(super) fn vec_push_reserved<T>(values: &mut Vec<T>, value: T)
+pub(crate) fn vec_push_reserved<T>(values: &mut Vec<T>, value: T)
     requires old(values)@.len() < allocated_capacity(*old(values)),
     ensures
         final(values)@ == old(values)@.push(value),
@@ -39,6 +39,22 @@ pub(super) fn vec_push_reserved<T>(values: &mut Vec<T>, value: T)
     no_unwind
 {
     values.push(value);
+}
+
+#[verifier::external_body]
+#[inline]
+pub(crate) fn vec_pop_reserved<T>(values: &mut Vec<T>) -> (value: Option<T>)
+    ensures
+        allocated_capacity(*final(values)) == allocated_capacity(*old(values)),
+        match value {
+            Some(item) => old(values)@.len() > 0
+                && item == old(values)@.last() && final(values)@ == old(values)@.drop_last(),
+            None => old(values)@.len() == 0 && final(values)@ == old(values)@,
+        },
+    opens_invariants none
+    no_unwind
+{
+    values.pop()
 }
 
 #[verifier::external_body]
@@ -57,7 +73,7 @@ pub(super) fn vec_get_mut<T>(values: &mut Vec<T>, index: usize) -> (value: &mut 
 
 #[verifier::external_body]
 #[inline]
-pub(super) fn vec_clear<T>(values: &mut Vec<T>)
+pub(crate) fn vec_clear<T>(values: &mut Vec<T>)
     ensures
         final(values)@.len() == 0,
         allocated_capacity(*final(values)) == allocated_capacity(*old(values)),

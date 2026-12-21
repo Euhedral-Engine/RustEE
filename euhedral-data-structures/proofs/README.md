@@ -20,6 +20,10 @@ which functions Verus verified.
 - [Slab](collections/slab.md)
 - [U32SlotMap](collections/u32-slot-map.md)
 
+## Pools
+
+- [Object pools](pool/object-pools.md)
+
 ## Queues
 
 - [Queue sizing and indexing](queues/sizing-and-indexing.md)

@@ -34,6 +34,12 @@ proven = [
     "src/collections/verus/mod.rs",
     "src/collections/verus/slab.rs",
     "src/collections/verus/u32_slot_map.rs",
+    "src/pool/capacity.rs",
+    "src/pool/object.rs",
+    "src/pool/pooled.rs",
+    "src/pool/recycler.rs",
+    "src/pool/return_drop.rs",
+    "src/pool/return_gate.rs",
     "src/queues/partition_traversal.rs",
     "src/queues/partitioned/accessors.rs",
     "src/queues/partitioned/drains.rs",
@@ -65,13 +71,16 @@ proven = [
 "src/atomics/verus/float_primitives.rs" = "c0c28a7c8cc5302ad2b6864c27113213a4e869dfa7c3731ff1ca8c68a37293ac"
 "src/atomics/verus/padding.rs" = "089639aba13b59531c3baa72c0f68bb8eeb7bf69f8a7bb4bb4f9160ab105b9d7"
 "src/collections/intrusive_list/trusted.rs" = "cfb4d5cb44954f3f2b280698ef8e0a3cacf82b0fe8a8412125e21eafbfeb7926"
-"src/collections/mod.rs" = "6da6a78dce2d619d2c056ee725e809983e632db7c98fde863c2f9ec4aeb894fd"
+"src/collections/mod.rs" = "1f30f4eb6883b5545fd88814a8ac2435ea66022e5a52515795ff116b38351b7c"
 "src/collections/u32_slot_map_support.rs" = "782cf44fff3890ac6d75e0012402182b33aa69f8c2386c43c3085230d2a01fb0"
-"src/collections/vec_support.rs" = "d0d07867784acb1a351ea9548c939b19118b005bbdfb5bd2bf0fc5ddcb590784"
+"src/collections/vec_support.rs" = "d90746aeb0ea5ab7d7c0d3b0baf2e141cd6809204cdbc403f1160d446fb53437"
 "src/collections/verus/indexed_heap_std.rs" = "21142fb5fedb75bc61cb44dbb5752672a75a6bc4630c7902b66f00176393bb0c"
 "src/collections/verus/std_specs.rs" = "5c49bcb7ea9115ed7e9e74716548f2d80ff4be9971e23911a360ce82cf33e404"
 "src/collections/verus/u32_slot_map_support.rs" = "f57199b813533e35a551f4f0b996763c8407ab987347168a0981b4d4a1f4115d"
 "src/lib.rs" = "1a17266453b8320a3be8a4b82d31dd429588e8ae066efa540514044de101bcad"
+"src/pool/queue_boundary.rs" = "04b31a5d4e623948f5a30aaf49a1da55f2d3946f09e5f217e6cc93f1a9d235f5"
+"src/pool/recycler/native.rs" = "5c7d9ba9c1b3b377056d12855cf5d4f7eb7dd1162786e1769427503394a4d654"
+"src/pool/return_drop/native.rs" = "c5816af180ba30f47798c6725e56c66272a9df38bd4f5dc27ff12c9b796708e1"
 "src/queues/mod.rs" = "5f4c295be06626ef46fdcc27827e5a01ef0e19ff945131af919eb14bb767b104"
 "src/queues/partitioned/trusted.rs" = "054dfc16539d580267b0b450a56f02e24119bcda40c9e476ba1d7793b1715b11"
 "src/queues/plain_queue/std_glue.rs" = "8a7609269c9429d89cdc9dc81fbdf9c0bb4f1ccaad50138dff57d653f1b06c05"

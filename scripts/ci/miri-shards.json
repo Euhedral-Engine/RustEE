@@ -106,7 +106,7 @@
   "crate": "euhedral-data-structures",
   "seeds": 1,
   "commands": [
-   "cargo miri test -p euhedral-data-structures --lib -- --exact pool::tests::a_dropped_owner_refuses_new_returns_while_an_admitted_return_finishes",
+   "cargo miri test -p euhedral-data-structures --lib -- --exact pool::recycler::tests::a_dropped_owner_refuses_new_returns_while_an_admitted_return_finishes pool::tests::validate_capacity_exact_boundaries",
    "cargo miri test -p euhedral-data-structures --test object_pool -- --skip pooled_and_pool_auto_traits_preserve_send_and_sync_contracts --skip concurrent_returns_to_single_pool_preserve_every_identity_without_duplication --skip concurrent_checkouts_and_returns_on_shared_pool_preserve_every_identity --skip a_take_that_meets_a_held_consumer_misses_and_the_caller_constructs"
   ]
  },

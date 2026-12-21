@@ -68,6 +68,7 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::resource::Loc",
     "vstd::resource::frac::FracGhost",
     "vstd::resource::ghost_var::GhostVar",
+    "vstd::resource::ghost_var::GhostVarAuth",
     "vstd::seq_lib::lemma_seq_contains_after_push",
     "vstd::seq_lib::lemma_seq_take_contains",
     "vstd::seq_lib::lemma_seq_take_index",
@@ -472,6 +473,176 @@ fn exact_effect_sites(body: &[Token], effects: &[&str]) -> bool {
         rest = &rest[start + expected.len()..];
     }
     count_calls(body) == covered
+}
+
+/// Check the native destructor dispatch and the pool's narrow cleanup and queue call sites.
+pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
+    let Some(file) = path.strip_prefix("euhedral-data-structures/src/pool/") else {
+        return Vec::new();
+    };
+    if file == "mod.rs" {
+        return [
+            ("ReturnOwner", "impl<T> Drop for ReturnOwner<T> {", "fn drop(&mut self) { self.close(); } }"),
+            ("Pooled", "impl<T> Drop for Pooled<T> {", "fn drop(&mut self) { self.return_on_drop(); } }"),
+            ("Pooled::new", "impl<T> Pooled<T> {",
+                "#[inline] pub fn new(value: Box<T>, recycler: PoolRecycler<Box<T>>, reset: fn(&mut T)) -> Self {
+                    Self::with_reset(value, recycler, Reset(reset))
+                } }"),
+            ("SinglePool boxed entries", "impl<T> SinglePool<Box<T>> {",
+                "#[inline] pub fn take_pooled(&mut self, reset: fn(&mut T)) -> Option<Pooled<T>> { self.take_with_reset(Reset(reset)) }
+                 #[inline] pub fn get_or_create_pooled(&mut self, init: impl FnOnce() -> T, reset: fn(&mut T),) -> Pooled<T> {
+                     self.get_or_create_with_reset(init, Reset(reset))
+                 } }"),
+            ("SharedPool boxed entries", "impl<T> SharedPool<Box<T>> {",
+                "#[inline] pub fn take_pooled(&self, reset: fn(&mut T)) -> Option<Pooled<T>> { self.take_with_reset(Reset(reset)) }
+                 #[inline] pub fn get_or_create_pooled(&self, init: impl FnOnce() -> T, reset: fn(&mut T)) -> Pooled<T> {
+                     self.get_or_create_with_reset(init, Reset(reset))
+                 } }"),
+        ].iter().filter(|(_, head, body)| !one_pool_item(tokens, head, body))
+            .map(|(name, _, _)| (1, format!("object pool effects: {name} must delegate exactly once to the checked operation")))
+            .collect();
+    }
+
+    let methods: &[(&str, &str)] = match file {
+        "queue_boundary.rs" => &[
+            (
+                "bounded_pair",
+                "let queue = Queue::<T, Multi, C>::bounded(capacity); (queue.consumer(), queue.producer())",
+            ),
+            (
+                "refill",
+                "let ghost start = buffer@.len(); consumer.drain(|item| vec_push_reserved(buffer, item), limit as u64); Ghost(buffer@.skip(start as int))",
+            ),
+            (
+                "poll",
+                "let item = consumer.poll(); (item, Ghost((consumer_id(*consumer), item)))",
+            ),
+            (
+                "clear_single",
+                "let ghost id = consumer_id(*consumer); consumer.clear(); Ghost(id)",
+            ),
+            (
+                "clear_shared",
+                "let cleared = consumer.clear(); (cleared, Ghost((consumer_id(*consumer), cleared)))",
+            ),
+        ],
+        "recycler/native.rs" => &[
+            ("downgrade", "WeakReturn(Arc::downgrade(strong))"),
+            ("clone_weak", "WeakReturn(Weak::clone(&weak.0))"),
+            ("upgrade", "weak.0.upgrade()"),
+            (
+                "offer",
+                "let ghost original = item; let result = producer.offer(item); (result, Ghost((*producer, original, result)))",
+            ),
+        ],
+        "return_drop/native.rs" => &[
+            (
+                "catch_reset",
+                "catch_unwind(AssertUnwindSafe(|| (reset.0)(value))).map_err(PanicPayload)",
+            ),
+            (
+                "catch_drop",
+                "catch_unwind(AssertUnwindSafe(move || drop(value))).map_err(PanicPayload)",
+            ),
+            ("drop_value", "drop(value);"),
+            ("unwinding", "panicking()"),
+            ("forget_secondary", "forget(payload);"),
+            ("resume", "resume_unwind(payload.0)"),
+        ],
+        "return_drop.rs" => &[
+            (
+                "drop_quietly",
+                "match catch_drop(value) { Ok(()) => {} Err(payload) => {
+                if let Err(secondary) = catch_drop(payload) { forget_secondary(secondary); }
+            } }",
+            ),
+            (
+                "recycle_outcome",
+                "match result { Ok(()) => true, Err(rejected) => {
+                if unwinding() { drop_quietly(rejected); } else { drop_value(rejected); } false
+            } }",
+            ),
+        ],
+        "pooled.rs" => &[
+            (
+                "return_on_drop",
+                "if let Some(boxed) = self.value.take() { self.return_box(boxed); }",
+            ),
+            (
+                "return_box",
+                "match catch_reset(&mut *boxed, &self.reset) {
+                Ok(()) => {
+                    let offer = { self.recycler.try_recycle(boxed) };
+                    let returned = recycle_outcome(offer);
+                    returned
+                }
+                Err(panic) => {
+                    drop_quietly(boxed);
+                    if unwinding() {
+                        drop_quietly(panic);
+                        false
+                    } else { resume(panic) }
+                }
+            }",
+            ),
+        ],
+        _ => return Vec::new(),
+    };
+    methods
+        .iter()
+        .filter(|(name, expected)| {
+            let expected = super::tokens::tokens(expected);
+            !method_body(tokens, name).is_some_and(|body| {
+                executable_pool_tokens(body).eq(expected.iter().map(|token| token.text.as_str()))
+            })
+        })
+        .map(|(name, _)| {
+            (
+                1,
+                format!("object pool effects: {name} must execute the recorded operations"),
+            )
+        })
+        .collect()
+}
+
+fn executable_pool_tokens(tokens: &[Token]) -> impl Iterator<Item = &str> {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        while let Some(token) = tokens.get(at) {
+            if matches!(token.text.as_str(), "proof_decl" | "proof_with")
+                && tokens.get(at + 1).is_some_and(|token| token.text == "!")
+                && tokens.get(at + 2).is_some_and(|token| token.text == "{")
+            {
+                at = close_of(tokens, at + 2) + 1;
+            } else {
+                at += 1;
+                return Some(token.text.as_str());
+            }
+        }
+        None
+    })
+}
+
+fn one_pool_item(tokens: &[Token], head: &str, body: &str) -> bool {
+    let head = super::tokens::tokens(head);
+    let expected = super::tokens::tokens(body);
+    let mut declarations = tokens
+        .windows(head.len())
+        .enumerate()
+        .filter(|(_, window)| {
+            window
+                .iter()
+                .map(|token| &token.text)
+                .eq(head.iter().map(|token| &token.text))
+        });
+    declarations.next().is_some_and(|(start, _)| {
+        declarations.next().is_none()
+            && tokens[start + head.len()..]
+                .iter()
+                .take(expected.len())
+                .map(|token| &token.text)
+                .eq(expected.iter().map(|token| &token.text))
+    })
 }
 
 /// Each CAS retry can lose to another writer or fail spuriously.

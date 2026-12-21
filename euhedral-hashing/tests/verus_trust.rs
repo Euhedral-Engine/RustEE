@@ -32,7 +32,7 @@ use labels::{Label, label};
 use lists::{COMMITTED, FILE_LIST, render};
 use rules::{
     atomic_effect_problems, callback_invocation_problems, ghost_mounts, plain_problems,
-    proven_problems,
+    pool_effect_problems, proven_problems,
 };
 use sha256::sha256;
 use tokens::{Token, tokens};
@@ -70,6 +70,7 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             .into_iter()
             .map(|(line, what)| (line, format!("label: {what}")))
             .collect();
+        lines.extend(pool_effect_problems(&source.path, tokens));
         match found {
             Label::Proven => lines.extend(proven_problems(
                 &source.path,
@@ -586,6 +587,76 @@ fn the_atomic_effect_audit_requires_the_recorded_primitive_sites() {
             "let next = callable(previous);",
             "loop { let next = callable(previous); }",
         ),
+    ] {
+        assert_eq!(check(&changed).len(), 1);
+    }
+}
+
+#[test]
+fn an_object_pool_owner_closes_its_gate_once_on_drop() {
+    let path = "euhedral-data-structures/src/pool/mod.rs";
+    let owner = "impl<T> Drop for ReturnOwner<T> { fn drop(&mut self) { self.close(); } }
+        impl<T> Drop for Pooled<T> { fn drop(&mut self) { self.return_on_drop(); } }
+        impl<T> Pooled<T> {
+            #[inline] pub fn new(value: Box<T>, recycler: PoolRecycler<Box<T>>, reset: fn(&mut T)) -> Self {
+                Self::with_reset(value, recycler, Reset(reset))
+            }
+        }
+        impl<T> SinglePool<Box<T>> {
+            #[inline] pub fn take_pooled(&mut self, reset: fn(&mut T)) -> Option<Pooled<T>> { self.take_with_reset(Reset(reset)) }
+            #[inline] pub fn get_or_create_pooled(&mut self, init: impl FnOnce() -> T, reset: fn(&mut T),) -> Pooled<T> {
+                self.get_or_create_with_reset(init, Reset(reset))
+            }
+        }
+        impl<T> SharedPool<Box<T>> {
+            #[inline] pub fn take_pooled(&self, reset: fn(&mut T)) -> Option<Pooled<T>> { self.take_with_reset(Reset(reset)) }
+            #[inline] pub fn get_or_create_pooled(&self, init: impl FnOnce() -> T, reset: fn(&mut T)) -> Pooled<T> {
+                self.get_or_create_with_reset(init, Reset(reset))
+            }
+        }";
+    let check = |body: &str| pool_effect_problems(path, &tokens(body));
+    assert!(check(owner).is_empty());
+    for changed in [
+        owner.replace("self.close();", ""),
+        owner.replace("self.close();", "self.close(); self.close();"),
+        owner.replace("self.close();", "other.close();"),
+        owner.replace("ReturnOwner", "Other"),
+        owner.replace("self.return_on_drop();", ""),
+        owner.replacen("Reset(reset)", "Reset(noop)", 1),
+        format!(
+            "{owner} impl<T> Drop for ReturnOwner<T> {{ fn drop(&mut self) {{ self.close(); }} }}"
+        ),
+    ] {
+        assert_eq!(check(&changed).len(), 1);
+    }
+}
+
+#[test]
+fn object_pool_quiet_cleanup_consumes_each_payload_once() {
+    let path = "euhedral-data-structures/src/pool/return_drop.rs";
+    let cleanup = "fn drop_quietly(value: T) {
+        match catch_drop(value) {
+            Ok(()) => {}
+            Err(payload) => {
+                if let Err(secondary) = catch_drop(payload) { forget_secondary(secondary); }
+            }
+        }
+    }
+    fn recycle_outcome(result: Result<(), T>) -> bool {
+        match result {
+            Ok(()) => true,
+            Err(rejected) => {
+                if unwinding() { drop_quietly(rejected); } else { drop_value(rejected); }
+                false
+            }
+        }
+    }";
+    let check = |body: &str| pool_effect_problems(path, &tokens(body));
+    assert!(check(cleanup).is_empty());
+    for changed in [
+        cleanup.replace("catch_drop(payload)", "catch_drop(value)"),
+        cleanup.replace("forget_secondary(secondary);", ""),
+        cleanup.replace("drop_quietly(rejected);", "drop_value(rejected);"),
     ] {
         assert_eq!(check(&changed).len(), 1);
     }
