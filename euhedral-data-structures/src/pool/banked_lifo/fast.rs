@@ -1,0 +1,203 @@
+// verus: proven
+//! Transfers of the active bank's permit at the tagged head.
+
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
+
+use super::gate::BankGate;
+use super::tagged::TaggedHead;
+#[cfg(verus_keep_ghost)]
+use super::tagged::{bank_of, in_range, tag, valid_step};
+#[cfg(verus_keep_ghost)]
+use super::trusted::gate_model::Activation;
+#[cfg(verus_keep_ghost)]
+use super::word::END;
+use super::word::{COHORT, FROZEN, advance_tag, cursor};
+
+verus! {
+
+broadcast use group_thread_view_axioms;
+
+pub(super) struct FastHead {
+    pub(super) tagged: TaggedHead,
+    pub(super) banks: [BankGate; 2],
+}
+
+impl FastHead {
+    pub(super) closed spec fn wf(&self) -> bool {
+        &&& self.tagged.wf()
+        &&& self.banks[0].wf()
+        &&& self.banks[1].wf()
+        &&& self.tagged.banks() == (self.banks[0].id(), self.banks[1].id())
+    }
+
+    pub(super) closed spec fn capacity(&self) -> u32 {
+        self.tagged.capacity()
+    }
+
+    pub(super) closed spec fn namespaces(&self) -> Seq<int> {
+        seq![self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace()]
+    }
+}
+
+} // verus!
+
+#[verus_verify]
+impl FastHead {
+    #[verus_spec(head =>
+        with Ghost(capacity): Ghost<u32>, Ghost(ns): Ghost<(int, int, int)>
+        requires slot < capacity || slot == END,
+        ensures
+            head.wf(),
+            head.capacity() == capacity,
+            head.namespaces() === seq![ns.0, ns.1, ns.2],
+    )]
+    pub(super) fn new(slot: u32) -> Self {
+        proof_decl! {
+            let tracked initial;
+            let tracked unused;
+        }
+        let zero = {
+            proof_with! { Ghost(ns.1) => Tracked(initial) }
+            BankGate::new(false)
+        };
+        let one = {
+            proof_with! { Ghost(ns.2) => Tracked(unused) }
+            BankGate::new(true)
+        };
+        proof_decl! { let tracked activation = initial.tracked_unwrap(); }
+        let tagged = {
+            proof_with! { Ghost(ns.0), Ghost(capacity), Ghost((zero.id(), one.id())), Tracked(activation) }
+            TaggedHead::new(slot)
+        };
+        Self {
+            tagged,
+            banks: [zero, one],
+        }
+    }
+
+    #[verus_spec(
+        with Tracked(vs): Tracked<&mut ViewSeen>
+        requires self.wf(), tag(frozen) == FROZEN, in_range(frozen, self.capacity()),
+        ensures final(vs)@.contains(old(vs)@),
+        opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace()]
+        no_unwind
+    )]
+    pub(super) fn change_bank(&self, frozen: u64) {
+        let claimed = {
+            proof_with! { Tracked(&mut *vs) }
+            self.activate_bank(frozen, 0)
+        };
+        if claimed {
+            return;
+        }
+        let claimed = {
+            proof_with! { Tracked(&mut *vs) }
+            self.activate_bank(frozen, 1)
+        };
+        if claimed {
+            return;
+        }
+        proof_with! { Tracked(vs) }
+        self.use_fallback(frozen)
+    }
+
+    #[inline]
+    #[verus_spec(
+        with Tracked(vs): Tracked<&mut ViewSeen>
+        requires self.wf(), bank < 2, tag(frozen) == FROZEN, in_range(frozen, self.capacity()),
+        ensures final(vs)@.contains(old(vs)@),
+        opens_invariants [self.tagged.namespace(), self.banks[bank as int].namespace()]
+        no_unwind
+    )]
+    fn activate_bank(&self, frozen: u64, bank: usize) -> bool {
+        let gate = &self.banks[bank];
+        proof_decl! { let tracked reopened; }
+        let opened = {
+            proof_with! { Tracked(&mut *vs) => Tracked(reopened) }
+            gate.try_reopen()
+        };
+        let Ok(_) = opened else { return false };
+        let proposed = cursor(frozen as u32, bank as u32);
+        proof_decl! {
+            let tracked opened = reopened.tracked_unwrap();
+            let tracked permit = Some(opened.activation);
+        }
+        proof! {
+            let proposed_tag = tag(proposed);
+            assert(proposed_tag & 1 == proposed_tag) by (bit_vector)
+                requires proposed_tag <= 1,;
+            assert(bank_of(self.tagged.banks(), proposed) == gate.id());
+            assert(valid_step(self.tagged.banks(), frozen, proposed, permit));
+        }
+        proof_decl! { let tracked receipt; }
+        let result = {
+            proof_with! { Tracked(&mut *vs), Tracked(permit) => Tracked(receipt) }
+            self.tagged.replace(frozen, proposed)
+        };
+        let Err(_) = result else { return true };
+        proof_decl! { let tracked permit = receipt.1.tracked_unwrap(); }
+        {
+            proof_with! { Tracked(vs), Tracked(permit) }
+            gate.close()
+        }
+        true
+    }
+
+    #[inline]
+    #[verus_spec(
+        with Tracked(vs): Tracked<&mut ViewSeen>
+        requires self.wf(), tag(expected) < COHORT, in_range(expected, self.capacity()),
+        ensures final(vs)@.contains(old(vs)@),
+        opens_invariants [self.tagged.namespace()]
+        no_unwind
+    )]
+    pub(super) fn use_fallback(&self, expected: u64) {
+        let proposed = cursor(expected as u32, COHORT);
+        proof_decl! {
+            let tracked permit: Option<Activation> = None;
+            let tracked _receipt;
+        }
+        let _ = {
+            proof_with! { Tracked(vs), Tracked(permit) => Tracked(_receipt) }
+            self.tagged.replace(expected, proposed)
+        };
+    }
+
+    #[inline]
+    #[verus_spec(changed =>
+        with Tracked(vs): Tracked<&mut ViewSeen>
+        requires self.wf(), tag(expected) < FROZEN, slot == END || slot < self.capacity(),
+        ensures final(vs)@.contains(old(vs)@),
+        opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace()]
+        no_unwind
+    )]
+    pub(super) fn advance(&self, expected: u64, slot: u32) -> bool {
+        let previous = (expected >> 32) as u32;
+        let next = advance_tag(previous);
+        let proposed = cursor(slot, next);
+        proof_decl! { let tracked permit: Option<Activation> = None; }
+        proof_decl! { let tracked receipt; }
+        let result = {
+            proof_with! { Tracked(&mut *vs), Tracked(permit) => Tracked(receipt) }
+            self.tagged.replace(expected, proposed)
+        };
+        let Ok(_) = result else { return false };
+        if next == FROZEN {
+            let bank = (previous & 1) as usize;
+            proof! {
+                assert(bank < 2) by (bit_vector) requires bank == (previous & 1) as usize,;
+            }
+            let gate = &self.banks[bank];
+            proof_decl! { let tracked permit = receipt.1.tracked_unwrap(); }
+            proof! {
+                assert(bank_of(self.tagged.banks(), expected) == gate.id());
+            }
+            proof_with! { Tracked(vs), Tracked(permit) }
+            gate.close()
+        }
+        true
+    }
+}

@@ -71,9 +71,13 @@ The [physical tagged head](../../src/pool/banked_lifo/tagged.rs) checks
 the actual Acquire observations and strong acquire-release CAS. It
 bounds the index of every recorded head word, distinguishes a historical
 observation from a latest RMW, and identifies the most recent word a
-successful CAS replaced. Activation and the terminal CAS still need a
-proof that they transfer the gate receipt and that a guarded successor
-read uses the validated incarnation. The checked [size-class bitmap](size-class-pool.md)
+successful CAS replaced. The [rollover operations](../../src/pool/banked_lifo/fast.rs) transfer a
+new bank's receipt only on a successful activation CAS. A losing
+activator retains its receipt and closes its unused bank. A successful
+terminal CAS takes the old receipt and closes that bank. A permanent
+fallback consumes the head's right to publish further tagged words.
+The guarded successor read still needs a proof that its refreshed head
+uses the admitted incarnation. The checked [size-class bitmap](size-class-pool.md)
 supplies slot ownership and release views independently. The fallback
 protocol and pool contracts still need executable proofs of snapshot and
 epoch accounting, per-class linearization, acquired views of values and

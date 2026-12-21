@@ -5,14 +5,14 @@ use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicU32, AtomicU64};
 
 use encoding::{Encoding, FIRST_EPOCH};
+use fast::FastHead;
 use free_ids::FreeIds;
-use gate::BankGate;
-use tagged::TaggedHead;
 pub(super) use word::END;
-use word::{CLOSED, FROZEN, cursor};
+use word::{CLOSED, COHORT, FROZEN, cursor};
 
 mod banks;
 mod encoding;
+mod fast;
 mod free_ids;
 mod gate;
 mod tagged;
@@ -23,7 +23,6 @@ mod word;
 const INIT: u32 = END - 1;
 const NO_DEBT: usize = usize::MAX;
 const UNINITIALIZED: u64 = u64::MAX;
-const COHORT: u32 = u32::MAX;
 #[cfg(test)]
 const LAST_STAMP: u32 = (FROZEN - 2) >> 1;
 
@@ -41,18 +40,16 @@ pub(super) fn allocate<T>(
 }
 
 pub(super) struct LifoHead {
-    tagged: TaggedHead,
+    fast: FastHead,
     cohort: AtomicU64,
     initial_epoch: Epoch,
-    banks: [BankGate; 2],
 }
 
 impl LifoHead {
     fn new(slot: u32) -> Self {
         Self {
-            tagged: TaggedHead::new(slot),
+            fast: FastHead::new(slot),
             cohort: AtomicU64::new(UNINITIALIZED),
-            banks: [BankGate::new(false), BankGate::new(true)],
             initial_epoch: Epoch {
                 refs: AtomicU64::new(0),
                 cursor: AtomicU64::new(cursor(INIT, 0)),
@@ -182,7 +179,7 @@ impl BankedLifo {
 
     fn record_slot(&self, head: &LifoHead, id: usize) -> u32 {
         if id == FIRST_EPOCH {
-            head.tagged.load() as u32
+            head.fast.tagged.load() as u32
         } else {
             self.records[id].slot.load(Relaxed)
         }
@@ -211,7 +208,7 @@ impl BankedLifo {
     }
 
     pub(super) fn is_empty(&self, head: &LifoHead) -> bool {
-        let tagged = head.tagged.sample();
+        let tagged = head.fast.tagged.sample();
         if (tagged >> 32) as u32 != COHORT {
             return tagged as u32 == END;
         }
@@ -323,7 +320,7 @@ impl BankedLifo {
         let node = &self.links[slot as usize];
         while let Some(expected) = self.blind_head(head) {
             node.store(expected as u32, Relaxed);
-            if Self::replace_tagged(head, expected, slot) {
+            if head.fast.advance(expected, slot) {
                 return;
             }
         }
@@ -382,7 +379,7 @@ impl BankedLifo {
         while let Some((expected, reader)) = self.guarded_head(head) {
             let slot = expected as u32;
             if slot == END {
-                if head.tagged.sample() == expected {
+                if head.fast.tagged.sample() == expected {
                     return None;
                 }
                 continue;
@@ -530,12 +527,12 @@ impl BankedLifo {
         while let Some(expected) = self.blind_head(head) {
             let slot = expected as u32;
             if slot == END {
-                if head.tagged.sample() == expected {
+                if head.fast.tagged.sample() == expected {
                     return END;
                 }
                 continue;
             }
-            if Self::replace_tagged(head, expected, END) {
+            if head.fast.advance(expected, END) {
                 return slot;
             }
         }

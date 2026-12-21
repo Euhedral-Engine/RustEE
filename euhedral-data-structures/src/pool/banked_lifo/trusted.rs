@@ -12,7 +12,7 @@ pub(super) mod gate_model;
 pub(super) mod wide_model;
 
 #[cfg(verus_keep_ghost)]
-pub(super) use gate_model::{Admission, gate_model as GateModel};
+pub(super) use gate_model::{Activation, Admission, gate_model as GateModel};
 #[cfg(verus_keep_ghost)]
 pub(super) use vstd::multiset::lemma_multiset_empty_len;
 #[cfg(verus_keep_ghost)]
@@ -20,6 +20,8 @@ pub(super) use vstd::wrapping::u64_specs::wrapping_sub;
 
 #[cfg(not(verus_keep_ghost))]
 pub(super) type Admission = ();
+#[cfg(not(verus_keep_ghost))]
+pub(super) type Activation = ();
 #[cfg(not(verus_keep_ghost))]
 #[allow(
     non_snake_case,

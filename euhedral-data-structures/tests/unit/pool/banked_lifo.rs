@@ -12,15 +12,15 @@ fn a_paused_guarded_bank_allows_other_bank_then_cohort_progress() {
     let stale_next = lifo.successor(0);
     assert_eq!(lifo.pop(&head), Some(0));
     lifo.push(&head, 0);
-    assert_eq!((head.tagged.load() >> 32) as u32 & 1, 1);
-    assert_ne!(head.banks[0].load(), CLOSED);
+    assert_eq!((head.fast.tagged.load() >> 32) as u32 & 1, 1);
+    assert_ne!(head.fast.banks[0].load(), CLOSED);
     assert_eq!(BankedLifo::current(&head), UNINITIALIZED);
 
     stage(&head, cursor(0, (LAST_STAMP << 1) | 1));
     let (_, paused_second) = lifo.guarded_head(&head).unwrap();
     assert_eq!(lifo.pop(&head), Some(0));
     lifo.push(&head, 0);
-    assert_eq!((head.tagged.load() >> 32) as u32, COHORT);
+    assert_eq!((head.fast.tagged.load() >> 32) as u32, COHORT);
     assert!(!BankedLifo::replace_guarded(
         &head,
         &paused_first,
@@ -40,7 +40,7 @@ fn quiescent_banks_reuse_across_multiple_stamp_ranges() {
     let lifo = BankedLifo::new(2, true).unwrap();
     let head = lifo.head(true);
     for _ in 0..6 {
-        let bank = (head.tagged.load() >> 32) as u32 & 1;
+        let bank = (head.fast.tagged.load() >> 32) as u32 & 1;
         stage(&head, cursor(0, (LAST_STAMP << 1) | bank));
         let slot = lifo.pop(&head).unwrap();
         assert_eq!(slot, 0);
@@ -59,8 +59,8 @@ fn a_paused_freezer_leaves_the_other_bank_and_then_the_cohort_available() {
     stage(&head, cursor(1, FROZEN));
 
     lifo.push(&head, 0);
-    assert_eq!((head.tagged.load() >> 32) as u32 & 1, 1);
-    assert_eq!(head.banks[0].load(), 0);
+    assert_eq!((head.fast.tagged.load() >> 32) as u32 & 1, 1);
+    assert_eq!(head.fast.banks[0].load(), 0);
     stage(&head, cursor(0, (LAST_STAMP << 1) | 1));
     let (_, paused) = lifo.guarded_head(&head).unwrap();
     assert_eq!(lifo.detach(&head), 0);
@@ -68,8 +68,8 @@ fn a_paused_freezer_leaves_the_other_bank_and_then_the_cohort_available() {
     for slot in (0..4).rev() {
         lifo.push(&head, slot);
     }
-    assert_eq!((head.tagged.load() >> 32) as u32, COHORT);
-    head.banks[0].close();
+    assert_eq!((head.fast.tagged.load() >> 32) as u32, COHORT);
+    head.fast.banks[0].close();
     drop(paused);
 
     assert_eq!(lifo.detach(&head), 0);
@@ -104,7 +104,7 @@ fn released_drain_slots_can_be_reused_while_admitted_pops_keep_the_prefix() {
     let lifo = BankedLifo::new(4, true).unwrap();
     let head = lifo.head(true);
     stage(&head, cursor(0, COHORT));
-    lifo.prepare_cohort(&head, head.tagged.load());
+    lifo.prepare_cohort(&head, head.fast.tagged.load());
     for available in [4, 3] {
         assert!(BankedLifo::replace(
             &head,
@@ -171,5 +171,10 @@ fn canceling_a_proposal_leaves_the_predecessor_owned_by_the_stack() {
 }
 
 fn stage(head: &LifoHead, word: u64) {
-    assert!(head.tagged.replace(head.tagged.sample(), word).is_ok());
+    assert!(
+        head.fast
+            .tagged
+            .replace(head.fast.tagged.sample(), word)
+            .is_ok()
+    );
 }
