@@ -1,6 +1,6 @@
 //! Fixed-capacity linked stacks with guarded tags and a bounded fallback.
 
-use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+use std::sync::atomic::Ordering::{AcqRel, Acquire};
 use std::sync::atomic::{AtomicU32, AtomicU64};
 
 use encoding::FIRST_EPOCH;
@@ -27,6 +27,7 @@ mod fast;
 mod free_ids;
 mod gate;
 mod link;
+mod pin;
 mod record;
 mod record_allocate;
 mod references;
@@ -84,27 +85,14 @@ impl BankedLifo {
         if id == FIRST_EPOCH {
             return head.fast.tagged.current() == expected;
         }
-        let refs = self.records[id].count();
-        let mut count = refs.load(Relaxed);
-        loop {
-            // A read-only zero can be stale. Confirm zero in modification order.
-            if count == 0 {
-                count = refs.sample();
-                if count == 0 {
-                    return false;
-                }
-            }
-            match refs.try_pin(count) {
-                Ok(_) => {
-                    if head.fast.tagged.current() == expected {
-                        return true;
-                    }
-                    self.release_record(id, 1);
-                    return false;
-                }
-                Err(actual) => count = actual,
-            }
+        if !self.try_pin_record(id) {
+            return false;
         }
+        if head.fast.tagged.current() == expected {
+            return true;
+        }
+        self.release_record(id, 1);
+        false
     }
 
     fn clear(&self, head: &LifoHead, expected: u64, id: usize) {

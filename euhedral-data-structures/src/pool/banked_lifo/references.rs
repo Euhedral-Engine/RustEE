@@ -19,7 +19,9 @@ use vstd::tokens::InstanceId;
 #[cfg(verus_keep_ghost)]
 use super::trusted::backings::{BackingInvariant, BackingPred, ChargeRole, RootKey};
 #[cfg(verus_keep_ghost)]
-use super::trusted::refs_history::{apply_ref_update, initial_ref_region, publish_region};
+use super::trusted::refs_history::{
+    CountObservation, apply_ref_update, initial_ref_region, publish_region,
+};
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_model::DebtDraft;
 #[cfg(verus_keep_ghost)]
@@ -31,7 +33,7 @@ use super::trusted::refs_model::{
 use super::trusted::root_records::RootBudget;
 #[cfg(verus_keep_ghost)]
 use super::trusted::wrapping_sub;
-use super::trusted::{MetadataKey, RefModel};
+use super::trusted::{CountLog, CountWrites, MetadataKey, RefModel};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
 
@@ -39,25 +41,29 @@ verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms, group_multiset_axioms};
 
-pub(super) type Key = (MetadataKey, InstanceId);
-pub(super) type State = (AtomicPointsTo<u64>, RefModel::state);
+pub(super) type Key = (MetadataKey, InstanceId, InstanceId);
+pub(super) type State = (AtomicPointsTo<u64>, (RefModel::state, CountWrites));
 pub(super) type Inv = ObjectiveInvariant<Key, State, RefPred>;
 
 pub(super) struct ReferenceCount {
     atomic: PAtomicWeakU64,
     #[allow(dead_code, reason = "only proofs use the reference ledger")]
     model: Tracked<RefModel::Instance>,
+    #[allow(dead_code, reason = "only proofs authenticate physical count observations")]
+    log: Tracked<CountLog>,
     #[allow(dead_code, reason = "only proofs open the physical invariant")]
     invariant: Tracked<Inv>,
 }
 
 pub(super) struct RefPred;
 
-pub(super) open spec fn reference_state(key: MetadataKey, backing: InstanceId, state: State) -> bool {
-    let (point, model) = state;
+pub(super) open spec fn reference_state(key: Key, state: State) -> bool {
+    let (record, backing, history) = key;
+    let (point, (model, writes)) = state;
     let phase = model.value().region;
-    &&& point.loc() == key.refs.0
-    &&& model.instance_id() == key.refs.1
+    &&& point.loc() == record.refs.0
+    &&& model.instance_id() == record.refs.1
+    &&& writes.instance_id() == history && writes.value() == point.hist().0
     &&& phase.covers(point.hist())
     &&& model.value().count == point.hist().value(phase.last)
     &&& point.hist().thread_view(phase.first) == model.value().start_view
@@ -66,7 +72,7 @@ pub(super) open spec fn reference_state(key: MetadataKey, backing: InstanceId, s
     &&& model.value().units.len() == model.value().count
     &&& model.value().lease.is_some() ==> {
         let lease = model.value().lease.unwrap();
-        &&& lease.key() == key
+        &&& lease.key() == record
         &&& lease.writer_matches()
         &&& lease.registered()
         &&& model.value().publication.is_some()
@@ -82,7 +88,7 @@ pub(super) open spec fn reference_state(key: MetadataKey, backing: InstanceId, s
         &&& lease.epoch_identity().birth.is_some() ==> {
             let lifetime = lease.epoch().unwrap().pin().unwrap();
             &&& lifetime.permit.is_some()
-            &&& lifetime.permit.unwrap().value() == ChargeRole::Record(key, phase.first)
+            &&& lifetime.permit.unwrap().value() == ChargeRole::Record(record, phase.first)
         }
         &&& debt_covered(lease.fields().debt, model.value().units, point.hist().thread_view(phase.last))
     }
@@ -90,18 +96,25 @@ pub(super) open spec fn reference_state(key: MetadataKey, backing: InstanceId, s
 
 impl InvariantPredicate<Key, State> for RefPred {
     closed spec fn inv(key: Key, state: State) -> bool {
-        reference_state(key.0, key.1, state)
+        reference_state(key, state)
     }
 }
 
 impl ReferenceCount {
     pub(in crate::pool::banked_lifo) open spec fn wf(&self) -> bool {
         self.key().refs == (self.loc(), self.id()) && !self.key().is_epoch
+            && self.owns_history()
     }
 
     pub(super) closed spec fn debt_source(&self) -> InstanceId { self.model@.debt_source() }
 
     pub(super) closed spec fn key(&self) -> MetadataKey { self.invariant@.constant().0 }
+
+    pub(super) closed spec fn history_id(&self) -> InstanceId { self.log@.id() }
+
+    pub(in crate::pool::banked_lifo) closed spec fn owns_history(&self) -> bool {
+        self.invariant@.constant().2 == self.history_id()
+    }
 
     pub(in crate::pool::banked_lifo) closed spec fn backing_id(&self) -> InstanceId { self.invariant@.constant().1 }
 
@@ -110,7 +123,7 @@ impl ReferenceCount {
     pub(in crate::pool::banked_lifo) closed spec fn namespace(&self) -> int { self.invariant@.namespace() }
 
     pub(super) proof fn proof_invariant(tracked &self) -> (tracked inv: &Inv)
-        ensures inv.namespace() == self.namespace(), self.wf() ==> inv.constant() == (self.key(), self.backing_id()),
+        ensures inv.namespace() == self.namespace(), self.wf() ==> inv.constant() == (self.key(), self.backing_id(), self.history_id()),
     {
         self.invariant.borrow()
     }
@@ -121,22 +134,51 @@ impl ReferenceCount {
         self.model.borrow()
     }
 
+    proof fn observe_count(
+        tracked &self, tracked writes: &CountWrites, point: AtomicPointsTo<u64>,
+        at: nat, value: u64, message: ThreadView, view: ThreadView,
+    ) -> (tracked observation: CountObservation)
+        requires
+            writes.instance_id() == self.history_id(), point.loc() == self.loc(),
+            writes.value().get(at) == Some((value, message)),
+            point.hist().get(at) == Some((value, message)),
+            point.get_timestamp(view).is_some(), at <= point.get_timestamp(view).unwrap(),
+        ensures observation.witnessed(self.history_id(), self.loc()), observation.at() == at,
+            observation.count() == value, observation.message() == message,
+            observation.point == point, observation.view == view,
+    {
+        let tracked receipt = self.log.borrow().observe(at, value, message, writes);
+        CountObservation { receipt, point, view }
+    }
+
+    pub(super) proof fn observe_count_change(
+        tracked &self, tracked prior: &CountObservation, tracked next: &CountObservation, entered: ThreadView,
+    )
+        requires
+            prior.witnessed(self.history_id(), self.loc()), next.witnessed(self.history_id(), self.loc()),
+            entered.contains(prior.view), next.count() != prior.count(),
+            load_timestamp_in_view(next.point, entered, next.view, next.at()),
+        ensures prior.at() < next.at(),
+    {
+        prior.advances_on_change(next, self.log.borrow(), entered);
+    }
+
     pub(super) proof fn take_state_facts(&self, state: State)
-        requires RefPred::inv((self.key(), self.backing_id()), state),
-        ensures reference_state(self.key(), self.backing_id(), state),
+        requires RefPred::inv((self.key(), self.backing_id(), self.history_id()), state),
+        ensures reference_state((self.key(), self.backing_id(), self.history_id()), state),
     {
     }
 
     pub(super) proof fn put_state_facts(&self, state: State)
-        requires reference_state(self.key(), self.backing_id(), state),
-        ensures RefPred::inv((self.key(), self.backing_id()), state),
+        requires reference_state((self.key(), self.backing_id(), self.history_id()), state),
+        ensures RefPred::inv((self.key(), self.backing_id(), self.history_id()), state),
     {
     }
 
     pub(super) proof fn live_record<'a>(
         tracked &'a self, tracked reference: &'a State, tracked held: &ReferenceUnits, view: ThreadView, count: u64,
     ) -> (tracked lease: &'a RecordLease)
-        requires self.wf(), RefPred::inv((self.key(), self.backing_id()), *reference),
+        requires self.wf(), RefPred::inv((self.key(), self.backing_id(), self.history_id()), *reference),
             held.acquired(self, view, count),
         ensures
             lease.writer_matches(), lease.registered(), lease.binding() == held.publication.value().binding,
@@ -144,10 +186,10 @@ impl ReferenceCount {
             held.publication.value().fields.seen(held.publication.value().view),
             lease.epoch_identity() == held.publication.value().epoch, lease.owns_epoch(view),
             lease.epoch().unwrap().reset() == held.publication.value().epoch_reset,
-            reference.1.value().region.first == held.birth,
-            reference.1.value().publication == Some(held.publication.value()),
+            reference.1.0.value().region.first == held.birth,
+            reference.1.0.value().publication == Some(held.publication.value()),
     {
-        let tracked (_, ledger) = reference;
+        let tracked (_, (ledger, _)) = reference;
         let publication = held.publication.value();
         let tracked model = self.model.borrow();
         assert(held.token.multiset().count(held.token.multiset().choose()) > 0);
@@ -179,13 +221,15 @@ impl ReferenceCount {
             let (atomic, Tracked(point), Tracked(view), Ghost(at)) = PAtomicWeakU64::new_incl(0, Tracked(initial));
             let tracked (Tracked(model), Tracked(state), Tracked(zero), _, _, _, _, _) =
                 RefModel::Instance::start(at, view@, debt_source, None, Map::tracked_empty());
+            let tracked (Tracked(log), Tracked(writes), _) = CountLog::initialize(at, view@);
             proof {
                 initial_ref_region(point, at, view@);
+                assert(point.hist().0 =~= writes.value());
                 let tracked receipt = zero.tracked_unwrap();
                 created = (ZeroReferenceCount { receipt, point }, view);
             }
-            let tracked invariant = Inv::new((MetadataKey { refs: (atomic.loc(), model.id()), writer, registry, index, is_epoch: false, budget }, backing), (point, state), ns);
-            Self { atomic, model: Tracked(model), invariant: Tracked(invariant) }
+            let tracked invariant = Inv::new((MetadataKey { refs: (atomic.loc(), model.id()), writer, registry, index, is_epoch: false, budget }, backing, log.id()), (point, (state, writes)), ns);
+            Self { atomic, model: Tracked(model), log: Tracked(log), invariant: Tracked(invariant) }
         }};
         proof_with! { |= Tracked(created) }
         cell
@@ -227,7 +271,7 @@ impl ReferenceCount {
         verus_exec_expr! {{
             open_atomic_invariant!(backing.inner() => registered => {
                 open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                    let tracked (mut point, mut state) = contents;
+                    let tracked (mut point, (mut state, mut writes)) = contents;
                     let ghost old = point;
                     let ghost before = vs@;
                     let Ghost(event) = self.atomic.store(count, Ordering::Release, Tracked(vs), Tracked(&mut point));
@@ -236,6 +280,7 @@ impl ReferenceCount {
                         self.model.borrow().zero_owner(previous, &state, &zero.receipt);
                         zero.point.get_timestamp_loc(old, before);
                         publish_region(old, point, state.value().region, count, event.timestamp, before, event.message_view);
+                        self.log.borrow().append(event.timestamp, count, event.message_view, &mut writes);
                         lease.fields().forward(before, event.message_view);
                         lease.forward_epoch(before, event.message_view);
                         let tracked mut lease = lease;
@@ -287,7 +332,7 @@ impl ReferenceCount {
                         }
                         assert(budget.describes(root.value(), root.key(), backing.constant().1, (count - 1) as u32, vs@));
                         published = (budget, root, draft);
-                        contents = (point, state);
+                        contents = (point, (state, writes));
                     }
                 });
             });
@@ -298,54 +343,66 @@ impl ReferenceCount {
 
     #[inline]
     #[verus_spec(value =>
-        with Tracked(vs): Tracked<&mut ViewSeen> -> seen: Ghost<(AtomicPointsTo<u64>, LoadData)>
+        with Tracked(vs): Tracked<&mut ViewSeen>
+            -> seen: Tracked<(Ghost<(AtomicPointsTo<u64>, LoadData)>, CountObservation)>
         requires self.wf(), order == Ordering::Relaxed || order == Ordering::Acquire,
         ensures
             final(vs)@.contains(old(vs)@),
-            seen@.0.loc() == self.loc(), seen@.1.order == order,
-            order == Ordering::Relaxed ==> load_relaxed(seen@.0, old(vs)@, final(vs)@, value, seen@.1.timestamp, seen@.1.message_view),
-            order == Ordering::Acquire ==> load_acquire(seen@.0, old(vs)@, final(vs)@, value, seen@.1.timestamp, seen@.1.message_view),
+            seen@.0@.0.loc() == self.loc(), seen@.0@.1.order == order,
+            order == Ordering::Relaxed ==> load_relaxed(seen@.0@.0, old(vs)@, final(vs)@, value, seen@.0@.1.timestamp, seen@.0@.1.message_view),
+            order == Ordering::Acquire ==> load_acquire(seen@.0@.0, old(vs)@, final(vs)@, value, seen@.0@.1.timestamp, seen@.0@.1.message_view),
+            seen@.1.witnessed(self.history_id(), self.loc()),
+            seen@.1.count() == value && seen@.1.point == seen@.0@.0,
+            seen@.1.at() == seen@.0@.1.timestamp && seen@.1.message() == seen@.0@.1.message_view,
+            seen@.1.view == final(vs)@,
         opens_invariants [self.namespace()]
         no_unwind
     )]
     pub(super) fn load(&self, order: Ordering) -> u64 {
-        proof_decl! { let ghost seen; }
+        proof_decl! { let tracked seen; }
         let value = verus_exec_expr! {{
             let value;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked (point, _) = &contents;
+                let tracked (point, (_, writes)) = &contents;
                 let (observed, Ghost(event)) = self.atomic.load(order, Tracked(vs), Tracked(point));
                 value = observed;
-                proof { seen = (*point, event); }
+                proof {
+                    let tracked observation = self.observe_count(writes, *point, event.timestamp, observed, event.message_view, vs@);
+                    seen = (Ghost((*point, event)), observation);
+                }
             });
             value
         }};
-        proof_with! { |= Ghost(seen) }
+        proof_with! { |= Tracked(seen) }
         value
     }
 
     #[inline]
     #[verus_spec(value =>
         with Tracked(vs): Tracked<&mut ViewSeen>
-            -> sampled: Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>
+            -> sampled: Tracked<(Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>, CountObservation)>
         requires self.wf(),
         ensures
             final(vs)@.contains(old(vs)@),
-            sampled@.0.loc() == self.loc(), sampled@.1.loc() == self.loc(),
-            sampled@.2.success_order == Ordering::Relaxed,
-            sampled@.2.failure_order.is_none(), sampled@.2.weak.is_none(),
-            value > 0 ==> sampled@.0.hist().is_max_timestamp(sampled@.2.load_timestamp)
-                && sampled@.1.hist().is_max_timestamp(sampled@.2.load_timestamp + 1),
-            update_success(sampled@.0, sampled@.1, old(vs)@, final(vs)@, value, value, Ordering::Relaxed, sampled@.2),
+            sampled@.0@.0.loc() == self.loc(), sampled@.0@.1.loc() == self.loc(),
+            sampled@.0@.2.success_order == Ordering::Relaxed,
+            sampled@.0@.2.failure_order.is_none(), sampled@.0@.2.weak.is_none(),
+            value > 0 ==> sampled@.0@.0.hist().is_max_timestamp(sampled@.0@.2.load_timestamp)
+                && sampled@.0@.1.hist().is_max_timestamp(sampled@.0@.2.load_timestamp + 1),
+            update_success(sampled@.0@.0, sampled@.0@.1, old(vs)@, final(vs)@, value, value, Ordering::Relaxed, sampled@.0@.2),
+            sampled@.1.witnessed(self.history_id(), self.loc()),
+            sampled@.1.point == sampled@.0@.1 && sampled@.1.view == final(vs)@,
+            sampled@.1.at() == sampled@.0@.2.load_timestamp + 1,
+            sampled@.1.count() == value && sampled@.1.message() == sampled@.0@.2.store_message_view,
         opens_invariants [self.namespace()]
         no_unwind
     )]
     pub(super) fn sample(&self) -> u64 {
-        proof_decl! { let ghost sampled; }
+        proof_decl! { let tracked sampled; }
         let value = verus_exec_expr! {{
             let value;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked (mut point, mut state) = contents;
+                let tracked (mut point, (mut state, mut writes)) = contents;
                 let ghost before = point;
                 let (word, Ghost(event)) = self.atomic.fetch_or(0, Ordering::Relaxed, Tracked(vs), Tracked(&mut point));
                 value = word;
@@ -353,6 +410,7 @@ impl ReferenceCount {
                     assert(word | 0u64 == word) by (bit_vector);
                     let old_region = state.value().region;
                     let region = apply_ref_update(before, point, old_region, word, word, event);
+                    self.log.borrow().append(event.load_timestamp + 1, word, event.store_message_view, &mut writes);
                     assert(region.first == old_region.first);
                     if region.last != old_region.last {
                         assert(event.load_timestamp == old_region.last);
@@ -364,20 +422,22 @@ impl ReferenceCount {
                         }
                     }
                     self.model.borrow().sample(region, &mut state);
-                    sampled = (before, point, event);
-                    contents = (point, state);
+                    let tracked observation = self.observe_count(
+                        &writes, point, event.load_timestamp + 1, word, event.store_message_view, vs@);
+                    sampled = (Ghost((before, point, event)), observation);
+                    contents = (point, (state, writes));
                 }
             });
             value
         }};
-        proof_with! { |= Ghost(sampled) }
+        proof_with! { |= Tracked(sampled) }
         value
     }
 
     #[inline]
     #[verus_spec(result =>
         with Tracked(vs): Tracked<&mut ViewSeen>
-            -> observed: Tracked<(Option<ReferenceUnits>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>)>
+            -> observed: Tracked<(Option<ReferenceUnits>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>, CountObservation)>
         requires self.wf(), 0 < expected < u64::MAX,
         ensures ({
             let (before, after, event) = observed@.1@;
@@ -386,6 +446,10 @@ impl ReferenceCount {
             &&& event.success_order == Ordering::AcqRel && event.failure_order == Some(Ordering::Relaxed)
             &&& event.weak == Some(false)
             &&& observed@.0.is_some() == result.is_ok()
+            &&& observed@.2.witnessed(self.history_id(), self.loc())
+            &&& observed@.2.point == before && observed@.2.view == final(vs)@
+            &&& observed@.2.at() == event.load_timestamp && observed@.2.message() == event.load_message_view
+            &&& observed@.2.count() == (if result.is_ok() { result.unwrap() } else { result.unwrap_err() })
             &&& match result {
                 Ok(word) => {
                     &&& word == expected
@@ -407,11 +471,11 @@ impl ReferenceCount {
     )]
     pub(super) fn try_pin(&self, expected: u64) -> Result<u64, u64> {
         let next = expected + 1;
-        proof_decl! { let tracked held; let ghost evidence; }
+        proof_decl! { let tracked held; let ghost evidence; let tracked observation; }
         let result = verus_exec_expr! {{
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked (mut point, mut state) = contents;
+                let tracked (mut point, (mut state, mut writes)) = contents;
                 let ghost before = point;
                 let (out, Ghost(event)) = self.atomic.compare_exchange(
                     expected, next, Ordering::AcqRel, Ordering::Relaxed, Tracked(vs), Tracked(&mut point),
@@ -421,6 +485,7 @@ impl ReferenceCount {
                     if out.is_ok() {
                         let old_region = state.value().region;
                         let region = apply_ref_update(before, point, old_region, expected, next, event);
+                        self.log.borrow().append(event.load_timestamp + 1, next, event.store_message_view, &mut writes);
                         let old_model = state.value();
                         let tracked (Tracked(unit), Tracked(publication)) = self.model.borrow().take(region, &mut state);
                         preserve_debt_cover(old_model.lease.unwrap().fields().debt, old_model.units, state.value().units,
@@ -441,13 +506,17 @@ impl ReferenceCount {
                     } else {
                         held = None;
                     }
+                    let word = if out.is_ok() { out.unwrap() } else { out.unwrap_err() };
+                    before.get_timestamp_loc(point, vs@);
+                    observation = self.observe_count(
+                        &writes, before, event.load_timestamp, word, event.load_message_view, vs@);
                     evidence = (before, point, event);
-                    contents = (point, state);
+                    contents = (point, (state, writes));
                 }
             });
             result
         }};
-        proof_with! { |= Tracked((held, Ghost(evidence))) }
+        proof_with! { |= Tracked((held, Ghost(evidence), observation)) }
         result
     }
 
@@ -498,7 +567,7 @@ impl ReferenceCount {
             let value;
             open_atomic_invariant!(backing.inner() => registered => {
                 open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                    let tracked (mut point, mut state) = contents;
+                    let tracked (mut point, (mut state, mut writes)) = contents;
                     let ghost before = point;
                     let ghost caller = vs@;
                     let (word, Ghost(event)) = self.atomic.fetch_sub_wrapping(amount, Ordering::AcqRel, Tracked(vs), Tracked(&mut point));
@@ -526,6 +595,7 @@ impl ReferenceCount {
                         let next = wrapping_sub(word, amount);
                         assert(next == word - amount) by (bit_vector) requires word >= amount, next == (word - amount) as u64,;
                         let region = apply_ref_update(before, point, old_region, word, next, event);
+                        self.log.borrow().append(event.load_timestamp + 1, next, event.store_message_view, &mut writes);
                         let old_model = state.value();
                         let debt = old_model.lease.unwrap().fields().debt;
                         let held_units = held.token.multiset();
@@ -561,7 +631,7 @@ impl ReferenceCount {
                             zero = None;
                         }
                         evidence = (before, point, event);
-                        contents = (point, state);
+                        contents = (point, (state, writes));
                     }
                 });
             });

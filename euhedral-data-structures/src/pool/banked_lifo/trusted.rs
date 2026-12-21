@@ -151,6 +151,13 @@ pub(super) mod pending;
 #[path = "verus/refs_history.rs"]
 pub(super) mod refs_history;
 #[cfg(verus_keep_ghost)]
+pub(super) use refs_history::count_log::{Instance as CountLog, writes as CountWrites};
+#[cfg(not(verus_keep_ghost))]
+pub(super) type CountLog = ();
+#[cfg(not(verus_keep_ghost))]
+pub(super) type CountWrites = ();
+
+#[cfg(verus_keep_ghost)]
 #[path = "verus/tags.rs"]
 pub(super) mod tags;
 #[cfg(verus_keep_ghost)]
