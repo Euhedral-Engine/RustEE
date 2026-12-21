@@ -1,6 +1,15 @@
 euhedral-data-structures/src/atomics/verus/padding.rs ExCachePadded objective
 euhedral-data-structures/src/collections/intrusive_list.rs LinkProjection objective
 euhedral-data-structures/src/collections/vec_support.rs WholeVecDrain objective
+euhedral-data-structures/src/pool/size_class_pool/available_slots.rs PushAdmission objective
+euhedral-data-structures/src/pool/size_class_pool/available_slots.rs SlotReturn objective
+euhedral-data-structures/src/pool/size_class_pool/available_slots/credits.rs CreditCall objective
+euhedral-data-structures/src/pool/size_class_pool/available_slots/credits.rs CreditRequest objective
+euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/physical_word.rs CurrentWord objective
+euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/physical_word.rs SlotLease objective
+euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/physical_word.rs SlotPublication objective
+euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/verus/history.rs Seen objective
+euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/verus/model.rs CreditEvent objective
 euhedral-data-structures/src/queues/partitioned/trusted.rs ExConsumer objective
 euhedral-data-structures/src/queues/partitioned/trusted.rs ExProducer objective
 euhedral-data-structures/src/queues/partitioned/trusted.rs ExQueue objective

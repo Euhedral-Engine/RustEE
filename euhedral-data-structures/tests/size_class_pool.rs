@@ -212,7 +212,7 @@ fn drain_class_empty_full_reentrant_and_panic_recycles_all_nodes() {
     // Draining an empty class is a no-op.
     pool.drain_class(0, |_| panic!("empty drain should not invoke closure"));
 
-    // Push 70 items across two chunks: 68 in class 0, 2 in class 1.
+    // Fill both classes before draining one of them.
     for i in 0..68u64 {
         assert_eq!(pool.push(0, i), Ok(()));
     }

@@ -8,10 +8,31 @@
 
 use euhedral_weak_memory::objective_tokens;
 use verus_state_machines_macros::tokenized_state_machine;
+use vstd::multiset::Multiset;
 use vstd::prelude::*;
+use vstd::resource::Loc;
 use vstd::set_lib::range_set_properties;
 
 verus! {
+
+pub ghost struct CreditEvent {
+    pub before: nat,
+    pub returned_slot: Option<nat>,
+}
+
+impl CreditEvent {
+    pub open spec fn admission(before: nat) -> Self {
+        Self { before, returned_slot: None }
+    }
+
+    pub open spec fn full(self) -> bool {
+        self.before == 0 && self.returned_slot.is_none()
+    }
+
+    pub open spec fn granted(self) -> bool {
+        self.before != 0 && self.returned_slot.is_none()
+    }
+}
 
 pub open spec fn word_of(idx: nat) -> nat {
     idx / 64
@@ -136,13 +157,16 @@ tokenized_state_machine! {
             #[sharding(map)]
             pub words: Map<nat, u64>,
 
-            #[sharding(count)]
-            pub pending_credit: nat,
+            #[sharding(multiset)]
+            pub pending_credit: Multiset<nat>,
+
+            #[sharding(persistent_set)]
+            pub events: Set<(Loc, nat, CreditEvent)>,
         }
 
         #[invariant]
         pub fn partition(&self) -> bool {
-            self.available + self.reserved + self.pending_credit + self.owned.len()
+            self.available + self.reserved + self.pending_credit.len() + self.owned.len()
                 == self.capacity
         }
 
@@ -179,15 +203,24 @@ tokenized_state_machine! {
                 init reserved = 0;
                 init owned = Set::empty();
                 init words = words;
-                init pending_credit = 0;
+                init pending_credit = Multiset::empty();
+                init events = Set::empty();
             }
         }
 
         transition! {
-            reserve() {
+            reserve(call: Loc, timestamp: nat) {
                 require pre.available > 0;
                 update available = (pre.available - 1) as nat;
                 add reserved += (1);
+                add events (union)= set { (call, timestamp, CreditEvent::admission(pre.available)) };
+            }
+        }
+
+        transition! {
+            refuse(call: Loc, timestamp: nat) {
+                require pre.available == 0;
+                add events (union)= set { (call, timestamp, CreditEvent::admission(0)) };
             }
         }
 
@@ -207,14 +240,15 @@ tokenized_state_machine! {
                 remove owned -= set {idx};
                 remove words -= [word_of(idx) => old];
                 add words += [word_of(idx) => old | (1u64 << bit_of(idx))];
-                add pending_credit += (1);
+                add pending_credit += (Multiset::singleton(idx));
             }
         }
 
         transition! {
-            credit_return() {
-                remove pending_credit -= (1);
+            credit_return(idx: nat, call: Loc, timestamp: nat) {
+                remove pending_credit -= (Multiset::singleton(idx));
                 update available = pre.available + 1;
+                add events (union)= set { (call, timestamp, CreditEvent { before: pre.available, returned_slot: Some(idx) }) };
             }
         }
 
@@ -234,8 +268,8 @@ tokenized_state_machine! {
         }
 
         property! {
-            credit_has_room() {
-                have pending_credit >= (1);
+            credit_has_room(idx: nat) {
+                have pending_credit >= (Multiset::singleton(idx));
                 assert(pre.available < pre.capacity);
             }
         }
@@ -243,10 +277,14 @@ tokenized_state_machine! {
         #[inductive(new)]
         fn new_inductive(post: Self, capacity: nat, words: Map<nat, u64>) {
             assert(Set::<nat>::empty().len() == 0);
+            assert(Multiset::<nat>::empty().len() == 0);
         }
 
         #[inductive(reserve)]
-        fn reserve_inductive(pre: Self, post: Self) {}
+        fn reserve_inductive(pre: Self, post: Self, call: Loc, timestamp: nat) {}
+
+        #[inductive(refuse)]
+        fn refuse_inductive(pre: Self, post: Self, call: Loc, timestamp: nat) {}
 
         #[inductive(claim)]
         fn claim_inductive(pre: Self, post: Self, idx: nat, old: u64) {
@@ -275,6 +313,7 @@ tokenized_state_machine! {
 
         #[inductive(publish_return)]
         fn publish_return_inductive(pre: Self, post: Self, idx: nat, old: u64) {
+            assert(post.pending_credit.len() == pre.pending_credit.len() + 1);
             let word = word_of(idx);
             let new = old | (1u64 << bit_of(idx));
             assert(post.words =~= pre.words.insert(word, new));
@@ -301,7 +340,9 @@ tokenized_state_machine! {
         }
 
         #[inductive(credit_return)]
-        fn credit_return_inductive(pre: Self, post: Self) {}
+        fn credit_return_inductive(pre: Self, post: Self, idx: nat, call: Loc, timestamp: nat) {
+            assert(post.pending_credit.len() + 1 == pre.pending_credit.len());
+        }
     }
 }
 
@@ -310,5 +351,36 @@ objective_tokens!(Availability {
     reserved,
     owned,
     words,
-    pending_credit
+    pending_credit,
+    events
 });
+
+verus! {
+
+pub type AvailabilityState = Availability::State;
+
+pub proof fn reserved_has_free_bit(state: AvailabilityState)
+    requires
+        state.partition(),
+        state.valid_slots(),
+        state.bits_are_ownership(),
+        state.reserved > 0,
+    ensures exists|idx: nat| idx < state.capacity
+        && is_free(#[trigger] state.words[word_of(idx)], bit_of(idx)),
+{
+    let range = Set::<nat>::range(0, state.capacity);
+    range_set_properties(0nat, state.capacity);
+    if !(exists|idx: nat| idx < state.capacity
+        && is_free(#[trigger] state.words[word_of(idx)], bit_of(idx))) {
+        assert forall|idx: nat| #[trigger] range.contains(idx) <==> state.owned.contains(idx) by {
+            if idx < state.capacity {
+                assert(!is_free(state.words[word_of(idx)], bit_of(idx)));
+                assert(state.owned.contains(idx));
+            }
+        }
+        assert(state.owned =~= range);
+        assert(state.owned.len() == state.capacity);
+    }
+}
+
+} // verus!

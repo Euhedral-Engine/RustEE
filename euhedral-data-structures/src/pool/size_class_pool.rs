@@ -118,12 +118,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
     /// [`max_entries`](Self::max_entries). Capacity includes slots reserved by in-flight pushes.
     #[inline]
     pub fn push(&self, class: usize, value: u64) -> Result<(), u64> {
-        if class >= CLASSES {
-            return Err(value);
-        }
-        let Some(idx) = self.available.acquire() else {
-            return Err(value);
-        };
+        let idx = self.available.acquire_for_class::<CLASSES>(class, value)?;
         self.publish(class, idx, value);
         Ok(())
     }

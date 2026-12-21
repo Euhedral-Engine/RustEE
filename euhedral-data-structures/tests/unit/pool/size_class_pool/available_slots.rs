@@ -1,30 +1,75 @@
-use super::AvailableSlots;
+use super::{AvailableSlots, Ghost, Tracked};
+
+fn acquire(slots: &AvailableSlots) -> Option<u32> {
+    slots
+        .acquire_with_tokens(
+            Tracked::assume_new(),
+            Ghost::assume_new(),
+            Tracked::assume_new(),
+        )
+        .0
+}
+
+fn reserve(slots: &AvailableSlots) -> u32 {
+    slots
+        .credits
+        .reserve_with_progress(Tracked::assume_new(), Tracked::assume_new())
+        .0
+}
+
+fn claim_reserved(slots: &AvailableSlots, reservation: u32) -> u32 {
+    slots
+        .scan_reserved(
+            reservation,
+            Tracked::assume_new(),
+            Tracked::assume_new(),
+            Ghost::assume_new(),
+        )
+        .0
+}
 
 #[test]
 fn a_slot_reservation_reduces_capacity_until_its_slot_is_returned() {
     let slots = AvailableSlots::new(2);
 
-    let reservation = slots.credits.reserve();
+    let reservation = reserve(&slots);
     assert_ne!(reservation, 0);
-    let other = slots
-        .acquire()
-        .expect("a paused reservation must leave the other slot available");
-    assert_eq!(slots.acquire(), None);
+    let other = acquire(&slots).expect("a paused reservation must leave the other slot available");
+    assert_eq!(acquire(&slots), None);
 
     slots.release(other);
-    let next = slots
-        .acquire()
+    let next = acquire(&slots)
         .expect("a completed release restores capacity during the paused reservation");
-    let reserved = slots.claim_reserved(reservation);
+    let reserved = claim_reserved(&slots, reservation);
     assert_ne!(next, reserved);
-    assert_eq!(slots.acquire(), None);
+    assert_eq!(acquire(&slots), None);
 
     slots.release(next);
     slots.release(reserved);
-    let first = slots.acquire().unwrap();
-    let second = slots.acquire().unwrap();
+    let first = acquire(&slots).unwrap();
+    let second = acquire(&slots).unwrap();
     assert_ne!(first, second);
-    assert_eq!(slots.acquire(), None);
+    assert_eq!(acquire(&slots), None);
+}
+
+#[test]
+fn a_reservation_can_claim_a_returned_slot_before_its_credit_is_restored() {
+    let slots = AvailableSlots::new(2);
+    let returned = acquire(&slots).unwrap();
+    let reservation = reserve(&slots);
+    assert_ne!(reservation, 0);
+
+    slots.words[0].publish_return(returned, Tracked::assume_new(), Tracked::assume_new());
+    assert_eq!(acquire(&slots), None);
+    assert_eq!(claim_reserved(&slots, reservation), returned);
+
+    slots.credits.return_credit();
+    let other = acquire(&slots).unwrap();
+    assert_ne!(other, returned);
+    assert_eq!(acquire(&slots), None);
+
+    slots.release(returned);
+    slots.release(other);
 }
 
 #[test]
@@ -34,14 +79,14 @@ fn a_partial_bitmap_word_hands_out_only_configured_slots() {
     let mut claimed = [false; CAPACITY as usize];
 
     for _ in 0..CAPACITY {
-        let index = slots.acquire().unwrap() as usize;
+        let index = acquire(&slots).unwrap() as usize;
         assert!(index < claimed.len());
         assert!(!claimed[index]);
         claimed[index] = true;
     }
-    assert_eq!(slots.acquire(), None);
+    assert_eq!(acquire(&slots), None);
 
     slots.release(CAPACITY - 1);
-    assert_eq!(slots.acquire(), Some(CAPACITY - 1));
-    assert_eq!(slots.acquire(), None);
+    assert_eq!(acquire(&slots), Some(CAPACITY - 1));
+    assert_eq!(acquire(&slots), None);
 }

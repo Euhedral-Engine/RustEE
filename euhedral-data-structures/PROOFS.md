@@ -18,38 +18,7 @@ cargo test -p euhedral-hashing --test verus_trust
 
 ## Size-class pool admission
 
-The pool charges one capacity credit before a push selects a physical slot. A
-reserved slot can remain unpublished while other operations proceed. Pop and
-drain publish a returned slot before crediting it back. The
-[accounting model](src/pool/size_class_pool/available_slots/credits/model.rs) establishes
-that available credits, unclaimed reservations, pending credits, and held slots
-sum to capacity. Its ownership tokens rule out duplicate claims and returns in
-the model.
-
-Verus checks the release-build [credit operations](src/pool/size_class_pool/available_slots/credits.rs)
-against that model and the weak-memory atomic history. A successful strong CAS
-uses the current credit count. A zero-to-zero CAS confirms a full result, and
-returning a credit requires a pending-credit token. The retry proof checks the
-state of every CAS attempt. Progress follows from the observed count change on
-a failed strong CAS. The
-[bitmap bit operations](src/pool/size_class_pool/available_slots/bits.rs) prove
-that a tail word starts with exactly its configured slots and that taking its
-lowest set bit preserves the other bits.
-
-Verus checks [bitmap initialization, scans, CAS and return](src/pool/size_class_pool/available_slots.rs)
-against the same model. The bitmap pairs each word with its ownership token.
-A successful word CAS consumes one reservation and yields
-one exclusive token for the selected slot. A release consumes that slot token
-and yields the pending-credit token consumed by the credit count.
-
-The [word proof](src/pool/size_class_pool/available_slots/credits/physical_word.rs)
-shows that the bit CAS acquires the slot's release publication through the RMW
-history. An initial read-only sweep can miss a free word. A fallback RMW sweep
-samples current words and cannot miss a stable free bit. A failed strong CAS
-observes competing activity. The proof checks ownership and outcomes through
-these retry loops. The class-head push, pop and drain must separately establish
-when their operations hold the exclusive slot tokens, including rollover and
-callback unwinding.
+[Size-class pool admission and slot ownership](proofs/pool/size-class-pool.md)
 
 ## ClosableCount
 

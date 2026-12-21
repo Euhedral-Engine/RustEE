@@ -19,6 +19,16 @@ honest mistakes and proof shortcuts; hiding something on purpose is review's to 
 | plain | No `verus!`, no `verifier::` attribute, no `verus_keep_ghost`, no Verus crate (`vstd` and the like). |
 | any | The label is the exact first line; a misspelled label, or the marker on another line, is refused (rule "label"). |
 
+The source check allows `exec_allows_no_decreases_clause` for three size-class
+pool methods at their exact paths and implementation declarations.
+`Credits::reserve_with_progress` retries the credit CAS in
+`pool/size_class_pool/available_slots/credits.rs`. `AvailableSlots::claim_from_word`
+retries the word CAS and `AvailableSlots::scan_after_miss` repeats the fallback
+sweep in `pool/size_class_pool/available_slots.rs`. Verus checks the executable
+bodies and partial-correctness contracts. The
+[allocator proof](../../euhedral-data-structures/proofs/pool/size-class-pool.md)
+states the remaining manual progress argument.
+
 A crate with labelled files depends (in `[dependencies]`) only on path crates with labelled files or on Verus's own
 crates, each non-path one at an exact `=` version (rules "crate dependency", "loose version"); the workspace root has no
 `[patch]` or `[replace]` for any of them (rule "patch").

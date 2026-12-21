@@ -2,11 +2,20 @@
 //! Exact admission and lock-free checkout of reusable slots.
 
 use bits::low_bits;
-use credits::Credits;
-use credits::physical_word::PhysicalWord;
-use credits::{SlotState, SlotView};
 #[cfg(verus_keep_ghost)]
-use credits::{initial_bitmap, initial_bitmap_valid, word_of, word_value};
+pub(super) use credits::CreditRequest;
+use credits::Credits;
+#[cfg(verus_keep_ghost)]
+use credits::physical_word::CurrentWord;
+use credits::physical_word::PhysicalWord;
+pub(super) use credits::physical_word::{SlotLease, SlotPublication};
+#[cfg(verus_keep_ghost)]
+use credits::{
+    AvailabilityState, initial_bitmap, initial_bitmap_valid, is_free, reserved_has_free_bit,
+    word_of, word_value,
+};
+pub(super) use credits::{CreditCall, CreditReceipt};
+use credits::{Seen, SlotState, SlotView};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::group_view_history;
 #[cfg(verus_keep_ghost)]
@@ -26,6 +35,19 @@ broadcast use group_view_history;
 pub(super) struct AvailableSlots {
     credits: Credits,
     words: Vec<PhysicalWord>,
+}
+
+#[allow(dead_code, reason = "the return receipt is used only in proofs")]
+pub tracked struct SlotReturn {
+    pub tracked receipt: CreditReceipt,
+    pub ghost publication: SlotPublication,
+}
+
+#[allow(dead_code, reason = "admission evidence is used only in proofs")]
+pub tracked enum PushAdmission {
+    Invalid(CreditCall),
+    Full(CreditReceipt),
+    Granted(SlotLease, CreditReceipt),
 }
 
 impl AvailableSlots {
@@ -62,6 +84,70 @@ spec fn word_layout(word: PhysicalWord, credits: Credits, index: int, ns: int) -
 
 #[verus_verify]
 impl AvailableSlots {
+    #[verus_spec(result =>
+        with Tracked(vs): Tracked<&mut SlotView>, Ghost(bitmap_ns): Ghost<int>,
+            Tracked(call): Tracked<CreditCall> -> witness: Tracked<PushAdmission>
+        requires
+            self.wf(bitmap_ns),
+            call.pool() == self.identity(),
+            call.request() == CreditRequest::Reserve,
+        ensures
+            final(vs)@.contains(old(vs)@),
+            result is Err ==> result->Err_0 == value,
+            match witness@ {
+                PushAdmission::Invalid(right) => {
+                    &&& class >= CLASSES
+                    &&& result is Err
+                    &&& right == call
+                    &&& final(vs)@ == old(vs)@
+                },
+                PushAdmission::Full(receipt) => {
+                    &&& class < CLASSES
+                    &&& result is Err
+                    &&& receipt.instance_id() == self.identity()
+                    &&& receipt.element().0 == call.id()
+                    &&& receipt.element().2.full()
+                },
+                PushAdmission::Granted(slot, receipt) => {
+                    &&& class < CLASSES
+                    &&& result is Ok
+                    &&& result->Ok_0 < self.slots()
+                    &&& slot.element() == result->Ok_0
+                    &&& slot.instance_id() == self.identity()
+                    &&& final(vs)@.contains(slot.released_view())
+                    &&& receipt.instance_id() == self.identity()
+                    &&& receipt.element().0 == call.id()
+                    &&& receipt.element().2.granted()
+                },
+            }
+    )]
+    #[inline]
+    pub(super) fn acquire_for_class<const CLASSES: usize>(
+        &self,
+        class: usize,
+        value: u64,
+    ) -> Result<u32, u64> {
+        proof_decl! { let tracked witness; }
+        let result = if class >= CLASSES {
+            proof! { witness = PushAdmission::Invalid(call); }
+            Err(value)
+        } else {
+            let (acquired, _admission) = verus_exec_expr! {
+                self.acquire_with_tokens(Tracked(vs), Ghost(bitmap_ns), Tracked(call))
+            };
+            proof_decl! { let tracked (slot, receipt) = _admission.get(); }
+            if let Some(idx) = acquired {
+                proof! { witness = PushAdmission::Granted(slot.tracked_unwrap(), receipt); }
+                Ok(idx)
+            } else {
+                proof! { witness = PushAdmission::Full(receipt); }
+                Err(value)
+            }
+        };
+        proof_with! { |= Tracked(witness) }
+        result
+    }
+
     #[verus_spec(result =>
         with Ghost(credit_ns): Ghost<int>, Ghost(bitmap_ns): Ghost<int>
         requires capacity != 0,
@@ -135,14 +221,29 @@ impl AvailableSlots {
 
     #[verus_spec(
         with Tracked(vs): Tracked<&mut SlotView>, Ghost(bitmap_ns): Ghost<int>,
-            Tracked(slot): Tracked<SlotState::owned>
+            Tracked(slot): Tracked<SlotLease>, Tracked(call): Tracked<CreditCall>
+            -> returned: Tracked<SlotReturn>
         requires
             self.wf(bitmap_ns),
             idx < self.slots(),
             slot.instance_id() == self.identity(),
             slot.element() == idx as nat,
-        ensures final(vs)@.contains(old(vs)@),
+            vs@.contains(slot.released_view()),
+            call.pool() == self.identity(),
+            call.request() == CreditRequest::Return(idx as nat),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            returned@.receipt.instance_id() == self.identity(),
+            returned@.receipt.element().0 == call.id(),
+            returned@.receipt.element().2.returned_slot == Some(idx as nat),
+            returned@.publication.instance == self.identity(),
+            returned@.publication.index == idx,
+            returned@.publication.view.contains(old(vs)@),
         no_unwind
+    )]
+    #[cfg_attr(
+        not(doc),
+        allow(clippy::unused_unit, reason = "the proof returns a receipt")
     )]
     #[inline]
     pub(super) fn release(&self, idx: u32) {
@@ -154,63 +255,62 @@ impl AvailableSlots {
             assert(word_layout(self.words@[index as int], self.credits, index as int, bitmap_ns));
         }
         let word = &self.words[index];
-        proof_decl! { let tracked credit: SlotState::pending_credit; }
-        proof_with! { Tracked(vs), Tracked(slot) => Tracked(credit) }
-        word.publish_return(idx);
-        proof_with! { Tracked(vs), Tracked(credit) }
+        let (_credit, _publication) = verus_exec_expr! {
+            word.publish_return(idx, Tracked(vs), Tracked(slot))
+        };
+        proof_decl! { let tracked credit = _credit.get(); }
+        proof_decl! { let tracked receipt: CreditReceipt; }
+        proof_with! { Tracked(vs), Tracked(credit), Ghost(idx as nat), Tracked(call) => Tracked(receipt) }
         self.credits.return_credit();
-    }
-}
-
-#[verus_verify]
-impl AvailableSlots {
-    #[verus_spec(result =>
-        with Tracked(vs): Tracked<&mut SlotView>, Ghost(bitmap_ns): Ghost<int>
-            -> owned: Tracked<Option<SlotState::owned>>
-        requires self.wf(bitmap_ns),
-        ensures
-            final(vs)@.contains(old(vs)@),
-            result is Some <==> owned@ is Some,
-            result is Some ==> owned@->0.instance_id() == self.identity()
-                && owned@->0.element() == result->0
-                && result->0 < self.slots(),
-    )]
-    #[inline]
-    pub(super) fn acquire(&self) -> Option<u32> {
-        let (result, _owned) = verus_exec_expr! {
-            self.acquire_with_tokens(Tracked(vs), Ghost(bitmap_ns))
-        };
-        proof_with! { |= _owned }
-        result
-    }
-
-    #[verus_spec(idx =>
-        with Tracked(vs): Tracked<&mut SlotView>, Ghost(bitmap_ns): Ghost<int>,
-            Tracked(reserved): Tracked<SlotState::reserved> -> owned: Tracked<SlotState::owned>
-        requires
-            self.wf(bitmap_ns),
-            0 < available <= self.slots(),
-            reserved.count() == 1,
-            reserved.instance_id() == self.identity(),
-        ensures
-            final(vs)@.contains(old(vs)@),
-            owned@.instance_id() == self.identity(),
-            owned@.element() == idx,
-            idx < self.slots(),
-    )]
-    #[allow(dead_code, reason = "the allocator test finishes a staged reservation")]
-    fn claim_reserved(&self, available: u32) -> u32 {
-        let (idx, _owned) = verus_exec_expr! {
-            self.scan_reserved(available, Tracked(vs), Tracked(reserved), Ghost(bitmap_ns))
-        };
-        proof_with! { |= _owned }
-        idx
+        proof_decl! {
+            let tracked witness = SlotReturn { receipt, publication: _publication@ };
+        }
+        proof_with! { |= Tracked(witness) }
+        ()
     }
 }
 
 verus! {
 
-type ClaimToken = Result<SlotState::owned, SlotState::reserved>;
+type ClaimToken = Result<SlotLease, SlotState::reserved>;
+
+spec fn inspected(miss: (CurrentWord, nat), index: int) -> bool {
+    &&& miss.0.index == index
+    &&& miss.0.point.hist().is_max_timestamp(miss.0.time)
+    &&& miss.0.point.hist().value(miss.0.time) == miss.0.bits
+    &&& miss.1 >= miss.0.time
+    &&& miss.0.bits != 0 ==> miss.1 > miss.0.time
+}
+
+spec fn sweep_matches(state: AvailabilityState, misses: Seq<(CurrentWord, nat)>) -> bool {
+    &&& misses.len() == (state.capacity + 63) / 64
+    &&& forall|i: int| 0 <= i < misses.len()
+        ==> (#[trigger] misses[i]).0.bits == state.words[i as nat]
+}
+
+proof fn stable_sweep_has_a_free_word(state: AvailabilityState, misses: Seq<(CurrentWord, nat)>)
+    requires
+        sweep_matches(state, misses),
+        state.partition(),
+        state.valid_slots(),
+        state.bits_are_ownership(),
+        state.reserved != 0,
+        forall|i: int| 0 <= i < misses.len() ==> inspected(#[trigger] misses[i], i),
+    ensures exists|i: int| 0 <= i < misses.len() && (#[trigger] misses[i]).1 > misses[i].0.time,
+{
+    reserved_has_free_bit(state);
+    let slot = choose|idx: nat| idx < state.capacity
+        && is_free(#[trigger] state.words[word_of(idx)], (idx % 64) as u64);
+    let word = word_of(slot) as int;
+    assert(0 <= word < misses.len());
+    let bits = misses[word].0.bits;
+    assert(bits == state.words[word_of(slot)]);
+    let bit = (slot % 64) as u64;
+    assert((bits >> bit) & 1 == 1);
+    assert(bits != 0) by (bit_vector)
+        requires (bits >> bit) & 1 == 1;
+    assert(inspected(misses[word], word));
+}
 
 impl AvailableSlots {
     #[inline]
@@ -218,27 +318,37 @@ impl AvailableSlots {
         &self,
         Tracked(vs): Tracked<&mut SlotView>,
         Ghost(ns): Ghost<int>,
-    ) -> (out: (Option<u32>, Tracked<Option<SlotState::owned>>))
-        requires self.wf(ns),
+        Tracked(call): Tracked<CreditCall>,
+    ) -> (out: (Option<u32>, Tracked<(Option<SlotLease>, CreditReceipt)>))
+        requires
+            self.wf(ns),
+            call.pool() == self.identity(),
+            call.request() == CreditRequest::Reserve,
         ensures
             final(vs)@.contains(old(vs)@),
-            out.0 is Some <==> out.1@ is Some,
-            out.0 is Some ==> out.1@->0.instance_id() == self.identity()
-                && out.1@->0.element() == out.0->0
+            out.0 is Some <==> out.1@.0 is Some,
+            out.0 is Some ==> out.1@.0->0.instance_id() == self.identity()
+                && out.1@.0->0.element() == out.0->0
+                && final(vs)@.contains(out.1@.0->0.released_view())
                 && out.0->0 < self.slots(),
+            out.1@.1.instance_id() == self.identity(),
+            out.1@.1.element().0 == call.id(),
+            out.0 is None <==> out.1@.1.element().2.full(),
+            out.0 is Some ==> out.1@.1.element().2.granted(),
     {
-        let (available, Tracked(reservation)) = self.credits.reserve_with_progress(Tracked(vs));
+        let (available, Tracked(reservation), Tracked(receipt)) =
+            self.credits.reserve_with_progress(Tracked(vs), Tracked(call));
         if available == 0 {
-            return (None, Tracked(None));
+            return (None, Tracked((None, receipt)));
         }
         let tracked reserved = reservation.tracked_unwrap();
         let (first, Tracked(token)) = self.attempt_word(0, Tracked(vs), Tracked(reserved), Ghost(ns));
         if let Some(idx) = first {
-            return (Some(idx), Tracked(Some(token.tracked_unwrap())));
+            return (Some(idx), Tracked((Some(token.tracked_unwrap()), receipt)));
         }
         let (idx, Tracked(owned)) =
             self.scan_reserved(available, Tracked(vs), Tracked(token.tracked_unwrap_err()), Ghost(ns));
-        (Some(idx), Tracked(Some(owned)))
+        (Some(idx), Tracked((Some(owned), receipt)))
     }
 
     #[inline]
@@ -259,29 +369,33 @@ impl AvailableSlots {
             out.0 is Some ==> out.1@ is Ok
                 && out.1@->Ok_0.instance_id() == self.identity()
                 && out.1@->Ok_0.element() == out.0->0
+                && final(vs)@.contains(out.1@->Ok_0.released_view())
                 && out.0->0 < self.slots(),
             out.0 is None ==> out.1@ == Err(reserved),
     {
         let word = &self.words[index];
-        let bits = word.read_with_view(Tracked(vs));
-        self.claim_from_word(word, index, bits, Tracked(vs), Tracked(reserved), Ghost(ns))
+        let (bits, Tracked(seen)) = word.read_with_view(Tracked(vs));
+        let (claim, token, _) = self.claim_from_word(
+            index, bits, Tracked(vs), Tracked(reserved), Tracked(seen), Ghost(ns),
+        );
+        (claim, token)
     }
 
     #[inline]
     #[verifier::exec_allows_no_decreases_clause]
     fn claim_from_word(
         &self,
-        word: &PhysicalWord,
         index: usize,
-        mut bits: u64,
+        bits: u64,
         Tracked(vs): Tracked<&mut SlotView>,
         Tracked(reserved): Tracked<SlotState::reserved>,
+        Tracked(initial): Tracked<Seen<u64>>,
         Ghost(ns): Ghost<int>,
-    ) -> (out: (Option<u32>, Tracked<ClaimToken>))
+    ) -> (out: (Option<u32>, Tracked<ClaimToken>, Ghost<nat>))
         requires
             self.wf(ns),
             index < self.words@.len(),
-            *word == self.words@[index as int],
+            self.words@[index as int].knows(initial, bits, vs@),
             reserved.count() == 1,
             reserved.instance_id() == self.identity(),
         ensures
@@ -289,11 +403,16 @@ impl AvailableSlots {
             out.0 is Some ==> out.1@ is Ok
                 && out.1@->Ok_0.instance_id() == self.identity()
                 && out.1@->Ok_0.element() == out.0->0
+                && final(vs)@.contains(out.1@->Ok_0.released_view())
                 && out.0->0 < self.slots(),
-            out.0 is None ==> out.1@ == Err(reserved),
+            out.0 is None ==> out.1@ == Err(reserved)
+                && out.2@ >= initial.time() && (bits != 0 ==> out.2@ > initial.time()),
     {
+        let word = &self.words[index];
         let ghost initial_view = vs@;
         let tracked mut held = reserved;
+        let tracked mut seen = initial;
+        let mut current = bits;
         loop
             invariant
                 self.wf(ns),
@@ -304,12 +423,16 @@ impl AvailableSlots {
                 held == reserved,
                 initial_view == old(vs)@,
                 vs@.contains(initial_view),
+                word.knows(seen, current, vs@),
+                seen.time() >= initial.time(),
+                bits != 0 && current == 0 ==> seen.time() > initial.time(),
         {
-            if bits == 0 {
-                return (None, Tracked(Err(held)));
+            if current == 0 {
+                return (None, Tracked(Err(held)), Ghost(seen.time()));
             }
             let ghost prior_view = vs@;
-            let (claim, Tracked(token)) = word.try_claim_with_tokens(bits, Tracked(vs), Tracked(held));
+            let (claim, Tracked(token), Tracked(failure)) =
+                word.try_claim_with_tokens(current, Tracked(vs), Tracked(held), Tracked(seen));
             proof { ThreadView::contains_trans(vs@, prior_view, initial_view); }
             match claim {
                 Ok(bit) => {
@@ -318,11 +441,14 @@ impl AvailableSlots {
                     assert(index * 64 + bit <= u32::MAX);
                     assert(index <= u32::MAX);
                     let idx = index as u32 * 64 + bit;
-                    return (Some(idx), Tracked(token));
+                    return (Some(idx), Tracked(token), Ghost(seen.time()));
                 }
                 Err(actual) => {
-                    bits = actual;
-                    proof { held = token.tracked_unwrap_err(); }
+                    current = actual;
+                    proof {
+                        held = token.tracked_unwrap_err();
+                        seen = failure.tracked_unwrap();
+                    }
                 }
             }
         }
@@ -335,7 +461,7 @@ impl AvailableSlots {
         Tracked(vs): Tracked<&mut SlotView>,
         Tracked(reserved): Tracked<SlotState::reserved>,
         Ghost(ns): Ghost<int>,
-    ) -> (out: (u32, Tracked<SlotState::owned>))
+    ) -> (out: (u32, Tracked<SlotLease>))
         requires
             self.wf(ns),
             0 < available <= self.slots(),
@@ -345,6 +471,7 @@ impl AvailableSlots {
             final(vs)@.contains(old(vs)@),
             out.1@.instance_id() == self.identity(),
             out.1@.element() == out.0,
+            final(vs)@.contains(out.1@.released_view()),
             out.0 < self.slots(),
     {
         let words_for_credits = ((available - 1) / 64 + 1) as usize;
@@ -381,6 +508,7 @@ impl AvailableSlots {
             out.0 is Some ==> out.1@ is Ok
                 && out.1@->Ok_0.instance_id() == self.identity()
                 && out.1@->Ok_0.element() == out.0->0
+                && final(vs)@.contains(out.1@->Ok_0.released_view())
                 && out.0->0 < self.slots(),
             out.0 is None ==> out.1@ == Err(reserved),
     {
@@ -418,7 +546,7 @@ impl AvailableSlots {
         Tracked(vs): Tracked<&mut SlotView>,
         Tracked(reserved): Tracked<SlotState::reserved>,
         Ghost(ns): Ghost<int>,
-    ) -> (out: (u32, Tracked<SlotState::owned>))
+    ) -> (out: (u32, Tracked<SlotLease>))
         requires
             self.wf(ns),
             reserved.count() == 1,
@@ -427,6 +555,7 @@ impl AvailableSlots {
             final(vs)@.contains(old(vs)@),
             out.1@.instance_id() == self.identity(),
             out.1@.element() == out.0,
+            final(vs)@.contains(out.1@.released_view()),
             out.0 < self.slots(),
     {
         let ghost initial_view = vs@;
@@ -442,10 +571,14 @@ impl AvailableSlots {
                 vs@.contains(initial_view),
         {
             let mut index = 0usize;
+            let ghost mut misses: Seq<(CurrentWord, nat)> = Seq::empty();
             while index < self.words.len()
                 invariant
                     self.wf(ns),
                     index <= self.words@.len(),
+                    misses.len() == index,
+                    forall|i: int| 0 <= i < misses.len() ==>
+                        inspected(#[trigger] misses[i], i),
                     held == reserved,
                     held.count() == 1,
                     held.instance_id() == self.identity(),
@@ -455,18 +588,34 @@ impl AvailableSlots {
             {
                 let ghost prior_view = vs@;
                 let word = &self.words[index];
-                let bits = word.sample_with_tokens(Tracked(vs));
+                let (bits, Tracked(seen), Ghost(sample)) = word.sample_with_tokens(Tracked(vs));
                 proof { ThreadView::contains_trans(vs@, prior_view, initial_view); }
                 let ghost prior_view = vs@;
-                let (claim, Tracked(token)) =
-                    self.claim_from_word(word, index, bits, Tracked(vs), Tracked(held), Ghost(ns));
+                let (claim, Tracked(token), Ghost(zero_at)) = self.claim_from_word(
+                    index, bits, Tracked(vs), Tracked(held), Tracked(seen), Ghost(ns),
+                );
                 proof { ThreadView::contains_trans(vs@, prior_view, initial_view); }
                 if let Some(idx) = claim {
                     assert(vs@.contains(old(vs)@));
                     return (idx, Tracked(token.tracked_unwrap()));
                 }
-                proof { held = token.tracked_unwrap_err(); }
+                proof {
+                    held = token.tracked_unwrap_err();
+                    misses = misses.push((sample, zero_at));
+                    assert(inspected(misses[index as int], index as int));
+                }
                 index += 1;
+            }
+            proof {
+                assert(misses.len() == self.words@.len());
+                assert forall|state: AvailabilityState|
+                    #[trigger] sweep_matches(state, misses) && state.capacity == self.slots()
+                        && state.partition() && state.valid_slots() && state.bits_are_ownership()
+                        && state.reserved != 0
+                    implies exists|i: int| 0 <= i < misses.len()
+                        && (#[trigger] misses[i]).1 > misses[i].0.time by {
+                    stable_sweep_has_a_free_word(state, misses);
+                }
             }
         }
     }

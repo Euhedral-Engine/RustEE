@@ -65,6 +65,7 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::resource::Loc",
     "vstd::resource::frac::FracGhost",
     "vstd::resource::ghost_var::GhostVar",
+    "vstd::resource::ghost_var::GhostVarAuth",
     "vstd::seq_lib::lemma_seq_contains_after_push",
     "vstd::seq_lib::lemma_seq_take_contains",
     "vstd::seq_lib::lemma_seq_take_index",

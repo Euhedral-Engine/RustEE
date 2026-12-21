@@ -2,9 +2,26 @@
 //! Standard arithmetic proof imports and the erased accounting tokens.
 
 #[cfg(verus_keep_ghost)]
-pub(in crate::pool::size_class_pool::available_slots) use super::model::Availability;
+#[path = "verus/history.rs"]
+pub(super) mod history;
+#[cfg(verus_keep_ghost)]
+#[path = "verus/model.rs"]
+pub(super) mod model;
+#[cfg(verus_keep_ghost)]
+#[path = "verus/reads.rs"]
+pub(super) mod reads;
+
+#[cfg(verus_keep_ghost)]
+pub(in crate::pool::size_class_pool::available_slots) use history::{ReadLog, Seen};
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::pool::size_class_pool::available_slots) type ReadLog = ();
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::pool::size_class_pool::available_slots) type Seen<T> = core::marker::PhantomData<T>;
+
 #[cfg(verus_keep_ghost)]
 pub(in crate::pool::size_class_pool::available_slots) use euhedral_weak_memory::thread_view::ViewSeen;
+#[cfg(verus_keep_ghost)]
+pub(in crate::pool::size_class_pool::available_slots) use model::Availability;
 #[cfg(not(verus_keep_ghost))]
 pub(in crate::pool::size_class_pool::available_slots) type ViewSeen = ();
 #[cfg(verus_keep_ghost)]
@@ -28,5 +45,6 @@ pub(in crate::pool::size_class_pool::available_slots) mod Availability {
     pub type reserved = ();
     pub type words = ();
     pub type owned = ();
-    pub type pending_credit = ();
+    pub type pending_credit_multiset = ();
+    pub type events = ();
 }
