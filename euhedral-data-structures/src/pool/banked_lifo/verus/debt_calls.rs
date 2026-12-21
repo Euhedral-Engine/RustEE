@@ -93,11 +93,15 @@ tokenized_state_machine! {
     }
 }
 
-euhedral_weak_memory::objective_tokens!(debt_storage {
-    Instance,
-    state,
-    committed
-});
+mod debt_storage_tokens {
+    use super::debt_storage;
+
+    euhedral_weak_memory::objective_tokens!(debt_storage {
+        Instance,
+        state,
+        committed
+    });
+}
 
 verus! {
 
