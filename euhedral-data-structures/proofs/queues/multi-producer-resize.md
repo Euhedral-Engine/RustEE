@@ -16,6 +16,9 @@ for each observation independently of elapsed time, throughput, or total
 queue lifetime. The [native wrap tests](../../tests/unit/queues/core.rs)
 cross the signed boundary in ordinary reservation and resize.
 
+At a billion item positions per second, a full tail cycle takes about 292 years.
+It is physically implausible for the OS to preempt a producer that long between reading the current tail and attempting its CAS.
+
 The checked [ticket receipt](../../src/queues/sp_access/verus/mod.rs)
 identifies the physical atomic word and the exact write stamp. The
 [arithmetic lemma](../../src/queues/verus/ticket_period.rs) proves that equal
