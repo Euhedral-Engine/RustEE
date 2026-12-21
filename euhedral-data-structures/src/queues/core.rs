@@ -440,16 +440,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                         }
                         return Reservation::Full;
                     }
-                    if self
-                        .tail
-                        .compare_exchange(
-                            tail,
-                            tail | RESIZING,
-                            Ordering::AcqRel,
-                            Ordering::Relaxed,
-                        )
-                        .is_ok()
-                    {
+                    if self.tail.mp_freeze(tail).is_ok() {
                         let chunk = unsafe { self.mp_resize(chunk, tail) };
                         return Reservation::Reserved {
                             chunk,
@@ -495,8 +486,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         }
     }
 
-    /// Installs a new tail chunk. The caller has set the resizing flag in the tail, which keeps every
-    /// other producer out, and `old` is the tail chunk: the tail has not moved since it was read.
+    /// Installs a new tail chunk after the caller sets the resizing flag for `tail`.
+    /// Producers that observe the flag wait. `old` must be the chunk for the frozen tail.
     #[cold]
     #[inline(never)]
     unsafe fn mp_resize(&self, old: *mut Chunk<T, S>, tail: i64) -> *mut Chunk<T, S> {
@@ -504,11 +495,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         self.producer.tail_chunk.store(next, Ordering::Relaxed);
         self.producer
             .epoch
-            .store_relaxed(tail.wrapping_add(self.config.window()));
+            .mp_install_epoch(tail, self.config.window());
         unsafe { self.link(old, next, tail) };
         // Clears the flag and takes the first slot of `next` for this producer. The release makes the
         // new chunk, epoch and link visible to the producers waiting on the flag.
-        self.tail.fetch_add_release(RESIZING);
+        self.tail.mp_finish_resize();
         next
     }
 

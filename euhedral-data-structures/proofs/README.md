@@ -30,6 +30,7 @@ which functions Verus verified.
 - [Chunk reuse](queues/chunk-reuse.md)
 - [Single-role queue handles](queues/single-role-handles.md)
 - [Single-producer queue credit](queues/single-producer-credit.md)
+- [Multi-producer resize publication](queues/multi-producer-resize.md)
 - [PlainQueue](queues/plain-queue.md)
 - [Concurrent consumers](queues/concurrent-consumers.md)
 - [Partitioned queues](queues/partitioned-queues.md)
