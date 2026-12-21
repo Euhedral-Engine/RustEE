@@ -134,6 +134,11 @@ the tagged head. An empty head returns every original link owner
 for its caller's slot or index accounting. Its permanent epoch
 has its own verified cursor and suffix initialization.
 
+An emptiness query records the latest tagged observation from the actual
+head. If the head has entered the fallback, the query acquires its cohort
+readiness and checks the decoded availability from a fresh cohort RMW.
+The receipt binds the answer to that observation of the same head.
+
 The [record storage](../../src/pool/banked_lifo/custody.rs) retains a
 counted epoch before writing its ID into a record. Each record publication
 keeps that epoch's identity and owns a pin for it. The inline first epoch

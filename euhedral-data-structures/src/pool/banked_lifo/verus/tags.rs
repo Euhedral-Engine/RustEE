@@ -542,6 +542,22 @@ pub(in crate::pool::banked_lifo) type CohortReady = stamp_log::readiness;
 
 pub(in crate::pool::banked_lifo) type MarkObservation = stamp_log::observations;
 
+pub(in crate::pool) ghost struct CohortAvailability {
+    pub word: u64,
+    pub available: u32,
+    pub record: usize,
+    pub entered: ThreadView,
+    pub before: AtomicPointsTo<u64>,
+    pub after: AtomicPointsTo<u64>,
+    pub event: UpdateData,
+}
+
+pub(in crate::pool) ghost struct AvailabilityObservation {
+    pub tagged: u64,
+    pub selector: LatestSample,
+    pub cohort: Option<CohortAvailability>,
+}
+
 pub tracked struct LatestSample {
     pub(in crate::pool::banked_lifo) tracked stamp: MarkObservation,
     pub(in crate::pool::banked_lifo) ghost before: AtomicPointsTo<u64>,

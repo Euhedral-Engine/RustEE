@@ -10,10 +10,22 @@ use super::link::NextLink;
 use super::link::{initial_links, keep_initialized_links_in_view};
 use super::record::Record;
 #[cfg(verus_keep_ghost)]
+use super::tagged::tag;
+#[cfg(verus_keep_ghost)]
 use super::trusted::chain::{OwnedChain, initial_directory, initial_order, top};
 #[cfg(verus_keep_ghost)]
+use super::trusted::link_model::describes_links;
+#[cfg(verus_keep_ghost)]
+use super::trusted::tags::{
+    AvailabilityObservation, CohortAvailability, CohortReady, MarkObservation,
+};
+#[cfg(verus_keep_ghost)]
 use super::trusted::{LinkDirectory, LinkOwner, owns_write};
-use super::word::END;
+use super::word::{COHORT, END};
+#[cfg(verus_keep_ghost)]
+use core::sync::atomic::Ordering;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::update_success;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::set_lib::range_set_properties;
@@ -64,13 +76,41 @@ impl LifoHead {
         self.fast.tagged.directory()
     }
 
+    pub(in crate::pool) closed spec fn uses(&self, lifo: &BankedLifo, link_ns: int) -> bool {
+        &&& lifo.encoding.wf()
+        &&& lifo.links@.len() == lifo.capacity() < END
+        &&& self.fast.wf()
+        &&& self.fast.uses_links(lifo.links@, link_ns)
+        &&& self.fast.tagged.directory() == lifo.link_directory()
+    }
+
+    pub(in crate::pool) closed spec fn witnessed_emptiness(
+        &self, lifo: &BankedLifo, empty: bool, invoked: ThreadView, returned: ThreadView,
+        witness: AvailabilityObservation,
+    ) -> bool {
+        &&& witness.selector.during(self.fast.tagged.loc(), self.fast.tagged.history_id(), witness.tagged, invoked, returned)
+        &&& witness.cohort.is_some() == (tag(witness.tagged) == COHORT)
+        &&& if witness.cohort.is_some() {
+            let read = witness.cohort.unwrap();
+            &&& read.entered.contains(invoked)
+            &&& read.before.loc() == self.fast.tagged.cohort_loc()
+            &&& read.after.loc() == self.fast.tagged.cohort_loc()
+            &&& read.before.hist().is_max_timestamp(read.event.load_timestamp)
+            &&& update_success(read.before, read.after, read.entered, returned, read.word, read.word, Ordering::Acquire, read.event)
+            &&& lifo.encoding.valid(read.available, read.record)
+            &&& lifo.encoding.word(read.available, read.record) == read.word
+            &&& empty == (read.available == 0)
+        } else {
+            empty == (witness.tagged as u32 == END)
+        }
+    }
+
     pub(in crate::pool) closed spec fn started(
         &self, lifo: &BankedLifo, view: ThreadView, owners: Map<nat, LinkOwner>,
         ns: int, head_ns: (int, int, int), epoch_ns: (int, int), full: bool,
     ) -> bool {
-        &&& self.fast.wf()
+        &&& self.uses(lifo, ns)
         &&& self.fast.tagged.directory() == initial_directory(lifo.links@, owners.dom())
-        &&& self.fast.uses_links(lifo.links@, ns)
         &&& self.fast.namespaces() === seq![head_ns.0, head_ns.1, head_ns.2]
         &&& self.fast.tagged.initial_chain().order == initial_order(lifo.encoding.capacity(), full)
         &&& if full { self.fast.tagged.initial_chain().owners == owners }
@@ -365,6 +405,7 @@ impl BankedLifo {
         ensures
             built@.1@.contains(initial@),
             head.links() == self.link_directory(),
+            head.uses(self, link_ns),
             self.initial_loose_links(built@.0, built@.1@, full),
             if full {
                 built@.0.dom().is_empty()
@@ -420,6 +461,88 @@ impl BankedLifo {
             fast,
             initial_epoch,
         }
+    }
+
+    #[verus_spec(
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(stamp): Tracked<MarkObservation>,
+            Ghost(link_ns): Ghost<int> -> ready: Tracked<CohortReady>
+        requires head.uses(self, link_ns), tag(tagged) == COHORT, head.fast.tagged.observes(tagged, stamp, old(vs)@),
+        ensures final(vs)@.contains(old(vs)@), ready@.instance_id() == head.fast.tagged.history_id(),
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "the proof attaches cohort readiness to the unit return"
+    )]
+    pub(super) fn prepare_cohort(&self, head: &LifoHead, tagged: u64) {
+        proof_decl! {
+            let tracked ready;
+            assert(describes_links(head.fast.tagged.directory(), self.links@)) by {
+                assert forall|slot: nat| slot < self.links@.len() implies
+                    head.fast.tagged.directory().dom().contains(slot)
+                    && #[trigger] head.fast.tagged.directory()[slot] == (self.links@[slot as int].loc(), self.links@[slot as int].history_id()) by {
+                    assert(self.link_directory().dom() == Set::<nat>::range(0, self.links@.len()));
+                }
+            }
+            assert forall|slot: nat| #[trigger] head.fast.tagged.directory().dom().contains(slot)
+                implies slot < self.links@.len() by {
+                assert(self.link_directory().dom() == Set::<nat>::range(0, self.links@.len()));
+            }
+        }
+        proof_with! { Tracked(vs), Tracked(stamp), Ghost(link_ns) => Tracked(ready) }
+        head.fast
+            .tagged
+            .prepare_cohort(&self.encoding, &self.links, tagged);
+        proof_with! { |= Tracked(ready) }
+        ()
+    }
+
+    #[verus_spec(empty =>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Ghost(link_ns): Ghost<int>
+            -> witness: Ghost<AvailabilityObservation>
+        requires head.uses(self, link_ns),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            head.witnessed_emptiness(self, empty, old(vs)@, final(vs)@, witness@),
+    )]
+    pub(in crate::pool) fn is_empty(&self, head: &LifoHead) -> bool {
+        proof_decl! { let ghost invoked = vs@; let tracked observed; }
+        let tagged = {
+            proof_with! { Tracked(&mut *vs) => Tracked(observed) }
+            head.fast.tagged.sample()
+        };
+        proof_decl! { let ghost sample_view = vs@; let ghost sampled = observed; }
+        if (tagged >> 32) as u32 != COHORT {
+            proof! {
+                observed.bound_to_invocation(head.fast.tagged.loc(), head.fast.tagged.history_id(),
+                    tagged, invoked, invoked, sample_view, vs@);
+            }
+            proof_decl! { let ghost witness = AvailabilityObservation { tagged, selector: sampled, cohort: None }; }
+            return {
+                proof_with! { |= Ghost(witness) }
+                tagged as u32 == END
+            };
+        }
+        proof_decl! { let tracked ready; }
+        proof_with! { Tracked(&mut *vs), Tracked(observed.stamp), Ghost(link_ns) => Tracked(ready) }
+        self.prepare_cohort(head, tagged);
+        proof_decl! { let ghost before = vs@; let ghost evidence; }
+        let word = {
+            proof_with! { Tracked(&mut *vs), Tracked(&ready) => Ghost(evidence) }
+            head.fast.tagged.current()
+        };
+        let (available, _id) = self.encoding.unpack(word);
+        proof! {
+            sampled.bound_to_invocation(head.fast.tagged.loc(), head.fast.tagged.history_id(),
+                tagged, invoked, invoked, sample_view, vs@);
+        }
+        proof_decl! {
+            let ghost cohort = CohortAvailability {
+                word, available, record: _id, entered: before, before: evidence.0, after: evidence.1, event: evidence.2,
+            };
+            let ghost witness = AvailabilityObservation { tagged, selector: sampled, cohort: Some(cohort) };
+        }
+        proof_with! { |= Ghost(witness) }
+        available == 0
     }
 
     #[inline]

@@ -12,9 +12,9 @@ use link::NextLink;
 use record::{NO_DEBT, Record};
 use references::ReferenceCount;
 pub(super) use word::END;
-use word::{CLOSED, COHORT, INIT, cursor};
+use word::{CLOSED, INIT, cursor};
 #[cfg(test)]
-use word::{FROZEN, UNINITIALIZED};
+use word::{COHORT, FROZEN, UNINITIALIZED};
 
 mod banks;
 mod custody;
@@ -57,12 +57,6 @@ impl BankedLifo {
         head.fast.tagged.compare_cohort(old, new).is_ok()
     }
 
-    fn prepare_cohort(&self, head: &LifoHead, tagged: u64) {
-        head.fast
-            .tagged
-            .prepare_cohort(&self.encoding, &self.links, tagged);
-    }
-
     fn chain_length(&self, slot: u32) -> Option<u32> {
         NextLink::chain_length(&self.links, slot)
     }
@@ -89,15 +83,6 @@ impl BankedLifo {
         } else {
             &self.epochs[id]
         }
-    }
-
-    pub(super) fn is_empty(&self, head: &LifoHead) -> bool {
-        let tagged = head.fast.tagged.sample();
-        if (tagged >> 32) as u32 != COHORT {
-            return tagged as u32 == END;
-        }
-        self.prepare_cohort(head, tagged);
-        self.encoding.unpack(head.fast.tagged.current()).0 == 0
     }
 
     fn new_epoch(&self) -> usize {

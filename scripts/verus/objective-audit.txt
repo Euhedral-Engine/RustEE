@@ -66,6 +66,8 @@ euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/verus/
 euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/verus/values.rs ValueOwner objective
 euhedral-data-structures/src/pool/banked_lifo/verus/startup.rs BankedInitial objective
 euhedral-data-structures/src/pool/banked_lifo/verus/startup.rs BankedReady objective
+euhedral-data-structures/src/pool/banked_lifo/verus/tags.rs AvailabilityObservation objective
+euhedral-data-structures/src/pool/banked_lifo/verus/tags.rs CohortAvailability objective
 euhedral-data-structures/src/pool/banked_lifo/verus/tags.rs CohortOrigin objective
 euhedral-data-structures/src/pool/banked_lifo/verus/tags.rs DependentRead objective
 euhedral-data-structures/src/pool/banked_lifo/verus/tags.rs FrozenObservation objective
