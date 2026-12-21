@@ -82,11 +82,11 @@ reads each crate's log: every function of a proven file was verified, none has a
 external specification, and none was compiled without being verified. It accepts what Verus's own macros write in a
 proven file: the stub `#[verus_spec]` writes beside each verified function, the token methods
 `tokenized_state_machine!` writes in the machine's module, and the `const _` of `objective_tokens!`. A crate whose
-manifest sets `[package.metadata.verus] verify = true` with no log fails. The audit also
-recognizes the pinned verifier's inferred resolution records for enum moves. In the
-named pool methods, these records must test the exact enum variant, resolve its
-matching payload and type, and use the verifier's inferred read kind for both reads. Only the release build is proven; what a
-debug build adds under `cfg(debug_assertions)` is out of scope.
+manifest sets `[package.metadata.verus] verify = true` with no log fails. The audit also recognizes inferred
+resolution records for enum moves. For named pool, cleanup, and completion methods, it checks the enum, variant,
+local, and payload type, and requires the verifier's inferred read kind for both reads. The completion journal
+combines ghost event facts, persistent claim receipts, and a map whose keys and values must be objective.
+Verification covers the release build.
 
 `scripts/verus/check_verified.py` checks the output of the verify step itself: it fails unless Verus printed a
 `verification results` line with a nonzero count and no errors for vstd and each crate. The checker also rejects
@@ -103,3 +103,9 @@ impl by hand. The labels do not say which types are objective; the compiler's `O
 A trusted file may hold anything (a relaxed ordering, a view made from nothing, a raw `AtomicInvariant`): it is
 reviewed as a whole, and its hash marks each change for review. A proven file outside `euhedral-weak-memory/src/`
 names no raw `AtomicInvariant` and no sequentially consistent vstd atomic (rule "vstd name").
+
+The weak-memory crate pins the native Boolean event adapters and the two
+RC11 fence implications in its trusted manifest. The probes check the
+identity and ordering premises and reject cursor transfer. The
+[full-fence proof guide](../../euhedral-weak-memory/PROOFS.md#full-fence-event-binding)
+records the Rust-to-RC11 interpretation reviewed for that boundary.

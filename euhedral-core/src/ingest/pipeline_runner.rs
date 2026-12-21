@@ -206,7 +206,7 @@ impl Shared {
     }
 
     /// Ends the source once no chain is left: completes it, drops what a kill left queued, then
-    /// runs its completion callback.
+    /// fires its completion notification.
     fn end(&self) {
         self.source.close_unfired();
         self.cancel_queued(&self.source);

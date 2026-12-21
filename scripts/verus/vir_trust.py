@@ -51,7 +51,15 @@ ORDERING = "core::t%sync::t%atomic::t%Ordering"
 TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|[()]|[^\s()"]+')
 STUB = "_VERUS_VERIFIED_"
 INFERRED_SPEC_READ = ["UnfinalizedReadKind", ":preliminary_kind", ["ReadKind", "Spec"], ":id", "18446744073709551615"]
-POOL_ENUM_MOVES = {
+SCOPED_ENUM_MOVES = {
+    "euhedral_data_structures::sync::completion_hook::registration": {
+        "register": ("hook_claim",),
+        "begin": ("slot_claim",),
+        "finish": ("slot_claim",),
+        "prepare_fire": ("slot_claim",),
+        "deliver": ("slot_callback",),
+        "finish_registration": ("registration_refusal",),
+    },
     "euhedral_data_structures::pool::object": {
         "_VERUS_VERIFIED_take": ("option_value",),
         "_VERUS_VERIFIED_get_or_create": ("option_value",),
@@ -88,7 +96,17 @@ POOL_PANIC_PAYLOAD = [
     "Typ", "Datatype",
     ["Dt", "Path", "euhedral_data_structures::t%cleanup::t%native::t%PanicPayload"], [], [],
 ]
-POOL_ENUM_PAYLOAD = {
+ENTRY = ["Dt", "Path", "euhedral_data_structures::t%sync::t%completion_hook::t%registration::t%Entry"]
+OFFERED_ENTRY = ["Typ", "Datatype", ENTRY, [POOL_PARAM], []]
+SLOT_CLAIM = [
+    "Typ", "Datatype", ["Dt", "Path", "euhedral_data_structures::t%sync::t%claim_cell::t%ClaimGuard"],
+    [["Typ", "Datatype", ["Dt", "Path", "core::t%option::t%Option"], [OFFERED_ENTRY], []]], [],
+]
+SCOPED_ENUM_PAYLOAD = {
+    "slot_claim": ('"Some"', SLOT_CLAIM),
+    "hook_claim": ('"Held"', SLOT_CLAIM),
+    "slot_callback": ('"Some"', OFFERED_ENTRY),
+    "registration_refusal": ('"Err"', OFFERED_ENTRY),
     "option_value": ('"Some"', POOL_PARAM),
     "option_box": ('"Some"', POOL_BOX),
     "option_checked_box": ('"Some"', [
@@ -102,6 +120,17 @@ POOL_ENUM_PAYLOAD = {
     "result_value": ('"Err"', POOL_PARAM),
     "result_panic": ('"Err"', POOL_PANIC_PAYLOAD),
 }
+SCOPED_ENUM_LOCAL = {
+    "slot_claim": '"claim"',
+    "hook_claim": '"decision"',
+    "slot_callback": '"pending"',
+    "registration_refusal": '"outcome"',
+    "option_value": '"item"',
+    "option_box": '"item"',
+    "result_value": '"result"',
+    "result_panic": '"result"',
+}
+TEMPORARY_ONLY_MOVES = {"option_owner", "option_checked_box"}
 UNIT = ["Typ", "Datatype", ["Dt", "Tuple", "0"], [], []]
 
 MACHINE = re.compile(r"tokenized_state_machine!\s*[({]\s*(\w+)")
@@ -182,7 +211,7 @@ def view_constructors(items):
     return found
 
 
-def is_resolved_enum_temporary(expr, pool_moves=()):
+def is_resolved_enum_temporary(expr, scoped_moves=()):
     """Recognize the pinned verifier's inferred resolution of an enum payload."""
     match expr:
         case ["@@", _, [">", "Logical", ["LogicalOp", "Implies"],
@@ -193,16 +222,19 @@ def is_resolved_enum_temporary(expr, pool_moves=()):
             pass
         case _:
             return False
+    registration = "euhedral_data_structures::t%sync::t%completion_hook::t%registration::t%Registration"
     match datatype, variant:
         case ["Dt", "Path", "core::t%option::t%Option"], '"Some"':
             arity = 1
         case ["Dt", "Path", "core::t%ops::t%control_flow::t%ControlFlow"], '"Continue"':
             arity = 2
-        case ["Dt", "Path", "core::t%result::t%Result"], '"Err"' if pool_moves:
+        case ["Dt", "Path", "core::t%result::t%Result"], '"Err"' if scoped_moves:
             arity = 2
+        case ["Dt", "Path", name], '"Held"' if "hook_claim" in scoped_moves and name == registration:
+            arity = 1
         case _:
             return False
-    # The ordinary path requires a verifier-created temporary. The scoped pool move path also
+    # The ordinary path requires a verifier-created temporary. The scoped path also
     # matches the named enum locals, but still requires both synthesized reads below.
     match scrutinee_read:
         case ["@@", _, [">", "ReadPlace", ["@@", _, scrutinee,
@@ -212,7 +244,7 @@ def is_resolved_enum_temporary(expr, pool_moves=()):
                 case ["Place", "Local", ["VarIdent", '"tmp"', ["VarIdentDisambiguate", "ResInfTemp", number]]]:
                     temporary = True
                 case ["Place", "Local", ["VarIdent", name, ["VarIdentDisambiguate", "RustcId", number]]] if (
-                    pool_moves and (variant, name) in {('"Some"', '"item"'), ('"Err"', '"result"')}
+                    any(name == SCOPED_ENUM_LOCAL.get(move) for move in scoped_moves)
                 ):
                     temporary = False
                 case _:
@@ -229,17 +261,19 @@ def is_resolved_enum_temporary(expr, pool_moves=()):
         case ["@@", _, [">", "ReadPlace", ["@@", _, ["Place", "Field", field_op, ["@@", _, base, base_type]],
                                           payload_type], payload_kind], read_type]:
             old_form = (
-                not {"option_owner", "option_checked_box"}.intersection(pool_moves) and variant != '"Err"' and temporary and isinstance(payload_type, list)
+                not TEMPORARY_ONLY_MOVES.intersection(scoped_moves) and variant not in {'"Err"', '"Held"'}
+                and temporary and isinstance(payload_type, list)
                 and len(payload_type) == 3 and payload_type[:2] == ["Typ", "MutRef"]
             )
             allowed_type = old_form or any(
-                POOL_ENUM_PAYLOAD.get(move) == (variant, payload_type) and (move not in ("option_owner", "option_checked_box") or temporary)
-                for move in pool_moves
+                SCOPED_ENUM_PAYLOAD.get(move) == (variant, payload_type) and (move not in TEMPORARY_ONLY_MOVES or temporary)
+                for move in scoped_moves
             )
             return (
                 allowed_type and base == scrutinee and base_type == scrutinee_type
                 and guard_kind == payload_kind == INFERRED_SPEC_READ
-                and resolved_type == read_type == payload_type == type_arguments[-1]
+                and resolved_type == read_type == payload_type
+                and (type_arguments == [POOL_PARAM] if variant == '"Held"' else payload_type == type_arguments[-1])
                 and field_op == ["FieldOpr", ":datatype", datatype, ":variant", variant, ":field", '"0"',
                                  ":get_variant", "false", ":check", ["VariantCheck", "None"]]
             )
@@ -247,12 +281,12 @@ def is_resolved_enum_temporary(expr, pool_moves=()):
             return False
 
 
-def is_has_resolved(assumption, pool_moves=()):
+def is_has_resolved(assumption, scoped_moves=()):
     """Whether an `AssertAssume` form is Verus's own assumption that a moved value is resolved."""
     if len(assumption) != 8 or field(assumption, ":msg") != "None":
         return False
     expr = field(assumption, ":expr")
-    if is_resolved_enum_temporary(expr, pool_moves):
+    if is_resolved_enum_temporary(expr, scoped_moves):
         return True
     match expr:
         case ["@@", _, [">", "UnaryOpr", ["UnaryOpr", "HasResolved", resolved_type],
@@ -269,8 +303,8 @@ def uses_in_body(function, views):
     found = {}
     module = field(function, ":owning_module")
     path = fun_path(field(function, ":name"))
-    pool_moves = (
-        POOL_ENUM_MOVES.get(module_name(module), {}).get(last(path), ())
+    scoped_moves = (
+        SCOPED_ENUM_MOVES.get(module_name(module), {}).get(last(path), ())
         if isinstance(module, str) and path is not None else ()
     )
 
@@ -281,7 +315,7 @@ def uses_in_body(function, views):
         if not isinstance(node, list) or len(node) < 2:
             continue
         if node[0] == ">" and node[1] == "AssertAssume" and field(node, ":is_assume") == "true":
-            if not is_has_resolved(node, pool_moves):
+            if not is_has_resolved(node, scoped_moves):
                 add("assume")
         if node[0] == ">" and node[1] == "Call":
             target = field(node, ":target")

@@ -2,7 +2,7 @@
 //!
 //! - [`ClaimCell`]: plain state that one thread at a time claims with a compare-and-set that fails instead of
 //!   waiting.
-//! - [`CompletionHook`]: a callback that runs once, when something finishes, on the thread that finishes it.
+//! - [`CompletionHook`]: a hook that runs accepted callbacks once when it fires.
 //! - [`Mailbox`]: a single-slot, latest-wins hand-off cell holding at most one owned value.
 //! - [`Owned`]: plain state handed from owner to owner by an ordering the surrounding code establishes; every access is
 //!   `unsafe`.

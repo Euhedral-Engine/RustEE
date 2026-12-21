@@ -67,8 +67,21 @@ class VirTrust(unittest.TestCase):
             with self.subTest(forged=forged):
                 self.assertFalse(vir_trust.is_has_resolved(vir_trust.parse(forged)[0]))
 
-    def test_pool_moves_accept_only_the_inferred_enum_read_of_the_same_payload(self):
+    def test_scoped_moves_accept_only_the_inferred_enum_read_of_the_same_payload(self):
+        entry = "(Dt Path euhedral_data_structures::t%sync::t%completion_hook::t%registration::t%Entry)"
+        offered = f'(Typ Datatype {entry} ((Typ TypParam "T")) ())'
+        registration = "euhedral_data_structures::t%sync::t%completion_hook::t%registration::t%Registration"
+        claim = ('(Typ Datatype (Dt Path euhedral_data_structures::t%sync::t%claim_cell::t%ClaimGuard) '
+                 f'((Typ Datatype (Dt Path core::t%option::t%Option) ({offered}) ())) ())')
         cases = (
+            ("option::t%Option", "Some", '"claim"', claim,
+             "euhedral_data_structures::sync::completion_hook::registration", "begin"),
+            (registration, "Held", '"decision"', claim,
+             "euhedral_data_structures::sync::completion_hook::registration", "register"),
+            ("option::t%Option", "Some", '"pending"', offered,
+             "euhedral_data_structures::sync::completion_hook::registration", "deliver"),
+            ("result::t%Result", "Err", '"outcome"', offered,
+             "euhedral_data_structures::sync::completion_hook::registration", "finish_registration"),
             ("option::t%Option", "Some", '"item"', '(Typ TypParam "T")',
              "euhedral_data_structures::pool::object", "_VERUS_VERIFIED_get_or_create"),
             ("option::t%Option", "Some", '"tmp"',
@@ -88,8 +101,12 @@ class VirTrust(unittest.TestCase):
         )
         read = "(UnfinalizedReadKind :preliminary_kind (ReadKind Spec) :id 18446744073709551615)"
         for kind, variant, local, payload, module, method in cases:
-            datatype = f"(Dt Path core::t%{kind})"
-            args = payload if variant == "Some" else f"(Typ Datatype (Dt Tuple 0) () ()) {payload}"
+            if variant == "Held":
+                datatype = f"(Dt Path {kind})"
+                args = '(Typ TypParam "T")'
+            else:
+                datatype = f"(Dt Path core::t%{kind})"
+                args = payload if variant == "Some" else f"(Typ Datatype (Dt Tuple 0) () ()) {payload}"
             enum_type = f"(Typ Datatype {datatype} ({args}) ())"
             origin = "ResInfTemp" if local == '"tmp"' else "RustcId"
             place = f'(@@ "span" (Place Local (VarIdent {local} (VarIdentDisambiguate {origin} 12))) {enum_type})'
@@ -113,8 +130,12 @@ class VirTrust(unittest.TestCase):
             if variant == "Err":
                 wrong_ok = assumption.replace("(Typ Datatype (Dt Tuple 0) () ())", "(Typ Int (IntRange USize))")
                 self.assertEqual(uses(wrong_ok), {"assume": 1})
-            else:
+            elif local == '"item"':
                 self.assertEqual(uses(assumption, name="_VERUS_VERIFIED_take_with_reset"), {"assume": 1})
+            elif local == '"claim"':
+                self.assertEqual(uses(assumption, name="finish"), {})
+                self.assertEqual(uses(assumption, name="prepare_fire"), {})
+                self.assertEqual(uses(assumption.replace(local, '"item"')), {"assume": 1})
             for forged in (
                 assumption.replace(f"{origin} 12", f"{origin} untrusted"),
                 assumption.replace(projected, projected.replace(f"{origin} 12", f"{origin} 13")),

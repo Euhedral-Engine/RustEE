@@ -1,0 +1,446 @@
+// verus: proven
+//! A claim token and the modification order that determines when it may be issued.
+
+#![allow(
+    non_snake_case,
+    reason = "the state machine macro names its module after the machine"
+)]
+
+use super::{PayloadPointsTo, RecordedSite, SlotToken};
+use euhedral_weak_memory::atomic_weak::{AtomicHistory, AtomicPointsTo, group_view_history};
+use euhedral_weak_memory::objective_tokens;
+use euhedral_weak_memory::thread_view::{ThreadView, ViewAt};
+use verus_state_machines_macros::tokenized_state_machine;
+use vstd::cell::CellId;
+use vstd::invariant::InvariantPredicate;
+use vstd::prelude::*;
+use vstd::tokens::InstanceId;
+
+verus! {
+
+pub ghost enum ReleaseRole {
+    Standalone,
+    Registration,
+    Drain,
+}
+
+pub ghost struct ReleaseOwner {
+    pub role: ReleaseRole,
+    pub operation: nat,
+}
+
+impl ReleaseOwner {
+    pub open spec fn standalone() -> Self {
+        Self { role: ReleaseRole::Standalone, operation: 0 }
+    }
+
+    pub open spec fn registration(operation: nat) -> Self {
+        Self { role: ReleaseRole::Registration, operation }
+    }
+
+    pub open spec fn drain(operation: nat) -> Self {
+        Self { role: ReleaseRole::Drain, operation }
+    }
+
+    pub open spec fn is_registration(self) -> bool {
+        self.role == ReleaseRole::Registration
+    }
+
+    pub open spec fn is_drain(self) -> bool {
+        self.role == ReleaseRole::Drain
+    }
+}
+
+pub ghost struct ReleaseData {
+    pub stamp: nat,
+    pub view: ThreadView,
+    pub owner: ReleaseOwner,
+    pub acquired: (nat, ThreadView),
+}
+
+pub open spec fn release_still_in_history(history: AtomicHistory<bool>, release: ReleaseData) -> bool {
+    &&& history.get(release.stamp) == Some((false, release.view))
+    &&& history.get(release.acquired.0) == Some((true, release.acquired.1))
+    &&& release.acquired.0 < release.stamp
+    &&& forall|t: nat| #[trigger] history.contains_timestamp(t) && t < release.stamp
+        ==> t <= release.acquired.0
+}
+
+proof fn retain_release(
+    history: AtomicHistory<bool>,
+    release: ReleaseData,
+    at: nat,
+    value: bool,
+    view: ThreadView,
+)
+    requires
+        release_still_in_history(history, release),
+        release.stamp < at,
+    ensures release_still_in_history(history.insert(at, value, view), release),
+{
+    broadcast use group_view_history;
+    let updated = history.insert(at, value, view);
+    assert forall|t: nat| #[trigger] updated.contains_timestamp(t) && t < release.stamp
+        implies t <= release.acquired.0 by {
+        assert(history.contains_timestamp(t));
+    }
+}
+
+tokenized_state_machine!(ClaimOwnership {
+    fields {
+        #[sharding(constant)]
+        pub atomic: AtomicPointsTo<bool>,
+
+        #[sharding(variable)]
+        pub current: (nat, bool, ThreadView, AtomicHistory<bool>, Option<ReleaseData>),
+
+        #[sharding(persistent_set)]
+        pub failed_reads: Set<nat>,
+
+        #[sharding(persistent_set)]
+        pub released_messages: Set<ReleaseData>,
+
+        #[sharding(option)]
+        pub guard: Option<(nat, ThreadView)>,
+    }
+
+    init! {
+        start(initial: nat, message: ThreadView, atomic: AtomicPointsTo<bool>) {
+            init atomic = atomic;
+            init current = (initial, false, message, atomic.hist(), None);
+            init failed_reads = Set::empty();
+            init released_messages = Set::empty();
+            init guard = None;
+        }
+    }
+
+    transition! {
+        claim(source: nat, message: ThreadView) {
+            require pre.current.0 == source && !pre.current.1;
+            require !pre.current.3.contains_timestamp(source + 1);
+            require forall|t: nat| #[trigger] pre.current.3.contains_timestamp(t) ==> t <= source;
+            update current = (source + 1, true, message, pre.current.3.insert(source + 1, true, message), None);
+            add guard += Some((source + 1, message));
+        }
+    }
+
+    transition! {
+        release(data: ReleaseData) {
+            require pre.current.0 == data.acquired.0 && pre.current.1 && pre.current.2 == data.acquired.1;
+            require data.acquired.0 < data.stamp;
+            require pre.current.3.get(data.acquired.0) == Some((true, data.acquired.1));
+            require forall|t: nat| #[trigger] pre.current.3.contains_timestamp(t) ==> t <= data.acquired.0;
+            remove guard -= Some(data.acquired);
+            require !pre.current.3.contains_timestamp(data.stamp);
+            update current = (
+                data.stamp, false, data.view, pre.current.3.insert(data.stamp, false, data.view), Some(data),
+            );
+            add released_messages (union)= set { data };
+        }
+    }
+
+    property! {
+        guard_is_current(claim: (nat, ThreadView)) {
+            have guard >= Some(claim);
+            assert pre.current.0 == claim.0 && pre.current.1 && pre.current.2 == claim.1;
+        }
+    }
+
+    transition! {
+        observe_failure(source: nat) {
+            require pre.current.3.get_value(source) == Some(true);
+            add failed_reads (union)= set { source };
+        }
+    }
+
+    property! {
+        failure_is_in_history(source: nat) {
+            have failed_reads >= set { source };
+            assert pre.current.3.get_value(source) == Some(true);
+        }
+    }
+
+    property! {
+        release_is_in_history(released: ReleaseData) {
+            have released_messages >= set { released };
+            assert release_still_in_history(pre.current.3, released);
+            assert pre.current.4.is_some() && pre.current.0 == released.stamp ==> pre.current.4.unwrap() == released;
+        }
+    }
+
+    property! {
+        latest_release() {
+            assert pre.current.4.is_some() ==> {
+                &&& (pre.current.0, pre.current.1) == (pre.current.4.unwrap().stamp, false)
+                &&& release_still_in_history(pre.current.3, pre.current.4.unwrap())
+            };
+        }
+    }
+
+    #[invariant]
+    pub fn release_messages_stay_in_history(&self) -> bool {
+        forall|released: ReleaseData| #[trigger] self.released_messages.contains(released)
+            ==> release_still_in_history(self.current.3, released)
+    }
+
+    #[invariant]
+    pub fn final_release(&self) -> bool {
+        &&& self.current.4.is_some() ==> {
+            &&& !self.current.1
+            &&& self.current.4.unwrap().stamp == self.current.0
+            &&& self.released_messages.contains(self.current.4.unwrap())
+        }
+        &&& forall|released: ReleaseData| #[trigger] self.released_messages.contains(released)
+            && self.current.4.is_some() && self.current.0 == released.stamp ==> self.current.4.unwrap() == released
+    }
+
+    #[invariant]
+    pub fn failed_reads_stay_true(&self) -> bool {
+        forall|source: nat| #[trigger] self.failed_reads.contains(source)
+            ==> self.current.3.get_value(source) == Some(true)
+    }
+
+    #[invariant]
+    pub fn guard_matches_current(&self) -> bool {
+        self.guard == if self.current.1 { Some((self.current.0, self.current.2)) } else { None }
+    }
+
+    #[inductive(start)]
+    fn start_inductive(post: Self, initial: nat, message: ThreadView, atomic: AtomicPointsTo<bool>) {}
+
+    #[inductive(claim)]
+    fn claim_inductive(pre: Self, post: Self, source: nat, message: ThreadView) {
+        broadcast use group_view_history;
+        assert forall|old: ReleaseData| #[trigger] post.released_messages.contains(old)
+            implies release_still_in_history(post.current.3, old) by {
+            assert(pre.current.3.get(old.stamp).is_some());
+            assert(pre.current.3.contains_timestamp(old.stamp));
+            retain_release(pre.current.3, old, source + 1, true, message);
+        }
+    }
+
+    #[inductive(release)]
+    fn release_inductive(pre: Self, post: Self, data: ReleaseData) {
+        broadcast use group_view_history;
+        assert forall|source: nat| #[trigger] post.failed_reads.contains(source)
+            implies post.current.3.get_value(source) == Some(true) by {
+            assert(pre.current.3.get(source).is_some());
+            assert(pre.current.3.contains_timestamp(source));
+        }
+        let history = post.current.3;
+        assert forall|t: nat| #[trigger] history.contains_timestamp(t) && t < data.stamp
+            implies t <= data.acquired.0 by {
+            assert(pre.current.3.contains_timestamp(t));
+        }
+        assert(release_still_in_history(history, data));
+        assert forall|old: ReleaseData| #[trigger] post.released_messages.contains(old) && old != data
+            implies release_still_in_history(history, old) && old.stamp < data.stamp by {
+            assert(pre.current.3.get(old.stamp).is_some());
+            assert(pre.current.3.contains_timestamp(old.stamp));
+            retain_release(pre.current.3, old, data.stamp, false, data.view);
+        }
+    }
+
+    #[inductive(observe_failure)]
+    fn observe_failure_inductive(pre: Self, post: Self, source: nat) {}
+});
+
+objective_tokens!(ClaimOwnership { current, guard, failed_reads, released_messages });
+
+pub struct FlagPredicate;
+
+impl<T> InvariantPredicate<
+    (CellId, InstanceId, CellId, spec_fn(T) -> bool, Option<InstanceId>, spec_fn(T, Option<ReleaseOwner>) -> bool, Option<InstanceId>, spec_fn(T) -> Option<nat>),
+    (AtomicPointsTo<bool>, (ClaimOwnership::current, ((Option<ViewAt<PayloadPointsTo<T>>>, Option<RecordedSite>), Option<SlotToken>))),
+> for FlagPredicate {
+    open spec fn inv(
+        key: (CellId, InstanceId, CellId, spec_fn(T) -> bool, Option<InstanceId>, spec_fn(T, Option<ReleaseOwner>) -> bool, Option<InstanceId>, spec_fn(T) -> Option<nat>),
+        state: (AtomicPointsTo<bool>, (ClaimOwnership::current, ((Option<ViewAt<PayloadPointsTo<T>>>, Option<RecordedSite>), Option<SlotToken>))),
+    ) -> bool {
+        &&& key.0 == state.0.loc()
+        &&& key.1 == state.1.0.instance_id()
+        &&& state.1.0.value().3 == state.0.hist()
+        &&& claim_history(state.0.hist(), (state.1.0.value().0, state.1.0.value().1))
+        &&& state.0.hist().get_thread_view(state.1.0.value().0) == Some(state.1.0.value().2)
+        &&& ordered_messages(state.0.hist())
+        &&& state.1.1.0.1.is_some() == (
+            state.1.0.value().4.is_some() && state.1.0.value().4.unwrap().owner.is_registration()
+        )
+        &&& state.1.1.0.1.is_some() ==> {
+            let tag = state.1.0.value().4.unwrap();
+            &&& key.4 == Some(state.1.1.0.1.unwrap().instance_id())
+            &&& state.1.1.0.1.unwrap().element() == (tag.owner.operation, Some(tag))
+        }
+        &&& state.1.1.1.is_some() == (state.1.1.0.0.is_some() && key.6.is_some())
+        &&& state.1.1.1.is_some() ==> {
+            &&& Some(state.1.1.1.unwrap().instance_id()) == key.6
+            &&& state.1.1.1.unwrap().value() == (key.7)(*state.1.1.0.0.unwrap().value().value())
+        }
+        &&& state.1.1.0.0.is_some() == !state.1.0.value().1
+        &&& state.1.1.0.0.is_some() ==> {
+            &&& state.1.1.0.0.unwrap().value().id() == key.2
+            &&& (key.3)(*state.1.1.0.0.unwrap().value().value())
+            &&& (key.5)(
+                *state.1.1.0.0.unwrap().value().value(),
+                if state.1.0.value().4.is_some() { Some(state.1.0.value().4.unwrap().owner) } else { None },
+            )
+            &&& state.1.0.value().2.contains(state.1.1.0.0.unwrap().thread_view())
+        }
+    }
+}
+
+pub open spec fn claim_history(history: AtomicHistory<bool>, current: (nat, bool)) -> bool {
+    &&& history.get_value(current.0) == Some(current.1)
+    &&& forall|t: nat| #[trigger] history.contains_timestamp(t) ==> t <= current.0
+    &&& forall|t: nat| #[trigger] history.get_value(t) == Some(false) && t < current.0
+        ==> history.get_value(t + 1) == Some(true)
+}
+
+pub open spec fn ordered_messages(history: AtomicHistory<bool>) -> bool {
+    forall|older: nat, later: nat| #![trigger history.get(older), history.get(later)]
+        older <= later && history.get(older).is_some() && history.get(later).is_some()
+        ==> history.thread_view(later).contains(history.thread_view(older))
+}
+
+pub proof fn append_message(
+    before: AtomicHistory<bool>,
+    current: (nat, bool),
+    timestamp: nat,
+    value: bool,
+    message: ThreadView,
+)
+    requires
+        claim_history(before, current),
+        ordered_messages(before),
+        current.0 < timestamp,
+        message.contains(before.thread_view(current.0)),
+    ensures
+        ordered_messages(before.insert(timestamp, value, message)),
+{
+    broadcast use group_view_history;
+    let after = before.insert(timestamp, value, message);
+    assert forall|older: nat, later: nat| #![trigger after.get(older), after.get(later)]
+        older <= later && after.get(older).is_some() && after.get(later).is_some()
+        implies after.thread_view(later).contains(after.thread_view(older)) by {
+        if older != timestamp {
+            assert(before.get(older).is_some());
+            assert(before.contains_timestamp(older));
+        }
+        if later != timestamp {
+            assert(before.get(later).is_some());
+            assert(before.contains_timestamp(later));
+        }
+        if later == timestamp {
+            if older != timestamp {
+                assert(before.get(current.0).is_some());
+                assert(before.thread_view(current.0).contains(before.thread_view(older)));
+            }
+        }
+    }
+}
+
+pub proof fn initialized(history: AtomicHistory<bool>, initial: nat, message: ThreadView)
+    requires
+        history.is_singleton(initial, (false, message)),
+    ensures
+        claim_history(history, (initial, false)),
+        ordered_messages(history),
+{
+    broadcast use group_view_history;
+    assert(history.get(initial) == Some((false, message)));
+    assert forall|t: nat| #[trigger] history.get_value(t) == Some(false)
+        implies t == initial by {
+        assert(history.get(t).is_some());
+    }
+    assert forall|older: nat, later: nat| #![trigger history.get(older), history.get(later)]
+        older <= later && history.get(older).is_some() && history.get(later).is_some()
+        implies history.thread_view(later).contains(history.thread_view(older)) by {
+        assert(history.contains_timestamp(older));
+        assert(history.contains_timestamp(later));
+    }
+}
+
+pub proof fn successful_claim(
+    before: AtomicHistory<bool>,
+    current: (nat, bool),
+    source: nat,
+    message: ThreadView,
+)
+    requires
+        claim_history(before, current),
+        before.get_value(source) == Some(false),
+        !before.contains_timestamp(source + 1),
+    ensures
+        current == (source, false),
+        claim_history(before.insert(source + 1, true, message), (source + 1, true)),
+{
+    broadcast use group_view_history;
+    let next = source + 1;
+    let after = before.insert(next, true, message);
+    assert(before.contains_timestamp(source)) by {
+        assert(before.get(source).is_some());
+    }
+    if source < current.0 {
+        assert(before.get_value(next) == Some(true));
+        assert(before.get(next).is_some());
+        assert(before.contains_timestamp(next));
+    }
+    assert forall|t: nat| #[trigger] after.contains_timestamp(t)
+        implies t <= next by {
+        if t != next {
+            assert(before.contains_timestamp(t));
+        }
+    }
+    assert forall|t: nat| #[trigger] after.get_value(t) == Some(false) && t < next
+        implies after.get_value(t + 1) == Some(true) by {
+        if t + 1 != next {
+            assert(before.get_value(t) == Some(false));
+            assert(before.get_value(t + 1) == Some(true));
+        }
+    }
+}
+
+pub proof fn released_claim(
+    before: AtomicHistory<bool>,
+    held: nat,
+    released: nat,
+    message: ThreadView,
+)
+    requires
+        claim_history(before, (held, true)),
+        held < released,
+    ensures
+        claim_history(before.insert(released, false, message), (released, false)),
+{
+    broadcast use group_view_history;
+    let after = before.insert(released, false, message);
+    assert forall|t: nat| #[trigger] after.contains_timestamp(t)
+        implies t <= released by {
+        if t != released {
+            assert(before.contains_timestamp(t));
+        }
+    }
+    assert forall|t: nat| #[trigger] after.get_value(t) == Some(false) && t < released
+        implies after.get_value(t + 1) == Some(true) by {
+        assert(before.get_value(t) == Some(false));
+        assert(before.get(t).is_some());
+        assert(before.contains_timestamp(t));
+        assert(t < held);
+        assert(before.get_value(t + 1) == Some(true));
+    }
+}
+
+/// At a free cut, every actual failed claim read before the last free modification.
+pub proof fn failure_precedes_free_tip(history: AtomicHistory<bool>, free: nat, source: nat)
+    requires
+        claim_history(history, (free, false)),
+        history.get_value(source) == Some(true),
+    ensures
+        source < free,
+{
+    broadcast use group_view_history;
+    assert(history.get(source).is_some());
+    assert(history.contains_timestamp(source));
+}
+
+} // verus!

@@ -33,8 +33,11 @@ which functions Verus verified.
 
 ## Synchronization
 
+- [ClaimCell](sync/claim-cell.md)
+- [CompletionHook](sync/completion-hook.md)
 - [Owned state](sync/owned.md)
 - [Lifecycle locks](sync/lifecycle-locks.md)
+- [TakeAllStack](sync/take-all.md)
 - [Waiters](sync/waiters.md)
 
 ## Collection and queue runtime coverage

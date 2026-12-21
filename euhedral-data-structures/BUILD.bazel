@@ -66,6 +66,7 @@ rust_library(
             "tests/unit/sync/take_all.rs",
             "tests/unit/sync/take_all_loom.rs",
             "tests/unit/sync/waiters/registrations.rs",
+            "tests/compile_fail/take_all_unaligned.md",
         ],
         exclude = ["src/**/*.rs"],
         allow_empty = True,

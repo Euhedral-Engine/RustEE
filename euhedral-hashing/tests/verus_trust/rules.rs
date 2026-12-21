@@ -66,10 +66,13 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::open_atomic_invariant_in_proof",
     "vstd::predicate::Predicate",
     "vstd::prelude::*",
+    "vstd::raw_ptr::Provenance",
+    "vstd::raw_ptr::ptrs_mut_eq_sized",
     "vstd::resource::Loc",
     "vstd::resource::frac::FracGhost",
     "vstd::resource::ghost_var::GhostVar",
     "vstd::resource::ghost_var::GhostVarAuth",
+    "vstd::seq_lib::group_seq_properties",
     "vstd::seq_lib::lemma_seq_contains_after_push",
     "vstd::seq_lib::lemma_seq_take_contains",
     "vstd::seq_lib::lemma_seq_take_index",
@@ -87,6 +90,7 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::tokens::ElementToken",
     "vstd::tokens::ValueToken",
     "vstd::tokens::InstanceId",
+    "vstd::tokens::UniqueElementToken",
     "vstd::wrapping::i64_specs::wrapping_add",
     "vstd::wrapping::i64_specs::wrapping_sub",
     "vstd::wrapping::u64_specs::wrapping_mul",
@@ -1032,6 +1036,10 @@ fn allows_atomic_cas_retry(path: &str, tokens: &[Token], start: usize) -> bool {
             is_declared(&["pub", "(", "crate", ")", "fn"])
                 && matches!(name(5), Some("add_with" | "transform" | "combine"))
                 && implementation_item(tokens, start, &["impl", "AtomicDouble", "{"])
+        }
+        "euhedral-data-structures/src/sync/take_all/checked.rs" => {
+            (is_declared(&["pub", "(", "super", ")", "unsafe", "fn"]) && name(6) == Some("push"))
+                || (is_declared(&["pub", "(", "super", ")", "fn"]) && name(5) == Some("seal"))
         }
         _ => false,
     }

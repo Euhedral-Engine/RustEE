@@ -7,12 +7,17 @@
 // ordering arguments and distinguish strong and weak compare-exchange; `from_mut`, `get_mut`, `into_inner`, `store_mut` and
 // `truncate_history` are removed, because no rule of the Rocq development (gpfsl) has the premise they would need.
 pub use weak_atomic_types::*;
+#[path = "atomic_weak/full_fence.rs"]
+pub mod full_fence;
+#[path = "atomic_weak/pointer.rs"]
+mod pointer;
+pub use pointer::PAtomicWeakPtr;
 
 mod weak_atomic_types {
 
     use core::sync::atomic::{
-        AtomicBool, AtomicI8, AtomicI16, AtomicI32, AtomicIsize, AtomicPtr, AtomicU8, AtomicU16,
-        AtomicU32, AtomicUsize, Ordering,
+        AtomicBool, AtomicI8, AtomicI16, AtomicI32, AtomicIsize, AtomicU8, AtomicU16, AtomicU32,
+        AtomicUsize, Ordering,
     };
 
     #[cfg(target_has_atomic = "64")]
@@ -177,7 +182,8 @@ mod weak_atomic_types {
     #[verifier::accept_recursive_types(T)]
     pub tracked struct AtomicPointsTo<T> {
         no_copy: NoCopy,
-        unused: T,
+        // The history exposes T only to specifications. The token owns no value or pointee.
+        unused: Ghost<T>,
     }
 
     #[cfg(verus_keep_ghost)]
@@ -1147,6 +1153,5 @@ mod weak_atomic_types {
     #[cfg(target_has_atomic_primitive_alignment = "ptr")]
     make_signed_integer_atomic!(PAtomicWeakIsize, AtomicIsize, isize, isize_specs);
 
-    // TODO - AtomicPtr
     } // verus!
 }
