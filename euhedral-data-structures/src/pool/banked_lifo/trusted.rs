@@ -214,3 +214,14 @@ pub(super) mod DebtCalls {
     pub type Instance = ();
     pub type next = ();
 }
+
+#[cfg(verus_keep_ghost)]
+#[path = "verus/epoch_word.rs"]
+pub(super) mod epoch_word;
+
+#[cfg(verus_keep_ghost)]
+pub(super) use epoch_word::{EpochReset, EpochWriter};
+#[cfg(not(verus_keep_ghost))]
+pub(super) type EpochReset = ();
+#[cfg(not(verus_keep_ghost))]
+pub(super) type EpochWriter = ();

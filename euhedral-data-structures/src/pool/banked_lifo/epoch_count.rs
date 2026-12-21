@@ -9,6 +9,7 @@ use vstd::cell::CellId;
 use vstd::invariant::InvariantPredicate;
 use vstd::open_atomic_invariant;
 use vstd::prelude::*;
+use vstd::resource::Loc;
 use vstd::tokens::InstanceId;
 
 use super::trusted::EpochRefs;
@@ -17,6 +18,8 @@ use super::trusted::EpochRefs;
 use super::trusted::epoch_charges::epoch_charges;
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_refs::{EpochLease, EpochZero, room, valid_charges};
+#[cfg(verus_keep_ghost)]
+use super::trusted::epoch_word::EpochWriter;
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_history::{apply_ref_update, initial_ref_region, publish_region};
 #[cfg(verus_keep_ghost)]
@@ -28,9 +31,9 @@ verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};
 
-type Key = ((CellId, InstanceId), InstanceId, int);
-type State = (AtomicPointsTo<u64>, EpochRefs::state);
-type Inv = ObjectiveInvariant<Key, State, EpochPred>;
+type Key = ((CellId, InstanceId), InstanceId, int, Loc);
+pub(super) type State = (AtomicPointsTo<u64>, EpochRefs::state);
+pub(super) type Inv = ObjectiveInvariant<Key, State, EpochPred>;
 
 pub(super) struct EpochCount {
     atomic: PAtomicWeakU64,
@@ -40,7 +43,7 @@ pub(super) struct EpochCount {
     state: Tracked<Inv>,
 }
 
-struct EpochPred;
+pub(super) struct EpochPred;
 
 impl InvariantPredicate<Key, State> for EpochPred {
     closed spec fn inv(key: Key, state: State) -> bool {
@@ -55,6 +58,12 @@ impl InvariantPredicate<Key, State> for EpochPred {
         &&& point.hist().thread_view(phase.region.first) == phase.publication
         &&& point.hist().thread_view(phase.region.last).contains(phase.publication)
         &&& valid_charges(phase.assignments, key.1, key.2)
+        &&& phase.writer.is_some() == !phase.charges.is_empty()
+        &&& phase.writer.is_some() ==> {
+            let writer = phase.writer.unwrap();
+            &&& writer.id() == key.3
+            &&& writer@.seen(phase.publication)
+        }
     }
 }
 
@@ -68,6 +77,25 @@ impl EpochCount {
 
     pub(super) closed spec fn namespace(&self) -> int { self.state@.namespace() }
 
+    pub(super) proof fn proof_invariant(tracked &self) -> (tracked inv: &Inv)
+        ensures inv.constant() == self.key(), inv.namespace() == self.namespace(),
+    {
+        self.state.borrow()
+    }
+
+    pub(super) proof fn writer<'a>(
+        tracked &'a self, tracked state: &'a State, tracked lease: &EpochLease, view: ThreadView,
+    ) -> (tracked writer: &'a EpochWriter)
+        requires self.wf(), EpochPred::inv(self.key(), *state), lease.acquired(self.key().0, view),
+        ensures writer.id() == self.key().3, writer@.seen(view),
+    {
+        let tracked (_, ledger) = state;
+        self.model.borrow().current(lease.pin.element(), lease.written(), ledger, &lease.pin, &lease.origin);
+        let current = ledger.value().writer.unwrap();
+        current@.forward(lease.written(), view);
+        self.model.borrow().live_writer(current, ledger)
+    }
+
     pub(super) open spec fn accepts(&self, charge: epoch_charges::slots) -> bool {
         charge.instance_id() == self.key().1 && 0 <= charge.element() < self.key().2
     }
@@ -80,22 +108,22 @@ impl EpochCount {
     #[inline]
     #[verus_spec(count =>
         with Ghost(ns): Ghost<int>, Ghost(budget): Ghost<InstanceId>, Ghost(limit): Ghost<int>,
-            Tracked(initial): Tracked<ViewSeen> -> created: Tracked<(EpochZero, ViewSeen)>
+            Ghost(writer): Ghost<Loc>, Tracked(initial): Tracked<ViewSeen> -> created: Tracked<(EpochZero, ViewSeen)>
         requires 0 <= limit <= u64::MAX,
         ensures
-            count.wf(), count.namespace() == ns, count.key().1 == budget, count.key().2 == limit,
+            count.wf(), count.namespace() == ns, count.key().1 == budget, count.key().2 == limit, count.key().3 == writer,
             created@.0.acquired(count.key().0, created@.1@), created@.1@.contains(initial@),
     )]
     pub(super) fn new() -> Self {
         proof_decl! { let tracked created; }
         let count = verus_exec_expr! {{
             let (atomic, Tracked(point), Tracked(view), Ghost(at)) = PAtomicWeakU64::new_incl(0, Tracked(initial));
-            let tracked (Tracked(model), Tracked(ledger), _, Tracked(zero), _) = EpochRefs::Instance::new(at, view@, Map::tracked_empty());
+            let tracked (Tracked(model), Tracked(ledger), _, Tracked(zero), _) = EpochRefs::Instance::new(at, view@, Map::tracked_empty(), None);
             proof {
                 initial_ref_region(point, at, view@);
                 created = (EpochZero { zero: zero.tracked_unwrap(), retired: None, point }, view);
             }
-            let tracked state = Inv::new(((atomic.loc(), model.id()), budget, limit), (point, ledger), ns);
+            let tracked state = Inv::new(((atomic.loc(), model.id()), budget, limit, writer), (point, ledger), ns);
             Self { atomic, model: Tracked(model), state: Tracked(state) }
         }};
         proof_with! { |= Tracked(created) }
@@ -105,9 +133,10 @@ impl EpochCount {
     #[inline]
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(zero): Tracked<EpochZero>,
-            Tracked(charge): Tracked<epoch_charges::slots>
+            Tracked(charge): Tracked<epoch_charges::slots>, Tracked(writer): Tracked<EpochWriter>
             -> acquired: Tracked<(EpochLease, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, StoreData)>)>
         requires self.wf(), zero.acquired(self.key().0, old(vs)@), self.accepts(charge),
+            writer.id() == self.key().3, writer@.seen(old(vs)@),
         ensures
             final(vs)@.contains(old(vs)@),
             acquired@.0.acquired(self.key().0, final(vs)@), acquired@.0.pin.element().0 == charge.element(),
@@ -140,7 +169,11 @@ impl EpochCount {
                     self.model.borrow().current_zero(prior, &ledger, &zero.zero);
                     zero.point.get_timestamp_loc(old, caller);
                     publish_region(old, point, ledger.value().region, 1, event.timestamp, caller, event.message_view);
-                    let tracked (Tracked(pin), Tracked(origin)) = self.model.borrow().publish(id, event.timestamp, event.message_view, prior, charge, &mut ledger, zero.zero, charge);
+                    writer@.forward(caller, event.message_view);
+                    let tracked (Tracked(pin), Tracked(origin)) = self.model.borrow().publish(
+                        id, event.timestamp, event.message_view, prior, charge, writer,
+                        &mut ledger, zero.zero, charge, writer,
+                    );
                     acquired = (EpochLease { pin, origin, point }, Ghost((old, point, event)));
                     state = (point, ledger);
                 }
@@ -223,7 +256,7 @@ impl EpochCount {
     #[inline]
     #[verus_spec(before =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<EpochLease>
-            -> retired: Tracked<(epoch_charges::slots, Option<EpochZero>,
+            -> retired: Tracked<(epoch_charges::slots, Option<(EpochZero, EpochWriter)>,
                 Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>)>
         requires self.wf(), held.acquired(self.key().0, old(vs)@),
         ensures
@@ -231,9 +264,10 @@ impl EpochCount {
             retired@.0.element() == held.pin.element().0, self.accepts(retired@.0),
             retired@.1.is_some() == (before == 1),
             retired@.1.is_some() ==> {
-                let zero = retired@.1.unwrap();
+                let (zero, writer) = retired@.1.unwrap();
                 &&& zero.acquired(self.key().0, final(vs)@)
                 &&& zero.retired == Some(held.origin)
+                &&& writer.id() == self.key().3 && writer@.seen(final(vs)@)
             },
             {
                 let (prior, after, event) = retired@.2@;
@@ -273,13 +307,18 @@ impl EpochCount {
                     let next = wrapping_sub(word, 1);
                     assert(next == word - 1) by (bit_vector) requires word > 0, next == (word - 1) as u64,;
                     let region = apply_ref_update(before, point, prior.region, word, next, event);
-                    let tracked (Tracked(zero), Tracked(charge)) = self.model.borrow().release(pin.0, region, event.store_message_view, &mut ledger, held.pin);
-                    let tracked vacant = if zero.is_some() {
-                        Some(EpochZero { zero: zero.tracked_unwrap(), retired: Some(held.origin), point })
+                    if word == 1 {
+                        let current = prior.writer.unwrap();
+                        let tracked (Tracked(zero), Tracked(charge), Tracked(writer)) =
+                            self.model.borrow().release_last(pin.0, region, event.store_message_view, &mut ledger, held.pin);
+                        assert(writer == current);
+                        current@.forward(prior.publication, vs@);
+                        retired = (charge, Some((EpochZero { zero, retired: Some(held.origin), point }, writer)),
+                            Ghost((before, point, event)));
                     } else {
-                        None
-                    };
-                    retired = (charge, vacant, Ghost((before, point, event)));
+                        let tracked charge = self.model.borrow().release_some(pin.0, region, &mut ledger, held.pin);
+                        retired = (charge, None, Ghost((before, point, event)));
+                    }
                     state = (point, ledger);
                 }
             });

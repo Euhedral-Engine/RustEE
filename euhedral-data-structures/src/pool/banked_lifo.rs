@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
 use std::sync::atomic::{AtomicU32, AtomicU64};
 
 use encoding::{Encoding, FIRST_EPOCH};
+use epoch::Epoch;
 use epoch_count::EpochCount;
 use fast::FastHead;
 pub(super) use free_ids::StorageError;
@@ -13,13 +14,13 @@ use link::NextLink;
 use record::{NO_DEBT, Record};
 use references::ReferenceCount;
 pub(super) use word::END;
-use word::{CLOSED, COHORT, cursor};
-
+use word::{CLOSED, COHORT, INIT, cursor};
 #[cfg(test)]
 use word::{FROZEN, UNINITIALIZED};
 
 mod banks;
 mod encoding;
+mod epoch;
 mod epoch_count;
 mod fast;
 mod free_ids;
@@ -32,11 +33,12 @@ pub(super) mod trusted;
 mod wide;
 mod word;
 
-const INIT: u32 = END - 1;
 const _: () = assert!(size_of::<NextLink>() == size_of::<AtomicU32>());
 const _: () = assert!(align_of::<NextLink>() == align_of::<AtomicU32>());
 const _: () = assert!(size_of::<FreeWord>() == size_of::<AtomicU64>());
 const _: () = assert!(align_of::<FreeWord>() == align_of::<AtomicU64>());
+const _: () = assert!(size_of::<Epoch>() == 3 * size_of::<AtomicU64>());
+const _: () = assert!(align_of::<Epoch>() == align_of::<AtomicU64>());
 const _: () = assert!(size_of::<EpochCount>() == size_of::<AtomicU64>());
 const _: () = assert!(align_of::<EpochCount>() == align_of::<AtomicU64>());
 const _: () = assert!(size_of::<ReferenceCount>() == size_of::<AtomicU64>());
@@ -65,19 +67,9 @@ impl LifoHead {
     fn new(slot: u32) -> Self {
         Self {
             fast: FastHead::new(slot),
-            initial_epoch: Epoch {
-                refs: EpochCount::new(),
-                cursor: AtomicU64::new(cursor(INIT, 0)),
-                suffix: AtomicU32::new(INIT),
-            },
+            initial_epoch: Epoch::new(),
         }
     }
-}
-
-struct Epoch {
-    refs: EpochCount,
-    cursor: AtomicU64,
-    suffix: AtomicU32,
 }
 
 pub(super) struct BankedLifo {
@@ -110,11 +102,7 @@ impl BankedLifo {
             free_records,
             free_epochs: FreeIds::new(epoch_count)?,
             records,
-            epochs: allocate(epoch_count, |_| Epoch {
-                refs: EpochCount::new(),
-                cursor: AtomicU64::new(cursor(INIT, 0)),
-                suffix: AtomicU32::new(INIT),
-            })?,
+            epochs: allocate(epoch_count, |_| Epoch::new())?,
             links: NextLink::allocate(capacity, full).ok_or(StorageError)?,
         })
     }
@@ -189,8 +177,7 @@ impl BankedLifo {
         loop {
             if let Some(id) = self.free_epochs.take_below(self.epochs.len()) {
                 let epoch = &self.epochs[id];
-                epoch.cursor.store(cursor(INIT, 0), Relaxed);
-                epoch.suffix.store(INIT, Relaxed);
+                epoch.reset();
                 epoch.refs.publish();
                 return id;
             }
@@ -272,9 +259,7 @@ impl BankedLifo {
         self.settle_debt(id);
         let epoch = self.epoch(head, self.record_epoch(id));
         let top = self.record_slot(head, id);
-        let _ = epoch
-            .cursor
-            .compare_exchange(cursor(INIT, 0), cursor(top, 0), AcqRel, Acquire);
+        let _ = epoch.compare_cursor(cursor(INIT, 0), cursor(top, 0));
         if Self::replace(head, expected, self.empty()) {
             self.release_record(id, 1);
         }
@@ -425,7 +410,7 @@ impl BankedLifo {
 
     fn pop_detached(&self, head: &LifoHead, id: usize) -> u32 {
         let epoch = self.epoch(head, id);
-        let mut current = epoch.cursor.fetch_or(0, Acquire);
+        let mut current = epoch.fetch_or_cursor(0, Acquire);
         loop {
             let slot = current as u32;
             let cut = (current >> 32) as u32;
@@ -433,10 +418,7 @@ impl BankedLifo {
                 self.install_suffix(epoch, current);
             }
             let next = self.links[slot as usize].load();
-            match epoch
-                .cursor
-                .compare_exchange(current, cursor(next, cut), AcqRel, Acquire)
-            {
+            match epoch.compare_cursor(current, cursor(next, cut)) {
                 Ok(_) => return slot,
                 Err(actual) => current = actual,
             }
@@ -444,7 +426,7 @@ impl BankedLifo {
     }
 
     fn install_suffix(&self, epoch: &Epoch, sealed: u64) -> u32 {
-        let known = epoch.suffix.fetch_or(0, Acquire);
+        let known = epoch.sample_suffix(Acquire);
         if known != INIT {
             return known;
         }
@@ -466,11 +448,11 @@ impl BankedLifo {
             slot = END;
         }
         if slot as usize >= self.links.len() {
-            let installed = epoch.suffix.fetch_or(0, AcqRel);
+            let installed = epoch.sample_suffix(AcqRel);
             assert_ne!(installed, INIT);
             return installed;
         }
-        match epoch.suffix.compare_exchange(INIT, slot, AcqRel, Acquire) {
+        match epoch.compare_suffix(INIT, slot) {
             Ok(_) => slot,
             Err(actual) => actual,
         }
@@ -501,7 +483,7 @@ impl BankedLifo {
             }
             self.clear(head, closed, id);
             let epoch = self.epoch(head, self.record_epoch(id));
-            let current = epoch.cursor.fetch_or(u64::from(available) << 32, AcqRel);
+            let current = epoch.fetch_or_cursor(u64::from(available) << 32, AcqRel);
             let first = self.install_suffix(epoch, cursor(current as u32, available));
             self.release_record(id, u64::from(available));
             return first;

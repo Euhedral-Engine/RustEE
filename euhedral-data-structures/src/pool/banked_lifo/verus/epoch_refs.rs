@@ -9,6 +9,7 @@ use vstd::prelude::*;
 use vstd::set_lib::range_set_properties;
 use vstd::tokens::InstanceId;
 
+use super::epoch_word::EpochWriter;
 use super::refs_history::RefRegion;
 
 use super::epoch_charges::epoch_charges;
@@ -30,6 +31,7 @@ pub ghost struct EpochPhase {
     pub charges: Set<int>,
     pub publication: ThreadView,
     pub assignments: Map<int, epoch_charges::slots>,
+    pub writer: Option<EpochWriter>,
 }
 
 pub(in crate::pool::banked_lifo) tracked struct EpochLease {
@@ -122,6 +124,8 @@ tokenized_state_machine! {
             pub zero: Option<(nat, ThreadView)>,
             #[sharding(storage_map)]
             pub assigned: Map<int, epoch_charges::slots>,
+            #[sharding(storage_option)]
+            pub held_writer: Option<EpochWriter>,
             #[sharding(persistent_map)]
             pub publications: Map<nat, ThreadView>,
         }
@@ -150,6 +154,11 @@ tokenized_state_machine! {
         }
 
         #[invariant]
+        pub fn shared_writer(&self) -> bool {
+            self.held_writer == self.state.writer && self.held_writer.is_some() == !self.state.charges.is_empty()
+        }
+
+        #[invariant]
         pub fn vacant(&self) -> bool {
             &&& self.zero.is_some() == self.state.charges.is_empty()
             &&& self.zero.is_some() ==> self.zero.unwrap()
@@ -160,26 +169,28 @@ tokenized_state_machine! {
             new(start: nat, view: ThreadView) {
                 init state = EpochPhase {
                     region: RefRegion { first: start, last: start },
-                    charges: Set::empty(), publication: view, assignments: Map::empty(),
+                    charges: Set::empty(), publication: view, assignments: Map::empty(), writer: None,
                 };
                 init live = Set::empty();
                 init zero = Some((start, view));
                 init assigned = Map::empty();
                 init publications = Map::empty();
+                init held_writer = None;
             }
         }
 
         transition! {
-            publish(id: int, birth: nat, view: ThreadView, prior: (nat, ThreadView), charge: epoch_charges::slots) {
+            publish(id: int, birth: nat, view: ThreadView, prior: (nat, ThreadView), charge: epoch_charges::slots, writer: EpochWriter) {
                 require birth > pre.state.region.first;
                 remove zero -= Some(prior);
                 add live += set { (id, birth) };
                 deposit assigned += [id => charge];
                 add publications (union)= [birth => view];
+                deposit held_writer += Some(writer);
                 update state = EpochPhase {
                     region: RefRegion { first: birth, last: birth },
                     charges: Set::empty().insert(id), publication: view,
-                    assignments: Map::empty().insert(id, charge),
+                    assignments: Map::empty().insert(id, charge), writer: Some(writer),
                 };
             }
         }
@@ -199,19 +210,34 @@ tokenized_state_machine! {
         }
 
         transition! {
-            release(id: int, region: RefRegion, message: ThreadView) {
+            release_some(id: int, region: RefRegion) {
+                remove live -= set { (id, pre.state.region.first) };
+                withdraw assigned -= [id => pre.state.assignments[id]];
+                let left = pre.state.charges.remove(id);
+                require !left.is_empty() && region.first == pre.state.region.first;
+                update state = EpochPhase {
+                    region, charges: left, assignments: pre.state.assignments.remove(id), ..pre.state
+                };
+            }
+        }
+
+        transition! {
+            release_last(id: int, region: RefRegion, message: ThreadView) {
                 remove live -= set { (id, pre.state.region.first) };
                 withdraw assigned -= [id => pre.state.assignments[id]];
                 let left = pre.state.charges.remove(id);
                 let assignments = pre.state.assignments.remove(id);
-                add zero += (if left.is_empty() { Some((region.first, message)) } else { None });
-                if left.is_empty() {
-                    require region.first > pre.state.region.first;
-                    update state = EpochPhase { region, charges: left, publication: message, assignments };
-                } else {
-                    require region.first == pre.state.region.first;
-                    update state = EpochPhase { region, charges: left, assignments, ..pre.state };
-                }
+                require left.is_empty() && region.first > pre.state.region.first;
+                add zero += Some((region.first, message));
+                withdraw held_writer -= Some(pre.state.writer.unwrap());
+                update state = EpochPhase { region, charges: left, publication: message, assignments, writer: None };
+            }
+        }
+
+        property! {
+            live_writer(writer: EpochWriter) {
+                require pre.state.writer == Some(writer);
+                guard held_writer >= Some(writer);
             }
         }
 
@@ -246,7 +272,7 @@ tokenized_state_machine! {
         fn new_inductive(post: Self, start: nat, view: ThreadView) {}
 
         #[inductive(publish)]
-        fn publish_inductive(pre: Self, post: Self, id: int, birth: nat, view: ThreadView, prior: (nat, ThreadView), charge: epoch_charges::slots) {
+        fn publish_inductive(pre: Self, post: Self, id: int, birth: nat, view: ThreadView, prior: (nat, ThreadView), charge: epoch_charges::slots, writer: EpochWriter) {
             assert(!pre.publications.dom().contains(birth));
             assert(pre.assigned =~= Map::empty());
             assert(pre.live.is_empty()) by {
@@ -259,8 +285,11 @@ tokenized_state_machine! {
         #[inductive(retain)]
         fn retain_inductive(pre: Self, post: Self, id: int, region: RefRegion, charge: epoch_charges::slots) {}
 
-        #[inductive(release)]
-        fn release_inductive(pre: Self, post: Self, id: int, region: RefRegion, message: ThreadView) {
+        #[inductive(release_some)]
+        fn release_some_inductive(pre: Self, post: Self, id: int, region: RefRegion) {}
+
+        #[inductive(release_last)]
+        fn release_last_inductive(pre: Self, post: Self, id: int, region: RefRegion, message: ThreadView) {
             if post.state.charges.is_empty() {
                 assert forall|pin: (int, nat)| !#[trigger] post.live.contains(pin) by {
                     if post.live.contains(pin) {

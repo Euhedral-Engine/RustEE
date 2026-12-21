@@ -19,6 +19,9 @@ euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtResult obj
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochLease objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochPhase objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochZero objective
+euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs EpochAccess objective
+euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs EpochRegion objective
+euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs EpochReset objective
 euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs Admission objective
 euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs GateState objective
 euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs Reopened objective

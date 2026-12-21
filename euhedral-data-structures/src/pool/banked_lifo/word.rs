@@ -12,6 +12,8 @@ pub(in crate::pool) const END: u32 = u32::MAX;
 
 pub(super) const COHORT: u32 = u32::MAX;
 
+pub(super) const INIT: u32 = END - 1;
+
 pub(super) const FROZEN: u32 = u32::MAX - 1;
 pub(super) const UNINITIALIZED: u64 = u64::MAX;
 

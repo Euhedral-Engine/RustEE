@@ -103,6 +103,20 @@ to associate these charges with actual record IDs and outstanding
 slot reservations, and to carry the epoch's reset history and lease
 through the bitmap.
 
+The [epoch cursor and suffix](../../src/pool/banked_lifo/epoch.rs) keep
+separate atomic histories with dense timestamps after each reset.
+Reset needs the exclusive field writer and the last count's zero
+receipt. The next count publication takes that writer into shared
+custody and the last decrement returns it. The inline first epoch
+instead keeps a permanent writer. An operation on a counted epoch
+borrows the writer through a pin for its current incarnation. Actual
+RMWs extend the corresponding dense history and their receipts
+identify the word used by a successful CAS. A failed CAS may see
+an earlier message from that incarnation. These checks bind the
+field operations and reset to the epoch incarnation. The stack still
+needs to carry the pinned chain, admitted prefix and drain suffix
+through the physical field updates.
+
 Positive availability rows admit the required prefix of snapshot IDs
 and the permanent transition ID. The zero row also contains the empty
 code. This layout fits into 64 bits at the largest logical capacity
