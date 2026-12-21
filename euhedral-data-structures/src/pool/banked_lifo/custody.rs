@@ -20,9 +20,9 @@ use super::trusted::epoch_word::EpochAccess;
 #[cfg(verus_keep_ghost)]
 use super::trusted::link_model::describes_links;
 #[cfg(verus_keep_ghost)]
-use super::trusted::tags::{
-    AvailabilityObservation, CohortAvailability, CohortReady, MarkObservation,
-};
+use super::trusted::AvailabilityObservation;
+#[cfg(verus_keep_ghost)]
+use super::trusted::tags::{CohortAvailability, CohortReady, MarkObservation};
 #[cfg(verus_keep_ghost)]
 use super::trusted::{LinkDirectory, LinkOwner, owns_write};
 use super::word::{COHORT, END};
@@ -30,6 +30,8 @@ use super::word::{COHORT, END};
 use core::sync::atomic::Ordering;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, LoadData, load_relaxed, update_success};
+#[cfg(verus_keep_ghost)]
+use vstd::cell::CellId;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::set_lib::range_set_properties;
@@ -112,6 +114,9 @@ impl LifoHead {
             &&& read.before.loc() == self.fast.tagged.cohort_loc()
             &&& read.after.loc() == self.fast.tagged.cohort_loc()
             &&& read.before.hist().is_max_timestamp(read.event.load_timestamp)
+            &&& read.after.hist().is_max_timestamp(read.event.load_timestamp + 1)
+            &&& read.event.success_order == Ordering::Acquire
+            &&& read.event.failure_order.is_none() && read.event.weak.is_none()
             &&& update_success(read.before, read.after, read.entered, returned, read.word, read.word, Ordering::Acquire, read.event)
             &&& lifo.encoding.valid(read.available, read.record)
             &&& lifo.encoding.word(read.available, read.record) == read.word
@@ -119,6 +124,24 @@ impl LifoHead {
         } else {
             empty == (witness.tagged as u32 == END)
         }
+    }
+
+    pub(in crate::pool) closed spec fn selector_identity(&self) -> (CellId, InstanceId) {
+        (self.fast.tagged.loc(), self.fast.tagged.history_id())
+    }
+
+    pub(in crate::pool) closed spec fn cohort_location(&self) -> CellId {
+        self.fast.tagged.cohort_loc()
+    }
+
+    pub(in crate::pool) proof fn project_emptiness(
+        &self, lifo: &BankedLifo, empty: bool, invoked: ThreadView, returned: ThreadView,
+        witness: AvailabilityObservation,
+    )
+        requires self.witnessed_emptiness(lifo, empty, invoked, returned, witness),
+        ensures witness.during(self.selector_identity(), self.cohort_location(), empty, invoked, returned),
+    {
+        witness.expose();
     }
 
     pub(in crate::pool) closed spec fn started(

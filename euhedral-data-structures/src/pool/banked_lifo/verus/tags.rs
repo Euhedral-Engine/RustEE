@@ -552,10 +552,72 @@ pub(in crate::pool) ghost struct CohortAvailability {
     pub event: UpdateData,
 }
 
-pub(in crate::pool) ghost struct AvailabilityObservation {
-    pub tagged: u64,
-    pub selector: LatestSample,
-    pub cohort: Option<CohortAvailability>,
+/// The physical observations supporting one completed emptiness check.
+pub ghost struct AvailabilityObservation {
+    pub(in crate::pool) tagged: u64,
+    pub(in crate::pool) selector: LatestSample,
+    pub(in crate::pool) cohort: Option<CohortAvailability>,
+}
+
+impl AvailabilityObservation {
+    pub closed spec fn selector_history(self) -> InstanceId {
+        self.selector.stamp.instance_id()
+    }
+
+    pub closed spec fn selector_step(self) -> (u64, AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData) {
+        (self.tagged, self.selector.before, self.selector.after, self.selector.update)
+    }
+
+    pub closed spec fn cohort_step(self) ->
+        Option<(u32, u64, ThreadView, AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>
+    {
+        match self.cohort {
+            None => None,
+            Some(read) => Some((read.available, read.word, read.entered, read.before, read.after, read.event)),
+        }
+    }
+
+    pub open spec fn during(
+        self, selector: (CellId, InstanceId), cohort_loc: CellId,
+        empty: bool, invoked: ThreadView, returned: ThreadView,
+    ) -> bool {
+        &&& self.selector_history() == selector.1
+        &&& {
+            let (word, before, after, event) = self.selector_step();
+            &&& before.loc() == selector.0 && after.loc() == selector.0
+            &&& event.success_order == Ordering::Acquire && event.failure_order.is_none() && event.weak.is_none()
+            &&& before.hist().is_max_timestamp(event.load_timestamp)
+            &&& after.hist().is_max_timestamp(event.load_timestamp + 1)
+            &&& before.hist().value(event.load_timestamp) == word
+            &&& after.hist().value(event.load_timestamp + 1) == word
+            &&& (before.get_timestamp(invoked).is_none()
+                || before.get_timestamp(invoked).unwrap() < event.load_timestamp + 1)
+            &&& after.get_timestamp(returned).is_some()
+            &&& after.get_timestamp(returned).unwrap() >= event.load_timestamp + 1
+            &&& self.cohort_step().is_none() ==> empty == (word as u32 == u32::MAX)
+        }
+        &&& self.cohort_step().is_some() ==> {
+            let (available, word, entered, before, after, event) = self.cohort_step().unwrap();
+            &&& entered.contains(invoked)
+            &&& before.loc() == cohort_loc && after.loc() == cohort_loc
+            &&& before.hist().is_max_timestamp(event.load_timestamp)
+            &&& after.hist().is_max_timestamp(event.load_timestamp + 1)
+            &&& event.success_order == Ordering::Acquire && event.failure_order.is_none() && event.weak.is_none()
+            &&& update_success(before, after, entered, returned, word, word, Ordering::Acquire, event)
+            &&& empty == (available == 0)
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn expose(self)
+        ensures
+            self.selector_history() == self.selector.stamp.instance_id(),
+            self.selector_step() == (self.tagged, self.selector.before, self.selector.after, self.selector.update),
+            self.cohort_step() == if self.cohort.is_some() {
+                let read = self.cohort.unwrap();
+                Some((read.available, read.word, read.entered, read.before, read.after, read.event))
+            } else { None },
+    {
+    }
 }
 
 pub tracked struct LatestSample {
@@ -573,6 +635,8 @@ impl LatestSample {
         &&& self.after.loc() == loc
         &&& self.before.hist().is_max_timestamp(self.update.load_timestamp)
         &&& self.after.hist().is_max_timestamp(self.update.load_timestamp + 1)
+        &&& self.update.success_order == Ordering::Acquire
+        &&& self.update.failure_order.is_none() && self.update.weak.is_none()
         &&& self.stamp.instance_id() == history
         &&& self.stamp.element().0 == self.update.load_timestamp + 1
         &&& self.stamp.element().1.word == word
@@ -585,6 +649,8 @@ impl LatestSample {
     ) -> bool {
         &&& self.before.loc() == loc
         &&& self.after.loc() == loc
+        &&& self.update.success_order == Ordering::Acquire
+        &&& self.update.failure_order.is_none() && self.update.weak.is_none()
         &&& self.stamp.instance_id() == history
         &&& self.stamp.element().0 == self.update.load_timestamp + 1
         &&& self.stamp.element().1.word == word

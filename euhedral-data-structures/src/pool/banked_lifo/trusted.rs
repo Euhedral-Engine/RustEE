@@ -151,6 +151,8 @@ pub(super) mod refs_history;
 #[path = "verus/tags.rs"]
 pub(super) mod tags;
 #[cfg(verus_keep_ghost)]
+pub use tags::AvailabilityObservation;
+#[cfg(verus_keep_ghost)]
 #[path = "verus/wide.rs"]
 pub(super) mod wide_model;
 #[cfg(verus_keep_ghost)]
