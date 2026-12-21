@@ -9,7 +9,8 @@ of the chunk before it can renew credit from the global head.
 
 - [Credit calculation](../../src/queues/queue_utils.rs) returns a new
   epoch exactly when the signed wrapping difference leaves positive room
-  within the configured window.
+  within the configured window. A successful refresh advances the epoch
+  beyond the exhausted tail.
 - [Credit proof](../../src/queues/verus/sp_credit.rs) shows that a coherent
   head sample at exhaustion lies within one window of the producer's
   position. Under that bound the wrapping calculation gives the exact
@@ -32,7 +33,9 @@ word preserves its most recent sample as the lower bound. Producer and
 consumer role handoffs preserve those orderings. Only the producer that
 owns the active chunk updates the cached entry state, and it clears
 that evidence when linking a successor. The initial chunk starts at the
-consumer's initial head.
+consumer's initial head. A bounded queue keeps that chunk for its whole
+lifetime and uses its initial entry to refresh credit. A successful
+refresh or a link grants positive room for the next offer.
 
 Manual review checks these native atomic operations, pointer lifetime,
 payload publication, and ring capacity. The proof takes those facts as

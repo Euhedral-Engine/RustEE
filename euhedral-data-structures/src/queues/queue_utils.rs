@@ -126,7 +126,9 @@ pub fn round_chunk_size(chunk_size: u64) -> (rounded: u64)
 /// Returns an epoch with positive credit from a head sample in the active window.
 #[inline]
 pub(super) fn sp_credit_epoch(head: i64, tail: i64, window: i64) -> (epoch: Option<i64>)
-    ensures epoch == credit_epoch(head, tail, window),
+    ensures
+        epoch == credit_epoch(head, tail, window),
+        epoch.is_some() ==> epoch.unwrap() != tail,
 {
     let next = head.wrapping_add(window);
     let room = next.wrapping_sub(tail);

@@ -260,10 +260,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     #[inline]
     pub(crate) unsafe fn sp_offer(&self, item: T) -> Result<(), T> {
         let tail = self.tail.load(Ordering::Relaxed);
-        while self.producer.epoch.load(Ordering::Relaxed) == tail {
-            if !unsafe { self.sp_make_room(tail) } {
-                return Err(item);
-            }
+        if self.producer.epoch.load(Ordering::Relaxed) == tail
+            && !unsafe { self.sp_make_room(tail) }
+        {
+            return Err(item);
         }
         let chunk = unsafe { &*self.producer.tail_chunk.load(Ordering::Relaxed) };
         unsafe { self.slot_at(chunk, tail).publish(item) };
@@ -310,9 +310,17 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         drain.taken()
     }
 
-    /// The producer has caught up with `epoch`. Raises it if the consumer freed room, otherwise starts
-    /// a new chunk; returns false only for a full bounded queue.
+    /// Grants room for the next offer. Returns false for a full bounded queue.
+    ///
+    /// # Safety
+    ///
+    /// The sole producer has exhausted the current chunk's epoch at `tail`.
     unsafe fn sp_make_room(&self, tail: i64) -> bool {
+        if self.config.bounded {
+            // SAFETY: a bounded queue stays in its initial chunk.
+            return unsafe { self.sp_refresh_credit(tail) };
+        }
+
         // SAFETY: this queue has one active producer, which owns this entry cache.
         let waiting_for_entry = unsafe { &mut *self.producer.waiting_for_entry.get() };
         if *waiting_for_entry {
@@ -321,15 +329,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             // Entry orders the following head sample after this activation's boundary store.
             *waiting_for_entry = !unsafe { &*chunk }.consumer_entered.load(Ordering::Acquire);
         }
-        if !*waiting_for_entry {
-            let head = self.consumer.head.load(Ordering::Acquire);
-            if let Some(next_epoch) = sp_credit_epoch(head, tail, self.config.window) {
-                self.producer.epoch.store(next_epoch, Ordering::Relaxed);
-                return true;
-            }
-        }
-        if self.config.bounded {
-            return false;
+        // SAFETY: a clear cache means the initial chunk or an acquired entry.
+        if !*waiting_for_entry && unsafe { self.sp_refresh_credit(tail) } {
+            return true;
         }
 
         let old = self.producer.tail_chunk.load(Ordering::Relaxed);
@@ -344,6 +346,19 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         self.producer
             .epoch
             .store(tail.wrapping_add(self.config.window), Ordering::Relaxed);
+        true
+    }
+
+    /// # Safety
+    ///
+    /// The sole producer has exhausted the epoch at `tail` and established entry into this chunk.
+    #[inline]
+    unsafe fn sp_refresh_credit(&self, tail: i64) -> bool {
+        let head = self.consumer.head.load(Ordering::Acquire);
+        let Some(next_epoch) = sp_credit_epoch(head, tail, self.config.window) else {
+            return false;
+        };
+        self.producer.epoch.store(next_epoch, Ordering::Relaxed);
         true
     }
 
