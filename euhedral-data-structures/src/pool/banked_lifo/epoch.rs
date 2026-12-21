@@ -767,6 +767,10 @@ impl Epoch {
                 let (epochs, ids) = result.unwrap();
                 &&& epochs@.len() == count
                 &&& ids.wf() && ids.capacity() == count && ids.namespace() == bitmap_ns
+                &&& ids.inventory_namespace() == {
+                    let after_refs = if refs_ns > ns { refs_ns } else { ns };
+                    1 + if bitmap_ns > after_refs { bitmap_ns } else { after_refs }
+                }
                 &&& directory(epochs@, ids.keys(), ns, refs_ns, budget, count as int)
                 &&& installed@.1.unwrap().instance_id() == ids.start_id()
             },
@@ -985,11 +989,11 @@ impl Epoch {
     fn return_slot(&self, ids: &FreeIds, id: usize) {
         proof_decl! {
             let tracked (bit, vacancy) = slot.for_return(ids, id, ready, zero, vs@);
-            let ghost released;
+            let tracked released;
         }
-        proof_with! { Tracked(vs), Tracked(bit), Tracked(Some(vacancy)) => Ghost(released) }
+        proof_with! { Tracked(vs), Tracked(bit), Tracked(Some(vacancy)) => Tracked(released) }
         ids.release(id);
-        proof_decl! { let ghost physical = released.0; }
+        proof_decl! { let ghost physical = released.0@; }
         proof_with! { |= Ghost(physical) }
         ()
     }
