@@ -35,7 +35,7 @@ pub open spec fn sealed_history<N>(
     history: euhedral_weak_memory::atomic_weak::AtomicHistory<*mut N>,
     begin: nat,
     tip: nat,
-    sealed: Option<(Sealed, nat)>,
+    sealed: Option<(Sealed, nat, nat)>,
 ) -> bool {
     forall|stamp: nat| #[trigger] history.contains_timestamp(stamp) && begin <= stamp && (
         history.value(stamp).addr() == 1 || history.value(stamp).addr() == 2
@@ -47,7 +47,7 @@ pub type EpochState = ((EpochAccess::publication, EpochAccess::next), (EpochAcce
 pub type HeadState<N> = (
     (
         AtomicPointsTo<*mut N>,
-        ((StackOrder::current, StackOrder::outstanding), (HeadVersions::written, (EpochState, Ghost<HeadFacts<N>>))),
+        ((StackOrder::current, (StackOrder::outstanding, StackOrder::next_seal)), (HeadVersions::written, (EpochState, Ghost<HeadFacts<N>>))),
     ),
     ChainLeases<N>,
 );
@@ -57,7 +57,7 @@ pub struct HeadPredicate;
 
 impl<N> InvariantPredicate<HeadKey<N>, HeadState<N>> for HeadPredicate {
     open spec fn inv(key: HeadKey<N>, state: HeadState<N>) -> bool {
-        let ((atomic, ((order, offers), (versions, (epoch_state, facts)))), leases) = state;
+        let ((atomic, ((order, (offers, next_seal)), (versions, (epoch_state, facts)))), leases) = state;
         let ((publication, next), (active, frozen)) = epoch_state;
         let epoch = publication.value();
         let current = order.value();
@@ -66,6 +66,7 @@ impl<N> InvariantPredicate<HeadKey<N>, HeadState<N>> for HeadPredicate {
         &&& key.0 == atomic.loc()
         &&& key.1 == order.instance_id()
         &&& key.1 == offers.instance_id()
+        &&& key.1 == next_seal.instance_id()
         &&& key.2 == versions.instance_id()
         &&& key.3 == publication.instance_id()
         &&& key.3 == next.instance_id()
@@ -112,26 +113,26 @@ pub(super) proof fn record_sealed_history<N>(
     tip: nat,
     written: *mut N,
     published: euhedral_weak_memory::thread_view::ThreadView,
-    reason: Option<Sealed>,
+    sealed: Option<(Sealed, nat, nat)>,
 )
     requires
         sealed_history(before, begin, tip, None),
         before.is_max_timestamp(tip),
-        if reason.is_some() {
-            written.addr() == sealed_address(reason.unwrap())
+        if sealed.is_some() {
+            written.addr() == sealed_address(sealed.unwrap().0) && sealed.unwrap().1 == tip + 1
         } else {
             written.addr() != 1 && written.addr() != 2
         },
     ensures sealed_history(
         before.insert(tip + 1, written, published), begin, tip + 1,
-        if reason.is_some() { Some((reason.unwrap(), tip + 1)) } else { None },
+        sealed,
     ),
 {
     broadcast use euhedral_weak_memory::atomic_weak::group_view_history;
     let after = before.insert(tip + 1, written, published);
     assert forall|stamp: nat| #[trigger] after.contains_timestamp(stamp) && begin <= stamp && (
         after.value(stamp).addr() == 1 || after.value(stamp).addr() == 2
-    ) implies stamp == tip + 1 && reason.is_some() && after.value(stamp).addr() == sealed_address(reason.unwrap()) by {
+    ) implies stamp == tip + 1 && sealed.is_some() && sealed.unwrap().1 == stamp && after.value(stamp).addr() == sealed_address(sealed.unwrap().0) by {
         if stamp != tip + 1 {
             assert(before.contains_timestamp(stamp));
             assert(after.value(stamp) == before.value(stamp));

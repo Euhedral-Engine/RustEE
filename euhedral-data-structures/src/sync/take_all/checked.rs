@@ -3,7 +3,7 @@
 
 use super::head::Head;
 use super::types::{
-    Admission, EpochPublication, HeadRead, LinkLease, Reset, Seal, TakenLinks, Winner,
+    Admission, EpochPublication, HeadRead, LinkLease, Reset, Seal, SealAttempt, TakenLinks, Winner,
 };
 use super::{Linked, Sealed, raw, sealed_by, sentinel};
 use core::ptr::{self, NonNull};
@@ -32,7 +32,7 @@ type PushOutcome<N> = (
     Result<(), Sealed>, Tracked<Option<Admission>>, Tracked<Option<Refusal<N>>>,
     Ghost<(EpochPublication, bool)>,
 );
-type SealOutcome<N> = (Taken<N>, Tracked<Seal>, Tracked<Option<Winner>>, Ghost<EpochPublication>);
+type SealOutcome<N> = (Taken<N>, Tracked<Seal>, Tracked<Option<Winner>>, Ghost<EpochPublication>, Tracked<ViewSeen>);
 type NextOutcome<N> = (Option<NonNull<N>>, Tracked<Option<(LinkLease<N>, ViewSeen)>>);
 type SealedObservation<N> = (
     Option<Sealed>, Tracked<HeadRead>, Tracked<Option<Seal>>, Ghost<(EpochPublication, *mut N)>,
@@ -152,12 +152,23 @@ impl<N: Linked> Taken<N> {
 }
 
 #[inline]
-pub(super) fn sealed<N>(head: &Head<N>) -> ((reason, read, receipt, observed): SealedObservation<N>)
-    requires head.wf(),
+pub(super) fn sealed<N>(head: &Head<N>, Tracked(prior): Tracked<Option<(ViewSeen, &Seal)>>)
+    -> ((reason, read, receipt, observed): SealedObservation<N>)
+    requires
+        head.wf(),
+        prior.is_some() ==> {
+            &&& prior.unwrap().1.instance_id() == head.order_id()
+            &&& head.sees(prior.unwrap().0@, prior.unwrap().1.element().stamp)
+        },
+
     ensures
         read@.instance_id() == head.versions_id(),
         read@.element() == version(read@.element().stamp, observed@.1),
         observed@.0.first_write <= read@.element().stamp,
+        prior.is_some() && prior.unwrap().1.element().generation == observed@.0.generation ==> {
+            &&& reason == Some(prior.unwrap().1.element().reason)
+            &&& read@.element().stamp == prior.unwrap().1.element().stamp
+        },
         if reason.is_some() {
             &&& receipt@.is_some()
             &&& receipt@.unwrap().instance_id() == head.order_id()
@@ -170,10 +181,22 @@ pub(super) fn sealed<N>(head: &Head<N>) -> ((reason, read, receipt, observed): S
             &&& (observed@.1.addr() == 0 || observed@.1.addr() >= 4)
         },
 {
+    broadcast use group_thread_view_axioms;
     let (mut access, Tracked(mut view)) = raw::begin(head);
     let epoch = access.epoch();
     let ghost publication = epoch@.value();
-    let ((current, read), receipt) = head.load(epoch, Tracked(&mut view));
+    let tracked mut known = None;
+    proof {
+        if prior.is_some() {
+            let tracked (earlier, seal) = prior.tracked_unwrap();
+            let ghost before = view@;
+            view = view.join(earlier);
+            head.seen_monotonic(earlier@, view@, seal.element().stamp);
+            ThreadView::contains_trans(view@, before, publication.publication_view);
+            known = Some(seal);
+        }
+    }
+    let ((current, read), receipt) = head.load(epoch, Tracked(&mut view), Tracked(known));
     access.close();
     (sealed_by(current), read, receipt, Ghost((publication, current)))
 }
@@ -188,6 +211,7 @@ pub(super) fn reopen<N>(
         reset@.instance_id() == head.epoch_id(),
         reset@.value().1 == old_view@@,
     ensures
+        (ordered@.0, ordered@.1, ordered@.2) == reset@.value(),
         ordered@.3.generation == ordered@.2 + 1,
         ordered@.0 < ordered@.3.first_write,
         ordered@.3.publication_view.contains(ordered@.1),
@@ -239,7 +263,7 @@ pub(super) unsafe fn push<N: Linked>(
     let epoch = access.epoch();
     let ghost publication = epoch@.value();
     proof { view = view.join(caller); }
-    let (mut source, Tracked(early_seal)) = head.load(epoch, Tracked(&mut view));
+    let (mut source, Tracked(early_seal)) = head.load(epoch, Tracked(&mut view), Tracked(None));
     if let Some(reason) = sealed_by(source.0) {
         let tracked receipt = early_seal.tracked_unwrap();
         access.close();
@@ -292,8 +316,8 @@ pub(super) unsafe fn push<N: Linked>(
         }
         let tracked request = Some((_offer.get(), _written.get()));
         let ghost prior = view@;
-        let (result, Tracked(failed), Tracked(pending), pushed, _) = head.exchange(
-            source, node.as_ptr(), Ordering::Release, epoch, Tracked(&mut view), (Tracked(request), Ghost(None)),
+        let (result, Tracked(failed), Tracked(pending), pushed, _, _) = head.exchange(
+            source, node.as_ptr(), Ordering::Release, epoch, Tracked(&mut view), (Tracked(request), Ghost(None), Tracked(None)),
         );
         match result {
             Ok(_) => {
@@ -307,7 +331,7 @@ pub(super) unsafe fn push<N: Linked>(
                 if let Some(reason) = sealed_by(now) {
                     // SAFETY: The failed CAS gave up neither ownership nor the saved link.
                     let (_restored, Tracked(after)) = unsafe { link.write_link(saved, Tracked(original), Tracked(view)) };
-                    let Tracked(receipt) = head.observe_seal(epoch, Tracked(Some(request)), Tracked(&observed), Ghost(reason));
+                    let Tracked(receipt) = head.observe_seal(epoch, Tracked(Some(request)), Tracked(&observed), Ghost(reason), Tracked(None));
                     proof {
                         assert(owns_link(_restored@));
                         assert(_restored@.0 == initial@.0);
@@ -327,14 +351,20 @@ pub(super) unsafe fn push<N: Linked>(
 
 #[inline]
 #[verifier::exec_allows_no_decreases_clause]
-pub(super) fn seal<N: Linked>(head: &Head<N>, reason: Sealed)
-    -> ((taken, receipt, winner, epoch): SealOutcome<N>)
-    requires head.wf(), head.null() == ptr::null_mut::<N>(),
+pub(super) fn seal<N: Linked>(head: &Head<N>, reason: Sealed, attempt: Tracked<SealAttempt>)
+    -> ((taken, receipt, winner, epoch, seen): SealOutcome<N>)
+    requires
+        head.wf(),
+        head.null() == ptr::null_mut::<N>(),
+        attempt@.instance_id() == head.order_id(),
+
     ensures
         taken.valid(),
         receipt@.instance_id() == head.order_id(),
         receipt@.element().generation == epoch@.generation,
         receipt@.element().stamp > epoch@.first_write,
+        winner@.is_some() == (receipt@.element().winner == attempt@.element()),
+        head.sees(seen@@, receipt@.element().stamp),
         if winner@.is_some() {
             &&& winner@.unwrap().instance_id() == head.order_id()
             &&& winner@.unwrap().element() == receipt@.element().generation
@@ -350,7 +380,8 @@ pub(super) fn seal<N: Linked>(head: &Head<N>, reason: Sealed)
     let (mut access, Tracked(mut view)) = raw::begin(head);
     let epoch = access.epoch();
     let ghost publication = epoch@.value();
-    let (mut source, _) = head.load(epoch, Tracked(&mut view));
+    let mut _pending = attempt;
+    let (mut source, _) = head.load(epoch, Tracked(&mut view), Tracked(None));
     loop
         invariant
             head.wf(),
@@ -364,26 +395,30 @@ pub(super) fn seal<N: Linked>(head: &Head<N>, reason: Sealed)
             source.1@.element() == super::epochs::version(source.1@.element().stamp, source.0),
             epoch@.value().first_write <= source.1@.element().stamp,
             source.0.addr() != 3,
+            head.sees(view@, source.1@.element().stamp),
+            _pending@ == attempt@,
+            _pending@.instance_id() == head.order_id(),
     {
         if let Some(_closed) = sealed_by(source.0) {
-            let receipt = head.observe_seal(epoch, Tracked(None), Tracked(source.1.borrow()), Ghost(_closed));
+            let receipt = head.observe_seal(epoch, Tracked(None), Tracked(source.1.borrow()), Ghost(_closed), Tracked(Some(_pending.get())));
             access.close();
-            return (Taken::empty(Tracked(view)), receipt, Tracked(None), Ghost(publication));
+            return (Taken::empty(Tracked(view)), receipt, Tracked(None), Ghost(publication), Tracked(view));
         }
         let ghost prior = view@;
-        let (result, Tracked(failed), _, _, Tracked(closed)) = head.exchange(
+        let (result, Tracked(failed), _, _, Tracked(closed), Tracked(retry)) = head.exchange(
             source, sentinel(reason), Ordering::AcqRel, epoch, Tracked(&mut view),
-            (Tracked(None), Ghost(Some(reason))),
+            (Tracked(None), Ghost(Some(reason)), Tracked(Some(_pending.get()))),
         );
         match result {
             Ok(previous) => {
                 let tracked (receipt, winner, links) = closed.tracked_unwrap();
                 access.close();
                 let taken = Taken { next: previous, links: Tracked(Some(links)) };
-                return (taken, Tracked(receipt), Tracked(Some(winner)), Ghost(publication));
+                return (taken, Tracked(receipt), Tracked(Some(winner)), Ghost(publication), Tracked(view));
             }
             Err(now) => {
                 proof { ThreadView::contains_trans(view@, prior, epoch@.value().publication_view); }
+                _pending = Tracked(retry.tracked_unwrap());
                 let tracked observed = failed.tracked_unwrap();
                 source = (now, Tracked(observed));
             }
@@ -409,12 +444,15 @@ unsafe fn check_handoff<N: Linked>(
     let (_result, Tracked(pushed), Tracked(refusal), Ghost(push_info)) =
         unsafe { push(head, node, input, seen) };
     let ghost push_epoch = push_info.0;
-    let (mut list, Tracked(closed), Tracked(mut winner), Ghost(seal_epoch)) =
-        seal(head, Sealed::Delivered);
+    let attempt = head.begin_seal();
+    let ghost id = attempt@.element();
+    let (mut list, Tracked(closed), Tracked(mut winner), Ghost(seal_epoch), Tracked(seal_seen)) =
+        seal(head, Sealed::Delivered, attempt);
     let ghost address = node.as_ptr().addr();
     let ghost order = list.order();
     let ghost pointers = list.pointers();
     proof {
+        assert(winner.is_some() == (closed.element().winner == id));
         if _result.is_err() {
             let tracked (earlier, returned, ready) = refusal.tracked_unwrap();
             assert(owns_link(returned) && returned.0@ == binding && next_pointer(returned) == original_link);
@@ -443,12 +481,14 @@ unsafe fn check_handoff<N: Linked>(
             assert(owns_link(returned.unwrap().0));
         }
     }
-    let (_list, Tracked(later), Tracked(next_winner), Ghost(later_epoch)) =
-        seal::<N>(head, Sealed::Abandoned);
-    let (_observed, _read, Tracked(observed_seal), Ghost(read_info)) = sealed(head);
+    let (_observed, _read, Tracked(observed_seal), Ghost(read_info)) =
+        sealed(head, Tracked(Some((seal_seen, &closed))));
+    let (_list, Tracked(later), Tracked(next_winner), Ghost(later_epoch), _) =
+        seal::<N>(head, Sealed::Abandoned, head.begin_seal());
     let ghost read_epoch = read_info.0;
     proof {
-        if read_epoch.generation == seal_epoch.generation && _observed.is_some() {
+        if read_epoch.generation == seal_epoch.generation {
+            assert(_observed == Some(closed.element().reason));
             head.same_seal(&closed, observed_seal.tracked_borrow());
             assert(_read@.element().stamp == closed.element().stamp);
         }

@@ -20,7 +20,7 @@ pub ghost struct StackState {
     pub pushed: Seq<usize>,
     pub origins: Map<usize, Provenance>,
     pub linked: Set<Loc>,
-    pub sealed: Option<(Sealed, nat)>,
+    pub sealed: Option<(Sealed, nat, nat)>,
 }
 
 pub ghost struct SealRecord {
@@ -29,6 +29,7 @@ pub ghost struct SealRecord {
     pub origins: Map<usize, Provenance>,
     pub reason: Sealed,
     pub stamp: nat,
+    pub winner: nat,
 }
 
 tokenized_state_machine!(StackOrder {
@@ -50,6 +51,12 @@ tokenized_state_machine!(StackOrder {
 
         #[sharding(set)]
         pub winners: Set<nat>,
+
+        #[sharding(variable)]
+        pub next_seal: nat,
+
+        #[sharding(set)]
+        pub attempts: Set<nat>,
     }
 
     init! {
@@ -62,6 +69,8 @@ tokenized_state_machine!(StackOrder {
             init outstanding = Set::empty();
             init seals = Set::empty();
             init winners = Set::empty();
+            init next_seal = 0;
+            init attempts = Set::empty();
         }
     }
 
@@ -101,21 +110,35 @@ tokenized_state_machine!(StackOrder {
     }
 
     transition! {
-        seal(reason: Sealed, stamp: nat) {
+        begin_seal() {
+            add attempts += set { pre.next_seal };
+            update next_seal = pre.next_seal + 1;
+        }
+    }
+
+    transition! {
+        lose_seal(attempt: nat) {
+            remove attempts -= set { attempt };
+        }
+    }
+
+    transition! {
+        seal(reason: Sealed, stamp: nat, attempt: nat) {
+            remove attempts -= set { attempt };
             require pre.current.sealed.is_none();
-            update current = StackState { sealed: Some((reason, stamp)), ..pre.current };
+            update current = StackState { sealed: Some((reason, stamp, attempt)), ..pre.current };
             add seals (union)= set { SealRecord {
-                generation: pre.current.generation, pushed: pre.current.pushed, origins: pre.current.origins, reason, stamp,
+                generation: pre.current.generation, pushed: pre.current.pushed, origins: pre.current.origins, reason, stamp, winner: attempt,
             } };
             add winners += set { pre.current.generation };
         }
     }
 
     transition! {
-        observe_seal(reason: Sealed, stamp: nat) {
-            require pre.current.sealed == Some((reason, stamp));
+        observe_seal(reason: Sealed, stamp: nat, attempt: nat) {
+            require pre.current.sealed == Some((reason, stamp, attempt));
             let recorded = SealRecord {
-                generation: pre.current.generation, pushed: pre.current.pushed, origins: pre.current.origins, reason, stamp,
+                generation: pre.current.generation, pushed: pre.current.pushed, origins: pre.current.origins, reason, stamp, winner: attempt,
             };
             add seals (union)= set { recorded };
         }
@@ -128,6 +151,22 @@ tokenized_state_machine!(StackOrder {
             update current = StackState {
                 generation: pre.current.generation + 1, pushed: Seq::empty(), origins: Map::empty(), linked: Set::empty(), sealed: None,
             };
+        }
+    }
+
+    property! {
+        pending_seal(attempt: nat, winner: nat) {
+            have attempts >= set { attempt };
+            require pre.current.sealed.is_some() && winner == pre.current.sealed.unwrap().2;
+            assert winner != attempt;
+        }
+    }
+
+    property! {
+        seal_is_current(record: SealRecord) {
+            have seals >= set { record };
+            assert record.generation == pre.current.generation
+                ==> pre.current.sealed == Some((record.reason, record.stamp, record.winner));
         }
     }
 
@@ -200,11 +239,20 @@ tokenized_state_machine!(StackOrder {
     #[invariant]
     pub fn current_seal(&self) -> bool {
         &&& forall|seal: SealRecord| #[trigger] self.seals.contains(seal) && seal.generation == self.current.generation
-            ==> self.current.sealed == Some((seal.reason, seal.stamp)) && self.current.pushed == seal.pushed && self.current.origins == seal.origins
+            ==> self.current.sealed == Some((seal.reason, seal.stamp, seal.winner)) && self.current.pushed == seal.pushed && self.current.origins == seal.origins
         &&& self.current.sealed.is_some() ==> self.seals.contains(SealRecord {
             generation: self.current.generation, pushed: self.current.pushed,
-            origins: self.current.origins, reason: self.current.sealed.unwrap().0, stamp: self.current.sealed.unwrap().1,
+            origins: self.current.origins, reason: self.current.sealed.unwrap().0, stamp: self.current.sealed.unwrap().1, winner: self.current.sealed.unwrap().2,
         })
+    }
+
+    #[invariant]
+    pub fn pending_seals_are_fresh(&self) -> bool {
+        &&& forall|attempt: nat| #[trigger] self.attempts.contains(attempt) ==> attempt < self.next_seal
+        &&& self.current.sealed.is_some() ==> {
+            &&& self.current.sealed.unwrap().2 < self.next_seal
+            &&& !self.attempts.contains(self.current.sealed.unwrap().2)
+        }
     }
 
     #[invariant]
@@ -241,16 +289,22 @@ tokenized_state_machine!(StackOrder {
         broadcast use vstd::seq_lib::group_seq_properties;
     }
 
+    #[inductive(begin_seal)]
+    fn begin_seal_inductive(pre: Self, post: Self) {}
+
+    #[inductive(lose_seal)]
+    fn lose_seal_inductive(pre: Self, post: Self, attempt: nat) {}
+
     #[inductive(seal)]
-    fn seal_inductive(pre: Self, post: Self, reason: Sealed, stamp: nat) {}
+    fn seal_inductive(pre: Self, post: Self, reason: Sealed, stamp: nat, attempt: nat) {}
 
     #[inductive(observe_seal)]
-    fn observe_seal_inductive(pre: Self, post: Self, reason: Sealed, stamp: nat) {}
+    fn observe_seal_inductive(pre: Self, post: Self, reason: Sealed, stamp: nat, attempt: nat) {}
 
     #[inductive(reopen)]
     fn reopen_inductive(pre: Self, post: Self) {}
 });
 
-objective_tokens!(StackOrder { current, admissions, offers, outstanding, seals, winners });
+objective_tokens!(StackOrder { current, admissions, offers, outstanding, seals, winners, next_seal, attempts });
 
 } // verus!

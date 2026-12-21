@@ -26,13 +26,13 @@ use super::links::{add_link, chain_matches, chain_visible_at, next_pointer, owns
 #[cfg(verus_keep_ghost)]
 use super::order::StackOrder;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::group_view_history;
+use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, group_view_history};
 #[cfg(verus_keep_ghost)]
 use vstd::tokens::InstanceId;
 
 use super::types::{
     Admission, EpochInstance, EpochPublication, EpochUse, HeadInvariant, HeadRead, LinkBinding,
-    LinkLease, Offer, OrderInstance, Reset, Seal, TakenLinks, Versions, Winner,
+    LinkLease, Offer, OrderInstance, Reset, Seal, SealAttempt, TakenLinks, Versions, Winner,
 };
 
 verus! {
@@ -41,9 +41,10 @@ type Read<N> = (*mut N, Tracked<HeadRead>);
 type InitialHead<N> = (Head<N>, Tracked<ViewSeen>);
 type OfferedLink<N> = (Offer, LinkLease<N>);
 type ClosedHead<N> = (Seal, Winner, TakenLinks<N>);
+type ExchangeRequest<N> = (Tracked<Option<OfferedLink<N>>>, Ghost<Option<Sealed>>, Tracked<Option<SealAttempt>>);
 type Exchange<N> = (
     Result<*mut N, *mut N>, Tracked<Option<HeadRead>>, Tracked<Option<OfferedLink<N>>>,
-    Tracked<Option<Admission>>, Tracked<Option<ClosedHead<N>>>,
+    Tracked<Option<Admission>>, Tracked<Option<ClosedHead<N>>>, Tracked<Option<SealAttempt>>,
 );
 
 #[verifier::reject_recursive_types(N)]
@@ -87,6 +88,50 @@ impl<N> Head<N> {
         self.inv@.constant().4@
     }
 
+    pub closed spec fn sees(&self, view: ThreadView, stamp: nat) -> bool {
+        exists|point: AtomicPointsTo<*mut N>| #![trigger point.get_timestamp(view)]
+            point.loc() == self.atomic.loc() && has_seen(point, view, stamp)
+    }
+
+    pub(super) proof fn seen_monotonic(&self, earlier: ThreadView, later: ThreadView, stamp: nat)
+        requires self.sees(earlier, stamp), later.contains(earlier),
+        ensures self.sees(later, stamp),
+    {
+        let point = choose|point: AtomicPointsTo<*mut N>| #![trigger point.get_timestamp(earlier)]
+            point.loc() == self.atomic.loc() && has_seen(point, earlier, stamp);
+        point.get_timestamp_monotonic(later, earlier);
+    }
+
+    proof fn establish_seen(&self, point: AtomicPointsTo<*mut N>, view: ThreadView, stamp: nat)
+        requires point.loc() == self.atomic.loc(), has_seen(point, view, stamp),
+        ensures self.sees(view, stamp),
+    {}
+
+    proof fn use_seen(&self, point: AtomicPointsTo<*mut N>, view: ThreadView, stamp: nat)
+        requires point.loc() == self.atomic.loc(), self.sees(view, stamp),
+        ensures has_seen(point, view, stamp),
+    {
+        let prior = choose|prior: AtomicPointsTo<*mut N>| #![trigger prior.get_timestamp(view)]
+            prior.loc() == self.atomic.loc() && has_seen(prior, view, stamp);
+        prior.get_timestamp_loc(point, view);
+    }
+
+    #[inline(always)]
+    pub(super) fn begin_seal(&self) -> (attempt: Tracked<SealAttempt>)
+        requires self.wf(),
+        ensures attempt@.instance_id() == self.order_id(),
+        opens_invariants [self.namespace()]
+        no_unwind
+    {
+        let tracked attempt;
+        open_atomic_invariant!(self.inv.borrow().inner() => state => {
+            proof {
+                attempt = self.order.borrow().begin_seal(&mut state.0.1.0.1.1);
+            }
+        });
+        Tracked(attempt)
+    }
+
     #[inline]
     pub(super) fn new(null: *mut N, Ghost(namespace): Ghost<int>) -> ((head, view): InitialHead<N>)
         requires null.addr() == 0,
@@ -98,7 +143,7 @@ impl<N> Head<N> {
         no_unwind
     {
         let (atomic, Tracked(point), Tracked(view), Ghost(initial)) = PAtomicWeakPtr::new(null);
-        let tracked (Tracked(order), Tracked(current), _, _, Tracked(offers), _, _) = StackOrder::Instance::open();
+        let tracked (Tracked(order), Tracked(current), _, _, Tracked(offers), _, _, Tracked(next_seal), _) = StackOrder::Instance::open();
         let tracked (Tracked(versions), Tracked(written), _) = HeadVersions::Instance::initialize(version(initial, null));
         let tracked (Tracked(epochs), Tracked(epoch), Tracked(next), Tracked(active), Tracked(frozen), _, _) =
             EpochAccess::Instance::initialize(EpochPublication {
@@ -111,7 +156,7 @@ impl<N> Head<N> {
         }
         let tracked inv = HeadInvariant::new(
             (atomic.loc(), order.id(), versions.id(), epochs.id(), Ghost(null)),
-            ((point, ((current, offers), (written, (state, Ghost(HeadFacts { tip: initial, pointers: Map::empty() }))))), Map::tracked_empty()),
+            ((point, ((current, (offers, next_seal)), (written, (state, Ghost(HeadFacts { tip: initial, pointers: Map::empty() }))))), Map::tracked_empty()),
             namespace,
         );
         (Self { atomic, order: Tracked(order), versions: Tracked(versions), inv: Tracked(inv), epochs: Tracked(epochs) }, Tracked(view))
@@ -176,7 +221,7 @@ impl<N> Head<N> {
                 let current = state.0.1.0.0.value();
                 let tip = state.0.1.1.1.1@.tip;
                 let tracked ((publication, _), (active, frozen)) = &mut state.0.1.1.1.0;
-                if frozen.value().is_none() && active.value().is_empty() && state.0.1.0.1.value().is_empty()
+                if frozen.value().is_none() && active.value().is_empty() && state.0.1.0.1.0.value().is_empty()
                     && (current.sealed.is_some() || current.pushed.len() == 0)
                     && has_seen(state.0.0, view@, tip)
                 {
@@ -231,7 +276,7 @@ impl<N> Head<N> {
                 append_version(state.0.1.1.0.value(), prior.hist(), write.timestamp, null, write.message_view);
                 self.versions.borrow().append(version(write.timestamp, null), &mut state.0.1.1.0);
                 written = self.versions.borrow().observe(version(write.timestamp, null), &state.0.1.1.0);
-                self.order.borrow().reopen(&mut state.0.1.0.0, &state.0.1.0.1);
+                self.order.borrow().reopen(&mut state.0.1.0.0, &state.0.1.0.1.0);
                 publication = EpochPublication {
                     generation: old_epoch.generation + 1,
                     first_write: write.timestamp,
@@ -250,12 +295,22 @@ impl<N> Head<N> {
         &self,
         Tracked(epoch): Tracked<&EpochUse>,
         Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(known): Tracked<Option<&Seal>>,
     ) -> (((pointer, observed), receipt): (Read<N>, Tracked<Option<Seal>>))
         requires
             self.wf(),
             epoch.instance_id() == self.epoch_id(),
             old(view)@.contains(epoch.value().publication_view),
+            known.is_some() ==> {
+                &&& known.unwrap().instance_id() == self.order_id()
+                &&& self.sees(old(view)@, known.unwrap().element().stamp)
+            },
         ensures
+            self.sees(final(view)@, observed@.element().stamp),
+            known.is_some() && known.unwrap().element().generation == epoch.value().generation ==> {
+                &&& observed@.element().stamp == known.unwrap().element().stamp
+                &&& pointer.addr() == sealed_address(known.unwrap().element().reason)
+            },
             observed@.instance_id() == self.versions_id(),
             observed@.element() == version(observed@.element().stamp, pointer),
             epoch.value().first_write <= observed@.element().stamp,
@@ -278,12 +333,16 @@ impl<N> Head<N> {
         let tracked observed;
         let tracked receipt;
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
+            let ghost prior_view = view@;
             proof {
                 self.epochs.borrow().in_epoch(
                     epoch.key(), epoch.value(), &state.0.1.1.1.0.0.0, &state.0.1.1.1.0.1.1, epoch,
                 );
                 state.0.0.get_timestamp_monotonic(view@, epoch.value().publication_view);
                 assert(has_seen(state.0.0, view@, epoch.value().first_write));
+                if known.is_some() {
+                    self.use_seen(state.0.0, view@, known.unwrap().element().stamp);
+                }
             }
             let (value, Ghost(read)) = self.atomic.load(Ordering::Acquire, Tracked(&mut *view), Tracked(&state.0.0));
             pointer = value;
@@ -293,12 +352,24 @@ impl<N> Head<N> {
                 assert(history.get(read.timestamp).is_some());
                 assert(history.contains_timestamp(read.timestamp));
                 assert(history.value(read.timestamp) == value);
+                self.establish_seen(state.0.0, view@, read.timestamp);
+                if known.is_some() && known.unwrap().element().generation == epoch.value().generation {
+                    let tracked seal = known.tracked_unwrap();
+                    let record = seal.element();
+                    self.order.borrow().seal_is_current(record, &state.0.1.0.0, seal);
+                    let tip = state.0.1.1.1.1@.tip;
+                    assert(history.contains_timestamp(tip));
+                    assert(history.value(tip).addr() == sealed_address(record.reason));
+                    assert(tip == record.stamp);
+                    assert(has_seen(state.0.0, prior_view, record.stamp));
+                    assert(read.timestamp == record.stamp);
+                }
                 observed = self.versions.borrow().observe(version(read.timestamp, value), &state.0.1.1.0);
                 receipt = if value.addr() == 1 || value.addr() == 2 {
                     let sealed = state.0.1.0.0.value().sealed.unwrap();
                     assert(sealed.1 == read.timestamp);
                     assert(read.timestamp != epoch.value().first_write);
-                    Some(self.order.borrow().observe_seal(sealed.0, sealed.1, &state.0.1.0.0))
+                    Some(self.order.borrow().observe_seal(sealed.0, sealed.1, sealed.2, &state.0.1.0.0))
                 } else {
                     None
                 };
@@ -329,11 +400,11 @@ impl<N> Head<N> {
                 );
                 let address = binding.node.addr();
                 let link = binding.cell;
-                let busy = state.0.1.0.1.value();
+                let busy = state.0.1.0.1.0.value();
                 if !state.0.1.0.0.value().pushed.contains(address) && !state.0.1.0.0.value().linked.contains(link)
                     && (forall|other| #[trigger] busy.contains(other) ==> other.0 != address && other.1 != link)
                 {
-                    offer = Some(self.order.borrow().begin_offer(address, link, &state.0.1.0.0, &mut state.0.1.0.1));
+                    offer = Some(self.order.borrow().begin_offer(address, link, &state.0.1.0.0, &mut state.0.1.0.1.0));
                 } else {
                     offer = None;
                 }
@@ -350,8 +421,8 @@ impl<N> Head<N> {
         success: Ordering,
         Tracked(epoch): Tracked<&EpochUse>,
         Tracked(view): Tracked<&mut ViewSeen>,
-        request: (Tracked<Option<OfferedLink<N>>>, Ghost<Option<Sealed>>),
-    ) -> ((outcome, failed, pending, pushed, closed): Exchange<N>)
+        request: ExchangeRequest<N>,
+    ) -> ((outcome, failed, pending, pushed, closed, retry): Exchange<N>)
         requires
             self.wf(),
             epoch.instance_id() == self.epoch_id(),
@@ -360,6 +431,8 @@ impl<N> Head<N> {
             source.1@.element() == version(source.1@.element().stamp, source.0),
             epoch.value().first_write <= source.1@.element().stamp,
             source.0.addr() == 0 || source.0.addr() >= 4,
+            request.2@.is_some() == request.1@.is_some(),
+            request.2@.is_some() ==> request.2@.unwrap().instance_id() == self.order_id(),
             if request.1@.is_some() {
                 &&& request.0@.is_none()
                 &&& replacement.addr() == sealed_address(request.1@.unwrap())
@@ -379,6 +452,7 @@ impl<N> Head<N> {
             match outcome {
                 Ok(previous) => {
                     &&& previous == source.0
+                    &&& retry@.is_none()
                     &&& failed@.is_none()
                     &&& pending@.is_none()
                     &&& pushed@.is_some() == request.1@.is_none()
@@ -392,6 +466,8 @@ impl<N> Head<N> {
                         &&& record.instance_id() == self.order_id()
                         &&& record.element().generation == epoch.value().generation
                         &&& record.element().reason == request.1@.unwrap()
+                        &&& record.element().winner == request.2@.unwrap().element()
+                        &&& self.sees(final(view)@, record.element().stamp)
                         &&& record.element().stamp > epoch.value().first_write
                         &&& winner.instance_id() == self.order_id()
                         &&& winner.element() == record.element().generation
@@ -405,6 +481,7 @@ impl<N> Head<N> {
                     }
                 }
                 Err(previous) => {
+                    &&& retry@ == request.2@
                     &&& pushed@.is_none()
                     &&& closed@.is_none()
                     &&& pending@ == request.0@
@@ -413,19 +490,21 @@ impl<N> Head<N> {
                     &&& epoch.value().first_write <= failed@.unwrap().element().stamp
                     &&& failed@.unwrap().element() == version(failed@.unwrap().element().stamp, previous)
                     &&& previous.addr() != 3
+                    &&& self.sees(final(view)@, failed@.unwrap().element().stamp)
                 }
             },
         opens_invariants [self.namespace()]
         no_unwind
     {
         let (expected, Tracked(observed)) = source;
-        let (offer, Ghost(seal)) = request;
+        let (offer, Ghost(seal), Tracked(attempt)) = request;
         let Tracked(offered) = offer;
         let outcome;
         let tracked failed;
         let tracked pending;
         let tracked pushed;
         let tracked closed;
+        let tracked retry;
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
             let ghost before = state.0.0;
             let ghost earlier = state.0.1.1.1.1@;
@@ -452,6 +531,8 @@ impl<N> Head<N> {
                         assert(before.hist().contains_timestamp(update.load_timestamp));
                         assert(before.hist().value(update.load_timestamp) == _actual);
                         failed = Some(self.versions.borrow().observe(version(update.load_timestamp, _actual), &state.0.1.1.0));
+                        self.establish_seen(state.0.0, view@, update.load_timestamp);
+                        retry = attempt;
                         pending = offered;
                         pushed = None;
                         closed = None;
@@ -479,7 +560,11 @@ impl<N> Head<N> {
                                 history.thread_view(source), view@,
                             );
                             self.order.borrow().unique_list(&state.0.1.0.0);
-                            let tracked (Tracked(record), Tracked(winner)) = self.order.borrow().seal(seal.unwrap(), write, &mut state.0.1.0.0);
+                            let tracked attempt = attempt.tracked_unwrap();
+                            let id = attempt.element();
+                            let tracked (Tracked(record), Tracked(winner)) =
+                                self.order.borrow().seal(seal.unwrap(), write, id, &mut state.0.1.0.0, attempt);
+                            self.establish_seen(state.0.0, view@, write);
                             let tracked taken = state.1;
                             state.1 = Map::tracked_empty();
                             closed = Some((record, winner, (Ghost((earlier_order.pushed, pointers)), taken, *view)));
@@ -487,7 +572,7 @@ impl<N> Head<N> {
                         } else {
                             let tracked (offer, lease) = offered.tracked_unwrap();
                             let link = lease.0@.cell;
-                            self.order.borrow().pending_offer(replacement.addr(), link, &state.0.1.0.0, &offer, &state.0.1.0.1);
+                            self.order.borrow().pending_offer(replacement.addr(), link, &state.0.1.0.0, &offer, &state.0.1.0.1.0);
                             ThreadView::contains_trans(view@, earlier_view, lease.1.thread_view());
                             ThreadView::contains_trans(update.store_message_view, view@, lease.1.thread_view());
                             ThreadView::contains_strict_contains(update.store_message_view, update.load_message_view);
@@ -498,23 +583,24 @@ impl<N> Head<N> {
                             state.1.tracked_insert(replacement.addr(), lease);
                             pointers = earlier.pointers.insert(replacement.addr(), replacement);
                             assert(!earlier.pointers.dom().contains(replacement.addr()));
-                            pushed = Some(self.order.borrow().record_push(replacement.addr(), link, replacement@.provenance, &mut state.0.1.0.0, offer, &mut state.0.1.0.1));
+                            pushed = Some(self.order.borrow().record_push(replacement.addr(), link, replacement@.provenance, &mut state.0.1.0.0, offer, &mut state.0.1.0.1.0));
                             closed = None;
                         }
+                        retry = None;
                         failed = None;
                         pending = None;
                         append_version(state.0.1.1.0.value(), history, write, replacement, update.store_message_view);
                         self.versions.borrow().append(version(write, replacement), &mut state.0.1.1.0);
                         extend_epoch(history, first, earlier.tip, replacement, update.store_message_view);
                         extend_pointer_index(history, first, earlier.tip, earlier.pointers, pointers, self.null(), replacement, update.store_message_view);
-                        record_sealed_history(history, first, earlier.tip, replacement, update.store_message_view, seal);
+                        record_sealed_history(history, first, earlier.tip, replacement, update.store_message_view, state.0.1.0.0.value().sealed);
                         before.get_timestamp_loc(state.0.0, epoch.value().publication_view);
                         state.0.1.1.1.1 = Ghost(HeadFacts { tip: write, pointers });
                     }
                 }
             }
         });
-        (outcome, Tracked(failed), Tracked(pending), Tracked(pushed), Tracked(closed))
+        (outcome, Tracked(failed), Tracked(pending), Tracked(pushed), Tracked(closed), Tracked(retry))
     }
 
     #[inline]
@@ -524,12 +610,14 @@ impl<N> Head<N> {
         Tracked(offer): Tracked<Option<Offer>>,
         Tracked(observed): Tracked<&HeadRead>,
         Ghost(reason): Ghost<Sealed>,
+        Tracked(attempt): Tracked<Option<SealAttempt>>,
     ) -> (receipt: Tracked<Seal>)
         requires
             self.wf(),
             epoch.instance_id() == self.epoch_id(),
             offer.is_some() ==> offer.unwrap().instance_id() == self.order_id(),
             observed.instance_id() == self.versions_id(),
+            attempt.is_some() ==> attempt.unwrap().instance_id() == self.order_id(),
             epoch.value().first_write <= observed.element().stamp,
             observed.element().address == sealed_address(reason),
         ensures
@@ -538,6 +626,7 @@ impl<N> Head<N> {
             receipt@.element().reason == reason,
             receipt@.element().stamp == observed.element().stamp,
             receipt@.element().stamp > epoch.value().first_write,
+            attempt.is_some() ==> receipt@.element().winner != attempt.unwrap().element(),
         opens_invariants [self.namespace()]
         no_unwind
     {
@@ -552,11 +641,17 @@ impl<N> Head<N> {
                 let stamp = observed.element().stamp;
                 assert(history.contains_timestamp(stamp));
                 assert(history.value(stamp).addr() == sealed_address(reason));
-                assert(state.0.1.0.0.value().sealed == Some((reason, stamp)));
-                receipt = self.order.borrow().observe_seal(reason, stamp, &state.0.1.0.0);
+                let sealed = state.0.1.0.0.value().sealed.unwrap();
+                receipt = self.order.borrow().observe_seal(reason, stamp, sealed.2, &state.0.1.0.0);
+                if attempt.is_some() {
+                    let tracked attempt = attempt.tracked_unwrap();
+                    let id = attempt.element();
+                    self.order.borrow().pending_seal(id, sealed.2, &state.0.1.0.0, &attempt);
+                    self.order.borrow().lose_seal(id, attempt);
+                }
                 if offer.is_some() {
                     let tracked token = offer.tracked_unwrap();
-                    self.order.borrow().refuse(token.element().0, token.element().1, &state.0.1.0.0, token, &mut state.0.1.0.1);
+                    self.order.borrow().refuse(token.element().0, token.element().1, &state.0.1.0.0, token, &mut state.0.1.0.1.0);
                 }
             }
         });

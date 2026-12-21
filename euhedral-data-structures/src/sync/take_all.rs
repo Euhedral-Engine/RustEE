@@ -80,6 +80,8 @@ mod types {
     #[cfg(verus_keep_ghost)]
     pub(super) type Winner = super::order::StackOrder::winners;
     #[cfg(verus_keep_ghost)]
+    pub(super) type SealAttempt = super::order::StackOrder::attempts;
+    #[cfg(verus_keep_ghost)]
     pub(super) type Reset = super::epoch_access::EpochAccess::reset;
 
     #[cfg(not(verus_keep_ghost))]
@@ -96,6 +98,8 @@ mod types {
     pub(super) type Seal = ();
     #[cfg(not(verus_keep_ghost))]
     pub(super) type Winner = ();
+    #[cfg(not(verus_keep_ghost))]
+    pub(super) type SealAttempt = ();
     #[cfg(not(verus_keep_ghost))]
     pub(super) type Reset = ();
     #[cfg(not(verus_keep_ghost))]
@@ -308,7 +312,7 @@ impl<N: Linked> TakeAllStack<N> {
         }
         #[cfg(not(loom))]
         {
-            checked::sealed(&self.head).0
+            checked::sealed(&self.head, verus_exec_expr! { Tracked(None) }).0
         }
     }
 
@@ -366,7 +370,7 @@ impl<N: Linked> TakeAllStack<N> {
     pub fn seal(&self, sealed: Sealed) -> Taken<N> {
         #[cfg(not(loom))]
         {
-            checked::seal(&self.head, sealed).0
+            checked::seal(&self.head, sealed, self.head.begin_seal()).0
         }
         #[cfg(loom)]
         {

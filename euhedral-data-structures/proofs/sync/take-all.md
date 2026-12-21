@@ -12,11 +12,13 @@ update carries the view it read as well as the newly published link. The
 taken list reads each link before releasing that node and yields the nodes
 newest first. The owner must iterate the list to recover its intrusive nodes.
 
-The winning seal holds exclusive custody of the generation's chain and a
-linear winner token. Its durable receipt names the seal write, the reason,
-and the admitted sequence with pointer provenance. A later seal in the same
-generation returns an empty list and the same receipt. Refusal and sealed
-observations also identify the seal write they read. A refusal returns the
+Every seal attempt holds an exclusive ticket. A successful exchange consumes
+that ticket, records its identity in the durable receipt, and hands the chain
+to that attempt. The receipt names the seal write, the reason, and the admitted
+sequence with pointer provenance. A later seal in the same generation returns
+an empty list and the same receipt. An ordered read that has seen the seal
+write observes that reason while the generation is current. A racing read
+can still see an open head. A refusal returns the
 original link permission and pointer value. Each list step returns the
 same pointer submitted by the pusher, with the link permission for that node.
 
