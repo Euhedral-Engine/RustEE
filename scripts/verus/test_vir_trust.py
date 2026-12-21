@@ -262,7 +262,10 @@ class VirTrust(unittest.TestCase):
     def test_what_a_state_machine_writes_belongs_to_the_machine(self):
         log = function("c::t%m::t%Machine::impl&%5::value", "c::t%m::t%Machine", external_body=True)
         log += function("c::t%m::lemma", "c::t%m")
-        machine = "tokenized_state_machine!(Machine { fields {} })\nproof fn lemma() {}"
+        machine = (
+            "use verus_state_machines_macros::tokenized_state_machine;\n"
+            "tokenized_state_machine!(Machine { fields {} })\nproof fn lemma() {}"
+        )
         self.assertEqual(vir_trust.check({"c": log}, {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", machine)]}), [])
         other = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", "proof fn lemma() {}")]}
         self.assertEqual(
@@ -290,7 +293,10 @@ class VirTrust(unittest.TestCase):
             "unknown::tokenized_state_machine! { alt {} }",
         ):
             with self.subTest(inert=inert):
-                source = "proof fn lemma() {}\n" + inert
+                source = (
+                    "use verus_state_machines_macros::tokenized_state_machine;\n"
+                    "use vstd::prelude::*;\nproof fn lemma() {}\n" + inert
+                )
                 files = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", source)]}
                 self.assertEqual(
                     vir_trust.check({"c": log}, files),
@@ -300,10 +306,105 @@ class VirTrust(unittest.TestCase):
                     ],
                 )
 
+    def test_machine_exemption_requires_a_canonical_binding(self):
+        log = function("c::t%m::f", "c::t%m")
+        log += function("c::t%m::t%alt::unverified", "c::t%m::t%alt", external_body=True)
+        log += "(external_fn (Fun :path c::t%m::t%alt::glue))"
+        for declarations in (
+            "tokenized_state_machine! { alt {} }",
+            "use crate::other as tokenized_state_machine; tokenized_state_machine! { alt {} }",
+            "use crate::{other as tokenized_state_machine}; tokenized_state_machine! { alt {} }",
+            "use crate::helpers::*; tokenized_state_machine! { alt {} }",
+            (
+                "mod verus_state_machines_macros { pub use crate::discard as tokenized_state_machine; } "
+                "use verus_state_machines_macros::tokenized_state_machine; tokenized_state_machine! { alt {} }"
+            ),
+            (
+                "use crate::{discard as verus_state_machines_macros}; "
+                "verus_state_machines_macros::tokenized_state_machine! { alt {} }"
+            ),
+            (
+                "use crate::discard as verus; "
+                "verus! { verus_state_machines_macros::tokenized_state_machine! { alt {} } }"
+            ),
+            (
+                "use crate::{discard as vstd}; use vstd::prelude::*; "
+                "verus! { verus_state_machines_macros::tokenized_state_machine! { alt {} } }"
+            ),
+            (
+                "use crate::helpers::*; "
+                "verus! { verus_state_machines_macros::tokenized_state_machine! { alt {} } }"
+            ),
+        ):
+            with self.subTest(declarations=declarations):
+                source = "fn f() {} " + declarations + " emit_alt!();"
+                files = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", source)]}
+                self.assertEqual(
+                    vir_trust.check({"c": log}, files),
+                    [
+                        "c/src/m.rs: `unverified` is `external_body`, which a proven file may not hold",
+                        "c/src/m.rs: `glue` is `external_fn`, which a proven file may not hold",
+                    ],
+                )
+
+    def test_canonical_grouped_imports_remain_active_in_verus_wrappers(self):
+        source = """
+            use ::verus_state_machines_macros::{tokenized_state_machine as machine};
+            use vstd::prelude::{verus as verify};
+            #[cfg(test)] use crate::other as vstd;
+            fn f() {}
+            verify! { machine! { Example {} } }
+        """
+        log = function("c::t%m::f", "c::t%m")
+        log += function("c::t%m::t%Example::known", "c::t%m::t%Example", external_body=True)
+        files = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", source)]}
+        self.assertEqual(vir_trust.check({"c": log}, files), [])
+
+    def test_objective_exemption_requires_a_canonical_binding(self):
+        log = function("c::t%m::f", "c::t%m") + "(external_fn (Fun :path c::t%m::_))"
+        for declaration in (
+            "macro_rules! discard { ($($t:tt)*) => {} } use discard as objective_tokens; objective_tokens!(M { t });",
+            "use crate::{other as euhedral_weak_memory}; euhedral_weak_memory::objective_tokens!(M { t });",
+            "use crate::{other as objective_tokens}; objective_tokens!(M { t });",
+        ):
+            with self.subTest(declaration=declaration):
+                files = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", "fn f() {} " + declaration)]}
+                self.assertEqual(
+                    vir_trust.check({"c": log}, files),
+                    ["c/src/m.rs: `_` is `external_fn`, which a proven file may not hold"],
+                )
+
+    def test_file_backed_child_cannot_use_shadowed_canonical_macro_bindings(self):
+        log = function("c::t%m::f", "c::t%m")
+        log += function("c::t%m::t%alt::unverified", "c::t%m::t%alt", external_body=True)
+        for parent, invocation in (
+            (
+                "macro_rules! tokenized_state_machine { ($($t:tt)*) => {} }",
+                "use verus_state_machines_macros::tokenized_state_machine; tokenized_state_machine! { alt {} }",
+            ),
+            (
+                "extern crate other as verus_state_machines_macros;",
+                "::verus_state_machines_macros::tokenized_state_machine! { alt {} }",
+            ),
+        ):
+            with self.subTest(parent=parent):
+                texts = {"src/lib.rs": parent + " mod m;", "src/m.rs": "fn f() {} " + invocation}
+                inherited = {}
+                modules = vir_trust.modules_of("c", texts, inherited_rules=inherited)
+                files = {"c": [vir_trust.ProvenFile(
+                    "c/src/m.rs", modules["src/m.rs"], texts["src/m.rs"], inherited["src/m.rs"],
+                    vir_trust.crate_externs(texts["src/lib.rs"]),
+                )]}
+                self.assertEqual(
+                    vir_trust.check({"c": log}, files),
+                    ["c/src/m.rs: `unverified` is `external_body`, which a proven file may not hold"],
+                )
+
     def test_active_machine_exemption_follows_its_inline_or_verus_scope(self):
         source = """
             proof fn lemma() {}
             mod inner {
+                use vstd::prelude::*;
                 #[cfg_attr(verus_keep_ghost, cfg(not(test)))]
                 verus! {
                     verus_state_machines_macros::tokenized_state_machine! { Example {} }

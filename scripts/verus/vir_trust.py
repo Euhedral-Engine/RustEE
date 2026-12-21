@@ -32,7 +32,8 @@ import tomllib
 
 # Scripts also run under python -I, which omits their directory from sys.path.
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from source_modules import IDENTIFIER, modules_of, source_macro_calls  # noqa: E402
+from macro_bindings import crate_externs, source_macro_calls  # noqa: E402
+from source_modules import IDENTIFIER, modules_of  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 FILE_LIST = "verus-files.toml"
@@ -446,16 +447,16 @@ class ProvenFile:
     """A proven file: its path, its module (`crate::a::b`), the state machines it declares, whether it calls
     `objective_tokens!` and whether it defines a function."""
 
-    def __init__(self, path, module, text):
+    def __init__(self, path, module, text, outer_rules=(), externs=()):
         code = "\n".join(line.split("//", 1)[0] for line in text.splitlines())
         self.path = path
         self.module = module
         self.machines, self.objective_modules = set(), set()
-        for owner, macro, prefix in source_macro_calls(text, module):
-            if macro in ("tokenized_state_machine", "verus_state_machines_macros::tokenized_state_machine"):
+        for owner, macro, prefix in source_macro_calls(text, module, outer_rules, externs):
+            if macro == "tokenized_state_machine":
                 if len(prefix) == 2 and IDENTIFIER.fullmatch(prefix[0]) and prefix[1] == "{":
                     self.machines.add(f"{owner}::{prefix[0].removeprefix('r#')}")
-            elif macro in ("objective_tokens", "euhedral_weak_memory::objective_tokens"):
+            elif macro == "objective_tokens":
                 self.objective_modules.add(owner)
         self.defines_fn = FN.search(code) is not None
 
@@ -472,12 +473,16 @@ def read_proven(root):
         texts = {
             path.relative_to(root / member).as_posix(): path.read_text() for path in (root / member / "src").rglob("*.rs")
         }
-        modules = modules_of(crate, texts)
+        rules = {}
+        modules = modules_of(crate, texts, inherited_rules=rules)
         sourced[crate] = set(modules.values())
+        externs = crate_externs(texts.get("src/lib.rs", texts.get("src/main.rs", "")))
         for relative in tomllib.loads(listed.read_text()).get("proven", []):
             if relative not in modules:
                 raise ValueError(f"{member}/{relative}: proven, but no module in the proof build declares this file")
-            found.setdefault(crate, []).append(ProvenFile(f"{member}/{relative}", modules[relative], texts[relative]))
+            found.setdefault(crate, []).append(ProvenFile(
+                f"{member}/{relative}", modules[relative], texts[relative], rules[relative], externs,
+            ))
     return found, sourced
 
 

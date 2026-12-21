@@ -136,7 +136,8 @@ def active_scope(tokens, ends, at):
 def macro_head(tokens, at, stop):
     """Recognize an item-position macro path followed by its input group."""
     path = []
-    if tokens[at:at + 2] == [":", ":"]:
+    absolute = tokens[at:at + 2] == [":", ":"]
+    if absolute:
         at += 2
     while at < stop and IDENTIFIER.fullmatch(tokens[at]):
         path.append(tokens[at].removeprefix("r#"))
@@ -145,12 +146,12 @@ def macro_head(tokens, at, stop):
             break
         at += 2
     if path and at + 1 < stop and tokens[at] == "!" and tokens[at + 1] in GROUPS:
-        return "::".join(path), at + 1
+        return ("::" if absolute else "") + "::".join(path), at + 1
     return None
 
 
 def scope_items(tokens, ends, start, stop):
-    """Yield module declarations and macro items without entering other groups."""
+    """Yield named declarations, imports, and macro items without entering other groups."""
     at, attributes = start, []
     item_start, statement = True, False
     while at < stop:
@@ -176,6 +177,18 @@ def scope_items(tokens, ends, start, stop):
                 body = (at + 3, end) if opening == "{" else None
                 yield "module", name.removeprefix("r#"), attributes, body
                 at = end + 1
+        elif item_start and (token == "use" or tokens[at:at + 2] == ["extern", "crate"]):
+            end = at + 1
+            while end < stop and tokens[end] != ";":
+                end = ends.get(end, end) + 1
+            if end == stop:
+                raise ValueError("unterminated Rust import")
+            kind = "use" if token == "use" else "namespace"
+            name = "" if token == "use" else tokens[end - 1].removeprefix("r#")
+            yield kind, name, attributes, (at + 1, end)
+            at = end + 1
+        elif item_start and token == "macro" and at + 1 < stop:
+            yield "macro_rule", tokens[at + 1].removeprefix("r#"), attributes, None
         elif item_start and tokens[at:at + 2] == ["macro_rules", "!"] and at + 3 in ends:
             yield "macro_rule", tokens[at + 2].removeprefix("r#"), attributes, None
             at = ends[at + 3] + 1
@@ -186,7 +199,7 @@ def scope_items(tokens, ends, start, stop):
             at = end + 1
         if at == previous:
             if item_start:
-                statement = token in ("use", "type", "static") or (
+                statement = token in ("type", "static") or (
                     token == "const" and tokens[at + 1:at + 2] != ["fn"]
                 )
             at = ends.get(at, at) + 1
@@ -212,34 +225,7 @@ def declarations(tokens, ends, start, stop):
         yield name, path, body
 
 
-def source_macro_calls(text, module):
-    """Yield actual macro items in active source module scopes and Verus wrappers."""
-    tokens = list(source_tokens(text))
-    ends = group_ends(tokens)
-
-    def calls(start, stop, owner, shadowed):
-        if not active_scope(tokens, ends, start):
-            return
-        items = list(scope_items(tokens, ends, start, stop))
-        shadowed = shadowed | {
-            name for kind, name, attributes, _ in items
-            if kind == "macro_rule" and proof_attributes(attributes) is not None
-        }
-        for kind, name, attributes, body in items:
-            if body is None or proof_attributes(attributes) is None:
-                continue
-            if kind == "module":
-                yield from calls(*body, f"{owner}::{name}", shadowed)
-            elif name == "verus" and name not in shadowed:
-                yield from calls(*body, owner, shadowed)
-            elif name not in shadowed:
-                first, end = body
-                yield owner, name, tokens[first:min(first + 2, end)]
-
-    yield from calls(0, len(tokens), module, set())
-
-
-def modules_of(crate, texts):
+def modules_of(crate, texts, inherited_rules=None):
     """Map declared Rust file paths to module names below the crate root."""
     modules, owners = {}, {}
     roots = [root for root in ("src/lib.rs", "src/main.rs") if root in texts]
@@ -251,7 +237,7 @@ def modules_of(crate, texts):
             raise ValueError(f"ambiguous module {module}: {owners[module]} and {location}")
         owners[module] = location
 
-    def visit_file(relative, module, ordinary_dir):
+    def visit_file(relative, module, ordinary_dir, outer_rules):
         tokens = list(source_tokens(texts[relative]))
         ends = group_ends(tokens)
         if not active_scope(tokens, ends, 0):
@@ -260,9 +246,23 @@ def modules_of(crate, texts):
             raise ValueError(f"ambiguous module for {relative}: {modules[relative]} and {module}")
         claim(module, relative)
         modules[relative] = module
-        visit_scope(tokens, ends, 0, len(tokens), module, ordinary_dir, posixpath.dirname(relative), relative)
+        if inherited_rules is not None:
+            inherited_rules[relative] = outer_rules
+        visit_scope(tokens, ends, 0, len(tokens), module, ordinary_dir, posixpath.dirname(relative), relative, outer_rules)
 
-    def visit_scope(tokens, ends, start, stop, module, ordinary_dir, path_dir, relative):
+    def visit_scope(tokens, ends, start, stop, module, ordinary_dir, path_dir, relative, outer_rules):
+        if inherited_rules is not None:
+            outer_rules = set(outer_rules)
+            for kind, name, attributes, _ in scope_items(tokens, ends, start, stop):
+                if kind not in ("module", "namespace", "macro_rule"):
+                    continue
+                active = proof_attributes(attributes)
+                if active is None:
+                    continue
+                if any(attr[0] == "macro_use" for attr in active):
+                    raise ValueError(f"unsupported macro_use in {module}")
+                if kind == "macro_rule":
+                    outer_rules.add(name)
         for name, path, body in declarations(tokens, ends, start, stop):
             child = f"{module}::{name}"
             ordinary = posixpath.join(ordinary_dir, name)
@@ -271,7 +271,7 @@ def modules_of(crate, texts):
                 if active_scope(tokens, ends, body[0]):
                     claim(child, f"inline in {relative}")
                     directory = explicit if explicit is not None else ordinary
-                    visit_scope(tokens, ends, *body, child, directory, directory, relative)
+                    visit_scope(tokens, ends, *body, child, directory, directory, relative, outer_rules)
                 continue
             candidates = [explicit] if explicit is not None else [ordinary + ".rs", posixpath.join(ordinary, "mod.rs")]
             candidates = [candidate for candidate in candidates if candidate in texts]
@@ -280,7 +280,7 @@ def modules_of(crate, texts):
             if candidates:
                 target = candidates[0]
                 directory = posixpath.dirname(target) if explicit is not None else ordinary
-                visit_file(target, child, directory)
+                visit_file(target, child, directory, outer_rules)
 
-    visit_file(roots[0], crate, "src")
+    visit_file(roots[0], crate, "src", set())
     return modules
