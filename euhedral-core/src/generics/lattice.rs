@@ -104,12 +104,15 @@ pub trait LatticeSource: Send + Sync {
 
     fn is_complete(&self) -> bool;
 
-    /// Registers a callback that runs once when the source's completion finishes, or at once on
-    /// the caller's thread if the source has already completed.
+    /// Registers a callback for the source's completion notification. If the notification has already
+    /// fired, the callback runs on the calling thread during registration. A registering thread that
+    /// overlaps the notification can also run a previously stored callback.
     ///
-    /// Refuses registration and returns `Err(callback)` untouched if a callback is already
-    /// registered or if this source does not report completion. The default implementation refuses
-    /// every registration. Thread safe in sources that override it; the callback must not wait.
+    /// On normal return, a refusal returns `Err(callback)` untouched. It can occur while another
+    /// callback is stored or being registered, or if the source does not report completion. The default
+    /// implementation refuses every registration.
+    ///
+    /// Thread safe in sources that override it. Callbacks must handle their own panics and must not wait.
     fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
         Err(callback)
     }

@@ -24,7 +24,7 @@ pub const DEFAULT_CHUNK: usize = if cfg!(miri) { 64 } else { 1024 };
 
 type MakeFactory<D, F> = dyn Fn(Recycler<F>) -> FrameFactory<D, F> + Send + Sync;
 
-/// Counts the sources that have released what they hold; the last fires the pool's callback.
+/// Counts the sources that have released what they hold. The last fires the pool's completion notification.
 struct Released {
     left: AtomicUsize,
     hook: CompletionHook,
@@ -381,11 +381,13 @@ impl<D: 'static, F: Deferrable> WorkPool<D, F> {
         }
     }
 
-    /// Runs `callback` once every source has released what it holds (see [`WorkSource::on_complete`]), on the
-    /// thread of the last one to do so; at once if they all have. Hands the callback back, unrun, when the pool
-    /// already has a callback or another registration is in progress. It uses no source's own registration, so
-    /// each source's [`WorkSource::on_complete`] stays free, and a refusal changes nothing. Thread safe; the
-    /// callback must not wait.
+    /// Registers a callback for when all sources have released what they hold. The last source fires
+    /// the notification. Its thread or an overlapping registering thread can run the stored callback.
+    /// After firing, the registering thread runs its own callback during registration.
+    ///
+    /// On normal return, a refusal hands back the supplied callback unrun. The pool's registration
+    /// leaves each source's [`WorkSource::on_complete`] available. Thread safe. The callback must handle
+    /// its own panics and must not wait.
     pub fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
         self.released.hook.register(callback)
     }

@@ -345,8 +345,8 @@ impl<F> WorkSource<F> {
         self.released.register(notify)
     }
 
-    /// Runs the pool's notification, then the source's callback; a panic from either is logged and goes no
-    /// further.
+    /// Fires the pool's notification before the source's notification. Callback panics on this path
+    /// are caught and logged. An overlapping registration can run a stored callback.
     fn fire_completion(&self) {
         contain_completion_panic(|| {
             self.released.fire();

@@ -258,8 +258,9 @@ impl LatticeSource for LatticeHotSource {
     /// The source pushes regardless of demand.
     fn request(&self, _demand: u64) {}
 
-    /// Detaches the downstream and tells it the source is complete, then runs the completion callback. A panic
-    /// from the receiver or the callback is logged and goes no further.
+    /// Detaches the downstream, tells the receiver the source is complete, and fires the completion
+    /// notification. Receiver and callback panics on this path are caught and logged. An overlapping
+    /// registration can run the stored callback after this call returns.
     fn complete(&self) {
         let word = self.downstream.swap(COMPLETE, Ordering::SeqCst);
         // SAFETY: `&self` borrows the source.
