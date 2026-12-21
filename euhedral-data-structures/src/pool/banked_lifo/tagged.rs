@@ -7,6 +7,8 @@ use euhedral_weak_memory::atomic_weak::*;
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use vstd::cell::CellId;
 use vstd::invariant::InvariantPredicate;
+#[cfg(verus_keep_ghost)]
+use vstd::invariant::OpenInvariantCredit;
 use vstd::open_atomic_invariant;
 #[cfg(verus_keep_ghost)]
 use vstd::open_atomic_invariant_in_proof;
@@ -1087,6 +1089,57 @@ impl TaggedHead {
 
 broadcast use group_view_history;
 
+impl TaggedHead {
+    proof fn confirm_sample_pin(
+        tracked &self, point: AtomicPointsTo<u64>, tracked state: &CohortHeld,
+        word: u64, step: UpdateData, expected: (u32, usize), entered: ThreadView, viewed: ThreadView,
+        tracked pin: RootDependency<'_>, tracked backing: &BackingInvariant,
+        tracked backing_credit: OpenInvariantCredit, tracked pin_credit: OpenInvariantCredit,
+    )
+        requires
+            self.wf(), word != UNINITIALIZED, cohort_valid(self.invariant@.constant(), (point, *state)),
+            point.hist().is_max_timestamp(step.load_timestamp + 1),
+            point.hist().get(step.load_timestamp + 1) == Some((word, step.store_message_view)),
+            viewed.contains(entered), viewed.contains(step.store_message_view),
+            cohort_encoding(self.capacity()).valid(expected.0, expected.1),
+            cohort_encoding(self.capacity()).record_id(expected.1),
+            word == cohort_encoding(self.capacity()).word(expected.0, expected.1),
+            backing.constant().1 == self.backing_id(),
+            backing.namespace() != self.namespace(),
+            pin.count.namespace() != self.namespace() && pin.count.namespace() != backing.namespace(),
+            pin.count.backing_id() == self.backing_id(),
+            self.registered_records().dom().contains(expected.1 as nat),
+            self.registered_records()[expected.1 as nat] == pin.count.key(),
+            pin.acquired(self.record_registry(), expected.1, entered),
+        ensures
+            state.1.value().publication() == Some(pin.units.publication.value()),
+            state.1.value().root == Some((pin.units.publication.instance_id(), pin.units.birth)),
+            pin.units.acquired(pin.count, viewed, pin.amount),
+        opens_invariants [backing.namespace(), pin.count.namespace()]
+    {
+        let key = self.invariant@.constant();
+        let encoding = cohort_encoding(self.capacity());
+        let row = state.1.value();
+        let last = last_of(point, key.8);
+        assert(point.hist().is_max_timestamp(last));
+        assert(last == step.load_timestamp + 1);
+        row.recover_match(encoding, self.record_registry(), word, expected);
+        row.recover_budget(encoding, word, expected, step.store_message_view);
+        let tracked budget = self.record_roots.borrow().live_budget(row.budget.unwrap(), &state.1);
+        let publication = row.publication().unwrap();
+        let birth = row.root.unwrap().1;
+        open_atomic_invariant_in_proof!(backing_credit => backing.inner() => registered => {
+            BackingPred::opened(backing.constant(), &registered);
+            let tracked (units, Ghost(amount)) =
+                budget.live(&registered, publication, birth, key.13, expected.0, step.store_message_view);
+            pin.units.forward(pin.count, entered, viewed, pin.amount);
+            units.forward_for(pin.count.key(), step.store_message_view, viewed, amount);
+            pin.count.agree_live(units, pin.units, pin_credit, viewed, amount, pin.amount);
+            assert(publication == pin.units.publication.value());
+        });
+    }
+}
+
 } // verus!
 
 #[verus_verify]
@@ -1554,14 +1607,37 @@ impl TaggedHead {
         proof_with! { |= Tracked(ready) }
         word
     }
+}
 
+impl TaggedHead {
     #[inline]
+    #[verus_verify(rlimit(20))]
     #[verus_spec(word =>
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&CohortReady>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&CohortReady>,
+            Tracked(recheck): Tracked<Option<(&BackingInvariant, RootDependency<'_>)>>,
+            Ghost(expected): Ghost<(u32, usize)>
             -> evidence: Tracked<CohortSample>
         requires self.wf(), ready.instance_id() == self.history_id(),
             order == Ordering::Acquire || order == Ordering::AcqRel,
+            recheck.is_some() ==> {
+                let (backing, pin) = recheck.unwrap();
+                let encoding = cohort_encoding(self.capacity());
+                &&& encoding.valid(expected.0, expected.1) && encoding.record_id(expected.1)
+                &&& backing.constant().1 == self.backing_id()
+                &&& backing.namespace() != self.namespace()
+                &&& pin.count.namespace() != self.namespace() && pin.count.namespace() != backing.namespace()
+                &&& pin.count.backing_id() == self.backing_id()
+                &&& self.registered_records().dom().contains(expected.1 as nat)
+                &&& self.registered_records()[expected.1 as nat] == pin.count.key()
+                &&& pin.acquired(self.record_registry(), expected.1, old(vs)@)
+            },
         ensures
+            recheck.is_some() && word == cohort_encoding(self.capacity()).word(expected.0, expected.1) ==> {
+                let pin = recheck.unwrap().1;
+                &&& evidence@.message.value().identity == Some((pin.units.publication.instance_id(), pin.units.birth))
+                &&& evidence@.message.value().publication == Some(pin.units.publication.value())
+                &&& pin.units.acquired(pin.count, final(vs)@, pin.amount)
+            },
             evidence@.message.instance_id() == self.record_log_id(),
             evidence@.message.key() == evidence@.event.load_timestamp,
             evidence@.message.value().view == evidence@.event.load_message_view,
@@ -1585,16 +1661,21 @@ impl TaggedHead {
             update_success(evidence@.before, evidence@.after, old(vs)@, final(vs)@, word, word, order, evidence@.event),
             word != UNINITIALIZED && cohort_encoding(self.capacity()).valid_word(word),
             final(vs)@.contains(old(vs)@),
-        opens_invariants [self.namespace()]
+        opens_invariants [self.namespace(),
+            if recheck.is_some() { recheck.unwrap().0.namespace() } else { self.namespace() },
+            if recheck.is_some() { recheck.unwrap().1.count.namespace() } else { self.namespace() }]
         no_unwind
     )]
     pub(super) fn sample_cohort(&self, order: Ordering) -> u64 {
         proof_decl! { let tracked evidence; }
         let word = verus_exec_expr! {{
+            let tracked backing_credit = create_open_invariant_credit();
+            let tracked pin_credit = create_open_invariant_credit();
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
                 let tracked (tagged, (mut point, mut held)) = contents;
                 let ghost before = point;
+                let ghost entered = vs@;
                 let (word, Ghost(step)) = self.cohort.fetch_or(0, order, Tracked(vs), Tracked(&mut point));
                 result = word;
                 proof {
@@ -1606,6 +1687,14 @@ impl TaggedHead {
                     let tracked messages = advance_cohort(self.record_roots.borrow(), self.invariant@.constant(),
                         before, &point, &mut held, preceding, word, word, step);
                     let tracked debt = self.record_roots.borrow().read_debt(&held.1, &messages.0);
+                    let encoding = cohort_encoding(self.capacity());
+                    if recheck.is_some() && word == encoding.word(expected.0, expected.1) {
+                        let tracked (backing, pin) = recheck.tracked_unwrap();
+                        self.confirm_sample_pin(point, &held, word, step, expected, entered, vs@,
+                            pin, backing, backing_credit, pin_credit);
+                        assert(messages.0.value().publication == held.1.value().publication());
+                        assert(messages.0.value().identity == held.1.value().root);
+                    }
                     evidence = CohortSample { message: messages.0, debt, before, after: point, event: step };
                     contents = (tagged, (point, held));
                 }
@@ -1880,15 +1969,9 @@ impl TaggedHead {
                             let birth = records.value().root.unwrap().1;
                             let tracked (held, Ghost(weight)) = budget.live(&registered, published, birth, key.13, previous.0, step.load_message_view);
                             assert(held.publication.value().binding.key == count.key());
-                            let tracked reference = count.proof_invariant();
-                            open_atomic_invariant_in_proof!(credit => reference.inner() => live => {
-                                pin.forward(count, caller, vs@, amount);
-                                held.forward_for(count.key(), step.load_message_view, vs@, weight);
-                                let tracked _current = count.live_record(&live, held, vs@, weight);
-                                let tracked _prior = count.live_record(&live, pin, vs@, amount);
-                                assert(held.birth == pin.birth);
-                                assert(held.publication.value() == pin.publication.value());
-                            });
+                            pin.forward(count, caller, vs@, amount);
+                            held.forward_for(count.key(), step.load_message_view, vs@, weight);
+                            count.agree_live(held, pin, credit, vs@, weight, amount);
                         }
                         let ghost previous_chain = chain.value().unwrap();
                         recover_chain(key, previous_chain, records.value(), expected, previous, step.load_message_view);
@@ -2391,10 +2474,30 @@ impl TaggedHead {
 impl TaggedHead {
     #[inline]
     #[verus_spec(word =>
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&CohortReady>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&CohortReady>,
+            Tracked(recheck): Tracked<Option<(&BackingInvariant, RootDependency<'_>)>>,
+            Ghost(expected): Ghost<(u32, usize)>
             -> evidence: Tracked<CohortSample>
         requires self.wf(), ready.instance_id() == self.history_id(),
+            recheck.is_some() ==> {
+                let (backing, pin) = recheck.unwrap();
+                let encoding = cohort_encoding(self.capacity());
+                &&& encoding.valid(expected.0, expected.1) && encoding.record_id(expected.1)
+                &&& backing.constant().1 == self.backing_id()
+                &&& backing.namespace() != self.namespace()
+                &&& pin.count.namespace() != self.namespace() && pin.count.namespace() != backing.namespace()
+                &&& pin.count.backing_id() == self.backing_id()
+                &&& self.registered_records().dom().contains(expected.1 as nat)
+                &&& self.registered_records()[expected.1 as nat] == pin.count.key()
+                &&& pin.acquired(self.record_registry(), expected.1, old(vs)@)
+            },
         ensures
+            recheck.is_some() && word == cohort_encoding(self.capacity()).word(expected.0, expected.1) ==> {
+                let pin = recheck.unwrap().1;
+                &&& evidence@.message.value().identity == Some((pin.units.publication.instance_id(), pin.units.birth))
+                &&& evidence@.message.value().publication == Some(pin.units.publication.value())
+                &&& pin.units.acquired(pin.count, final(vs)@, pin.amount)
+            },
             evidence@.message.instance_id() == self.record_log_id(),
             evidence@.message.key() == evidence@.event.load_timestamp,
             evidence@.message.value().view == evidence@.event.load_message_view,
@@ -2419,13 +2522,15 @@ impl TaggedHead {
             evidence@.after.hist().is_max_timestamp(evidence@.event.load_timestamp + 1),
             update_success(evidence@.before, evidence@.after, old(vs)@, final(vs)@, word, word, Ordering::Acquire, evidence@.event),
             final(vs)@.contains(old(vs)@),
-        opens_invariants [self.namespace()]
+        opens_invariants [self.namespace(),
+            if recheck.is_some() { recheck.unwrap().0.namespace() } else { self.namespace() },
+            if recheck.is_some() { recheck.unwrap().1.count.namespace() } else { self.namespace() }]
         no_unwind
     )]
     pub(super) fn current(&self) -> u64 {
         proof_decl! { let tracked evidence; }
         let word = {
-            proof_with! { Tracked(vs), Tracked(ready) => Tracked(evidence) }
+            proof_with! { Tracked(vs), Tracked(ready), Tracked(recheck), Ghost(expected) => Tracked(evidence) }
             self.sample_cohort(Ordering::Acquire)
         };
         proof_with! { |= Tracked(evidence) }

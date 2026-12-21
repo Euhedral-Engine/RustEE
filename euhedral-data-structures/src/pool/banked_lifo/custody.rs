@@ -735,7 +735,7 @@ impl BankedLifo {
         self.prepare_cohort(head, tagged);
         proof_decl! { let ghost before = vs@; let tracked evidence; }
         let word = {
-            proof_with! { Tracked(&mut *vs), Tracked(&ready) => Tracked(evidence) }
+            proof_with! { Tracked(&mut *vs), Tracked(&ready), Tracked(None), Ghost(arbitrary()) => Tracked(evidence) }
             head.fast.tagged.current()
         };
         let (available, _id) = self.encoding.unpack(word);

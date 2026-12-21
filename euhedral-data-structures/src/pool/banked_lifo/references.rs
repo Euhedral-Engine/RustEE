@@ -9,10 +9,14 @@ use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use vstd::cell::CellId;
 use vstd::invariant::InvariantPredicate;
 #[cfg(verus_keep_ghost)]
+use vstd::invariant::OpenInvariantCredit;
+#[cfg(verus_keep_ghost)]
 use vstd::multiset::Multiset;
 #[cfg(verus_keep_ghost)]
 use vstd::multiset::group_multiset_axioms;
 use vstd::open_atomic_invariant;
+#[cfg(verus_keep_ghost)]
+use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::resource::Loc;
@@ -218,6 +222,27 @@ impl ReferenceCount {
         lease.forward_epoch(publication.view, view);
         lease
     }
+    pub(super) proof fn agree_live(
+        tracked &self, tracked first: &ReferenceUnits, tracked second: &ReferenceUnits,
+        tracked credit: OpenInvariantCredit, view: ThreadView, first_count: u64, second_count: u64,
+    )
+        requires self.wf(), first.acquired(self, view, first_count), second.acquired(self, view, second_count),
+        ensures first.birth == second.birth, first.publication.value() == second.publication.value(),
+        opens_invariants [self.namespace()]
+    {
+        let tracked invariant = self.proof_invariant();
+        let tracked model = self.proof_model();
+        open_atomic_invariant_in_proof!(credit => invariant.inner() => state => {
+            let tracked ledger = &state.1.0;
+            assert(first.token.multiset().count(first.token.multiset().choose()) > 0);
+            assert(second.token.multiset().count(second.token.multiset().choose()) > 0);
+            model.live_refs(first.token.multiset(), first.birth, ledger, &first.token);
+            model.live_refs(second.token.multiset(), second.birth, ledger, &second.token);
+            model.current_publication(first.birth, first.publication.value(), ledger, &first.publication);
+            model.current_publication(second.birth, second.publication.value(), ledger, &second.publication);
+        });
+    }
+
     pub(super) proof fn escrow_unit(
         tracked &self, tracked reference: &mut State, tracked mut held: ReferenceUnits,
         tracked right: EscrowRight, tracked catalog: &SlotActorCatalog, view: ThreadView,
