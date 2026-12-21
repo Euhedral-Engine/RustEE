@@ -10,10 +10,12 @@ euhedral-data-structures/src/cleanup/native.rs PanicPayload objective
 euhedral-data-structures/src/cleanup/native.rs VecDropRange objective
 euhedral-data-structures/src/collections/intrusive_list.rs LinkProjection objective
 euhedral-data-structures/src/collections/vec_support.rs WholeVecDrain objective
-euhedral-data-structures/src/pool/banked_lifo/record.rs EpochRead objective
 euhedral-data-structures/src/pool/banked_lifo/verus/chain.rs ChainEdit objective
 euhedral-data-structures/src/pool/banked_lifo/verus/chain.rs ChainEditResult objective
 euhedral-data-structures/src/pool/banked_lifo/verus/chain.rs OwnedChain objective
+euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochLease objective
+euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochPhase objective
+euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochZero objective
 euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs Admission objective
 euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs GateState objective
 euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs Reopened objective
@@ -25,6 +27,7 @@ euhedral-data-structures/src/pool/banked_lifo/verus/link.rs LinkPublication obje
 euhedral-data-structures/src/pool/banked_lifo/verus/link.rs LinkWrite objective
 euhedral-data-structures/src/pool/banked_lifo/verus/link.rs SeenLink objective
 euhedral-data-structures/src/pool/banked_lifo/verus/link.rs TaggedPop objective
+euhedral-data-structures/src/pool/banked_lifo/verus/record.rs EpochRead objective
 euhedral-data-structures/src/pool/banked_lifo/verus/record.rs FieldStamp objective
 euhedral-data-structures/src/pool/banked_lifo/verus/record.rs FieldState objective
 euhedral-data-structures/src/pool/banked_lifo/verus/record.rs FieldWrites objective

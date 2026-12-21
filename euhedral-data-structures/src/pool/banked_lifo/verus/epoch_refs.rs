@@ -1,0 +1,277 @@
+// verus: proven
+//! Charges and acquisition receipts for reusable epoch counts.
+
+use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, group_view_history};
+use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
+use verus_state_machines_macros::tokenized_state_machine;
+use vstd::cell::CellId;
+use vstd::prelude::*;
+use vstd::set_lib::range_set_properties;
+use vstd::tokens::InstanceId;
+
+use super::refs_history::RefRegion;
+
+use super::epoch_charges::epoch_charges;
+
+euhedral_weak_memory::objective_tokens!(epoch_refs {
+    Instance,
+    state,
+    live,
+    zero,
+    publications
+});
+
+verus! {
+
+broadcast use {group_view_history, group_thread_view_axioms};
+
+pub ghost struct EpochPhase {
+    pub region: RefRegion,
+    pub charges: Set<int>,
+    pub publication: ThreadView,
+    pub assignments: Map<int, epoch_charges::slots>,
+}
+
+pub(in crate::pool::banked_lifo) tracked struct EpochLease {
+    pub tracked pin: epoch_refs::live,
+    pub tracked origin: epoch_refs::publications,
+    pub ghost point: AtomicPointsTo<u64>,
+}
+
+impl EpochLease {
+    pub(in crate::pool::banked_lifo) open spec fn written(self) -> ThreadView { self.origin.value() }
+
+    pub(in crate::pool::banked_lifo) open spec fn acquired(
+        self, key: (CellId, InstanceId), view: ThreadView,
+    ) -> bool {
+        let generation = self.pin.element().1;
+        &&& self.pin.instance_id() == key.1
+        &&& self.origin.instance_id() == key.1 && self.origin.key() == generation
+        &&& self.point.loc() == key.0
+        &&& self.point.get_timestamp(view).is_some()
+        &&& self.point.get_timestamp(view).unwrap() >= generation
+        &&& self.point.hist().contains_timestamp(generation)
+        &&& self.point.hist().thread_view(generation) == self.written()
+        &&& view.contains(self.written())
+    }
+}
+
+pub(in crate::pool::banked_lifo) tracked struct EpochZero {
+    pub tracked zero: epoch_refs::zero,
+    pub tracked retired: Option<epoch_refs::publications>,
+    pub ghost point: AtomicPointsTo<u64>,
+}
+
+impl EpochZero {
+    pub(in crate::pool::banked_lifo) open spec fn acquired(
+        self, key: (CellId, InstanceId), view: ThreadView,
+    ) -> bool {
+        &&& self.zero.instance_id() == key.1
+        &&& self.point.loc() == key.0
+        &&& self.point.get_timestamp(view).is_some()
+        &&& self.point.get_timestamp(view).unwrap() >= self.zero.value().0
+        &&& view.contains(self.zero.value().1)
+        &&& self.retired.is_some() ==> {
+            let origin = self.retired.unwrap();
+            &&& origin.instance_id() == key.1 && origin.key() < self.zero.value().0
+            &&& view.contains(origin.value())
+        }
+    }
+}
+
+pub(in crate::pool::banked_lifo) proof fn room(
+    existing: Set<int>, count: nat, limit: int, key: int,
+)
+    requires
+        0 <= limit <= u64::MAX,
+        0 <= key < limit,
+        count == existing.len(), !existing.contains(key),
+        forall|id: int| #[trigger] existing.contains(id) ==> 0 <= id < limit,
+    ensures count < limit,
+{
+    let all = Set::<int>::range(0, limit);
+    range_set_properties(0int, limit);
+    let next = existing.insert(key);
+    assert(next.subset_of(all)) by {
+        assert forall|other: int| #[trigger] next.contains(other) implies all.contains(other) by {}
+    };
+    assert(next.len() == count + 1);
+    super::lemma_len_subset(next, all);
+}
+
+pub(in crate::pool::banked_lifo) open spec fn valid_charges(
+    charges: Map<int, epoch_charges::slots>, instance: InstanceId, limit: int,
+) -> bool {
+    forall|id: int| #[trigger] charges.dom().contains(id) ==> {
+        &&& 0 <= id < limit
+        &&& charges[id].instance_id() == instance
+        &&& charges[id].element() == id
+    }
+}
+
+} // verus!
+
+tokenized_state_machine! {
+    epoch_refs {
+        fields {
+            #[sharding(variable)]
+            pub state: EpochPhase,
+            #[sharding(set)]
+            pub live: Set<(int, nat)>,
+            #[sharding(option)]
+            pub zero: Option<(nat, ThreadView)>,
+            #[sharding(storage_map)]
+            pub assigned: Map<int, epoch_charges::slots>,
+            #[sharding(persistent_map)]
+            pub publications: Map<nat, ThreadView>,
+        }
+
+        #[invariant]
+        pub fn members(&self) -> bool {
+            &&& forall|id: int| #[trigger] self.state.charges.contains(id)
+                <==> self.live.contains((id, self.state.region.first))
+            &&& forall|pin: (int, nat)| #[trigger] self.live.contains(pin)
+                ==> pin.1 == self.state.region.first && self.state.charges.contains(pin.0)
+        }
+
+        #[invariant]
+        pub fn charges_match(&self) -> bool {
+            self.assigned == self.state.assignments && self.assigned.dom() == self.state.charges
+        }
+
+        #[invariant]
+        pub fn published(&self) -> bool {
+            &&& forall|birth: nat| #[trigger] self.publications.dom().contains(birth) ==> birth <= self.state.region.first
+            &&& !self.state.charges.is_empty() ==> {
+                let birth = self.state.region.first;
+                &&& self.publications.dom().contains(birth)
+                &&& self.publications[birth] == self.state.publication
+            }
+        }
+
+        #[invariant]
+        pub fn vacant(&self) -> bool {
+            &&& self.zero.is_some() == self.state.charges.is_empty()
+            &&& self.zero.is_some() ==> self.zero.unwrap()
+                == (self.state.region.first, self.state.publication)
+        }
+
+        init! {
+            new(start: nat, view: ThreadView) {
+                init state = EpochPhase {
+                    region: RefRegion { first: start, last: start },
+                    charges: Set::empty(), publication: view, assignments: Map::empty(),
+                };
+                init live = Set::empty();
+                init zero = Some((start, view));
+                init assigned = Map::empty();
+                init publications = Map::empty();
+            }
+        }
+
+        transition! {
+            publish(id: int, birth: nat, view: ThreadView, prior: (nat, ThreadView), charge: epoch_charges::slots) {
+                require birth > pre.state.region.first;
+                remove zero -= Some(prior);
+                add live += set { (id, birth) };
+                deposit assigned += [id => charge];
+                add publications (union)= [birth => view];
+                update state = EpochPhase {
+                    region: RefRegion { first: birth, last: birth },
+                    charges: Set::empty().insert(id), publication: view,
+                    assignments: Map::empty().insert(id, charge),
+                };
+            }
+        }
+
+        transition! {
+            retain(id: int, region: RefRegion, charge: epoch_charges::slots) {
+                require !pre.state.charges.is_empty();
+                require region.first == pre.state.region.first;
+                require !pre.state.charges.contains(id);
+                add live += set { (id, region.first) };
+                deposit assigned += [id => charge];
+                update state = EpochPhase {
+                    region, charges: pre.state.charges.insert(id),
+                    assignments: pre.state.assignments.insert(id, charge), ..pre.state
+                };
+            }
+        }
+
+        transition! {
+            release(id: int, region: RefRegion, message: ThreadView) {
+                remove live -= set { (id, pre.state.region.first) };
+                withdraw assigned -= [id => pre.state.assignments[id]];
+                let left = pre.state.charges.remove(id);
+                let assignments = pre.state.assignments.remove(id);
+                add zero += (if left.is_empty() { Some((region.first, message)) } else { None });
+                if left.is_empty() {
+                    require region.first > pre.state.region.first;
+                    update state = EpochPhase { region, charges: left, publication: message, assignments };
+                } else {
+                    require region.first == pre.state.region.first;
+                    update state = EpochPhase { region, charges: left, assignments, ..pre.state };
+                }
+            }
+        }
+
+        property! {
+            current(pin: (int, nat), view: ThreadView) {
+                have live >= set { pin };
+                have publications >= [pin.1 => view];
+                assert(pin.1 == pre.state.region.first);
+                assert(pre.state.charges.contains(pin.0));
+                assert(pre.state.publication == view) by {
+                    assert(pre.publications.dom().contains(pin.1));
+                    assert(pre.publications[pin.1] == view);
+                };
+            }
+        }
+
+        property! {
+            guard_charge(id: int, saved: epoch_charges::slots) {
+                require pre.state.charges.contains(id) && pre.state.assignments[id] == saved;
+                guard assigned >= [id => saved];
+            }
+        }
+
+        property! {
+            current_zero(receipt: (nat, ThreadView)) {
+                have zero >= Some(receipt);
+                assert(pre.state.charges.is_empty() && receipt == (pre.state.region.first, pre.state.publication));
+            }
+        }
+
+        #[inductive(new)]
+        fn new_inductive(post: Self, start: nat, view: ThreadView) {}
+
+        #[inductive(publish)]
+        fn publish_inductive(pre: Self, post: Self, id: int, birth: nat, view: ThreadView, prior: (nat, ThreadView), charge: epoch_charges::slots) {
+            assert(!pre.publications.dom().contains(birth));
+            assert(pre.assigned =~= Map::empty());
+            assert(pre.live.is_empty()) by {
+                assert forall|pin: (int, nat)| #[trigger] pre.live.contains(pin) implies false by {
+                    assert(pre.state.charges.contains(pin.0));
+                }
+            };
+        }
+
+        #[inductive(retain)]
+        fn retain_inductive(pre: Self, post: Self, id: int, region: RefRegion, charge: epoch_charges::slots) {}
+
+        #[inductive(release)]
+        fn release_inductive(pre: Self, post: Self, id: int, region: RefRegion, message: ThreadView) {
+            if post.state.charges.is_empty() {
+                assert forall|pin: (int, nat)| !#[trigger] post.live.contains(pin) by {
+                    if post.live.contains(pin) {
+                        assert(pre.live.contains(pin));
+                        assert(pin.1 == pre.state.region.first);
+                        assert(pre.state.charges.contains(pin.0));
+                        assert(pin.0 == id);
+                        assert(pin == (id, pre.state.region.first));
+                    }
+                };
+            }
+        }
+    }
+}

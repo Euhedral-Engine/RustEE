@@ -1,10 +1,11 @@
 //! Fixed-capacity linked stacks with guarded tags and a bounded fallback.
 
 use std::alloc::Layout;
-use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
 use std::sync::atomic::{AtomicU32, AtomicU64};
 
 use encoding::{Encoding, FIRST_EPOCH};
+use epoch_count::EpochCount;
 use fast::FastHead;
 pub(super) use free_ids::StorageError;
 use free_ids::{FreeIds, FreeWord};
@@ -18,6 +19,7 @@ use word::{FROZEN, UNINITIALIZED};
 
 mod banks;
 mod encoding;
+mod epoch_count;
 mod fast;
 mod free_ids;
 mod gate;
@@ -34,6 +36,8 @@ const _: () = assert!(size_of::<NextLink>() == size_of::<AtomicU32>());
 const _: () = assert!(align_of::<NextLink>() == align_of::<AtomicU32>());
 const _: () = assert!(size_of::<FreeWord>() == size_of::<AtomicU64>());
 const _: () = assert!(align_of::<FreeWord>() == align_of::<AtomicU64>());
+const _: () = assert!(size_of::<EpochCount>() == size_of::<AtomicU64>());
+const _: () = assert!(align_of::<EpochCount>() == align_of::<AtomicU64>());
 const _: () = assert!(size_of::<ReferenceCount>() == size_of::<AtomicU64>());
 const _: () = assert!(align_of::<ReferenceCount>() == align_of::<AtomicU64>());
 const _: () = assert!(size_of::<Record>() == 4 * size_of::<AtomicU64>());
@@ -61,7 +65,7 @@ impl LifoHead {
         Self {
             fast: FastHead::new(slot),
             initial_epoch: Epoch {
-                refs: AtomicU64::new(0),
+                refs: EpochCount::new(),
                 cursor: AtomicU64::new(cursor(INIT, 0)),
                 suffix: AtomicU32::new(INIT),
             },
@@ -70,7 +74,7 @@ impl LifoHead {
 }
 
 struct Epoch {
-    refs: AtomicU64,
+    refs: EpochCount,
     cursor: AtomicU64,
     suffix: AtomicU32,
 }
@@ -106,7 +110,7 @@ impl BankedLifo {
             free_epochs: FreeIds::new(epoch_count)?,
             records,
             epochs: allocate(epoch_count, |_| Epoch {
-                refs: AtomicU64::new(0),
+                refs: EpochCount::new(),
                 cursor: AtomicU64::new(cursor(INIT, 0)),
                 suffix: AtomicU32::new(INIT),
             })?,
@@ -166,7 +170,7 @@ impl BankedLifo {
 
     fn retain_epoch(&self, id: usize) {
         if id != FIRST_EPOCH {
-            self.epochs[id].refs.fetch_add(1, AcqRel);
+            self.epochs[id].refs.retain();
         }
     }
 
@@ -186,7 +190,7 @@ impl BankedLifo {
                 let epoch = &self.epochs[id];
                 epoch.cursor.store(cursor(INIT, 0), Relaxed);
                 epoch.suffix.store(INIT, Relaxed);
-                epoch.refs.store(1, Release);
+                epoch.refs.publish();
                 return id;
             }
         }
@@ -196,7 +200,7 @@ impl BankedLifo {
         if id == FIRST_EPOCH {
             return;
         }
-        let before = self.epochs[id].refs.fetch_sub(1, AcqRel);
+        let before = self.epochs[id].refs.release();
         debug_assert!(before > 0);
         if before == 1 {
             self.free_epochs.release(id);

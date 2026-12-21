@@ -157,8 +157,13 @@ fn canceling_a_proposal_leaves_the_predecessor_owned_by_the_stack() {
     for record in &lifo.records {
         assert_eq!(record.refs.load(Acquire), 0);
     }
-    for epoch in &lifo.epochs {
-        assert_eq!(epoch.refs.load(Acquire), 0);
+    let capacity = lifo.epochs.len();
+    let claimed = (0..capacity)
+        .map(|_| lifo.free_epochs.take_below(capacity).unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(claimed, (0..capacity).collect());
+    for id in claimed {
+        lifo.free_epochs.release(id);
     }
 }
 

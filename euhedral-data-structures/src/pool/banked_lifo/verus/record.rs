@@ -11,7 +11,7 @@ use vstd::resource::Loc;
 use vstd::resource::ghost_var::GhostVar;
 use vstd::tokens::InstanceId;
 
-use super::refs_model::ZeroReferenceCount;
+use super::refs_model::{RecordLease, ReferenceUnits, ZeroReferenceCount};
 
 use super::super::record::{NO_DEBT, Record};
 
@@ -44,6 +44,35 @@ impl VacantRecord {
     {
         self.zero.forward(key.refs, before, after);
         self.writer@.forward(before, after);
+    }
+}
+
+pub(in crate::pool::banked_lifo) tracked enum EpochRead<'a> {
+    Live(tracked &'a ReferenceUnits),
+    Retired(tracked &'a RecordLease, tracked &'a ZeroReferenceCount),
+}
+
+impl<'a> EpochRead<'a> {
+    pub(in crate::pool::banked_lifo) open spec fn allows(self, record: &Record, view: ThreadView, amount: u64) -> bool {
+        match self {
+            Self::Live(held) => {
+                &&& held.acquired(record.ref_count(), view, amount)
+                &&& held.publication.value().binding.key == record.key()
+            },
+            Self::Retired(lease, zero) => {
+                &&& lease.key() == record.key()
+                &&& lease.writer_matches()
+                &&& lease.fields().seen(view)
+                &&& zero.ready(record.ref_count(), view)
+            },
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn stamp(self) -> FieldStamp<u64> {
+        match self {
+            Self::Live(held) => held.publication.value().fields.epoch,
+            Self::Retired(lease, _) => lease.fields().epoch,
+        }
     }
 }
 

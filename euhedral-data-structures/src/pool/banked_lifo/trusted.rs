@@ -150,7 +150,9 @@ pub(super) use vstd::set_lib::lemma_len_subset;
 #[cfg(verus_keep_ghost)]
 pub(super) use vstd::std_specs::bits::axiom_u64_trailing_zeros;
 #[cfg(verus_keep_ghost)]
-pub(super) use vstd::wrapping::u64_specs::wrapping_sub;
+pub(super) use vstd::tokens::UniqueElementToken;
+#[cfg(verus_keep_ghost)]
+pub(super) use vstd::wrapping::u64_specs::{wrapping_add, wrapping_sub};
 
 #[cfg(not(verus_keep_ghost))]
 pub(super) type Admission = ();
@@ -165,6 +167,28 @@ pub(super) type Published = ();
     reason = "plain replacements for erased bank accounting tokens"
 )]
 pub(super) mod GateModel {
+    pub type Instance = ();
+    pub type state = ();
+}
+
+#[cfg(verus_keep_ghost)]
+#[path = "verus/epoch_charges.rs"]
+pub(super) mod epoch_charges;
+
+#[cfg(verus_keep_ghost)]
+#[path = "verus/epoch_refs.rs"]
+pub(super) mod epoch_refs;
+
+#[cfg(verus_keep_ghost)]
+pub(super) use epoch_refs::epoch_refs as EpochRefs;
+
+#[cfg(not(verus_keep_ghost))]
+#[allow(
+    non_snake_case,
+    non_camel_case_types,
+    reason = "erased epoch ledger token names"
+)]
+pub(super) mod EpochRefs {
     pub type Instance = ();
     pub type state = ();
 }

@@ -27,7 +27,7 @@ use super::trusted::RecordKey;
 use super::trusted::id_model::{IdLease, IdRelease};
 #[cfg(verus_keep_ghost)]
 use super::trusted::record_fields::{
-    FieldStamp, FieldWriter, FieldWrites, VacantRecord, newest_store,
+    EpochRead, FieldStamp, FieldWriter, FieldWrites, VacantRecord, newest_store,
 };
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_model::{
@@ -100,37 +100,6 @@ impl Record {
     pub(super) closed spec fn slot_loc(&self) -> CellId { self.slot.loc() }
     pub(super) closed spec fn birth_loc(&self) -> CellId { self.birth.loc() }
     pub(super) closed spec fn epoch_loc(&self) -> CellId { self.epoch.loc() }
-}
-
-#[cfg(verus_keep_ghost)]
-pub(super) tracked enum EpochRead<'a> {
-    Live(tracked &'a ReferenceUnits),
-    Retired(tracked &'a RecordLease, tracked &'a ZeroReferenceCount),
-}
-
-#[cfg(verus_keep_ghost)]
-impl<'a> EpochRead<'a> {
-    pub(super) open spec fn allows(self, record: &Record, view: ThreadView, amount: u64) -> bool {
-        match self {
-            Self::Live(held) => {
-                &&& held.acquired(record.ref_count(), view, amount)
-                &&& held.publication.value().binding.key == record.key()
-            },
-            Self::Retired(lease, zero) => {
-                &&& lease.key() == record.key()
-                &&& lease.writer_matches()
-                &&& lease.fields().seen(view)
-                &&& zero.ready(record.ref_count(), view)
-            },
-        }
-    }
-
-    pub(super) open spec fn stamp(self) -> FieldStamp<u64> {
-        match self {
-            Self::Live(held) => held.publication.value().fields.epoch,
-            Self::Retired(lease, _) => lease.fields().epoch,
-        }
-    }
 }
 
 pub(super) closed spec fn directory(records: Seq<Record>, keys: Map<nat, RecordKey>, ns: int, refs_ns: int) -> bool {

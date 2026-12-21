@@ -83,6 +83,18 @@ of the predecessor's reference budget to a successful proposal. While
 the debt field and count are checked, settling that numeric debt has no
 complete ownership proof yet.
 
+The [epoch reference count](../../src/pool/banked_lifo/epoch_count.rs)
+matches its native count to a set of unique charges. A retain requires a
+current epoch pin and a new charge from the same finite budget. Checking
+charge uniqueness under the counter invariant proves that the
+increment has room. A release returns its exact charge, and the last
+decrement also issues the sole zero receipt with the retired
+incarnation's publication. Publication consumes that receipt and
+starts a new incarnation. The allocation and root proofs still need
+to associate these charges with actual record IDs and outstanding
+slot reservations, and to carry the epoch's reset history and lease
+through the bitmap.
+
 Positive availability rows admit the required prefix of snapshot IDs
 and the permanent transition ID. The zero row also contains the empty
 code. This layout fits into 64 bits at the largest logical capacity
