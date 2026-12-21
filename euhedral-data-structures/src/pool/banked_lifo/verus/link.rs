@@ -279,7 +279,7 @@ impl ChainWalk {
         }
     }
 
-    proof fn follows_chain(
+    pub(in crate::pool::banked_lifo) proof fn follows_chain(
         tracked &self, tracked chain: &OwnedChain, links: Seq<NextLink>, directory: LinkDirectory,
         initial: ThreadView, depth: nat,
     )
