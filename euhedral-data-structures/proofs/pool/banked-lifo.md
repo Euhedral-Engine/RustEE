@@ -216,14 +216,20 @@ an epoch pin returns its charge and identifies the actual decrement.
 If the count drops to zero, the release also requires the actual
 bitmap publication to the same bit before returning the charge.
 A bitmap acquisition returns a unique ID lease below the requested
-bound or a latest masked-zero
-receipt for each word in the prefix. Each receipt identifies its own word's
-Relaxed RMW. Simultaneous emptiness requires a no-interference argument.
-A successful AcqRel claim acquires the view
-published when its bit most recently became free. Return consumes that
-lease at the Release RMW. The stack still needs to carry the record and
-epoch charges through each call and establish progress across prefix
-misses.
+bound or a latest masked-zero receipt for each word in the prefix.
+Each receipt ties the Relaxed RMW to the allocator's shared revision
+and exact occupied IDs. The word's inventory position follows its atomic
+timestamp, so an earlier receipt cannot account for a later transition.
+Successful AcqRel claims and Release returns advance the common revision
+at their bit transitions. A successful claim
+acquires the view published when its bit most recently became free.
+
+A sweep that stays at one revision proves that every ID in the requested
+prefix was occupied at that revision. A sweep that spans revisions
+identifies the earlier and later observations and the physical bit
+transition recorded at the later revision. A zero-length prefix uses the
+initial inventory. The stack still needs to compose those receipts with
+its record and epoch charges to establish progress across prefix misses.
 
 Verus checks the [live bank counter](../../src/pool/banked_lifo/gate.rs)
 on its actual acquire-release atomics. Entering issues one reader lease

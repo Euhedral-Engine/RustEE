@@ -284,3 +284,13 @@ pub(super) mod RootChainStorage {
     pub type Instance = ();
     pub type state = ();
 }
+
+#[cfg(verus_keep_ghost)]
+#[path = "free_ids/verus/inventory.rs"]
+pub(super) mod inventory;
+#[cfg(verus_keep_ghost)]
+pub(super) use inventory::{Inventory, bitmap_inventory::words as InventoryWord};
+#[cfg(not(verus_keep_ghost))]
+pub(super) type Inventory = ();
+#[cfg(not(verus_keep_ghost))]
+pub(super) type InventoryWord = ();
