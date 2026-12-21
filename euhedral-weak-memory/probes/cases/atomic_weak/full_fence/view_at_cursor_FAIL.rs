@@ -6,7 +6,7 @@ use vstd::prelude::*;
 verus! {
 
 fn cursor_cannot_enter_view_at() {
-    let local = LocalOrder::new();
+    let local = LocalOrder::begin();
     proof {
         let tracked _frozen = ViewAt::new(local);
     }

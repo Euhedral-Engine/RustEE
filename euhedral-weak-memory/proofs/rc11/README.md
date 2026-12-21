@@ -31,5 +31,6 @@ from the crate directory. Pass a writable scratch directory for the build.
 bash proofs/rc11/check.sh "$PROOF_SCRATCH"
 ```
 
-Both theorem assumptions should print `Closed under the global context`.
-The independent kernel check should report `Axioms: <none>`.
+The script requires both theorem queries to report a closed global context.
+The independent kernel summary must report zero axioms and zero exceptions
+for type-in-type, unsafe fixpoints, or positivity.

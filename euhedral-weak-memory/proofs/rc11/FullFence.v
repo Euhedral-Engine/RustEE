@@ -110,6 +110,3 @@ Proof.
   eapply older_source_is_rb; eassumption.
 Qed.
 End Wake.
-
-Print Assumptions recheck_timestamp.
-Print Assumptions retry_timestamp.

@@ -23,6 +23,7 @@ type FlagInvariant = ObjectiveInvariant<CellId, AtomicPointsTo<bool>, AtLocation
 
 pub struct Flag {
     atomic: PAtomicWeakBool,
+    #[allow(dead_code, reason = "the invariant is used only by Verus")]
     invariant: Tracked<FlagInvariant>,
 }
 
@@ -45,12 +46,13 @@ impl Flag {
     }
 }
 
-fn publish_and_claim(
+#[allow(unused_variables, reason = "Verus uses receipts and thread witnesses erased by Rust")]
+pub fn publish_and_claim(
     published: &Flag,
     claim: &Flag,
     Tracked(view): Tracked<&mut ViewSeen>,
-) -> ((result, publication, attempt, publication_time, attempt_source): (
-    Result<bool, bool>, Ghost<Event>, Ghost<Event>, Ghost<nat>, Ghost<nat>,
+) -> ((previous, result, publication, attempt, publication_time, attempt_source): (
+    bool, Result<bool, bool>, Ghost<Event>, Ghost<Event>, Ghost<nat>, Ghost<nat>,
 ))
     requires
         published.wf(),
@@ -72,14 +74,16 @@ fn publish_and_claim(
         },
         sequenced_before(publication@, attempt@),
 {
-    let mut local = LocalOrder::new();
+    let mut local = LocalOrder::begin();
     let publishing;
     open_atomic_invariant!(published.invariant.borrow().inner() => points_to => {
-        publishing = published.atomic.store_event(
-            true, Ordering::SeqCst, &mut local, Tracked(view), Tracked(&mut points_to),
+        let ghost before = points_to.hist();
+        publishing = published.atomic.swap_sc_event(
+            true, &mut local, Tracked(view), Tracked(&mut points_to),
         );
+        assert(before.get_value(publishing.1@.load_timestamp) == Some(publishing.0));
     });
-    let (store, publication, publisher) = publishing;
+    let (previous, swap, publication, publisher) = publishing;
     let claiming;
     open_atomic_invariant!(claim.invariant.borrow().inner() => points_to => {
         claiming = claim.atomic.compare_exchange_sc_event(
@@ -90,10 +94,11 @@ fn publish_and_claim(
     proof {
         publisher.get().agrees(contender.get());
     }
-    (result, publication, attempt, Ghost(store@.timestamp), Ghost(update@.load_timestamp))
+    (previous, result, publication, attempt, Ghost(swap@.load_timestamp + 1), Ghost(update@.load_timestamp))
 }
 
-fn unlock_and_recheck(
+#[allow(unused_variables, reason = "Verus uses receipts and thread witnesses erased by Rust")]
+pub fn unlock_and_recheck(
     published: &Flag,
     claim: &Flag,
     Tracked(view): Tracked<&mut ViewSeen>,
@@ -119,7 +124,7 @@ fn unlock_and_recheck(
     ensures
         failed_source < unlock_time@ ==> publication_time <= recheck_source@,
 {
-    let mut local = LocalOrder::new();
+    let mut local = LocalOrder::begin();
     let unlocking;
     open_atomic_invariant!(claim.invariant.borrow().inner() => points_to => {
         unlocking = claim.atomic.store_event(

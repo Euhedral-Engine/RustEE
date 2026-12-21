@@ -8,8 +8,8 @@ verus! {
 
 fn distinct_cursors_do_not_link_events() {
     let (flag, Tracked(mut points_to), Tracked(mut view), _) = PAtomicWeakBool::new(false);
-    let mut publication_order = LocalOrder::new();
-    let mut claim_order = LocalOrder::new();
+    let mut publication_order = LocalOrder::begin();
+    let mut claim_order = LocalOrder::begin();
     let (_, Ghost(publication), _) = flag.store_event(
         true, Ordering::SeqCst, &mut publication_order, Tracked(&mut view), Tracked(&mut points_to),
     );

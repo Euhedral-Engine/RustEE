@@ -7,7 +7,8 @@ use vstd::prelude::*;
 
 verus! {
 
-fn retry_after_fence_cannot_read_a_claim_before_unlock(
+#[allow(unused_variables, reason = "Verus uses receipts and thread witnesses erased by Rust")]
+pub fn retry_after_fence_cannot_read_a_claim_before_unlock(
     claim: &PAtomicWeakBool,
     Tracked(view): Tracked<&mut ViewSeen>,
     Tracked(points_to): Tracked<&mut AtomicPointsTo<bool>>,
@@ -15,7 +16,7 @@ fn retry_after_fence_cannot_read_a_claim_before_unlock(
     requires
         claim.loc() == old(points_to).loc(),
 {
-    let mut local = LocalOrder::new();
+    let mut local = LocalOrder::begin();
     let (Ghost(store), Ghost(unlock), releasing) = claim.store_event(
         false, Ordering::Release, &mut local, Tracked(view), Tracked(points_to),
     );

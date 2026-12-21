@@ -82,15 +82,16 @@ Verus builds also compile a Rust trait check for each inherited exclusion.
 
 ## Full-fence event binding
 
-The [Boolean event wrappers](src/atomic_weak/verus/full_fence.rs) record
+The [Boolean event wrappers](src/atomic_weak/full_fence.rs) record
 the actual native operation and retain its release/acquire history contract.
-The publication is an SC store or the write half of a successful SC strong
-compare-exchange. A failed SC strong compare-exchange gives the failure read
+The publication is an SC store, the write half of an SC swap, or the write
+half of a successful SC strong compare-exchange. A failed SC strong compare-exchange gives the failure read
 and leaves the history intact. It uses SC as its failure ordering. The unlock
 is a release store, the fence is `fence(Ordering::SeqCst)`, and the recheck
 is an SC load. The fence preserves the thread's current view lower bound.
 The fence step in the PLDI 2025 artifact
-(`gpfsl/base_logic/base_lifting.v`, `wp_sc_fence`) supports that monotonicity.
+(`gpfsl/base_logic/base_lifting.v`, `iwp_sc_fence` and `iwp_sc_fence'`) supports
+that monotonicity.
 The event API supplies no additional view synchronization.
 [Verifying General-Purpose RCU for Reclamation in Relaxed Memory Separation Logic](https://doi.org/10.1145/3729246)
 
@@ -115,7 +116,7 @@ inherits the negative `Send`, `Sync`, and `Objective` traits of
 The client proves matching identities using vstd's same-thread witness rule.
 
 The [Rocq proof](proofs/rc11/README.md) checks the two timestamp implications
-used by `recheck_after_publication` and `retry_after_fence`. Both require
+used by the [Verus fence rules](src/atomic_weak/full_fence/verus/proofs.rs). Both require
 matching execution and allocation identities and actual program-order
 edges. A failure must read an older claim modification for the publication
 result to apply. The result is a lower bound on the recheck's reads-from
@@ -158,6 +159,12 @@ on your path, run the following checks.
 python3 -I scripts/verus/probes.py
 python3 -I scripts/verus/objective_audit.py
 cargo test -p euhedral-hashing --test verus_trust
+```
+
+The same positive full-fence clients also compile with ordinary Rust.
+
+```sh
+cargo build --locked --release --manifest-path euhedral-weak-memory/probes/Cargo.toml --examples
 ```
 
 The runner uses `--no-cheating` except when a state machine must verify. In those cases,

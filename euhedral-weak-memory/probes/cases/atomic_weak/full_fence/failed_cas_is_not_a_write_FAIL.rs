@@ -7,7 +7,7 @@ verus! {
 
 fn failed_claim_cannot_publish() {
     let (flag, Tracked(mut points_to), Tracked(mut view), _) = PAtomicWeakBool::new(true);
-    let mut order = LocalOrder::new();
+    let mut order = LocalOrder::begin();
     let (result, _, Ghost(attempt), _) = flag.compare_exchange_sc_event(
         false, true, &mut order, Tracked(&mut view), Tracked(&mut points_to),
     );
