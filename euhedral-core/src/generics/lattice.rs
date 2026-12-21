@@ -106,7 +106,8 @@ pub trait LatticeSource: Send + Sync {
 
     /// Registers a callback for the source's completion notification. If the notification has already
     /// fired, the callback runs on the calling thread during registration. A registering thread that
-    /// overlaps the notification can also run a previously stored callback.
+    /// overlaps the notification can also run a previously stored callback, even if its own
+    /// registration is refused.
     ///
     /// On normal return, a refusal returns `Err(callback)` untouched. It can occur while another
     /// callback is stored or being registered, or if the source does not report completion. The default

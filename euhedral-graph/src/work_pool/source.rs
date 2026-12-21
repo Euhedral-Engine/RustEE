@@ -354,9 +354,9 @@ impl<F> WorkSource<F> {
         self.downstream.fire_completion();
     }
 
-    /// Releases the frames still held without running or finalizing them, then runs the completion callback.
-    /// Call after closing the downstream slot; a visit in flight holds the state, and the callback runs when it
-    /// leaves, after it has released them.
+    /// Releases held frames without running or finalizing them, then fires the completion notifications.
+    /// Call after closing the downstream slot. A visit in flight holds the state and fires the notifications
+    /// after it releases the frames.
     pub(super) fn drop_held(&self) {
         if let Some(mut state) = self.state.try_enter() {
             (self.drain_fn)(&mut state, self.dead_letters.get());
@@ -365,7 +365,7 @@ impl<F> WorkSource<F> {
         }
     }
 
-    /// Starts a graceful close: the source ends, completing its slot and running its callback, once a visit
+    /// Starts a graceful close: the source ends, completing its slot and firing its notification, once a visit
     /// leaves it holding nothing. Frames offered until then are accepted and delivered; an offer after the end is
     /// handed back untouched. A frame whose `Wait` never ends keeps it open; [`close`](Self::close)
     /// forces it. Idempotent and thread safe.

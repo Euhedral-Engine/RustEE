@@ -6,7 +6,7 @@ use super::progress_journal::{CompletedCalls, TraceJournal, copy_call, save_call
 #[cfg(verus_keep_ghost)]
 use super::progress_machine::{CompletionProgress, advances};
 pub(super) use super::{
-    Pending, RecordedCall, RegistrationDecision, RegistrationStart, Submission,
+    FirstFireReceipt, Pending, RecordedCall, RegistrationDecision, RegistrationStart, Submission,
 };
 use super::{Phase, ProgressInstance, ProgressInvariant, ProgressSeed, ProtocolKey};
 #[cfg(verus_keep_ghost)]
@@ -29,6 +29,7 @@ verus! {
 
 type StartedRegistration = (Tracked<Pending>, Tracked<Submission>, Tracked<ReleaseSite>, Tracked<RegistrationStart>);
 type ReturningRegistration = (RegistrationStart, Option<Submission>);
+type FinishedOperation = (Tracked<Option<RegistrationDecision>>, Tracked<Option<FirstFireReceipt>>);
 
 pub(super) struct Progress {
     #[allow(dead_code, reason = "operation identities and phases are erased")]
@@ -91,9 +92,9 @@ impl Progress {
     {
         let tracked (
             Tracked(instance), Tracked(next), Tracked(active), Tracked(active_ids), Tracked(completed), _,
-            _, Tracked(hands), Tracked(stored), _, Tracked(awaiting), Tracked(outcomes), _, _,
+            _, Tracked(hands), Tracked(stored), _, Tracked(awaiting), Tracked(outcomes), _, _, _,
         ) = CompletionProgress::Instance::empty();
-        let tracked journal: TraceJournal = (Map::tracked_empty(), Ghost(None));
+        let tracked journal: TraceJournal = Map::tracked_empty();
         let tracked (Tracked(sites), Tracked(issued), _, _) = ReleaseSites::Instance::initialize();
         let tracked (Tracked(occupancy), Tracked(slot), Tracked(mirror)) = SlotOccupancy::Instance::empty();
         let tracked state = (
@@ -317,10 +318,12 @@ impl Progress {
         tracked latest: Option<&RecordedSite>,
         tracked occupant: Option<&SlotToken>,
         tracked decision: Option<&RegistrationDecision>,
+        tracked first: Option<&FirstFireReceipt>,
     ) -> (tracked cut: CompletedCalls)
         requires self.wf(),
             occupant.is_some() ==> occupant.unwrap().instance_id() == self.occupant_owner(),
             decision.is_some() ==> decision.unwrap().instance_id() == self.id(),
+            first.is_some() ==> first.unwrap().instance_id() == self.id(),
             latest.is_some() ==> {
                 &&& latest.unwrap().instance_id() == self.registry()
                 &&& latest.unwrap().element().0 == operation
@@ -339,6 +342,9 @@ impl Progress {
                 &&& latest.unwrap().element().1 == Some(cut.registrar.unwrap().unlocked.element())
             },
             cut.fired.is_some() ==> cut.fired.unwrap().first && cut.fired.unwrap().valid(self.key()),
+            cut.fired.is_some() == first.is_some(),
+            cut.first_operation.is_some() == first.is_some(),
+            first.is_some() ==> cut.first_operation == Some(first.unwrap().element()),
             cut.registrar.is_some() ==> {
                 &&& cut.registrar.unwrap().valid(self.key())
                 &&& cut.registrar.unwrap().unlocked.element().owner.operation == operation
@@ -369,9 +375,9 @@ impl Progress {
                 sites.recorded_site_was_issued(physical.element(), &state.1.0.1, physical);
             }
             let tracked journal = &state.1.0.0.1;
-            let matched = journal.0.dom().contains(operation);
+            let matched = journal.dom().contains(operation);
             let tracked registrar = if matched {
-                let tracked receipt = copy_call(journal.0.tracked_borrow(operation));
+                let tracked receipt = copy_call(journal.tracked_borrow(operation));
                 if latest.is_some() {
                     let tracked physical = *latest.tracked_borrow();
                     sites.agrees(physical.element(), receipt.site.element(), physical, &receipt.site);
@@ -384,15 +390,21 @@ impl Progress {
             } else {
                 None
             };
-            let tracked fired = if journal.1@.is_some() {
-                let tracked receipt = copy_call(journal.0.tracked_borrow(journal.1@.unwrap()));
+            let first_operation;
+            let tracked fired = if first.is_some() {
+                let tracked first = *first.tracked_borrow();
+                let id = first.element();
+                self.instance.borrow().finished_first_fire(id, completed, first);
+                let tracked receipt = copy_call(journal.tracked_borrow(id));
+                first_operation = Some(receipt.id);
                 Some(receipt.fire.tracked_unwrap())
             } else {
+                first_operation = None;
                 None
             };
             cut = CompletedCalls {
                 issued: next.value(), active: active.value(), callbacks: awaiting.value(), outcomes: outcomes.value(),
-                matched_operation: matched, fired, registrar,
+                matched_operation: matched, fired, registrar, first_operation,
             };
         });
         cut
@@ -404,9 +416,10 @@ impl Progress {
         Tracked(ticket): Tracked<Pending>,
         Tracked(receipt): Tracked<RecordedCall>,
         Tracked(registration): Tracked<Option<ReturningRegistration>>,
-    ) -> (decision: Tracked<Option<RegistrationDecision>>)
+    ) -> ((decision, fire): FinishedOperation)
         requires self.wf(), self.owns(ticket), ticket.element().1 == Phase::Returning,
             receipt.valid(self.key(), self.registry(), ticket.element().0),
+            registration.is_some() ==> !receipt.first_fire(),
             if registration.is_some() {
                 let (started, refused) = registration.unwrap();
                 &&& started.instance_id() == self.id() && started.element() == ticket.element().0
@@ -422,18 +435,25 @@ impl Progress {
                 &&& decision@.unwrap().instance_id() == self.id()
                 &&& decision@.unwrap().element() == (ticket.element().0, registration.unwrap().1.is_none())
             },
+            fire@.is_some() == receipt.first_fire(),
+            fire@.is_some() ==> {
+                &&& fire@.unwrap().instance_id() == self.id()
+                &&& fire@.unwrap().element() == ticket.element().0
+            },
         opens_invariants [self.namespace()]
         no_unwind
     {
         let tracked decision;
+        let tracked fire;
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
             proof {
                 let id = ticket.element().0;
-                let old_entries = state.1.0.0.1.0;
-                let old_first = state.1.0.0.1.1@;
-                let first_fire = receipt.fire.is_some() && receipt.fire.unwrap().first;
+                let old_entries = state.1.0.0.1;
+                let old_completed = state.0.1.1.value();
+                let first_fire = receipt.first_fire();
                 let recorded = receipt;
                 if registration.is_some() {
+                    fire = None;
                     let tracked (started, refused) = registration.tracked_unwrap();
                     if refused.is_some() {
                         let tracked refused = refused.tracked_unwrap();
@@ -450,33 +470,38 @@ impl Progress {
                         );
                         decision = Some(accepted);
                     }
+                } else if first_fire {
+                    let tracked completed = self.instance.borrow().finish_first_fire(
+                        id, &mut state.0.0.1, &mut state.0.1.0, &mut state.0.1.1, ticket.phase, ticket.held, &mut state.1.1.0.0,
+                    );
+                    fire = Some(completed);
+                    decision = None;
                 } else {
                     self.instance.borrow().finish(
                         id, &mut state.0.0.1, &mut state.0.1.0, &mut state.0.1.1, ticket.phase, ticket.held, &mut state.1.1.0.0,
                     );
                     decision = None;
+                    fire = None;
                 }
-                state.1.0.0.1.0.tracked_insert(id, save_call(receipt));
                 let tracked journal = &mut state.1.0.0.1;
-                assert(journal.0.dom() =~= state.0.1.1.value());
-                assert(saved_contents(journal.0[id]) == recorded);
-                assert forall|operation: nat| #[trigger] journal.0.dom().contains(operation)
-                    implies saved_contents(journal.0[operation]).valid(self.key(), self.registry(), operation) by {
+                journal.tracked_insert(id, save_call(receipt));
+                assert(journal.dom() =~= state.0.1.1.value().dom());
+                assert(saved_contents(journal[id]) == recorded);
+                assert forall|operation: nat| #[trigger] journal.dom().contains(operation)
+                    implies {
+                        let call = saved_contents(journal[operation]);
+                        &&& call.valid(self.key(), self.registry(), operation)
+                        &&& call.first_fire() == state.0.1.1.value()[operation]
+                    } by {
                     if operation != id {
                         assert(old_entries.dom().contains(operation));
-                        assert(journal.0[operation] == old_entries[operation]);
+                        assert(journal[operation] == old_entries[operation]);
+                        assert(state.0.1.1.value()[operation] == old_completed[operation]);
                     }
-                }
-                if first_fire {
-                    journal.1 = Ghost(Some(id));
-                } else if old_first.is_some() {
-                    assert(old_entries.dom().contains(old_first.unwrap()));
-                    assert(old_first.unwrap() != id);
-                    assert(journal.0[old_first.unwrap()] == old_entries[old_first.unwrap()]);
                 }
             }
         });
-        Tracked(decision)
+        (Tracked(decision), Tracked(fire))
     }
 }
 

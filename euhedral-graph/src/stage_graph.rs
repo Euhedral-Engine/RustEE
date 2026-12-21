@@ -1660,13 +1660,17 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> StageGraph<Q, L> 
     /// Runs `callback` once the graph has completed and its sources have released their work: after the last
     /// quantum retires following [`complete_gracefully`](Self::complete_gracefully) or
     /// [`kill_all_and_complete`](Self::kill_all_and_complete), or once [`complete`](Self::complete) has released
-    /// the queued work (a quantum it stranded may be live). On the thread that finishes the completion, which may
-    /// be a lattice worker; at once, on the caller, if it has. Hands the callback back, unrun, when one is
-    /// already registered. Thread safe; the callback must not wait.
+    /// the queued work (a quantum it stranded may be live). The thread that fires the notification
+    /// or an overlapping registering thread can run a stored callback, even if that thread's
+    /// own registration is refused. If the notification has already fired, the registering thread
+    /// runs its own callback during registration.
+    ///
+    /// Thread safe. The callback must handle its own panics and must not wait.
     ///
     /// # Errors
     ///
-    /// The callback comes back when one is registered already or another registration is in progress.
+    /// On normal return, a refusal hands back the supplied callback unrun. A refusal can occur when
+    /// another callback is stored or another registration is in progress.
     pub fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
         self.core.pool.on_complete(callback)
     }

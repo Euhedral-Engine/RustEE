@@ -58,9 +58,11 @@ The operation journal retains normally completed firing and rechecking
 receipts. Its key binds the fired allocation and the slot's allocation and
 claim instance. The terminal observation samples the journal and slot
 invariants together. A one-shot site token ties each native registration
-release to its normally completed receipt. At a cut with a free slot,
-the first firing call normally completed, and no pending operations, the
-slot is empty and every submission has resolved. The proof excludes a
+release to its normally completed receipt. A firing call that returns
+true carries a persistent receipt for its completed journal entry. The
+terminal observation uses it to recover that call's publication and
+claim trace. If the observed slot is free and no operations are pending,
+the slot is empty and every submission has resolved. The proof excludes a
 final registration release using its recorded recheck and uses tracked
 ownership to rule out a remaining callback elsewhere.
 
@@ -69,7 +71,7 @@ functions. Its callback dispatcher invokes the supplied box when given
 ownership. A normal registration records the disposition of its exact
 submission. A refusal consumes that permit and returns the original
 callback. An acceptance can still be awaiting delivery. The checked
-terminal caller connects its registration receipt to the simultaneous
-cut and recovers one normal invocation for that submission after firing.
+terminal caller connects its registration and first-fire receipts to the
+simultaneous cut and recovers one normal invocation for that submission.
 The Rust guard lifetime and boxed dispatch are part of the reviewed
 boundary.

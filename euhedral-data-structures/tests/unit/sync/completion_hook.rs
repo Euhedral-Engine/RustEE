@@ -162,17 +162,20 @@ fn an_occupied_slot_registrant_runs_the_stored_callback_after_a_concurrent_fire(
 fn a_callback_panic_propagates_after_releasing_the_slot() {
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
-    let hook = CompletionHook::new();
+    let hook = Arc::new(CompletionHook::new());
+    let callback_hook = Arc::clone(&hook);
     assert!(
-        hook.register(Box::new(|| resume_unwind(Box::new("stored callback"))))
-            .is_ok()
+        hook.register(Box::new(move || {
+            let claim = callback_hook
+                .claim_slot(&mut HookOrder::begin())
+                .expect("invocation must happen after release");
+            drop(claim);
+            resume_unwind(Box::new("stored callback"));
+        }))
+        .is_ok()
     );
     let panic =
         catch_unwind(AssertUnwindSafe(|| hook.fire())).expect_err("callback panic propagates");
     assert_eq!(panic.downcast_ref::<&str>(), Some(&"stored callback"));
-    assert!(
-        hook.claim_slot(&mut HookOrder::begin()).is_some(),
-        "invocation must happen after release"
-    );
     assert!(!hook.fire(), "the firing transition already happened");
 }

@@ -56,7 +56,7 @@ tokenized_state_machine!(CompletionProgress {
         pub active_ids: Set<nat>,
 
         #[sharding(variable)]
-        pub completed: Set<nat>,
+        pub completed: Map<nat, bool>,
 
         #[sharding(set)]
         pub pending: Set<(nat, Phase)>,
@@ -84,6 +84,9 @@ tokenized_state_machine!(CompletionProgress {
 
         #[sharding(persistent_set)]
         pub decisions: Set<(nat, bool)>,
+
+        #[sharding(persistent_set)]
+        pub first_fires: Set<nat>,
     }
 
     init! {
@@ -91,7 +94,7 @@ tokenized_state_machine!(CompletionProgress {
             init next = 0;
             init active = Set::empty();
             init active_ids = Set::empty();
-            init completed = Set::empty();
+            init completed = Map::empty();
             init pending = Set::empty();
             init hands = Map::empty();
             init hand_contents = Map::empty();
@@ -101,6 +104,7 @@ tokenized_state_machine!(CompletionProgress {
             init outcomes = Map::empty();
             init registrations = Set::empty();
             init decisions = Set::empty();
+            init first_fires = Set::empty();
         }
     }
 
@@ -176,10 +180,23 @@ tokenized_state_machine!(CompletionProgress {
             remove pending -= set { (id, Phase::Returning) };
             remove hands -= [id => Set::empty()];
             update hand_contents = pre.hand_contents.remove(id);
-            assert !pre.completed.contains(id);
+            assert !pre.completed.dom().contains(id);
             update active = pre.active.remove((id, Phase::Returning));
             update active_ids = pre.active_ids.remove(id);
-            update completed = pre.completed.insert(id);
+            update completed = pre.completed.insert(id, false);
+        }
+    }
+
+    transition! {
+        finish_first_fire(id: nat) {
+            remove pending -= set { (id, Phase::Returning) };
+            remove hands -= [id => Set::empty()];
+            update hand_contents = pre.hand_contents.remove(id);
+            assert !pre.completed.dom().contains(id);
+            update active = pre.active.remove((id, Phase::Returning));
+            update active_ids = pre.active_ids.remove(id);
+            update completed = pre.completed.insert(id, true);
+            add first_fires (union)= set { id };
         }
     }
 
@@ -189,10 +206,10 @@ tokenized_state_machine!(CompletionProgress {
             remove pending -= set { (id, Phase::Returning) };
             remove hands -= [id => Set::empty()];
             update hand_contents = pre.hand_contents.remove(id);
-            assert !pre.completed.contains(id);
+            assert !pre.completed.dom().contains(id);
             update active = pre.active.remove((id, Phase::Returning));
             update active_ids = pre.active_ids.remove(id);
-            update completed = pre.completed.insert(id);
+            update completed = pre.completed.insert(id, false);
             add decisions (union)= set { (id, true) };
         }
     }
@@ -206,10 +223,10 @@ tokenized_state_machine!(CompletionProgress {
             remove callbacks -= set { id };
             update awaiting_callback = pre.awaiting_callback.remove(id);
             update outcomes = pre.outcomes.insert(id, false);
-            assert !pre.completed.contains(id);
+            assert !pre.completed.dom().contains(id);
             update active = pre.active.remove((id, Phase::Returning));
             update active_ids = pre.active_ids.remove(id);
-            update completed = pre.completed.insert(id);
+            update completed = pre.completed.insert(id, false);
             add decisions (union)= set { (id, false) };
         }
     }
@@ -221,15 +238,28 @@ tokenized_state_machine!(CompletionProgress {
 
     property! {
         has_finished(id: nat) {
-            assert id < pre.next && !pre.active_ids.contains(id) ==> pre.completed.contains(id);
+            assert id < pre.next && !pre.active_ids.contains(id) ==> pre.completed.dom().contains(id);
+        }
+    }
+
+    property! {
+        finished_first_fire(id: nat) {
+            have first_fires >= set { id };
+            assert pre.completed.dom().contains(id) && pre.completed[id];
         }
     }
 
     #[invariant]
+    pub fn first_fires_are_recorded(&self) -> bool {
+        forall|id: nat| #[trigger] self.first_fires.contains(id)
+            ==> self.completed.dom().contains(id) && self.completed[id]
+    }
+
+    #[invariant]
     pub fn every_started_operation_is_tracked(&self) -> bool {
-        forall|id: nat| #![trigger self.active_ids.contains(id)] #![trigger self.completed.contains(id)]
-            (id < self.next) == (self.active_ids.contains(id) || self.completed.contains(id))
-            && !(self.active_ids.contains(id) && self.completed.contains(id))
+        forall|id: nat| #![trigger self.active_ids.contains(id)] #![trigger self.completed.dom().contains(id)]
+            (id < self.next) == (self.active_ids.contains(id) || self.completed.dom().contains(id))
+            && !(self.active_ids.contains(id) && self.completed.dom().contains(id))
     }
 
     #[invariant]
@@ -299,10 +329,10 @@ tokenized_state_machine!(CompletionProgress {
     #[invariant]
     pub fn decisions_match_outcomes(&self) -> bool {
         &&& forall|id: nat| #[trigger] self.decisions.contains((id, true))
-            ==> self.completed.contains(id) && self.registrations.contains(id) && !self.decisions.contains((id, false))
+            ==> self.completed.dom().contains(id) && self.registrations.contains(id) && !self.decisions.contains((id, false))
         &&& forall|id: nat| #[trigger] self.decisions.contains((id, false))
             <==> self.outcomes.dom().contains(id) && !self.outcomes[id]
-        &&& forall|id: nat| #[trigger] self.decisions.contains((id, false)) ==> self.completed.contains(id)
+        &&& forall|id: nat| #[trigger] self.decisions.contains((id, false)) ==> self.completed.dom().contains(id)
     }
 
     #[invariant]
@@ -378,6 +408,9 @@ tokenized_state_machine!(CompletionProgress {
     #[inductive(finish)]
     fn finish_inductive(pre: Self, post: Self, id: nat) {}
 
+    #[inductive(finish_first_fire)]
+    fn finish_first_fire_inductive(pre: Self, post: Self, id: nat) {}
+
     #[inductive(finish_acceptance)]
     fn finish_acceptance_inductive(pre: Self, post: Self, id: nat) {}
 
@@ -436,6 +469,7 @@ impl Pending {
 pub(super) type Submission = CompletionProgress::callbacks;
 pub(super) type RegistrationStart = CompletionProgress::registrations;
 pub(super) type RegistrationDecision = CompletionProgress::decisions;
+pub(super) type FirstFireReceipt = CompletionProgress::first_fires;
 type State = (
     ((CompletionProgress::next, CompletionProgress::active), (CompletionProgress::active_ids, CompletionProgress::completed)),
     (
@@ -482,15 +516,13 @@ impl InvariantPredicate<(InstanceId, ProtocolKey, InstanceId, InstanceId), State
         &&& completed.instance_id() == id
         &&& awaiting.instance_id() == id
         &&& outcomes.instance_id() == id
-        &&& journal.0.dom() =~= completed.value()
-        &&& journal.1@.is_some() ==> {
-            let first = journal.1@.unwrap();
-            &&& journal.0.dom().contains(first)
-            &&& saved_contents(journal.0[first]).fire.is_some()
-            &&& saved_contents(journal.0[first]).fire.unwrap().first
-        }
-        &&& forall|operation: nat| #[trigger] journal.0.dom().contains(operation)
-            ==> saved_contents(journal.0[operation]).valid(key.1, key.2, operation)
+        &&& journal.dom() =~= completed.value().dom()
+        &&& forall|operation: nat| #[trigger] journal.dom().contains(operation)
+            ==> {
+                let receipt = saved_contents(journal[operation]);
+                &&& receipt.valid(key.1, key.2, operation)
+                &&& receipt.first_fire() == completed.value()[operation]
+            }
     }
 }
 

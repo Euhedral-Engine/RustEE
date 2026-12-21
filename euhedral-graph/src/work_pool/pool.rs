@@ -383,7 +383,8 @@ impl<D: 'static, F: Deferrable> WorkPool<D, F> {
 
     /// Registers a callback for when all sources have released what they hold. The last source fires
     /// the notification. Its thread or an overlapping registering thread can run the stored callback.
-    /// After firing, the registering thread runs its own callback during registration.
+    /// An overlapping registrant can run it even if its own callback is refused. After firing,
+    /// the registering thread runs its own callback during registration.
     ///
     /// On normal return, a refusal hands back the supplied callback unrun. The pool's registration
     /// leaves each source's [`WorkSource::on_complete`] available. Thread safe. The callback must handle

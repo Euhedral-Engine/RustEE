@@ -18,6 +18,10 @@ pub tracked struct TraceReceipt {
 }
 
 impl TraceReceipt {
+    pub open spec fn first_fire(&self) -> bool {
+        self.fire.is_some() && self.fire.unwrap().first
+    }
+
     pub open spec fn valid(self, key: ProtocolKey, registry: InstanceId, operation: nat) -> bool {
         &&& self.id == operation
         &&& self.site.instance_id() == registry
@@ -52,7 +56,7 @@ type SavedDrain = (Ghost<Event>, ReleasedMessage);
 type SavedFire = (Ghost<FireFacts>, (Option<FailedRead>, Option<SavedDrain>));
 type SavedRecheck = (Ghost<RecheckFacts>, (ReleasedMessage, (Option<FailedRead>, Option<SavedDrain>)));
 pub type SavedCall = (((Ghost<nat>, RecordedSite), Option<SavedFire>), Option<SavedRecheck>);
-pub type TraceJournal = (Map<nat, SavedCall>, Ghost<Option<nat>>);
+pub type TraceJournal = Map<nat, SavedCall>;
 
 pub open spec fn saved_drain_contents(saved: Option<SavedDrain>) -> Option<DrainRelease> {
     if saved.is_some() {
@@ -160,6 +164,7 @@ pub(super) tracked struct CompletedCalls {
     pub ghost callbacks: Set<nat>,
     pub ghost outcomes: Map<nat, bool>,
     pub ghost matched_operation: bool,
+    pub ghost first_operation: Option<nat>,
     pub tracked fired: Option<FireTrace>,
     pub tracked registrar: Option<RecheckTrace>,
 }

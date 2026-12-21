@@ -5,7 +5,9 @@
 use super::{Phase, ProtocolKey, progress::RecordedCall, wake::sample_terminal};
 use super::{
     fired::FiredFlag,
-    progress::{Pending, Progress, RegistrationDecision, RegistrationStart, Submission},
+    progress::{
+        FirstFireReceipt, Pending, Progress, RegistrationDecision, RegistrationStart, Submission,
+    },
     slot,
 };
 use crate::sync::claim_cell::{
@@ -34,7 +36,8 @@ type PreparedRegistration<T> = (
 );
 type PreparedFire<T> = (bool, Option<Entry<T>>, Tracked<Pending>, Tracked<FireTrace>, Tracked<RecordedSite>);
 type Invocation<T> = Ghost<Option<(T, nat)>>;
-type DeliveryObservation = Ghost<(bool, Option<bool>)>;
+type DeliveryObservation = Ghost<(bool, bool, Option<bool>)>;
+type FireResult<T> = (bool, Invocation<T>, Tracked<Option<FirstFireReceipt>>);
 
 #[allow(dead_code, reason = "the trace is erased in native builds")]
 pub tracked struct DrainRelease {
@@ -265,9 +268,12 @@ impl<T> Hook<T> {
     }
 
     #[inline]
-    pub(super) fn fire<C: FnOnce(T)>(&self, runner: C) -> ((first, called): (bool, Invocation<T>))
+    pub(super) fn fire<C: FnOnce(T)>(&self, runner: C) -> ((first, called, receipt): FireResult<T>)
         requires self.wf(), forall|callback: T| #[trigger] call_requires(runner, (callback,)),
-        ensures called@.is_some() ==> call_ensures(runner, (called@.unwrap().0,), ()),
+        ensures
+            called@.is_some() ==> call_ensures(runner, (called@.unwrap().0,), ()),
+            receipt@.is_some() == first,
+            receipt@.is_some() ==> receipt@.unwrap().instance_id() == self.fired.ledger().id(),
     {
         let mut order = LocalOrder::begin();
         assert(self.slot.valid(None));
@@ -286,22 +292,28 @@ pub(super) fn check_delivery<T, C: FnOnce(T), F: FnOnce(T)>(
     fire_runner: F,
     Tracked(slot_credit): Tracked<OpenInvariantCredit>,
     Tracked(ledger_credit): Tracked<OpenInvariantCredit>,
-) -> ((result, observation): (Result<(), T>, DeliveryObservation))
+) -> ((result, first, observation): (Result<(), T>, bool, DeliveryObservation))
     requires
         hook.wf(),
         forall|callback: T| #[trigger] call_requires(register_runner, (callback,)),
         forall|callback: T| #[trigger] call_requires(fire_runner, (callback,)),
     ensures
         result.is_err() ==> result.unwrap_err() == offered,
-        observation@.0 ==> observation@.1 == Some(result.is_ok()),
+        {
+            let (no_pending, free_slot, delivery) = observation@;
+            first && no_pending && free_slot ==> delivery == Some(result.is_ok())
+        },
 {
     let (result, Tracked(decision)) = hook.register(offered, register_runner);
-    let _ = hook.fire(fire_runner);
-    let ghost cut = sample_terminal(&hook.fired, &hook.slot, slot_credit, ledger_credit, Some(&decision));
-    let ghost quiescent = cut.quiescent_after_fire();
+    let (first, _, Tracked(receipt)) = hook.fire(fire_runner);
+    let tracked receipt_ref = if receipt.is_some() { Some(receipt.tracked_borrow()) } else { None };
+    let ghost cut = sample_terminal(
+        &hook.fired, &hook.slot, slot_credit, ledger_credit, Some(&decision), receipt_ref,
+    );
+    assert(first ==> cut.first_operation == Some(receipt.unwrap().element()) && cut.first_operation.is_some());
     let ghost id = decision.element().0;
     let ghost observed = if cut.outcomes.dom().contains(id) { Some(cut.outcomes[id]) } else { None };
-    (result, Ghost((quiescent, observed)))
+    (result, first, Ghost((cut.active.is_empty(), cut.payload.is_some(), observed)))
 }
 
 #[verifier::reject_recursive_types(T)]
@@ -812,7 +824,7 @@ pub(super) fn finish_registration<T, C: FnOnce(T)>(
         }
     };
     let tracked receipt = RecordedCall { id: ticket@.element().0, fire: None, site, recheck };
-    let Tracked(decision) = progress.finish(ticket, Tracked(receipt), Tracked(Some((started, refused))));
+    let (Tracked(decision), _) = progress.finish(ticket, Tracked(receipt), Tracked(Some((started, refused))));
     let tracked decision = decision.tracked_unwrap();
     (returned, called, Tracked(decision))
 }
@@ -826,12 +838,13 @@ pub(super) fn finish_fire<T, C: FnOnce(T)>(
     Tracked(fire): Tracked<FireTrace>,
     Tracked(site): Tracked<RecordedSite>,
     runner: C,
-) -> ((result, called): (bool, Invocation<T>))
+) -> ((result, called, completed): FireResult<T>)
     requires
         progress.wf(),
         progress.owns(ticket@),
         ticket@.callbacks() =~= callback_set(pending),
         fire.valid(progress.key()),
+        first == fire.first,
         site.instance_id() == progress.registry(),
         site.element() == (ticket@.element().0, None),
         ticket@.element().1 == if pending.is_some() { Phase::Invoking } else { Phase::Returning },
@@ -843,11 +856,16 @@ pub(super) fn finish_fire<T, C: FnOnce(T)>(
         result == first,
         called@ == identity(pending),
         called@.is_some() ==> call_ensures(runner, (called@.unwrap().0,), ()),
+        completed@.is_some() == first,
+        completed@.is_some() ==> {
+            &&& completed@.unwrap().instance_id() == progress.id()
+            &&& completed@.unwrap().element() == ticket@.element().0
+        },
 {
     let (result, called, ticket) = deliver(progress, ticket, first, pending, runner);
     let tracked receipt = RecordedCall { id: ticket@.element().0, fire: Some(fire), site, recheck: None };
-    progress.finish(ticket, Tracked(receipt), Tracked(None));
-    (result, called)
+    let (_, completed) = progress.finish(ticket, Tracked(receipt), Tracked(None));
+    (result, called, completed)
 }
 
 } // verus!

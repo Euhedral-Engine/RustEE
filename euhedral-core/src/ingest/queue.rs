@@ -193,14 +193,14 @@ impl QueueSource {
             )
     }
 
-    /// Closes publication and completes the source, leaving what is queued, then runs its completion callback.
+    /// Closes publication and completes the source, leaving what is queued, then fires its completion notification.
     pub(super) fn close(&self) {
         self.close_unfired();
         self.downstream.fire_completion();
     }
 
-    /// Closes publication and completes the source without running its completion callback: the caller still
-    /// has queued frames to release, then calls [`fire_completion`](Self::fire_completion).
+    /// Closes publication and completes the source. Once the caller releases the queued frames, it calls
+    /// [`fire_completion`](Self::fire_completion).
     pub(super) fn close_unfired(&self) {
         self.entries.close();
         fence(Ordering::SeqCst);
@@ -209,7 +209,7 @@ impl QueueSource {
         self.downstream.complete();
     }
 
-    /// Runs the completion callback, once.
+    /// Fires the source's completion notification.
     pub(super) fn fire_completion(&self) {
         self.downstream.fire_completion();
     }
