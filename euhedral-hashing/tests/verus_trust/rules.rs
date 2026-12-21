@@ -1468,7 +1468,7 @@ fn allows_collection_prophecy(path: &str, tokens: &[Token], start: usize) -> boo
             "inner_remaining",
             "remaining_pairs",
         ],
-        "collections/intrusive_list.rs" => &["reliable"],
+        "collections/intrusive_list/iteration.rs" => &["reliable"],
         "collections/slab/iter_mut.rs" => &["slots_later", "keeps_slot_links", "future_values"],
         "collections/verus/intrusive_list.rs" => &["selects", "reads"],
         "collections/verus/indexed_heap.rs"
