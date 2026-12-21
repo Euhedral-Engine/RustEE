@@ -228,7 +228,8 @@
   "crate": "euhedral-data-structures",
   "seeds": 8,
   "commands": [
-   "cargo miri test -p euhedral-data-structures --lib -- sync::mailbox::tests::"
+   "cargo miri test -p euhedral-data-structures --lib -- sync::mailbox::tests::",
+   "cargo miri test -p euhedral-data-structures --lib -- --exact box_lease::tests::a_raw_round_trip_recovers_the_same_box_allocation"
   ]
  },
  {
