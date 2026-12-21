@@ -7,6 +7,8 @@ use euhedral_weak_memory::atomic_weak::*;
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use vstd::cell::CellId;
 use vstd::invariant::InvariantPredicate;
+#[cfg(verus_keep_ghost)]
+use vstd::multiset::Multiset;
 use vstd::open_atomic_invariant;
 use vstd::prelude::*;
 use vstd::resource::Loc;
@@ -159,7 +161,7 @@ impl Record {
 
 pub(super) closed spec fn directory(
     records: Seq<Record>, keys: Map<nat, MetadataKey>, ns: int, refs_ns: int, debt_ns: int,
-    budget: (InstanceId, int), backing: InstanceId,
+    budget: (InstanceId, int), backing: InstanceId, catalog: (InstanceId, u32),
 ) -> bool {
     &&& forall|id: nat| #[trigger] keys.dom().contains(id) <==> id < records.len()
     &&& forall|id: nat| #[trigger] keys.dom().contains(id) ==> {
@@ -171,20 +173,26 @@ pub(super) closed spec fn directory(
         &&& keys[id] == record.key()
         &&& record.key().budget == budget
         &&& record.ref_count().backing_id() == backing
+        &&& record.ref_count().slot_catalog() == catalog
     }
 }
 
 pub(super) proof fn directory_entry(
     records: Seq<Record>, keys: Map<nat, MetadataKey>, ns: (int, int, int),
-    budget: (InstanceId, int), backing: InstanceId, id: usize,
+    budget: (InstanceId, int), backing: InstanceId, catalog: (InstanceId, u32), id: usize,
 )
-    requires directory(records, keys, ns.0, ns.1, ns.2, budget, backing), id < records.len(),
+    requires directory(records, keys, ns.0, ns.1, ns.2, budget, backing, catalog), id < records.len(),
     ensures
         keys.dom().contains(id as nat), keys[id as nat] == records[id as int].key(),
         records[id as int].wf(), records[id as int].key().budget == budget,
         records[id as int].ref_count().namespace() == ns.1,
         records[id as int].ref_count().backing_id() == backing,
-{}
+        records[id as int].ref_count().slot_catalog() == catalog,
+{
+    assert(keys.dom().contains(id as nat));
+    let record = records[id as int];
+    assert(keys[id as nat] == record.key());
+}
 
 } // verus!
 
@@ -203,7 +211,7 @@ impl Record {
     #[inline]
     #[verus_spec(record =>
         with Ghost(ns): Ghost<int>, Ghost(refs_ns): Ghost<int>, Ghost(debt_ns): Ghost<int>,
-            Ghost(registry): Ghost<InstanceId>, Ghost(index): Ghost<usize>, Ghost(limit): Ghost<int>, Ghost(backing): Ghost<InstanceId>,
+            Ghost(registry): Ghost<InstanceId>, Ghost(index): Ghost<usize>, Ghost(limit): Ghost<int>, Ghost(backing): Ghost<InstanceId>, Ghost(catalog): Ghost<(InstanceId, u32)>,
             Tracked(charge): Tracked<epoch_charges::slots>, Tracked(initial): Tracked<ViewSeen>
             -> created: Tracked<(VacantRecord, ViewSeen)>
         requires
@@ -212,6 +220,7 @@ impl Record {
             record.wf(), record.namespace() == ns, record.refs.namespace() == refs_ns, record.debt_namespace() == debt_ns,
             record.key().registry == registry, record.key().index == index,
             record.key().budget == (charge.instance_id(), limit), record.ref_count().backing_id() == backing,
+            record.ref_count().slot_catalog() == catalog,
             created@.0.ready_at(record.key(), created@.1@),
             created@.1@.contains(initial@),
 
@@ -225,7 +234,7 @@ impl Record {
             let tracked issuer = Issuer::new(calls.id(), next, debt_ns);
         }
         let refs = {
-            proof_with! { Ghost(refs_ns), Ghost(writer.id()), Ghost(calls.id()), Ghost(registry), Ghost(index), Ghost((charge.instance_id(), limit)), Ghost(backing), Tracked(initial) => Tracked(ready) }
+            proof_with! { Ghost(refs_ns), Ghost(writer.id()), Ghost(calls.id()), Ghost(registry), Ghost(index), Ghost((charge.instance_id(), limit)), Ghost(backing), Ghost(catalog), Tracked(initial) => Tracked(ready) }
             ReferenceCount::new()
         };
         let record = verus_exec_expr! {{
@@ -263,7 +272,7 @@ impl Record {
 
     #[verus_spec(result =>
         with Ghost(ns): Ghost<int>, Ghost(refs_ns): Ghost<int>, Ghost(debt_ns): Ghost<int>, Ghost(bitmap_ns): Ghost<int>, Tracked(initial): Tracked<ViewSeen>,
-            Ghost(limit): Ghost<int>, Ghost(backing): Ghost<InstanceId>, Tracked(charges): Tracked<&mut epoch_charges::slots_set>
+            Ghost(limit): Ghost<int>, Ghost(backing): Ghost<InstanceId>, Ghost(catalog): Ghost<(InstanceId, u32)>, Tracked(charges): Tracked<&mut epoch_charges::slots_set>
             -> installed: Tracked<(ViewSeen, Option<IdStart::unstarted>)>
         requires
             ns != refs_ns && debt_ns != ns && debt_ns != refs_ns,
@@ -280,7 +289,7 @@ impl Record {
                     let after_debt = if debt_ns > after_refs { debt_ns } else { after_refs };
                     1 + if bitmap_ns > after_debt { bitmap_ns } else { after_debt }
                 }
-                &&& directory(records@, ids.keys(), ns, refs_ns, debt_ns, (old(charges).instance_id(), limit), backing)
+                &&& directory(records@, ids.keys(), ns, refs_ns, debt_ns, (old(charges).instance_id(), limit), backing, catalog)
                 &&& final(charges).instance_id() == old(charges).instance_id()
                 &&& final(charges).set() == Set::<int>::range(count as int, limit)
                 &&& installed@.1.unwrap().instance_id() == ids.start_id()
@@ -305,7 +314,7 @@ impl Record {
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
                 index <= count <= limit, records@.len() == index,
-                directory(records@, keys, ns, refs_ns, debt_ns, (old(charges).instance_id(), limit), backing),
+                directory(records@, keys, ns, refs_ns, debt_ns, (old(charges).instance_id(), limit), backing, catalog),
                 charges.instance_id() == old(charges).instance_id(),
                 charges.set() == Set::<int>::range(index as int, limit),
                 ns != refs_ns && debt_ns != ns && debt_ns != refs_ns,
@@ -325,7 +334,7 @@ impl Record {
             }
             let record = {
                 proof_with! { Ghost(ns), Ghost(refs_ns), Ghost(debt_ns), Ghost(startup.id()), Ghost(index),
-                Ghost(limit), Ghost(backing), Tracked(charge), Tracked(view) => Tracked(created) }
+                Ghost(limit), Ghost(backing), Ghost(catalog), Tracked(charge), Tracked(view) => Tracked(created) }
                 Self::new()
             };
             proof_decl! { let ghost key = record.key(); }
@@ -350,6 +359,7 @@ impl Record {
                     &&& keys[id] == record.key()
                     &&& record.key().budget == (old(charges).instance_id(), limit)
                     &&& record.ref_count().backing_id() == backing
+                    &&& record.ref_count().slot_catalog() == catalog
                 } by {
                     if id != index {
                         assert(previous_keys.dom().contains(id));
@@ -401,7 +411,8 @@ impl Record {
             Tracked(lifetime): Tracked<EpochLifetime>, Tracked(inline_charge): Tracked<Option<epoch_charges::slots>>, Tracked(backing): Tracked<&BackingInvariant>
             -> published: Tracked<(RootBudget, Ghost<(FieldWrites, FieldState)>, RootPublication, DebtDraft)>
         requires
-            self.wf(), ids.wf(), ids.started(*ready), vacant.fields_ready(self.key(), old(vs)@), vacant.charge.is_none(),
+            self.wf(), available <= self.ref_count().slot_catalog().1,
+            ids.wf(), ids.started(*ready), vacant.fields_ready(self.key(), old(vs)@), vacant.charge.is_none(),
             ids.owns(id, bit), ids.keys().dom().contains(id as nat), ids.keys()[id as nat] == self.key(),
             lifetime.seen(old(vs)@), lifetime.identity().index() == epoch,
             record_epoch_charge(self.key(), lifetime, inline_charge), lifetime.idle(),
@@ -850,6 +861,8 @@ impl Record {
             exchanged@.3.snapshot().unwrap().acquired(self.ref_count(), final(vs)@, amount),
             exchanged@.3.snapshot().unwrap().publication == access.snapshot().unwrap().publication,
             exchanged@.3.snapshot().unwrap().birth == access.snapshot().unwrap().birth,
+            access.snapshot().unwrap().ordinary() ==> exchanged@.3.snapshot().unwrap().ordinary(),
+            amount == 1 ==> exchanged@.3.snapshot().unwrap().raw_actor() == access.snapshot().unwrap().raw_actor(),
             exchanged@.3.member.is_some() == access.member.is_some(),
             exchanged@.3.member.is_some() ==> exchanged@.3.member.unwrap().key() == access.member.unwrap().key(),
             exchanged@.1.instance_id() == self.ref_count().id(),
@@ -995,7 +1008,7 @@ impl Record {
                         }
                     });
                     proof {
-                        let new_unit = RefUnit { birth: held.birth, view: vs@ };
+                        let new_unit = RefUnit { raw: unit.raw, birth: held.birth, view: vs@ };
                         let debt = lease.fields().debt;
                         assert(lease.binding() == previous_lease.binding());
                         assert(lease.fields().same_publication(publication.fields));
@@ -1016,6 +1029,25 @@ impl Record {
                         }
                         paid = receipt;
                         held.token.insert(replacement);
+                        let refreshed = held.token.multiset();
+                        if original.ordinary() {
+                            assert forall|item: RefUnit| #[trigger] refreshed.count(item) > 0 implies item.raw.is_none() by {
+                                if item != new_unit {
+                                    assert(original_units.count(item) > 0);
+                                }
+                            }
+                            assert(held.ordinary());
+                        }
+                        if amount == 1 {
+                            assert(original_units.choose() == unit);
+                            assert(refreshed.count(new_unit) > 0);
+                            assert(refreshed.remove(new_unit).insert(new_unit) =~= refreshed);
+                            assert(refreshed.remove(new_unit).len() == 0);
+                            super::trusted::lemma_multiset_empty_len(refreshed.remove(new_unit));
+                            assert(refreshed =~= Multiset::singleton(new_unit));
+                            assert(refreshed.choose() == new_unit);
+                            assert(held.raw_actor() == original.raw_actor());
+                        }
                         assert(ledger.value().units.count(new_unit) > 0);
                         assert(debt_covered(debt, ledger.value().units, counter.hist().thread_view(ledger.value().region.last)));
                         assert forall|item: RefUnit| #[trigger] held.token.multiset().count(item) > 0 implies

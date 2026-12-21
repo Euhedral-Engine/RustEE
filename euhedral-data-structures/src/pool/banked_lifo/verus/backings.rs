@@ -71,6 +71,7 @@ impl RootKey {
     pub closed spec fn matches(self, record: ReferenceUnits) -> bool {
         let origin = record.publication.value();
         &&& positive_units(record, self.record, self.birth)
+        &&& record.ordinary()
         &&& record.acquired_for(self.record, self.origin.view, 1)
         &&& origin == self.origin
         &&& origin.epoch == self.charge.epoch
@@ -80,7 +81,7 @@ impl RootKey {
 
     pub(in crate::pool::banked_lifo) proof fn check_unit(self, tracked record: &ReferenceUnits)
         requires
-            record.acquired_for(self.record, self.origin.view, 1),
+            record.acquired_for(self.record, self.origin.view, 1), record.ordinary(),
             record.birth == self.birth, record.publication.value() == self.origin,
             self.origin.epoch == self.charge.epoch,
             self.origin.epoch_reset.pending == Some(self.charge.pending),
@@ -731,7 +732,7 @@ impl BackingPred {
         -> (tracked record: &'a ReferenceUnits)
         requires Self::well_formed(*state, hold.instance_id()),
         ensures
-            hold.element().matches(*record),
+            hold.element().matches(*record), record.ordinary(),
             record.acquired_for(hold.element().record, hold.element().origin.view, 1),
             record.birth == hold.element().birth, record.publication.value() == hold.element().origin,
     {
@@ -745,7 +746,7 @@ impl BackingPred {
         requires Self::well_formed(*old(state), hold.instance_id()),
         ensures
             Self::well_formed(*final(state), hold.instance_id()), final(state).0 == old(state).0,
-            hold.element().matches(unit), unit.acquired_for(hold.element().record, hold.element().origin.view, 1),
+            hold.element().matches(unit), unit.ordinary(), unit.acquired_for(hold.element().record, hold.element().origin.view, 1),
             unit.birth == hold.element().birth, unit.publication.value() == hold.element().origin,
     {
         let key = hold.element();

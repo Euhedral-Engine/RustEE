@@ -9,6 +9,8 @@ use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use vstd::cell::CellId;
 use vstd::invariant::InvariantPredicate;
 #[cfg(verus_keep_ghost)]
+use vstd::multiset::Multiset;
+#[cfg(verus_keep_ghost)]
 use vstd::multiset::group_multiset_axioms;
 use vstd::open_atomic_invariant;
 use vstd::prelude::*;
@@ -20,14 +22,16 @@ use vstd::tokens::InstanceId;
 use super::trusted::backings::{BackingInvariant, BackingPred, ChargeRole, RootKey};
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_history::{
-    CountObservation, apply_ref_update, initial_ref_region, publish_region,
+    CountObservation, apply_ref_update, history_bounded, initial_ref_region,
+    preserve_history_bound, publish_region,
 };
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_model::DebtDraft;
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_model::{
-    RecordLease, RefUnit, ReferenceUnits, RootPublication, ZeroReferenceCount, debt_covered,
-    preserve_debt_cover, release_debt_cover, units, units_weight,
+    EscrowRight, RecordLease, RefUnit, ReferenceUnits, RootPublication, ZeroReferenceCount,
+    carries_raw, debt_covered, preserve_debt_cover, raw_unit, release_debt_cover, units,
+    units_weight,
 };
 #[cfg(verus_keep_ghost)]
 use super::trusted::root_records::RootBudget;
@@ -35,13 +39,15 @@ use super::trusted::root_records::RootBudget;
 use super::trusted::wrapping_sub;
 use super::trusted::{CountLog, CountWrites, MetadataKey, RefModel};
 #[cfg(verus_keep_ghost)]
+use super::trusted::{RawActorRight, SlotActor, SlotActorCatalog, UniqueKeyValueToken};
+#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
 
 verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms, group_multiset_axioms};
 
-pub(super) type Key = (MetadataKey, InstanceId, InstanceId);
+pub(super) type Key = (MetadataKey, InstanceId, InstanceId, (InstanceId, u32));
 pub(super) type State = (AtomicPointsTo<u64>, (RefModel::state, CountWrites));
 pub(super) type Inv = ObjectiveInvariant<Key, State, RefPred>;
 
@@ -57,10 +63,15 @@ pub(super) struct ReferenceCount {
 
 pub(super) struct RefPred;
 
+pub(super) open spec fn pin_limit(capacity: u32) -> nat {
+    2 * capacity as nat + 2
+}
+
 pub(super) open spec fn reference_state(key: Key, state: State) -> bool {
-    let (record, backing, history) = key;
+    let (record, backing, history, catalog) = key;
     let (point, (model, writes)) = state;
     let phase = model.value().region;
+    &&& history_bounded(point.hist(), pin_limit(catalog.1))
     &&& point.loc() == record.refs.0
     &&& model.instance_id() == record.refs.1
     &&& writes.instance_id() == history && writes.value() == point.hist().0
@@ -103,7 +114,7 @@ impl InvariantPredicate<Key, State> for RefPred {
 impl ReferenceCount {
     pub(in crate::pool::banked_lifo) open spec fn wf(&self) -> bool {
         self.key().refs == (self.loc(), self.id()) && !self.key().is_epoch
-            && self.owns_history()
+            && self.owns_history() && self.owns_catalog()
     }
 
     pub(super) closed spec fn debt_source(&self) -> InstanceId { self.model@.debt_source() }
@@ -116,6 +127,14 @@ impl ReferenceCount {
         self.invariant@.constant().2 == self.history_id()
     }
 
+    pub(super) closed spec fn owns_catalog(&self) -> bool {
+        self.model@.slot_catalog() == self.slot_catalog() && self.model@.record() == self.key().writer
+    }
+
+    pub(super) closed spec fn slot_catalog(&self) -> (InstanceId, u32) {
+        self.invariant@.constant().3
+    }
+
     pub(in crate::pool::banked_lifo) closed spec fn backing_id(&self) -> InstanceId { self.invariant@.constant().1 }
 
     pub(in crate::pool::banked_lifo) closed spec fn loc(&self) -> CellId { self.atomic.loc() }
@@ -123,7 +142,7 @@ impl ReferenceCount {
     pub(in crate::pool::banked_lifo) closed spec fn namespace(&self) -> int { self.invariant@.namespace() }
 
     pub(super) proof fn proof_invariant(tracked &self) -> (tracked inv: &Inv)
-        ensures inv.namespace() == self.namespace(), self.wf() ==> inv.constant() == (self.key(), self.backing_id(), self.history_id()),
+        ensures inv.namespace() == self.namespace(), self.wf() ==> inv.constant() == (self.key(), self.backing_id(), self.history_id(), self.slot_catalog()),
     {
         self.invariant.borrow()
     }
@@ -164,21 +183,21 @@ impl ReferenceCount {
     }
 
     pub(super) proof fn take_state_facts(&self, state: State)
-        requires RefPred::inv((self.key(), self.backing_id(), self.history_id()), state),
-        ensures reference_state((self.key(), self.backing_id(), self.history_id()), state),
+        requires RefPred::inv((self.key(), self.backing_id(), self.history_id(), self.slot_catalog()), state),
+        ensures reference_state((self.key(), self.backing_id(), self.history_id(), self.slot_catalog()), state),
     {
     }
 
     pub(super) proof fn put_state_facts(&self, state: State)
-        requires reference_state((self.key(), self.backing_id(), self.history_id()), state),
-        ensures RefPred::inv((self.key(), self.backing_id(), self.history_id()), state),
+        requires reference_state((self.key(), self.backing_id(), self.history_id(), self.slot_catalog()), state),
+        ensures RefPred::inv((self.key(), self.backing_id(), self.history_id(), self.slot_catalog()), state),
     {
     }
 
     pub(super) proof fn live_record<'a>(
         tracked &'a self, tracked reference: &'a State, tracked held: &ReferenceUnits, view: ThreadView, count: u64,
     ) -> (tracked lease: &'a RecordLease)
-        requires self.wf(), RefPred::inv((self.key(), self.backing_id(), self.history_id()), *reference),
+        requires self.wf(), RefPred::inv((self.key(), self.backing_id(), self.history_id(), self.slot_catalog()), *reference),
             held.acquired(self, view, count),
         ensures
             lease.writer_matches(), lease.registered(), lease.binding() == held.publication.value().binding,
@@ -199,6 +218,57 @@ impl ReferenceCount {
         lease.forward_epoch(publication.view, view);
         lease
     }
+    pub(super) proof fn escrow_unit(
+        tracked &self, tracked reference: &mut State, tracked mut held: ReferenceUnits,
+        tracked right: EscrowRight, tracked catalog: &SlotActorCatalog, view: ThreadView,
+    ) -> (tracked result: (ReferenceUnits, RawActorRight))
+        requires
+            self.wf(), RefPred::inv((self.key(), self.backing_id(), self.history_id(), self.slot_catalog()), *old(reference)),
+            held.acquired(self, view, 1), held.raw_actor().is_some(),
+            carries_raw(held.token.multiset(), held.raw_actor()),
+            right.instance_id() == self.id() && right.key() == held.birth,
+            (catalog.id(), catalog.capacity()) == self.slot_catalog(),
+        ensures
+            RefPred::inv((self.key(), self.backing_id(), self.history_id(), self.slot_catalog()), *final(reference)),
+            final(reference).0 == old(reference).0,
+            result.0.acquired(self, view, 1), result.0.ordinary(),
+            result.0.birth == held.birth && result.0.publication == held.publication,
+            result.1.instance_id() == catalog.id() && result.1.key() == held.raw_actor().unwrap(),
+            result.1.value().is_none(),
+    {
+        let tracked (point, (ledger, _)) = reference;
+        let old = ledger.value();
+        let tracked model = self.model.borrow();
+        let unit = held.token.multiset().choose();
+        let actor = unit.raw.unwrap();
+        assert(held.token.multiset().count(unit) > 0);
+        model.live_refs(held.token.multiset(), held.birth, ledger, &held.token);
+        model.observe_raw_pins(ledger);
+        assert(old.raw.dom().contains(actor));
+        assert(old.count > 0);
+        let original = held.token.multiset();
+        let tracked pinned = held.token.remove(unit);
+        let remaining = held.token.multiset();
+        assert(remaining.insert(unit) =~= original);
+        assert(remaining.len() == 0);
+        super::trusted::lemma_multiset_empty_len(remaining);
+        let tracked (Tracked(ordinary), Tracked(charged)) = model.escrow(unit, actor, ledger, pinned, right);
+        held.token.insert(ordinary);
+        let ordinary_unit = RefUnit { raw: None, ..unit };
+        assert(held.token.multiset() =~= Multiset::singleton(ordinary_unit));
+        let debt = old.lease.unwrap().fields().debt;
+        let before = point.hist().thread_view(old.region.last);
+        assert(debt_covered(debt, old.units, before));
+        if !debt.seen(before) {
+            let witness = choose|u: RefUnit| #[trigger] old.units.count(u) > 0 && debt.seen(u.view);
+            let kept = if witness == unit { ordinary_unit } else { witness };
+            assert(ledger.value().units.count(kept) > 0);
+            assert(debt.seen(kept.view));
+        }
+        let tracked ready = catalog.finish_raw_pin(actor, self.key().writer, held.birth, charged);
+        (held, ready)
+    }
+
 }
 
 } // verus!
@@ -208,19 +278,19 @@ impl ReferenceCount {
     #[inline]
     #[verus_spec(cell =>
         with Ghost(ns): Ghost<int>, Ghost(writer): Ghost<Loc>, Ghost(debt_source): Ghost<InstanceId>,
-            Ghost(registry): Ghost<InstanceId>, Ghost(index): Ghost<usize>, Ghost(budget): Ghost<(InstanceId, int)>, Ghost(backing): Ghost<InstanceId>, Tracked(initial): Tracked<ViewSeen>
+            Ghost(registry): Ghost<InstanceId>, Ghost(index): Ghost<usize>, Ghost(budget): Ghost<(InstanceId, int)>, Ghost(backing): Ghost<InstanceId>, Ghost(catalog): Ghost<(InstanceId, u32)>, Tracked(initial): Tracked<ViewSeen>
             -> created: Tracked<(ZeroReferenceCount, ViewSeen)>
         ensures cell.wf(), cell.namespace() == ns, cell.key().writer == writer, cell.debt_source() == debt_source,
             cell.key().registry == registry, cell.key().index == index, !cell.key().is_epoch, cell.key().budget == budget,
-            cell.backing_id() == backing,
+            cell.backing_id() == backing, cell.slot_catalog() == catalog,
             created@.0.ready(&cell, created@.1@), created@.1@.contains(initial@),
     )]
     pub(super) fn new() -> Self {
         proof_decl! { let tracked created; }
         let cell = verus_exec_expr! {{
             let (atomic, Tracked(point), Tracked(view), Ghost(at)) = PAtomicWeakU64::new_incl(0, Tracked(initial));
-            let tracked (Tracked(model), Tracked(state), Tracked(zero), _, _, _, _, _) =
-                RefModel::Instance::start(at, view@, debt_source, None, Map::tracked_empty());
+            let tracked (Tracked(model), Tracked(state), Tracked(zero), _, _, _, _, _, _) =
+                RefModel::Instance::start(at, view@, debt_source, catalog, writer, None, Map::tracked_empty(), Map::tracked_empty());
             let tracked (Tracked(log), Tracked(writes), _) = CountLog::initialize(at, view@);
             proof {
                 initial_ref_region(point, at, view@);
@@ -228,7 +298,7 @@ impl ReferenceCount {
                 let tracked receipt = zero.tracked_unwrap();
                 created = (ZeroReferenceCount { receipt, point }, view);
             }
-            let tracked invariant = Inv::new((MetadataKey { refs: (atomic.loc(), model.id()), writer, registry, index, is_epoch: false, budget }, backing, log.id()), (point, (state, writes)), ns);
+            let tracked invariant = Inv::new((MetadataKey { refs: (atomic.loc(), model.id()), writer, registry, index, is_epoch: false, budget }, backing, log.id(), catalog), (point, (state, writes)), ns);
             Self { atomic, model: Tracked(model), log: Tracked(log), invariant: Tracked(invariant) }
         }};
         proof_with! { |= Tracked(created) }
@@ -240,7 +310,7 @@ impl ReferenceCount {
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(zero): Tracked<ZeroReferenceCount>,
             Tracked(lease): Tracked<RecordLease>, Tracked(backing): Tracked<&BackingInvariant> -> published: Tracked<(RootBudget, RootPublication, DebtDraft)>
         requires
-            self.wf(), zero.ready(self, old(vs)@), 0 < count <= u32::MAX as u64 + 1,
+            self.wf(), zero.ready(self, old(vs)@), 0 < count <= self.slot_catalog().1 as u64 + 1,
             lease.key() == self.key(), lease.writer_matches(), lease.registered(),
             lease.fields().seen(old(vs)@), lease.fields().first_debt == lease.fields().debt.last,
             lease.owns_epoch(old(vs)@), lease.epoch().unwrap().idle(),
@@ -278,8 +348,14 @@ impl ReferenceCount {
                     proof {
                         let previous = zero.receipt.value();
                         self.model.borrow().zero_owner(previous, &state, &zero.receipt);
+                        self.model.borrow().observe_raw_pins(&state);
+                        assert forall|id: nat| !#[trigger] state.value().raw.dom().contains(id) by {
+                            let unit = state.value().raw_units[id];
+                            assert(state.value().units.count(unit) == 0);
+                        }
                         zero.point.get_timestamp_loc(old, before);
                         publish_region(old, point, state.value().region, count, event.timestamp, before, event.message_view);
+                        preserve_history_bound(old, point, event.timestamp, count, event.message_view, pin_limit(self.slot_catalog().1));
                         self.log.borrow().append(event.timestamp, count, event.message_view, &mut writes);
                         lease.fields().forward(before, event.message_view);
                         lease.forward_epoch(before, event.message_view);
@@ -306,10 +382,10 @@ impl ReferenceCount {
                             root_key = arbitrary();
                         }
                         let tracked registry = lease.registration().clone();
-                        let tracked (Tracked(token), Tracked(publication), Tracked(root), Tracked(draft)) = self.model.borrow().publish(
+                        let tracked (Tracked(token), Tracked(publication), Tracked(root), Tracked(draft), Tracked(escrow)) = self.model.borrow().publish(
                             previous, event.timestamp, count as nat, event.message_view, lease, &mut state, zero.receipt, lease,
                         );
-                        units_weight(RefUnit { birth: event.timestamp, view: event.message_view }, count as nat);
+                        units_weight(RefUnit { raw: None, birth: event.timestamp, view: event.message_view }, count as nat);
                         assert(publication.value().binding.key == self.key());
                         assert(publication.value().view == vs@);
                         let tracked mut units = ReferenceUnits { token, publication, registry, birth: event.timestamp, publication_view: event.message_view, point };
@@ -326,9 +402,9 @@ impl ReferenceCount {
                             };
                             root_key.check_unit(&structural);
                             let tracked hold = BackingPred::hold_root(&mut registered, permit, root_key, structural);
-                            budget = RootBudget { available, hold: Some(hold) };
+                            budget = RootBudget { available, hold: Some(hold), escrow };
                         } else {
-                            budget = RootBudget { available: Some(units), hold: None };
+                            budget = RootBudget { available: Some(units), hold: None, escrow };
                         }
                         assert(budget.describes(root.value(), root.key(), backing.constant().1, (count - 1) as u32, vs@));
                         published = (budget, root, draft);
@@ -352,6 +428,7 @@ impl ReferenceCount {
             order == Ordering::Relaxed ==> load_relaxed(seen@.0@.0, old(vs)@, final(vs)@, value, seen@.0@.1.timestamp, seen@.0@.1.message_view),
             order == Ordering::Acquire ==> load_acquire(seen@.0@.0, old(vs)@, final(vs)@, value, seen@.0@.1.timestamp, seen@.0@.1.message_view),
             seen@.1.witnessed(self.history_id(), self.loc()),
+            value <= pin_limit(self.slot_catalog().1),
             seen@.1.count() == value && seen@.1.point == seen@.0@.0,
             seen@.1.at() == seen@.0@.1.timestamp && seen@.1.message() == seen@.0@.1.message_view,
             seen@.1.view == final(vs)@,
@@ -368,6 +445,9 @@ impl ReferenceCount {
                 value = observed;
                 proof {
                     let tracked observation = self.observe_count(writes, *point, event.timestamp, observed, event.message_view, vs@);
+                    assert(history_bounded(point.hist(), pin_limit(self.slot_catalog().1)));
+                    assert(point.hist().value(event.timestamp) == observed);
+                    assert(observed <= pin_limit(self.slot_catalog().1));
                     seen = (Ghost((*point, event)), observation);
                 }
             });
@@ -393,6 +473,7 @@ impl ReferenceCount {
             sampled@.1.witnessed(self.history_id(), self.loc()),
             sampled@.1.point == sampled@.0@.1 && sampled@.1.view == final(vs)@,
             sampled@.1.at() == sampled@.0@.2.load_timestamp + 1,
+            value <= pin_limit(self.slot_catalog().1),
             sampled@.1.count() == value && sampled@.1.message() == sampled@.0@.2.store_message_view,
         opens_invariants [self.namespace()]
         no_unwind
@@ -410,6 +491,8 @@ impl ReferenceCount {
                     assert(word | 0u64 == word) by (bit_vector);
                     let old_region = state.value().region;
                     let region = apply_ref_update(before, point, old_region, word, word, event);
+                    preserve_history_bound(before, point, event.load_timestamp + 1, word, event.store_message_view,
+                        pin_limit(self.slot_catalog().1));
                     self.log.borrow().append(event.load_timestamp + 1, word, event.store_message_view, &mut writes);
                     assert(region.first == old_region.first);
                     if region.last != old_region.last {
@@ -436,16 +519,26 @@ impl ReferenceCount {
 
     #[inline]
     #[verus_spec(result =>
-        with Tracked(vs): Tracked<&mut ViewSeen>
-            -> observed: Tracked<(Option<ReferenceUnits>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>, CountObservation)>
-        requires self.wf(), 0 < expected < u64::MAX,
-        ensures ({
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(catalog): Tracked<&SlotActorCatalog>,
+             Tracked(actor): Tracked<&SlotActor>, Tracked(raw): Tracked<RawActorRight>
+            -> observed: Tracked<(Option<ReferenceUnits>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>,
+                CountObservation, Option<RawActorRight>)>
+        requires
+            self.wf(), 0 < expected <= pin_limit(self.slot_catalog().1),
+            (catalog.id(), catalog.capacity()) == self.slot_catalog(),
+            actor.instance_id() == catalog.id(), actor.value().can_pin(),
+            raw.instance_id() == catalog.id(), raw.key() == actor.key(), raw.value().is_none(),
+        ensures
+            observed@.0.is_some() == result.is_ok(),
+            observed@.3 == if result.is_ok() { None } else { Some(raw) },
+            observed@.2.count() <= pin_limit(self.slot_catalog().1),
+            result.is_ok() ==> carries_raw(observed@.0.unwrap().token.multiset(), Some(actor.key())),
+            ({
             let (before, after, event) = observed@.1@;
             &&& final(vs)@.contains(old(vs)@)
             &&& before.loc() == self.loc() && after.loc() == self.loc()
             &&& event.success_order == Ordering::AcqRel && event.failure_order == Some(Ordering::Relaxed)
             &&& event.weak == Some(false)
-            &&& observed@.0.is_some() == result.is_ok()
             &&& observed@.2.witnessed(self.history_id(), self.loc())
             &&& observed@.2.point == before && observed@.2.view == final(vs)@
             &&& observed@.2.at() == event.load_timestamp && observed@.2.message() == event.load_message_view
@@ -455,6 +548,9 @@ impl ReferenceCount {
                     &&& word == expected
                     &&& observed@.0.unwrap().acquired(self, final(vs)@, 1)
                     &&& observed@.0.unwrap().point == after
+                    &&& (super::trusted::refs_history::RefRegion {
+                        first: observed@.0.unwrap().birth, last: event.load_timestamp
+                    }).covers(before.hist())
                     &&& before.hist().is_max_timestamp(event.load_timestamp)
                     &&& after.hist().is_max_timestamp(event.load_timestamp + 1)
                     &&& update_success(before, after, old(vs)@, final(vs)@, expected,
@@ -470,8 +566,9 @@ impl ReferenceCount {
         no_unwind
     )]
     pub(super) fn try_pin(&self, expected: u64) -> Result<u64, u64> {
+        proof! { assert(pin_limit(self.slot_catalog().1) < u64::MAX); }
         let next = expected + 1;
-        proof_decl! { let tracked held; let ghost evidence; let tracked observation; }
+        proof_decl! { let tracked held; let ghost evidence; let tracked observation; let tracked returned; }
         let result = verus_exec_expr! {{
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
@@ -485,16 +582,36 @@ impl ReferenceCount {
                     if out.is_ok() {
                         let old_region = state.value().region;
                         let region = apply_ref_update(before, point, old_region, expected, next, event);
-                        self.log.borrow().append(event.load_timestamp + 1, next, event.store_message_view, &mut writes);
                         let old_model = state.value();
-                        let tracked (Tracked(unit), Tracked(publication)) = self.model.borrow().take(region, &mut state);
+                        let tracked model = self.model.borrow();
+                        let ghost id = actor.key();
+                        model.observe_raw_pins(&state);
+                        catalog.expose(actor);
+                        let tracked mut raw = raw;
+                        if old_model.raw.dom().contains(id) {
+                            let tracked duplicate = model.guard_raw(id, &state);
+                            raw.unique(duplicate);
+                            assert(false);
+                        }
+                        let tracked charged = catalog.start_raw_pin(id, actor.value(), self.key().writer, region.first, actor, raw);
+                        let tracked (Tracked(unit), Tracked(publication)) = model.take(region, charged, &mut state, charged);
+                        model.bounded_count(&state);
+                        preserve_history_bound(before, point, event.load_timestamp + 1, next, event.store_message_view,
+                            pin_limit(self.slot_catalog().1));
+                        self.log.borrow().append(event.load_timestamp + 1, next, event.store_message_view, &mut writes);
+                        returned = None;
                         preserve_debt_cover(old_model.lease.unwrap().fields().debt, old_model.units, state.value().units,
                             event.load_message_view, event.store_message_view);
                         let tracked mut token = RefModel::refs_multiset::empty(self.id());
                         token.insert(unit);
-                        let normal = RefUnit { birth: region.first, view: state.value().start_view };
+                        let normal = RefUnit { raw: Some(id), birth: region.first, view: state.value().start_view };
                         units_weight(normal, 1);
-                        assert(token.multiset() =~= units(normal, 1));
+                        assert(token.multiset() =~= Multiset::singleton(normal));
+                        assert(token.multiset().count(token.multiset().choose()) > 0);
+                        assert(token.multiset().choose() == normal);
+                        assert(token.multiset().count(normal) == 1);
+                        assert(raw_unit(token.multiset(), id) == normal);
+                        assert(carries_raw(token.multiset(), Some(id)));
                         let publication_view = state.value().start_view;
                         assert(publication.value().binding.key == self.key());
                         assert(publication.value().view == publication_view);
@@ -505,26 +622,33 @@ impl ReferenceCount {
                         held = Some(ReferenceUnits { token, publication, registry, birth: region.first, publication_view, point });
                     } else {
                         held = None;
+                        returned = Some(raw);
                     }
                     let word = if out.is_ok() { out.unwrap() } else { out.unwrap_err() };
                     before.get_timestamp_loc(point, vs@);
                     observation = self.observe_count(
                         &writes, before, event.load_timestamp, word, event.load_message_view, vs@);
+                    assert(before.hist().value(event.load_timestamp) == word);
+                    assert(word <= pin_limit(self.slot_catalog().1));
                     evidence = (before, point, event);
                     contents = (point, (state, writes));
                 }
             });
             result
         }};
-        proof_with! { |= Tracked((held, Ghost(evidence), observation)) }
+        proof_with! { |= Tracked((held, Ghost(evidence), observation, returned)) }
         result
     }
 
     #[inline]
     #[verus_spec(before =>
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<ReferenceUnits>, Tracked(backing): Tracked<&BackingInvariant>
-            -> receipt: Tracked<(Option<(ZeroReferenceCount, RecordLease)>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>)>
-        requires self.wf(), held.acquired(self, old(vs)@, amount),
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<ReferenceUnits>, Tracked(backing): Tracked<&BackingInvariant>,
+            Tracked(raw): Tracked<Option<&SlotActorCatalog>>, Ghost(actor): Ghost<Option<nat>>
+            -> receipt: Tracked<(Option<(ZeroReferenceCount, RecordLease)>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>,
+                Option<RawActorRight>)>
+        requires self.wf(), held.acquired(self, old(vs)@, amount), carries_raw(held.token.multiset(), actor),
+            raw.is_some() == actor.is_some(),
+            raw.is_some() ==> (raw.unwrap().id(), raw.unwrap().capacity()) == self.slot_catalog(),
             backing.namespace() != self.namespace(),
             backing.constant() == (self.key().budget.0, self.backing_id()),
         ensures ({
@@ -541,6 +665,11 @@ impl ReferenceCount {
             &&& event.failure_order.is_none() && event.weak.is_none()
             &&& update_success(prior, after, old(vs)@, final(vs)@, before,
                 (before - amount) as u64, Ordering::AcqRel, event)
+            &&& receipt@.2.is_some() == actor.is_some()
+            &&& receipt@.2.is_some() ==> {
+                let permit = receipt@.2.unwrap();
+                permit.instance_id() == self.slot_catalog().0 && permit.key() == actor.unwrap() && permit.value().is_none()
+            }
             &&& receipt@.0.is_some() == (before == amount)
             &&& receipt@.0.is_some() ==> {
                 let (zero, lease) = receipt@.0.unwrap();
@@ -562,7 +691,7 @@ impl ReferenceCount {
         no_unwind
     )]
     pub(super) fn release(&self, amount: u64) -> u64 {
-        proof_decl! { let tracked zero; let ghost evidence; }
+        proof_decl! { let tracked zero; let ghost evidence; let tracked returned; }
         let value = verus_exec_expr! {{
             let value;
             open_atomic_invariant!(backing.inner() => registered => {
@@ -595,13 +724,23 @@ impl ReferenceCount {
                         let next = wrapping_sub(word, amount);
                         assert(next == word - amount) by (bit_vector) requires word >= amount, next == (word - amount) as u64,;
                         let region = apply_ref_update(before, point, old_region, word, next, event);
+                        preserve_history_bound(before, point, event.load_timestamp + 1, next, event.store_message_view,
+                            pin_limit(self.slot_catalog().1));
                         self.log.borrow().append(event.load_timestamp + 1, next, event.store_message_view, &mut writes);
                         let old_model = state.value();
                         let debt = old_model.lease.unwrap().fields().debt;
                         let held_units = held.token.multiset();
+                        self.model.borrow().observe_raw_pins(&state);
+                        if actor.is_some() {
+                            let raw = raw_unit(held_units, actor.unwrap());
+                            assert(held_units.count(raw) == 1);
+                            assert(old_model.units.count(raw) > 0);
+                            assert(old_model.raw.dom().contains(actor.unwrap()));
+                        }
                         let left = old_model.units.sub(held_units);
                         release_debt_cover(debt, old_model.units, held_units, event.load_message_view, caller,
                             event.store_message_view, held.birth);
+                        let tracked charged;
                         if word == amount {
                             let old_lease = state.value().lease.unwrap();
                             let published_fields = held.publication.value().fields;
@@ -610,9 +749,13 @@ impl ReferenceCount {
                             super::trusted::lemma_multiset_empty_len(left);
                             assert(debt.seen(event.store_message_view));
                             let published_view = state.value().start_view;
-                            let tracked (Tracked(receipt), Tracked(mut lease)) = self.model.borrow().release_last(
-                                held.token.multiset(), region, event.store_message_view, &mut state, held.token,
+                            let tracked (Tracked(receipt), Tracked(mut lease), Tracked(right)) = self.model.borrow().release_last(
+                                held.token.multiset(), region, event.store_message_view, actor, &mut state, held.token,
                             );
+                            charged = if actor.is_some() {
+                                let tracked mut right = right;
+                                Some(right.tracked_remove(actor.unwrap()))
+                            } else { None };
                             assert(lease == old_lease);
                             debt.forward(event.store_message_view, vs@);
                             published_fields.forward(published_view, vs@);
@@ -627,9 +770,22 @@ impl ReferenceCount {
                             }
                             zero = Some((ZeroReferenceCount { receipt, point }, lease));
                         } else {
-                            self.model.borrow().release_some(held.token.multiset(), region, &mut state, held.token);
+                            let tracked right = self.model.borrow().release_some(
+                                held.token.multiset(), region, actor, &mut state, held.token);
+                            charged = if actor.is_some() {
+                                let tracked mut right = right;
+                                Some(right.tracked_remove(actor.unwrap()))
+                            } else { None };
                             zero = None;
                         }
+                        returned = if raw.is_some() {
+                            let tracked right = charged.tracked_unwrap();
+                            assert(right == old_model.raw[actor.unwrap()]);
+                            let tracked catalog = raw.tracked_unwrap();
+                            Some(catalog.finish_raw_pin(actor.unwrap(), self.key().writer, held.birth, right))
+                        } else {
+                            None
+                        };
                         evidence = (before, point, event);
                         contents = (point, (state, writes));
                     }
@@ -637,7 +793,7 @@ impl ReferenceCount {
             });
             value
         }};
-        proof_with! { |= Tracked((zero, Ghost(evidence))) }
+        proof_with! { |= Tracked((zero, Ghost(evidence), returned)) }
         value
     }
 }

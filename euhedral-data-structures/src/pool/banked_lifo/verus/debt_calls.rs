@@ -175,6 +175,7 @@ pub ghost struct DebtOrigin {
 impl DebtOrigin {
     pub closed spec fn installed(self) -> bool {
         &&& self.install.witnessed(self.candidate)
+        &&& self.units.is_some() ==> self.units.unwrap().ordinary()
         &&& self.previous == self.install.previous
         &&& self.view == self.install.finished
         &&& self.amount == self.install.available + 2
@@ -190,6 +191,7 @@ impl DebtOrigin {
     pub(in crate::pool::banked_lifo) proof fn project_install(self)
         requires self.installed(),
         ensures
+            self.units.is_some() ==> self.units.unwrap().ordinary(),
             self.install.witnessed(self.candidate),
             self.previous == self.install.previous && self.view == self.install.finished,
             self.amount == self.install.available + 2,
@@ -216,7 +218,7 @@ impl DebtOrigin {
             let units = self.units.unwrap();
             let key = units.publication.value().binding.key;
             &&& key.registry == registry && key.index == self.previous
-            &&& units.acquired_for(key, self.view, self.amount)
+            &&& units.acquired_for(key, self.view, self.amount) && units.ordinary()
         }
     }
 
@@ -237,7 +239,7 @@ impl DebtOrigin {
             self.units.is_some() ==> {
                 let units = self.units.unwrap();
                 let key = units.publication.value().binding.key;
-                key.registry == registry && key.index == self.previous && units.acquired_for(key, self.view, self.amount)
+                key.registry == registry && key.index == self.previous && units.acquired_for(key, self.view, self.amount) && units.ordinary()
             },
     {}
 }
@@ -425,7 +427,7 @@ impl DebtCustody {
                 &&& key.registry == candidate.value().binding.key.registry
                 &&& key.index == commit.previous
                 &&& commit.previous_origin == Some(((units.publication.instance_id(), units.birth), units.publication.value()))
-                &&& units.acquired_for(key, commit.finished, (commit.available + 2) as u64)
+                &&& units.acquired_for(key, commit.finished, (commit.available + 2) as u64) && units.ordinary()
             },
         ensures
             Self::inv((candidate.value().binding.key.registry, old(state).0.id()), *final(state)), final(state).0 == old(state).0,

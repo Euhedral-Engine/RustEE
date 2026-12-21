@@ -59,6 +59,8 @@ use super::trusted::pending::PendingEpoch;
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_model::ReferenceUnits;
 #[cfg(verus_keep_ghost)]
+use super::trusted::refs_model::carries_raw;
+#[cfg(verus_keep_ghost)]
 use super::trusted::root_records::{
     CohortAction, CohortCas, CohortMessage, CohortRecords, CohortSample, RootClosure,
     RootDependency, RootProposal, candidate_key, commit_predecessor, debt_on_head, exact_debt,
@@ -75,6 +77,8 @@ use super::trusted::{
 };
 #[cfg(verus_keep_ghost)]
 use super::trusted::{EpochFieldKey, EpochFields, EpochReset};
+#[cfg(verus_keep_ghost)]
+use super::trusted::{RawActorRight, SlotActorCatalog};
 #[cfg(verus_keep_ghost)]
 use super::word::{COHORT, FROZEN};
 use super::word::{END, INIT, UNINITIALIZED, cursor, low_index};
@@ -1622,9 +1626,10 @@ impl TaggedHead {
             Ghost(previous): Ghost<(u32, usize)>, Ghost(next): Ghost<(u32, usize)>, Ghost(action): Ghost<CohortAction>,
             Tracked(edit): Tracked<RootEdit>, Tracked(backing): Tracked<&BackingInvariant>,
             Tracked(debts): Tracked<&DebtInvariant>,
-            Tracked(push_pin): Tracked<Option<(&ReferenceCount, ReferenceUnits)>>
+            Tracked(push_pin): Tracked<Option<(&ReferenceCount, ReferenceUnits)>>,
+            Tracked(catalog): Tracked<Option<&SlotActorCatalog>>
             -> evidence: Tracked<(CohortCas, Option<RootProposal>, Option<ReferenceUnits>, Option<RootEdit>,
-                Option<RootEffect>, Option<ReferenceUnits>, Option<DebtCommitted>)>
+                Option<RootEffect>, Option<ReferenceUnits>, Option<DebtCommitted>, Option<RawActorRight>)>
         requires
             self.wf(), expected != UNINITIALIZED, new != UNINITIALIZED,
             backing.constant().1 == self.backing_id(), backing.namespace() != self.namespace(),
@@ -1648,6 +1653,7 @@ impl TaggedHead {
                 }
                 &&& dependency.is_some() == (action != CohortAction::Push && action.dependent(encoding, previous.1))
                 &&& push_pin.is_some() == (action == CohortAction::Push && encoding.record_id(previous.1))
+                &&& catalog.is_some() == push_pin.is_some()
                 &&& push_pin.is_some() ==> {
                     let (count, units) = push_pin.unwrap();
                     &&& count.wf() && count.backing_id() == self.backing_id()
@@ -1656,6 +1662,8 @@ impl TaggedHead {
                     &&& self.registered_records()[previous.1 as nat] == count.key()
                     &&& count.key().index == previous.1 && count.key().registry == self.record_registry()
                     &&& units.acquired(count, old(vs)@, 1)
+                    &&& units.raw_actor().is_some() && carries_raw(units.token.multiset(), units.raw_actor())
+                    &&& count.slot_catalog() == (catalog.unwrap().id(), catalog.unwrap().capacity())
                     &&& edit.observed.is_some()
                     &&& edit.observed.unwrap().value().identity == Some((units.publication.instance_id(), units.birth))
                     &&& edit.observed.unwrap().value().publication == Some(units.publication.value())
@@ -1685,6 +1693,13 @@ impl TaggedHead {
                 evidence@.1 == proposal && evidence@.2.is_none() && evidence@.3 == Some(edit) && evidence@.4.is_none()
                     && evidence@.5 == if push_pin.is_some() { Some(push_pin.unwrap().1) } else { None }
                     && evidence@.6.is_none() && evidence@.0.prior_debt.is_none()
+            },
+            evidence@.7.is_some() == (result.is_ok() && push_pin.is_some()),
+            evidence@.7.is_some() ==> {
+                let permit = evidence@.7.unwrap();
+                permit.instance_id() == catalog.unwrap().id()
+                    && permit.key() == push_pin.unwrap().1.raw_actor().unwrap()
+                    && permit.value().is_none()
             },
             evidence@.0.roots.is_some() == result.is_ok(),
             result.is_ok() ==> {
@@ -1815,6 +1830,7 @@ impl TaggedHead {
         let out = verus_exec_expr! {{
             let tracked credit = create_open_invariant_credit();
             let tracked debt_credit = create_open_invariant_credit();
+            let tracked escrow_credit = create_open_invariant_credit();
             let result;
             open_atomic_invariant!(backing.inner() => registered => {
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
@@ -1918,9 +1934,10 @@ impl TaggedHead {
                             step.load_message_view, caller, step.store_message_view, &mut registered, member_unit, hold);
                         let ghost tip = updated.tip();
                         self.rooted_chain.borrow().put(updated, &mut chain, updated);
-                        let tracked (mut retired, draft) = self.record_roots.borrow().edit_root(&mut records, encoding, registry,
+                        let tracked (mut retired, draft, escrow) = self.record_roots.borrow().edit_root(&mut records, encoding, registry,
                             previous, next, action, proposal, tip, step.load_message_view, step.store_message_view, &mut registered);
                         let tracked mut committed = None;
+                        let tracked mut ready_actor = None;
                         if action == CohortAction::Push && previous.1 != encoding.empty_id() {
                             let tracked proposal = draft.tracked_unwrap();
                             let prior = preceding.1.value();
@@ -1934,7 +1951,15 @@ impl TaggedHead {
                                 let amount = (previous.0 + 1) as u64;
                                 units.forward(count, caller, vs@, 1);
                                 bundle.forward_for(count.key(), step.store_message_view, vs@, amount);
-                                pin = Some(units);
+                                let tracked right = escrow.tracked_unwrap();
+                                let tracked catalog = catalog.tracked_unwrap();
+                                let tracked reference = count.proof_invariant();
+                                let tracked settled;
+                                open_atomic_invariant_in_proof!(escrow_credit => reference.inner() => temporary => {
+                                    settled = count.escrow_unit(&mut temporary, units, right, catalog, vs@);
+                                });
+                                ready_actor = Some(settled.1);
+                                pin = Some(settled.0);
                             } else {
                                 pin = None;
                             }
@@ -1997,10 +2022,10 @@ impl TaggedHead {
                         assert(roots.1.value().describes(encoding, registry, next));
                         assert(roots.1.value().publication == held.1.value().publication());
                         let tracked prior_debt = self.record_roots.borrow().read_debt(&held.1, &roots.0);
-                        evidence = (CohortCas { before, after: point, event: step, roots: Some(roots), prior_debt }, None, retired, None, Some(effect), None, committed);
+                        evidence = (CohortCas { before, after: point, event: step, roots: Some(roots), prior_debt }, None, retired, None, Some(effect), None, committed, ready_actor);
                         contents = (tagged, (point, held));
                     } else {
-                        evidence = (CohortCas { before, after: point, event: step, roots: None, prior_debt: None }, proposal, None, Some(edit), None, if push_pin.is_some() { Some(push_pin.tracked_unwrap().1) } else { None }, None);
+                        evidence = (CohortCas { before, after: point, event: step, roots: None, prior_debt: None }, proposal, None, Some(edit), None, if push_pin.is_some() { Some(push_pin.tracked_unwrap().1) } else { None }, None, None);
                         contents = (tagged, (point, ((chain, started), records)));
                     }
                 }

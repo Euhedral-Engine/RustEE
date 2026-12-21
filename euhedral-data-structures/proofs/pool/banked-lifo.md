@@ -44,7 +44,21 @@ of the operation's metadata cleanup.
 The [physical snapshot reference count](../../src/pool/banked_lifo/references.rs)
 checks each native acquire-release pin and decrement. The positive count
 matches its weighted reference units for a single publication. A final
-decrement hands a unique zero-count receipt to the reclaimer. Republishing
+decrement hands a unique zero-count receipt to the reclaimer. The
+counter records the physical history of each observation. With capacity
+N, a record starts with at most N+1 references and each of the N slot
+actors can own one speculative pin. A successful root replacement can
+transfer one pin to predecessor debt during that record's lifetime.
+The count therefore stays within 2*N+2 at every recorded timestamp.
+A successful increment deposits the actor's unique permit for the
+registered record and birth. A failed increment returns the same permit.
+Decrement returns the permit with its exact raw reference, including a
+release that also pays the ordinary root budget. The successful
+replacement spends its predecessor's one escrow right and returns the
+actor permit while preserving the count. Debt refresh preserves the
+reference's actor and birth when it acquires the newer view.
+
+Republishing
 consumes that receipt and requires a view covering the final decrement.
 The count proof distinguishes historical zero samples from the positive
 frontier. A successful pin acquires the view of the publication that

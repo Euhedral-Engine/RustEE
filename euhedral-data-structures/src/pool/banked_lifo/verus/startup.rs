@@ -152,7 +152,7 @@ impl BankedLifo {
         &&& self.epoch_storage_started(ready)
         &&& ready.charges.set() == Set::<int>::range(self.records@.len() as int, self.epochs@.len() as int)
         &&& record::directory(self.records@, self.free_records.keys(), ready.record_ns.0, ready.record_ns.1, ready.record_ns.2,
-            (ready.charges.instance_id(), self.epochs@.len() as int), self.backing_id())
+            (ready.charges.instance_id(), self.epochs@.len() as int), self.backing_id(), (self.slot_actor_id(), self.capacity()))
         &&& self.backing_namespace() != ready.record_ns.1
     }
 
@@ -272,7 +272,7 @@ impl BankedLifo {
         &&& self.free_epochs.wf() && self.free_epochs.capacity() == epoch_count
         &&& self.free_records.namespace() == record_ns.3 && self.free_epochs.namespace() == epoch_ns.2
         &&& record::directory(self.records@, self.free_records.keys(), record_ns.0, record_ns.1, record_ns.2,
-            (initial.charges.instance_id(), epoch_count), self.backing_id())
+            (initial.charges.instance_id(), epoch_count), self.backing_id(), (self.slot_actor_id(), self.capacity()))
         &&& epoch::directory(self.epochs@, self.free_epochs.keys(), epoch_ns.0, epoch_ns.1,
             initial.charges.instance_id(), epoch_count, self.backing_id())
         &&& self.backing_budget() == initial.charges.instance_id()

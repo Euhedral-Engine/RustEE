@@ -20,7 +20,9 @@ use super::debt_calls::{DebtCommitted, DebtCustody, DebtInstall, DebtInvariant, 
 use super::epoch_word::EpochAdoption;
 use super::link_model::LinkPublication;
 use super::metadata::MetadataKey;
-use super::refs_model::{DebtDraft, RecordPublication, ReferenceUnits, RootPublication};
+use super::refs_model::{
+    DebtDraft, EscrowRight, RecordPublication, ReferenceUnits, RootPublication,
+};
 
 euhedral_weak_memory::objective_tokens!(cohort_roots {
     Instance,
@@ -278,6 +280,7 @@ pub(in crate::pool::banked_lifo) type RootProposal = (RootPublication, RootBudge
 pub tracked struct RootBudget {
     pub tracked available: Option<ReferenceUnits>,
     pub tracked hold: Option<RootHold>,
+    pub tracked escrow: EscrowRight,
 }
 
 impl RootBudget {
@@ -291,6 +294,7 @@ impl RootBudget {
         let key = publication.binding.key;
         let count = self.units(available);
         &&& view.contains(publication.view)
+        &&& self.escrow.instance_id() == key.refs.1 && self.escrow.key() == birth
         &&& publication.backed_by(registry)
         &&& self.hold.is_some() == publication.epoch.birth.is_some()
         &&& self.hold.is_some() ==> {
@@ -306,7 +310,7 @@ impl RootBudget {
         &&& self.available.is_some() == (count > 0)
         &&& self.available.is_some() ==> {
             let units = self.available.unwrap();
-            &&& units.acquired_for(key, view, count)
+            &&& units.acquired_for(key, view, count) && units.ordinary()
             &&& units.birth == birth && units.publication.value() == publication
         }
     }
@@ -332,8 +336,8 @@ impl RootBudget {
             0 < taken <= available,
         ensures
             final(self).describes(publication, birth, registry, (available - taken) as u32, view),
-            final(self).hold == old(self).hold,
-            unit.acquired_for(publication.binding.key, view, taken as u64),
+            final(self).hold == old(self).hold, final(self).escrow == old(self).escrow,
+            unit.acquired_for(publication.binding.key, view, taken as u64), unit.ordinary(),
             unit.birth == birth && unit.publication.value() == publication,
     {
         let tracked mut units = self.available.tracked_take();
@@ -370,14 +374,15 @@ impl RootBudget {
     pub(in crate::pool::banked_lifo) proof fn retire(
         tracked self, tracked state: &mut BackingState, publication: RecordPublication, birth: nat,
         registry: InstanceId, available: u32, view: ThreadView,
-    ) -> (tracked units: ReferenceUnits)
+    ) -> (tracked released: (ReferenceUnits, EscrowRight))
         requires
             self.describes(publication, birth, registry, available, view),
             BackingPred::well_formed(*old(state), registry),
         ensures
             BackingPred::well_formed(*final(state), registry), final(state).0 == old(state).0,
-            units.acquired_for(publication.binding.key, view, (available as u64 + 1) as u64),
-            units.birth == birth && units.publication.value() == publication,
+            released.0.acquired_for(publication.binding.key, view, (available as u64 + 1) as u64),
+            released.0.birth == birth && released.0.publication.value() == publication,
+            released.0.ordinary(), released.1 == self.escrow,
     {
         if self.hold.is_some() {
             let tracked hold = self.hold.tracked_unwrap();
@@ -387,9 +392,9 @@ impl RootBudget {
                 let tracked spendable = self.available.tracked_unwrap();
                 structural.join_for(spendable, publication.binding.key, view, 1, available as u64);
             }
-            structural
+            (structural, self.escrow)
         } else {
-            self.available.tracked_unwrap()
+            (self.available.tracked_unwrap(), self.escrow)
         }
     }
 }
@@ -1074,8 +1079,8 @@ pub(in crate::pool::banked_lifo) proof fn commit_predecessor(
             let origin = budget.unwrap();
             let one = pin.unwrap();
             let key = origin.publication.value().binding.key;
-            &&& origin.acquired_for(key, install.finished, (install.available + 1) as u64)
-            &&& one.acquired_for(key, install.finished, 1)
+            &&& origin.acquired_for(key, install.finished, (install.available + 1) as u64) && origin.ordinary()
+            &&& one.acquired_for(key, install.finished, 1) && one.ordinary()
             &&& origin.birth == one.birth
             &&& key.registry == draft.value().binding.key.registry && key.index == install.previous
             &&& install.previous_origin == Some(((origin.publication.instance_id(), origin.birth), origin.publication.value()))
@@ -1172,7 +1177,7 @@ impl cohort_roots::Instance {
         registry: InstanceId, previous: (u32, usize), next: (u32, usize), action: CohortAction,
         tracked proposal: Option<RootProposal>, tip: CohortTip, before: ThreadView, after: ThreadView,
         tracked backing: &mut BackingState,
-    ) -> (tracked changed: (Option<ReferenceUnits>, Option<DebtDraft>))
+    ) -> (tracked changed: (Option<ReferenceUnits>, Option<DebtDraft>, Option<EscrowRight>))
         requires
             old(state).instance_id() == self.id(),
             encoding.wf(), encoding.valid(previous.0, previous.1), encoding.valid(next.0, next.1),
@@ -1217,25 +1222,32 @@ impl cohort_roots::Instance {
             changed.1.is_some() == proposal.is_some(),
             changed.1.is_some() ==> changed.1.unwrap() == proposal.unwrap().2,
             changed.0.is_some() == (encoding.record_id(previous.1) && previous.1 != next.1),
+            changed.2.is_some() == changed.0.is_some(),
             changed.0.is_some() ==> {
                 let units = changed.0.unwrap();
                 let previous_publication = old(state).value().publication().unwrap();
                 let amount = previous.0 as u64 + 1;
+                &&& units.ordinary()
+                &&& changed.2.unwrap().instance_id() == units.publication.instance_id()
+                &&& changed.2.unwrap().key() == units.birth
                 &&& units.publication.value() == previous_publication
                 &&& old(state).value().root == Some((units.publication.instance_id(), units.birth))
                 &&& units.acquired_for(previous_publication.binding.key, after, amount as u64)
             },
     {
         let prior = state.value();
-        let tracked retired;
+        let tracked (retired, escrow);
         if previous.1 != next.1 && prior.budget.is_some() {
             let value = prior.publication().unwrap();
             let birth = prior.root.unwrap().1;
             let tracked budget = self.take_budget(prior.budget.unwrap(), state);
             budget.forward(value, birth, prior.backing, previous.0, before, after);
-            retired = Some(budget.retire(backing, value, birth, prior.backing, previous.0, after));
+            let tracked (refs, permit) = budget.retire(backing, value, birth, prior.backing, previous.0, after);
+            retired = Some(refs);
+            escrow = Some(permit);
         } else {
             retired = None;
+            escrow = None;
         }
         let tracked right;
         let tracked budget;
@@ -1258,7 +1270,7 @@ impl cohort_roots::Instance {
             let tracked units = budget.tracked_unwrap();
             self.put_budget(units, state, units);
         }
-        (retired, debt)
+        (retired, debt, escrow)
     }
 
 

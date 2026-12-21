@@ -13,6 +13,7 @@ use vstd::multiset::Multiset;
 use vstd::multiset::group_multiset_axioms;
 use vstd::prelude::*;
 use vstd::resource::ghost_var::GhostVarAuth;
+use vstd::set_lib::range_set_properties;
 use vstd::tokens::InstanceId;
 
 use super::super::epoch::EpochRetirement;
@@ -26,10 +27,12 @@ use super::epoch_charges::epoch_charges;
 use super::epoch_refs::{EpochIdentity, EpochLifetime};
 use super::epoch_word::EpochReset;
 use super::id_model::IdLease;
+use super::lemma_len_subset;
 use super::lemma_multiset_empty_len;
 use super::metadata::{MetadataBinding, MetadataKey};
 use super::record_fields::{FieldStamp, FieldState, FieldWriter, VacantRecord};
 use super::refs_history::RefRegion;
+use super::slot_actors::RawActorRight;
 
 euhedral_weak_memory::objective_tokens!(ref_model {
     Instance,
@@ -37,7 +40,8 @@ euhedral_weak_memory::objective_tokens!(ref_model {
     refs,
     zero,
     root_candidates,
-    debt_drafts
+    debt_drafts,
+    escrow_rights
 });
 
 verus! {
@@ -53,6 +57,40 @@ pub ghost struct RefState {
     pub units: Multiset<RefUnit>,
     pub taking_debt: Option<DebtCheckout>,
     pub attempts: Map<nat, debt_calls::issued>,
+    pub birth_count: nat,
+    pub raw: Map<nat, RawActorRight>,
+    pub raw_units: Map<nat, RefUnit>,
+    pub escrowed: bool,
+}
+
+impl RefState {
+    pub open spec fn raw_pins(self, catalog: InstanceId, record: InstanceId) -> bool {
+        &&& self.raw_units.dom() == self.raw.dom()
+        &&& forall|actor: nat| #[trigger] self.raw.dom().contains(actor) ==> {
+            let right = self.raw[actor];
+            let unit = self.raw_units[actor];
+            &&& right.instance_id() == catalog && right.key() == actor
+            &&& right.value() == Some((record, self.region.first))
+            &&& unit.raw == Some(actor) && self.units.count(unit) == 1
+        }
+        &&& forall|unit: RefUnit| #[trigger] self.units.count(unit) > 0 && unit.raw.is_some() ==>
+            self.raw.dom().contains(unit.raw.unwrap()) && self.raw_units[unit.raw.unwrap()] == unit
+    }
+}
+
+pub open spec fn raw_unit(held: Multiset<RefUnit>, actor: nat) -> RefUnit {
+    choose|unit: RefUnit| #[trigger] held.count(unit) > 0 && unit.raw == Some(actor)
+}
+
+pub open spec fn carries_raw(held: Multiset<RefUnit>, actor: Option<nat>) -> bool {
+    match actor {
+        None => forall|unit: RefUnit| #[trigger] held.count(unit) > 0 ==> unit.raw.is_none(),
+        Some(id) => {
+            let raw = raw_unit(held, id);
+            &&& held.count(raw) == 1 && raw.raw == Some(id)
+            &&& forall|unit: RefUnit| #[trigger] held.count(unit) > 0 && unit.raw.is_some() ==> unit == raw
+        },
+    }
 }
 
 pub ghost struct RecordDecrement {
@@ -357,6 +395,7 @@ impl RecordLease {
 }
 
 pub ghost struct RefUnit {
+    pub raw: Option<nat>,
     pub birth: nat,
     pub view: ThreadView,
 }
@@ -447,6 +486,10 @@ tokenized_state_machine! {
         fields {
             #[sharding(constant)]
             pub debt_source: InstanceId,
+            #[sharding(constant)]
+            pub slot_catalog: (InstanceId, u32),
+            #[sharding(constant)]
+            pub record: InstanceId,
             #[sharding(variable)]
             pub state: RefState,
             #[sharding(option)]
@@ -461,6 +504,10 @@ tokenized_state_machine! {
             pub root_candidates: Map<nat, RecordPublication>,
             #[sharding(map)]
             pub debt_drafts: Map<nat, RecordPublication>,
+            #[sharding(map)]
+            pub escrow_rights: Map<nat, ()>,
+            #[sharding(storage_map)]
+            pub raw_rights: Map<nat, RawActorRight>,
             #[sharding(storage_map)]
             pub consumed: Map<nat, debt_calls::issued>,
             #[sharding(persistent_map)]
@@ -551,15 +598,39 @@ tokenized_state_machine! {
         }
 
         #[invariant]
+        pub fn slot_pin_bound(&self) -> bool {
+            &&& self.state.birth_count <= self.slot_catalog.1 + 1
+            &&& self.state.raw.dom().subset_of(Set::<nat>::range(0, self.slot_catalog.1 as nat))
+            &&& self.state.count <= self.state.birth_count + self.state.raw.dom().len()
+                + if self.state.escrowed { 1nat } else { 0nat }
+        }
+
+        #[invariant]
+        pub fn raw_pin_rights(&self) -> bool {
+            self.raw_rights == self.state.raw && self.state.raw_pins(self.slot_catalog.0, self.record)
+        }
+
+        #[invariant]
+        pub fn unused_escrow(&self) -> bool {
+            &&& forall|at: nat| #[trigger] self.escrow_rights.dom().contains(at) ==> at <= self.state.region.first
+            &&& self.escrow_rights.dom().contains(self.state.region.first) ==> !self.state.escrowed
+        }
+
+        #[invariant]
         pub fn zero_ownership(&self) -> bool {
             &&& self.zero.is_some() == (self.state.count == 0)
             &&& self.zero.is_some() ==> self.zero.unwrap() == (self.state.region.first, self.state.start_view)
         }
 
         init! {
-            start(first: nat, view: ThreadView, debt_source: InstanceId) {
+            start(first: nat, view: ThreadView, debt_source: InstanceId, slot_catalog: (InstanceId, u32), record: InstanceId) {
                 init debt_source = debt_source;
-                init state = RefState { region: RefRegion { first, last: first }, count: 0, start_view: view, lease: None, publication: None, units: Multiset::empty(), taking_debt: None, attempts: Map::empty() };
+                init slot_catalog = slot_catalog;
+                init record = record;
+                init state = RefState { region: RefRegion { first, last: first }, count: 0, start_view: view, lease: None, publication: None, units: Multiset::empty(), taking_debt: None, attempts: Map::empty(),
+                    birth_count: 0, raw: Map::empty(), raw_units: Map::empty(), escrowed: false };
+                init escrow_rights = Map::empty();
+                init raw_rights = Map::empty();
                 init zero = Some((first, view));
                 init refs = Multiset::empty();
                 init stored_lease = None;
@@ -573,18 +644,21 @@ tokenized_state_machine! {
 
         transition! {
             publish(previous: (nat, ThreadView), at: nat, count: nat, message: ThreadView, lease: RecordLease) {
-                require(count != 0 && at > pre.state.region.first);
+                require(0 < count <= pre.slot_catalog.1 + 1 && at > pre.state.region.first);
+                require(pre.state.raw.dom().is_empty());
                 remove zero -= Some(previous);
-                let introduced = units(RefUnit { birth: at, view: message }, count);
+                let introduced = units(RefUnit { raw: None, birth: at, view: message }, count);
                 add refs += (introduced);
                 deposit stored_lease += Some(lease);
                 let made = lease.publication(message);
                 add publications (union)= [at => made];
                 add root_candidates += [at => made];
                 add debt_drafts += [at => made];
+                add escrow_rights += [at => ()];
                 update state = RefState {
                     region: RefRegion { first: at, last: at }, count, start_view: message,
                     lease: Some(lease), publication: Some(made), units: introduced, taking_debt: None, attempts: pre.state.attempts,
+                    birth_count: count, raw: Map::empty(), raw_units: Map::empty(), escrowed: false,
                 };
             }
         }
@@ -596,36 +670,98 @@ tokenized_state_machine! {
             }
         }
 
-        transition! {
-            take(region: RefRegion) {
-                require(pre.state.count != 0 && region.first == pre.state.region.first);
-                let unit = RefUnit { birth: region.first, view: pre.state.start_view };
-                add refs += { unit };
-                add publications (union)= [region.first => pre.state.publication.unwrap()];
-                update state = RefState { region, count: pre.state.count + 1, units: pre.state.units.insert(unit), ..pre.state };
+        property! {
+            bounded_count() {
+                assert(pre.state.count <= 2 * pre.slot_catalog.1 as nat + 2) by {
+                    let range = Set::<nat>::range(0, pre.slot_catalog.1 as nat);
+                    range_set_properties(0nat, pre.slot_catalog.1 as nat);
+                    lemma_len_subset(pre.state.raw.dom(), range);
+                };
+            }
+        }
+
+        property! {
+            observe_raw_pins() {
+                assert(pre.state.raw_pins(pre.slot_catalog.0, pre.record));
+            }
+        }
+
+        property! {
+            guard_raw(actor: nat) {
+                require(pre.state.raw.dom().contains(actor));
+                guard raw_rights >= [actor => pre.state.raw[actor]];
             }
         }
 
         transition! {
-            release_some(held: Multiset<RefUnit>, region: RefRegion) {
-                require(0 < held.len() < pre.state.count);
-                require(region.first == pre.state.region.first);
+            take(region: RefRegion, right: RawActorRight) {
+                let actor = right.key();
+                require(pre.state.count != 0 && region.first == pre.state.region.first);
+                require(right.instance_id() == pre.slot_catalog.0 && actor < pre.slot_catalog.1);
+                require(right.value() == Some((pre.record, region.first)));
+                require(!pre.state.raw.dom().contains(actor));
+                let unit = RefUnit { raw: Some(actor), birth: region.first, view: pre.state.start_view };
+                add refs += { unit };
+                add publications (union)= [region.first => pre.state.publication.unwrap()];
+                deposit raw_rights += [actor => right];
+                update state = RefState { region, count: pre.state.count + 1, units: pre.state.units.insert(unit),
+                    raw: pre.state.raw.insert(actor, right), raw_units: pre.state.raw_units.insert(actor, unit), ..pre.state };
+            }
+        }
+
+        transition! {
+            escrow(unit: RefUnit, actor: nat) {
+                require(pre.state.raw.dom().contains(actor) && unit.raw == Some(actor));
+                require(unit.birth == pre.state.region.first);
+                remove escrow_rights -= [unit.birth => ()];
+                withdraw raw_rights -= [actor => pre.state.raw[actor]];
+                remove refs -= { unit };
+                let released = RefUnit { raw: None, ..unit };
+                add refs += { released };
+                update state = RefState { raw: pre.state.raw.remove(actor), raw_units: pre.state.raw_units.remove(actor), escrowed: true,
+                    units: pre.state.units.remove(unit).insert(released), ..pre.state };
+            }
+        }
+
+        transition! {
+            release_some(held: Multiset<RefUnit>, region: RefRegion, actor: Option<nat>) {
+                require(0 < held.len() < pre.state.count && region.first == pre.state.region.first);
+                require(carries_raw(held, actor));
                 remove refs -= (held);
+                require(actor.is_some() ==> pre.state.raw.dom().contains(actor.unwrap()));
+                let removed = if actor.is_some() {
+                    Map::empty().insert(actor.unwrap(), pre.state.raw[actor.unwrap()])
+                } else {
+                    Map::empty()
+                };
+                withdraw raw_rights -= (removed);
                 update state = RefState {
-                    region, count: (pre.state.count - held.len()) as nat, units: pre.state.units.sub(held), ..pre.state
+                    region, count: (pre.state.count - held.len()) as nat, units: pre.state.units.sub(held),
+                    raw: if actor.is_some() { pre.state.raw.remove(actor.unwrap()) } else { pre.state.raw },
+                    raw_units: if actor.is_some() { pre.state.raw_units.remove(actor.unwrap()) } else { pre.state.raw_units },
+                    ..pre.state
                 };
             }
         }
 
         transition! {
-            release_last(held: Multiset<RefUnit>, region: RefRegion, message: ThreadView) {
+            release_last(held: Multiset<RefUnit>, region: RefRegion, message: ThreadView, actor: Option<nat>) {
                 require(0 < held.len() == pre.state.count && region.first > pre.state.region.first && pre.state.lease.is_some());
+                require(carries_raw(held, actor));
                 remove refs -= (held);
+                require(actor.is_some() ==> pre.state.raw.dom().contains(actor.unwrap()));
+                let removed = if actor.is_some() {
+                    Map::empty().insert(actor.unwrap(), pre.state.raw[actor.unwrap()])
+                } else {
+                    Map::empty()
+                };
+                withdraw raw_rights -= (removed);
                 add zero += Some((region.first, message));
                 withdraw stored_lease -= Some(pre.state.lease.unwrap());
                 update state = RefState {
                     region, count: 0, start_view: message, lease: None, publication: None,
                     units: Multiset::empty(), taking_debt: None, attempts: pre.state.attempts,
+                    birth_count: 0, raw: Map::empty(), raw_units: Map::empty(), escrowed: false,
                 };
             }
         }
@@ -682,12 +818,15 @@ tokenized_state_machine! {
                 require(replacement_debt.point.hist().value(replacement_debt.last) == NO_DEBT as u64);
                 require(replacement_debt.point.hist().thread_view(replacement_debt.last) == result.event.store_message_view);
                 remove refs -= { taken };
-                let replacement = RefUnit { birth: pre.state.region.first, view: seen };
+                let replacement = RefUnit { raw: taken.raw, birth: pre.state.region.first, view: seen };
                 add refs += { replacement };
                 deposit stored_lease += Some(lease);
                 add exchanges (union)= [checkout.call => result];
                 update state = RefState {
                     lease: Some(lease), taking_debt: None, units: pre.state.units.remove(taken).insert(replacement),
+                    raw_units: if taken.raw.is_some() {
+                        pre.state.raw_units.insert(taken.raw.unwrap(), replacement)
+                    } else { pre.state.raw_units },
                     ..pre.state
                 };
             }
@@ -716,7 +855,25 @@ tokenized_state_machine! {
         fn begin_debt_inductive(pre: Self, post: Self, attempt: debt_calls::issued) {}
 
         #[inductive(finish_debt)]
-        fn finish_debt_inductive(pre: Self, post: Self, lease: RecordLease, taken: RefUnit, seen: ThreadView, result: DebtResult) {}
+        fn finish_debt_inductive(pre: Self, post: Self, lease: RecordLease, taken: RefUnit, seen: ThreadView, result: DebtResult) {
+            let replacement = RefUnit { raw: taken.raw, birth: pre.state.region.first, view: seen };
+            assert(post.state.raw_units.dom() =~= pre.state.raw_units.dom());
+            if taken.raw.is_some() {
+                let actor = taken.raw.unwrap();
+                assert(pre.state.raw_units[actor] == taken);
+                assert(post.state.units.count(replacement) == 1);
+            }
+            assert forall|actor: nat| #[trigger] post.state.raw.dom().contains(actor) implies {
+                let unit = post.state.raw_units[actor];
+                unit.raw == Some(actor) && post.state.units.count(unit) == 1
+            } by {
+                if taken.raw != Some(actor) {
+                    let unit = pre.state.raw_units[actor];
+                    assert(unit.raw == Some(actor));
+                    assert(unit != taken && unit != replacement);
+                }
+            }
+        }
 
         property! {
             current_publication(at: nat, publication: RecordPublication) {
@@ -748,33 +905,64 @@ tokenized_state_machine! {
         }
 
         #[inductive(start)]
-        fn start_inductive(post: Self, first: nat, view: ThreadView, debt_source: InstanceId) {}
+        fn start_inductive(post: Self, first: nat, view: ThreadView, debt_source: InstanceId, slot_catalog: (InstanceId, u32), record: InstanceId) {}
 
         #[inductive(publish)]
         fn publish_inductive(
             pre: Self, post: Self, previous: (nat, ThreadView), at: nat, count: nat, message: ThreadView, lease: RecordLease,
         ) {
-            units_weight(RefUnit { birth: at, view: message }, count);
+            units_weight(RefUnit { raw: None, birth: at, view: message }, count);
             assert(pre.refs.len() == 0);
             assert(!pre.publications.dom().contains(at));
             assert(!pre.root_candidates.dom().contains(at));
             lemma_multiset_empty_len(pre.refs);
-            assert(post.refs =~= units(RefUnit { birth: at, view: message }, count));
+            assert(post.refs =~= units(RefUnit { raw: None, birth: at, view: message }, count));
+            assert(post.raw_rights =~= post.state.raw);
+            assert forall|unit: RefUnit| #[trigger] post.state.units.count(unit) > 0 implies unit.raw.is_none() by {}
         }
 
         #[inductive(sample)]
         fn sample_inductive(pre: Self, post: Self, region: RefRegion) {}
 
         #[inductive(take)]
-        fn take_inductive(pre: Self, post: Self, region: RefRegion) {}
+        fn take_inductive(pre: Self, post: Self, region: RefRegion, right: RawActorRight) {}
+
+        #[inductive(escrow)]
+        fn escrow_inductive(pre: Self, post: Self, unit: RefUnit, actor: nat) {}
 
         #[inductive(release_some)]
-        fn release_some_inductive(pre: Self, post: Self, held: Multiset<RefUnit>, region: RefRegion) {}
+        fn release_some_inductive(pre: Self, post: Self, held: Multiset<RefUnit>, region: RefRegion, actor: Option<nat>) {
+            assert(post.state.raw_units.dom() =~= post.state.raw.dom());
+            assert(post.raw_rights =~= post.state.raw);
+            assert forall|other: nat| #[trigger] post.state.raw.dom().contains(other) implies {
+                let unit = post.state.raw_units[other];
+                unit.raw == Some(other) && post.state.units.count(unit) == 1
+            } by {
+                let unit = pre.state.raw_units[other];
+                assert(actor != Some(other));
+                assert(unit.raw == Some(other));
+                assert(held.count(unit) == 0);
+            }
+            if actor.is_some() {
+                let id = actor.unwrap();
+                let raw = raw_unit(held, id);
+                assert(pre.state.raw_units[id] == raw);
+                assert(post.state.units.count(raw) == 0);
+            }
+        }
 
         #[inductive(release_last)]
-        fn release_last_inductive(pre: Self, post: Self, held: Multiset<RefUnit>, region: RefRegion, message: ThreadView) {
+        fn release_last_inductive(pre: Self, post: Self, held: Multiset<RefUnit>, region: RefRegion, message: ThreadView, actor: Option<nat>) {
             assert(post.refs.len() == 0);
             lemma_multiset_empty_len(post.refs);
+            assert(held.add(post.refs) =~= pre.refs);
+            assert(held =~= pre.refs);
+            assert forall|id: nat| #[trigger] pre.state.raw.dom().contains(id) implies actor == Some(id) by {
+                let unit = pre.state.raw_units[id];
+                assert(held.count(unit) > 0);
+                assert(unit == raw_unit(held, actor.unwrap()));
+            }
+            assert(post.raw_rights =~= Map::empty());
         }
     }
 }
@@ -809,6 +997,7 @@ impl ZeroReferenceCount {
 
 pub(in crate::pool::banked_lifo) type RootPublication = ref_model::root_candidates;
 pub(in crate::pool::banked_lifo) type DebtDraft = ref_model::debt_drafts;
+pub(in crate::pool::banked_lifo) type EscrowRight = ref_model::escrow_rights;
 
 pub(in crate::pool::banked_lifo) open spec fn root_publication(
     candidate: RootPublication, units: ReferenceUnits,
@@ -828,6 +1017,14 @@ pub tracked struct ReferenceUnits {
 }
 
 impl ReferenceUnits {
+    pub(in crate::pool::banked_lifo) open spec fn ordinary(self) -> bool {
+        carries_raw(self.token.multiset(), None)
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn raw_actor(self) -> Option<nat> {
+        self.token.multiset().choose().raw
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn acquired(self, cell: &ReferenceCount, view: ThreadView, count: u64) -> bool {
         &&& self.acquired_for(cell.key(), view, count)
         &&& cell.key().refs == (cell.loc(), cell.id())
@@ -926,6 +1123,7 @@ impl ReferenceUnits {
             part.acquired(cell, view, moved),
             final(self).birth == old(self).birth, part.birth == old(self).birth,
             final(self).publication == old(self).publication, part.publication == old(self).publication,
+            old(self).ordinary() ==> final(self).ordinary() && part.ordinary(),
     {
         self.split_for(cell.key(), view, total, moved)
     }
@@ -938,6 +1136,7 @@ impl ReferenceUnits {
             part.acquired_for(key, view, moved),
             final(self).birth == old(self).birth, part.birth == old(self).birth,
             final(self).publication == old(self).publication, part.publication == old(self).publication,
+            old(self).ordinary() ==> final(self).ordinary() && part.ordinary(),
     {
         let birth = self.birth;
         let old_units = self.token.multiset();
@@ -956,6 +1155,7 @@ impl ReferenceUnits {
             old(self).birth == other.birth, left + right <= u64::MAX,
         ensures final(self).acquired(cell, view, (left + right) as u64),
             final(self).birth == old(self).birth, final(self).publication == old(self).publication,
+            old(self).ordinary() && other.ordinary() ==> final(self).ordinary(),
     {
         self.join_for(other, cell.key(), view, left, right);
     }
@@ -967,6 +1167,7 @@ impl ReferenceUnits {
             old(self).birth == other.birth, left + right <= u64::MAX,
         ensures final(self).acquired_for(key, view, (left + right) as u64),
             final(self).birth == old(self).birth, final(self).publication == old(self).publication,
+            old(self).ordinary() && other.ordinary() ==> final(self).ordinary(),
     {
         let birth = self.birth;
         let earlier = self.token.multiset();
