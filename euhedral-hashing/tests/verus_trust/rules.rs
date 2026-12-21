@@ -524,7 +524,9 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
             ),
             (
                 "clear_shared",
-                "let cleared = consumer.clear(); (cleared, Ghost((consumer_id(*consumer), cleared)))",
+                "let (cleared, Ghost(claims)) = consumer.clear_single_observed();
+                (cleared, Ghost(SharedClear { queue: consumer_id(*consumer), attempts: claims.0,
+                    discarded: claims.1, released: claims.2, }))",
             ),
         ],
         "recycler/native.rs" => &[

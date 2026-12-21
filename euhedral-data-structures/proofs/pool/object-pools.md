@@ -47,6 +47,11 @@ per-occurrence transfer, reservation and publication, and the published
 prefix seen by clear still depends on the concurrent queue ownership
 model.
 
+SharedPool clear records the consumer claim it actually attempts. If the
+claim succeeds, the receipt names the consumer whose published items were
+discarded and whose claim was released. A busy consumer produces neither
+effect in that call.
+
 The vector capacity contracts preserve the reserved local storage. An
 object checkout and return need no steady allocation in that storage or
 the bounded return queue. A factory, a reset callback, or a destructor

@@ -16,7 +16,7 @@ use super::recycler::{PoolRecycler, ReturnOwner};
 use super::return_drop::Reset;
 
 #[cfg(verus_keep_ghost)]
-use super::queue_boundary::{consumer_id, producer_id, queue_capacity};
+use super::queue_boundary::{SharedClear, consumer_id, producer_id, queue_capacity};
 #[cfg(verus_keep_ghost)]
 use crate::collections::vec_support::allocated_capacity;
 #[cfg(verus_keep_ghost)]
@@ -550,8 +550,15 @@ impl<T> SharedPool<T> {
 
     /// Drops published items, or returns false without waiting if a consumer is active.
     #[verus_spec(cleared =>
-        with -> observed: Ghost<(Loc, bool)>
-        ensures observed@ == (self.queue_id(), cleared),
+        with -> observed: Ghost<SharedClear<T>>
+        ensures
+            observed@.queue == self.queue_id(),
+            observed@.attempts.len() == 1,
+            consumer_id(observed@.attempts[0].0) == self.queue_id(),
+            observed@.attempts[0].1 == cleared,
+            cleared ==> observed@.discarded == seq![observed@.attempts[0].0]
+                && observed@.released == seq![observed@.attempts[0].0],
+            !cleared ==> observed@.discarded.len() == 0 && observed@.released.len() == 0,
     )]
     pub fn clear(&self) -> bool {
         let (cleared, _observed) = clear_shared(&self.consumer);

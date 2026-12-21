@@ -18,6 +18,15 @@ pub uninterp spec fn producer_id<T>(producer: Producer<T, Multi>) -> Loc;
 pub uninterp spec fn consumer_id<T, C: Role>(consumer: Consumer<T, C>) -> Loc;
 pub uninterp spec fn queue_capacity(queue: Loc) -> usize;
 
+#[verifier::reject_recursive_types(T)]
+#[allow(dead_code, reason = "shared clear receipts are used only by proofs")]
+pub ghost struct SharedClear<T> {
+    pub queue: Loc,
+    pub attempts: Seq<(Consumer<T, Multi>, bool)>,
+    pub discarded: Seq<Consumer<T, Multi>>,
+    pub released: Seq<Consumer<T, Multi>>,
+}
+
 #[verifier::external_body]
 #[inline]
 pub(super) fn bounded_pair<T, C: Role>(capacity: usize)
@@ -70,14 +79,19 @@ pub(super) fn clear_single<T>(consumer: &mut Consumer<T, Single>) -> (observed: 
     Ghost(id)
 }
 
-#[verifier::external_body]
 #[inline]
 pub(super) fn clear_shared<T>(consumer: &Consumer<T, Multi>)
-    -> ((cleared, observed): (bool, Ghost<(Loc, bool)>))
-    ensures observed@ == (consumer_id(*consumer), cleared),
+    -> ((cleared, observed): (bool, Ghost<SharedClear<T>>))
+    ensures
+        observed@.queue == consumer_id(*consumer),
+        observed@.attempts == seq![(*consumer, cleared)],
+        cleared ==> observed@.discarded == seq![*consumer] && observed@.released == seq![*consumer],
+        !cleared ==> observed@.discarded.len() == 0 && observed@.released.len() == 0,
 {
-    let cleared = consumer.clear();
-    (cleared, Ghost((consumer_id(*consumer), cleared)))
+    let (cleared, Ghost(claims)) = consumer.clear_single_observed();
+    (cleared, Ghost(SharedClear {
+        queue: consumer_id(*consumer), attempts: claims.0, discarded: claims.1, released: claims.2,
+    }))
 }
 
 } // verus!
