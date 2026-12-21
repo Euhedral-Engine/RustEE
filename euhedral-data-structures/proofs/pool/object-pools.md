@@ -105,8 +105,9 @@ The [object pool tests](../../tests/object_pool.rs) cover live handle
 handoff, contention, exact refusal, partial reset, and nested unwinding.
 The [owner-drop regression](../../tests/unit/pool/recycler.rs) keeps one
 admitted producer live while dropping the pool and verifies a subsequent
-refusal for both pool kinds. The [release probes](../../probes/cases/pool) check external caller
-composition for close and intact refusal, shared clear claims, and factory
-checkout receipts. The [allocator test](../../tests/object_pool_alloc.rs)
+refusal for both pool kinds. The [composition proofs](../../src/pool/verus/composition.rs)
+check the release contracts for factory and buffered checkout, clear
+followed by checkout, close and intact refusal, and the boxed guard's
+return receipt. The [allocator test](../../tests/object_pool_alloc.rs)
 checks steady-state reuse. Miri retains the owner-drop regression and
 the existing native cases.

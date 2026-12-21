@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Runs each probe case alone through Verus and checks its outcome against its first line.
 
-The weak-memory suite checks hardware guarantees. The data-structures suite checks composition through public
-contracts. Each suite runs with `--no-cheating` on the probe crate
+There is one suite: euhedral-weak-memory's, which checks that the layer's hand-written rules grant no more than the
+hardware does. Proven code has no probes. It runs with `--no-cheating` on the probe crate
 alone, so a case that verifies used no assumption or external body of its own. The one exception is a case that
 defines a machine with `tokenized_state_machine!` and expects to verify: Verus refuses the external bodies and
 assumptions the macro emits under `--no-cheating`, so it runs without the flag and with `--log vir`, and the trusted
@@ -41,7 +41,6 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 # Each suite: its crate and the `cargo verus` arguments it runs with.
 SUITES = [
     (ROOT / "euhedral-weak-memory" / "probes", ["focus", "--locked", "--release", "--features", "verus", "--", "--no-cheating"]),
-    (ROOT / "euhedral-data-structures" / "probes", ["focus", "--locked", "--release", "--features", "verus", "--", "--no-cheating"]),
 ]
 
 

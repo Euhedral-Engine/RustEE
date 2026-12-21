@@ -1191,7 +1191,7 @@ class Gitea(unittest.TestCase):
         sys.path.insert(0, os.path.join(ROOT, "scripts", "verus"))
         import probes
 
-        expected_suites = {"euhedral-weak-memory/probes", "euhedral-data-structures/probes"}
+        expected_suites = {"euhedral-weak-memory/probes"}
         self.assertEqual(len(probes.SUITES), len(expected_suites))
         self.assertEqual({suite.relative_to(probes.ROOT).as_posix() for suite, _ in probes.SUITES}, expected_suites)
         for suite, args in probes.SUITES:

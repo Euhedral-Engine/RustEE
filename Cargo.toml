@@ -1,7 +1,7 @@
 [workspace]
 members = ["euhedral-hashing", "euhedral-weak-memory", "euhedral-data-structures", "euhedral-hardware-utils", "euhedral-core", "euhedral-graph", "euhedral-io", "euhedral-net", "euhedral-memory", "euhedral-gpu", "euhedral-media", "euhedral-benchmarks"]
 resolver = "3"
-exclude = ["euhedral-weak-memory/probes", "euhedral-data-structures/probes"]
+exclude = ["euhedral-weak-memory/probes"]
 
 [profile.release]
 lto = "fat"

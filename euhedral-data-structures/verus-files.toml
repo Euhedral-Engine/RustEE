@@ -41,6 +41,8 @@ proven = [
     "src/pool/recycler.rs",
     "src/pool/return_drop.rs",
     "src/pool/return_gate.rs",
+    "src/pool/verus/composition.rs",
+    "src/pool/verus/mod.rs",
     "src/queues/partition_traversal.rs",
     "src/queues/partitioned/accessors.rs",
     "src/queues/partitioned/drains.rs",

@@ -16,6 +16,7 @@ mod recycler;
 mod return_drop;
 mod return_gate;
 pub mod size_class_pool;
+mod verus;
 
 pub use capacity::{MAX_CAPACITY, PoolCapacityError};
 pub use free_index_stack::{FreeIndexStack, FreeIndexStackCapacityError};
