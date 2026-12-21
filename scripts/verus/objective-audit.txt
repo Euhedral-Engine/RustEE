@@ -31,6 +31,7 @@ euhedral-data-structures/src/sync/lifecycle/verus/specifications.rs ExRwLock obj
 euhedral-data-structures/src/sync/lifecycle/verus/specifications.rs ExRwLockReadGuard objective
 euhedral-data-structures/src/sync/lifecycle/verus/specifications.rs ExRwLockWriteGuard objective
 euhedral-data-structures/src/sync/claim_cell.rs RawPayload objective
+euhedral-data-structures/src/sync/claim_cell/verus/ownership.rs ClaimSample objective
 euhedral-data-structures/src/sync/claim_cell/verus/ownership.rs ReleaseData objective
 euhedral-data-structures/src/sync/claim_cell/verus/ownership.rs ReleaseOwner objective
 euhedral-data-structures/src/sync/claim_cell/verus/ownership.rs ReleaseRole objective
@@ -52,7 +53,11 @@ euhedral-data-structures/src/sync/owned/trusted.rs RawRead objective
 euhedral-data-structures/src/sync/owned/trusted.rs RawWrite objective
 euhedral-data-structures/src/sync/mailbox/boxes.rs BoxLease objective
 euhedral-data-structures/src/sync/mailbox/boxes.rs Disposal objective
-euhedral-data-structures/src/sync/mailbox/verus/handoff.rs HandoffCut objective
+euhedral-data-structures/src/sync/mailbox/head.rs Action objective
+euhedral-data-structures/src/sync/mailbox/head.rs Completed objective
+euhedral-data-structures/src/sync/mailbox/head.rs DropReady objective
+euhedral-data-structures/src/sync/mailbox/head.rs Ticket objective
+euhedral-data-structures/src/sync/mailbox/verus/history.rs Exchange objective
 euhedral-data-structures/src/sync/owned/verus/permission.rs OwnedPermission objective
 euhedral-data-structures/src/sync/take_all/verus/epochs.rs EpochPublication objective
 euhedral-data-structures/src/sync/take_all/verus/epochs.rs HeadVersion objective

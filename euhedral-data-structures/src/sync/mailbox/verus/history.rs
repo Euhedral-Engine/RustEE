@@ -13,6 +13,11 @@ use vstd::resource::Loc;
 
 verus! {
 
+pub ghost struct Exchange {
+    pub source: (nat, Option<Loc>),
+    pub written: (nat, Option<Loc>),
+}
+
 tokenized_state_machine!(MailboxHistory {
     fields {
         #[sharding(variable)]
@@ -23,6 +28,9 @@ tokenized_state_machine!(MailboxHistory {
 
         #[sharding(persistent_set)]
         pub observations: Set<(nat, Option<Loc>)>,
+
+        #[sharding(persistent_set)]
+        pub exchanges: Set<Exchange>,
     }
 
     init! {
@@ -30,6 +38,7 @@ tokenized_state_machine!(MailboxHistory {
             init tip = initial;
             init writes = Map::empty().insert(initial, None);
             init observations = Set::empty();
+            init exchanges = Set::empty();
         }
     }
 
@@ -39,6 +48,9 @@ tokenized_state_machine!(MailboxHistory {
             update tip = at;
             update writes = pre.writes.insert(at, installed);
             add observations (union)= set { (at, installed) };
+            add exchanges (union)= set { Exchange {
+                source: (pre.tip, pre.writes[pre.tip]), written: (at, installed),
+            } };
         }
     }
 
@@ -46,6 +58,15 @@ tokenized_state_machine!(MailboxHistory {
         observe(stamp: nat, occupant: Option<Loc>) {
             require pre.writes.dom().contains(stamp) && pre.writes[stamp] == occupant;
             add observations (union)= set { (stamp, occupant) };
+        }
+    }
+
+    transition! {
+        observe_exchange(step: Exchange) {
+            require step.written.0 == step.source.0 + 1;
+            require pre.writes.dom().contains(step.source.0) && pre.writes[step.source.0] == step.source.1;
+            require pre.writes.dom().contains(step.written.0) && pre.writes[step.written.0] == step.written.1;
+            add exchanges (union)= set { step };
         }
     }
 
@@ -91,6 +112,25 @@ tokenized_state_machine!(MailboxHistory {
     }
 
     #[invariant]
+    pub fn written_exchanges(&self) -> bool {
+        forall|at: nat| #[trigger] self.writes.dom().contains(at) && self.writes.dom().contains(at + 1)
+            ==> self.exchanges.contains(Exchange {
+                source: (at, self.writes[at]), written: (at + 1, self.writes[at + 1]),
+            })
+    }
+
+    #[invariant]
+    pub fn exchange_contents(&self) -> bool {
+        forall|step: Exchange| #[trigger] self.exchanges.contains(step) ==> {
+            &&& step.written.0 == step.source.0 + 1
+            &&& self.writes.dom().contains(step.source.0)
+            &&& self.writes.dom().contains(step.written.0)
+            &&& self.writes[step.source.0] == step.source.1
+            &&& self.writes[step.written.0] == step.written.1
+        }
+    }
+
+    #[invariant]
     pub fn observations_match(&self) -> bool {
         forall|entry: (nat, Option<Loc>)| #[trigger] self.observations.contains(entry)
             ==> self.writes.dom().contains(entry.0) && self.writes[entry.0] == entry.1
@@ -102,10 +142,13 @@ tokenized_state_machine!(MailboxHistory {
     #[inductive(exchange)]
     fn exchange_inductive(pre: Self, post: Self, at: nat, installed: Option<Loc>) {}
 
+    #[inductive(observe_exchange)]
+    fn observe_exchange_inductive(pre: Self, post: Self, step: Exchange) {}
+
     #[inductive(observe)]
     fn observe_inductive(pre: Self, post: Self, stamp: nat, occupant: Option<Loc>) {}
 });
 
-objective_tokens!(MailboxHistory { tip, writes, observations });
+objective_tokens!(MailboxHistory { tip, writes, observations, exchanges });
 
 } // verus!

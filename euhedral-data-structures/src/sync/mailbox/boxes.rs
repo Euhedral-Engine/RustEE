@@ -3,6 +3,8 @@
 
 use super::types::ValueAuth;
 #[cfg(verus_keep_ghost)]
+use super::types::ValueWitness;
+#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ThreadView;
 use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::prelude::*;
@@ -53,15 +55,23 @@ pub(super) fn into_box<T>(
     unsafe { Box::from_raw(pointer) }
 }
 
-#[verifier::external_body]
-#[verifier::accept_recursive_types(T)]
+#[verifier::reject_recursive_types(T)]
 pub(super) tracked struct Disposal<T> {
-    _value: core::marker::PhantomData<fn() -> T>,
+    #[allow(dead_code, reason = "typed disposal agreement is only used in proofs")]
+    authority: ValueAuth<T>,
 }
 
 impl<T> Disposal<T> {
-    pub uninterp spec fn id(&self) -> Loc;
-    pub uninterp spec fn value(&self) -> T;
+    pub closed spec fn id(&self) -> Loc { self.authority.id() }
+
+    pub closed spec fn value(&self) -> T { self.authority@@ }
+
+    pub(super) proof fn agrees(tracked &self, tracked witness: &ValueWitness<T>)
+        requires self.id() == witness.id(),
+        ensures self.value() == witness@@,
+    {
+        self.authority.agree(witness);
+    }
 }
 
 #[inline(always)]
@@ -81,7 +91,7 @@ pub(super) fn dispose<T>(
     opens_invariants none
 {
     drop(into_box(pointer, Tracked(live), Tracked(seen)));
-    Tracked::assume_new()
+    Tracked(Disposal { authority })
 }
 
 } // verus!

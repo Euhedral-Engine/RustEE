@@ -21,9 +21,14 @@ mod state;
 
 mod types {
     #[cfg(verus_keep_ghost)]
-    pub(super) use super::handoff::HandoffCut as TerminalCut;
+    pub(super) type ClaimSnapshot = crate::sync::claim_cell::ownership::ClaimOwnership::samples;
     #[cfg(not(verus_keep_ghost))]
-    pub(super) type TerminalCut = ();
+    pub(super) type ClaimSnapshot = ();
+
+    #[cfg(verus_keep_ghost)]
+    pub(super) type ExchangeStep = super::history::MailboxHistory::exchanges;
+    #[cfg(not(verus_keep_ghost))]
+    pub(super) type ExchangeStep = ();
 
     #[cfg(verus_keep_ghost)]
     pub(super) type History = super::history::MailboxHistory::Instance;
@@ -76,13 +81,23 @@ impl<T> Mailbox<T> {
 
     /// Publishes `value`, dropping any undrained value it supersedes, with `AcqRel` ordering.
     pub fn replace(&self, value: T) {
-        checked::replace::<T, false>(&self.head, value, &mut LocalOrder::begin());
+        checked::replace::<T, false>(
+            &self.head,
+            value,
+            &mut LocalOrder::begin(),
+            self.head.begin(),
+        );
     }
 
     /// Publishes `value`, dropping any undrained value it supersedes, with `SeqCst` ordering for
     /// Dekker pairing with a [`ClaimCell`](super::ClaimCell) release.
     pub fn replace_seq_cst(&self, value: T) {
-        checked::replace::<T, true>(&self.head, value, &mut LocalOrder::begin());
+        checked::replace::<T, true>(
+            &self.head,
+            value,
+            &mut LocalOrder::begin(),
+            self.head.begin(),
+        );
     }
 
     /// Takes the pending value if present. Allocates nothing and avoids an atomic read-modify-write
@@ -92,6 +107,7 @@ impl<T> Mailbox<T> {
             &self.head,
             verus_exec_expr! { Tracked(None) },
             verus_exec_expr! { Ghost(None) },
+            self.head.begin(),
         )
         .0
     }
@@ -123,7 +139,8 @@ impl<T> fmt::Debug for Mailbox<T> {
 
 impl<T> Drop for Mailbox<T> {
     fn drop(&mut self) {
-        checked::destroy(&mut self.head);
+        let ready = self.head.prepare_drop();
+        checked::destroy(&mut self.head, ready);
     }
 }
 
