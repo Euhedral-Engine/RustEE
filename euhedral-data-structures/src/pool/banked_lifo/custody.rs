@@ -12,7 +12,7 @@ use super::record::Record;
 #[cfg(verus_keep_ghost)]
 use super::trusted::chain::{OwnedChain, initial_directory, initial_order, top};
 #[cfg(verus_keep_ghost)]
-use super::trusted::{LinkDirectory, LinkOwner};
+use super::trusted::{LinkDirectory, LinkOwner, owns_write};
 use super::word::END;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
@@ -44,20 +44,6 @@ use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
 verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};
-
-fn array_fits<T>(count: usize) -> (fits: bool)
-    ensures fits == (count as nat * size_of::<T>() as nat <= isize::MAX as nat),
-    opens_invariants none
-    no_unwind
-{
-    let count = count as u128;
-    let width = size_of::<T>() as u128;
-    proof {
-        assert(count * width <= (u64::MAX as int) * (u64::MAX as int)) by (nonlinear_arith)
-            requires count <= u64::MAX, width <= u64::MAX,;
-    }
-    count * width <= isize::MAX as u128
-}
 
 pub(in crate::pool) struct BankedLifo {
     pub(super) encoding: Encoding,
@@ -98,6 +84,30 @@ impl LifoHead {
 }
 
 impl BankedLifo {
+    pub(in crate::pool) fn array_fits<T>(count: usize) -> (fits: bool)
+        ensures fits == (count as nat * size_of::<T>() as nat <= isize::MAX as nat),
+        opens_invariants none
+        no_unwind
+    {
+        let count = count as u128;
+        let width = size_of::<T>() as u128;
+        proof {
+            assert(count * width <= (u64::MAX as int) * (u64::MAX as int)) by (nonlinear_arith)
+                requires count <= u64::MAX, width <= u64::MAX,;
+        }
+        count * width <= isize::MAX as u128
+    }
+
+    pub(in crate::pool) closed spec fn capacity(&self) -> u32 { self.encoding.capacity() }
+
+    pub(in crate::pool) open spec fn initial_loose_links(
+        &self, owners: Map<nat, LinkOwner>, view: ThreadView, full: bool,
+    ) -> bool {
+        &&& forall|index: nat| #[trigger] owners.dom().contains(index) <==> !full && index < self.capacity()
+        &&& forall|index: nat| #[trigger] owners.dom().contains(index)
+            ==> owns_write(self.link_directory(), index, owners[index], view)
+    }
+
     pub(in crate::pool) closed spec fn link_directory(&self) -> LinkDirectory {
         initial_directory(self.links@, Set::<nat>::range(0, self.links@.len()))
     }
@@ -110,7 +120,7 @@ impl BankedLifo {
         &&& initial_links(self.links@, owners, view, self.encoding.capacity(), full, link_ns)
     }
 
-    proof fn confirm_head_input(
+    pub(super) proof fn confirm_head_input(
         &self, owners: Map<nat, LinkOwner>, view: ThreadView, link_ns: int, full: bool,
     )
         requires
@@ -171,9 +181,7 @@ impl BankedLifo {
 } // verus!
 
 #[cfg(verus_keep_ghost)]
-mod startup;
-#[cfg(verus_keep_ghost)]
-use startup::BankedInitial;
+use super::trusted::startup::BankedInitial;
 
 #[verus_verify]
 impl BankedLifo {
@@ -198,11 +206,11 @@ impl BankedLifo {
         }
         let records = size * 2;
         let epochs = size * 3;
-        if !array_fits::<NextLink>(size)
-            || !array_fits::<Record>(records)
-            || !array_fits::<Epoch>(epochs)
-            || !array_fits::<FreeWord>(words_for(records))
-            || !array_fits::<FreeWord>(words_for(epochs))
+        if !Self::array_fits::<NextLink>(size)
+            || !Self::array_fits::<Record>(records)
+            || !Self::array_fits::<Epoch>(epochs)
+            || !Self::array_fits::<FreeWord>(words_for(records))
+            || !Self::array_fits::<FreeWord>(words_for(epochs))
         {
             return Err(StorageError);
         }
@@ -214,7 +222,7 @@ impl BankedLifo {
             Ghost(link_ns): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
             -> built: Tracked<(ViewSeen, Option<BankedInitial>)>
         requires
-            capacity < u32::MAX, 2 * (capacity as int) + 1 < usize::MAX,
+            capacity < u32::MAX,
             record_ns.0 != record_ns.1, record_ns.0 != record_ns.2, record_ns.1 != record_ns.2,
             epoch_ns.0 != epoch_ns.1,
         ensures
@@ -223,6 +231,8 @@ impl BankedLifo {
                 let initial = built@.1.unwrap();
                 &&& result.unwrap().prepared(initial, built@.0@, record_ns, epoch_ns, link_ns, capacity, full)
                 &&& result.unwrap().head_input(initial.owners(), built@.0@, link_ns, full)
+                &&& result.unwrap().capacity() == capacity
+                &&& Self::storage_fits(capacity)
             },
     )]
     pub(in crate::pool) fn new(capacity: u32, full: bool) -> Result<Self, StorageError> {
@@ -261,6 +271,7 @@ impl BankedLifo {
                 let initial = built@.1.unwrap();
                 &&& result.unwrap().prepared(initial, built@.0@, record_ns, epoch_ns, link_ns, capacity, full)
                 &&& result.unwrap().head_input(initial.owners(), built@.0@, link_ns, full)
+                &&& result.unwrap().capacity() == capacity
             },
     )]
     fn allocate(
@@ -343,6 +354,7 @@ impl BankedLifo {
         ensures
             built@.1@.contains(initial@),
             head.links() == self.link_directory(),
+            self.initial_loose_links(built@.0, built@.1@, full),
             if full {
                 built@.0.dom().is_empty()
             } else {
@@ -383,6 +395,12 @@ impl BankedLifo {
         proof_decl! {
             if !full {
                 keep_initialized_links_in_view(self.links@, remaining, initial@, epoch_ready.1@, capacity, false, link_ns);
+                assert forall|index: nat| #[trigger] remaining.dom().contains(index) implies
+                    owns_write(self.link_directory(), index, remaining[index], epoch_ready.1@) by {
+                    let link = self.links@[index as int];
+                    assert(link.current_write_seen(remaining[index], epoch_ready.1@));
+                    assert(self.link_directory()[index] == (link.loc(), link.history_id()));
+                }
             }
             let tracked built = (remaining, epoch_ready.1);
         }

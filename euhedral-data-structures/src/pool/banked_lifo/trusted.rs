@@ -229,5 +229,11 @@ pub(super) type EpochReset = ();
 pub(super) type EpochWriter = ();
 
 #[cfg(verus_keep_ghost)]
+#[path = "verus/startup.rs"]
+pub(super) mod startup;
+#[cfg(verus_keep_ghost)]
+pub(in crate::pool) use startup::BankedReady;
+
+#[cfg(verus_keep_ghost)]
 #[path = "verus/metadata.rs"]
 pub(super) mod metadata;

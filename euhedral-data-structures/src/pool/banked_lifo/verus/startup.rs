@@ -3,20 +3,27 @@
 
 use vstd::prelude::*;
 
+use super::super::BankedLifo;
 use super::super::link::initial_links;
 use super::super::trusted::epoch_charges::epoch_charges;
 use super::super::trusted::{IdStart, LinkOwner};
 use super::super::{epoch, record};
-use super::BankedLifo;
 use euhedral_weak_memory::thread_view::ThreadView;
 
 verus! {
 
 pub(in crate::pool) tracked struct BankedInitial {
-    pub(super) tracked owners: Map<nat, LinkOwner>,
+    pub(in crate::pool::banked_lifo) tracked owners: Map<nat, LinkOwner>,
     pub(in crate::pool::banked_lifo) tracked charges: epoch_charges::slots_set,
     pub(in crate::pool::banked_lifo) tracked record_start: IdStart::unstarted,
     pub(in crate::pool::banked_lifo) tracked epoch_start: IdStart::unstarted,
+}
+
+pub(in crate::pool) tracked struct BankedReady {
+    pub(in crate::pool::banked_lifo) tracked records: IdStart::ready,
+    pub(in crate::pool::banked_lifo) tracked epochs: IdStart::ready,
+    pub(in crate::pool::banked_lifo) tracked charges: epoch_charges::slots_set,
+    ghost epoch_ns: (int, int),
 }
 
 impl BankedInitial {
@@ -24,6 +31,30 @@ impl BankedInitial {
 }
 
 impl BankedLifo {
+    pub(in crate::pool) closed spec fn storage_ready(&self, ready: BankedReady) -> bool {
+        &&& self.free_records.started(ready.records)
+        &&& self.free_epochs.started(ready.epochs)
+        &&& ready.charges.set() == Set::<int>::range(0, self.epochs@.len() as int)
+        &&& epoch::directory(self.epochs@, self.free_epochs.keys(), ready.epoch_ns.0, ready.epoch_ns.1,
+            ready.charges.instance_id(), self.epochs@.len() as int)
+    }
+
+    pub(in crate::pool) proof fn split_initial(
+        tracked &self, tracked initial: BankedInitial, view: ThreadView,
+        record_ns: (int, int, int, int), epoch_ns: (int, int, int), link_ns: int,
+        capacity: u32, full: bool,
+    ) -> (tracked result: (Map<nat, LinkOwner>, BankedReady))
+        requires self.prepared(initial, view, record_ns, epoch_ns, link_ns, capacity, full),
+        ensures
+            result.0 == initial.owners(), self.head_input(result.0, view, link_ns, full),
+            self.storage_ready(result.1),
+    {
+        self.confirm_head_input(initial.owners(), view, link_ns, full);
+        let tracked records = self.free_records.start(initial.record_start);
+        let tracked epochs = self.free_epochs.start(initial.epoch_start);
+        (initial.owners, BankedReady { records, epochs, charges: initial.charges, epoch_ns: (epoch_ns.0, epoch_ns.1) })
+    }
+
     pub(in crate::pool) closed spec fn prepared(
         &self, initial: BankedInitial, view: ThreadView,
         record_ns: (int, int, int, int), epoch_ns: (int, int, int), link_ns: int,
@@ -32,7 +63,7 @@ impl BankedLifo {
         self.has_initialized_storage(initial, view, record_ns, epoch_ns, link_ns, capacity, full)
     }
 
-    pub(super) proof fn confirm_prepared(
+    pub(in crate::pool::banked_lifo) proof fn confirm_prepared(
         &self, initial: BankedInitial, view: ThreadView,
         record_ns: (int, int, int, int), epoch_ns: (int, int, int), link_ns: int,
         capacity: u32, full: bool,
@@ -45,7 +76,7 @@ impl BankedLifo {
         self.confirm_head_input(initial.owners(), view, link_ns, full);
     }
 
-    pub(super) open spec fn has_initialized_storage(
+    pub(in crate::pool::banked_lifo) open spec fn has_initialized_storage(
         &self, initial: BankedInitial, view: ThreadView,
         record_ns: (int, int, int, int), epoch_ns: (int, int, int), link_ns: int,
         capacity: u32, full: bool,
