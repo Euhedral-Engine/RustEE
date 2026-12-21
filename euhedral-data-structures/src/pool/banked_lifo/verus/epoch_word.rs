@@ -1152,6 +1152,7 @@ impl EpochSegments {
         ensures
             result.valid(cursor, after, reset), result.binding == self.binding,
             result.links.installed().is_some(), result.links.installed().unwrap().slot == next,
+            result.links.installed().unwrap().timestamp == event.load_timestamp + 1,
     {
         self.facts(cursor, before, reset);
         let old = self;

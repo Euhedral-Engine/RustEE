@@ -290,8 +290,12 @@ impl FieldsPred {
             Self::inv(key, *final(fields)),
             invalid.is_some() ==> word != INIT,
             output.0.is_some() == (word != INIT),
-            output.0.is_some() ==> output.0.unwrap().value().1 == word
-                && output.0.unwrap().instance_id() == observed.binding.instance_id(),
+            output.0.is_some() ==> {
+                let notice = output.0.unwrap();
+                &&& notice.value().1 == word
+                &&& notice.value().0 <= event.load_timestamp
+                &&& notice.instance_id() == observed.binding.instance_id()
+            },
             output.1.is_some() == (word != INIT && drain.is_some()),
             output.1.is_some() ==> {
                 let chain = output.1.unwrap();
@@ -350,6 +354,7 @@ impl FieldsPred {
             Self::inv(key, *final(fields)),
             final(fields).1.0@ == old(fields).1.0@,
             Self::suffix_known(*final(fields), *observed, next),
+            Self::active(*final(fields)).unwrap().links.installed().unwrap().timestamp == event.load_timestamp + 1,
     {
         let reset = fields.1.0@;
         let (cursor, after) = fields.0;
@@ -387,7 +392,9 @@ impl FieldsPred {
             fields.0.1.hist().contains_timestamp(at),
             fields.0.1.hist().value(at) == actual, actual != INIT,
             fields.1.0@.pending == Some(observed.binding.instance_id()),
-        ensures Self::suffix_known(*fields, *observed, actual),
+        ensures
+            Self::suffix_known(*fields, *observed, actual),
+            Self::active(*fields).unwrap().links.installed().unwrap().timestamp <= at,
     {
         let tracked (events, (ledger, _)) = &fields.1.1;
         let tracked state = events.borrow_state(ledger.value().active.unwrap(), ledger);
@@ -415,6 +422,7 @@ impl FieldsPred {
         ensures
             Self::inv(key, *final(fields)),
             output.0.value().1 == slot,
+            output.0.value().0 == Self::active(*old(fields)).unwrap().links.installed().unwrap().timestamp,
             output.0.instance_id() == observed.binding.instance_id(),
             output.1.is_some() == drain.is_some(),
             output.1.is_some() ==> {
@@ -631,6 +639,7 @@ impl Epoch {
                 &&& pending.instance() == epoch.access_pending_id(EpochAccess::Permanent).unwrap()
                 &&& pending.domain() == domain && epoch.access_domain(EpochAccess::Permanent) == Some(domain)
                 &&& pending.pending() == 0 && pending.cut().is_none() && pending.suffix().is_none()
+                &&& pending.binding().is_none() && pending.sealed().is_none() && pending.installed().is_none()
             } else {
                 let vacancy = created@.0.unwrap();
                 epoch.vacant(vacancy.zero, vacancy.writer, created@.1@)
@@ -828,6 +837,7 @@ impl Epoch {
             published@.0.origin.value().reset.pending == Some(published@.1.instance()),
             published@.0.origin.value().reset.domain == Some(domain),
             published@.1.pending() == 0 && published@.1.cut().is_none() && published@.1.suffix().is_none(),
+            published@.1.binding().is_none(), published@.1.sealed().is_none(), published@.1.installed().is_none(),
         opens_invariants [self.namespace(), self.ref_count().namespace()]
         no_unwind
     )]
@@ -1100,7 +1110,8 @@ impl Epoch {
             Tracked(pop): Tracked<PendingPop>, Tracked(observed): Tracked<&CursorObservation>,
             Tracked(successor): Tracked<SeenLink>, Ghost(read_view): Ghost<ThreadView>,
             Tracked(installed): Tracked<Option<&PendingSuffix>>
-            -> effect: Tracked<(Option<PendingPop>, Option<LinkOwner>, Option<CursorObservation>)>
+            -> effect: Tracked<(Option<PendingPop>, Option<LinkOwner>, Option<CursorObservation>,
+                Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>)>
         requires
             self.wf(), self.can_access(*access, old(vs)@), self.cursor_published(*access, old(vs)@),
             observed.ready(self, *access, read_view), observed.word == expected, old(vs)@.contains(read_view),
@@ -1118,20 +1129,30 @@ impl Epoch {
             (next >> 32) as u32 == (expected >> 32) as u32,
         ensures
             final(vs)@.contains(old(vs)@), self.cursor_published(*access, final(vs)@),
-            match result {
-                Ok(value) => {
-                    &&& value == expected
-                    &&& effect@.0.is_none() && effect@.1.is_some() && effect@.2.is_none()
-                    &&& owns_write(observed.binding.value().directory, expected as u32 as nat,
-                        effect@.1.unwrap(), final(vs)@)
-                },
-                Err(actual) => {
-                    &&& actual != expected
-                    &&& effect@.0 == Some(pop) && effect@.1.is_none() && effect@.2.is_some()
-                    &&& effect@.2.unwrap().ready(self, *access, final(vs)@)
-                    &&& effect@.2.unwrap().word == actual
-                    &&& effect@.2.unwrap().binding.value() == observed.binding.value()
-                },
+            {
+                let (before, after, event) = effect@.3@;
+                &&& before.loc() == self.cursor_loc() && after.loc() == self.cursor_loc()
+                &&& event.success_order == Ordering::AcqRel && event.failure_order == Some(Ordering::Acquire)
+                &&& event.weak == Some(false)
+                &&& match result {
+                    Ok(value) => {
+                        &&& value == expected
+                        &&& before.hist().is_max_timestamp(event.load_timestamp)
+                        &&& after.hist().is_max_timestamp(event.load_timestamp + 1)
+                        &&& update_success(before, after, old(vs)@, final(vs)@, expected, next, Ordering::AcqRel, event)
+                        &&& effect@.0.is_none() && effect@.1.is_some() && effect@.2.is_none()
+                        &&& owns_write(observed.binding.value().directory, expected as u32 as nat,
+                            effect@.1.unwrap(), final(vs)@)
+                    },
+                    Err(actual) => {
+                        &&& actual != expected && before == after
+                        &&& update_fail(before, after, old(vs)@, final(vs)@, actual, Ordering::Acquire, event)
+                        &&& effect@.0 == Some(pop) && effect@.1.is_none() && effect@.2.is_some()
+                        &&& effect@.2.unwrap().ready(self, *access, final(vs)@)
+                        &&& effect@.2.unwrap().word == actual
+                        &&& effect@.2.unwrap().binding.value() == observed.binding.value()
+                    },
+                }
             },
         opens_invariants [self.namespace(), self.ref_count().namespace()]
         no_unwind
@@ -1174,8 +1195,8 @@ impl Epoch {
                                 before, words.0, words.1, event, next,
                             );
                             events.put(state, &mut ledger, state);
-                        fields = (words, (authority, (events, (ledger, present))));
-                            effect = (None, Some(owned), None);
+                            fields = (words, (authority, (events, (ledger, present))));
+                            effect = (None, Some(owned), None, Ghost((before, words.0, event)));
                         } else {
                             let tracked state = events.borrow_state(ledger.value().active.unwrap(), &ledger);
                             state.pending.observe_pop(&pop);
@@ -1184,7 +1205,7 @@ impl Epoch {
                             let tracked read = FieldsPred::observe_cursor(
                                 field_inv.constant(), &fields, self, access, event.load_timestamp, vs@,
                             );
-                            effect = (Some(pop), None, Some(read));
+                            effect = (Some(pop), None, Some(read), Ghost((before, words.0, event)));
                         }
                     }
                 });
@@ -1201,7 +1222,8 @@ impl Epoch {
             Tracked(observed): Tracked<&CursorObservation>, Tracked(drain): Tracked<Option<DrainEntitlement>>,
             Tracked(invalid): Tracked<Option<SuffixWalk>>, Ghost(links): Ghost<Seq<NextLink>>,
             Ghost(read_view): Ghost<ThreadView>
-            -> output: Tracked<(Option<PendingSuffix>, Option<OwnedChain>, Option<DrainEntitlement>)>
+            -> output: Tracked<(Option<PendingSuffix>, Option<OwnedChain>, Option<DrainEntitlement>,
+                Ghost<(AtomicPointsTo<u32>, AtomicPointsTo<u32>, UpdateData)>)>
         requires
             self.wf(), self.can_access(*access, old(vs)@),
             observed.ready(self, *access, read_view), old(vs)@.contains(read_view),
@@ -1221,10 +1243,22 @@ impl Epoch {
             },
         ensures
             final(vs)@.contains(old(vs)@),
+            {
+                let (before, after, event) = output@.3@;
+                &&& before.loc() == self.suffix_loc() && after.loc() == self.suffix_loc()
+                &&& event.success_order == order && event.failure_order.is_none() && event.weak.is_none()
+                &&& before.hist().is_max_timestamp(event.load_timestamp)
+                &&& after.hist().is_max_timestamp(event.load_timestamp + 1)
+                &&& update_success(before, after, old(vs)@, final(vs)@, result, result | 0, order, event)
+            },
             invalid.is_some() ==> result != INIT,
             output@.0.is_some() == (result != INIT),
-            output@.0.is_some() ==> output@.0.unwrap().value().1 == result
-                && output@.0.unwrap().instance_id() == observed.binding.instance_id(),
+            output@.0.is_some() ==> {
+                let notice = output@.0.unwrap();
+                &&& notice.value().1 == result
+                &&& notice.value().0 <= output@.3@.2.load_timestamp
+                &&& notice.instance_id() == observed.binding.instance_id()
+            },
             output@.1.is_some() == (result != INIT && drain.is_some()),
             output@.1.is_some() ==> {
                 let chain = output@.1.unwrap();
@@ -1262,10 +1296,12 @@ impl Epoch {
                         assert(prior.hist().contains_timestamp(event.load_timestamp));
                         assert(word | 0 == word) by (bit_vector);
                         advance_epoch_word(prior, fields.0.1, region, word, event);
-                        output = FieldsPred::sample_suffix_effect(
+                        let after = fields.0.1;
+                        let tracked (witness, chain, entitlement) = FieldsPred::sample_suffix_effect(
                             field_inv.constant(), &mut fields, prior, word, event, observed, drain, invalid,
                             links, read_view, vs@,
                         );
+                        output = (witness, chain, entitlement, Ghost((prior, after, event)));
                     }
                 });
             });
@@ -1280,7 +1316,7 @@ impl Epoch {
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(access): Tracked<&EpochAccess>,
             Tracked(observed): Tracked<&CursorObservation>, Tracked(drain): Tracked<Option<DrainEntitlement>>,
             Tracked(walk): Tracked<SuffixWalk>, Ghost(links): Ghost<Seq<NextLink>>, Ghost(read_view): Ghost<ThreadView>
-            -> output: Tracked<(PendingSuffix, Option<OwnedChain>)>
+            -> output: Tracked<(PendingSuffix, Option<OwnedChain>, Ghost<(AtomicPointsTo<u32>, AtomicPointsTo<u32>, UpdateData)>)>
         requires
             self.wf(), self.can_access(*access, old(vs)@),
             observed.ready(self, *access, read_view), old(vs)@.contains(read_view),
@@ -1296,7 +1332,27 @@ impl Epoch {
             walk.valid(links, observed.word as u32, observed.binding.value().cut, read_view),
         ensures
             final(vs)@.contains(old(vs)@),
-            output@.0.value().1 == if result.is_ok() { next } else { result.unwrap_err() },
+            {
+                let (before, after, event) = output@.2@;
+                let (installed_at, slot) = output@.0.value();
+                &&& before.loc() == self.suffix_loc() && after.loc() == self.suffix_loc()
+                &&& event.success_order == Ordering::AcqRel && event.failure_order == Some(Ordering::Acquire)
+                &&& event.weak == Some(false)
+                &&& match result {
+                    Ok(value) => {
+                        &&& value == expected
+                        &&& before.hist().is_max_timestamp(event.load_timestamp)
+                        &&& after.hist().is_max_timestamp(event.load_timestamp + 1)
+                        &&& update_success(before, after, old(vs)@, final(vs)@, expected, next, Ordering::AcqRel, event)
+                        &&& installed_at == event.load_timestamp + 1 && slot == next
+                    },
+                    Err(actual) => {
+                        &&& actual != expected && before == after
+                        &&& update_fail(before, after, old(vs)@, final(vs)@, actual, Ordering::Acquire, event)
+                        &&& installed_at <= event.load_timestamp && slot == actual
+                    },
+                }
+            },
             output@.0.instance_id() == observed.binding.instance_id(),
             output@.1.is_some() == drain.is_some(),
             output@.1.is_some() ==> {
@@ -1328,6 +1384,7 @@ impl Epoch {
                     );
                     value = result;
                     proof {
+                        let after = fields.0.1;
                         let reset = writer@;
                         let first = reset.suffix;
                         let region = EpochRegion { first: first.last, last: epoch_last(before) };
@@ -1347,7 +1404,10 @@ impl Epoch {
                             );
                             actual
                         };
-                        output = FieldsPred::checkout_suffix(field_inv.constant(), &mut fields, observed, drain, known, vs@);
+                        let tracked (witness, chain) = FieldsPred::checkout_suffix(
+                            field_inv.constant(), &mut fields, observed, drain, known, vs@,
+                        );
+                        output = (witness, chain, Ghost((before, after, event)));
                     }
                 });
             });
