@@ -4,7 +4,9 @@
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::verus::queue_utils::{max_size_power, ring_slot, rounding_exponent, rounding_value};
+use super::verus::queue_utils::{
+    max_size_power, ring_slot, rounding_exponent, rounding_value, signed_slot,
+};
 #[cfg(verus_keep_ghost)]
 pub use super::verus::queue_utils::{rounded_power_of_two, rounded_slots};
 #[cfg(verus_keep_ghost)]
@@ -179,15 +181,19 @@ impl RingLayout {
     }
 
     #[inline]
-    pub(crate) fn index(&self, position: u64) -> (index: usize)
+    pub(crate) fn index(&self, position: i64) -> (index: usize)
         ensures
             index < self.slots(),
-            index as nat == (position as nat / 2) % self.slots() as nat,
+            index as int == (position as int / 2) % self.slots() as int,
     {
+        let bits = position as u64;
+        proof { use_type_invariant(self); }
+        let index = ring_index(bits, self.mask);
         proof {
-            use_type_invariant(self);
+            let shift = choose|shift: nat| shift <= 30 && self.len == #[trigger] pow2(shift);
+            signed_slot(position, bits, shift);
         }
-        ring_index(position, self.mask)
+        index
     }
 }
 

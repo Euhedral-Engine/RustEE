@@ -199,7 +199,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// The ring slot a counter position maps to.
     #[inline]
     fn index(&self, position: i64) -> usize {
-        self.config.ring.index(position as u64)
+        self.config.ring.index(position)
     }
 
     /// Returns a reference to the slot at `position` in `chunk` without bounds checking.

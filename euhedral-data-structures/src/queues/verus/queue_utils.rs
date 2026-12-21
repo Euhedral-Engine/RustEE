@@ -1,7 +1,10 @@
 // verus: proven
 use super::super::queue_utils::MAX_SIZE;
+use vstd::arithmetic::div_mod::lemma_fundamental_div_mod;
+use vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse_mod;
 use vstd::arithmetic::div_mod::lemma_small_div_converse;
 use vstd::arithmetic::power::pow;
+use vstd::arithmetic::power2::lemma_pow2_adds;
 use vstd::arithmetic::power2::lemma_pow2_pos;
 use vstd::arithmetic::power2::lemma_pow2_strictly_increases;
 use vstd::arithmetic::power2::pow2;
@@ -140,6 +143,44 @@ pub(in crate::queues) proof fn ring_slot(position: u64, mask: u64, shift: nat)
     assert(((position & mask) >> 1) == (position >> 1) % divisor);
     assert((position >> 1) as nat == (position as nat) / 2);
     assert(((position >> 1) % divisor) as nat == ((position >> 1) as nat) % pow2(shift));
+}
+
+/// The signed ticket and its unsigned bit pattern address the same ring slot.
+pub(in crate::queues) proof fn signed_slot(position: i64, bits: u64, shift: nat)
+    requires shift <= 30, bits == position as u64,
+    ensures (bits as int / 2) % pow2(shift) as int == (position as int / 2) % pow2(shift) as int,
+{
+    if position >= 0 {
+        assert(bits as int == position as int);
+    } else {
+        let normalized = (position as i128 + 0x1_0000_0000_0000_0000i128) as i128;
+        assert(bits == normalized as u64) by (bit_vector)
+            requires position < 0, bits == position as u64,
+                normalized == position as i128 + 0x1_0000_0000_0000_0000i128;
+        assert(0 <= normalized <= u64::MAX);
+        assert(bits as int == position as int + 0x1_0000_0000_0000_0000);
+
+        let whole = position as int / 2;
+        let extra = pow2(63) as int;
+        lemma_fundamental_div_mod(position as int, 2);
+        assert(pow2(63) == 0x8000_0000_0000_0000) by (compute);
+        let low = position as int % 2;
+        lemma_fundamental_div_mod_converse_mod(bits as int, 2, whole + extra, low);
+        lemma_fundamental_div_mod(bits as int, 2);
+        assert(bits as int / 2 == whole + extra);
+
+        let slots = pow2(shift) as int;
+        let cycles = pow2((63 - shift) as nat) as int;
+        lemma_pow2_pos(shift);
+        lemma_pow2_adds(shift, (63 - shift) as nat);
+        lemma_fundamental_div_mod(whole, slots);
+        let quotient = whole / slots;
+        let remainder = whole % slots;
+        assert(bits as int / 2 == slots * (quotient + cycles) + remainder) by (nonlinear_arith)
+            requires bits as int / 2 == whole + extra, extra == slots * cycles,
+                whole == slots * quotient + remainder;
+        lemma_fundamental_div_mod_converse_mod(bits as int / 2, slots, quotient + cycles, remainder);
+    }
 }
 
 } // verus!
