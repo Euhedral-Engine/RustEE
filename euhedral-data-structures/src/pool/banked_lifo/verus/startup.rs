@@ -50,6 +50,7 @@ impl BankedLifo {
         requires self.prepared(initial, view, record_ns, epoch_ns, link_ns, capacity, full),
         ensures
             result.0 == initial.owners(), self.head_input(result.0, view, link_ns, full),
+            !full ==> self.initial_loose_links(result.0, view, false),
             self.storage_ready(result.1),
     {
         self.confirm_head_input(initial.owners(), view, link_ns, full);

@@ -127,8 +127,19 @@ impl BankedLifo {
             self.encoding.wf(),
             self.links@.len() == self.encoding.capacity(),
             initial_links(self.links@, owners, view, self.encoding.capacity(), full, link_ns),
-        ensures self.head_input(owners, view, link_ns, full),
+        ensures
+            self.head_input(owners, view, link_ns, full),
+            !full ==> self.initial_loose_links(owners, view, false),
     {
+        if !full {
+            assert forall|index: nat| #[trigger] owners.dom().contains(index) implies
+                owns_write(self.link_directory(), index, owners[index], view) by {
+                let link = self.links@[index as int];
+                assert(link.current_write_seen(owners[index], view));
+                assert(self.link_directory().dom().contains(index));
+                assert(self.link_directory()[index] == (link.loc(), link.history_id()));
+            }
+        }
     }
 
     pub(in crate::pool) closed spec fn storage_fits(capacity: u32) -> bool {
