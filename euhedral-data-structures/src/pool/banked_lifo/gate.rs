@@ -103,6 +103,12 @@ impl BankGate {
         self.instance@.id()
     }
 
+    pub(super) proof fn model(tracked &self) -> (tracked model: GateModel::Instance)
+        ensures model.id() == self.id(),
+    {
+        self.instance.borrow().clone()
+    }
+
 }
 
 } // verus!
@@ -115,7 +121,7 @@ impl BankGate {
             gate.wf(), gate.namespace() == ns,
             activation@.is_some() == !closed,
             activation@.is_some() ==> activation@.unwrap().instance_id() == gate.id()
-                && activation@.unwrap().value() == 0,
+                && activation@.unwrap().value() == (0nat, false),
 
     )]
     pub(super) fn new(closed: bool) -> Self {
@@ -123,7 +129,7 @@ impl BankGate {
         let gate = verus_exec_expr! {{
             let value = if closed { CLOSED } else { 0 };
             let (atomic, Tracked(pt), Tracked(view), Ghost(timestamp)) = PAtomicWeakU64::new(value);
-            let tracked (Tracked(instance), Tracked(state), _, Tracked(ticket)) =
+            let tracked (Tracked(instance), Tracked(state), _, Tracked(ticket), _) =
                 GateModel::Instance::initialize(closed);
             let ghost key: Key = (atomic.loc(), instance.id(), timestamp);
             proof {
@@ -218,7 +224,8 @@ impl BankGate {
         ensures
             final(vs)@.contains(old(vs)@),
             result.is_ok() == reopened@.is_some(),
-            reopened@.is_some() ==> reopened@.unwrap().activation.instance_id() == self.id(),
+            reopened@.is_some() ==> reopened@.unwrap().activation.instance_id() == self.id()
+                && !reopened@.unwrap().activation.value().1,
             reopened@.is_some() && reopened@.unwrap().floor.is_some() ==>
                 final(vs)@.contains(reopened@.unwrap().floor.unwrap()),
         opens_invariants [self.namespace()]

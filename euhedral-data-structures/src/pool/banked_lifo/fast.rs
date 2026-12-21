@@ -67,9 +67,12 @@ impl FastHead {
             proof_with! { Ghost(ns.2) => Tracked(unused) }
             BankGate::new(true)
         };
-        proof_decl! { let tracked activation = initial.tracked_unwrap(); }
+        proof_decl! {
+            let tracked activation = initial.tracked_unwrap();
+            let tracked models = (zero.model(), one.model());
+        }
         let tagged = {
-            proof_with! { Ghost(ns.0), Ghost(capacity), Ghost((zero.id(), one.id())), Tracked(activation) }
+            proof_with! { Ghost(ns.0), Ghost(capacity), Tracked(models), Tracked(activation) }
             TaggedHead::new(slot)
         };
         Self {

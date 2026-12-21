@@ -17,7 +17,9 @@ use crate::pool::trusted::history::{advance, contiguous, last_is_unique, last_of
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ViewSeen;
 
-use super::trusted::Activation;
+#[cfg(verus_keep_ghost)]
+use super::trusted::gate_model::publish_bank;
+use super::trusted::{Activation, GateModel, Published};
 use super::word::cursor;
 #[cfg(verus_keep_ghost)]
 use super::word::{COHORT, END, FROZEN};
@@ -26,26 +28,38 @@ verus! {
 
 type BankIds = (InstanceId, InstanceId);
 type Key = (CellId, nat, u32, BankIds);
-type Contents = (AtomicPointsTo<u64>, Option<Activation>);
+type BankModels = (GateModel::Instance, GateModel::Instance);
+type Recent = (Option<Published>, Option<Published>);
+type Contents = (AtomicPointsTo<u64>, (Option<Activation>, Recent));
 type Inv = ObjectiveInvariant<Key, Contents, TagPred>;
 
 pub(super) struct TaggedHead {
     atomic: PAtomicWeakU64,
     #[allow(dead_code, reason = "points-to ownership is used only in proofs")]
     invariant: Tracked<Inv>,
+    #[allow(dead_code, reason = "bank state machines are used only in proofs")]
+    models: Tracked<BankModels>,
 }
 
 struct TagPred;
 
 impl InvariantPredicate<Key, Contents> for TagPred {
     closed spec fn inv(key: Key, contents: Contents) -> bool {
-        let (pt, permit) = contents;
+        let (pt, (permit, recent)) = contents;
         let history = pt.hist();
         let last = last_of(pt, key.1);
         &&& pt.loc() == key.0
         &&& contiguous(history, key.1, last)
-        &&& tag(history.value(last)) < FROZEN ==> permit.is_some()
-            && permit.unwrap().instance_id() == bank_of(key.3, history.value(last))
+        &&& recent.0.is_some() ==> recent.0.unwrap().instance_id() == key.3.0
+        &&& recent.1.is_some() ==> recent.1.unwrap().instance_id() == key.3.1
+        &&& tag(history.value(last)) < FROZEN ==> {
+            let current = history.value(last);
+            let published = if tag(current) & 1 == 0 { recent.0 } else { recent.1 };
+            &&& permit.is_some()
+            &&& permit.unwrap().instance_id() == bank_of(key.3, current)
+            &&& published.is_some()
+            &&& permit.unwrap().value() == (published.unwrap().element(), true)
+        }
         &&& tag(history.value(last)) == FROZEN ==> permit.is_none()
         &&& forall|at: nat| #[trigger] history.contains_timestamp(at) ==>
             in_range(history.value(at), key.2)
@@ -72,6 +86,7 @@ pub(super) open spec fn valid_step(ids: BankIds, old: u64, new: u64, input: Opti
         } else {
             tag(new) < 2 && input.is_some()
                 && input.unwrap().instance_id() == bank_of(ids, new)
+                && !input.unwrap().value().1
         }
     } else {
         &&& tag(old) < FROZEN
@@ -94,7 +109,8 @@ pub(super) open spec fn in_range(word: u64, capacity: u32) -> bool {
 
 impl TaggedHead {
     pub(super) closed spec fn wf(&self) -> bool {
-        self.invariant@.constant().0 == self.atomic.loc()
+        &&& self.invariant@.constant().0 == self.atomic.loc()
+        &&& self.invariant@.constant().3 == (self.models@.0.id(), self.models@.1.id())
     }
 
     pub(super) closed spec fn capacity(&self) -> u32 {
@@ -121,22 +137,23 @@ broadcast use group_view_history;
 #[verus_verify]
 impl TaggedHead {
     #[verus_spec(head =>
-        with Ghost(ns): Ghost<int>, Ghost(capacity): Ghost<u32>, Ghost(banks): Ghost<BankIds>,
-            Tracked(activation): Tracked<Activation>
+        with Ghost(ns): Ghost<int>, Ghost(capacity): Ghost<u32>,
+            Tracked(models): Tracked<BankModels>, Tracked(activation): Tracked<Activation>
         requires
             slot < capacity || slot == END,
-            activation.instance_id() == banks.0,
-            activation.value() == 0,
+            activation.instance_id() == models.0.id(),
+            activation.value() == (0nat, false),
         ensures
             head.wf(),
             head.capacity() == capacity,
             head.namespace() == ns,
-            head.banks() == banks,
+            head.banks() == (models.0.id(), models.1.id()),
     )]
     pub(super) fn new(slot: u32) -> Self {
         verus_exec_expr! {{
             let word = cursor(slot, 0);
             let (atomic, Tracked(pt), Tracked(view), Ghost(timestamp)) = PAtomicWeakU64::new(word);
+            let ghost banks = (models.0.id(), models.1.id());
             proof {
                 assert forall|at: nat| #[trigger] pt.hist().contains_timestamp(at)
                     <==> timestamp <= at <= timestamp by {}
@@ -150,8 +167,13 @@ impl TaggedHead {
                     assert(at == timestamp);
                 }
             }
-            let tracked invariant = Inv::new((atomic.loc(), timestamp, capacity, banks), (pt, Some(activation)), ns);
-            Self { atomic, invariant: Tracked(invariant) }
+            let tracked (Tracked(active), Tracked(published)) = models.0.publish(0, activation);
+            let tracked invariant = Inv::new(
+                (atomic.loc(), timestamp, capacity, banks),
+                (pt, (Some(active), (Some(published), None))),
+                ns,
+            );
+            Self { atomic, invariant: Tracked(invariant), models: Tracked(models) }
         }}
     }
 
@@ -258,6 +280,7 @@ impl TaggedHead {
                     &&& update_success(observation@.0, observation@.1, old(vs)@, final(vs)@, expected, new, Ordering::AcqRel, observation@.2)
                     &&& (returned.is_some() <==> tag(new) == FROZEN)
                     &&& returned.is_some() ==> returned.unwrap().instance_id() == bank_of(self.banks(), expected)
+                        && returned.unwrap().value().1
                 },
                 Err(actual) => {
                     &&& actual != expected
@@ -280,7 +303,7 @@ impl TaggedHead {
         let result = verus_exec_expr! {{
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked (mut pt, mut permit) = contents;
+                let tracked (mut pt, (mut permit, mut recent)) = contents;
                 let ghost before = pt;
                 let (out, Ghost(step)) = self.atomic.compare_exchange(
                     expected, new, Ordering::AcqRel, Ordering::Acquire, Tracked(vs), Tracked(&mut pt),
@@ -296,7 +319,23 @@ impl TaggedHead {
                             returned = permit;
                             permit = None;
                         } else if tag(expected) == FROZEN && tag(new) < FROZEN {
-                            permit = input;
+                            let tracked activation = input.tracked_unwrap();
+                            let new_tag = tag(new);
+                            assert(new_tag < 2);
+                            assert(new_tag & 1 == new_tag) by (bit_vector) requires new_tag < 2,;
+                            if new_tag == 0 {
+                                let tracked (active, published) = publish_bank(
+                                    &self.models.borrow().0, recent.0, activation,
+                                );
+                                permit = Some(active);
+                                recent.0 = Some(published);
+                            } else {
+                                let tracked (active, published) = publish_bank(
+                                    &self.models.borrow().1, recent.1, activation,
+                                );
+                                permit = Some(active);
+                                recent.1 = Some(published);
+                            }
                             returned = None;
                         } else {
                             returned = None;
@@ -307,7 +346,7 @@ impl TaggedHead {
                     prior = before;
                     post = pt;
                     event = step;
-                    contents = (pt, permit);
+                    contents = (pt, (permit, recent));
                 }
             });
             result

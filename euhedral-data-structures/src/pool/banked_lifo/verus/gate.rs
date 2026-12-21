@@ -50,7 +50,9 @@ gate_model {
         #[sharding(multiset)]
         pub readers: Multiset<nat>,
         #[sharding(option)]
-        pub activation: Option<nat>,
+        pub activation: Option<(nat, bool)>,
+        #[sharding(persistent_set)]
+        pub published: Set<nat>,
     }
 
     #[invariant]
@@ -71,14 +73,28 @@ gate_model {
 
     #[invariant]
     pub fn one_open_incarnation(&self) -> bool {
-        self.activation == if self.state.closed { None } else { Some(self.state.generation) }
+        &&& self.activation.is_none() == self.state.closed
+        &&& self.activation.is_some() ==> self.activation.unwrap().0 == self.state.generation
+    }
+
+    #[invariant]
+    pub fn previous_publications(&self) -> bool {
+        forall|generation: nat| #[trigger] self.published.contains(generation) ==>
+            generation <= self.state.generation
+    }
+
+    #[invariant]
+    pub fn active_use_is_unique(&self) -> bool {
+        self.activation.is_some() ==>
+            self.published.contains(self.state.generation) == self.activation.unwrap().1
     }
 
     init! {
         initialize(closed: bool) {
             init state = GateState { closed, generation: 0, count: 0, floor: None };
             init readers = Multiset::empty();
-            init activation = if closed { None } else { Some(0nat) };
+            init activation = if closed { None } else { Some((0nat, false)) };
+            init published = Set::empty();
         }
     }
 
@@ -100,8 +116,8 @@ gate_model {
     }
 
     transition! {
-        close(generation: nat, floor: ThreadView) {
-            remove activation -= Some(generation);
+        close(permit: (nat, bool), floor: ThreadView) {
+            remove activation -= Some(permit);
             update state = GateState { closed: true, floor: Some(floor), ..pre.state };
         }
     }
@@ -110,13 +126,29 @@ gate_model {
         reopen(generation: nat) {
             require(generation == pre.state.generation);
             require(pre.state.closed && pre.state.count == 0);
-            add activation += Some(generation + 1);
+            add activation += Some((generation + 1, false));
             update state = GateState {
                 closed: false,
                 generation: pre.state.generation + 1,
                 count: 0,
                 floor: pre.state.floor,
             };
+        }
+    }
+
+    transition! {
+        publish(generation: nat) {
+            remove activation -= Some((generation, false));
+            add activation += Some((generation, true));
+            add published (union)= set { generation };
+        }
+    }
+
+    property! {
+        after_published(prior: nat, opening: nat) {
+            have published >= set { prior };
+            have activation >= Some((opening, false));
+            assert(prior < opening);
         }
     }
 
@@ -135,7 +167,7 @@ gate_model {
 
     property! {
         active_permit(generation: nat) {
-            have activation >= Some(generation);
+            have activation >= Some((generation, true));
             assert(!pre.state.closed && pre.state.generation == generation);
         }
     }
@@ -143,7 +175,7 @@ gate_model {
     property! {
         reader_incarnation(reader: nat, generation: nat) {
             have readers >= { reader };
-            have activation >= Some(generation);
+            have activation >= Some((generation, true));
             assert(reader == generation);
         }
     }
@@ -165,7 +197,10 @@ gate_model {
     }
 
     #[inductive(close)]
-    fn close_inductive(pre: Self, post: Self, generation: nat, floor: ThreadView) {}
+    fn close_inductive(pre: Self, post: Self, permit: (nat, bool), floor: ThreadView) {}
+
+    #[inductive(publish)]
+    fn publish_inductive(pre: Self, post: Self, generation: nat) {}
 
     #[inductive(reopen)]
     fn reopen_inductive(pre: Self, post: Self, generation: nat) {
@@ -174,12 +209,17 @@ gate_model {
     }
 }}
 
-euhedral_weak_memory::objective_tokens!(gate_model { state, activation });
+euhedral_weak_memory::objective_tokens!(gate_model {
+    state,
+    activation,
+    published
+});
 
 verus! {
 
 pub(in crate::pool::banked_lifo) type ReaderLease = gate_model::readers;
 pub(in crate::pool::banked_lifo) type Activation = gate_model::activation;
+pub(in crate::pool::banked_lifo) type Published = gate_model::published;
 pub(in crate::pool::banked_lifo) tracked struct Reopened {
     pub tracked activation: Activation,
     pub ghost floor: Option<ThreadView>,
@@ -188,6 +228,31 @@ pub(in crate::pool::banked_lifo) tracked struct Reopened {
 pub(in crate::pool::banked_lifo) tracked struct Admission {
     pub tracked lease: ReaderLease,
     pub ghost floor: Option<ThreadView>,
+}
+
+
+pub(in crate::pool::banked_lifo) proof fn publish_bank(
+    tracked model: &gate_model::Instance,
+    tracked prior: Option<Published>,
+    tracked opening: Activation,
+) -> (tracked result: (Activation, Published))
+    requires
+        opening.instance_id() == model.id(),
+        !opening.value().1,
+        prior.is_some() ==> prior.unwrap().instance_id() == model.id(),
+    ensures
+        result.0.instance_id() == model.id(),
+        result.0.value() == (opening.value().0, true),
+        result.1.instance_id() == model.id(),
+        result.1.element() == result.0.value().0,
+        prior.is_some() ==> prior.unwrap().element() < result.1.element(),
+{
+    let generation = opening.value().0;
+    if let Some(previous) = &prior {
+        model.after_published(previous.element(), generation, &opening, previous);
+    }
+    let tracked (Tracked(active), Tracked(published)) = model.publish(generation, opening);
+    (active, published)
 }
 
 } // verus!

@@ -74,6 +74,8 @@ observation from a latest RMW, and identifies the most recent word a
 successful CAS replaced. The [rollover operations](../../src/pool/banked_lifo/fast.rs) transfer a
 new bank's receipt only on a successful activation CAS. A losing
 activator retains its receipt and closes its unused bank. A successful
+activation consumes the unused receipt and records the publication. Any
+later activation of that bank uses a strictly larger generation. A successful
 terminal CAS takes the old receipt and closes that bank. A permanent
 fallback consumes the head's right to publish further tagged words.
 The guarded successor read still needs a proof that its refreshed head
