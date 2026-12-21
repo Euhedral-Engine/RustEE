@@ -312,3 +312,12 @@ pub(super) type InventoryWord = ();
 #[cfg(verus_keep_ghost)]
 #[path = "verus/quota.rs"]
 pub(super) mod quota;
+
+#[cfg(verus_keep_ghost)]
+#[path = "verus/slot_actors.rs"]
+pub(super) mod slot_actors;
+
+#[cfg(verus_keep_ghost)]
+pub(in crate::pool) use slot_actors::{ActorPhase, RawActorRight, SlotActor, SlotActorCatalog};
+#[cfg(not(verus_keep_ghost))]
+pub(super) type SlotActorCatalog = ();

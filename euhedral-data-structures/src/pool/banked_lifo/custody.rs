@@ -31,7 +31,7 @@ use super::trusted::link_model::describes_links;
 use super::trusted::root_records::{RootBudget, has_predecessor};
 #[cfg(verus_keep_ghost)]
 use super::trusted::tags::{CohortAvailability, CohortReady, MarkObservation};
-use super::trusted::{BackingInvariant, DebtInvariant};
+use super::trusted::{BackingInvariant, DebtInvariant, SlotActorCatalog};
 #[cfg(verus_keep_ghost)]
 use super::trusted::{LinkDirectory, LinkOwner, owns_write};
 use super::word::{COHORT, END};
@@ -83,6 +83,8 @@ pub(in crate::pool) struct BankedLifo {
     pub(super) records: Vec<Record>,
     pub(super) epochs: Vec<Epoch>,
     pub(super) links: Vec<NextLink>,
+    #[allow(dead_code, reason = "slot actors are proof-only")]
+    pub(super) slot_actors: Tracked<SlotActorCatalog>,
     #[allow(dead_code, reason = "only proofs use the epoch backing registry")]
     pub(super) backing: Tracked<BackingInvariant>,
     #[allow(dead_code, reason = "only proofs use the predecessor debt custody")]
@@ -545,7 +547,10 @@ impl BankedLifo {
             };
         }
         let links = linked.unwrap();
-        proof_decl! { let tracked debts = DebtCustody::initialize(free_records.start_id(), debt_ns); }
+        proof_decl! {
+            let tracked debts = DebtCustody::initialize(free_records.start_id(), debt_ns);
+            let tracked (Tracked(catalog), Tracked(actors), Tracked(raw_rights)) = SlotActorCatalog::new(capacity);
+        }
         let lifo = verus_exec_expr! { Self {
             encoding,
             free_records,
@@ -553,14 +558,16 @@ impl BankedLifo {
             records,
             epochs,
             links,
+            slot_actors: Tracked(catalog),
             backing: Tracked(backing),
             debt_custody: Tracked(debts),
         } };
         proof_decl! {
             let tracked built = BankedInitial {
-                owners: assembled.0, charges, record_start: recorded.1.tracked_unwrap(),
+                owners: assembled.0, actors: (actors, raw_rights), charges, record_start: recorded.1.tracked_unwrap(),
                 epoch_start: epochs_ready.1.tracked_unwrap(),
             };
+            lifo.confirm_fresh_slot_actors(built.actors, capacity);
             lifo.confirm_prepared(built, assembled.1@, record_ns, epoch_ns, link_ns, capacity, full);
         }
         proof_decl! { let tracked success = (assembled.1, Some(built)); }

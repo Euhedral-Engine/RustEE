@@ -120,6 +120,7 @@ euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/verus/
 euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/verus/values.rs PublishedValue objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/verus/values.rs SlotCustody objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/verus/values.rs ValueOwner objective
+euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs ActorPhase objective
 euhedral-data-structures/src/pool/banked_lifo/verus/startup.rs BankedInitial objective
 euhedral-data-structures/src/pool/banked_lifo/verus/startup.rs BankedReady objective
 euhedral-data-structures/src/pool/banked_lifo/verus/tags.rs AvailabilityObservation objective
