@@ -971,7 +971,7 @@ impl Epoch {
                 let ghost previous_view = view@;
                 let tracked (zero, updated, _) = created;
                 keys = keys.insert(index as nat, key);
-                zeroes.tracked_insert(index as nat, MetadataVacancy::Epoch(zero.tracked_unwrap()));
+                zeroes.tracked_insert(index as nat, MetadataVacancy::for_epoch(zero.tracked_unwrap()));
                 view = updated;
                 assert forall|id: nat| #[trigger] keys.dom().contains(id) <==> id < epochs@.len() by {
                     if id != index { assert(previous_keys.dom().contains(id) == (id < old_epochs.len())); }

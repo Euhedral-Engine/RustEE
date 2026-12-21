@@ -11,7 +11,7 @@ use super::super::{epoch, record};
 use super::epoch_refs::{EpochIdentity, EpochLease, EpochStartPublication};
 use super::id_model::IdLease;
 use super::inventory::{SweepResult, WordObservation, bitmap_inventory};
-use super::metadata::{MetadataVacancy, VacantEpoch};
+use super::metadata::VacantEpoch;
 use super::pending::PendingEpoch;
 use euhedral_weak_memory::thread_view::ThreadView;
 
@@ -221,7 +221,9 @@ impl BankedLifo {
         &&& id < self.epochs@.len()
         &&& self.free_epochs.owns(id, started.bit)
         &&& started.claimed.contains(invoked) && started.claimed.contains(started.bit.release_view)
-        &&& self.free_epochs.returns_zero(id as nat, Some(MetadataVacancy::Epoch(started.vacancy)), started.claimed)
+        &&& self.free_epochs.keys().dom().contains(id as nat)
+        &&& self.free_epochs.keys()[id as nat] == key
+        &&& started.vacancy.ready_at(key, started.claimed)
         &&& started.revision.instance_id() == self.free_epochs.inventory_id()
         &&& revision.valid() && started.revision.key() == revision.revision
         &&& revision.occupied.contains(id as nat) && revision.change.is_some()

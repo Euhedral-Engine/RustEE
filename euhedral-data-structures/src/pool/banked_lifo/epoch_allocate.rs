@@ -9,8 +9,6 @@ use super::trusted::BankedReady;
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_charges::epoch_charges;
 #[cfg(verus_keep_ghost)]
-use super::trusted::metadata::MetadataVacancy;
-#[cfg(verus_keep_ghost)]
 use super::trusted::startup::{EpochAllocation, StartedEpoch};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
@@ -71,12 +69,7 @@ impl BankedLifo {
                 let tracked backing = self.allocator_backing();
                 let tracked bit = scanned.0.tracked_unwrap();
                 let ghost selected = bit;
-                let tracked vacancy = scanned.2.tracked_unwrap();
-                assert(vacancy.ready_at(epoch.key(), claimed));
-                let tracked vacant = match vacancy {
-                    MetadataVacancy::Epoch(vacant) => vacant,
-                    MetadataVacancy::Record(_) => proof_from_false(),
-                };
+                let tracked vacant = scanned.2.tracked_unwrap().take_epoch(epoch.key(), claimed);
                 let ghost vacancy = vacant;
                 let tracked published;
             }
