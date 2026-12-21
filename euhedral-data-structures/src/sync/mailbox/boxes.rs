@@ -47,7 +47,8 @@ pub(super) fn dispose<T>(
     ensures receipt@.id() == authority.id(), receipt@.value() == live.value(),
     opens_invariants none
 {
-    drop(into_box(pointer, Tracked(live), Tracked(seen)));
+    // SAFETY: the matching lease owns this pointer and seen covers its initialization.
+    drop(unsafe { into_box(pointer, Tracked(live), Tracked(seen)) });
     Tracked(Disposal { authority })
 }
 

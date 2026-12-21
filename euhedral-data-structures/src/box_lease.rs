@@ -49,9 +49,17 @@ pub(crate) fn into_raw<T>(owned: Box<T>) -> ((pointer, live, seen): (*mut T, Tra
     (Box::into_raw(owned), Tracked::assume_new(), Tracked::assume_new())
 }
 
+/// Recovers the original box from its raw ownership lease.
+///
+/// # Safety
+///
+/// `pointer` must be the exact pointer, with its original provenance, from the matching
+/// `into_raw` call. The initialized allocation must still be live and exclusively owned
+/// by the caller, with no outstanding borrows or other accesses. Initialization and any
+/// earlier access must happen before recovery on this thread.
 #[inline(always)]
 #[verifier::external_body]
-pub(crate) fn into_box<T>(
+pub(crate) unsafe fn into_box<T>(
     pointer: *mut T, Tracked(live): Tracked<BoxLease<T>>, Tracked(seen): Tracked<ViewSeen>,
 ) -> (owned: Box<T>)
     requires pointer == live.pointer(), pointer.addr() != 0, seen@.contains(live.initialized_at()),

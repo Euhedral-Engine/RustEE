@@ -3,7 +3,9 @@
 
 import pathlib
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import objective_audit  # noqa: E402
@@ -46,11 +48,66 @@ class ExclusionClassifications(unittest.TestCase):
         )
 
 
-    def test_local_inherited_exclusion_uses_its_workspace_crate(self):
-        check = "let _ = <crate::queue::Claim<u64, Slot<u64>> as AmbiguousIfObjective<_>>::check;"
-        inherited = objective_audit.inherited_exclusions(check, "euhedral_data_structures")
-        listed = {("euhedral-data-structures/src/queue.rs", "Claim"): "contains-negative"}
-        self.assertEqual(list(objective_audit.exclusion_problems(listed, set(), inherited)), [])
+class LocalEvidence(unittest.TestCase):
+    claim = ("euhedral-data-structures/src/queue.rs", "Claim")
+    other = ("euhedral-data-structures/src/other.rs", "Other")
+    declaration = "verus! {\n    tracked struct Claim {}\n}\n"
+    check = """
+#[cfg(verus_keep_ghost)]
+const _: fn() = || {
+    use euhedral_weak_memory::thread_view::Objective;
+    trait AmbiguousIfObjective<Marker> {
+        fn check() {}
+    }
+    impl<T> AmbiguousIfObjective<()> for T {}
+    impl<T: Objective> AmbiguousIfObjective<u8> for T {}
+    let _ = <crate::queue::Claim<u64, Slot<u64>> as AmbiguousIfObjective<_>>::check;
+};
+"""
+
+    def check_is_active(self, claim_text, other_text=""):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            objective_audit, "ROOT", pathlib.Path(directory)
+        ):
+            for location, source in ((self.claim, claim_text), (self.other, other_text)):
+                file = objective_audit.ROOT / location[0]
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(source)
+            inherited = objective_audit.local_inherited_exclusions({self.claim, self.other})
+        return not list(
+            objective_audit.exclusion_problems({self.claim: "contains-negative"}, set(), inherited)
+        )
+
+    def test_accepts_the_active_ambiguity_check_in_the_claim_source(self):
+        self.assertTrue(self.check_is_active(self.declaration + self.check))
+
+    def test_rejects_disabled_ambiguity_checks(self):
+        checks = {
+            "replaced guard": self.check.replace("verus_keep_ghost", "any()"),
+            "additional guard": "#[cfg(any())]\n" + self.check,
+            "disabled module": "#[cfg(any())]\nmod ignored {\n" + self.check + "}\n",
+        }
+        self.assertFalse(self.check_is_active("#![cfg(any())]\n" + self.declaration + self.check))
+        for name, check in checks.items():
+            with self.subTest(name=name):
+                self.assertFalse(self.check_is_active(self.declaration + check))
+
+    def test_rejects_evidence_without_the_actual_ambiguity_check(self):
+        cases = {
+            "wrong file": (self.declaration, self.check),
+            "string literal": (self.declaration + 'const TEXT: &str = r#"' + self.check + '"#;', ""),
+            "disabled type probe": (
+                self.declaration + self.check.replace("    let _", "    #[cfg(any())]\n    let _"),
+                "",
+            ),
+            "missing conditional impl": (
+                self.declaration + self.check.replace("impl<T: Objective> AmbiguousIfObjective<u8> for T {}", ""),
+                "",
+            ),
+        }
+        for name, (claim_text, other_text) in cases.items():
+            with self.subTest(name=name):
+                self.assertFalse(self.check_is_active(claim_text, other_text))
 
 
 class HandWrittenImpls(unittest.TestCase):

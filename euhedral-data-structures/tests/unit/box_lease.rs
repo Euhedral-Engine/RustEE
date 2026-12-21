@@ -20,7 +20,8 @@ fn a_raw_round_trip_recovers_the_same_box_allocation() {
     assert_eq!(raw.cast_const(), address);
     assert_eq!(drops.get(), 0);
 
-    let recovered = into_box(raw, lease, seen);
+    // SAFETY: raw and lease came from the same box on this thread, with no intervening access.
+    let recovered = unsafe { into_box(raw, lease, seen) };
     assert_eq!(ptr::from_ref(&*recovered), address);
     assert_eq!(drops.get(), 0);
     drop(recovered);

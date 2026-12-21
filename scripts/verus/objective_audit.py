@@ -9,7 +9,7 @@ one line per type: `<scope>/<file> <Name> <class>`, class `negative` (a negative
 it), `contains-negative` (holds a negative type, so is not objective through the auto-trait rule) or `objective`
 (reviewed: it holds nothing that depends on a thread's view). A type that is not listed, a listed type that is gone and a
 `negative` claim without a negative impl all fail. Each `contains-negative` claim must have a Rust type check
-beside its type or in objective_auto/verus/exclusions.rs. The audit also rejects an `Objective` impl written by hand outside
+as the final item in its defining source under `cfg(verus_keep_ghost)` alone, or in objective_auto/verus/exclusions.rs. The audit also rejects an `Objective` impl written by hand outside
 euhedral-weak-memory/src, under its own name or a renamed import (`use ...::Objective as X; unsafe impl X for T {}`):
 other crates get `Objective` only from `objective_tokens!`.
 
@@ -29,6 +29,18 @@ INHERITED = NEGATIVES.with_suffix("") / "verus" / "exclusions.rs"
 VSTD_VERSION = re.search(r'vstd = "=([^"]+)"', (ROOT / "euhedral-weak-memory" / "Cargo.toml").read_text()).group(1)
 ITEM = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(tracked|ghost)\s+)?(struct|enum)\s+(\w+)")
 SKIP_DIRS = {"target", "probes", ".git", "node_modules"}
+
+# A local check is a complete Rust item with both ambiguity impls and one type probe.
+LOCAL_CHECK = re.compile(r"""
+    \s*const\s+_\s*:\s*fn\(\)\s*=\s*\|\|\s*\{
+    \s*use\s+euhedral_weak_memory::thread_view::Objective\s*;
+    \s*trait\s+AmbiguousIfObjective<Marker>\s*\{\s*fn\s+check\(\)\s*\{\s*\}\s*\}
+    \s*impl<T>\s+AmbiguousIfObjective<\(\)>\s+for\s+T\s*\{\s*\}
+    \s*impl<T:\s*Objective>\s+AmbiguousIfObjective<u8>\s+for\s+T\s*\{\s*\}
+    \s*let\s+_\s*=\s*<(?P<name>crate::[\w:]+)(?:<[\w\s:,<>]+>)?
+    \s+as\s+AmbiguousIfObjective<_>>::check\s*;
+    \s*\}\s*;\s*
+""", re.VERBOSE)
 
 
 def strip_comments(text):
@@ -119,11 +131,29 @@ def inherited_exclusions(text, crate="euhedral_weak_memory"):
 
 
 def local_inherited_exclusions(found):
-    """Checks beside private workspace types use their own crate path."""
+    """Count only a top-level, Verus-enabled check in the type's defining source."""
+    paths = {}
+    for key in found:
+        file, _ = key
+        if not file.startswith("vstd/"):
+            paths.setdefault(file, set()).add(qualified_name(key))
+
     checked = set()
-    for file in {file for file, _ in found if not file.startswith("vstd/")}:
-        crate = file.split("/", 1)[0].replace("-", "_")
-        checked.update(inherited_exclusions((ROOT / file).read_text(), crate))
+    for file, defined in paths.items():
+        source = (ROOT / file).read_text()
+        before, guard, block = source.rpartition("\n#[cfg(verus_keep_ghost)]\n")
+        if not guard or re.search(r"(?m)^\s*#!\s*\[\s*cfg(?:_attr)?\s*\(", before):
+            continue
+        # A closing brace on its own line puts this guard after an item, not a second attribute.
+        if not before.rstrip().endswith(("\n}", "\n};")):
+            continue
+        # The final item cannot be nested in a disabled module, comment, or string literal.
+        check = LOCAL_CHECK.fullmatch(block)
+        if check:
+            crate = file.split("/", 1)[0].replace("-", "_")
+            name = crate + "::" + check["name"].removeprefix("crate::")
+            if name in defined:
+                checked.add(name)
     return checked
 
 
