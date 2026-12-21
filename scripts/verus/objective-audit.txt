@@ -38,6 +38,7 @@ euhedral-data-structures/src/queues/plain_queue/callbacks/invocation.rs Deliveri
 euhedral-data-structures/src/queues/plain_queue/callbacks/invocation.rs DrainHistory objective
 euhedral-data-structures/src/queues/plain_queue/std_glue.rs ChunkList objective
 euhedral-data-structures/src/queues/plain_queue/std_glue.rs PrefixDrain objective
+euhedral-data-structures/src/queues/queue/consumer_claims/trusted.rs Claim contains-negative
 euhedral-data-structures/src/queues/queue/consumer_claims/trusted.rs Progress objective
 euhedral-data-structures/src/queues/verus/ownership.rs LedgerEvent objective
 euhedral-data-structures/src/queues/verus/ownership.rs Occurrence objective

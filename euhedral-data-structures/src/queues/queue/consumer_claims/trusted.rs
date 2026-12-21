@@ -152,3 +152,20 @@ impl<T, S: SlotStorage<T>> Drop for ConsumerClaims<'_, T, S> {
         self.release();
     }
 }
+
+#[cfg(verus_keep_ghost)]
+const _: fn() = || {
+    use euhedral_weak_memory::thread_view::Objective;
+
+    trait AmbiguousIfObjective<Marker> {
+        fn check() {}
+    }
+
+    impl<T> AmbiguousIfObjective<()> for T {}
+    impl<T: Objective> AmbiguousIfObjective<u8> for T {}
+
+    let _ = <crate::queues::queue::consumer_claims::trusted::Claim<
+        u64,
+        crate::queues::TaggedSlot<u64>,
+    > as AmbiguousIfObjective<_>>::check;
+};

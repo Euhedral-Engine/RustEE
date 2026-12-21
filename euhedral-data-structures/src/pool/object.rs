@@ -25,6 +25,8 @@ use super::queue_boundary::{Occurrence, SharedClear, consumer_id, producer_id, q
 #[cfg(verus_keep_ghost)]
 use crate::collections::vec_support::allocated_capacity;
 #[cfg(verus_keep_ghost)]
+use crate::queues::consumer_claim_namespace;
+#[cfg(verus_keep_ghost)]
 use crate::queues::queue_utils::rounded_power_of_two;
 #[cfg(verus_keep_ghost)]
 use crate::queues::queue_utils::rounded_slots;
@@ -394,7 +396,7 @@ impl<T> SinglePool<T> {
         with Tracked(view): Tracked<&mut ViewSeen> -> witness: Tracked<GhostVar<bool>>
         requires self.valid(),
         ensures witness@.id() == self.gate_id(), witness@@,
-        opens_invariants [self.namespace()]
+        opens_invariants any
     )]
     #[allow(
         clippy::unused_unit,
@@ -599,6 +601,7 @@ impl<T> SinglePool<T> {
             final(self).queue_credential() == old(self).queue_credential(),
             final(self).namespace() == old(self).namespace(),
             final(self).batch_bound() == old(self).batch_bound(),
+        opens_invariants any
     )]
     #[allow(
         clippy::unused_unit,
@@ -706,7 +709,7 @@ impl<T> SharedPool<T> {
     #[verus_spec(_ =>
         with Tracked(view): Tracked<&mut ViewSeen> -> witness: Tracked<GhostVar<bool>>
         ensures witness@.id() == self.gate_id(), witness@@,
-        opens_invariants [self.namespace()]
+        opens_invariants any
     )]
     #[allow(
         clippy::unused_unit,
@@ -763,7 +766,7 @@ impl<T> SharedPool<T> {
             read is Fresh ==> result.is_none(),
             receipt@.matches(self.queue_id(), self.queue_bound(), self.gate_id(), result),
             receipt@.shared(self.queue_id(), self.queue_bound()),
-        opens_invariants [self.namespace()]
+        opens_invariants [self.namespace(), consumer_claim_namespace()]
         no_unwind
     )]
     #[inline]
@@ -824,6 +827,7 @@ impl<T> SharedPool<T> {
             observed@.1.is_some() == cleared,
             observed@.1 matches Some(batch) ==> batch.ledger == self.ledger_id()
                 && batch.observes(self.queue_id(), self.queue_bound(), batch.steps.len() + 1),
+        opens_invariants any
     )]
     pub fn clear(&self) -> bool {
         proof_decl! { use_type_invariant(self); }

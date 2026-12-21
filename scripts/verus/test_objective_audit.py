@@ -46,6 +46,13 @@ class ExclusionClassifications(unittest.TestCase):
         )
 
 
+    def test_local_inherited_exclusion_uses_its_workspace_crate(self):
+        check = "let _ = <crate::queue::Claim<u64, Slot<u64>> as AmbiguousIfObjective<_>>::check;"
+        inherited = objective_audit.inherited_exclusions(check, "euhedral_data_structures")
+        listed = {("euhedral-data-structures/src/queue.rs", "Claim"): "contains-negative"}
+        self.assertEqual(list(objective_audit.exclusion_problems(listed, set(), inherited)), [])
+
+
 class HandWrittenImpls(unittest.TestCase):
     def test_a_renamed_import_is_found(self):
         text = "use euhedral_weak_memory::thread_view::Objective as Obj;\n\nunsafe impl<T> Obj for PlantBox<T> {}\n"

@@ -9,7 +9,7 @@ one line per type: `<scope>/<file> <Name> <class>`, class `negative` (a negative
 it), `contains-negative` (holds a negative type, so is not objective through the auto-trait rule) or `objective`
 (reviewed: it holds nothing that depends on a thread's view). A type that is not listed, a listed type that is gone and a
 `negative` claim without a negative impl all fail. Each `contains-negative` claim must have a Rust type check
-in objective_auto/verus/exclusions.rs. The audit also rejects an `Objective` impl written by hand outside
+beside its type or in objective_auto/verus/exclusions.rs. The audit also rejects an `Objective` impl written by hand outside
 euhedral-weak-memory/src, under its own name or a renamed import (`use ...::Objective as X; unsafe impl X for T {}`):
 other crates get `Objective` only from `objective_tokens!`.
 
@@ -99,13 +99,13 @@ def hand_impls():
     return found
 
 
-def exclusion_paths(text, pattern):
+def exclusion_paths(text, pattern, crate="euhedral_weak_memory"):
     """Qualified identities of direct negative impls or inherited type checks."""
     paths = set()
     for path in re.findall(pattern, strip_comments(text)):
         path = path.removeprefix("::")
         if path.startswith("crate::"):
-            path = "euhedral_weak_memory::" + path.removeprefix("crate::")
+            path = crate + "::" + path.removeprefix("crate::")
         paths.add(path)
     return paths
 
@@ -114,8 +114,17 @@ def direct_exclusions(text):
     return exclusion_paths(text, r"\bimpl(?:\s*<[^>]*>)?\s+!Objective\s+for\s+([\w:]+)")
 
 
-def inherited_exclusions(text):
-    return exclusion_paths(text, r"\blet _ = <([\w:]+)(?:<[^;]*>)? as AmbiguousIfObjective<_>>::check;")
+def inherited_exclusions(text, crate="euhedral_weak_memory"):
+    return exclusion_paths(text, r"\blet _ = <([\w:]+)(?:<[^;]*>)? as AmbiguousIfObjective<_>>::check;", crate)
+
+
+def local_inherited_exclusions(found):
+    """Checks beside private workspace types use their own crate path."""
+    checked = set()
+    for file in {file for file, _ in found if not file.startswith("vstd/")}:
+        crate = file.split("/", 1)[0].replace("-", "_")
+        checked.update(inherited_exclusions((ROOT / file).read_text(), crate))
+    return checked
 
 
 def qualified_name(key):
@@ -168,9 +177,9 @@ def main(argv):
     direct = direct_exclusions(objective_source)
     inherited_path = INHERITED.relative_to(NEGATIVES.parent).as_posix()
     inherited_module = f'#[path = "{inherited_path}"]\nmod exclusions;'
-    inherited = set()
+    inherited = local_inherited_exclusions(found)
     if inherited_module in strip_comments(objective_source):
-        inherited = inherited_exclusions(INHERITED.read_text())
+        inherited.update(inherited_exclusions(INHERITED.read_text()))
     missing = sorted(found - listed.keys())
     if "--propose" in argv:
         for key in missing:

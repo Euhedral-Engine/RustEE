@@ -15,6 +15,8 @@ pub(crate) use verus::ownership;
 pub use verus::ownership::{OwnsOccurrence, QueueFresh, QueueRead, QueueShared};
 
 pub use chunk::{CompactPointer, PointerSlot, SlotStorage, TaggedSlot};
+#[cfg(verus_keep_ghost)]
+pub use consumer_claim::claim_namespace as consumer_claim_namespace;
 pub use partitioned::{
     Dispatch, DispatchHistory, PartitionedConsumer, PartitionedMpmcQueue, PartitionedMpscQueue,
     PartitionedPointerMpmcQueue, PartitionedPointerMpscQueue, PartitionedPointerSpmcQueue,

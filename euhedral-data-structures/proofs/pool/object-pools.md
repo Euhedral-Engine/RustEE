@@ -86,6 +86,10 @@ later checkouts. The Phase 5 proofs must connect these observations and
 token transfers to the native slots, cursors, and claims, including the
 remaining ticket rollover issue.
 
+Shared checkout can open the pool's ledger namespace and the queue's
+consumer claim namespace. Clear and close can run item destructors, which
+can open invariants in any namespace.
+
 The vector capacity contracts preserve the reserved local storage. An
 object checkout and return need no steady allocation in that storage or
 the bounded return queue. A factory, a reset callback, or a destructor

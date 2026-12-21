@@ -12,6 +12,8 @@ use super::MAX_CAPACITY;
 #[cfg(verus_keep_ghost)]
 use crate::collections::vec_support::allocated_capacity;
 #[cfg(verus_keep_ghost)]
+use crate::queues::consumer_claim_namespace;
+#[cfg(verus_keep_ghost)]
 use crate::queues::ownership::QueueAuthority;
 #[cfg(verus_keep_ghost)]
 pub(super) use crate::queues::ownership::{
@@ -170,7 +172,7 @@ pub(super) fn poll<T>(consumer: &Consumer<T, Multi>, _access: &QueueAccess<T>, T
         owned@.is_some() == item.is_some(),
         item matches Some(value) ==> owned@.unwrap().occurrence().value == value
             && observed@.unwrap().items()[0] == owned@.unwrap().occurrence(),
-    opens_invariants [_access.namespace()]
+    opens_invariants [_access.namespace(), consumer_claim_namespace()]
     no_unwind
 {
     let item = consumer.poll();
@@ -186,7 +188,7 @@ pub(super) fn clear_single<T>(consumer: &mut Consumer<T, Single>, _access: &Queu
         read is Fresh ==> observed@.items().len() == 0,
         *final(consumer) == *old(consumer),
         observed@.observes(_access.id(), _access.capacity(), observed@.steps.len() + 1),
-    opens_invariants [_access.namespace()]
+    opens_invariants any
 {
     consumer.clear();
     Ghost::assume_new()
@@ -200,6 +202,7 @@ pub(super) fn clear_shared<T>(consumer: &Consumer<T, Multi>)
         observed@.attempts == seq![(*consumer, cleared)],
         cleared ==> observed@.discarded == seq![*consumer] && observed@.released == seq![*consumer],
         !cleared ==> observed@.discarded.len() == 0 && observed@.released.len() == 0,
+    opens_invariants any
 {
     let (cleared, Ghost(claims)) = consumer.clear_single_observed();
     (cleared, Ghost(SharedClear {

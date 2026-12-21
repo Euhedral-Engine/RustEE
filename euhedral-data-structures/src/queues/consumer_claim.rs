@@ -19,7 +19,7 @@ verus! {
 
 broadcast use euhedral_weak_memory::atomic_weak::group_view_history;
 
-pub(super) open spec fn claim_namespace() -> int { 0 }
+pub open spec fn claim_namespace() -> int { 0 }
 
 type Latest = (nat, bool, ThreadView);
 type Claim = GhostVar<Latest>;
