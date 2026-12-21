@@ -141,6 +141,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-20 | data-structures | `fix` | Behavior | Refuse new object-pool returns after owner drop | [Details](docs/changelog/2026-12.md#refuse-new-object-pool-returns-after-owner-drop-euhedral-data-structures-2026-12-20) |
 | 2026-12-20 | data-structures | `build` | None | Verify padded atomics and striped counters | [Details](docs/changelog/2026-12.md#verify-padded-atomics-and-striped-counters-euhedral-data-structures-2026-12-20) |
 | 2026-12-20 | data-structures | `fix` | Behavior | Verify synchronization contracts, preserve nested wait registrations, and retire duplicate collection and queue tests | [Details](docs/changelog/2026-12.md#verify-synchronization-contracts-euhedral-data-structures-2026-12-20) |
 | 2026-12-20 | net, gpu, io | `breaking` | Breaking | Reserve caller capacity explicitly and return refused timer factories and stream leases | [Details](docs/changelog/2026-12.md#network-and-gpu-callers-reserve-collection-capacity-euhedral-net-euhedral-gpu-euhedral-io-2026-12-20) |

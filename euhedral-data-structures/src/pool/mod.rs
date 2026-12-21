@@ -30,6 +30,7 @@ use std::fmt;
 use std::mem::forget;
 use std::ops::{Deref, DerefMut};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread::panicking;
 
@@ -115,12 +116,61 @@ fn recycle_outcome<T>(result: Result<(), T>) -> bool {
     }
 }
 
+struct ReturnQueue<T> {
+    producer: Producer<T, Multi>,
+    closed: AtomicBool,
+}
+
+impl<T> ReturnQueue<T> {
+    #[inline]
+    fn admit(&self) -> bool {
+        // A successful comparison orders admission with the owner's close.
+        self.closed
+            .compare_exchange(false, false, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    #[inline]
+    fn offer(&self, item: T) -> Result<(), T> {
+        self.producer.offer(item)
+    }
+}
+
+struct ReturnOwner<T>(Arc<ReturnQueue<T>>);
+
+impl<T> ReturnOwner<T> {
+    fn new(producer: Producer<T, Multi>) -> Self {
+        Self(Arc::new(ReturnQueue {
+            producer,
+            closed: AtomicBool::new(false),
+        }))
+    }
+
+    #[inline]
+    fn recycler(&self) -> PoolRecycler<T> {
+        PoolRecycler {
+            producer: Arc::downgrade(&self.0),
+        }
+    }
+
+    #[inline]
+    fn offer(&self, item: T) -> Result<(), T> {
+        self.0.offer(item)
+    }
+}
+
+impl<T> Drop for ReturnOwner<T> {
+    fn drop(&mut self) {
+        let _ = self.0.closed.swap(true, Ordering::Relaxed);
+    }
+}
+
 /// Single-consumer bounded object pool (`&mut self` checkout, multi-producer return).
 ///
 /// Any thread may return items through [`recycle`](Self::recycle) or a [`PoolRecycler<T>`].
 pub struct SinglePool<T> {
     consumer: Consumer<T, Single>,
-    producer: Arc<Producer<T, Multi>>,
+    producer: ReturnOwner<T>,
     buffer: Vec<T>,
     batch: usize,
     capacity: usize,
@@ -144,7 +194,7 @@ impl<T> SinglePool<T> {
         let batch = capacity.min(MAX_BATCH);
         Ok(Self {
             consumer: queue.consumer(),
-            producer: Arc::new(queue.producer()),
+            producer: ReturnOwner::new(queue.producer()),
             buffer: Vec::with_capacity(batch),
             batch,
             capacity,
@@ -160,9 +210,7 @@ impl<T> SinglePool<T> {
     /// Returns a weak handle that can recycle items back to this pool from any thread.
     #[inline]
     pub fn recycler(&self) -> PoolRecycler<T> {
-        PoolRecycler {
-            producer: Arc::downgrade(&self.producer),
-        }
+        self.producer.recycler()
     }
 
     /// Attempts to return `item` directly to the return queue, returning `Err(item)` untouched
@@ -256,7 +304,7 @@ impl<T> fmt::Debug for SinglePool<T> {
 /// [`take`](Self::take) polls once and returns `None` at once on a miss; the caller constructs.
 pub struct SharedPool<T> {
     consumer: Consumer<T, Multi>,
-    producer: Arc<Producer<T, Multi>>,
+    producer: ReturnOwner<T>,
     capacity: usize,
 }
 
@@ -277,7 +325,7 @@ impl<T> SharedPool<T> {
         let queue = MpmcQueue::bounded(capacity);
         Ok(Self {
             consumer: queue.consumer(),
-            producer: Arc::new(queue.producer()),
+            producer: ReturnOwner::new(queue.producer()),
             capacity,
         })
     }
@@ -291,9 +339,7 @@ impl<T> SharedPool<T> {
     /// Returns a weak handle that can recycle items back to this pool from any thread.
     #[inline]
     pub fn recycler(&self) -> PoolRecycler<T> {
-        PoolRecycler {
-            producer: Arc::downgrade(&self.producer),
-        }
+        self.producer.recycler()
     }
 
     /// Attempts to return `item` directly to the pool, returning `Err(item)` untouched when the
@@ -369,10 +415,11 @@ impl<T> fmt::Debug for SharedPool<T> {
 
 /// Weak handle for returning items to a [`SinglePool`] or [`SharedPool`] from any thread.
 ///
-/// Does not keep the pool alive; [`recycle`](Self::recycle) drops the item and returns `false`
-/// when the pool is dropped or full.
+/// Does not keep the pool alive. Dropping the pool closes admission to new returns.
+/// Returns admitted before the close may finish. [`recycle`](Self::recycle) drops
+/// rejected items and returns `false`.
 pub struct PoolRecycler<T> {
-    producer: Weak<Producer<T, Multi>>,
+    producer: Weak<ReturnQueue<T>>,
 }
 
 impl<T> PoolRecycler<T> {
@@ -381,8 +428,8 @@ impl<T> PoolRecycler<T> {
     #[inline]
     pub fn try_recycle(&self, item: T) -> Result<(), T> {
         match self.producer.upgrade() {
-            Some(producer) => producer.offer(item),
-            None => Err(item),
+            Some(producer) if producer.admit() => producer.offer(item),
+            _ => Err(item),
         }
     }
 
