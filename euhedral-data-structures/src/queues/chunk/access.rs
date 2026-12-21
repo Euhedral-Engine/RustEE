@@ -273,7 +273,6 @@ impl Cursor {
     }
 
     #[inline(always)]
-    #[allow(dead_code, reason = "the wraparound fixture samples the native cursor")]
     #[verus_spec(result =>
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(point): Tracked<&AtomicPointsTo<usize>>
             -> observation: Ghost<LoadData>
