@@ -1,0 +1,18 @@
+# U32SlotMap
+
+The [slot map](../../src/collections/u32_slot_map.rs) admits any 32-bit key and any
+machine-word value. Its fixed table has at least twice the configured
+entry limit. A replacement preserves the count, and a refused new entry
+leaves the table unchanged. Lookup reaches every admitted key even when
+its probe chain crosses the end of the table. Removal shifts displaced
+entries backward to preserve those lookup paths. Clear empties the
+table and keeps its capacity. Iteration returns each live pair once in
+slot order, with an exact remaining length.
+
+The [probe and shift proofs](../../src/collections/verus/u32_slot_map.rs) use a
+[deterministic hash contract](../../src/collections/verus/u32_slot_map_support.rs).
+Correctness holds for any collisions. The
+[representation boundary](../../src/collections/u32_slot_map_support.rs)
+supplies the platform allocation limit and preserves slot order when
+converting the backing vector to a boxed slice. Runtime tests exercise the
+allocation behavior, invalid constructor limits, and colliding keys.
