@@ -1419,6 +1419,34 @@ fn close_of(tokens: &[Token], open: usize) -> usize {
     tokens.len().saturating_sub(1)
 }
 
+/// Requires an explicit unrestricted mask and allows unwind at a user-code dispatch site.
+pub(super) fn has_unrestricted_mask(tokens: &[Token], name: &str) -> bool {
+    let mut declarations = tokens
+        .windows(2)
+        .enumerate()
+        .filter(|(_, pair)| pair[0].text == "fn" && pair[1].text == name);
+    let Some((start, _)) = declarations.next() else {
+        return false;
+    };
+    if declarations.next().is_some() {
+        return false;
+    }
+
+    let mut at = start + 2;
+    while let Some(token) = tokens.get(at) {
+        match token.text.as_str() {
+            "opens_invariants" => {
+                return tokens.get(at + 1).is_some_and(|t| t.text == "any")
+                    && tokens.get(at + 2).is_some_and(|t| t.text == "{");
+            }
+            "no_unwind" | "fn" | "}" | ";" => return false,
+            "(" | "[" | "{" => at = close_of(tokens, at) + 1,
+            _ => at += 1,
+        }
+    }
+    false
+}
+
 /// The token ranges inside `tokenized_state_machine!(..)`, whose transitions the macro turns into proof code.
 fn machine_ranges(tokens: &[Token]) -> Vec<(usize, usize)> {
     (0..tokens.len())

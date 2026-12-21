@@ -32,5 +32,6 @@ from the participating operations.
 The trusted boundaries implement Box allocation and reconstitution, native
 pointer operations, and exclusive access through the mailbox destructor's
 mutable reference. A disposal receipt is issued after the native destructor
-returns. Relaxed debug inspection reads the pointer and leaves
+returns. The slot invariant is closed before disposal, so the value's destructor
+can open invariants of its own or unwind. Relaxed debug inspection reads the pointer and leaves
 ownership in the slot.

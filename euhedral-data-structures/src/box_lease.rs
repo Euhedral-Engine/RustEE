@@ -22,6 +22,7 @@ impl<T> BoxLease<T> {
     pub uninterp spec fn initialized_at(&self) -> ThreadView;
 }
 
+/// Allocation can call the global allocator with its own invariant effects.
 #[inline(always)]
 #[verifier::external_body]
 pub(crate) fn allocate<T>(value: T) -> ((pointer, live, seen): (*mut T, Tracked<BoxLease<T>>, Tracked<ViewSeen>))
@@ -30,7 +31,7 @@ pub(crate) fn allocate<T>(value: T) -> ((pointer, live, seen): (*mut T, Tracked<
         live@.pointer() == pointer,
         live@.value() == value,
         live@.initialized_at() == seen@@,
-    opens_invariants none
+    opens_invariants any
 {
     into_raw(Box::new(value))
 }

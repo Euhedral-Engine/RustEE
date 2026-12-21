@@ -244,6 +244,7 @@ impl<T> Hook<T> {
             result.is_err() ==> result.unwrap_err() == offered,
             decision@.instance_id() == self.fired.ledger().id(),
             decision@.element().1 == result.is_ok(),
+        opens_invariants any
     {
         let mut order = LocalOrder::begin();
         let (decision, view, ticket, submission, site, started) = begin(&self.fired, &self.slot, &mut order);
@@ -274,6 +275,7 @@ impl<T> Hook<T> {
             called@.is_some() ==> call_ensures(runner, (called@.unwrap().0,), ()),
             receipt@.is_some() == first,
             receipt@.is_some() ==> receipt@.unwrap().instance_id() == self.fired.ledger().id(),
+        opens_invariants any
     {
         let mut order = LocalOrder::begin();
         assert(self.slot.valid(None));
@@ -303,6 +305,7 @@ pub(super) fn check_delivery<T, C: FnOnce(T), F: FnOnce(T)>(
             let (no_pending, free_slot, delivery) = observation@;
             first && no_pending && free_slot ==> delivery == Some(result.is_ok())
         },
+    opens_invariants any
 {
     let (result, Tracked(decision)) = hook.register(offered, register_runner);
     let (first, _, Tracked(receipt)) = hook.fire(fire_runner);
@@ -717,6 +720,7 @@ pub(super) fn deliver<R, T, C: FnOnce(T)>(
         completed@.callbacks() =~= ticket@.callbacks().difference(callback_set(pending)),
         called@ == identity(pending),
         called@.is_some() ==> call_ensures(runner, (called@.unwrap().0,), ()),
+    opens_invariants any
 {
     match pending {
         Some(entry) => {
@@ -806,6 +810,7 @@ pub(super) fn finish_registration<T, C: FnOnce(T)>(
         called@.is_some() ==> call_ensures(runner, (called@.unwrap().0,), ()),
         decision@.instance_id() == progress.id(),
         decision@.element() == (ticket@.element().0, returned.is_ok()),
+    opens_invariants any
 {
     let Tracked(site) = release.0;
     let Tracked(started) = release.1;
@@ -861,6 +866,7 @@ pub(super) fn finish_fire<T, C: FnOnce(T)>(
             &&& completed@.unwrap().instance_id() == progress.id()
             &&& completed@.unwrap().element() == ticket@.element().0
         },
+    opens_invariants any
 {
     let (result, called, ticket) = deliver(progress, ticket, first, pending, runner);
     let tracked receipt = RecordedCall { id: ticket@.element().0, fire: Some(fire), site, recheck: None };

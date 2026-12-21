@@ -31,6 +31,7 @@ impl<T> Disposal<T> {
     }
 }
 
+/// Destruction can run arbitrary `T::drop` and the global deallocator.
 #[inline(always)]
 #[verifier::external_body]
 pub(super) fn dispose<T>(
@@ -45,7 +46,7 @@ pub(super) fn dispose<T>(
         seen@.contains(live.initialized_at()),
         authority@@ == live.value(),
     ensures receipt@.id() == authority.id(), receipt@.value() == live.value(),
-    opens_invariants none
+    opens_invariants any
 {
     // SAFETY: the matching lease owns this pointer and seen covers its initialization.
     drop(unsafe { into_box(pointer, Tracked(live), Tracked(seen)) });
