@@ -4,7 +4,7 @@
 use super::IsThread;
 #[cfg(verus_keep_ghost)]
 use super::ownership::{
-    ClaimOwnership, claim_history, initialized, released_claim, successful_claim,
+    ClaimOwnership, append_message, claim_history, initialized, released_claim, successful_claim,
 };
 use core::sync::atomic::Ordering;
 #[cfg(verus_keep_ghost)]
@@ -59,6 +59,17 @@ impl ClaimFlag {
         self.instance@.atomic().get_timestamp(view)
     }
 
+    pub proof fn timestamp_monotone(&self, before: ThreadView, after: ThreadView)
+        requires
+            after.contains(before),
+            self.timestamp(before).is_some(),
+        ensures
+            self.timestamp(after).is_some(),
+            self.timestamp(before).unwrap() <= self.timestamp(after).unwrap(),
+    {
+        self.instance@.atomic().get_timestamp_monotonic(after, before);
+    }
+
     #[inline]
     pub(super) const fn new(Ghost(namespace): Ghost<int>) -> (flag: Self)
         ensures
@@ -73,7 +84,7 @@ impl ClaimFlag {
             Tracked(instance),
             Tracked(current),
             _,
-        ) = ClaimOwnership::Instance::start(initial, points_to);
+        ) = ClaimOwnership::Instance::start(initial, view@, points_to);
         let tracked inv = FlagInvariant::new((atomic.loc(), instance.id()), (points_to, current), namespace);
         ClaimFlag { atomic, instance: Tracked(instance), inv: Tracked(inv) }
     }
@@ -108,10 +119,14 @@ impl ClaimFlag {
             claimed == token@.is_some(),
             claimed ==> {
                 &&& self.owns(token@.unwrap())
+                &&& final(view)@.contains(token@.unwrap().value().1)
+                &&& token@.unwrap().value().1.contains(final(view)@)
                 &&& self.timestamp(final(view)@).is_some()
-                &&& token@.unwrap().value() <= self.timestamp(final(view)@).unwrap()
+                &&& token@.unwrap().value().0 <= self.timestamp(final(view)@).unwrap()
+                &&& self.timestamp(old(view)@).is_some()
+                    ==> self.timestamp(old(view)@).unwrap() < token@.unwrap().value().0
                 &&& attempt@.kind() == (EventKind::Write {
-                    location: self.loc(), timestamp: token@.unwrap().value(), seq_cst: true,
+                    location: self.loc(), timestamp: token@.unwrap().value().0, seq_cst: true,
                 })
             },
             !claimed ==> match attempt@.kind() {
@@ -137,14 +152,19 @@ impl ClaimFlag {
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
             let tracked (mut points_to, mut current) = state;
             let ghost before = points_to.hist();
+            proof { self.instance@.atomic().get_timestamp_loc(points_to, view@); }
             let (result, Ghost(update), observed, witness) = self.atomic.compare_exchange_sc_event(
                 false, true, order, Tracked(view), Tracked(&mut points_to),
             );
             match result {
                 Ok(_) => {
                     proof {
-                        successful_claim(before, current.value(), update.load_timestamp, update.store_message_view);
-                        let tracked held = self.instance.borrow().claim(update.load_timestamp, &mut current);
+                        let current_state = (current.value().0, current.value().1);
+                        successful_claim(before, current_state, update.load_timestamp, update.store_message_view);
+                        append_message(before, current_state, update.load_timestamp + 1, true, update.store_message_view);
+                        let tracked held = self.instance.borrow().claim(
+                            update.load_timestamp, update.store_message_view, &mut current,
+                        );
                         token = Some(held);
                         self.instance@.atomic().get_timestamp_loc(points_to, view@);
                     }
@@ -172,12 +192,14 @@ impl ClaimFlag {
             self.wf(),
             self.owns(held),
             self.timestamp(old(view)@).is_some(),
-            held.value() <= self.timestamp(old(view)@).unwrap(),
+            held.value().0 <= self.timestamp(old(view)@).unwrap(),
+            old(view)@.contains(held.value().1),
         ensures
             final(view)@.contains(old(view)@),
             match unlock@.kind() {
                 EventKind::Write { location, timestamp, seq_cst } =>
-                    location == self.loc() && held.value() < timestamp && !seq_cst,
+                    location == self.loc() && held.value().0 < timestamp && !seq_cst
+                    && self.timestamp(final(view)@).is_some() && timestamp <= self.timestamp(final(view)@).unwrap(),
                 _ => false,
             },
             unlock@.occurred(),
@@ -206,8 +228,10 @@ impl ClaimFlag {
                 false, Ordering::Release, order, Tracked(view), Tracked(&mut points_to),
             );
             proof {
-                released_claim(before, claim, store.timestamp, store.message_view);
-                self.instance.borrow().release(claim, store.timestamp, &mut current, held);
+                released_claim(before, claim.0, store.timestamp, store.message_view);
+                append_message(before, (claim.0, true), store.timestamp, false, store.message_view);
+                self.instance.borrow().release(claim, store.timestamp, store.message_view, &mut current, held);
+                self.instance@.atomic().get_timestamp_loc(points_to, view@);
                 state = (points_to, current);
             }
             unlock = observed;

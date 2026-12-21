@@ -2,7 +2,6 @@
 //! The fired flag keeps its initial false write and subsequently publishes true.
 
 use euhedral_weak_memory::atomic_weak::{AtomicHistory, AtomicPointsTo};
-use vstd::cell::CellId;
 use vstd::invariant::InvariantPredicate;
 use vstd::prelude::*;
 
@@ -10,9 +9,9 @@ verus! {
 
 pub(in crate::sync) struct FirePredicate;
 
-impl InvariantPredicate<(CellId, nat), AtomicPointsTo<bool>> for FirePredicate {
-    open spec fn inv(key: (CellId, nat), points_to: AtomicPointsTo<bool>) -> bool {
-        &&& key.0 == points_to.loc()
+impl InvariantPredicate<(AtomicPointsTo<bool>, nat), AtomicPointsTo<bool>> for FirePredicate {
+    open spec fn inv(key: (AtomicPointsTo<bool>, nat), points_to: AtomicPointsTo<bool>) -> bool {
+        &&& key.0.loc() == points_to.loc()
         &&& fire_history(points_to.hist(), key.1)
     }
 }

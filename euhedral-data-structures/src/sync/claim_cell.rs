@@ -233,9 +233,8 @@ impl<T> ClaimGuard<'_, T> {
 
     #[cfg(not(loom))]
     #[inline]
-    pub(super) fn release_seq_cst_ordered(mut self, order: &mut LocalOrder) {
-        self.release_inner_fenced(order);
-        mem::forget(self);
+    pub(super) fn release_seq_cst_ordered(self, order: &mut LocalOrder) {
+        self.release_seq_cst_event(order);
     }
 }
 
@@ -251,6 +250,29 @@ impl<T> ClaimCell<T> {
         self.claimed.namespace()
     }
 
+    pub(super) closed spec fn location(&self) -> vstd::cell::CellId {
+        self.claimed.loc()
+    }
+
+    pub(super) closed spec fn timestamp(&self, view: euhedral_weak_memory::thread_view::ThreadView) -> Option<nat> {
+        self.claimed.timestamp(view)
+    }
+
+    pub(super) proof fn timestamp_monotone(
+        &self,
+        before: euhedral_weak_memory::thread_view::ThreadView,
+        after: euhedral_weak_memory::thread_view::ThreadView,
+    )
+        requires
+            after.contains(before),
+            self.timestamp(before).is_some(),
+        ensures
+            self.timestamp(after).is_some(),
+            self.timestamp(before).unwrap() <= self.timestamp(after).unwrap(),
+    {
+        self.claimed.timestamp_monotone(before, after);
+    }
+
     const fn new_with_namespace(value: T, Ghost(namespace): Ghost<int>) -> (cell: Self)
         ensures cell.wf(), cell.namespace() == namespace,
     {
@@ -261,7 +283,7 @@ impl<T> ClaimCell<T> {
     }
 
     #[inline]
-    fn try_claim_event<'a>(
+    pub(super) fn try_claim_event<'a>(
         &'a self,
         order: &mut LocalOrder,
         Tracked(view): Tracked<&mut ViewSeen>,
@@ -272,9 +294,13 @@ impl<T> ClaimCell<T> {
                 &&& guard.unwrap().cell() == self
                 &&& guard.unwrap().active()
                 &&& guard.unwrap().ready(final(view)@)
+                &&& guard.unwrap().claim_view().contains(final(view)@)
+                &&& self.timestamp(old(view)@).is_some()
+                    ==> self.timestamp(old(view)@).unwrap() < guard.unwrap().claim_timestamp()
             },
+            final(view)@.contains(old(view)@),
             guard.is_none() ==> match attempt@.kind() {
-                EventKind::FailedCas { location, .. } => location == self.claimed.loc(),
+                EventKind::FailedCas { location, .. } => location == self.location(),
                 _ => false,
             },
             attempt@.occurred(),
@@ -296,19 +322,28 @@ impl<T> ClaimCell<T> {
 }
 
 impl<T> ClaimGuard<'_, T> {
-    closed spec fn cell(&self) -> &ClaimCell<T> {
+    pub(super) closed spec fn cell(&self) -> &ClaimCell<T> {
         self.cell
     }
 
-    closed spec fn active(&self) -> bool {
+    pub(super) closed spec fn active(&self) -> bool {
         &&& self.cell.wf()
         &&& self.token@.is_some()
         &&& self.cell.claimed.owns(self.token@.unwrap())
     }
 
-    closed spec fn ready(&self, view: euhedral_weak_memory::thread_view::ThreadView) -> bool {
+    pub(super) closed spec fn claim_timestamp(&self) -> nat {
+        self.token@.unwrap().value().0
+    }
+
+    pub(super) closed spec fn claim_view(&self) -> euhedral_weak_memory::thread_view::ThreadView {
+        self.token@.unwrap().value().1
+    }
+
+    pub(super) closed spec fn ready(&self, view: euhedral_weak_memory::thread_view::ThreadView) -> bool {
         &&& self.cell.claimed.timestamp(view).is_some()
-        &&& self.token@.unwrap().value() <= self.cell.claimed.timestamp(view).unwrap()
+        &&& self.token@.unwrap().value().0 <= self.cell.claimed.timestamp(view).unwrap()
+        &&& view.contains(self.token@.unwrap().value().1)
     }
 
     #[inline(always)]
@@ -329,6 +364,7 @@ impl<T> ClaimGuard<'_, T> {
         requires old(self).active(),
         ensures
             final(self).token@.is_none(),
+            final(self).cell() == old(self).cell(),
             unlock@.occurred(),
             unlock@.execution() == execution(),
             unlock@.thread() == thread@@,
@@ -336,8 +372,10 @@ impl<T> ClaimGuard<'_, T> {
             match unlock@.kind() {
                 EventKind::Write { location, timestamp, seq_cst } =>
                     location == old(self).cell().claimed.loc()
-                    && old(self).token@.unwrap().value() < timestamp
-                    && !seq_cst,
+                    && old(self).token@.unwrap().value().0 < timestamp
+                    && !seq_cst
+                    && old(self).cell().timestamp(view@@).is_some()
+                    && timestamp <= old(self).cell().timestamp(view@@).unwrap(),
                 _ => false,
             },
         opens_invariants [old(self).cell().namespace()]
@@ -350,31 +388,52 @@ impl<T> ClaimGuard<'_, T> {
     }
 
     #[inline]
-    fn release_inner_fenced(&mut self, order: &mut LocalOrder)
-        -> ((unlock, fence): (Ghost<Event>, Ghost<Event>))
-        requires old(self).active(),
+    pub(super) fn release_seq_cst_event(mut self, order: &mut LocalOrder)
+        -> ((unlock, fence, thread, view): (
+            Ghost<Event>, Ghost<Event>, Tracked<IsThread>, Tracked<ViewSeen>,
+        ))
+        requires self.active(),
         ensures
-            final(self).token@.is_none(),
             unlock@.occurred(),
             fence@.occurred(),
             unlock@.execution() == fence@.execution(),
+            fence@.execution() == execution(),
             fence@.kind() == EventKind::Fence,
+            fence@.thread() == thread@@,
             final(order).last() == Some(fence@),
             sequenced_before(unlock@, fence@),
             match unlock@.kind() {
                 EventKind::Write { location, timestamp, seq_cst } =>
-                    location == old(self).cell().claimed.loc()
-                    && old(self).token@.unwrap().value() < timestamp
-                    && !seq_cst,
+                    location == self.cell().location()
+                    && self.claim_timestamp() < timestamp
+                    && !seq_cst
+                    && self.cell().timestamp(view@@).is_some()
+                    && timestamp <= self.cell().timestamp(view@@).unwrap(),
                 _ => false,
             },
-        opens_invariants [old(self).cell().namespace()]
+        opens_invariants [self.cell().namespace()]
         no_unwind
     {
+        broadcast use euhedral_weak_memory::atomic_weak::group_view_history;
         let (unlock, _releasing, Tracked(mut view)) = self.release_inner(order);
+        let ghost released_at = view@;
         let (barrier, _fencing) = fence_sc(order, Tracked(&mut view));
-        proof { _releasing.get().agrees(_fencing.get()); }
-        (unlock, barrier)
+        proof {
+            _releasing.get().agrees(_fencing.get());
+            self.cell.claimed.timestamp_monotone(released_at, view@);
+        }
+        self.finish_release();
+        (unlock, barrier, _fencing, Tracked(view))
+    }
+
+    #[inline(always)]
+    #[verifier::external_body]
+    fn finish_release(self)
+        requires self.token@.is_none(),
+        opens_invariants none
+        no_unwind
+    {
+        mem::forget(self);
     }
 }
 

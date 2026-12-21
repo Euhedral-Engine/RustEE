@@ -23,57 +23,57 @@ tokenized_state_machine!(ClaimOwnership {
         pub atomic: AtomicPointsTo<bool>,
 
         #[sharding(variable)]
-        pub current: (nat, bool),
+        pub current: (nat, bool, ThreadView),
 
         #[sharding(option)]
-        pub guard: Option<nat>,
+        pub guard: Option<(nat, ThreadView)>,
     }
 
     init! {
-        start(initial: nat, atomic: AtomicPointsTo<bool>) {
+        start(initial: nat, message: ThreadView, atomic: AtomicPointsTo<bool>) {
             init atomic = atomic;
-            init current = (initial, false);
+            init current = (initial, false, message);
             init guard = None;
         }
     }
 
     transition! {
-        claim(source: nat) {
-            require pre.current == (source, false);
-            update current = (source + 1, true);
-            add guard += Some(source + 1);
+        claim(source: nat, message: ThreadView) {
+            require pre.current.0 == source && !pre.current.1;
+            update current = (source + 1, true, message);
+            add guard += Some((source + 1, message));
         }
     }
 
     transition! {
-        release(claim: nat, released: nat) {
-            require pre.current == (claim, true);
-            require claim < released;
+        release(claim: (nat, ThreadView), released: nat, message: ThreadView) {
+            require pre.current == (claim.0, true, claim.1);
+            require claim.0 < released;
             remove guard -= Some(claim);
-            update current = (released, false);
+            update current = (released, false, message);
         }
     }
 
     property! {
-        guard_is_current(claim: nat) {
+        guard_is_current(claim: (nat, ThreadView)) {
             have guard >= Some(claim);
-            assert pre.current == (claim, true);
+            assert pre.current == (claim.0, true, claim.1);
         }
     }
 
     #[invariant]
     pub fn guard_matches_current(&self) -> bool {
-        self.guard == if self.current.1 { Some(self.current.0) } else { None }
+        self.guard == if self.current.1 { Some((self.current.0, self.current.2)) } else { None }
     }
 
     #[inductive(start)]
-    fn start_inductive(post: Self, initial: nat, atomic: AtomicPointsTo<bool>) {}
+    fn start_inductive(post: Self, initial: nat, message: ThreadView, atomic: AtomicPointsTo<bool>) {}
 
     #[inductive(claim)]
-    fn claim_inductive(pre: Self, post: Self, source: nat) {}
+    fn claim_inductive(pre: Self, post: Self, source: nat, message: ThreadView) {}
 
     #[inductive(release)]
-    fn release_inductive(pre: Self, post: Self, claim: nat, released: nat) {}
+    fn release_inductive(pre: Self, post: Self, claim: (nat, ThreadView), released: nat, message: ThreadView) {}
 });
 
 objective_tokens!(ClaimOwnership { current, guard });
@@ -84,7 +84,9 @@ impl InvariantPredicate<(CellId, InstanceId), (AtomicPointsTo<bool>, ClaimOwners
     open spec fn inv(key: (CellId, InstanceId), state: (AtomicPointsTo<bool>, ClaimOwnership::current)) -> bool {
         &&& key.0 == state.0.loc()
         &&& key.1 == state.1.instance_id()
-        &&& claim_history(state.0.hist(), state.1.value())
+        &&& claim_history(state.0.hist(), (state.1.value().0, state.1.value().1))
+        &&& state.0.hist().get_thread_view(state.1.value().0) == Some(state.1.value().2)
+        &&& ordered_messages(state.0.hist())
     }
 }
 
@@ -95,17 +97,67 @@ pub open spec fn claim_history(history: AtomicHistory<bool>, current: (nat, bool
         ==> history.get_value(t + 1) == Some(true)
 }
 
+pub open spec fn ordered_messages(history: AtomicHistory<bool>) -> bool {
+    forall|older: nat, later: nat| #![trigger history.get(older), history.get(later)]
+        older <= later && history.get(older).is_some() && history.get(later).is_some()
+        ==> history.thread_view(later).contains(history.thread_view(older))
+}
+
+pub proof fn append_message(
+    before: AtomicHistory<bool>,
+    current: (nat, bool),
+    timestamp: nat,
+    value: bool,
+    message: ThreadView,
+)
+    requires
+        claim_history(before, current),
+        ordered_messages(before),
+        current.0 < timestamp,
+        message.contains(before.thread_view(current.0)),
+    ensures
+        ordered_messages(before.insert(timestamp, value, message)),
+{
+    broadcast use group_view_history;
+    let after = before.insert(timestamp, value, message);
+    assert forall|older: nat, later: nat| #![trigger after.get(older), after.get(later)]
+        older <= later && after.get(older).is_some() && after.get(later).is_some()
+        implies after.thread_view(later).contains(after.thread_view(older)) by {
+        if older != timestamp {
+            assert(before.get(older).is_some());
+            assert(before.contains_timestamp(older));
+        }
+        if later != timestamp {
+            assert(before.get(later).is_some());
+            assert(before.contains_timestamp(later));
+        }
+        if later == timestamp {
+            if older != timestamp {
+                assert(before.get(current.0).is_some());
+                assert(before.thread_view(current.0).contains(before.thread_view(older)));
+            }
+        }
+    }
+}
+
 pub proof fn initialized(history: AtomicHistory<bool>, initial: nat, message: ThreadView)
     requires
         history.is_singleton(initial, (false, message)),
     ensures
         claim_history(history, (initial, false)),
+        ordered_messages(history),
 {
     broadcast use group_view_history;
     assert(history.get(initial) == Some((false, message)));
     assert forall|t: nat| #[trigger] history.get_value(t) == Some(false)
         implies t == initial by {
         assert(history.get(t).is_some());
+    }
+    assert forall|older: nat, later: nat| #![trigger history.get(older), history.get(later)]
+        older <= later && history.get(older).is_some() && history.get(later).is_some()
+        implies history.thread_view(later).contains(history.thread_view(older)) by {
+        assert(history.contains_timestamp(older));
+        assert(history.contains_timestamp(later));
     }
 }
 

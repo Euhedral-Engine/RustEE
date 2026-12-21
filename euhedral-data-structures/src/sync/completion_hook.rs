@@ -25,7 +25,10 @@ mod wake;
 type FireInvariant = ();
 #[cfg(verus_keep_ghost)]
 type FireInvariant = euhedral_weak_memory::invariant::ObjectiveInvariant<
-    (vstd::cell::CellId, vstd::prelude::nat),
+    (
+        euhedral_weak_memory::atomic_weak::AtomicPointsTo<bool>,
+        vstd::prelude::nat,
+    ),
     euhedral_weak_memory::atomic_weak::AtomicPointsTo<bool>,
     fired_history::FirePredicate,
 >;
@@ -90,13 +93,13 @@ impl CompletionHook {
     pub fn register(&self, callback: Callback) -> Result<(), Callback> {
         let mut order = HookOrder::begin();
         if self.load_fired(&mut order) {
-            callback();
+            slot::invoke_once(callback);
             return Ok(());
         }
         let Some(slot) = self.claim_slot(&mut order) else {
             // The claim is held by a firing, or by another registration.
             if self.load_fired(&mut order) {
-                callback();
+                slot::invoke_once(callback);
                 return Ok(());
             }
             return Err(callback);
@@ -121,13 +124,20 @@ impl CompletionHook {
     pub fn fire(&self) -> bool {
         let mut order = HookOrder::begin();
         #[cfg(not(loom))]
-        let already = self.fired.publish(&mut order, Tracked::assume_new()).0;
-        #[cfg(loom)]
-        let already = self.fired.swap(true, Ordering::SeqCst);
-        if already {
-            return false;
+        {
+            let (already, guard, _, _) = self.fired.publish_and_claim(&self.slot, &mut order);
+            if already {
+                return false;
+            }
+            Self::run_claimed(guard);
         }
-        self.run_stored(&mut order);
+        #[cfg(loom)]
+        {
+            if self.fired.swap(true, Ordering::SeqCst) {
+                return false;
+            }
+            self.run_stored(&mut order);
+        }
         true
     }
 
@@ -159,22 +169,32 @@ impl CompletionHook {
         order: &mut HookOrder,
     ) {
         #[cfg(not(loom))]
-        slot.release_seq_cst_ordered(order);
+        {
+            let (_, claimed, _, _, _, _) = self.fired.recheck_and_retry(&self.slot, slot, order);
+            Self::run_claimed(claimed);
+        }
         #[cfg(loom)]
-        slot.release_seq_cst();
-        if self.load_fired(order) {
-            self.run_stored(order);
+        {
+            slot.release_seq_cst();
+            if self.load_fired(order) {
+                self.run_stored(order);
+            }
         }
     }
 
+    #[cfg(loom)]
     fn run_stored(&self, order: &mut HookOrder) {
-        let Some(mut slot) = self.claim_slot(order) else {
+        Self::run_claimed(self.claim_slot(order));
+    }
+
+    fn run_claimed(slot: Option<ClaimGuard<'_, Option<Callback>>>) {
+        let Some(mut slot) = slot else {
             return;
         };
         let callback = slot::take(&mut *slot);
         drop(slot);
         if let Some(callback) = callback {
-            callback();
+            slot::invoke_once(callback);
         }
     }
 }

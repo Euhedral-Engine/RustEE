@@ -12,8 +12,10 @@ current free write. The weak-memory rules give the acquire and release effects
 of the successful sequentially consistent operation.
 
 Release consumes the corresponding guard token and creates a new free write
-after the claim. Explicit fenced release puts an actual sequentially
-consistent fence after that write. Dropping the guard calls the release
+after the claim. Each successor's message view contains the preceding
+message view. The claim token records the acquired message view, which the
+holder maintains through release. Explicit fenced release puts an actual
+sequentially consistent fence after that write. Dropping the guard calls the release
 transition alone. A migrated guard begins a fresh local event sequence on
 the releasing thread.
 

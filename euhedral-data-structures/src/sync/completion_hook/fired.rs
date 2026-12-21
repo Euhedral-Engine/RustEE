@@ -1,13 +1,18 @@
 // verus: proven
 //! The first publication of the fired flag and the sources read by its rechecks.
 
+use crate::sync::{ClaimCell, ClaimGuard};
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::PAtomicWeakBool;
-#[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::full_fence::EventKind;
 use euhedral_weak_memory::atomic_weak::full_fence::{Event, LocalOrder};
 #[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::full_fence::{
+    EventKind, sequenced_before, sequenced_before_transitive,
+};
+#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::group_view_history;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::ThreadView;
 use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(verus_keep_ghost)]
 use vstd::cell::CellId;
@@ -20,6 +25,14 @@ use super::{FireInvariant, IsThread};
 
 verus! {
 
+type RecheckResult = (
+    bool, Ghost<Event>, Ghost<Event>, Ghost<Event>, Tracked<IsThread>, Tracked<ViewSeen>,
+);
+type FireAttempt<'a, T> = (bool, Option<ClaimGuard<'a, T>>, Ghost<Event>, Ghost<Option<Event>>);
+type RetryResult<'a, T> = (
+    bool, Option<ClaimGuard<'a, T>>, Ghost<Event>, Ghost<Event>, Ghost<Event>, Ghost<Option<Event>>,
+);
+
 pub(super) struct FiredFlag {
     atomic: PAtomicWeakBool,
     #[allow(dead_code, reason = "the invariant is used only by Verus")]
@@ -28,7 +41,7 @@ pub(super) struct FiredFlag {
 
 impl FiredFlag {
     pub closed spec fn wf(&self) -> bool {
-        self.inv@.constant().0 == self.loc()
+        self.inv@.constant().0.loc() == self.loc()
     }
 
     pub closed spec fn namespace(&self) -> int {
@@ -41,6 +54,10 @@ impl FiredFlag {
 
     pub closed spec fn initial(&self) -> nat {
         self.inv@.constant().1
+    }
+
+    pub closed spec fn timestamp(&self, view: ThreadView) -> Option<nat> {
+        self.inv@.constant().0.get_timestamp(view)
     }
 
     #[inline]
@@ -59,7 +76,7 @@ impl FiredFlag {
                 assert(history.get(t).is_some());
             }
         }
-        let tracked inv = FireInvariant::new((atomic.loc(), initial), points_to, namespace);
+        let tracked inv = FireInvariant::new((points_to, initial), points_to, namespace);
         FiredFlag { atomic, inv: Tracked(inv) }
     }
 
@@ -82,6 +99,8 @@ impl FiredFlag {
             match publication@.kind() {
                 EventKind::Write { location, timestamp, seq_cst } =>
                     location == self.loc() && seq_cst
+                    && self.timestamp(final(view)@).is_some()
+                    && timestamp <= self.timestamp(final(view)@).unwrap()
                     && (!already ==> timestamp == self.initial() + 1)
                     && (already ==> self.initial() + 1 < timestamp),
                 _ => false,
@@ -109,6 +128,7 @@ impl FiredFlag {
                 } else {
                     assert(source == self.initial());
                 }
+                self.inv@.constant().0.get_timestamp_loc(points_to, view@);
                 let ghost after = points_to.hist();
                 assert forall|t: nat| #[trigger] after.contains_timestamp(t)
                     implies self.initial() <= t by {
@@ -138,6 +158,7 @@ impl FiredFlag {
         requires self.wf(),
         ensures
             read@.occurred(),
+            final(view)@.contains(old(view)@),
             read@.thread() == thread@@,
             final(local).last() == Some(read@),
             read@.execution() == euhedral_weak_memory::atomic_weak::full_fence::execution(),
@@ -146,7 +167,9 @@ impl FiredFlag {
                     old(local).last().unwrap(), read@,
                 ),
             match read@.kind() {
-                EventKind::Load { location, source } => location == self.loc() && (fired == (self.initial() < source)),
+                EventKind::Load { location, source } =>
+                    location == self.loc() && (fired == (self.initial() < source))
+                    && (self.timestamp(old(view)@).is_some() ==> self.timestamp(old(view)@).unwrap() <= source),
                 _ => false,
             },
         opens_invariants [self.namespace()]
@@ -157,10 +180,12 @@ impl FiredFlag {
         let read;
         let thread;
         open_atomic_invariant!(self.inv.borrow().inner() => points_to => {
+            let ghost before = view@;
             let (value, Ghost(load), observed, witness) = self.atomic.load_sc_event(
                 local, Tracked(view), Tracked(&points_to),
             );
             proof {
+                self.inv@.constant().0.get_timestamp_loc(points_to, before);
                 let ghost history = points_to.hist();
                 assert(fire_history(history, self.initial()));
                 assert(history.get_value(load.timestamp) == Some(value));
@@ -177,6 +202,179 @@ impl FiredFlag {
             thread = witness;
         });
         (fired, read, thread)
+    }
+
+    #[inline]
+    pub(super) fn recheck_after_releasing<T>(
+        &self,
+        slot: ClaimGuard<'_, T>,
+        local: &mut LocalOrder,
+    ) -> ((fired, unlock, fence, read, witness, view): RecheckResult)
+        requires
+            self.wf(),
+            slot.active(),
+        ensures
+            unlock@.occurred(),
+            fence@.occurred(),
+            read@.occurred(),
+            read@.execution() == euhedral_weak_memory::atomic_weak::full_fence::execution(),
+            unlock@.execution() == fence@.execution(),
+            fence@.execution() == read@.execution(),
+            read@.thread() == witness@@,
+            fence@.kind() == EventKind::Fence,
+            sequenced_before(unlock@, fence@),
+            sequenced_before(fence@, read@),
+            final(local).last() == Some(read@),
+            match unlock@.kind() {
+                EventKind::Write { location, seq_cst, timestamp } =>
+                    !seq_cst && location == slot.cell().location()
+                    && slot.cell().timestamp(view@@).is_some()
+                    && timestamp <= slot.cell().timestamp(view@@).unwrap(),
+                _ => false,
+            },
+            match read@.kind() {
+                EventKind::Load { location, source } => location == self.loc() && (fired == (self.initial() < source)),
+                _ => false,
+            },
+        opens_invariants [slot.cell().namespace(), self.namespace()]
+        no_unwind
+    {
+        let ghost cell = slot.cell();
+        let (unlock, fence, _fencing, Tracked(mut view)) = slot.release_seq_cst_event(local);
+        let ghost released_at = view@;
+        let (fired, read, _rechecking) = self.recheck(local, Tracked(&mut view));
+        proof {
+            _fencing.get().agrees(_rechecking.get());
+            cell.timestamp_monotone(released_at, view@);
+        }
+        (fired, unlock, fence, read, _rechecking, Tracked(view))
+    }
+
+    #[inline]
+    pub(super) fn publish_and_claim<'a, T>(
+        &self,
+        slot: &'a ClaimCell<T>,
+        local: &mut LocalOrder,
+    ) -> ((already, guard, publication, attempted): FireAttempt<'a, T>)
+        requires
+            self.wf(),
+            slot.wf(),
+        ensures
+            publication@.occurred(),
+            already ==> guard.is_none() && attempted@.is_none(),
+            !already ==> {
+                &&& attempted@.is_some()
+                &&& attempted@.unwrap().occurred()
+                &&& attempted@.unwrap().execution() == publication@.execution()
+                &&& publication@.kind() == (EventKind::Write {
+                    location: self.loc(), timestamp: self.initial() + 1, seq_cst: true,
+                })
+                &&& sequenced_before(publication@, attempted@.unwrap())
+                &&& guard.is_some() ==> {
+                    &&& guard.unwrap().active()
+                    &&& guard.unwrap().cell() == slot
+                    &&& self.timestamp(guard.unwrap().claim_view()).is_some()
+                    &&& self.initial() < self.timestamp(guard.unwrap().claim_view()).unwrap()
+                }
+                &&& guard.is_none() ==> match attempted@.unwrap().kind() {
+                    EventKind::FailedCas { location, .. } => location == slot.location(),
+                    _ => false,
+                }
+            },
+        opens_invariants [self.namespace(), slot.namespace()]
+        no_unwind
+    {
+        broadcast use group_view_history;
+        let tracked mut view = ViewSeen::new();
+        let (already, publication, _publisher) = self.publish(local, Tracked(&mut view));
+        if already {
+            return (already, None, publication, Ghost(None));
+        }
+        let ghost published_view = view@;
+        let (guard, _claim, _claimer) = slot.try_claim_event(local, Tracked(&mut view));
+        proof {
+            _publisher.get().agrees(_claimer.get());
+            if guard.is_some() {
+                let acquired = guard.unwrap().claim_view();
+                assert(acquired.contains(published_view));
+                self.inv@.constant().0.get_timestamp_monotonic(acquired, published_view);
+            }
+        }
+        (already, guard, publication, Ghost(Some(_claim@)))
+    }
+
+    #[inline]
+    pub(super) fn recheck_and_retry<'a, T>(
+        &self,
+        slot: &'a ClaimCell<T>,
+        guard: ClaimGuard<'a, T>,
+        local: &mut LocalOrder,
+    ) -> ((fired, claimed, unlock, fence, read, retry): RetryResult<'a, T>)
+        requires
+            self.wf(),
+            slot.wf(),
+            guard.active(),
+            guard.cell() == slot,
+        ensures
+            unlock@.occurred(),
+            fence@.occurred(),
+            read@.occurred(),
+            unlock@.execution() == fence@.execution(),
+            fence@.execution() == read@.execution(),
+            fence@.kind() == EventKind::Fence,
+            sequenced_before(unlock@, fence@),
+            sequenced_before(fence@, read@),
+            match unlock@.kind() {
+                EventKind::Write { location, seq_cst, .. } => !seq_cst && location == slot.location(),
+                _ => false,
+            },
+            match read@.kind() {
+                EventKind::Load { location, source } => location == self.loc() && (fired == (self.initial() < source)),
+                _ => false,
+            },
+            !fired ==> claimed.is_none() && retry@.is_none(),
+            fired ==> {
+                &&& retry@.is_some()
+                &&& retry@.unwrap().occurred()
+                &&& retry@.unwrap().execution() == fence@.execution()
+                &&& sequenced_before(fence@, retry@.unwrap())
+                &&& claimed.is_some() ==> {
+                    &&& claimed.unwrap().active()
+                    &&& claimed.unwrap().cell() == slot
+                    &&& match unlock@.kind() {
+                        EventKind::Write { timestamp, .. } => timestamp < claimed.unwrap().claim_timestamp(),
+                        _ => false,
+                    }
+                }
+                &&& claimed.is_none() ==> match retry@.unwrap().kind() {
+                    EventKind::FailedCas { location, .. } => location == slot.location(),
+                    _ => false,
+                }
+            },
+        opens_invariants [self.namespace(), slot.namespace()]
+        no_unwind
+    {
+        let (fired, unlock, fence, read, _rechecking, Tracked(mut view)) = self.recheck_after_releasing(guard, local);
+        if !fired {
+            return (fired, None, unlock, fence, read, Ghost(None));
+        }
+        let ghost retry_view = view@;
+        let (claimed, _attempt, _claiming) = slot.try_claim_event(local, Tracked(&mut view));
+        proof {
+            _rechecking.get().agrees(_claiming.get());
+            assert(sequenced_before(read@, _attempt@));
+            assert(_attempt@.execution() == fence@.execution());
+            sequenced_before_transitive(fence@, read@, _attempt@);
+            if claimed.is_some() {
+                assert(slot.timestamp(retry_view).is_some());
+                assert(slot.timestamp(retry_view).unwrap() < claimed.unwrap().claim_timestamp());
+                if let EventKind::Write { timestamp, .. } = unlock@.kind() {
+                    assert(timestamp <= slot.timestamp(retry_view).unwrap());
+                    assert(timestamp < claimed.unwrap().claim_timestamp());
+                }
+            }
+        }
+        (fired, claimed, unlock, fence, read, Ghost(Some(_attempt@)))
     }
 
     #[inline]

@@ -37,4 +37,16 @@ pub(super) fn take<T>(slot: &mut Option<T>) -> (callback: Option<T>)
     replace(slot, None)
 }
 
+#[inline]
+pub(super) fn invoke_once<F: FnOnce()>(callback: F) -> (called: Ghost<F>)
+    requires call_requires(callback, ()),
+    ensures
+        called@ == callback,
+        call_ensures(called@, (), ()),
+{
+    let ghost supplied = callback;
+    callback();
+    Ghost(supplied)
+}
+
 } // verus!
