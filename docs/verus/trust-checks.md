@@ -45,6 +45,12 @@ The PlainQueue callback boundary also checks the executable shape of its two
 Verus verifies their callback preconditions, results, and trace updates.
 The source rule requires exactly one executable invocation per recorded
 transition, since the verifier's callback contract does not count calls.
+The source check also pins the entire callback owner, including
+construction and receipt finalization. This covers the executable
+guarantee that the original closures stay attached to their tracked
+history through finalization. Verus still verifies the owner. Review
+changes to the owner and its SHA-256 pin together.
+[Callback owner](../../euhedral-data-structures/src/queues/plain_queue/callbacks.rs).
 
 **The lists.** Each crate with labelled files has a `verus-files.toml` beside its `Cargo.toml`: its proven files, and
 its trusted files with the SHA-256 of each. The same test writes them: run normally it fails when a committed list

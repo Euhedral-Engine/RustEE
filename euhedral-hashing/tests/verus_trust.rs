@@ -31,6 +31,7 @@ use crates::crate_problems;
 use labels::{Label, label};
 use lists::{COMMITTED, FILE_LIST, render};
 use rules::{callback_invocation_problems, ghost_mounts, plain_problems, proven_problems};
+use sha256::sha256;
 use tokens::{Token, tokens};
 use workspace::{Source, members, sources, workspace};
 
@@ -38,7 +39,11 @@ use workspace::{Source, members, sources, workspace};
 /// rest of the workspace.
 const VSTD_EXEMPT: &str = "euhedral-weak-memory/src/";
 
+const PLAIN_QUEUE: &str = "euhedral-data-structures/src/queues/plain_queue.rs";
 const PLAIN_QUEUE_CALLBACKS: &str = "euhedral-data-structures/src/queues/plain_queue/callbacks.rs";
+// Verus checks each history transition. The pin covers closure ownership across the entire interface.
+const PLAIN_QUEUE_CALLBACKS_SHA256: &str =
+    "769ea081719250d3fd80e829699c2c721a08e91168e4bd2092f5e5897480b678";
 const CALLBACK_INVOCATIONS: &str =
     "euhedral-data-structures/src/queues/plain_queue/callbacks/invocation.rs";
 
@@ -73,6 +78,14 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             Label::Plain => lines.extend(plain_problems(tokens)),
             Label::Trusted => {}
         }
+        if source.path == PLAIN_QUEUE_CALLBACKS
+            && sha256(source.text.as_bytes()) != PLAIN_QUEUE_CALLBACKS_SHA256
+        {
+            lines.push((
+                1,
+                "callback ownership: audited source differs from its pin".to_owned(),
+            ));
+        }
         if source.path == CALLBACK_INVOCATIONS {
             lines.extend(callback_invocation_problems(tokens));
             if found != Label::Proven {
@@ -102,16 +115,17 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             ));
         }
     }
-    if sources
-        .iter()
-        .any(|source| source.path == PLAIN_QUEUE_CALLBACKS)
-        && !sources
-            .iter()
-            .any(|source| source.path == CALLBACK_INVOCATIONS)
-    {
-        problems.push(format!(
-            "{CALLBACK_INVOCATIONS}:1: callback invocation: missing invocation helpers"
-        ));
+    for (parent, child) in [
+        (PLAIN_QUEUE, PLAIN_QUEUE_CALLBACKS),
+        (PLAIN_QUEUE_CALLBACKS, CALLBACK_INVOCATIONS),
+    ] {
+        if sources.iter().any(|source| source.path == parent)
+            && !sources.iter().any(|source| source.path == child)
+        {
+            problems.push(format!(
+                "{child}:1: callback ownership: missing callback boundary source"
+            ));
+        }
     }
     let labelled_members: BTreeSet<String> = labelled.keys().cloned().collect();
     problems.extend(crate_problems(root_manifest, manifests, &labelled_members));
