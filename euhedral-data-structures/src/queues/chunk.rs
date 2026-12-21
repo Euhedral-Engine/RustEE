@@ -113,7 +113,8 @@ pub trait SlotStorage<T>: sealed::Sealed + Sized {
 
     /// # Safety
     ///
-    /// The slot must be `FULL` and the caller the sole consumer.
+    /// The caller must have acquired the `FULL` publication and must remain the sole
+    /// consumer for the lifetime of the returned reference.
     #[doc(hidden)]
     unsafe fn peek(&self) -> &T;
 
@@ -244,7 +245,7 @@ impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {
             !raw.is_null() && raw != LINK_PTR && (raw.addr() & 1) == 0,
             "CompactPointer::into_raw must return a non-null, 2-byte-aligned pointer"
         );
-        self.ptr.store(raw, Ordering::Release);
+        self.ptr.publish_value(raw);
     }
 
     #[inline]
@@ -255,8 +256,8 @@ impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {
     #[inline]
     unsafe fn peek(&self) -> &T {
         // SAFETY:
-        // - The slot is `FULL` and the caller is the sole consumer; producers cannot overwrite
-        //   this slot until `head` advances after `take`.
+        // - The caller acquired the `FULL` publication and is the sole consumer. The producer
+        //   can overwrite the word after acquiring the consumer's later `head` publication.
         // - `AtomicPtr<u8>` has the same in-memory layout as `*mut u8`, and `CompactPointer`
         //   guarantees `T` has the exact same layout and bit representation as the stored pointer.
         let word = unsafe { self.ptr.borrow_word_for_peek() };

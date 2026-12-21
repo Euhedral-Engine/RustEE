@@ -11,7 +11,7 @@ pub use weak_atomic_types::*;
 pub mod full_fence;
 #[path = "atomic_weak/pointer.rs"]
 mod pointer;
-pub use pointer::PAtomicWeakPtr;
+pub use pointer::{PAtomicWeakPtr, PeekPublication};
 
 mod weak_atomic_types {
 

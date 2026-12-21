@@ -793,6 +793,18 @@ fn slot_word_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
             ],
             "slot word access",
         )),
+        "euhedral-weak-memory/src/atomic_weak/pointer/peek.rs" => {
+            if !one_pointer_effect(
+                tokens,
+                "store_for_peek",
+                "self.store(value, Ordering::Release, Tracked(view), Tracked(point))",
+            ) {
+                problems.push((
+                    1,
+                    "compact peek publication must store once with Release".to_owned(),
+                ));
+            }
+        }
         TAGS => {
             for (tag, publish, observe) in [
                 (
@@ -821,7 +833,10 @@ fn slot_word_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
                 unique_item_body(tokens, "#[verus_verify] impl PointerTag {").unwrap_or(&[]);
             problems.extend(required_effects(
                 pointer,
-                &[("borrow_word_for_peek", "verus_exec_expr! { unsafe { self.atomic.borrow_word_for_peek(Tracked(point), Tracked(view), Ghost(tip)) } }")],
+                &[
+                    ("borrow_word_for_peek", "verus_exec_expr! { unsafe { self.atomic.borrow_word_for_peek(Tracked(point), Tracked(view), Tracked(publication)) } }"),
+                    ("publish_value", "let _publication = verus_exec_expr! { self.atomic.store_for_peek(value, Tracked(point), Tracked(view)) }; ()"),
+                ],
                 "checked slot tag dispatch",
             ));
         }
@@ -1012,11 +1027,19 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         .unwrap_or(&[]);
         problems.extend(required_effects(
             pointer_slot,
-            &[(
-                "peek",
-                "let word = unsafe { self.ptr.borrow_word_for_peek() };
+            &[
+                (
+                    "peek",
+                    "let word = unsafe { self.ptr.borrow_word_for_peek() };
                 unsafe { &*ptr::from_ref(word).cast::<T>() }",
-            )],
+                ),
+                (
+                    "publish",
+                    "let raw = value.into_raw();
+                debug_assert!(!raw.is_null() && raw != LINK_PTR && (raw.addr() & 1) == 0,);
+                self.ptr.publish_value(raw);",
+                ),
+            ],
             "compact pointer storage",
         ));
     }

@@ -66,10 +66,13 @@ the successor transfers the original lease and activation and a view
 covering the staged successor. It also yields the right to reset the
 predecessor's pointer to null with Relaxed.
 Both native slot layouts dispatch through the checked
-[tag operations](../../src/queues/chunk/slot_link.rs). Compact peek borrows
-the stable pointer word for the lifetime of its history borrow. Exclusive
-slot cleanup consumes the tag history before borrowing the same word
-mutably. The native rotation is source-audited. Core still has to supply
+[tag operations](../../src/queues/chunk/slot_link.rs). Compact peek requires
+the publication at the tip of the pointer history and a view that covers
+its Release message. It keeps the history borrowed while the pointer word
+is shared. Core orders writes before and after the borrow through the
+slot and role handoffs. Exclusive slot cleanup consumes the tag history
+before borrowing the same word mutably. The native rotation is
+source-audited. Core still has to supply
 the slot authority, the actual chunk-to-marker association, and the
 authority to recycle the predecessor with empty slots. Destruction walks
 the native pointer chain.

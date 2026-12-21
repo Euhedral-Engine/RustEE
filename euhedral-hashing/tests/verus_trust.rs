@@ -1058,6 +1058,12 @@ fn compact_slots_borrow_only_their_existing_words() {
     let (_, _, sources) = read_workspace();
     for (path, original, replacement, diagnostic) in [
         (
+            "euhedral-weak-memory/src/atomic_weak/pointer/peek.rs",
+            "self.store(value, Ordering::Release, Tracked(view), Tracked(point))",
+            "self.store(value, Ordering::Relaxed, Tracked(view), Tracked(point))",
+            "compact peek publication must store once with Release",
+        ),
+        (
             "euhedral-weak-memory/src/atomic_weak.rs",
             "self.ato.get_mut()",
             "panic!()",

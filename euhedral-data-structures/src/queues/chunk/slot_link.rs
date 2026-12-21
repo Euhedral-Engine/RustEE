@@ -11,7 +11,8 @@ use super::{LINK, LINK_ADDRESS};
 use crate::queues::chunk::successor::verus::{LinkHandoff, LinkPublication, StagedSuccessor};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{
-    AtomicPointsTo, LoadData, StoreData, load_acquire, load_relaxed, store_relaxed, store_release,
+    AtomicPointsTo, LoadData, PeekPublication, StoreData, load_acquire, load_relaxed,
+    store_relaxed, store_release,
 };
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ViewSeen;
@@ -171,15 +172,18 @@ impl PointerTag {
 
     /// # Safety
     ///
-    /// The consumer must keep the pointer word stable for the returned borrow.
+    /// Prior writes must happen before the borrow. Later writes must happen after it ends.
     #[inline(always)]
     #[verus_spec(result =>
         with Tracked(point): Tracked<&'a AtomicPointsTo<*mut u8>>,
-            Tracked(view): Tracked<&ViewSeen>, Ghost(tip): Ghost<nat>
+            Tracked(view): Tracked<&ViewSeen>, Tracked(publication): Tracked<&PeekPublication>
         requires
-            self.loc() == point.loc(), point.hist().is_max_timestamp(tip),
-            point.get_timestamp(view@) matches Some(seen) && tip <= seen,
-        ensures *result == point.hist().value(tip),
+            self.loc() == point.loc(),
+            publication.recorded_by(*point),
+            point.hist().is_max_timestamp(publication.timestamp()),
+            point.get_timestamp(view@) matches Some(seen) && publication.timestamp() <= seen,
+            view@.contains(publication.message_view()),
+        ensures *result == point.hist().value(publication.timestamp()),
         opens_invariants none
         no_unwind
     )]
@@ -188,8 +192,29 @@ impl PointerTag {
         reason = "the proof ties the history borrow to the returned word"
     )]
     pub(super) unsafe fn borrow_word_for_peek<'a>(&'a self) -> &'a *mut u8 {
-        // SAFETY: The consumer's borrow keeps the pointer word stable.
-        verus_exec_expr! { unsafe { self.atomic.borrow_word_for_peek(Tracked(point), Tracked(view), Ghost(tip)) } }
+        // SAFETY: The consumer synchronized with the publication and keeps the word stable.
+        verus_exec_expr! { unsafe { self.atomic.borrow_word_for_peek(Tracked(point), Tracked(view), Tracked(publication)) } }
+    }
+
+    #[inline(always)]
+    #[verus_spec(
+        with Tracked(point): Tracked<&mut AtomicPointsTo<*mut u8>>, Tracked(view): Tracked<&mut ViewSeen>
+            -> publication: Tracked<PeekPublication>
+        requires self.loc() == old(point).loc(),
+        ensures
+            publication@.recorded_by(*final(point)),
+            publication@.value() == value,
+            store_release(*old(point), *final(point), old(view)@, final(view)@, value,
+                publication@.timestamp(), publication@.message_view()),
+        opens_invariants none
+        no_unwind
+    )]
+    #[allow(clippy::unused_unit, reason = "the proof returns the publication")]
+    pub(super) fn publish_value(&self, value: *mut u8) {
+        let _publication =
+            verus_exec_expr! { self.atomic.store_for_peek(value, Tracked(point), Tracked(view)) };
+        proof_with! { |= _publication }
+        ()
     }
 
     #[inline(always)]

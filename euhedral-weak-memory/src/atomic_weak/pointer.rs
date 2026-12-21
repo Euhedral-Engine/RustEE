@@ -18,6 +18,10 @@ use super::{
 };
 use crate::thread_view::ViewSeen;
 
+#[path = "pointer/peek.rs"]
+mod peek;
+pub use peek::PeekPublication;
+
 verus! {
 
 type OrderedPointerResult<T, Data> = (*mut T, Ghost<Data>, Ghost<Option<Event>>, Tracked<Option<IsThread>>);
@@ -315,21 +319,25 @@ impl PAtomicWeakPtr<u8> {
     /// Borrows the pointer word while a compact slot's consumer peeks at it.
     ///
     /// # Safety
-    /// No thread may write to the pointer word for the lifetime of the returned reference.
+    /// Prior writes to the pointer word must happen before the borrow. Later writes must
+    /// happen after the borrow ends.
     #[inline(always)]
     #[verifier::external_body]
     pub unsafe fn borrow_word_for_peek<'a>(
         &'a self, Tracked(point): Tracked<&'a AtomicPointsTo<*mut u8>>,
-        Tracked(view): Tracked<&ViewSeen>, Ghost(tip): Ghost<nat>,
+        Tracked(view): Tracked<&ViewSeen>, Tracked(publication): Tracked<&PeekPublication>,
     ) -> (word: &'a *mut u8)
         requires
-            self.loc() == point.loc(), point.hist().is_max_timestamp(tip),
-            point.get_timestamp(view@) matches Some(seen) && tip <= seen,
-        ensures *word == point.hist().value(tip),
+            self.loc() == point.loc(),
+            publication.recorded_by(*point),
+            point.hist().is_max_timestamp(publication.timestamp()),
+            point.get_timestamp(view@) matches Some(seen) && publication.timestamp() <= seen,
+            view@.contains(publication.message_view()),
+        ensures *word == point.hist().value(publication.timestamp()),
         opens_invariants none
         no_unwind
     {
-        // SAFETY: The caller holds the word stable for this borrow.
+        // SAFETY: The caller synchronizes with the last write and holds the word stable.
         unsafe { &*self.atomic.as_ptr() }
     }
 
