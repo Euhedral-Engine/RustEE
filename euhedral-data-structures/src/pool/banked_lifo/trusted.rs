@@ -59,6 +59,16 @@ pub(super) mod WordIds {
     pub type stamps = ();
 }
 #[cfg(verus_keep_ghost)]
+#[path = "verus/id_start.rs"]
+pub(super) mod id_start;
+#[cfg(verus_keep_ghost)]
+pub(super) use id_start::id_start as IdStart;
+#[cfg(not(verus_keep_ghost))]
+#[allow(non_snake_case, reason = "erased bitmap startup token names")]
+pub(super) mod IdStart {
+    pub type Instance = ();
+}
+#[cfg(verus_keep_ghost)]
 #[path = "verus/id_zeroes.rs"]
 pub(super) mod id_zeroes;
 #[cfg(verus_keep_ghost)]
@@ -85,6 +95,10 @@ pub(super) type LinkWrites = ();
 #[cfg(verus_keep_ghost)]
 #[path = "verus/record.rs"]
 pub(super) mod record_fields;
+#[cfg(verus_keep_ghost)]
+pub(super) use record_fields::FieldState;
+#[cfg(not(verus_keep_ghost))]
+pub(super) type FieldState = ();
 #[cfg(verus_keep_ghost)]
 #[path = "verus/refs_model.rs"]
 pub(super) mod refs_model;

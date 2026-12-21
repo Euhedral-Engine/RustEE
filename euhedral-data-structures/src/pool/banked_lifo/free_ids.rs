@@ -1,14 +1,17 @@
 // verus: proven
 //! Reusable metadata IDs with a bounded prefix search.
 
+use super::trusted::IdStart;
 #[cfg(verus_keep_ghost)]
-use super::trusted::id_model::{IdLease, has_bit};
+use super::trusted::id_model::{IdLease, IdRelease, has_bit};
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_model::ZeroReferenceCount;
 #[cfg(verus_keep_ghost)]
 use super::trusted::{WordIds, axiom_u64_trailing_zeros};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
+#[cfg(verus_keep_ghost)]
+use vstd::cell::CellId;
 use vstd::prelude::*;
 
 mod word;
@@ -33,6 +36,8 @@ pub(super) struct FreeIds {
     ns: Ghost<int>,
     #[allow(dead_code, reason = "proofs bind each metadata ID to its reference counter")]
     keys: Ghost<Map<nat, RefKey>>,
+    #[allow(dead_code, reason = "only proofs open the allocator's startup protocol")]
+    startup: Tracked<IdStart::Instance>,
 }
 
 pub(super) open spec fn ceil_words(capacity: nat) -> nat {
@@ -53,10 +58,19 @@ impl FreeIds {
 
     pub(super) closed spec fn wf(&self) -> bool {
         &&& self.words@.len() == ceil_words(self.capacity@ as nat)
-        &&& valid_words(self.words@, self.capacity@, self.ns@, self.keys@)
+        &&& valid_words(self.words@, self.capacity@, self.ns@, self.keys@, self.start_id())
     }
 
     pub(super) closed spec fn keys(&self) -> Map<nat, RefKey> { self.keys@ }
+
+    pub(super) closed spec fn start_id(&self) -> InstanceId { self.startup@.id() }
+
+    pub(super) proof fn start(tracked &self, tracked permit: IdStart::unstarted) -> (tracked ready: IdStart::ready)
+        requires permit.instance_id() == self.start_id(),
+        ensures ready.instance_id() == self.start_id(),
+    {
+        self.startup.borrow().start(permit)
+    }
 
     pub(super) open spec fn returns_zero(
         &self, index: nat, zero: Option<ZeroReferenceCount>, view: ThreadView,
@@ -71,6 +85,23 @@ impl FreeIds {
         &&& 0 <= word < self.words@.len()
         &&& token.bit() == (index % 64) as u32
         &&& token.instance_id() == self.words@[word].identity()
+    }
+
+    pub(super) closed spec fn word_at(&self, index: usize) -> Option<(CellId, InstanceId)> {
+        let word = (index / 64) as int;
+        if index < self.capacity() && 0 <= word < self.words@.len() {
+            Some((self.words@[word].loc(), self.words@[word].identity()))
+        } else {
+            None
+        }
+    }
+
+    pub(super) open spec fn released(
+        &self, index: usize, release: IdRelease, invoked: ThreadView, returned: ThreadView,
+    ) -> bool {
+        let cell = self.word_at(index);
+        &&& cell.is_some()
+        &&& release.witnessed(cell.unwrap().0, cell.unwrap().1, (index % 64) as u32, invoked, returned)
     }
 
     pub(super) closed spec fn missed(
@@ -157,13 +188,14 @@ proof fn extract_word_zeroes(
     local
 }
 
-spec fn valid_words(words: Seq<FreeWord>, capacity: usize, ns: int, keys: Map<nat, RefKey>) -> bool {
+spec fn valid_words(words: Seq<FreeWord>, capacity: usize, ns: int, keys: Map<nat, RefKey>, start: InstanceId) -> bool {
     forall|index: int| 0 <= index < words.len() ==> {
         let word = #[trigger] words[index];
         &&& word.wf()
         &&& word.namespace() == ns
         &&& word.allowed() == prefix_mask(capacity as nat, index as nat)
         &&& word.keys() == word_keys(keys, index as nat)
+        &&& word.start_id() == start
     }
 }
 
@@ -213,13 +245,16 @@ fn mask_for(capacity: usize, word: usize) -> (mask: u64)
 impl FreeIds {
     #[verus_spec(result =>
         with Ghost(ns): Ghost<int>, Tracked(initial): Tracked<ViewSeen>, Ghost(keys): Ghost<Map<nat, RefKey>>,
-            Tracked(zeroes): Tracked<Map<nat, ZeroReferenceCount>> -> installed: Tracked<ViewSeen>
+            Tracked(zeroes): Tracked<Map<nat, ZeroReferenceCount>>
+            -> installed: Tracked<(ViewSeen, Option<IdStart::unstarted>)>
         requires pending_zeroes(keys, zeroes, 0, capacity, initial@),
         ensures
-            installed@@.contains(initial@),
+            installed@.0@.contains(initial@),
+            installed@.1.is_some() == result.is_ok(),
             result.is_ok() ==> {
                 let ids = result.unwrap();
-                ids.wf() && ids.capacity() == capacity && ids.namespace() == ns && ids.keys() == keys
+                &&& ids.wf() && ids.capacity() == capacity && ids.namespace() == ns && ids.keys() == keys
+                &&& installed@.1.unwrap().instance_id() == ids.start_id()
             },
     )]
     pub(super) fn new(capacity: usize) -> Result<Self, StorageError> {
@@ -227,16 +262,21 @@ impl FreeIds {
         let mut words = Vec::new();
         if words.try_reserve_exact(length).is_err() {
             return {
-                proof_with! { |= Tracked(initial) }
+                proof_with! { |= Tracked((initial, None)) }
                 Err(StorageError)
             };
         }
-        proof_decl! { let tracked mut view = initial; let tracked mut remaining = zeroes; }
+        proof_decl! {
+            let tracked (Tracked(startup), Tracked(start), _) = IdStart::Instance::new();
+            let tracked mut view = initial;
+            let tracked mut remaining = zeroes;
+        }
         let mut index = 0;
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant length == ceil_words(capacity as nat), index <= length,
-                words@.len() == index, valid_words(words@, capacity, ns, keys), view@.contains(initial@),
+                words@.len() == index, valid_words(words@, capacity, ns, keys, startup.id()), view@.contains(initial@),
                 pending_zeroes(keys, remaining, (64 * index) as nat, capacity, initial@),
+                start.is_some() && start.unwrap().instance_id() == startup.id(),
             decreases length - index,
         ))]
         while index < length {
@@ -246,7 +286,7 @@ impl FreeIds {
                 proof_decl! {
                     let tracked local = extract_word_zeroes(keys, &mut remaining, index as nat, capacity, mask, initial@, view@);
                 }
-                proof_with! { Ghost(ns), Tracked(view), Ghost(word_keys(keys, index as nat)), Tracked(local) => Tracked(updated) }
+                proof_with! { Ghost(ns), Tracked(view), Ghost(word_keys(keys, index as nat)), Tracked(local), Ghost(startup.id()) => Tracked(updated) }
                 FreeWord::new(mask)
             };
             words.push(word);
@@ -255,7 +295,7 @@ impl FreeIds {
                 assert forall|i: int| 0 <= i < words@.len() implies {
                     let word = #[trigger] words@[i];
                     word.wf() && word.namespace() == ns && word.allowed() == prefix_mask(capacity as nat, i as nat)
-                        && word.keys() == word_keys(keys, i as nat)
+                        && word.keys() == word_keys(keys, i as nat) && word.start_id() == startup.id()
                 } by {
                     if i < index {
                         assert(words@[i] == before[i]);
@@ -264,15 +304,15 @@ impl FreeIds {
             }
             index += 1;
         }
-        let ids = verus_exec_expr! { Self { words, capacity: Ghost(capacity), ns: Ghost(ns), keys: Ghost(keys) } };
-        proof_with! { |= Tracked(view) }
+        let ids = verus_exec_expr! { Self { words, capacity: Ghost(capacity), ns: Ghost(ns), keys: Ghost(keys), startup: Tracked(startup) } };
+        proof_with! { |= Tracked((view, start)) }
         Ok(ids)
     }
 
     #[verus_spec(out =>
-        with Tracked(vs): Tracked<&mut ViewSeen>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&IdStart::ready>
             -> scanned: Tracked<(Option<IdLease>, Map<nat, WordIds::samples>, Option<ZeroReferenceCount>)>
-        requires self.wf(), bound <= self.capacity(),
+        requires self.wf(), bound <= self.capacity(), ready.instance_id() == self.start_id(),
         ensures
             final(vs)@.contains(old(vs)@),
             match out {
@@ -295,6 +335,7 @@ impl FreeIds {
             invariant self.wf(), bound <= self.capacity(), length == ceil_words(bound as nat),
                 length <= self.words@.len(), index <= length,
                 words@ == self.words@.subrange(0, length as int), self.missed(bound, index as nat, inspected),
+                ready.instance_id() == self.start_id(),
                 initial == old(vs)@, vs@.contains(initial),
             decreases length - index,
         ))]
@@ -303,7 +344,7 @@ impl FreeIds {
             let word = &words[index];
             proof_decl! { let tracked attempt; }
             let selected = {
-                proof_with! { Tracked(&mut *vs) => Tracked(attempt) }
+                proof_with! { Tracked(&mut *vs), Tracked(ready) => Tracked(attempt) }
                 Self::claim_word(word, mask)
             };
             if let Some(bit) = selected {
@@ -351,9 +392,9 @@ impl FreeIds {
 
     #[inline]
     #[verus_spec(out =>
-        with Tracked(vs): Tracked<&mut ViewSeen>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&IdStart::ready>
             -> held: Tracked<(Option<IdLease>, Option<WordIds::samples>, Option<ZeroReferenceCount>)>
-        requires word.wf(),
+        requires word.wf(), ready.instance_id() == word.start_id(),
         ensures
             final(vs)@.contains(old(vs)@),
             match out {
@@ -381,6 +422,7 @@ impl FreeIds {
         };
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant word.wf(), initial == old(vs)@, vs@.contains(initial),
+                ready.instance_id() == word.start_id(),
         ))]
         loop {
             let options = current & mask;
@@ -407,7 +449,7 @@ impl FreeIds {
             }
             proof_decl! { let tracked claim; }
             let attempt = {
-                proof_with! { Tracked(&mut *vs) => Tracked(claim) }
+                proof_with! { Tracked(&mut *vs), Tracked(ready) => Tracked(claim) }
                 word.claim(current, bit)
             };
             match attempt {
@@ -425,10 +467,17 @@ impl FreeIds {
 
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(token): Tracked<IdLease>,
-            Tracked(zero): Tracked<Option<ZeroReferenceCount>>
+            Tracked(zero): Tracked<Option<ZeroReferenceCount>> -> released: Ghost<IdRelease>
         requires self.wf(), self.owns(index, token), self.returns_zero(index as nat, zero, old(vs)@),
-        ensures final(vs)@.contains(old(vs)@),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            self.released(index, released@, old(vs)@, final(vs)@),
+            self.returns_zero(index as nat, zero, released@.event.store_message_view),
         no_unwind
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "the proof attaches the physical release to the unit return"
     )]
     pub(super) fn release(&self, index: usize) {
         let offset = index & 63;
@@ -443,8 +492,9 @@ impl FreeIds {
             assert(bits[bit as int] == bit);
             assert(bits.contains(bit));
         }
+        proof_decl! { let ghost released; }
         let before = {
-            proof_with! { Tracked(vs), Tracked(token), Tracked(zero) }
+            proof_with! { Tracked(vs), Tracked(token), Tracked(zero) => Ghost(released) }
             word.release(bit)
         };
         proof! {
@@ -453,5 +503,7 @@ impl FreeIds {
                 requires !has_bit(before, bit), bit < 64, mask == 1u64 << bit as u64,;
         }
         debug_assert_eq!(before & (1u64 << bit), 0);
+        proof_with! { |= Ghost(released) }
+        ()
     }
 }

@@ -1,10 +1,12 @@
 // verus: proven
 //! Exclusive storage IDs and release publications for one bitmap word.
 
-use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
+use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::group_view_history;
+use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, UpdateData, update_success};
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use verus_state_machines_macros::tokenized_state_machine;
+use vstd::cell::CellId;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
@@ -62,6 +64,29 @@ pub(in crate::pool::banked_lifo) open spec fn valid_stamps(
         &&& forall|time: nat| point.hist().contains_timestamp(time) && at <= time <= last
             ==> #[trigger] has_bit(point.hist().value(time), bit)
         &&& point.hist().thread_view(last).contains(point.hist().thread_view(at))
+    }
+}
+
+pub ghost struct IdRelease {
+    pub instance: InstanceId,
+    pub bit: u32,
+    pub before: AtomicPointsTo<u64>,
+    pub after: AtomicPointsTo<u64>,
+    pub event: UpdateData,
+    pub prior: u64,
+}
+
+impl IdRelease {
+    pub(in crate::pool::banked_lifo) open spec fn witnessed(
+        self, loc: CellId, instance: InstanceId, bit: u32, invoked: ThreadView, returned: ThreadView,
+    ) -> bool {
+        &&& self.instance == instance && self.bit == bit
+        &&& self.before.loc() == loc && self.after.loc() == loc
+        &&& bit < 64 && !has_bit(self.prior, bit)
+        &&& self.before.hist().is_max_timestamp(self.event.load_timestamp)
+        &&& self.after.hist().is_max_timestamp(self.event.load_timestamp + 1)
+        &&& update_success(self.before, self.after, invoked, returned, self.prior,
+            toggle(self.prior, bit, true), Ordering::Release, self.event)
     }
 }
 

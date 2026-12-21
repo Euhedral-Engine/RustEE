@@ -204,19 +204,35 @@ impl ReferenceCount {
 
     #[inline]
     #[verus_spec(result =>
-        with Tracked(vs): Tracked<&mut ViewSeen> -> held: Tracked<Option<ReferenceUnits>>
+        with Tracked(vs): Tracked<&mut ViewSeen>
+            -> observed: Tracked<(Option<ReferenceUnits>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>)>
         requires self.wf(), 0 < expected < u64::MAX,
-        ensures
-            final(vs)@.contains(old(vs)@),
-            held@.is_some() == result.is_ok(),
-            result.is_ok() ==> result.unwrap() == expected && held@.unwrap().acquired(self, final(vs)@, 1),
-            result.is_err() ==> result.unwrap_err() != expected,
+        ensures ({
+            let (before, after, event) = observed@.1@;
+            &&& final(vs)@.contains(old(vs)@)
+            &&& before.loc() == self.loc() && after.loc() == self.loc()
+            &&& observed@.0.is_some() == result.is_ok()
+            &&& match result {
+                Ok(word) => {
+                    &&& word == expected
+                    &&& observed@.0.unwrap().acquired(self, final(vs)@, 1)
+                    &&& before.hist().is_max_timestamp(event.load_timestamp)
+                    &&& after.hist().is_max_timestamp(event.load_timestamp + 1)
+                    &&& update_success(before, after, old(vs)@, final(vs)@, expected,
+                        (expected + 1) as u64, Ordering::AcqRel, event)
+                },
+                Err(word) => {
+                    &&& word != expected && before == after
+                    &&& update_fail(before, after, old(vs)@, final(vs)@, word, Ordering::Relaxed, event)
+                },
+            }
+        }),
         opens_invariants [self.namespace()]
         no_unwind
     )]
     pub(super) fn try_pin(&self, expected: u64) -> Result<u64, u64> {
         let next = expected + 1;
-        proof_decl! { let tracked held; }
+        proof_decl! { let tracked held; let ghost evidence; }
         let result = verus_exec_expr! {{
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
@@ -242,29 +258,38 @@ impl ReferenceCount {
                     } else {
                         held = None;
                     }
+                    evidence = (before, point, event);
                     contents = (point, state);
                 }
             });
             result
         }};
-        proof_with! { |= Tracked(held) }
+        proof_with! { |= Tracked((held, Ghost(evidence))) }
         result
     }
 
     #[inline]
     #[verus_spec(before =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<ReferenceUnits>
-            -> zero: Tracked<Option<ZeroReferenceCount>>
+            -> receipt: Tracked<(Option<ZeroReferenceCount>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>)>
         requires self.wf(), held.acquired(self, old(vs)@, amount),
-        ensures
-            final(vs)@.contains(old(vs)@), amount <= before,
-            zero@.is_some() == (before == amount),
-            zero@.is_some() ==> zero@.unwrap().ready(self, final(vs)@),
+        ensures ({
+            let (prior, after, event) = receipt@.1@;
+            &&& final(vs)@.contains(old(vs)@)
+            &&& amount <= before
+            &&& prior.loc() == self.loc() && after.loc() == self.loc()
+            &&& prior.hist().is_max_timestamp(event.load_timestamp)
+            &&& after.hist().is_max_timestamp(event.load_timestamp + 1)
+            &&& update_success(prior, after, old(vs)@, final(vs)@, before,
+                (before - amount) as u64, Ordering::AcqRel, event)
+            &&& receipt@.0.is_some() == (before == amount)
+            &&& receipt@.0.is_some() ==> receipt@.0.unwrap().ready(self, final(vs)@)
+        }),
         opens_invariants [self.namespace()]
         no_unwind
     )]
     pub(super) fn release(&self, amount: u64) -> u64 {
-        proof_decl! { let tracked zero; }
+        proof_decl! { let tracked zero; let ghost evidence; }
         let value = verus_exec_expr! {{
             let value;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
@@ -302,12 +327,13 @@ impl ReferenceCount {
                         self.model.borrow().release_some(held.token.multiset(), region, &mut state, held.token);
                         zero = None;
                     }
+                    evidence = (before, point, event);
                     contents = (point, state);
                 }
             });
             value
         }};
-        proof_with! { |= Tracked(zero) }
+        proof_with! { |= Tracked((zero, Ghost(evidence))) }
         value
     }
 }

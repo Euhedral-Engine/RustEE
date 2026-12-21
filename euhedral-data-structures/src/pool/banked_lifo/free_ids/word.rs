@@ -18,6 +18,10 @@ use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_
 use crate::pool::trusted::history::{advance, contiguous, last_is_unique, last_of};
 
 #[cfg(verus_keep_ghost)]
+use super::super::trusted::IdStart;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::id_model::IdRelease;
+#[cfg(verus_keep_ghost)]
 use super::super::trusted::id_model::{
     IdLease, advance_stamps, has_bit, toggle, toggle_bit, valid_stamps,
 };
@@ -31,7 +35,7 @@ broadcast use {group_view_history, group_thread_view_axioms};
 
 pub(in crate::pool::banked_lifo) type RefKey = (CellId, InstanceId);
 type Keys = Map<u32, RefKey>;
-type Key = (CellId, nat, InstanceId, u64, Keys, InstanceId);
+type Key = (CellId, nat, InstanceId, u64, Keys, InstanceId, InstanceId);
 type State = (AtomicPointsTo<u64>, (WordIds::free, (WordIds::stamps, ZeroStorage::ready)));
 type WordInvariant = ObjectiveInvariant<Key, State, FreeWordPred>;
 
@@ -106,6 +110,8 @@ impl FreeWord {
         self.invariant@.constant().4
     }
 
+    pub(super) closed spec fn start_id(&self) -> InstanceId { self.invariant@.constant().6 }
+
     pub(super) closed spec fn namespace(&self) -> int {
         self.invariant@.namespace()
     }
@@ -117,10 +123,11 @@ impl FreeWord {
 impl FreeWord {
     #[verus_spec(word =>
         with Ghost(ns): Ghost<int>, Tracked(initial): Tracked<ViewSeen>, Ghost(keys): Ghost<Keys>,
-            Tracked(zeroes): Tracked<Map<u32, ZeroReferenceCount>> -> installed: Tracked<ViewSeen>
+            Tracked(zeroes): Tracked<Map<u32, ZeroReferenceCount>>, Ghost(start): Ghost<InstanceId>
+            -> installed: Tracked<ViewSeen>
         requires initial_zeroes(keys, zeroes, bits, initial@),
         ensures word.wf(), word.allowed() == bits, word.namespace() == ns,
-            word.keys() == keys, installed@@.contains(initial@),
+            word.keys() == keys, word.start_id() == start, installed@@.contains(initial@),
     )]
     #[inline]
     pub(super) fn new(bits: u64) -> Self {
@@ -153,7 +160,7 @@ impl FreeWord {
             }
             let tracked (Tracked(zero_storage), Tracked(ready)) = ZeroStorage::Instance::initialize(zeroes, zeroes);
             let tracked invariant = WordInvariant::new(
-                (atomic.loc(), first, ids.id(), bits, keys, zero_storage.id()), (point, (free, (stamps, ready))), ns,
+                (atomic.loc(), first, ids.id(), bits, keys, zero_storage.id(), start), (point, (free, (stamps, ready))), ns,
             );
             Self { atomic, ids: Tracked(ids), zero_storage: Tracked(zero_storage), invariant: Tracked(invariant) }
         }};
@@ -235,12 +242,12 @@ impl FreeWord {
 
     #[inline]
     #[verus_spec(out =>
-        with Tracked(vs): Tracked<&mut ViewSeen>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&IdStart::ready>
             -> receipt: Tracked<(
                 Option<IdLease>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>,
                 Option<ZeroReferenceCount>,
             )>
-        requires self.wf(), bit < 64, has_bit(expected, bit),
+        requires self.wf(), bit < 64, has_bit(expected, bit), ready.instance_id() == self.start_id(),
         ensures
             final(vs)@.contains(old(vs)@),
             receipt@.1@.0.loc() == self.loc(), receipt@.1@.1.loc() == self.loc(),
@@ -339,17 +346,22 @@ impl FreeWord {
     #[inline]
     #[verus_spec(before =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(lease): Tracked<IdLease>,
-            Tracked(zero): Tracked<Option<ZeroReferenceCount>>
+            Tracked(zero): Tracked<Option<ZeroReferenceCount>> -> released: Ghost<IdRelease>
         requires self.wf(), bit < 64, lease.instance_id() == self.identity(), lease.bit() == bit,
             zero.is_some() == self.keys().dom().contains(bit),
             zero.is_some() ==> zero.unwrap().ready_at(self.keys()[bit], old(vs)@),
-        ensures final(vs)@.contains(old(vs)@), !has_bit(before, bit),
+        ensures
+            final(vs)@.contains(old(vs)@), !has_bit(before, bit),
+            released@.prior == before,
+            released@.witnessed(self.loc(), self.identity(), bit, old(vs)@, final(vs)@),
+            zero.is_some() ==> zero.unwrap().ready_at(self.keys()[bit], released@.event.store_message_view),
         opens_invariants [self.namespace()]
         no_unwind
     )]
     pub(super) fn release(&self, bit: u32) -> u64 {
         let mask = 1u64 << bit;
-        verus_exec_expr! {{
+        proof_decl! { let ghost released; }
+        let prior = verus_exec_expr! {{
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => state => {
                 let tracked (mut point, (mut free, (mut stamps, mut ready))) = state;
@@ -401,10 +413,13 @@ impl FreeWord {
                                 before.hist().thread_view(prior_stamps[other as int]));
                         }
                     }
+                    released = IdRelease { instance: self.identity(), bit, before, after: point, event, prior: word };
                     state = (point, (free, (stamps, ready)));
                 }
             });
             result
-        }}
+        }};
+        proof_with! { |= Ghost(released) }
+        prior
     }
 }

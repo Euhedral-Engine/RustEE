@@ -53,7 +53,18 @@ receipt per snapshot in the bitmap. The record writer's Release
 publication covers the actual stores of the slot, birth budget, epoch,
 and predecessor debt. The bitmap transfers the current zero receipt at
 the claim and release RMWs for a registered record ID. A successful
-claim acquires the publication view for that receipt. The operation
+claim acquires the complete publication view for that receipt. A return
+receipt identifies the physical word and the prior clear bit, with the
+actual Release update and its publication view. A startup permit leaves
+allocation before any claim is enabled. Claims require the persistent
+witness produced by consuming that permit.
+
+The field writer's linear handle agrees with the physical histories.
+Publication binds to the fresh final stamp of each of the four stores.
+A later write changes the handle and prevents an earlier stamp from
+satisfying the publication contract. Pin and decrement receipts bind
+their results to the physical transitions, including the unchanged
+counter on a failed pin. The operation
 proofs still need to connect the record lease to the snapshot's live
 reference budget, return it during reclamation, and use the pinned
 incarnation to authenticate dependent field reads. Epoch references

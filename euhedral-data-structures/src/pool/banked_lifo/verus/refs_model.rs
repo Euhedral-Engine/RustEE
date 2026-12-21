@@ -203,6 +203,7 @@ impl ZeroReferenceCount {
         &&& self.point.loc() == identity.0
         &&& self.point.get_timestamp(view).is_some()
         &&& self.point.get_timestamp(view).unwrap() >= self.receipt.value().0
+        &&& view.contains(self.receipt.value().1)
     }
 
     pub(in crate::pool::banked_lifo) proof fn forward(&self, identity: (CellId, InstanceId), before: ThreadView, after: ThreadView)
