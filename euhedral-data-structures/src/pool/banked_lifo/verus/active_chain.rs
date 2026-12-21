@@ -20,6 +20,8 @@ use super::root_records::{CohortAction, CohortTip, RootProposal, cohort_roots};
 verus! {
 
 pub ghost struct EpochRegistration {
+    pub presence: InstanceId,
+    pub reset_at: nat,
     pub identity: EpochIdentity,
     pub pending: InstanceId,
     pub domain: (LinkDirectory, u32),
@@ -29,6 +31,8 @@ impl EpochRegistration {
     pub(in crate::pool::banked_lifo) open spec fn from_record(record: RecordPublication) -> Self {
         Self {
             identity: record.epoch,
+            presence: record.epoch_reset.presence,
+            reset_at: record.epoch_reset.cursor.last,
             pending: record.epoch_reset.pending.unwrap(),
             domain: record.epoch_reset.domain.unwrap(),
         }

@@ -125,7 +125,7 @@ impl BankedLifo {
         self.settle_debt(id);
         let epoch = self.epoch(head, self.record_epoch(id));
         let top = self.record_slot(head, id);
-        let _ = epoch.compare_cursor(cursor(INIT, 0), cursor(top, 0));
+        let _ = head.fast.tagged.adopt_epoch_cursor(epoch, top);
         if Self::replace(head, expected, self.empty()) {
             self.release_record(id, 1);
         }

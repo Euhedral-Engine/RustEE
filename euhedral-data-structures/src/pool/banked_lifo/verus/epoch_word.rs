@@ -214,6 +214,7 @@ impl CursorObservation {
 }
 
 pub ghost struct EpochReset {
+    pub presence: InstanceId,
     pub cursor: FieldStamp<u64>,
     pub suffix: FieldStamp<u32>,
     pub cursor_fresh: bool,
@@ -548,6 +549,11 @@ impl EpochPrefix {
         }
         (Self { links: OwnedChain { owners: links, order: tail }, terminal: self.terminal() }, owner)
     }
+}
+
+pub tracked struct EpochAdoption {
+    pub tracked present: epoch_presence::published,
+    pub tracked binding: PendingBinding,
 }
 
 pub ghost struct EpochBinding {

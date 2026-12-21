@@ -11,11 +11,11 @@ use vstd::tokens::InstanceId;
 use super::super::encoding::Encoding;
 use super::super::references::ReferenceCount;
 use super::super::word::{END, UNINITIALIZED};
-use super::active_chain::EpochRegistration;
+use super::active_chain::{EpochRegistration, root_epoch};
 use super::chain::{LinkDirectory, publication_in};
+use super::epoch_word::EpochAdoption;
 use super::link_model::LinkPublication;
 use super::metadata::MetadataKey;
-use super::pending::PendingBinding;
 use super::refs_model::{RecordPublication, ReferenceUnits, RootPublication, root_publication};
 
 euhedral_weak_memory::objective_tokens!(cohort_roots {
@@ -32,6 +32,13 @@ broadcast use group_thread_view_axioms;
 pub type PublicationKey = (InstanceId, nat);
 
 pub type CohortTip = (u32, Option<LinkPublication>);
+
+pub ghost struct RootClosure {
+    pub epoch: EpochRegistration,
+    pub tip: CohortTip,
+    pub cut: u32,
+    pub view: ThreadView,
+}
 
 pub(in crate::pool::banked_lifo) tracked struct CohortCas {
     pub ghost before: AtomicPointsTo<u64>,
@@ -54,12 +61,44 @@ pub ghost struct CohortMessage {
     pub publication: Option<RecordPublication>,
     pub tip: CohortTip,
     pub inline: bool,
+    pub closure: Option<RootClosure>,
 }
 
 impl CohortMessage {
     pub(in crate::pool::banked_lifo) open spec fn decoded(self, encoding: Encoding, registry: InstanceId) -> bool {
         exists|pair: (u32, usize)| encoding.valid(pair.0, pair.1)
             && #[trigger] encoding.word(pair.0, pair.1) == self.word && self.describes(encoding, registry, pair)
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn closure_describes(
+        self, encoding: Encoding, inline: EpochRegistration, pair: (u32, usize),
+    ) -> bool {
+        &&& self.closure.is_some() == (pair.0 == 0 && pair.1 != encoding.empty_id())
+        &&& self.closure.is_some() ==> {
+            let closure = self.closure.unwrap();
+            &&& closure.epoch == root_epoch(inline, self.publication)
+            &&& closure.tip == self.tip
+            &&& self.view.contains(closure.view)
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn decoded_closure(
+        self, encoding: Encoding, inline: EpochRegistration,
+    ) -> bool {
+        exists|pair: (u32, usize)| encoding.valid(pair.0, pair.1)
+            && #[trigger] encoding.word(pair.0, pair.1) == self.word && self.closure_describes(encoding, inline, pair)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn decode_closure(
+        &self, encoding: Encoding, inline: EpochRegistration, pair: (u32, usize),
+    )
+        requires encoding.wf(), self.decoded_closure(encoding, inline), encoding.valid(pair.0, pair.1),
+            encoding.word(pair.0, pair.1) == self.word,
+        ensures self.closure_describes(encoding, inline, pair),
+    {
+        let known = choose|known: (u32, usize)| encoding.valid(known.0, known.1)
+            && #[trigger] encoding.word(known.0, known.1) == self.word && self.closure_describes(encoding, inline, known);
+        encoding.same_word(pair, known);
     }
 
     pub(in crate::pool::banked_lifo) open spec fn tip_describes(
@@ -190,7 +229,8 @@ pub ghost struct CohortRecords {
     pub inline: bool,
     pub inline_tip: Option<CohortTip>,
     pub tips: Map<PublicationKey, CohortTip>,
-    pub adoptions: Map<EpochRegistration, (nat, PendingBinding)>,
+    pub adoptions: Map<EpochRegistration, (nat, EpochAdoption)>,
+    pub closure: Option<RootClosure>,
     pub messages: Map<nat, CohortMessage>,
 }
 
@@ -334,7 +374,7 @@ impl CohortRecords {
     pub open spec fn snapshot(self, word: u64, view: ThreadView) -> CohortMessage {
         CohortMessage {
             word, view, identity: self.root, publication: self.publication(),
-            inline: self.inline, tip: self.current_tip(),
+            inline: self.inline, tip: self.current_tip(), closure: self.closure,
         }
     }
 
@@ -358,7 +398,8 @@ impl CohortRecords {
     }
 
     pub(in crate::pool::banked_lifo) open spec fn seen(self, view: ThreadView) -> bool {
-        self.root.is_some() ==> view.contains(self.used[self.root.unwrap()].value().view)
+        &&& self.root.is_some() ==> view.contains(self.used[self.root.unwrap()].value().view)
+        &&& self.closure.is_some() ==> view.contains(self.closure.unwrap().view)
     }
 
     pub(in crate::pool::banked_lifo) proof fn forward(&self, before: ThreadView, after: ThreadView)
@@ -391,6 +432,17 @@ impl CohortRecords {
                 && #[trigger] encoding.word(pair.0, pair.1) == word
                 && self.matches(encoding, registry, pair.1)
         }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn preserve_after_adoption(
+        &self, prior: Self, encoding: Encoding, registry: InstanceId, word: u64, view: ThreadView,
+    )
+        requires
+            *self == (Self { adoptions: self.adoptions, ..prior }),
+            prior.matches_word(encoding, registry, word),
+            prior.budget_matches(encoding, word, view),
+        ensures self.matches_word(encoding, registry, word), self.budget_matches(encoding, word, view),
+    {
     }
 
     pub(in crate::pool::banked_lifo) proof fn preserve_after_message(
@@ -464,7 +516,7 @@ tokenized_state_machine! {
             #[sharding(persistent_map)]
             pub adopted: Map<EpochRegistration, nat>,
             #[sharding(storage_map)]
-            pub bindings: Map<EpochRegistration, PendingBinding>,
+            pub bindings: Map<EpochRegistration, EpochAdoption>,
         }
 
         #[invariant]
@@ -476,7 +528,10 @@ tokenized_state_machine! {
             &&& self.bindings.dom() == self.state.adoptions.dom()
             &&& forall|epoch: EpochRegistration| #[trigger] self.adopted.dom().contains(epoch) ==>
                 self.state.adoptions[epoch] == (self.adopted[epoch], self.bindings[epoch])
-                && self.bindings[epoch].instance_id() == epoch.pending
+                && self.bindings[epoch].binding.instance_id() == epoch.pending
+                && self.bindings[epoch].present.instance_id() == epoch.presence
+                && self.bindings[epoch].present.element() == epoch.reset_at
+                && self.adopted[epoch] == epoch.reset_at + 1
             &&& self.state.tips.dom() == self.consumed.dom()
             &&& self.state.root.is_some() ==> self.state.tips.dom().contains(self.state.root.unwrap())
             &&& (self.state.inline ==> self.state.inline_tip.is_some() && self.state.root.is_none())
@@ -494,7 +549,7 @@ tokenized_state_machine! {
             start() {
                 let records = CohortRecords {
                     used: Map::empty(), root: None, budget: None, messages: Map::empty(),
-                    inline: false, inline_tip: None, tips: Map::empty(), adoptions: Map::empty(),
+                    inline: false, inline_tip: None, tips: Map::empty(), adoptions: Map::empty(), closure: None,
                 };
                 init state = records;
                 init consumed = Map::empty();
@@ -507,12 +562,13 @@ tokenized_state_machine! {
 
         transition! {
             publish(publication: RootPublication, tip: CohortTip) {
+                require(pre.state.closure.is_none());
                 let key = candidate_key(publication);
                 require(!pre.state.used.dom().contains(key));
                 deposit consumed += [key => publication];
                 update state = CohortRecords {
                     used: pre.state.used.insert(key, publication), root: Some(key),
-                    tips: pre.state.tips.insert(key, tip), inline: false, ..pre.state
+                    tips: pre.state.tips.insert(key, tip), inline: false, closure: None, ..pre.state
                 };
             }
         }
@@ -527,7 +583,8 @@ tokenized_state_machine! {
 
         transition! {
             clear() {
-                update state = CohortRecords { root: None, inline: false, ..pre.state };
+                require(pre.state.closure.is_none() || pre.state.adoptions.dom().contains(pre.state.closure.unwrap().epoch));
+                update state = CohortRecords { root: None, inline: false, closure: None, ..pre.state };
             }
         }
 
@@ -612,9 +669,12 @@ tokenized_state_machine! {
         fn begin_inline_inductive(pre: Self, post: Self, tip: CohortTip) {}
 
         transition! {
-            adopt(epoch: EpochRegistration, at: nat, binding: PendingBinding) {
+            adopt(epoch: EpochRegistration, at: nat, binding: EpochAdoption) {
                 require(!pre.state.adoptions.dom().contains(epoch));
-                require(binding.instance_id() == epoch.pending);
+                require(binding.binding.instance_id() == epoch.pending);
+                require(binding.present.instance_id() == epoch.presence);
+                require(binding.present.element() == epoch.reset_at);
+                require(at == epoch.reset_at + 1);
                 add adopted (union)= [epoch => at];
                 deposit bindings += [epoch => binding];
                 update state = CohortRecords { adoptions: pre.state.adoptions.insert(epoch, (at, binding)), ..pre.state };
@@ -622,17 +682,19 @@ tokenized_state_machine! {
         }
 
         #[inductive(adopt)]
-        fn adopt_inductive(pre: Self, post: Self, epoch: EpochRegistration, at: nat, binding: PendingBinding) {
+        fn adopt_inductive(pre: Self, post: Self, epoch: EpochRegistration, at: nat, binding: EpochAdoption) {
             assert(post.adopted.dom() =~= post.state.adoptions.dom());
             assert(post.bindings.dom() =~= post.state.adoptions.dom());
         }
 
         property! {
-            adopted_binding(epoch: EpochRegistration, binding: PendingBinding) {
+            adopted_binding(epoch: EpochRegistration, binding: EpochAdoption) {
                 require(pre.state.adoptions.dom().contains(epoch));
                 require(pre.state.adoptions[epoch].1 == binding);
                 guard bindings >= [epoch => binding];
-                assert(binding.instance_id() == epoch.pending);
+                assert(binding.binding.instance_id() == epoch.pending);
+                assert(binding.present.instance_id() == epoch.presence);
+                assert(binding.present.element() == epoch.reset_at);
             }
         }
 
@@ -643,10 +705,53 @@ tokenized_state_machine! {
             }
         }
 
+        transition! {
+            acknowledge_adoption(epoch: EpochRegistration, at: nat) {
+                require(pre.state.adoptions.dom().contains(epoch));
+                require(pre.state.adoptions[epoch].0 == at);
+                add adopted (union)= [epoch => at];
+            }
+        }
+
+        #[inductive(acknowledge_adoption)]
+        fn acknowledge_adoption_inductive(pre: Self, post: Self, epoch: EpochRegistration, at: nat) {
+            assert(pre.adopted.dom().contains(epoch));
+            assert(pre.adopted[epoch] == at);
+            assert(post.adopted =~= pre.adopted);
+        }
+
         property! {
             observed_adoption(epoch: EpochRegistration, at: nat) {
                 have adopted >= [epoch => at];
                 assert(pre.state.adoptions.dom().contains(epoch));
+                assert(at == epoch.reset_at + 1);
+            }
+        }
+
+        #[invariant]
+        pub fn closed_until_adopted(&self) -> bool {
+            forall|at: nat| #[trigger] self.messages.dom().contains(at) && self.messages[at].closure.is_some()
+                ==> self.state.closure == self.messages[at].closure
+                    || self.state.adoptions.dom().contains(self.messages[at].closure.unwrap().epoch)
+        }
+
+        transition! {
+            close(closure: RootClosure) {
+                require(pre.state.closure.is_none());
+                require(!pre.state.adoptions.dom().contains(closure.epoch));
+                update state = CohortRecords { closure: Some(closure), ..pre.state };
+            }
+        }
+
+        #[inductive(close)]
+        fn close_inductive(pre: Self, post: Self, closure: RootClosure) {}
+
+        property! {
+            observed_closure(at: nat, message: CohortMessage) {
+                have messages >= [at => message];
+                require(message.closure.is_some());
+                assert(pre.state.closure == message.closure ||
+                    pre.state.adoptions.dom().contains(message.closure.unwrap().epoch));
             }
         }
 
@@ -677,11 +782,15 @@ impl cohort_roots::Instance {
             old(state).value().budget_matches_pair(encoding, previous, before),
             old(state).value().seen(before), after.contains(before),
             CohortRecords::proposed_root(encoding, previous, next, registry, action, proposal, after),
+            proposal.is_some() ==> old(state).value().closure.is_none(),
+            next.1 == encoding.empty_id() && old(state).value().closure.is_some() ==>
+                old(state).value().adoptions.dom().contains(old(state).value().closure.unwrap().epoch),
         ensures
             final(state).instance_id() == self.id(),
             final(state).value().matches(encoding, registry, next.1),
             final(state).value().messages == old(state).value().messages,
             final(state).value().adoptions == old(state).value().adoptions,
+            final(state).value().closure == if next.1 == encoding.empty_id() { None } else { old(state).value().closure },
             final(state).value().current_tip() == if proposal.is_some() { tip }
                 else if next.1 == encoding.empty_id() { (END, None) } else { old(state).value().current_tip() },
             final(state).value().budget_matches_pair(encoding, next, after),
@@ -760,11 +869,15 @@ impl cohort_roots::Instance {
             old(state).value().matches(encoding, registry, previous),
             old(state).value().seen(before), after.contains(before),
             CohortRecords::new_record(encoding, previous, next, registry, proposed, after),
+            proposed.is_some() ==> old(state).value().closure.is_none(),
+            next.1 == encoding.empty_id() && old(state).value().closure.is_some() ==>
+                old(state).value().adoptions.dom().contains(old(state).value().closure.unwrap().epoch),
         ensures
             final(state).instance_id() == self.id(),
             final(state).value().matches(encoding, registry, next.1),
             final(state).value().messages == old(state).value().messages,
             final(state).value().adoptions == old(state).value().adoptions,
+            final(state).value().closure == if next.1 == encoding.empty_id() { None } else { old(state).value().closure },
             final(state).value().current_tip() == if proposed.is_some() { tip }
                 else if next.1 == encoding.empty_id() { (END, None) } else { old(state).value().current_tip() },
             final(state).value().budget == old(state).value().budget,

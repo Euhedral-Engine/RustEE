@@ -10,6 +10,7 @@ euhedral-data-structures/src/cleanup/native.rs PanicPayload objective
 euhedral-data-structures/src/cleanup/native.rs VecDropRange objective
 euhedral-data-structures/src/collections/intrusive_list.rs LinkProjection objective
 euhedral-data-structures/src/collections/vec_support.rs WholeVecDrain objective
+euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs EpochAdoption objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs CursorObservation objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs CursorUser objective
 euhedral-data-structures/src/pool/banked_lifo/verus/active_chain.rs ActiveChain objective
@@ -75,6 +76,7 @@ euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs RefState objec
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs RefUnit objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs ReferenceUnits objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs ZeroReferenceCount objective
+euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs RootClosure objective
 euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs CohortAction objective
 euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs CohortCas objective
 euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs CohortSample objective

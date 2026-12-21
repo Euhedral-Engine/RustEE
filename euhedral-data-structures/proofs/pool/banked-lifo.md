@@ -161,9 +161,12 @@ cursor, their invariant partitions the pending prefix from the drain
 suffix. A successful cursor CAS consumes one admission and returns the
 owner of the observed first link. The suffix install authenticates its
 walk against the sealed chain. One drain entitlement takes the suffix
-owners. The root still needs to transfer its chain at the physical
-cursor installation and connect each outstanding admission to a live
-epoch reference.
+owners. The first cursor CAS transfers the closed root's exact chain and
+admission ledger into the epoch. A competing helper acquires an existing
+cursor publication for that same epoch and reset. Both results carry
+the adoption receipt needed to clear the root. The caller proofs still
+need to connect each outstanding admission to a live epoch reference
+and use these receipts through cleanup.
 
 Positive availability rows admit the required prefix of snapshot IDs
 and the permanent transition ID. The zero row also contains the empty

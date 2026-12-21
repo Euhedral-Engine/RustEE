@@ -45,7 +45,7 @@ use super::trusted::chain::{LinkDirectory, OwnedChain, owns_write, top};
 use super::trusted::epoch_refs::{EpochIdentity, EpochLease, EpochPublication, EpochZero};
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_word::{
-    EpochAccess, EpochBinding, EpochLinks, EpochRegion, EpochSegments, SuffixWalk,
+    EpochAccess, EpochAdoption, EpochBinding, EpochLinks, EpochRegion, EpochSegments, SuffixWalk,
     advance_epoch_word, epoch_last, epoch_presence, reset_epoch_word, start_epoch_word,
 };
 #[cfg(verus_keep_ghost)]
@@ -84,6 +84,7 @@ impl InvariantPredicate<FieldKey, Fields> for FieldsPred {
         let reset = writer@;
         &&& cursor.loc() == key.0 && suffix.loc() == key.1 && writer.id() == key.2
         &&& reset.initialized()
+        &&& reset.presence == key.4
         &&& events.id() == key.4 && live.instance_id() == key.4
         &&& live.value().generation == reset.cursor.last
         &&& live.value().present == segments.is_some()
@@ -168,6 +169,63 @@ impl FieldsPred {
         fields.1.1.0.observed(at.element(), &fields.1.1.1.0, at);
     }
 
+    pub(super) proof fn expose_fields(key: FieldKey, fields: Fields)
+        requires Self::inv(key, fields),
+        ensures
+            fields.0.0.loc() == key.0, fields.1.0.id() == key.2,
+            Self::writer(fields).presence == key.4,
+            Self::writer(fields).cursor.point.loc() == key.0,
+            (EpochRegion { first: Self::writer(fields).cursor.last,
+                last: epoch_last(fields.0.0) }).covers(fields.0.0.hist()),
+            Self::active(fields).is_some() ==> Self::active(fields).unwrap().valid(
+                fields.0.0, fields.0.1, Self::writer(fields)),
+    {
+    }
+
+    pub(super) proof fn present_before(
+        key: FieldKey, tracked fields: &Fields, before: AtomicPointsTo<u64>, tracked marker: &epoch_presence::published,
+    )
+        requires
+            Self::inv(key, ((before, fields.0.1), fields.1)),
+            marker.instance_id() == key.4, marker.element() == fields.1.0@.cursor.last,
+        ensures Self::active(*fields).is_some(),
+    {
+        fields.1.1.0.observed(marker.element(), &fields.1.1.1.0, marker);
+    }
+
+    pub(super) proof fn adoption_receipt(key: FieldKey, tracked fields: &Fields) -> (tracked receipt: EpochAdoption)
+        requires Self::inv(key, *fields), Self::active(*fields).is_some(),
+        ensures
+            receipt.present.instance_id() == key.4,
+            receipt.present.element() == fields.1.0@.cursor.last,
+            receipt.binding.instance_id() == fields.1.0@.pending.unwrap(),
+            fields.1.0@.pending.is_some(),
+    {
+        let tracked (events, (ledger, present)) = &fields.1.1;
+        let tracked state = events.borrow_state(ledger.value().active.unwrap(), ledger);
+        state.facts(fields.0.0, fields.0.1, fields.1.0@);
+        EpochAdoption { present: present.tracked_borrow().clone(), binding: state.notices.binding.clone() }
+    }
+
+    pub(super) proof fn locate_init(
+        key: FieldKey, fields: Fields, at: nat, value: u64,
+    )
+        requires
+            Self::inv(key, fields), fields.0.0.hist().contains_timestamp(at),
+            fields.1.0@.cursor.last <= at, fields.0.0.hist().value(at) == value,
+        ensures value == INIT as u64 <==> at == fields.1.0@.cursor.last,
+            at > fields.1.0@.cursor.last ==> Self::active(fields).is_some(),
+    {
+        let reset = fields.1.0@;
+        if at == reset.cursor.last {
+            assert(reset.cursor.point.hist().value(at) == INIT as u64);
+        } else {
+            let state = Self::active(fields).unwrap();
+            state.facts(fields.0.0, fields.0.1, reset);
+            state.read_cursor(fields.0.0, fields.0.1, reset, at);
+        }
+    }
+
     #[verifier::rlimit(5)]
     proof fn observe_cursor(
         key: FieldKey, tracked fields: &Fields, epoch: &Epoch, tracked access: &EpochAccess,
@@ -249,12 +307,12 @@ impl FieldsPred {
         walk.slot()
     }
 
-    #[verifier::rlimit(5)]
+    #[verifier::rlimit(10)]
     pub(super) proof fn adopt(
         key: FieldKey, tracked fields: &mut Fields, binding: EpochBinding,
         tracked chain: OwnedChain, tracked pending: PendingEpoch, before: AtomicPointsTo<u64>,
         event: UpdateData, next: u64,
-    )
+    ) -> (tracked receipt: EpochAdoption)
         requires
             Self::inv(key, ((before, old(fields).0.1), old(fields).1)),
             old(fields).0.0.loc() == before.loc(),
@@ -270,7 +328,14 @@ impl FieldsPred {
             pending.binding().is_none(), pending.sealed().is_none(), pending.installed().is_none(),
             next as u32 == top(chain.order), (next >> 32) as u32 == 0,
             event.store_message_view.contains(binding.origin),
-        ensures Self::inv(key, *final(fields)),
+        ensures
+            Self::inv(key, *final(fields)),
+            final(fields).1.0@ == old(fields).1.0@,
+            final(fields).0 == old(fields).0,
+            receipt.binding.instance_id() == binding.pending,
+            receipt.binding.value() == binding.data(),
+            receipt.present.instance_id() == key.4,
+            receipt.present.element() == old(fields).1.0@.cursor.last,
     {
         let reset = fields.1.0@;
         let region = EpochRegion { first: reset.cursor.last, last: epoch_last(before) };
@@ -288,8 +353,12 @@ impl FieldsPred {
             }
         }
         let tracked state = EpochSegments::publish(chain, pending, binding, reset, before, after, fields.0.1, event, next);
+        state.facts(after, fields.0.1, reset);
+        let tracked bound = state.notices.binding.clone();
         let tracked present = fields.1.1.0.publish(state, &mut fields.1.1.1.0, state);
+        let tracked receipt = EpochAdoption { present: present.clone(), binding: bound };
         fields.1.1.1.1 = Some(present);
+        receipt
     }
 
     #[verifier::rlimit(8)]
@@ -657,6 +726,16 @@ pub(super) closed spec fn directory(
 #[verus_verify]
 impl Epoch {
     #[inline]
+    #[verus_spec(cell =>
+        ensures cell.loc() == self.cursor_loc(),
+        opens_invariants none
+        no_unwind
+    )]
+    pub(super) fn cursor_cell(&self) -> &PAtomicWeakU64 {
+        &self.cursor
+    }
+
+    #[inline]
     #[verus_spec(count =>
         ensures count == self.ref_count(), self.wf() ==> count.wf(),
         opens_invariants none
@@ -719,7 +798,9 @@ impl Epoch {
                     pending = Some(initialized);
                 }
             }
+            let tracked (Tracked(events), Tracked(live), _) = epoch_presence::Instance::initialize(cursor_at, Map::tracked_empty());
             let ghost reset = EpochReset {
+                presence: events.id(),
                 cursor: FieldStamp { point: cursor_point, last: cursor_at },
                 suffix: FieldStamp { point: suffix_point, last: suffix_at },
                 cursor_fresh: false,
@@ -733,7 +814,6 @@ impl Epoch {
                 cursor_point.get_timestamp_monotonic(view@, cursor_view);
                 zero.point.get_timestamp_monotonic(view@, counted_view);
             }
-            let tracked (Tracked(events), Tracked(live), _) = epoch_presence::Instance::initialize(cursor_at, Map::tracked_empty());
             let tracked tracked_presence = (events, (live, None));
             let tracked fields = FieldInvariant::new(
                 (cursor.loc(), suffix.loc(), writer.id(), refs.key().0, events.id()),

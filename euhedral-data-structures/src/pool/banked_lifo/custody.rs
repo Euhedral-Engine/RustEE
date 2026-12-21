@@ -93,6 +93,8 @@ impl LifoHead {
         &&& self.initial_epoch.wf() && self.initial_epoch.permanent()
         &&& self.fast.tagged.inline_registration() == EpochRegistration {
             identity: EpochIdentity { key: self.initial_epoch.key(), birth: None },
+            presence: self.initial_epoch.presence_id(),
+            reset_at: self.initial_epoch.access_reset(EpochAccess::Permanent).cursor.last,
             pending: self.initial_epoch.access_pending_id(EpochAccess::Permanent).unwrap(),
             domain: (lifo.link_directory(), lifo.capacity()),
         }
@@ -452,7 +454,7 @@ impl BankedLifo {
         };
         proof_decl! {
             let tracked pending = epoch_ready.2.tracked_unwrap();
-            let ghost inline = EpochRegistration { identity: pending.epoch(), pending: pending.instance(), domain: pending.domain() };
+            let ghost inline = EpochRegistration { identity: pending.epoch(), presence: initial_epoch.presence_id(), reset_at: initial_epoch.access_reset(EpochAccess::Permanent).cursor.last, pending: pending.instance(), domain: pending.domain() };
             let tracked ready_view = epoch_ready.1;
             let tracked fast_ready;
             chain.preserve_view(directory, initial@, ready_view@);
