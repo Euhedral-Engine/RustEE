@@ -10,6 +10,8 @@ euhedral-data-structures/src/cleanup/native.rs PanicPayload objective
 euhedral-data-structures/src/cleanup/native.rs VecDropRange objective
 euhedral-data-structures/src/collections/intrusive_list.rs LinkProjection objective
 euhedral-data-structures/src/collections/vec_support.rs WholeVecDrain objective
+euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs CursorObservation objective
+euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs CursorUser objective
 euhedral-data-structures/src/pool/banked_lifo/verus/chain.rs ChainEdit objective
 euhedral-data-structures/src/pool/banked_lifo/verus/chain.rs ChainEditResult objective
 euhedral-data-structures/src/pool/banked_lifo/verus/chain.rs OwnedChain objective
@@ -24,8 +26,16 @@ euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochPublicati
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochZero objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_retirement.rs EpochRetirement objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs EpochAccess objective
+euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs EpochBinding objective
+euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs EpochLinks objective
+euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs EpochNotices objective
+euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs EpochPrefix objective
+euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs EpochPresence objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs EpochRegion objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs EpochReset objective
+euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs EpochSegments objective
+euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs SuffixWalk objective
+euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs SuffixWitness objective
 euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs Admission objective
 euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs GateState objective
 euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs Reopened objective

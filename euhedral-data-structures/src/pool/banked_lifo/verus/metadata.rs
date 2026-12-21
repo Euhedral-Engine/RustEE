@@ -1,6 +1,7 @@
 // verus: proven
 //! Registered zero-count custody for record and epoch bitmap entries.
 
+use super::chain::LinkDirectory;
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::cell::CellId;
 use vstd::prelude::*;
@@ -162,19 +163,20 @@ impl EpochSlot {
     }
 
     pub(in crate::pool::banked_lifo) proof fn publish_reset(
-        tracked &mut self, tracked authority: &mut GhostVarAuth<EpochReset>, prior: ThreadView, later: ThreadView,
+        tracked &mut self, tracked authority: &mut GhostVarAuth<EpochReset>, prior: ThreadView, later: ThreadView, pending: InstanceId, birth: nat,
+        domain: (LinkDirectory, u32),
     )
         requires
             old(self).ready(prior), old(self).reset().fresh(), later.contains(prior),
             old(authority).id() == old(self).key().writer,
         ensures
             final(self).ready(later), final(self).binding() == old(self).binding(),
-            final(self).reset() == old(self).reset().published(),
+            final(self).reset() == old(self).reset().published(pending, Some(birth), domain),
             final(self).reset().initialized(), final(self).reset().seen(later),
             final(authority).id() == old(authority).id(), final(authority)@ == final(self).reset(),
     {
         self.forward(prior, later);
-        let active = self.reset().published();
+        let active = self.reset().published(pending, Some(birth), domain);
         authority.update(&mut self.writer, active);
     }
 

@@ -11,7 +11,8 @@ use vstd::tokens::InstanceId;
 
 use super::super::encoding::FIRST_EPOCH;
 use super::super::epoch::Epoch;
-use super::epoch_word::EpochReset;
+use super::chain::LinkDirectory;
+use super::epoch_word::{EpochAccess, EpochReset};
 use super::metadata::{EpochSlot, MetadataKey};
 use super::refs_history::RefRegion;
 
@@ -75,6 +76,7 @@ impl EpochLease {
         &&& self.point.hist().thread_view(generation) == self.written()
         &&& view.contains(self.written())
         &&& self.origin.value().reset.initialized() && self.origin.value().reset.live()
+        &&& self.origin.value().reset.pending.is_some() && self.origin.value().reset.domain.is_some() && self.origin.value().reset.birth == Some(generation)
         &&& self.origin.value().reset.seen(self.written())
     }
 }
@@ -113,6 +115,22 @@ impl EpochLifetime {
         if self.pin().is_some() { Some(self.pin().unwrap().pin.element().0) } else { None }
     }
 
+    pub(in crate::pool::banked_lifo) open spec fn domain(self) -> Option<(LinkDirectory, u32)> {
+        if self.pin().is_some() {
+            self.pin().unwrap().origin.value().reset.domain
+        } else {
+            self.inline_origin().reset.domain
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn pending_id(self) -> Option<InstanceId> {
+        if self.pin().is_some() {
+            self.pin().unwrap().origin.value().reset.pending
+        } else {
+            self.inline_origin().reset.pending
+        }
+    }
+
     pub(in crate::pool::banked_lifo) closed spec fn seen(self, view: ThreadView) -> bool {
         if self.counted.is_some() {
             let pin = self.counted.unwrap();
@@ -122,6 +140,7 @@ impl EpochLifetime {
             &&& self.permanent.is_some()
             &&& origin.key.is_epoch
             &&& origin.reset.initialized() && origin.reset.live() && origin.reset.seen(origin.view)
+            &&& origin.reset.pending.is_some() && origin.reset.domain.is_some() && origin.reset.birth.is_none()
             &&& view.contains(origin.view)
         }
     }
@@ -131,6 +150,8 @@ impl EpochLifetime {
         ensures
             result.seen(view), result.identity().birth.is_none(),
             result.identity().key == epoch.key(), result.identity().index() == FIRST_EPOCH,
+            result.pending_id() == epoch.access_pending_id(EpochAccess::Permanent),
+            result.domain() == epoch.access_domain(EpochAccess::Permanent),
     {
         let publication = epoch.inline_publication(view);
         Self { counted: None, permanent: Some(publication) }
@@ -142,6 +163,8 @@ impl EpochLifetime {
         requires pin.acquired(key, view),
         ensures retained.seen(view), retained.identity().key == key,
             retained.identity().birth == Some(pin.pin.element().1), retained.charge() == Some(pin.pin.element().0),
+            retained.pending_id() == pin.origin.value().reset.pending,
+            retained.domain() == pin.origin.value().reset.domain,
     {
         Self { counted: Some(pin), permanent: None }
     }
@@ -149,6 +172,7 @@ impl EpochLifetime {
     pub(in crate::pool::banked_lifo) proof fn clone_inline(tracked &self, view: ThreadView) -> (tracked copied: Self)
         requires self.identity().birth.is_none(), self.seen(view),
         ensures copied.identity() == self.identity(), copied.seen(view), copied.charge().is_none(),
+            copied.pending_id() == self.pending_id(), copied.domain() == self.domain(),
     {
         Self { counted: None, permanent: self.permanent }
     }

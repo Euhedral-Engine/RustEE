@@ -445,7 +445,7 @@ impl BankedLifo {
         }
         let initial_epoch = {
             proof_with! { Ghost(epoch_ns.0), Ghost(epoch_ns.1), Ghost(unused), Ghost(0int), Ghost(true),
-            Ghost(unused), Ghost(FIRST_EPOCH), Tracked(fast_ready) => Tracked(epoch_ready) }
+            Ghost(unused), Ghost(FIRST_EPOCH), Ghost((directory, capacity)), Tracked(fast_ready) => Tracked(epoch_ready) }
             Epoch::new()
         };
         proof_decl! {
