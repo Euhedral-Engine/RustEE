@@ -1,16 +1,41 @@
 //! Ring-buffer chunks, their slots, and the pool that recycles them.
 
+#[cfg(not(loom))]
+mod access;
+#[cfg(loom)]
+mod loom_access;
+
+#[cfg(not(loom))]
+use access::{Cell, Cursor};
+#[cfg(loom)]
+use loom_access::{Cell, Cursor};
+
+mod reuse;
+
 use crate::atomics::CachePadded;
+use crate::box_lease;
 use crate::cleanup::run_quietly;
-use crate::sync::loom as shim;
 use std::cell::UnsafeCell;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr;
+#[cfg(not(loom))]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
+
+use reuse::{cell_index, has_room, observed_count, ring_length};
 
 pub(crate) use super::queue_utils::{EMPTY, FULL, LINK};
 use super::queue_utils::{LINK_ADDRESS, compact_slot_state};
+
+#[cfg(not(loom))]
+const _: () = assert!(size_of::<Cursor>() == size_of::<AtomicUsize>());
+#[cfg(not(loom))]
+const _: () = assert!(align_of::<Cursor>() == align_of::<AtomicUsize>());
+#[cfg(not(loom))]
+const _: () = assert!(size_of::<Cell<()>>() == size_of::<AtomicPtr<()>>());
+#[cfg(not(loom))]
+const _: () = assert!(align_of::<Cell<()>>() == align_of::<AtomicPtr<()>>());
 
 /// Sentinel pointer stored in a [`PointerSlot`] to mark a `LINK` transition to `Chunk::next`.
 ///
@@ -303,29 +328,22 @@ pub(crate) struct ChunkPool<T, S: SlotStorage<T> = TaggedSlot<T>> {
 
 struct Ring<T, S: SlotStorage<T>> {
     /// The next cell [`pop`](Self::pop) takes. Written by the allocating side only.
-    head: CachePadded<shim::AtomicUsize>,
+    head: CachePadded<Cursor>,
     /// The next cell [`push`](Self::push) fills. Written by the freeing side only.
-    tail: CachePadded<shim::AtomicUsize>,
-    cells: Box<[shim::AtomicPtr<Chunk<T, S>>]>,
+    tail: CachePadded<Cursor>,
+    cells: Box<[Cell<Chunk<T, S>>]>,
 }
 
 impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
     pub(crate) fn new(max: usize) -> Self {
-        let ring_len = if max == 0 {
-            0
-        } else {
-            max.checked_next_power_of_two()
-                .expect("max pooled chunks exceeds power-of-two capacity")
-        };
+        let ring_len = ring_length(max).expect("max pooled chunks exceeds power-of-two capacity");
         Self {
             max,
             ring_mask: ring_len.saturating_sub(1),
             ring: Box::new(Ring {
-                head: CachePadded::new(shim::AtomicUsize::new(0)),
-                tail: CachePadded::new(shim::AtomicUsize::new(0)),
-                cells: (0..ring_len)
-                    .map(|_| shim::AtomicPtr::new(ptr::null_mut()))
-                    .collect(),
+                head: CachePadded::new(Cursor::new(0)),
+                tail: CachePadded::new(Cursor::new(0)),
+                cells: (0..ring_len).map(|_| Cell::new()).collect(),
             }),
         }
     }
@@ -345,12 +363,12 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
         if head == self.ring.tail.load(Ordering::Acquire) {
             return None;
         }
-        let chunk = self.ring.cells[head & self.ring_mask].load(Ordering::Relaxed);
+        let chunk = self.ring.cells[cell_index(head, self.ring_mask)].read();
         self.ring
             .head
             .store(head.wrapping_add(1), Ordering::Release);
         // SAFETY: the cell held a pointer from `Box::into_raw` in `push`, which this side alone takes out.
-        Some(unsafe { Box::from_raw(chunk) })
+        Some(unsafe { Cell::recover(chunk) })
     }
 
     /// Keeps `chunk` for reuse if there is room, otherwise drops it. All of the chunk's slots must be `EMPTY` and
@@ -361,10 +379,12 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
             return;
         }
         let tail = self.ring.tail.load(Ordering::Relaxed);
-        if tail.wrapping_sub(self.ring.head.load(Ordering::Acquire)) >= self.max {
+        if !has_room(self.max, tail, self.ring.head.load(Ordering::Acquire)) {
             return;
         }
-        self.ring.cells[tail & self.ring_mask].store(Box::into_raw(chunk), Ordering::Relaxed);
+        let cell = &self.ring.cells[cell_index(tail, self.ring_mask)];
+        let (raw, _, _) = box_lease::into_raw(chunk);
+        cell.stage(raw);
         self.ring
             .tail
             .store(tail.wrapping_add(1), Ordering::Release);
@@ -378,17 +398,12 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
 
     fn len_from_tail_sample(&self, tail: usize) -> usize {
         let head = self.ring.head.load(Ordering::Acquire);
-        let count = tail.wrapping_sub(head);
-        if count <= self.max {
+        if let Some(count) = observed_count(self.max, tail, head) {
             return count;
         }
 
         // A pop may have passed the sampled tail. Use one more tail observation.
-        let count = self.ring.tail.load(Ordering::Acquire).wrapping_sub(head);
-        if count <= self.max {
-            return count;
-        }
-        0
+        observed_count(self.max, self.ring.tail.load(Ordering::Acquire), head).unwrap_or(0)
     }
 }
 
@@ -401,9 +416,9 @@ impl<T, S: SlotStorage<T>> Drop for ChunkPool<T, S> {
         );
         let mut at = head;
         while at != tail {
-            let chunk = ring.cells[at & self.ring_mask].load(Ordering::Relaxed);
+            let chunk = ring.cells[cell_index(at, self.ring_mask)].read();
             // SAFETY: each cell between head and tail holds a pointer from `Box::into_raw` in `push`.
-            drop(unsafe { Box::from_raw(chunk) });
+            drop(unsafe { Cell::recover(chunk) });
             at = at.wrapping_add(1);
         }
     }

@@ -3,9 +3,6 @@
 
 #[cfg(loom)]
 pub(crate) use loom::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering, fence};
-#[cfg(not(loom))]
-pub(crate) use std::sync::atomic::{AtomicPtr, AtomicUsize};
-
 /// An `UnsafeCell` whose accesses are closures over a raw pointer, the shape `loom`'s cell has, so the
 /// model checker sees each access and can report an unordered one. The checker tracks the closure's
 /// duration only: a reference made from the pointer and kept after `f` returns is not checked, so code under

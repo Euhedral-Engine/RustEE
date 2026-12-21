@@ -40,8 +40,10 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::arithmetic::div_mod::lemma_add_mod_noop_right",
     "vstd::arithmetic::div_mod::lemma_fundamental_div_mod",
     "vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse_mod",
+    "vstd::arithmetic::div_mod::lemma_mod_multiples_vanish",
     "vstd::arithmetic::div_mod::lemma_small_div_converse",
     "vstd::arithmetic::div_mod::lemma_small_mod",
+    "vstd::arithmetic::div_mod::lemma_sub_mod_noop",
     "vstd::arithmetic::div_mod::rust_rem",
     "vstd::arithmetic::power2::lemma_pow2_adds",
     "vstd::arithmetic::power2::lemma_pow2_pos",
@@ -54,6 +56,11 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::bits::lemma_u64_pow2_no_overflow",
     "vstd::bits::lemma_u64_shl_is_mul",
     "vstd::bits::lemma_u64_shr_is_div",
+    "vstd::bits::lemma_unsigned_int_max_is_pow2_minus_1",
+    "vstd::bits::lemma_usize_low_bits_mask_is_mod",
+    "vstd::bits::lemma_usize_pow2_no_overflow",
+    "vstd::bits::lemma_usize_shl_is_mul",
+    "vstd::bits::lemma_usize_shr_is_div",
     "vstd::bits::low_bits_mask",
     "vstd::cell::CellId",
     "vstd::float::FloatBitsProperties",
@@ -80,7 +87,9 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::set_lib::range_set_properties",
     "vstd::shared::Shared",
     "vstd::std_specs::bits::axiom_u64_leading_zeros",
+    "vstd::std_specs::bits::axiom_usize_leading_zeros",
     "vstd::std_specs::bits::u64_leading_zeros",
+    "vstd::std_specs::bits::usize_leading_zeros",
     "vstd::std_specs::cmp::PartialEqSpecImpl",
     "vstd::std_specs::iter::DoubleEndedIteratorSpecImpl",
     "vstd::std_specs::iter::ExactSizeIteratorSpecImpl",
@@ -763,8 +772,8 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                     let (head, tail) = (ring.head.load(Ordering::Relaxed), ring.tail.load(Ordering::Relaxed),);
                     let mut at = head;
                     while at != tail {
-                        let chunk = ring.cells[at & self.ring_mask].load(Ordering::Relaxed);
-                        drop(unsafe { Box::from_raw(chunk) });
+                        let chunk = ring.cells[cell_index(at, self.ring_mask)].read();
+                        drop(unsafe { Cell::recover(chunk) });
                         at = at.wrapping_add(1);
                     }
                 } }"),
@@ -795,6 +804,29 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         })
         .collect();
     if file == "queues/chunk.rs" {
+        let dispatch = super::tokens::tokens(
+            "#[cfg(not(loom))]
+             mod access;
+             #[cfg(loom)]
+             mod loom_access;
+             #[cfg(not(loom))]
+             use access::{Cell, Cursor};
+             #[cfg(loom)]
+             use loom_access::{Cell, Cursor};
+             mod reuse;",
+        );
+        if !tokens.get(..dispatch.len()).is_some_and(|prefix| {
+            prefix
+                .iter()
+                .map(|token| &token.text)
+                .eq(dispatch.iter().map(|token| &token.text))
+        }) {
+            problems.push((
+                1,
+                "chunk reuse must use checked native access and Loom instrumentation".to_owned(),
+            ));
+        }
+
         for (head, expected) in [
             (
                 "impl<T> SlotStorage<T> for TaggedSlot<T> {",
@@ -821,6 +853,16 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         }
     }
     let methods: &[(&str, &str)] = match file {
+        "queues/chunk/access.rs" => &[
+            (
+                "recover",
+                "verus_exec_expr! { unsafe { box_lease::into_box(raw, Tracked(lease), Tracked(view)) } }",
+            ),
+        ],
+        "queues/chunk/loom_access.rs" => &[
+            ("read", "self.0.load(Ordering::Relaxed)"),
+            ("recover", "unsafe { Box::from_raw(raw) }"),
+        ],
         "cleanup.rs" => &[
             (
                 "drop_and_record",

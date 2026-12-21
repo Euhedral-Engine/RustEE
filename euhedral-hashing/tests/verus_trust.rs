@@ -844,6 +844,49 @@ fn automatic_cleanup_audit_requires_the_original_payload_and_one_secondary_dispo
 }
 
 #[test]
+fn chunk_reuse_teardown_audit_checks_the_active_dispatch_and_each_box_recovery() {
+    let (_, _, sources) = read_workspace();
+    let source = |path: &str| {
+        sources
+            .iter()
+            .find(|source| source.path == format!("euhedral-data-structures/src/queues/{path}"))
+            .unwrap()
+    };
+    for (file, original, replacement) in [
+        ("chunk.rs", "mod access;", "#[cfg(any())] mod access;"),
+        (
+            "chunk.rs",
+            "Cell::recover(chunk)",
+            "Cell::recover(std::ptr::null_mut())",
+        ),
+        (
+            "chunk/access.rs",
+            "box_lease::into_box(raw,",
+            "box_lease::into_box(raw.wrapping_add(1),",
+        ),
+        (
+            "chunk/loom_access.rs",
+            "self.0.load(Ordering::Relaxed)",
+            "self.0.load(Ordering::Acquire)",
+        ),
+        (
+            "chunk/loom_access.rs",
+            "Box::from_raw(raw)",
+            "Box::from_raw(raw.wrapping_add(1))",
+        ),
+    ] {
+        let actual = source(file);
+        assert!(cleanup_effect_problems(&actual.path, &tokens(&actual.text)).is_empty());
+        let mutant = actual.text.replace(original, replacement);
+        assert_ne!(mutant, actual.text);
+        assert_eq!(
+            cleanup_effect_problems(&actual.path, &tokens(&mutant)).len(),
+            1
+        );
+    }
+}
+
+#[test]
 fn the_tls_effect_audit_requires_one_advance_and_its_receipt() {
     let next = "fn next_u64() -> u64 {
         let (state, _receipt) = advance();
