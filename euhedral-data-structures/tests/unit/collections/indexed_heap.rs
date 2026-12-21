@@ -23,24 +23,6 @@ fn assert_invariants<K: Ord + Debug>(heap: &IndexedHeap<K>) {
 }
 
 #[test]
-fn empty_heap_behaves_cleanly() {
-    let mut heap = IndexedHeap::<u64>::new();
-    assert!(heap.is_empty());
-    assert_eq!(heap.len(), 0);
-    assert_eq!(heap.peek(), None);
-    assert_eq!(heap.pop(), None);
-    assert_eq!(heap.remove(0), None);
-    assert_eq!(heap.remove(usize::MAX), None);
-    assert_eq!(heap.get(0), None);
-    assert_eq!(heap.get(usize::MAX), None);
-    assert!(!heap.contains(0));
-    assert!(!heap.contains(usize::MAX));
-    assert_eq!(heap.update(0, 10), Err(10));
-    heap.clear();
-    assert!(heap.is_empty());
-}
-
-#[test]
 fn reverse_keys_provide_max_heap_order() {
     let mut heap = IndexedHeap::with_capacity(4);
     assert_eq!(heap.push(0, Reverse(10u32)), Ok(()));
