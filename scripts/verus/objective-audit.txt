@@ -42,11 +42,13 @@ euhedral-data-structures/src/queues/plain_queue/std_glue.rs PrefixDrain objectiv
 euhedral-data-structures/src/queues/queue/consumer_claims/trusted.rs Claim contains-negative
 euhedral-data-structures/src/queues/queue/consumer_claims/trusted.rs Progress objective
 euhedral-data-structures/src/queues/sp_access/verus/mod.rs BoundaryHead objective
+euhedral-data-structures/src/queues/sp_access/verus/mod.rs ConsumerPosition objective
 euhedral-data-structures/src/queues/sp_access/verus/mod.rs CreditRenewal objective
 euhedral-data-structures/src/queues/sp_access/verus/mod.rs EntryCache objective
 euhedral-data-structures/src/queues/sp_access/verus/mod.rs EntryPublication objective
 euhedral-data-structures/src/queues/sp_access/verus/mod.rs EntryRight objective
 euhedral-data-structures/src/queues/sp_access/verus/mod.rs EntryWrite objective
+euhedral-data-structures/src/queues/sp_access/verus/mod.rs HeadCursor objective
 euhedral-data-structures/src/queues/sp_access/verus/mod.rs HeadFloor objective
 euhedral-data-structures/src/queues/sp_access/verus/mod.rs HeadRight objective
 euhedral-data-structures/src/queues/sp_access/verus/mod.rs ProducerPositions objective

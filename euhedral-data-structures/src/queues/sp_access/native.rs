@@ -7,10 +7,8 @@ use euhedral_weak_memory::atomic_weak::{PAtomicWeakBool, PAtomicWeakI64};
 use vstd::prelude::*;
 
 use crate::queues::core_config::Config;
-use crate::queues::queue_utils::sp_credit_epoch;
+use crate::queues::queue_utils::{INCREMENT, sp_credit_epoch};
 
-#[cfg(verus_keep_ghost)]
-use crate::queues::queue_utils::INCREMENT;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{
     AtomicPointsTo, LoadData, StoreData, UpdateData, group_view_history, load_acquire,
@@ -25,13 +23,14 @@ use vstd::wrapping::i64_specs::wrapping_add;
 
 #[cfg(verus_keep_ghost)]
 use super::verus::{
-    BoundaryHead, CreditRenewal, EntryCache, EntryPublication, EntryRight, EntryWrite, HeadFloor,
-    HeadRight, ProducerPositions, ProducerTickets, group_access_fields,
+    BoundaryHead, ConsumerPosition, CreditRenewal, EntryCache, EntryPublication, EntryRight,
+    EntryWrite, HeadCursor, HeadFloor, HeadRight, ProducerPositions, ProducerTickets,
+    group_access_fields,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::{
-    credit_epoch, exact_wrapping_credit, published_latest, refreshed_credit_is_safe, represents,
-    sees_latest,
+    credit_epoch, exact_ticket_backstep, exact_wrapping_credit, published_latest,
+    refreshed_credit_is_safe, represents, sees_latest,
 };
 
 verus! {
@@ -509,7 +508,7 @@ impl QueueWord {
         opens_invariants none
         no_unwind
     )]
-    fn sp_load_latest(&self) -> i64 {
+    fn load_latest_relaxed(&self) -> i64 {
         let (value, _read) = verus_exec_expr! {
             self.0.load(Ordering::Relaxed, Tracked(view), Tracked(point))
         };
@@ -541,7 +540,7 @@ impl QueueWord {
             proof_with! {
                 Tracked(&tickets.tail), Tracked(view), Ghost(tickets.positions.tail_stamp) => Ghost(read)
             }
-            self.sp_load_latest()
+            self.load_latest_relaxed()
         };
         proof! {
             tickets.epoch.get_timestamp_monotonic(view@, before);
@@ -573,7 +572,7 @@ impl QueueWord {
             proof_with! {
                 Tracked(&tickets.epoch), Tracked(view), Ghost(tickets.positions.epoch_stamp) => Ghost(read)
             }
-            self.sp_load_latest()
+            self.load_latest_relaxed()
         };
         proof! {
             tickets.tail.get_timestamp_monotonic(view@, before);
@@ -702,6 +701,184 @@ impl QueueWord {
     }
 
     #[inline(always)]
+    #[verus_spec(value =>
+        with Tracked(right): Tracked<&HeadRight>, Tracked(view): Tracked<&mut ViewSeen>,
+            Ghost(limit): Ghost<u64> -> read: (Tracked<HeadCursor>, Ghost<LoadData>)
+        requires
+            self.loc() == right.word().loc(),
+            right.valid(),
+            sees_latest(right.word(), old(view)@, right.tip()),
+        ensures
+            read.1@.order == Ordering::Relaxed,
+            read.1@.timestamp == right.tip(),
+            load_relaxed(right.word(), old(view)@, final(view)@, value, read.1@.timestamp, read.1@.message_view),
+            sees_latest(right.word(), final(view)@, right.tip()),
+            read.0@.current_for(*right),
+            read.0@.at(value),
+            read.0@.position() == (ConsumerPosition {
+                word: self.loc(), first: right.positions()[right.tip()], published_stamp: right.tip(),
+                limit, completed: 0, pending: false,
+            }),
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::queues) fn sc_load_head(&self) -> i64 {
+        proof_decl! { let ghost observed; }
+        let value = {
+            proof_with! { Tracked(&right.point), Tracked(view), Ghost(right.tip@) => Ghost(observed) }
+            self.load_latest_relaxed()
+        };
+        proof_decl! {
+            let tracked cursor = HeadCursor { position: ConsumerPosition {
+                word: self.loc(), first: right.logical@[right.tip@], published_stamp: right.tip@,
+                limit, completed: 0, pending: false,
+            } };
+        }
+        proof_with! { |= (Tracked(cursor), Ghost(observed)) }
+        value
+    }
+
+    #[inline(always)]
+    #[verus_spec(more =>
+        with Tracked(cursor): Tracked<&HeadCursor>
+        requires
+            cursor.valid(),
+            !cursor.position().pending,
+            cursor.position().completed == total,
+            cursor.position().limit == limit,
+        ensures
+            more == (total < limit),
+            !more ==> cursor.position().completed == cursor.position().limit,
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::queues) fn sc_continue(total: u64, limit: u64) -> bool {
+        total < limit
+    }
+
+    #[inline(always)]
+    #[verus_spec(next =>
+        with Tracked(cursor): Tracked<&mut HeadCursor>
+        requires
+            old(cursor).at(ticket),
+            !old(cursor).position().pending,
+            old(cursor).position().completed < old(cursor).position().limit,
+        ensures
+            final(cursor).at(next),
+            final(cursor).position().logical() == old(cursor).position().logical() + INCREMENT,
+            final(cursor).position() == (ConsumerPosition {
+                completed: if PENDING { old(cursor).position().completed } else { (old(cursor).position().completed + 1) as u64 },
+                pending: PENDING,
+                ..old(cursor).position()
+            }),
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::queues) fn sc_advance<const PENDING: bool>(ticket: i64) -> i64 {
+        proof! {
+            assert(INCREMENT == 2) by (compute);
+            let logical = cursor.position.logical();
+            exact_wrapping_credit(ticket, ticket, INCREMENT, logical, logical);
+            cursor.position = ConsumerPosition {
+                completed: if PENDING { cursor.position.completed } else { (cursor.position.completed + 1) as u64 },
+                pending: PENDING,
+                ..cursor.position
+            };
+        }
+        ticket.wrapping_add(INCREMENT)
+    }
+
+    #[inline(always)]
+    #[verus_spec(accepted =>
+        with Tracked(cursor): Tracked<&mut HeadCursor>
+        requires
+            old(cursor).valid(),
+            old(cursor).position().pending,
+            old(cursor).position().completed == total,
+        ensures
+            final(cursor).valid(),
+            accepted == total + 1,
+            final(cursor).position().logical() == old(cursor).position().logical(),
+            final(cursor).position() == (ConsumerPosition {
+                completed: accepted,
+                pending: false,
+                ..old(cursor).position()
+            }),
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::queues) fn sc_accept(total: u64) -> u64 {
+        let accepted = total + 1;
+        proof! {
+            cursor.position = ConsumerPosition { completed: accepted, pending: false, ..cursor.position };
+        }
+        accepted
+    }
+
+    #[inline(always)]
+    #[verus_spec(restored =>
+        with Tracked(cursor): Tracked<&mut HeadCursor>
+        requires old(cursor).at(ticket), old(cursor).position().pending,
+        ensures
+            final(cursor).at(restored),
+            final(cursor).position() == (ConsumerPosition { pending: false, ..old(cursor).position() }),
+            final(cursor).position().logical() == old(cursor).position().logical() - INCREMENT,
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::queues) fn sc_restore(ticket: i64) -> i64 {
+        proof! {
+            assert(INCREMENT == 2) by (compute);
+            exact_ticket_backstep(ticket, cursor.position.logical());
+            cursor.position = ConsumerPosition { pending: false, ..cursor.position };
+        }
+        ticket.wrapping_sub(INCREMENT)
+    }
+
+    #[inline(always)]
+    #[verus_spec(
+        with Tracked(right): Tracked<&mut HeadRight>, Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(cursor): Tracked<HeadCursor> -> publication: Ghost<(HeadFloor, StoreData)>
+        requires
+            self.loc() == old(right).word().loc(),
+            cursor.current_for(*old(right)),
+            cursor.at(value),
+            !cursor.position().pending,
+            sees_latest(old(right).word(), old(view)@, old(right).tip()),
+        ensures
+            final(right).valid(),
+            final(right).word().loc() == self.loc(),
+            final(right).positions() == old(right).positions().insert(publication@.0.stamp, cursor.position().logical()),
+            old(right).tip() < publication@.0.stamp == final(right).tip(),
+            publication@.0.matches(*final(right)),
+            publication@.0.position == cursor.position().logical(),
+            publication@.0.seen == final(view)@,
+            publication@.1.order == Ordering::Release,
+            publication@.1.timestamp == publication@.0.stamp,
+            store_release(old(right).word(), final(right).word(), old(view)@, final(view)@,
+                value, publication@.1.timestamp, publication@.1.message_view),
+        opens_invariants none
+        no_unwind
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "Verus returns the head receipt with unit"
+    )]
+    #[allow(
+        clippy::unnecessary_operation,
+        reason = "the block captures the head receipt"
+    )]
+    pub(in crate::queues) fn sc_publish_head(&self, value: i64) {
+        proof_decl! { let ghost output; }
+        {
+            proof_with! { Tracked(right), Tracked(view), Ghost(cursor.position.logical()) => Ghost(output) }
+            self.publish_head(value)
+        };
+        proof_with! { |= Ghost(output) }
+        ()
+    }
+
+    #[inline(always)]
     #[verus_spec(
         with Tracked(right): Tracked<&mut HeadRight>, Tracked(view): Tracked<&mut ViewSeen>,
             Ghost(position): Ghost<int> -> publication: Ghost<(HeadFloor, StoreData)>
@@ -732,7 +909,7 @@ impl QueueWord {
         clippy::unused_unit,
         reason = "Verus returns the head receipt with unit"
     )]
-    pub(in crate::queues) fn publish_head(&self, value: i64) {
+    fn publish_head(&self, value: i64) {
         proof_decl! { let ghost publication; }
         verus_exec_expr! {{
             let ghost prior = *right;
@@ -789,27 +966,30 @@ impl QueueWord {
     #[inline(always)]
     #[verus_spec(
         with Tracked(right): Tracked<&mut HeadRight>, Tracked(view): Tracked<&mut ViewSeen>,
-            Ghost(position): Ghost<int>, Tracked(entry): Tracked<&EntryRight>
+            Tracked(cursor): Tracked<&mut HeadCursor>, Tracked(entry): Tracked<&EntryRight>
             -> publication: (Tracked<BoundaryHead>, Ghost<StoreData>)
         requires
             self.loc() == old(right).word().loc(),
-            old(right).valid(),
-            old(right).positions()[old(right).tip()] <= position,
-            represents(value, position),
-            position % 2 == 0,
+            old(cursor).current_for(*old(right)),
+            old(cursor).at(value),
+            !old(cursor).position().pending,
             entry.valid(),
             entry.owner().is_some() ==> entry.owner() == Some(self.loc()),
-            position == entry.start(),
-            old(right).word().get_timestamp(old(view)@).is_some(),
-            old(right).tip() <= old(right).word().get_timestamp(old(view)@).unwrap(),
+            old(cursor).position().logical() == entry.start(),
+            sees_latest(old(right).word(), old(view)@, old(right).tip()),
         ensures
             final(right).valid(),
+            final(cursor).at(value),
+            final(cursor).current_for(*final(right)),
+            final(cursor).position() == (ConsumerPosition {
+                published_stamp: publication.1@.timestamp, ..old(cursor).position()
+            }),
             final(right).word().loc() == self.loc(),
-            final(right).positions() == old(right).positions().insert(publication.0@.floor().stamp, position),
+            final(right).positions() == old(right).positions().insert(publication.0@.floor().stamp, old(cursor).position().logical()),
             old(right).tip() < publication.0@.floor().stamp == final(right).tip(),
             publication.0@.activation() == entry.activation(),
             publication.0@.floor().matches(*final(right)),
-            publication.0@.floor().position == position,
+            publication.0@.floor().position == old(cursor).position().logical(),
             publication.0@.floor().seen == final(view)@,
             publication.1@.order == Ordering::Release,
             publication.1@.timestamp == publication.0@.floor().stamp,
@@ -829,9 +1009,12 @@ impl QueueWord {
     pub(in crate::queues) fn publish_boundary(&self, value: i64) {
         proof_decl! { let ghost output; }
         {
-            proof_with! { Tracked(right), Tracked(view), Ghost(position) => Ghost(output) }
+            proof_with! { Tracked(right), Tracked(view), Ghost(cursor.position.logical()) => Ghost(output) }
             self.publish_head(value)
         };
+        proof! {
+            cursor.position = ConsumerPosition { published_stamp: output.1.timestamp, ..cursor.position };
+        }
         proof_decl! { let tracked boundary = BoundaryHead::new(entry.activation(), output.0); let ghost write = output.1; }
         proof_with! { |= (Tracked(boundary), Ghost(write)) }
         ()

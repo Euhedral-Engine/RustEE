@@ -20,3 +20,34 @@ address one is a link, and every non-null aligned payload address is full.
 The claim proof covers the flag and its release right. Slot ownership,
 publication, FIFO order, links, and chunk reclamation remain concurrent
 queue obligations.
+
+## Single-consumer head
+
+The [native head accesses](../../src/queues/sp_access/native.rs) start
+poll, peek, drain, and transfer with a Relaxed read of the latest head
+when the sole consumer's view covers that write. A cursor ties the write to
+the physical head and tracks the completed slot count across signed
+ticket wrap. Peek leaves that count at zero. Poll advances after one
+successful take. Drain counts each taken slot within the requested limit
+and stops at an unavailable slot or before the first item for which
+`stop` returns true. Transfer advances tentatively before calling the
+sink and counts the slot on normal acceptance. The cursor proof checks
+that a rollback of the tentative advance restores the ticket and preserves
+the completed count.
+
+The checked head Release requires a current cursor with no tentative
+advance. At a chunk boundary, both producer modes publish the successor's
+logical start with a head Release, then read the successor's entry marker
+with Relaxed ordering. An awaiting single-producer successor then gets a
+marker Release. A pre-entered multi-producer successor gets only the
+Relaxed marker read. The cursor carries the boundary write stamp forward
+to the next head publication.
+
+The [queue core](../../src/queues/core.rs) supplies the requested limit,
+slot availability, successful slot reads and takes, and callback and sink
+outcomes. After a normal refusal, Core restores the returned item to its
+slot, rolls back the cursor, and exits the loop. The caller supplies the
+sole consumer's head right and view, holds the successor link and marker,
+and carries the latest write into a subsequent consumer's view via the
+role handoff. The checked head steps cover normal progress. Slot and
+chunk lifetime and implicit Drop during unwind remain caller obligations.

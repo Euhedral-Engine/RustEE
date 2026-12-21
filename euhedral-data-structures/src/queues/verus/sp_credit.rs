@@ -94,6 +94,20 @@ pub(in crate::queues) proof fn exact_ticket_distance(
     }
 }
 
+pub(in crate::queues) proof fn exact_ticket_backstep(ticket: i64, position: int)
+    requires represents(ticket, position),
+    ensures represents(wrapping_sub(ticket, 2), position - 2),
+{
+    let turn = if ticket as int - 2 < i64::MIN { 1int } else { 0int };
+    let prior = wrapping_sub(ticket, 2);
+    let turns = (position - ticket as int) / TICKET_PERIOD;
+    assert(prior as int == ticket as int - 2 + turn * TICKET_PERIOD);
+    lemma_fundamental_div_mod(position - ticket as int, TICKET_PERIOD);
+    lemma_fundamental_div_mod_converse_mod(
+        position - 2 - prior as int, TICKET_PERIOD, turns - turn, 0,
+    );
+}
+
 /// The executable calculation has no wrap alias once the sample is in the exhausted window.
 pub(in crate::queues) proof fn exact_wrapping_credit(
     head: i64,
