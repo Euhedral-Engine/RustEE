@@ -1474,7 +1474,7 @@ fn one_pool_item(tokens: &[Token], head: &str, body: &str) -> bool {
     })
 }
 
-fn unique_item_body<'a>(tokens: &'a [Token], head: &str) -> Option<&'a [Token]> {
+pub(super) fn unique_item_body<'a>(tokens: &'a [Token], head: &str) -> Option<&'a [Token]> {
     let head = super::tokens::tokens(head);
     let mut declarations = tokens
         .windows(head.len())
@@ -1728,6 +1728,7 @@ fn allows_collection_prophecy(path: &str, tokens: &[Token], start: usize) -> boo
         "queues/partition_traversal.rs" => &["future_partitions", "ready"],
         "queues/partitioned/drains.rs" => &["future_partitions", "ready", "callbacks_ready"],
         "queues/plain_queue.rs" => &["delivered_prefix", "observed_drain"],
+        "queues/vec_prefix.rs" => &["restored"],
         "queues/plain_queue/callbacks.rs" => &["ready"],
         "queues/plain_queue/callbacks/invocation.rs" => {
             &["consume_ready", "stop_ready", "stop_observation"]
@@ -1935,7 +1936,7 @@ fn executable_callback_body(tokens: &[Token]) -> Option<Vec<&str>> {
 }
 
 /// The index of the bracket that closes the one at `open`, or the last token.
-fn close_of(tokens: &[Token], open: usize) -> usize {
+pub(super) fn close_of(tokens: &[Token], open: usize) -> usize {
     let mut depth = 0usize;
     for (at, token) in tokens.iter().enumerate().skip(open) {
         match token.text.as_str() {

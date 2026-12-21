@@ -31,6 +31,7 @@ which functions Verus verified.
 - [Single-role queue handles](queues/single-role-handles.md)
 - [Single-producer queue credit](queues/single-producer-credit.md)
 - [Multi-producer reservation and resize](queues/multi-producer-resize.md)
+- [Vector prefix fill](queues/vector-prefix-fill.md)
 - [PlainQueue](queues/plain-queue.md)
 - [Concurrent consumers](queues/concurrent-consumers.md)
 - [Partitioned queues](queues/partitioned-queues.md)

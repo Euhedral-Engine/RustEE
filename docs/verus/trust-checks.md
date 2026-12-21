@@ -56,6 +56,12 @@ invariant and decreasing count on its bounded loop. The source check binds
 that attribute to the teardown loop and checks the shared Rust traversal,
 including recovery of each cell before the cursor advances.
 
+The queue fill source pins bind both producer entries, both native fill loops,
+and multi-producer reservation dispatch to the checked vector prefix cursor.
+The batch loop pin binds one callback invocation to each moved index and
+item. The pins include literal values so changes to the dispatch and
+reservation counts require review.
+
 A crate with labelled files depends (in `[dependencies]`) only on path crates with labelled files or on Verus's own
 crates, each non-path one at an exact `=` version (rules "crate dependency", "loose version"); the workspace root has no
 `[patch]` or `[replace]` for any of them (rule "patch").

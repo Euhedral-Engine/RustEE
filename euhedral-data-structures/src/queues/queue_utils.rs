@@ -333,6 +333,55 @@ pub(super) fn mp_min_count(wanted: i64, room: i64) -> i64 {
 }
 
 #[inline(always)]
+#[verus_spec(wanted =>
+    ensures
+        wanted % 2 == 0,
+        0 <= wanted <= 2 * remaining as int,
+        remaining > 0 ==> wanted >= INCREMENT,
+    opens_invariants none
+    no_unwind
+)]
+pub(super) fn mp_fill_wanted(remaining: usize) -> i64 {
+    proof! { assert(INCREMENT == 2) by (compute); }
+    let limit = (i64::MAX / INCREMENT) as u64;
+    let requested = remaining as u64;
+    let slots = if requested < limit { requested } else { limit };
+    proof! {
+        assert(requested as int == remaining as int);
+        assert(0 < limit <= i64::MAX as u64 / 2);
+        assert(slots as int <= i64::MAX as int / 2);
+    }
+    let wanted = (slots as i64) << SHIFT;
+    proof! {
+        assert(wanted == 2 * (slots as i64)) by (bit_vector)
+            requires slots as i64 <= i64::MAX / 2, 0 <= slots as i64,
+                     wanted == (slots as i64) << SHIFT;
+    }
+    wanted
+}
+
+#[inline(always)]
+#[verus_spec(slots =>
+    with Ghost(remaining): Ghost<usize>
+    requires 0 <= count <= 2 * remaining as int,
+    ensures slots as int == count as int / 2, slots <= remaining,
+    opens_invariants none
+    no_unwind
+)]
+pub(super) fn mp_fill_count(count: i64) -> usize {
+    let slots = count >> SHIFT;
+    proof! {
+        assert((slots as u64) == (count as u64) >> 1u64) by (bit_vector)
+            requires 0 <= count, slots == count >> 1;
+        lemma_u64_shr_is_div(count as u64, 1);
+        assert(pow2(1) == 2) by (compute);
+        assert(0 <= slots) by (bit_vector) requires 0 <= count, slots == count >> 1;
+        assert(slots as int == count as int / 2);
+    }
+    slots as usize
+}
+
+#[inline(always)]
 #[verus_spec(count =>
     with Ghost(config): Ghost<Config>
     requires config.valid_credit_window(), 0 <= room <= config.credit_window(), room % 2 == 0,

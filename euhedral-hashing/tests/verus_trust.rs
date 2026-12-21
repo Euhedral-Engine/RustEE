@@ -15,6 +15,8 @@ mod crates;
 mod labels;
 #[path = "verus_trust/lists.rs"]
 mod lists;
+#[path = "verus_trust/prefix_fill.rs"]
+mod prefix_fill;
 #[path = "verus_trust/rules.rs"]
 mod rules;
 #[path = "verus_trust/sha256.rs"]
@@ -72,6 +74,11 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             .collect();
         lines.extend(pool_effect_problems(&source.path, tokens));
         lines.extend(cleanup_effect_problems(&source.path, tokens));
+        lines.extend(prefix_fill::prefix_fill_source_problems(
+            &source.path,
+            &source.text,
+            tokens,
+        ));
         match found {
             Label::Proven => lines.extend(proven_problems(
                 &source.path,

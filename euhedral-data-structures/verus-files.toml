@@ -68,6 +68,7 @@ proven = [
     "src/queues/sp_access.rs",
     "src/queues/sp_access/native.rs",
     "src/queues/sp_access/verus/mod.rs",
+    "src/queues/vec_prefix.rs",
     "src/queues/verus/chunk_access.rs",
     "src/queues/verus/chunk_history.rs",
     "src/queues/verus/chunk_reuse.rs",
@@ -135,10 +136,11 @@ proven = [
 "src/pool/queue_boundary.rs" = "9fd60207d186cc7f97a22d57c0b764348023a4a3a76cd729dc86376175417163"
 "src/pool/recycler/native.rs" = "1af736b763b2fe22cb5a5c79edbb73bed609147eefa7f4553dee1f97af82b98d"
 "src/pool/return_drop/native.rs" = "81e19cc2416152ce83a751fae2485bb4643f149252e553fe80446c75470b63ba"
-"src/queues/mod.rs" = "9655853cda100785b2e727b03abc56afd8766a790014660c5c495557c29e4869"
+"src/queues/mod.rs" = "90b36081b984653988670cff48f8b9245bf6ffe651574ec591f0564c75a36dce"
 "src/queues/partitioned/trusted.rs" = "bbbee0d35bcf6a7eb088e9f3ad076c1b5201872889ea17c82ca3a2c8bbf8af4a"
 "src/queues/plain_queue/std_glue.rs" = "1cd745af1c12473f302c933cfd294c238913f3520595cdeeb2885ad9699f044a"
 "src/queues/queue/consumer_claims/trusted.rs" = "4e3f9cb0f8506035565f843b1ca1d4fe4f71711dd44af5c4a4965d52d9065c77"
+"src/queues/vec_prefix/storage.rs" = "5546bac87be312e5c55355701fa9b4fb6a2c23ced8f54614301859a3d39a25c0"
 "src/sync/claim_cell.rs" = "700d306885487bac877be887be7d51632b73d165adef47e68ea6859f828cde47"
 "src/sync/completion_hook.rs" = "9349c1b4d0bff3a140bfd713c147d252ab066dfe9b1fc5dfd16dcdb5b3f227f9"
 "src/sync/lifecycle.rs" = "27a2ea2210d60a56b5056df6ab57c1eb5def345fe25d882d83e310816aa89faa"

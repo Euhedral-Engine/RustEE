@@ -12,15 +12,15 @@ use super::consumer_claim::{ConsumerLock, QueueClaim};
 use super::core_config::Config;
 use super::queue::Sink;
 use super::queue_utils::{
-    INCREMENT, MAX_SIZE, RESIZING, SHIFT, mp_min_count, mp_room, sp_batch_count,
-    sp_credit_exhausted, sp_next_ticket, sp_room,
+    INCREMENT, MAX_SIZE, RESIZING, SHIFT, mp_fill_count, mp_fill_wanted, mp_min_count, mp_room,
+    sp_batch_count, sp_credit_exhausted, sp_next_ticket, sp_room,
 };
 use super::role_access::{RoleFlag, RoleFlags};
 use super::sp_access::{ChunkEntry, QueueWord};
+use super::vec_prefix::VecPrefixDrain;
 use crate::atomics::CachePadded;
 use crate::box_lease;
 use std::cell::UnsafeCell;
-use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicUsize, Ordering};
 
 const _: () = {
@@ -304,15 +304,18 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let count = sp_batch_count(room, drain.remaining());
             let chunk = unsafe { &*self.producer.tail_chunk.load(Ordering::Relaxed) };
             let mut position = tail;
-            for _ in 0..count {
-                // SAFETY: `count <= drain.remaining()`, so the cursor stays below `original_len`.
-                let item = unsafe { drain.take_next() };
-                unsafe { self.slot_at(chunk, position).publish(item) };
-                position = sp_next_ticket(position);
+            // SAFETY: The batch count is bounded by the remaining input and producer credit.
+            unsafe {
+                drain.take_batch(count, |_, item| {
+                    self.slot_at(chunk, position).publish(item);
+                    position = sp_next_ticket(position);
+                });
             }
             self.tail.sp_publish_tail(position);
         }
-        drain.taken()
+        let taken = drain.taken();
+        drain.close();
+        taken
     }
 
     /// Grants room for the next offer and returns the new epoch.
@@ -389,25 +392,27 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         }
         let mut drain = VecPrefixDrain::new(items);
         while drain.remaining() > 0 {
-            let wanted = (drain.remaining().min((i64::MAX >> SHIFT) as usize) as i64) << SHIFT;
+            let wanted = mp_fill_wanted(drain.remaining());
             match unsafe { self.mp_reserve::<false>(wanted) } {
                 Reservation::Full => break,
                 Reservation::Reserved { chunk, tail, count } => {
-                    let count = (count >> SHIFT) as usize;
+                    let count = mp_fill_count(count);
                     // Write through the chunk the reservation came from, not whatever the tail chunk
                     // is by now: another producer may already have moved on to a newer one.
                     let chunk = unsafe { &*chunk };
-                    for i in 0..count {
-                        // SAFETY: `mp_reserve` never reserves more than `wanted`, so
-                        // `count <= drain.remaining()`.
-                        let item = unsafe { drain.take_next() };
-                        let position = tail.wrapping_add((i as i64) << SHIFT);
-                        unsafe { self.slot_at(chunk, position).publish(item) };
+                    // SAFETY: The reservation is no larger than the remaining input.
+                    unsafe {
+                        drain.take_batch(count, |i, item| {
+                            let position = tail.wrapping_add((i as i64) << SHIFT);
+                            self.slot_at(chunk, position).publish(item);
+                        });
                     }
                 }
             }
         }
-        drain.taken()
+        let taken = drain.taken();
+        drain.close();
+        taken
     }
 
     /// Claims between one slot and `wanted` counter units of room at the tail, never more than the
@@ -654,86 +659,6 @@ enum Reservation<T, S: SlotStorage<T>> {
     },
     /// A bounded queue is full.
     Full,
-}
-
-/// Moves a contiguous prefix out of a `Vec<T>` without shifting on every chunk, compacting any
-/// remaining suffix once on drop.
-///
-/// Clearing `items.len` to `0` at construction guarantees that an unwind never double-drops
-/// elements already moved into the queue (`0..taken`). On drop (normal return or unwind), the
-/// unconsumed suffix `taken..original_len` is shifted down to `0..remaining` in a single
-/// `ptr::copy` and `items.len` is restored to `remaining`.
-struct VecPrefixDrain<'a, T> {
-    items: &'a mut Vec<T>,
-    taken: usize,
-    original_len: usize,
-}
-
-impl<'a, T> VecPrefixDrain<'a, T> {
-    fn new(items: &'a mut Vec<T>) -> Self {
-        let original_len = items.len();
-        // SAFETY: `0 <= items.capacity()`, and setting length to 0 does not drop or invalidate the
-        // `original_len` initialized elements still in `items`'s buffer. `VecPrefixDrain` holds
-        // `&'a mut Vec<T>` exclusively and restores the exact unconsumed suffix in `Drop`.
-        unsafe { items.set_len(0) };
-        Self {
-            items,
-            taken: 0,
-            original_len,
-        }
-    }
-
-    fn remaining(&self) -> usize {
-        self.original_len - self.taken
-    }
-
-    fn taken(&self) -> usize {
-        self.taken
-    }
-
-    /// Moves out the next unconsumed element at `taken` and advances the cursor.
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure `self.taken < self.original_len`.
-    unsafe fn take_next(&mut self) -> T {
-        debug_assert!(self.taken < self.original_len);
-        let index = self.taken;
-        self.taken = index + 1;
-        // SAFETY:
-        // - `index < self.original_len <= self.items.capacity()`, so `as_ptr().add(index)` is
-        //   within `self.items`'s allocation (or a valid aligned dangling pointer for ZSTs).
-        // - `index..self.original_len` are initialized elements not yet moved out.
-        // - Advancing `self.taken` transfers ownership of `index` to the caller so `Drop` will
-        //   neither copy nor drop it.
-        unsafe { ptr::read(self.items.as_ptr().add(index)) }
-    }
-}
-
-impl<T> Drop for VecPrefixDrain<'_, T> {
-    fn drop(&mut self) {
-        let remaining = self.original_len - self.taken;
-        if remaining > 0 && self.taken > 0 {
-            let base = self.items.as_mut_ptr();
-            // SAFETY:
-            // - `0..self.taken` were moved out via `ptr::read` and are no longer owned by `items`.
-            // - `self.taken..self.original_len` holds `remaining` initialized elements inside
-            //   `self.items`'s allocation (`self.original_len <= self.items.capacity()`).
-            // - `ptr::copy` permits overlapping source (`base + taken`) and destination (`base`)
-            //   and is valid for zero-sized types.
-            unsafe {
-                ptr::copy(base.add(self.taken), base, remaining);
-            }
-        }
-        // SAFETY:
-        // - Indices `0..remaining` now hold the exact `remaining` initialized, unconsumed elements
-        //   (untouched when `self.taken == 0`, or shifted from `self.taken..self.original_len`
-        //   above).
-        // - `remaining <= self.original_len <= self.items.capacity()`.
-        unsafe {
-            self.items.set_len(remaining);
-        }
-    }
 }
 
 /// Publishes the consumer's head when a drain finishes or unwinds.

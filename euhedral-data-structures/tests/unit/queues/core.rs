@@ -551,33 +551,40 @@ fn sp_fill_and_mp_fill_handle_empty_and_zero_sized_types_including_drop() {
 }
 
 #[test]
-fn vec_prefix_drain_compacts_remaining_suffix_on_panic_unwind_without_double_drop() {
+fn vec_prefix_drain_restores_the_suffix_when_a_batch_callback_panics() {
     let drops = Rc::new(RefCell::new(Vec::new()));
     let mut items: Vec<DropTracked> = (0..6).map(|id| DropTracked::new(id, &drops)).collect();
+    let allocation = items.as_ptr();
+    let capacity = items.capacity();
     let mut moved_out = Vec::new();
 
     let result = catch_unwind(AssertUnwindSafe(|| {
         let mut drain = VecPrefixDrain::new(&mut items);
-        // Move out the first 2 elements, then unwind before finishing.
-        moved_out.push(unsafe { drain.take_next() });
-        moved_out.push(unsafe { drain.take_next() });
-        panic!("simulated mid-fill unwind");
+        // SAFETY: The four-item reservation fits in the source.
+        unsafe {
+            drain.take_batch(4, |index, item| {
+                assert_eq!(index, item.id);
+                if index == 1 {
+                    panic!("simulated batch callback failure");
+                }
+                moved_out.push(item);
+            });
+        }
     }));
-    assert!(result.is_err());
+    let panic = result.expect_err("the batch callback should panic");
+    assert_eq!(
+        panic.downcast_ref::<&str>().copied(),
+        Some("simulated batch callback failure")
+    );
 
-    // `moved_out` owns [0, 1]; `items` was compacted to [2, 3, 4, 5]; nothing dropped yet.
-    assert_eq!(
-        moved_out.iter().map(|t| t.id).collect::<Vec<_>>(),
-        vec![0, 1]
-    );
-    assert_eq!(
-        items.iter().map(|t| t.id).collect::<Vec<_>>(),
-        vec![2, 3, 4, 5]
-    );
-    assert!(drops.borrow().is_empty());
+    assert_eq!(moved_out.iter().map(|t| t.id).collect::<Vec<_>>(), [0]);
+    assert_eq!(items.iter().map(|t| t.id).collect::<Vec<_>>(), [2, 3, 4, 5]);
+    assert_eq!(items.as_ptr(), allocation);
+    assert_eq!(items.capacity(), capacity);
+    assert_eq!(*drops.borrow(), [1]);
 
     drop(moved_out);
-    assert_eq!(*drops.borrow(), vec![0, 1]);
+    assert_eq!(*drops.borrow(), [1, 0]);
     drop(items);
-    assert_eq!(*drops.borrow(), vec![0, 1, 2, 3, 4, 5]);
+    assert_eq!(*drops.borrow(), [1, 0, 2, 3, 4, 5]);
 }
