@@ -20,7 +20,7 @@ verus! {
 
 broadcast use group_view_history;
 
-pub(in crate::pool::banked_lifo) type LinkDirectory = Map<nat, (CellId, InstanceId)>;
+pub(in crate::pool) type LinkDirectory = Map<nat, (CellId, InstanceId)>;
 
 pub tracked struct OwnedChain {
     pub tracked owners: Map<nat, LinkOwner>,
@@ -124,7 +124,7 @@ pub(in crate::pool::banked_lifo) open spec fn successor(order: Seq<u32>, at: int
     if at + 1 == order.len() { END } else { order[at + 1] }
 }
 
-pub(in crate::pool::banked_lifo) open spec fn owns_write(
+pub(in crate::pool) open spec fn owns_write(
     directory: LinkDirectory, index: nat, owner: LinkOwner, view: ThreadView,
 ) -> bool {
     &&& directory.dom().contains(index)
