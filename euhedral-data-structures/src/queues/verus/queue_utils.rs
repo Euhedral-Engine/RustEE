@@ -16,6 +16,40 @@ use vstd::std_specs::bits::u64_leading_zeros;
 
 verus! {
 
+pub open spec fn rounded_slots(requested: u64) -> nat {
+    if requested >= MAX_SIZE {
+        MAX_SIZE as nat
+    } else {
+        pow2((64 - u64_leading_zeros(((requested as int - 1) as u64))) as nat)
+    }
+}
+
+/// Exact rounding of a representable power of two.
+pub proof fn rounded_power_of_two(requested: u64, shift: nat)
+    requires shift <= 30, requested == pow2(shift),
+    ensures rounded_slots(requested) == requested,
+{
+    max_size_power();
+    lemma_pow2_pos(shift);
+    if shift < 30 {
+        lemma_pow2_strictly_increases(shift, 30);
+        let below = (requested as int - 1) as u64;
+        axiom_u64_leading_zeros(below);
+        let width = (64 - u64_leading_zeros(below)) as u32;
+        rounding_exponent(below, width);
+        if (width as nat) < shift {
+            lemma_pow2_strictly_increases(width as nat, shift);
+            assert(pow2(width as nat) <= below);
+        } else if (width as nat) > shift {
+            if shift < (width - 1) as nat {
+                lemma_pow2_strictly_increases(shift, (width - 1) as nat);
+            }
+            assert(pow2(shift) <= below);
+        }
+        assert(width == shift);
+    }
+}
+
 pub(in crate::queues) proof fn max_size_power()
     ensures pow2(30) == MAX_SIZE, MAX_SIZE == 1073741824,
 {

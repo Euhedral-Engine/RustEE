@@ -68,13 +68,6 @@ impl<K> LfuEviction<K> {
     }
 
     #[inline]
-    fn ensure_slot(&mut self, slot: usize) {
-        if slot >= self.meta.len() {
-            self.meta.resize(slot + 1, (0, 0));
-        }
-    }
-
-    #[inline]
     fn next_seq(&mut self) -> u64 {
         self.seq = self.seq.saturating_add(1);
         self.seq
@@ -82,11 +75,30 @@ impl<K> LfuEviction<K> {
 }
 
 impl<K> EvictionPolicy<K> for LfuEviction<K> {
+    fn reserve_slots(&mut self, capacity: usize) -> Result<(), std::collections::TryReserveError> {
+        if capacity <= self.meta.len() {
+            return Ok(());
+        }
+        self.meta.try_reserve(capacity - self.meta.len())?;
+        self.heap.reserve_slots(capacity)?;
+        self.meta.resize(capacity, (0, 0));
+        Ok(())
+    }
+
     fn on_insert(&mut self, slot: usize, _key: &K) {
-        self.ensure_slot(slot);
-        let entry = (1, self.next_seq());
+        if slot >= isize::MAX as usize / size_of::<(u64, u64)>() {
+            return;
+        }
+        if slot >= self.meta.len() && self.reserve_slots(slot + 1).is_err() {
+            return;
+        }
+        let seq = self.seq.saturating_add(1);
+        let entry = (1, seq);
+        if self.heap.set(slot, entry).is_err() {
+            return;
+        }
+        self.seq = seq;
         self.meta[slot] = entry;
-        let _ = self.heap.set(slot, entry);
     }
 
     fn on_hit(&mut self, slot: usize, _key: &K) {
@@ -109,7 +121,8 @@ impl<K> EvictionPolicy<K> for LfuEviction<K> {
         if let Some(&entry) = self.meta.get(slot)
             && entry.0 > 0
         {
-            let _ = self.heap.set(slot, entry);
+            let inserted = self.heap.set(slot, entry);
+            debug_assert!(inserted.is_ok(), "slot is already tracked by LFU");
         }
     }
 

@@ -297,7 +297,7 @@ fn overflow_beyond_capacity_drops_excess_items_immediately_without_leaking() {
         assert!(!recycler.recycle(DropTracker::new(5, &shared_drops)));
         assert_eq!(shared_drops.load(Ordering::Relaxed), 2);
 
-        pool.clear();
+        assert!(pool.clear());
         assert!(pool.take().is_none());
         assert_eq!(shared_drops.load(Ordering::Relaxed), 6);
     }
@@ -885,7 +885,7 @@ fn a_take_that_meets_a_held_consumer_misses_and_the_caller_constructs() {
     thread::scope(|scope| {
         let _stop_on_exit = StopGuard(&stop);
         let _release_on_exit = StopGuard(&release);
-        scope.spawn(|| pool.clear());
+        scope.spawn(|| assert!(pool.clear()));
         while !held.load(Ordering::Acquire) {
             assert!(
                 Instant::now() < deadline,

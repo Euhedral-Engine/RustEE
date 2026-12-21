@@ -17,7 +17,7 @@ their **lifecycle events**: a frame's `do_finally` can hand the next frame to a 
 |---|---|
 | [`frames`](src/frames/mod.rs) | `Frame`, `FrameHeader`, `FrameError`; stock frames: `RunnableFrame`, `OnceFrame` (calls an `FnOnce(bool)` at most once: `true` when it ran, `false` when canceled via `cancel` or skipped by an executor because it was killed; nothing on any other end without running), `CallbackFrame`, `ArrayFrame`, `CollectionFrame`, `DummyFrame`, `BenchmarkFrame`; stepped frames: `StepFrame`, `Stepper`, `NextStep`; typed pipelines: `PipelineFrame`, `PipelineBuilder`, `Outcome`, `Status`. |
 | [`generics`](src/generics/mod.rs) | The interfaces frames flow through: `LatticeSource`, `LatticeReceiver` (with `serialize`), `LatticeTerminal`, `LatticeInterceptor`, `FrameSink`, `FramePusher`; `SourceCell` and `SourceGuard` (a source's plain state), `DownstreamSlot` (a source's receiver), `DrainCount` and `RetireOutcome` (live-unit admission and one-shot graceful drain); `CloneableObject` and `AbstractExecutor`. |
-| [`ingest`](src/ingest/mod.rs) | Ready-made `LatticeSource`s behind the `IngestSink` trait: `QueueIngestSink` (`DEFAULT_CHUNK`), `ArrayIngestSink`, `PipelineRunner` (with `PipelineControl`, `AdmissionClosed`); `SingleUseSource`; and `DeadLetterHandle` (with `DeadLetterReason`, `give_up`). |
+| [`ingest`](src/ingest/mod.rs) | Ready-made `LatticeSource`s behind the `IngestSink` trait: `QueueIngestSink` (`DEFAULT_CHUNK`), `ArrayIngestSink`, `PipelineRunner` (with `PipelineControl`, `AdmissionClosed`, and `PartitionAdmissionError`); `SingleUseSource`; and `DeadLetterHandle` (with `DeadLetterReason`, `give_up`). |
 | [`control_plane`](src/control_plane/mod.rs) | `ControlPlaneLattice` (with `LatticeError`, `UtilizationSource`), `ControlPlaneShard`, `ControlPlaneFragment`, `ControlPlaneCache`, `CacheDirectory`, `PlacementPicker`, `Countdown`, `DecisionTree`, `BodyCost`, `BodyCostView`, `ExecutionPath`, `participation`, and `locality_allows`. |
 | [`config`](src/config/mod.rs) | `LatticeConfig`, `FragmentConfig`, `CacheConfig`, `IdlePolicy` with `DeepIdlePolicy`, `FixedTiming`, and `IdleTimingFunction` (`TimingProvider`, `TimingModel`), `CloneConfig`, `CloneLivenessRegistry`. |
 | [`flow_control`](src/flow_control/mod.rs) | `RoutingPolicy`; `LatticeEdge` (with `for_node`) and `LatticeNode`; `LatticeVertex` (with `Router`); `UpstreamRegistry`, `UpstreamHandle`, `UpstreamQueue`, `Claim`, `ClaimKey`, `ThreadQueueHandle`, `ViewHandle`; `LatticeHotSource`, `LatticeHotReceiver`. |
@@ -163,11 +163,14 @@ does not wait.
 The ingest sinks, all ready-made `LatticeSource`s:
 
 - **`QueueIngestSink`**: a partitioned queue any thread offers frames to (`offer`, `offer_seeded`,
-  `offer_to`); frames of one partition are delivered in order. `complete_gracefully` completes it
+  `offer_to`); frames of one partition are delivered in order. An out-of-range `offer_to`
+  returns the original frame. `complete_gracefully` completes it
   once the lattice has drained it; `complete` stops it at once and leaves what is queued. `clear` drops the queued frames plainly.
 - **`ArrayIngestSink`**: a fixed batch, delivered in order, complete once its last frame is taken.
 - **`SingleUseSource`**: one frame.
-- **`PipelineRunner`**: runs typed `PipelineFrame` chains (below).
+- **`PipelineRunner`**: runs typed `PipelineFrame` chains (below). `run_on` and `submit_on`
+  return the original input through `PartitionAdmissionError::InvalidPartition` for an
+  out-of-range partition or `PartitionAdmissionError::AdmissionClosed` if admission has closed.
 - **`DeadLetterHandle` and `give_up`**: `DeadLetterHandle` offers alive frames a component could not deliver (its owner dropped or
   completed with frames still held) to a `QueueIngestSink` you built, so a handler runs on them on a
   worker. `DeadLetterHandle::new(sink, handler)` is cloneable; `send(frame, reason)` drops a frame that is not alive, or that arrives

@@ -353,10 +353,27 @@ fn random_offers_reach_every_partition_and_all_arrive() {
 }
 
 #[test]
-#[should_panic(expected = "partition 3 is out of range for 3 partitions")]
-fn an_out_of_range_partition_panics() {
+fn offers_to_out_of_range_partitions_return_the_frame_untouched() {
     let sink = QueueIngestSink::with_partitions(NonZeroUsize::new(3).unwrap());
-    let _ = sink.offer_to(3, frame(0));
+    let source = sink.delegate();
+    let receiver = TestReceiver::new();
+    source.clone().add_downstream(receiver.clone());
+    assert!(sink.offer_to(2, frame(7)).is_ok());
+
+    let counts = Arc::new(LifecycleCounts::default());
+    let candidate = LifecycleFrame::new(8, &counts);
+    let header = std::ptr::from_ref(candidate.header());
+    let candidate = sink.offer_to(3, candidate).unwrap_err();
+    let candidate = sink.offer_to(usize::MAX, candidate).unwrap_err();
+    assert_eq!(std::ptr::from_ref(candidate.header()), header);
+    assert_eq!(candidate.header().id_hash(), 8);
+    counts.assert_plainly_dropped(0);
+    assert_eq!(sink.size(), 1);
+    assert!(receiver.received().is_empty());
+
+    assert!(sink.offer_to(2, candidate).is_ok());
+    source.request(2);
+    assert_eq!(receiver.received(), [7, 8]);
 }
 
 #[test]

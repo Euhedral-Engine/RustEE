@@ -26,9 +26,25 @@ its checked observation to the return contract. Verus checks the loop bodies, in
 return contracts. The token check accepts this attribute combination only on those methods
 and only under `verus_keep_ghost`.
 
+The token check permits `#[verifier::prophetic]` on the listed collection and
+queue specifications and on the exact `Owned::write_transition` declaration.
+The marker lets these specifications refer to the value at the end of a borrow
+or to a callback or iterator observation. Verus still checks their bodies.
+
+The public `Waiters::wake_all` entry acquires and consumes one list lease. The
+source check rejects a second acquisition or wake in that wrapper. Verus proves
+the acquired snapshot is drained and one unpark obligation is consumed per entry.
+The native guard drops before the notifications through Rust destructor dispatch.
+
 A crate with labelled files depends (in `[dependencies]`) only on path crates with labelled files or on Verus's own
 crates, each non-path one at an exact `=` version (rules "crate dependency", "loose version"); the workspace root has no
 `[patch]` or `[replace]` for any of them (rule "patch").
+
+The PlainQueue callback boundary also checks the executable shape of its two
+[invocation helpers](../../euhedral-data-structures/src/queues/plain_queue/callbacks/invocation.rs).
+Verus verifies their callback preconditions, results, and trace updates.
+The source rule requires exactly one executable invocation per recorded
+transition, since the verifier's callback contract does not count calls.
 
 **The lists.** Each crate with labelled files has a `verus-files.toml` beside its `Cargo.toml`: its proven files, and
 its trusted files with the SHA-256 of each. The same test writes them: run normally it fails when a committed list

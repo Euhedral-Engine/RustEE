@@ -457,6 +457,7 @@ struct EpollState {
     epoll: Epoll,
     waiters: Slab<Waiter>,
     fd_table: HashMap<RawFd, FdEntry>,
+    spare_fd_entries: Vec<FdEntry>,
     non_epollable: Vec<usize>,
     ready: VecDeque<ReadyCompletion>,
     next_fd_gen: u32,
@@ -466,18 +467,22 @@ struct EpollState {
 }
 
 impl EpollState {
-    fn new(epoll: Epoll) -> Self {
-        Self {
+    fn new(epoll: Epoll, max_ops: usize) -> io::Result<Self> {
+        let batch = epoll.events.len();
+        let mut waiters = Slab::new();
+        waiters.reserve(max_ops).map_err(io::Error::other)?;
+        Ok(Self {
             epoll,
-            waiters: Slab::new(),
+            waiters,
             fd_table: HashMap::new(),
+            spare_fd_entries: Vec::with_capacity(batch),
             non_epollable: Vec::new(),
             ready: VecDeque::new(),
             next_fd_gen: 1,
             next_token: 2,
             timed_count: 0,
             earliest_deadline: None,
-        }
+        })
     }
 
     fn alloc_fd_gen(next: &mut u32) -> u32 {
@@ -503,6 +508,7 @@ impl EpollState {
     /// If `epoll_ctl` rejects `fd` (for example `EPERM` on a regular file), moves every waiter
     /// on `fd` into `non_epollable` so its own syscall still completes cleanly.
     fn attach_epoll(&mut self, slot: usize, fd: RawFd, dir: Dir) {
+        let active_fds = self.fd_table.len();
         let generation = match self.fd_table.entry(fd) {
             Entry::Occupied(occupied) => {
                 let entry = occupied.into_mut();
@@ -513,7 +519,15 @@ impl EpollState {
             }
             Entry::Vacant(vacant) => {
                 let generation = Self::alloc_fd_gen(&mut self.next_fd_gen);
-                let mut entry = FdEntry::new(generation);
+                let mut entry = if let Some(mut spare) = self.spare_fd_entries.pop() {
+                    spare.generation = generation;
+                    spare.registered = 0;
+                    spare
+                } else {
+                    // Reserve the return slot as the registered descriptor high-water mark grows.
+                    self.spare_fd_entries.reserve(active_fds + 1);
+                    FdEntry::new(generation)
+                };
                 let list = entry.list_mut(dir);
                 let pushed = list.push_back(&mut self.waiters, slot, |w| &mut w.link);
                 debug_assert!(pushed, "pushing unlinked waiter slot");
@@ -586,7 +600,9 @@ impl EpollState {
             if registered != 0 {
                 self.epoll.delete(fd);
             }
-            self.fd_table.remove(&fd);
+            if let Some(entry) = self.fd_table.remove(&fd) {
+                self.spare_fd_entries.push(entry);
+            }
             return;
         }
         if desired == registered {
@@ -622,6 +638,7 @@ impl EpollState {
                 self.non_epollable.push(slot);
             }
         }
+        self.spare_fd_entries.push(entry);
     }
 
     /// Advances `epoll.events_cursor` past stale or empty buffered events.
@@ -727,7 +744,7 @@ impl EpollTransport {
             .into_boxed_slice();
         Ok(Self {
             id: ID_MARK | NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            state: SourceCell::new(Box::new(EpollState::new(epoll))),
+            state: SourceCell::new(Box::new(EpollState::new(epoll, max_ops)?)),
             cancel_words,
             cancel_pending: AtomicBool::new(false),
             busy_seen: AtomicBool::new(false),
@@ -822,6 +839,7 @@ impl EpollTransport {
             state.epoll.delete(fd);
         }
         state.fd_table.clear();
+        state.spare_fd_entries.clear();
         state.non_epollable.clear();
         state.epoll.clear_buffered();
         state.timed_count = 0;
@@ -1365,7 +1383,7 @@ impl Transport for EpollTransport {
         let state = &mut **guard;
 
         let slot = state.waiters.next_index();
-        if slot >= self.max_ops {
+        if slot >= state.waiters.capacity() {
             self.exit_state(guard, true);
             return Err(SubmitPrimitiveError::Busy { op, buf, target });
         }
@@ -1572,6 +1590,20 @@ impl Transport for EpollTransport {
             in_epoll: false,
             link: ListLink::new(),
         });
+        let inserted = match inserted {
+            Ok(inserted) => inserted,
+            Err(waiter) => {
+                self.clear_cancel_word(waiter.slot);
+                state.ready.push_back(ReadyCompletion {
+                    buf: waiter.buf,
+                    result: Err(io::Error::other("epoll waiter capacity exhausted")),
+                    target: waiter.target,
+                });
+                self.sync_counts(state);
+                self.exit_state(guard, true);
+                return Ok(tid);
+            }
+        };
         debug_assert_eq!(inserted, slot, "waiter inserted at precomputed next_index");
 
         if let Some(dl) = deadline {

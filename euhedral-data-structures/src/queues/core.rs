@@ -9,7 +9,7 @@
 
 use super::chunk::{Chunk, ChunkPool, FULL, LINK, SlotStorage, TaggedSlot};
 use super::queue::Sink;
-use super::queue_utils::{INCREMENT, MAX_SIZE, RESIZING, SHIFT, ring_index, round_chunk_size};
+use super::queue_utils::{INCREMENT, MAX_SIZE, RESIZING, RingLayout, SHIFT};
 use crate::atomics::CachePadded;
 use std::cell::UnsafeCell;
 use std::ptr;
@@ -29,8 +29,7 @@ struct ProducerState<T, S: SlotStorage<T> = TaggedSlot<T>> {
 
 /// Fixed at construction and read by every operation.
 struct Config {
-    chunk_len: usize,
-    chunk_mask: u64,
+    ring: RingLayout,
     /// How far past `head` a producer may write, in counter units.
     window: u64,
     bounded: bool,
@@ -77,8 +76,8 @@ pub(crate) struct Core<T, S: SlotStorage<T> = TaggedSlot<T>> {
     producer: CachePadded<ProducerState<T, S>>,
     config: CachePadded<Config>,
     pub(crate) shared: CachePadded<Shared<T, S>>,
-    /// Zero, or the token of the thread currently acting as the consumer of a multi-consumer queue.
-    mc_lock: CachePadded<AtomicU64>,
+    /// Whether a consumer currently holds this multi-consumer queue.
+    mc_lock: CachePadded<AtomicBool>,
 }
 
 unsafe impl<T: Send, S: SlotStorage<T>> Send for Core<T, S> {}
@@ -87,9 +86,8 @@ unsafe impl<T: Send, S: SlotStorage<T>> Sync for Core<T, S> {}
 impl<T, S: SlotStorage<T>> Core<T, S> {
     /// An unbounded queue whose chunks hold `round_chunk_size(chunk_size)` ring slots.
     pub(crate) fn new(chunk_size: usize, max_pooled_chunks: usize) -> Self {
-        let chunk_len = round_chunk_size(chunk_size.max(2) as u64) as usize;
-        let window = ((chunk_len as u64) - 1) << SHIFT;
-        Self::build(chunk_len, window, false, u64::MAX, max_pooled_chunks)
+        let ring = RingLayout::new(chunk_size.max(2) as u64);
+        Self::build(ring.mask(), ring, false, u64::MAX, max_pooled_chunks)
     }
 
     /// A queue that holds exactly `capacity` elements and never allocates another chunk.
@@ -100,24 +98,18 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             "capacity must be below {MAX_SIZE}"
         );
         // One spare slot lets a full ring be told apart from an empty one.
-        let chunk_len = round_chunk_size(capacity as u64 + 1) as usize;
-        Self::build(
-            chunk_len,
-            (capacity as u64) << SHIFT,
-            true,
-            capacity as u64,
-            0,
-        )
+        let ring = RingLayout::new(capacity as u64 + 1);
+        Self::build((capacity as u64) << SHIFT, ring, true, capacity as u64, 0)
     }
 
     fn build(
-        chunk_len: usize,
         window: u64,
+        ring: RingLayout,
         bounded: bool,
         capacity: u64,
         max_pooled_chunks: usize,
     ) -> Self {
-        let first = Box::into_raw(Chunk::new(chunk_len));
+        let first = Box::into_raw(Chunk::new(ring.len()));
         Self {
             tail: CachePadded::new(AtomicU64::new(0)),
             consumer: CachePadded::new(ConsumerState {
@@ -135,14 +127,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 consumer_taken: AtomicBool::new(false),
             }),
             config: CachePadded::new(Config {
-                chunk_len,
-                chunk_mask: ((chunk_len as u64) - 1) << SHIFT,
+                ring,
                 window,
                 bounded,
                 capacity,
                 max_consume_batch: u64::MAX,
             }),
-            mc_lock: CachePadded::new(AtomicU64::new(0)),
+            mc_lock: CachePadded::new(AtomicBool::new(false)),
         }
     }
 
@@ -178,9 +169,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// Becomes the active consumer unless another one is, without waiting.
     #[inline]
     pub(crate) fn try_lock_consumers(&self) -> Option<ConsumerLock<'_>> {
-        let token = thread_token();
         self.mc_lock
-            .compare_exchange(0, token, Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
             // Lazily: building the guard eagerly would drop it, and so unlock, when the attempt failed.
             .then(|| ConsumerLock {
@@ -188,23 +178,15 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             })
     }
 
-    /// Becomes the active consumer, waiting for the current one to finish.
+    /// Releases a claim transferred out of an acquired guard.
     ///
-    /// # Panics
+    /// # Safety
     ///
-    /// Panics if the calling thread is already the active consumer, since it would wait for itself.
-    pub(crate) fn lock_consumers(&self) -> ConsumerLock<'_> {
-        loop {
-            if let Some(lock) = self.try_lock_consumers() {
-                return lock;
-            }
-            assert!(
-                self.mc_lock.load(Ordering::Relaxed) != thread_token(),
-                "clear called from inside a consumer callback of the same queue"
-            );
-            #[allow(clippy::disallowed_methods, reason = "LIFECYCLE(D2)")]
-            std::hint::spin_loop();
-        }
+    /// The caller owns this queue's active consumer claim, and no other guard can release it.
+    pub(super) unsafe fn release_consumer(&self) {
+        drop(ConsumerLock {
+            cell: &self.mc_lock,
+        });
     }
 
     /// Reserved positions, which can include slots a producer has claimed but not yet published.
@@ -219,27 +201,26 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// The ring slot a counter position maps to.
     #[inline]
     fn index(&self, position: u64) -> usize {
-        ring_index(position, self.config.chunk_mask)
+        self.config.ring.index(position)
     }
 
     /// Returns a reference to the slot at `position` in `chunk` without bounds checking.
     ///
     /// # Safety
     ///
-    /// `chunk` must belong to this `Core` so `chunk.slots.len() == self.config.chunk_len`.
+    /// `chunk` must belong to this `Core` so `chunk.slots.len() == self.config.ring.len()`.
     #[inline]
     unsafe fn slot_at<'a>(&self, chunk: &'a Chunk<T, S>, position: u64) -> &'a S {
         let idx = self.index(position);
         debug_assert!(idx < chunk.slots.len());
-        // SAFETY: `self.config.chunk_mask == ((chunk_len - 1) << SHIFT)` with `chunk_len` a power
-        // of two, so `idx = ((position & chunk_mask) >> SHIFT) < chunk_len == chunk.slots.len()`.
+        // SAFETY: RingLayout::index proves the bound for the layout used to allocate this chunk.
         unsafe { chunk.slots.get_unchecked(idx) }
     }
 
     fn allocate_chunk(&self) -> *mut Chunk<T, S> {
         let chunk = self.shared.pool.pop().unwrap_or_else(|| {
             self.shared.chunks_allocated.fetch_add(1, Ordering::Relaxed);
-            Chunk::new(self.config.chunk_len)
+            Chunk::new(self.config.ring.len())
         });
         Box::into_raw(chunk)
     }
@@ -625,23 +606,14 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 
 /// Held while a multi-consumer queue's consumer operation runs; released on drop, including by unwind.
 pub(crate) struct ConsumerLock<'a> {
-    cell: &'a AtomicU64,
+    cell: &'a AtomicBool,
 }
 
 impl Drop for ConsumerLock<'_> {
     #[inline]
     fn drop(&mut self) {
-        self.cell.store(0, Ordering::Release);
+        self.cell.store(false, Ordering::Release);
     }
-}
-
-/// A non-zero number unique to the calling thread.
-fn thread_token() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    thread_local! {
-        static TOKEN: u64 = NEXT.fetch_add(1, Ordering::Relaxed);
-    }
-    TOKEN.with(|token| *token)
 }
 
 /// What a producer got from [`Core::mp_reserve`].

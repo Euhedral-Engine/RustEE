@@ -37,7 +37,9 @@ const UNCHECKED: &[&str] = &[
 /// The `vstd` paths a proven file outside the exempt folder may name, each written whole (no brace group or glob but
 /// `prelude::*`): vstd's sequentially consistent atomics and its raw invariants are not among them.
 const ALLOWED_VSTD: &[&str] = &[
+    "vstd::arithmetic::div_mod::lemma_add_mod_noop_right",
     "vstd::arithmetic::div_mod::lemma_small_div_converse",
+    "vstd::arithmetic::div_mod::lemma_small_mod",
     "vstd::arithmetic::power2::lemma_pow2_adds",
     "vstd::arithmetic::power2::lemma_pow2_pos",
     "vstd::arithmetic::power2::lemma_pow2_strictly_increases",
@@ -60,10 +62,21 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::predicate::Predicate",
     "vstd::prelude::*",
     "vstd::resource::Loc",
+    "vstd::resource::frac::FracGhost",
     "vstd::resource::ghost_var::GhostVar",
+    "vstd::seq_lib::lemma_seq_contains_after_push",
+    "vstd::seq_lib::lemma_seq_take_contains",
+    "vstd::seq_lib::lemma_seq_take_index",
+    "vstd::seq_lib::lemma_seq_take_len",
     "vstd::set_lib::range_set_properties",
     "vstd::std_specs::bits::axiom_u64_leading_zeros",
     "vstd::std_specs::bits::u64_leading_zeros",
+    "vstd::std_specs::cmp::PartialEqSpecImpl",
+    "vstd::std_specs::iter::DoubleEndedIteratorSpecImpl",
+    "vstd::std_specs::iter::ExactSizeIteratorSpecImpl",
+    "vstd::std_specs::iter::IteratorSpec",
+    "vstd::std_specs::iter::IteratorSpecImpl",
+    "vstd::std_specs::vec::axiom_spec_len",
     "vstd::tokens::InstanceId",
     "vstd::wrapping::i64_specs::wrapping_add",
     "vstd::wrapping::i64_specs::wrapping_sub",
@@ -146,11 +159,12 @@ pub(super) fn proven_problems(
                 && at
                     .checked_sub(13)
                     .is_some_and(|start| allows_waiter_loop(path, tokens, start));
-            let owned_transition = attribute == "prophetic"
-                && at
-                    .checked_sub(2)
-                    .is_some_and(|start| allows_owned_write_transition(path, tokens, start));
-            if !ALLOWED_VERIFIER.contains(&attribute) && !waiter_loop && !owned_transition {
+            let prophetic = attribute == "prophetic"
+                && at.checked_sub(2).is_some_and(|start| {
+                    allows_owned_write_transition(path, tokens, start)
+                        || allows_collection_prophecy(path, tokens, start)
+                });
+            if !ALLOWED_VERIFIER.contains(&attribute) && !waiter_loop && !prophetic {
                 add(
                     at,
                     "unchecked code",
@@ -384,6 +398,60 @@ fn allows_owned_write_transition(path: &str, tokens: &[Token], start: usize) -> 
         )
 }
 
+/// Collection iterator and callback specs describe values observed at a later step.
+fn allows_collection_prophecy(path: &str, tokens: &[Token], start: usize) -> bool {
+    let Some(relative) = path.strip_prefix("euhedral-data-structures/src/") else {
+        return false;
+    };
+    let names: &[&str] = match relative {
+        "collections/indexed_heap.rs" => &[
+            "clones_preserve_key_order",
+            "inner_remaining",
+            "remaining_pairs",
+        ],
+        "collections/intrusive_list.rs" => &["reliable"],
+        "collections/slab/iter_mut.rs" => &["slots_later", "keeps_slot_links", "future_values"],
+        "collections/verus/intrusive_list.rs" => &["selects", "reads"],
+        "collections/verus/indexed_heap.rs"
+        | "collections/verus/slab.rs"
+        | "collections/verus/u32_slot_map.rs" => &["remaining", "produces", "peek"],
+        "queues/partition_traversal.rs" => &["future_partitions", "ready"],
+        "queues/partitioned/drains.rs" => &["future_partitions", "ready", "callbacks_ready"],
+        "queues/plain_queue.rs" => &["delivered_prefix", "observed_drain"],
+        "queues/plain_queue/callbacks.rs" => &["ready"],
+        "queues/plain_queue/callbacks/invocation.rs" => {
+            &["consume_ready", "stop_ready", "stop_observation"]
+        }
+        _ => return false,
+    };
+    let names_at = |at: usize, want: &[&str]| {
+        tokens[at..]
+            .iter()
+            .take(want.len())
+            .map(|token| token.text.as_str())
+            .eq(want.iter().copied())
+    };
+    if !names_at(start, &["#", "[", "verifier", "::", "prophetic", "]"]) {
+        return false;
+    }
+    let start = start + 6;
+    let start = if names_at(start, &["#", "[", "verifier", "::", "opaque", "]"]) {
+        start + 6
+    } else {
+        start
+    };
+    let modifiers = ["pub", "(", ")", "super", "open", "closed"];
+    let modifiers_len = tokens[start..]
+        .iter()
+        .take_while(|token| modifiers.contains(&token.text.as_str()))
+        .count();
+    let head = start + modifiers_len;
+    names_at(head, &["spec", "fn"])
+        && tokens
+            .get(head + 2)
+            .is_some_and(|name| names.contains(&name.text.as_str()))
+}
+
 fn implementation_item(tokens: &[Token], start: usize, header: &[&str]) -> bool {
     let Some(owner) = tokens[..start].windows(header.len()).rposition(|window| {
         window
@@ -489,6 +557,71 @@ fn skip_attributes_and_visibility(tokens: &[Token], mut at: usize) -> usize {
             return at;
         }
     }
+}
+
+/// FnMut specifications describe a call's effects but do not count calls.
+/// Keep the executable parts of the two trace-writing helpers to one call each.
+pub(super) fn callback_invocation_problems(tokens: &[Token]) -> Vec<(usize, String)> {
+    let mut problems = Vec::new();
+    for (index, pair) in tokens.windows(2).enumerate() {
+        if pair[0].text == "fn"
+            && !matches!(pair[1].text.as_str(), "invoke_stop" | "invoke_consumer")
+            && !index
+                .checked_sub(1)
+                .is_some_and(|prior| matches!(tokens[prior].text.as_str(), "spec" | "proof"))
+        {
+            problems.push((
+                pair[0].line,
+                format!(
+                    "callback invocation: unexpected executable helper `{}`",
+                    pair[1].text
+                ),
+            ));
+        }
+    }
+    for (name, expected) in [
+        ("invoke_stop", "let stopped = callback ( value ) ; stopped"),
+        ("invoke_consumer", "callback ( item ) ;"),
+    ] {
+        let mut definitions = tokens
+            .windows(2)
+            .enumerate()
+            .filter(|(_, pair)| pair[0].text == "fn" && pair[1].text == name);
+        let definition = definitions.next().map(|(index, _)| index);
+        let body = definition.and_then(|index| {
+            let open = index + tokens[index..].iter().position(|token| token.text == "{")?;
+            tokens.get(open + 1..close_of(tokens, open))
+        });
+        let valid = body
+            .and_then(executable_callback_body)
+            .is_some_and(|body| body.into_iter().eq(expected.split_whitespace()));
+        if !valid || definitions.next().is_some() {
+            problems.push((
+                definition.map_or(1, |at| tokens[at].line),
+                format!("callback invocation: `{name}` must execute exactly its one callback call"),
+            ));
+        }
+    }
+    problems
+}
+
+/// Removes Verus proof blocks and ghost-local declarations, leaving executable tokens in order.
+fn executable_callback_body(tokens: &[Token]) -> Option<Vec<&str>> {
+    let mut executable = Vec::new();
+    let mut rest = tokens;
+    while let Some(token) = rest.first() {
+        let next = rest.get(1).map(|token| token.text.as_str());
+        let count = match (token.text.as_str(), next) {
+            ("proof", Some("{")) => close_of(rest, 1) + 1,
+            ("let", Some("ghost")) => rest.iter().position(|token| token.text == ";")? + 1,
+            (text, _) => {
+                executable.push(text);
+                1
+            }
+        };
+        rest = rest.get(count..)?;
+    }
+    Some(executable)
 }
 
 /// The index of the bracket that closes the one at `open`, or the last token.

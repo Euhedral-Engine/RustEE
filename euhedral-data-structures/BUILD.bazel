@@ -218,6 +218,72 @@ rust_test(
 )
 
 rust_test(
+    name = "indexed_heap_alloc_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_name = "indexed_heap_alloc",
+    crate_root = "tests/indexed_heap_alloc.rs",
+    deps = [
+        "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
+        ":euhedral_data_structures",
+        "@crates//:vstd",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/indexed_heap_alloc.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "intrusive_list_alloc_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_name = "intrusive_list_alloc",
+    crate_root = "tests/intrusive_list_alloc.rs",
+    deps = [
+        "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
+        ":euhedral_data_structures",
+        "@crates//:vstd",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/intrusive_list_alloc.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
     name = "mpsc_queue_test",
     compile_data = glob(
         [
@@ -581,6 +647,39 @@ rust_test(
 )
 
 rust_test(
+    name = "partitioned_clear_alloc_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_name = "partitioned_clear_alloc",
+    crate_root = "tests/partitioned_clear_alloc.rs",
+    deps = [
+        "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
+        ":euhedral_data_structures",
+        "@crates//:vstd",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/partitioned_clear_alloc.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
     name = "partitioned_queues_test",
     compile_data = glob(
         [
@@ -639,6 +738,39 @@ rust_test(
     srcs = glob(
         [
             "tests/plain_queue.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "plain_queue_alloc_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_name = "plain_queue_alloc",
+    crate_root = "tests/plain_queue_alloc.rs",
+    deps = [
+        "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
+        ":euhedral_data_structures",
+        "@crates//:vstd",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/plain_queue_alloc.rs",
             "tests/*/**/*.rs",
         ],
         allow_empty = True,
@@ -870,6 +1002,39 @@ rust_test(
     srcs = glob(
         [
             "tests/size_class_pool_alloc.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "slab_alloc_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_name = "slab_alloc",
+    crate_root = "tests/slab_alloc.rs",
+    deps = [
+        "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
+        ":euhedral_data_structures",
+        "@crates//:vstd",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/slab_alloc.rs",
             "tests/*/**/*.rs",
         ],
         allow_empty = True,

@@ -610,6 +610,7 @@ pub(crate) fn clone_net_error_lossy(err: &NetError, fallback_stage: CallStage) -
         NetError::TimedOut(stage) => NetError::TimedOut(*stage),
         NetError::Canceled => NetError::Canceled,
         NetError::PoolExhausted => NetError::PoolExhausted,
+        NetError::TimerCapacity => NetError::TimerCapacity,
         NetError::ClientStopped => NetError::ClientStopped,
         NetError::Dns(_) => NetError::PeerClosed(fallback_stage),
     }

@@ -114,7 +114,8 @@ macro_rules! impl_take {
 
             fn drain_one(&mut self, partition: usize, limit: u64) -> Vec<u64> {
                 let mut out = Vec::new();
-                self.drain_partition(partition, |v| out.push(v), limit);
+                self.drain_partition(partition, |v| out.push(v), limit)
+                    .unwrap();
                 out
             }
 
@@ -125,7 +126,8 @@ macro_rules! impl_take {
                 limit: u64,
             ) -> Vec<u64> {
                 let mut out = Vec::new();
-                self.drain_partition_while(partition, |v| out.push(v), stop, limit);
+                self.drain_partition_while(partition, |v| out.push(v), stop, limit)
+                    .unwrap();
                 out
             }
 
@@ -134,7 +136,7 @@ macro_rules! impl_take {
             }
 
             fn wipe_partition(&mut self, partition: usize) {
-                self.clear_partition(partition);
+                assert!(self.clear_partition(partition));
             }
         }
     };
@@ -169,7 +171,39 @@ macro_rules! shared_tests {
                 assert_eq!(queue.capacity(), u64::MAX);
                 assert!(queue.is_empty());
                 assert_eq!(queue.size_long(), 0);
-                assert!((0..3).all(|p| queue.is_empty_partition(p) && queue.size(p) == 0));
+                assert!(
+                    (0..3)
+                        .all(|p| queue.is_empty_partition(p) == Some(true)
+                            && queue.size(p) == Some(0))
+                );
+            }
+
+            #[test]
+            fn a_missing_partition_refuses_without_touching_items_or_callbacks() {
+                let queue = queue(2);
+                assert_eq!(queue.iter_partitions().len(), 2);
+                let mut producer = queue.producer();
+                let mut consumer = queue.consumer();
+                assert_eq!(producer.put_to(0, 7), Ok(()));
+                assert_eq!(producer.put_to(1, 9), Ok(()));
+
+                for invalid in [2, usize::MAX] {
+                    assert!(queue.partition(invalid).is_none());
+                    assert_eq!(queue.size(invalid), None);
+                    assert_eq!(queue.is_empty_partition(invalid), None);
+                    assert_eq!(producer.put_to(invalid, 13), Err(13));
+                    assert_eq!(consumer.take_from(invalid), None);
+                    assert_eq!(consumer.look_in(invalid), None);
+                    assert_eq!(consumer.drain_partition(invalid, |_| panic!(), 1), None);
+                    assert_eq!(
+                        consumer.drain_partition_while(invalid, |_| panic!(), |_| panic!(), 1),
+                        None
+                    );
+                    assert!(!consumer.clear_partition(invalid));
+                }
+
+                assert_eq!(consumer.take_from(0), Some(7));
+                assert_eq!(consumer.take_from(1), Some(9));
             }
 
             #[test]
@@ -213,12 +247,16 @@ macro_rules! shared_tests {
                 producer.put_to(1, 11).unwrap();
                 producer.put_to(2, 20).unwrap();
 
-                assert_eq!([queue.size(0), queue.size(1), queue.size(2)], [0, 2, 1]);
+                assert_eq!(
+                    [queue.size(0), queue.size(1), queue.size(2)],
+                    [Some(0), Some(2), Some(1)]
+                );
                 assert_eq!(consumer.look_in(1), Some(10));
                 assert_eq!(consumer.take_from(0), None);
                 assert_eq!(consumer.take_from(1), Some(10));
                 assert_eq!(consumer.take_from(2), Some(20));
-                assert!(queue.is_empty_partition(0) && !queue.is_empty_partition(1));
+                assert_eq!(queue.is_empty_partition(0), Some(true));
+                assert_eq!(queue.is_empty_partition(1), Some(false));
             }
 
             #[test]
@@ -248,7 +286,9 @@ macro_rules! shared_tests {
                 }
 
                 assert_eq!(queue.size_long(), 200);
-                let spread = (0..5).filter(|p| queue.size(*p) > 0).count();
+                let spread = (0..5)
+                    .filter(|p| queue.size(*p).is_some_and(|size| size > 0))
+                    .count();
                 assert!(spread > 1, "200 random offers all landed in one partition");
                 let mut all = consumer.drain_up_to(u64::MAX);
                 all.sort_unstable();
@@ -266,8 +306,8 @@ macro_rules! shared_tests {
 
                 consumer.wipe_partition(0);
 
-                assert!(queue.is_empty_partition(0));
-                assert_eq!(queue.size(1), 1);
+                assert_eq!(queue.is_empty_partition(0), Some(true));
+                assert_eq!(queue.size(1), Some(1));
                 assert_eq!(consumer.take_from(1), Some(3));
                 assert!(queue.is_empty());
             }
@@ -284,7 +324,7 @@ macro_rules! shared_tests {
                         producer.put_to(0, generation * 100 + i).unwrap();
                     }
                     consumer.wipe_partition(0);
-                    assert!(queue.is_empty_partition(0));
+                    assert_eq!(queue.is_empty_partition(0), Some(true));
                     assert_eq!(consumer.look_in(1), Some(999));
 
                     let expected: Vec<u64> = (0..32).map(|i| 5000 + generation * 100 + i).collect();
@@ -335,7 +375,7 @@ macro_rules! shared_tests {
                     Some(STOPPED),
                     "the stopped head was not consumed"
                 );
-                assert_eq!(queue.size(0), 2);
+                assert_eq!(queue.size(0), Some(2));
                 assert_eq!(consumer.look_in(2), Some(3001));
                 assert_eq!(queue.size_long(), 3);
             }
@@ -421,13 +461,13 @@ macro_rules! shared_tests {
                 let queue = queue(2);
 
                 #[allow(unused_mut)] // only the single-producer flavours need `mut`
-                let mut producer = queue.partition(1).producer();
+                let mut producer = queue.partition(1).unwrap().producer();
                 producer.offer(7).unwrap();
                 drop(producer);
 
-                assert_eq!(queue.size(1), 1);
+                assert_eq!(queue.size(1), Some(1));
                 #[allow(unused_mut)]
-                let mut consumer = queue.partition(1).consumer();
+                let mut consumer = queue.partition(1).unwrap().consumer();
                 let mut drained = Vec::new();
                 consumer.drain_all(|v| drained.push(v));
                 assert_eq!(drained, [7]);
@@ -447,7 +487,7 @@ macro_rules! shared_tests {
                     let queue: PartitionedQueue<Tracked, _, _> = $queue::with_pool(3, 4, 2);
                     for partition in 0..3 {
                         #[allow(unused_mut)]
-                        let mut p = queue.partition(partition).producer();
+                        let mut p = queue.partition(partition).unwrap().producer();
                         for n in 0..20 {
                             let id = partition as u64 * 100 + n;
                             assert!(p.offer(Tracked(id, Arc::clone(&dropped))).is_ok());
@@ -485,7 +525,7 @@ fn a_single_producer_queue_refuses_a_second_whole_queue_producer() {
 fn a_partition_producer_conflicts_with_the_whole_queue_producer() {
     let queue = PartitionedSpscQueue::<u64>::with_partitions(2, 4);
     let _whole = queue.producer();
-    let _one = queue.partition(1).producer();
+    let _one = queue.partition(1).unwrap().producer();
 }
 
 #[test]
@@ -494,7 +534,7 @@ fn single_role_partitions_hand_their_roles_back_when_a_handle_is_dropped() {
 
     drop(queue.producer());
     drop(queue.consumer());
-    let mut producer = queue.partition(0).producer();
+    let mut producer = queue.partition(0).unwrap().producer();
     producer.offer(1).unwrap();
     drop(producer);
 
@@ -557,7 +597,7 @@ fn spsc_each_partition_has_its_own_producer_thread() {
 
     thread::scope(|scope| {
         for partition in 0..partitions {
-            let mut producer = queue.partition(partition).producer();
+            let mut producer = queue.partition(partition).unwrap().producer();
             scope.spawn(move || {
                 for item in 0..per_partition {
                     producer.offer(item).unwrap();
@@ -570,7 +610,9 @@ fn spsc_each_partition_has_its_own_producer_thread() {
         while count < total {
             let mut progressed = 0;
             for (partition, bucket) in received.iter_mut().enumerate() {
-                progressed += consumer.drain_partition(partition, |v| bucket.push(v), 64);
+                progressed += consumer
+                    .drain_partition(partition, |v| bucket.push(v), 64)
+                    .unwrap();
             }
             count += progressed;
             if progressed == 0 {
@@ -604,8 +646,9 @@ fn mpsc_multiple_producers_on_one_partition_lose_and_duplicate_nothing() {
         }
         let limit = deadline();
         while (seen.len() as u64) < producers * per_producer {
-            let drained =
-                consumer.drain_partition(0, |v| assert!(seen.insert(v), "duplicate {v:#x}"), 256);
+            let drained = consumer
+                .drain_partition(0, |v| assert!(seen.insert(v), "duplicate {v:#x}"), 256)
+                .unwrap();
             if drained == 0 {
                 assert!(Instant::now() < limit, "consumer timed out");
                 std::hint::spin_loop();
@@ -884,13 +927,13 @@ mod model {
             for (partition, expected) in model.iter().enumerate() {
                 assert_eq!(
                     queue.size(partition),
-                    expected.len() as u64,
+                    Some(expected.len() as u64),
                     "{}",
                     ctx(step, "size")
                 );
                 assert_eq!(
                     queue.is_empty_partition(partition),
-                    expected.is_empty(),
+                    Some(expected.is_empty()),
                     "{}",
                     ctx(step, "is_empty_partition")
                 );
@@ -935,4 +978,105 @@ mod model {
         mpmc_matches_a_model_over_random_operations,
         PartitionedMpmcQueue
     );
+}
+
+#[test]
+fn an_unavailable_partition_releases_roles_already_claimed_by_the_wrapper() {
+    let queue = PartitionedSpscQueue::<u64>::with_partitions(2, 4);
+    let busy = queue.partition(1).unwrap();
+
+    let producer = busy.producer();
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| queue.producer())).is_err());
+    drop(queue.partition(0).unwrap().producer());
+    drop(producer);
+
+    let consumer = busy.consumer();
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| queue.consumer())).is_err());
+    drop(queue.partition(0).unwrap().consumer());
+    drop(consumer);
+
+    drop(queue.producer());
+    drop(queue.consumer());
+}
+
+#[test]
+fn clearing_contended_partitions_leaves_every_partition_intact() {
+    let queue = PartitionedMpmcQueue::with_partitions(2, 4);
+    let producer = queue.producer();
+    let consumer = queue.consumer();
+    assert_eq!(producer.offer_to(0, 7), Ok(()));
+    assert_eq!(producer.offer_to(1, 9), Ok(()));
+
+    assert_eq!(
+        consumer.peek_partition_with(1, |value| {
+            assert!(!consumer.clear());
+            assert!(!consumer.clear_partition(1));
+            assert_eq!(consumer.poll_partition(1), None);
+            *value
+        }),
+        Some(9)
+    );
+
+    assert_eq!(consumer.peek_partition_with(0, |value| *value), Some(7));
+    assert_eq!(consumer.peek_partition_with(1, |value| *value), Some(9));
+    assert!(consumer.clear());
+    assert!(queue.is_empty());
+}
+
+#[test]
+fn a_destructor_unwind_releases_every_partition_claim() {
+    struct Item {
+        value: u32,
+        unwind: bool,
+    }
+
+    impl Drop for Item {
+        fn drop(&mut self) {
+            assert!(!self.unwind, "the item destructor unwound");
+        }
+    }
+
+    let queue = PartitionedMpmcQueue::with_partitions(2, 4);
+    let producer = queue.producer();
+    let consumer = queue.consumer();
+    assert!(
+        producer
+            .offer_to(
+                0,
+                Item {
+                    value: 7,
+                    unwind: true
+                }
+            )
+            .is_ok()
+    );
+    assert!(
+        producer
+            .offer_to(
+                1,
+                Item {
+                    value: 9,
+                    unwind: false
+                }
+            )
+            .is_ok()
+    );
+
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| consumer.clear()));
+    assert!(failure.is_err());
+    assert_eq!(consumer.peek_partition_with(1, |item| item.value), Some(9));
+    assert!(
+        producer
+            .offer_to(
+                0,
+                Item {
+                    value: 11,
+                    unwind: false
+                }
+            )
+            .is_ok()
+    );
+    assert_eq!(consumer.peek_partition_with(0, |item| item.value), Some(11));
+    assert!(consumer.clear());
+    assert!(queue.is_empty());
 }

@@ -20,7 +20,9 @@ pub mod single_use;
 
 pub use array::ArrayIngestSink;
 pub use dead_letter::{DeadLetterHandle, DeadLetterReason, give_up};
-pub use pipeline_runner::{AdmissionClosed, OutcomeSlot, PipelineControl, PipelineRunner};
+pub use pipeline_runner::{
+    AdmissionClosed, OutcomeSlot, PartitionAdmissionError, PipelineControl, PipelineRunner,
+};
 pub(crate) use queue::QueueSource;
 pub use queue::{DEFAULT_CHUNK, QueueIngestSink};
 pub use single_use::SingleUseSource;

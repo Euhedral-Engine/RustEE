@@ -3,6 +3,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::fmt::Debug;
+use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 fn assert_invariants<K: Ord + Debug>(heap: &IndexedHeap<K>) {
@@ -54,9 +55,9 @@ fn push_refuses_duplicate_slot_and_returns_key() {
 #[test]
 fn update_and_set_adjust_key_in_both_directions() {
     let mut heap = IndexedHeap::with_capacity(8);
-    assert_eq!(heap.set(0, 30), None);
-    assert_eq!(heap.set(1, 20), None);
-    assert_eq!(heap.set(2, 10), None);
+    assert_eq!(heap.set(0, 30), Ok(None));
+    assert_eq!(heap.set(1, 20), Ok(None));
+    assert_eq!(heap.set(2, 10), Ok(None));
     assert_eq!(heap.peek(), Some((2, &10)));
 
     // Decrease key of slot 0 below current min.
@@ -65,7 +66,7 @@ fn update_and_set_adjust_key_in_both_directions() {
     assert_invariants(&heap);
 
     // Increase key of slot 0 above all others.
-    assert_eq!(heap.set(0, 40), Some(5));
+    assert_eq!(heap.set(0, 40), Ok(Some(5)));
     assert_eq!(heap.peek(), Some((2, &10)));
     assert_invariants(&heap);
 
@@ -161,7 +162,7 @@ fn model_matches_btree_across_deterministic_churn() {
         match op {
             0 => {
                 let expected = model.insert(slot, key);
-                assert_eq!(heap.set(slot, key), expected);
+                assert_eq!(heap.set(slot, key), Ok(expected));
             }
             1 => {
                 if let Entry::Vacant(entry) = model.entry(slot) {
@@ -205,17 +206,34 @@ fn model_matches_btree_across_deterministic_churn() {
 }
 
 #[test]
-#[should_panic(expected = "sentinel")]
-fn push_rejects_sentinel_slot_index() {
-    let mut heap = IndexedHeap::new();
-    let _ = heap.push(usize::MAX, 1u32);
-}
+fn insertions_return_the_unchanged_key_if_the_slot_cannot_fit() {
+    let mut heap = IndexedHeap::with_capacity(2);
+    assert_eq!(heap.push(0, String::from("present")), Ok(()));
+    let entry_capacity = heap.capacity();
+    let slot_capacity = heap.slot_capacity();
 
-#[test]
-#[should_panic(expected = "sentinel")]
-fn set_rejects_sentinel_slot_index() {
-    let mut heap = IndexedHeap::new();
-    let _ = heap.set(usize::MAX, 1u32);
+    for slot in [isize::MAX as usize / size_of::<usize>(), usize::MAX] {
+        let key = String::from("push");
+        let identity = key.as_ptr();
+        let refused = heap.push(slot, key).unwrap_err();
+        assert_eq!(refused.as_ptr(), identity);
+        assert_eq!(refused, "push");
+
+        let key = String::from("set");
+        let identity = key.as_ptr();
+        let refused = heap.set(slot, key).unwrap_err();
+        assert_eq!(refused.as_ptr(), identity);
+        assert_eq!(refused, "set");
+    }
+
+    assert_eq!(heap.len(), 1);
+    assert_eq!(
+        heap.peek().map(|(slot, key)| (slot, key.as_str())),
+        Some((0, "present"))
+    );
+    assert_eq!(heap.capacity(), entry_capacity);
+    assert_eq!(heap.slot_capacity(), slot_capacity);
+    assert_invariants(&heap);
 }
 
 #[test]
@@ -305,4 +323,89 @@ fn clear_is_panic_safe_when_key_drop_panics() {
     assert_eq!(heap.pop().map(|(s, k)| (s, k.value)), Some((1, 50)));
     assert!(heap.is_empty());
     assert_invariants(&heap);
+}
+
+#[test]
+fn insertion_accepts_only_the_explicitly_reserved_slot_range() {
+    let mut heap = IndexedHeap::new();
+    let key = String::from("slot zero");
+    let identity = key.as_ptr();
+    let refused = heap.push(0, key).unwrap_err();
+    assert_eq!(refused.as_ptr(), identity);
+
+    heap.reserve_slots(1).unwrap();
+    assert_eq!(heap.slot_capacity(), 1);
+    assert_eq!(heap.push(0, refused), Ok(()));
+
+    // The backing vector can reserve more than one position at a time.
+    let key = String::from("slot one");
+    let identity = key.as_ptr();
+    let refused = heap.set(1, key).unwrap_err();
+    assert_eq!(refused.as_ptr(), identity);
+    assert_eq!(heap.get(1), None);
+
+    heap.reserve_slots(2).unwrap();
+    heap.reserve_slots(1).unwrap();
+    assert_eq!(heap.slot_capacity(), 2);
+    assert_eq!(heap.capacity(), 2);
+    assert_eq!(heap.set(1, refused), Ok(None));
+    assert_eq!(heap.get(0).map(String::as_str), Some("slot zero"));
+    assert!(heap.contains(1));
+}
+
+#[test]
+fn a_failed_reservation_preserves_bounds_and_contents() {
+    let mut heap = IndexedHeap::with_capacity(2);
+    assert_eq!(heap.push(1, 7), Ok(()));
+    assert!(heap.reserve_slots(usize::MAX).is_err());
+
+    assert_eq!(heap.slot_capacity(), 2);
+    assert_eq!(heap.capacity(), 2);
+    assert_eq!(heap.peek(), Some((1, &7)));
+    assert_eq!(heap.push(2, 8), Err(8));
+    assert_eq!(heap.push(0, 9), Ok(()));
+    assert_eq!(heap.pop(), Some((1, 7)));
+    assert_eq!(heap.pop(), Some((0, 9)));
+}
+
+#[test]
+fn clone_preserves_keys_at_sparse_slots() {
+    let mut heap = IndexedHeap::with_capacity(16);
+    for (slot, key) in [(12, "third"), (9, "first"), (3, "second")] {
+        assert_eq!(heap.push(slot, String::from(key)), Ok(()));
+    }
+
+    let mut cloned = heap.clone();
+    assert_eq!(cloned.slot_capacity(), 16);
+    assert_eq!(cloned.len(), 3);
+    assert_eq!(cloned.get(3).map(String::as_str), Some("second"));
+    assert_eq!(cloned.get(9).map(String::as_str), Some("first"));
+    assert_eq!(cloned.get(12).map(String::as_str), Some("third"));
+    assert_eq!(cloned.get(8), None);
+
+    assert_eq!(
+        heap.update(9, String::from("replaced")),
+        Ok(String::from("first"))
+    );
+    assert_eq!(cloned.pop(), Some((9, String::from("first"))));
+    assert_eq!(cloned.pop(), Some((3, String::from("second"))));
+    assert_eq!(cloned.pop(), Some((12, String::from("third"))));
+    assert!(cloned.is_empty());
+    assert_eq!(heap.get(9).map(String::as_str), Some("replaced"));
+}
+
+#[test]
+fn iterator_reports_exact_remaining_length() {
+    let mut heap = IndexedHeap::with_capacity(8);
+    assert_eq!(heap.iter().size_hint(), (0, Some(0)));
+    assert_eq!(heap.push(2, 10), Ok(()));
+    assert_eq!(heap.push(7, 20), Ok(()));
+    let mut iter = heap.iter();
+
+    assert_eq!(iter.size_hint(), (2, Some(2)));
+    assert!(iter.next().is_some());
+    assert_eq!(iter.size_hint(), (1, Some(1)));
+    assert!(iter.next().is_some());
+    assert_eq!(iter.size_hint(), (0, Some(0)));
+    assert_eq!(iter.next(), None);
 }
