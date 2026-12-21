@@ -119,7 +119,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         (producer_held, consumer_held): (bool, bool),
     ) -> Self {
         let roles = RoleFlags::new(producer_held, consumer_held).0;
-        let first = Chunk::new(config.ring.len());
+        let first = Chunk::new(config.ring().len());
         let pool = ChunkPool::new(max_pooled_chunks);
         let first = Box::into_raw(first);
         Self {
@@ -129,7 +129,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 head_chunk: UnsafeCell::new(first),
             }),
             producer: CachePadded::new(ProducerState {
-                epoch: QueueWord::new(config.window),
+                epoch: QueueWord::new(config.window()),
                 tail_chunk: AtomicPtr::new(first),
                 waiting_for_entry: UnsafeCell::new(false),
             }),
@@ -195,7 +195,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 
         // A single producer can publish one window before it advances tail. A consumer that
         // already took those slots can observe a small negative distance.
-        if self.config.bounded || distance >= -self.config.window {
+        if self.config.is_bounded() || distance >= -self.config.window() {
             return 0;
         }
         (distance as u64) >> SHIFT
@@ -204,14 +204,14 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// The ring slot a counter position maps to.
     #[inline]
     fn index(&self, position: i64) -> usize {
-        self.config.ring.index(position)
+        self.config.ring().index(position)
     }
 
     /// Returns a reference to the slot at `position` in `chunk` without bounds checking.
     ///
     /// # Safety
     ///
-    /// `chunk` must belong to this `Core` so `chunk.slots.len() == self.config.ring.len()`.
+    /// `chunk` must belong to this `Core` so `chunk.slots.len() == self.config.ring().len()`.
     #[inline]
     unsafe fn slot_at<'a>(&self, chunk: &'a Chunk<T, S>, position: i64) -> &'a S {
         let idx = self.index(position);
@@ -228,7 +228,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             chunk
         } else {
             self.shared.chunks_allocated.fetch_add(1, Ordering::Relaxed);
-            Chunk::with_consumer_entry(self.config.ring.len(), CONSUMER_ENTERED)
+            Chunk::with_consumer_entry(self.config.ring().len(), CONSUMER_ENTERED)
         };
         Box::into_raw(chunk)
     }
@@ -321,7 +321,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     ///
     /// The sole producer has exhausted the current chunk's epoch at `tail`.
     unsafe fn sp_make_room(&self, tail: i64) -> Option<i64> {
-        if self.config.bounded {
+        if self.config.is_bounded() {
             // SAFETY: a bounded queue stays in its initial chunk.
             return unsafe { self.sp_refresh_credit(tail) };
         }
@@ -346,7 +346,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         ChunkEntry::wait_for_entry(waiting_for_entry);
         unsafe { self.link(old, next, tail) };
         self.producer.tail_chunk.store(next, Ordering::Relaxed);
-        Some(self.producer.epoch.grant_window(tail, self.config.window))
+        Some(self.producer.epoch.grant_window(tail, self.config.window()))
     }
 
     /// # Safety
@@ -356,7 +356,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     unsafe fn sp_refresh_credit(&self, tail: i64) -> Option<i64> {
         self.consumer
             .head
-            .refresh(&self.producer.epoch, tail, self.config.window)
+            .refresh(&self.producer.epoch, tail, self.config.window())
     }
 
     // ----- Multiple producers -----
@@ -432,9 +432,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             if epoch == tail {
                 let head = self.consumer.head.load(Ordering::Acquire);
                 let used = tail.wrapping_sub(head) as u64;
-                if used >= self.config.window as u64 {
-                    if self.config.bounded {
-                        if used > self.config.window as u64 {
+                if used >= self.config.window() as u64 {
+                    if self.config.is_bounded() {
+                        if used > self.config.window() as u64 {
                             // Another producer advanced tail before the consumer passed this sample.
                             continue;
                         }
@@ -459,7 +459,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     }
                     continue;
                 }
-                let next_epoch = head.wrapping_add(self.config.window);
+                let next_epoch = head.wrapping_add(self.config.window());
                 if self
                     .producer
                     .epoch
@@ -504,7 +504,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         self.producer.tail_chunk.store(next, Ordering::Relaxed);
         self.producer
             .epoch
-            .store_relaxed(tail.wrapping_add(self.config.window));
+            .store_relaxed(tail.wrapping_add(self.config.window()));
         unsafe { self.link(old, next, tail) };
         // Clears the flag and takes the first slot of `next` for this producer. The release makes the
         // new chunk, epoch and link visible to the producers waiting on the flag.

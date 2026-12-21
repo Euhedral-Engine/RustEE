@@ -51,7 +51,7 @@ fn set_empty_tickets(core: &Core<u64>, position: i64) {
     core.tail.store(position, Ordering::Relaxed);
     core.producer
         .epoch
-        .store_relaxed(position.wrapping_add(core.config.window));
+        .store_relaxed(position.wrapping_add(core.config.window()));
 }
 
 const WRAP_STARTS: [i64; 2] = [i64::MAX - 3, -4];

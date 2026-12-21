@@ -10,10 +10,10 @@ use super::queue_utils::{MAX_SIZE, rounded_slots};
 verus! {
 
 pub(super) struct Config {
-    pub(super) ring: RingLayout,
+    ring: RingLayout,
     /// How far past the head a producer may write, in counter units.
-    pub(super) window: i64,
-    pub(super) bounded: bool,
+    window: i64,
+    bounded: bool,
     capacity: u64,
     max_consume_batch: u64,
 }
@@ -23,7 +23,7 @@ impl Config {
 
     pub(super) closed spec fn credit_window(&self) -> i64 { self.window }
 
-    pub(super) closed spec fn is_bounded(&self) -> bool { self.bounded }
+    pub(super) closed spec fn bounded_mode(&self) -> bool { self.bounded }
 
     pub(super) closed spec fn configured_capacity(&self) -> u64 { self.capacity }
 
@@ -31,7 +31,7 @@ impl Config {
 
     pub(super) fn new(chunk_size: usize) -> (config: Self)
         ensures
-            !config.is_bounded(),
+            !config.bounded_mode(),
             config.ring_layout().slots() == rounded_slots(if chunk_size < 2 { 2 } else { chunk_size as u64 }),
             config.ring_layout().slots() >= 2,
             config.credit_window() as int == 2 * (config.ring_layout().slots() as int - 1),
@@ -49,7 +49,7 @@ impl Config {
     pub(super) fn bounded(capacity: usize) -> (config: Self)
         requires 1 <= capacity < MAX_SIZE,
         ensures
-            config.is_bounded(),
+            config.bounded_mode(),
             config.ring_layout().slots() == rounded_slots((capacity as u64 + 1) as u64),
             config.ring_layout().slots() > capacity,
             config.credit_window() as int == 2 * capacity as int,
@@ -64,6 +64,33 @@ impl Config {
                 requires window == (capacity as i64) << SHIFT, capacity < MAX_SIZE;
         }
         Self { ring, window, bounded: true, capacity: capacity as u64, max_consume_batch: u64::MAX }
+    }
+
+    #[inline]
+    pub(super) fn ring(&self) -> (ring: &RingLayout)
+        ensures *ring == self.ring_layout(),
+        opens_invariants none
+        no_unwind
+    {
+        &self.ring
+    }
+
+    #[inline]
+    pub(super) fn window(&self) -> (window: i64)
+        ensures window == self.credit_window(),
+        opens_invariants none
+        no_unwind
+    {
+        self.window
+    }
+
+    #[inline]
+    pub(super) fn is_bounded(&self) -> (bounded: bool)
+        ensures bounded == self.bounded_mode(),
+        opens_invariants none
+        no_unwind
+    {
+        self.bounded
     }
 
     #[inline]
@@ -91,7 +118,7 @@ impl Config {
             final(self).configured_capacity() == old(self).configured_capacity(),
             final(self).ring_layout() == old(self).ring_layout(),
             final(self).credit_window() == old(self).credit_window(),
-            final(self).is_bounded() == old(self).is_bounded(),
+            final(self).bounded_mode() == old(self).bounded_mode(),
         opens_invariants none
         no_unwind
     {
