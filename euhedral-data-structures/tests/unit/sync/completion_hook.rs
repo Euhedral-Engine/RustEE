@@ -96,11 +96,31 @@ fn a_callback_may_register_again_while_it_runs() {
 
 #[test]
 fn a_dropped_hook_that_never_fired_drops_its_callback_unrun() {
-    let count = Arc::new(AtomicUsize::new(0));
+    struct DropCount(Arc<AtomicUsize>);
+
+    impl Drop for DropCount {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, StdOrdering::SeqCst);
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let called = Arc::clone(&calls);
+    let captured = DropCount(Arc::clone(&drops));
     let hook = CompletionHook::new();
-    assert!(hook.register(counting(&count)).is_ok());
+    assert!(
+        hook.register(Box::new(move || {
+            called.fetch_add(1, StdOrdering::SeqCst);
+            drop(captured);
+        }))
+        .is_ok()
+    );
+    assert_eq!(calls.load(StdOrdering::SeqCst), 0);
+    assert_eq!(drops.load(StdOrdering::SeqCst), 0);
     drop(hook);
-    assert_eq!(count.load(StdOrdering::SeqCst), 0);
+    assert_eq!(calls.load(StdOrdering::SeqCst), 0);
+    assert_eq!(drops.load(StdOrdering::SeqCst), 1);
 }
 
 #[test]

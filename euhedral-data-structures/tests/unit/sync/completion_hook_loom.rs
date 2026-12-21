@@ -51,9 +51,10 @@ fn loom_two_registrations_racing_each_other_accept_one_and_refuse_the_other() {
             .collect();
         let refused: Vec<Option<Callback>> =
             registrants.into_iter().map(|t| t.join().unwrap()).collect();
-        assert!(
-            refused.iter().any(Option::is_none),
-            "a free hook accepts one of them"
+        assert_eq!(
+            refused.iter().filter(|result| result.is_none()).count(),
+            1,
+            "an unfired hook accepts exactly one of two competing registrations"
         );
         assert!(hook.fire());
         for (count, refused) in counts.iter().zip(refused) {
