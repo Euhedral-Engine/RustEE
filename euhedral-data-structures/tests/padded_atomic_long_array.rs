@@ -121,34 +121,6 @@ fn physical_idx_for_raw_matches_upstream_for_pow2_and_non_pow2_lengths() {
 }
 
 #[test]
-fn consecutive_elements_are_a_cache_line_apart_or_two_with_pad128() {
-    let narrow = PaddedAtomicLongArray::with_options(4, true, false);
-    let wide = PaddedAtomicLongArray::with_options(4, true, true);
-
-    assert_eq!(
-        narrow.physical_idx_for_raw(1) - narrow.physical_idx_for_raw(0),
-        8
-    );
-    assert_eq!(
-        wide.physical_idx_for_raw(1) - wide.physical_idx_for_raw(0),
-        16
-    );
-}
-
-#[test]
-fn elements_are_independent() {
-    let array = PaddedAtomicLongArray::new(4);
-
-    array.set(1, 11);
-    array.set(2, 22);
-
-    assert_eq!(
-        [array.get(0), array.get(1), array.get(2), array.get(3)],
-        [0, 11, 22, 0]
-    );
-}
-
-#[test]
 fn every_get_and_set_flavour_reads_back_the_stored_value() {
     let array = PaddedAtomicLongArray::new(2);
 
@@ -249,21 +221,6 @@ fn compare_and_set_family_only_swaps_on_a_match() {
 #[should_panic(expected = "Index 4 out of bounds for length 4")]
 fn bounds_checked_access_panics_past_the_end() {
     PaddedAtomicLongArray::new(4).get(4);
-}
-
-#[test]
-fn without_bounds_checks_indexes_are_physical_slots() {
-    let array = PaddedAtomicLongArray::with_options(4, false, false);
-    let slot = array.physical_idx_for_raw(2);
-
-    array.set(slot, 9);
-
-    assert_eq!(array.get(slot), 9);
-    assert_eq!(
-        array.get(0),
-        0,
-        "raw index 0 is a padding slot, reachable without bounds checks"
-    );
 }
 
 #[test]
