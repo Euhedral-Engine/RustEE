@@ -40,6 +40,7 @@ fn loom_two_pushes_and_a_seal_account_for_every_node_once() {
         for node in stack.seal(Sealed::Delivered) {
             // SAFETY: the node is valid.
             let id = unsafe { node.as_ref().id };
+            assert!(id < nodes.len(), "unknown node {id}");
             assert_eq!(node, NonNull::from(&*nodes[id]));
             assert!(!taken[id], "node {id} was taken twice");
             taken[id] = true;

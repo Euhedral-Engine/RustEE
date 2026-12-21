@@ -164,6 +164,7 @@ fn pushes_racing_a_seal_are_either_taken_or_handed_back() {
         for node in stack.seal(Sealed::Delivered) {
             // SAFETY: the node is valid.
             let id = unsafe { node.as_ref().id };
+            assert!(id < all.len(), "unknown node {id}");
             assert_eq!(node, at(&all[id]));
             assert!(!taken[id], "node {id} was taken twice");
             taken[id] = true;

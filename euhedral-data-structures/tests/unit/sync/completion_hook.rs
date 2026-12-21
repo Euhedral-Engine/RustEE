@@ -116,6 +116,7 @@ fn a_dropped_hook_that_never_fired_drops_its_callback_unrun() {
         }))
         .is_ok()
     );
+    assert_eq!(calls.load(StdOrdering::SeqCst), 0);
     assert_eq!(drops.load(StdOrdering::SeqCst), 0);
     drop(hook);
     assert_eq!(calls.load(StdOrdering::SeqCst), 0);
