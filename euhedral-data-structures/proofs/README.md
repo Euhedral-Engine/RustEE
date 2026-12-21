@@ -27,6 +27,7 @@ which functions Verus verified.
 ## Queues
 
 - [Queue sizing and indexing](queues/sizing-and-indexing.md)
+- [Single-role queue handles](queues/single-role-handles.md)
 - [Single-producer queue credit](queues/single-producer-credit.md)
 - [PlainQueue](queues/plain-queue.md)
 - [Concurrent consumers](queues/concurrent-consumers.md)

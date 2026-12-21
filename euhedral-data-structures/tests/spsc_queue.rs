@@ -573,25 +573,59 @@ fn a_second_consumer_handle_is_refused_while_the_first_lives() {
 
 #[test]
 fn a_role_can_be_taken_again_after_its_handle_is_dropped() {
-    let (queue, mut producer, mut consumer) = SpscQueue::new_with_handles(4);
+    let (queue, mut producer, mut consumer) = SpscQueue::bounded_with_handles(2);
     producer.offer(1).unwrap();
-    drop(producer);
-    let Some(mut producer) = queue.try_producer() else {
-        panic!("the dropped handle must release the producer");
-    };
     producer.offer(2).unwrap();
+    assert_eq!(consumer.peek(), Some(&1));
 
-    assert_eq!(consumer.poll(), Some(1));
-    drop(consumer);
-    let Some(mut consumer) = queue.try_consumer() else {
-        panic!("the dropped handle must release the consumer");
-    };
+    thread::scope(|scope| {
+        let queue = &queue;
+        scope
+            .spawn(move || {
+                assert!(queue.try_producer().is_none());
+                assert!(queue.try_consumer().is_none());
+                assert_eq!(consumer.poll(), Some(1));
+                assert_eq!(producer.offer(3), Ok(()));
+                drop(consumer);
+                drop(producer);
+            })
+            .join()
+            .unwrap();
+    });
+
+    let mut producer = queue
+        .try_producer()
+        .expect("the producer role must be available");
+    let mut consumer = queue
+        .try_consumer()
+        .expect("the consumer role must be available");
+    assert!(queue.try_producer().is_none());
+    assert!(queue.try_consumer().is_none());
+    assert_eq!(producer.offer(4), Err(4));
     assert_eq!(consumer.poll(), Some(2));
+    assert_eq!(producer.offer(4), Ok(()));
+    assert_eq!(consumer.poll(), Some(3));
+    assert_eq!(consumer.poll(), Some(4));
+    assert_eq!(consumer.poll(), None);
 }
 
 #[test]
 fn the_producer_and_consumer_roles_are_independent() {
-    let (_, _producer, _consumer) = SpscQueue::<i32>::new_with_handles(4);
+    let (queue, producer, consumer) = SpscQueue::<i32>::new_with_handles(4);
+
+    drop(producer);
+    let mut producer = queue
+        .try_producer()
+        .expect("the producer role must be available");
+    assert!(queue.try_consumer().is_none());
+
+    drop(consumer);
+    let mut consumer = queue
+        .try_consumer()
+        .expect("the consumer role must be available");
+    assert!(queue.try_producer().is_none());
+    producer.offer(1).unwrap();
+    assert_eq!(consumer.poll(), Some(1));
 }
 
 #[test]
