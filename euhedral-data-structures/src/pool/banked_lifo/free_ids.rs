@@ -5,6 +5,8 @@ use super::trusted::IdStart;
 #[cfg(verus_keep_ghost)]
 use super::trusted::id_model::{IdLease, IdRelease, has_bit};
 #[cfg(verus_keep_ghost)]
+use super::trusted::id_start::IdDirectory;
+#[cfg(verus_keep_ghost)]
 use super::trusted::record_fields::VacantRecord;
 #[cfg(verus_keep_ghost)]
 use super::trusted::{WordIds, axiom_u64_trailing_zeros};
@@ -59,17 +61,50 @@ impl FreeIds {
     pub(super) closed spec fn wf(&self) -> bool {
         &&& self.words@.len() == ceil_words(self.capacity@ as nat)
         &&& valid_words(self.words@, self.capacity@, self.ns@, self.keys@, self.start_id())
+        &&& registered_keys(self.keys@, self.start_id(), self.capacity())
     }
 
     pub(super) closed spec fn keys(&self) -> Map<nat, RecordKey> { self.keys@ }
 
     pub(super) closed spec fn start_id(&self) -> InstanceId { self.startup@.id() }
 
+    pub(super) closed spec fn directory(&self) -> IdDirectory {
+        (self.capacity(), self.words@.map_values(|word: FreeWord| (word.loc(), word.identity())))
+    }
+
+    pub(super) open spec fn started(&self, ready: IdStart::ready) -> bool {
+        &&& ready.instance_id() == self.start_id()
+        &&& ready.key() == ()
+        &&& ready.value() == self.directory()
+        &&& ready.value().0 == self.capacity()
+    }
+
     pub(super) proof fn start(tracked &self, tracked permit: IdStart::unstarted) -> (tracked ready: IdStart::ready)
         requires permit.instance_id() == self.start_id(),
-        ensures ready.instance_id() == self.start_id(),
+        ensures self.started(ready),
     {
-        self.startup.borrow().start(permit)
+        self.startup.borrow().start(self.directory(), permit)
+    }
+
+    pub(super) proof fn registered_key(&self, index: usize)
+        requires self.wf(), self.keys().dom().contains(index as nat),
+        ensures
+            index < self.capacity(),
+            self.keys()[index as nat].registry == self.start_id(),
+            self.keys()[index as nat].index == index,
+    {
+    }
+
+    pub(super) proof fn registered_word(&self, index: usize, ready: IdStart::ready)
+        requires self.wf(), self.started(ready), index < self.capacity(),
+        ensures
+            self.word_at(index).is_some(),
+            index / 64 < ready.value().1.len(),
+            self.word_at(index).unwrap() == ready.value().1[(index / 64) as int],
+    {
+        assert(index / 64 < self.words@.len()) by (nonlinear_arith)
+            requires index < self.capacity(), self.words@.len() == ceil_words(self.capacity() as nat);
+        assert(self.directory().1[(index / 64) as int] == (self.words@[(index / 64) as int].loc(), self.words@[(index / 64) as int].identity()));
     }
 
     pub(super) open spec fn returns_zero(
@@ -114,6 +149,10 @@ impl FreeIds {
             &&& sample.element().1 & prefix_mask(bound as nat, index) == 0
         }
     }
+}
+
+pub(super) open spec fn registered_keys(keys: Map<nat, RecordKey>, registry: InstanceId, capacity: usize) -> bool {
+    forall|id: nat| #[trigger] keys.dom().contains(id) ==> id < capacity && keys[id].registry == registry && keys[id].index == id
 }
 
 spec fn checked_words(checks: Map<nat, WordIds::samples>, inspected: nat) -> bool {
@@ -243,9 +282,12 @@ fn mask_for(capacity: usize, word: usize) -> (mask: u64)
 impl FreeIds {
     #[verus_spec(result =>
         with Ghost(ns): Ghost<int>, Tracked(initial): Tracked<ViewSeen>, Ghost(keys): Ghost<Map<nat, RecordKey>>,
-            Tracked(zeroes): Tracked<Map<nat, VacantRecord>>
+            Tracked(zeroes): Tracked<Map<nat, VacantRecord>>, Tracked(startup): Tracked<IdStart::Instance>,
+            Tracked(start): Tracked<IdStart::unstarted>
             -> installed: Tracked<(ViewSeen, Option<IdStart::unstarted>)>
-        requires pending_zeroes(keys, zeroes, 0, capacity, initial@),
+        requires
+            pending_zeroes(keys, zeroes, 0, capacity, initial@),
+            start.instance_id() == startup.id(), registered_keys(keys, startup.id(), capacity),
         ensures
             installed@.0@.contains(initial@),
             installed@.1.is_some() == result.is_ok(),
@@ -265,7 +307,6 @@ impl FreeIds {
             };
         }
         proof_decl! {
-            let tracked (Tracked(startup), Tracked(start), _) = IdStart::Instance::new();
             let tracked mut view = initial;
             let tracked mut remaining = zeroes;
         }
@@ -274,7 +315,7 @@ impl FreeIds {
             invariant length == ceil_words(capacity as nat), index <= length,
                 words@.len() == index, valid_words(words@, capacity, ns, keys, startup.id()), view@.contains(initial@),
                 pending_zeroes(keys, remaining, (64 * index) as nat, capacity, initial@),
-                start.is_some() && start.unwrap().instance_id() == startup.id(),
+                start.instance_id() == startup.id(), registered_keys(keys, startup.id(), capacity),
             decreases length - index,
         ))]
         while index < length {
@@ -303,14 +344,14 @@ impl FreeIds {
             index += 1;
         }
         let ids = verus_exec_expr! { Self { words, capacity: Ghost(capacity), ns: Ghost(ns), keys: Ghost(keys), startup: Tracked(startup) } };
-        proof_with! { |= Tracked((view, start)) }
+        proof_with! { |= Tracked((view, Some(start))) }
         Ok(ids)
     }
 
     #[verus_spec(out =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&IdStart::ready>
             -> scanned: Tracked<(Option<IdLease>, Map<nat, WordIds::samples>, Option<VacantRecord>)>
-        requires self.wf(), bound <= self.capacity(), ready.instance_id() == self.start_id(),
+        requires self.wf(), bound <= self.capacity(), self.started(*ready),
         ensures
             final(vs)@.contains(old(vs)@),
             match out {
@@ -333,7 +374,7 @@ impl FreeIds {
             invariant self.wf(), bound <= self.capacity(), length == ceil_words(bound as nat),
                 length <= self.words@.len(), index <= length,
                 words@ == self.words@.subrange(0, length as int), self.missed(bound, index as nat, inspected),
-                ready.instance_id() == self.start_id(),
+                self.started(*ready),
                 initial == old(vs)@, vs@.contains(initial),
             decreases length - index,
         ))]

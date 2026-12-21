@@ -2,7 +2,15 @@
 //! One-time proof permission to begin claiming metadata IDs.
 
 use verus_state_machines_macros::tokenized_state_machine;
+use vstd::cell::CellId;
 use vstd::prelude::*;
+use vstd::tokens::InstanceId;
+
+verus! {
+
+pub type IdDirectory = (usize, Seq<(CellId, InstanceId)>);
+
+} // verus!
 
 euhedral_weak_memory::objective_tokens!(id_start {
     Instance,
@@ -15,26 +23,26 @@ tokenized_state_machine! {
         fields {
             #[sharding(option)]
             pub unstarted: Option<()>,
-            #[sharding(persistent_set)]
-            pub ready: Set<()>,
+            #[sharding(persistent_map)]
+            pub ready: Map<(), IdDirectory>,
         }
 
         #[invariant]
         pub fn inactive_until_started(&self) -> bool {
-            self.unstarted.is_some() ==> !self.ready.contains(())
+            self.unstarted.is_some() ==> !self.ready.dom().contains(())
         }
 
         init! {
             new() {
                 init unstarted = Some(());
-                init ready = Set::empty();
+                init ready = Map::empty();
             }
         }
 
         transition! {
-            start() {
+            start(directory: IdDirectory) {
                 remove unstarted -= Some(());
-                add ready (union)= set { () };
+                add ready (union)= [() => directory];
             }
         }
 
@@ -42,6 +50,6 @@ tokenized_state_machine! {
         fn new_inductive(post: Self) {}
 
         #[inductive(start)]
-        fn start_inductive(pre: Self, post: Self) {}
+        fn start_inductive(pre: Self, post: Self, directory: IdDirectory) {}
     }
 }

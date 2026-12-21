@@ -24,6 +24,8 @@ pub(in crate::pool::banked_lifo) type FieldWriter = GhostVar<FieldState>;
 pub ghost struct RecordKey {
     pub refs: (CellId, InstanceId),
     pub writer: Loc,
+    pub registry: InstanceId,
+    pub index: usize,
 }
 
 pub tracked struct VacantRecord {

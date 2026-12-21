@@ -14,6 +14,7 @@ use vstd::tokens::InstanceId;
 use super::super::free_ids::FreeIds;
 use super::super::record::NO_DEBT;
 use super::super::references::ReferenceCount;
+use super::IdStart;
 use super::debt_calls::{DebtCheckout, DebtResult, debt_calls};
 use super::id_model::IdLease;
 use super::lemma_multiset_empty_len;
@@ -50,6 +51,16 @@ pub ghost struct RecordBinding {
 }
 
 impl RecordBinding {
+    pub(in crate::pool::banked_lifo) open spec fn registered_by(self, ready: IdStart::ready) -> bool {
+        let (capacity, words) = ready.value();
+        &&& ready.key() == ()
+        &&& ready.instance_id() == self.key.registry
+        &&& self.index == self.key.index && self.index < capacity
+        &&& self.index / 64 < words.len()
+        &&& words[(self.index / 64) as int].1 == self.instance
+        &&& self.bit == (self.index % 64) as u32
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn matches(self, ids: &FreeIds, id: usize) -> bool {
         &&& self.index == id
         &&& ids.word_at(id).is_some()
@@ -71,6 +82,7 @@ pub tracked struct RecordLease {
     ghost key: RecordKey,
     tracked token: IdLease,
     tracked writer: FieldWriter,
+    tracked registry: IdStart::ready,
 }
 
 impl RecordLease {
@@ -92,17 +104,46 @@ impl RecordLease {
         RecordPublication { binding: self.binding(), fields: self.fields(), view }
     }
 
+    pub(in crate::pool::banked_lifo) closed spec fn registered(self) -> bool {
+        self.binding().registered_by(self.registry)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn registration(tracked &self) -> (tracked ready: &IdStart::ready)
+        requires self.registered(),
+        ensures self.binding().registered_by(*ready),
+    {
+        &self.registry
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn matches_directory(
+        tracked &self, ids: &FreeIds, id: usize, tracked ready: &IdStart::ready,
+    )
+        requires
+            self.registered(), ids.wf(), ids.started(*ready),
+            self.key().registry == ids.start_id(),
+            self.key().index == id,
+            ids.keys().dom().contains(id as nat), ids.keys()[id as nat] == self.key(),
+        ensures self.matches(ids, id),
+    {
+        self.registry.agree(ready);
+        ids.registered_key(id);
+        ids.registered_word(id, *ready);
+    }
+
     pub(in crate::pool::banked_lifo) proof fn from_claim(
         ids: &FreeIds, id: usize, tracked lease: IdLease, tracked writer: FieldWriter,
+        tracked ready: IdStart::ready,
     ) -> (tracked result: Self)
         requires
-            ids.owns(id, lease), ids.keys().dom().contains(id as nat),
+            ids.wf(), ids.started(ready), ids.owns(id, lease), ids.keys().dom().contains(id as nat),
             writer.id() == ids.keys()[id as nat].writer,
         ensures
             result.matches(ids, id), result.key() == ids.keys()[id as nat],
-            result.fields() == writer@, result.writer_matches(),
+            result.fields() == writer@, result.writer_matches(), result.registered(),
     {
-        Self { index: id, key: ids.keys()[id as nat], token: lease, writer }
+        ids.registered_key(id);
+        ids.registered_word(id, ready);
+        Self { index: id, key: ids.keys()[id as nat], token: lease, writer, registry: ready }
     }
 
     pub(in crate::pool::banked_lifo) proof fn writer(tracked &self) -> (tracked have: &FieldWriter)
@@ -119,6 +160,7 @@ impl RecordLease {
         ensures
             final(self).binding() == old(self).binding(),
             final(self).writer_matches(),
+            final(self).registered() == old(self).registered(),
             final(self).fields() == state,
             final(authority).id() == old(authority).id(),
             final(authority)@ == state,
@@ -529,6 +571,7 @@ impl ZeroReferenceCount {
 pub tracked struct ReferenceUnits {
     pub(in crate::pool::banked_lifo) tracked token: ref_model::refs_multiset,
     pub(in crate::pool::banked_lifo) tracked publication: ref_model::publications,
+    pub(in crate::pool::banked_lifo) tracked registry: IdStart::ready,
     pub(in crate::pool::banked_lifo) ghost birth: nat,
     pub(in crate::pool::banked_lifo) ghost publication_view: ThreadView,
     pub(in crate::pool::banked_lifo) ghost point: AtomicPointsTo<u64>,
@@ -541,6 +584,7 @@ impl ReferenceUnits {
         &&& self.publication.key() == self.birth
         &&& self.publication.value().view == self.publication_view
         &&& self.publication.value().binding.key == cell.key()
+        &&& self.publication.value().binding.registered_by(self.registry)
         &&& view_covers(self.token.multiset(), self.birth, view)
         &&& self.token.multiset().len() == count
         &&& count > 0
@@ -621,7 +665,7 @@ impl ReferenceUnits {
         assert(self.token.multiset().add(token.multiset()) =~= old_units);
         keep_coverage(old_units, Multiset::empty(), token.multiset(), birth, view);
         keep_coverage(old_units, Multiset::empty(), self.token.multiset(), birth, view);
-        Self { token, publication: self.publication.clone(), birth, publication_view: self.publication_view, point: self.point }
+        Self { token, publication: self.publication.clone(), registry: self.registry.clone(), birth, publication_view: self.publication_view, point: self.point }
     }
 
     pub(in crate::pool::banked_lifo) proof fn join(

@@ -56,8 +56,10 @@ the claim and release RMWs for a registered record ID. A successful
 claim acquires the complete publication view for that receipt. A return
 receipt identifies the physical word and the prior clear bit, with the
 actual Release update and its publication view. A startup permit leaves
-allocation before any claim is enabled. Claims require the persistent
-witness produced by consuming that permit.
+allocation before any claim is enabled. Starting the allocator consumes
+that permit and publishes its exact word directory. Each record's
+immutable key includes its index and this startup identity. A claim
+and count publication carry the matching directory witness.
 
 The field writer's linear handle agrees with the physical histories.
 Publication binds to the fresh final stamp of each of the four stores.
@@ -68,9 +70,10 @@ counter on a failed pin. Reference publication takes the bitmap lease
 and writer for the snapshot. Each count is permanently registered with
 its record's writer ID, so a successful pin authenticates the full
 record key before any root comparison. A speculative pin that loses
-validation still refers to the record that published it. The final
-decrement returns both with the zero receipt. Recycling returns the
-vacancy to the same bitmap position. Slot and birth reads require a live reference for the exact
+validation still refers to the record that published it. Its pin carries
+the startup witness even if the record never became the head. The final
+decrement returns the lease and writer with the zero receipt. Recycling
+uses directory agreement to identify the original bitmap word and bit. Slot and birth reads require a live reference for the exact
 published incarnation. The epoch read can also use the retired record's
 zero receipt and exclusive lease during final cleanup.
 

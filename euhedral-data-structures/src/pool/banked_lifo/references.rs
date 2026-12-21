@@ -63,6 +63,7 @@ pub(super) open spec fn reference_state(key: Key, state: State) -> bool {
         let lease = model.value().lease.unwrap();
         &&& lease.key() == key
         &&& lease.writer_matches()
+        &&& lease.registered()
         &&& model.value().publication.is_some()
         &&& lease.binding() == model.value().publication.unwrap().binding
         &&& model.value().publication.unwrap().view == model.value().start_view
@@ -121,7 +122,7 @@ impl ReferenceCount {
         requires self.wf(), RefPred::inv(self.key(), *reference),
             held.acquired(self, view, count),
         ensures
-            lease.writer_matches(), lease.binding() == held.publication.value().binding,
+            lease.writer_matches(), lease.registered(), lease.binding() == held.publication.value().binding,
             lease.fields().same_publication(held.publication.value().fields),
             held.publication.value().fields.seen(held.publication.value().view),
     {
@@ -141,9 +142,11 @@ impl ReferenceCount {
 impl ReferenceCount {
     #[inline]
     #[verus_spec(cell =>
-        with Ghost(ns): Ghost<int>, Ghost(writer): Ghost<Loc>, Ghost(debt_source): Ghost<InstanceId>, Tracked(initial): Tracked<ViewSeen>
+        with Ghost(ns): Ghost<int>, Ghost(writer): Ghost<Loc>, Ghost(debt_source): Ghost<InstanceId>,
+            Ghost(registry): Ghost<InstanceId>, Ghost(index): Ghost<usize>, Tracked(initial): Tracked<ViewSeen>
             -> created: Tracked<(ZeroReferenceCount, ViewSeen)>
         ensures cell.wf(), cell.namespace() == ns, cell.key().writer == writer, cell.debt_source() == debt_source,
+            cell.key().registry == registry, cell.key().index == index,
             created@.0.ready(&cell, created@.1@), created@.1@.contains(initial@),
     )]
     pub(super) fn new() -> Self {
@@ -157,7 +160,7 @@ impl ReferenceCount {
                 let tracked receipt = zero.tracked_unwrap();
                 created = (ZeroReferenceCount { receipt, point }, view);
             }
-            let tracked invariant = Inv::new(RecordKey { refs: (atomic.loc(), model.id()), writer }, (point, state), ns);
+            let tracked invariant = Inv::new(RecordKey { refs: (atomic.loc(), model.id()), writer, registry, index }, (point, state), ns);
             Self { atomic, model: Tracked(model), invariant: Tracked(invariant) }
         }};
         proof_with! { |= Tracked(created) }
@@ -170,7 +173,7 @@ impl ReferenceCount {
             Tracked(lease): Tracked<RecordLease> -> references: Tracked<ReferenceUnits>
         requires
             self.wf(), zero.ready(self, old(vs)@), count > 0,
-            lease.key() == self.key(), lease.writer_matches(),
+            lease.key() == self.key(), lease.writer_matches(), lease.registered(),
             lease.fields().seen(old(vs)@), lease.fields().first_debt == lease.fields().debt.last,
         ensures
             final(vs)@.contains(old(vs)@), references@.acquired(self, final(vs)@, count),
@@ -197,13 +200,14 @@ impl ReferenceCount {
                     zero.point.get_timestamp_loc(old, before);
                     publish_region(old, point, state.value().region, count, event.timestamp, before, event.message_view);
                     lease.fields().forward(before, event.message_view);
+                    let tracked registry = lease.registration().clone();
                     let tracked (Tracked(token), Tracked(publication)) = self.model.borrow().publish(
                         previous, event.timestamp, count as nat, event.message_view, lease, &mut state, zero.receipt, lease,
                     );
                     units_weight(RefUnit { birth: event.timestamp, view: event.message_view }, count as nat);
                     assert(publication.value().binding.key == self.key());
                     assert(publication.value().view == vs@);
-                    references = ReferenceUnits { token, publication, birth: event.timestamp, publication_view: event.message_view, point };
+                    references = ReferenceUnits { token, publication, registry, birth: event.timestamp, publication_view: event.message_view, point };
                     contents = (point, state);
                 }
             });
@@ -345,7 +349,9 @@ impl ReferenceCount {
                         assert(publication.value().view == publication_view);
                         assert(event.load_timestamp == old_region.last);
                         assert(event.load_message_view.contains(publication_view));
-                        held = Some(ReferenceUnits { token, publication, birth: region.first, publication_view, point });
+                        let tracked live = self.model.borrow().guard_record(state.value().lease.unwrap(), &state);
+                        let tracked registry = live.registration().clone();
+                        held = Some(ReferenceUnits { token, publication, registry, birth: region.first, publication_view, point });
                     } else {
                         held = None;
                     }
@@ -379,6 +385,7 @@ impl ReferenceCount {
                 &&& zero.ready(self, final(vs)@)
                 &&& lease.binding() == held.publication.value().binding
                 &&& lease.writer_matches()
+                &&& lease.registered()
                 &&& lease.fields().seen(final(vs)@)
                 &&& lease.fields().same_publication(held.publication.value().fields)
             }
