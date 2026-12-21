@@ -25,8 +25,10 @@ A head and tail sampled from one idle state give the exact count. While
 reuse is in progress, each count candidate is accepted only if it is
 within the configured limit. A first sample outside that range triggers
 one further tail read. If that sample is also outside the range, the
-observer returns zero. The position counters and arithmetic here are
-unsigned and independent of the queue's signed item tickets.
+observer returns zero. The arithmetic proof covers the individual count
+candidates. The native `len` dispatch still supplies those observations
+outside the ring proof. The position counters here are unsigned and
+independent of the queue's signed item tickets.
 
 ## Concurrent reuse
 
@@ -43,7 +45,9 @@ the current head can read the exact cell, take the original Box lease, and
 release the head. The head release comes after the pointer read and before
 Box recovery. Between those atomic steps, the staged tail and the
 read-but-unreleased head have distinct states. A full or disabled return
-drops its input box before any raw conversion.
+drops its input box before any raw conversion. Checked push and pop
+callers receive proof receipts for the logical ticket and exact cell lease.
+The receipts tie the input and recovered Box values to that lease.
 
 Verus checks these operations on the native atomic path. The native path
 uses the same relaxed cell accesses and release/acquire cursor accesses as
@@ -68,7 +72,7 @@ or resize claim supplies the allocation right. Native Core dispatch into
 the ring has yet to supply those tracked rights and views.
 
 Exclusive teardown consumes both idle rights and takes the exact head and
-tail snapshot. Each disposal step consumes the matching active cell's
+tail snapshot while preserving the physical ring. Each disposal step consumes the matching active cell's
 lease and recovers the original pointer. These steps require a view covering
 the last operations of both sides. The source-audited native destructor
 walks that interval in wrapping order. Its loop has yet to thread the

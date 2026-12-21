@@ -14,6 +14,8 @@ use crate::atomics::verus::padding::padded_inner;
 #[cfg(verus_keep_ghost)]
 use crate::box_lease::BoxLease;
 #[cfg(verus_keep_ghost)]
+use crate::queues::verus::chunk_access::CellLease;
+#[cfg(verus_keep_ghost)]
 use crate::queues::verus::chunk_reuse::{counter, wrapping_distance, wrapping_successor};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::chunk_window::{RingInvariant, RingKey, SampleFrom, SideRight, Window};
@@ -44,6 +46,15 @@ impl<T> Ring<T> {
         &&& key.cells.len() == self.cells@.len()
         &&& forall|i: int| 0 <= i < self.cells@.len() ==> #[trigger] self.cells@[i].loc() == key.cells[i]
     }
+
+    pub(super) proof fn matched_cell(&self, key: RingKey, max: usize, mask: usize, ticket: int)
+        requires self.matches(key, max, mask), key.index(ticket) < key.cells.len(),
+        ensures
+            key.mask == mask,
+            key.index(ticket) < self.cells@.len(),
+            self.cells@[key.index(ticket) as int].loc() == key.cells[key.index(ticket) as int],
+    {}
+
 }
 
 } // verus!
@@ -51,9 +62,14 @@ impl<T> Ring<T> {
 #[verus_verify]
 impl<T> Ring<T> {
     #[inline]
+    #[allow(
+        clippy::unused_unit,
+        reason = "the proof returns the staged occurrence"
+    )]
     #[verus_spec(
         with Tracked(invariant): Tracked<&RingInvariant<T>>,
             Tracked(owner): Tracked<&mut SideRight>, Tracked(view): Tracked<&mut ViewSeen>
+            -> transfer: Ghost<Option<(int, CellLease<T>)>>
         requires
             self.matches(invariant.constant(), max, mask),
             old(owner).id() == invariant.constant().tail_owner,
@@ -63,6 +79,13 @@ impl<T> Ring<T> {
             final(owner).id() == old(owner).id(), !final(owner)@.pending,
             final(owner)@.position == old(owner)@.position
                 + if max > 0 && old(owner)@.position - final(owner)@.peer_position < max { 1int } else { 0int },
+            transfer@.is_some() <==> final(owner)@.position == old(owner)@.position + 1,
+            transfer@ matches Some((ticket, lease)) ==> {
+                &&& ticket == old(owner)@.position
+                &&& lease.loc() == invariant.constant().cells[invariant.constant().index(ticket) as int]
+                &&& lease.lease.value() == *chunk
+                &&& lease.lease.pointer().addr() != 0
+            },
             final(view)@.contains(final(owner)@.view),
             final(view)@.contains(old(view)@),
         opens_invariants any
@@ -70,7 +93,10 @@ impl<T> Ring<T> {
     pub(super) fn push(&self, max: usize, mask: usize, chunk: Box<T>) {
         if max == 0 {
             verus_exec_expr! { proof { ThreadView::contains_refl(view@); } }
-            return;
+            return {
+                proof_with! { |= Ghost(None) }
+                ()
+            };
         }
         let tail_cursor = padded_get(&self.tail);
         let tail = {
@@ -83,7 +109,10 @@ impl<T> Ring<T> {
         };
         if !has_room(max, tail, head) {
             verus_exec_expr! { proof { wrapping_distance(owner@.peer_position, owner@.position); } }
-            return;
+            return {
+                proof_with! { |= Ghost(None) }
+                ()
+            };
         }
         let index = cell_index(tail, mask);
         verus_exec_expr! { proof {
@@ -94,8 +123,9 @@ impl<T> Ring<T> {
         } }
         let cell = &self.cells[index];
         let (raw, _lease, _ready) = box_lease::into_raw(chunk);
+        proof_decl! { let ghost staged; let ghost ticket = owner@.position; }
         {
-            proof_with! { Tracked(invariant), Tracked(&mut *owner), Tracked(&mut *view), _lease, _ready, Ghost(index) }
+            proof_with! { Tracked(invariant), Tracked(&mut *owner), Tracked(&mut *view), _lease, _ready, Ghost(index) => Ghost(staged) }
             cell.stage(raw);
         }
         verus_exec_expr! { proof { wrapping_successor(owner@.position); } }
@@ -103,12 +133,15 @@ impl<T> Ring<T> {
             proof_with! { Tracked(invariant), Tracked(owner), Tracked(view), Ghost(false) }
             tail_cursor.publish::<T>(tail.wrapping_add(1));
         }
+        proof_with! { |= Ghost(Some((ticket, staged))) }
+        ()
     }
 
     #[inline]
     #[verus_spec(result =>
         with Tracked(invariant): Tracked<&RingInvariant<T>>,
             Tracked(owner): Tracked<&mut SideRight>, Tracked(view): Tracked<&mut ViewSeen>
+            -> transfer: Ghost<Option<(int, CellLease<T>)>>
         requires
             self.matches(invariant.constant(), max, mask),
             old(owner).id() == invariant.constant().head_owner,
@@ -118,6 +151,13 @@ impl<T> Ring<T> {
             final(owner).id() == old(owner).id(), !final(owner)@.pending,
             final(owner)@.position == old(owner)@.position + if result.is_some() { 1int } else { 0int },
             result.is_some() <==> max > 0 && old(owner)@.position < final(owner)@.peer_position,
+            transfer@.is_some() == result.is_some(),
+            transfer@ matches Some((ticket, lease)) ==> {
+                &&& ticket == old(owner)@.position
+                &&& lease.loc() == invariant.constant().cells[invariant.constant().index(ticket) as int]
+                &&& *result.unwrap() == lease.lease.value()
+                &&& lease.lease.pointer().addr() != 0
+            },
             final(view)@.contains(final(owner)@.view),
             final(view)@.contains(old(view)@),
         opens_invariants [invariant.namespace()]
@@ -126,7 +166,10 @@ impl<T> Ring<T> {
     pub(super) fn pop(&self, max: usize, mask: usize) -> Option<Box<T>> {
         if max == 0 {
             verus_exec_expr! { proof { ThreadView::contains_refl(view@); } }
-            return None;
+            return {
+                proof_with! { |= Ghost(None) }
+                None
+            };
         }
         let head_cursor = padded_get(&self.head);
         let head = {
@@ -139,7 +182,10 @@ impl<T> Ring<T> {
         };
         if head == tail {
             verus_exec_expr! { proof { wrapping_distance(owner@.position, owner@.peer_position); } }
-            return None;
+            return {
+                proof_with! { |= Ghost(None) }
+                None
+            };
         }
         let index = cell_index(head, mask);
         verus_exec_expr! { proof {
@@ -147,9 +193,9 @@ impl<T> Ring<T> {
             assert(index == invariant.constant().index(owner@.position));
             assert(self.cells@[index as int].loc() == invariant.constant().cells[index as int]);
         } }
-        proof_decl! { let tracked lease; }
+        proof_decl! { let tracked lease; let ghost removed; let ghost ticket = owner@.position; }
         let raw = {
-            proof_with! { Tracked(invariant), Tracked(&mut *owner), Tracked(&mut *view), Ghost(index) => Tracked(lease) }
+            proof_with! { Tracked(invariant), Tracked(&mut *owner), Tracked(&mut *view), Ghost(index) => (Tracked(lease), Ghost(removed)) }
             self.cells[index].read()
         };
         verus_exec_expr! { proof { wrapping_successor(owner@.position); } }
@@ -158,10 +204,12 @@ impl<T> Ring<T> {
             head_cursor.publish::<T>(head.wrapping_add(1));
         }
         // SAFETY: the read transferred the lease for this exact raw pointer.
-        Some(unsafe {
+        let chunk = unsafe {
             proof_with! { Tracked(lease), Tracked(*view) }
             Cell::recover(raw)
-        })
+        };
+        proof_with! { |= Ghost(Some((ticket, removed))) }
+        Some(chunk)
     }
     #[verus_spec(result =>
         with Tracked(invariant): Tracked<RingInvariant<T>>,
@@ -175,9 +223,12 @@ impl<T> Ring<T> {
             old(view)@.contains(head_owner@.view),
             old(view)@.contains(tail_owner@.view),
         ensures
+            *final(self) == *old(self),
             detached@.valid(invariant.constant()),
             detached@.first() == detached@.head.tip(),
             detached@.end() == detached@.tail.tip(),
+            detached@.first() == head_owner@.position,
+            detached@.end() == tail_owner@.position,
             result.0 == counter(detached@.first()),
             result.1 == counter(detached@.end()),
             final(view)@.contains(old(view)@),

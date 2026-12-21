@@ -903,28 +903,28 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             &[
                 (
                     "push",
-                    "if max == 0 { return; }
+                    "if max == 0 { return { () }; }
                      let tail_cursor = padded_get(&self.tail);
                      let tail = { tail_cursor.sample::<T>(Ordering::Relaxed) };
                      let head = { padded_get(&self.head).sample::<T>(Ordering::Acquire) };
-                     if !has_room(max, tail, head) { return; }
+                     if !has_room(max, tail, head) { return { () }; }
                      let index = cell_index(tail, mask);
                      let cell = &self.cells[index];
                      let (raw, _lease, _ready) = box_lease::into_raw(chunk);
                      { cell.stage(raw); }
-                     { tail_cursor.publish::<T>(tail.wrapping_add(1)); }",
+                     { tail_cursor.publish::<T>(tail.wrapping_add(1)); } ()",
                 ),
                 (
                     "pop",
-                    "if max == 0 { return None; }
+                    "if max == 0 { return { None }; }
                      let head_cursor = padded_get(&self.head);
                      let head = { head_cursor.sample::<T>(Ordering::Relaxed) };
                      let tail = { padded_get(&self.tail).sample::<T>(Ordering::Acquire) };
-                     if head == tail { return None; }
+                     if head == tail { return { None }; }
                      let index = cell_index(head, mask);
                      let raw = { self.cells[index].read() };
                      { head_cursor.publish::<T>(head.wrapping_add(1)); }
-                     Some(unsafe { Cell::recover(raw) })",
+                     let chunk = unsafe { Cell::recover(raw) }; Some(chunk)",
                 ),
                 (
                     "prepare_teardown",

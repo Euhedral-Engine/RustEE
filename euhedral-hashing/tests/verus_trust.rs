@@ -867,8 +867,8 @@ fn chunk_reuse_audit_checks_each_native_dispatch_path() {
         ),
         (
             "chunk/ring.rs",
-            "Some(unsafe {",
-            "Some(unsafe { let raw = std::ptr::null_mut();",
+            "let chunk = unsafe {",
+            "let chunk = unsafe { let raw = std::ptr::null_mut();",
             "chunk reuse ring: pop",
         ),
         (
