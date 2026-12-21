@@ -1,5 +1,6 @@
 use super::{
-    AcqRel, Acquire, BankedLifo, CLOSED, COHORT, FROZEN, LAST_STAMP, Relaxed, UNINITIALIZED, cursor,
+    AcqRel, Acquire, BankedLifo, CLOSED, COHORT, FIRST_EPOCH, FROZEN, LAST_STAMP, Relaxed, Release,
+    UNINITIALIZED, cursor,
 };
 
 #[test]
@@ -84,7 +85,7 @@ fn a_paused_freezer_leaves_the_other_bank_and_then_the_cohort_available() {
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn the_head_encoding_preserves_the_largest_logical_capacity() {
-    use super::{Encoding, FIRST_EPOCH};
+    use super::Encoding;
 
     let capacity = u32::MAX - 1;
     let encoding = Encoding::new(capacity);
@@ -103,5 +104,91 @@ fn the_head_encoding_preserves_the_largest_logical_capacity() {
 #[cfg(target_pointer_width = "32")]
 #[test]
 fn a_metadata_layout_that_cannot_fit_is_refused_before_initialization() {
-    assert!(BankedLifo::new(u32::MAX - 1, true).is_err());
+    use crate::pool::{FreeIndexStack, SizeClassPool};
+
+    const ENTRIES: u32 = 29_826_162;
+    assert!(BankedLifo::checked_lengths(ENTRIES - 1).is_ok());
+    let free_index = FreeIndexStack::new_full(ENTRIES).unwrap_err();
+    assert_eq!(free_index.requested, ENTRIES);
+    assert_eq!(
+        free_index.to_string(),
+        "cannot fit storage for 29826162 free indices on this target"
+    );
+    let size_class = SizeClassPool::<1>::with_max_entries(ENTRIES as usize).unwrap_err();
+    assert_eq!(size_class.requested, ENTRIES as usize);
+    assert_eq!(
+        size_class.to_string(),
+        "cannot fit storage for 29826162 size-class entries on this target"
+    );
+}
+
+#[test]
+fn released_drain_slots_can_be_reused_while_admitted_pops_keep_the_prefix() {
+    let lifo = BankedLifo::new(4, true).unwrap();
+    let head = lifo.head(true);
+    head.tagged.store(cursor(0, COHORT), Release);
+    lifo.prepare_cohort(&head, head.tagged.load(Acquire));
+    for available in [4, 3] {
+        assert!(BankedLifo::replace(
+            &head,
+            lifo.encoding.pack(available, FIRST_EPOCH),
+            lifo.encoding.pack(available - 1, FIRST_EPOCH),
+        ));
+    }
+
+    let drained = lifo.detach(&head);
+    assert_eq!(drained, 2);
+    let next = lifo.successor(drained);
+    assert_eq!(next, 3);
+    assert_eq!(lifo.successor(next), super::END);
+    lifo.push(&head, drained);
+    lifo.push(&head, next);
+
+    assert_eq!(lifo.pop_detached(&head, FIRST_EPOCH), 0);
+    assert_eq!(lifo.pop_detached(&head, FIRST_EPOCH), 1);
+    assert_eq!(lifo.pop(&head), Some(3));
+    assert_eq!(lifo.pop(&head), Some(2));
+    assert_eq!(lifo.pop(&head), None);
+}
+
+#[test]
+fn canceling_a_proposal_leaves_the_predecessor_owned_by_the_stack() {
+    let lifo = BankedLifo::new(3, false).unwrap();
+    let head = lifo.head(false);
+    head.banks[0].store(CLOSED - 1, Relaxed);
+    assert_eq!(lifo.pop(&head), None);
+    lifo.push(&head, 0);
+    let expected = BankedLifo::current(&head);
+    let (_, predecessor) = lifo.encoding.unpack(expected);
+    assert!(lifo.pin(&head, expected, predecessor));
+    let candidate = lifo
+        .free_records
+        .take_below(lifo.encoding.bound(2))
+        .unwrap();
+    lifo.write_record(candidate, 1, lifo.record_epoch(predecessor), 2, predecessor);
+    let candidate_refs = &lifo.records[candidate].refs;
+    assert_eq!(
+        candidate_refs.compare_exchange(3, 4, AcqRel, Acquire),
+        Ok(3)
+    );
+
+    lifo.push(&head, 2);
+    assert!(!BankedLifo::replace(
+        &head,
+        expected,
+        lifo.encoding.pack(2, candidate)
+    ));
+    lifo.release_record(candidate, 3);
+    lifo.release_record(predecessor, 1);
+
+    assert_eq!(lifo.pop(&head), Some(2));
+    assert_eq!(lifo.pop(&head), Some(0));
+    assert_eq!(candidate_refs.load(Acquire), 1);
+    lifo.release_record(candidate, 1);
+    for record in &lifo.records {
+        assert_eq!(record.refs.load(Acquire), 0);
+    }
+    for epoch in &lifo.epochs {
+        assert_eq!(epoch.refs.load(Acquire), 0);
+    }
 }

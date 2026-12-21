@@ -49,6 +49,12 @@ impl fmt::Display for SizeClassPoolCapacityError {
                 self.requested,
                 max_supported_entries()
             )
+        } else if BankedLifo::checked_lengths(self.requested as u32).is_err() {
+            write!(
+                f,
+                "cannot fit storage for {} size-class entries on this target",
+                self.requested
+            )
         } else {
             write!(
                 f,
@@ -86,7 +92,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
     /// Allocates storage for all entries at construction.
     pub fn new() -> Self {
         Self::with_max_entries(Self::DEFAULT_MAX_ENTRIES)
-            .expect("cannot reserve storage for the default size-class pool")
+            .unwrap_or_else(|error| panic!("cannot construct the default size-class pool: {error}"))
     }
 
     /// Creates an empty pool capped at `max_entries` total stored values across all classes.

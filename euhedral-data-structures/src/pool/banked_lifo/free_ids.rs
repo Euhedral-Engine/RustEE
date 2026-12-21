@@ -42,7 +42,7 @@ impl FreeIds {
     }
 
     pub(super) fn release(&self, index: usize) {
-        let bit = 1u64 << (index % 64);
+        let bit = 1u64 << (index & 63);
         let before = self.words[index / 64].fetch_or(bit, Release);
         debug_assert_eq!(before & bit, 0);
     }

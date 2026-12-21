@@ -30,6 +30,12 @@ impl fmt::Display for FreeIndexStackCapacityError {
                 self.requested,
                 FreeIndexStack::MAX_CAPACITY
             )
+        } else if BankedLifo::checked_lengths(self.requested).is_err() {
+            write!(
+                f,
+                "cannot fit storage for {} free indices on this target",
+                self.requested
+            )
         } else {
             write!(
                 f,

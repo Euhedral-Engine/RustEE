@@ -84,7 +84,7 @@ fn cursor(slot: u32, cut: u32) -> u64 {
 }
 
 impl BankedLifo {
-    pub(super) fn new(capacity: u32, full: bool) -> Result<Self, StorageError> {
+    pub(super) fn checked_lengths(capacity: u32) -> Result<(usize, usize, usize), StorageError> {
         let size = usize::try_from(capacity).map_err(|_| StorageError)?;
         let record_count = size.checked_mul(2).ok_or(StorageError)?;
         let epoch_count = size.checked_mul(3).ok_or(StorageError)?;
@@ -93,7 +93,11 @@ impl BankedLifo {
         Layout::array::<Epoch>(epoch_count).map_err(|_| StorageError)?;
         Layout::array::<AtomicU64>(record_count.div_ceil(64)).map_err(|_| StorageError)?;
         Layout::array::<AtomicU64>(epoch_count.div_ceil(64)).map_err(|_| StorageError)?;
+        Ok((size, record_count, epoch_count))
+    }
 
+    pub(super) fn new(capacity: u32, full: bool) -> Result<Self, StorageError> {
+        let (size, record_count, epoch_count) = Self::checked_lengths(capacity)?;
         Ok(Self {
             encoding: Encoding::new(capacity),
             free_records: FreeIds::new(record_count)?,

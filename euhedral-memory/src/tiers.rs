@@ -248,8 +248,8 @@ impl fmt::Debug for TierPool {
 
 impl TierPool {
     /// A pool of `count` slots of `slot_bytes` from `base` (the address of a planned allocation at `location`),
-    /// owned by `owner`. Claims the whole pool for the owner (elastic: free slots can be ordered back); `None` when
-    /// the budget does not have it.
+    /// owned by `owner`. Claims the whole pool for the owner (elastic: free slots can be ordered back).
+    /// Returns `None` if the budget cannot cover the pool or its free-index stacks cannot be constructed.
     pub fn new(
         planner: &Arc<Planner>,
         owner: OwnerId,
@@ -1076,6 +1076,10 @@ impl Mover {
     /// # Errors
     ///
     /// Returns [`MoverOptionsError`] if `options` fails validation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the free-index stack cannot be constructed for `residents`.
     pub fn with_options(
         planner: &Arc<Planner>,
         pools: Vec<Arc<TierPool>>,
@@ -1091,10 +1095,10 @@ impl Mover {
             residents < NO_CELL,
             "residents must be less than u32::MAX, got {residents}"
         );
+        let free_cells = FreeIndexStack::new_full(residents)
+            .unwrap_or_else(|error| panic!("cannot construct Mover free resident slots: {error}"));
         let n = (residents as usize).next_power_of_two().max(16);
         let pool_cap = n.min(MAX_CAPACITY);
-        let free_cells =
-            FreeIndexStack::new_full(residents).expect("residents must be less than u32::MAX");
         let incoming_q = MpscQueue::<TypedFrame<MoveFrame>>::new(n);
         let incoming_moves = incoming_q.producer();
         let incoming_consumer = incoming_q.consumer();

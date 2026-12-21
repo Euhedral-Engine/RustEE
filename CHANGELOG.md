@@ -141,6 +141,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-20 | data-structures, memory | `fix` | Behavior | Preserve LIFO across counter rollover with preallocated fallback storage | [Details](docs/changelog/2026-12.md#bounded-pool-stacks-preserve-lifo-across-counter-rollover-euhedral-data-structures-euhedral-memory-2026-12-20) |
 | 2026-12-20 | data-structures | `fix` | Behavior | Account for size-class pool capacity through one reservation count | [Details](docs/changelog/2026-12.md#size-class-pool-capacity-counts-reserved-slots-euhedral-data-structures-2026-12-20) |
 | 2026-12-20 | data-structures | `perf` | Behavior | Allocate all size-class pool entry storage at construction | [Details](docs/changelog/2026-12.md#size-class-pools-preallocate-entry-storage-euhedral-data-structures-2026-12-20) |
 | 2026-12-20 | net, gpu, io | `breaking` | Breaking | Reserve caller capacity explicitly and return refused timer factories and stream leases | [Details](docs/changelog/2026-12.md#network-and-gpu-callers-reserve-collection-capacity-euhedral-net-euhedral-gpu-euhedral-io-2026-12-20) |
