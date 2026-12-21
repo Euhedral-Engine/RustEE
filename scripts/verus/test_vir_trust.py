@@ -341,6 +341,74 @@ class VirTrust(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "ambiguous module"):
                     vir_trust.modules_of("c", texts)
 
+    def test_inactive_modules_cannot_own_generated_proof_code(self):
+        log = function("c::t%m::f", "c::t%m")
+        log += function("c::t%m::t%alt::unchecked_body", "c::t%m::t%alt", external_body=True)
+        log += "(external_fn (Fun :path c::t%m::t%alt::unchecked_fn))"
+        for declaration, child in (
+            ("#[cfg(test)] mod alt;", ""),
+            ("#[r#cfg(test)] mod alt;", ""),
+            ("#[cfg(any())] mod alt;", ""),
+            ("#[cfg(debug_assertions)] mod alt;", ""),
+            ("#[cfg(not(verus_keep_ghost))] mod alt;", ""),
+            ("#[cfg_attr(verus_keep_ghost, cfg(test))] mod alt;", ""),
+            ("mod alt;", "#![cfg(test)]"),
+        ):
+            with self.subTest(declaration=declaration, child=child):
+                source = "fn f() {}\n" + declaration
+                texts = {"src/lib.rs": "mod m;", "src/m.rs": source, "src/m/alt.rs": child}
+                modules = vir_trust.modules_of("c", texts)
+                self.assertEqual(set(modules.values()), {"c", "c::m"})
+                files = {"c": [vir_trust.ProvenFile("c/src/m.rs", modules["src/m.rs"], source)]}
+                self.assertEqual(
+                    vir_trust.check({"c": log}, files, sourced={"c": set(modules.values())}),
+                    [
+                        "c/src/m.rs: `unchecked_body` is `external_body`, which a proven file may not hold",
+                        "c/src/m.rs: `unchecked_fn` is `external_fn`, which a proven file may not hold",
+                    ],
+                )
+
+    def test_active_proof_modules_keep_their_own_source_boundary(self):
+        source = """
+            fn f() {}
+            #[cfg(all(verus_keep_ghost, not(any(test, debug_assertions)),))]
+            #[cfg_attr(verus_keep_ghost, r#path = "active.rs")]
+            mod alt;
+            #[cfg(not(verus_keep_ghost))]
+            mod alt;
+            #[r#path = "declared.rs"]
+            mod raw_path;
+        """
+        texts = {
+            "src/lib.rs": "mod m;",
+            "src/m.rs": source,
+            "src/m/alt.rs": "",
+            "src/active.rs": "",
+            "src/declared.rs": "",
+            "src/m/raw_path.rs": "",
+        }
+        modules = vir_trust.modules_of("c", texts)
+        self.assertEqual(modules, {
+            "src/lib.rs": "c", "src/m.rs": "c::m",
+            "src/active.rs": "c::m::alt", "src/declared.rs": "c::m::raw_path",
+        })
+        log = function("c::t%m::f", "c::t%m")
+        log += function("c::t%m::t%alt::trusted_body", "c::t%m::t%alt", external_body=True)
+        log += "(external_fn (Fun :path c::t%m::t%alt::trusted_fn))"
+        files = {"c": [vir_trust.ProvenFile("c/src/m.rs", modules["src/m.rs"], source)]}
+        self.assertEqual(vir_trust.check({"c": log}, files, sourced={"c": set(modules.values())}), [])
+
+    def test_unknown_configuration_and_ambiguous_active_path_fail_closed(self):
+        for declaration, problem in (
+            ("#[cfg(custom_configuration)] mod x;", "unsupported proof configuration"),
+            ('#[cfg_attr(custom_configuration, path = "other.rs")] mod x;', "unsupported proof configuration"),
+            ('#[cfg_attr(verus_keep_ghost, path = "other.rs")] #[r#path = "x.rs"] mod x;', "ambiguous module"),
+        ):
+            with self.subTest(declaration=declaration):
+                texts = {"src/lib.rs": declaration, "src/x.rs": "", "src/other.rs": ""}
+                with self.assertRaisesRegex(ValueError, problem):
+                    vir_trust.modules_of("c", texts)
+
     def test_unchecked_macro_output_belongs_to_its_mounted_child(self):
         path = "src/nested/alias/child.rs"
         texts = {

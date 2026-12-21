@@ -472,7 +472,7 @@ def read_proven(root):
         sourced[crate] = set(modules.values())
         for relative in tomllib.loads(listed.read_text()).get("proven", []):
             if relative not in modules:
-                raise ValueError(f"{member}/{relative}: proven, but no source module declares this file")
+                raise ValueError(f"{member}/{relative}: proven, but no module in the proof build declares this file")
             found.setdefault(crate, []).append(ProvenFile(f"{member}/{relative}", modules[relative], texts[relative]))
     return found, sourced
 

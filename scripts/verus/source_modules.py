@@ -14,6 +14,14 @@ IDENTIFIER = re.compile(r"(?:r#)?[^\W\d]\w*")
 PATH = re.compile(r'"([^"\\]*)"|r(\#*)"(.*?)"\2')
 GROUPS = {"(": ")", "[": "]", "{": "}"}
 
+# The VIR audit reads release verification logs, without test or Loom cfgs.
+PROOF_CFG = {
+    "verus_keep_ghost": True,
+    "test": False,
+    "debug_assertions": False,
+    "loom": False,
+}
+
 
 def source_tokens(text):
     """Read tokens without treating comments or literal contents as declarations."""
@@ -48,6 +56,82 @@ def group_ends(tokens):
     return ends
 
 
+def meta_arguments(tokens):
+    """Split a parenthesized Rust meta list at its outer commas."""
+    ends = group_ends(tokens)
+    if not tokens or tokens[0] != "(" or ends[0] != len(tokens) - 1:
+        raise ValueError(f"unsupported configuration arguments: {' '.join(tokens)}")
+    args = []
+    start = at = 1
+    while at < len(tokens) - 1:
+        if tokens[at] == ",":
+            if start == at:
+                raise ValueError("empty configuration argument")
+            args.append(tokens[start:at])
+            start = at + 1
+        at = ends.get(at, at) + 1
+    if start < at:
+        args.append(tokens[start:at])
+    return args
+
+
+def proof_cfg(predicate):
+    """Evaluate cfg predicates whose values are fixed by the proof build."""
+    if predicate:
+        key = predicate[0].removeprefix("r#")
+        if len(predicate) == 1 and key in PROOF_CFG:
+            return PROOF_CFG[key]
+        if key in ("all", "any", "not") and len(predicate) > 1:
+            values = [proof_cfg(argument) for argument in meta_arguments(predicate[1:])]
+            if key == "all":
+                return all(values)
+            if key == "any":
+                return any(values)
+            if len(values) == 1:
+                return not values[0]
+    raise ValueError(f"unsupported proof configuration: {' '.join(predicate)}")
+
+
+def proof_attributes(attributes):
+    """Keep active attributes, or return None if cfg removes the item."""
+    active = []
+    for attr in attributes:
+        if not attr:
+            continue
+        key = attr[0].removeprefix("r#")
+        if key == "cfg":
+            args = meta_arguments(attr[1:])
+            if len(args) != 1:
+                raise ValueError("expected one cfg predicate")
+            if not proof_cfg(args[0]):
+                return None
+        elif key == "cfg_attr":
+            args = meta_arguments(attr[1:])
+            if not args:
+                raise ValueError("expected a cfg_attr predicate")
+            if proof_cfg(args[0]):
+                expanded = proof_attributes(args[1:])
+                if expanded is None:
+                    return None
+                active.extend(expanded)
+        else:
+            active.append([key, *attr[1:]])
+    return active
+
+
+def active_scope(tokens, ends, at):
+    """Test the inner attributes before a file or inline module can own code."""
+    attributes = []
+    while tokens[at:at + 3] == ["#", "!", "["]:
+        end = ends[at + 2]
+        attributes.append(tokens[at + 3:end])
+        at = end + 1
+    active = proof_attributes(attributes)
+    if active is not None and any(attr[0] == "path" for attr in active):
+        raise ValueError("unsupported inner module path attribute")
+    return active is not None
+
+
 def declarations(tokens, ends, start, stop):
     """Yield direct module declarations, skipping unrelated groups such as macro bodies."""
     at, attributes = start, []
@@ -66,18 +150,20 @@ def declarations(tokens, ends, start, stop):
         if tokens[at] == "mod" and at + 2 < stop:
             name, opening = tokens[at + 1:at + 3]
             if IDENTIFIER.fullmatch(name) and opening in (";", "{"):
-                paths = [attr for attr in attributes if attr[:1] == ["path"]]
-                if len(paths) > 1 or any(attr[:1] == ["cfg_attr"] and "path" in attr for attr in attributes):
-                    raise ValueError(f"ambiguous module path for {name}")
-                path = None
-                if paths:
-                    attr = paths[0]
-                    match = PATH.fullmatch(attr[2]) if len(attr) == 3 and attr[1] == "=" else None
-                    if match is None:
-                        raise ValueError(f"unsupported module path for {name}")
-                    path = match[1] if match[1] is not None else match[3]
-                body = (at + 3, ends[at + 2]) if opening == "{" else None
-                yield name.removeprefix("r#"), path, body
+                active = proof_attributes(attributes)
+                if active is not None:
+                    paths = [attr for attr in active if attr[0] == "path"]
+                    if len(paths) > 1:
+                        raise ValueError(f"ambiguous module path for {name}")
+                    path = None
+                    if paths:
+                        attr = paths[0]
+                        match = PATH.fullmatch(attr[2]) if len(attr) == 3 and attr[1] == "=" else None
+                        if match is None:
+                            raise ValueError(f"unsupported module path for {name}")
+                        path = match[1] if match[1] is not None else match[3]
+                    body = (at + 3, ends[at + 2]) if opening == "{" else None
+                    yield name.removeprefix("r#"), path, body
                 at = ends.get(at + 2, at + 2) + 1
                 attributes.clear()
                 continue
@@ -98,12 +184,14 @@ def modules_of(crate, texts):
         owners[module] = location
 
     def visit_file(relative, module, ordinary_dir):
+        tokens = list(source_tokens(texts[relative]))
+        ends = group_ends(tokens)
+        if not active_scope(tokens, ends, 0):
+            return
         if relative in modules:
             raise ValueError(f"ambiguous module for {relative}: {modules[relative]} and {module}")
         claim(module, relative)
         modules[relative] = module
-        tokens = list(source_tokens(texts[relative]))
-        ends = group_ends(tokens)
         visit_scope(tokens, ends, 0, len(tokens), module, ordinary_dir, posixpath.dirname(relative), relative)
 
     def visit_scope(tokens, ends, start, stop, module, ordinary_dir, path_dir, relative):
@@ -112,9 +200,10 @@ def modules_of(crate, texts):
             ordinary = posixpath.join(ordinary_dir, name)
             explicit = posixpath.normpath(posixpath.join(path_dir, path)) if path is not None else None
             if body is not None:
-                claim(child, f"inline in {relative}")
-                directory = explicit if explicit is not None else ordinary
-                visit_scope(tokens, ends, *body, child, directory, directory, relative)
+                if active_scope(tokens, ends, body[0]):
+                    claim(child, f"inline in {relative}")
+                    directory = explicit if explicit is not None else ordinary
+                    visit_scope(tokens, ends, *body, child, directory, directory, relative)
                 continue
             candidates = [explicit] if explicit is not None else [ordinary + ".rs", posixpath.join(ordinary, "mod.rs")]
             candidates = [candidate for candidate in candidates if candidate in texts]
