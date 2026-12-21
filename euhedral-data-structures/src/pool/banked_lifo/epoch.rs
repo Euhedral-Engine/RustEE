@@ -196,10 +196,8 @@ impl FieldsPred {
             walk.valid(links, observed.word as u32, observed.binding.value().cut, view),
         ensures
             slot == walk.slot(), slot < links.len(), state.seal.is_some(),
-            match state.links {
-                EpochLinks::Whole(chain) => slot == chain.order[(chain.order.len() - state.binding.cut) as int],
-                _ => false,
-            },
+            state.links.whole.is_some(),
+            slot == state.links.whole.unwrap().order[(state.links.whole.unwrap().order.len() - state.binding.cut) as int],
     {
         state.pending.agree_binding(&observed.binding);
         state.pending.agree_seal(observed.seal.tracked_borrow());
@@ -228,7 +226,7 @@ impl FieldsPred {
             old(fields).1.0@.domain == Some((binding.directory, binding.limit)),
             binding.identity == (EpochIdentity { key: key.3, birth: old(fields).1.0@.birth }),
             binding.bounded(), chain.valid(binding.directory, binding.origin), binding.cut <= chain.order.len(),
-            EpochSegments::accounts_for(binding, EpochLinks::Whole(chain), pending),
+            EpochSegments::accounts_for(binding, EpochLinks::unsplit(chain), pending),
             pending.binding().is_none(), pending.sealed().is_none(), pending.installed().is_none(),
             next as u32 == top(chain.order), (next >> 32) as u32 == 0,
             event.store_message_view.contains(binding.origin),

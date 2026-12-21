@@ -591,66 +591,59 @@ impl SuffixWalk {
     }
 }
 
-pub tracked enum EpochLinks {
-    Whole(tracked OwnedChain),
-    Split(tracked EpochPrefix, tracked Option<OwnedChain>, ghost SuffixWitness),
+pub tracked struct EpochLinks {
+    pub tracked whole: Option<OwnedChain>,
+    pub tracked prefix: Option<EpochPrefix>,
+    pub tracked suffix: Option<OwnedChain>,
+    pub ghost witness: Option<SuffixWitness>,
 }
 
 impl EpochLinks {
+    pub(in crate::pool::banked_lifo) open spec fn unsplit(chain: OwnedChain) -> Self {
+        Self { whole: Some(chain), prefix: None, suffix: None, witness: None }
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn front(self) -> u32 {
-        match self {
-            Self::Whole(chain) => top(chain.order),
-            Self::Split(prefix, _, _) => prefix.front(),
-        }
+        if self.whole.is_some() { top(self.whole.unwrap().order) } else { self.prefix.unwrap().front() }
     }
 
     pub(in crate::pool::banked_lifo) open spec fn pending(self, cut: u32) -> int {
-        match self {
-            Self::Whole(chain) => chain.order.len() - cut,
-            Self::Split(prefix, _, _) => prefix.order().len() as int,
-        }
+        if self.whole.is_some() { self.whole.unwrap().order.len() - cut } else { self.prefix.unwrap().order().len() as int }
     }
 
     pub(in crate::pool::banked_lifo) open spec fn owner(self) -> LinkOwner {
-        match self {
-            Self::Whole(chain) => chain.owners[self.front() as nat],
-            Self::Split(prefix, _, _) => prefix.owner(self.front() as nat),
-        }
+        if self.whole.is_some() {
+            self.whole.unwrap().owners[self.front() as nat]
+        } else { self.prefix.unwrap().owner(self.front() as nat) }
     }
 
     pub(in crate::pool::banked_lifo) open spec fn installed(self) -> Option<SuffixWitness> {
-        match self {
-            Self::Whole(_) => None,
-            Self::Split(_, _, witness) => Some(witness),
-        }
+        self.witness
     }
 
     pub(in crate::pool::banked_lifo) open spec fn suffix_custody(self) -> Option<OwnedChain> {
-        match self {
-            Self::Whole(_) => None,
-            Self::Split(_, suffix, _) => suffix,
-        }
+        self.suffix
     }
 
     pub(in crate::pool::banked_lifo) open spec fn valid(self, binding: EpochBinding) -> bool {
-        match self {
-            Self::Whole(chain) => {
-                &&& chain.valid(binding.directory, binding.origin)
-                &&& binding.cut <= chain.order.len()
-            },
-            Self::Split(prefix, custody, witness) => {
-                &&& binding.cut > 0 && witness.identity == binding.identity
-                &&& prefix.valid(binding.directory, binding.origin)
-                &&& prefix.terminal() == witness.slot
-                &&& custody.is_some() ==> {
-                    let suffix = custody.unwrap();
-                    &&& suffix.valid(binding.directory, binding.origin)
-                    &&& suffix.order.len() == binding.cut
-                    &&& top(suffix.order) == witness.slot
-                    &&& forall|slot: u32| #[trigger] prefix.order().contains(slot)
-                        ==> !suffix.order.contains(slot)
-                }
-            },
+        if self.whole.is_some() {
+            &&& self.prefix.is_none() && self.suffix.is_none() && self.witness.is_none()
+            &&& self.whole.unwrap().valid(binding.directory, binding.origin)
+            &&& binding.cut <= self.whole.unwrap().order.len()
+        } else {
+            let prefix = self.prefix.unwrap();
+            let witness = self.witness.unwrap();
+            &&& self.prefix.is_some() && self.witness.is_some()
+            &&& binding.cut > 0 && witness.identity == binding.identity
+            &&& prefix.valid(binding.directory, binding.origin)
+            &&& prefix.terminal() == witness.slot
+            &&& self.suffix.is_some() ==> {
+                let suffix = self.suffix.unwrap();
+                &&& suffix.valid(binding.directory, binding.origin)
+                &&& suffix.order.len() == binding.cut
+                &&& top(suffix.order) == witness.slot
+                &&& forall|slot: u32| #[trigger] prefix.order().contains(slot) ==> !suffix.order.contains(slot)
+            }
         }
     }
 
@@ -665,17 +658,16 @@ impl EpochLinks {
             },
             self.front() == END ==> self.pending(binding.cut) == 0,
     {
-        match self {
-            Self::Whole(chain) => {
-                if chain.order.len() > 0 {
-                    assert(owns_write(binding.directory, self.front() as nat, self.owner(), binding.origin));
-                }
-            },
-            Self::Split(prefix, _, _) => {
-                if prefix.order().len() > 0 {
-                    assert(owns_write(binding.directory, self.front() as nat, self.owner(), binding.origin));
-                }
-            },
+        if self.whole.is_some() {
+            let chain = self.whole.unwrap();
+            if chain.order.len() > 0 {
+                assert(owns_write(binding.directory, self.front() as nat, self.owner(), binding.origin));
+            }
+        } else {
+            let prefix = self.prefix.unwrap();
+            if prefix.order().len() > 0 {
+                assert(owns_write(binding.directory, self.front() as nat, self.owner(), binding.origin));
+            }
         }
     }
 
@@ -688,21 +680,17 @@ impl EpochLinks {
             installed.front() == self.front(), installed.pending(binding.cut) == self.pending(binding.cut),
             installed.installed().is_some(), installed.suffix_custody().is_some(),
             installed.installed().unwrap().timestamp == at,
-            match self {
-                Self::Whole(chain) => installed.installed().unwrap().slot ==
-                    chain.order[(chain.order.len() - binding.cut) as int],
-                _ => false,
-            },
+            self.whole.is_some(),
+            installed.installed().unwrap().slot ==
+                self.whole.unwrap().order[(self.whole.unwrap().order.len() - binding.cut) as int],
     {
-        let tracked whole = match self { Self::Whole(chain) => Some(chain), _ => None };
-        let tracked chain = whole.tracked_unwrap();
+        let tracked chain = self.whole.tracked_unwrap();
         let tracked (prefix, suffix) = EpochPrefix::split_last(
             chain, binding.cut as nat, binding.directory, binding.origin,
         );
         assert(suffix.order[0] == chain.order[(chain.order.len() - binding.cut) as int]);
-        Self::Split(prefix, Some(suffix), SuffixWitness {
-            identity: binding.identity, slot: prefix.terminal(), timestamp: at,
-        })
+        let witness = SuffixWitness { identity: binding.identity, slot: prefix.terminal(), timestamp: at };
+        Self { whole: None, prefix: Some(prefix), suffix: Some(suffix), witness: Some(witness) }
     }
 
     pub(in crate::pool::banked_lifo) proof fn authenticate_suffix(
@@ -716,31 +704,25 @@ impl EpochLinks {
             walk.valid(links, self.front(), binding.cut, initial),
         ensures
             walk.slot() < links.len(),
-            match self {
-                Self::Whole(chain) => walk.slot() == chain.order[(chain.order.len() - binding.cut) as int],
-                _ => false,
-            },
+            self.whole.is_some(), walk.slot() ==
+                self.whole.unwrap().order[(self.whole.unwrap().order.len() - binding.cut) as int],
     {
-        match self {
-            Self::Whole(chain) => {
-                chain.preserve_view(binding.directory, binding.origin, initial);
-                chain.bound_to_directory(binding.directory, initial, binding.limit);
-                walk.length.authenticates(chain, links, binding.directory, initial, walk.count);
-                let expected = (chain.order.len() - binding.cut) as nat;
-                let tracked prefix = walk.prefix.tracked_borrow();
-                let depth = (prefix.slots.len() - 1) as nat;
-                prefix.follows_chain(chain, links, binding.directory, initial, depth);
-                assert(depth <= expected < chain.order.len());
-                assert(prefix.slots.last() == chain.order[depth as int]);
-                assert(chain.order[depth as int] < links.len());
-                assert(depth == expected);
-            },
-            Self::Split(_, _, _) => assert(false),
-        }
+        let tracked chain = self.whole.tracked_borrow();
+        chain.preserve_view(binding.directory, binding.origin, initial);
+        chain.bound_to_directory(binding.directory, initial, binding.limit);
+        walk.length.authenticates(chain, links, binding.directory, initial, walk.count);
+        let expected = (chain.order.len() - binding.cut) as nat;
+        let tracked prefix = walk.prefix.tracked_borrow();
+        let depth = (prefix.slots.len() - 1) as nat;
+        prefix.follows_chain(chain, links, binding.directory, initial, depth);
+        assert(depth <= expected < chain.order.len());
+        assert(prefix.slots.last() == chain.order[depth as int]);
+        assert(chain.order[depth as int] < links.len());
+        assert(depth == expected);
     }
 
     pub(in crate::pool::banked_lifo) proof fn pop(
-        tracked self, binding: EpochBinding, tracked read: SeenLink, initial: ThreadView, view: ThreadView,
+        tracked mut self, binding: EpochBinding, tracked read: &SeenLink, initial: ThreadView, view: ThreadView,
     ) -> (tracked result: (Self, LinkOwner))
         requires
             self.valid(binding),
@@ -762,29 +744,31 @@ impl EpochLinks {
     {
         let directory = binding.directory;
         let origin = binding.origin;
-        let tracked (remaining, owner) = match self {
-            Self::Whole(chain) => {
-                let tracked (next, owner) = chain.pop(directory, origin);
-                (Self::Whole(next), owner)
-            },
-            Self::Split(prefix, suffix, witness) => {
-                let tracked (next, owner) = prefix.pop(directory, origin);
-                (Self::Split(next, suffix, witness), owner)
-            },
-        };
+        let tracked owner;
+        if self.whole.is_some() {
+            let tracked chain = self.whole.tracked_take();
+            let tracked (next, taken) = chain.pop(directory, origin);
+            self.whole = Some(next);
+            owner = taken;
+        } else {
+            let tracked prefix = self.prefix.tracked_take();
+            let tracked (next, taken) = prefix.pop(directory, origin);
+            self.prefix = Some(next);
+            owner = taken;
+        }
         owner.point.get_timestamp_monotonic(initial, origin);
         read.point.get_timestamp_loc(owner.point, initial);
-        matches_publication(&owner, &read, initial);
+        matches_publication(&owner, read, initial);
         owner.point.get_timestamp_monotonic(view, origin);
-        (remaining, owner)
+        (self, owner)
     }
 
     pub(in crate::pool::banked_lifo) proof fn take_suffix(
-        tracked self, binding: EpochBinding,
+        tracked mut self, binding: EpochBinding,
     ) -> (tracked result: (Self, OwnedChain))
         requires
             self.valid(binding),
-            match self { Self::Split(_, Some(_), _) => true, _ => false },
+            self.suffix.is_some(),
         ensures
             result.0.valid(binding),
             result.0.pending(binding.cut) == self.pending(binding.cut),
@@ -793,15 +777,8 @@ impl EpochLinks {
             result.1.valid(binding.directory, binding.origin),
             result.1.order.len() == binding.cut, top(result.1.order) == self.installed().unwrap().slot,
     {
-        match self {
-            Self::Split(prefix, suffix, witness) => {
-                (Self::Split(prefix, None, witness), suffix.tracked_unwrap())
-            },
-            other => {
-                assert(false);
-                (other, OwnedChain::empty(binding.directory, binding.origin))
-            },
-        }
+        let tracked suffix = self.suffix.tracked_take();
+        (self, suffix)
     }
 }
 
@@ -964,7 +941,7 @@ impl EpochSegments {
     ) -> (tracked result: Self)
         requires
             binding.bounded(), chain.valid(binding.directory, binding.origin), binding.cut <= chain.order.len(),
-            Self::accounts_for(binding, EpochLinks::Whole(chain), pending), reset.pending == Some(binding.pending),
+            Self::accounts_for(binding, EpochLinks::unsplit(chain), pending), reset.pending == Some(binding.pending),
             pending.binding().is_none(), pending.sealed().is_none(), pending.installed().is_none(),
             reset.domain == Some((binding.directory, binding.limit)),
             forall|at: nat| reset.cursor.last <= at <= epoch_last(prior) ==>
@@ -981,7 +958,7 @@ impl EpochSegments {
             store_insert_history(prior, after, next, event.load_timestamp + 1, event.store_message_view),
         ensures
             result.valid(after, suffix, reset),
-            result.binding == binding, result.links == EpochLinks::Whole(chain),
+            result.binding == binding, result.links == EpochLinks::unsplit(chain),
             result.published == event.load_timestamp + 1, result.seal.is_none(),
     {
         reveal(EpochSegments::valid);
@@ -996,7 +973,8 @@ impl EpochSegments {
         assert(after.hist().thread_view(at) == event.store_message_view);
         let tracked bound = pending.bind(binding.data());
         let tracked notices = EpochNotices { binding: bound, seal: None, suffix: None };
-        Self { binding, links: EpochLinks::Whole(chain), pending, notices, published: at, seal: None }
+        let tracked links = EpochLinks { whole: Some(chain), prefix: None, suffix: None, witness: None };
+        Self { binding, links, pending, notices, published: at, seal: None }
     }
 
     pub(in crate::pool::banked_lifo) proof fn complete_pop(
@@ -1086,7 +1064,7 @@ impl EpochSegments {
         let owner = links.owner();
         owner.point.get_timestamp_monotonic(read_view, prior.binding.origin);
         successor.point.get_timestamp_loc(owner.point, read_view);
-        let tracked (rest, owned) = links.pop(prior.binding, successor, read_view, view);
+        let tracked (rest, owned) = links.pop(prior.binding, &successor, read_view, view);
         pending.remove_pop(pop);
         rest.front_bound(prior.binding);
         (rest, pending, notices, owned)
@@ -1165,10 +1143,8 @@ impl EpochSegments {
             self.valid(cursor, before, reset),
             self.seal.is_some(), self.links.installed().is_none(),
             next < self.binding.limit,
-            match self.links {
-                EpochLinks::Whole(chain) => next == chain.order[(chain.order.len() - self.binding.cut) as int],
-                _ => false,
-            },
+            self.links.whole.is_some(),
+            next == self.links.whole.unwrap().order[(self.links.whole.unwrap().order.len() - self.binding.cut) as int],
             (EpochRegion { first: reset.suffix.last, last: epoch_last(before) }).covers(before.hist()),
             epoch_last(before) == event.load_timestamp,
             epoch_last(after) == event.load_timestamp + 1,
@@ -1318,7 +1294,7 @@ impl EpochSegments {
             top(result.2.order) == links.installed().unwrap().slot,
     {
         pending.observe_drain(&ticket);
-        assert(match links { EpochLinks::Split(_, Some(_), _) => true, _ => false });
+        assert(links.suffix_custody().is_some());
         assert(ticket.cut() == binding.cut);
         pending.take_suffix(ticket);
         let tracked (remaining, chain) = links.take_suffix(binding);
@@ -1328,10 +1304,8 @@ impl EpochSegments {
 
     pub(in crate::pool::banked_lifo) open spec fn drained(self) -> bool {
         &&& self.links.pending(self.binding.cut) == 0
-        &&& match self.links {
-            EpochLinks::Whole(_) => self.binding.cut == 0,
-            EpochLinks::Split(_, suffix, _) => suffix.is_none(),
-        }
+        &&& self.links.suffix_custody().is_none()
+        &&& self.links.installed().is_none() ==> self.binding.cut == 0
     }
 }
 
