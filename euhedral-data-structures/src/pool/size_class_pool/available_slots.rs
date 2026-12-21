@@ -3,7 +3,7 @@
 
 use bits::low_bits;
 #[cfg(verus_keep_ghost)]
-pub(super) use credits::CreditRequest;
+pub(super) use credits::CreditIssuer;
 use credits::Credits;
 #[cfg(verus_keep_ghost)]
 use credits::physical_word::CurrentWord;
@@ -51,6 +51,23 @@ pub tracked enum PushAdmission {
 }
 
 impl AvailableSlots {
+    pub proof fn issue(
+        tracked &self,
+        tracked issuer: &mut CreditIssuer,
+        request: Option<nat>,
+        bitmap_ns: int,
+    ) -> (tracked call: CreditCall)
+        requires self.wf(bitmap_ns), old(issuer).instance_id() == self.identity(),
+        ensures
+            final(issuer).instance_id() == self.identity(),
+            final(issuer).value() == old(issuer).value() + 1,
+            call.instance_id() == self.identity(),
+            call.key() == old(issuer).value(),
+            call.value() == request,
+    {
+        self.credits.issue(issuer, request)
+    }
+
     pub closed spec fn credit_ns(&self) -> int {
         self.credits.namespace()
     }
@@ -89,8 +106,8 @@ impl AvailableSlots {
             Tracked(call): Tracked<CreditCall> -> witness: Tracked<PushAdmission>
         requires
             self.wf(bitmap_ns),
-            call.pool() == self.identity(),
-            call.request() == CreditRequest::Reserve,
+            call.instance_id() == self.identity(),
+            call.value() == None,
         ensures
             final(vs)@.contains(old(vs)@),
             result is Err ==> result->Err_0 == value,
@@ -105,7 +122,7 @@ impl AvailableSlots {
                     &&& class < CLASSES
                     &&& result is Err
                     &&& receipt.instance_id() == self.identity()
-                    &&& receipt.element().0 == call.id()
+                    &&& receipt.element().0 == call.key()
                     &&& receipt.element().2.full()
                 },
                 PushAdmission::Granted(slot, receipt) => {
@@ -115,8 +132,9 @@ impl AvailableSlots {
                     &&& slot.element() == result->Ok_0
                     &&& slot.instance_id() == self.identity()
                     &&& final(vs)@.contains(slot.released_view())
+                    &&& slot.valid_publication()
                     &&& receipt.instance_id() == self.identity()
-                    &&& receipt.element().0 == call.id()
+                    &&& receipt.element().0 == call.key()
                     &&& receipt.element().2.granted()
                 },
             }
@@ -150,9 +168,11 @@ impl AvailableSlots {
 
     #[verus_spec(result =>
         with Ghost(credit_ns): Ghost<int>, Ghost(bitmap_ns): Ghost<int>
+            -> issuer: Tracked<CreditIssuer>
         requires capacity != 0,
         ensures result.wf(bitmap_ns), result.slots() == capacity as nat,
-            result.credit_ns() == credit_ns,
+            result.credit_ns() == credit_ns, issuer@.instance_id() == result.identity(),
+            issuer@.value() == 0,
     )]
     pub(super) fn new(capacity: u32) -> Self {
         let word_count = (capacity - 1) / 64 + 1;
@@ -170,7 +190,7 @@ impl AvailableSlots {
         let (credits, _state) =
             verus_exec_expr! { Credits::new(capacity, Ghost(credit_ns), Ghost(layout)) };
         proof_decl! {
-            let tracked (instance, mut tokens) = _state.get();
+            let tracked (instance, mut tokens, issuer) = _state.get();
         }
         let mut words = Vec::with_capacity(word_count as usize);
         let mut index = 0u32;
@@ -216,6 +236,7 @@ impl AvailableSlots {
             index += 1;
         }
         }
+        proof_with! { |= Tracked(issuer) }
         Self { credits, words }
     }
 
@@ -229,16 +250,17 @@ impl AvailableSlots {
             slot.instance_id() == self.identity(),
             slot.element() == idx as nat,
             vs@.contains(slot.released_view()),
-            call.pool() == self.identity(),
-            call.request() == CreditRequest::Return(idx as nat),
+            call.instance_id() == self.identity(),
+            call.value() == Some(idx as nat),
         ensures
             final(vs)@.contains(old(vs)@),
             returned@.receipt.instance_id() == self.identity(),
-            returned@.receipt.element().0 == call.id(),
+            returned@.receipt.element().0 == call.key(),
             returned@.receipt.element().2.returned_slot == Some(idx as nat),
             returned@.publication.instance == self.identity(),
             returned@.publication.index == idx,
             returned@.publication.view.contains(old(vs)@),
+            returned@.publication.valid(),
         no_unwind
     )]
     #[cfg_attr(
@@ -274,29 +296,36 @@ verus! {
 
 type ClaimToken = Result<SlotLease, SlotState::reserved>;
 
-spec fn inspected(miss: (CurrentWord, nat), index: int) -> bool {
+spec fn inspected(miss: (CurrentWord, Seen<u64>), index: int, read_id: vstd::tokens::InstanceId) -> bool {
     &&& miss.0.index == index
     &&& miss.0.point.hist().is_max_timestamp(miss.0.time)
     &&& miss.0.point.hist().value(miss.0.time) == miss.0.bits
-    &&& miss.1 >= miss.0.time
-    &&& miss.0.bits != 0 ==> miss.1 > miss.0.time
+    &&& miss.1.belongs(miss.0.point.loc(), read_id)
+    &&& miss.1.value() == 0
+    &&& miss.1.time() >= miss.0.time
+    &&& miss.0.bits != 0 ==> miss.1.time() > miss.0.time
 }
 
-spec fn sweep_matches(state: AvailabilityState, misses: Seq<(CurrentWord, nat)>) -> bool {
+spec fn sweep_matches(state: AvailabilityState, misses: Seq<(CurrentWord, Seen<u64>)>) -> bool {
     &&& misses.len() == (state.capacity + 63) / 64
     &&& forall|i: int| 0 <= i < misses.len()
         ==> (#[trigger] misses[i]).0.bits == state.words[i as nat]
 }
 
-proof fn stable_sweep_has_a_free_word(state: AvailabilityState, misses: Seq<(CurrentWord, nat)>)
+proof fn stable_sweep_has_a_free_word(
+    state: AvailabilityState,
+    misses: Seq<(CurrentWord, Seen<u64>)>,
+    words: Seq<PhysicalWord>,
+)
     requires
         sweep_matches(state, misses),
         state.partition(),
         state.valid_slots(),
         state.bits_are_ownership(),
         state.reserved != 0,
-        forall|i: int| 0 <= i < misses.len() ==> inspected(#[trigger] misses[i], i),
-    ensures exists|i: int| 0 <= i < misses.len() && (#[trigger] misses[i]).1 > misses[i].0.time,
+        words.len() == misses.len(),
+        forall|i: int| 0 <= i < misses.len() ==> inspected(#[trigger] misses[i], i, words[i].read_id()),
+    ensures exists|i: int| 0 <= i < misses.len() && (#[trigger] misses[i]).1.time() > misses[i].0.time,
 {
     reserved_has_free_bit(state);
     let slot = choose|idx: nat| idx < state.capacity
@@ -309,7 +338,7 @@ proof fn stable_sweep_has_a_free_word(state: AvailabilityState, misses: Seq<(Cur
     assert((bits >> bit) & 1 == 1);
     assert(bits != 0) by (bit_vector)
         requires (bits >> bit) & 1 == 1;
-    assert(inspected(misses[word], word));
+    assert(inspected(misses[word], word, words[word].read_id()));
 }
 
 impl AvailableSlots {
@@ -322,17 +351,18 @@ impl AvailableSlots {
     ) -> (out: (Option<u32>, Tracked<(Option<SlotLease>, CreditReceipt)>))
         requires
             self.wf(ns),
-            call.pool() == self.identity(),
-            call.request() == CreditRequest::Reserve,
+            call.instance_id() == self.identity(),
+            call.value() == None,
         ensures
             final(vs)@.contains(old(vs)@),
             out.0 is Some <==> out.1@.0 is Some,
             out.0 is Some ==> out.1@.0->0.instance_id() == self.identity()
                 && out.1@.0->0.element() == out.0->0
                 && final(vs)@.contains(out.1@.0->0.released_view())
+                && out.1@.0->0.valid_publication()
                 && out.0->0 < self.slots(),
             out.1@.1.instance_id() == self.identity(),
-            out.1@.1.element().0 == call.id(),
+            out.1@.1.element().0 == call.key(),
             out.0 is None <==> out.1@.1.element().2.full(),
             out.0 is Some ==> out.1@.1.element().2.granted(),
     {
@@ -370,6 +400,7 @@ impl AvailableSlots {
                 && out.1@->Ok_0.instance_id() == self.identity()
                 && out.1@->Ok_0.element() == out.0->0
                 && final(vs)@.contains(out.1@->Ok_0.released_view())
+                && out.1@->Ok_0.valid_publication()
                 && out.0->0 < self.slots(),
             out.0 is None ==> out.1@ == Err(reserved),
     {
@@ -391,7 +422,7 @@ impl AvailableSlots {
         Tracked(reserved): Tracked<SlotState::reserved>,
         Tracked(initial): Tracked<Seen<u64>>,
         Ghost(ns): Ghost<int>,
-    ) -> (out: (Option<u32>, Tracked<ClaimToken>, Ghost<nat>))
+    ) -> (out: (Option<u32>, Tracked<ClaimToken>, Tracked<Option<Seen<u64>>>))
         requires
             self.wf(ns),
             index < self.words@.len(),
@@ -404,9 +435,13 @@ impl AvailableSlots {
                 && out.1@->Ok_0.instance_id() == self.identity()
                 && out.1@->Ok_0.element() == out.0->0
                 && final(vs)@.contains(out.1@->Ok_0.released_view())
+                && out.1@->Ok_0.valid_publication()
                 && out.0->0 < self.slots(),
             out.0 is None ==> out.1@ == Err(reserved)
-                && out.2@ >= initial.time() && (bits != 0 ==> out.2@ > initial.time()),
+                && out.2@ is Some
+                && self.words@[index as int].knows(out.2@->0, 0, final(vs)@)
+                && out.2@->0.time() >= initial.time()
+                && (bits != 0 ==> out.2@->0.time() > initial.time()),
     {
         let word = &self.words[index];
         let ghost initial_view = vs@;
@@ -428,7 +463,7 @@ impl AvailableSlots {
                 bits != 0 && current == 0 ==> seen.time() > initial.time(),
         {
             if current == 0 {
-                return (None, Tracked(Err(held)), Ghost(seen.time()));
+                return (None, Tracked(Err(held)), Tracked(Some(seen)));
             }
             let ghost prior_view = vs@;
             let (claim, Tracked(token), Tracked(failure)) =
@@ -441,7 +476,7 @@ impl AvailableSlots {
                     assert(index * 64 + bit <= u32::MAX);
                     assert(index <= u32::MAX);
                     let idx = index as u32 * 64 + bit;
-                    return (Some(idx), Tracked(token), Ghost(seen.time()));
+                    return (Some(idx), Tracked(token), Tracked(None));
                 }
                 Err(actual) => {
                     current = actual;
@@ -472,6 +507,7 @@ impl AvailableSlots {
             out.1@.instance_id() == self.identity(),
             out.1@.element() == out.0,
             final(vs)@.contains(out.1@.released_view()),
+            out.1@.valid_publication(),
             out.0 < self.slots(),
     {
         let words_for_credits = ((available - 1) / 64 + 1) as usize;
@@ -509,6 +545,7 @@ impl AvailableSlots {
                 && out.1@->Ok_0.instance_id() == self.identity()
                 && out.1@->Ok_0.element() == out.0->0
                 && final(vs)@.contains(out.1@->Ok_0.released_view())
+                && out.1@->Ok_0.valid_publication()
                 && out.0->0 < self.slots(),
             out.0 is None ==> out.1@ == Err(reserved),
     {
@@ -556,6 +593,7 @@ impl AvailableSlots {
             out.1@.instance_id() == self.identity(),
             out.1@.element() == out.0,
             final(vs)@.contains(out.1@.released_view()),
+            out.1@.valid_publication(),
             out.0 < self.slots(),
     {
         let ghost initial_view = vs@;
@@ -571,14 +609,14 @@ impl AvailableSlots {
                 vs@.contains(initial_view),
         {
             let mut index = 0usize;
-            let ghost mut misses: Seq<(CurrentWord, nat)> = Seq::empty();
+            let ghost mut misses: Seq<(CurrentWord, Seen<u64>)> = Seq::empty();
             while index < self.words.len()
                 invariant
                     self.wf(ns),
                     index <= self.words@.len(),
                     misses.len() == index,
                     forall|i: int| 0 <= i < misses.len() ==>
-                        inspected(#[trigger] misses[i], i),
+                        inspected(#[trigger] misses[i], i, self.words@[i].read_id()),
                     held == reserved,
                     held.count() == 1,
                     held.instance_id() == self.identity(),
@@ -591,7 +629,7 @@ impl AvailableSlots {
                 let (bits, Tracked(seen), Ghost(sample)) = word.sample_with_tokens(Tracked(vs));
                 proof { ThreadView::contains_trans(vs@, prior_view, initial_view); }
                 let ghost prior_view = vs@;
-                let (claim, Tracked(token), Ghost(zero_at)) = self.claim_from_word(
+                let (claim, Tracked(token), Tracked(zero)) = self.claim_from_word(
                     index, bits, Tracked(vs), Tracked(held), Tracked(seen), Ghost(ns),
                 );
                 proof { ThreadView::contains_trans(vs@, prior_view, initial_view); }
@@ -601,8 +639,10 @@ impl AvailableSlots {
                 }
                 proof {
                     held = token.tracked_unwrap_err();
-                    misses = misses.push((sample, zero_at));
-                    assert(inspected(misses[index as int], index as int));
+                    let tracked observed = zero.tracked_unwrap();
+                    observed.binds_word(word.location(), word.read_id(), vs@);
+                    misses = misses.push((sample, observed));
+                    assert(inspected(misses[index as int], index as int, word.read_id()));
                 }
                 index += 1;
             }
@@ -613,8 +653,8 @@ impl AvailableSlots {
                         && state.partition() && state.valid_slots() && state.bits_are_ownership()
                         && state.reserved != 0
                     implies exists|i: int| 0 <= i < misses.len()
-                        && (#[trigger] misses[i]).1 > misses[i].0.time by {
-                    stable_sweep_has_a_free_word(state, misses);
+                        && (#[trigger] misses[i]).1.time() > misses[i].0.time by {
+                    stable_sweep_has_a_free_word(state, misses, self.words@);
                 }
             }
         }

@@ -10,7 +10,6 @@ use euhedral_weak_memory::objective_tokens;
 use verus_state_machines_macros::tokenized_state_machine;
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
-use vstd::resource::Loc;
 use vstd::set_lib::range_set_properties;
 
 verus! {
@@ -161,7 +160,16 @@ tokenized_state_machine! {
             pub pending_credit: Multiset<nat>,
 
             #[sharding(persistent_set)]
-            pub events: Set<(Loc, nat, CreditEvent)>,
+            pub events: Set<(nat, nat, CreditEvent)>,
+
+            #[sharding(variable)]
+            pub last_credit: nat,
+
+            #[sharding(variable)]
+            pub issued: nat,
+
+            #[sharding(map)]
+            pub calls: Map<nat, Option<nat>>,
         }
 
         #[invariant]
@@ -195,8 +203,13 @@ tokenized_state_machine! {
                     ==> !(#[trigger] is_free(self.words[word], bit))
         }
 
+        #[invariant]
+        pub fn issued_calls(&self) -> bool {
+            forall|id: nat| #[trigger] self.calls.dom().contains(id) ==> id < self.issued
+        }
+
         init! {
-            new(capacity: nat, words: Map<nat, u64>) {
+            new(capacity: nat, words: Map<nat, u64>, first: nat) {
                 require initial_words(words, capacity);
                 init capacity = capacity;
                 init available = capacity;
@@ -205,11 +218,24 @@ tokenized_state_machine! {
                 init words = words;
                 init pending_credit = Multiset::empty();
                 init events = Set::empty();
+                init last_credit = first;
+                init issued = 0;
+                init calls = Map::empty();
             }
         }
 
         transition! {
-            reserve(call: Loc, timestamp: nat) {
+            issue(request: Option<nat>) {
+                add calls += [pre.issued => request];
+                update issued = pre.issued + 1;
+            }
+        }
+
+        transition! {
+            reserve(call: nat, timestamp: nat) {
+                require timestamp == pre.last_credit + 1;
+                update last_credit = timestamp;
+                remove calls -= [call => None];
                 require pre.available > 0;
                 update available = (pre.available - 1) as nat;
                 add reserved += (1);
@@ -218,7 +244,10 @@ tokenized_state_machine! {
         }
 
         transition! {
-            refuse(call: Loc, timestamp: nat) {
+            refuse(call: nat, timestamp: nat) {
+                require timestamp == pre.last_credit + 1;
+                update last_credit = timestamp;
+                remove calls -= [call => None];
                 require pre.available == 0;
                 add events (union)= set { (call, timestamp, CreditEvent::admission(0)) };
             }
@@ -245,7 +274,10 @@ tokenized_state_machine! {
         }
 
         transition! {
-            credit_return(idx: nat, call: Loc, timestamp: nat) {
+            credit_return(idx: nat, call: nat, timestamp: nat) {
+                require timestamp == pre.last_credit + 1;
+                update last_credit = timestamp;
+                remove calls -= [call => Some(idx)];
                 remove pending_credit -= (Multiset::singleton(idx));
                 update available = pre.available + 1;
                 add events (union)= set { (call, timestamp, CreditEvent { before: pre.available, returned_slot: Some(idx) }) };
@@ -258,6 +290,14 @@ tokenized_state_machine! {
                 require bit < 64;
                 require is_free(word_value, bit);
                 assert(word * 64 + bit < pre.capacity);
+            }
+        }
+
+        property! {
+            owned_bit_is_clear(idx: nat, word_value: u64) {
+                have owned >= set {idx};
+                have words >= [word_of(idx) => word_value];
+                assert(!is_free(word_value, bit_of(idx)));
             }
         }
 
@@ -275,16 +315,19 @@ tokenized_state_machine! {
         }
 
         #[inductive(new)]
-        fn new_inductive(post: Self, capacity: nat, words: Map<nat, u64>) {
+        fn new_inductive(post: Self, capacity: nat, words: Map<nat, u64>, first: nat) {
             assert(Set::<nat>::empty().len() == 0);
             assert(Multiset::<nat>::empty().len() == 0);
         }
 
+        #[inductive(issue)]
+        fn issue_inductive(pre: Self, post: Self, request: Option<nat>) {}
+
         #[inductive(reserve)]
-        fn reserve_inductive(pre: Self, post: Self, call: Loc, timestamp: nat) {}
+        fn reserve_inductive(pre: Self, post: Self, call: nat, timestamp: nat) {}
 
         #[inductive(refuse)]
-        fn refuse_inductive(pre: Self, post: Self, call: Loc, timestamp: nat) {}
+        fn refuse_inductive(pre: Self, post: Self, call: nat, timestamp: nat) {}
 
         #[inductive(claim)]
         fn claim_inductive(pre: Self, post: Self, idx: nat, old: u64) {
@@ -340,7 +383,7 @@ tokenized_state_machine! {
         }
 
         #[inductive(credit_return)]
-        fn credit_return_inductive(pre: Self, post: Self, idx: nat, call: Loc, timestamp: nat) {
+        fn credit_return_inductive(pre: Self, post: Self, idx: nat, call: nat, timestamp: nat) {
             assert(post.pending_credit.len() + 1 == pre.pending_credit.len());
         }
     }
@@ -352,7 +395,8 @@ objective_tokens!(Availability {
     owned,
     words,
     pending_credit,
-    events
+    events,
+    last_credit
 });
 
 verus! {

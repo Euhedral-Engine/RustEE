@@ -9,8 +9,10 @@ newly returned bit while the corresponding credit is still pending.
 The [accounting model](../../src/pool/size_class_pool/available_slots/credits/verus/model.rs)
 partitions capacity among available credits, unclaimed reservations, pending
 credits, and held slots. The [count proof](../../src/pool/size_class_pool/available_slots/credits.rs)
-connects acquisition and return receipts to a fresh call right and one
-read-modify-write. A zero-to-zero CAS confirms exhaustion in the count's
+connects acquisition and return receipts to a machine-issued call right and
+one read-modify-write. The caller holds the issuer separately from the pool.
+Each count transition consumes one right and advances the machine's timestamp
+to the same new message as the atomic. A zero-to-zero CAS confirms exhaustion in the count's
 modification order. Returning a credit consumes the pending return for the
 same slot. [Class admission](../../src/pool/size_class_pool/available_slots.rs)
 checks the class before taking a credit and passes the rejected value back
@@ -18,10 +20,14 @@ unchanged. A valid class without capacity returns the full receipt. Successful
 admission carries both the reservation receipt and ownership of the claimed slot.
 
 In the [bitmap word proof](../../src/pool/size_class_pool/available_slots/credits/physical_word.rs),
-return publishes the previous owner's view. The bitmap remembers the latest
-publication for each slot. The next claimant acquires at least that view through
-the word's RMW chain and receives an exclusive, proof-only slot lease. This
-handoff depends on the word and works even before the count reflects the return.
+return publishes the previous owner's view. Each remembered timestamp is the
+last transition that set that slot's bit from zero to one, or the initial
+timestamp before its first return. The next claimant acquires at least that
+view through the word's RMW chain and receives an exclusive, proof-only slot
+lease. The lease exposes its acquisition history and the return exposes its
+publication history. The comparison lemma uses the matching messages of a
+previous return to establish that the lease reaches that return or a later one.
+This handoff works even before the count reflects the return.
 The [bit operations](../../src/pool/size_class_pool/available_slots/bits.rs)
 exclude the unused tail bits from the initial bitmap.
 
@@ -29,7 +35,9 @@ A read-only sweep can miss a word. A fallback sweep samples each word at its
 actual latest RMW point. Verus checks the visited range and the contradiction
 between a stable missed sweep and the reservation's free-bit obligation.
 Per-location observation receipts tie failed strong CAS results to strictly
-later observations, even when a failed CAS may read a historical entry.
+later observations, even when a failed CAS may read a historical entry. A
+miss requires a zero observation on the same word. When the initial sample
+was nonzero, the zero receipt follows the sample in modification order.
 The three retry loops use the [audited partial-correctness exceptions](../../../docs/verus/trust-checks.md).
 The progress argument uses those observations and the scheduling condition
 that an executing operation takes steps. In a stable interval a word retry

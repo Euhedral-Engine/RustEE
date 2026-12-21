@@ -30,12 +30,20 @@ impl<T> Seen<T> {
         self.witness.element().1
     }
 
+    pub closed spec fn belongs(self, loc: CellId, history: InstanceId) -> bool {
+        self.witness.instance_id() == history && self.point.loc() == loc
+    }
+
     pub closed spec fn applies(self, loc: CellId, history: InstanceId, view: ThreadView) -> bool {
-        &&& self.witness.instance_id() == history
-        &&& self.point.loc() == loc
+        &&& self.belongs(loc, history)
         &&& observation(self.point, view, self.time())
     }
 
+
+    pub proof fn binds_word(tracked &self, loc: CellId, history: InstanceId, view: ThreadView)
+        requires self.applies(loc, history, view),
+        ensures self.belongs(loc, history),
+    {}
 
 }
 

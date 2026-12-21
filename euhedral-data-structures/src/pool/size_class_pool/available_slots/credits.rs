@@ -11,11 +11,6 @@ use vstd::invariant::InvariantPredicate;
 use vstd::multiset::Multiset;
 use vstd::open_atomic_invariant;
 use vstd::prelude::*;
-#[cfg(verus_keep_ghost)]
-use vstd::resource::Loc;
-use vstd::resource::ghost_var::GhostVar;
-#[cfg(verus_keep_ghost)]
-use vstd::resource::ghost_var::GhostVarAuth;
 use vstd::tokens::InstanceId;
 
 #[cfg(verus_keep_ghost)]
@@ -55,41 +50,12 @@ verus! {
 
 broadcast use group_view_history;
 
-type Contents = (AtomicPointsTo<u32>, (Availability::available, ReadLog));
+type Contents = (AtomicPointsTo<u32>, ((Availability::available, Availability::last_credit), ReadLog));
 type Key = (CellId, InstanceId, nat, InstanceId);
 type CountInvariant = ObjectiveInvariant<Key, Contents, CountPred>;
 
-#[allow(dead_code, reason = "call rights use this only in proofs")]
-pub ghost enum CreditRequest {
-    Reserve,
-    Return(nat),
-}
-
-pub tracked struct CreditCall {
-    #[allow(dead_code, reason = "the right is used only in proofs")]
-    tracked right: GhostVar<(InstanceId, CreditRequest)>,
-}
-
-impl CreditCall {
-    pub proof fn new(pool: InstanceId, request: CreditRequest) -> (tracked out: Self)
-        ensures out.pool() == pool, out.request() == request,
-    {
-        let tracked (_, right) = GhostVarAuth::new((pool, request));
-        Self { right }
-    }
-
-    pub closed spec fn id(self) -> Loc {
-        self.right.id()
-    }
-
-    pub closed spec fn pool(self) -> InstanceId {
-        self.right@.0
-    }
-
-    pub closed spec fn request(self) -> CreditRequest {
-        self.right@.1
-    }
-}
+pub type CreditCall = Availability::calls;
+pub type CreditIssuer = Availability::issued;
 
 pub type CreditReceipt = Availability::events;
 
@@ -108,11 +74,13 @@ struct CountPred;
 impl InvariantPredicate<Key, Contents> for CountPred {
     closed spec fn inv(key: Key, content: Contents) -> bool {
         &&& content.0.loc() == key.0
-        &&& content.1.0.instance_id() == key.1
+        &&& content.1.0.0.instance_id() == key.1
+        &&& content.1.0.1.instance_id() == key.1
+        &&& content.1.0.1.value() == last_of(content.0, key.2)
         &&& content.1.1.0.id() == key.3
         &&& read_log(content.0.hist(), content.1.1, |v: u32| v as u64)
         &&& contiguous(content.0.hist(), key.2, last_of(content.0, key.2))
-        &&& content.0.hist().value(last_of(content.0, key.2)) as nat == content.1.0.value()
+        &&& content.0.hist().value(last_of(content.0, key.2)) as nat == content.1.0.0.value()
     }
 }
 
@@ -140,6 +108,22 @@ impl Credits {
         self.invariant@.constant().3
     }
 
+    pub proof fn issue(
+        tracked &self,
+        tracked issuer: &mut CreditIssuer,
+        request: Option<nat>,
+    ) -> (tracked call: CreditCall)
+        requires self.wf(), old(issuer).instance_id() == self.identity(),
+        ensures
+            final(issuer).instance_id() == self.identity(),
+            final(issuer).value() == old(issuer).value() + 1,
+            call.instance_id() == self.identity(),
+            call.key() == old(issuer).value(),
+            call.value() == request,
+    {
+        self.instance.borrow().issue(request, issuer)
+    }
+
     pub closed spec fn slots(&self) -> nat {
         self.instance@.capacity()
     }
@@ -158,12 +142,12 @@ impl Credits {
             self.wf(),
             pending.multiset() == Multiset::singleton(idx),
             pending.instance_id() == self.identity(),
-            call.pool() == self.identity(),
-            call.request() == CreditRequest::Return(idx),
+            call.instance_id() == self.identity(),
+            call.value() == Some(idx),
         ensures
             final(vs)@.contains(old(vs)@),
             receipt@.instance_id() == self.identity(),
-            receipt@.element().0 == call.id(),
+            receipt@.element().0 == call.key(),
             receipt@.element().2.returned_slot == Some(idx),
         opens_invariants [self.namespace()]
         no_unwind
@@ -176,7 +160,7 @@ impl Credits {
     pub(super) fn return_credit(&self) {
         proof_decl! { let tracked receipt; }
         open_atomic_invariant!(self.invariant.borrow().inner() => content => {
-            let tracked (mut pt, (mut credits, reads)) = content;
+            let tracked (mut pt, ((mut credits, mut timestamp), reads)) = content;
             let ghost latest = last_of(pt, self.invariant@.constant().2);
             let ghost prior = pt;
             proof { self.instance.borrow().credit_has_room(idx, &credits, &pending); }
@@ -188,13 +172,13 @@ impl Credits {
                 advance(prior, pt, self.invariant@.constant().2, latest, _before, after, step);
                 assert(_before as nat == credits.value());
                 receipt = self.instance.borrow().credit_return(
-                    idx, call.id(), step.load_timestamp + 1, &mut credits, pending,
+                    idx, call.key(), step.load_timestamp + 1, &mut credits, pending, &mut timestamp, call,
                 );
                 assert(after as nat == (_before as nat) + 1);
                 last_is_unique(pt, self.invariant@.constant().2, step.load_timestamp + 1);
                 extend_read_log(prior.hist(), pt.hist(), reads, |v: u32| v as u64,
                     step.load_timestamp + 1, after, step.store_message_view);
-                content = (pt, (credits, reads));
+                content = (pt, ((credits, timestamp), reads));
             }
         });
         proof_with! { |= Tracked(receipt) }
@@ -209,7 +193,7 @@ impl Credits {
         capacity: u32,
         Ghost(ns): Ghost<int>,
         Ghost(initial): Ghost<Map<nat, u64>>,
-    ) -> (result: (Self, Tracked<(Availability::Instance, WordTokens)>))
+    ) -> (result: (Self, Tracked<(Availability::Instance, WordTokens, CreditIssuer)>))
         requires initial_words(initial, capacity as nat),
         ensures
             result.0.wf(),
@@ -219,11 +203,14 @@ impl Credits {
             result.1@.1.map() == initial,
             result.1@.1.instance_id() == result.0.identity(),
             result.0.slots() == capacity as nat,
+            result.1@.2.instance_id() == result.0.identity(),
+            result.1@.2.value() == 0,
     {
         let (count, Tracked(pt), Tracked(view), Ghost(timestamp)) = PAtomicWeakU32::new(capacity);
-        let tracked (Tracked(instance), Tracked(available), _, _, Tracked(words), _, _) =
-            Availability::Instance::new(capacity as nat, initial);
-        let tracked state = (instance.clone(), words);
+        let tracked (Tracked(instance), Tracked(available), _, _, Tracked(words), _, _,
+            Tracked(last_credit), Tracked(issuer), _) =
+            Availability::Instance::new(capacity as nat, initial, timestamp);
+        let tracked state = (instance.clone(), words, issuer);
         let tracked (Tracked(read_history), Tracked(log), _) = ReadHistory::Instance::new();
         let ghost key: Key = (count.loc(), instance.id(), timestamp, read_history.id());
         proof {
@@ -232,7 +219,7 @@ impl Credits {
             assert(pt.hist().get(timestamp) == Some((capacity, view@)));
             last_is_unique(pt, timestamp, timestamp);
         }
-        let tracked invariant = CountInvariant::new(key, (pt, (available, (read_history, log))), ns);
+        let tracked invariant = CountInvariant::new(key, (pt, ((available, last_credit), (read_history, log))), ns);
         (Self {
             count,
             instance: Tracked(instance),
@@ -249,8 +236,8 @@ impl Credits {
     ) -> (result: (u32, Tracked<Option<Availability::reserved>>, Tracked<CreditReceipt>))
         requires
             self.wf(),
-            call.pool() == self.identity(),
-            call.request() == CreditRequest::Reserve,
+            call.instance_id() == self.identity(),
+            call.value() == None,
         ensures
             final(vs)@.contains(old(vs)@),
             (result.0 != 0) == result.1@.is_some(),
@@ -258,18 +245,19 @@ impl Credits {
             result.1@.is_some() ==> result.1@.unwrap().count() == 1
                 && result.1@.unwrap().instance_id() == self.identity(),
             result.2@.instance_id() == self.identity(),
-            result.2@.element().0 == call.id(),
+            result.2@.element().0 == call.key(),
             result.2@.element().2 == CreditEvent::admission(result.0 as nat),
         opens_invariants [self.namespace()]
         no_unwind
     {
+        let tracked mut right = Some(call);
         let tracked mut token: Option<Availability::reserved> = None;
         let tracked mut receipt: Option<CreditReceipt> = None;
         let ghost initial_view = vs@;
         let mut available;
         let tracked mut seen;
         open_atomic_invariant!(self.invariant.borrow().inner() => content => {
-            let tracked (pt, (credits, mut reads)) = content;
+            let tracked (pt, ((credits, timestamp), mut reads)) = content;
             let (value, Ghost(ld)) = self.count.load(
                 Ordering::Relaxed, Tracked(vs), Tracked(&pt),
             );
@@ -277,7 +265,7 @@ impl Credits {
             proof {
                 seen = record_read(pt, &mut reads, |v: u32| v as u64, ld.timestamp, value as u64);
                 assert(seen.applies(self.loc(), self.read_id(), vs@));
-                content = (pt, (credits, reads));
+                content = (pt, ((credits, timestamp), reads));
             }
         });
         // A failed strong CAS observes a count change. Zero uses a no-op CAS to confirm refusal.
@@ -286,6 +274,9 @@ impl Credits {
                 self.wf(),
                 vs@.contains(initial_view),
                 token.is_none(),
+                right == Some(call),
+                call.instance_id() == self.identity(),
+                call.value() == None,
                 receipt.is_none(),
                 seen.applies(self.loc(), self.read_id(), vs@),
                 seen.value() == available as u64,
@@ -297,14 +288,14 @@ impl Credits {
                     && token.unwrap().instance_id() == self.identity(),
                 receipt is Some,
                 receipt->0.instance_id() == self.identity(),
-                receipt->0.element().0 == call.id(),
+                receipt->0.element().0 == call.key(),
                 receipt->0.element().2 == CreditEvent::admission(available as nat),
         {
             let next = if available == 0 { 0 } else { available - 1 };
             let result;
             let ghost before_view = vs@;
             open_atomic_invariant!(self.invariant.borrow().inner() => content => {
-                let tracked (mut pt, (mut credits, mut reads)) = content;
+                let tracked (mut pt, ((mut credits, mut timestamp), mut reads)) = content;
                 let ghost key = self.invariant@.constant();
                 let ghost latest = last_of(pt, key.2);
                 let ghost prior = pt;
@@ -317,14 +308,18 @@ impl Credits {
                     if out.is_ok() {
                         advance(prior, pt, key.2, latest, available, next, step);
                         self.instance.borrow().credit_count_valid(&credits);
+                        let tracked held = right.tracked_unwrap();
+                        right = None;
+                        assert(held == call);
+                        assert(timestamp.value() == step.load_timestamp);
                         if available != 0 {
                             let tracked (Tracked(reservation), Tracked(event)) = self.instance.borrow()
-                                .reserve(call.id(), step.load_timestamp + 1, &mut credits);
+                                .reserve(call.key(), step.load_timestamp + 1, &mut credits, &mut timestamp, held);
                             token = Some(reservation);
                             receipt = Some(event);
                         } else {
                             receipt = Some(self.instance.borrow()
-                                .refuse(call.id(), step.load_timestamp + 1, &credits));
+                                .refuse(call.key(), step.load_timestamp + 1, &credits, &mut timestamp, held));
                         }
                         extend_read_log(prior.hist(), pt.hist(), reads, |v: u32| v as u64,
                             step.load_timestamp + 1, next, step.store_message_view);
@@ -339,7 +334,7 @@ impl Credits {
                         assert(seen.applies(self.loc(), self.read_id(), vs@));
                         assert(seen.time() > previous_time);
                     }
-                    content = (pt, (credits, reads));
+                    content = (pt, ((credits, timestamp), reads));
                 }
             });
             match result {

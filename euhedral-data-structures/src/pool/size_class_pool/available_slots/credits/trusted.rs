@@ -47,4 +47,7 @@ pub(in crate::pool::size_class_pool::available_slots) mod Availability {
     pub type owned = ();
     pub type pending_credit_multiset = ();
     pub type events = ();
+    pub type last_credit = ();
+    pub type calls = ();
+    pub type issued = ();
 }
