@@ -26,15 +26,14 @@ use super::super::trusted::id_model::{
     IdLease, advance_stamps, has_bit, toggle, toggle_bit, valid_stamps,
 };
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::refs_model::ZeroReferenceCount;
-use super::super::trusted::{WordIds, ZeroStorage};
+use super::super::trusted::record_fields::VacantRecord;
+use super::super::trusted::{RecordKey, WordIds, ZeroStorage};
 
 verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};
 
-pub(in crate::pool::banked_lifo) type RefKey = (CellId, InstanceId);
-type Keys = Map<u32, RefKey>;
+type Keys = Map<u32, RecordKey>;
 type Key = (CellId, nat, InstanceId, u64, Keys, InstanceId, InstanceId);
 type State = (AtomicPointsTo<u64>, (WordIds::free, (WordIds::stamps, ZeroStorage::ready)));
 type WordInvariant = ObjectiveInvariant<Key, State, FreeWordPred>;
@@ -52,7 +51,7 @@ pub(in crate::pool::banked_lifo) struct FreeWord {
 struct FreeWordPred;
 
 spec fn zeroes_match(
-    keys: Keys, zeroes: Map<u32, ZeroReferenceCount>, bits: u64, point: AtomicPointsTo<u64>, stamps: Seq<nat>,
+    keys: Keys, zeroes: Map<u32, VacantRecord>, bits: u64, point: AtomicPointsTo<u64>, stamps: Seq<nat>,
 ) -> bool {
     &&& forall|bit: u32| #[trigger] zeroes.dom().contains(bit) <==>
         keys.dom().contains(bit) && has_bit(bits, bit)
@@ -63,7 +62,7 @@ spec fn zeroes_match(
 }
 
 pub(in crate::pool::banked_lifo) open spec fn initial_zeroes(
-    keys: Keys, zeroes: Map<u32, ZeroReferenceCount>, bits: u64, view: ThreadView,
+    keys: Keys, zeroes: Map<u32, VacantRecord>, bits: u64, view: ThreadView,
 ) -> bool {
     &&& keys.dom() == zeroes.dom()
     &&& forall|bit: u32| #[trigger] keys.dom().contains(bit) ==> {
@@ -123,7 +122,7 @@ impl FreeWord {
 impl FreeWord {
     #[verus_spec(word =>
         with Ghost(ns): Ghost<int>, Tracked(initial): Tracked<ViewSeen>, Ghost(keys): Ghost<Keys>,
-            Tracked(zeroes): Tracked<Map<u32, ZeroReferenceCount>>, Ghost(start): Ghost<InstanceId>
+            Tracked(zeroes): Tracked<Map<u32, VacantRecord>>, Ghost(start): Ghost<InstanceId>
             -> installed: Tracked<ViewSeen>
         requires initial_zeroes(keys, zeroes, bits, initial@),
         ensures word.wf(), word.allowed() == bits, word.namespace() == ns,
@@ -245,7 +244,7 @@ impl FreeWord {
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&IdStart::ready>
             -> receipt: Tracked<(
                 Option<IdLease>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>,
-                Option<ZeroReferenceCount>,
+                Option<VacantRecord>,
             )>
         requires self.wf(), bit < 64, has_bit(expected, bit), ready.instance_id() == self.start_id(),
         ensures
@@ -346,7 +345,7 @@ impl FreeWord {
     #[inline]
     #[verus_spec(before =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(lease): Tracked<IdLease>,
-            Tracked(zero): Tracked<Option<ZeroReferenceCount>> -> released: Ghost<IdRelease>
+            Tracked(zero): Tracked<Option<VacantRecord>> -> released: Ghost<IdRelease>
         requires self.wf(), bit < 64, lease.instance_id() == self.identity(), lease.bit() == bit,
             zero.is_some() == self.keys().dom().contains(bit),
             zero.is_some() ==> zero.unwrap().ready_at(self.keys()[bit], old(vs)@),

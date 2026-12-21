@@ -7,7 +7,11 @@ use euhedral_weak_memory::atomic_weak::{
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use vstd::cell::CellId;
 use vstd::prelude::*;
+use vstd::resource::Loc;
 use vstd::resource::ghost_var::GhostVar;
+use vstd::tokens::InstanceId;
+
+use super::refs_model::ZeroReferenceCount;
 
 use super::super::record::Record;
 
@@ -16,6 +20,32 @@ verus! {
 broadcast use {group_view_history, group_thread_view_axioms};
 
 pub(in crate::pool::banked_lifo) type FieldWriter = GhostVar<FieldState>;
+
+pub ghost struct RecordKey {
+    pub refs: (CellId, InstanceId),
+    pub writer: Loc,
+}
+
+pub tracked struct VacantRecord {
+    pub(in crate::pool::banked_lifo) tracked zero: ZeroReferenceCount,
+    pub(in crate::pool::banked_lifo) tracked writer: FieldWriter,
+}
+
+impl VacantRecord {
+    pub(in crate::pool::banked_lifo) open spec fn ready_at(self, key: RecordKey, view: ThreadView) -> bool {
+        &&& self.zero.ready_at(key.refs, view)
+        &&& self.writer.id() == key.writer
+        &&& self.writer@.seen(view)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn forward(&self, key: RecordKey, before: ThreadView, after: ThreadView)
+        requires self.ready_at(key, before), after.contains(before),
+        ensures self.ready_at(key, after),
+    {
+        self.zero.forward(key.refs, before, after);
+        self.writer@.forward(before, after);
+    }
+}
 
 pub ghost struct FieldStamp<T> {
     pub point: AtomicPointsTo<T>,

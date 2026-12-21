@@ -10,8 +10,11 @@ use vstd::multiset::group_multiset_axioms;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
+use super::super::free_ids::FreeIds;
 use super::super::references::ReferenceCount;
+use super::id_model::IdLease;
 use super::lemma_multiset_empty_len;
+use super::record_fields::{FieldState, FieldWriter, RecordKey, VacantRecord};
 use super::refs_history::RefRegion;
 
 euhedral_weak_memory::objective_tokens!(ref_model {
@@ -29,6 +32,88 @@ pub ghost struct RefState {
     pub region: RefRegion,
     pub count: nat,
     pub start_view: ThreadView,
+    pub lease: Option<RecordLease>,
+    pub publication: Option<RecordPublication>,
+}
+
+pub ghost struct RecordBinding {
+    pub index: usize,
+    pub key: RecordKey,
+    pub instance: InstanceId,
+    pub bit: u32,
+}
+
+impl RecordBinding {
+    pub(in crate::pool::banked_lifo) open spec fn matches(self, ids: &FreeIds, id: usize) -> bool {
+        &&& self.index == id
+        &&& ids.word_at(id).is_some()
+        &&& ids.word_at(id).unwrap().1 == self.instance
+        &&& self.bit == (id % 64) as u32
+        &&& ids.keys().dom().contains(id as nat)
+        &&& ids.keys()[id as nat] == self.key
+    }
+}
+
+pub ghost struct RecordPublication {
+    pub binding: RecordBinding,
+    pub fields: FieldState,
+    pub view: ThreadView,
+}
+
+pub tracked struct RecordLease {
+    ghost index: usize,
+    ghost key: RecordKey,
+    tracked token: IdLease,
+    tracked writer: FieldWriter,
+}
+
+impl RecordLease {
+    pub(in crate::pool::banked_lifo) open spec fn key(self) -> RecordKey { self.binding().key }
+
+    pub closed spec fn fields(self) -> FieldState { self.writer@ }
+
+    pub(in crate::pool::banked_lifo) closed spec fn writer_matches(self) -> bool { self.writer.id() == self.key.writer }
+
+    pub closed spec fn binding(self) -> RecordBinding {
+        RecordBinding { index: self.index, key: self.key, instance: self.token.instance_id(), bit: self.token.bit() }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn matches(self, ids: &FreeIds, id: usize) -> bool {
+        self.binding().matches(ids, id)
+    }
+
+    pub open spec fn publication(self, view: ThreadView) -> RecordPublication {
+        RecordPublication { binding: self.binding(), fields: self.fields(), view }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn from_claim(
+        ids: &FreeIds, id: usize, tracked lease: IdLease, tracked writer: FieldWriter,
+    ) -> (tracked result: Self)
+        requires
+            ids.owns(id, lease), ids.keys().dom().contains(id as nat),
+            writer.id() == ids.keys()[id as nat].writer,
+        ensures
+            result.matches(ids, id), result.key() == ids.keys()[id as nat],
+            result.fields() == writer@, result.writer_matches(),
+    {
+        Self { index: id, key: ids.keys()[id as nat], token: lease, writer }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn writer(tracked &self) -> (tracked have: &FieldWriter)
+        requires self.writer_matches(),
+        ensures have.id() == self.key().writer, have@ == self.fields(),
+    {
+        &self.writer
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn for_return(
+        tracked self, ids: &FreeIds, id: usize, view: ThreadView, tracked zero: ZeroReferenceCount,
+    ) -> (tracked result: (IdLease, VacantRecord))
+        requires self.matches(ids, id), self.writer_matches(), self.fields().seen(view), zero.ready_at(self.key().refs, view),
+        ensures ids.owns(id, result.0), result.1.ready_at(ids.keys()[id as nat], view),
+    {
+        (self.token, VacantRecord { zero, writer: self.writer })
+    }
 }
 
 pub open spec fn units(birth: nat, n: nat) -> Multiset<nat>
@@ -72,6 +157,30 @@ tokenized_state_machine! {
             pub zero: Option<(nat, ThreadView)>,
             #[sharding(multiset)]
             pub refs: Multiset<nat>,
+            #[sharding(storage_option)]
+            pub stored_lease: Option<RecordLease>,
+            #[sharding(persistent_map)]
+            pub publications: Map<nat, RecordPublication>,
+        }
+
+        #[invariant]
+        pub fn live_lease(&self) -> bool {
+            &&& self.stored_lease == self.state.lease
+            &&& self.state.lease.is_some() == (self.state.count > 0)
+        }
+
+        #[invariant]
+        pub fn publication_history(&self) -> bool {
+            let birth = self.state.region.first;
+            &&& forall|at: nat| #[trigger] self.publications.dom().contains(at) ==> at <= birth
+            &&& self.state.publication.is_some() == (self.state.count > 0)
+            &&& self.state.publication.is_some() ==> {
+                let current = self.state.publication.unwrap();
+                &&& self.publications.dom().contains(birth)
+                &&& self.publications[birth] == current
+                &&& self.state.lease.unwrap().binding() == current.binding
+                &&& current.view == self.state.start_view
+            }
         }
 
         #[invariant]
@@ -93,18 +202,26 @@ tokenized_state_machine! {
 
         init! {
             start(first: nat, view: ThreadView) {
-                init state = RefState { region: RefRegion { first, last: first }, count: 0, start_view: view };
+                init state = RefState { region: RefRegion { first, last: first }, count: 0, start_view: view, lease: None, publication: None };
                 init zero = Some((first, view));
                 init refs = Multiset::empty();
+                init stored_lease = None;
+                init publications = Map::empty();
             }
         }
 
         transition! {
-            publish(previous: (nat, ThreadView), at: nat, count: nat, message: ThreadView) {
-                require(count != 0);
+            publish(previous: (nat, ThreadView), at: nat, count: nat, message: ThreadView, lease: RecordLease) {
+                require(count != 0 && at > pre.state.region.first);
                 remove zero -= Some(previous);
                 add refs += (units(at, count));
-                update state = RefState { region: RefRegion { first: at, last: at }, count, start_view: message };
+                deposit stored_lease += Some(lease);
+                let made = lease.publication(message);
+                add publications (union)= [at => made];
+                update state = RefState {
+                    region: RefRegion { first: at, last: at }, count, start_view: message,
+                    lease: Some(lease), publication: Some(made),
+                };
             }
         }
 
@@ -119,6 +236,7 @@ tokenized_state_machine! {
             take(region: RefRegion) {
                 require(pre.state.count != 0 && region.first == pre.state.region.first);
                 add refs += { region.first };
+                add publications (union)= [region.first => pre.state.publication.unwrap()];
                 update state = RefState { region, count: pre.state.count + 1, ..pre.state };
             }
         }
@@ -134,10 +252,11 @@ tokenized_state_machine! {
 
         transition! {
             release_last(held: Multiset<nat>, region: RefRegion, message: ThreadView) {
-                require(0 < held.len() == pre.state.count);
+                require(0 < held.len() == pre.state.count && region.first > pre.state.region.first);
                 remove refs -= (held);
                 add zero += Some((region.first, message));
-                update state = RefState { region, count: 0, start_view: message };
+                withdraw stored_lease -= Some(pre.state.lease.unwrap());
+                update state = RefState { region, count: 0, start_view: message, lease: None, publication: None };
             }
         }
 
@@ -146,6 +265,23 @@ tokenized_state_machine! {
                 have zero >= Some(receipt);
                 assert(pre.state.count == 0);
                 assert(receipt == (pre.state.region.first, pre.state.start_view));
+            }
+        }
+
+        property! {
+            current_publication(at: nat, publication: RecordPublication) {
+                have publications >= [at => publication];
+                require(pre.state.count > 0 && at == pre.state.region.first);
+                assert(pre.state.publication == Some(publication));
+                assert(pre.state.lease.unwrap().binding() == publication.binding);
+                assert(pre.state.start_view == publication.view);
+            }
+        }
+
+        property! {
+            guard_record(lease: RecordLease) {
+                require(pre.state.lease == Some(lease));
+                guard stored_lease >= Some(lease);
             }
         }
 
@@ -163,9 +299,12 @@ tokenized_state_machine! {
         fn start_inductive(post: Self, first: nat, view: ThreadView) {}
 
         #[inductive(publish)]
-        fn publish_inductive(pre: Self, post: Self, previous: (nat, ThreadView), at: nat, count: nat, message: ThreadView) {
+        fn publish_inductive(
+            pre: Self, post: Self, previous: (nat, ThreadView), at: nat, count: nat, message: ThreadView, lease: RecordLease,
+        ) {
             units_weight(at, count);
             assert(pre.refs.len() == 0);
+            assert(!pre.publications.dom().contains(at));
             lemma_multiset_empty_len(pre.refs);
         }
 
@@ -216,6 +355,7 @@ impl ZeroReferenceCount {
 
 pub tracked struct ReferenceUnits {
     pub(in crate::pool::banked_lifo) tracked token: ref_model::refs_multiset,
+    pub(in crate::pool::banked_lifo) tracked publication: ref_model::publications,
     pub(in crate::pool::banked_lifo) ghost birth: nat,
     pub(in crate::pool::banked_lifo) ghost publication_view: ThreadView,
     pub(in crate::pool::banked_lifo) ghost point: AtomicPointsTo<u64>,
@@ -224,6 +364,10 @@ pub tracked struct ReferenceUnits {
 impl ReferenceUnits {
     pub(in crate::pool::banked_lifo) open spec fn acquired(self, cell: &ReferenceCount, view: ThreadView, count: u64) -> bool {
         &&& self.token.instance_id() == cell.id()
+        &&& self.publication.instance_id() == cell.id()
+        &&& self.publication.key() == self.birth
+        &&& self.publication.value().view == self.publication_view
+        &&& self.publication.value().binding.key.refs == (cell.loc(), cell.id())
         &&& self.token.multiset() == units(self.birth, count as nat)
         &&& self.token.multiset().len() == count
         &&& count > 0
@@ -284,6 +428,7 @@ impl ReferenceUnits {
         ensures final(self).acquired(cell, view, (total - moved) as u64),
             part.acquired(cell, view, moved),
             final(self).birth == old(self).birth, part.birth == old(self).birth,
+            final(self).publication == old(self).publication, part.publication == old(self).publication,
     {
         let birth = self.birth;
         let tracked mut token = ref_model::refs_multiset::empty(cell.id());
@@ -293,7 +438,7 @@ impl ReferenceUnits {
         move_units(&mut self.token, &mut token, birth, moved as nat);
         assert(token.multiset() =~= units(birth, moved as nat));
         assert(self.token.multiset() =~= units(birth, (total - moved) as nat));
-        Self { token, birth, publication_view: self.publication_view, point: self.point }
+        Self { token, publication: self.publication.clone(), birth, publication_view: self.publication_view, point: self.point }
     }
 
     pub(in crate::pool::banked_lifo) proof fn join(
@@ -302,7 +447,7 @@ impl ReferenceUnits {
         requires old(self).acquired(cell, view, left), other.acquired(cell, view, right),
             old(self).birth == other.birth, left + right <= u64::MAX,
         ensures final(self).acquired(cell, view, (left + right) as u64),
-            final(self).birth == old(self).birth,
+            final(self).birth == old(self).birth, final(self).publication == old(self).publication,
     {
         let birth = self.birth;
         let tracked mut source = other.token;

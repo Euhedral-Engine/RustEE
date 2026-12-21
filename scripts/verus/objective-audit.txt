@@ -27,7 +27,12 @@ euhedral-data-structures/src/pool/banked_lifo/verus/link.rs TaggedPop objective
 euhedral-data-structures/src/pool/banked_lifo/verus/record.rs FieldStamp objective
 euhedral-data-structures/src/pool/banked_lifo/verus/record.rs FieldState objective
 euhedral-data-structures/src/pool/banked_lifo/verus/record.rs FieldWrites objective
+euhedral-data-structures/src/pool/banked_lifo/verus/record.rs RecordKey objective
+euhedral-data-structures/src/pool/banked_lifo/verus/record.rs VacantRecord objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_history.rs RefRegion objective
+euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs RecordBinding objective
+euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs RecordLease objective
+euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs RecordPublication objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs RefState objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs ReferenceUnits objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs ZeroReferenceCount objective

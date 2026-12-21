@@ -96,9 +96,11 @@ pub(super) type LinkWrites = ();
 #[path = "verus/record.rs"]
 pub(super) mod record_fields;
 #[cfg(verus_keep_ghost)]
-pub(super) use record_fields::FieldState;
+pub(super) use record_fields::{FieldState, RecordKey};
 #[cfg(not(verus_keep_ghost))]
 pub(super) type FieldState = ();
+#[cfg(not(verus_keep_ghost))]
+pub(super) type RecordKey = ();
 #[cfg(verus_keep_ghost)]
 #[path = "verus/refs_model.rs"]
 pub(super) mod refs_model;

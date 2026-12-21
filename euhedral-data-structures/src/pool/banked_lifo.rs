@@ -218,7 +218,7 @@ impl BankedLifo {
         debug_assert!(before >= refs);
         if before == refs {
             self.release_epoch(record.epoch() as usize);
-            self.free_records.release(id);
+            record.return_slot(&self.free_records, id);
         }
     }
 

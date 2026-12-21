@@ -16,17 +16,21 @@ use vstd::resource::ghost_var::GhostVarAuth;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
 
 use super::END;
-#[cfg(verus_keep_ghost)]
-use super::free_ids::RefKey;
 use super::free_ids::{FreeIds, StorageError};
 use super::references::ReferenceCount;
 use super::trusted::FieldState;
 #[cfg(verus_keep_ghost)]
 use super::trusted::IdStart;
 #[cfg(verus_keep_ghost)]
-use super::trusted::record_fields::{FieldStamp, FieldWriter, FieldWrites, newest_store};
+use super::trusted::RecordKey;
 #[cfg(verus_keep_ghost)]
-use super::trusted::refs_model::{ReferenceUnits, ZeroReferenceCount};
+use super::trusted::id_model::{IdLease, IdRelease};
+#[cfg(verus_keep_ghost)]
+use super::trusted::record_fields::{
+    FieldStamp, FieldWriter, FieldWrites, VacantRecord, newest_store,
+};
+#[cfg(verus_keep_ghost)]
+use super::trusted::refs_model::{RecordLease, ReferenceUnits, ZeroReferenceCount};
 
 verus! {
 
@@ -75,6 +79,7 @@ impl Record {
     pub(super) closed spec fn wf(&self) -> bool {
         let key = self.metadata@.constant();
         &&& self.refs.wf()
+        &&& self.namespace() != self.refs.namespace()
         &&& key.0 == self.debt.loc() && key.1 == self.slot.loc()
         &&& key.2 == self.birth.loc() && key.3 == self.epoch.loc()
     }
@@ -85,7 +90,9 @@ impl Record {
 
     pub(super) closed spec fn ref_count(&self) -> &ReferenceCount { &self.refs }
 
-    pub(super) closed spec fn key(&self) -> RefKey { (self.refs.loc(), self.refs.id()) }
+    pub(super) closed spec fn key(&self) -> RecordKey {
+        RecordKey { refs: (self.refs.loc(), self.refs.id()), writer: self.writer_id() }
+    }
 
     pub(super) closed spec fn debt_loc(&self) -> CellId { self.debt.loc() }
     pub(super) closed spec fn slot_loc(&self) -> CellId { self.slot.loc() }
@@ -93,7 +100,7 @@ impl Record {
     pub(super) closed spec fn epoch_loc(&self) -> CellId { self.epoch.loc() }
 }
 
-pub(super) closed spec fn directory(records: Seq<Record>, keys: Map<nat, RefKey>, ns: int, refs_ns: int) -> bool {
+pub(super) closed spec fn directory(records: Seq<Record>, keys: Map<nat, RecordKey>, ns: int, refs_ns: int) -> bool {
     &&& forall|id: nat| #[trigger] keys.dom().contains(id) <==> id < records.len()
     &&& forall|id: nat| #[trigger] keys.dom().contains(id) ==> {
         let record = records[id as int];
@@ -104,12 +111,6 @@ pub(super) closed spec fn directory(records: Seq<Record>, keys: Map<nat, RefKey>
     }
 }
 
-pub(super) closed spec fn writer_directory(records: Seq<Record>, writers: Map<nat, FieldWriter>, view: ThreadView) -> bool {
-    &&& forall|id: nat| #[trigger] writers.dom().contains(id) <==> id < records.len()
-    &&& forall|id: nat| #[trigger] writers.dom().contains(id)
-        ==> writers[id].id() == records[id as int].writer_id() && writers[id]@.seen(view)
-}
-
 } // verus!
 
 #[verus_verify]
@@ -117,12 +118,13 @@ impl Record {
     #[inline]
     #[verus_spec(record =>
         with Ghost(ns): Ghost<int>, Ghost(refs_ns): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
-            -> created: Tracked<(ZeroReferenceCount, ViewSeen, FieldWriter)>
+            -> created: Tracked<(VacantRecord, ViewSeen)>
+        requires ns != refs_ns,
         ensures
             record.wf(), record.namespace() == ns, record.refs.namespace() == refs_ns,
             created@.0.ready_at(record.key(), created@.1@),
             created@.1@.contains(initial@),
-            created@.2.id() == record.writer_id() && created@.2@.seen(created@.1@),
+
     )]
     fn new() -> Self {
         proof_decl! { let tracked ready; let tracked created; }
@@ -152,7 +154,7 @@ impl Record {
             );
             proof {
                 zero.forward((refs.loc(), refs.id()), opened, view@);
-                created = (zero, view, writer);
+                created = (VacantRecord { zero, writer }, view);
             }
             Self { refs, debt, slot, birth, epoch, metadata: Tracked(metadata) }
         }};
@@ -162,7 +164,8 @@ impl Record {
 
     #[verus_spec(result =>
         with Ghost(ns): Ghost<int>, Ghost(refs_ns): Ghost<int>, Ghost(bitmap_ns): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
-            -> installed: Tracked<(ViewSeen, Option<IdStart::unstarted>, Map<nat, FieldWriter>)>
+            -> installed: Tracked<(ViewSeen, Option<IdStart::unstarted>)>
+        requires ns != refs_ns,
         ensures
             installed@.0@.contains(initial@),
             installed@.1.is_some() == result.is_ok(),
@@ -172,29 +175,25 @@ impl Record {
                 &&& ids.wf() && ids.capacity() == count && ids.namespace() == bitmap_ns
                 &&& directory(records@, ids.keys(), ns, refs_ns)
                 &&& installed@.1.unwrap().instance_id() == ids.start_id()
-                &&& writer_directory(records@, installed@.2, installed@.0@)
             },
     )]
     pub(super) fn allocate(count: usize) -> Result<(Vec<Self>, FreeIds), StorageError> {
         let mut records = Vec::new();
         if records.try_reserve_exact(count).is_err() {
             return {
-                proof_decl! { let tracked writers = Map::tracked_empty(); }
-                proof_with! { |= Tracked((initial, None, writers)) }
+                proof_with! { |= Tracked((initial, None)) }
                 Err(StorageError)
             };
         }
         proof_decl! {
             let tracked mut view = initial;
             let tracked mut zeroes = Map::tracked_empty();
-            let tracked mut writers = Map::tracked_empty();
             let ghost mut keys = Map::empty();
         }
         let mut index = 0;
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
-                index <= count, records@.len() == index, directory(records@, keys, ns, refs_ns),
-                writer_directory(records@, writers, view@),
+                index <= count, records@.len() == index, directory(records@, keys, ns, refs_ns), ns != refs_ns,
                 super::free_ids::pending_zeroes(keys, zeroes, 0, count, view@),
                 view@.contains(initial@),
             decreases count - index,
@@ -211,9 +210,7 @@ impl Record {
                 let ghost previous_keys = keys;
                 let ghost previous_zeroes = zeroes;
                 let ghost previous_view = view@;
-                let ghost previous_writers = writers;
-                let tracked (zero, updated, writer) = created;
-                writers.tracked_insert(index as nat, writer);
+                let tracked (zero, updated) = created;
                 keys = keys.insert(index as nat, key);
                 zeroes.tracked_insert(index as nat, zero);
                 view = updated;
@@ -232,16 +229,6 @@ impl Record {
                         assert(records@[id as int] == old_records[id as int]);
                     }
                 }
-                assert forall|id: nat| #[trigger] writers.dom().contains(id) <==> id < records@.len() by {}
-                assert forall|id: nat| #[trigger] writers.dom().contains(id) implies
-                    writers[id].id() == records@[id as int].writer_id() && writers[id]@.seen(view@) by {
-                    if id != index {
-                        assert(previous_writers.dom().contains(id));
-                        assert(previous_writers[id] == writers[id]);
-                        assert(records@[id as int] == old_records[id as int]);
-                        writers[id]@.forward(previous_view, view@);
-                    }
-                }
                 assert forall|id: nat| #[trigger] zeroes.dom().contains(id) <==> keys.dom().contains(id) by {
                     if id != index { assert(previous_zeroes.dom().contains(id) == previous_keys.dom().contains(id)); }
                 }
@@ -256,44 +243,39 @@ impl Record {
             }
             index += 1;
         }
-        proof_decl! { let tracked installed; let ghost ready_view = view@; }
+        proof_decl! { let tracked installed; }
         let ids = {
             proof_with! { Ghost(bitmap_ns), Tracked(view), Ghost(keys), Tracked(zeroes) => Tracked(installed) }
             FreeIds::new(count)
         };
         if ids.is_err() {
             return {
-                proof_decl! { let tracked finished = (installed.0, installed.1, writers); }
-                proof_with! { |= Tracked(finished) }
+                proof_with! { |= Tracked(installed) }
                 Err(StorageError)
             };
         }
         let ids = ids.unwrap();
-        proof! {
-            assert forall|id: nat| #[trigger] writers.dom().contains(id) implies
-                writers[id].id() == records@[id as int].writer_id() && writers[id]@.seen(installed.0@) by {
-                writers[id]@.forward(ready_view, installed.0@);
-            }
-        }
-        proof_decl! { let tracked finished = (installed.0, installed.1, writers); }
-        proof_with! { |= Tracked(finished) }
+        proof_with! { |= Tracked(installed) }
         Ok((records, ids))
     }
 
     #[inline]
     #[verus_spec(
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(zero): Tracked<ZeroReferenceCount>,
-            Tracked(writer): Tracked<&mut FieldWriter>
-            -> published: Tracked<(ReferenceUnits, Ghost<FieldWrites>)>
-        requires self.wf(), zero.ready(self.ref_count(), old(vs)@),
-            old(writer).id() == self.writer_id(), old(writer)@.seen(old(vs)@),
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(vacant): Tracked<VacantRecord>,
+            Tracked(bit): Tracked<IdLease>, Ghost(ids): Ghost<&FreeIds>, Ghost(id): Ghost<usize>
+            -> published: Tracked<(ReferenceUnits, Ghost<(FieldWrites, FieldState)>)>
+        requires
+            self.wf(), vacant.ready_at(self.key(), old(vs)@),
+            ids.owns(id, bit), ids.keys().dom().contains(id as nat), ids.keys()[id as nat] == self.key(),
         ensures
             final(vs)@.contains(old(vs)@),
             published@.0.acquired(self.ref_count(), final(vs)@, (available as nat + 1) as u64),
             published@.0.publication_view == final(vs)@,
-            final(writer).id() == self.writer_id(), final(writer)@.seen(final(vs)@),
-            published@.1@.current(final(writer)@),
-            published@.1@.published(self, old(vs)@, published@.0.publication_view, slot, available, epoch, debt),
+            published@.0.publication.value().binding.matches(ids, id),
+            published@.0.publication.value().fields == published@.1@.1,
+            published@.1@.1.seen(final(vs)@),
+            published@.1@.0.current(published@.1@.1),
+            published@.1@.0.published(self, old(vs)@, published@.0.publication_view, slot, available, epoch, debt),
         opens_invariants [self.namespace(), self.ref_count().namespace()]
         no_unwind
     )]
@@ -303,6 +285,7 @@ impl Record {
     )]
     pub(super) fn write(&self, slot: u32, epoch: usize, available: u32, debt: usize) {
         proof_decl! {
+            let tracked VacantRecord { zero, mut writer } = vacant;
             let ghost initial = vs@;
             let ghost debt_write;
             let ghost slot_write;
@@ -317,12 +300,12 @@ impl Record {
                 let ghost previous = writer@;
                 let Ghost(event) = self.debt.store(debt as u64, Ordering::Relaxed, Tracked(vs), Tracked(&mut permissions.0));
                 proof {
-                    authority.agree(writer);
+                    authority.agree(&writer);
                     let stamp = newest_store(previous.debt, permissions.0, caller, vs@, debt as u64, event);
                     previous.debt.point.get_timestamp_monotonic(caller, initial);
                     previous.debt.point.get_timestamp_loc(stamp.point, initial);
                     let next = FieldState { debt: stamp, first_debt: stamp.last, ..previous };
-                    authority.update(writer, next);
+                    authority.update(&mut writer, next);
                     previous.forward(caller, vs@);
                     debt_write = (permissions.0, event, vs@);
                     fields = (permissions, authority);
@@ -334,12 +317,12 @@ impl Record {
                 let ghost previous = writer@;
                 let Ghost(event) = self.slot.store(slot, Ordering::Relaxed, Tracked(vs), Tracked(&mut permissions.1.0));
                 proof {
-                    authority.agree(writer);
+                    authority.agree(&writer);
                     let stamp = newest_store(previous.slot, permissions.1.0, caller, vs@, slot, event);
                     previous.slot.point.get_timestamp_monotonic(caller, initial);
                     previous.slot.point.get_timestamp_loc(stamp.point, initial);
                     let next = FieldState { slot: stamp, ..previous };
-                    authority.update(writer, next);
+                    authority.update(&mut writer, next);
                     previous.forward(caller, vs@);
                     slot_write = (permissions.1.0, event, vs@);
                     fields = (permissions, authority);
@@ -351,12 +334,12 @@ impl Record {
                 let ghost previous = writer@;
                 let Ghost(event) = self.birth.store(available, Ordering::Relaxed, Tracked(vs), Tracked(&mut permissions.1.1.0));
                 proof {
-                    authority.agree(writer);
+                    authority.agree(&writer);
                     let stamp = newest_store(previous.birth, permissions.1.1.0, caller, vs@, available, event);
                     previous.birth.point.get_timestamp_monotonic(caller, initial);
                     previous.birth.point.get_timestamp_loc(stamp.point, initial);
                     let next = FieldState { birth: stamp, ..previous };
-                    authority.update(writer, next);
+                    authority.update(&mut writer, next);
                     previous.forward(caller, vs@);
                     birth_write = (permissions.1.1.0, event, vs@);
                     fields = (permissions, authority);
@@ -368,33 +351,64 @@ impl Record {
                 let ghost previous = writer@;
                 let Ghost(event) = self.epoch.store(epoch as u64, Ordering::Relaxed, Tracked(vs), Tracked(&mut permissions.1.1.1));
                 proof {
-                    authority.agree(writer);
+                    authority.agree(&writer);
                     let stamp = newest_store(previous.epoch, permissions.1.1.1, caller, vs@, epoch as u64, event);
                     previous.epoch.point.get_timestamp_monotonic(caller, initial);
                     previous.epoch.point.get_timestamp_loc(stamp.point, initial);
                     let next = FieldState { epoch: stamp, ..previous };
-                    authority.update(writer, next);
+                    authority.update(&mut writer, next);
                     previous.forward(caller, vs@);
                     epoch_write = (permissions.1.1.1, event, vs@);
                     fields = (permissions, authority);
                 }
             });
         }};
-        proof! { zero.forward(self.key(), initial, vs@); }
-        proof_decl! { let ghost written_view = vs@; }
-        proof_with! { Tracked(&mut *vs), Tracked(zero) => Tracked(units) }
+        proof! { zero.forward(self.key().refs, initial, vs@); }
+        proof_decl! {
+            let ghost written_view = vs@;
+            let ghost final_fields = writer@;
+            let tracked lease = RecordLease::from_claim(ids, id, bit, writer);
+        }
+        proof_with! { Tracked(&mut *vs), Tracked(zero), Tracked(lease) => Tracked(units) }
         self.refs.publish(available as u64 + 1);
         proof_decl! {
             let ghost writes = FieldWrites { debt: (debt_write.0, debt_write.1), slot: (slot_write.0, slot_write.1), birth: (birth_write.0, birth_write.1), epoch: (epoch_write.0, epoch_write.1) };
         }
         proof! {
-            writer@.forward(written_view, vs@);
+            final_fields.forward(written_view, vs@);
             debt_write.0.get_timestamp_monotonic(vs@, debt_write.2);
             slot_write.0.get_timestamp_monotonic(vs@, slot_write.2);
             birth_write.0.get_timestamp_monotonic(vs@, birth_write.2);
             epoch_write.0.get_timestamp_monotonic(vs@, epoch_write.2);
         }
-        proof_with! { |= Tracked((units, Ghost(writes))) }
+        proof_with! { |= Tracked((units, Ghost((writes, final_fields)))) }
+        ()
+    }
+
+    #[inline]
+    #[verus_spec(
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(zero): Tracked<ZeroReferenceCount>,
+            Tracked(lease): Tracked<RecordLease> -> released: Ghost<IdRelease>
+        requires
+            self.wf(), ids.wf(), lease.matches(ids, id), lease.key() == self.key(), lease.writer_matches(),
+            zero.ready(self.ref_count(), old(vs)@), lease.fields().seen(old(vs)@),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            ids.released(id, released@, old(vs)@, final(vs)@),
+        no_unwind
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "the proof attaches the bitmap return to the unit result"
+    )]
+    pub(super) fn return_slot(&self, ids: &FreeIds, id: usize) {
+        proof_decl! {
+            let tracked (bit, vacant) = lease.for_return(ids, id, vs@, zero);
+            let ghost released;
+        }
+        proof_with! { Tracked(vs), Tracked(bit), Tracked(Some(vacant)) => Ghost(released) }
+        ids.release(id);
+        proof_with! { |= Ghost(released) }
         ()
     }
 
@@ -426,23 +440,45 @@ impl Record {
 
     #[inline]
     #[verus_spec(value =>
-        with Tracked(vs): Tracked<&mut ViewSeen> -> seen: Ghost<(AtomicPointsTo<u32>, LoadData)>
-        requires self.wf(),
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<&ReferenceUnits>, Ghost(amount): Ghost<u64>
+            -> seen: Ghost<(AtomicPointsTo<u32>, LoadData)>
+        requires
+            self.wf(),
+            held.acquired(self.ref_count(), old(vs)@, amount),
+            held.publication.value().binding.key == self.key(),
         ensures
             final(vs)@.contains(old(vs)@), seen@.0.loc() == self.slot_loc(),
             load_relaxed(seen@.0, old(vs)@, final(vs)@, value, seen@.1.timestamp, seen@.1.message_view),
-        opens_invariants [self.namespace()]
+            seen@.1.timestamp == held.publication.value().fields.slot.last,
+            value == held.publication.value().fields.slot.point.hist().value(seen@.1.timestamp),
+        opens_invariants [self.namespace(), self.ref_count().namespace()]
         no_unwind
     )]
     pub(super) fn slot(&self) -> u32 {
         proof_decl! { let ghost seen; }
         let value = verus_exec_expr! {{
             let value;
-            open_atomic_invariant!(self.metadata.borrow().inner() => fields => {
-                let tracked point = &fields.0.1.0;
-                let (word, Ghost(event)) = self.slot.load(Ordering::Relaxed, Tracked(vs), Tracked(point));
-                value = word;
-                proof { seen = (*point, event); }
+            let tracked invariant = self.refs.proof_invariant();
+            open_atomic_invariant!(invariant.inner() => reference => {
+                let ghost publication = held.publication.value();
+                let tracked lease = self.refs.live_record(&reference, held, vs@, amount);
+                open_atomic_invariant!(self.metadata.borrow().inner() => fields => {
+                    let tracked point = &fields.0.1.0;
+                    let ghost caller = vs@;
+                    let (word, Ghost(event)) = self.slot.load(Ordering::Relaxed, Tracked(vs), Tracked(point));
+                    value = word;
+                    proof {
+                        let tracked writer = lease.writer();
+                        fields.1.agree(writer);
+                        let stamp = publication.fields.slot;
+                        assert(stamp.point == *point);
+                        stamp.forward(publication.view, caller);
+                        assert(event.timestamp >= stamp.last);
+                        assert(point.hist().contains_timestamp(event.timestamp));
+                        assert(event.timestamp == stamp.last);
+                        seen = (*point, event);
+                    }
+                });
             });
             value
         }};
@@ -452,23 +488,45 @@ impl Record {
 
     #[inline]
     #[verus_spec(value =>
-        with Tracked(vs): Tracked<&mut ViewSeen> -> seen: Ghost<(AtomicPointsTo<u32>, LoadData)>
-        requires self.wf(),
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<&ReferenceUnits>, Ghost(amount): Ghost<u64>
+            -> seen: Ghost<(AtomicPointsTo<u32>, LoadData)>
+        requires
+            self.wf(),
+            held.acquired(self.ref_count(), old(vs)@, amount),
+            held.publication.value().binding.key == self.key(),
         ensures
             final(vs)@.contains(old(vs)@), seen@.0.loc() == self.birth_loc(),
             load_relaxed(seen@.0, old(vs)@, final(vs)@, value, seen@.1.timestamp, seen@.1.message_view),
-        opens_invariants [self.namespace()]
+            seen@.1.timestamp == held.publication.value().fields.birth.last,
+            value == held.publication.value().fields.birth.point.hist().value(seen@.1.timestamp),
+        opens_invariants [self.namespace(), self.ref_count().namespace()]
         no_unwind
     )]
     pub(super) fn birth(&self) -> u32 {
         proof_decl! { let ghost seen; }
         let value = verus_exec_expr! {{
             let value;
-            open_atomic_invariant!(self.metadata.borrow().inner() => fields => {
-                let tracked point = &fields.0.1.1.0;
-                let (word, Ghost(event)) = self.birth.load(Ordering::Relaxed, Tracked(vs), Tracked(point));
-                value = word;
-                proof { seen = (*point, event); }
+            let tracked invariant = self.refs.proof_invariant();
+            open_atomic_invariant!(invariant.inner() => reference => {
+                let ghost publication = held.publication.value();
+                let tracked lease = self.refs.live_record(&reference, held, vs@, amount);
+                open_atomic_invariant!(self.metadata.borrow().inner() => fields => {
+                    let tracked point = &fields.0.1.1.0;
+                    let ghost caller = vs@;
+                    let (word, Ghost(event)) = self.birth.load(Ordering::Relaxed, Tracked(vs), Tracked(point));
+                    value = word;
+                    proof {
+                        let tracked writer = lease.writer();
+                        fields.1.agree(writer);
+                        let stamp = publication.fields.birth;
+                        assert(stamp.point == *point);
+                        stamp.forward(publication.view, caller);
+                        assert(event.timestamp >= stamp.last);
+                        assert(point.hist().contains_timestamp(event.timestamp));
+                        assert(event.timestamp == stamp.last);
+                        seen = (*point, event);
+                    }
+                });
             });
             value
         }};
@@ -478,23 +536,45 @@ impl Record {
 
     #[inline]
     #[verus_spec(value =>
-        with Tracked(vs): Tracked<&mut ViewSeen> -> seen: Ghost<(AtomicPointsTo<u64>, LoadData)>
-        requires self.wf(),
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<&ReferenceUnits>, Ghost(amount): Ghost<u64>
+            -> seen: Ghost<(AtomicPointsTo<u64>, LoadData)>
+        requires
+            self.wf(),
+            held.acquired(self.ref_count(), old(vs)@, amount),
+            held.publication.value().binding.key == self.key(),
         ensures
             final(vs)@.contains(old(vs)@), seen@.0.loc() == self.epoch_loc(),
             load_relaxed(seen@.0, old(vs)@, final(vs)@, value, seen@.1.timestamp, seen@.1.message_view),
-        opens_invariants [self.namespace()]
+            seen@.1.timestamp == held.publication.value().fields.epoch.last,
+            value == held.publication.value().fields.epoch.point.hist().value(seen@.1.timestamp),
+        opens_invariants [self.namespace(), self.ref_count().namespace()]
         no_unwind
     )]
     pub(super) fn epoch(&self) -> u64 {
         proof_decl! { let ghost seen; }
         let value = verus_exec_expr! {{
             let value;
-            open_atomic_invariant!(self.metadata.borrow().inner() => fields => {
-                let tracked point = &fields.0.1.1.1;
-                let (word, Ghost(event)) = self.epoch.load(Ordering::Relaxed, Tracked(vs), Tracked(point));
-                value = word;
-                proof { seen = (*point, event); }
+            let tracked invariant = self.refs.proof_invariant();
+            open_atomic_invariant!(invariant.inner() => reference => {
+                let ghost publication = held.publication.value();
+                let tracked lease = self.refs.live_record(&reference, held, vs@, amount);
+                open_atomic_invariant!(self.metadata.borrow().inner() => fields => {
+                    let tracked point = &fields.0.1.1.1;
+                    let ghost caller = vs@;
+                    let (word, Ghost(event)) = self.epoch.load(Ordering::Relaxed, Tracked(vs), Tracked(point));
+                    value = word;
+                    proof {
+                        let tracked writer = lease.writer();
+                        fields.1.agree(writer);
+                        let stamp = publication.fields.epoch;
+                        assert(stamp.point == *point);
+                        stamp.forward(publication.view, caller);
+                        assert(event.timestamp >= stamp.last);
+                        assert(point.hist().contains_timestamp(event.timestamp));
+                        assert(event.timestamp == stamp.last);
+                        seen = (*point, event);
+                    }
+                });
             });
             value
         }};

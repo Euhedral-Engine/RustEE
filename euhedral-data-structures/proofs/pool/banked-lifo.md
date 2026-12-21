@@ -64,11 +64,14 @@ Publication binds to the fresh final stamp of each of the four stores.
 A later write changes the handle and prevents an earlier stamp from
 satisfying the publication contract. Pin and decrement receipts bind
 their results to the physical transitions, including the unchanged
-counter on a failed pin. The operation
-proofs still need to connect the record lease to the snapshot's live
-reference budget, return it during reclamation, and use the pinned
-incarnation to authenticate dependent field reads. Epoch references
-need their own accounting.
+counter on a failed pin. Reference publication takes the bitmap lease and the field writer
+for the snapshot. The final decrement returns both with the zero
+receipt. The checked recycle helper returns the vacancy to the same
+bitmap position. Slot, birth and epoch reads use a live reference
+whose authenticated publication names the immutable field stamps.
+The stack operation proofs still need to transfer these rights from
+the head, account for the predecessor debt and its field writer,
+and complete the epoch cleanup before record reuse.
 
 Positive availability rows admit the required prefix of snapshot IDs
 and the permanent transition ID. The zero row also contains the empty

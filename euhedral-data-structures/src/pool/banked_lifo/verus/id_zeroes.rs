@@ -4,7 +4,7 @@
 use verus_state_machines_macros::tokenized_state_machine;
 use vstd::prelude::*;
 
-use super::refs_model::ZeroReferenceCount;
+use super::record_fields::VacantRecord;
 
 euhedral_weak_memory::objective_tokens!(zero_storage { Instance, ready });
 
@@ -12,9 +12,9 @@ tokenized_state_machine! {
     zero_storage {
         fields {
             #[sharding(variable)]
-            pub ready: Map<u32, ZeroReferenceCount>,
+            pub ready: Map<u32, VacantRecord>,
             #[sharding(storage_map)]
-            pub stored: Map<u32, ZeroReferenceCount>,
+            pub stored: Map<u32, VacantRecord>,
         }
 
         #[invariant]
@@ -23,7 +23,7 @@ tokenized_state_machine! {
         }
 
         init! {
-            initialize(zeroes: Map<u32, ZeroReferenceCount>) {
+            initialize(zeroes: Map<u32, VacantRecord>) {
                 init ready = zeroes;
                 init stored = zeroes;
             }
@@ -38,7 +38,7 @@ tokenized_state_machine! {
         }
 
         transition! {
-            put(bit: u32, zero: ZeroReferenceCount) {
+            put(bit: u32, zero: VacantRecord) {
                 require(!pre.ready.dom().contains(bit));
                 deposit stored += [bit => zero];
                 update ready = pre.ready.insert(bit, zero);
@@ -46,7 +46,7 @@ tokenized_state_machine! {
         }
 
         #[inductive(initialize)]
-        fn initialize_inductive(post: Self, zeroes: Map<u32, ZeroReferenceCount>) {}
+        fn initialize_inductive(post: Self, zeroes: Map<u32, VacantRecord>) {}
 
         #[inductive(take)]
         fn take_inductive(pre: Self, post: Self, bit: u32) {
@@ -54,7 +54,7 @@ tokenized_state_machine! {
         }
 
         #[inductive(put)]
-        fn put_inductive(pre: Self, post: Self, bit: u32, zero: ZeroReferenceCount) {
+        fn put_inductive(pre: Self, post: Self, bit: u32, zero: VacantRecord) {
             assert(post.ready =~= post.stored);
         }
     }
