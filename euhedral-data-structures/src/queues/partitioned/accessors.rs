@@ -352,7 +352,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
         let (value, Ghost(observed)) = peek_multi(&self.consumers[partition], look, Tracked(&mut *history));
         proof {
             let read = choose|read: Option<T>|
-                history.events() == before.push(Dispatch::Peek(observed.0, read))
+                history.events() == #[trigger] before.push(Dispatch::Peek(observed.0, read))
                 && read.is_some() == value.is_some();
             assert(history.events().skip(before.len() as int) =~= seq![Dispatch::Peek(observed.0, read)]);
         }
@@ -403,7 +403,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
             proof {
                 lookups = lookups.push((index, observed.0, value.is_some()));
                 let read = choose|read: Option<T>|
-                    history.events() == before.push(Dispatch::Peek(observed.0, read))
+                    history.events() == #[trigger] before.push(Dispatch::Peek(observed.0, read))
                     && read.is_some() == value.is_some();
                 let added = seq![Dispatch::Peek(observed.0, read)];
                 assert(history.events() =~= before + added);

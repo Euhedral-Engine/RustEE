@@ -516,7 +516,7 @@ pub(super) fn peek_multi<T, S: SlotStorage<T>, R, F: FnOnce(&T) -> R>(
     ensures
         final(history).matches(old(history).identity(), old(history).handles()),
         exists|read: Option<T>|
-            final(history).events() == old(history).events().push(Dispatch::Peek(*consumer, read))
+            final(history).events() == #[trigger] old(history).events().push(Dispatch::Peek(*consumer, read))
             && read.is_some() == value.is_some(),
         observation@ == (*consumer, look, value),
 {
@@ -544,7 +544,7 @@ pub(super) fn peek_multi_once<T, S: SlotStorage<T>, R, F: FnOnce(&T) -> R>(
     ensures
         final(history).matches(old(history).identity(), old(history).handles()),
         exists|read: Option<T>|
-            final(history).events() == old(history).events().push(Dispatch::Peek(*consumer, read))
+            final(history).events() == #[trigger] old(history).events().push(Dispatch::Peek(*consumer, read))
             && read.is_some() == value.is_some(),
         observation@ == (*consumer, old(look).unwrap(), value),
         value.is_some() ==> final(look).is_none(),

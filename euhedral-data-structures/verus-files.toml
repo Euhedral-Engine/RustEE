@@ -48,6 +48,6 @@ proven = [
 "src/collections/verus/u32_slot_map_support.rs" = "f57199b813533e35a551f4f0b996763c8407ab987347168a0981b4d4a1f4115d"
 "src/lib.rs" = "1a17266453b8320a3be8a4b82d31dd429588e8ae066efa540514044de101bcad"
 "src/queues/mod.rs" = "5f4c295be06626ef46fdcc27827e5a01ef0e19ff945131af919eb14bb767b104"
-"src/queues/partitioned/trusted.rs" = "9072f50e865f81c676f1de71d226199f52ac9ab1fd39182a8d4ae92c70632427"
+"src/queues/partitioned/trusted.rs" = "054dfc16539d580267b0b450a56f02e24119bcda40c9e476ba1d7793b1715b11"
 "src/queues/plain_queue/std_glue.rs" = "8a7609269c9429d89cdc9dc81fbdf9c0bb4f1ccaad50138dff57d653f1b06c05"
 "src/queues/queue/consumer_claims/trusted.rs" = "6ed476353b113013bae807f56c3e0b99e2478a82c122d2ce3db6a836216b39da"

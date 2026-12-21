@@ -54,8 +54,9 @@ manifest sets `[package.metadata.verus] verify = true` with no log fails. Only t
 debug build adds under `cfg(debug_assertions)` is out of scope.
 
 `scripts/verus/check_verified.py` checks the output of the verify step itself: it fails unless Verus printed a
-`verification results` line with a nonzero count and no errors for vstd and each crate. A run that only compiles the
-crates exits 0 and verifies nothing, so the exit status alone proves nothing. On the Gitea runner's image this
+`verification results` line with a nonzero count and no errors for vstd and each crate. The checker also rejects
+diagnostics about automatic quantifier trigger selection. A run that only compiles the crates exits 0 and verifies
+nothing, so the exit status alone proves nothing. On the Gitea runner's image this
 happened: the image's `rustup` is a `sh` script, and `sh` drops the environment variables with a hyphen in their name,
 which are how `cargo verus` tells `rust_verify` to verify a crate. The Gitea job puts the image's own rustup binary
 first on `PATH`.
