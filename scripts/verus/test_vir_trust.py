@@ -71,6 +71,9 @@ class VirTrust(unittest.TestCase):
         cases = (
             ("option::t%Option", "Some", '"item"', '(Typ TypParam "T")',
              "euhedral_data_structures::pool::object", "_VERUS_VERIFIED_get_or_create"),
+            ("option::t%Option", "Some", '"tmp"',
+             '(Typ Datatype (Dt Path euhedral_data_structures::t%pool::t%recycler::t%LiveReturnOwner) ((Typ TypParam "T")) ())',
+             "euhedral_data_structures::pool::recycler", "_VERUS_VERIFIED_close"),
             ("result::t%Result", "Err", '"result"', '(Typ TypParam "T")',
              "euhedral_data_structures::pool::return_drop", "finish_return"),
             ("result::t%Result", "Err", '"result"',
@@ -85,7 +88,8 @@ class VirTrust(unittest.TestCase):
             datatype = f"(Dt Path core::t%{kind})"
             args = payload if variant == "Some" else f"(Typ Datatype (Dt Tuple 0) () ()) {payload}"
             enum_type = f"(Typ Datatype {datatype} ({args}) ())"
-            place = f'(@@ "span" (Place Local (VarIdent {local} (VarIdentDisambiguate RustcId 12))) {enum_type})'
+            origin = "ResInfTemp" if local == '"tmp"' else "RustcId"
+            place = f'(@@ "span" (Place Local (VarIdent {local} (VarIdentDisambiguate {origin} 12))) {enum_type})'
             field = f'(FieldOpr :datatype {datatype} :variant "{variant}" :field "0" :get_variant false :check (VariantCheck None))'
             tested = f'(@@ "span" (> ReadPlace {place} {read}) {enum_type})'
             projected = f'(@@ "span" (> ReadPlace (@@ "span" (Place Field {field} {place}) {payload}) {read}) {payload})'
@@ -109,8 +113,8 @@ class VirTrust(unittest.TestCase):
             else:
                 self.assertEqual(uses(assumption, name="_VERUS_VERIFIED_take_with_reset"), {"assume": 1})
             for forged in (
-                assumption.replace("RustcId 12", "RustcId untrusted"),
-                assumption.replace(projected, projected.replace("RustcId 12", "RustcId 13")),
+                assumption.replace(f"{origin} 12", f"{origin} untrusted"),
+                assumption.replace(projected, projected.replace(f"{origin} 12", f"{origin} 13")),
                 assumption.replace(projected, projected.replace(read, read.replace("18446744073709551615", "4"))),
                 assumption.replace(read, "(ReadKind Spec)"),
                 assumption.replace(payload, "(Typ MutRef T)"),

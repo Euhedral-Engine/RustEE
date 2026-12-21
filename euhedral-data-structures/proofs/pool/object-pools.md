@@ -14,7 +14,8 @@ buffered items. [SharedPool](../../src/pool/object.rs) polls once. A miss can
 observe contention or an unpublished head. Both pools return the
 original item on a refused try-recycle.
 
-Dropping a pool closes its [return gate](../../src/pool/return_gate.rs).
+Dropping or consuming a pool with `close` closes its
+[return gate](../../src/pool/return_gate.rs).
 An operation that holds a temporary strong producer must still pass the
 gate before publishing a return. The successful admission checks the
 word at its compare-and-exchange. Closure permanently rejects later
@@ -22,6 +23,9 @@ admission. An earlier admitted return can finish while holding its
 strong producer. The checked [weak recycler](../../src/pool/recycler.rs)
 distinguishes absence of a live producer, a closed gate, and the actual
 offer result. The offer receipt records the exact producer, input, and result.
+Checked `close` gives the caller a witness for the gate transition. A retained
+recycler with that witness refuses any new return with its original item.
+Cloning a recycler preserves its producer identity, queue capacity, and gate.
 
 The [boxed guard](../../src/pool/pooled.rs) detaches its box or consumes it
 for reset and possible return. Its destructor processes only an occupied
@@ -38,12 +42,10 @@ buffered and queued items.
 The [bounded queue contracts](../../src/pool/queue_boundary.rs) and the
 [offer contract](../../src/pool/recycler/native.rs) are trusted pending
 the concurrent queue proofs. They supply the matched roles and usable
-capacity, reservation and publication bounds, exact transfer of each
-item occurrence, the bounded ordered refill, and the native clear
-outcomes. The clear contract concerns the published items observed by
-that invocation. Concurrent returns can publish more items. The pool's
-item uniqueness depends on those transfer contracts and Rust ownership.
-The queue ownership proof remains a dependency of the pool proof.
+capacity, call identity, bounded refill, and native outcomes. Proof of
+per-occurrence transfer, reservation and publication, and the published
+prefix seen by clear still depends on the concurrent queue ownership
+model.
 
 The vector capacity contracts preserve the reserved local storage. An
 object checkout and return need no steady allocation in that storage or

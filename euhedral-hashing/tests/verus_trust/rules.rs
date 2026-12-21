@@ -552,7 +552,22 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
             } }",
             ),
         ],
-        "object.rs" => &[("discard", "discard_vec(&mut self.0);")],
+        "recycler.rs" => &[("close", "if let Some(live) = replace(&mut self.live, None) {
+            live.queue.gate.close(); ()
+        } else { () }")],
+        "object.rs" => {
+            let mut problems = required_effects(tokens, &[("discard", "discard_vec(&mut self.0);")], "object pool effects");
+            for (header, body) in [
+                ("#[verus_verify] impl<T> SinglePool<T> {",
+                    "let Self { mut producer, consumer: _consumer, buffer: _buffer, .. } = self; producer.close(); ()"),
+                ("#[verus_verify] impl<T> SharedPool<T> {",
+                    "let Self { mut producer, consumer: _consumer, .. } = self; producer.close(); ()"),
+            ] {
+                let owner = unique_item_body(tokens, header).unwrap_or(&[]);
+                problems.extend(required_effects(owner, &[("close", body)], header));
+            }
+            return problems;
+        }
         "pooled.rs" => &[
             (
                 "return_on_drop",

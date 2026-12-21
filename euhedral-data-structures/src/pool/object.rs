@@ -24,9 +24,13 @@ use crate::queues::queue_utils::rounded_power_of_two;
 #[cfg(verus_keep_ghost)]
 use crate::queues::queue_utils::rounded_slots;
 #[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::ViewSeen;
+#[cfg(verus_keep_ghost)]
 use vstd::arithmetic::power2::pow2;
 #[cfg(verus_keep_ghost)]
 use vstd::resource::Loc;
+#[cfg(verus_keep_ghost)]
+use vstd::resource::ghost_var::GhostVar;
 
 verus! {
 
@@ -124,6 +128,7 @@ impl<T> SinglePool<T> {
 
     pub closed spec fn valid(&self) -> bool {
         &&& 1 <= self.capacity <= MAX_CAPACITY
+        &&& !self.producer.is_closed()
         &&& self.batch == if self.capacity < MAX_BATCH { self.capacity } else { MAX_BATCH }
         &&& self.buffer().len() <= self.batch <= allocated_capacity(self.buffer.0)
         &&& consumer_id(self.consumer) == producer_id(self.producer.producer())
@@ -151,6 +156,7 @@ impl<T> SharedPool<T> {
     #[verifier::type_invariant]
     spec fn bounded_storage(&self) -> bool {
         &&& 1 <= self.capacity <= MAX_CAPACITY
+        &&& !self.producer.is_closed()
         &&& consumer_id(self.consumer) == producer_id(self.producer.producer())
         &&& queue_capacity(consumer_id(self.consumer)) == self.capacity
     }
@@ -218,13 +224,34 @@ impl<T> SinglePool<T> {
 
     /// Returns a weak handle that can recycle items back to this pool from any thread.
     #[verus_spec(recycler =>
-        ensures recycler.gate_id() == self.gate_id(), recycler.namespace() == self.namespace(),
+        requires self.valid(),
+        ensures
+            recycler.gate_id() == self.gate_id(), recycler.namespace() == self.namespace(),
+            recycler.return_queue() == self.queue_id(), recycler.return_capacity() == self.queue_bound(),
         opens_invariants none
         no_unwind
     )]
     #[inline]
     pub fn recycler(&self) -> PoolRecycler<T> {
         self.producer.recycler()
+    }
+
+    /// Consumes this pool and closes admission to its recyclers. A return already admitted may finish.
+    #[verus_spec(_ =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> witness: Tracked<GhostVar<bool>>
+        requires self.valid(),
+        ensures witness@.id() == self.gate_id(), witness@@,
+        opens_invariants [self.namespace()]
+    )]
+    #[allow(clippy::unused_unit, reason = "Verus returns the close witness alongside unit")]
+    pub fn close(self) {
+        let Self { mut producer, consumer: _consumer, buffer: _buffer, .. } = self;
+        proof_decl! { let tracked closed; }
+        proof_with! { Tracked(view) => Tracked(closed) }
+        producer.close();
+        proof_decl! { let tracked witness = closed.tracked_unwrap(); }
+        proof_with! { |= Tracked(witness) }
+        ()
     }
 
     /// Attempts to return an item, or hands the original item back when the return queue is full.
@@ -408,13 +435,36 @@ impl<T> SharedPool<T> {
 
     /// Returns a weak handle that can recycle items back to this pool from any thread.
     #[verus_spec(recycler =>
-        ensures recycler.gate_id() == self.gate_id(), recycler.namespace() == self.namespace(),
+        ensures
+            recycler.gate_id() == self.gate_id(), recycler.namespace() == self.namespace(),
+            recycler.return_queue() == self.queue_id(), recycler.return_capacity() == self.queue_bound(),
         opens_invariants none
         no_unwind
     )]
     #[inline]
     pub fn recycler(&self) -> PoolRecycler<T> {
+        proof_decl! { use_type_invariant(self); }
         self.producer.recycler()
+    }
+
+    /// Consumes this pool and closes admission to its recyclers. A return already admitted may finish.
+    #[verus_spec(_ =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> witness: Tracked<GhostVar<bool>>
+        ensures witness@.id() == self.gate_id(), witness@@,
+        opens_invariants [self.namespace()]
+    )]
+    #[allow(clippy::unused_unit, reason = "Verus returns the close witness alongside unit")]
+    pub fn close(self) {
+        proof_decl! {
+            use_type_invariant(&self);
+            let tracked closed;
+        }
+        let Self { mut producer, consumer: _consumer, .. } = self;
+        proof_with! { Tracked(view) => Tracked(closed) }
+        producer.close();
+        proof_decl! { let tracked witness = closed.tracked_unwrap(); }
+        proof_with! { |= Tracked(witness) }
+        ()
     }
 
     /// Attempts to return an item, or hands the original item back when the pool is full.

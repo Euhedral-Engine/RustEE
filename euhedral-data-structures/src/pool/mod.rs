@@ -167,13 +167,6 @@ impl<T> PoolRecycler<T> {
     }
 }
 
-impl<T> Clone for PoolRecycler<T> {
-    #[inline]
-    fn clone(&self) -> Self {
-        self.clone_handle()
-    }
-}
-
 impl<T> fmt::Debug for PoolRecycler<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PoolRecycler").finish_non_exhaustive()

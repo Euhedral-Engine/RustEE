@@ -62,6 +62,9 @@ POOL_ENUM_MOVES = {
         "_VERUS_VERIFIED_return_on_drop": ("option_box",),
         "_VERUS_VERIFIED_return_box": ("result_panic",),
     },
+    "euhedral_data_structures::pool::recycler": {
+        "_VERUS_VERIFIED_close": ("option_owner",),
+    },
     "euhedral_data_structures::pool::return_drop": {
         "finish_return": ("result_value",),
     },
@@ -88,6 +91,10 @@ POOL_PANIC_PAYLOAD = [
 POOL_ENUM_PAYLOAD = {
     "option_value": ('"Some"', POOL_PARAM),
     "option_box": ('"Some"', POOL_BOX),
+    "option_owner": ('"Some"', [
+        "Typ", "Datatype",
+        ["Dt", "Path", "euhedral_data_structures::t%pool::t%recycler::t%LiveReturnOwner"], [POOL_PARAM], [],
+    ]),
     "result_value": ('"Err"', POOL_PARAM),
     "result_panic": ('"Err"', POOL_PANIC_PAYLOAD),
 }
@@ -218,10 +225,13 @@ def is_resolved_enum_temporary(expr, pool_moves=()):
         case ["@@", _, [">", "ReadPlace", ["@@", _, ["Place", "Field", field_op, ["@@", _, base, base_type]],
                                           payload_type], payload_kind], read_type]:
             old_form = (
-                variant != '"Err"' and temporary and isinstance(payload_type, list)
+                "option_owner" not in pool_moves and variant != '"Err"' and temporary and isinstance(payload_type, list)
                 and len(payload_type) == 3 and payload_type[:2] == ["Typ", "MutRef"]
             )
-            allowed_type = old_form or any(POOL_ENUM_PAYLOAD.get(move) == (variant, payload_type) for move in pool_moves)
+            allowed_type = old_form or any(
+                POOL_ENUM_PAYLOAD.get(move) == (variant, payload_type) and (move != "option_owner" or temporary)
+                for move in pool_moves
+            )
             return (
                 allowed_type and base == scrutinee and base_type == scrutinee_type
                 and guard_kind == payload_kind == INFERRED_SPEC_READ
