@@ -547,7 +547,7 @@ impl Epoch {
             publication.view == view, publication.reset == self.access_reset(EpochAccess::Permanent),
             publication.reset.pending.is_some(), publication.reset.domain.is_some(), publication.reset.birth.is_none(),
     {
-        EpochPublication { key: self.key(), reset: self.permanent@.unwrap()@, view }
+        EpochPublication { key: self.key(), binding: None, reset: self.permanent@.unwrap()@, view }
     }
 
     pub(super) open spec fn vacant(&self, zero: EpochZero, writer: EpochWriter, view: ThreadView) -> bool {

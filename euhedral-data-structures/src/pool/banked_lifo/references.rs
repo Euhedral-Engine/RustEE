@@ -403,6 +403,7 @@ impl ReferenceCount {
                 &&& lease.fields().same_publication(held.publication.value().fields)
                 &&& lease.epoch_identity() == held.publication.value().epoch
                 &&& lease.owns_epoch(final(vs)@)
+                &&& lease.epoch().unwrap().reset() == held.publication.value().epoch_reset
             }
         }),
         opens_invariants [self.namespace()]

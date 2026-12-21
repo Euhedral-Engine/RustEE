@@ -148,6 +148,15 @@ impl EpochSlot {
 
     pub closed spec fn reset(self) -> EpochReset { self.writer@ }
 
+    pub(in crate::pool::banked_lifo) proof fn registered(
+        tracked &self, view: ThreadView,
+    ) -> (tracked ready: IdStart::ready)
+        requires self.ready(view),
+        ensures self.binding().registered_by(ready),
+    {
+        self.registry.clone()
+    }
+
     pub(in crate::pool::banked_lifo) proof fn writer(tracked &self, view: ThreadView) -> (tracked writer: &EpochWriter)
         requires self.ready(view),
         ensures writer.id() == self.key().writer, writer@.seen(view), writer@ == self.reset(),

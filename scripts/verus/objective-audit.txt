@@ -23,6 +23,13 @@ euhedral-data-structures/src/pool/banked_lifo/verus/chain.rs OwnedChain objectiv
 euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtCheck objective
 euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtCheckout objective
 euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtResult objective
+euhedral-data-structures/src/pool/banked_lifo/verus/backings.rs BackingLedger objective
+euhedral-data-structures/src/pool/banked_lifo/verus/backings.rs ChargeKey objective
+euhedral-data-structures/src/pool/banked_lifo/verus/backings.rs ChargeRole objective
+euhedral-data-structures/src/pool/banked_lifo/verus/backings.rs MemberId objective
+euhedral-data-structures/src/pool/banked_lifo/verus/backings.rs MemberKey objective
+euhedral-data-structures/src/pool/banked_lifo/verus/backings.rs MemberSupport objective
+euhedral-data-structures/src/pool/banked_lifo/verus/backings.rs RootKey objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochIdentity objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochLease objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochLifetime objective

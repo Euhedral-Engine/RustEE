@@ -174,8 +174,9 @@ impl EpochCount {
         let next = wrapping_add(word, 1);
         assert(next == word + 1) by (bit_vector) requires next == (word + 1) as u64, word < u64::MAX,;
         let region = apply_ref_update(before, point, prior.region, word, next, update);
-        let tracked pin = self.model.borrow().retain(id, region, charge, &mut ledger, charge);
-        let tracked lease = EpochLease { pin, origin: held.origin.clone(), point };
+        let tracked (Tracked(pin), Tracked(release_right)) = self.model.borrow().retain(id, region, charge, &mut ledger, charge);
+        let tracked lease = EpochLease { pin, release_right, origin: held.origin.clone(), registry: held.registry.clone(), point };
+        lease.preserve_registration(held);
         ((point, ledger), (lease, Ghost((word, before, point, update))))
     }
 }
@@ -198,7 +199,7 @@ impl EpochCount {
         proof_decl! { let tracked created; }
         let count = verus_exec_expr! {{
             let (atomic, Tracked(point), Tracked(view), Ghost(at)) = PAtomicWeakU64::new_incl(0, Tracked(initial));
-            let tracked (Tracked(model), Tracked(ledger), _, Tracked(zero), _) = EpochRefs::Instance::new(at, view@, Map::tracked_empty(), None);
+            let tracked (Tracked(model), Tracked(ledger), _, _, Tracked(zero), _) = EpochRefs::Instance::new(at, view@, Map::tracked_empty(), None);
             proof {
                 initial_ref_region(point, at, view@);
                 created = (EpochZero { zero: zero.tracked_unwrap(), retired: None, point }, view);
@@ -264,11 +265,14 @@ impl EpochCount {
                             EpochIdentity { key: self.key().0, birth: Some(event.timestamp) }, domain);
                         FieldsPred::publish_reset(fields.constant(), &mut metadata, &mut slot,
                             reset, caller, event.message_view, pending.instance(), event.timestamp, domain);
-                        let tracked (Tracked(pin), Tracked(origin)) = self.model.borrow().publish(
+                        let tracked registry = slot.registered(vs@);
+                        let tracked (Tracked(pin), Tracked(release_right), Tracked(origin)) = self.model.borrow().publish(
                             id, event.timestamp, event.message_view, prior, charge, slot,
                             &mut ledger, zero.zero, charge, slot,
                         );
-                        acquired = (EpochLease { pin, origin, point }, pending, Ghost((old, point, event)));
+                        let tracked lease = EpochLease { pin, release_right, origin, registry, point };
+                        lease.establish_registration();
+                        acquired = (lease, pending, Ghost((old, point, event)));
                         state = (point, ledger);
                     }
                 });
@@ -378,6 +382,8 @@ impl EpochCount {
                 &&& zero.acquired(self.key().0.refs, final(vs)@)
                 &&& zero.retired == Some(held.origin)
                 &&& slot.key() == self.key().0 && slot.ready(final(vs)@) && slot.reset().live()
+                &&& slot.reset() == held.origin.value().reset
+                &&& held.origin.value().binding == Some(slot.binding())
             },
             {
                 let (prior, after, event) = retired@.2@;
@@ -420,13 +426,13 @@ impl EpochCount {
                     if word == 1 {
                         let current = prior.slot.unwrap();
                         let tracked (Tracked(zero), Tracked(charge), Tracked(slot)) =
-                            self.model.borrow().release_last(pin.0, region, event.store_message_view, &mut ledger, held.pin);
+                            self.model.borrow().release_last(pin.0, region, event.store_message_view, &mut ledger, held.pin, held.release_right);
                         assert(slot == current);
                         slot.forward(prior.publication, vs@);
                         retired = (charge, Some((EpochZero { zero, retired: Some(held.origin), point }, slot)),
                             Ghost((before, point, event)));
                     } else {
-                        let tracked charge = self.model.borrow().release_some(pin.0, region, &mut ledger, held.pin);
+                        let tracked charge = self.model.borrow().release_some(pin.0, region, &mut ledger, held.pin, held.release_right);
                         retired = (charge, None, Ghost((before, point, event)));
                     }
                     state = (point, ledger);
