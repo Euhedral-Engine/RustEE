@@ -14,7 +14,6 @@ use vstd::open_atomic_invariant;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::resource::Loc;
-#[cfg(verus_keep_ghost)]
 use vstd::tokens::InstanceId;
 
 #[cfg(verus_keep_ghost)]
@@ -38,7 +37,7 @@ verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms, group_multiset_axioms};
 
-pub(super) type Key = MetadataKey;
+pub(super) type Key = (MetadataKey, InstanceId);
 pub(super) type State = (AtomicPointsTo<u64>, RefModel::state);
 pub(super) type Inv = ObjectiveInvariant<Key, State, RefPred>;
 
@@ -52,7 +51,7 @@ pub(super) struct ReferenceCount {
 
 pub(super) struct RefPred;
 
-pub(super) open spec fn reference_state(key: Key, state: State) -> bool {
+pub(super) open spec fn reference_state(key: MetadataKey, backing: InstanceId, state: State) -> bool {
     let (point, model) = state;
     let phase = model.value().region;
     &&& point.loc() == key.refs.0
@@ -77,6 +76,7 @@ pub(super) open spec fn reference_state(key: Key, state: State) -> bool {
         &&& lease.owns_epoch(model.value().start_view)
         &&& lease.epoch().unwrap().reset() == model.value().publication.unwrap().epoch_reset
         &&& lease.epoch().unwrap().backing() == model.value().publication.unwrap().epoch_backing
+        &&& model.value().publication.unwrap().backed_by(backing)
         &&& lease.epoch_identity().birth.is_some() ==> {
             let lifetime = lease.epoch().unwrap().pin().unwrap();
             &&& lifetime.permit.is_some()
@@ -88,7 +88,7 @@ pub(super) open spec fn reference_state(key: Key, state: State) -> bool {
 
 impl InvariantPredicate<Key, State> for RefPred {
     closed spec fn inv(key: Key, state: State) -> bool {
-        reference_state(key, state)
+        reference_state(key.0, key.1, state)
     }
 }
 
@@ -99,14 +99,16 @@ impl ReferenceCount {
 
     pub(super) closed spec fn debt_source(&self) -> InstanceId { self.model@.debt_source() }
 
-    pub(super) closed spec fn key(&self) -> MetadataKey { self.invariant@.constant() }
+    pub(super) closed spec fn key(&self) -> MetadataKey { self.invariant@.constant().0 }
+
+    pub(in crate::pool::banked_lifo) closed spec fn backing_id(&self) -> InstanceId { self.invariant@.constant().1 }
 
     pub(in crate::pool::banked_lifo) closed spec fn loc(&self) -> CellId { self.atomic.loc() }
     pub(in crate::pool::banked_lifo) closed spec fn id(&self) -> InstanceId { self.model@.id() }
     pub(in crate::pool::banked_lifo) closed spec fn namespace(&self) -> int { self.invariant@.namespace() }
 
     pub(super) proof fn proof_invariant(tracked &self) -> (tracked inv: &Inv)
-        ensures inv.namespace() == self.namespace(), self.wf() ==> inv.constant() == self.key(),
+        ensures inv.namespace() == self.namespace(), self.wf() ==> inv.constant() == (self.key(), self.backing_id()),
     {
         self.invariant.borrow()
     }
@@ -118,21 +120,21 @@ impl ReferenceCount {
     }
 
     pub(super) proof fn take_state_facts(&self, state: State)
-        requires RefPred::inv(self.key(), state),
-        ensures reference_state(self.key(), state),
+        requires RefPred::inv((self.key(), self.backing_id()), state),
+        ensures reference_state(self.key(), self.backing_id(), state),
     {
     }
 
     pub(super) proof fn put_state_facts(&self, state: State)
-        requires reference_state(self.key(), state),
-        ensures RefPred::inv(self.key(), state),
+        requires reference_state(self.key(), self.backing_id(), state),
+        ensures RefPred::inv((self.key(), self.backing_id()), state),
     {
     }
 
     pub(super) proof fn live_record<'a>(
         tracked &'a self, tracked reference: &'a State, tracked held: &ReferenceUnits, view: ThreadView, count: u64,
     ) -> (tracked lease: &'a RecordLease)
-        requires self.wf(), RefPred::inv(self.key(), *reference),
+        requires self.wf(), RefPred::inv((self.key(), self.backing_id()), *reference),
             held.acquired(self, view, count),
         ensures
             lease.writer_matches(), lease.registered(), lease.binding() == held.publication.value().binding,
@@ -162,10 +164,11 @@ impl ReferenceCount {
     #[inline]
     #[verus_spec(cell =>
         with Ghost(ns): Ghost<int>, Ghost(writer): Ghost<Loc>, Ghost(debt_source): Ghost<InstanceId>,
-            Ghost(registry): Ghost<InstanceId>, Ghost(index): Ghost<usize>, Ghost(budget): Ghost<(InstanceId, int)>, Tracked(initial): Tracked<ViewSeen>
+            Ghost(registry): Ghost<InstanceId>, Ghost(index): Ghost<usize>, Ghost(budget): Ghost<(InstanceId, int)>, Ghost(backing): Ghost<InstanceId>, Tracked(initial): Tracked<ViewSeen>
             -> created: Tracked<(ZeroReferenceCount, ViewSeen)>
         ensures cell.wf(), cell.namespace() == ns, cell.key().writer == writer, cell.debt_source() == debt_source,
             cell.key().registry == registry, cell.key().index == index, !cell.key().is_epoch, cell.key().budget == budget,
+            cell.backing_id() == backing,
             created@.0.ready(&cell, created@.1@), created@.1@.contains(initial@),
     )]
     pub(super) fn new() -> Self {
@@ -179,7 +182,7 @@ impl ReferenceCount {
                 let tracked receipt = zero.tracked_unwrap();
                 created = (ZeroReferenceCount { receipt, point }, view);
             }
-            let tracked invariant = Inv::new(MetadataKey { refs: (atomic.loc(), model.id()), writer, registry, index, is_epoch: false, budget }, (point, state), ns);
+            let tracked invariant = Inv::new((MetadataKey { refs: (atomic.loc(), model.id()), writer, registry, index, is_epoch: false, budget }, backing), (point, state), ns);
             Self { atomic, model: Tracked(model), invariant: Tracked(invariant) }
         }};
         proof_with! { |= Tracked(created) }
@@ -195,7 +198,7 @@ impl ReferenceCount {
             lease.key() == self.key(), lease.writer_matches(), lease.registered(),
             lease.fields().seen(old(vs)@), lease.fields().first_debt == lease.fields().debt.last,
             lease.owns_epoch(old(vs)@), lease.epoch().unwrap().idle(),
-            backing.namespace() != self.namespace(), backing.constant().0 == self.key().budget.0,
+            backing.namespace() != self.namespace(), backing.constant() == (self.key().budget.0, self.backing_id()),
             lease.epoch_identity().birth.is_some() == lease.epoch().unwrap().backing().is_some(),
             lease.epoch().unwrap().backing().is_some() ==> {
                 &&& lease.epoch().unwrap().backing() == Some(backing.constant().1)
@@ -449,9 +452,7 @@ impl ReferenceCount {
             -> receipt: Tracked<(Option<(ZeroReferenceCount, RecordLease)>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>)>
         requires self.wf(), held.acquired(self, old(vs)@, amount),
             backing.namespace() != self.namespace(),
-            backing.constant().0 == self.key().budget.0,
-            held.publication.value().epoch_backing.is_some() ==>
-                held.publication.value().epoch_backing == Some(backing.constant().1),
+            backing.constant() == (self.key().budget.0, self.backing_id()),
         ensures ({
             let (prior, after, event) = receipt@.1@;
             &&& final(vs)@.contains(old(vs)@)

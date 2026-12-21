@@ -240,6 +240,7 @@ impl RootBudget {
         let key = publication.binding.key;
         let count = self.units(available);
         &&& view.contains(publication.view)
+        &&& publication.backed_by(registry)
         &&& self.hold.is_some() == publication.epoch.birth.is_some()
         &&& self.hold.is_some() ==> {
             let hold = self.hold.unwrap();

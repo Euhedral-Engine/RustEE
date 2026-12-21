@@ -138,6 +138,13 @@ impl Record {
 
     pub(super) closed spec fn ref_count(&self) -> &ReferenceCount { &self.refs }
 
+    pub(super) proof fn expose_count(&self)
+        requires self.wf(),
+        ensures self.ref_count().wf(),
+    {
+    }
+
+
     pub(super) open spec fn key(&self) -> MetadataKey {
         self.ref_count().key()
     }
@@ -150,7 +157,7 @@ impl Record {
 
 pub(super) closed spec fn directory(
     records: Seq<Record>, keys: Map<nat, MetadataKey>, ns: int, refs_ns: int, debt_ns: int,
-    budget: (InstanceId, int),
+    budget: (InstanceId, int), backing: InstanceId,
 ) -> bool {
     &&& forall|id: nat| #[trigger] keys.dom().contains(id) <==> id < records.len()
     &&& forall|id: nat| #[trigger] keys.dom().contains(id) ==> {
@@ -161,6 +168,7 @@ pub(super) closed spec fn directory(
         &&& record.debt_namespace() == debt_ns
         &&& keys[id] == record.key()
         &&& record.key().budget == budget
+        &&& record.ref_count().backing_id() == backing
     }
 }
 
@@ -181,7 +189,7 @@ impl Record {
     #[inline]
     #[verus_spec(record =>
         with Ghost(ns): Ghost<int>, Ghost(refs_ns): Ghost<int>, Ghost(debt_ns): Ghost<int>,
-            Ghost(registry): Ghost<InstanceId>, Ghost(index): Ghost<usize>, Ghost(limit): Ghost<int>,
+            Ghost(registry): Ghost<InstanceId>, Ghost(index): Ghost<usize>, Ghost(limit): Ghost<int>, Ghost(backing): Ghost<InstanceId>,
             Tracked(charge): Tracked<epoch_charges::slots>, Tracked(initial): Tracked<ViewSeen>
             -> created: Tracked<(VacantRecord, ViewSeen)>
         requires
@@ -189,7 +197,7 @@ impl Record {
         ensures
             record.wf(), record.namespace() == ns, record.refs.namespace() == refs_ns, record.debt_namespace() == debt_ns,
             record.key().registry == registry, record.key().index == index,
-            record.key().budget == (charge.instance_id(), limit),
+            record.key().budget == (charge.instance_id(), limit), record.ref_count().backing_id() == backing,
             created@.0.ready_at(record.key(), created@.1@),
             created@.1@.contains(initial@),
 
@@ -203,7 +211,7 @@ impl Record {
             let tracked issuer = Issuer::new(calls.id(), next, debt_ns);
         }
         let refs = {
-            proof_with! { Ghost(refs_ns), Ghost(writer.id()), Ghost(calls.id()), Ghost(registry), Ghost(index), Ghost((charge.instance_id(), limit)), Tracked(initial) => Tracked(ready) }
+            proof_with! { Ghost(refs_ns), Ghost(writer.id()), Ghost(calls.id()), Ghost(registry), Ghost(index), Ghost((charge.instance_id(), limit)), Ghost(backing), Tracked(initial) => Tracked(ready) }
             ReferenceCount::new()
         };
         let record = verus_exec_expr! {{
@@ -241,7 +249,7 @@ impl Record {
 
     #[verus_spec(result =>
         with Ghost(ns): Ghost<int>, Ghost(refs_ns): Ghost<int>, Ghost(debt_ns): Ghost<int>, Ghost(bitmap_ns): Ghost<int>, Tracked(initial): Tracked<ViewSeen>,
-            Ghost(limit): Ghost<int>, Tracked(charges): Tracked<&mut epoch_charges::slots_set>
+            Ghost(limit): Ghost<int>, Ghost(backing): Ghost<InstanceId>, Tracked(charges): Tracked<&mut epoch_charges::slots_set>
             -> installed: Tracked<(ViewSeen, Option<IdStart::unstarted>)>
         requires
             ns != refs_ns && debt_ns != ns && debt_ns != refs_ns,
@@ -258,7 +266,7 @@ impl Record {
                     let after_debt = if debt_ns > after_refs { debt_ns } else { after_refs };
                     1 + if bitmap_ns > after_debt { bitmap_ns } else { after_debt }
                 }
-                &&& directory(records@, ids.keys(), ns, refs_ns, debt_ns, (old(charges).instance_id(), limit))
+                &&& directory(records@, ids.keys(), ns, refs_ns, debt_ns, (old(charges).instance_id(), limit), backing)
                 &&& final(charges).instance_id() == old(charges).instance_id()
                 &&& final(charges).set() == Set::<int>::range(count as int, limit)
                 &&& installed@.1.unwrap().instance_id() == ids.start_id()
@@ -283,7 +291,7 @@ impl Record {
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
                 index <= count <= limit, records@.len() == index,
-                directory(records@, keys, ns, refs_ns, debt_ns, (old(charges).instance_id(), limit)),
+                directory(records@, keys, ns, refs_ns, debt_ns, (old(charges).instance_id(), limit), backing),
                 charges.instance_id() == old(charges).instance_id(),
                 charges.set() == Set::<int>::range(index as int, limit),
                 ns != refs_ns && debt_ns != ns && debt_ns != refs_ns,
@@ -303,7 +311,7 @@ impl Record {
             }
             let record = {
                 proof_with! { Ghost(ns), Ghost(refs_ns), Ghost(debt_ns), Ghost(startup.id()), Ghost(index),
-                Ghost(limit), Tracked(charge), Tracked(view) => Tracked(created) }
+                Ghost(limit), Ghost(backing), Tracked(charge), Tracked(view) => Tracked(created) }
                 Self::new()
             };
             proof_decl! { let ghost key = record.key(); }
@@ -327,6 +335,7 @@ impl Record {
                     &&& record.debt_namespace() == debt_ns
                     &&& keys[id] == record.key()
                     &&& record.key().budget == (old(charges).instance_id(), limit)
+                    &&& record.ref_count().backing_id() == backing
                 } by {
                     if id != index {
                         assert(previous_keys.dom().contains(id));
@@ -382,7 +391,7 @@ impl Record {
             ids.owns(id, bit), ids.keys().dom().contains(id as nat), ids.keys()[id as nat] == self.key(),
             lifetime.seen(old(vs)@), lifetime.identity().index() == epoch,
             record_epoch_charge(self.key(), lifetime, inline_charge), lifetime.idle(),
-            backing.constant().0 == self.key().budget.0,
+            backing.constant() == (self.key().budget.0, self.ref_count().backing_id()),
             backing.namespace() != self.ref_count().namespace(),
             lifetime.identity().birth.is_some() == lifetime.backing().is_some(),
             lifetime.backing().is_some() ==> lifetime.backing() == Some(backing.constant().1),
@@ -392,6 +401,7 @@ impl Record {
             published@.0.describes(published@.2.value(), published@.2.key(), backing.constant().1, available, final(vs)@),
             published@.2.value().view == final(vs)@,
             published@.2.value().binding.matches(ids, id),
+            published@.2.value().binding.key == self.key(),
             published@.2.value().fields == published@.1@.1,
             published@.2.value().epoch == lifetime.identity(),
             published@.2.value().epoch_reset == lifetime.reset(),

@@ -93,9 +93,11 @@ valid if the numeric record ID is later reused. Each nonempty receipt
 identifies the first link's actual write stamp and directory entry, and
 a counted receipt ties its slot to the recorded epoch generation.
 A counted root holds its available count plus one
-structural reference. Admission transfers one reference, drain transfers
-the remaining availability, and removing the root transfers its full
-budget. A failed comparison hands back the proposal's own budget.
+structural reference. The structural reference keeps the root's epoch
+charge registered. Admission transfers one reference and drain transfers
+the remaining availability into the same membership registry, at the
+physical root CAS. Replacing or clearing a counted root returns its
+structural reference with any unreserved units. A failed comparison hands back the proposal's own budget.
 Dependent comparisons borrow the caller's positive references and the
 root's references through the same registered count invariant. A winning
 comparison therefore identifies the exact protected birth, including
@@ -110,8 +112,9 @@ comparison returns the proposed inputs intact. Blind admission issues a
 pending membership for the actual root. The last admission closes the
 root with a zero-length suffix. Closing for drain issues an entitlement
 for exactly the remaining unreserved suffix. These proofs operate
-at the root RMW. The native callers still need to carry the memberships
-and predecessor debt to cleanup and transfer custody to the cursor.
+at the root RMW. The first cursor CAS takes the rooted chain and its
+actual membership ledger. Native callers still need to carry the
+acquired membership and predecessor debt through cleanup.
 
 The relaxed debt read returns a same-incarnation observation of the
 published predecessor or a later cleared value. A precheck that sees a
@@ -134,8 +137,11 @@ charge uniqueness under the counter invariant proves that the
 increment has room. A release returns its exact charge, and the last
 decrement also issues the sole zero receipt with the retired
 incarnation's publication. Publication consumes that receipt and
-starts a new incarnation. The root and caller proofs still need to associate these charges with
-actual record IDs and outstanding slot reservations.
+starts a new incarnation. The backing registry binds each counted
+charge to its record generation or direct epoch membership. The last
+count release proves that the retired generation has no live
+membership. The bitmap quota proof still needs to account for each
+record and direct charge against an outstanding physical slot.
 
 The [epoch cursor and suffix](../../src/pool/banked_lifo/epoch.rs) keep
 separate atomic histories with dense timestamps after each reset.
@@ -164,9 +170,11 @@ walk against the sealed chain. One drain entitlement takes the suffix
 owners. The first cursor CAS transfers the closed root's exact chain and
 admission ledger into the epoch. A competing helper acquires an existing
 cursor publication for that same epoch and reset. Both results carry
-the adoption receipt needed to clear the root. The caller proofs still
-need to connect each outstanding admission to a live epoch reference
-and use these receipts through cleanup.
+the adoption receipt needed to clear the root. A counted admission
+keeps an actual reference in the backing registry until completion or
+promotion to a retained epoch pin. An inline admission can carry no
+counted reference. The native caller proof still needs to compose
+these receipts through detached operations and cleanup.
 
 Positive availability rows admit the required prefix of snapshot IDs
 and the permanent transition ID. The zero row also contains the empty
@@ -187,7 +195,9 @@ has its own verified cursor and suffix initialization.
 An emptiness query records the latest tagged observation from the actual
 head. If the head has entered the fallback, the query acquires its cohort
 readiness and checks the decoded availability from a fresh cohort RMW.
-The receipt binds the answer to that observation of the same head.
+The receipt includes the selector's physical Acquire update and its
+completed view. The cohort observation starts after that view and
+decodes its sampled word at the stack's capacity.
 
 The [record storage](../../src/pool/banked_lifo/custody.rs) retains a
 counted epoch before writing its ID into a record. Each record publication

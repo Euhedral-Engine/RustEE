@@ -15,6 +15,7 @@ use vstd::cell::CellId;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
+use super::super::encoding::Encoding;
 use super::super::gate::HeadIdentity;
 use super::super::tagged::{in_range, tag};
 use super::super::word::{COHORT, FROZEN, UNINITIALIZED};
@@ -556,6 +557,7 @@ pub(in crate::pool) ghost struct CohortAvailability {
 pub ghost struct AvailabilityObservation {
     pub(in crate::pool) tagged: u64,
     pub(in crate::pool) selector: LatestSample,
+    pub(in crate::pool) selector_exit: ThreadView,
     pub(in crate::pool) cohort: Option<CohortAvailability>,
 }
 
@@ -577,6 +579,19 @@ impl AvailabilityObservation {
         }
     }
 
+    pub closed spec fn selector_exit(self) -> ThreadView {
+        self.selector_exit
+    }
+
+    pub closed spec fn cohort_decodes(self, capacity: u32) -> bool {
+        if let Some(read) = self.cohort {
+            let encoding = Encoding { capacity };
+            encoding.valid(read.available, read.record) && encoding.word(read.available, read.record) == read.word
+        } else {
+            true
+        }
+    }
+
     pub open spec fn during(
         self, selector: (CellId, InstanceId), cohort_loc: CellId,
         empty: bool, invoked: ThreadView, returned: ThreadView,
@@ -594,12 +609,13 @@ impl AvailabilityObservation {
                 || before.get_timestamp(invoked).unwrap() < event.load_timestamp + 1)
             &&& after.get_timestamp(returned).is_some()
             &&& after.get_timestamp(returned).unwrap() >= event.load_timestamp + 1
+            &&& update_success(before, after, invoked, self.selector_exit(), word, word, Ordering::Acquire, event)
             &&& self.cohort_step().is_some() == ((word >> 32) as u32 == u32::MAX)
-            &&& self.cohort_step().is_none() ==> empty == (word as u32 == u32::MAX)
+            &&& self.cohort_step().is_none() ==> returned == self.selector_exit() && empty == (word as u32 == u32::MAX)
         }
         &&& self.cohort_step().is_some() ==> {
             let (available, word, entered, before, after, event) = self.cohort_step().unwrap();
-            &&& entered.contains(invoked)
+            &&& entered.contains(invoked) && entered.contains(self.selector_exit())
             &&& before.loc() == cohort_loc && after.loc() == cohort_loc
             &&& before.hist().is_max_timestamp(event.load_timestamp)
             &&& after.hist().is_max_timestamp(event.load_timestamp + 1)
@@ -609,8 +625,13 @@ impl AvailabilityObservation {
         }
     }
 
-    pub(in crate::pool::banked_lifo) proof fn expose(self)
+    pub(in crate::pool::banked_lifo) proof fn expose(self, capacity: u32)
         ensures
+            self.selector_exit() == self.selector_exit,
+            self.cohort_decodes(capacity) == if let Some(read) = self.cohort {
+                let encoding = Encoding { capacity };
+                encoding.valid(read.available, read.record) && encoding.word(read.available, read.record) == read.word
+            } else { true },
             self.selector_history() == self.selector.stamp.instance_id(),
             self.selector_step() == (self.tagged, self.selector.before, self.selector.after, self.selector.update),
             self.cohort_step() == if self.cohort.is_some() {

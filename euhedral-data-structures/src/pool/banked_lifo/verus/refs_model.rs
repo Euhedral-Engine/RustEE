@@ -86,6 +86,12 @@ pub ghost struct RecordPublication {
     pub view: ThreadView,
 }
 
+impl RecordPublication {
+    pub(in crate::pool::banked_lifo) open spec fn backed_by(self, backing: InstanceId) -> bool {
+        self.epoch_backing == if self.epoch.birth.is_some() { Some(backing) } else { None }
+    }
+}
+
 pub(in crate::pool::banked_lifo) open spec fn record_epoch_charge(
     key: MetadataKey, epoch: EpochLifetime, inline_charge: Option<epoch_charges::slots>,
 ) -> bool {
@@ -775,6 +781,7 @@ impl ReferenceUnits {
     pub(in crate::pool::banked_lifo) open spec fn acquired(self, cell: &ReferenceCount, view: ThreadView, count: u64) -> bool {
         &&& self.acquired_for(cell.key(), view, count)
         &&& cell.key().refs == (cell.loc(), cell.id())
+        &&& self.publication.value().backed_by(cell.backing_id())
     }
 
     pub(in crate::pool::banked_lifo) open spec fn acquired_for(self, key: MetadataKey, view: ThreadView, count: u64) -> bool {

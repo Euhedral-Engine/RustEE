@@ -12,7 +12,7 @@ use euhedral_weak_memory::thread_view::ThreadView;
 
 verus! {
 
-pub(in crate::pool::banked_lifo) open spec fn backing_namespace(
+pub(in crate::pool) open spec fn backing_namespace(
     records: (int, int, int, int), epochs: (int, int, int),
 ) -> int {
     let epoch_max = if epochs.0 > epochs.1 { epochs.0 } else { epochs.1 };
@@ -44,7 +44,7 @@ impl BankedLifo {
         &&& self.free_epochs.started(ready.epochs)
         &&& ready.charges.set() == Set::<int>::range(self.records@.len() as int, self.epochs@.len() as int)
         &&& record::directory(self.records@, self.free_records.keys(), ready.record_ns.0, ready.record_ns.1, ready.record_ns.2,
-            (ready.charges.instance_id(), self.epochs@.len() as int))
+            (ready.charges.instance_id(), self.epochs@.len() as int), self.backing_id())
         &&& epoch::directory(self.epochs@, self.free_epochs.keys(), ready.epoch_ns.0, ready.epoch_ns.1,
             ready.charges.instance_id(), self.epochs@.len() as int, self.backing_id())
         &&& self.backing_budget() == ready.charges.instance_id()
@@ -62,7 +62,7 @@ impl BankedLifo {
         ensures
             result.0 == initial.owners(), self.head_input(result.0, view, link_ns, full),
             !full ==> self.initial_loose_links(result.0, view, false),
-            self.storage_ready(result.1),
+            self.storage_ready(result.1), self.backing_namespace() == backing_namespace(record_ns, epoch_ns),
     {
         self.confirm_head_input(initial.owners(), view, link_ns, full);
         let tracked records = self.free_records.start(initial.record_start);
@@ -107,7 +107,7 @@ impl BankedLifo {
         &&& self.free_epochs.wf() && self.free_epochs.capacity() == epoch_count
         &&& self.free_records.namespace() == record_ns.3 && self.free_epochs.namespace() == epoch_ns.2
         &&& record::directory(self.records@, self.free_records.keys(), record_ns.0, record_ns.1, record_ns.2,
-            (initial.charges.instance_id(), epoch_count))
+            (initial.charges.instance_id(), epoch_count), self.backing_id())
         &&& epoch::directory(self.epochs@, self.free_epochs.keys(), epoch_ns.0, epoch_ns.1,
             initial.charges.instance_id(), epoch_count, self.backing_id())
         &&& self.backing_budget() == initial.charges.instance_id()

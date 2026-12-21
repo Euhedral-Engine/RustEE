@@ -1599,6 +1599,7 @@ impl TaggedHead {
                     let guarded = dependency.unwrap();
                     &&& guarded.acquired(self.record_registry(), previous.1, old(vs)@)
                     &&& guarded.count.namespace() != self.namespace() && guarded.count.namespace() != backing.namespace()
+                    &&& guarded.count.backing_id() == self.backing_id()
                     &&& self.registered_records().dom().contains(previous.1 as nat)
                     &&& self.registered_records()[previous.1 as nat] == guarded.count.key()
                     &&& edit.observed.is_some()
@@ -1630,8 +1631,14 @@ impl TaggedHead {
                 &&& prior.value().view == evidence@.0.event.load_message_view
                 &&& following.value().view == evidence@.0.event.store_message_view
                 &&& prior.value().describes(encoding, self.record_registry(), previous)
-                &&& prior.value().publication.is_some() ==> registered_publication(prior.value().publication.unwrap(), self.registered_records())
-                &&& following.value().publication.is_some() ==> registered_publication(following.value().publication.unwrap(), self.registered_records())
+                &&& prior.value().publication.is_some() ==> {
+                    &&& registered_publication(prior.value().publication.unwrap(), self.registered_records())
+                    &&& prior.value().publication.unwrap().backed_by(self.backing_id())
+                }
+                &&& following.value().publication.is_some() ==> {
+                    &&& registered_publication(following.value().publication.unwrap(), self.registered_records())
+                    &&& following.value().publication.unwrap().backed_by(self.backing_id())
+                }
                 &&& dependency.is_some() ==> {
                     let held = *dependency.unwrap().units;
                     &&& prior.value().identity == Some((held.publication.instance_id(), held.birth))

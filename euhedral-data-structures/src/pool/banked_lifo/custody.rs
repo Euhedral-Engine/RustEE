@@ -102,10 +102,12 @@ impl LifoHead {
         &&& self.fast.tagged.record_registry() == lifo.free_records.start_id()
         &&& self.fast.tagged.registered_records() == lifo.free_records.keys()
         &&& self.fast.tagged.backing_id() == lifo.backing_id()
-        &&& self.initial_epoch.ref_count().key().3 == lifo.backing_id()
+        &&& self.initial_epoch.ref_count().owns_backing(lifo.backing@)
+        &&& self.initial_epoch.namespace() != lifo.backing_namespace()
         &&& self.fast.uses_links(lifo.links@, link_ns)
         &&& self.fast.tagged.directory() == lifo.link_directory()
         &&& self.initial_epoch.wf() && self.initial_epoch.permanent()
+        &&& self.initial_epoch.access_domain(EpochAccess::Permanent) == Some((lifo.link_directory(), lifo.capacity()))
         &&& self.fast.tagged.inline_registration() == EpochRegistration {
             identity: EpochIdentity { key: self.initial_epoch.key(), birth: None },
             presence: self.initial_epoch.presence_id(),
@@ -115,15 +117,27 @@ impl LifoHead {
         }
     }
 
+    pub(super) proof fn project_inline_backing(&self, lifo: &BankedLifo, link_ns: int)
+        requires self.uses(lifo, link_ns),
+        ensures
+            self.initial_epoch.wf(), self.initial_epoch.permanent(),
+            self.initial_epoch.ref_count().owns_backing(lifo.backing@),
+            self.initial_epoch.namespace() != lifo.backing@.namespace(),
+            self.initial_epoch.access_domain(EpochAccess::Permanent) == Some((lifo.link_directory(), lifo.capacity())),
+            describes_links(lifo.link_directory(), lifo.links@), lifo.links@.len() == lifo.capacity(),
+    {
+    }
+
     pub(in crate::pool) closed spec fn witnessed_emptiness(
         &self, lifo: &BankedLifo, empty: bool, invoked: ThreadView, returned: ThreadView,
         witness: AvailabilityObservation,
     ) -> bool {
         &&& witness.selector.during(self.fast.tagged.loc(), self.fast.tagged.history_id(), witness.tagged, invoked, returned)
+        &&& witness.selector.witnessed(self.fast.tagged.loc(), self.fast.tagged.history_id(), witness.tagged, invoked, witness.selector_exit)
         &&& witness.cohort.is_some() == (tag(witness.tagged) == COHORT)
         &&& if witness.cohort.is_some() {
             let read = witness.cohort.unwrap();
-            &&& read.entered.contains(invoked)
+            &&& read.entered.contains(invoked) && read.entered.contains(witness.selector_exit)
             &&& read.before.loc() == self.fast.tagged.cohort_loc()
             &&& read.after.loc() == self.fast.tagged.cohort_loc()
             &&& read.before.hist().is_max_timestamp(read.event.load_timestamp)
@@ -135,7 +149,7 @@ impl LifoHead {
             &&& lifo.encoding.word(read.available, read.record) == read.word
             &&& empty == (read.available == 0)
         } else {
-            empty == (witness.tagged as u32 == END)
+            returned == witness.selector_exit && empty == (witness.tagged as u32 == END)
         }
     }
 
@@ -153,8 +167,9 @@ impl LifoHead {
     )
         requires self.witnessed_emptiness(lifo, empty, invoked, returned, witness),
         ensures witness.during(self.selector_identity(), self.cohort_location(), empty, invoked, returned),
+            witness.cohort_decodes(lifo.capacity()),
     {
-        witness.expose();
+        witness.expose(lifo.capacity());
     }
 
     pub(in crate::pool) closed spec fn started(
@@ -266,8 +281,22 @@ impl BankedLifo {
         &&& self.free_records.keys()[id as nat] == self.records@[id as int].key()
         &&& self.records@[id as int].key().index == id
         &&& self.records@[id as int].key().budget.0 == self.backing_budget()
+        &&& self.records@[id as int].ref_count().backing_id() == self.backing_id()
         &&& self.records@[id as int].ref_count().namespace() != self.backing_namespace()
         &&& self.records@[id as int].key().registry == self.free_records.start_id()
+    }
+
+    pub(super) proof fn project_record_at(&self, id: usize)
+        requires self.record_at(id),
+        ensures
+            id != FIRST_EPOCH && id < self.records@.len(),
+            self.records@[id as int].wf(), self.records@[id as int].ref_count().wf(),
+            self.records@[id as int].key().registry == self.free_records.start_id(),
+            self.records@[id as int].key().index == id,
+            self.records@[id as int].ref_count().backing_id() == self.backing_id(),
+    {
+        let entry = self.records@[id as int];
+        entry.expose_count();
     }
 
     pub(super) closed spec fn epoch_at(&self, id: usize, epoch: EpochIdentity) -> bool {
@@ -408,7 +437,7 @@ impl BankedLifo {
         }
         let record_allocation = {
             proof_with! { Ghost(record_ns.0), Ghost(record_ns.1), Ghost(record_ns.2), Ghost(record_ns.3),
-            Tracked(initial), Ghost(epoch_count as int), Tracked(&mut charges) => Tracked(recorded) }
+            Tracked(initial), Ghost(epoch_count as int), Ghost(backing.constant().1), Tracked(&mut charges) => Tracked(recorded) }
             Record::allocate(record_count)
         };
         if record_allocation.is_err() {
@@ -474,6 +503,7 @@ impl BankedLifo {
             Tracked(initial): Tracked<ViewSeen>
             -> built: Tracked<(Map<nat, LinkOwner>, ViewSeen)>
         requires self.head_input(owners, initial@, link_ns, full), epoch_ns.0 != epoch_ns.1,
+            self.backing_namespace() != epoch_ns.0, self.backing_namespace() != epoch_ns.1,
         ensures
             built@.1@.contains(initial@),
             head.links() == self.link_directory(),
@@ -504,7 +534,7 @@ impl BankedLifo {
             let tracked epoch_ready;
         }
         let initial_epoch = {
-            proof_with! { Ghost(epoch_ns.0), Ghost(epoch_ns.1), Ghost(unused), Ghost(0int), Ghost(self.backing_id()), Ghost(true),
+            proof_with! { Ghost(epoch_ns.0), Ghost(epoch_ns.1), Ghost(self.backing_budget()), Ghost(0int), Ghost(self.backing_id()), Ghost(true),
             Ghost(unused), Ghost(FIRST_EPOCH), Ghost((directory, capacity)), Tracked(initial) => Tracked(epoch_ready) }
             Epoch::new()
         };
@@ -595,7 +625,7 @@ impl BankedLifo {
                 observed.bound_to_invocation(head.fast.tagged.loc(), head.fast.tagged.history_id(),
                     tagged, invoked, invoked, sample_view, vs@);
             }
-            proof_decl! { let ghost witness = AvailabilityObservation { tagged, selector: sampled, cohort: None }; }
+            proof_decl! { let ghost witness = AvailabilityObservation { tagged, selector: sampled, selector_exit: sample_view, cohort: None }; }
             return {
                 proof_with! { |= Ghost(witness) }
                 tagged as u32 == END
@@ -618,7 +648,7 @@ impl BankedLifo {
             let ghost cohort = CohortAvailability {
                 word, available, record: _id, entered: before, before: evidence.before, after: evidence.after, event: evidence.event,
             };
-            let ghost witness = AvailabilityObservation { tagged, selector: sampled, cohort: Some(cohort) };
+            let ghost witness = AvailabilityObservation { tagged, selector: sampled, selector_exit: sample_view, cohort: Some(cohort) };
         }
         proof_with! { |= Ghost(witness) }
         available == 0
@@ -847,6 +877,9 @@ impl BankedLifo {
         ensures
             final(vs)@.contains(old(vs)@),
             published@.2.instance_id() == self.records@[id as int].ref_count().id(),
+            published@.2.value().binding.key == self.records@[id as int].key(),
+            published@.2.value().binding.matches(&self.free_records, id),
+            published@.2.value().view == final(vs)@,
             published@.0.describes(published@.2.value(), published@.2.key(), self.backing_id(), available, final(vs)@),
             published@.2.value().epoch == origin.identity(),
             published@.2.value().epoch_reset == origin.reset(),
@@ -912,8 +945,7 @@ impl BankedLifo {
                 &&& self.record_at(id)
                 &&& units.acquired(self.records@[id as int].ref_count(), old(vs)@, refs)
                 &&& self.epoch_at(units.publication.value().epoch.index(), units.publication.value().epoch)
-                &&& units.publication.value().epoch_backing ==
-                    if units.publication.value().epoch.birth.is_none() { None } else { Some(self.backing_id()) }
+
             },
         ensures
             final(vs)@.contains(old(vs)@),
