@@ -101,16 +101,21 @@ message. Each message holds a valid slot index or the end sentinel. The
 links retain their atomic layout. The tagged pop loop carries its head
 observation across the physical link load into the guarded CAS. Its
 success receipt gives the installed successor and the mutation it
-replaced. A link has one write authority, and its persistent read
-receipts identify writes in that link's history. A writer must carry
-the current write and a view that covers it. With the slot's write
-authority, a reader whose view covers that write can prove its loaded
-successor matches the write. The tagged head still needs to carry the
-top slot's write authority from publication to removal. The link constructor collects one write authority for each allocated
-slot and a view containing every initialization write. The initial
-links are either a complete ascending chain or empty successors. The
-public constructors and release paths still need to transfer these
-authorities to their stack or to the private allocator.
+replaced. The tagged invariant owns one write authority per published
+slot. Each head observation names the top link's publication, and
+acquiring the head gives the view that covers the publication. A
+successful guarded CAS checks that its observation names the current
+logical mutation. The existing top owner and the acquired view then
+bound the actual relaxed read from both sides. The installed successor
+is the one written by the removed slot's publisher, and the caller gets
+that slot's unique write authority. Verified tagged constructor and CAS
+contracts cover full and empty initial chains, push, pop, drain, and
+preservation across bank changes. The link constructor collects one
+write authority per allocated slot and a view covering its initial
+write. The production public constructors, blind push and drain paths,
+and the permanent cohort handoff still need to carry those authorities
+through their own interfaces.
+
 
 Verus checks the admission loops on return. A failed strong admission
 CAS observes a changed gate word. A frozen or saturated path attempts

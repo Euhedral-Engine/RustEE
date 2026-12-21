@@ -85,6 +85,7 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::std_specs::iter::IteratorSpecImpl",
     "vstd::std_specs::vec::axiom_spec_len",
     "vstd::tokens::ElementToken",
+    "vstd::tokens::UniqueValueToken",
     "vstd::tokens::ValueToken",
     "vstd::tokens::InstanceId",
     "vstd::wrapping::i64_specs::wrapping_add",

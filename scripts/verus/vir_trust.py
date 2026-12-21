@@ -52,6 +52,9 @@ TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|[()]|[^\s()"]+')
 STUB = "_VERUS_VERIFIED_"
 INFERRED_SPEC_READ = ["UnfinalizedReadKind", ":preliminary_kind", ["ReadKind", "Spec"], ":id", "18446744073709551615"]
 POOL_ENUM_MOVES = {
+    "euhedral_data_structures::pool::banked_lifo::trusted::chain": {
+        "apply": ("chain_push", "chain_pop"),
+    },
     "euhedral_data_structures::pool::banked_lifo::banks": {
         "_VERUS_VERIFIED_guard_current": ("bank_reader",),
         "_VERUS_VERIFIED_pop_tagged": ("guarded_head",),
@@ -102,7 +105,14 @@ GUARDED_RESULT = {
     "bank_reader": ('"attempt"', BANK_READER),
     "guarded_head": ('"current"', GUARDED_HEAD),
 }
+CHAIN_EDIT = "euhedral_data_structures::t%pool::t%banked_lifo::t%trusted::t%chain::t%ChainEdit"
+LINK_MODEL = "euhedral_data_structures::t%pool::t%banked_lifo::t%trusted::t%link_model"
+CHAIN_MOVES = {
+    "chain_push": ('"Push"', ["Typ", "Datatype", ["Dt", "Path", LINK_MODEL + "::t%LinkOwner"], [], []]),
+    "chain_pop": ('"Pop"', ["Typ", "Datatype", ["Dt", "Path", LINK_MODEL + "::t%SeenLink"], [], []]),
+}
 POOL_ENUM_PAYLOAD = {
+    **CHAIN_MOVES,
     "bank_reader": ('"Ok"', BANK_READER),
     "guarded_head": ('"Ok"', GUARDED_HEAD),
     "option_value": ('"Some"', POOL_PARAM),
@@ -210,6 +220,10 @@ def is_resolved_enum_temporary(expr, pool_moves=()):
         case _:
             return False
     guarded_result = next((GUARDED_RESULT[move] for move in pool_moves if move in GUARDED_RESULT), None)
+    chain_payload = next(
+        (CHAIN_MOVES[move][1] for move in pool_moves if move in CHAIN_MOVES and CHAIN_MOVES[move][0] == variant),
+        None,
+    )
     match datatype, variant:
         case ["Dt", "Path", "core::t%option::t%Option"], '"Some"':
             arity = 1
@@ -219,6 +233,8 @@ def is_resolved_enum_temporary(expr, pool_moves=()):
             arity = 2
         case ["Dt", "Path", "core::t%result::t%Result"], '"Ok"' if guarded_result is not None:
             arity = 2
+        case ["Dt", "Path", path], _ if path == CHAIN_EDIT and chain_payload is not None:
+            arity = 0
         case _:
             return False
     # The ordinary path requires a verifier-created temporary. The scoped pool move path also
@@ -233,6 +249,7 @@ def is_resolved_enum_temporary(expr, pool_moves=()):
                 case ["Place", "Local", ["VarIdent", name, ["VarIdentDisambiguate", "RustcId", number]]] if (
                     pool_moves and (variant, name) in {
                         ('"Some"', '"item"'), ('"Err"', '"result"'), ('"Ok"', '"attempt"'), ('"Ok"', '"current"'),
+                        ('"Push"', '"edit"'), ('"Pop"', '"edit"'),
                     }
                 ):
                     temporary = False
@@ -248,6 +265,9 @@ def is_resolved_enum_temporary(expr, pool_moves=()):
                 temporary or name != guarded_result[0] or type_arguments != [guarded_result[1], U64]
             ):
                 return False
+            if datatype == ["Dt", "Path", CHAIN_EDIT] and temporary:
+                return False
+            expected_payload = chain_payload if arity == 0 else type_arguments[0 if variant == '"Ok"' else -1]
         case _:
             return False
     match payload_read:
@@ -264,7 +284,7 @@ def is_resolved_enum_temporary(expr, pool_moves=()):
             return (
                 allowed_type and base == scrutinee and base_type == scrutinee_type
                 and guard_kind == payload_kind == INFERRED_SPEC_READ
-                and resolved_type == read_type == payload_type == type_arguments[0 if variant == '"Ok"' else -1]
+                and resolved_type == read_type == payload_type == expected_payload
                 and field_op == ["FieldOpr", ":datatype", datatype, ":variant", variant, ":field", '"0"',
                                  ":get_variant", "false", ":check", ["VariantCheck", "None"]]
             )

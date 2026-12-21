@@ -113,7 +113,9 @@ matching payload and type, and use the verifier's inferred read kind for both re
 In `FastHead::guard_current`, the record must refer to the success payload of
 `attempt: Result<BankReader, u64>`. In `FastHead::pop_tagged`, it must
 refer to the success payload of `current: Result<(u64, BankReader), u64>`.
-The proof covers the release build.
+In `OwnedChain::apply`, the record must refer to the first payload of
+`edit` with the exact `Push` or `Pop` type. The proof covers the release
+build.
 The debug build can add code under `cfg(debug_assertions)`.
 
 `scripts/verus/check_verified.py` checks the output of the verify step itself: it fails unless Verus printed a

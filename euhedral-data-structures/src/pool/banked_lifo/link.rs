@@ -112,6 +112,7 @@ impl NextLink {
     }
 
     pub(super) open spec fn current_write_seen(&self, owner: LinkOwner, view: ThreadView) -> bool {
+        &&& owner.valid()
         &&& owner.write.instance_id() == self.history_id()
         &&& owner.point.loc() == self.loc()
         &&& owner.point.get_timestamp(view).is_some()
@@ -240,7 +241,7 @@ impl NextLink {
                 LinkLog::initialize(LinkWrite { at: time, successor: next });
             proof {
                 assert(writes.value().dom() =~= point.hist().dom());
-                initialized = (LinkOwner { write, point }, view);
+                initialized = (LinkOwner { write, log: log.clone(), point }, view);
             }
             let tracked invariant = Inv::new((atomic.loc(), capacity, log.id()), (point, writes), ns);
             Self { atomic, invariant: Tracked(invariant), log: Tracked(log) }

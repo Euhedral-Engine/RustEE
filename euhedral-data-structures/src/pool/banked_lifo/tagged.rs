@@ -18,13 +18,15 @@ use crate::pool::trusted::history::{advance, contiguous, last_is_unique, last_of
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 
 #[cfg(verus_keep_ghost)]
+use super::trusted::chain::{ChainEdit, ChainEditResult, OwnedChain, publication_in, top};
+#[cfg(verus_keep_ghost)]
 use super::trusted::gate_model::publish_bank;
 #[cfg(verus_keep_ghost)]
 use super::trusted::tags::{
     self, DependentRead, FrozenObservation, Generations, HeadInit, HeadMark, MarkObservation,
-    ReadGuard,
+    ReadGuard, TagHistory,
 };
-use super::trusted::{Activation, GateModel, Published, StampLog};
+use super::trusted::{Activation, ChainStorage, GateModel, LinkDirectory, Published, StampLog};
 use super::word::cursor;
 #[cfg(verus_keep_ghost)]
 use super::word::{COHORT, END, FROZEN};
@@ -32,12 +34,12 @@ use super::word::{COHORT, END, FROZEN};
 verus! {
 
 type BankIds = (InstanceId, InstanceId);
-type Key = (CellId, nat, u32, BankIds, InstanceId);
+type Key = (CellId, nat, u32, BankIds, InstanceId, LinkDirectory, InstanceId);
 type BankModels = (GateModel::Instance, GateModel::Instance);
 type BankHistory = (Option<Published>, Option<Published>);
 type Recent = (BankHistory, BankHistory);
 type Design = (Option<Activation>, Recent);
-type Contents = (AtomicPointsTo<u64>, (Design, StampLog::ledger));
+type Contents = (AtomicPointsTo<u64>, ((Design, StampLog::ledger), ChainStorage::state));
 type Inv = ObjectiveInvariant<Key, Contents, TagPred>;
 
 pub(super) struct TaggedHead {
@@ -48,6 +50,8 @@ pub(super) struct TaggedHead {
     models: Tracked<BankModels>,
     #[allow(dead_code, reason = "physical head stamps are recorded only in proofs")]
     stamp_log: Tracked<StampLog::Instance>,
+    #[allow(dead_code, reason = "only proofs move the stored link permissions")]
+    chain_storage: Tracked<ChainStorage::Instance>,
 }
 
 spec fn published_generation(published: Option<Published>) -> Option<nat> {
@@ -67,17 +71,46 @@ spec fn known_bank(history: BankHistory, id: InstanceId) -> bool {
         && history.1.unwrap().element() < history.0.unwrap().element()
 }
 
+spec fn linked_publications(directory: LinkDirectory, log: TagHistory) -> bool {
+    forall|time: nat| #[trigger] log.marks.dom().contains(time) ==>
+        publication_in(directory, log.marks[time].word as u32, log.marks[time].successor)
+}
+
+proof fn register_top(
+    directory: LinkDirectory, previous: TagHistory, at: nat, mark: HeadMark, publish: bool,
+)
+    requires
+        linked_publications(directory, previous),
+        publication_in(directory, mark.word as u32, mark.successor),
+    ensures linked_publications(directory, tags::append(previous, at, mark, publish)),
+{
+    let log = tags::append(previous, at, mark, publish);
+    assert forall|time: nat| #[trigger] log.marks.dom().contains(time) implies
+        publication_in(directory, log.marks[time].word as u32, log.marks[time].successor) by {
+        if time != at {
+            assert(previous.marks.dom().contains(time));
+        }
+    }
+}
+
 struct TagPred;
 
 impl InvariantPredicate<Key, Contents> for TagPred {
     closed spec fn inv(key: Key, contents: Contents) -> bool {
-        let (pt, ((permit, recent), ledger)) = contents;
+        let (pt, (((permit, recent), ledger), stored)) = contents;
+        let chain = stored.value().unwrap();
         let history = pt.hist();
         let last = last_of(pt, key.1);
         &&& pt.loc() == key.0
         &&& contiguous(history, key.1, last)
         &&& ledger.instance_id() == key.4
+        &&& stored.instance_id() == key.6
+        &&& stored.value().is_some()
         &&& tags::valid(ledger.value(), history, last, generations(recent))
+        &&& linked_publications(key.5, ledger.value())
+        &&& chain.valid(key.5, history.thread_view(last))
+        &&& top(chain.order) == history.value(last) as u32
+        &&& chain.top_publication() == ledger.value().marks[last].successor
         &&& known_bank(recent.0, key.3.0)
         &&& known_bank(recent.1, key.3.1)
         &&& tag(history.value(last)) < FROZEN ==> {
@@ -141,6 +174,7 @@ impl TaggedHead {
         &&& self.invariant@.constant().0 == self.atomic.loc()
         &&& self.invariant@.constant().3 == (self.models@.0.id(), self.models@.1.id())
         &&& self.invariant@.constant().4 == self.stamp_log@.id()
+        &&& self.invariant@.constant().6 == self.chain_storage@.id()
     }
 
     pub(super) closed spec fn capacity(&self) -> u32 {
@@ -157,6 +191,10 @@ impl TaggedHead {
 
     pub(super) closed spec fn history_id(&self) -> InstanceId {
         self.stamp_log@.id()
+    }
+
+    pub(super) closed spec fn directory(&self) -> LinkDirectory {
+        self.invariant@.constant().5
     }
 
     pub(super) closed spec fn loc(&self) -> CellId {
@@ -255,7 +293,7 @@ impl TaggedHead {
             tags::valid(ledger.value(), before.hist(), last, known),
             ledger.value().marks[last].generation == Some(permit.value().0),
         ensures
-            ledger.value().marks[last].revision == dependency.observation.element().1.revision,
+            ledger.value().marks[last] == dependency.observation.element().1,
     {
         let (time, read) = dependency.observation.element();
         let current = ledger.value().marks[last];
@@ -275,25 +313,33 @@ broadcast use group_view_history;
 #[verus_verify]
 impl TaggedHead {
     #[verus_spec(atomic =>
-        with Ghost(capacity): Ghost<u32> -> init: Tracked<HeadInit>
-        requires slot < capacity || slot == END,
-        ensures init@.matches(atomic, capacity),
+        with Ghost(capacity): Ghost<u32>, Ghost(directory): Ghost<LinkDirectory>,
+            Tracked(chain): Tracked<OwnedChain>, Tracked(initial): Tracked<ViewSeen> -> init: Tracked<HeadInit>
+        requires
+            slot < capacity || slot == END,
+            chain.valid(directory, initial@),
+            top(chain.order) == slot,
+        ensures init@.matches(atomic, capacity), init@.directory == directory,
     )]
     pub(super) fn start(slot: u32) -> PAtomicWeakU64 {
         proof_decl! { let tracked init; }
         let atomic = verus_exec_expr! {{
             let word = cursor(slot, 0);
-            let (atomic, Tracked(pt), Tracked(view), Ghost(time)) = PAtomicWeakU64::new(word);
+            let (atomic, Tracked(pt), Tracked(view), Ghost(time)) =
+                PAtomicWeakU64::new_incl(word, Tracked(initial));
+            let ghost successor = chain.top_publication();
             proof {
                 assert forall|at: nat| #[trigger] pt.hist().contains_timestamp(at)
                     <==> at == time by {}
                 assert(pt.hist().dom() =~= set![time]);
                 assert(pt.hist().get(time) == Some((word, view@)));
-                tags::initialize(pt.hist(), time, word, view@);
+                chain.preserve_view(directory, initial@, view@);
+                chain.publish_top(directory, view@);
+                tags::initialize(pt.hist(), time, word, view@, successor);
             }
             let tracked (Tracked(log), Tracked(ledger), _) =
-                StampLog::Instance::new(tags::initial(word, time));
-            proof { init = HeadInit { point: pt, log, ledger, time, word }; }
+                StampLog::Instance::new(tags::initial(word, time, successor));
+            proof { init = HeadInit { point: pt, log, ledger, chain, directory, time, word }; }
             atomic
         }};
         proof_with! { |= Tracked(init) }
@@ -314,15 +360,22 @@ impl TaggedHead {
             head.banks() == (models.0.id(), models.1.id()),
             head.history_id() == init.identity(),
             head.loc() == atomic.loc(),
+            head.directory() == init.directory,
     )]
     pub(super) fn finish(atomic: PAtomicWeakU64) -> Self {
         verus_exec_expr! {{
-            let tracked HeadInit { point: pt, log: stamp_log, ledger, time, word } = init;
+            let tracked HeadInit { point: pt, log: stamp_log, ledger, chain, directory, time, word } = init;
             let ghost banks = (models.0.id(), models.1.id());
             proof {
                 assert forall|at: nat| #[trigger] pt.hist().contains_timestamp(at)
                     <==> time <= at <= time by {}
                 last_is_unique(pt, time, time);
+                chain.publish_top(directory, pt.hist().thread_view(time));
+                assert forall|at: nat| #[trigger] ledger.value().marks.dom().contains(at) implies
+                    publication_in(directory, ledger.value().marks[at].word as u32, ledger.value().marks[at].successor) by {
+                    assert(pt.hist().contains_timestamp(at));
+                    assert(at == time);
+                }
                 let initial_tag = tag(word);
                 assert(initial_tag & 1 == 0) by (bit_vector) requires initial_tag == 0,;
                 assert(bank_of(banks, word) == banks.0);
@@ -332,9 +385,10 @@ impl TaggedHead {
                 }
             }
             let tracked (Tracked(active), Tracked(published)) = models.0.publish(0, activation);
+            let tracked (Tracked(chain_storage), Tracked(stored)) = ChainStorage::Instance::initialize(chain, chain.owners);
             let tracked invariant = Inv::new(
-                (atomic.loc(), time, capacity, banks, stamp_log.id()),
-                (pt, ((Some(active), ((Some(published), None), (None, None))), ledger)),
+                (atomic.loc(), time, capacity, banks, stamp_log.id(), directory, chain_storage.id()),
+                (pt, (((Some(active), ((Some(published), None), (None, None))), ledger), stored)),
                 ns,
             );
             Self {
@@ -342,6 +396,7 @@ impl TaggedHead {
                 invariant: Tracked(invariant),
                 models: Tracked(models),
                 stamp_log: Tracked(stamp_log),
+                chain_storage: Tracked(chain_storage),
             }
         }}
     }
@@ -363,6 +418,8 @@ impl TaggedHead {
             &&& mark.word == word
             &&& mark.revision <= observation@.1.timestamp
             &&& mark.generation.is_some() == (tag(word) < FROZEN)
+            &&& mark.carries_links(final(vs)@)
+            &&& publication_in(self.directory(), word as u32, mark.successor)
             &&& guard.is_some() && tag(word) < FROZEN && tag(word) & 1 == guard.unwrap().bank
                 ==> mark.generation == Some(guard.unwrap().lease.element().0)
         }),
@@ -378,7 +435,7 @@ impl TaggedHead {
         let word = verus_exec_expr! {{
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked (pt, ((_, recent), ledger)) = &contents;
+                let tracked (pt, (((_, recent), ledger), _)) = &contents;
                 let ghost before = vs@;
                 let (word, Ghost(event)) = self.atomic.load(
                     Ordering::Acquire, Tracked(vs), Tracked(pt),
@@ -388,6 +445,7 @@ impl TaggedHead {
                     point = *pt;
                     sample = event;
                     let mark = ledger.value().marks[event.timestamp];
+                    mark.preserve_links(event.message_view, vs@);
                     stamp = self.stamp_log.borrow().observe(event.timestamp, mark, ledger);
                     if let Some(guard) = &guard {
                         if mark.generation.is_some() && tags::active_key(mark).0 == guard.bank {
@@ -427,7 +485,7 @@ impl TaggedHead {
         let word = verus_exec_expr! {{
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked (mut pt, (design, mut ledger)) = contents;
+                let tracked (mut pt, ((design, mut ledger), stored)) = contents;
                 let ghost before = pt;
                 let (word, Ghost(step)) = self.atomic.fetch_or(
                     0, Ordering::Acquire, Tracked(vs), Tracked(&mut pt),
@@ -445,9 +503,13 @@ impl TaggedHead {
                     let previous = ledger.value();
                     let mark = previous.marks[last];
                     let known = generations(design.1);
+                    ThreadView::contains_strict_contains(step.store_message_view, step.load_message_view);
+                    mark.preserve_links(step.load_message_view, step.store_message_view);
+                    stored.value().unwrap().preserve_view(self.directory(), step.load_message_view, step.store_message_view);
                     tags::append_valid(previous, before.hist(), last, known, mark, step.store_message_view, known, false);
+                    register_top(self.directory(), previous, last + 1, mark, false);
                     self.stamp_log.borrow().append(tags::append(previous, last + 1, mark, false), &mut ledger);
-                    contents = (pt, (design, ledger));
+                    contents = (pt, ((design, ledger), stored));
                 }
             });
             result
@@ -459,26 +521,30 @@ impl TaggedHead {
     #[inline]
     #[verus_spec(result =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(input): Tracked<Option<Activation>>,
-            Tracked(dependency): Tracked<Option<DependentRead<'_>>>
-            -> receipt: Tracked<(Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData, HeadMark)>, Option<Activation>, Option<FrozenObservation>)>
+            Tracked(dependency): Tracked<Option<DependentRead<'_>>>, Tracked(edit): Tracked<ChainEdit>
+            -> receipt: Tracked<(Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData, HeadMark)>, Option<Activation>, Option<FrozenObservation>, ChainEditResult)>
         requires
             self.wf(),
             in_range(new, self.capacity()),
             valid_step(self.banks(), expected, new, input),
             dependency.is_some() ==> self.valid_dependency(expected, dependency.unwrap()),
+            edit.valid(self.directory(), old(vs)@, expected as u32, new as u32,
+                if dependency.is_some() { dependency.unwrap().observation.element().1.successor } else { None }),
         ensures ({
             let observation = receipt@.0;
             let returned = receipt@.1;
             let frozen = receipt@.2;
+            let edited = receipt@.3;
             &&& frozen.is_some() == (result.is_ok() && tag(new) == FROZEN)
             &&& observation@.0.loc() == self.loc()
             &&& observation@.1.loc() == self.loc()
             &&& final(vs)@.contains(old(vs)@)
             &&& match result {
                 Ok(loaded) => {
+                    &&& edited.describes(edit, true, expected as u32, self.directory(), observation@.2.store_message_view)
                     &&& loaded == expected
                     &&& observation@.3.word == expected
-                    &&& dependency.is_some() ==> observation@.3.revision == dependency.unwrap().observation.element().1.revision
+                    &&& dependency.is_some() ==> observation@.3 == dependency.unwrap().observation.element().1
                     &&& observation@.0.hist().is_max_timestamp(observation@.2.load_timestamp)
                     &&& observation@.1.hist().is_max_timestamp(observation@.2.load_timestamp + 1)
                     &&& update_success(observation@.0, observation@.1, old(vs)@, final(vs)@, expected, new, Ordering::AcqRel, observation@.2)
@@ -495,6 +561,7 @@ impl TaggedHead {
                     }
                 },
                 Err(actual) => {
+                    &&& edited.describes(edit, false, expected as u32, self.directory(), final(vs)@)
                     &&& actual != expected
                     &&& in_range(actual, self.capacity())
                     &&& update_fail(observation@.0, observation@.1, old(vs)@, final(vs)@, actual, Ordering::Acquire, observation@.2)
@@ -513,12 +580,14 @@ impl TaggedHead {
             let ghost previous_mark;
             let tracked returned;
             let tracked frozen;
+            let tracked edited;
         }
         let result = verus_exec_expr! {{
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked (mut pt, ((mut permit, mut recent), mut ledger)) = contents;
+                let tracked (mut pt, (((mut permit, mut recent), mut ledger), mut stored)) = contents;
                 let ghost before = pt;
+                let ghost caller = vs@;
                 let (out, Ghost(step)) = self.atomic.compare_exchange(
                     expected, new, Ordering::AcqRel, Ordering::Acquire, Tracked(vs), Tracked(&mut pt),
                 );
@@ -561,10 +630,23 @@ impl TaggedHead {
                         } else {
                             returned = None;
                         }
+                        ThreadView::contains_strict_contains(step.store_message_view, step.load_message_view);
+                        let shape = stored.value().unwrap();
+                        shape.preserve_view(self.directory(), step.load_message_view, step.store_message_view);
+                        let tracked owners = self.chain_storage.borrow().take(shape, &mut stored);
+                        let tracked chain = OwnedChain { order: shape.order, owners };
+                        let tracked (applied, effect) = chain.apply(
+                            edit, self.directory(), caller, step.store_message_view, new as u32,
+                        );
+                        let successor = applied.top_publication();
+                        applied.publish_top(self.directory(), step.store_message_view);
+                        self.chain_storage.borrow().put(applied, &mut stored, applied.owners);
+                        edited = effect;
                         let mark = HeadMark {
                             word: new,
                             generation: if tag(new) < FROZEN { Some(permit.unwrap().value().0) } else { None },
                             revision: last + 1,
+                            successor,
                             retirement: if tag(new) == FROZEN {
                                 Some((tag(expected) & 1, previous_mark.generation.unwrap()))
                             } else {
@@ -574,6 +656,7 @@ impl TaggedHead {
                         let known = generations(recent);
                         tags::new_stamp(previous, before.hist(), last, old_known, mark, known);
                         tags::append_valid(previous, before.hist(), last, old_known, mark, step.store_message_view, known, true);
+                        register_top(self.directory(), previous, last + 1, mark, true);
                         self.stamp_log.borrow().append(tags::append(previous, last + 1, mark, true), &mut ledger);
                         if tag(new) == FROZEN {
                             let tracked stamp = self.stamp_log.borrow().observe(last + 1, mark, &ledger);
@@ -584,16 +667,17 @@ impl TaggedHead {
                     } else {
                         returned = input;
                         frozen = None;
+                        edited = ChainEditResult::Lost(edit);
                     }
                     prior = before;
                     post = pt;
                     event = step;
-                    contents = (pt, ((permit, recent), ledger));
+                    contents = (pt, (((permit, recent), ledger), stored));
                 }
             });
             result
         }};
-        proof_with! { |= Tracked((Ghost((prior, post, event, previous_mark)), returned, frozen)) }
+        proof_with! { |= Tracked((Ghost((prior, post, event, previous_mark)), returned, frozen, edited)) }
         result
     }
 }

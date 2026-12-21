@@ -4,7 +4,7 @@
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
 
 use super::fast::FastHead;
 use super::gate::BankReader;
@@ -14,7 +14,9 @@ use super::link::valid_successor;
 #[cfg(verus_keep_ghost)]
 use super::tagged::{bank_of, in_range, tag};
 #[cfg(verus_keep_ghost)]
-use super::trusted::link_model::TaggedPop;
+use super::trusted::chain::{ChainEdit, ChainEditResult, owns_write};
+#[cfg(verus_keep_ghost)]
+use super::trusted::link_model::{SeenLink, TaggedPop};
 #[cfg(verus_keep_ghost)]
 use super::trusted::tags::{DependentRead, MarkObservation};
 use super::word::{CLOSED, COHORT, END, FROZEN, MAX_READERS};
@@ -22,6 +24,20 @@ use super::word::{CLOSED, COHORT, END, FROZEN, MAX_READERS};
 verus! {
 
 broadcast use group_thread_view_axioms;
+
+impl FastHead {
+    pub(super) open spec fn uses_links(&self, links: Seq<NextLink>, ns: int) -> bool {
+        &&& links.len() == self.capacity()
+        &&& forall|i: int| 0 <= i < links.len() ==> {
+            let link = #[trigger] links[i];
+            &&& link.wf()
+            &&& link.namespace() == ns
+            &&& link.capacity() == self.capacity()
+            &&& self.tagged.directory().dom().contains(i as nat)
+            &&& self.tagged.directory()[i as nat] == (link.loc(), link.history_id())
+        }
+    }
+}
 
 } // verus!
 
@@ -33,7 +49,9 @@ impl FastHead {
         ensures
             final(vs)@.contains(old(vs)@),
             match out {
-                Ok((word, reader)) => receipt@.is_some() && self.ready_for_pop(&reader, word, receipt@.unwrap()),
+                Ok((word, reader)) => receipt@.is_some()
+                    && self.ready_for_pop(&reader, word, receipt@.unwrap())
+                    && receipt@.unwrap().element().1.carries_links(final(vs)@),
                 Err(word) => receipt@.is_none() && in_range(word, self.capacity()) && tag(word) == COHORT,
             },
         opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace()]
@@ -156,13 +174,7 @@ impl FastHead {
             -> replaced: Tracked<Option<TaggedPop>>
         requires
             self.wf(),
-            links@.len() == self.capacity(),
-            forall|i: int| 0 <= i < links@.len() ==> {
-                let link = #[trigger] links@[i];
-                &&& link.wf()
-                &&& link.namespace() == links_ns
-                &&& link.capacity() == self.capacity()
-            },
+            self.uses_links(links@, links_ns),
         ensures
             final(vs)@.contains(old(vs)@),
             match out {
@@ -174,6 +186,16 @@ impl FastHead {
                     &&& replaced@.unwrap().seen.point.loc() == links@[slot as int].loc()
                     &&& replaced@.unwrap().seen.receipt.instance_id() == links@[slot as int].history_id()
                     &&& replaced@.unwrap().seen.witnessed()
+                    &&& replaced@.unwrap().effect.popped().is_some()
+                    &&& {
+                        let owner = replaced@.unwrap().effect.popped().unwrap();
+                        let seen = replaced@.unwrap().seen;
+                        &&& owns_write(self.tagged.directory(), slot as nat, owner, final(vs)@)
+                        &&& owner.publication().id == links@[slot as int].history_id()
+                        &&& owner.publication().point.loc() == links@[slot as int].loc()
+                        &&& owner.write.value().at == seen.load.timestamp
+                        &&& owner.write.value().successor == seen.receipt.element().1
+                    }
                 },
                 Ok(None) => replaced@.is_none(),
                 Err(cohort) =>
@@ -188,15 +210,9 @@ impl FastHead {
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
                 self.wf(),
-                links@.len() == self.capacity(),
                 initial == old(vs)@,
                 vs@.contains(initial),
-                forall|i: int| 0 <= i < links@.len() ==> {
-                    let link = #[trigger] links@[i];
-                    &&& link.wf()
-                    &&& link.namespace() == links_ns
-                    &&& link.capacity() == self.capacity()
-                },
+                self.uses_links(links@, links_ns),
         ))]
         loop {
             proof_decl! { let tracked admission; }
@@ -243,24 +259,36 @@ impl FastHead {
                 continue;
             }
             let link = &links[slot as usize];
-            proof_decl! { let tracked observed; }
+            proof_decl! {
+                let tracked observed;
+                let ghost read_view = vs@;
+            }
             let next = {
                 proof_with! { Tracked(&mut *vs) => Tracked(observed) }
                 link.load()
             };
             proof_decl! {
                 let tracked stamp = admission.tracked_unwrap();
-                let ghost revision;
+                let tracked copied = observed.duplicate();
+                let tracked changed_at;
+            }
+            proof! {
+                let publication = stamp.element().1.successor.unwrap();
+                publication.point.get_timestamp_loc(observed.point, read_view);
             }
             let changed = {
-                proof_with! { Tracked(&mut *vs), Tracked(stamp) => Ghost(revision) }
+                proof_with! { Tracked(&mut *vs), Tracked(stamp), Tracked(copied), Ghost(read_view) => Tracked(changed_at) }
                 self.replace_guarded(&reader, word, next)
             };
             proof_with! { Tracked(&mut *vs) }
             reader.release();
             if changed {
                 proof_decl! {
-                    let tracked replaced = Some(TaggedPop { slot, revision: revision.unwrap(), seen: observed });
+                    let tracked effect = changed_at.1;
+                    let ghost owner = effect.popped().unwrap();
+                    let ghost published = changed_at.0@.1;
+                    owner.publication().preserve(published, vs@);
+                    let tracked replaced = Some(TaggedPop { slot, revision: changed_at.0@.0.unwrap(), seen: observed, effect });
                 }
                 return {
                     proof_with! { |= Tracked(replaced) }
@@ -271,14 +299,20 @@ impl FastHead {
     }
 
     #[verus_spec(changed =>
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(stamp): Tracked<MarkObservation>
-            -> result: Ghost<Option<nat>>
-        requires self.wf(), self.ready_for_pop(_reader, expected, stamp),
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(stamp): Tracked<MarkObservation>,
+            Tracked(seen): Tracked<SeenLink>, Ghost(read_view): Ghost<ThreadView>
+            -> result: Tracked<(Ghost<(Option<nat>, ThreadView)>, ChainEditResult)>
+        requires
+            self.wf(), self.ready_for_pop(_reader, expected, stamp),
             slot == END || slot < self.capacity(),
+            ChainEdit::Pop(seen, read_view).valid(self.tagged.directory(), old(vs)@, expected as u32, slot,
+                stamp.element().1.successor),
         ensures
             final(vs)@.contains(old(vs)@),
-            changed == result@.is_some(),
-            changed ==> result@ == Some(stamp.element().1.revision),
+            changed == result@.0@.0.is_some(),
+            final(vs)@.contains(result@.0@.1),
+            changed ==> result@.0@.0 == Some(stamp.element().1.revision),
+            result@.1.describes(ChainEdit::Pop(seen, read_view), changed, expected as u32, self.tagged.directory(), result@.0@.1),
         opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace()]
         no_unwind
     )]
@@ -290,7 +324,8 @@ impl FastHead {
     ) -> bool {
         proof_decl! {
             let tracked dependency = DependentRead { lease: _reader.lease(), observation: stamp };
-            let ghost result;
+            let tracked edit = ChainEdit::Pop(seen, read_view);
+            let tracked result;
         }
         proof! {
             let bank = tag(expected) & 1;
@@ -298,10 +333,10 @@ impl FastHead {
             assert(bank_of(self.tagged.banks(), expected) == dependency.lease.instance_id());
         }
         let changed = {
-            proof_with! { Tracked(vs), Tracked(Some(dependency)) => Ghost(result) }
+            proof_with! { Tracked(vs), Tracked(Some(dependency)), Tracked(edit) => Tracked(result) }
             self.advance(expected, slot)
         };
-        proof_with! { |= Ghost(result) }
+        proof_with! { |= Tracked(result) }
         changed
     }
 }

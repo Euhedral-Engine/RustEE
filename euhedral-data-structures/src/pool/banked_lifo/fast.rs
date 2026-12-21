@@ -4,12 +4,16 @@
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
 
 use super::gate::{BankGate, BankReader};
 use super::tagged::TaggedHead;
 #[cfg(verus_keep_ghost)]
 use super::tagged::{bank_of, in_range, tag, valid_step};
+#[cfg(verus_keep_ghost)]
+use super::trusted::chain::{
+    ChainEdit, ChainEditResult, LinkDirectory, OwnedChain, publication_in, top,
+};
 #[cfg(verus_keep_ghost)]
 use super::trusted::gate_model::Activation;
 #[cfg(verus_keep_ghost)]
@@ -48,6 +52,7 @@ impl FastHead {
         &&& reader.namespace() == self.banks[reader.bank_id() as int].namespace()
         &&& stamp.instance_id() == self.tagged.history_id()
         &&& stamp.element().1.word == word
+        &&& publication_in(self.tagged.directory(), word as u32, stamp.element().1.successor)
         &&& stamp.element().1.generation == Some(reader.generation())
     }
 
@@ -65,17 +70,22 @@ impl FastHead {
 #[verus_verify]
 impl FastHead {
     #[verus_spec(head =>
-        with Ghost(capacity): Ghost<u32>, Ghost(ns): Ghost<(int, int, int)>
-        requires slot < capacity || slot == END,
+        with Ghost(capacity): Ghost<u32>, Ghost(ns): Ghost<(int, int, int)>,
+            Ghost(directory): Ghost<LinkDirectory>, Tracked(chain): Tracked<OwnedChain>, Tracked(initial_view): Tracked<ViewSeen>
+        requires
+            slot < capacity || slot == END,
+            chain.valid(directory, initial_view@),
+            top(chain.order) == slot,
         ensures
             head.wf(),
             head.capacity() == capacity,
             head.namespaces() === seq![ns.0, ns.1, ns.2],
+            head.tagged.directory() == directory,
     )]
     pub(super) fn new(slot: u32) -> Self {
         proof_decl! { let tracked head_init; }
         let atomic = {
-            proof_with! { Ghost(capacity) => Tracked(head_init) }
+            proof_with! { Ghost(capacity), Ghost(directory), Tracked(chain), Tracked(initial_view) => Tracked(head_init) }
             TaggedHead::start(slot)
         };
         proof_decl! {
@@ -120,6 +130,8 @@ impl FastHead {
             in_range(word, self.capacity()),
             stamp@.instance_id() == self.tagged.history_id(),
             stamp@.element().1.word == word,
+            stamp@.element().1.carries_links(final(vs)@),
+            publication_in(self.tagged.directory(), word as u32, stamp@.element().1.successor),
             tag(word) < FROZEN && tag(word) & 1 == _reader.bank_id() ==>
                 stamp@.element().1.generation == Some(_reader.generation()),
         opens_invariants [self.tagged.namespace()]
@@ -201,7 +213,7 @@ impl FastHead {
         }
         proof_decl! { let tracked receipt; }
         let result = {
-            proof_with! { Tracked(&mut *vs), Tracked(permit), Tracked(None) => Tracked(receipt) }
+            proof_with! { Tracked(&mut *vs), Tracked(permit), Tracked(None), Tracked(ChainEdit::Preserve) => Tracked(receipt) }
             self.tagged.replace(frozen, proposed)
         };
         let Err(_) = result else { return true };
@@ -228,23 +240,27 @@ impl FastHead {
             let tracked _receipt;
         }
         let _ = {
-            proof_with! { Tracked(vs), Tracked(permit), Tracked(None) => Tracked(_receipt) }
+            proof_with! { Tracked(vs), Tracked(permit), Tracked(None), Tracked(ChainEdit::Preserve) => Tracked(_receipt) }
             self.tagged.replace(expected, proposed)
         };
     }
 
     #[inline]
     #[verus_spec(changed =>
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(dependency): Tracked<Option<DependentRead<'_>>>
-            -> replaced: Ghost<Option<nat>>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(dependency): Tracked<Option<DependentRead<'_>>>,
+            Tracked(edit): Tracked<ChainEdit> -> replaced: Tracked<(Ghost<(Option<nat>, ThreadView)>, ChainEditResult)>
         requires
             self.wf(), tag(expected) < FROZEN, slot == END || slot < self.capacity(),
             dependency.is_some() ==> self.tagged.valid_dependency(expected, dependency.unwrap()),
+            edit.valid(self.tagged.directory(), old(vs)@, expected as u32, slot,
+                if dependency.is_some() { dependency.unwrap().observation.element().1.successor } else { None }),
         ensures
             final(vs)@.contains(old(vs)@),
-            changed == replaced@.is_some(),
+            changed == replaced@.0@.0.is_some(),
+            final(vs)@.contains(replaced@.0@.1),
+            replaced@.1.describes(edit, changed, expected as u32, self.tagged.directory(), replaced@.0@.1),
             changed && dependency.is_some() ==>
-                replaced@ == Some(dependency.unwrap().observation.element().1.revision),
+                replaced@.0@.0 == Some(dependency.unwrap().observation.element().1.revision),
         opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace()]
         no_unwind
     )]
@@ -255,16 +271,20 @@ impl FastHead {
         proof_decl! { let tracked permit: Option<Activation> = None; }
         proof_decl! { let tracked receipt; }
         let result = {
-            proof_with! { Tracked(&mut *vs), Tracked(permit), Tracked(dependency) => Tracked(receipt) }
+            proof_with! { Tracked(&mut *vs), Tracked(permit), Tracked(dependency), Tracked(edit) => Tracked(receipt) }
             self.tagged.replace(expected, proposed)
         };
         let Ok(_) = result else {
+            proof_decl! { let tracked finished = (Ghost((None, vs@)), receipt.3); }
             return {
-                proof_with! { |= Ghost(None) }
+                proof_with! { |= Tracked(finished) }
                 false
             };
         };
-        proof_decl! { let ghost revision = receipt.0@.3.revision; }
+        proof_decl! {
+            let ghost revision = receipt.0@.3.revision;
+            let ghost message_view = receipt.0@.2.store_message_view;
+        }
         if next == FROZEN {
             let bank = (previous & 1) as usize;
             proof! {
@@ -278,7 +298,8 @@ impl FastHead {
             proof_with! { Tracked(vs), Tracked(permit), Tracked(receipt.2) }
             gate.close()
         }
-        proof_with! { |= Ghost(Some(revision)) }
+        proof_decl! { let tracked finished = (Ghost((Some(revision), message_view)), receipt.3); }
+        proof_with! { |= Tracked(finished) }
         true
     }
 }

@@ -26,6 +26,23 @@ impl Drop for BankReader<'_> {
 }
 
 #[cfg(verus_keep_ghost)]
+#[path = "verus/chain.rs"]
+pub(super) mod chain;
+#[cfg(verus_keep_ghost)]
+pub(super) use chain::{LinkDirectory, chain_storage as ChainStorage};
+#[cfg(not(verus_keep_ghost))]
+#[allow(
+    non_snake_case,
+    non_camel_case_types,
+    reason = "erased chain authority token names"
+)]
+pub(super) mod ChainStorage {
+    pub type Instance = ();
+    pub type state = ();
+}
+#[cfg(not(verus_keep_ghost))]
+pub(super) type LinkDirectory = ();
+#[cfg(verus_keep_ghost)]
 #[path = "verus/encoding.rs"]
 mod encoding_model;
 #[cfg(verus_keep_ghost)]

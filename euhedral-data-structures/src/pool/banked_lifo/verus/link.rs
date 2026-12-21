@@ -5,6 +5,9 @@ use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, LoadData};
 use euhedral_weak_memory::thread_view::ThreadView;
 use verus_state_machines_macros::tokenized_state_machine;
 use vstd::prelude::*;
+use vstd::tokens::InstanceId;
+
+use super::chain::ChainEditResult;
 
 verus! {
 
@@ -92,7 +95,37 @@ verus! {
 
 pub(in crate::pool::banked_lifo) tracked struct LinkOwner {
     pub tracked write: link_log::current,
+    pub tracked log: link_log::Instance,
     pub ghost point: AtomicPointsTo<u32>,
+}
+
+pub ghost struct LinkPublication {
+    pub id: InstanceId,
+    pub write: LinkWrite,
+    pub point: AtomicPointsTo<u32>,
+}
+
+impl LinkOwner {
+    pub(in crate::pool::banked_lifo) open spec fn valid(self) -> bool {
+        self.log.id() == self.write.instance_id()
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn publication(self) -> LinkPublication {
+        LinkPublication { id: self.write.instance_id(), write: self.write.value(), point: self.point }
+    }
+}
+
+impl LinkPublication {
+    pub(in crate::pool::banked_lifo) open spec fn seen(self, view: ThreadView) -> bool {
+        self.point.get_timestamp(view).is_some() && self.write.at <= self.point.get_timestamp(view).unwrap()
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn preserve(self, before: ThreadView, after: ThreadView)
+        requires self.seen(before), after.contains(before),
+        ensures self.seen(after),
+    {
+        self.point.get_timestamp_monotonic(after, before);
+    }
 }
 
 pub(in crate::pool::banked_lifo) type LinkObservation = link_log::reads;
@@ -107,9 +140,16 @@ pub(in crate::pool::banked_lifo) tracked struct TaggedPop {
     pub ghost slot: u32,
     pub ghost revision: nat,
     pub tracked seen: SeenLink,
+    pub tracked effect: ChainEditResult,
 }
 
 impl SeenLink {
+    pub(in crate::pool::banked_lifo) proof fn duplicate(tracked &self) -> (tracked copy: Self)
+        ensures copy == *self,
+    {
+        Self { receipt: self.receipt.clone(), point: self.point, load: self.load }
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn witnessed(self) -> bool {
         &&& self.receipt.element().0 == self.load.timestamp
         &&& self.point.hist().get(self.load.timestamp) == Some((self.receipt.element().1, self.load.message_view))
@@ -127,19 +167,18 @@ impl SeenLink {
 }
 
 pub(in crate::pool::banked_lifo) proof fn matches_publication(
-    tracked log: &link_log::Instance,
     tracked written: &LinkOwner,
     tracked observed: &SeenLink,
     initial: ThreadView,
 )
     requires
-        log.id() == written.write.instance_id(),
+        written.valid(),
         observed.agrees(*written, initial),
     ensures
         observed.load.timestamp == written.write.value().at,
         observed.receipt.element().1 == written.write.value().successor,
 {
-    log.observed_current(
+    written.log.observed_current(
         observed.receipt.element().0, observed.receipt.element().1, &written.write, &observed.receipt,
     );
 }

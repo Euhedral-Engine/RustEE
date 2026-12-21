@@ -12,7 +12,9 @@ use vstd::prelude::*;
 use super::super::gate::HeadIdentity;
 use super::super::tagged::{in_range, tag};
 use super::super::word::FROZEN;
+use super::chain::{LinkDirectory, OwnedChain, top};
 use super::gate_model::ReaderLease;
+use super::link_model::LinkPublication;
 
 euhedral_weak_memory::objective_tokens!(stamp_log {
     Instance,
@@ -31,6 +33,22 @@ pub ghost struct HeadMark {
     pub generation: Option<nat>,
     pub revision: nat,
     pub retirement: Option<(u32, nat)>,
+    pub successor: Option<LinkPublication>,
+}
+
+impl HeadMark {
+    pub(in crate::pool::banked_lifo) open spec fn carries_links(self, view: ThreadView) -> bool {
+        self.successor.is_some() ==> self.successor.unwrap().seen(view)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn preserve_links(self, before: ThreadView, after: ThreadView)
+        requires self.carries_links(before), after.contains(before),
+        ensures self.carries_links(after),
+    {
+        if let Some(link) = self.successor {
+            link.preserve(before, after);
+        }
+    }
 }
 
 type Stamp = (u32, nat, u32);
@@ -106,6 +124,7 @@ pub(in crate::pool::banked_lifo) open spec fn valid(
         let mark = log.marks[at];
         &&& mark.word == actual.value(at)
         &&& mark.revision <= at
+        &&& mark.carries_links(actual.thread_view(at))
         &&& known_retirement(mark, published)
         &&& mark.generation.is_some() == (tag(mark.word) < FROZEN)
         &&& mark.generation.is_some() ==>
@@ -116,11 +135,12 @@ pub(in crate::pool::banked_lifo) open spec fn valid(
         #[trigger] log.marks.dom().contains(left) && #[trigger] log.marks.dom().contains(right)
         && left <= right ==>
             log.marks[left].revision <= log.marks[right].revision
+            && (log.marks[left].revision == log.marks[right].revision ==> log.marks[left] == log.marks[right])
             && after_retirement(log.marks[left], log.marks[right])
 }
 
-pub(in crate::pool::banked_lifo) open spec fn initial(word: u64, at: nat) -> TagHistory {
-    let mark = HeadMark { word, generation: Some(0), revision: at, retirement: None };
+pub(in crate::pool::banked_lifo) open spec fn initial(word: u64, at: nat, successor: Option<LinkPublication>) -> TagHistory {
+    let mark = HeadMark { word, generation: Some(0), revision: at, retirement: None, successor };
     TagHistory {
         marks: Map::empty().insert(at, mark),
         issued: Map::empty().insert(active_key(mark), at),
@@ -128,12 +148,13 @@ pub(in crate::pool::banked_lifo) open spec fn initial(word: u64, at: nat) -> Tag
 }
 
 pub(in crate::pool::banked_lifo) proof fn initialize(
-    actual: AtomicHistory<u64>, at: nat, word: u64, view: ThreadView,
+    actual: AtomicHistory<u64>, at: nat, word: u64, view: ThreadView, successor: Option<LinkPublication>,
 )
     requires actual.is_singleton(at, (word, view)), tag(word) == 0,
-    ensures valid(initial(word, at), actual, at, ((Some(0), None), (None, None))),
+        successor.is_some() ==> successor.unwrap().seen(view),
+    ensures valid(initial(word, at, successor), actual, at, ((Some(0), None), (None, None))),
 {
-    let log = initial(word, at);
+    let log = initial(word, at, successor);
     let mark = log.marks[at];
     assert(tag(word) & 1 == 0) by (bit_vector) requires tag(word) == 0,;
     assert forall|time: nat| #[trigger] actual.contains_timestamp(time) <==> time == at by {}
@@ -237,6 +258,7 @@ pub(in crate::pool::banked_lifo) proof fn append_valid(
         publish ==> mark.revision == last + 1
             && (mark.generation.is_some() ==> !previous.issued.dom().contains(active_key(mark))),
         known_retirement(mark, new_known),
+        mark.carries_links(view),
         publish ==> forall|time: nat| #[trigger] previous.marks.dom().contains(time)
             ==> known_retirement(previous.marks[time], new_known)
                 && after_retirement(previous.marks[time], mark),
@@ -271,6 +293,7 @@ pub(in crate::pool::banked_lifo) proof fn append_valid(
         let entry = log.marks[time];
         &&& entry.word == actual.value(time)
         &&& entry.revision <= time
+        &&& entry.carries_links(actual.thread_view(time))
         &&& known_retirement(entry, new_known)
         &&& entry.generation.is_some() == (tag(entry.word) < FROZEN)
         &&& entry.generation.is_some() ==>
@@ -298,12 +321,14 @@ pub(in crate::pool::banked_lifo) proof fn append_valid(
     assert forall|left: nat, right: nat|
         #[trigger] log.marks.dom().contains(left) && #[trigger] log.marks.dom().contains(right)
         && left <= right implies log.marks[left].revision <= log.marks[right].revision
+            && (log.marks[left].revision == log.marks[right].revision ==> log.marks[left] == log.marks[right])
             && after_retirement(log.marks[left], log.marks[right]) by {
         if right == at && left != at {
             assert(previous.marks.dom().contains(left));
             assert(history.contains_timestamp(left));
             assert(left <= last);
             if publish {
+                assert(previous.marks[left].revision <= left < mark.revision);
                 assert(after_retirement(previous.marks[left], mark));
             } else {
                 assert(after_retirement(previous.marks[left], previous.marks[last]));
@@ -328,7 +353,7 @@ pub(in crate::pool::banked_lifo) proof fn reuse_same_stamp(
         log.marks[later].generation == log.marks[earlier].generation,
         tag(log.marks[earlier].word) == tag(log.marks[later].word),
     ensures
-        log.marks[earlier].revision == log.marks[later].revision,
+        log.marks[earlier] == log.marks[later],
 {
     let left = log.marks[earlier];
     let right = log.marks[later];
@@ -398,6 +423,8 @@ pub(in crate::pool::banked_lifo) tracked struct HeadInit {
     pub tracked point: AtomicPointsTo<u64>,
     pub tracked log: stamp_log::Instance,
     pub tracked ledger: stamp_log::ledger,
+    pub tracked chain: OwnedChain,
+    pub ghost directory: LinkDirectory,
     pub ghost time: nat,
     pub ghost word: u64,
 }
@@ -410,6 +437,9 @@ impl HeadInit {
         &&& self.point.hist().value(self.time) == self.word
         &&& in_range(self.word, capacity)
         &&& tag(self.word) == 0
+        &&& self.chain.valid(self.directory, self.point.hist().thread_view(self.time))
+        &&& top(self.chain.order) == self.word as u32
+        &&& self.chain.top_publication() == self.ledger.value().marks[self.time].successor
         &&& valid(self.ledger.value(), self.point.hist(), self.time, ((Some(0), None), (None, None)))
     }
 

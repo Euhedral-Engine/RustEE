@@ -67,6 +67,41 @@ class VirTrust(unittest.TestCase):
             with self.subTest(forged=forged):
                 self.assertFalse(vir_trust.is_has_resolved(vir_trust.parse(forged)[0]))
 
+    def test_tagged_chain_move_resolves_only_its_actual_payload(self):
+        module = "euhedral_data_structures::pool::banked_lifo::trusted::chain"
+        datatype = f"(Dt Path {vir_trust.CHAIN_EDIT})"
+        edit_type = f"(Typ Datatype {datatype} () ())"
+        place = f'(@@ "edit" (Place Local (VarIdent "edit" (VarIdentDisambiguate RustcId 4))) {edit_type})'
+        read = "(UnfinalizedReadKind :preliminary_kind (ReadKind Spec) :id 18446744073709551615)"
+        read_edit = f'(@@ "edit" (> ReadPlace {place} {read}) {edit_type})'
+        for variant, payload_name in (("Push", "LinkOwner"), ("Pop", "SeenLink")):
+            payload = f"(Typ Datatype (Dt Path {vir_trust.LINK_MODEL}::t%{payload_name}) () ())"
+            tested = (f'(@@ "span" (> UnaryOpr (UnaryOpr IsVariant :datatype {datatype} '
+                      f':variant "{variant}") {read_edit}) (Typ Bool))')
+            projection = (f'(@@ "span" (> ReadPlace (@@ "span" (Place Field (FieldOpr :datatype {datatype} '
+                          f':variant "{variant}" :field "0" :get_variant false :check (VariantCheck None)) '
+                          f'{place}) {payload}) {read}) {payload})')
+            resolved = f'(@@ "span" (> UnaryOpr (UnaryOpr HasResolved {payload}) {projection}) (Typ Bool))'
+            body = (f'(> AssertAssume :is_assume true :expr (@@ "span" (> Logical (LogicalOp Implies) '
+                    f'{tested} {resolved}) (Typ Bool)) :msg None)')
+
+            def uses(expression, name="apply", owner=module):
+                raw = f"(Function :name (Fun :path {owner}::{name}) :owning_module {owner} :body {expression})"
+                return vir_trust.uses_in_body(vir_trust.parse(raw)[0], set())
+
+            self.assertEqual(uses(body), {})
+            self.assertEqual(uses(body, name="pop"), {"assume": 1})
+            self.assertEqual(uses(body, owner=MODULE), {"assume": 1})
+            for forged in (
+                body.replace('"edit"', '"other"'),
+                body.replace(payload_name, "Other"),
+                body.replace(':field "0"', ':field "1"'),
+                body.replace(projection, projection.replace("RustcId 4", "RustcId 5")),
+                body.replace(read, "(ReadKind Move)"),
+                body.replace(":msg None", ':msg "user assumption"'),
+            ):
+                self.assertEqual(uses(forged), {"assume": 1})
+
     def test_pool_moves_accept_only_the_inferred_enum_read_of_the_same_payload(self):
         cases = (
             ("result::t%Result", "Ok", '"attempt"',
