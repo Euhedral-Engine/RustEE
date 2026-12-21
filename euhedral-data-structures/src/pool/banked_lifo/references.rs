@@ -18,12 +18,16 @@ use vstd::resource::Loc;
 use vstd::tokens::InstanceId;
 
 #[cfg(verus_keep_ghost)]
+use super::trusted::backings::{BackingInvariant, BackingPred, ChargeRole, RootKey};
+#[cfg(verus_keep_ghost)]
 use super::trusted::refs_history::{apply_ref_update, initial_ref_region, publish_region};
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_model::{
     RecordLease, RefUnit, ReferenceUnits, RootPublication, ZeroReferenceCount, debt_covered,
-    preserve_debt_cover, release_debt_cover, root_publication, units, units_weight,
+    preserve_debt_cover, release_debt_cover, units, units_weight,
 };
+#[cfg(verus_keep_ghost)]
+use super::trusted::root_records::RootBudget;
 #[cfg(verus_keep_ghost)]
 use super::trusted::wrapping_sub;
 use super::trusted::{MetadataKey, RefModel};
@@ -72,6 +76,12 @@ pub(super) open spec fn reference_state(key: Key, state: State) -> bool {
         &&& lease.epoch_identity() == model.value().publication.unwrap().epoch
         &&& lease.owns_epoch(model.value().start_view)
         &&& lease.epoch().unwrap().reset() == model.value().publication.unwrap().epoch_reset
+        &&& lease.epoch().unwrap().backing() == model.value().publication.unwrap().epoch_backing
+        &&& lease.epoch_identity().birth.is_some() ==> {
+            let lifetime = lease.epoch().unwrap().pin().unwrap();
+            &&& lifetime.permit.is_some()
+            &&& lifetime.permit.unwrap().value() == ChargeRole::Record(key, phase.first)
+        }
         &&& debt_covered(lease.fields().debt, model.value().units, point.hist().thread_view(phase.last))
     }
 }
@@ -179,18 +189,25 @@ impl ReferenceCount {
     #[inline]
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(zero): Tracked<ZeroReferenceCount>,
-            Tracked(lease): Tracked<RecordLease> -> published: Tracked<(ReferenceUnits, RootPublication)>
+            Tracked(lease): Tracked<RecordLease>, Tracked(backing): Tracked<&BackingInvariant> -> published: Tracked<(RootBudget, RootPublication)>
         requires
-            self.wf(), zero.ready(self, old(vs)@), count > 0,
+            self.wf(), zero.ready(self, old(vs)@), 0 < count <= u32::MAX as u64 + 1,
             lease.key() == self.key(), lease.writer_matches(), lease.registered(),
             lease.fields().seen(old(vs)@), lease.fields().first_debt == lease.fields().debt.last,
-            lease.owns_epoch(old(vs)@),
+            lease.owns_epoch(old(vs)@), lease.epoch().unwrap().idle(),
+            backing.namespace() != self.namespace(), backing.constant().0 == self.key().budget.0,
+            lease.epoch_identity().birth.is_some() == lease.epoch().unwrap().backing().is_some(),
+            lease.epoch().unwrap().backing().is_some() ==> {
+                &&& lease.epoch().unwrap().backing() == Some(backing.constant().1)
+                &&& lease.epoch().unwrap().charge() == Some(self.key().index as int)
+            },
         ensures
-            final(vs)@.contains(old(vs)@), published@.0.acquired(self, final(vs)@, count),
-            published@.0.publication_view == final(vs)@,
-            published@.0.publication.value() == lease.publication(final(vs)@),
-            root_publication(published@.1, published@.0),
-        opens_invariants [self.namespace()]
+            final(vs)@.contains(old(vs)@),
+            published@.1.instance_id() == self.id(),
+            published@.1.value() == lease.publication(final(vs)@),
+            published@.0.describes(published@.1.value(), published@.1.key(),
+                backing.constant().1, (count - 1) as u32, final(vs)@),
+        opens_invariants [self.namespace(), backing.namespace()]
         no_unwind
     )]
     #[allow(
@@ -200,29 +217,71 @@ impl ReferenceCount {
     pub(super) fn publish(&self, count: u64) {
         proof_decl! { let tracked published; }
         verus_exec_expr! {{
-            open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked (mut point, mut state) = contents;
-                let ghost old = point;
-                let ghost before = vs@;
-                let Ghost(event) = self.atomic.store(count, Ordering::Release, Tracked(vs), Tracked(&mut point));
-                proof {
-                    let previous = zero.receipt.value();
-                    self.model.borrow().zero_owner(previous, &state, &zero.receipt);
-                    zero.point.get_timestamp_loc(old, before);
-                    publish_region(old, point, state.value().region, count, event.timestamp, before, event.message_view);
-                    lease.fields().forward(before, event.message_view);
-                    lease.forward_epoch(before, event.message_view);
-                    let tracked registry = lease.registration().clone();
-                    let tracked (Tracked(token), Tracked(publication), Tracked(root)) = self.model.borrow().publish(
-                        previous, event.timestamp, count as nat, event.message_view, lease, &mut state, zero.receipt, lease,
-                    );
-                    units_weight(RefUnit { birth: event.timestamp, view: event.message_view }, count as nat);
-                    assert(publication.value().binding.key == self.key());
-                    assert(publication.value().view == vs@);
-                    let tracked units = ReferenceUnits { token, publication, registry, birth: event.timestamp, publication_view: event.message_view, point };
-                    published = (units, root);
-                    contents = (point, state);
-                }
+            open_atomic_invariant!(backing.inner() => registered => {
+                open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
+                    let tracked (mut point, mut state) = contents;
+                    let ghost old = point;
+                    let ghost before = vs@;
+                    let Ghost(event) = self.atomic.store(count, Ordering::Release, Tracked(vs), Tracked(&mut point));
+                    proof {
+                        let previous = zero.receipt.value();
+                        self.model.borrow().zero_owner(previous, &state, &zero.receipt);
+                        zero.point.get_timestamp_loc(old, before);
+                        publish_region(old, point, state.value().region, count, event.timestamp, before, event.message_view);
+                        lease.fields().forward(before, event.message_view);
+                        lease.forward_epoch(before, event.message_view);
+                        let tracked mut lease = lease;
+                        let ghost is_counted = lease.epoch_identity().birth.is_some();
+                        let ghost root_key;
+                        if is_counted {
+                            BackingPred::opened(backing.constant(), &registered);
+                            let tracked lifetime = lease.borrow_epoch(event.message_view);
+                            let tracked counted = lifetime.borrow_pin(event.message_view);
+                            let ghost expected_charge = counted.charge_key();
+                            assert(Some(expected_charge.pending) == lifetime.reset().pending);
+                            let tracked idle = lease.replace_epoch_permit(None, event.message_view).tracked_unwrap();
+                            assert(idle.key() == expected_charge);
+                            assert(Some(idle.key().pending) == lease.epoch().unwrap().reset().pending);
+                            let tracked assigned = BackingPred::bind_record(&mut registered, idle, self.key(), event.timestamp);
+                            root_key = RootKey {
+                                charge: assigned.key(), record: self.key(), birth: event.timestamp,
+                                origin: lease.publication(event.message_view),
+                            };
+                            BackingPred::fresh_root(&registered, self.model.borrow(), &state, root_key);
+                            let tracked _none = lease.replace_epoch_permit(Some(assigned), event.message_view);
+                        } else {
+                            root_key = arbitrary();
+                        }
+                        let tracked registry = lease.registration().clone();
+                        let tracked (Tracked(token), Tracked(publication), Tracked(root)) = self.model.borrow().publish(
+                            previous, event.timestamp, count as nat, event.message_view, lease, &mut state, zero.receipt, lease,
+                        );
+                        units_weight(RefUnit { birth: event.timestamp, view: event.message_view }, count as nat);
+                        assert(publication.value().binding.key == self.key());
+                        assert(publication.value().view == vs@);
+                        let tracked mut units = ReferenceUnits { token, publication, registry, birth: event.timestamp, publication_view: event.message_view, point };
+                        let tracked budget;
+                        if is_counted {
+                            let live = state.value().lease.unwrap();
+                            let tracked owner = self.model.borrow().guard_record(live, &state);
+                            let tracked permit = owner.epoch_permit(event.message_view);
+                            let tracked (structural, available) = if count == 1 {
+                                (units, None)
+                            } else {
+                                let tracked structural = units.split_for(self.key(), vs@, count, 1);
+                                (structural, Some(units))
+                            };
+                            root_key.check_unit(&structural);
+                            let tracked hold = BackingPred::hold_root(&mut registered, permit, root_key, structural);
+                            budget = RootBudget { available, hold: Some(hold) };
+                        } else {
+                            budget = RootBudget { available: Some(units), hold: None };
+                        }
+                        assert(budget.describes(root.value(), root.key(), backing.constant().1, (count - 1) as u32, vs@));
+                        published = (budget, root);
+                        contents = (point, state);
+                    }
+                });
             });
         }};
         proof_with! { |= Tracked(published) }
@@ -235,7 +294,7 @@ impl ReferenceCount {
         requires self.wf(), order == Ordering::Relaxed || order == Ordering::Acquire,
         ensures
             final(vs)@.contains(old(vs)@),
-            seen@.0.loc() == self.loc(),
+            seen@.0.loc() == self.loc(), seen@.1.order == order,
             order == Ordering::Relaxed ==> load_relaxed(seen@.0, old(vs)@, final(vs)@, value, seen@.1.timestamp, seen@.1.message_view),
             order == Ordering::Acquire ==> load_acquire(seen@.0, old(vs)@, final(vs)@, value, seen@.1.timestamp, seen@.1.message_view),
         opens_invariants [self.namespace()]
@@ -265,7 +324,10 @@ impl ReferenceCount {
         ensures
             final(vs)@.contains(old(vs)@),
             sampled@.0.loc() == self.loc(), sampled@.1.loc() == self.loc(),
-            value > 0 ==> sampled@.0.hist().is_max_timestamp(sampled@.2.load_timestamp),
+            sampled@.2.success_order == Ordering::Relaxed,
+            sampled@.2.failure_order.is_none(), sampled@.2.weak.is_none(),
+            value > 0 ==> sampled@.0.hist().is_max_timestamp(sampled@.2.load_timestamp)
+                && sampled@.1.hist().is_max_timestamp(sampled@.2.load_timestamp + 1),
             update_success(sampled@.0, sampled@.1, old(vs)@, final(vs)@, value, value, Ordering::Relaxed, sampled@.2),
         opens_invariants [self.namespace()]
         no_unwind
@@ -313,11 +375,14 @@ impl ReferenceCount {
             let (before, after, event) = observed@.1@;
             &&& final(vs)@.contains(old(vs)@)
             &&& before.loc() == self.loc() && after.loc() == self.loc()
+            &&& event.success_order == Ordering::AcqRel && event.failure_order == Some(Ordering::Relaxed)
+            &&& event.weak == Some(false)
             &&& observed@.0.is_some() == result.is_ok()
             &&& match result {
                 Ok(word) => {
                     &&& word == expected
                     &&& observed@.0.unwrap().acquired(self, final(vs)@, 1)
+                    &&& observed@.0.unwrap().point == after
                     &&& before.hist().is_max_timestamp(event.load_timestamp)
                     &&& after.hist().is_max_timestamp(event.load_timestamp + 1)
                     &&& update_success(before, after, old(vs)@, final(vs)@, expected,
@@ -380,9 +445,13 @@ impl ReferenceCount {
 
     #[inline]
     #[verus_spec(before =>
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<ReferenceUnits>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<ReferenceUnits>, Tracked(backing): Tracked<&BackingInvariant>
             -> receipt: Tracked<(Option<(ZeroReferenceCount, RecordLease)>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>)>
         requires self.wf(), held.acquired(self, old(vs)@, amount),
+            backing.namespace() != self.namespace(),
+            backing.constant().0 == self.key().budget.0,
+            held.publication.value().epoch_backing.is_some() ==>
+                held.publication.value().epoch_backing == Some(backing.constant().1),
         ensures ({
             let (prior, after, event) = receipt@.1@;
             &&& final(vs)@.contains(old(vs)@)
@@ -390,12 +459,15 @@ impl ReferenceCount {
             &&& prior.loc() == self.loc() && after.loc() == self.loc()
             &&& prior.hist().is_max_timestamp(event.load_timestamp)
             &&& after.hist().is_max_timestamp(event.load_timestamp + 1)
+            &&& event.success_order == Ordering::AcqRel
+            &&& event.failure_order.is_none() && event.weak.is_none()
             &&& update_success(prior, after, old(vs)@, final(vs)@, before,
                 (before - amount) as u64, Ordering::AcqRel, event)
             &&& receipt@.0.is_some() == (before == amount)
             &&& receipt@.0.is_some() ==> {
                 let (zero, lease) = receipt@.0.unwrap();
                 &&& zero.ready(self, final(vs)@)
+                &&& zero.point == after && zero.receipt.value() == (event.load_timestamp + 1, event.store_message_view)
                 &&& lease.binding() == held.publication.value().binding
                 &&& lease.writer_matches()
                 &&& lease.registered()
@@ -403,73 +475,85 @@ impl ReferenceCount {
                 &&& lease.fields().same_publication(held.publication.value().fields)
                 &&& lease.epoch_identity() == held.publication.value().epoch
                 &&& lease.owns_epoch(final(vs)@)
+                &&& lease.epoch().unwrap().reset() == held.publication.value().epoch_reset
+                &&& lease.epoch().unwrap().backing() == held.publication.value().epoch_backing
+                &&& lease.epoch().unwrap().idle()
             }
         }),
-        opens_invariants [self.namespace()]
+        opens_invariants [self.namespace(), backing.namespace()]
         no_unwind
     )]
     pub(super) fn release(&self, amount: u64) -> u64 {
         proof_decl! { let tracked zero; let ghost evidence; }
         let value = verus_exec_expr! {{
             let value;
-            open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked (mut point, mut state) = contents;
-                let ghost before = point;
-                let ghost caller = vs@;
-                let (word, Ghost(event)) = self.atomic.fetch_sub_wrapping(amount, Ordering::AcqRel, Tracked(vs), Tracked(&mut point));
-                value = word;
-                proof {
-                    let old_region = state.value().region;
-                    assert(held.token.multiset().count(held.token.multiset().choose()) > 0);
-                    self.model.borrow().live_refs(held.token.multiset(), held.birth, &state, &held.token);
-                    assert(old_region.first == held.birth);
-                    held.point.get_timestamp_loc(before, caller);
-                    let read = event.load_timestamp;
-                    assert(read >= old_region.first);
-                    assert(before.hist().contains_timestamp(read));
-                    assert(before.hist().value(read) == word);
-                    assert(word != 0);
-                    assert(read == old_region.last) by {
-                        if read < old_region.last {
-                            assert(before.hist().contains_timestamp(read + 1));
+            open_atomic_invariant!(backing.inner() => registered => {
+                open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
+                    let tracked (mut point, mut state) = contents;
+                    let ghost before = point;
+                    let ghost caller = vs@;
+                    let (word, Ghost(event)) = self.atomic.fetch_sub_wrapping(amount, Ordering::AcqRel, Tracked(vs), Tracked(&mut point));
+                    value = word;
+                    proof {
+                        let old_region = state.value().region;
+                        assert(held.token.multiset().count(held.token.multiset().choose()) > 0);
+                        self.model.borrow().live_refs(held.token.multiset(), held.birth, &state, &held.token);
+                        assert(old_region.first == held.birth);
+                        held.point.get_timestamp_loc(before, caller);
+                        let read = event.load_timestamp;
+                        assert(read >= old_region.first);
+                        assert(before.hist().contains_timestamp(read));
+                        assert(before.hist().value(read) == word);
+                        assert(word != 0);
+                        assert(read == old_region.last) by {
+                            if read < old_region.last {
+                                assert(before.hist().contains_timestamp(read + 1));
+                            }
                         }
+                        assert(word >= amount);
+                        assert(event.load_message_view.contains(state.value().start_view));
+                        let next = wrapping_sub(word, amount);
+                        assert(next == word - amount) by (bit_vector) requires word >= amount, next == (word - amount) as u64,;
+                        let region = apply_ref_update(before, point, old_region, word, next, event);
+                        let old_model = state.value();
+                        let debt = old_model.lease.unwrap().fields().debt;
+                        let held_units = held.token.multiset();
+                        let left = old_model.units.sub(held_units);
+                        release_debt_cover(debt, old_model.units, held_units, event.load_message_view, caller,
+                            event.store_message_view, held.birth);
+                        if word == amount {
+                            let old_lease = state.value().lease.unwrap();
+                            let published_fields = held.publication.value().fields;
+                            assert(held_units.add(left) =~= old_model.units);
+                            assert(left.len() == 0);
+                            super::trusted::lemma_multiset_empty_len(left);
+                            assert(debt.seen(event.store_message_view));
+                            self.model.borrow().current_publication(held.birth, held.publication.value(), &state, &held.publication);
+                            let published_view = state.value().start_view;
+                            let tracked (Tracked(receipt), Tracked(mut lease)) = self.model.borrow().release_last(
+                                held.token.multiset(), region, event.store_message_view, &mut state, held.token,
+                            );
+                            assert(lease == old_lease);
+                            debt.forward(event.store_message_view, vs@);
+                            published_fields.forward(published_view, vs@);
+                            lease.forward_epoch(published_view, vs@);
+                            assert(lease.fields().seen(vs@));
+                            if lease.epoch_identity().birth.is_some() {
+                                BackingPred::opened(backing.constant(), &registered);
+                                let tracked active = lease.replace_epoch_permit(None, vs@).tracked_unwrap();
+                                let tracked idle = BackingPred::free_record(&mut registered, active,
+                                    self.model.borrow(), &state, self.key(), held.birth);
+                                let tracked _ = lease.replace_epoch_permit(Some(idle), vs@);
+                            }
+                            zero = Some((ZeroReferenceCount { receipt, point }, lease));
+                        } else {
+                            self.model.borrow().release_some(held.token.multiset(), region, &mut state, held.token);
+                            zero = None;
+                        }
+                        evidence = (before, point, event);
+                        contents = (point, state);
                     }
-                    assert(word >= amount);
-                    assert(event.load_message_view.contains(state.value().start_view));
-                    let next = wrapping_sub(word, amount);
-                    assert(next == word - amount) by (bit_vector) requires word >= amount, next == (word - amount) as u64,;
-                    let region = apply_ref_update(before, point, old_region, word, next, event);
-                    let old_model = state.value();
-                    let debt = old_model.lease.unwrap().fields().debt;
-                    let held_units = held.token.multiset();
-                    let left = old_model.units.sub(held_units);
-                    release_debt_cover(debt, old_model.units, held_units, event.load_message_view, caller,
-                        event.store_message_view, held.birth);
-                    if word == amount {
-                        let old_lease = state.value().lease.unwrap();
-                        let published_fields = held.publication.value().fields;
-                        assert(held_units.add(left) =~= old_model.units);
-                        assert(left.len() == 0);
-                        super::trusted::lemma_multiset_empty_len(left);
-                        assert(debt.seen(event.store_message_view));
-                        self.model.borrow().current_publication(held.birth, held.publication.value(), &state, &held.publication);
-                        let published_view = state.value().start_view;
-                        let tracked (Tracked(receipt), Tracked(lease)) = self.model.borrow().release_last(
-                            held.token.multiset(), region, event.store_message_view, &mut state, held.token,
-                        );
-                        assert(lease == old_lease);
-                        debt.forward(event.store_message_view, vs@);
-                        published_fields.forward(published_view, vs@);
-                        lease.forward_epoch(published_view, vs@);
-                        assert(lease.fields().seen(vs@));
-                        zero = Some((ZeroReferenceCount { receipt, point }, lease));
-                    } else {
-                        self.model.borrow().release_some(held.token.multiset(), region, &mut state, held.token);
-                        zero = None;
-                    }
-                    evidence = (before, point, event);
-                    contents = (point, state);
-                }
+                });
             });
             value
         }};

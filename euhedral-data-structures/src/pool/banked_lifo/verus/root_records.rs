@@ -12,11 +12,12 @@ use super::super::encoding::Encoding;
 use super::super::references::ReferenceCount;
 use super::super::word::{END, UNINITIALIZED};
 use super::active_chain::{EpochRegistration, root_epoch};
+use super::backings::{BackingPred, BackingState, RootHold};
 use super::chain::{LinkDirectory, publication_in};
 use super::epoch_word::EpochAdoption;
 use super::link_model::LinkPublication;
 use super::metadata::MetadataKey;
-use super::refs_model::{RecordPublication, ReferenceUnits, RootPublication, root_publication};
+use super::refs_model::{RecordPublication, ReferenceUnits, RootPublication};
 
 euhedral_weak_memory::objective_tokens!(cohort_roots {
     Instance,
@@ -220,12 +221,133 @@ impl RootDependency<'_> {
     }
 }
 
-pub(in crate::pool::banked_lifo) type RootProposal = (RootPublication, ReferenceUnits);
+pub(in crate::pool::banked_lifo) type RootProposal = (RootPublication, RootBudget);
+
+/// The structural reference of a counted epoch keeps its backing charge live.
+pub tracked struct RootBudget {
+    pub tracked available: Option<ReferenceUnits>,
+    pub tracked hold: Option<RootHold>,
+}
+
+impl RootBudget {
+    pub(in crate::pool::banked_lifo) open spec fn units(self, available: u32) -> u64 {
+        if self.hold.is_some() { available as u64 } else { (available as u64 + 1) as u64 }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn describes(
+        self, publication: RecordPublication, birth: nat, registry: InstanceId, available: u32, view: ThreadView,
+    ) -> bool {
+        let key = publication.binding.key;
+        let count = self.units(available);
+        &&& view.contains(publication.view)
+        &&& self.hold.is_some() == publication.epoch.birth.is_some()
+        &&& self.hold.is_some() ==> {
+            let hold = self.hold.unwrap();
+            let named = hold.element();
+            &&& hold.instance_id() == registry
+            &&& publication.epoch_backing == Some(registry)
+            &&& named.record == key && named.birth == birth && named.origin == publication
+            &&& named.charge.epoch == publication.epoch
+            &&& Some(named.charge.pending) == publication.epoch_reset.pending
+            &&& named.charge.number == key.index as int
+        }
+        &&& self.available.is_some() == (count > 0)
+        &&& self.available.is_some() ==> {
+            let units = self.available.unwrap();
+            &&& units.acquired_for(key, view, count)
+            &&& units.birth == birth && units.publication.value() == publication
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn forward(
+        &self, publication: RecordPublication, birth: nat, registry: InstanceId, available: u32,
+        before: ThreadView, after: ThreadView,
+    )
+        requires self.describes(publication, birth, registry, available, before), after.contains(before),
+        ensures self.describes(publication, birth, registry, available, after),
+    {
+        if self.available.is_some() {
+            self.available.unwrap().forward_for(publication.binding.key, before, after, self.units(available));
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn withdraw(
+        tracked &mut self, publication: RecordPublication, birth: nat, registry: InstanceId,
+        available: u32, taken: u32, view: ThreadView,
+    ) -> (tracked unit: ReferenceUnits)
+        requires
+            old(self).describes(publication, birth, registry, available, view),
+            0 < taken <= available,
+        ensures
+            final(self).describes(publication, birth, registry, (available - taken) as u32, view),
+            final(self).hold == old(self).hold,
+            unit.acquired_for(publication.binding.key, view, taken as u64),
+            unit.birth == birth && unit.publication.value() == publication,
+    {
+        let tracked mut units = self.available.tracked_take();
+        let count = self.units(available);
+        let tracked extracted;
+        if taken as u64 == count {
+            extracted = units;
+        } else {
+            extracted = units.split_for(publication.binding.key, view, count, taken as u64);
+            self.available = Some(units);
+        }
+        extracted
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn live<'a>(
+        tracked &'a self, tracked backing: &'a BackingState, publication: RecordPublication, birth: nat,
+        registry: InstanceId, available: u32, view: ThreadView,
+    ) -> (tracked backed: (&'a ReferenceUnits, Ghost<u64>))
+        requires
+            self.describes(publication, birth, registry, available, view), BackingPred::well_formed(*backing, registry),
+        ensures
+            backed.0.acquired_for(publication.binding.key, view, backed.1@),
+            backed.0.birth == birth, backed.0.publication.value() == publication,
+    {
+        if self.available.is_some() {
+            (self.available.tracked_borrow(), Ghost(self.units(available)))
+        } else {
+            let tracked structural = BackingPred::root_unit(backing, self.hold.tracked_borrow());
+            structural.forward_for(publication.binding.key, publication.view, view, 1);
+            (structural, Ghost(1u64))
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn retire(
+        tracked self, tracked state: &mut BackingState, publication: RecordPublication, birth: nat,
+        registry: InstanceId, available: u32, view: ThreadView,
+    ) -> (tracked units: ReferenceUnits)
+        requires
+            self.describes(publication, birth, registry, available, view),
+            BackingPred::well_formed(*old(state), registry),
+        ensures
+            BackingPred::well_formed(*final(state), registry), final(state).0 == old(state).0,
+            units.acquired_for(publication.binding.key, view, (available as u64 + 1) as u64),
+            units.birth == birth && units.publication.value() == publication,
+    {
+        if self.hold.is_some() {
+            let tracked hold = self.hold.tracked_unwrap();
+            let tracked mut structural = BackingPred::drop_root(state, hold);
+            structural.forward_for(publication.binding.key, publication.view, view, 1);
+            if self.available.is_some() {
+                let tracked spendable = self.available.tracked_unwrap();
+                structural.join_for(spendable, publication.binding.key, view, 1, available as u64);
+            }
+            structural
+        } else {
+            self.available.tracked_unwrap()
+        }
+    }
+}
+
 
 pub ghost struct CohortRecords {
     pub used: Map<PublicationKey, RootPublication>,
     pub root: Option<PublicationKey>,
-    pub budget: Option<ReferenceUnits>,
+    pub budget: Option<RootBudget>,
+    pub backing: InstanceId,
     pub inline: bool,
     pub inline_tip: Option<CohortTip>,
     pub tips: Map<PublicationKey, CohortTip>,
@@ -275,15 +397,14 @@ impl CohortRecords {
 
     pub(in crate::pool::banked_lifo) open spec fn proposed_root(
         encoding: Encoding, previous: (u32, usize), next: (u32, usize), registry: InstanceId,
-        action: CohortAction, proposal: Option<RootProposal>, view: ThreadView,
+        action: CohortAction, proposal: Option<RootProposal>, view: ThreadView, backing: InstanceId,
     ) -> bool {
         &&& action.allows(encoding, previous, next)
         &&& Self::new_record(encoding, previous.1, next, registry,
             if proposal.is_some() { Some(proposal.unwrap().0) } else { None }, view)
         &&& proposal.is_some() ==> {
-            let (right, units) = proposal.unwrap();
-            &&& root_publication(right, units)
-            &&& units.acquired_for(right.value().binding.key, view, (next.0 as u64 + 1) as u64)
+            let (right, budget) = proposal.unwrap();
+            budget.describes(right.value(), right.key(), backing, next.0, view)
         }
     }
 
@@ -292,11 +413,8 @@ impl CohortRecords {
     ) -> bool {
         &&& self.budget.is_some() == encoding.record_id(pair.1)
         &&& self.budget.is_some() ==> {
-            let units = self.budget.unwrap();
             &&& self.publication().is_some()
-            &&& units.publication.value() == self.publication().unwrap()
-            &&& self.root == Some((units.publication.instance_id(), units.birth))
-            &&& units.acquired_for(self.publication().unwrap().binding.key, view, (pair.0 as u64 + 1) as u64)
+            &&& self.budget.unwrap().describes(self.publication().unwrap(), self.root.unwrap().1, self.backing, pair.0, view)
         }
     }
 
@@ -343,8 +461,7 @@ impl CohortRecords {
             let pair = choose|pair: (u32, usize)| encoding.valid(pair.0, pair.1)
                 && #[trigger] encoding.word(pair.0, pair.1) == word && self.budget_matches_pair(encoding, pair, before);
             if self.budget.is_some() {
-                let units = self.budget.unwrap();
-                units.forward_for(self.publication().unwrap().binding.key, before, after, (pair.0 as u64 + 1) as u64);
+                self.budget.unwrap().forward(self.publication().unwrap(), self.root.unwrap().1, self.backing, pair.0, before, after);
             }
             self.record_budget(encoding, word, pair, after);
         }
@@ -510,7 +627,7 @@ tokenized_state_machine! {
             #[sharding(storage_map)]
             pub consumed: Map<PublicationKey, RootPublication>,
             #[sharding(storage_option)]
-            pub budget: Option<ReferenceUnits>,
+            pub budget: Option<RootBudget>,
             #[sharding(persistent_map)]
             pub messages: Map<nat, CohortMessage>,
             #[sharding(persistent_map)]
@@ -546,9 +663,9 @@ tokenized_state_machine! {
         }
 
         init! {
-            start() {
+            start(backing: InstanceId) {
                 let records = CohortRecords {
-                    used: Map::empty(), root: None, budget: None, messages: Map::empty(),
+                    used: Map::empty(), root: None, budget: None, messages: Map::empty(), backing,
                     inline: false, inline_tip: None, tips: Map::empty(), adoptions: Map::empty(), closure: None,
                 };
                 init state = records;
@@ -589,7 +706,7 @@ tokenized_state_machine! {
         }
 
         transition! {
-            take_budget(units: ReferenceUnits) {
+            take_budget(units: RootBudget) {
                 require(pre.state.budget == Some(units));
                 withdraw budget -= Some(units);
                 update state = CohortRecords { budget: None, ..pre.state };
@@ -597,7 +714,7 @@ tokenized_state_machine! {
         }
 
         transition! {
-            put_budget(units: ReferenceUnits) {
+            put_budget(units: RootBudget) {
                 require(pre.state.budget.is_none());
                 deposit budget += Some(units);
                 update state = CohortRecords { budget: Some(units), ..pre.state };
@@ -605,10 +722,10 @@ tokenized_state_machine! {
         }
 
         #[inductive(take_budget)]
-        fn take_budget_inductive(pre: Self, post: Self, units: ReferenceUnits) {}
+        fn take_budget_inductive(pre: Self, post: Self, units: RootBudget) {}
 
         #[inductive(put_budget)]
-        fn put_budget_inductive(pre: Self, post: Self, units: ReferenceUnits) {}
+        fn put_budget_inductive(pre: Self, post: Self, units: RootBudget) {}
 
         transition! {
             write_message(at: nat, word: u64, view: ThreadView) {
@@ -651,7 +768,7 @@ tokenized_state_machine! {
         }
 
         #[inductive(start)]
-        fn start_inductive(post: Self) {}
+        fn start_inductive(post: Self, backing: InstanceId) {}
 
         #[inductive(publish)]
         fn publish_inductive(pre: Self, post: Self, publication: RootPublication, tip: CohortTip) {
@@ -699,7 +816,7 @@ tokenized_state_machine! {
         }
 
         property! {
-            live_budget(units: ReferenceUnits) {
+            live_budget(units: RootBudget) {
                 require(pre.state.budget == Some(units));
                 guard budget >= Some(units);
             }
@@ -770,23 +887,64 @@ tokenized_state_machine! {
 verus! {
 
 impl cohort_roots::Instance {
+    pub(in crate::pool::banked_lifo) proof fn withdraw_members(
+        tracked &self, tracked state: &mut cohort_roots::state, encoding: Encoding, pair: (u32, usize),
+        amount: u32, before: ThreadView, after: ThreadView,
+    ) -> (tracked unit: Option<ReferenceUnits>)
+        requires
+            old(state).instance_id() == self.id(), old(state).value().budget_matches_pair(encoding, pair, before),
+            0 < amount <= pair.0, after.contains(before),
+        ensures
+            final(state).instance_id() == self.id(),
+            final(state).value() == (CohortRecords { budget: final(state).value().budget, ..old(state).value() }),
+            final(state).value().budget_matches_pair(encoding, ((pair.0 - amount) as u32, pair.1), after),
+            unit.is_some() == encoding.record_id(pair.1),
+            unit.is_some() ==> {
+                let held = unit.unwrap();
+                let publication = old(state).value().publication().unwrap();
+                &&& held.acquired_for(publication.binding.key, after, amount as u64)
+                &&& held.birth == old(state).value().root.unwrap().1 && held.publication.value() == publication
+                &&& super::backings::positive_units(held, publication.binding.key, held.birth)
+                &&& final(state).value().budget.unwrap().hold == old(state).value().budget.unwrap().hold
+            },
+    {
+        let before_state = state.value();
+        if before_state.budget.is_some() {
+            let publication = before_state.publication().unwrap();
+            let birth = before_state.root.unwrap().1;
+            let registry = before_state.backing;
+            let tracked mut budget = self.take_budget(before_state.budget.unwrap(), state);
+            budget.forward(publication, birth, registry, pair.0, before, after);
+            let tracked result = budget.withdraw(publication, birth, registry, pair.0, amount, after);
+            assert(result.token.multiset().count(result.token.multiset().choose()) > 0);
+            self.put_budget(budget, state, budget);
+            Some(result)
+        } else {
+            None
+        }
+    }
+
     pub(in crate::pool::banked_lifo) proof fn edit_root(
         tracked &self, tracked state: &mut cohort_roots::state, encoding: Encoding,
         registry: InstanceId, previous: (u32, usize), next: (u32, usize), action: CohortAction,
         tracked proposal: Option<RootProposal>, tip: CohortTip, before: ThreadView, after: ThreadView,
+        tracked backing: &mut BackingState,
     ) -> (tracked retired: Option<ReferenceUnits>)
         requires
             old(state).instance_id() == self.id(),
             encoding.wf(), encoding.valid(previous.0, previous.1), encoding.valid(next.0, next.1),
             old(state).value().matches(encoding, registry, previous.1),
-            old(state).value().budget_matches_pair(encoding, previous, before),
+            if previous.1 == next.1 { old(state).value().budget_matches_pair(encoding, next, after) }
+            else { old(state).value().budget_matches_pair(encoding, previous, before) },
+            BackingPred::well_formed(*old(backing), old(state).value().backing),
             old(state).value().seen(before), after.contains(before),
-            CohortRecords::proposed_root(encoding, previous, next, registry, action, proposal, after),
+            CohortRecords::proposed_root(encoding, previous, next, registry, action, proposal, after, old(state).value().backing),
             proposal.is_some() ==> old(state).value().closure.is_none(),
             next.1 == encoding.empty_id() && old(state).value().closure.is_some() ==>
                 old(state).value().adoptions.dom().contains(old(state).value().closure.unwrap().epoch),
         ensures
-            final(state).instance_id() == self.id(),
+            final(state).instance_id() == self.id(), final(state).value().backing == old(state).value().backing,
+            BackingPred::well_formed(*final(backing), final(state).value().backing), final(backing).0 == old(backing).0,
             final(state).value().matches(encoding, registry, next.1),
             final(state).value().messages == old(state).value().messages,
             final(state).value().adoptions == old(state).value().adoptions,
@@ -804,11 +962,11 @@ impl cohort_roots::Instance {
                 &&& final(state).value().root == old(state).value().root
             },
             !encoding.record_id(next.1) ==> final(state).value().publication().is_none(),
-            retired.is_some() == encoding.record_id(previous.1),
+            retired.is_some() == (encoding.record_id(previous.1) && previous.1 != next.1),
             retired.is_some() ==> {
                 let units = retired.unwrap();
                 let previous_publication = old(state).value().publication().unwrap();
-                let amount = if previous.1 == next.1 { previous.0 - next.0 } else { previous.0 + 1 };
+                let amount = previous.0 as u64 + 1;
                 &&& units.publication.value() == previous_publication
                 &&& old(state).value().root == Some((units.publication.instance_id(), units.birth))
                 &&& units.acquired_for(previous_publication.binding.key, after, amount as u64)
@@ -816,24 +974,14 @@ impl cohort_roots::Instance {
     {
         let prior = state.value();
         let tracked retired;
-        let tracked kept;
-        if prior.budget.is_some() {
-            let expected = prior.budget.unwrap();
-            let key = prior.publication().unwrap().binding.key;
-            let tracked mut units = self.take_budget(expected, state);
-            units.forward_for(key, before, after, (previous.0 as u64 + 1) as u64);
-            if previous.1 == next.1 {
-                let tracked detached = units.split_for(key, after, (previous.0 as u64 + 1) as u64,
-                    (previous.0 - next.0) as u64);
-                retired = Some(detached);
-                kept = Some(units);
-            } else {
-                retired = Some(units);
-                kept = None;
-            }
+        if previous.1 != next.1 && prior.budget.is_some() {
+            let value = prior.publication().unwrap();
+            let birth = prior.root.unwrap().1;
+            let tracked budget = self.take_budget(prior.budget.unwrap(), state);
+            budget.forward(value, birth, prior.backing, previous.0, before, after);
+            retired = Some(budget.retire(backing, value, birth, prior.backing, previous.0, after));
         } else {
             retired = None;
-            kept = None;
         }
         let tracked right;
         let tracked budget;
@@ -843,7 +991,7 @@ impl cohort_roots::Instance {
             budget = Some(units);
         } else {
             right = None;
-            budget = kept;
+            budget = None;
         }
         if next.1 == super::super::encoding::FIRST_EPOCH {
             assert(previous.1 == super::super::encoding::FIRST_EPOCH);
@@ -874,6 +1022,7 @@ impl cohort_roots::Instance {
                 old(state).value().adoptions.dom().contains(old(state).value().closure.unwrap().epoch),
         ensures
             final(state).instance_id() == self.id(),
+            final(state).value().backing == old(state).value().backing,
             final(state).value().matches(encoding, registry, next.1),
             final(state).value().messages == old(state).value().messages,
             final(state).value().adoptions == old(state).value().adoptions,

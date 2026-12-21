@@ -10,11 +10,18 @@ use super::super::word::END;
 use vstd::tokens::InstanceId;
 
 use super::super::encoding::Encoding;
+use super::backings::{
+    BackingPred, BackingState, MemberHandle, MemberId, MemberKey, MemberMode, ReleasedBacking,
+    RootHold, positive_units, released_for,
+};
 use super::chain::{ChainEdit, LinkDirectory, OwnedChain, owns_write, publication_in, top};
 use super::epoch_refs::EpochIdentity;
 use super::link_model::{LinkOwner, SeenLink};
-use super::pending::{DrainEntitlement, PendingEpoch, PendingPop};
+use super::pending::{
+    BackedDrain, BackedPop, DrainEntitlement, MemberIssue, PendingEpoch, PendingPop,
+};
 use super::refs_model::RecordPublication;
+use super::refs_model::ReferenceUnits;
 use super::root_records::{CohortAction, CohortTip, RootProposal, cohort_roots};
 
 verus! {
@@ -119,6 +126,7 @@ impl RootChain {
             if available == 0 { root.vacant() }
             else {
                 root.active.is_some() && root.active.unwrap().chain == chain
+                && root.active.unwrap().pending == self.dormant.unwrap()
                 && root.ready(registration, available, view)
             },
     {
@@ -139,10 +147,33 @@ pub(in crate::pool::banked_lifo) open spec fn root_epoch(
     else { inline }
 }
 
+pub(in crate::pool::banked_lifo) open spec fn member_support(
+    identity: EpochIdentity, instance: InstanceId, registry: InstanceId,
+    unit: Option<ReferenceUnits>, root: Option<&RootHold>,
+) -> bool {
+    &&& root.is_some() == identity.birth.is_some()
+    &&& root.is_some() ==> unit.is_some()
+    &&& unit.is_some() ==> {
+        let held = unit.unwrap();
+        let published = held.publication.value();
+        &&& positive_units(held, published.binding.key, held.birth)
+        &&& published.epoch == identity
+        &&& published.epoch_reset.pending == Some(instance)
+        &&& root.is_some() ==> {
+            let named = root.unwrap().element();
+            &&& root.unwrap().instance_id() == registry
+            &&& named.charge.epoch == published.epoch
+            &&& Some(named.charge.pending) == published.epoch_reset.pending
+            &&& named.charge.number == named.record.index as int
+            &&& named.record == published.binding.key && named.birth == held.birth && named.origin == published
+        }
+    }
+}
+
 pub(in crate::pool::banked_lifo) tracked struct RootEdit {
     pub tracked owner: Option<LinkOwner>,
     pub tracked fresh: Option<PendingEpoch>,
-    pub tracked ticket: Option<PendingPop>,
+    pub tracked ticket: Option<BackedPop>,
     pub tracked observed: Option<cohort_roots::messages>,
     pub tracked link: Option<SeenLink>,
     pub tracked adopted: Option<cohort_roots::adopted>,
@@ -150,8 +181,9 @@ pub(in crate::pool::banked_lifo) tracked struct RootEdit {
 }
 
 pub(in crate::pool::banked_lifo) tracked struct RootEffect {
-    pub tracked pop: Option<PendingPop>,
-    pub tracked drain: Option<DrainEntitlement>,
+    pub tracked pop: Option<BackedPop>,
+    pub tracked drain: Option<BackedDrain>,
+    pub tracked released: Option<ReleasedBacking>,
     pub tracked owner: Option<LinkOwner>,
 }
 
@@ -199,9 +231,9 @@ impl RootEdit {
             let ticket = self.ticket.unwrap();
             let link = self.link.unwrap();
             &&& proposal.is_some() && guarded
-            &&& ticket.epoch() == old_epoch.identity
-            &&& ticket.domain() == old_epoch.domain
-            &&& ticket.instance() == old_epoch.pending
+            &&& ticket.0.epoch() == old_epoch.identity
+            &&& ticket.0.domain() == old_epoch.domain
+            &&& ticket.0.instance() == old_epoch.pending
             &&& view.contains(self.read_view)
             &&& ChainEdit::Pop(link, self.read_view).valid(
                 inline.domain.0, view, prior.tip.0, slot, prior.tip.1)
@@ -218,10 +250,17 @@ impl RootChain {
         tracked self, tracked edit: RootEdit, action: CohortAction, prior_epoch: EpochRegistration,
         new_epoch: EpochRegistration, next_slot: u32, available: u32, empty: bool,
         before: ThreadView, caller: ThreadView, after: ThreadView,
+        tracked backing: &mut BackingState, registry: InstanceId,
+        tracked member_unit: Option<ReferenceUnits>, tracked root_hold: Option<&RootHold>,
     ) -> (tracked result: (RootChain, RootEffect))
         requires
             if empty { self.vacant() && available == 0 } else { self.ready(prior_epoch, available, before) },
             after.contains(before), after.contains(caller),
+            BackingPred::well_formed(*old(backing), registry),
+            self.active.is_some() ==> self.active.unwrap().pending.covered(registry),
+            edit.fresh.is_some() ==> edit.fresh.unwrap().covered(registry),
+            action == CohortAction::Admit || action == CohortAction::Drain ==>
+                member_support(prior_epoch.identity, prior_epoch.pending, registry, member_unit, root_hold),
             prior_epoch.domain == new_epoch.domain,
             forall|index: nat| #[trigger] prior_epoch.domain.0.dom().contains(index) ==> index < prior_epoch.domain.1,
             if action == CohortAction::Push {
@@ -234,9 +273,11 @@ impl RootChain {
             } else if action == CohortAction::Remove {
                 &&& !empty && available > 0 && prior_epoch == new_epoch
                 &&& edit.ticket.is_some() && edit.link.is_some()
-                &&& edit.ticket.unwrap().epoch() == prior_epoch.identity
-                &&& edit.ticket.unwrap().instance() == prior_epoch.pending
-                &&& edit.ticket.unwrap().domain() == prior_epoch.domain
+                &&& edit.ticket.unwrap().0.epoch() == prior_epoch.identity
+                &&& edit.ticket.unwrap().0.instance() == prior_epoch.pending
+                &&& edit.ticket.unwrap().0.domain() == prior_epoch.domain
+                &&& edit.ticket.unwrap().1.instance_id() == registry
+                &&& edit.ticket.unwrap().1.key() == self.active.unwrap().pending.support_key(MemberId::Pop(edit.ticket.unwrap().0.id()))
                 &&& ChainEdit::Pop(edit.link.unwrap(), edit.read_view).valid(
                     prior_epoch.domain.0, caller, self.tip().0, next_slot, self.tip().1)
             } else if action == CohortAction::Clear {
@@ -248,6 +289,10 @@ impl RootChain {
             result.1.pop.is_some() == (action == CohortAction::Admit),
             result.1.drain.is_some() == (action == CohortAction::Drain),
             result.1.owner.is_some() == (action == CohortAction::Remove),
+            result.1.released.is_some() == (action == CohortAction::Remove),
+            result.1.released.is_some() ==> released_for(result.1.released.unwrap(), edit.ticket.unwrap().1),
+            BackingPred::well_formed(*final(backing), registry), final(backing).0 == old(backing).0,
+            result.0.active.is_some() ==> result.0.active.unwrap().pending.covered(registry),
             result.0.active.is_some() == (action != CohortAction::Clear),
             match action {
                 CohortAction::Push => {
@@ -264,16 +309,24 @@ impl RootChain {
                     &&& owner.write.value().successor == next_slot
                 },
                 CohortAction::Admit => {
+                    let (pop, handle) = result.1.pop.unwrap();
                     &&& result.0.ready(prior_epoch, (available - 1) as u32, after)
                     &&& result.0.tip() == self.tip()
-                    &&& result.0.active.unwrap().pending.owns_pop(result.1.pop.unwrap())
+                    &&& result.0.active.unwrap().pending.owns_pop(pop)
+                    &&& handle.instance_id() == registry
+                    &&& handle.key() == (MemberKey { epoch: pop.epoch(), pending: pop.instance(), member: MemberId::Pop(pop.id()) })
+                    &&& handle.value() == if member_unit.is_some() { MemberMode::Record(member_unit.unwrap()) } else { MemberMode::Direct(None) }
                     &&& result.0.active.unwrap().pending.cut() == if available == 1 { Some(0u32) } else { None }
                 },
                 CohortAction::Drain => {
+                    let (drain, handle) = result.1.drain.unwrap();
                     &&& result.0.ready(prior_epoch, 0, after)
                     &&& result.0.tip() == self.tip()
-                    &&& result.0.active.unwrap().pending.owns_drain(result.1.drain.unwrap())
-                    &&& result.1.drain.unwrap().cut() == available
+                    &&& result.0.active.unwrap().pending.owns_drain(drain)
+                    &&& handle.instance_id() == registry
+                    &&& handle.key() == (MemberKey { epoch: drain.epoch(), pending: drain.instance(), member: MemberId::Drain })
+                    &&& handle.value() == if member_unit.is_some() { MemberMode::Record(member_unit.unwrap()) } else { MemberMode::Direct(None) }
+                    &&& result.1.drain.unwrap().0.cut() == available
                     &&& result.0.active.unwrap().pending.cut() == Some(available)
                 },
                 CohortAction::Clear => result.0.vacant(),
@@ -284,6 +337,7 @@ impl RootChain {
         let tracked owner;
         let tracked pop;
         let tracked drain;
+        let tracked released;
         match action {
             CohortAction::Push => {
                 let tracked base = if empty {
@@ -302,6 +356,7 @@ impl RootChain {
                 assert(new_epoch.registered(inserted.pending));
                 active = Some(inserted);
                 owner = None;
+                released = None;
                 pop = None;
                 drain = None;
             },
@@ -310,8 +365,9 @@ impl RootChain {
                 let tracked base = self.active.tracked_unwrap();
                 let tracked ticket = edit.ticket.tracked_unwrap();
                 let tracked link = edit.link.tracked_unwrap();
-                let tracked (updated, removed) = base.remove(prior_epoch.identity, prior_epoch.domain, ticket, link,
-                    available, next_slot, edit.read_view, after, after);
+                let tracked (updated, removed, payment) = base.remove(prior_epoch.identity, prior_epoch.domain, ticket, link,
+                    available, next_slot, backing, registry, edit.read_view, after, after);
+                released = Some(payment);
                 assert(updated.chain.order.len() > 0);
                 assert(prior_epoch.registered(updated.pending));
                 active = Some(updated);
@@ -321,28 +377,43 @@ impl RootChain {
             },
             CohortAction::Admit => {
                 let tracked mut base = self.active.tracked_unwrap();
-                let tracked admission = base.issue_pop(prior_epoch.identity, prior_epoch.domain, available, before, after);
+                let tracked (ticket, issue) = base.issue_pop(prior_epoch.identity, prior_epoch.domain, available, before, after);
+                let tracked handle = base.install_backing(backing, registry, MemberId::Pop(ticket.id()), issue, member_unit, root_hold);
+                assert(base.observed(prior_epoch.identity, prior_epoch.domain, (available - 1) as u32, after));
+                assert(base.pending.owns_pop(ticket));
+                assert(base.pending.cut() == if available == 1 { Some(0u32) } else { None });
+                assert(handle.key() == (MemberKey { epoch: ticket.epoch(), pending: ticket.instance(), member: MemberId::Pop(ticket.id()) }));
+                assert(base.chain.order.len() > 0);
                 active = Some(base);
                 owner = None;
-                pop = Some(admission);
+                released = None;
+                pop = Some((ticket, handle));
                 drain = None;
             },
             CohortAction::Drain => {
                 let tracked mut base = self.active.tracked_unwrap();
-                let tracked right = base.drain(prior_epoch.identity, prior_epoch.domain, available, before, after);
+                let tracked (right, issue) = base.drain(prior_epoch.identity, prior_epoch.domain, available, before, after);
+                let tracked handle = base.install_backing(backing, registry, MemberId::Drain, issue, member_unit, root_hold);
+                assert(base.observed(prior_epoch.identity, prior_epoch.domain, 0, after));
+                assert(base.pending.owns_drain(right));
+                assert(base.pending.cut() == Some(available));
+                assert(handle.key() == (MemberKey { epoch: right.epoch(), pending: right.instance(), member: MemberId::Drain }));
+                assert(base.chain.order.len() > 0);
                 active = Some(base);
                 owner = None;
+                released = None;
                 pop = None;
-                drain = Some(right);
+                drain = Some((right, handle));
             },
             CohortAction::Clear => {
                 active = None;
                 owner = None;
+                released = None;
                 pop = None;
                 drain = None;
             },
         }
-        (RootChain { dormant: None, active, detached: None }, RootEffect { pop, drain, owner })
+        (RootChain { dormant: None, active, detached: None }, RootEffect { pop, drain, owner, released })
     }
 }
 
@@ -385,15 +456,50 @@ impl ActiveChain {
         }
     }
 
+    pub(in crate::pool::banked_lifo) proof fn install_backing(
+        tracked &mut self, tracked backing: &mut BackingState, registry: InstanceId, member: MemberId,
+        tracked issue: MemberIssue, tracked unit: Option<ReferenceUnits>, tracked root: Option<&RootHold>,
+    ) -> (tracked handle: MemberHandle)
+        requires
+            BackingPred::well_formed(*old(backing), registry),
+            old(self).pending.wf(), old(self).pending.registered_supports(registry),
+            old(self).pending.supports().dom().insert(member) == old(self).pending.support_ids(),
+            !old(self).pending.supports().dom().contains(member),
+            issue.instance_id() == old(self).pending.instance(), issue.element() == member,
+            member_support(old(self).pending.epoch(), old(self).pending.instance(), registry, unit, root),
+        ensures
+            BackingPred::well_formed(*final(backing), registry), final(backing).0 == old(backing).0,
+            final(self).chain == old(self).chain, final(self).pending.covered(registry),
+            final(self).pending.same_membership_ids(old(self).pending),
+            final(self).pending.binding() == old(self).pending.binding(),
+            final(self).pending.sealed() == old(self).pending.sealed(),
+            final(self).pending.installed() == old(self).pending.installed(),
+            handle.key() == old(self).pending.support_key(member), handle.instance_id() == registry,
+            handle.value() == if unit.is_some() { MemberMode::Record(unit.unwrap()) } else { MemberMode::Direct(None) },
+    {
+        let key = self.pending.support_key(member);
+        let tracked (ticket, handle) = if unit.is_some() {
+            BackingPred::add_record_member(backing, key, unit.tracked_unwrap(), root, issue)
+        } else {
+            BackingPred::add_inline_member(backing, key, issue)
+        };
+        self.pending.install_support(registry, member, ticket);
+        handle
+    }
+
     pub(in crate::pool::banked_lifo) proof fn issue_pop(
         tracked &mut self, identity: EpochIdentity, domain: (LinkDirectory, u32),
         available: u32, before: ThreadView, after: ThreadView,
-    ) -> (tracked pop: PendingPop)
+    ) -> (tracked pair: (PendingPop, MemberIssue))
         requires old(self).observed(identity, domain, available, before),
             old(self).pending.cut().is_none(), available > 0, after.contains(before),
         ensures
             final(self).observed(identity, domain, (available - 1) as u32, after),
-            final(self).pending.owns_pop(pop),
+            final(self).pending.owns_pop(pair.0),
+            pair.1.instance_id() == final(self).pending.instance(), pair.1.element() == MemberId::Pop(pair.0.id()),
+            final(self).pending.support_ids() == old(self).pending.support_ids().insert(pair.1.element()),
+            !old(self).pending.support_ids().contains(pair.1.element()),
+            final(self).pending.supports() == old(self).pending.supports(),
             final(self).pending.cut() == if available == 1 { Some(0u32) } else { None },
             final(self).pending.instance() == old(self).pending.instance(),
             final(self).chain == old(self).chain,
@@ -405,12 +511,16 @@ impl ActiveChain {
     pub(in crate::pool::banked_lifo) proof fn drain(
         tracked &mut self, identity: EpochIdentity, domain: (LinkDirectory, u32),
         available: u32, before: ThreadView, after: ThreadView,
-    ) -> (tracked drain: DrainEntitlement)
+    ) -> (tracked pair: (DrainEntitlement, MemberIssue))
         requires old(self).observed(identity, domain, available, before),
             old(self).pending.cut().is_none(), available > 0, after.contains(before),
         ensures
             final(self).observed(identity, domain, 0, after),
-            final(self).pending.owns_drain(drain), drain.cut() == available,
+            final(self).pending.owns_drain(pair.0), pair.0.cut() == available,
+            pair.1.instance_id() == final(self).pending.instance(), pair.1.element() == MemberId::Drain,
+            final(self).pending.support_ids() == old(self).pending.support_ids().insert(MemberId::Drain),
+            !old(self).pending.support_ids().contains(MemberId::Drain),
+            final(self).pending.supports() == old(self).pending.supports(),
             final(self).pending.cut() == Some(available),
             final(self).pending.instance() == old(self).pending.instance(),
             final(self).chain == old(self).chain,
@@ -440,15 +550,20 @@ impl ActiveChain {
 
     pub(in crate::pool::banked_lifo) proof fn remove(
         tracked self, identity: EpochIdentity, domain: (LinkDirectory, u32),
-        tracked pop: PendingPop, tracked seen: SeenLink, available: u32, next: u32,
+        tracked pop: BackedPop, tracked seen: SeenLink, available: u32, next: u32,
+        tracked backing: &mut BackingState, registry: InstanceId,
         observed: ThreadView, before: ThreadView, after: ThreadView,
-    ) -> (tracked updated: (Self, LinkOwner))
+    ) -> (tracked updated: (Self, LinkOwner, ReleasedBacking))
         requires self.observed(identity, domain, available, before), self.pending.cut().is_none(),
-            self.pending.owns_pop(pop), available > 0, after.contains(before),
+            self.pending.owns_pop(pop.0), available > 0, after.contains(before),
+            self.pending.covered(registry), BackingPred::well_formed(*old(backing), registry),
+            pop.1.instance_id() == registry, pop.1.key() == self.pending.support_key(MemberId::Pop(pop.0.id())),
             ChainEdit::Pop(seen, observed).valid(domain.0, before, top(self.chain.order), next, self.chain.top_publication()),
         ensures
             updated.0.observed(identity, domain, available, after),
-            updated.0.pending.instance() == self.pending.instance(),
+            updated.0.pending.instance() == self.pending.instance(), updated.0.pending.covered(registry),
+            BackingPred::well_formed(*final(backing), registry), old(backing).0 == final(backing).0,
+            released_for(updated.2, pop.1),
             updated.0.chain.order == self.chain.order.drop_first(), top(updated.0.chain.order) == next,
             owns_write(domain.0, top(self.chain.order) as nat, updated.1, after),
             self.chain.top_publication() == Some(updated.1.publication()),
@@ -456,11 +571,16 @@ impl ActiveChain {
     {
         self.chain.preserve_view(domain.0, before, after);
         let tracked mut pending = self.pending;
-        pending.remove_pop(pop);
+        let tracked (ticket, handle) = pop;
+        pending.observe_pop(&ticket);
+        let tracked registered = pending.withdraw_support(registry, MemberId::Pop(ticket.id()));
+        let tracked (issue, released) = BackingPred::complete(backing, registered, handle);
+        pending.remove_pop(ticket, issue);
+        assert(pending.support_ids() == pending.supports().dom());
         let tracked edit = ChainEdit::Pop(seen, observed);
         let tracked (chain, outcome) = self.chain.apply(edit, domain.0, before, after, next);
         let tracked owner = outcome.owner.tracked_unwrap();
-        (Self { chain, pending }, owner)
+        (Self { chain, pending }, owner, released)
     }
 }
 

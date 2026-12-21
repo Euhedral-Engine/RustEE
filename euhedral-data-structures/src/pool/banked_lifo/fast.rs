@@ -80,7 +80,7 @@ impl FastHead {
 impl FastHead {
     #[verus_spec(head =>
         with Ghost(registry): Ghost<(InstanceId, Map<nat, MetadataKey>)>, Ghost(capacity): Ghost<u32>, Ghost(ns): Ghost<(int, int, int)>,
-            Ghost(directory): Ghost<LinkDirectory>, Ghost(inline): Ghost<EpochRegistration>,
+            Ghost(directory): Ghost<LinkDirectory>, Ghost(inline): Ghost<EpochRegistration>, Ghost(backing): Ghost<InstanceId>,
             Tracked(pending): Tracked<PendingEpoch>, Tracked(chain): Tracked<OwnedChain>, Tracked(initial_view): Tracked<ViewSeen>
             -> initialized: Tracked<ViewSeen>
         requires
@@ -88,12 +88,12 @@ impl FastHead {
             cohort_encoding(capacity).wf(),
             chain.valid(directory, initial_view@),
             forall|slot: nat| #[trigger] directory.dom().contains(slot) ==> slot < capacity,
-            inline.registered(pending), pristine(pending), inline.identity.birth.is_none(),
+            inline.registered(pending), pristine(pending), inline.identity.birth.is_none(), pending.covered(backing),
             inline.domain == (directory, capacity),
             top(chain.order) == slot,
         ensures
             head.wf(), head.tagged.record_registry() == registry.0, head.tagged.registered_records() == registry.1,
-            head.capacity() == capacity,
+            head.capacity() == capacity, head.tagged.backing_id() == backing,
             head.namespaces() === seq![ns.0, ns.1, ns.2],
             head.tagged.directory() == directory, head.tagged.inline_registration() == inline,
             head.tagged.initial_chain() == chain,
@@ -124,7 +124,7 @@ impl FastHead {
             let tracked models = (zero.model(), one.model());
         }
         let tagged = {
-            proof_with! { Ghost(registry), Ghost(ns.0), Ghost(capacity), Ghost(inline), Tracked(pending), Tracked(head_init), Tracked(models), Tracked(activation) }
+            proof_with! { Ghost(registry), Ghost(ns.0), Ghost(capacity), Ghost(inline), Ghost(backing), Tracked(pending), Tracked(head_init), Tracked(models), Tracked(activation) }
             TaggedHead::finish(atomic)
         };
         proof_with! { |= Tracked(initialized) }

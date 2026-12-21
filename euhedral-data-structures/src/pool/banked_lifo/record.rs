@@ -30,6 +30,8 @@ use super::trusted::IdStart;
 #[cfg(verus_keep_ghost)]
 use super::trusted::MetadataKey;
 #[cfg(verus_keep_ghost)]
+use super::trusted::backings::BackingInvariant;
+#[cfg(verus_keep_ghost)]
 use super::trusted::debt_calls::{DebtCheck, DebtResult};
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_charges::epoch_charges;
@@ -44,12 +46,14 @@ use super::trusted::record_fields::{
     EpochRead, FieldStamp, FieldWriter, FieldWrites, VacantRecord, newest_store,
 };
 #[cfg(verus_keep_ghost)]
+use super::trusted::refs_model::RootPublication;
+#[cfg(verus_keep_ghost)]
 use super::trusted::refs_model::{
     RecordLease, RefUnit, ReferenceUnits, ZeroReferenceCount, debt_covered, record_epoch_charge,
     view_covers,
 };
 #[cfg(verus_keep_ghost)]
-use super::trusted::refs_model::{RootPublication, root_publication};
+use super::trusted::root_records::RootBudget;
 use super::trusted::{DebtCalls, FieldState};
 #[cfg(verus_keep_ghost)]
 use super::trusted::{RefModel, UniqueKeyValueToken};
@@ -361,26 +365,31 @@ impl Record {
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(vacant): Tracked<VacantRecord>, Tracked(ready): Tracked<&IdStart::ready>,
             Tracked(bit): Tracked<IdLease>, Ghost(ids): Ghost<&FreeIds>, Ghost(id): Ghost<usize>,
-            Tracked(lifetime): Tracked<EpochLifetime>, Tracked(inline_charge): Tracked<Option<epoch_charges::slots>>
-            -> published: Tracked<(ReferenceUnits, Ghost<(FieldWrites, FieldState)>, RootPublication)>
+            Tracked(lifetime): Tracked<EpochLifetime>, Tracked(inline_charge): Tracked<Option<epoch_charges::slots>>, Tracked(backing): Tracked<&BackingInvariant>
+            -> published: Tracked<(RootBudget, Ghost<(FieldWrites, FieldState)>, RootPublication)>
         requires
             self.wf(), ids.wf(), ids.started(*ready), vacant.fields_ready(self.key(), old(vs)@), vacant.charge.is_none(),
             ids.owns(id, bit), ids.keys().dom().contains(id as nat), ids.keys()[id as nat] == self.key(),
             lifetime.seen(old(vs)@), lifetime.identity().index() == epoch,
-            record_epoch_charge(self.key(), lifetime, inline_charge),
+            record_epoch_charge(self.key(), lifetime, inline_charge), lifetime.idle(),
+            backing.constant().0 == self.key().budget.0,
+            backing.namespace() != self.ref_count().namespace(),
+            lifetime.identity().birth.is_some() == lifetime.backing().is_some(),
+            lifetime.backing().is_some() ==> lifetime.backing() == Some(backing.constant().1),
         ensures
             final(vs)@.contains(old(vs)@),
-            published@.0.acquired(self.ref_count(), final(vs)@, (available as nat + 1) as u64),
-            published@.0.publication_view == final(vs)@,
-            published@.0.publication.value().binding.matches(ids, id),
-            published@.0.publication.value().fields == published@.1@.1,
-            root_publication(published@.2, published@.0),
-            published@.0.publication.value().epoch == lifetime.identity(),
-            published@.0.publication.value().epoch_reset == lifetime.reset(),
+            published@.2.instance_id() == self.ref_count().id(),
+            published@.0.describes(published@.2.value(), published@.2.key(), backing.constant().1, available, final(vs)@),
+            published@.2.value().view == final(vs)@,
+            published@.2.value().binding.matches(ids, id),
+            published@.2.value().fields == published@.1@.1,
+            published@.2.value().epoch == lifetime.identity(),
+            published@.2.value().epoch_reset == lifetime.reset(),
+            published@.2.value().epoch_backing == lifetime.backing(),
             published@.1@.1.seen(final(vs)@),
             published@.1@.0.current(published@.1@.1),
-            published@.1@.0.published(self, old(vs)@, published@.0.publication_view, slot, available, epoch, debt),
-        opens_invariants [self.namespace(), self.ref_count().namespace()]
+            published@.1@.0.published(self, old(vs)@, published@.2.value().view, slot, available, epoch, debt),
+        opens_invariants [self.namespace(), self.ref_count().namespace(), backing.namespace()]
         no_unwind
     )]
     #[allow(
@@ -474,7 +483,7 @@ impl Record {
             lifetime.forward(initial, vs@);
             let tracked lease = RecordLease::from_claim(ids, id, bit, writer, ready.clone(), lifetime, vs@, inline_charge);
         }
-        proof_with! { Tracked(&mut *vs), Tracked(zero), Tracked(lease) => Tracked(units) }
+        proof_with! { Tracked(&mut *vs), Tracked(zero), Tracked(lease), Tracked(backing) => Tracked(units) }
         self.refs.publish(available as u64 + 1);
         proof_decl! {
             let ghost writes = FieldWrites { debt: (debt_write.0, debt_write.1), slot: (slot_write.0, slot_write.1), birth: (birth_write.0, birth_write.1), epoch: (epoch_write.0, epoch_write.1) };

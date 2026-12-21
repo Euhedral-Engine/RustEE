@@ -12,15 +12,22 @@ use super::record::Record;
 #[cfg(verus_keep_ghost)]
 use super::tagged::tag;
 #[cfg(verus_keep_ghost)]
+use super::trusted::AvailabilityObservation;
+use super::trusted::BackingInvariant;
+#[cfg(verus_keep_ghost)]
 use super::trusted::active_chain::EpochRegistration;
 #[cfg(verus_keep_ghost)]
+use super::trusted::backings::{BackingPred, MemberHandle, MemberMode};
+#[cfg(verus_keep_ghost)]
 use super::trusted::chain::{OwnedChain, initial_directory, initial_order, top};
+#[cfg(verus_keep_ghost)]
+use super::trusted::create_open_invariant_credit;
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_word::EpochAccess;
 #[cfg(verus_keep_ghost)]
 use super::trusted::link_model::describes_links;
 #[cfg(verus_keep_ghost)]
-use super::trusted::AvailabilityObservation;
+use super::trusted::root_records::RootBudget;
 #[cfg(verus_keep_ghost)]
 use super::trusted::tags::{CohortAvailability, CohortReady, MarkObservation};
 #[cfg(verus_keep_ghost)]
@@ -32,6 +39,8 @@ use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, LoadData, load_relaxed, update_success};
 #[cfg(verus_keep_ghost)]
 use vstd::cell::CellId;
+#[cfg(verus_keep_ghost)]
+use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::set_lib::range_set_properties;
@@ -51,9 +60,9 @@ use super::trusted::id_model::{IdLease, IdRelease};
 #[cfg(verus_keep_ghost)]
 use super::trusted::record_fields::{EpochRead, FieldState, FieldWrites, VacantRecord};
 #[cfg(verus_keep_ghost)]
-use super::trusted::refs_model::{RecordDecrement, ReferenceUnits};
+use super::trusted::refs_model::RootPublication;
 #[cfg(verus_keep_ghost)]
-use super::trusted::refs_model::{RootPublication, root_publication};
+use super::trusted::refs_model::{RecordDecrement, ReferenceUnits};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::group_view_history;
 #[cfg(verus_keep_ghost)]
@@ -72,6 +81,8 @@ pub(in crate::pool) struct BankedLifo {
     pub(super) records: Vec<Record>,
     pub(super) epochs: Vec<Epoch>,
     pub(super) links: Vec<NextLink>,
+    #[allow(dead_code, reason = "only proofs use the epoch backing registry")]
+    pub(super) backing: Tracked<BackingInvariant>,
 }
 
 pub(in crate::pool) struct LifoHead {
@@ -90,6 +101,8 @@ impl LifoHead {
         &&& self.fast.wf()
         &&& self.fast.tagged.record_registry() == lifo.free_records.start_id()
         &&& self.fast.tagged.registered_records() == lifo.free_records.keys()
+        &&& self.fast.tagged.backing_id() == lifo.backing_id()
+        &&& self.initial_epoch.ref_count().key().3 == lifo.backing_id()
         &&& self.fast.uses_links(lifo.links@, link_ns)
         &&& self.fast.tagged.directory() == lifo.link_directory()
         &&& self.initial_epoch.wf() && self.initial_epoch.permanent()
@@ -163,6 +176,18 @@ impl LifoHead {
 }
 
 impl BankedLifo {
+    pub(super) closed spec fn backing_id(&self) -> InstanceId {
+        self.backing@.constant().1
+    }
+
+    pub(in crate::pool) closed spec fn backing_namespace(&self) -> int {
+        self.backing@.namespace()
+    }
+
+    pub(super) closed spec fn backing_budget(&self) -> InstanceId {
+        self.backing@.constant().0
+    }
+
     pub(in crate::pool) fn array_fits<T>(count: usize) -> (fits: bool)
         ensures fits == (count as nat * size_of::<T>() as nat <= isize::MAX as nat),
         opens_invariants none
@@ -240,6 +265,8 @@ impl BankedLifo {
         &&& self.free_records.keys().dom().contains(id as nat)
         &&& self.free_records.keys()[id as nat] == self.records@[id as int].key()
         &&& self.records@[id as int].key().index == id
+        &&& self.records@[id as int].key().budget.0 == self.backing_budget()
+        &&& self.records@[id as int].ref_count().namespace() != self.backing_namespace()
         &&& self.records@[id as int].key().registry == self.free_records.start_id()
     }
 
@@ -252,6 +279,10 @@ impl BankedLifo {
             &&& id < self.epochs@.len()
             &&& self.epochs@[id as int].wf() && !self.epochs@[id as int].permanent()
             &&& self.epochs@[id as int].key() == epoch.key
+            &&& self.epochs@[id as int].ref_count().key().3 == self.backing_id()
+            &&& self.epochs@[id as int].ref_count().key().1 == self.backing_budget()
+            &&& self.epochs@[id as int].ref_count().namespace() != self.backing_namespace()
+            &&& self.epochs@[id as int].namespace() != self.backing_namespace()
             &&& self.free_epochs.wf()
             &&& self.free_epochs.keys().dom().contains(id as nat)
             &&& self.free_epochs.keys()[id as nat] == epoch.key
@@ -372,6 +403,7 @@ impl BankedLifo {
     ) -> Result<Self, StorageError> {
         proof_decl! {
             let tracked (Tracked(budget), Tracked(mut charges)) = epoch_charges::Instance::new(epoch_count as int);
+            let tracked backing = BackingPred::initialize(budget.id(), super::trusted::startup::backing_namespace(record_ns, epoch_ns));
             let tracked recorded;
         }
         let record_allocation = {
@@ -389,7 +421,7 @@ impl BankedLifo {
         let (records, free_records) = record_allocation.unwrap();
         proof_decl! { let tracked epochs_ready; }
         let epoch_allocation = {
-            proof_with! { Ghost(epoch_ns.0), Ghost(epoch_ns.1), Ghost(budget.id()), Ghost(epoch_ns.2),
+            proof_with! { Ghost(epoch_ns.0), Ghost(epoch_ns.1), Ghost(budget.id()), Ghost(epoch_ns.2), Ghost(backing.constant().1),
             Tracked(recorded.0) => Tracked(epochs_ready) }
             Epoch::allocate(epoch_count)
         };
@@ -415,14 +447,15 @@ impl BankedLifo {
             };
         }
         let links = linked.unwrap();
-        let lifo = Self {
+        let lifo = verus_exec_expr! { Self {
             encoding,
             free_records,
             free_epochs,
             records,
             epochs,
             links,
-        };
+            backing: Tracked(backing),
+        } };
         proof_decl! {
             let tracked built = BankedInitial {
                 owners: assembled.0, charges, record_start: recorded.1.tracked_unwrap(),
@@ -471,7 +504,7 @@ impl BankedLifo {
             let tracked epoch_ready;
         }
         let initial_epoch = {
-            proof_with! { Ghost(epoch_ns.0), Ghost(epoch_ns.1), Ghost(unused), Ghost(0int), Ghost(true),
+            proof_with! { Ghost(epoch_ns.0), Ghost(epoch_ns.1), Ghost(unused), Ghost(0int), Ghost(self.backing_id()), Ghost(true),
             Ghost(unused), Ghost(FIRST_EPOCH), Ghost((directory, capacity)), Tracked(initial) => Tracked(epoch_ready) }
             Epoch::new()
         };
@@ -484,7 +517,7 @@ impl BankedLifo {
         }
         let fast = {
             proof_with! { Ghost((self.free_records.start_id(), self.free_records.keys())), Ghost(capacity), Ghost(head_ns), Ghost(directory),
-            Ghost(inline), Tracked(pending), Tracked(chain), Tracked(ready_view) => Tracked(fast_ready) }
+            Ghost(inline), Ghost(self.backing_id()), Tracked(pending), Tracked(chain), Tracked(ready_view) => Tracked(fast_ready) }
             FastHead::new(slot)
         };
         proof! {
@@ -656,7 +689,8 @@ impl BankedLifo {
             self.epoch_at(id, origin.identity()), self.epoch_charge(id, charge), origin.seen(old(vs)@),
         ensures
             final(vs)@.contains(old(vs)@), retained@.seen(final(vs)@), retained@.identity() == origin.identity(),
-            retained@.reset() == origin.reset(),
+            retained@.reset() == origin.reset(), retained@.idle(),
+            retained@.backing() == if id == FIRST_EPOCH { None } else { Some(self.backing_id()) },
             retained@.charge() == if charge.is_some() { Some(charge.unwrap().element()) } else { None },
         no_unwind
     )]
@@ -673,7 +707,7 @@ impl BankedLifo {
                 let tracked incoming = charge.tracked_unwrap();
                 let tracked incremented;
             }
-            proof_with! { Tracked(vs), Tracked(current), Tracked(incoming) => Tracked(incremented) }
+            proof_with! { Tracked(vs), Tracked(current), Tracked(incoming), Tracked(self.backing.borrow()) => Tracked(incremented) }
             epoch.count().retain();
             proof! { retained = EpochLifetime::counted(incremented.0, epoch.key(), vs@); }
             return {
@@ -689,33 +723,37 @@ impl BankedLifo {
     #[inline]
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(inline): Tracked<Option<&EpochLifetime>>,
-            Tracked(held): Tracked<Option<&ReferenceUnits>>, Ghost(amount): Ghost<u64>,
-            Tracked(charge): Tracked<Option<epoch_charges::slots>> -> retained: Tracked<EpochLifetime>
+            Tracked(member): Tracked<MemberHandle>, Tracked(charge): Tracked<Option<epoch_charges::slots>>
+            -> retained: Tracked<(EpochLifetime, Option<ReferenceUnits>, MemberHandle)>
         requires
-            self.epoch_charge(id, charge),
-            inline.is_some() == (id == FIRST_EPOCH),
-            inline.is_some() ==> inline.unwrap().seen(old(vs)@) && inline.unwrap().identity().birth.is_none(),
-            held.is_none() == (record == FIRST_EPOCH),
-            record == FIRST_EPOCH ==> id == FIRST_EPOCH,
-            held.is_some() ==> {
-                let units = held.unwrap();
+            member.instance_id() == self.backing_id(), self.epoch_at(id, member.key().epoch),
+            self.epoch_charge(id, charge), inline.is_some() == (id == FIRST_EPOCH),
+            member.value().record().is_some() == (record != FIRST_EPOCH),
+            inline.is_some() ==> inline.unwrap().seen(old(vs)@) && inline.unwrap().identity() == member.key().epoch,
+            if record == FIRST_EPOCH {
+                id == FIRST_EPOCH && member.value() == MemberMode::Direct(None)
+            } else {
                 &&& self.record_at(record)
-                &&& units.acquired(self.records@[record as int].ref_count(), old(vs)@, amount)
-                &&& self.epoch_at(id, units.publication.value().epoch)
+                &&& member.value().record().unwrap().acquired(self.records@[record as int].ref_count(), old(vs)@, 1)
+                &&& member.value().record().unwrap().publication.value().epoch == member.key().epoch
                 &&& if id == FIRST_EPOCH {
-                    units.publication.value().epoch == inline.unwrap().identity()
-                        && units.publication.value().epoch_reset == inline.unwrap().reset()
+                    member.value().record().unwrap().publication.value().epoch_reset == inline.unwrap().reset()
                 } else {
                     self.records@[record as int].ref_count().namespace() != self.epochs@[id as int].ref_count().namespace()
                 }
             },
         ensures
-            final(vs)@.contains(old(vs)@), retained@.seen(final(vs)@),
-            if held.is_some() {
-                let publication = held.unwrap().publication.value();
-                retained@.identity() == publication.epoch && retained@.reset() == publication.epoch_reset
-            } else { retained@.identity() == inline.unwrap().identity() && retained@.reset() == inline.unwrap().reset() },
-            retained@.charge() == if charge.is_some() { Some(charge.unwrap().element()) } else { None },
+            final(vs)@.contains(old(vs)@), retained@.0.seen(final(vs)@),
+            retained@.0.identity() == member.key().epoch,
+            retained@.0.backing() == if id == FIRST_EPOCH { None } else { Some(self.backing_id()) },
+            retained@.0.charge() == if charge.is_some() { Some(charge.unwrap().element()) } else { None },
+            retained@.0.reset() == if id == FIRST_EPOCH { inline.unwrap().reset() }
+                else { member.value().record().unwrap().publication.value().epoch_reset },
+            retained@.1 == member.value().record(),
+            retained@.1.is_some() ==> retained@.1.unwrap().acquired(self.records@[record as int].ref_count(), final(vs)@, 1),
+            retained@.2.key() == member.key(), retained@.2.instance_id() == member.instance_id(),
+            retained@.2.value() == MemberMode::Direct(if id == FIRST_EPOCH { None } else { Some(retained@.0.pin().unwrap().charge_key()) }),
+            id != FIRST_EPOCH ==> retained@.0.pin().unwrap().permit.is_none(),
         no_unwind
     )]
     #[allow(
@@ -724,8 +762,24 @@ impl BankedLifo {
     )]
     pub(super) fn retain_epoch_from_record(&self, record: usize, id: usize) {
         if id == FIRST_EPOCH {
+            proof_decl! {
+                let tracked credit = create_open_invariant_credit();
+                let tracked retained;
+            }
+            proof! {
+                let tracked inline = inline.tracked_unwrap().clone_inline(vs@);
+                if member.value().record().is_some() {
+                    let tracked backing = self.backing.borrow();
+                    open_atomic_invariant_in_proof!(credit => backing.inner() => registered => {
+                        BackingPred::opened(backing.constant(), &registered);
+                        let tracked (unit, promoted) = BackingPred::move_to_direct(&mut registered, member, None);
+                        retained = (inline, Some(unit), promoted);
+                    });
+                } else {
+                    retained = (inline, None, member);
+                }
+            }
             return {
-                proof_decl! { let tracked retained = inline.tracked_unwrap().clone_inline(vs@); }
                 proof_with! { |= Tracked(retained) }
                 ()
             };
@@ -733,13 +787,12 @@ impl BankedLifo {
         let snapshot = &self.records[record];
         let epoch = &self.epochs[id];
         proof_decl! {
-            let tracked held = held.tracked_unwrap();
             let tracked charge = charge.tracked_unwrap();
             let tracked retained;
         }
-        proof_with! { Tracked(vs), Tracked(held), Ghost(amount), Tracked(charge) => Tracked(retained) }
+        proof_with! { Tracked(vs), Tracked(member), Tracked(charge), Tracked(self.backing.borrow()) => Tracked(retained) }
         epoch.count().retain_from_record(snapshot.count());
-        proof_decl! { let tracked lifetime = retained.0; }
+        proof_decl! { let tracked lifetime = (retained.0, Some(retained.2), retained.3); }
         proof_with! { |= Tracked(lifetime) }
         ()
     }
@@ -749,7 +802,8 @@ impl BankedLifo {
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(lifetime): Tracked<EpochLifetime>,
             Tracked(ready): Tracked<&IdStart::ready> -> retired: Tracked<Option<EpochRetirement>>
         requires
-            lifetime.seen(old(vs)@), self.epoch_at(id, lifetime.identity()),
+            lifetime.seen(old(vs)@), lifetime.idle(), self.epoch_at(id, lifetime.identity()),
+            lifetime.backing() == if id == FIRST_EPOCH { None } else { Some(self.backing_id()) },
             self.free_epochs.started(*ready),
         ensures
             final(vs)@.contains(old(vs)@), retired@.is_some() == (id != FIRST_EPOCH),
@@ -773,7 +827,7 @@ impl BankedLifo {
             let tracked pin = lifetime.into_pin(vs@);
             let tracked retired;
         }
-        proof_with! { Tracked(vs), Tracked(pin), Tracked(ready) => Tracked(retired) }
+        proof_with! { Tracked(vs), Tracked(pin), Tracked(ready), Tracked(self.backing.borrow()) => Tracked(retired) }
         epoch.release_pin(&self.free_epochs, id);
         proof_with! { |= Tracked(Some(retired)) }
         ()
@@ -784,7 +838,7 @@ impl BankedLifo {
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(vacant): Tracked<VacantRecord>,
             Tracked(ready): Tracked<&IdStart::ready>, Tracked(bit): Tracked<IdLease>,
             Tracked(origin): Tracked<&EpochLifetime>
-            -> published: Tracked<(ReferenceUnits, Ghost<(FieldWrites, FieldState)>, RootPublication)>
+            -> published: Tracked<(RootBudget, Ghost<(FieldWrites, FieldState)>, RootPublication)>
         requires
             self.record_at(id), vacant.ready_at(self.records@[id as int].key(), old(vs)@),
             self.free_records.started(*ready), self.free_records.owns(id, bit),
@@ -792,14 +846,15 @@ impl BankedLifo {
             epoch != FIRST_EPOCH ==> origin.identity().key.budget == self.records@[id as int].key().budget,
         ensures
             final(vs)@.contains(old(vs)@),
-            published@.0.acquired(self.records@[id as int].ref_count(), final(vs)@, (available as nat + 1) as u64),
-            published@.0.publication.value().epoch == origin.identity(),
-            published@.0.publication.value().epoch_reset == origin.reset(),
-            published@.0.publication.value().fields == published@.1@.1,
-            root_publication(published@.2, published@.0),
+            published@.2.instance_id() == self.records@[id as int].ref_count().id(),
+            published@.0.describes(published@.2.value(), published@.2.key(), self.backing_id(), available, final(vs)@),
+            published@.2.value().epoch == origin.identity(),
+            published@.2.value().epoch_reset == origin.reset(),
+            published@.2.value().epoch_backing == if epoch == FIRST_EPOCH { None } else { Some(self.backing_id()) },
+            published@.2.value().fields == published@.1@.1,
             published@.1@.0.current(published@.1@.1),
             published@.1@.0.published(&self.records@[id as int], old(vs)@,
-                published@.0.publication_view, slot, available, epoch, debt),
+                published@.2.value().view, slot, available, epoch, debt),
         no_unwind
     )]
     #[allow(
@@ -831,7 +886,7 @@ impl BankedLifo {
             vacant.forward_fields(record.key(), entered, retained);
         }
         proof_with! { Tracked(vs), Tracked(vacant), Tracked(ready), Tracked(bit), Ghost(&self.free_records), Ghost(id),
-        Tracked(lifetime), Tracked(inline_charge) => Tracked(published) }
+        Tracked(lifetime), Tracked(inline_charge), Tracked(self.backing.borrow()) => Tracked(published) }
         record.write(slot, epoch, available, debt);
         proof! {
             let writes = published.1@.0;
@@ -857,6 +912,8 @@ impl BankedLifo {
                 &&& self.record_at(id)
                 &&& units.acquired(self.records@[id as int].ref_count(), old(vs)@, refs)
                 &&& self.epoch_at(units.publication.value().epoch.index(), units.publication.value().epoch)
+                &&& units.publication.value().epoch_backing ==
+                    if units.publication.value().epoch.birth.is_none() { None } else { Some(self.backing_id()) }
             },
         ensures
             final(vs)@.contains(old(vs)@),
@@ -887,7 +944,7 @@ impl BankedLifo {
         let record = &self.records[id];
         proof_decl! { let tracked have = held.tracked_unwrap(); let tracked released; }
         let before = {
-            proof_with! { Tracked(&mut *vs), Tracked(have) => Tracked(released) }
+            proof_with! { Tracked(&mut *vs), Tracked(have), Tracked(self.backing.borrow()) => Tracked(released) }
             record.count().release(refs)
         };
         debug_assert!(before >= refs);

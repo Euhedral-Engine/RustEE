@@ -20,6 +20,7 @@ use super::super::free_ids::FreeIds;
 use super::super::record::NO_DEBT;
 use super::super::references::ReferenceCount;
 use super::IdStart;
+use super::backings::ChargeTicket;
 use super::debt_calls::{DebtCheckout, DebtResult, debt_calls};
 use super::epoch_charges::epoch_charges;
 use super::epoch_refs::{EpochIdentity, EpochLifetime};
@@ -69,6 +70,8 @@ impl RecordDecrement {
         &&& self.prior.loc() == count.loc() && self.after.loc() == count.loc()
         &&& self.prior.hist().is_max_timestamp(self.event.load_timestamp)
         &&& self.after.hist().is_max_timestamp(self.event.load_timestamp + 1)
+        &&& self.event.success_order == Ordering::AcqRel
+        &&& self.event.failure_order.is_none() && self.event.weak.is_none()
         &&& update_success(self.prior, self.after, entered, self.view,
             self.before, (self.before - amount) as u64, Ordering::AcqRel, self.event)
     }
@@ -79,6 +82,7 @@ pub ghost struct RecordPublication {
     pub fields: FieldState,
     pub epoch: EpochIdentity,
     pub epoch_reset: EpochReset,
+    pub epoch_backing: Option<InstanceId>,
     pub view: ThreadView,
 }
 
@@ -161,7 +165,8 @@ impl RecordLease {
     pub open spec fn publication(self, view: ThreadView) -> RecordPublication {
         RecordPublication {
             binding: self.binding(), fields: self.fields(), epoch: self.epoch_identity(),
-            epoch_reset: self.epoch().unwrap().reset(), view,
+            epoch_reset: self.epoch().unwrap().reset(),
+            epoch_backing: self.epoch().unwrap().backing(), view,
         }
     }
 
@@ -180,6 +185,47 @@ impl RecordLease {
         ensures lifetime.seen(view), lifetime == self.epoch().unwrap(), lifetime.identity() == self.epoch_identity(),
     {
         self.epoch.tracked_borrow()
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn epoch_permit(
+        tracked &self, view: ThreadView,
+    ) -> (tracked permit: &ChargeTicket)
+        requires
+            self.owns_epoch(view), self.epoch_identity().birth.is_some(),
+            self.epoch().unwrap().pin().unwrap().permit.is_some(),
+        ensures *permit == self.epoch().unwrap().pin().unwrap().permit.unwrap(),
+    {
+        let tracked epoch = self.epoch.tracked_borrow();
+        let tracked pin = epoch.borrow_pin(view);
+        pin.permit.tracked_borrow()
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn replace_epoch_permit(
+        tracked &mut self, tracked new: Option<ChargeTicket>, view: ThreadView,
+    ) -> (tracked previous: Option<ChargeTicket>)
+        requires
+            old(self).owns_epoch(view), old(self).epoch_identity().birth.is_some(),
+            new.is_some() ==> old(self).epoch().unwrap().pin().unwrap().matching_permit(new.unwrap()),
+        ensures
+            final(self).owns_epoch(view),
+            final(self).epoch_identity() == old(self).epoch_identity(),
+            final(self).epoch_charge() == old(self).epoch_charge(),
+            final(self).epoch().unwrap().reset() == old(self).epoch().unwrap().reset(),
+            final(self).epoch().unwrap().backing() == old(self).epoch().unwrap().backing(),
+            final(self).epoch().unwrap().pin().unwrap().charge_key()
+                == old(self).epoch().unwrap().pin().unwrap().charge_key(),
+            final(self).epoch().unwrap().pin().unwrap().permit == new,
+            previous == old(self).epoch().unwrap().pin().unwrap().permit,
+            previous.is_some() ==> final(self).epoch().unwrap().pin().unwrap().matching_permit(previous.unwrap()),
+            final(self).binding() == old(self).binding(),
+            final(self).writer_matches() == old(self).writer_matches(),
+            final(self).registered() == old(self).registered(),
+            final(self).fields() == old(self).fields(), final(self).inline_charge() == old(self).inline_charge(),
+    {
+        let tracked mut epoch = self.epoch.tracked_take();
+        let tracked previous = epoch.replace_permit(new, view);
+        self.epoch = Some(epoch);
+        previous
     }
 
     pub(in crate::pool::banked_lifo) proof fn take_epoch(
@@ -852,6 +898,17 @@ impl ReferenceUnits {
         requires old(self).acquired(cell, view, left), other.acquired(cell, view, right),
             old(self).birth == other.birth, left + right <= u64::MAX,
         ensures final(self).acquired(cell, view, (left + right) as u64),
+            final(self).birth == old(self).birth, final(self).publication == old(self).publication,
+    {
+        self.join_for(other, cell.key(), view, left, right);
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn join_for(
+        tracked &mut self, tracked other: Self, key: MetadataKey, view: ThreadView, left: u64, right: u64,
+    )
+        requires old(self).acquired_for(key, view, left), other.acquired_for(key, view, right),
+            old(self).birth == other.birth, left + right <= u64::MAX,
+        ensures final(self).acquired_for(key, view, (left + right) as u64),
             final(self).birth == old(self).birth, final(self).publication == old(self).publication,
     {
         let birth = self.birth;

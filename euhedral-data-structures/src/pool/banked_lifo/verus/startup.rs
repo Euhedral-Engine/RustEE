@@ -12,6 +12,13 @@ use euhedral_weak_memory::thread_view::ThreadView;
 
 verus! {
 
+pub(in crate::pool::banked_lifo) open spec fn backing_namespace(
+    records: (int, int, int, int), epochs: (int, int, int),
+) -> int {
+    let epoch_max = if epochs.0 > epochs.1 { epochs.0 } else { epochs.1 };
+    if records.1 > epoch_max { records.1 + 1 } else { epoch_max + 1 }
+}
+
 pub(in crate::pool) tracked struct BankedInitial {
     pub(in crate::pool::banked_lifo) tracked owners: Map<nat, LinkOwner>,
     pub(in crate::pool::banked_lifo) tracked charges: epoch_charges::slots_set,
@@ -39,7 +46,11 @@ impl BankedLifo {
         &&& record::directory(self.records@, self.free_records.keys(), ready.record_ns.0, ready.record_ns.1, ready.record_ns.2,
             (ready.charges.instance_id(), self.epochs@.len() as int))
         &&& epoch::directory(self.epochs@, self.free_epochs.keys(), ready.epoch_ns.0, ready.epoch_ns.1,
-            ready.charges.instance_id(), self.epochs@.len() as int)
+            ready.charges.instance_id(), self.epochs@.len() as int, self.backing_id())
+        &&& self.backing_budget() == ready.charges.instance_id()
+        &&& self.backing_namespace() != ready.epoch_ns.0
+        &&& self.backing_namespace() != ready.epoch_ns.1
+        &&& self.backing_namespace() != ready.record_ns.1
     }
 
     pub(in crate::pool) proof fn split_initial(
@@ -98,7 +109,9 @@ impl BankedLifo {
         &&& record::directory(self.records@, self.free_records.keys(), record_ns.0, record_ns.1, record_ns.2,
             (initial.charges.instance_id(), epoch_count))
         &&& epoch::directory(self.epochs@, self.free_epochs.keys(), epoch_ns.0, epoch_ns.1,
-            initial.charges.instance_id(), epoch_count)
+            initial.charges.instance_id(), epoch_count, self.backing_id())
+        &&& self.backing_budget() == initial.charges.instance_id()
+        &&& self.backing_namespace() == backing_namespace(record_ns, epoch_ns)
         &&& initial.record_start.instance_id() == self.free_records.start_id()
         &&& initial.epoch_start.instance_id() == self.free_epochs.start_id()
         &&& initial.charges.set() == Set::<int>::range(record_count, epoch_count)

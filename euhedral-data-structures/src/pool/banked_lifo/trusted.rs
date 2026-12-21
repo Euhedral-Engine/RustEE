@@ -142,6 +142,9 @@ pub(super) mod CohortRoots {
 }
 
 #[cfg(verus_keep_ghost)]
+#[path = "verus/backings.rs"]
+pub(super) mod backings;
+#[cfg(verus_keep_ghost)]
 #[path = "verus/pending.rs"]
 pub(super) mod pending;
 #[cfg(verus_keep_ghost)]
@@ -286,3 +289,8 @@ pub(super) mod RootChainStorage {
     pub type Instance = ();
     pub type state = ();
 }
+
+#[cfg(verus_keep_ghost)]
+pub(super) use backings::BackingInvariant;
+#[cfg(not(verus_keep_ghost))]
+pub(super) type BackingInvariant = ();

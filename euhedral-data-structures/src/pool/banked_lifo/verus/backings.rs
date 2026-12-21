@@ -1,0 +1,899 @@
+// verus: proven
+//! Counted epoch charges and reference units backing pending work.
+
+use euhedral_weak_memory::invariant::ObjectiveInvariant;
+use verus_state_machines_macros::tokenized_state_machine;
+use vstd::invariant::InvariantPredicate;
+use vstd::prelude::*;
+use vstd::tokens::InstanceId;
+
+use super::UniqueElementToken;
+
+use super::epoch_refs::{EpochIdentity, epoch_refs};
+use super::metadata::MetadataKey;
+use super::pending::MemberIssue;
+use super::refs_model::{RecordPublication, ReferenceUnits, ref_model};
+
+euhedral_weak_memory::objective_tokens!(backings {
+    Instance,
+    state,
+    charges,
+    members,
+    handles,
+    roots
+});
+
+verus! {
+
+pub ghost struct ChargeKey {
+    pub epoch: EpochIdentity,
+    pub pending: InstanceId,
+    pub number: int,
+}
+
+impl ChargeKey {
+    pub open spec fn matches(self, right: epoch_refs::release_rights) -> bool {
+        &&& self.epoch.birth.is_some()
+        &&& self.epoch.key.refs.1 == right.instance_id()
+        &&& (self.number, self.epoch.birth.unwrap()) == right.element()
+    }
+}
+
+pub ghost enum MemberId {
+    Pop(nat),
+    Drain,
+}
+
+pub ghost struct MemberKey {
+    pub epoch: EpochIdentity,
+    pub pending: InstanceId,
+    pub member: MemberId,
+}
+
+pub ghost struct RootKey {
+    pub charge: ChargeKey,
+    pub record: MetadataKey,
+    pub birth: nat,
+    pub origin: RecordPublication,
+}
+
+pub(in crate::pool::banked_lifo) open spec fn positive_units(record: ReferenceUnits, key: MetadataKey, birth: nat) -> bool {
+    &&& record.birth == birth && record.publication.key() == birth
+    &&& record.publication.value().binding.key == key
+    &&& record.publication.instance_id() == key.refs.1
+    &&& record.token.instance_id() == key.refs.1
+    &&& record.token.multiset().len() > 0
+    &&& record.token.multiset().choose().birth == birth
+}
+
+impl RootKey {
+    pub closed spec fn matches(self, record: ReferenceUnits) -> bool {
+        let origin = record.publication.value();
+        &&& positive_units(record, self.record, self.birth)
+        &&& record.acquired_for(self.record, self.origin.view, 1)
+        &&& origin == self.origin
+        &&& origin.epoch == self.charge.epoch
+        &&& origin.epoch_reset.pending == Some(self.charge.pending)
+        &&& self.charge.number == self.record.index as int
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn check_unit(self, tracked record: &ReferenceUnits)
+        requires
+            record.acquired_for(self.record, self.origin.view, 1),
+            record.birth == self.birth, record.publication.value() == self.origin,
+            self.origin.epoch == self.charge.epoch,
+            self.origin.epoch_reset.pending == Some(self.charge.pending),
+            self.charge.number == self.record.index as int,
+        ensures self.matches(*record),
+    {
+        assert(record.token.multiset().count(record.token.multiset().choose()) > 0);
+    }
+
+}
+
+pub ghost enum MemberMode {
+    Record(ReferenceUnits),
+    Direct(Option<ChargeKey>),
+}
+
+impl MemberMode {
+    pub open spec fn record(self) -> Option<ReferenceUnits> {
+        match self {
+            Self::Record(unit) => Some(unit),
+            Self::Direct(_) => None,
+        }
+    }
+}
+
+pub ghost enum ChargeRole {
+    Idle,
+    Record(MetadataKey, nat),
+    Direct(MemberKey),
+}
+
+pub closed spec fn record_role(record: ReferenceUnits) -> ChargeRole {
+    ChargeRole::Record(record.publication.value().binding.key, record.birth)
+}
+
+pub tracked struct MemberSupport {
+    pub ghost charge: Option<ChargeKey>,
+    pub tracked record: Option<ReferenceUnits>,
+    pub tracked direct: Option<ChargeTicket>,
+}
+
+impl MemberSupport {
+    pub closed spec fn matches(self, member: MemberKey) -> bool {
+        &&& self.charge.is_some() == member.epoch.birth.is_some()
+        &&& self.direct.is_some() == (self.charge.is_some() && self.record.is_none())
+        &&& self.direct.is_some() ==> {
+            let permit = self.direct.unwrap();
+            &&& permit.key() == self.charge.unwrap()
+            &&& permit.value() == ChargeRole::Direct(member)
+        }
+        &&& self.charge.is_some() ==> {
+            let charge = self.charge.unwrap();
+            charge.epoch == member.epoch && charge.pending == member.pending
+        }
+        &&& self.record.is_some() ==> {
+            let record = self.record.unwrap();
+            let origin = record.publication.value();
+            &&& origin.epoch == member.epoch && origin.epoch_reset.pending == Some(member.pending)
+            &&& positive_units(record, origin.binding.key, record.birth)
+            &&& self.charge.is_some() ==> self.charge.unwrap().number == origin.binding.key.index as int
+        }
+    }
+
+    pub open spec fn mode(self) -> MemberMode {
+        if self.record.is_some() {
+            MemberMode::Record(self.record.unwrap())
+        } else {
+            MemberMode::Direct(self.charge)
+        }
+    }
+
+    pub closed spec fn supports_record(self, key: MetadataKey, birth: nat) -> bool {
+        self.record.is_some() && positive_units(self.record.unwrap(), key, birth)
+    }
+}
+
+pub ghost struct BackingLedger {
+    pub rights: Map<ChargeKey, epoch_refs::release_rights>,
+    pub roles: Map<ChargeKey, ChargeRole>,
+    pub members: Map<MemberKey, MemberSupport>,
+    pub issues: Map<MemberKey, MemberIssue>,
+    pub roots: Map<RootKey, ReferenceUnits>,
+}
+
+impl BackingLedger {
+    pub open spec fn has_no_counted_members(self, key: MetadataKey) -> bool {
+        forall|member: MemberKey| #[trigger] self.members.dom().contains(member) ==>
+            member.epoch.key != key || member.epoch.birth.is_none()
+    }
+
+    pub open spec fn unencumbered(self, charge: ChargeKey) -> bool {
+        &&& forall|member: MemberKey| #[trigger] self.members.dom().contains(member)
+            ==> self.members[member].charge != Some(charge)
+        &&& forall|root: RootKey| #[trigger] self.roots.dom().contains(root) ==> root.charge != charge
+    }
+}
+
+pub type MemberTicket = backings::members;
+pub type MemberHandle = backings::handles;
+pub type ChargeTicket = backings::charges;
+pub type RootHold = backings::roots;
+pub type ReleasedBacking = (Option<ReferenceUnits>, Option<ChargeTicket>);
+
+pub open spec fn released_for(released: ReleasedBacking, handle: MemberHandle) -> bool {
+    &&& released.0 == handle.value().record()
+    &&& match handle.value() {
+        MemberMode::Record(_) => released.1.is_none(),
+        MemberMode::Direct(charge) => {
+            &&& released.1.is_some() == charge.is_some()
+            &&& released.1.is_some() ==> {
+                let permit = released.1.unwrap();
+                permit.key() == charge.unwrap() && permit.instance_id() == handle.instance_id()
+                    && permit.value() == ChargeRole::Idle
+            }
+        }
+    }
+}
+
+pub type BackingState = (backings::Instance, backings::state);
+
+pub struct BackingPred;
+
+pub type BackingInvariant = ObjectiveInvariant<(InstanceId, InstanceId), BackingState, BackingPred>;
+
+impl InvariantPredicate<(InstanceId, InstanceId), BackingState> for BackingPred {
+    open spec fn inv(key: (InstanceId, InstanceId), state: BackingState) -> bool {
+        &&& Self::well_formed(state, key.1)
+        &&& state.0.budget() == key.0
+    }
+}
+
+impl BackingPred {
+    pub(in crate::pool::banked_lifo) proof fn initialize(budget: InstanceId, namespace: int) -> (tracked registry: BackingInvariant)
+        ensures registry.constant().0 == budget, registry.namespace() == namespace,
+    {
+        let tracked (Tracked(instance), Tracked(ledger), _, _, _, _) =
+            backings::Instance::new(budget, Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty());
+        let ghost id = instance.id();
+        ObjectiveInvariant::new((budget, id), (instance, ledger), namespace)
+    }
+}
+
+} // verus!
+
+tokenized_state_machine! {
+    backings {
+        fields {
+            #[sharding(constant)]
+            pub budget: InstanceId,
+            #[sharding(variable)]
+            pub state: BackingLedger,
+            #[sharding(map)]
+            pub charges: Map<ChargeKey, ChargeRole>,
+            #[sharding(set)]
+            pub members: Set<MemberKey>,
+            #[sharding(map)]
+            pub handles: Map<MemberKey, MemberMode>,
+            #[sharding(set)]
+            pub roots: Set<RootKey>,
+            #[sharding(storage_map)]
+            pub stored_charges: Map<ChargeKey, epoch_refs::release_rights>,
+            #[sharding(storage_map)]
+            pub stored_members: Map<MemberKey, MemberSupport>,
+            #[sharding(storage_map)]
+            pub stored_issues: Map<MemberKey, MemberIssue>,
+            #[sharding(storage_map)]
+            pub stored_roots: Map<RootKey, ReferenceUnits>,
+        }
+
+        #[invariant]
+        pub fn stored(&self) -> bool {
+            &&& self.stored_charges == self.state.rights
+            &&& self.stored_members == self.state.members
+            &&& self.stored_issues == self.state.issues
+            &&& self.state.issues.dom() == self.state.members.dom()
+            &&& self.stored_roots == self.state.roots
+            &&& self.charges == self.state.roles
+            &&& self.state.roles.dom() == self.state.rights.dom()
+            &&& self.members == self.state.members.dom()
+            &&& self.handles.dom() == self.members
+            &&& self.roots == self.state.roots.dom()
+        }
+
+        #[invariant]
+        pub fn supplies(&self) -> bool {
+            &&& forall|key: ChargeKey| #[trigger] self.state.rights.dom().contains(key) ==> {
+                &&& key.epoch.key.budget.0 == self.budget
+                &&& key.matches(self.state.rights[key])
+            }
+            &&& forall|key: MemberKey| #[trigger] self.state.members.dom().contains(key) ==> {
+                let support = self.state.members[key];
+                &&& support.matches(key)
+                &&& self.handles[key] == support.mode()
+                &&& self.state.issues[key].instance_id() == key.pending
+                &&& self.state.issues[key].element() == key.member
+                &&& support.charge.is_some() ==> {
+                    let charge = support.charge.unwrap();
+                    &&& self.state.roles.dom().contains(charge)
+                    &&& if support.record.is_some() {
+                        let record = support.record.unwrap();
+                        self.state.roles[charge] == record_role(record)
+                    } else {
+                        self.state.roles[charge] == ChargeRole::Direct(key)
+                    }
+                }
+            }
+            &&& forall|key: RootKey| #[trigger] self.state.roots.dom().contains(key) ==> {
+                &&& key.matches(self.state.roots[key])
+                &&& self.state.roles.get(key.charge) == Some(ChargeRole::Record(key.record, key.birth))
+            }
+        }
+
+        init! {
+            new(budget: InstanceId) {
+                init budget = budget;
+                init state = BackingLedger { rights: Map::empty(), roles: Map::empty(), members: Map::empty(), issues: Map::empty(), roots: Map::empty() };
+                init charges = Map::empty();
+                init members = Set::empty();
+                init handles = Map::empty();
+                init roots = Set::empty();
+                init stored_charges = Map::empty();
+                init stored_members = Map::empty();
+                init stored_issues = Map::empty();
+                init stored_roots = Map::empty();
+            }
+        }
+
+        transition! {
+            register(key: ChargeKey, right: epoch_refs::release_rights) {
+                require !pre.state.rights.dom().contains(key);
+                require key.epoch.key.budget.0 == pre.budget && key.matches(right);
+                add charges += [key => ChargeRole::Idle];
+                deposit stored_charges += [key => right];
+                update state = BackingLedger {
+                    rights: pre.state.rights.insert(key, right),
+                    roles: pre.state.roles.insert(key, ChargeRole::Idle), ..pre.state
+                };
+            }
+        }
+
+        transition! {
+            release(key: ChargeKey) {
+                remove charges -= [key => ChargeRole::Idle];
+                withdraw stored_charges -= [key => pre.state.rights[key]];
+                update state = BackingLedger {
+                    rights: pre.state.rights.remove(key), roles: pre.state.roles.remove(key), ..pre.state
+                };
+            }
+        }
+
+        transition! {
+            hold_root(key: RootKey, record: ReferenceUnits) {
+                require !pre.state.roots.dom().contains(key) && key.matches(record);
+                require pre.state.roles.get(key.charge) == Some(ChargeRole::Record(key.record, key.birth));
+                add roots += set { key };
+                deposit stored_roots += [key => record];
+                update state = BackingLedger { roots: pre.state.roots.insert(key, record), ..pre.state };
+            }
+        }
+
+        transition! {
+            remove_root(key: RootKey) {
+                remove roots -= set { key };
+                withdraw stored_roots -= [key => pre.state.roots[key]];
+                update state = BackingLedger { roots: pre.state.roots.remove(key), ..pre.state };
+            }
+        }
+
+        transition! {
+            issue(key: MemberKey, support: MemberSupport, issue: MemberIssue) {
+                require !pre.state.members.dom().contains(key) && support.matches(key) && support.direct.is_none();
+                require support.record.is_some() || key.epoch.birth.is_none();
+                require issue.instance_id() == key.pending && issue.element() == key.member;
+                require support.charge.is_some() ==> {
+                    let record = support.record.unwrap();
+                    &&& support.record.is_some()
+                    &&& pre.state.roles.get(support.charge.unwrap())
+                        == Some(record_role(record))
+                };
+                add members += set { key };
+                add handles += [key => support.mode()];
+                deposit stored_members += [key => support];
+                deposit stored_issues += [key => issue];
+                update state = BackingLedger { members: pre.state.members.insert(key, support),
+                    issues: pre.state.issues.insert(key, issue), ..pre.state };
+            }
+        }
+
+        transition! {
+            remove_member(key: MemberKey, mode: MemberMode) {
+                remove members -= set { key };
+                remove handles -= [key => mode];
+                withdraw stored_members -= [key => pre.state.members[key]];
+                withdraw stored_issues -= [key => pre.state.issues[key]];
+                update state = BackingLedger { members: pre.state.members.remove(key),
+                    issues: pre.state.issues.remove(key), ..pre.state };
+            }
+        }
+
+        transition! {
+            transfer(key: MemberKey, record: ReferenceUnits, next: MemberSupport) {
+                remove handles -= [key => MemberMode::Record(record)];
+                add handles += [key => next.mode()];
+                require next.matches(key) && next.record.is_none();
+                require next.charge.is_some() ==> pre.state.roles.get(next.charge.unwrap()) == Some(ChargeRole::Direct(key));
+                withdraw stored_members -= [key => pre.state.members[key]];
+                deposit stored_members += [key => next];
+                update state = BackingLedger { members: pre.state.members.insert(key, next), ..pre.state };
+            }
+        }
+
+        property! {
+            current_handle(key: MemberKey, mode: MemberMode) {
+                have handles >= [key => mode];
+                assert(pre.state.members.dom().contains(key));
+                assert(pre.state.members[key].mode() == mode);
+                assert(pre.state.members[key].record == mode.record());
+            }
+        }
+
+        property! {
+            current_member(key: MemberKey) {
+                have members >= set { key };
+                assert(pre.state.members.dom().contains(key));
+                assert(pre.state.members[key].matches(key));
+                assert(pre.state.issues.dom().contains(key));
+                assert(pre.state.issues[key].instance_id() == key.pending && pre.state.issues[key].element() == key.member);
+                assert(pre.state.members[key].charge.is_some() ==>
+                    pre.state.rights.dom().contains(pre.state.members[key].charge.unwrap()));
+            }
+        }
+
+        transition! {
+            bind_charge(key: ChargeKey, role: ChargeRole) {
+                remove charges -= [key => ChargeRole::Idle];
+                require role != ChargeRole::Idle;
+                add charges += [key => role];
+                update state = BackingLedger { roles: pre.state.roles.insert(key, role), ..pre.state };
+            }
+        }
+
+        transition! {
+            free_charge(key: ChargeKey, role: ChargeRole) {
+                remove charges -= [key => role];
+                require pre.state.unencumbered(key);
+                add charges += [key => ChargeRole::Idle];
+                update state = BackingLedger { roles: pre.state.roles.insert(key, ChargeRole::Idle), ..pre.state };
+            }
+        }
+
+        property! {
+            current_charge(key: ChargeKey, role: ChargeRole) {
+                have charges >= [key => role];
+                assert(pre.state.roles.get(key) == Some(role));
+                assert(pre.state.rights.dom().contains(key));
+                assert(key.epoch.birth.is_some());
+            }
+        }
+
+        property! {
+            direct_has_no_users(key: ChargeKey, member: MemberKey) {
+                have charges >= [key => ChargeRole::Direct(member)];
+                require !pre.state.members.dom().contains(member);
+                assert(pre.state.unencumbered(key));
+            }
+        }
+
+        property! {
+            idle_charge(key: ChargeKey) {
+                have charges >= [key => ChargeRole::Idle];
+                assert(pre.state.unencumbered(key));
+            }
+        }
+
+        property! {
+            current_root(key: RootKey) {
+                have roots >= set { key };
+                assert(pre.state.roots.dom().contains(key));
+                assert(pre.state.roles.get(key.charge) == Some(ChargeRole::Record(key.record, key.birth)));
+            }
+        }
+
+        property! {
+            record_has_no_users(key: ChargeKey, record: MetadataKey, birth: nat) {
+                have charges >= [key => ChargeRole::Record(record, birth)];
+                require forall|member: MemberKey| #[trigger] pre.state.members.dom().contains(member)
+                    ==> !pre.state.members[member].supports_record(record, birth);
+                require forall|root: RootKey| #[trigger] pre.state.roots.dom().contains(root)
+                    ==> root.record != record || root.birth != birth;
+                assert(pre.state.unencumbered(key));
+            }
+        }
+
+        property! {
+            guard_charge(key: ChargeKey, right: epoch_refs::release_rights) {
+                require pre.state.rights.get(key) == Some(right);
+                guard stored_charges >= [key => right];
+                assert(key.matches(right));
+            }
+        }
+
+        property! {
+            guard_member(key: MemberKey, support: MemberSupport) {
+                require pre.state.members.get(key) == Some(support);
+                guard stored_members >= [key => support];
+                assert(support.matches(key));
+                assert(support.charge.is_some() ==> pre.state.rights.dom().contains(support.charge.unwrap()));
+            }
+        }
+
+        property! {
+            guard_issue(key: MemberKey, issue: MemberIssue) {
+                require pre.state.members.dom().contains(key) && issue == pre.state.issues[key];
+                guard stored_issues >= [key => issue];
+                assert(issue.instance_id() == key.pending && issue.element() == key.member);
+            }
+        }
+
+        property! {
+            guard_root(key: RootKey, record: ReferenceUnits) {
+                require pre.state.roots.get(key) == Some(record);
+                guard stored_roots >= [key => record];
+                assert(key.matches(record));
+            }
+        }
+
+        #[inductive(new)]
+        fn new_inductive(post: Self, budget: InstanceId) {}
+
+        #[inductive(register)]
+        fn register_inductive(pre: Self, post: Self, key: ChargeKey, right: epoch_refs::release_rights) {}
+
+        #[inductive(release)]
+        fn release_inductive(pre: Self, post: Self, key: ChargeKey) {}
+
+        #[inductive(bind_charge)]
+        fn bind_charge_inductive(pre: Self, post: Self, key: ChargeKey, role: ChargeRole) {
+            assert(post.charges =~= post.state.roles);
+            assert(post.state.roles.dom() =~= pre.state.roles.dom());
+        }
+
+        #[inductive(free_charge)]
+        fn free_charge_inductive(pre: Self, post: Self, key: ChargeKey, role: ChargeRole) {
+            assert(post.charges =~= post.state.roles);
+            assert(post.state.roles.dom() =~= pre.state.roles.dom());
+        }
+
+        #[inductive(hold_root)]
+        fn hold_root_inductive(pre: Self, post: Self, key: RootKey, record: ReferenceUnits) {}
+
+        #[inductive(remove_root)]
+        fn remove_root_inductive(pre: Self, post: Self, key: RootKey) {}
+
+        #[inductive(issue)]
+        fn issue_inductive(pre: Self, post: Self, key: MemberKey, support: MemberSupport, issue: MemberIssue) {}
+
+        #[inductive(remove_member)]
+        fn remove_member_inductive(pre: Self, post: Self, key: MemberKey, mode: MemberMode) {}
+
+        #[inductive(transfer)]
+        fn transfer_inductive(pre: Self, post: Self, key: MemberKey, record: ReferenceUnits, next: MemberSupport) {
+            assert(post.stored_members =~= post.state.members);
+            assert(post.state.members.dom() =~= pre.state.members.dom());
+            assert(post.handles.dom() =~= pre.handles.dom());
+        }
+    }
+}
+
+verus! {
+
+impl BackingPred {
+    pub open spec fn well_formed(state: BackingState, registry: InstanceId) -> bool {
+        &&& state.0.id() == registry && state.1.instance_id() == registry
+        &&& forall|member: MemberKey| #[trigger] state.1.value().members.dom().contains(member) ==> {
+            let support = state.1.value().members[member];
+            support.direct.is_some() ==> support.direct.unwrap().instance_id() == registry
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn opened(key: (InstanceId, InstanceId), tracked state: &BackingState)
+        requires Self::inv(key, *state),
+        ensures Self::well_formed(*state, key.1), state.0.budget() == key.0,
+    {}
+
+    pub(in crate::pool::banked_lifo) proof fn register(
+        tracked state: &mut BackingState, key: ChargeKey, tracked mut right: epoch_refs::release_rights,
+    ) -> (tracked permit: ChargeTicket)
+        requires
+            Self::well_formed(*old(state), old(state).0.id()),
+            key.epoch.key.budget.0 == old(state).0.budget(),
+            key.matches(right),
+        ensures
+            Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
+            permit.instance_id() == final(state).0.id(), permit.key() == key, permit.value() == ChargeRole::Idle,
+    {
+        let tracked (instance, ledger) = state;
+        if ledger.value().rights.dom().contains(key) {
+            let ghost existing = ledger.value().rights[key];
+            let tracked stored = instance.guard_charge(key, existing, ledger);
+            right.unique(stored);
+            assert(false);
+        }
+        instance.register(key, right, ledger, right)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn release(
+        tracked state: &mut BackingState, tracked permit: ChargeTicket,
+    ) -> (tracked right: epoch_refs::release_rights)
+        requires Self::well_formed(*old(state), permit.instance_id()), permit.value() == ChargeRole::Idle,
+        ensures
+            Self::well_formed(*final(state), permit.instance_id()), final(state).0 == old(state).0,
+            permit.key().matches(right),
+    {
+        let key = permit.key();
+        state.0.current_charge(key, permit.value(), &state.1, &permit);
+        let tracked stored = state.0.guard_charge(key, state.1.value().rights[key], &state.1);
+        assert(key.matches(*stored));
+        state.0.release(key, &mut state.1, permit)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn bind_record(
+        tracked state: &mut BackingState, tracked permit: ChargeTicket, key: MetadataKey, birth: nat,
+    ) -> (tracked bound: ChargeTicket)
+        requires
+            Self::well_formed(*old(state), permit.instance_id()), permit.value() == ChargeRole::Idle,
+            permit.key().number == key.index as int,
+        ensures
+            Self::well_formed(*final(state), permit.instance_id()), final(state).0 == old(state).0,
+            bound.instance_id() == permit.instance_id(), bound.key() == permit.key(),
+            bound.value() == ChargeRole::Record(key, birth),
+    {
+        state.0.bind_charge(permit.key(), ChargeRole::Record(key, birth), &mut state.1, permit)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn hold_root(
+        tracked state: &mut BackingState, tracked permit: &ChargeTicket,
+        key: RootKey, tracked record: ReferenceUnits,
+    ) -> (tracked hold: RootHold)
+        requires
+            Self::well_formed(*old(state), permit.instance_id()),
+            key.charge == permit.key(), permit.value() == ChargeRole::Record(key.record, key.birth),
+            key.matches(record), !old(state).1.value().roots.dom().contains(key),
+        ensures
+            Self::well_formed(*final(state), permit.instance_id()), final(state).0 == old(state).0,
+            hold.instance_id() == permit.instance_id(), hold.element() == key,
+    {
+        state.0.current_charge(permit.key(), permit.value(), &state.1, permit);
+        state.0.hold_root(key, record, &mut state.1, record)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn root_unit<'a>(tracked state: &'a BackingState, tracked hold: &RootHold)
+        -> (tracked record: &'a ReferenceUnits)
+        requires Self::well_formed(*state, hold.instance_id()),
+        ensures
+            hold.element().matches(*record),
+            record.acquired_for(hold.element().record, hold.element().origin.view, 1),
+            record.birth == hold.element().birth, record.publication.value() == hold.element().origin,
+    {
+        let key = hold.element();
+        state.0.current_root(key, &state.1, hold);
+        state.0.guard_root(key, state.1.value().roots[key], &state.1)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn drop_root(tracked state: &mut BackingState, tracked hold: RootHold)
+        -> (tracked unit: ReferenceUnits)
+        requires Self::well_formed(*old(state), hold.instance_id()),
+        ensures
+            Self::well_formed(*final(state), hold.instance_id()), final(state).0 == old(state).0,
+            hold.element().matches(unit), unit.acquired_for(hold.element().record, hold.element().origin.view, 1),
+            unit.birth == hold.element().birth, unit.publication.value() == hold.element().origin,
+    {
+        let key = hold.element();
+        state.0.current_root(key, &state.1, &hold);
+        let tracked existing = state.0.guard_root(key, state.1.value().roots[key], &state.1);
+        assert(key.matches(*existing));
+        state.0.remove_root(key, &mut state.1, hold)
+    }
+    pub(in crate::pool::banked_lifo) proof fn add_inline_member(
+        tracked state: &mut BackingState, key: MemberKey, tracked mut issue: MemberIssue,
+    ) -> (tracked member: (MemberTicket, MemberHandle))
+        requires
+            Self::well_formed(*old(state), old(state).0.id()),
+            issue.instance_id() == key.pending && issue.element() == key.member,
+            key.epoch.birth.is_none(),
+        ensures
+            Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
+            member.0.instance_id() == final(state).0.id(), member.0.element() == key,
+            member.1.instance_id() == final(state).0.id(), member.1.key() == key,
+            member.1.value() == MemberMode::Direct(None),
+    {
+        if state.1.value().members.dom().contains(key) {
+            let tracked duplicate = state.0.guard_issue(key, state.1.value().issues[key], &state.1);
+            issue.unique(duplicate);
+            assert(false);
+        }
+        let tracked support = MemberSupport { record: None, charge: None, direct: None };
+        assert(support.matches(key));
+        let tracked (Tracked(ticket), Tracked(handle)) = state.0.issue(
+            key, support, issue, &mut state.1, support, issue,
+        );
+        (ticket, handle)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn add_record_member(
+        tracked state: &mut BackingState, key: MemberKey, tracked record: ReferenceUnits,
+        tracked root: Option<&RootHold>, tracked mut issue: MemberIssue,
+    ) -> (tracked member: (MemberTicket, MemberHandle))
+        requires
+            Self::well_formed(*old(state), old(state).0.id()),
+            issue.instance_id() == key.pending && issue.element() == key.member,
+            positive_units(record, record.publication.value().binding.key, record.birth),
+            record.publication.value().epoch == key.epoch,
+            record.publication.value().epoch_reset.pending == Some(key.pending),
+            root.is_some() == key.epoch.birth.is_some(),
+            root.is_some() ==> {
+                let hold = root.unwrap();
+                let root_key = hold.element();
+                &&& hold.instance_id() == old(state).0.id()
+                &&& root_key.charge.epoch == key.epoch && root_key.charge.pending == key.pending
+                &&& root_key.charge.number == root_key.record.index as int
+                &&& root_key.record == record.publication.value().binding.key && root_key.birth == record.birth
+                &&& root_key.origin == record.publication.value()
+            },
+        ensures
+            Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
+            member.0.instance_id() == final(state).0.id(), member.0.element() == key,
+            member.1.instance_id() == final(state).0.id(), member.1.key() == key, member.1.value() == MemberMode::Record(record),
+    {
+        let ghost charge = if root.is_some() { Some(root.unwrap().element().charge) } else { None };
+        if root.is_some() {
+            let tracked held = root.tracked_unwrap();
+            state.0.current_root(held.element(), &state.1, held);
+        }
+        if state.1.value().members.dom().contains(key) {
+            let tracked duplicate = state.0.guard_issue(key, state.1.value().issues[key], &state.1);
+            issue.unique(duplicate);
+            assert(false);
+        }
+        let tracked support = MemberSupport { record: Some(record), charge, direct: None };
+        assert(support.matches(key));
+        let tracked (Tracked(ticket), Tracked(handle)) = state.0.issue(key, support, issue, &mut state.1, support, issue);
+        (ticket, handle)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn member_record<'a>(
+        tracked state: &'a BackingState, tracked member: &MemberHandle,
+    ) -> (tracked record: &'a ReferenceUnits)
+        requires Self::well_formed(*state, member.instance_id()), member.value().record().is_some(),
+        ensures
+            state.1.value().members.dom().contains(member.key()),
+            state.1.value().members[member.key()].record == Some(*record),
+            member.value().record() == Some(*record),
+            positive_units(*record, record.publication.value().binding.key, record.birth),
+            record.publication.value().epoch == member.key().epoch,
+            record.publication.value().epoch_reset.pending == Some(member.key().pending),
+    {
+        let key = member.key();
+        state.0.current_handle(key, member.value(), &state.1, member);
+        let tracked support = state.0.guard_member(key, state.1.value().members[key], &state.1);
+        support.record.tracked_borrow()
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn move_to_direct(
+        tracked state: &mut BackingState, tracked member: MemberHandle, tracked permit: Option<ChargeTicket>,
+    ) -> (tracked result: (ReferenceUnits, MemberHandle))
+        requires
+            Self::well_formed(*old(state), member.instance_id()), member.value().record().is_some(),
+            permit.is_some() == member.key().epoch.birth.is_some(),
+            permit.is_some() ==> {
+                &&& permit.unwrap().instance_id() == member.instance_id()
+                &&& permit.unwrap().value() == ChargeRole::Idle
+                &&& permit.unwrap().key().epoch == member.key().epoch
+                &&& permit.unwrap().key().pending == member.key().pending
+            },
+        ensures
+            Self::well_formed(*final(state), member.instance_id()), final(state).0 == old(state).0,
+            Some(result.0) == member.value().record(),
+            result.1.instance_id() == member.instance_id(), result.1.key() == member.key(),
+            result.1.value() == MemberMode::Direct(if permit.is_some() { Some(permit.unwrap().key()) } else { None }),
+    {
+        let key = member.key();
+        state.0.current_handle(key, member.value(), &state.1, &member);
+        let ghost charge = if permit.is_some() { Some(permit.unwrap().key()) } else { None };
+        let tracked direct;
+        if permit.is_some() {
+            let tracked permit = permit.tracked_unwrap();
+            direct = Some(state.0.bind_charge(permit.key(), ChargeRole::Direct(key), &mut state.1, permit));
+        } else {
+            direct = None;
+        }
+        let tracked support = MemberSupport { record: None, charge, direct };
+        assert(support.matches(key));
+        let tracked (Tracked(handle), Tracked(old)) = state.0.transfer(key, member.value().record().unwrap(), support, &mut state.1, member, support);
+        (old.record.tracked_unwrap(), handle)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn complete(
+        tracked state: &mut BackingState, tracked member: MemberTicket, tracked handle: MemberHandle,
+    ) -> (tracked discharged: (MemberIssue, ReleasedBacking))
+        requires
+            Self::well_formed(*old(state), member.instance_id()),
+            handle.instance_id() == member.instance_id() && handle.key() == member.element(),
+        ensures
+            Self::well_formed(*final(state), member.instance_id()), final(state).0 == old(state).0,
+            discharged.0.instance_id() == member.element().pending, discharged.0.element() == member.element().member,
+            released_for(discharged.1, handle),
+            discharged.1.0 == handle.value().record(),
+            discharged.1.1.is_some() == old(state).1.value().members[member.element()].direct.is_some(),
+            discharged.1.1.is_some() ==> {
+                let permit = discharged.1.1.unwrap();
+                &&& permit.instance_id() == member.instance_id() && permit.value() == ChargeRole::Idle
+                &&& Some(permit.key()) == old(state).1.value().members[member.element()].charge
+            },
+    {
+        let key = member.element();
+        state.0.current_member(key, &state.1, &member);
+        state.0.current_handle(key, handle.value(), &state.1, &handle);
+        let tracked (Tracked(removed), Tracked(issue)) = state.0.remove_member(key, handle.value(), &mut state.1, member, handle);
+        let tracked idle;
+        if removed.direct.is_some() {
+            let tracked direct = removed.direct.tracked_unwrap();
+            state.0.current_charge(direct.key(), direct.value(), &state.1, &direct);
+            state.0.direct_has_no_users(direct.key(), key, &state.1, &direct);
+            idle = Some(state.0.free_charge(direct.key(), direct.value(), &mut state.1, direct));
+        } else {
+            idle = None;
+        }
+        (issue, (removed.record, idle))
+    }
+    pub(in crate::pool::banked_lifo) proof fn vacant_epoch(
+        tracked state: &BackingState, tracked model: &epoch_refs::Instance,
+        tracked count: &epoch_refs::state, key: MetadataKey,
+    )
+        requires
+            Self::well_formed(*state, state.0.id()),
+            model.id() == key.refs.1, count.instance_id() == key.refs.1,
+            count.value().charges.is_empty(),
+        ensures state.1.value().has_no_counted_members(key),
+    {
+        let ghost stored = state.1.value();
+        if exists|member: MemberKey| #[trigger] stored.members.dom().contains(member)
+            && member.epoch.key == key && member.epoch.birth.is_some() {
+            let member = choose|member: MemberKey| #[trigger] stored.members.dom().contains(member)
+                && member.epoch.key == key && member.epoch.birth.is_some();
+            let tracked support = state.0.guard_member(member, stored.members[member], &state.1);
+            let charge = support.charge.unwrap();
+            let tracked right = state.0.guard_charge(charge, stored.rights[charge], &state.1);
+            model.right_is_live(right.element(), count, right);
+            assert(false);
+        }
+    }
+
+    proof fn ref_live(
+        tracked model: &ref_model::Instance, tracked refs: &ref_model::state,
+        tracked unit: &ReferenceUnits, key: MetadataKey, birth: nat,
+    )
+        requires
+            model.id() == key.refs.1 && refs.instance_id() == key.refs.1,
+            positive_units(*unit, key, birth),
+        ensures refs.value().count > 0,
+    {
+        model.live_refs(unit.token.multiset(), birth, refs, &unit.token);
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn fresh_root(
+        tracked state: &BackingState, tracked model: &ref_model::Instance,
+        tracked refs: &ref_model::state, key: RootKey,
+    )
+        requires
+            Self::well_formed(*state, state.0.id()),
+            model.id() == key.record.refs.1, refs.instance_id() == key.record.refs.1, refs.value().count == 0,
+        ensures !state.1.value().roots.dom().contains(key),
+    {
+        if state.1.value().roots.dom().contains(key) {
+            let tracked record = state.0.guard_root(key, state.1.value().roots[key], &state.1);
+            Self::ref_live(model, refs, record, key.record, key.birth);
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn free_record(
+        tracked state: &mut BackingState, tracked permit: ChargeTicket,
+        tracked model: &ref_model::Instance, tracked refs: &ref_model::state,
+        key: MetadataKey, birth: nat,
+    ) -> (tracked idle: ChargeTicket)
+        requires
+            Self::well_formed(*old(state), permit.instance_id()),
+            permit.value() == ChargeRole::Record(key, birth),
+            model.id() == key.refs.1 && refs.instance_id() == key.refs.1 && refs.value().count == 0,
+        ensures
+            Self::well_formed(*final(state), permit.instance_id()), final(state).0 == old(state).0,
+            idle.instance_id() == permit.instance_id(), idle.key() == permit.key(),
+            idle.value() == ChargeRole::Idle,
+    {
+        let ledger = state.1.value();
+        if exists|member: MemberKey| #[trigger] ledger.members.dom().contains(member)
+            && ledger.members[member].supports_record(key, birth) {
+            let member = choose|member: MemberKey| #[trigger] ledger.members.dom().contains(member)
+                && ledger.members[member].supports_record(key, birth);
+            let tracked support = state.0.guard_member(member, ledger.members[member], &state.1);
+            let tracked record = support.record.tracked_borrow();
+            Self::ref_live(model, refs, record, key, birth);
+            assert(false);
+        }
+        if exists|root: RootKey| #[trigger] ledger.roots.dom().contains(root)
+            && root.record == key && root.birth == birth {
+            let root = choose|root: RootKey| #[trigger] ledger.roots.dom().contains(root)
+                && root.record == key && root.birth == birth;
+            let tracked record = state.0.guard_root(root, ledger.roots[root], &state.1);
+            Self::ref_live(model, refs, record, key, birth);
+            assert(false);
+        }
+        state.0.record_has_no_users(permit.key(), key, birth, &state.1, &permit);
+        state.0.free_charge(permit.key(), permit.value(), &mut state.1, permit)
+    }
+}
+
+} // verus!

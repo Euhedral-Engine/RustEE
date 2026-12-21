@@ -11,9 +11,11 @@ use vstd::tokens::InstanceId;
 
 use super::super::encoding::FIRST_EPOCH;
 use super::super::epoch::Epoch;
+use super::backings::{ChargeKey, ChargeRole, ChargeTicket};
 use super::chain::LinkDirectory;
 use super::epoch_word::{EpochAccess, EpochReset};
-use super::metadata::{EpochSlot, MetadataKey};
+use super::id_start::id_start as IdStart;
+use super::metadata::{EpochSlot, MetadataBinding, MetadataKey};
 use super::refs_history::RefRegion;
 
 use super::epoch_charges::epoch_charges;
@@ -22,6 +24,7 @@ euhedral_weak_memory::objective_tokens!(epoch_refs {
     Instance,
     state,
     live,
+    release_rights,
     zero,
     publications
 });
@@ -43,30 +46,84 @@ pub ghost struct EpochPhase {
 
 pub ghost struct EpochPublication {
     pub key: MetadataKey,
+    pub binding: Option<MetadataBinding>,
     pub reset: EpochReset,
     pub view: ThreadView,
 }
 
 impl EpochPublication {
     pub open spec fn associates(self, slot: EpochSlot) -> bool {
-        self.key == slot.key() && self.reset == slot.reset()
+        self.key == slot.key() && self.reset == slot.reset() && self.binding == Some(slot.binding())
     }
 }
 
 pub tracked struct EpochLease {
     pub tracked pin: epoch_refs::live,
+    pub tracked permit: Option<ChargeTicket>,
+    pub ghost backing: InstanceId,
     pub tracked origin: epoch_refs::publications,
+    pub tracked registry: IdStart::ready,
     pub ghost point: AtomicPointsTo<u64>,
 }
 
 impl EpochLease {
     pub(in crate::pool::banked_lifo) open spec fn written(self) -> ThreadView { self.origin.value().view }
 
+    pub(in crate::pool::banked_lifo) open spec fn charge_key(self) -> ChargeKey {
+        let origin = self.origin.value();
+        ChargeKey {
+            epoch: EpochIdentity { key: origin.key, birth: Some(self.pin.element().1) },
+            pending: origin.reset.pending.unwrap(),
+            number: self.pin.element().0,
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn matching_permit(self, permit: ChargeTicket) -> bool {
+        permit.key() == self.charge_key() && permit.instance_id() == self.backing
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn idle(self) -> bool {
+        self.permit.is_some() && self.matching_permit(self.permit.unwrap())
+            && self.permit.unwrap().value() == ChargeRole::Idle
+    }
+
+    pub(in crate::pool::banked_lifo) closed spec fn registered(self) -> bool {
+        &&& self.origin.value().binding.is_some()
+        &&& self.origin.value().binding.unwrap().key == self.origin.value().key
+        &&& self.origin.value().binding.unwrap().registered_by(self.registry)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn registration(tracked &self)
+        -> (tracked ready: IdStart::ready)
+        requires self.registered(),
+        ensures
+            self.origin.value().binding.is_some(),
+            self.origin.value().binding.unwrap().key == self.origin.value().key,
+            self.origin.value().binding.unwrap().registered_by(ready),
+    {
+        self.registry.clone()
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn preserve_registration(tracked &self, tracked prior: &Self)
+        requires prior.registered(), self.origin == prior.origin, self.registry == prior.registry,
+        ensures self.registered(),
+    {}
+
+    pub(in crate::pool::banked_lifo) proof fn establish_registration(tracked &self)
+        requires
+            self.origin.value().binding.is_some(),
+            self.origin.value().binding.unwrap().key == self.origin.value().key,
+            self.origin.value().binding.unwrap().registered_by(self.registry),
+        ensures self.registered(),
+    {}
+
     pub(in crate::pool::banked_lifo) open spec fn acquired(
         self, key: MetadataKey, view: ThreadView,
     ) -> bool {
         let generation = self.pin.element().1;
         &&& self.origin.value().key == key
+        &&& self.registered()
+        &&& self.permit.is_some() ==> self.matching_permit(self.permit.unwrap())
         &&& self.pin.instance_id() == key.refs.1
         &&& self.origin.instance_id() == key.refs.1 && self.origin.key() == generation
         &&& self.point.loc() == key.refs.0
@@ -139,6 +196,43 @@ impl EpochLifetime {
         }
     }
 
+    pub(in crate::pool::banked_lifo) open spec fn idle(self) -> bool {
+        self.pin().is_none() || self.pin().unwrap().idle()
+    }
+
+    pub open spec fn backing(self) -> Option<InstanceId> {
+        if self.pin().is_some() { Some(self.pin().unwrap().backing) } else { None }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn replace_permit(
+        tracked &mut self, tracked new: Option<ChargeTicket>, view: ThreadView,
+    ) -> (tracked previous: Option<ChargeTicket>)
+        requires
+            old(self).seen(view), old(self).pin().is_some(),
+            new.is_some() ==> old(self).pin().unwrap().matching_permit(new.unwrap()),
+        ensures
+            final(self).seen(view), final(self).pin().is_some(),
+            previous == old(self).pin().unwrap().permit, final(self).pin().unwrap().permit == new,
+            previous.is_some() ==> final(self).pin().unwrap().matching_permit(previous.unwrap()),
+            final(self).identity() == old(self).identity(), final(self).reset() == old(self).reset(),
+            final(self).charge() == old(self).charge(), final(self).backing() == old(self).backing(),
+            final(self).pin().unwrap().pin == old(self).pin().unwrap().pin,
+            final(self).pin().unwrap().origin == old(self).pin().unwrap().origin,
+            final(self).pin().unwrap().registry == old(self).pin().unwrap().registry,
+            final(self).pin().unwrap().point == old(self).pin().unwrap().point,
+    {
+        let tracked mut counted = self.counted.tracked_take();
+        let tracked previous;
+        if counted.permit.is_some() {
+            previous = Some(counted.permit.tracked_take());
+        } else {
+            previous = None;
+        }
+        counted.permit = new;
+        self.counted = Some(counted);
+        previous
+    }
+
     pub(in crate::pool::banked_lifo) closed spec fn seen(self, view: ThreadView) -> bool {
         if self.counted.is_some() {
             let pin = self.counted.unwrap();
@@ -172,6 +266,7 @@ impl EpochLifetime {
         requires pin.acquired(key, view),
         ensures retained.seen(view), retained.identity().key == key,
             retained.identity().birth == Some(pin.pin.element().1), retained.charge() == Some(pin.pin.element().0),
+            retained.pin() == Some(pin), retained.idle() == pin.idle(),
             retained.pending_id() == pin.origin.value().reset.pending,
             retained.domain() == pin.origin.value().reset.domain, retained.reset() == pin.origin.value().reset,
     {
@@ -188,7 +283,8 @@ impl EpochLifetime {
 
     pub(in crate::pool::banked_lifo) proof fn borrow_pin(tracked &self, view: ThreadView) -> (tracked pin: &EpochLease)
         requires self.identity().birth.is_some(), self.seen(view),
-        ensures pin.acquired(self.identity().key, view), pin.pin.element().1 == self.identity().birth.unwrap(),
+        ensures pin == self.pin().unwrap(),
+            pin.acquired(self.identity().key, view), pin.pin.element().1 == self.identity().birth.unwrap(),
             pin.origin.value().reset == self.reset(),
     {
         self.counted.tracked_borrow()
@@ -196,7 +292,8 @@ impl EpochLifetime {
 
     pub(in crate::pool::banked_lifo) proof fn into_pin(tracked self, view: ThreadView) -> (tracked pin: EpochLease)
         requires self.identity().birth.is_some(), self.seen(view),
-        ensures pin.acquired(self.identity().key, view), pin.pin.element().1 == self.identity().birth.unwrap(),
+        ensures pin == self.pin().unwrap(),
+            pin.acquired(self.identity().key, view), pin.pin.element().1 == self.identity().birth.unwrap(),
             pin.origin.value().reset == self.reset(),
             self.charge() == Some(pin.pin.element().0),
     {
@@ -285,6 +382,8 @@ tokenized_state_machine! {
             pub state: EpochPhase,
             #[sharding(set)]
             pub live: Set<(int, nat)>,
+            #[sharding(set)]
+            pub release_rights: Set<(int, nat)>,
             #[sharding(option)]
             pub zero: Option<(nat, ThreadView)>,
             #[sharding(storage_map)]
@@ -297,6 +396,7 @@ tokenized_state_machine! {
 
         #[invariant]
         pub fn members(&self) -> bool {
+            &&& self.release_rights == self.live
             &&& forall|id: int| #[trigger] self.state.charges.contains(id)
                 <==> self.live.contains((id, self.state.region.first))
             &&& forall|pin: (int, nat)| #[trigger] self.live.contains(pin)
@@ -339,6 +439,7 @@ tokenized_state_machine! {
                     charges: Set::empty(), publication: view, assignments: Map::empty(), slot: None,
                 };
                 init live = Set::empty();
+                init release_rights = Set::empty();
                 init zero = Some((start, view));
                 init assigned = Map::empty();
                 init publications = Map::empty();
@@ -351,8 +452,9 @@ tokenized_state_machine! {
                 require birth > pre.state.region.first;
                 remove zero -= Some(prior);
                 add live += set { (id, birth) };
+                add release_rights += set { (id, birth) };
                 deposit assigned += [id => charge];
-                add publications (union)= [birth => EpochPublication { key: slot.key(), reset: slot.reset(), view }];
+                add publications (union)= [birth => EpochPublication { key: slot.key(), binding: Some(slot.binding()), reset: slot.reset(), view }];
                 deposit held_slot += Some(slot);
                 update state = EpochPhase {
                     region: RefRegion { first: birth, last: birth },
@@ -368,6 +470,7 @@ tokenized_state_machine! {
                 require region.first == pre.state.region.first;
                 require !pre.state.charges.contains(id);
                 add live += set { (id, region.first) };
+                add release_rights += set { (id, region.first) };
                 deposit assigned += [id => charge];
                 update state = EpochPhase {
                     region, charges: pre.state.charges.insert(id),
@@ -379,6 +482,7 @@ tokenized_state_machine! {
         transition! {
             release_some(id: int, region: RefRegion) {
                 remove live -= set { (id, pre.state.region.first) };
+                remove release_rights -= set { (id, pre.state.region.first) };
                 withdraw assigned -= [id => pre.state.assignments[id]];
                 let left = pre.state.charges.remove(id);
                 require !left.is_empty() && region.first == pre.state.region.first;
@@ -391,6 +495,7 @@ tokenized_state_machine! {
         transition! {
             release_last(id: int, region: RefRegion, message: ThreadView) {
                 remove live -= set { (id, pre.state.region.first) };
+                remove release_rights -= set { (id, pre.state.region.first) };
                 withdraw assigned -= [id => pre.state.assignments[id]];
                 let left = pre.state.charges.remove(id);
                 let assignments = pre.state.assignments.remove(id);
@@ -398,6 +503,13 @@ tokenized_state_machine! {
                 add zero += Some((region.first, message));
                 withdraw held_slot -= Some(pre.state.slot.unwrap());
                 update state = EpochPhase { region, charges: left, publication: message, assignments, slot: None };
+            }
+        }
+
+        property! {
+            right_is_live(pin: (int, nat)) {
+                have release_rights >= set { pin };
+                assert(pin.1 == pre.state.region.first && pre.state.charges.contains(pin.0));
             }
         }
 

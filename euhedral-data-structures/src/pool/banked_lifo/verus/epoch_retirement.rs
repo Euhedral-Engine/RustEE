@@ -78,6 +78,8 @@ pub(in crate::pool::banked_lifo) open spec fn valid(
     &&& prior.loc() == loc && after.loc() == loc
     &&& prior.hist().is_max_timestamp(event.load_timestamp)
     &&& after.hist().is_max_timestamp(event.load_timestamp + 1)
+    &&& event.success_order == Ordering::AcqRel
+    &&& event.failure_order.is_none() && event.weak.is_none()
     &&& if returned.is_some() {
         let (released, cleaned) = returned.unwrap();
         &&& update_success(prior, after, entered, cleaned, before, 0, Ordering::AcqRel, event)
