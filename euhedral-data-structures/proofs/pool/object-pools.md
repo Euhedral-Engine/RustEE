@@ -45,7 +45,8 @@ a successful reset. After a reset panic it quietly drops the modified box, and r
 the reset payload when the thread was outside an existing unwind.
 During an active unwind it quietly drops that payload. Disposal receipts
 record the actual caught payload and any secondary payload relinquished
-during cleanup. Automatic return contains destructor panics when a
+during cleanup. The panic disposal outcome is sealed at the catch and
+contains the original payload identity and the exact secondary outcome. Automatic return contains destructor panics when a
 successfully reset box is refused. The
 [automatic cleanup contract](../queues/automatic-cleanup.md) covers remaining
 buffered and queued items.
@@ -56,8 +57,15 @@ The [bounded queue contracts](../../src/pool/queue_boundary.rs) and the
 [offer contract](../../src/pool/recycler/native.rs) are trusted pending
 the concurrent queue proofs. They connect the native producer and consumer
 to a shared [ownership model](../../src/queues/verus/ownership.rs). The
-model starts with an empty tracked window. The objective queue ledger
-stores occurrence identities and publication status. A reservation appends the
+model starts with an empty tracked window and a fresh right. A caller
+holding this right can prove a new pool uses its factory. Obtaining a weak
+recycler keeps the fresh right available. Sharing spends the fresh right
+and gives readers and recyclers a credential they can duplicate. Guard
+construction requires this credential because automatic return can offer
+an item to the queue. The
+objective queue ledger owns the occurrence permissions and issues
+certificates for reservation, publication, removal, and observation.
+A reservation appends the
 transferred occurrence at the tail, and publication marks that same
 reserved slot readable. A refusal keeps the original token and records
 the head, tail, and epoch comparison. The head observation can precede the

@@ -10,6 +10,8 @@ pub mod queue_utils;
 mod verus;
 #[cfg(verus_keep_ghost)]
 pub(crate) use verus::ownership;
+#[cfg(verus_keep_ghost)]
+pub use verus::ownership::{OwnsOccurrence, QueueFresh, QueueRead, QueueShared};
 
 pub use chunk::{CompactPointer, PointerSlot, SlotStorage, TaggedSlot};
 pub use partitioned::{

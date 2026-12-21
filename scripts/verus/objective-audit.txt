@@ -4,6 +4,7 @@ euhedral-data-structures/src/atomics/atomic_long.rs CallbackWitness objective
 euhedral-data-structures/src/atomics/atomic_long.rs RetryAttempt objective
 euhedral-data-structures/src/atomics/thread_random/state.rs RandomStep objective
 euhedral-data-structures/src/atomics/verus/padding.rs ExCachePadded objective
+euhedral-data-structures/src/cleanup.rs PanicDisposal objective
 euhedral-data-structures/src/cleanup.rs QuietDrop objective
 euhedral-data-structures/src/cleanup/native.rs PanicPayload objective
 euhedral-data-structures/src/cleanup/native.rs VecDropRange objective
@@ -15,6 +16,7 @@ euhedral-data-structures/src/pool/object.rs FactoryReceipt objective
 euhedral-data-structures/src/pool/pooled.rs BoxResolution objective
 euhedral-data-structures/src/pool/pooled.rs BoxReturn objective
 euhedral-data-structures/src/pool/queue_boundary.rs SharedClear objective
+euhedral-data-structures/src/pool/recycler.rs OfferReceipt objective
 euhedral-data-structures/src/pool/recycler.rs RecycleAttempt objective
 euhedral-data-structures/src/pool/recycler.rs ReturnReceipt objective
 euhedral-data-structures/src/pool/recycler/native.rs OfferObservation objective
@@ -38,9 +40,14 @@ euhedral-data-structures/src/queues/plain_queue/std_glue.rs ChunkList objective
 euhedral-data-structures/src/queues/plain_queue/std_glue.rs PrefixDrain objective
 euhedral-data-structures/src/queues/queue/consumer_claims/trusted.rs Claim objective
 euhedral-data-structures/src/queues/queue/consumer_claims/trusted.rs Progress objective
+euhedral-data-structures/src/queues/verus/ownership.rs LedgerEvent objective
 euhedral-data-structures/src/queues/verus/ownership.rs Occurrence objective
 euhedral-data-structures/src/queues/verus/ownership.rs OwnsOccurrence objective
 euhedral-data-structures/src/queues/verus/ownership.rs QueueAuthority objective
+euhedral-data-structures/src/queues/verus/ownership.rs QueueEvent objective
+euhedral-data-structures/src/queues/verus/ownership.rs QueueFresh objective
+euhedral-data-structures/src/queues/verus/ownership.rs QueueRead objective
+euhedral-data-structures/src/queues/verus/ownership.rs QueueShared objective
 euhedral-data-structures/src/queues/verus/ownership.rs ReadBatch objective
 euhedral-data-structures/src/queues/verus/ownership.rs Refusal objective
 euhedral-data-structures/src/queues/verus/ownership.rs Removal objective

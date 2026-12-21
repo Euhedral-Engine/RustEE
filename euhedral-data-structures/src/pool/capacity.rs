@@ -3,7 +3,7 @@ use crate::queues::queue_utils::{MAX_SIZE, round_chunk_size};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use crate::queues::queue_utils::rounded_slots;
+use crate::queues::queue_utils::{rounded_power_of_two, rounded_slots};
 #[cfg(verus_keep_ghost)]
 use vstd::arithmetic::power2::lemma_pow2_strictly_increases;
 #[cfg(verus_keep_ghost)]
@@ -29,6 +29,7 @@ pub(super) fn validate_capacity(requested: usize) -> (result: Result<usize, Pool
             Ok(capacity) => {
                 &&& requested <= capacity <= MAX_CAPACITY
                 &&& capacity == rounded_slots(requested as u64)
+                &&& capacity == rounded_slots(capacity as u64)
             },
             Err(error) => error.requested == requested,
         },
@@ -53,6 +54,7 @@ pub(super) fn validate_capacity(requested: usize) -> (result: Result<usize, Pool
             assert(rounded / 2 < requested);
         }
         assert(rounded <= MAX_CAPACITY);
+        rounded_power_of_two(rounded, shift);
     }
     Ok(rounded as usize)
 }

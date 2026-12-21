@@ -59,6 +59,7 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::float::FloatBitsProperties",
     "vstd::invariant::InvariantPredicate",
     "vstd::invariant::OpenInvariantCredit",
+    "vstd::modes::tracked_swap",
     "vstd::multiset::Multiset",
     "vstd::multiset::group_multiset_axioms",
     "vstd::open_atomic_invariant",
@@ -74,6 +75,7 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::seq_lib::lemma_seq_take_index",
     "vstd::seq_lib::lemma_seq_take_len",
     "vstd::set_lib::range_set_properties",
+    "vstd::shared::Shared",
     "vstd::std_specs::bits::axiom_u64_leading_zeros",
     "vstd::std_specs::bits::u64_leading_zeros",
     "vstd::std_specs::cmp::PartialEqSpecImpl",
@@ -82,6 +84,8 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::std_specs::iter::IteratorSpec",
     "vstd::std_specs::iter::IteratorSpecImpl",
     "vstd::std_specs::vec::axiom_spec_len",
+    "vstd::tokens::ElementToken",
+    "vstd::tokens::ValueToken",
     "vstd::tokens::InstanceId",
     "vstd::wrapping::i64_specs::wrapping_add",
     "vstd::wrapping::i64_specs::wrapping_sub",
@@ -507,11 +511,15 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
     let methods: &[(&str, &str)] = match file {
         "queue_boundary.rs" => &[
             (
+                "bounded_native",
+                "let queue = Queue::<T, Multi, C>::bounded(capacity); (queue.consumer(), queue.producer())",
+            ),
+            (
                 "bounded_pair",
-                "let queue = Queue::<T, Multi, C>::bounded(capacity);
-                let consumer = queue.consumer(); let producer = queue.producer();
-                let tracked shared = Shared::new(QueueAuthority::new(producer_id(producer), capacity, namespace));
-                (consumer, producer, QueueAccess { #[cfg(verus_keep_ghost)] shared: Tracked(shared), _item: PhantomData, })",
+                "let (consumer, producer) = bounded_native::<T, C>(capacity);
+                let tracked (authority, fresh) = QueueAuthority::new(producer_id(producer), capacity, namespace);
+                let tracked shared = Shared::new(authority);
+                (consumer, producer, QueueAccess { #[cfg(verus_keep_ghost)] shared: Tracked(shared), _item: PhantomData, }, Tracked(fresh))",
             ),
             (
                 "refill",
@@ -646,14 +654,14 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
                 let (result, _reset) = catch_reset(&mut *boxed, &self.reset);
                 match result {
                 Ok(()) => {
-                    let offer = { self.recycler.try_recycle_owned(boxed) };
+                    let offer = { self.recycler.try_recycle(boxed) };
                     let (returned, _disposal) = finish_return(offer, automatic);
                     returned
                 }
                 Err(panic) => {
                     let _dirty_box = drop_and_record(boxed);
                     if unwinding() {
-                        let _forgotten = discard_panic_and_record(panic);
+                        let _disposal = discard_panic_and_record(panic);
                         false
                     } else { resume(panic) }
                 }
@@ -744,11 +752,11 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 "drop_and_record",
                 "let ghost original = value;
                 match catch_drop(value) {
-                    Ok(()) => Ghost(QuietDrop { value: original, caught: None, forgotten: None }),
+                    Ok(()) => Ghost(QuietDrop { value: original, caught: None, disposal: None }),
                     Err(payload) => {
                         let ghost caught = payload;
-                        let Ghost(forgotten) = discard_panic_and_record(payload);
-                        Ghost(QuietDrop { value: original, caught: Some(caught), forgotten })
+                        let Ghost(disposal) = discard_panic_and_record(payload);
+                        Ghost(QuietDrop { value: original, caught: Some(caught), disposal: Some(disposal) })
                     }
                 }",
             ),
@@ -758,11 +766,12 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             ),
             (
                 "discard_panic_and_record",
-                "if let Err(secondary) = catch_drop(payload) {
+                "let ghost input = payload;
+                if let Err(secondary) = catch_drop(payload) {
                     let ghost forgotten = secondary;
                     forget_secondary(secondary);
-                    Ghost(Some(forgotten))
-                } else { Ghost(None) }",
+                    Ghost(PanicDisposal { input, secondary: Some(forgotten) })
+                } else { Ghost(PanicDisposal { input, secondary: None }) }",
             ),
             (
                 "discard_vec",

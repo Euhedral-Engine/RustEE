@@ -4,12 +4,16 @@ use vstd::prelude::*;
 use super::PoolRecycler;
 #[cfg(verus_keep_ghost)]
 use super::object::CheckoutReceipt;
+#[cfg(verus_keep_ghost)]
+use super::queue_boundary::QueueShared;
 use super::queue_boundary::{Occurrence, OwnsOccurrence};
 use super::recycler::RecycleAttempt;
 use super::return_drop::{
     Reset, ResetCall, ReturnDisposition, catch_reset, finish_return, unwinding,
 };
-use crate::cleanup::{PanicPayload, QuietDrop, discard_panic_and_record, drop_and_record, resume};
+use crate::cleanup::{
+    PanicDisposal, PanicPayload, QuietDrop, discard_panic_and_record, drop_and_record, resume,
+};
 use vstd::resource::Loc;
 
 #[cfg(verus_keep_ghost)]
@@ -56,7 +60,12 @@ pub ghost enum BoxResolution<T> {
         disposal: ReturnDisposition<Box<T>>,
         disposed_occurrence: Option<Occurrence<Box<T>>>,
     },
-    ResetPanicSuppressed { primary: PanicPayload, dirty_box: QuietDrop<Box<T>>, forgotten: Option<PanicPayload> },
+    ResetPanicSuppressed {
+        primary: PanicPayload,
+        dirty_box: QuietDrop<Box<T>>,
+        primary_disposal: PanicDisposal,
+        forgotten: Option<PanicPayload>,
+    },
 }
 
 #[allow(dead_code, reason = "boxed return receipts are used only by proofs")]
@@ -92,6 +101,7 @@ impl<T> BoxReturn<T> {
                     RecycleAttempt::Offered { open_gate, observed } => {
                         &&& open_gate == origin.return_recycler().gate_location()
                         &&& observed.producer == origin.return_recycler().return_producer()
+                        &&& observed.ledger == origin.return_recycler().ledger_id()
                         &&& observed.original.id == occurrence
                         &&& observed.original.value == self.reset_box
                         &&& observed.result.is_ok() == returned
@@ -99,9 +109,11 @@ impl<T> BoxReturn<T> {
                     }
                 }
             }
-            BoxResolution::ResetPanicSuppressed { primary, dirty_box, forgotten } => {
+            BoxResolution::ResetPanicSuppressed { primary, dirty_box, primary_disposal, forgotten } => {
                 &&& self.reset.failure == Some(primary)
-                &&& dirty_box.value == self.reset_box
+                &&& dirty_box.value == self.reset_box && dirty_box.valid()
+                &&& primary_disposal.input() == primary
+                &&& forgotten == primary_disposal.forgotten()
                 &&& !returned
             }
         }
@@ -137,8 +149,8 @@ impl<T> Pooled<T> {
         &&& self.occurrence_id() == Some(checkout.item.unwrap().occurrence().id)
     }
 
-    pub closed spec fn return_namespace(&self) -> int {
-        self.recycler.namespace()
+    pub open spec fn return_namespace(&self) -> int {
+        self.return_recycler().namespace()
     }
 
     pub closed spec fn return_recycler(&self) -> PoolRecycler<Box<T>> {
@@ -156,6 +168,8 @@ impl<T> Pooled<T> {
 impl<T> Pooled<T> {
     /// Wraps `value` so dropping the returned handle runs `reset(&mut *value)` and recycles the box.
     #[verus_spec(guard =>
+        with Tracked(shared): Tracked<&QueueShared>
+        requires shared.id() == recycler.queue_credential(),
         ensures guard.boxed() == Some(value), guard.return_recycler() == recycler, guard.reset_callback() == reset,
             guard.occurrence_id().is_some(),
         opens_invariants none
@@ -168,13 +182,13 @@ impl<T> Pooled<T> {
         reset: Reset<T>,
     ) -> Self {
         proof_decl! { let tracked owned = OwnsOccurrence::new(value); }
-        proof_with! { Tracked(owned) }
+        proof_with! { Tracked(shared), Tracked(owned) }
         Self::with_occurrence(value, recycler, reset)
     }
 
     #[verus_spec(guard =>
-        with Tracked(owned): Tracked<OwnsOccurrence<Box<T>>>
-        requires owned.occurrence().value == value,
+        with Tracked(shared): Tracked<&QueueShared>, Tracked(owned): Tracked<OwnsOccurrence<Box<T>>>
+        requires shared.id() == recycler.queue_credential(), owned.occurrence().value == value,
         ensures
             guard.boxed() == Some(value),
             guard.occurrence_id() == Some(owned.occurrence().id),
@@ -225,8 +239,8 @@ impl<T> Pooled<T> {
     /// Propagates a reset panic after dropping the box. During an existing unwind,
     /// quiets the reset panic and returns false.
     #[verus_spec(returned =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<BoxReturn<T>>
-        requires self.boxed() is Some,
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(shared): Tracked<&QueueShared> -> receipt: Ghost<BoxReturn<T>>
+        requires self.boxed() is Some, shared.id() == self.return_recycler().queue_credential(),
         ensures receipt@.matches(self.boxed().unwrap(), self.occurrence_id().unwrap(), &self, returned, false),
     )]
     #[inline]
@@ -234,7 +248,7 @@ impl<T> Pooled<T> {
         let boxed = self.take_box();
         proof_decl! { let ghost outcome; }
         let returned = {
-            proof_with! { Tracked(view) => Ghost(outcome) }
+            proof_with! { Tracked(view), Tracked(shared) => Ghost(outcome) }
             self.return_box(boxed, false)
         };
         proof_with! { |= Ghost(outcome) }
@@ -242,7 +256,8 @@ impl<T> Pooled<T> {
     }
 
     #[verus_spec(_ =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> outcome: Ghost<Option<(bool, BoxReturn<T>)>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(shared): Tracked<&QueueShared> -> outcome: Ghost<Option<(bool, BoxReturn<T>)>>
+        requires shared.id() == old(self).return_recycler().queue_credential(),
         ensures
             final(self).boxed().is_none(),
             match old(self).boxed() {
@@ -259,7 +274,7 @@ impl<T> Pooled<T> {
         if let Some(boxed) = self.value.take() {
             proof_decl! { let ghost receipt; }
             let _returned = {
-                proof_with! { Tracked(view) => Ghost(receipt) }
+                proof_with! { Tracked(view), Tracked(shared) => Ghost(receipt) }
                 self.return_box(boxed, true)
             };
             proof_with! { |= Ghost(Some((_returned, receipt))) }
@@ -271,7 +286,8 @@ impl<T> Pooled<T> {
     }
 
     #[verus_spec(returned =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<BoxReturn<T>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(shared): Tracked<&QueueShared> -> receipt: Ghost<BoxReturn<T>>
+        requires shared.id() == self.return_recycler().queue_credential(),
         ensures receipt@.matches(checked.boxed, checked.owned@.occurrence().id, self, returned, automatic),
     )]
     #[inline]
@@ -290,8 +306,8 @@ impl<T> Pooled<T> {
             Ok(()) => {
                 proof_decl! { let tracked _offer; }
                 let offer = {
-                    proof_with! { Tracked(&mut *view), Tracked(None), Tracked(owned) => Tracked(_offer) }
-                    self.recycler.try_recycle_owned(boxed)
+                    proof_with! { Tracked(&mut *view), Tracked(None), Tracked(Some(shared)), Tracked(owned) => Tracked(_offer) }
+                    self.recycler.try_recycle(boxed)
                 };
                 let (returned, _disposal) = finish_return(offer, automatic);
                 proof_decl! {
@@ -317,10 +333,13 @@ impl<T> Pooled<T> {
                 let _dirty_box = drop_and_record(boxed);
                 if unwinding() {
                     proof_decl! { let ghost primary = panic; }
-                    let _forgotten = discard_panic_and_record(panic);
+                    let _disposal = discard_panic_and_record(panic);
                     proof_decl! { let ghost receipt = BoxReturn {
                         occurrence, reset: _reset@, reset_box,
-                        resolution: BoxResolution::ResetPanicSuppressed { primary, dirty_box: _dirty_box@, forgotten: _forgotten@ },
+                        resolution: BoxResolution::ResetPanicSuppressed {
+                            primary, dirty_box: _dirty_box@,
+                            primary_disposal: _disposal@, forgotten: _disposal@.forgotten(),
+                        },
                     }; }
                     proof_with! { |= Ghost(receipt) }
                     false

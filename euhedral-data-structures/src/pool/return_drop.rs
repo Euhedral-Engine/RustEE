@@ -21,7 +21,7 @@ impl<T> ReturnDisposition<T> {
         match (self, result) {
             (Self::Accepted, Ok(())) => true,
             (Self::Discarded(item), Err(rejected)) => !automatic && item == rejected,
-            (Self::DiscardedQuietly(dropped), Err(rejected)) => dropped.value == rejected,
+            (Self::DiscardedQuietly(dropped), Err(rejected)) => dropped.value == rejected && dropped.valid(),
             _ => false,
         }
     }

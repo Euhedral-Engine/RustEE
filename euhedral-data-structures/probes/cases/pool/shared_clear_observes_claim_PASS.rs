@@ -1,12 +1,14 @@
 // expect: verified
 use euhedral_data_structures::pool::SharedPool;
+use euhedral_data_structures::queues::QueueRead;
 use vstd::prelude::*;
 
 verus! {
 
 pub fn shared_clear_reports_the_actual_claim() {
-    let pool = SharedPool::<u64>::_VERUS_VERIFIED_new(Ghost(37));
-    let (cleared, Ghost(receipt)) = pool._VERUS_VERIFIED_clear();
+    let (pool, Tracked(fresh)) = SharedPool::<u64>::_VERUS_VERIFIED_new(Ghost(37));
+    let tracked shared = fresh.share();
+    let (cleared, Ghost(receipt)) = pool._VERUS_VERIFIED_clear(Tracked(QueueRead::Shared(&shared)));
     let ghost observed = receipt.0;
     assert(receipt.1.is_some() == cleared);
     assert(observed.queue == pool.queue_id());
