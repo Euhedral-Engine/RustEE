@@ -18,15 +18,20 @@ use super::references::ReferenceCount;
 use super::trusted::{EpochRefs, MetadataKey};
 
 #[cfg(verus_keep_ghost)]
+use super::trusted::LinkDirectory;
+#[cfg(verus_keep_ghost)]
 use super::trusted::epoch_charges::epoch_charges;
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_refs::{
-    EpochLease, EpochLifetime, EpochZero, RetainEvent, RetainedEpoch, room, valid_charges,
+    EpochIdentity, EpochLease, EpochLifetime, EpochZero, RetainEvent, RetainedEpoch, room,
+    valid_charges,
 };
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_word::{EpochReset, EpochWriter};
 #[cfg(verus_keep_ghost)]
 use super::trusted::metadata::EpochSlot;
+#[cfg(verus_keep_ghost)]
+use super::trusted::pending::PendingEpoch;
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_history::{apply_ref_update, initial_ref_region, publish_region};
 #[cfg(verus_keep_ghost)]
@@ -72,6 +77,7 @@ impl InvariantPredicate<Key, State> for EpochPred {
             let slot = phase.slot.unwrap();
             &&& slot.key() == key.0
             &&& slot.ready(phase.publication) && slot.reset().live()
+            &&& slot.reset().pending.is_some() && slot.reset().domain.is_some() && slot.reset().birth == Some(phase.region.first)
         }
     }
 }
@@ -139,7 +145,7 @@ impl EpochCount {
             EpochPred::inv(self.key(), result.0),
             result.1.0.acquired(self.key().0, current),
             result.1.0.pin.element() == (incoming.element(), held.pin.element().1),
-            result.1.0.written() == held.written(),
+            result.1.0.written() == held.written(), result.1.0.origin == held.origin,
             self.retained_by(result.1.1@, caller, current),
             result.1.1@ == (word, before, state.0, update),
     {
@@ -209,8 +215,8 @@ impl EpochCount {
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(zero): Tracked<EpochZero>,
             Tracked(charge): Tracked<epoch_charges::slots>, Tracked(slot): Tracked<EpochSlot>,
-            Tracked(fields): Tracked<&FieldInvariant>, Ghost(reset): Ghost<EpochReset>
-            -> acquired: Tracked<(EpochLease, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, StoreData)>)>
+            Tracked(fields): Tracked<&FieldInvariant>, Ghost(reset): Ghost<EpochReset>, Ghost(domain): Ghost<(LinkDirectory, u32)>
+            -> acquired: Tracked<(EpochLease, PendingEpoch, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, StoreData)>)>
         requires self.wf(), zero.acquired(self.key().0.refs, old(vs)@), self.accepts(charge),
             slot.key() == self.key().0, slot.ready(old(vs)@),
             slot.reset() == reset, reset.fresh(),
@@ -218,9 +224,14 @@ impl EpochCount {
         ensures
             final(vs)@.contains(old(vs)@),
             acquired@.0.acquired(self.key().0, final(vs)@), acquired@.0.pin.element().0 == charge.element(),
-            acquired@.0.written() == final(vs)@, acquired@.0.origin.value().reset == reset.published(),
+            acquired@.0.written() == final(vs)@,
+            acquired@.1.wf(), acquired@.1.domain() == domain,
+            acquired@.1.pending() == 0, acquired@.1.cut().is_none(), acquired@.1.suffix().is_none(),
+            acquired@.1.binding().is_none(), acquired@.1.sealed().is_none(), acquired@.1.installed().is_none(),
             {
-                let (prior, after, event) = acquired@.1@;
+                let (prior, after, event) = acquired@.2@;
+                &&& acquired@.1.epoch() == (EpochIdentity { key: self.key().0, birth: Some(event.timestamp) })
+                &&& acquired@.0.origin.value().reset == reset.published(acquired@.1.instance(), Some(event.timestamp), domain)
                 &&& prior.loc() == self.key().0.refs.0 && after.loc() == self.key().0.refs.0
                 &&& after.hist().is_max_timestamp(event.timestamp)
                 &&& acquired@.0.pin.element().1 == event.timestamp
@@ -249,12 +260,15 @@ impl EpochCount {
                         self.model.borrow().current_zero(prior, &ledger, &zero.zero);
                         zero.point.get_timestamp_loc(old, caller);
                         publish_region(old, point, ledger.value().region, 1, event.timestamp, caller, event.message_view);
-                        FieldsPred::publish_reset(fields.constant(), &mut metadata, &mut slot, reset, caller, event.message_view);
+                        let tracked pending = PendingEpoch::start(
+                            EpochIdentity { key: self.key().0, birth: Some(event.timestamp) }, domain);
+                        FieldsPred::publish_reset(fields.constant(), &mut metadata, &mut slot,
+                            reset, caller, event.message_view, pending.instance(), event.timestamp, domain);
                         let tracked (Tracked(pin), Tracked(origin)) = self.model.borrow().publish(
                             id, event.timestamp, event.message_view, prior, charge, slot,
                             &mut ledger, zero.zero, charge, slot,
                         );
-                        acquired = (EpochLease { pin, origin, point }, Ghost((old, point, event)));
+                        acquired = (EpochLease { pin, origin, point }, pending, Ghost((old, point, event)));
                         state = (point, ledger);
                     }
                 });
@@ -273,7 +287,7 @@ impl EpochCount {
             final(vs)@.contains(old(vs)@),
             acquired@.0.acquired(self.key().0, final(vs)@),
             acquired@.0.pin.element() == (incoming.element(), held.pin.element().1),
-            acquired@.0.written() == held.written(),
+            acquired@.0.written() == held.written(), acquired@.0.origin == held.origin,
             self.retained_by(acquired@.1@, old(vs)@, final(vs)@),
         opens_invariants [self.namespace()]
         no_unwind

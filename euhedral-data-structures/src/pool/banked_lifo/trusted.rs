@@ -245,9 +245,11 @@ pub(super) mod epoch_retirement;
 pub(super) mod epoch_word;
 
 #[cfg(verus_keep_ghost)]
-pub(super) use epoch_word::{EpochReset, EpochWriter};
+pub(super) use epoch_word::{EpochFieldKey, EpochFields, EpochReset, EpochWriter};
 #[cfg(not(verus_keep_ghost))]
-pub(super) type EpochReset = ();
+pub(super) type EpochFieldKey = ();
+#[cfg(not(verus_keep_ghost))]
+pub(super) type EpochFields = ();
 #[cfg(not(verus_keep_ghost))]
 pub(super) type EpochWriter = ();
 
