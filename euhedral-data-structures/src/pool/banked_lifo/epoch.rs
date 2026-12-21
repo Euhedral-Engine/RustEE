@@ -173,6 +173,19 @@ impl Epoch {
         }
     }
 
+    pub(super) proof fn project_record_access(&self, access: EpochAccess, view: ThreadView)
+        requires self.can_access(access, view),
+        ensures
+            match access {
+                EpochAccess::Record(_, support, _, _) => {
+                    let publication = support.snapshot().unwrap().publication.value();
+                    &&& self.access_identity(access) == publication.epoch
+                    &&& self.access_reset(access) == publication.epoch_reset
+                },
+                _ => true,
+            },
+    {}
+
     pub(super) closed spec fn presence_id(&self) -> InstanceId { self.fields@.constant().4 }
 
 }
