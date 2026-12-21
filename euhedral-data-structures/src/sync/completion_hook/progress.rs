@@ -4,7 +4,7 @@
 #[cfg(verus_keep_ghost)]
 use super::progress_machine::{CompletionProgress, advances};
 use super::{Phase, ProgressInstance, ProgressInvariant};
-pub(super) use super::Pending;
+pub(super) use super::{Pending, Submission};
 #[cfg(verus_keep_ghost)]
 use vstd::invariant::OpenInvariantCredit;
 use vstd::open_atomic_invariant;
@@ -34,29 +34,76 @@ impl Progress {
         ticket.instance_id() == self.instance@.id()
     }
 
+    pub closed spec fn owns_submission(&self, submission: Submission) -> bool {
+        submission.instance_id() == self.instance@.id()
+    }
+
     #[inline]
     pub(super) const fn new(Ghost(namespace): Ghost<int>) -> (ledger: Self)
         ensures ledger.wf(), ledger.namespace() == namespace,
         opens_invariants none
         no_unwind
     {
-        let tracked (Tracked(instance), Tracked(next), Tracked(active), _) = CompletionProgress::Instance::empty();
-        let tracked inv = ProgressInvariant::new(instance.id(), (next, active), namespace);
+        let tracked (
+            Tracked(instance), Tracked(next), Tracked(active), _, _, Tracked(awaiting), Tracked(outcomes),
+        ) = CompletionProgress::Instance::empty();
+        let tracked inv = ProgressInvariant::new(instance.id(), ((next, active), (awaiting, outcomes)), namespace);
         Self { instance: Tracked(instance), inv: Tracked(inv) }
     }
 
     #[inline]
-    pub(super) fn begin(&self, Ghost(phase): Ghost<Phase>) -> (ticket: Tracked<Pending>)
-        requires self.wf(), phase == Phase::Registering || phase == Phase::Publishing,
-        ensures self.owns(ticket@), ticket@.element().1 == phase,
+    pub(super) fn begin_registration(&self)
+        -> ((operation, submission): (Tracked<Pending>, Tracked<Submission>))
+        requires self.wf(),
+        ensures
+            self.owns(operation@),
+            operation@.element().1 == Phase::Registering,
+            self.owns_submission(submission@),
+            submission@.element() == operation@.element().0,
         opens_invariants [self.namespace()]
         no_unwind
     {
-        let tracked started;
+        let tracked operation;
+        let tracked submission;
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
-            proof { started = self.instance.borrow().begin(phase, &mut state.0, &mut state.1); }
+            proof {
+                let tracked (Tracked(op), Tracked(item)) = self.instance.borrow().begin_registration(
+                    &mut state.0.0, &mut state.0.1, &mut state.1.0,
+                );
+                operation = op;
+                submission = item;
+            }
         });
-        Tracked(started)
+        (Tracked(operation), Tracked(submission))
+    }
+
+    #[inline]
+    pub(super) fn begin_fire(&self) -> (operation: Tracked<Pending>)
+        requires self.wf(),
+        ensures self.owns(operation@), operation@.element().1 == Phase::Publishing,
+        opens_invariants [self.namespace()]
+        no_unwind
+    {
+        let tracked operation;
+        open_atomic_invariant!(self.inv.borrow().inner() => state => {
+            proof { operation = self.instance.borrow().begin_fire(&mut state.0.0, &mut state.0.1); }
+        });
+        Tracked(operation)
+    }
+
+    #[inline]
+    pub(super) fn resolve(&self, Tracked(submission): Tracked<Submission>, Ghost(invoked): Ghost<bool>)
+        requires self.wf(), self.owns_submission(submission),
+        opens_invariants [self.namespace()]
+        no_unwind
+    {
+        open_atomic_invariant!(self.inv.borrow().inner() => state => {
+            proof {
+                self.instance.borrow().resolve_callback(
+                    submission.element(), invoked, submission, &mut state.1.0, &mut state.1.1,
+                );
+            }
+        });
     }
 
     #[inline]
@@ -73,22 +120,22 @@ impl Progress {
         let tracked advanced;
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
             proof {
-                advanced = self.instance.borrow().advance(ticket.element().0, ticket.element().1, phase, &mut state.1, ticket);
+                advanced = self.instance.borrow().advance(ticket.element().0, ticket.element().1, phase, &mut state.0.1, ticket);
             }
         });
         Tracked(advanced)
     }
 
-    pub(super) proof fn pending_at_cut(tracked &self, tracked credit: OpenInvariantCredit)
-        -> (pending: Set<(nat, Phase)>)
+    pub(super) proof fn progress_at_cut(tracked &self, tracked credit: OpenInvariantCredit)
+        -> ((pending, unseen, resolved): (Set<(nat, Phase)>, Set<nat>, Map<nat, bool>))
         requires self.wf(),
         opens_invariants [self.namespace()]
     {
-        let pending;
+        let snapshot;
         open_atomic_invariant_in_proof!(credit => self.inv.borrow().inner() => state => {
-            pending = state.1.value();
+            snapshot = (state.0.1.value(), state.1.0.value(), state.1.1.value());
         });
-        pending
+        snapshot
     }
 
     #[inline]
@@ -98,7 +145,7 @@ impl Progress {
         no_unwind
     {
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
-            proof { self.instance.borrow().finish(ticket.element().0, &mut state.1, ticket); }
+            proof { self.instance.borrow().finish(ticket.element().0, &mut state.0.1, ticket); }
         });
     }
 }

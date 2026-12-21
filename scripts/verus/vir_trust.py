@@ -57,6 +57,7 @@ SCOPED_ENUM_MOVES = {
         "finish": "slot_claim",
         "prepare_fire": "slot_claim",
         "deliver": "slot_callback",
+        "finish_registration": "registration_refusal",
     },
     "euhedral_data_structures::pool::object": {
         "_VERUS_VERIFIED_take": "option_value",
@@ -83,13 +84,17 @@ POOL_PANIC_PAYLOAD = [
     "Typ", "Datatype",
     ["Dt", "Path", "euhedral_data_structures::t%pool::t%return_drop::t%native::t%PanicPayload"], [], [],
 ]
+ENTRY = ["Dt", "Path", "euhedral_data_structures::t%sync::t%completion_hook::t%registration::t%Entry"]
+OFFERED_ENTRY = ["Typ", "Datatype", ENTRY, [POOL_PARAM], []]
+CALLABLE_ENTRY = ["Typ", "Datatype", ENTRY, [["Typ", "TypParam", '"F"']], []]
 SLOT_CLAIM = [
     "Typ", "Datatype", ["Dt", "Path", "euhedral_data_structures::t%sync::t%claim_cell::t%ClaimGuard"],
-    [["Typ", "Datatype", ["Dt", "Path", "core::t%option::t%Option"], [POOL_PARAM], []]], [],
+    [["Typ", "Datatype", ["Dt", "Path", "core::t%option::t%Option"], [OFFERED_ENTRY], []]], [],
 ]
 SCOPED_ENUM_PAYLOAD = {
     "slot_claim": ('"Some"', SLOT_CLAIM),
-    "slot_callback": ('"Some"', ["Typ", "TypParam", '"F"']),
+    "slot_callback": ('"Some"', CALLABLE_ENTRY),
+    "registration_refusal": ('"Err"', CALLABLE_ENTRY),
     "option_value": ('"Some"', POOL_PARAM),
     "option_box": ('"Some"', POOL_BOX),
     "result_value": ('"Err"', POOL_PARAM),
@@ -98,6 +103,7 @@ SCOPED_ENUM_PAYLOAD = {
 SCOPED_ENUM_LOCAL = {
     "slot_claim": '"claim"',
     "slot_callback": '"pending"',
+    "registration_refusal": '"outcome"',
     "option_value": '"item"',
     "option_box": '"item"',
     "result_value": '"result"',

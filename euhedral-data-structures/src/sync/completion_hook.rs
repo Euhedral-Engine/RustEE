@@ -25,11 +25,13 @@ mod slot;
 mod progress_machine;
 
 #[cfg(verus_keep_ghost)]
-use progress_machine::{Instance as ProgressInstance, Pending, Phase, ProgressInvariant};
+use progress_machine::{Instance as ProgressInstance, Pending, Phase, ProgressInvariant, Submission};
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type ProgressInstance = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type Pending = ();
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+type Submission = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type Phase = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
@@ -68,6 +70,11 @@ impl HookOrder {
     }
 }
 
+#[cfg(loom)]
+type StoredCallback = Callback;
+#[cfg(not(loom))]
+type StoredCallback = registration::Entry<Callback>;
+
 /// What a [`CompletionHook`] runs.
 pub type Callback = Box<dyn FnOnce() + Send>;
 
@@ -91,7 +98,7 @@ pub struct CompletionHook {
     fired: AtomicBool,
     #[cfg(not(loom))]
     fired: fired::FiredFlag,
-    slot: ClaimCell<Option<Callback>>,
+    slot: ClaimCell<Option<StoredCallback>>,
 }
 
 impl CompletionHook {
@@ -118,12 +125,17 @@ impl CompletionHook {
         #[cfg(not(loom))]
         {
             use registration::Registration;
-            let (decision, view, ticket) = registration::begin(&self.fired, &self.slot, &mut order);
+            let (decision, view, ticket, submission) = registration::begin(&self.fired, &self.slot, &mut order);
+            let offered = registration::Entry::new(callback, submission);
             match decision {
-                Registration::Run => registration::deliver(self.fired.progress(), ticket, Ok(()), Some(callback)).0,
-                Registration::Refused => registration::deliver(self.fired.progress(), ticket, Err(callback), None::<Callback>).0,
+                Registration::Run => {
+                    registration::finish_registration(self.fired.progress(), ticket, Ok(()), Some(offered)).0
+                }
+                Registration::Refused => {
+                    registration::finish_registration(self.fired.progress(), ticket, Err(offered), None).0
+                }
                 Registration::Held(slot) => {
-                    self.register_with_view(slot, callback, &mut order, view, ticket)
+                    self.register_with_view(slot, offered, &mut order, view, ticket)
                 }
             }
         }
@@ -148,29 +160,30 @@ impl CompletionHook {
     #[inline]
     fn register_with_view(
         &self,
-        slot: ClaimGuard<'_, Option<Callback>>,
-        callback: Callback,
+        slot: ClaimGuard<'_, Option<StoredCallback>>,
+        callback: StoredCallback,
         order: &mut HookOrder,
         view: Tracked<ViewSeen>,
         ticket: Tracked<Pending>,
     ) -> Result<(), Callback> {
         let (result, callback, _, ticket) =
             registration::finish(&self.fired, &self.slot, slot, callback, order, view, ticket);
-        registration::deliver(self.fired.progress(), ticket, result, callback).0
+        registration::finish_registration(self.fired.progress(), ticket, result, callback).0
     }
 
     #[cfg(any(loom, test))]
     #[inline]
     fn register_claimed(
         &self,
-        slot: ClaimGuard<'_, Option<Callback>>,
+        slot: ClaimGuard<'_, Option<StoredCallback>>,
         callback: Callback,
         order: &mut HookOrder,
     ) -> Result<(), Callback> {
         #[cfg(not(loom))]
         {
-            let ticket = registration::start_registration(&self.fired);
-            self.register_with_view(slot, callback, order, Tracked::assume_new(), ticket)
+            let (ticket, submission) = registration::start_registration(&self.fired);
+            let offered = registration::Entry::new(callback, submission);
+            self.register_with_view(slot, offered, order, Tracked::assume_new(), ticket)
         }
         #[cfg(loom)]
         {
@@ -191,7 +204,7 @@ impl CompletionHook {
         #[cfg(not(loom))]
         {
             let (first, callback, ticket) = registration::prepare_fire(&self.fired, &self.slot, &mut order);
-            registration::deliver(self.fired.progress(), ticket, first, callback).0
+            registration::finish_fire(self.fired.progress(), ticket, first, callback).0
         }
         #[cfg(loom)]
         {
@@ -216,7 +229,7 @@ impl CompletionHook {
 
     #[cfg(any(loom, test))]
     #[inline]
-    fn claim_slot(&self, _order: &mut HookOrder) -> Option<ClaimGuard<'_, Option<Callback>>> {
+    fn claim_slot(&self, _order: &mut HookOrder) -> Option<ClaimGuard<'_, Option<StoredCallback>>> {
         #[cfg(not(loom))]
         {
             self.slot.try_claim_ordered(_order)
@@ -231,7 +244,7 @@ impl CompletionHook {
     }
 
     #[cfg(loom)]
-    fn run_claimed(slot: Option<ClaimGuard<'_, Option<Callback>>>) {
+    fn run_claimed(slot: Option<ClaimGuard<'_, Option<StoredCallback>>>) {
         let Some(mut slot) = slot else {
             return;
         };

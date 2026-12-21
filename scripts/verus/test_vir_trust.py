@@ -68,13 +68,18 @@ class VirTrust(unittest.TestCase):
                 self.assertFalse(vir_trust.is_has_resolved(vir_trust.parse(forged)[0]))
 
     def test_scoped_moves_accept_only_the_inferred_enum_read_of_the_same_payload(self):
+        entry = "(Dt Path euhedral_data_structures::t%sync::t%completion_hook::t%registration::t%Entry)"
+        offered = f'(Typ Datatype {entry} ((Typ TypParam "T")) ())'
+        callable_entry = f'(Typ Datatype {entry} ((Typ TypParam "F")) ())'
         claim = ('(Typ Datatype (Dt Path euhedral_data_structures::t%sync::t%claim_cell::t%ClaimGuard) '
-                 '((Typ Datatype (Dt Path core::t%option::t%Option) ((Typ TypParam "T")) ())) ())')
+                 f'((Typ Datatype (Dt Path core::t%option::t%Option) ({offered}) ())) ())')
         cases = (
             ("option::t%Option", "Some", '"claim"', claim,
              "euhedral_data_structures::sync::completion_hook::registration", "begin"),
-            ("option::t%Option", "Some", '"pending"', '(Typ TypParam "F")',
+            ("option::t%Option", "Some", '"pending"', callable_entry,
              "euhedral_data_structures::sync::completion_hook::registration", "deliver"),
+            ("result::t%Result", "Err", '"outcome"', callable_entry,
+             "euhedral_data_structures::sync::completion_hook::registration", "finish_registration"),
             ("option::t%Option", "Some", '"item"', '(Typ TypParam "T")',
              "euhedral_data_structures::pool::object", "_VERUS_VERIFIED_get_or_create"),
             ("result::t%Result", "Err", '"result"', '(Typ TypParam "T")',

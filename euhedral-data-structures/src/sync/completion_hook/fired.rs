@@ -334,7 +334,7 @@ impl FiredFlag {
         no_unwind
     {
         broadcast use group_view_history;
-        let ticket = self.progress().begin(Ghost(Phase::Publishing));
+        let ticket = self.progress().begin_fire();
         let tracked mut view = ViewSeen::new();
         let (already, publication, _publisher) = self.publish(local, Tracked(&mut view));
         if already {

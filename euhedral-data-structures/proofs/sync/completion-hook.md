@@ -42,7 +42,10 @@ The native fire and registration recheck paths record the local order
 edges on their actual atomics. Each operation keeps a pending token through
 its atomic steps and until any callback that it takes has returned. The
 operation ledger retains pending rechecks, retries, fire claims, and
-invocations. A normal return consumes the token. Applying the final-cut implications to a
+invocations. A normal return consumes the token. Each submission also
+gets its own permit, which follows the actual callback into and out of
+the slot. Normal invocation and refusal resolve that permit exactly once.
+Two equal callback values still represent separate submissions. Applying the final-cut implications to a
 whole execution still needs the identification of the final holder and of
 the matching modification history. The Rust guard lifetime and boxed
 callback dispatch are part of the reviewed boundary.

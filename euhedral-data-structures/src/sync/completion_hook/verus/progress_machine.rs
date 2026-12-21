@@ -46,6 +46,15 @@ tokenized_state_machine!(CompletionProgress {
 
         #[sharding(set)]
         pub pending: Set<(nat, Phase)>,
+
+        #[sharding(set)]
+        pub callbacks: Set<nat>,
+
+        #[sharding(variable)]
+        pub awaiting_callback: Set<nat>,
+
+        #[sharding(variable)]
+        pub outcomes: Map<nat, bool>,
     }
 
     init! {
@@ -53,15 +62,35 @@ tokenized_state_machine!(CompletionProgress {
             init next = 0;
             init active = Set::empty();
             init pending = Set::empty();
+            init callbacks = Set::empty();
+            init awaiting_callback = Set::empty();
+            init outcomes = Map::empty();
         }
     }
 
     transition! {
-        begin(phase: Phase) {
-            require phase == Phase::Registering || phase == Phase::Publishing;
-            add pending += set { (pre.next, phase) };
-            update active = pre.active.insert((pre.next, phase));
+        begin_registration() {
+            add pending += set { (pre.next, Phase::Registering) };
+            add callbacks += set { pre.next };
+            update active = pre.active.insert((pre.next, Phase::Registering));
+            update awaiting_callback = pre.awaiting_callback.insert(pre.next);
             update next = pre.next + 1;
+        }
+    }
+
+    transition! {
+        begin_fire() {
+            add pending += set { (pre.next, Phase::Publishing) };
+            update active = pre.active.insert((pre.next, Phase::Publishing));
+            update next = pre.next + 1;
+        }
+    }
+
+    transition! {
+        resolve_callback(id: nat, invoked: bool) {
+            remove callbacks -= set { id };
+            update awaiting_callback = pre.awaiting_callback.remove(id);
+            update outcomes = pre.outcomes.insert(id, invoked);
         }
     }
 
@@ -87,6 +116,18 @@ tokenized_state_machine!(CompletionProgress {
     }
 
     #[invariant]
+    pub fn unresolved_matches_callbacks(&self) -> bool {
+        self.awaiting_callback =~= self.callbacks
+    }
+
+    #[invariant]
+    pub fn callback_ids(&self) -> bool {
+        &&& forall|id: nat| #[trigger] self.awaiting_callback.contains(id)
+            ==> id < self.next && !self.outcomes.dom().contains(id)
+        &&& forall|id: nat| #[trigger] self.outcomes.dom().contains(id) ==> id < self.next
+    }
+
+    #[invariant]
     pub fn assigned_id(&self) -> bool {
         forall|entry: (nat, Phase)| #[trigger] self.pending.contains(entry) ==> entry.0 < self.next
     }
@@ -100,8 +141,14 @@ tokenized_state_machine!(CompletionProgress {
     #[inductive(empty)]
     fn empty_inductive(post: Self) {}
 
-    #[inductive(begin)]
-    fn begin_inductive(pre: Self, post: Self, phase: Phase) {}
+    #[inductive(begin_registration)]
+    fn begin_registration_inductive(pre: Self, post: Self) {}
+
+    #[inductive(begin_fire)]
+    fn begin_fire_inductive(pre: Self, post: Self) {}
+
+    #[inductive(resolve_callback)]
+    fn resolve_callback_inductive(pre: Self, post: Self, id: nat, invoked: bool) {}
 
     #[inductive(advance)]
     fn advance_inductive(pre: Self, post: Self, id: nat, before: Phase, after: Phase) {}
@@ -110,18 +157,25 @@ tokenized_state_machine!(CompletionProgress {
     fn finish_inductive(pre: Self, post: Self, id: nat) {}
 });
 
-objective_tokens!(CompletionProgress { next, active, pending });
+objective_tokens!(CompletionProgress { next, active, pending, callbacks, awaiting_callback, outcomes });
 
 pub(super) type Instance = CompletionProgress::Instance;
 pub(super) type Pending = CompletionProgress::pending;
-type State = (CompletionProgress::next, CompletionProgress::active);
+pub(super) type Submission = CompletionProgress::callbacks;
+type State = (
+    (CompletionProgress::next, CompletionProgress::active),
+    (CompletionProgress::awaiting_callback, CompletionProgress::outcomes),
+);
 pub(super) type ProgressInvariant = ObjectiveInvariant<InstanceId, State, ProgressPredicate>;
 
 pub(super) struct ProgressPredicate;
 
 impl InvariantPredicate<InstanceId, State> for ProgressPredicate {
     open spec fn inv(id: InstanceId, state: State) -> bool {
-        state.0.instance_id() == id && state.1.instance_id() == id
+        &&& state.0.0.instance_id() == id
+        &&& state.0.1.instance_id() == id
+        &&& state.1.0.instance_id() == id
+        &&& state.1.1.instance_id() == id
     }
 }
 
