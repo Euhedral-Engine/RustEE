@@ -204,7 +204,10 @@ impl OwnedChain {
         requires self.valid(directory, view),
         ensures
             publication_in(directory, top(self.order), self.top_publication()),
-            self.top_publication().is_some() ==> self.top_publication().unwrap().seen(view),
+            self.top_publication().is_some() ==> {
+                &&& self.top_publication().unwrap().seen(view)
+                &&& self.top_publication().unwrap().witnessed()
+            },
     {
         if self.order.len() > 0 {
             let head = self.order[0] as nat;

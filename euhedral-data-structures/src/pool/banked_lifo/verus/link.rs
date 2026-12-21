@@ -110,7 +110,7 @@ pub ghost struct LinkPublication {
 
 impl LinkOwner {
     pub(in crate::pool) open spec fn valid(self) -> bool {
-        self.log.id() == self.write.instance_id()
+        self.log.id() == self.write.instance_id() && self.publication().witnessed()
     }
 
     pub(in crate::pool) open spec fn publication(self) -> LinkPublication {
@@ -119,6 +119,11 @@ impl LinkOwner {
 }
 
 impl LinkPublication {
+    pub(in crate::pool) open spec fn witnessed(self) -> bool {
+        &&& self.point.hist().contains_timestamp(self.write.at)
+        &&& self.point.hist().value(self.write.at) == self.write.successor
+    }
+
     pub(in crate::pool) open spec fn seen(self, view: ThreadView) -> bool {
         self.point.get_timestamp(view).is_some() && self.write.at <= self.point.get_timestamp(view).unwrap()
     }

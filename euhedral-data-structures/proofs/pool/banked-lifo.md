@@ -89,7 +89,9 @@ indexed by its actual load and store timestamps. Both messages identify
 the registered record, its count birth, and the physical message view.
 A cohort read obtains its own immutable record message at the acquire
 RMW timestamp. The message decodes to the observed word and remains
-valid if the numeric record ID is later reused.
+valid if the numeric record ID is later reused. Each nonempty receipt
+identifies the first link's actual write stamp and directory entry, and
+a counted receipt ties its slot to the recorded epoch generation.
 A counted root holds its available count plus one
 structural reference. Admission transfers one reference, drain transfers
 the remaining availability, and removing the root transfers its full
@@ -105,8 +107,9 @@ uses that link only after confirming the sampled incarnation with live
 references. Push gives the chain one slot owner. Removal consumes a
 pending admission and returns the observed first slot's owner. A failed
 comparison returns the proposed inputs intact. Blind admission issues a
-pending membership for the actual root, and closing for drain issues an
-entitlement to the remaining unreserved suffix. These proofs operate
+pending membership for the actual root. The last admission closes the
+root with a zero-length suffix. Closing for drain issues an entitlement
+for exactly the remaining unreserved suffix. These proofs operate
 at the root RMW. The native callers still need to carry the memberships
 and predecessor debt to cleanup and transfer custody to the cursor.
 

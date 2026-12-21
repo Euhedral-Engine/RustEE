@@ -12,6 +12,7 @@ use super::super::encoding::Encoding;
 use super::super::references::ReferenceCount;
 use super::super::word::{END, UNINITIALIZED};
 use super::active_chain::EpochRegistration;
+use super::chain::{LinkDirectory, publication_in};
 use super::link_model::LinkPublication;
 use super::metadata::MetadataKey;
 use super::pending::PendingBinding;
@@ -59,6 +60,47 @@ impl CohortMessage {
     pub(in crate::pool::banked_lifo) open spec fn decoded(self, encoding: Encoding, registry: InstanceId) -> bool {
         exists|pair: (u32, usize)| encoding.valid(pair.0, pair.1)
             && #[trigger] encoding.word(pair.0, pair.1) == self.word && self.describes(encoding, registry, pair)
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn tip_describes(
+        self, encoding: Encoding, domain: (LinkDirectory, u32), pair: (u32, usize),
+    ) -> bool {
+        let (slot, publication) = self.tip;
+        &&& if pair.1 == encoding.empty_id() {
+            self.tip == (END, None)
+        } else {
+            &&& slot < domain.1
+            &&& publication_in(domain.0, slot, publication)
+            &&& publication.is_some() && publication.unwrap().seen(self.view)
+            &&& publication.unwrap().witnessed()
+        }
+        &&& self.publication.is_some() ==> {
+            let record = self.publication.unwrap();
+            let written = record.fields.slot;
+            &&& written.point.hist().contains_timestamp(written.last)
+            &&& written.point.hist().value(written.last) == slot
+            &&& EpochRegistration::described_by(record)
+            &&& record.epoch_reset.domain == Some(domain)
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn decoded_tip(
+        self, encoding: Encoding, domain: (LinkDirectory, u32),
+    ) -> bool {
+        exists|pair: (u32, usize)| encoding.valid(pair.0, pair.1)
+            && #[trigger] encoding.word(pair.0, pair.1) == self.word && self.tip_describes(encoding, domain, pair)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn decode_tip(
+        &self, encoding: Encoding, domain: (LinkDirectory, u32), pair: (u32, usize),
+    )
+        requires encoding.wf(), self.decoded_tip(encoding, domain), encoding.valid(pair.0, pair.1),
+            encoding.word(pair.0, pair.1) == self.word,
+        ensures self.tip_describes(encoding, domain, pair),
+    {
+        let known = choose|known: (u32, usize)| encoding.valid(known.0, known.1)
+            && #[trigger] encoding.word(known.0, known.1) == self.word && self.tip_describes(encoding, domain, known);
+        encoding.same_word(pair, known);
     }
 
     pub(in crate::pool::banked_lifo) proof fn decode(
@@ -182,6 +224,7 @@ impl CohortRecords {
             let publication = proposed.unwrap().value();
             &&& belongs_to(proposed.unwrap(), registry, next.1)
             &&& publication.fields.birth.point.hist().value(publication.fields.birth.last) == next.0
+            &&& publication.fields.slot.point.hist().contains_timestamp(publication.fields.slot.last)
             &&& view.contains(publication.view)
         }
     }

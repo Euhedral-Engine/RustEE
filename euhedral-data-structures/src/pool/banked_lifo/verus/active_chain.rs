@@ -83,7 +83,7 @@ impl RootChain {
             &&& available == 0
             &&& slot < registration.domain.1
             &&& publication_in(registration.domain.0, slot, stamp)
-            &&& stamp.unwrap().seen(view)
+            &&& stamp.unwrap().seen(view) && stamp.unwrap().witnessed()
         }
     }
 
@@ -248,7 +248,7 @@ impl RootChain {
             match action {
                 CohortAction::Push => {
                     &&& result.0.ready(new_epoch, (available + 1) as u32, after)
-                    &&& result.0.tip().0 == next_slot
+                    &&& result.0.tip() == (next_slot, Some(edit.owner.unwrap().publication()))
                 },
                 CohortAction::Remove => {
                     let owner = result.1.owner.unwrap();
@@ -256,17 +256,20 @@ impl RootChain {
                     &&& result.0.tip().0 == next_slot
                     &&& owns_write(prior_epoch.domain.0, self.tip().0 as nat, owner, after)
                     &&& owner.write.value().at == edit.link.unwrap().load.timestamp
+                    &&& owner.write.value().successor == next_slot
                 },
                 CohortAction::Admit => {
                     &&& result.0.ready(prior_epoch, (available - 1) as u32, after)
                     &&& result.0.tip() == self.tip()
                     &&& result.0.active.unwrap().pending.owns_pop(result.1.pop.unwrap())
+                    &&& result.0.active.unwrap().pending.cut() == if available == 1 { Some(0u32) } else { None }
                 },
                 CohortAction::Drain => {
                     &&& result.0.ready(prior_epoch, 0, after)
                     &&& result.0.tip() == self.tip()
                     &&& result.0.active.unwrap().pending.owns_drain(result.1.drain.unwrap())
                     &&& result.1.drain.unwrap().cut() == available
+                    &&& result.0.active.unwrap().pending.cut() == Some(available)
                 },
                 CohortAction::Clear => result.0.vacant(),
             },
@@ -373,6 +376,7 @@ impl ActiveChain {
         } else {
             &&& self.pending.suffix().is_none()
             &&& self.chain.order.len() == self.pending.pending() + available
+            &&& (available != 0 || self.chain.order.len() == 0)
         }
     }
 
@@ -385,6 +389,7 @@ impl ActiveChain {
         ensures
             final(self).observed(identity, domain, (available - 1) as u32, after),
             final(self).pending.owns_pop(pop),
+            final(self).pending.cut() == if available == 1 { Some(0u32) } else { None },
             final(self).pending.instance() == old(self).pending.instance(),
             final(self).chain == old(self).chain,
     {
@@ -401,6 +406,7 @@ impl ActiveChain {
         ensures
             final(self).observed(identity, domain, 0, after),
             final(self).pending.owns_drain(drain), drain.cut() == available,
+            final(self).pending.cut() == Some(available),
             final(self).pending.instance() == old(self).pending.instance(),
             final(self).chain == old(self).chain,
     {
@@ -418,6 +424,7 @@ impl ActiveChain {
         ensures
             updated.observed(identity, domain, (available + 1) as u32, after),
             updated.pending == self.pending, updated.chain.order == seq![slot] + self.chain.order,
+            updated.chain.top_publication() == Some(link.publication()),
     {
         self.chain.preserve_view(domain.0, before, after);
         let tracked edit = ChainEdit::Push(link);

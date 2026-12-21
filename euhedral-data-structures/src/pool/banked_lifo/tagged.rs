@@ -185,6 +185,7 @@ spec fn chain_at_pair(
     &&& publication.is_some() ==> {
         let record = publication.unwrap();
         &&& EpochRegistration::described_by(record)
+        &&& record.fields.slot.point.hist().contains_timestamp(record.fields.slot.last)
         &&& chain.tip().0 == record.fields.slot.point.hist().value(record.fields.slot.last)
     }
     &&& chain.tip() == records.current_tip()
@@ -209,6 +210,42 @@ proof fn recover_chain(
     let known = choose|known: (u32, usize)| encoding.valid(known.0, known.1)
         && #[trigger] encoding.word(known.0, known.1) == word && chain_at_pair(key, chain, records, known, view);
     encoding.same_word(known, pair);
+}
+
+proof fn describe_chain_tip(
+    key: Key, chain: RootChain, records: CohortRecords, word: u64, view: ThreadView,
+)
+    requires
+        key.9.domain == (key.5, key.2), cohort_encoding(key.2).wf(),
+        word != UNINITIALIZED, chain_at_word(key, chain, records, word, view),
+    ensures records.snapshot(word, view).decoded_tip(cohort_encoding(key.2), key.9.domain),
+{
+    let encoding = cohort_encoding(key.2);
+    let pair = choose|pair: (u32, usize)| encoding.valid(pair.0, pair.1)
+        && #[trigger] encoding.word(pair.0, pair.1) == word && chain_at_pair(key, chain, records, pair, view);
+    let snapshot = records.snapshot(word, view);
+    assert(snapshot.tip == chain.tip());
+    if pair.1 == encoding.empty_id() {
+        assert(chain.vacant());
+        assert(snapshot.tip == (END, None));
+    } else if chain.active.is_some() {
+        let active = chain.active.unwrap();
+        let domain = key.9.domain;
+        active.chain.publish_top(domain.0, view);
+        let slot = chain.tip().0;
+        assert(domain.0.dom().contains(slot as nat));
+        assert(slot < domain.1);
+    } else {
+        assert(chain.detached.is_some());
+        assert(chain.tip().1.unwrap().witnessed());
+    }
+    if snapshot.publication.is_some() {
+        let record = snapshot.publication.unwrap();
+        assert(pair.1 != encoding.empty_id());
+        assert(root_epoch(key.9, snapshot.publication).domain == key.9.domain);
+        assert(record.epoch_reset.domain == Some(key.9.domain));
+    }
+    assert(snapshot.tip_describes(encoding, key.9.domain, pair));
 }
 
 proof fn forward_chain(
@@ -285,6 +322,8 @@ proof fn apply_root_chain(
             &&& edit.observed.unwrap().value().publication == ledger.value().publication()
         },
     ensures
+        edit.observed.is_some() ==> edit.observed.unwrap().value().tip == chain.tip(),
+        action == CohortAction::Push ==> updated.0.tip().1 == Some(edit.owner.unwrap().publication()),
         updated.1.pop.is_some() == (action == CohortAction::Admit),
         updated.1.drain.is_some() == (action == CohortAction::Drain),
         updated.1.owner.is_some() == (action == CohortAction::Remove),
@@ -293,6 +332,7 @@ proof fn apply_root_chain(
             let epoch = root_epoch(key.9, ledger.value().publication());
             &&& updated.0.active.unwrap().pending.owns_pop(ticket)
             &&& ticket.epoch() == epoch.identity && ticket.instance() == epoch.pending && ticket.domain() == epoch.domain
+            &&& updated.0.active.unwrap().pending.cut() == if previous.0 == 1 { Some(0u32) } else { None }
         },
         updated.1.drain.is_some() ==> {
             let right = updated.1.drain.unwrap();
@@ -300,10 +340,12 @@ proof fn apply_root_chain(
             &&& updated.0.active.unwrap().pending.owns_drain(right)
             &&& right.epoch() == epoch.identity && right.instance() == epoch.pending && right.domain() == epoch.domain
             &&& right.cut() == previous.0
+            &&& updated.0.active.unwrap().pending.cut() == Some(previous.0)
         },
         updated.1.owner.is_some() ==> {
             &&& owns_write(key.5, chain.tip().0 as nat, updated.1.owner.unwrap(), after)
             &&& updated.1.owner.unwrap().write.value().at == edit.link.unwrap().load.timestamp
+            &&& updated.1.owner.unwrap().write.value().successor == updated.0.tip().0
         },
         if next.1 == cohort_encoding(key.2).empty_id() { updated.0.vacant() } else {
             let registration = if proposal.is_some() {
@@ -428,7 +470,11 @@ proof fn advance_cohort(
         observed.0.instance_id() == roots.id() && observed.0.key() == step.load_timestamp,
         observed.1.instance_id() == roots.id() && observed.1.key() == step.load_timestamp + 1,
         observed.0.value() == preceding.1.value().snapshot(current, step.load_message_view),
-        current != UNINITIALIZED ==> observed.0.value().decoded(cohort_encoding(key.2), key.10.0),
+        current != UNINITIALIZED ==> {
+            &&& observed.0.value().decoded(cohort_encoding(key.2), key.10.0)
+            &&& observed.0.value().decoded_tip(cohort_encoding(key.2), key.9.domain)
+        },
+        next != UNINITIALIZED ==> observed.1.value().decoded_tip(cohort_encoding(key.2), key.9.domain),
         observed.0.value().publication.is_some() ==> registered_publication(observed.0.value().publication.unwrap(), key.10.1),
         observed.1.value() == old(held).1.value().snapshot(next, step.store_message_view),
         final(held).1.value() == (CohortRecords { messages: final(held).1.value().messages, ..old(held).1.value() }),
@@ -461,9 +507,13 @@ proof fn advance_cohort(
     let prior = preceding.1.value();
     if current != UNINITIALIZED {
         prior.describe_word(cohort_encoding(key.2), key.10.0, current, step.load_message_view);
+        describe_chain_tip(key, preceding.0.0.value().unwrap(), prior, current, step.load_message_view);
     }
     let tracked previous = roots.read_message(last, &held.1);
     let unlogged = held.1.value();
+    if next != UNINITIALIZED {
+        describe_chain_tip(key, held.0.0.value().unwrap(), unlogged, next, step.store_message_view);
+    }
     let tracked updated = roots.write_message(last + 1, next, step.store_message_view, &mut held.1);
     held.1.value().preserve_after_message(unlogged, cohort_encoding(key.2), key.10.0, next, step.store_message_view);
     append_cohort_record(before, *after, prior, held.1.value(), last, next, step);
@@ -1250,6 +1300,7 @@ impl TaggedHead {
             evidence@.message.value().view == evidence@.event.load_message_view,
             evidence@.message.value().word == word,
             evidence@.message.value().decoded(cohort_encoding(self.capacity()), self.record_registry()),
+            evidence@.message.value().decoded_tip(cohort_encoding(self.capacity()), (self.directory(), self.capacity())),
             evidence@.message.value().publication.is_some() ==>
                 registered_publication(evidence@.message.value().publication.unwrap(), self.registered_records()),
             final(vs)@.contains(evidence@.message.value().view),
@@ -1346,6 +1397,13 @@ impl TaggedHead {
                     &&& prior.value().publication == Some(held.publication.value())
                 }
                 &&& following.value().describes(encoding, self.record_registry(), next)
+                &&& prior.value().tip_describes(encoding, (self.directory(), self.capacity()), previous)
+                &&& following.value().tip_describes(encoding, (self.directory(), self.capacity()), next)
+                &&& edit.observed.is_some() ==> edit.observed.unwrap().value().tip == prior.value().tip
+                &&& action == CohortAction::Push ==> following.value().tip.1 == Some(edit.owner.unwrap().publication())
+                &&& (action == CohortAction::Admit || action == CohortAction::Drain) ==>
+                    following.value().tip == prior.value().tip
+                &&& action == CohortAction::Clear ==> following.value().tip == (END, None)
                 &&& {
                     let effect = evidence@.4.unwrap();
                     let epoch = root_epoch(self.inline_registration(), prior.value().publication);
@@ -1364,6 +1422,8 @@ impl TaggedHead {
                     &&& effect.owner.is_some() ==> {
                         &&& owns_write(self.directory(), prior.value().tip.0 as nat, effect.owner.unwrap(), final(vs)@)
                         &&& effect.owner.unwrap().write.value().at == edit.link.unwrap().load.timestamp
+                        &&& effect.owner.unwrap().write.value().successor == following.value().tip.0
+                        &&& effect.owner.unwrap().write.value().successor == edit.link.unwrap().receipt.element().1
                     }
                 }
                 &&& proposal.is_some() ==> {
@@ -1487,6 +1547,8 @@ impl TaggedHead {
                         let tracked mut held = ((chain, started), records);
                         let tracked roots = advance_cohort(self.record_roots.borrow(), key,
                             before, &point, &mut held, preceding, expected, new, step);
+                        roots.0.value().decode_tip(encoding, key.9.domain, previous);
+                        roots.1.value().decode_tip(encoding, key.9.domain, next);
                         assert(roots.0.value().describes(encoding, registry, previous));
                         assert(roots.1.value().describes(encoding, registry, next));
                         assert(roots.1.value().publication == held.1.value().publication());
@@ -1745,6 +1807,7 @@ impl TaggedHead {
             evidence@.message.value().view == evidence@.event.load_message_view,
             evidence@.message.value().word == word,
             evidence@.message.value().decoded(cohort_encoding(self.capacity()), self.record_registry()),
+            evidence@.message.value().decoded_tip(cohort_encoding(self.capacity()), (self.directory(), self.capacity())),
             evidence@.message.value().publication.is_some() ==>
                 registered_publication(evidence@.message.value().publication.unwrap(), self.registered_records()),
             final(vs)@.contains(evidence@.message.value().view),
