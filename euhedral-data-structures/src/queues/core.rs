@@ -192,9 +192,22 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// Reserved positions, which can include slots a producer has claimed but not yet published.
     #[inline]
     pub(crate) fn size_long(&self) -> u64 {
-        // `head` first: it only grows, so a later `tail` is never behind it.
+        // Head first, so a later tail sample includes prior reservations.
         let head = self.consumer.head.load(Ordering::Acquire);
         let tail = self.tail.load(Ordering::Acquire);
+        let distance = tail.wrapping_sub(head);
+        if tail >= head && distance <= i64::MAX as u64 {
+            return distance >> SHIFT;
+        }
+
+        // A single producer publishes a slot before advancing tail. In a bounded ring a wrapped
+        // tail is within the window, while a tail still behind a consumed slot is outside it.
+        if self.config.bounded {
+            if distance <= self.config.window {
+                return distance >> SHIFT;
+            }
+            return 0;
+        }
         tail.saturating_sub(head) >> SHIFT
     }
 
@@ -257,14 +270,19 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     #[inline]
     pub(crate) unsafe fn sp_offer(&self, item: T) -> Result<(), T> {
         let tail = self.tail.load(Ordering::Relaxed);
-        while self.producer.epoch.load(Ordering::Relaxed) <= tail {
+        loop {
+            let epoch = self.producer.epoch.load(Ordering::Relaxed);
+            if epoch > tail || (epoch != tail && self.config.bounded) {
+                break;
+            }
             if !unsafe { self.sp_make_room(tail) } {
                 return Err(item);
             }
         }
         let chunk = unsafe { &*self.producer.tail_chunk.load(Ordering::Relaxed) };
         unsafe { self.slot_at(chunk, tail).publish(item) };
-        self.tail.store(tail + INCREMENT, Ordering::Release);
+        self.tail
+            .store(tail.wrapping_add(INCREMENT), Ordering::Release);
         Ok(())
     }
 
@@ -281,21 +299,21 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         while drain.remaining() > 0 {
             let tail = self.tail.load(Ordering::Relaxed);
             let epoch = self.producer.epoch.load(Ordering::Relaxed);
-            if epoch <= tail {
+            if epoch <= tail && (epoch == tail || !self.config.bounded) {
                 if !unsafe { self.sp_make_room(tail) } {
                     break;
                 }
                 continue;
             }
 
-            let count = (((epoch - tail) >> SHIFT) as usize).min(drain.remaining());
+            let count = ((epoch.wrapping_sub(tail) >> SHIFT) as usize).min(drain.remaining());
             let chunk = unsafe { &*self.producer.tail_chunk.load(Ordering::Relaxed) };
             let mut position = tail;
             for _ in 0..count {
                 // SAFETY: `count <= drain.remaining()`, so the cursor stays below `original_len`.
                 let item = unsafe { drain.take_next() };
                 unsafe { self.slot_at(chunk, position).publish(item) };
-                position += INCREMENT;
+                position = position.wrapping_add(INCREMENT);
             }
             self.tail.store(position, Ordering::Release);
         }
@@ -306,10 +324,15 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// a new chunk; returns false only for a full bounded queue.
     unsafe fn sp_make_room(&self, tail: u64) -> bool {
         let head = self.consumer.head.load(Ordering::Acquire);
-        if head + self.config.window > tail {
-            self.producer
-                .epoch
-                .store(head + self.config.window, Ordering::Relaxed);
+        let next_epoch = if self.config.bounded {
+            head.wrapping_add(self.config.window)
+        } else {
+            head + self.config.window
+        };
+        // The bounded producer reaches this branch only at its cached limit. Its next head sample
+        // advances by at most one window, so equal tickets are the only full case even across wrap.
+        if next_epoch > tail || (next_epoch != tail && self.config.bounded) {
+            self.producer.epoch.store(next_epoch, Ordering::Relaxed);
             return true;
         }
         if self.config.bounded {
@@ -477,7 +500,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         let item = unsafe { slot.take() };
         self.consumer
             .head
-            .store(head + INCREMENT, Ordering::Release);
+            .store(head.wrapping_add(INCREMENT), Ordering::Release);
         Some(item)
     }
 
@@ -521,7 +544,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 break;
             }
             let item = unsafe { slot.take() };
-            commit.head += INCREMENT;
+            commit.head = commit.head.wrapping_add(INCREMENT);
             total += 1;
             consume(item);
         }
@@ -552,13 +575,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             inspect(unsafe { slot.peek() });
             let item = unsafe { slot.take() };
             // Advance before pushing, so a sink that panics has consumed the element and nothing else.
-            commit.head += INCREMENT;
+            commit.head = commit.head.wrapping_add(INCREMENT);
             match sink.push(item) {
                 Ok(()) => total += 1,
                 Err(item) => {
                     // Nothing else touches this slot while the head stays put: return the element to it.
                     unsafe { slot.publish(item) };
-                    commit.head -= INCREMENT;
+                    commit.head = commit.head.wrapping_sub(INCREMENT);
                     break;
                 }
             }

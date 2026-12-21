@@ -142,6 +142,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-21 | data-structures | `fix` | None | Preserve bounded single-producer queue capacity across ticket wrap and correct idle chunk estimates | [Details](docs/changelog/2026-12.md#fix-bounded-queue-ticket-wrap-and-idle-chunk-estimates-euhedral-data-structures-2026-12-21) |
 | 2026-12-20 | data-structures | `fix` | Behavior | Refuse new object-pool returns after owner drop | [Details](docs/changelog/2026-12.md#refuse-new-object-pool-returns-after-owner-drop-euhedral-data-structures-2026-12-20) |
 | 2026-12-20 | data-structures | `breaking` | Breaking | Complete automatic queue and pool cleanup after item panics and require PlainQueue borrows to outlive destruction | [Details](docs/changelog/2026-12.md#complete-automatic-queue-and-pool-cleanup-after-item-panics-euhedral-data-structures-2026-12-20) |
 | 2026-12-20 | data-structures | `build` | None | Verify padded atomics and striped counters | [Details](docs/changelog/2026-12.md#verify-padded-atomics-and-striped-counters-euhedral-data-structures-2026-12-20) |

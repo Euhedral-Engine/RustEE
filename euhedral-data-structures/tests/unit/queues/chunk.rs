@@ -38,6 +38,22 @@ fn a_pool_of_none_keeps_nothing() {
 }
 
 #[test]
+fn an_idle_chunk_sample_accounts_for_a_pop_past_its_first_tail_sample() {
+    for initial in [0, usize::MAX] {
+        let pool = ChunkPool::<u32>::new(4);
+        pool.ring.head.store(initial, Ordering::Relaxed);
+        pool.ring.tail.store(initial, Ordering::Relaxed);
+        let sampled_tail = pool.ring.tail.load(Ordering::Acquire);
+
+        pool.push(marked(4, 1));
+        assert_eq!(pool.pop().expect("the sole retired chunk").slots.len(), 4);
+
+        assert_eq!(pool.len_from_tail_sample(sampled_tail), 0);
+        assert_eq!(pool.len(), 0);
+    }
+}
+
+#[test]
 fn chunks_left_in_a_pool_are_freed_with_it() {
     let pool = ChunkPool::<Arc<()>>::new(4);
     let live = Arc::new(());

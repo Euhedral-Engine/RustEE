@@ -46,6 +46,115 @@ fn drain_all_sc<T>(core: &Core<T>) -> Vec<T> {
     out
 }
 
+fn empty_bounded_core_at(position: u64) -> Core<u64> {
+    let core = Core::bounded(3);
+    core.consumer.head.store(position, Ordering::Relaxed);
+    core.tail.store(position, Ordering::Relaxed);
+    core.producer.epoch.store(position, Ordering::Relaxed);
+    core
+}
+
+#[test]
+fn single_producer_offers_keep_fifo_and_exact_capacity_across_ticket_wrap() {
+    let core = empty_bounded_core_at(u64::MAX - 3);
+
+    for item in [1, 2, 3] {
+        // SAFETY: this test is the queue's only producer.
+        assert_eq!(unsafe { core.sp_offer(item) }, Ok(()));
+    }
+    assert_eq!(core.size_long(), 3);
+    assert_eq!(unsafe { core.sp_offer(4) }, Err(4));
+
+    // SAFETY: this test is also the queue's only consumer.
+    assert_eq!(unsafe { core.sc_poll() }, Some(1));
+    assert_eq!(core.size_long(), 2);
+    assert_eq!(unsafe { core.sc_peek() }, Some(&2));
+    assert_eq!(unsafe { core.sp_offer(4) }, Ok(()));
+    assert_eq!(drain_all_sc(&core), [2, 3, 4]);
+    assert_eq!(core.size_long(), 0);
+}
+
+#[test]
+fn size_is_empty_when_the_consumer_wraps_before_the_producer_commits_its_tail() {
+    let position = u64::MAX - 1;
+    let core = empty_bounded_core_at(position);
+    core.producer
+        .epoch
+        .store(position.wrapping_add(core.config.window), Ordering::Relaxed);
+    // SAFETY: this test owns both roles and runs the consumer between payload and tail publication.
+    let chunk = unsafe { &*core.producer.tail_chunk.load(Ordering::Relaxed) };
+    unsafe { core.slot_at(chunk, position).publish(42) };
+
+    assert_eq!(unsafe { core.sc_poll() }, Some(42));
+    assert_eq!(core.size_long(), 0);
+
+    core.tail.store(0, Ordering::Release);
+    assert_eq!(unsafe { core.sp_offer(43) }, Ok(()));
+    assert_eq!(unsafe { core.sc_poll() }, Some(43));
+}
+
+#[test]
+fn a_claimed_consumer_can_drain_and_clear_batches_across_ticket_wrap() {
+    let core = empty_bounded_core_at(u64::MAX - 3);
+    let mut items = vec![1, 2, 3, 4];
+    // SAFETY: this test is the queue's only producer.
+    assert_eq!(unsafe { core.sp_fill(&mut items) }, 3);
+    assert_eq!(items, [4]);
+
+    let claim = core.try_lock_consumers().expect("consumer claim");
+    assert!(core.try_lock_consumers().is_none());
+    let mut received = Vec::new();
+    // SAFETY: the consumer claim is held throughout the drain.
+    let drained =
+        unsafe { core.sc_drain(&mut |item| received.push(item), &mut |item| *item == 3, 3) };
+    assert_eq!(drained, 2);
+    assert_eq!(received, [1, 2]);
+    assert_eq!(core.size_long(), 1);
+    drop(claim);
+
+    let _claim = core.try_lock_consumers().expect("next consumer claim");
+    assert_eq!(unsafe { core.sc_peek() }, Some(&3));
+    assert_eq!(
+        unsafe { core.sc_drain(&mut drop, &mut |_| false, u64::MAX) },
+        1
+    );
+    assert_eq!(core.size_long(), 0);
+    assert_eq!(unsafe { core.sp_fill(&mut items) }, 1);
+    assert_eq!(unsafe { core.sc_poll() }, Some(4));
+}
+
+#[test]
+fn a_transfer_refusal_at_ticket_wrap_keeps_the_item_at_the_front() {
+    struct OneItem(Option<u64>);
+
+    impl Sink<u64> for OneItem {
+        fn push(&mut self, item: u64) -> Result<(), u64> {
+            if self.0.is_some() {
+                return Err(item);
+            }
+            self.0 = Some(item);
+            Ok(())
+        }
+    }
+
+    let core = empty_bounded_core_at(u64::MAX - 3);
+    let mut sink = OneItem(None);
+    // SAFETY: this test is the only producer and consumer throughout both transfers.
+    assert_eq!(unsafe { core.sp_fill(&mut vec![1, 2, 3]) }, 3);
+    assert_eq!(unsafe { core.sc_transfer(&mut sink, &mut |_| {}, 3) }, 1);
+    assert_eq!(sink.0, Some(1));
+    assert_eq!(core.size_long(), 2);
+    assert_eq!(unsafe { core.sc_peek() }, Some(&2));
+
+    let mut remaining = Vec::new();
+    assert_eq!(
+        unsafe { core.sc_transfer(&mut remaining, &mut |_| {}, 3) },
+        2
+    );
+    assert_eq!(remaining, [2, 3]);
+    assert_eq!(core.size_long(), 0);
+}
+
 #[test]
 fn the_groups_follow_upstreams_order_each_alone_in_its_own_128_byte_block() {
     // tail | head | epoch | config | shared | consumer lock, as upstream stacks them.

@@ -374,11 +374,25 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
             .store(tail.wrapping_add(1), Ordering::Release);
     }
 
-    /// Chunks currently idle in the pool.
+    /// Idle chunks at rest, or a bounded estimate during concurrent reuse.
     pub(crate) fn len(&self) -> usize {
         let tail = self.ring.tail.load(Ordering::Acquire);
-        tail.wrapping_sub(self.ring.head.load(Ordering::Acquire))
-            .min(self.max)
+        self.len_from_tail_sample(tail)
+    }
+
+    fn len_from_tail_sample(&self, tail: usize) -> usize {
+        let head = self.ring.head.load(Ordering::Acquire);
+        let count = tail.wrapping_sub(head);
+        if count <= self.max {
+            return count;
+        }
+
+        // A pop may have passed the sampled tail. Use one more tail observation.
+        let count = self.ring.tail.load(Ordering::Acquire).wrapping_sub(head);
+        if count <= self.max {
+            return count;
+        }
+        0
     }
 }
 
