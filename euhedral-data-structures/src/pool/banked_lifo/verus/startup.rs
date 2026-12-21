@@ -44,6 +44,10 @@ impl BankedInitial {
 }
 
 impl BankedReady {
+    pub(in crate::pool::banked_lifo) closed spec fn record_registration(self) -> (IdStart::ready, (int, int, int)) {
+        (self.records, self.record_ns)
+    }
+
     pub(in crate::pool::banked_lifo) closed spec fn epoch_registration(self) -> (IdStart::ready, (int, int)) {
         (self.epochs, self.epoch_ns)
     }
@@ -87,6 +91,7 @@ impl BankedLifo {
             self.records@.len() <= index < self.epochs@.len(),
         ensures
             self.epoch_storage_started(*final(ready)),
+            final(ready).record_registration() == old(ready).record_registration(),
             final(ready).epoch_registration() == old(ready).epoch_registration(),
             final(ready).available_epoch_charges() == old(ready).available_epoch_charges().remove(index),
             charge.instance_id() == self.backing_budget(), charge.element() == index,
