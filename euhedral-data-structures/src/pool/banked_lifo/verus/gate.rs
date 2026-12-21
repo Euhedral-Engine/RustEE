@@ -1,6 +1,7 @@
 // verus: proven
 //! Incarnations and reader ownership of one reusable bank.
 
+use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use euhedral_weak_memory::atomic_weak::UpdateData;
 use euhedral_weak_memory::thread_view::ThreadView;
 use verus_state_machines_macros::tokenized_state_machine;
@@ -10,6 +11,7 @@ use vstd::prelude::*;
 
 use super::super::word::MAX_READERS;
 use super::lemma_multiset_empty_len;
+use super::tags::FrozenObservation;
 
 verus! {
 
@@ -17,6 +19,8 @@ pub ghost struct GateState {
     pub closed: bool,
     pub generation: nat,
     pub floor: Option<ThreadView>,
+    pub retired: Option<nat>,
+    pub sealed_point: Option<AtomicPointsTo<u64>>,
     pub count: nat,
 }
 
@@ -89,9 +93,20 @@ gate_model {
             self.published.contains(self.state.generation) == self.activation.unwrap().1
     }
 
+    #[invariant]
+    pub fn closed_generations_have_retired(&self) -> bool {
+        &&& self.state.retired.is_some() == self.state.sealed_point.is_some()
+        &&& self.state.retired.is_some() ==> self.state.retired.unwrap() <= self.state.generation
+        &&& self.state.retired.is_some() && !self.state.closed ==>
+            self.state.retired.unwrap() < self.state.generation
+        &&& forall|p: nat| #[trigger] self.published.contains(p)
+            && (p < self.state.generation || self.state.closed) ==>
+                self.state.retired.is_some() && p <= self.state.retired.unwrap()
+    }
+
     init! {
         initialize(closed: bool) {
-            init state = GateState { closed, generation: 0, count: 0, floor: None };
+            init state = GateState { closed, generation: 0, count: 0, floor: None, retired: None, sealed_point: None };
             init readers = Multiset::empty();
             init activation = if closed { None } else { Some((0nat, false)) };
             init published = Set::empty();
@@ -116,9 +131,16 @@ gate_model {
     }
 
     transition! {
-        close(permit: (nat, bool), floor: ThreadView) {
+        close(permit: (nat, bool), floor: ThreadView, sealed_point: Option<AtomicPointsTo<u64>>) {
+            require(sealed_point.is_some() == permit.1);
             remove activation -= Some(permit);
-            update state = GateState { closed: true, floor: Some(floor), ..pre.state };
+            update state = GateState {
+                closed: true,
+                floor: Some(floor),
+                retired: if permit.1 { Some(permit.0) } else { pre.state.retired },
+                sealed_point: if permit.1 { sealed_point } else { pre.state.sealed_point },
+                ..pre.state
+            };
         }
     }
 
@@ -132,6 +154,8 @@ gate_model {
                 generation: pre.state.generation + 1,
                 count: 0,
                 floor: pre.state.floor,
+                retired: pre.state.retired,
+                sealed_point: pre.state.sealed_point,
             };
         }
     }
@@ -197,7 +221,7 @@ gate_model {
     }
 
     #[inductive(close)]
-    fn close_inductive(pre: Self, post: Self, permit: (nat, bool), floor: ThreadView) {}
+    fn close_inductive(pre: Self, post: Self, permit: (nat, bool), floor: ThreadView, sealed_point: Option<AtomicPointsTo<u64>>) {}
 
     #[inductive(publish)]
     fn publish_inductive(pre: Self, post: Self, generation: nat) {}
@@ -223,11 +247,13 @@ pub(in crate::pool::banked_lifo) type Published = gate_model::published;
 pub(in crate::pool::banked_lifo) tracked struct Reopened {
     pub tracked activation: Activation,
     pub ghost floor: Option<ThreadView>,
+    pub tracked retired: Option<FrozenObservation>,
 }
 
 pub(in crate::pool::banked_lifo) tracked struct Admission {
     pub tracked lease: ReaderLease,
     pub ghost floor: Option<ThreadView>,
+    pub tracked retired: Option<FrozenObservation>,
 }
 
 

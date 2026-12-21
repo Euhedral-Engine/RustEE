@@ -20,7 +20,9 @@ use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(verus_keep_ghost)]
 use super::trusted::gate_model::publish_bank;
 #[cfg(verus_keep_ghost)]
-use super::trusted::tags::{self, Generations, HeadMark, MarkObservation};
+use super::trusted::tags::{
+    self, DependentRead, FrozenObservation, Generations, HeadMark, MarkObservation,
+};
 use super::trusted::{Activation, GateModel, Published, StampLog};
 use super::word::cursor;
 #[cfg(verus_keep_ghost)]
@@ -148,6 +150,44 @@ impl TaggedHead {
     pub(super) closed spec fn loc(&self) -> CellId {
         self.atomic.loc()
     }
+
+    pub(super) closed spec fn valid_dependency(&self, expected: u64, dependency: DependentRead<'_>) -> bool {
+        &&& tag(expected) < FROZEN
+        &&& dependency.lease.instance_id() == bank_of(self.banks(), expected)
+        &&& dependency.observation.instance_id() == self.history_id()
+        &&& dependency.observation.element().1.word == expected
+        &&& dependency.observation.element().1.generation == Some(dependency.lease.element())
+    }
+
+    proof fn matches_dependent_read(
+        tracked &self,
+        tracked dependency: &DependentRead<'_>,
+        tracked permit: &Activation,
+        tracked ledger: &StampLog::ledger,
+        before: AtomicPointsTo<u64>,
+        last: nat,
+        known: Generations,
+    )
+        requires
+            self.wf(),
+            self.valid_dependency(before.hist().value(last), *dependency),
+            permit.instance_id() == bank_of(self.banks(), before.hist().value(last)),
+            permit.value().1,
+            ledger.instance_id() == self.history_id(),
+            tags::valid(ledger.value(), before.hist(), last, known),
+            ledger.value().marks[last].generation == Some(permit.value().0),
+        ensures
+            ledger.value().marks[last].revision == dependency.observation.element().1.revision,
+    {
+        let (time, read) = dependency.observation.element();
+        let current = ledger.value().marks[last];
+        self.stamp_log.borrow().observed(time, read, ledger, &dependency.observation);
+        let bank = tag(current.word) & 1;
+        let tracked model = if bank == 0 { &self.models.borrow().0 } else { &self.models.borrow().1 };
+        model.reader_incarnation(dependency.lease.element(), permit.value().0, dependency.lease, permit);
+        tags::reuse_same_stamp(ledger.value(), before.hist(), last, known, time, last);
+    }
+
 }
 
 broadcast use group_view_history;
@@ -307,24 +347,41 @@ impl TaggedHead {
 
     #[inline]
     #[verus_spec(result =>
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(input): Tracked<Option<Activation>>
-            -> receipt: Tracked<(Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>, Option<Activation>)>
-        requires self.wf(), in_range(new, self.capacity()), valid_step(self.banks(), expected, new, input),
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(input): Tracked<Option<Activation>>,
+            Tracked(dependency): Tracked<Option<DependentRead<'_>>>
+            -> receipt: Tracked<(Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData, HeadMark)>, Option<Activation>, Option<FrozenObservation>)>
+        requires
+            self.wf(),
+            in_range(new, self.capacity()),
+            valid_step(self.banks(), expected, new, input),
+            dependency.is_some() ==> self.valid_dependency(expected, dependency.unwrap()),
         ensures ({
             let observation = receipt@.0;
             let returned = receipt@.1;
+            let frozen = receipt@.2;
+            &&& frozen.is_some() == (result.is_ok() && tag(new) == FROZEN)
             &&& observation@.0.loc() == self.loc()
             &&& observation@.1.loc() == self.loc()
             &&& final(vs)@.contains(old(vs)@)
             &&& match result {
                 Ok(loaded) => {
                     &&& loaded == expected
+                    &&& observation@.3.word == expected
+                    &&& dependency.is_some() ==> observation@.3.revision == dependency.unwrap().observation.element().1.revision
                     &&& observation@.0.hist().is_max_timestamp(observation@.2.load_timestamp)
                     &&& observation@.1.hist().is_max_timestamp(observation@.2.load_timestamp + 1)
                     &&& update_success(observation@.0, observation@.1, old(vs)@, final(vs)@, expected, new, Ordering::AcqRel, observation@.2)
                     &&& (returned.is_some() <==> tag(new) == FROZEN)
                     &&& returned.is_some() ==> returned.unwrap().instance_id() == bank_of(self.banks(), expected)
                         && returned.unwrap().value().1
+                    &&& frozen.is_some() ==> {
+                        let frozen = frozen.unwrap();
+                        &&& frozen.stamp.instance_id() == self.history_id()
+                        &&& frozen.point.loc() == self.loc()
+                        &&& frozen.seen(final(vs)@)
+                        &&& frozen.time() == observation@.2.load_timestamp + 1
+                        &&& frozen.mark().retirement == Some((tag(expected) & 1, returned.unwrap().value().0))
+                    }
                 },
                 Err(actual) => {
                     &&& actual != expected
@@ -342,7 +399,9 @@ impl TaggedHead {
             let ghost prior;
             let ghost post;
             let ghost event;
+            let ghost previous_mark;
             let tracked returned;
+            let tracked frozen;
         }
         let result = verus_exec_expr! {{
             let result;
@@ -354,9 +413,14 @@ impl TaggedHead {
                 );
                 result = out;
                 proof {
+                    let first = self.invariant@.constant().1;
+                    let last = last_of(before, first);
+                    previous_mark = ledger.value().marks[last];
                     if out.is_ok() {
-                        let first = self.invariant@.constant().1;
-                        let last = last_of(before, first);
+                        if let Some(dependency) = &dependency {
+                            self.matches_dependent_read(dependency, permit.tracked_borrow(),
+                                &ledger, before, last, generations(recent));
+                        }
                         advance(before, pt, first, last, expected, new, step);
                         last_is_unique(pt, first, last + 1);
                         let old_known = generations(recent);
@@ -390,14 +454,25 @@ impl TaggedHead {
                             word: new,
                             generation: if tag(new) < FROZEN { Some(permit.unwrap().value().0) } else { None },
                             revision: last + 1,
+                            retirement: if tag(new) == FROZEN {
+                                Some((tag(expected) & 1, previous_mark.generation.unwrap()))
+                            } else {
+                                None
+                            },
                         };
                         let known = generations(recent);
                         tags::new_stamp(previous, before.hist(), last, old_known, mark, known);
                         tags::append_valid(previous, before.hist(), last, old_known, mark, step.store_message_view, known, true);
                         self.stamp_log.borrow().append(tags::append(previous, last + 1, mark, true), &mut ledger);
+                        if tag(new) == FROZEN {
+                            let tracked stamp = self.stamp_log.borrow().observe(last + 1, mark, &ledger);
+                            frozen = Some(FrozenObservation { stamp, point: pt });
+                        } else {
+                            frozen = None;
+                        }
                     } else {
                         returned = input;
-
+                        frozen = None;
                     }
                     prior = before;
                     post = pt;
@@ -407,7 +482,7 @@ impl TaggedHead {
             });
             result
         }};
-        proof_with! { |= Tracked((Ghost((prior, post, event)), returned)) }
+        proof_with! { |= Tracked((Ghost((prior, post, event, previous_mark)), returned, frozen)) }
         result
     }
 }

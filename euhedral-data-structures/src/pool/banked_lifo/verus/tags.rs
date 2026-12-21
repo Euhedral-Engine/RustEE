@@ -2,6 +2,7 @@
 //! Mutation identities for issued bank stamps.
 
 use euhedral_weak_memory::atomic_weak::AtomicHistory;
+use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use euhedral_weak_memory::atomic_weak::group_view_history;
 use euhedral_weak_memory::thread_view::ThreadView;
 use verus_state_machines_macros::tokenized_state_machine;
@@ -9,6 +10,7 @@ use vstd::prelude::*;
 
 use super::super::tagged::tag;
 use super::super::word::FROZEN;
+use super::gate_model::ReaderLease;
 
 verus! {
 
@@ -20,6 +22,7 @@ pub ghost struct HeadMark {
     pub word: u64,
     pub generation: Option<nat>,
     pub revision: nat,
+    pub retirement: Option<(u32, nat)>,
 }
 
 type Stamp = (u32, nat, u32);
@@ -58,6 +61,25 @@ pub(in crate::pool::banked_lifo) open spec fn current_generation(current: HeadMa
     &&& current.generation.is_some() ==> current.generation == recent_generation(published, active_key(current).0)
 }
 
+pub(in crate::pool::banked_lifo) open spec fn known_retirement(mark: HeadMark, published: Generations) -> bool {
+    if let Some((bank, generation)) = mark.retirement {
+        &&& tag(mark.word) == FROZEN
+        &&& bank <= 1
+        &&& recent_generation(published, bank).is_some()
+        &&& generation <= recent_generation(published, bank).unwrap()
+    } else {
+        true
+    }
+}
+
+pub(in crate::pool::banked_lifo) open spec fn after_retirement(retired: HeadMark, next: HeadMark) -> bool {
+    if let Some((bank, generation)) = retired.retirement {
+        (next.generation.is_some() && active_key(next).0 == bank) ==> next.generation.unwrap() > generation
+    } else {
+        true
+    }
+}
+
 pub(in crate::pool::banked_lifo) open spec fn valid(
     log: TagHistory, actual: AtomicHistory<u64>, last: nat, published: Generations,
 ) -> bool {
@@ -69,6 +91,7 @@ pub(in crate::pool::banked_lifo) open spec fn valid(
         let mark = log.marks[at];
         &&& mark.word == actual.value(at)
         &&& mark.revision <= at
+        &&& known_retirement(mark, published)
         &&& mark.generation.is_some() == (tag(mark.word) < FROZEN)
         &&& mark.generation.is_some() ==>
             log.issued.dom().contains(active_key(mark))
@@ -76,11 +99,13 @@ pub(in crate::pool::banked_lifo) open spec fn valid(
     }
     &&& forall|left: nat, right: nat|
         #[trigger] log.marks.dom().contains(left) && #[trigger] log.marks.dom().contains(right)
-        && left <= right ==> log.marks[left].revision <= log.marks[right].revision
+        && left <= right ==>
+            log.marks[left].revision <= log.marks[right].revision
+            && after_retirement(log.marks[left], log.marks[right])
 }
 
 pub(in crate::pool::banked_lifo) open spec fn initial(word: u64, at: nat) -> TagHistory {
-    let mark = HeadMark { word, generation: Some(0), revision: at };
+    let mark = HeadMark { word, generation: Some(0), revision: at, retirement: None };
     TagHistory {
         marks: Map::empty().insert(at, mark),
         issued: Map::empty().insert(active_key(mark), at),
@@ -139,6 +164,9 @@ pub(in crate::pool::banked_lifo) proof fn new_stamp(
     ensures
         bounded(previous.issued, mark, new_known),
         mark.generation.is_some() ==> !previous.issued.dom().contains(active_key(mark)),
+        forall|time: nat| #[trigger] previous.marks.dom().contains(time) ==>
+            known_retirement(previous.marks[time], new_known)
+            && after_retirement(previous.marks[time], mark),
 {
     let old = previous.marks[last];
     let before = active_key(old);
@@ -162,6 +190,24 @@ pub(in crate::pool::banked_lifo) proof fn new_stamp(
     if mark.generation.is_some() && previous.issued.dom().contains(next) {
         assert(next != next);
     }
+    assert forall|time: nat| #[trigger] previous.marks.dom().contains(time) implies
+        known_retirement(previous.marks[time], new_known)
+        && after_retirement(previous.marks[time], mark) by {
+        assert(actual.contains_timestamp(time));
+        assert(time <= last);
+        let prior = previous.marks[time];
+        if let Some((bank, generation)) = prior.retirement {
+            assert(known_retirement(prior, old_known));
+            assert(after_retirement(prior, old));
+            if mark.generation.is_some() && bank == next.0 {
+                if old.generation.is_some() && before.0 == next.0 && before.1 == next.1 {
+                    assert(next.1 == before.1);
+                } else {
+                    assert(generation <= recent_generation(old_known, bank).unwrap() < next.1);
+                }
+            }
+        }
+    }
 }
 
 pub(in crate::pool::banked_lifo) proof fn append_valid(
@@ -174,7 +220,11 @@ pub(in crate::pool::banked_lifo) proof fn append_valid(
         bounded(previous.issued, mark, new_known),
         publish ==> mark.revision == last + 1
             && (mark.generation.is_some() ==> !previous.issued.dom().contains(active_key(mark))),
-        !publish ==> mark == previous.marks[last],
+        known_retirement(mark, new_known),
+        publish ==> forall|time: nat| #[trigger] previous.marks.dom().contains(time)
+            ==> known_retirement(previous.marks[time], new_known)
+                && after_retirement(previous.marks[time], mark),
+        !publish ==> mark == previous.marks[last] && new_known == old_known,
     ensures
         valid(
             append(previous, last + 1, mark, publish),
@@ -205,6 +255,7 @@ pub(in crate::pool::banked_lifo) proof fn append_valid(
         let entry = log.marks[time];
         &&& entry.word == actual.value(time)
         &&& entry.revision <= time
+        &&& known_retirement(entry, new_known)
         &&& entry.generation.is_some() == (tag(entry.word) < FROZEN)
         &&& entry.generation.is_some() ==>
             log.issued.dom().contains(active_key(entry))
@@ -230,11 +281,17 @@ pub(in crate::pool::banked_lifo) proof fn append_valid(
     }
     assert forall|left: nat, right: nat|
         #[trigger] log.marks.dom().contains(left) && #[trigger] log.marks.dom().contains(right)
-        && left <= right implies log.marks[left].revision <= log.marks[right].revision by {
+        && left <= right implies log.marks[left].revision <= log.marks[right].revision
+            && after_retirement(log.marks[left], log.marks[right]) by {
         if right == at && left != at {
             assert(previous.marks.dom().contains(left));
             assert(history.contains_timestamp(left));
             assert(left <= last);
+            if publish {
+                assert(after_retirement(previous.marks[left], mark));
+            } else {
+                assert(after_retirement(previous.marks[left], previous.marks[last]));
+            }
         } else if left == at && right != at {
             assert(previous.marks.dom().contains(right));
             assert(history.contains_timestamp(right));
@@ -328,5 +385,37 @@ euhedral_weak_memory::objective_tokens!(stamp_log {
 verus! {
 
 pub(in crate::pool::banked_lifo) type MarkObservation = stamp_log::observations;
+
+pub(in crate::pool::banked_lifo) tracked struct DependentRead<'a> {
+    pub tracked lease: &'a ReaderLease,
+    pub tracked observation: MarkObservation,
+}
+
+pub(in crate::pool::banked_lifo) tracked struct FrozenObservation {
+    pub tracked stamp: MarkObservation,
+    pub ghost point: AtomicPointsTo<u64>,
+}
+
+impl FrozenObservation {
+    pub(in crate::pool::banked_lifo) open spec fn time(self) -> nat {
+        self.stamp.element().0
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn mark(self) -> HeadMark {
+        self.stamp.element().1
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn seen(self, view: ThreadView) -> bool {
+        self.point.get_timestamp(view).is_some()
+            && self.time() <= self.point.get_timestamp(view).unwrap()
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn older_view(&self, old: ThreadView, new: ThreadView)
+        requires self.seen(old), new.contains(old),
+        ensures self.seen(new),
+    {
+        self.point.get_timestamp_monotonic(new, old);
+    }
+}
 
 } // verus!

@@ -14,7 +14,9 @@ pub(super) mod tags;
 #[path = "verus/wide.rs"]
 pub(super) mod wide_model;
 #[cfg(verus_keep_ghost)]
-pub(super) use tags::stamp_log as StampLog;
+pub(super) use tags::{MarkObservation, stamp_log as StampLog};
+#[cfg(not(verus_keep_ghost))]
+pub(super) type MarkObservation = ();
 #[cfg(not(verus_keep_ghost))]
 #[allow(
     non_snake_case,

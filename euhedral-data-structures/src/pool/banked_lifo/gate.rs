@@ -22,15 +22,17 @@ use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 
 use super::CLOSED;
 #[cfg(verus_keep_ghost)]
+use super::trusted::tags::FrozenObservation;
+#[cfg(verus_keep_ghost)]
 use super::trusted::wrapping_sub;
-use super::trusted::{Admission, GateModel};
+use super::trusted::{Admission, GateModel, MarkObservation};
 #[cfg(verus_keep_ghost)]
 use super::word::MAX_READERS;
 
 verus! {
 
 type Key = (CellId, InstanceId, nat);
-type Contents = (AtomicPointsTo<u64>, GateModel::state);
+type Contents = (AtomicPointsTo<u64>, (GateModel::state, Option<MarkObservation>));
 type Inv = ObjectiveInvariant<Key, Contents, GatePred>;
 
 pub(super) struct BankGate {
@@ -67,6 +69,23 @@ impl BankReader<'_> {
         self.gate.id()
     }
 
+    pub(super) closed spec fn generation(&self) -> nat {
+        self.admission@.unwrap().lease.element()
+    }
+
+    pub(super) proof fn lease(tracked &self) -> (tracked token: &ReaderLease)
+        requires self.wf(),
+        ensures
+            token.instance_id() == self.identity(),
+            token.element() == self.generation(),
+    {
+        &self.admission.borrow().tracked_borrow().lease
+    }
+
+    pub(super) closed spec fn retired(&self) -> Option<FrozenObservation> {
+        self.admission@.unwrap().retired
+    }
+
     pub closed spec fn floor(&self) -> Option<ThreadView> {
         self.admission@.unwrap().floor
     }
@@ -76,14 +95,23 @@ struct GatePred;
 
 impl InvariantPredicate<Key, Contents> for GatePred {
     closed spec fn inv(key: Key, held: Contents) -> bool {
-        let time = last_of(held.0, key.2);
-        &&& held.0.loc() == key.0
-        &&& held.1.instance_id() == key.1
-        &&& contiguous(held.0.hist(), key.2, time)
-        &&& held.0.hist().value(time) == held.1.value().word()
-        &&& held.1.value().floor.is_some() ==> held.0.hist().thread_view(time).contains(
-            held.1.value().floor.unwrap(),
-        )
+        let (pt, (state, retired)) = held;
+        let time = last_of(pt, key.2);
+        let floor = state.value().floor;
+        &&& pt.loc() == key.0
+        &&& state.instance_id() == key.1
+        &&& contiguous(pt.hist(), key.2, time)
+        &&& pt.hist().value(time) == state.value().word()
+        &&& floor.is_some() ==> pt.hist().thread_view(time).contains(floor.unwrap())
+        &&& retired.is_some() == state.value().retired.is_some()
+        &&& retired.is_some() ==> {
+            let seal = FrozenObservation { stamp: retired.unwrap(), point: state.value().sealed_point.unwrap() };
+            &&& state.value().sealed_point.is_some()
+            &&& seal.mark().retirement.is_some()
+            &&& Some(seal.mark().retirement.unwrap().1) == state.value().retired
+            &&& floor.is_some()
+            &&& seal.seen(floor.unwrap())
+        }
     }
 }
 
@@ -138,7 +166,7 @@ impl BankGate {
                 assert(pt.hist().get(timestamp) == Some((value, view@)));
                 last_is_unique(pt, timestamp, timestamp);
             }
-            let tracked invariant = Inv::new(key, (pt, state), ns);
+            let tracked invariant = Inv::new(key, (pt, (state, None)), ns);
             proof { activation = ticket; }
             Self { atomic, instance: Tracked(instance), invariant: Tracked(invariant) }
         }};
@@ -177,6 +205,7 @@ impl BankGate {
                 && out->Ok_0.identity() == self.id()
                 && out->Ok_0.namespace() == self.namespace(),
             out.is_ok() && out->Ok_0.floor().is_some() ==> final(vs)@.contains(out->Ok_0.floor().unwrap()),
+            out.is_ok() && out->Ok_0.retired().is_some() ==> out->Ok_0.retired().unwrap().seen(final(vs)@),
         opens_invariants [self.namespace()]
         no_unwind
     )]
@@ -186,7 +215,7 @@ impl BankGate {
             let tracked mut lease = None;
             let next = expected + 1;
             open_atomic_invariant!(self.invariant.borrow().inner() => content => {
-                let tracked (mut pt, mut state) = content;
+                let tracked (mut pt, (mut state, retired)) = content;
                 let ghost prior = pt;
                 let ghost first = self.invariant@.constant().2;
                 let ghost last = last_of(pt, first);
@@ -205,9 +234,19 @@ impl BankGate {
                         }
                         assert(!state.value().closed);
                         let tracked token = self.instance.borrow().enter(state.value().generation, &mut state);
-                        lease = Some(Admission { lease: token, floor });
+                        let tracked retired_head = match &retired {
+                            Some(stamp) => Some(FrozenObservation {
+                                stamp: stamp.clone(),
+                                point: state.value().sealed_point.unwrap(),
+                            }),
+                            None => None,
+                        };
+                        if let Some(seal) = &retired_head {
+                            seal.older_view(floor.unwrap(), vs@);
+                        }
+                        lease = Some(Admission { lease: token, floor, retired: retired_head });
                     }
-                    content = (pt, state);
+                    content = (pt, (state, retired));
                 }
             });
             match result {
@@ -228,6 +267,8 @@ impl BankGate {
                 && !reopened@.unwrap().activation.value().1,
             reopened@.is_some() && reopened@.unwrap().floor.is_some() ==>
                 final(vs)@.contains(reopened@.unwrap().floor.unwrap()),
+            reopened@.is_some() && reopened@.unwrap().retired.is_some() ==>
+                reopened@.unwrap().retired.unwrap().seen(final(vs)@),
         opens_invariants [self.namespace()]
         no_unwind
     )]
@@ -236,7 +277,7 @@ impl BankGate {
         let result = verus_exec_expr! {{
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => content => {
-                let tracked (mut pt, mut state) = content;
+                let tracked (mut pt, (mut state, retired)) = content;
                 let ghost prior = pt;
                 let ghost first = self.invariant@.constant().2;
                 let ghost last = last_of(pt, first);
@@ -259,9 +300,19 @@ impl BankGate {
                         let tracked activation = self.instance.borrow().reopen(
                             state.value().generation, &mut state,
                         );
-                        reopened = Some(Reopened { activation, floor });
+                        let tracked retired_head = match &retired {
+                            Some(stamp) => Some(FrozenObservation {
+                                stamp: stamp.clone(),
+                                point: state.value().sealed_point.unwrap(),
+                            }),
+                            None => None,
+                        };
+                        if let Some(seal) = &retired_head {
+                            seal.older_view(floor.unwrap(), vs@);
+                        }
+                        reopened = Some(Reopened { activation, floor, retired: retired_head });
                     }
-                    content = (pt, state);
+                    content = (pt, (state, retired));
                 }
             });
             result
@@ -272,8 +323,15 @@ impl BankGate {
 
     #[inline]
     #[verus_spec(
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(activation): Tracked<Activation>
-        requires self.wf(), activation.instance_id() == self.id(),
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(activation): Tracked<Activation>,
+            Tracked(seal): Tracked<Option<FrozenObservation>>
+        requires
+            self.wf(),
+            activation.instance_id() == self.id(),
+            seal.is_some() == activation.value().1,
+            seal.is_some() ==> seal.unwrap().mark().retirement.is_some()
+                && seal.unwrap().mark().retirement.unwrap().1 == activation.value().0
+                && seal.unwrap().seen(old(vs)@),
         ensures final(vs)@.contains(old(vs)@),
         opens_invariants [self.namespace()]
         no_unwind
@@ -281,8 +339,9 @@ impl BankGate {
     pub(super) fn close(&self) {
         verus_exec_expr! {{
             open_atomic_invariant!(self.invariant.borrow().inner() => content => {
-                let tracked (mut pt, mut state) = content;
+                let tracked (mut pt, (mut state, retired)) = content;
                 let ghost prior = pt;
+                let ghost before = vs@;
                 let ghost first = self.invariant@.constant().2;
                 let ghost last = last_of(pt, first);
                 let (_prior_word, Ghost(step)) = self.atomic.fetch_or(
@@ -304,8 +363,26 @@ impl BankGate {
                             CLOSED == 0x8000_0000_0000_0000,
                             count < CLOSED,
                         ;
-                    self.instance.borrow().close(activation.value(), vs@, &mut state, activation);
-                    content = (pt, state);
+                    let tracked next_retired;
+                    let sealed_point;
+                    if activation.value().1 {
+                        let tracked seal = seal.tracked_unwrap();
+                        seal.older_view(before, vs@);
+                        sealed_point = Some(seal.point);
+                        next_retired = Some(seal.stamp);
+                    } else {
+                        if let Some(stamp) = &retired {
+                            let floor = old.floor.unwrap();
+                            let prior_seal = FrozenObservation { stamp: *stamp, point: old.sealed_point.unwrap() };
+                            carries_floor(step, old.floor);
+                            ThreadView::contains_trans(vs@, step.store_message_view, floor);
+                            prior_seal.older_view(floor, vs@);
+                        }
+                        sealed_point = None;
+                        next_retired = retired;
+                    }
+                    self.instance.borrow().close(activation.value(), vs@, sealed_point, &mut state, activation);
+                    content = (pt, (state, next_retired));
                 }
             });
         }}
@@ -322,7 +399,7 @@ impl BankGate {
     fn leave(&self) {
         verus_exec_expr! {{
             open_atomic_invariant!(self.invariant.borrow().inner() => content => {
-                let tracked (mut pt, mut state) = content;
+                let tracked (mut pt, (mut state, retired)) = content;
                 let ghost prior = pt;
                 let ghost first = self.invariant@.constant().2;
                 let ghost last = last_of(pt, first);
@@ -341,7 +418,7 @@ impl BankGate {
                     assert(reduced == _prior_word - 1);
                     carries_floor(step, state.value().floor);
                     self.instance.borrow().leave(generation, &mut state, lease);
-                    content = (pt, state);
+                    content = (pt, (state, retired));
                 }
             });
         }}

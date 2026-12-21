@@ -13,6 +13,8 @@ use super::tagged::{bank_of, in_range, tag, valid_step};
 #[cfg(verus_keep_ghost)]
 use super::trusted::gate_model::Activation;
 #[cfg(verus_keep_ghost)]
+use super::trusted::tags::DependentRead;
+#[cfg(verus_keep_ghost)]
 use super::word::END;
 use super::word::{COHORT, FROZEN, advance_tag, cursor};
 
@@ -137,13 +139,13 @@ impl FastHead {
         }
         proof_decl! { let tracked receipt; }
         let result = {
-            proof_with! { Tracked(&mut *vs), Tracked(permit) => Tracked(receipt) }
+            proof_with! { Tracked(&mut *vs), Tracked(permit), Tracked(None) => Tracked(receipt) }
             self.tagged.replace(frozen, proposed)
         };
         let Err(_) = result else { return true };
         proof_decl! { let tracked permit = receipt.1.tracked_unwrap(); }
         {
-            proof_with! { Tracked(vs), Tracked(permit) }
+            proof_with! { Tracked(vs), Tracked(permit), Tracked(None) }
             gate.close()
         }
         true
@@ -164,15 +166,17 @@ impl FastHead {
             let tracked _receipt;
         }
         let _ = {
-            proof_with! { Tracked(vs), Tracked(permit) => Tracked(_receipt) }
+            proof_with! { Tracked(vs), Tracked(permit), Tracked(None) => Tracked(_receipt) }
             self.tagged.replace(expected, proposed)
         };
     }
 
     #[inline]
     #[verus_spec(changed =>
-        with Tracked(vs): Tracked<&mut ViewSeen>
-        requires self.wf(), tag(expected) < FROZEN, slot == END || slot < self.capacity(),
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(dependency): Tracked<Option<DependentRead<'_>>>
+        requires
+            self.wf(), tag(expected) < FROZEN, slot == END || slot < self.capacity(),
+            dependency.is_some() ==> self.tagged.valid_dependency(expected, dependency.unwrap()),
         ensures final(vs)@.contains(old(vs)@),
         opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace()]
         no_unwind
@@ -184,7 +188,7 @@ impl FastHead {
         proof_decl! { let tracked permit: Option<Activation> = None; }
         proof_decl! { let tracked receipt; }
         let result = {
-            proof_with! { Tracked(&mut *vs), Tracked(permit) => Tracked(receipt) }
+            proof_with! { Tracked(&mut *vs), Tracked(permit), Tracked(dependency) => Tracked(receipt) }
             self.tagged.replace(expected, proposed)
         };
         let Ok(_) = result else { return false };
@@ -198,7 +202,7 @@ impl FastHead {
             proof! {
                 assert(bank_of(self.tagged.banks(), expected) == gate.id());
             }
-            proof_with! { Tracked(vs), Tracked(permit) }
+            proof_with! { Tracked(vs), Tracked(permit), Tracked(receipt.2) }
             gate.close()
         }
         true
