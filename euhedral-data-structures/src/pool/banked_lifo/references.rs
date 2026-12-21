@@ -237,7 +237,7 @@ impl ReferenceCount {
         requires self.wf(), order == Ordering::Relaxed || order == Ordering::Acquire,
         ensures
             final(vs)@.contains(old(vs)@),
-            seen@.0.loc() == self.loc(),
+            seen@.0.loc() == self.loc(), seen@.1.order == order,
             order == Ordering::Relaxed ==> load_relaxed(seen@.0, old(vs)@, final(vs)@, value, seen@.1.timestamp, seen@.1.message_view),
             order == Ordering::Acquire ==> load_acquire(seen@.0, old(vs)@, final(vs)@, value, seen@.1.timestamp, seen@.1.message_view),
         opens_invariants [self.namespace()]
@@ -267,7 +267,10 @@ impl ReferenceCount {
         ensures
             final(vs)@.contains(old(vs)@),
             sampled@.0.loc() == self.loc(), sampled@.1.loc() == self.loc(),
-            value > 0 ==> sampled@.0.hist().is_max_timestamp(sampled@.2.load_timestamp),
+            sampled@.2.success_order == Ordering::Relaxed,
+            sampled@.2.failure_order.is_none(), sampled@.2.weak.is_none(),
+            value > 0 ==> sampled@.0.hist().is_max_timestamp(sampled@.2.load_timestamp)
+                && sampled@.1.hist().is_max_timestamp(sampled@.2.load_timestamp + 1),
             update_success(sampled@.0, sampled@.1, old(vs)@, final(vs)@, value, value, Ordering::Relaxed, sampled@.2),
         opens_invariants [self.namespace()]
         no_unwind
@@ -315,11 +318,14 @@ impl ReferenceCount {
             let (before, after, event) = observed@.1@;
             &&& final(vs)@.contains(old(vs)@)
             &&& before.loc() == self.loc() && after.loc() == self.loc()
+            &&& event.success_order == Ordering::AcqRel && event.failure_order == Some(Ordering::Relaxed)
+            &&& event.weak == Some(false)
             &&& observed@.0.is_some() == result.is_ok()
             &&& match result {
                 Ok(word) => {
                     &&& word == expected
                     &&& observed@.0.unwrap().acquired(self, final(vs)@, 1)
+                    &&& observed@.0.unwrap().point == after
                     &&& before.hist().is_max_timestamp(event.load_timestamp)
                     &&& after.hist().is_max_timestamp(event.load_timestamp + 1)
                     &&& update_success(before, after, old(vs)@, final(vs)@, expected,
@@ -396,12 +402,15 @@ impl ReferenceCount {
             &&& prior.loc() == self.loc() && after.loc() == self.loc()
             &&& prior.hist().is_max_timestamp(event.load_timestamp)
             &&& after.hist().is_max_timestamp(event.load_timestamp + 1)
+            &&& event.success_order == Ordering::AcqRel
+            &&& event.failure_order.is_none() && event.weak.is_none()
             &&& update_success(prior, after, old(vs)@, final(vs)@, before,
                 (before - amount) as u64, Ordering::AcqRel, event)
             &&& receipt@.0.is_some() == (before == amount)
             &&& receipt@.0.is_some() ==> {
                 let (zero, lease) = receipt@.0.unwrap();
                 &&& zero.ready(self, final(vs)@)
+                &&& zero.point == after && zero.receipt.value() == (event.load_timestamp + 1, event.store_message_view)
                 &&& lease.binding() == held.publication.value().binding
                 &&& lease.writer_matches()
                 &&& lease.registered()

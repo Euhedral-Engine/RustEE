@@ -70,6 +70,8 @@ impl RecordDecrement {
         &&& self.prior.loc() == count.loc() && self.after.loc() == count.loc()
         &&& self.prior.hist().is_max_timestamp(self.event.load_timestamp)
         &&& self.after.hist().is_max_timestamp(self.event.load_timestamp + 1)
+        &&& self.event.success_order == Ordering::AcqRel
+        &&& self.event.failure_order.is_none() && self.event.weak.is_none()
         &&& update_success(self.prior, self.after, entered, self.view,
             self.before, (self.before - amount) as u64, Ordering::AcqRel, self.event)
     }

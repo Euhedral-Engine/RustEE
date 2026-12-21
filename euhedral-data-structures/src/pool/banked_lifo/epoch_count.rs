@@ -171,6 +171,8 @@ impl EpochCount {
         &&& prior.loc() == self.key().0.refs.0 && after.loc() == self.key().0.refs.0
         &&& prior.hist().is_max_timestamp(update.load_timestamp)
         &&& after.hist().is_max_timestamp(update.load_timestamp + 1)
+        &&& update.success_order == Ordering::AcqRel
+        &&& update.failure_order.is_none() && update.weak.is_none()
         &&& update_success(prior, after, before_view, after_view, count,
             (count + 1) as u64, Ordering::AcqRel, update)
     }
@@ -184,6 +186,8 @@ impl EpochCount {
             self.wf(), EpochPred::inv(self.key(), (before, state.1)),
             BackingPred::inv((self.key().1, self.key().3), *old(backing)),
             held.acquired(self.key().0, caller), self.accepts(incoming),
+            update.success_order == Ordering::AcqRel,
+            update.failure_order.is_none(), update.weak.is_none(),
             update_success(before, state.0, caller, current, word,
                 wrapping_add(word, 1), Ordering::AcqRel, update),
         ensures
@@ -196,6 +200,7 @@ impl EpochCount {
             result.1.0.registry == held.registry,
             self.retained_by(result.1.1@, caller, current),
             result.1.1@ == (word, before, state.0, update),
+            result.1.0.point == state.0,
     {
         let tracked (point, mut ledger) = state;
         let tracked mut charge = incoming;
@@ -292,6 +297,7 @@ impl EpochCount {
                 &&& acquired@.0.origin.value().reset == reset.published(acquired@.1.instance(), Some(event.timestamp), domain)
                 &&& prior.loc() == self.key().0.refs.0 && after.loc() == self.key().0.refs.0
                 &&& after.hist().is_max_timestamp(event.timestamp)
+                &&& event.order == Ordering::Release && acquired@.0.point == after
                 &&& acquired@.0.pin.element().1 == event.timestamp
                 &&& store_release(prior, after, old(vs)@, final(vs)@, 1, event.timestamp, event.message_view)
             },
@@ -356,6 +362,7 @@ impl EpochCount {
             acquired@.0.idle(), acquired@.0.backing == self.key().3,
             acquired@.0.written() == held.written(), acquired@.0.origin == held.origin,
             acquired@.0.registry == held.registry,
+            acquired@.0.point == acquired@.1@.2,
             self.retained_by(acquired@.1@, old(vs)@, final(vs)@),
         opens_invariants [self.namespace(), backing.namespace()]
         no_unwind
@@ -405,6 +412,7 @@ impl EpochCount {
             acquired@.0.charge() == Some(incoming.element()),
             acquired@.0.backing() == Some(self.key().3),
             acquired@.0.pin().unwrap().permit.is_none(),
+            acquired@.0.pin().unwrap().point == acquired@.1@.2,
             acquired@.2 == member.value().record().unwrap(), acquired@.2.acquired(_refs, final(vs)@, 1),
             acquired@.3.key() == member.key(), acquired@.3.instance_id() == member.instance_id(),
             acquired@.3.value() == MemberMode::Direct(Some(acquired@.0.pin().unwrap().charge_key())),
@@ -467,6 +475,8 @@ impl EpochCount {
                 let (zero, slot) = retired@.1.unwrap();
                 &&& zero.acquired(self.key().0.refs, final(vs)@)
                 &&& zero.retired == Some(held.origin)
+                &&& zero.point == retired@.2@.1
+                &&& zero.zero.value() == (retired@.2@.2.load_timestamp + 1, retired@.2@.2.store_message_view)
                 &&& slot.key() == self.key().0 && slot.ready(final(vs)@) && slot.reset().live()
                 &&& slot.reset() == held.origin.value().reset
                 &&& held.origin.value().binding == Some(slot.binding())
@@ -476,6 +486,8 @@ impl EpochCount {
                 &&& prior.loc() == self.key().0.refs.0 && after.loc() == self.key().0.refs.0
                 &&& prior.hist().is_max_timestamp(event.load_timestamp)
                 &&& after.hist().is_max_timestamp(event.load_timestamp + 1)
+                &&& event.success_order == Ordering::AcqRel
+                &&& event.failure_order.is_none() && event.weak.is_none()
                 &&& update_success(prior, after, old(vs)@, final(vs)@,
                     before, (before - 1) as u64, Ordering::AcqRel, event)
             },

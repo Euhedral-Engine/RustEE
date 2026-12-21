@@ -295,7 +295,7 @@ impl EpochLifetime {
         ensures pin == self.pin().unwrap(),
             pin.acquired(self.identity().key, view), pin.pin.element().1 == self.identity().birth.unwrap(),
             pin.origin.value().reset == self.reset(),
-            self.charge() == Some(pin.pin.element().0), pin == self.pin().unwrap(),
+            self.charge() == Some(pin.pin.element().0),
     {
         self.counted.tracked_unwrap()
     }

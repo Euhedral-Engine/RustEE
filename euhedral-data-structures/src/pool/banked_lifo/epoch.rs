@@ -1142,6 +1142,8 @@ impl Epoch {
             observed@.0@.0.loc() == self.cursor_loc() && observed@.0@.1.loc() == self.cursor_loc(),
             observed@.0@.0.hist().is_max_timestamp(observed@.0@.2.load_timestamp),
             observed@.0@.1.hist().is_max_timestamp(observed@.0@.2.load_timestamp + 1),
+            observed@.0@.2.success_order == order,
+            observed@.0@.2.failure_order.is_none(), observed@.0@.2.weak.is_none(),
             update_success(observed@.0@.0, observed@.0@.1, old(vs)@, final(vs)@,
                 result, result | mask, order, observed@.0@.2),
             observed@.1.ready(self, *access, final(vs)@), observed@.1.word == result | mask,
@@ -1167,6 +1169,7 @@ impl Epoch {
                     value = word;
                     proof {
                         authority.agree(writer);
+                        assert(event.success_order == order && event.failure_order.is_none() && event.weak.is_none());
                         let reset = writer@;
                         self.keep_cursor_publication(*access, caller, vs@);
                         let at = event.load_timestamp + 1;
@@ -1237,6 +1240,9 @@ impl Epoch {
                         &&& update_success(before, after, old(vs)@, final(vs)@, expected, next, Ordering::AcqRel, event)
                         &&& effect@.0.is_none() && effect@.1.is_some() && effect@.2.is_none() && effect@.4.is_some()
                         &&& released_for(effect@.4.unwrap(), pop.1)
+                        &&& effect@.1.unwrap().write.value().at == successor.load.timestamp
+                        &&& effect@.1.unwrap().write.value().successor == successor.receipt.element().1
+                        &&& effect@.1.unwrap().write.value().successor == next as u32
                         &&& owns_write(observed.binding.value().directory, expected as u32 as nat,
                             effect@.1.unwrap(), final(vs)@)
                     },

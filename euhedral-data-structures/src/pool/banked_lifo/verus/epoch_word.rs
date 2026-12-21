@@ -763,6 +763,8 @@ impl EpochLinks {
             result.0.suffix_custody() == self.suffix_custody(),
             result.0.front() == read.receipt.element().1,
             result.1 == self.owner(),
+            result.1.write.value().at == read.load.timestamp,
+            result.1.write.value().successor == read.receipt.element().1,
             owns_write(binding.directory, self.front() as nat, result.1, view),
     {
         let directory = binding.directory;
@@ -1098,6 +1100,9 @@ impl EpochSegments {
             BackingPred::well_formed(*final(backing), registry), final(backing).0 == old(backing).0,
             result.0.pending.covered(registry), released_for(result.2, handle),
             result.0.valid(after, suffix, reset), result.0.binding == self.binding,
+            result.1.write.value().at == successor.load.timestamp,
+            result.1.write.value().successor == successor.receipt.element().1,
+            result.1.write.value().successor == next as u32,
             owns_write(observed.binding.value().directory, observed.word as u32 as nat, result.1, view),
     {
         self.facts(before, suffix, reset);
@@ -1146,6 +1151,8 @@ impl EpochSegments {
             self.seal.is_some() ==> self.links.installed().is_some(),
             Self::accounts_for(self.binding, result.0, result.1),
             result.2.valid(self.binding, result.1, self.seal, result.0.installed()),
+            result.3.write.value().at == successor.load.timestamp,
+            result.3.write.value().successor == successor.receipt.element().1,
             owns_write(observed.binding.value().directory, observed.word as u32 as nat, result.3, view),
     {
         let prior = self;
