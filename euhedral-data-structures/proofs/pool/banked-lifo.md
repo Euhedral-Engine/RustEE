@@ -95,9 +95,12 @@ publications at or after their retirement, and the live lease rules out
 later generations. The [guarded retry loops](../../src/pool/banked_lifo/banks.rs) return
 a live reader and a matching observation, or an observation of the
 permanent fallback. The guarded CAS uses that observation and checks
-the identity of the mutation it replaces. The full pop still needs to
-carry the observation across the physical link load and prove that a
-successful CAS reads the published successor.
+the identity of the mutation it replaces. The [physical successor links](../../src/pool/banked_lifo/link.rs) keep
+their actual relaxed ordering and record the observed or stored history
+message. Each message holds a valid slot index or the end sentinel. The
+links retain their atomic layout. The full pop still needs to carry its
+head observation across the link load and prove that a successful CAS
+reads the published successor.
 
 Verus checks the admission loops on return. A failed strong admission
 CAS observes a changed gate word. A frozen or saturated path attempts

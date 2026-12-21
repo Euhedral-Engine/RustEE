@@ -39,6 +39,7 @@ proven = [
     "src/pool/banked_lifo/encoding.rs",
     "src/pool/banked_lifo/fast.rs",
     "src/pool/banked_lifo/gate.rs",
+    "src/pool/banked_lifo/link.rs",
     "src/pool/banked_lifo/tagged.rs",
     "src/pool/banked_lifo/verus/encoding.rs",
     "src/pool/banked_lifo/verus/gate.rs",

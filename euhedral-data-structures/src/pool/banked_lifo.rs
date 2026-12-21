@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64};
 use encoding::{Encoding, FIRST_EPOCH};
 use fast::FastHead;
 use free_ids::FreeIds;
+use link::NextLink;
 pub(super) use word::END;
 use word::{CLOSED, COHORT, FROZEN, cursor};
 
@@ -15,6 +16,7 @@ mod encoding;
 mod fast;
 mod free_ids;
 mod gate;
+mod link;
 mod tagged;
 mod trusted;
 mod wide;
@@ -23,6 +25,8 @@ mod word;
 const INIT: u32 = END - 1;
 const NO_DEBT: usize = usize::MAX;
 const UNINITIALIZED: u64 = u64::MAX;
+const _: () = assert!(size_of::<NextLink>() == size_of::<AtomicU32>());
+const _: () = assert!(align_of::<NextLink>() == align_of::<AtomicU32>());
 #[cfg(test)]
 const LAST_STAMP: u32 = (FROZEN - 2) >> 1;
 
@@ -79,7 +83,7 @@ pub(super) struct BankedLifo {
     free_epochs: FreeIds,
     records: Vec<Record>,
     epochs: Vec<Epoch>,
-    links: Vec<AtomicU32>,
+    links: Vec<NextLink>,
 }
 
 impl BankedLifo {
@@ -104,7 +108,7 @@ impl BankedLifo {
         let size = usize::try_from(capacity).map_err(|_| StorageError)?;
         let record_count = size.checked_mul(2).ok_or(StorageError)?;
         let epoch_count = size.checked_mul(3).ok_or(StorageError)?;
-        Layout::array::<AtomicU32>(size).map_err(|_| StorageError)?;
+        Layout::array::<NextLink>(size).map_err(|_| StorageError)?;
         Layout::array::<Record>(record_count).map_err(|_| StorageError)?;
         Layout::array::<Epoch>(epoch_count).map_err(|_| StorageError)?;
         Layout::array::<AtomicU64>(record_count.div_ceil(64)).map_err(|_| StorageError)?;
@@ -136,7 +140,7 @@ impl BankedLifo {
                 } else {
                     END
                 };
-                AtomicU32::new(next)
+                NextLink::new(next)
             })?,
         })
     }
@@ -188,7 +192,7 @@ impl BankedLifo {
             if slot == END {
                 return Some(length);
             }
-            slot = self.links.get(slot as usize)?.load(Relaxed);
+            slot = self.links.get(slot as usize)?.load();
             length += 1;
         }
         (slot == END).then_some(length)
@@ -336,7 +340,7 @@ impl BankedLifo {
     pub(super) fn push(&self, head: &LifoHead, slot: u32) {
         let node = &self.links[slot as usize];
         while let Some(expected) = self.blind_head(head) {
-            node.store(expected as u32, Relaxed);
+            node.store(expected as u32);
             if head.fast.advance(expected, slot) {
                 return;
             }
@@ -354,7 +358,7 @@ impl BankedLifo {
                     continue;
                 };
                 let epoch = self.new_epoch();
-                node.store(END, Relaxed);
+                node.store(END);
                 self.write_record(proposed, slot, epoch, 1, NO_DEBT);
                 self.release_epoch(epoch);
                 if Self::replace(head, expected, self.encoding.pack(1, proposed)) {
@@ -380,7 +384,7 @@ impl BankedLifo {
                 continue;
             };
             let top = self.record_slot(head, id);
-            node.store(top, Relaxed);
+            node.store(top);
             // Publication transfers the old root budget and our pin as predecessor debt.
             // The candidate may be pinned speculatively, but only a published root can pay it.
             self.write_record(proposed, slot, self.record_epoch(id), available + 1, id);
@@ -405,7 +409,7 @@ impl BankedLifo {
                 }
                 continue;
             }
-            let next = self.links[slot as usize].load(Relaxed);
+            let next = self.links[slot as usize].load();
             if head.fast.replace_guarded(&reader, expected, next) {
                 return Some(slot);
             }
@@ -478,7 +482,7 @@ impl BankedLifo {
     ) -> Option<u32> {
         self.settle_debt(id);
         let top = self.record_slot(head, id);
-        let next = self.links[top as usize].load(Relaxed);
+        let next = self.links[top as usize].load();
         let proposed = self
             .free_records
             .take_below(self.encoding.bound(available))?;
@@ -501,7 +505,7 @@ impl BankedLifo {
             if cut != 0 {
                 self.install_suffix(epoch, current);
             }
-            let next = self.links[slot as usize].load(Relaxed);
+            let next = self.links[slot as usize].load();
             match epoch
                 .cursor
                 .compare_exchange(current, cursor(next, cut), AcqRel, Acquire)
@@ -526,7 +530,7 @@ impl BankedLifo {
                     let Some(node) = self.links.get(slot as usize) else {
                         break;
                     };
-                    slot = node.load(Relaxed);
+                    slot = node.load();
                 }
             } else {
                 slot = END;
@@ -584,7 +588,7 @@ impl BankedLifo {
     }
 
     pub(super) fn successor(&self, slot: u32) -> u32 {
-        self.links[slot as usize].load(Relaxed)
+        self.links[slot as usize].load()
     }
 }
 
