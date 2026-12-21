@@ -40,4 +40,5 @@ containers and large populated items alongside unwind cleanup. The
 [pointer slot test](../../tests/unit/queues/chunk.rs) checks cleanup across
 multiple compact-pointer chunks. The [last-producer regression](../../tests/unit/pool/recycler.rs)
 checks that a recycler gets its original refused box while its final producer
-releases a queue with a panicking destructor. CI runs these cases under Miri.
+releases a queue with a panicking destructor. CI runs the worker-stack cases
+natively and the other cleanup cases under Miri.
