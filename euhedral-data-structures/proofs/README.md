@@ -23,6 +23,7 @@ which functions Verus verified.
 ## Pools
 
 - [Bounded pool stacks](pool/banked-lifo.md)
+- [Free-index stack bitmap](pool/free-index-stack.md)
 - [Object pools](pool/object-pools.md)
 - [Size-class pool admission and slot ownership](pool/size-class-pool.md)
 
