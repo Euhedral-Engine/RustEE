@@ -69,22 +69,6 @@ impl BankedLifo {
         }
     }
 
-    fn record_epoch(&self, id: usize) -> usize {
-        if id == FIRST_EPOCH {
-            FIRST_EPOCH
-        } else {
-            self.records[id].epoch() as usize
-        }
-    }
-
-    fn epoch<'h>(&'h self, head: &'h LifoHead, id: usize) -> &'h Epoch {
-        if id == FIRST_EPOCH {
-            &head.initial_epoch
-        } else {
-            &self.epochs[id]
-        }
-    }
-
     fn new_epoch(&self) -> usize {
         // The caller already owns an unpublished record reservation.
         loop {

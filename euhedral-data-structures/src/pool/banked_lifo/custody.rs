@@ -29,7 +29,7 @@ use super::word::{COHORT, END};
 #[cfg(verus_keep_ghost)]
 use core::sync::atomic::Ordering;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::update_success;
+use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, LoadData, load_relaxed, update_success};
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::set_lib::range_set_properties;
@@ -564,6 +564,60 @@ impl BankedLifo {
         }
         proof_with! { |= Ghost(witness) }
         available == 0
+    }
+
+    #[inline]
+    #[verus_spec(id =>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(held): Tracked<Option<&ReferenceUnits>>, Ghost(amount): Ghost<u64>
+            -> received: Ghost<Option<(AtomicPointsTo<u64>, LoadData)>>
+        requires
+            held.is_none() == (record == FIRST_EPOCH),
+            held.is_some() ==> {
+                &&& self.record_at(record)
+                &&& held.unwrap().acquired(self.records@[record as int].ref_count(), old(view)@, amount)
+            },
+        ensures
+            final(view)@.contains(old(view)@), received@.is_some() == held.is_some(),
+            if held.is_some() {
+                let value = held.unwrap().publication.value();
+                &&& id == value.epoch.index()
+                &&& received@.unwrap().1.timestamp == value.fields.epoch.last
+                &&& load_relaxed(received@.unwrap().0, old(view)@, final(view)@, id as u64,
+                    received@.unwrap().1.timestamp, received@.unwrap().1.message_view)
+            } else { id == FIRST_EPOCH && final(view)@ == old(view)@ },
+        no_unwind
+    )]
+    pub(super) fn record_epoch(&self, record: usize) -> usize {
+        if record == FIRST_EPOCH {
+            return {
+                proof_with! { |= Ghost(None) }
+                FIRST_EPOCH
+            };
+        }
+        let entry = &self.records[record];
+        proof_decl! { let ghost observed; let tracked pin = held.tracked_unwrap(); }
+        let epoch = {
+            proof_with! { Tracked(view), Tracked(EpochRead::Live(pin)), Ghost(amount) => Ghost(observed) }
+            entry.epoch()
+        };
+        proof_with! { |= Ghost(Some(observed)) }
+        epoch as usize
+    }
+
+    #[inline]
+    #[verus_spec(result =>
+        requires id == FIRST_EPOCH || id < self.epochs@.len(),
+        ensures
+            id == FIRST_EPOCH ==> result == &head.initial_epoch,
+            id != FIRST_EPOCH ==> *result == self.epochs@[id as int],
+        no_unwind
+    )]
+    pub(super) fn epoch<'h>(&'h self, head: &'h LifoHead, id: usize) -> &'h Epoch {
+        if id == FIRST_EPOCH {
+            &head.initial_epoch
+        } else {
+            &self.epochs[id]
+        }
     }
 
     #[inline]
