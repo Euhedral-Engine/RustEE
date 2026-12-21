@@ -51,6 +51,61 @@ ORDERING = "core::t%sync::t%atomic::t%Ordering"
 TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|[()]|[^\s()"]+')
 STUB = "_VERUS_VERIFIED_"
 INFERRED_SPEC_READ = ["UnfinalizedReadKind", ":preliminary_kind", ["ReadKind", "Spec"], ":id", "18446744073709551615"]
+SCOPED_ENUM_MOVES = {
+    "euhedral_data_structures::sync::completion_hook::registration": {
+        "begin": "slot_claim",
+        "finish": "slot_claim",
+    },
+    "euhedral_data_structures::sync::completion_hook::slot": {
+        "deliver": "slot_callback",
+    },
+    "euhedral_data_structures::pool::object": {
+        "_VERUS_VERIFIED_take": "option_value",
+        "_VERUS_VERIFIED_get_or_create": "option_value",
+        "_VERUS_VERIFIED_take_with_reset": "option_box",
+        "_VERUS_VERIFIED_get_or_create_with_reset": "option_box",
+    },
+    "euhedral_data_structures::pool::pooled": {
+        "_VERUS_VERIFIED_return_on_drop": "option_box",
+        "_VERUS_VERIFIED_return_box": "result_panic",
+    },
+    "euhedral_data_structures::pool::return_drop": {
+        "drop_quietly": "result_panic",
+        "recycle_outcome": "result_value",
+    },
+}
+POOL_PARAM = ["Typ", "TypParam", '"T"']
+POOL_BOX = [
+    "Typ", "Decorate", ["TypDecoration", "Box"],
+    ["TypDecorationArg", ":allocator_typ", ["Typ", "Datatype", ["Dt", "Path", "alloc::t%alloc::t%Global"], [], []]],
+    POOL_PARAM,
+]
+POOL_PANIC_PAYLOAD = [
+    "Typ", "Datatype",
+    ["Dt", "Path", "euhedral_data_structures::t%pool::t%return_drop::t%native::t%PanicPayload"], [], [],
+]
+SLOT_CLAIM = [
+    "Typ", "Datatype", ["Dt", "Path", "euhedral_data_structures::t%sync::t%claim_cell::t%ClaimGuard"],
+    [["Typ", "Datatype", ["Dt", "Path", "core::t%option::t%Option"], [POOL_PARAM], []]], [],
+]
+SCOPED_ENUM_PAYLOAD = {
+    "slot_claim": ('"Some"', SLOT_CLAIM),
+    "slot_callback": ('"Some"', ["Typ", "TypParam", '"F"']),
+    "option_value": ('"Some"', POOL_PARAM),
+    "option_box": ('"Some"', POOL_BOX),
+    "result_value": ('"Err"', POOL_PARAM),
+    "result_panic": ('"Err"', POOL_PANIC_PAYLOAD),
+}
+SCOPED_ENUM_LOCAL = {
+    "slot_claim": '"claim"',
+    "slot_callback": '"pending"',
+    "option_value": '"item"',
+    "option_box": '"item"',
+    "result_value": '"result"',
+    "result_panic": '"result"',
+}
+UNIT = ["Typ", "Datatype", ["Dt", "Tuple", "0"], [], []]
+
 MACHINE = re.compile(r"tokenized_state_machine!\s*[({]\s*(\w+)")
 FN = re.compile(r"\bfn\s+\w")
 MOUNT = re.compile(r'#\[path\s*=\s*"([^"]+)"\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;')
@@ -129,8 +184,8 @@ def view_constructors(items):
     return found
 
 
-def is_resolved_enum_temporary(expr):
-    """Recognize the pinned verifier's conditional resolution for an enum payload."""
+def is_resolved_enum_temporary(expr, scoped_move=None):
+    """Recognize the pinned verifier's inferred resolution of an enum payload."""
     match expr:
         case ["@@", _, [">", "Logical", ["LogicalOp", "Implies"],
                          ["@@", _, [">", "UnaryOpr", ["UnaryOpr", "IsVariant", ":datatype", datatype, ":variant", variant],
@@ -145,28 +200,43 @@ def is_resolved_enum_temporary(expr):
             arity = 1
         case ["Dt", "Path", "core::t%ops::t%control_flow::t%ControlFlow"], '"Continue"':
             arity = 2
+        case ["Dt", "Path", "core::t%result::t%Result"], '"Err"' if scoped_move:
+            arity = 2
         case _:
             return False
-    # Source locals lower to RustcId. Only Verus's resolution-inference pass creates ResInfTemp.
+    # The ordinary path requires a verifier-created temporary. The scoped paths also match
+    # their named enum locals and require both synthesized reads below.
     match scrutinee_read:
         case ["@@", _, [">", "ReadPlace", ["@@", _, scrutinee,
                                           ["Typ", "Datatype", enum_type, [*type_arguments], []] as scrutinee_type],
                         guard_kind], read_type]:
             match scrutinee:
                 case ["Place", "Local", ["VarIdent", '"tmp"', ["VarIdentDisambiguate", "ResInfTemp", number]]]:
-                    if not isinstance(number, str) or not re.fullmatch(r"0|[1-9][0-9]{0,19}", number):
-                        return False
+                    temporary = True
+                case ["Place", "Local", ["VarIdent", name, ["VarIdentDisambiguate", "RustcId", number]]] if (
+                    name == SCOPED_ENUM_LOCAL.get(scoped_move)
+                ):
+                    temporary = False
                 case _:
                     return False
+            if not isinstance(number, str) or not re.fullmatch(r"0|[1-9][0-9]{0,19}", number):
+                return False
             if enum_type != datatype or len(type_arguments) != arity or scrutinee_type != read_type:
+                return False
+            if variant == '"Err"' and type_arguments[0] != UNIT:
                 return False
         case _:
             return False
     match payload_read:
         case ["@@", _, [">", "ReadPlace", ["@@", _, ["Place", "Field", field_op, ["@@", _, base, base_type]],
-                                          ["Typ", "MutRef", _] as payload_type], payload_kind], read_type]:
+                                          payload_type], payload_kind], read_type]:
+            old_form = (
+                variant != '"Err"' and temporary and isinstance(payload_type, list)
+                and len(payload_type) == 3 and payload_type[:2] == ["Typ", "MutRef"]
+            )
+            allowed_type = old_form or SCOPED_ENUM_PAYLOAD.get(scoped_move) == (variant, payload_type)
             return (
-                base == scrutinee and base_type == scrutinee_type
+                allowed_type and base == scrutinee and base_type == scrutinee_type
                 and guard_kind == payload_kind == INFERRED_SPEC_READ
                 and resolved_type == read_type == payload_type == type_arguments[-1]
                 and field_op == ["FieldOpr", ":datatype", datatype, ":variant", variant, ":field", '"0"',
@@ -176,12 +246,12 @@ def is_resolved_enum_temporary(expr):
             return False
 
 
-def is_has_resolved(assumption):
+def is_has_resolved(assumption, scoped_move=None):
     """Whether an `AssertAssume` form is Verus's own assumption that a moved value is resolved."""
     if len(assumption) != 8 or field(assumption, ":msg") != "None":
         return False
     expr = field(assumption, ":expr")
-    if is_resolved_enum_temporary(expr):
+    if is_resolved_enum_temporary(expr, scoped_move):
         return True
     match expr:
         case ["@@", _, [">", "UnaryOpr", ["UnaryOpr", "HasResolved", resolved_type],
@@ -196,6 +266,12 @@ def is_has_resolved(assumption):
 def uses_in_body(function, views):
     """The trust-adding uses inside one function's specification and body: pattern -> count."""
     found = {}
+    module = field(function, ":owning_module")
+    path = fun_path(field(function, ":name"))
+    scoped_move = (
+        SCOPED_ENUM_MOVES.get(module_name(module), {}).get(last(path))
+        if isinstance(module, str) and path is not None else None
+    )
 
     def add(pattern):
         found[pattern] = found.get(pattern, 0) + 1
@@ -204,7 +280,7 @@ def uses_in_body(function, views):
         if not isinstance(node, list) or len(node) < 2:
             continue
         if node[0] == ">" and node[1] == "AssertAssume" and field(node, ":is_assume") == "true":
-            if not is_has_resolved(node):
+            if not is_has_resolved(node, scoped_move):
                 add("assume")
         if node[0] == ">" and node[1] == "Call":
             target = field(node, ":target")

@@ -82,8 +82,9 @@ reads each crate's log: every function of a proven file was verified, none has a
 external specification, and none was compiled without being verified. It accepts what Verus's own macros write in a
 proven file: the stub `#[verus_spec]` writes beside each verified function, the token methods
 `tokenized_state_machine!` writes in the machine's module, and the `const _` of `objective_tokens!`. A crate whose
-manifest sets `[package.metadata.verus] verify = true` with no log fails. Only the release build is proven; what a
-debug build adds under `cfg(debug_assertions)` is out of scope.
+manifest sets `[package.metadata.verus] verify = true` with no log fails. The audit also recognizes inferred
+resolution records for enum moves. For the named methods, it checks the enum, variant, local, and payload type, and
+requires the verifier's inferred read kind for both reads. Verification covers the release build.
 
 `scripts/verus/check_verified.py` checks the output of the verify step itself: it fails unless Verus printed a
 `verification results` line with a nonzero count and no errors for vstd and each crate. The checker also rejects
