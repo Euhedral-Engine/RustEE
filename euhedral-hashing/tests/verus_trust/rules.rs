@@ -901,6 +901,8 @@ fn allows_atomic_cas_retry(path: &str, tokens: &[Token], start: usize) -> bool {
     }
 }
 
+const GUARDED_RETRIES: &[&str] = &["guard_current", "pop_tagged"];
+
 fn allows_guarded_retry_attribute(path: &str, tokens: &[Token], start: usize) -> bool {
     if path != "euhedral-data-structures/src/pool/banked_lifo/banks.rs" {
         return false;
@@ -922,12 +924,14 @@ fn allows_guarded_retry_attribute(path: &str, tokens: &[Token], start: usize) ->
         "super",
         ")",
         "fn",
-        "guard_current",
     ];
     tokens
         .get(start..start + declaration.len())
         .is_some_and(|head| {
             head.iter().map(|token| token.text.as_str()).eq(declaration)
+                && tokens
+                    .get(start + declaration.len())
+                    .is_some_and(|method| GUARDED_RETRIES.contains(&method.text.as_str()))
                 && implementation_item(tokens, start, &["impl", "FastHead", "{"])
         })
 }
@@ -954,10 +958,10 @@ fn allows_guarded_loop_invariant(path: &str, tokens: &[Token], start: usize) -> 
     if !head.iter().map(|token| token.text.as_str()).eq(prefix) {
         return false;
     }
-    let Some(body) = method_body(tokens, "guard_current") else {
-        return false;
-    };
-    if !body.iter().any(|token| std::ptr::eq(token, &tokens[start])) {
+    if !GUARDED_RETRIES.iter().any(|method| {
+        method_body(tokens, method)
+            .is_some_and(|body| body.iter().any(|token| std::ptr::eq(token, &tokens[start])))
+    }) {
         return false;
     }
     let spec_end = close_of(tokens, start + prefix.len() - 2);

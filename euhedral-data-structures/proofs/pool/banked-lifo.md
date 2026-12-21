@@ -98,9 +98,12 @@ permanent fallback. The guarded CAS uses that observation and checks
 the identity of the mutation it replaces. The [physical successor links](../../src/pool/banked_lifo/link.rs) keep
 their actual relaxed ordering and record the observed or stored history
 message. Each message holds a valid slot index or the end sentinel. The
-links retain their atomic layout. The full pop still needs to carry its
-head observation across the link load and prove that a successful CAS
-reads the published successor.
+links retain their atomic layout. The tagged pop loop carries its head
+observation across the physical link load into the guarded CAS. Its
+success receipt gives the installed successor and the mutation it
+replaced. The proof still needs to show that this successor came from
+the write made by the matching top slot's publisher, and to carry the
+constructor's link ownership into that proof.
 
 Verus checks the admission loops on return. A failed strong admission
 CAS observes a changed gate word. A frozen or saturated path attempts

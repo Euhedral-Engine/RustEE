@@ -324,6 +324,20 @@ fn only_approved_pool_retry_loops_may_omit_their_decreases_clauses() {
         "guard_current() { #[cfg_attr(verus_keep_ghost, verus_spec(invariant self.wf()))] loop {} }",
     );
     assert!(check_retry(banks_path, &annotated_loop).is_empty());
+    assert!(
+        check_retry(
+            banks_path,
+            &annotated_loop.replace("guard_current", "pop_tagged")
+        )
+        .is_empty()
+    );
+    assert!(names(
+        &check_retry(
+            banks_path,
+            &annotated_loop.replace("guard_current", "push_tagged")
+        ),
+        "build switch"
+    ));
     for wrong in [
         annotated_loop.replace("self.wf()))]", "self.wf()), inline)]"),
         annotated_loop.replace("invariant self", "ensures self"),

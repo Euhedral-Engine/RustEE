@@ -72,6 +72,10 @@ class VirTrust(unittest.TestCase):
             ("result::t%Result", "Ok", '"attempt"',
              '(Typ Datatype (Dt Path euhedral_data_structures::t%pool::t%banked_lifo::t%gate::t%BankReader) () ())',
              "euhedral_data_structures::pool::banked_lifo::banks", "_VERUS_VERIFIED_guard_current"),
+            ("result::t%Result", "Ok", '"current"',
+             '(Typ Datatype (Dt Tuple 2) ((Typ Int (IntRange U 64)) '
+             '(Typ Datatype (Dt Path euhedral_data_structures::t%pool::t%banked_lifo::t%gate::t%BankReader) () ())) ())',
+             "euhedral_data_structures::pool::banked_lifo::banks", "_VERUS_VERIFIED_pop_tagged"),
             ("option::t%Option", "Some", '"item"', '(Typ TypParam "T")',
              "euhedral_data_structures::pool::object", "_VERUS_VERIFIED_get_or_create"),
             ("option::t%Option", "Some", '"tmp"',
@@ -121,7 +125,7 @@ class VirTrust(unittest.TestCase):
             elif variant == "Ok":
                 wrong_err = assumption.replace("(Typ Int (IntRange U 64))", "(Typ Int (IntRange U 32))")
                 self.assertEqual(uses(wrong_err), {"assume": 1})
-                self.assertEqual(uses(assumption.replace('"attempt"', '"other"')), {"assume": 1})
+                self.assertEqual(uses(assumption.replace(local, '"other"')), {"assume": 1})
             else:
                 self.assertEqual(uses(assumption, name="_VERUS_VERIFIED_take_with_reset"), {"assume": 1})
             for forged in (

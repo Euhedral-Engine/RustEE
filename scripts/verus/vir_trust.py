@@ -54,6 +54,7 @@ INFERRED_SPEC_READ = ["UnfinalizedReadKind", ":preliminary_kind", ["ReadKind", "
 POOL_ENUM_MOVES = {
     "euhedral_data_structures::pool::banked_lifo::banks": {
         "_VERUS_VERIFIED_guard_current": ("bank_reader",),
+        "_VERUS_VERIFIED_pop_tagged": ("guarded_head",),
     },
     "euhedral_data_structures::pool::object": {
         "_VERUS_VERIFIED_take": ("option_value",),
@@ -96,8 +97,14 @@ BANK_READER = [
     ["Dt", "Path", "euhedral_data_structures::t%pool::t%banked_lifo::t%gate::t%BankReader"], [], [],
 ]
 U64 = ["Typ", "Int", ["IntRange", "U", "64"]]
+GUARDED_HEAD = ["Typ", "Datatype", ["Dt", "Tuple", "2"], [U64, BANK_READER], []]
+GUARDED_RESULT = {
+    "bank_reader": ('"attempt"', BANK_READER),
+    "guarded_head": ('"current"', GUARDED_HEAD),
+}
 POOL_ENUM_PAYLOAD = {
     "bank_reader": ('"Ok"', BANK_READER),
+    "guarded_head": ('"Ok"', GUARDED_HEAD),
     "option_value": ('"Some"', POOL_PARAM),
     "option_box": ('"Some"', POOL_BOX),
     "option_owner": ('"Some"', [
@@ -198,6 +205,7 @@ def is_resolved_enum_temporary(expr, pool_moves=()):
             pass
         case _:
             return False
+    guarded_result = next((GUARDED_RESULT[move] for move in pool_moves if move in GUARDED_RESULT), None)
     match datatype, variant:
         case ["Dt", "Path", "core::t%option::t%Option"], '"Some"':
             arity = 1
@@ -205,7 +213,7 @@ def is_resolved_enum_temporary(expr, pool_moves=()):
             arity = 2
         case ["Dt", "Path", "core::t%result::t%Result"], '"Err"' if pool_moves:
             arity = 2
-        case ["Dt", "Path", "core::t%result::t%Result"], '"Ok"' if "bank_reader" in pool_moves:
+        case ["Dt", "Path", "core::t%result::t%Result"], '"Ok"' if guarded_result is not None:
             arity = 2
         case _:
             return False
@@ -220,7 +228,7 @@ def is_resolved_enum_temporary(expr, pool_moves=()):
                     temporary = True
                 case ["Place", "Local", ["VarIdent", name, ["VarIdentDisambiguate", "RustcId", number]]] if (
                     pool_moves and (variant, name) in {
-                        ('"Some"', '"item"'), ('"Err"', '"result"'), ('"Ok"', '"attempt"'),
+                        ('"Some"', '"item"'), ('"Err"', '"result"'), ('"Ok"', '"attempt"'), ('"Ok"', '"current"'),
                     }
                 ):
                     temporary = False
@@ -232,7 +240,9 @@ def is_resolved_enum_temporary(expr, pool_moves=()):
                 return False
             if variant == '"Err"' and type_arguments[0] != UNIT:
                 return False
-            if variant == '"Ok"' and (temporary or type_arguments != [BANK_READER, U64]):
+            if variant == '"Ok"' and (
+                temporary or name != guarded_result[0] or type_arguments != [guarded_result[1], U64]
+            ):
                 return False
         case _:
             return False

@@ -397,22 +397,9 @@ impl BankedLifo {
     }
 
     pub(super) fn pop(&self, head: &LifoHead) -> Option<u32> {
-        let tagged = loop {
-            let (expected, reader) = match head.fast.guard_current() {
-                Ok(active) => active,
-                Err(cohort) => break cohort,
-            };
-            let slot = expected as u32;
-            if slot == END {
-                if head.fast.tagged.sample() == expected {
-                    return None;
-                }
-                continue;
-            }
-            let next = self.links[slot as usize].load();
-            if head.fast.replace_guarded(&reader, expected, next) {
-                return Some(slot);
-            }
+        let tagged = match head.fast.pop_tagged(&self.links) {
+            Ok(result) => return result,
+            Err(cohort) => cohort,
         };
         self.prepare_cohort(head, tagged);
         self.pop_cohort(head)

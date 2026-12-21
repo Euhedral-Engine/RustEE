@@ -45,6 +45,7 @@ impl FastHead {
         &&& in_range(word, self.capacity())
         &&& tag(word) & 1 == reader.bank_id()
         &&& reader.identity() == self.banks[reader.bank_id() as int].id()
+        &&& reader.namespace() == self.banks[reader.bank_id() as int].namespace()
         &&& stamp.instance_id() == self.tagged.history_id()
         &&& stamp.element().1.word == word
         &&& stamp.element().1.generation == Some(reader.generation())

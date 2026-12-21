@@ -29,10 +29,11 @@ bodies and partial-correctness contracts. The
 [allocator proof](../../euhedral-data-structures/proofs/pool/size-class-pool.md)
 states the remaining manual progress argument.
 
-The banked stack admits readers with two checked retry loops in
-`FastHead::guard_current` in `pool/banked_lifo/banks.rs`. The source
-check allows the decreases exception on this method and the proof-only
-invariant attribute on its loops. Verus checks the executable bodies
+The banked stack admits readers with checked retry loops in
+`FastHead::guard_current` and retries the tagged removal in
+`FastHead::pop_tagged`, both in `pool/banked_lifo/banks.rs`. The source
+check allows the decreases exception on these methods and the proof-only
+invariant attribute on their loops. Verus checks the executable bodies
 and their partial-correctness contracts. The
 [banked stack proof](../../euhedral-data-structures/proofs/pool/banked-lifo.md)
 records the remaining progress obligations.
@@ -105,7 +106,9 @@ recognizes the pinned verifier's inferred resolution records for enum moves. In 
 named pool methods, these records must test the exact enum variant, resolve its
 matching payload and type, and use the verifier's inferred read kind for both reads.
 In `FastHead::guard_current`, the record must refer to the success payload of
-`attempt: Result<BankReader, u64>`. The proof covers the release build.
+`attempt: Result<BankReader, u64>`. In `FastHead::pop_tagged`, it must
+refer to the success payload of `current: Result<(u64, BankReader), u64>`.
+The proof covers the release build.
 The debug build can add code under `cfg(debug_assertions)`.
 
 `scripts/verus/check_verified.py` checks the output of the verify step itself: it fails unless Verus printed a
