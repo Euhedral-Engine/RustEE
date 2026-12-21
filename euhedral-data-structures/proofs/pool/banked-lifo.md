@@ -139,9 +139,20 @@ borrows the writer through a pin for its current incarnation. Actual
 RMWs extend the corresponding dense history and their receipts
 identify the word used by a successful CAS. A failed CAS may see
 an earlier message from that incarnation. These checks bind the
-field operations and reset to the epoch incarnation. The stack still
-needs to carry the pinned chain, admitted prefix and drain suffix
-through the physical field updates.
+field operations and reset to the epoch incarnation. Counted publication
+creates a fresh admission ledger whose identity and link directory are
+stored with the reset stamps. The first inline epoch has a matching
+ledger. Record publication and both retain paths preserve that exact
+epoch registration.
+
+Once a closed root transfers the chain and admission ledger into the
+cursor, their invariant partitions the pending prefix from the drain
+suffix. A successful cursor CAS consumes one admission and returns the
+owner of the observed first link. The suffix install authenticates its
+walk against the sealed chain. One drain entitlement takes the suffix
+owners. The root still needs to transfer its chain at the physical
+cursor installation and connect each outstanding admission to a live
+epoch reference.
 
 Positive availability rows admit the required prefix of snapshot IDs
 and the permanent transition ID. The zero row also contains the empty

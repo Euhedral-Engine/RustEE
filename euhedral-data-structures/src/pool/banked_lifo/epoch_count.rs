@@ -328,6 +328,7 @@ impl EpochCount {
         ensures
             final(vs)@.contains(old(vs)@), acquired@.0.seen(final(vs)@),
             acquired@.0.identity() == held.publication.value().epoch,
+            acquired@.0.reset() == held.publication.value().epoch_reset,
             acquired@.0.charge() == Some(incoming.element()),
             self.retained_by(acquired@.1@, old(vs)@, final(vs)@),
         opens_invariants [_refs.namespace(), self.namespace()]

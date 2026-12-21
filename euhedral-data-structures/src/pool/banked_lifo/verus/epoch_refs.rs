@@ -123,6 +123,14 @@ impl EpochLifetime {
         }
     }
 
+    pub open spec fn reset(self) -> EpochReset {
+        if self.pin().is_some() {
+            self.pin().unwrap().origin.value().reset
+        } else {
+            self.inline_origin().reset
+        }
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn pending_id(self) -> Option<InstanceId> {
         if self.pin().is_some() {
             self.pin().unwrap().origin.value().reset.pending
@@ -152,6 +160,7 @@ impl EpochLifetime {
             result.identity().key == epoch.key(), result.identity().index() == FIRST_EPOCH,
             result.pending_id() == epoch.access_pending_id(EpochAccess::Permanent),
             result.domain() == epoch.access_domain(EpochAccess::Permanent),
+            result.reset() == epoch.access_reset(EpochAccess::Permanent),
     {
         let publication = epoch.inline_publication(view);
         Self { counted: None, permanent: Some(publication) }
@@ -164,7 +173,7 @@ impl EpochLifetime {
         ensures retained.seen(view), retained.identity().key == key,
             retained.identity().birth == Some(pin.pin.element().1), retained.charge() == Some(pin.pin.element().0),
             retained.pending_id() == pin.origin.value().reset.pending,
-            retained.domain() == pin.origin.value().reset.domain,
+            retained.domain() == pin.origin.value().reset.domain, retained.reset() == pin.origin.value().reset,
     {
         Self { counted: Some(pin), permanent: None }
     }
@@ -172,7 +181,7 @@ impl EpochLifetime {
     pub(in crate::pool::banked_lifo) proof fn clone_inline(tracked &self, view: ThreadView) -> (tracked copied: Self)
         requires self.identity().birth.is_none(), self.seen(view),
         ensures copied.identity() == self.identity(), copied.seen(view), copied.charge().is_none(),
-            copied.pending_id() == self.pending_id(), copied.domain() == self.domain(),
+            copied.reset() == self.reset(),
     {
         Self { counted: None, permanent: self.permanent }
     }
@@ -180,6 +189,7 @@ impl EpochLifetime {
     pub(in crate::pool::banked_lifo) proof fn borrow_pin(tracked &self, view: ThreadView) -> (tracked pin: &EpochLease)
         requires self.identity().birth.is_some(), self.seen(view),
         ensures pin.acquired(self.identity().key, view), pin.pin.element().1 == self.identity().birth.unwrap(),
+            pin.origin.value().reset == self.reset(),
     {
         self.counted.tracked_borrow()
     }
@@ -187,6 +197,7 @@ impl EpochLifetime {
     pub(in crate::pool::banked_lifo) proof fn into_pin(tracked self, view: ThreadView) -> (tracked pin: EpochLease)
         requires self.identity().birth.is_some(), self.seen(view),
         ensures pin.acquired(self.identity().key, view), pin.pin.element().1 == self.identity().birth.unwrap(),
+            pin.origin.value().reset == self.reset(),
             self.charge() == Some(pin.pin.element().0),
     {
         self.counted.tracked_unwrap()

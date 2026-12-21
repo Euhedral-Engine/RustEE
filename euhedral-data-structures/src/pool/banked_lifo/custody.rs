@@ -557,6 +557,7 @@ impl BankedLifo {
             self.epoch_at(id, origin.identity()), self.epoch_charge(id, charge), origin.seen(old(vs)@),
         ensures
             final(vs)@.contains(old(vs)@), retained@.seen(final(vs)@), retained@.identity() == origin.identity(),
+            retained@.reset() == origin.reset(),
             retained@.charge() == if charge.is_some() { Some(charge.unwrap().element()) } else { None },
         no_unwind
     )]
@@ -599,19 +600,22 @@ impl BankedLifo {
             record == FIRST_EPOCH ==> id == FIRST_EPOCH,
             held.is_some() ==> {
                 let units = held.unwrap();
-                let snapshot = &self.records@[record as int];
-                &&& self.record_at(record) && units.acquired(snapshot.ref_count(), old(vs)@, amount)
+                &&& self.record_at(record)
+                &&& units.acquired(self.records@[record as int].ref_count(), old(vs)@, amount)
                 &&& self.epoch_at(id, units.publication.value().epoch)
                 &&& if id == FIRST_EPOCH {
                     units.publication.value().epoch == inline.unwrap().identity()
+                        && units.publication.value().epoch_reset == inline.unwrap().reset()
                 } else {
-                    snapshot.ref_count().namespace() != self.epochs@[id as int].ref_count().namespace()
+                    self.records@[record as int].ref_count().namespace() != self.epochs@[id as int].ref_count().namespace()
                 }
             },
         ensures
             final(vs)@.contains(old(vs)@), retained@.seen(final(vs)@),
-            if held.is_some() { retained@.identity() == held.unwrap().publication.value().epoch }
-            else { retained@.identity() == inline.unwrap().identity() },
+            if held.is_some() {
+                let publication = held.unwrap().publication.value();
+                retained@.identity() == publication.epoch && retained@.reset() == publication.epoch_reset
+            } else { retained@.identity() == inline.unwrap().identity() && retained@.reset() == inline.unwrap().reset() },
             retained@.charge() == if charge.is_some() { Some(charge.unwrap().element()) } else { None },
         no_unwind
     )]
@@ -691,6 +695,7 @@ impl BankedLifo {
             final(vs)@.contains(old(vs)@),
             published@.0.acquired(self.records@[id as int].ref_count(), final(vs)@, (available as nat + 1) as u64),
             published@.0.publication.value().epoch == origin.identity(),
+            published@.0.publication.value().epoch_reset == origin.reset(),
             published@.0.publication.value().fields == published@.1@.1,
             root_publication(published@.2, published@.0),
             published@.1@.0.current(published@.1@.1),

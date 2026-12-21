@@ -23,6 +23,7 @@ use super::IdStart;
 use super::debt_calls::{DebtCheckout, DebtResult, debt_calls};
 use super::epoch_charges::epoch_charges;
 use super::epoch_refs::{EpochIdentity, EpochLifetime};
+use super::epoch_word::EpochReset;
 use super::id_model::IdLease;
 use super::lemma_multiset_empty_len;
 use super::metadata::{MetadataBinding, MetadataKey};
@@ -77,6 +78,7 @@ pub ghost struct RecordPublication {
     pub binding: MetadataBinding,
     pub fields: FieldState,
     pub epoch: EpochIdentity,
+    pub epoch_reset: EpochReset,
     pub view: ThreadView,
 }
 
@@ -157,7 +159,10 @@ impl RecordLease {
     }
 
     pub open spec fn publication(self, view: ThreadView) -> RecordPublication {
-        RecordPublication { binding: self.binding(), fields: self.fields(), epoch: self.epoch_identity(), view }
+        RecordPublication {
+            binding: self.binding(), fields: self.fields(), epoch: self.epoch_identity(),
+            epoch_reset: self.epoch().unwrap().reset(), view,
+        }
     }
 
     pub(in crate::pool::banked_lifo) proof fn forward_epoch(tracked &self, prior: ThreadView, later: ThreadView)
@@ -172,7 +177,7 @@ impl RecordLease {
         tracked &self, view: ThreadView,
     ) -> (tracked lifetime: &EpochLifetime)
         requires self.owns_epoch(view),
-        ensures lifetime.seen(view), lifetime.identity() == self.epoch_identity(),
+        ensures lifetime.seen(view), lifetime == self.epoch().unwrap(), lifetime.identity() == self.epoch_identity(),
     {
         self.epoch.tracked_borrow()
     }

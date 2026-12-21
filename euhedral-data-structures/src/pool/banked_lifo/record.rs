@@ -376,6 +376,7 @@ impl Record {
             published@.0.publication.value().fields == published@.1@.1,
             root_publication(published@.2, published@.0),
             published@.0.publication.value().epoch == lifetime.identity(),
+            published@.0.publication.value().epoch_reset == lifetime.reset(),
             published@.1@.1.seen(final(vs)@),
             published@.1@.0.current(published@.1@.1),
             published@.1@.0.published(self, old(vs)@, published@.0.publication_view, slot, available, epoch, debt),

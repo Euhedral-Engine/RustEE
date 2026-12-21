@@ -71,6 +71,7 @@ pub(super) open spec fn reference_state(key: Key, state: State) -> bool {
         &&& model.value().publication.unwrap().fields.seen(model.value().start_view)
         &&& lease.epoch_identity() == model.value().publication.unwrap().epoch
         &&& lease.owns_epoch(model.value().start_view)
+        &&& lease.epoch().unwrap().reset() == model.value().publication.unwrap().epoch_reset
         &&& debt_covered(lease.fields().debt, model.value().units, point.hist().thread_view(phase.last))
     }
 }
@@ -128,6 +129,7 @@ impl ReferenceCount {
             lease.fields().same_publication(held.publication.value().fields),
             held.publication.value().fields.seen(held.publication.value().view),
             lease.epoch_identity() == held.publication.value().epoch, lease.owns_epoch(view),
+            lease.epoch().unwrap().reset() == held.publication.value().epoch_reset,
             reference.1.value().region.first == held.birth,
             reference.1.value().publication == Some(held.publication.value()),
     {
