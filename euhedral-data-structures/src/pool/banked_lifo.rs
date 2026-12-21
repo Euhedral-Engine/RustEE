@@ -48,16 +48,6 @@ const _: () = assert!(align_of::<Record>() == align_of::<AtomicU64>());
 #[cfg(test)]
 const LAST_STAMP: u32 = (FROZEN - 2) >> 1;
 
-pub(super) fn allocate<T>(
-    length: usize,
-    init: impl FnMut(usize) -> T,
-) -> Result<Vec<T>, StorageError> {
-    let mut values = Vec::new();
-    values.try_reserve_exact(length).map_err(|_| StorageError)?;
-    values.extend((0..length).map(init));
-    Ok(values)
-}
-
 pub(super) struct LifoHead {
     fast: FastHead,
     initial_epoch: Epoch,
