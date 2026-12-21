@@ -80,6 +80,47 @@ fn elements_come_out_in_order_across_many_chunk_rollovers() {
 }
 
 #[test]
+fn stalled_consumers_get_fifo_delivery_and_the_producer_reuses_room_after_entry() {
+    const BURST: u64 = 384;
+    for pool_limit in [0, 1] {
+        let (queue, mut producer, mut consumer) = SpscQueue::with_pool_and_handles(4, pool_limit);
+        for round in 0..3 {
+            let start = round * 2 * BURST;
+            let mut batch: Vec<_> = (start..start + BURST - 1).collect();
+            assert_eq!(producer.fill(&mut batch), BURST as usize - 1);
+            assert!(batch.is_empty());
+            drop(producer);
+            producer = queue.try_producer().expect("producer role released");
+            assert_eq!(producer.offer(start + BURST - 1), Ok(()));
+
+            let mut received = Vec::new();
+            let count = if round == 1 {
+                consumer.drain_all(|item| received.push(item))
+            } else {
+                consumer.drain_to(&mut received, u64::MAX)
+            };
+            let first_mismatch = received
+                .iter()
+                .zip(start..start + BURST)
+                .find(|(actual, expected)| **actual != *expected);
+            assert_eq!(
+                first_mismatch, None,
+                "first out-of-order pair (actual, expected)"
+            );
+            assert_eq!(count, BURST);
+
+            let allocations = queue.chunks_allocated();
+            for item in start + BURST..start + 2 * BURST {
+                assert_eq!(producer.offer(item), Ok(()));
+                assert_eq!(consumer.poll(), Some(item));
+            }
+            assert_eq!(queue.chunks_allocated(), allocations);
+            assert_eq!(consumer.poll(), None);
+        }
+    }
+}
+
+#[test]
 fn order_holds_when_offers_and_polls_interleave() {
     let count = if cfg!(miri) { 40 } else { 500 };
     let (_, queue_producer, queue_consumer) = SpscQueue::new_with_handles(2);

@@ -1,5 +1,5 @@
 // verus: proven
-//! Sizing and indexing helpers shared by the queues (`QueueUtils` upstream).
+//! Queue sizing, indexing, and ticket helpers (`QueueUtils` upstream).
 
 use vstd::prelude::*;
 
@@ -14,6 +14,9 @@ use vstd::bits::lemma_u128_shr_is_div;
 
 #[cfg(verus_keep_ghost)]
 use vstd::arithmetic::power2::pow2;
+
+#[cfg(verus_keep_ghost)]
+use super::verus::sp_credit::credit_epoch;
 
 verus! {
 
@@ -118,6 +121,20 @@ pub fn round_chunk_size(chunk_size: u64) -> (rounded: u64)
         assert(width == 64 - vstd::std_specs::bits::u64_leading_zeros(below));
     }
     rounded
+}
+
+/// Returns an epoch with positive credit from a head sample in the active window.
+#[inline]
+pub(super) fn sp_credit_epoch(head: i64, tail: i64, window: i64) -> (epoch: Option<i64>)
+    ensures epoch == credit_epoch(head, tail, window),
+{
+    let next = head.wrapping_add(window);
+    let room = next.wrapping_sub(tail);
+    if room > 0 && room <= window {
+        Some(next)
+    } else {
+        None
+    }
 }
 
 /// The length used to allocate a ring and the counter mask that indexes it.

@@ -144,6 +144,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-21 | data-structures | `fix` | None | Preserve FIFO across ticket recurrence in single-producer queues | [Details](docs/changelog/2026-12.md#preserve-single-producer-fifo-across-ticket-recurrence-euhedral-data-structures-2026-12-21) |
 | 2026-12-21 | data-structures | `breaking` | Breaking | Single queue roles refuse repeated checkout | [Details](docs/changelog/2026-12.md#refuse-repeated-single-queue-role-checkout-euhedral-data-structures-2026-12-21) |
 | 2026-12-21 | data-structures | `fix` | None | Use signed wrapping tickets in concurrent queues | [Details](docs/changelog/2026-12.md#use-signed-wrapping-tickets-in-concurrent-queues-euhedral-data-structures-2026-12-21) |
 | 2026-12-21 | data-structures | `fix` | None | Preserve bounded single-producer queue capacity across ticket wrap and correct idle chunk estimates | [Details](docs/changelog/2026-12.md#fix-bounded-queue-ticket-wrap-and-idle-chunk-estimates-euhedral-data-structures-2026-12-21) |

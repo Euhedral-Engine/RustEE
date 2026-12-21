@@ -59,6 +59,7 @@ proven = [
     "src/queues/verus/mod.rs",
     "src/queues/verus/ownership.rs",
     "src/queues/verus/queue_utils.rs",
+    "src/queues/verus/sp_credit.rs",
     "src/sync/claim_cell/flag.rs",
     "src/sync/claim_cell/guard.rs",
     "src/sync/claim_cell/verus/ownership.rs",
