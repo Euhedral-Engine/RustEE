@@ -452,6 +452,22 @@ fn only_approved_pool_retry_loops_may_omit_their_decreases_clauses() {
     ] {
         assert!(names(&check_retry(metadata_path, &wrong), "unchecked code"));
     }
+    let pin_path = "euhedral-data-structures/src/pool/banked_lifo/pin.rs";
+    let pin = annotated_loop
+        .replace("FastHead", "BankedLifo")
+        .replace("guard_current", "try_pin_record");
+    assert!(check_retry(pin_path, &pin).is_empty());
+    for wrong in [
+        pin.replace("BankedLifo", "FastHead"),
+        pin.replace("try_pin_record", "pin"),
+        pin.replace("pub(super)", "pub(crate)"),
+    ] {
+        assert!(names(&check_retry(pin_path, &wrong), "unchecked code"));
+    }
+    assert!(names(
+        &check_retry(pin_path, &pin.replace("loop {}", "return")),
+        "build switch"
+    ));
     let bounded_metadata = "impl FreeIds { fn take_below() { #[cfg_attr(verus_keep_ghost, verus_spec(invariant index <= length, decreases length - index))] while index < length {} } }";
     assert!(check_retry(metadata_path, bounded_metadata).is_empty());
     assert!(

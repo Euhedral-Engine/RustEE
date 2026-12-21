@@ -161,7 +161,8 @@ impl PinUpdate {
     }
 }
 
-pub tracked struct RawRecordPin {
+pub tracked struct RawRecordPin<'a> {
+    pub tracked count: &'a ReferenceCount,
     pub ghost key: MetadataKey,
     pub ghost initial: PinLoad,
     pub ghost terminal: PinUpdate,
@@ -169,14 +170,15 @@ pub tracked struct RawRecordPin {
     pub tracked units: Option<ReferenceUnits>,
 }
 
-impl RawRecordPin {
+impl<'a> RawRecordPin<'a> {
     pub(in crate::pool::banked_lifo) open spec fn witnessed(
         self, count: &ReferenceCount, invoked: ThreadView, returned: ThreadView,
     ) -> bool {
         let step = self.terminal;
         let first = self.initial;
         let observed = self.read.count();
-        &&& self.key == count.key() && first.point.loc() == count.loc()
+        &&& count.wf()
+        &&& self.count == count && self.key == count.key() && first.point.loc() == count.loc()
         &&& first.event.order == Ordering::Relaxed
         &&& load_relaxed(first.point, invoked, first.returned, first.count, first.event.timestamp,
             first.event.message_view)
