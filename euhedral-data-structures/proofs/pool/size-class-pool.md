@@ -47,6 +47,30 @@ interference the retry evidence establishes other operations changing the
 count or bitmap. Verus checks the safety contracts and the evidence used by
 this argument. The argument from that evidence to lock-free progress is manual.
 
-The [class stack](banked-lifo.md) still needs a proof that publication takes
-the lease from admission and that pop and drain produce it exactly once.
-That proof must cover indefinitely delayed readers and callback unwinding.
+## Physical values
+
+Every entry has a preallocated Relaxed atomic value word. Construction
+initializes each word to zero, then puts its exclusive permission in the
+allocation bitmap while its bit is free. The bitmap's initial messages
+contain the initialized value views. Allocation still reserves the bitmap
+before reserving the values.
+
+Claiming a bit transfers the permission with the exclusive slot lease.
+The acquire observes the last return's view or, on first use, the
+initialization view. The slot owner writes through the physical word
+permission and records the new value, timestamp, and publishing thread's
+view. Loading through that same permission in a view that covers the
+write returns exactly the recorded value. No other write can intervene
+while that permission is held. Recycling puts the permission back with
+the bit and publishes a view that covers the last write, including when
+draining a detached slot without reading it during unwinding.
+
+The [physical value operations](../../src/pool/size_class_pool/value_slots.rs)
+are shared by push, pop, and drain. The remaining
+[class stack](banked-lifo.md) obligation is to move the exact published
+lease with its index. Push must consume it at insertion. Pop must return
+it once with a view covering the recorded write. Detach must acquire and
+transfer each matching lease into the detached chain exactly once. Each
+lease remains with the drain guard until it is returned, including if the
+callback unwinds. These obligations also apply when the head changes
+representation while an operation is delayed.

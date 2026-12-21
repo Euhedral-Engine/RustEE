@@ -58,3 +58,22 @@ pub(in crate::pool::size_class_pool::available_slots) mod Availability {
     pub type stamps = ();
     pub type publications = ();
 }
+
+#[cfg(verus_keep_ghost)]
+#[path = "../../verus/values.rs"]
+pub(in crate::pool::size_class_pool) mod values;
+#[cfg(verus_keep_ghost)]
+pub(super) use values::{ValueOwner, value_storage as ValueStorage};
+#[cfg(not(verus_keep_ghost))]
+pub(super) type ValueOwner = ();
+#[cfg(not(verus_keep_ghost))]
+pub(super) use erased_value_storage as ValueStorage;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::pool::size_class_pool::available_slots) mod erased_value_storage {
+    pub type Instance = ();
+    #[allow(
+        non_camel_case_types,
+        reason = "matches the name of the erased state machine token"
+    )]
+    pub type ready = ();
+}

@@ -9,15 +9,22 @@ use std::array;
 use std::error::Error;
 use std::fmt;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+
+use euhedral_weak_memory::atomic_weak::PAtomicWeakU64;
 
 use crate::atomics::CachePadded;
 
 use super::EMPTY_INDEX;
-use super::banked_lifo::{BankedLifo, LifoHead, StorageError, allocate};
+use super::banked_lifo::{BankedLifo, LifoHead, StorageError};
 use available_slots::AvailableSlots;
+use value_slots::ValueSlots;
 
 mod available_slots;
+mod value_slots;
+
+const _: () = assert!(size_of::<PAtomicWeakU64>() == size_of::<AtomicU64>());
+const _: () = assert!(align_of::<PAtomicWeakU64>() == align_of::<AtomicU64>());
 
 const fn max_supported_entries() -> usize {
     // Preserve the public limit based on two words of per-entry storage.
@@ -76,8 +83,7 @@ impl Error for SizeClassPoolCapacityError {}
 pub struct SizeClassPool<const CLASSES: usize> {
     heads: [CachePadded<LifoHead>; CLASSES],
     lifo: BankedLifo,
-    available: AvailableSlots,
-    values: Vec<AtomicU64>,
+    slots: ValueSlots,
 }
 
 impl<const CLASSES: usize> SizeClassPool<CLASSES> {
@@ -118,14 +124,8 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         AvailableSlots::check_layout(max_entries as u32)?;
         let lifo = BankedLifo::new(max_entries as u32, false)?;
         let heads = array::from_fn(|_| CachePadded::new(lifo.head(false)));
-        let available = AvailableSlots::try_new(max_entries as u32)?;
-        let values = allocate(max_entries, |_| AtomicU64::new(0))?;
-        Ok(Self {
-            heads,
-            lifo,
-            available,
-            values,
-        })
+        let slots = ValueSlots::allocate(max_entries as u32)?;
+        Ok(Self { heads, lifo, slots })
     }
 
     /// Pushes `value` onto `class` in LIFO order.
@@ -134,14 +134,14 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
     /// [`max_entries`](Self::max_entries). Capacity includes slots reserved by in-flight pushes.
     #[inline]
     pub fn push(&self, class: usize, value: u64) -> Result<(), u64> {
-        let idx = self.available.acquire_for_class::<CLASSES>(class, value)?;
+        let idx = self.slots.acquire::<CLASSES>(class, value)?;
         self.publish(class, idx, value);
         Ok(())
     }
 
     #[inline]
     fn publish(&self, class: usize, idx: u32, value: u64) {
-        self.values[idx as usize].store(value, Ordering::Relaxed);
+        self.slots.write(idx, value);
         self.lifo.push(&self.heads[class], idx);
     }
 
@@ -151,8 +151,8 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
     pub fn pop(&self, class: usize) -> Option<u64> {
         let head = self.heads.get(class)?;
         let idx = self.lifo.pop(head)?;
-        let value = self.values[idx as usize].load(Ordering::Relaxed);
-        self.available.release(idx);
+        let value = self.slots.read(idx);
+        self.slots.release(idx);
         Some(value)
     }
 
@@ -170,9 +170,9 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         };
         while guard.next != EMPTY_INDEX {
             let idx = guard.next;
-            let value = self.values[idx as usize].load(Ordering::Relaxed);
+            let value = self.slots.read(idx);
             guard.next = self.lifo.successor(idx);
-            self.available.release(idx);
+            self.slots.release(idx);
             f(value);
         }
     }
@@ -186,7 +186,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
     /// Returns the maximum total number of stored entries across all classes.
     #[inline]
     pub fn max_entries(&self) -> usize {
-        self.values.len()
+        self.slots.len()
     }
 }
 
@@ -200,7 +200,7 @@ impl<const CLASSES: usize> Drop for DrainGuard<'_, CLASSES> {
         let mut idx = self.next;
         while idx != EMPTY_INDEX {
             let next = self.pool.lifo.successor(idx);
-            self.pool.available.release(idx);
+            self.pool.slots.release(idx);
             idx = next;
         }
     }
