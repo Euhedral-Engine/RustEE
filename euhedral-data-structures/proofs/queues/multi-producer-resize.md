@@ -8,7 +8,8 @@ sampled epoch is exhausted and the head has freed room, the producer can
 acquire the head and advance the epoch with a strong AcqRel CAS. Its
 successful update carries that head sample and records the new limit.
 Both the sampled epoch and a successful renewal provide evidence tied
-to the physical queue words assigned at initialization.
+to the physical queue words assigned at initialization. Reservation
+and freeze borrow the epoch authority from that same pair.
 
 The strong AcqRel tail CAS claims the smaller of the requested count
 and the available room for a current same-generation sample. Tail

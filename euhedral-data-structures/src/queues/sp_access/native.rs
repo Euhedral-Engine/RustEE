@@ -646,6 +646,7 @@ impl QueueWord {
         ensures
             exchange@.success_order == Ordering::Release,
             exchange@.failure_order.is_none(),
+            exchange@.weak.is_none(),
             update_success(*old(point), *final(point), old(view)@, final(view)@,
                 previous, wrapping_add(previous, delta), Ordering::Release, exchange@),
         opens_invariants none
@@ -804,15 +805,16 @@ impl QueueWord {
 
     #[inline(always)]
     #[verus_spec(result =>
-        with Tracked(tail): Tracked<&mut AtomicPointsTo<i64>>, Tracked(view): Tracked<&mut ViewSeen>,
+        with Tracked(tail): Tracked<&mut AtomicPointsTo<i64>>, Tracked(epoch): Tracked<&AtomicPointsTo<i64>>,
+            Tracked(view): Tracked<&mut ViewSeen>,
             Ghost(tail_read): Ghost<TicketEvidence>, Ghost(epoch_credit): Ghost<TicketEvidence>,
-            Ghost(epoch): Ghost<AtomicPointsTo<i64>>, Ghost(words): Ghost<MpQueueWords>,
+            Ghost(words): Ghost<MpQueueWords>,
             Ghost(positions): Ghost<(int, int)>, Ghost(wanted): Ghost<i64>
             -> observed: (Tracked<Option<TailReservation>>, Ghost<UpdateData>)
         requires
             self.loc() == old(tail).loc(), self.loc() == words.tail(), no_ticket_gaps(*old(tail)),
-            tail_read.recorded(*old(tail), old(view)@), epoch_credit.recorded(epoch, old(view)@),
-            epoch.loc() == words.epoch(), epoch.loc() != self.loc(),
+            tail_read.recorded(*old(tail), old(view)@), epoch_credit.recorded(*epoch, old(view)@),
+            epoch.loc() == words.epoch(),
             current == tail_read.observation().ticket, current & RESIZING == 0,
             same_ticket(*old(tail), tail_read.observation().stamp, current),
             0 < words.window(),
@@ -898,15 +900,17 @@ impl QueueWord {
     #[inline(always)]
     #[verus_spec(result =>
         with Tracked(tail): Tracked<&mut AtomicPointsTo<i64>>, Tracked(epoch): Tracked<&AtomicPointsTo<i64>>,
-            Tracked(view): Tracked<&mut ViewSeen>, Ghost(sample): Ghost<ResizeSample>, Ghost(config): Ghost<Config>
+            Tracked(view): Tracked<&mut ViewSeen>, Ghost(sample): Ghost<ResizeSample>,
+            Ghost(config): Ghost<Config>, Ghost(words): Ghost<MpQueueWords>
             -> freeze: (Tracked<Option<ResizeClaim>>, Ghost<UpdateData>)
         requires
-            self.loc() == old(tail).loc(), self.loc() == sample.tail,
-            epoch.loc() == sample.epoch, sample.epoch != sample.tail,
+            self.loc() == old(tail).loc(), self.loc() == sample.tail, self.loc() == words.tail(),
+            epoch.loc() == sample.epoch, epoch.loc() == words.epoch(),
             sample.ticket == current,
             current & RESIZING == 0,
             represents(current, sample.logical_tail),
             config.valid_credit_window(), !config.bounded_mode(), sample.window == config.credit_window(),
+            sample.window == words.window(),
             old(tail).hist().get_value(sample.tail_stamp) == Some(current),
             epoch.hist().get_value(sample.epoch_stamp) == Some(current),
             old(tail).get_timestamp(old(view)@) matches Some(seen) && sample.tail_stamp <= seen,
@@ -1034,6 +1038,7 @@ impl QueueWord {
         ensures
             exchange@.success_order == Ordering::Release,
             exchange@.failure_order.is_none(),
+            exchange@.weak.is_none(),
             exchange@.load_timestamp == claim.freeze().load_timestamp + 1,
             previous == claim.sample().ticket | RESIZING,
             wrapping_add(previous, RESIZING) == wrapping_add(claim.sample().ticket, INCREMENT),
