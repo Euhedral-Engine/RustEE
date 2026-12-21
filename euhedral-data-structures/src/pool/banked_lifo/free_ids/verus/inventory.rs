@@ -333,23 +333,30 @@ impl WordObservation {
     }
 }
 
-pub ghost enum SweepResult {
-    Occupied(Revision),
-    Progress(Revision, Revision),
+pub ghost struct SweepResult {
+    pub first: Revision,
+    pub later: Option<Revision>,
 }
 
 impl SweepResult {
+    pub open spec fn occupied(first: Revision) -> Self {
+        Self { first, later: None }
+    }
+
+    pub open spec fn progress(first: Revision, later: Revision) -> Self {
+        Self { first, later: Some(later) }
+    }
+
     pub open spec fn witnessed(self, inventory: InstanceId, bound: nat) -> bool {
-        match self {
-            Self::Occupied(state) => {
-                &&& state.inventory == inventory && state.snapshot.valid()
-                &&& forall|id: nat| id < bound ==> #[trigger] state.snapshot.occupied.contains(id)
+        &&& self.first.inventory == inventory && self.first.snapshot.valid()
+        &&& match self.later {
+            None => {
+                forall|id: nat| id < bound ==> #[trigger] self.first.snapshot.occupied.contains(id)
             },
-            Self::Progress(first, last) => {
-                &&& first.inventory == inventory && last.inventory == inventory
-                &&& first.snapshot.valid() && last.snapshot.valid()
-                &&& first.snapshot.revision < last.snapshot.revision
-                &&& last.snapshot.change.is_some() && last.snapshot.change.unwrap().valid()
+            Some(later) => {
+                &&& later.inventory == inventory && later.snapshot.valid()
+                &&& self.first.snapshot.revision < later.snapshot.revision
+                &&& later.snapshot.change.is_some() && later.snapshot.change.unwrap().valid()
             },
         }
     }

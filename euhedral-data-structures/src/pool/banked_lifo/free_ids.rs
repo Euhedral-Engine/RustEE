@@ -206,14 +206,14 @@ impl FreeIds {
     ) -> bool {
         let length = ceil_words(bound as nat);
         if length == 0 {
-            outcome == SweepResult::Occupied(self.initial_revision())
+            outcome == SweepResult::occupied(self.initial_revision())
         } else {
             let first = checks[0].observed();
             let last = checks[(length - 1) as nat].observed();
             if first.snapshot.revision == last.snapshot.revision {
-                outcome == SweepResult::Occupied(first)
+                outcome == SweepResult::occupied(first)
             } else {
-                outcome == SweepResult::Progress(first, last)
+                outcome == SweepResult::progress(first, last)
             }
         }
     }
@@ -228,14 +228,14 @@ impl FreeIds {
                 requires length == 0, length == ceil_words(bound as nat),
                     bound == 64 * (bound as nat / 64) + bound as nat % 64;
             self.inventory@.initial_witness();
-            return SweepResult::Occupied(Revision::of(self.inventory@.initial()));
+            return SweepResult::occupied(Revision::of(self.inventory@.initial()));
         }
         assert(checks.dom().contains(0));
         assert(checks.dom().contains((length - 1) as nat));
         let first = checks[0].observed();
         let last = checks[(length - 1) as nat].observed();
         if first.snapshot.revision != last.snapshot.revision {
-            return SweepResult::Progress(first, last);
+            return SweepResult::progress(first, last);
         }
         assert forall|id: nat| id < bound implies #[trigger] first.snapshot.occupied.contains(id) by {
             let word = id / 64;
@@ -257,7 +257,7 @@ impl FreeIds {
             assert(sample.observed().snapshot.occupied.contains((64 * word + bit) as nat) == !has_bit(bits, bit));
             assert(sample.observed().snapshot.occupied.contains(id));
         }
-        SweepResult::Occupied(first)
+        SweepResult::occupied(first)
     }
 
 }
