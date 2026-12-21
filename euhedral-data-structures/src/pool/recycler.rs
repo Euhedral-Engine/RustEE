@@ -49,8 +49,8 @@ pub struct PoolRecycler<T> {
 #[verifier::reject_recursive_types(T)]
 pub ghost enum RecycleAttempt<T> {
     NoProducer,
-    OwnerClosed(CellId),
-    Offered(CellId, OfferObservation<T>),
+    OwnerClosed { closed_gate: CellId },
+    Offered { open_gate: CellId, observed: OfferObservation<T> },
 }
 
 impl<T> ReturnOwner<T> {
@@ -165,9 +165,9 @@ impl<T> PoolRecycler<T> {
             closed is Some ==> result == Err(item),
             match receipt@ {
                 RecycleAttempt::NoProducer => result == Err(item) && final(view)@ == old(view)@,
-                RecycleAttempt::OwnerClosed(location) => location == self.gate_location() && result == Err(item),
-                RecycleAttempt::Offered(location, offered) => location == self.gate_location()
-                    && offered == (self.return_producer(), item, result) && closed is None,
+                RecycleAttempt::OwnerClosed { closed_gate } => closed_gate == self.gate_location() && result == Err(item),
+                RecycleAttempt::Offered { open_gate, observed } => open_gate == self.gate_location()
+                    && observed == (self.return_producer(), item, result) && closed is None,
             },
     )]
     #[inline]
@@ -181,11 +181,11 @@ impl<T> PoolRecycler<T> {
                 };
                 if accepted {
                     let (result, _offered) = offer(&producer.producer, item);
-                    proof_decl! { let ghost receipt = RecycleAttempt::Offered(admission.1, _offered@); }
+                    proof_decl! { let ghost receipt = RecycleAttempt::Offered { open_gate: admission.1, observed: _offered@ }; }
                     proof_with! { |= Ghost(receipt) }
                     result
                 } else {
-                    proof_decl! { let ghost receipt = RecycleAttempt::OwnerClosed(admission.1); }
+                    proof_decl! { let ghost receipt = RecycleAttempt::OwnerClosed { closed_gate: admission.1 }; }
                     proof_with! { |= Ghost(receipt) }
                     Err(item)
                 }

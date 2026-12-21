@@ -162,10 +162,9 @@ impl<T> Pooled<T> {
             final(self).return_namespace() == old(self).return_namespace(),
     )]
     fn take_box(&mut self) -> Box<T> {
-        match self.value.take() {
-            Some(value) => value,
-            None => panic!("Pooled holds a value until consumed or dropped"),
-        }
+        self.value
+            .take()
+            .expect("Pooled holds a value until consumed or dropped")
     }
 
     #[verus_spec(value =>
@@ -187,14 +186,11 @@ impl<T> Pooled<T> {
         ensures final(self).boxed() is Some,
             *value == *old(self).boxed().unwrap(),
             *final(value) == *final(self).boxed().unwrap(),
-        opens_invariants none
-        no_unwind
     )]
     #[inline]
     pub(super) fn value_mut(&mut self) -> &mut T {
-        match &mut self.value {
-            Some(value) => value,
-            None => panic!("Pooled holds a value until consumed or dropped"),
-        }
+        self.value
+            .as_mut()
+            .expect("Pooled holds a value until consumed or dropped")
     }
 }
