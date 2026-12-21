@@ -521,12 +521,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// not be used after the next `sc_*` call.
     #[inline]
     pub(crate) unsafe fn sc_poll(&self) -> Option<T> {
-        let head = self.consumer.head.load(Ordering::Relaxed);
+        let head = self.consumer.head.sc_load_head();
         let slot = unsafe { self.sc_slot(head) }?;
         let item = unsafe { slot.take() };
         self.consumer
             .head
-            .publish_head(head.wrapping_add(INCREMENT));
+            .sc_publish_head(QueueWord::sc_advance::<false>(head));
         Some(item)
     }
 
@@ -537,7 +537,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// As for [`sc_poll`](Self::sc_poll).
     #[inline]
     pub(crate) unsafe fn sc_peek(&self) -> Option<&T> {
-        let head = self.consumer.head.load(Ordering::Relaxed);
+        let head = self.consumer.head.sc_load_head();
         let slot = unsafe { self.sc_slot(head) }?;
         Some(unsafe { slot.peek() })
     }
@@ -559,10 +559,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     ) -> u64 {
         let mut commit = HeadCommit {
             cell: &self.consumer.head,
-            head: self.consumer.head.load(Ordering::Relaxed),
+            head: self.consumer.head.sc_load_head(),
         };
         let mut total = 0;
-        while total < limit {
+        while QueueWord::sc_continue(total, limit) {
             let Some(slot) = (unsafe { self.sc_slot(commit.head) }) else {
                 break;
             };
@@ -570,8 +570,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 break;
             }
             let item = unsafe { slot.take() };
-            commit.head = commit.head.wrapping_add(INCREMENT);
-            total += 1;
+            commit.head = QueueWord::sc_advance::<true>(commit.head);
+            total = QueueWord::sc_accept(total);
             consume(item);
         }
         total
@@ -591,23 +591,23 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     ) -> u64 {
         let mut commit = HeadCommit {
             cell: &self.consumer.head,
-            head: self.consumer.head.load(Ordering::Relaxed),
+            head: self.consumer.head.sc_load_head(),
         };
         let mut total = 0;
-        while total < limit {
+        while QueueWord::sc_continue(total, limit) {
             let Some(slot) = (unsafe { self.sc_slot(commit.head) }) else {
                 break;
             };
             inspect(unsafe { slot.peek() });
             let item = unsafe { slot.take() };
             // Advance before pushing, so a sink that panics has consumed the element and nothing else.
-            commit.head = commit.head.wrapping_add(INCREMENT);
+            commit.head = QueueWord::sc_advance::<true>(commit.head);
             match sink.push(item) {
-                Ok(()) => total += 1,
+                Ok(()) => total = QueueWord::sc_accept(total),
                 Err(item) => {
                     // Nothing else touches this slot while the head stays put: return the element to it.
                     unsafe { slot.publish(item) };
-                    commit.head = commit.head.wrapping_sub(INCREMENT);
+                    commit.head = QueueWord::sc_restore(commit.head);
                     break;
                 }
             }
@@ -764,7 +764,7 @@ struct HeadCommit<'a> {
 impl Drop for HeadCommit<'_> {
     #[inline]
     fn drop(&mut self) {
-        self.cell.publish_head(self.head);
+        self.cell.sc_publish_head(self.head);
     }
 }
 

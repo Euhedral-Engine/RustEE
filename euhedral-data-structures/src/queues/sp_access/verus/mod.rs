@@ -45,6 +45,53 @@ impl HeadRight {
     }
 }
 
+/// Logical progress between the consumer's initial load and its last Release.
+pub(in crate::queues) ghost struct ConsumerPosition {
+    pub word: CellId,
+    pub first: int,
+    pub published_stamp: nat,
+    pub limit: u64,
+    pub completed: u64,
+    pub pending: bool,
+}
+
+impl ConsumerPosition {
+    pub(in crate::queues) open spec fn logical(self) -> int {
+        self.first + 2 * (self.completed as int + if self.pending { 1int } else { 0int })
+    }
+}
+
+/// Private cursor state. A pending transfer must be accepted or restored before
+/// normal publication.
+pub(in crate::queues) tracked struct HeadCursor {
+    pub(super) ghost position: ConsumerPosition,
+}
+
+impl HeadCursor {
+    pub(in crate::queues) closed spec fn position(self) -> ConsumerPosition {
+        self.position
+    }
+
+    pub(in crate::queues) open spec fn valid(self) -> bool {
+        let pos = self.position();
+        &&& pos.first % 2 == 0
+        &&& pos.completed <= pos.limit
+        &&& pos.pending ==> pos.completed < pos.limit
+    }
+
+    pub(in crate::queues) open spec fn at(self, ticket: i64) -> bool {
+        self.valid() && represents(ticket, self.position().logical())
+    }
+
+    pub(in crate::queues) open spec fn current_for(self, right: HeadRight) -> bool {
+        let pos = self.position();
+        &&& right.valid()
+        &&& pos.word == right.word().loc()
+        &&& pos.published_stamp == right.tip()
+        &&& right.positions()[right.tip()] <= pos.logical()
+    }
+}
+
 /// The producer's current logical credit and its physical write stamps.
 pub(in crate::queues) ghost struct ProducerPositions {
     pub head: CellId,
@@ -376,8 +423,14 @@ pub(super) broadcast proof fn ticket_fields(value: ProducerTickets)
 {
 }
 
+pub(super) broadcast proof fn consumer_fields(cursor: HeadCursor)
+    ensures #[trigger] cursor.position() == cursor.position,
+{
+}
+
 pub(super) broadcast group group_access_fields {
     head_fields,
+    consumer_fields,
     ticket_fields,
     marker_fields,
     cache_fields,

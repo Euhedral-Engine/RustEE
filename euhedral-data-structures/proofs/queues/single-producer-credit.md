@@ -6,7 +6,7 @@ seen the consumer enter the chunk.
 
 ## Verified guarantees
 
-- The [native marker accesses](../../src/queues/sp_access.rs) bind the
+- The [native marker accesses](../../src/queues/sp_access/native.rs) bind the
   initial marker to the queue's head. Fresh and reused successors
   register one pending activation at the exhausted tail. The link
   grant makes that activation current, and the producer's cache can
@@ -54,8 +54,9 @@ delivers the successor's initialization or reset to the consumer
 through link publication. Reset requires a retired marker of this
 queue that differs from the current producer marker. The producer must hold the
 view from its reset or previous renewal, including across producer
-handoffs. The consumer publishes a nondecreasing logical head, including
-across consumer handoffs.
+handoffs. The [consumer's checked head steps](concurrent-consumers.md#single-consumer-head)
+preserve a nondecreasing logical head when the consumer supplies the
+head right and the view of its latest write.
 
 At renewal, the caller establishes that the latest logical head is
 at or below the producer's exhausted tail. That bound applies at
