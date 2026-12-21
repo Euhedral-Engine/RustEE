@@ -7,6 +7,8 @@ use euhedral_weak_memory::atomic_weak::*;
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use vstd::invariant::InvariantPredicate;
 use vstd::open_atomic_invariant;
+#[cfg(verus_keep_ghost)]
+use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::resource::Loc;
@@ -29,8 +31,8 @@ use super::trusted::backings::{
 use super::trusted::epoch_charges::epoch_charges;
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_refs::{
-    EpochIdentity, EpochLease, EpochLifetime, EpochZero, RetainEvent, RetainedEpoch, room,
-    valid_charges,
+    EpochIdentity, EpochLease, EpochLifetime, EpochZero, RetainEvent, RetainOrigin, RetainedEpoch,
+    room, valid_charges,
 };
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_word::{EpochReset, EpochWriter};
@@ -43,7 +45,9 @@ use super::trusted::refs_history::{apply_ref_update, initial_ref_region, publish
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_model::ReferenceUnits;
 #[cfg(verus_keep_ghost)]
-use super::trusted::{UniqueElementToken, wrapping_add, wrapping_sub};
+use super::trusted::{
+    UniqueElementToken, create_open_invariant_credit, wrapping_add, wrapping_sub,
+};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
 
@@ -201,6 +205,7 @@ impl EpochCount {
             result.1.0.idle(), result.1.0.backing == self.key().3,
             result.1.0.acquired(self.key().0, current),
             result.1.0.pin.element() == (incoming.element(), held.pin.element().1),
+            result.1.0.pin.element().0 != held.pin.element().0,
             result.1.0.written() == held.written(), result.1.0.origin == held.origin,
             result.1.0.registry == held.registry,
             self.retained_by(result.1.1@, caller, current),
@@ -365,19 +370,42 @@ impl EpochCount {
 
     #[inline]
     #[verus_spec(
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<&EpochLease>,
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(origin): Tracked<&RetainOrigin>,
             Tracked(incoming): Tracked<epoch_charges::slots>, Tracked(backing): Tracked<&BackingInvariant> -> acquired: Tracked<RetainedEpoch>
-        requires self.wf(), held.acquired(self.key().0, old(vs)@), self.accepts(incoming), self.owns_backing(*backing),
+        requires
+            self.wf(), self.accepts(incoming), self.owns_backing(*backing),
+            origin.seen(backing.constant().1, old(vs)@),
+            origin.identity().key == self.key().0, origin.identity().birth.is_some(),
+            origin.record_namespace().is_some() ==> {
+                &&& origin.record_namespace().unwrap() != self.namespace()
+                &&& origin.record_namespace().unwrap() != backing.namespace()
+            },
         ensures
             final(vs)@.contains(old(vs)@),
             acquired@.0.acquired(self.key().0, final(vs)@),
-            acquired@.0.pin.element() == (incoming.element(), held.pin.element().1),
+            acquired@.0.pin.element() == (incoming.element(), origin.identity().birth.unwrap()),
             acquired@.0.idle(), acquired@.0.backing == self.key().3,
-            acquired@.0.written() == held.written(), acquired@.0.origin == held.origin,
-            acquired@.0.registry == held.registry,
+            acquired@.0.origin.value().reset == origin.reset(),
+            origin.seen(backing.constant().1, final(vs)@),
+            match *origin {
+                RetainOrigin::Lifetime(epoch) => {
+                    let held = epoch.pin().unwrap();
+                    &&& acquired@.0.written() == held.written()
+                    &&& acquired@.0.origin == held.origin
+                    &&& acquired@.0.registry == held.registry
+                    &&& acquired@.0.pin.element().0 != held.pin.element().0
+                },
+                RetainOrigin::Record(record, support, _) => {
+                    let registered = support.snapshot().unwrap().epoch_directory.unwrap();
+                    &&& acquired@.0.registry.instance_id() == registered.instance_id()
+                    &&& acquired@.0.registry.value() == registered.value()
+                    &&& acquired@.0.pin.element().0 != record.key().index
+                },
+            },
             acquired@.0.point == acquired@.1@.2,
             self.retained_by(acquired@.1@, old(vs)@, final(vs)@),
-        opens_invariants [self.namespace(), backing.namespace()]
+        opens_invariants [self.namespace(), backing.namespace(),
+            if origin.record_namespace().is_some() { origin.record_namespace().unwrap() } else { self.namespace() }]
         no_unwind
     )]
     #[allow(
@@ -387,6 +415,7 @@ impl EpochCount {
     pub(super) fn retain(&self) {
         proof_decl! { let tracked acquired; }
         verus_exec_expr! {{
+            let tracked record_credit = create_open_invariant_credit();
             open_atomic_invariant!(backing.inner() => registered => {
                 open_atomic_invariant!(self.state.borrow().inner() => state => {
                     let tracked (mut point, ledger) = state;
@@ -394,8 +423,32 @@ impl EpochCount {
                     let ghost caller = vs@;
                     let (_word, Ghost(update)) = self.atomic.fetch_add_wrapping(1, Ordering::AcqRel, Tracked(vs), Tracked(&mut point));
                     proof {
-                        let tracked (advanced, retained) =
-                            self.finish_retain((point, ledger), before, &mut registered, held, incoming, _word, caller, vs@, update);
+                        let tracked result;
+                        match origin {
+                            RetainOrigin::Lifetime(epoch) => {
+                                let tracked pin = epoch.borrow_pin(caller);
+                                result = self.finish_retain(
+                                    (point, ledger), before, &mut registered, pin, incoming, _word, caller, vs@, update,
+                                );
+                            },
+                            RetainOrigin::Record(record, support, amount) => {
+                                let tracked invariant = record.proof_invariant();
+                                open_atomic_invariant_in_proof!(record_credit => invariant.inner() => reference => {
+                                    BackingPred::opened(backing.constant(), &registered);
+                                    let tracked units = support.borrow_record(&registered);
+                                    let tracked live = record.live_record(&reference, units, caller, *amount);
+                                    let tracked epoch = live.borrow_epoch(caller);
+                                    let tracked pin = epoch.borrow_pin(caller);
+                                    let tracked registry = pin.registration();
+                                    registry.agree(units.epoch_directory.tracked_borrow());
+                                    result = self.finish_retain(
+                                        (point, ledger), before, &mut registered, pin, incoming, _word, caller, vs@, update,
+                                    );
+                                });
+                            },
+                        }
+                        origin.forward(backing.constant().1, caller, vs@);
+                        let tracked (advanced, retained) = result;
                         state = advanced;
                         acquired = retained;
                     }

@@ -45,6 +45,7 @@ euhedral-data-structures/src/pool/banked_lifo/verus/backings.rs RootKey objectiv
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochIdentity objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochLease objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochLifetime objective
+euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs RetainOrigin objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochPhase objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochPublication objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochZero objective

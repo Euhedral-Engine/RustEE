@@ -71,7 +71,7 @@ use super::trusted::IdStart;
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_charges::epoch_charges;
 #[cfg(verus_keep_ghost)]
-use super::trusted::epoch_refs::{EpochIdentity, EpochLifetime};
+use super::trusted::epoch_refs::{EpochIdentity, EpochLifetime, RetainOrigin};
 #[cfg(verus_keep_ghost)]
 use super::trusted::id_model::{IdLease, IdRelease};
 #[cfg(verus_keep_ghost)]
@@ -1033,13 +1033,18 @@ impl BankedLifo {
 
     #[inline]
     #[verus_spec(
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(origin): Tracked<&EpochLifetime>,
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(origin): Tracked<&RetainOrigin>,
             Tracked(charge): Tracked<Option<epoch_charges::slots>> -> retained: Tracked<EpochLifetime>
         requires
-            self.epoch_at(id, origin.identity()), self.epoch_charge(id, charge), origin.seen(old(vs)@),
+            self.epoch_at(id, origin.identity()), self.epoch_charge(id, charge), origin.seen(self.backing_id(), old(vs)@),
+            origin.record_namespace().is_some() ==> {
+                &&& id != FIRST_EPOCH
+                &&& origin.record_namespace().unwrap() != self.backing_namespace()
+                &&& origin.record_namespace().unwrap() != self.epochs@[id as int].ref_count().namespace()
+            },
         ensures
             final(vs)@.contains(old(vs)@), retained@.seen(final(vs)@), retained@.identity() == origin.identity(),
-            retained@.reset() == origin.reset(), retained@.idle(),
+            retained@.reset() == origin.reset(), retained@.idle(), origin.seen(self.backing_id(), final(vs)@),
             retained@.backing() == if id == FIRST_EPOCH { None } else { Some(self.backing_id()) },
             retained@.charge() == if charge.is_some() { Some(charge.unwrap().element()) } else { None },
         no_unwind
@@ -1053,11 +1058,10 @@ impl BankedLifo {
         if id != FIRST_EPOCH {
             let epoch = &self.epochs[id];
             proof_decl! {
-                let tracked current = origin.borrow_pin(vs@);
                 let tracked incoming = charge.tracked_unwrap();
                 let tracked incremented;
             }
-            proof_with! { Tracked(vs), Tracked(current), Tracked(incoming), Tracked(self.backing.borrow()) => Tracked(incremented) }
+            proof_with! { Tracked(vs), Tracked(origin), Tracked(incoming), Tracked(self.backing.borrow()) => Tracked(incremented) }
             epoch.count().retain();
             proof! { retained = EpochLifetime::counted(incremented.0, epoch.key(), vs@); }
             return {
@@ -1065,7 +1069,7 @@ impl BankedLifo {
                 ()
             };
         }
-        proof! { retained = origin.clone_inline(vs@); }
+        proof! { retained = origin.clone_inline(self.backing_id(), vs@); }
         proof_with! { |= Tracked(retained) }
         ()
     }
@@ -1187,15 +1191,20 @@ impl BankedLifo {
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(vacant): Tracked<VacantRecord>,
             Tracked(ready): Tracked<&IdStart::ready>, Tracked(bit): Tracked<IdLease>,
-            Tracked(origin): Tracked<&EpochLifetime>
+            Tracked(origin): Tracked<&RetainOrigin>
             -> published: Tracked<(RootBudget, Ghost<(FieldWrites, FieldState)>, RootPublication, DebtDraft)>
         requires
             self.record_at(id), available <= self.capacity(), vacant.ready_at(self.records@[id as int].key(), old(vs)@),
             self.free_records.started(*ready), self.free_records.owns(id, bit),
-            self.epoch_at(epoch, origin.identity()), origin.seen(old(vs)@),
+            self.epoch_at(epoch, origin.identity()), origin.seen(self.backing_id(), old(vs)@),
+            origin.record_namespace().is_some() ==> {
+                &&& epoch != FIRST_EPOCH
+                &&& origin.record_namespace().unwrap() != self.backing_namespace()
+                &&& origin.record_namespace().unwrap() != self.epochs@[epoch as int].ref_count().namespace()
+            },
             epoch != FIRST_EPOCH ==> origin.identity().key.budget == self.records@[id as int].key().budget,
         ensures
-            final(vs)@.contains(old(vs)@),
+            final(vs)@.contains(old(vs)@), origin.seen(self.backing_id(), final(vs)@),
             published@.2.instance_id() == self.records@[id as int].ref_count().id(),
             published@.2.value().binding.key == self.records@[id as int].key(),
             published@.2.value().binding.matches(&self.free_records, id),
@@ -1246,6 +1255,7 @@ impl BankedLifo {
         Tracked(lifetime), Tracked(inline_charge), Tracked(self.backing.borrow()) => Tracked(published) }
         record.write(slot, epoch, available, debt);
         proof! {
+            origin.forward(self.backing_id(), retained, vs@);
             let writes = published.1@.0;
             writes.slot.0.get_timestamp_monotonic(retained, entered);
             writes.birth.0.get_timestamp_monotonic(retained, entered);
