@@ -31,10 +31,12 @@ its fence cannot read any earlier claim. A successful retry instead adds
 a claim timestamp later than the unlock. Either outcome excludes a final
 registration unlock at that cut if the registration's recheck saw the fire.
 
-If the fire acquired an empty slot earlier, the release/acquire claim chain
-carries its publication view forward. The recheck then reads at or after
-the publication if its registration claim read from that unlock or a
-later free write and its view contains the acquired message.
+A successful fire releases the slot with a message that contains its
+publication view, even when the slot was empty. The release gives a
+persistent witness to that exact message. A later claim from the same
+slot includes the message when its claim timestamp follows the release.
+The registering thread retains that view through its unlock, fence and
+recheck, so the recheck observes the publication or a later write.
 
 The native fire and registration recheck paths record the local order
 edges on their actual atomics. Applying the final-cut implications to a

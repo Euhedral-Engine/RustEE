@@ -2,7 +2,7 @@
 //! Binds the claim token to the Rust guard and consumes it through the native release.
 
 use super::flag::ClaimFlag;
-use super::{ClaimCell, ClaimGuard, ClaimPayload, FailedRead, IsThread};
+use super::{ClaimCell, ClaimGuard, ClaimPayload, FailedRead, IsThread, ReleasedMessage};
 use core::marker::PhantomData;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::AtomicHistory;
@@ -52,6 +52,10 @@ impl<T> ClaimCell<T> {
         opens_invariants [self.namespace()]
     {
         self.claimed.read_failed_source(credit, witness, attempt)
+    }
+
+    pub(in crate::sync) closed spec fn witnesses_release(&self, message: ReleasedMessage, write: Event) -> bool {
+        self.claimed.witnesses_release(message, write)
     }
 
     pub(in crate::sync) closed spec fn timestamp(&self, view: ThreadView) -> Option<nat> {
@@ -151,10 +155,27 @@ impl<T> ClaimGuard<'_, T> {
         self.token@.unwrap().0.value().1
     }
 
-    pub(in crate::sync) closed spec fn ready(&self, view: ThreadView) -> bool {
-        &&& self.cell.claimed.timestamp(view).is_some()
-        &&& self.token@.unwrap().0.value().0 <= self.cell.claimed.timestamp(view).unwrap()
-        &&& view.contains(self.token@.unwrap().0.value().1)
+    pub(in crate::sync) proof fn acquire_includes_release(
+        tracked &self,
+        tracked credit: OpenInvariantCredit,
+        tracked message: &ReleasedMessage,
+        write: Event,
+    )
+        requires
+            self.active(),
+            self.cell().witnesses_release(*message, write),
+            message.element().0 < self.claim_timestamp(),
+        ensures self.claim_view().contains(message.element().1),
+        opens_invariants [self.cell().namespace()]
+    {
+        let tracked (ref held, _) = *self.token.borrow().tracked_borrow();
+        self.cell.claimed.acquire_includes_release(credit, held, message, write);
+    }
+
+    pub(in crate::sync) open spec fn ready(&self, view: ThreadView) -> bool {
+        &&& self.cell().timestamp(view).is_some()
+        &&& self.claim_timestamp() <= self.cell().timestamp(view).unwrap()
+        &&& view.contains(self.claim_view())
     }
 
     #[inline]
@@ -231,7 +252,7 @@ impl<T> ClaimGuard<'_, T> {
         no_unwind
     {
         let Tracked(mut view) = self.use_view();
-        let (unlock, thread) = self.release_inner_with_view(order, Tracked(&mut view));
+        let (unlock, thread, _) = self.release_inner_with_view(order, Tracked(&mut view));
         (unlock, thread, Tracked(view))
     }
 
@@ -240,11 +261,13 @@ impl<T> ClaimGuard<'_, T> {
         &mut self,
         order: &mut LocalOrder,
         Tracked(view): Tracked<&mut ViewSeen>,
-    ) -> ((unlock, thread): (Ghost<Event>, Tracked<IsThread>))
+    ) -> ((unlock, thread, message): (Ghost<Event>, Tracked<IsThread>, Tracked<ReleasedMessage>))
         requires old(self).active(), old(self).ready(old(view)@),
         ensures
             final(self).token@.is_none(),
             final(view)@.contains(old(view)@),
+            old(self).cell().witnesses_release(message@, unlock@),
+            message@.element().1 == final(view)@,
             final(self).cell() == old(self).cell(),
             unlock@.occurred(),
             unlock@.execution() == execution(),
@@ -271,14 +294,18 @@ impl<T> ClaimGuard<'_, T> {
         mut self,
         order: &mut LocalOrder,
         Tracked(view): Tracked<ViewSeen>,
-    )
+    ) -> ((write, message): (Ghost<Event>, Tracked<ReleasedMessage>))
         requires self.active(), self.ready(view@),
+        ensures
+            self.cell().witnesses_release(message@, write@),
+            message@.element().1.contains(view@),
         opens_invariants [self.cell().namespace()]
         no_unwind
     {
         let tracked mut view = view;
-        self.release_inner_with_view(order, Tracked(&mut view));
+        let (write, _, message) = self.release_inner_with_view(order, Tracked(&mut view));
         self.finish_release();
+        (write, message)
     }
 
     #[inline]
@@ -316,13 +343,14 @@ impl<T> ClaimGuard<'_, T> {
     pub(in crate::sync) fn release_seq_cst_with_view(
         mut self,
         order: &mut LocalOrder,
-        Tracked(view): Tracked<ViewSeen>,
+        Tracked(initial_view): Tracked<ViewSeen>,
     )
         -> ((unlock, fence, thread, view): (
             Ghost<Event>, Ghost<Event>, Tracked<IsThread>, Tracked<ViewSeen>,
         ))
-        requires self.active(), self.ready(view@),
+        requires self.active(), self.ready(initial_view@),
         ensures
+            view@@.contains(initial_view@),
             unlock@.occurred(),
             fence@.occurred(),
             unlock@.execution() == fence@.execution(),
@@ -344,8 +372,8 @@ impl<T> ClaimGuard<'_, T> {
         no_unwind
     {
         broadcast use euhedral_weak_memory::atomic_weak::group_view_history;
-        let tracked mut current_view = view;
-        let (unlock, _releasing) = self.release_inner_with_view(order, Tracked(&mut current_view));
+        let tracked mut current_view = initial_view;
+        let (unlock, _releasing, _) = self.release_inner_with_view(order, Tracked(&mut current_view));
         let ghost released_at = current_view@;
         let (barrier, _fencing) = fence_sc(order, Tracked(&mut current_view));
         proof {

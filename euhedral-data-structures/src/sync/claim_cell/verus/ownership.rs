@@ -29,6 +29,9 @@ tokenized_state_machine!(ClaimOwnership {
         #[sharding(persistent_set)]
         pub failed_reads: Set<nat>,
 
+        #[sharding(persistent_set)]
+        pub released_messages: Set<(nat, ThreadView)>,
+
         #[sharding(option)]
         pub guard: Option<(nat, ThreadView)>,
     }
@@ -38,6 +41,7 @@ tokenized_state_machine!(ClaimOwnership {
             init atomic = atomic;
             init current = (initial, false, message, atomic.hist());
             init failed_reads = Set::empty();
+            init released_messages = Set::empty();
             init guard = None;
         }
     }
@@ -45,6 +49,7 @@ tokenized_state_machine!(ClaimOwnership {
     transition! {
         claim(source: nat, message: ThreadView) {
             require pre.current.0 == source && !pre.current.1;
+            require !pre.current.3.contains_timestamp(source + 1);
             update current = (source + 1, true, message, pre.current.3.insert(source + 1, true, message));
             add guard += Some((source + 1, message));
         }
@@ -57,6 +62,7 @@ tokenized_state_machine!(ClaimOwnership {
             remove guard -= Some(claim);
             require !pre.current.3.contains_timestamp(released);
             update current = (released, false, message, pre.current.3.insert(released, false, message));
+            add released_messages (union)= set { (released, message) };
         }
     }
 
@@ -81,6 +87,19 @@ tokenized_state_machine!(ClaimOwnership {
         }
     }
 
+    property! {
+        release_is_in_history(released: (nat, ThreadView)) {
+            have released_messages >= set { released };
+            assert pre.current.3.get(released.0) == Some((false, released.1));
+        }
+    }
+
+    #[invariant]
+    pub fn release_messages_stay_in_history(&self) -> bool {
+        forall|released: (nat, ThreadView)| #[trigger] self.released_messages.contains(released)
+            ==> self.current.3.get(released.0) == Some((false, released.1))
+    }
+
     #[invariant]
     pub fn failed_reads_stay_true(&self) -> bool {
         forall|source: nat| #[trigger] self.failed_reads.contains(source)
@@ -98,6 +117,12 @@ tokenized_state_machine!(ClaimOwnership {
     #[inductive(claim)]
     fn claim_inductive(pre: Self, post: Self, source: nat, message: ThreadView) {
         broadcast use group_view_history;
+        assert forall|old: (nat, ThreadView)| #[trigger] post.released_messages.contains(old)
+            implies post.current.3.get(old.0) == Some((false, old.1)) by {
+            assert(pre.current.3.get(old.0) == Some((false, old.1)));
+            assert(pre.current.3.contains_timestamp(old.0));
+            assert(old.0 != source + 1);
+        }
     }
 
     #[inductive(release)]
@@ -108,13 +133,21 @@ tokenized_state_machine!(ClaimOwnership {
             assert(pre.current.3.get(source).is_some());
             assert(pre.current.3.contains_timestamp(source));
         }
+        assert forall|old: (nat, ThreadView)| #[trigger] post.released_messages.contains(old)
+            implies post.current.3.get(old.0) == Some((false, old.1)) by {
+            if old != (released, message) {
+                assert(pre.current.3.get(old.0) == Some((false, old.1)));
+                assert(pre.current.3.contains_timestamp(old.0));
+                assert(old.0 != released);
+            }
+        }
     }
 
     #[inductive(observe_failure)]
     fn observe_failure_inductive(pre: Self, post: Self, source: nat) {}
 });
 
-objective_tokens!(ClaimOwnership { current, guard, failed_reads });
+objective_tokens!(ClaimOwnership { current, guard, failed_reads, released_messages });
 
 pub struct FlagPredicate;
 

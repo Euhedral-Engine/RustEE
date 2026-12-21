@@ -29,7 +29,7 @@ use vstd::open_atomic_invariant;
 use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 
-use super::{ClaimToken, FailedRead, FlagInvariant, Instance, PayloadPointsTo};
+use super::{ClaimToken, FailedRead, FlagInvariant, Instance, PayloadPointsTo, ReleasedMessage};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ViewAt;
 
@@ -106,6 +106,42 @@ impl<T> ClaimFlag<T> {
         snapshot
     }
 
+    pub closed spec fn witnesses_release(&self, message: ReleasedMessage, write: Event) -> bool {
+        &&& message.instance_id() == self.instance@.id()
+        &&& write.occurred()
+        &&& write.execution() == euhedral_weak_memory::atomic_weak::full_fence::execution()
+        &&& write.kind() == (EventKind::Write { location: self.loc(), timestamp: message.element().0, seq_cst: false })
+    }
+
+    pub(super) proof fn acquire_includes_release(
+        tracked &self,
+        tracked credit: OpenInvariantCredit,
+        tracked held: &ClaimToken,
+        tracked message: &ReleasedMessage,
+        write: Event,
+    )
+        requires
+            self.wf(),
+            self.owns(*held),
+            self.witnesses_release(*message, write),
+            message.element().0 < held.value().0,
+        ensures
+            held.value().1.contains(message.element().1),
+        opens_invariants [self.namespace()]
+    {
+        broadcast use group_view_history;
+        open_atomic_invariant_in_proof!(credit => self.inv.borrow().inner() => state => {
+            let tracked (points_to, (current, payload)) = state;
+            self.instance.borrow().guard_is_current(held.value(), &current, held);
+            self.instance.borrow().release_is_in_history(message.element(), &current, message);
+            let history = points_to.hist();
+            assert(history.get(message.element().0) == Some((false, message.element().1)));
+            assert(history.get(held.value().0) == Some((true, held.value().1)));
+            assert(history.thread_view(held.value().0).contains(history.thread_view(message.element().0)));
+            state = (points_to, (current, payload));
+        });
+    }
+
     pub closed spec fn timestamp(&self, view: ThreadView) -> Option<nat> {
         self.instance@.atomic().get_timestamp(view)
     }
@@ -141,6 +177,7 @@ impl<T> ClaimFlag<T> {
         let tracked (
             Tracked(instance),
             Tracked(current),
+            _,
             _,
             _,
         ) = ClaimOwnership::Instance::start(initial, view@, points_to);
@@ -257,7 +294,7 @@ impl<T> ClaimFlag<T> {
         Tracked(view): Tracked<&mut ViewSeen>,
         Tracked(held): Tracked<ClaimToken>,
         Tracked(payload): Tracked<PayloadPointsTo<T>>,
-    ) -> ((unlock, thread): (Ghost<Event>, Tracked<IsThread>))
+    ) -> ((unlock, thread, message): (Ghost<Event>, Tracked<IsThread>, Tracked<ReleasedMessage>))
         requires
             self.wf(),
             self.owns(held),
@@ -267,6 +304,8 @@ impl<T> ClaimFlag<T> {
             old(view)@.contains(held.value().1),
         ensures
             final(view)@.contains(old(view)@),
+            self.witnesses_release(message@, unlock@),
+            message@.element().1 == final(view)@,
             match unlock@.kind() {
                 EventKind::Write { location, timestamp, seq_cst } =>
                     location == self.loc() && held.value().0 < timestamp && !seq_cst
@@ -289,6 +328,7 @@ impl<T> ClaimFlag<T> {
         proof { *view = publish_at; }
         let unlock;
         let thread;
+        let tracked message;
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
             let tracked (mut points_to, (mut current, _)) = state;
             let ghost before = points_to.hist();
@@ -303,14 +343,14 @@ impl<T> ClaimFlag<T> {
             proof {
                 released_claim(before, claim.0, store.timestamp, store.message_view);
                 append_message(before, (claim.0, true), store.timestamp, false, store.message_view);
-                self.instance.borrow().release(claim, store.timestamp, store.message_view, &mut current, held);
+                message = self.instance.borrow().release(claim, store.timestamp, store.message_view, &mut current, held);
                 self.instance@.atomic().get_timestamp_loc(points_to, view@);
                 state = (points_to, (current, Some(frozen)));
             }
             unlock = observed;
             thread = witness;
         });
-        (unlock, thread)
+        (unlock, thread, Tracked(message))
     }
 }
 

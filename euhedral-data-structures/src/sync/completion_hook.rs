@@ -136,7 +136,7 @@ impl CompletionHook {
         order: &mut HookOrder,
         view: Tracked<ViewSeen>,
     ) -> Result<(), Callback> {
-        let (result, callback) =
+        let (result, callback, _) =
             registration::finish(&self.fired, &self.slot, slot, callback, order, view);
         slot::deliver(result, callback).0
     }
@@ -177,7 +177,7 @@ impl CompletionHook {
                 return false;
             }
             if let Some(guard) = guard {
-                let callback = registration::take_and_release(guard, &mut order, view);
+                let (callback, _, _) = registration::take_after_fire(&self.fired, guard, &mut order, view);
                 slot::deliver((), callback);
             }
         }

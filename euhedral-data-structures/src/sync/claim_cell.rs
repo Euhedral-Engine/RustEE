@@ -25,7 +25,7 @@ mod flag;
 mod guard;
 
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
-pub(super) use self::flag_erased::FailedRead;
+pub(super) use self::flag_erased::{FailedRead, ReleasedMessage};
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 use self::flag_erased::{ClaimToken, FlagInvariant, Instance};
 
@@ -34,6 +34,7 @@ mod flag_erased {
     pub(super) type Instance = ();
     pub(super) type ClaimToken = ();
     pub(in crate::sync) type FailedRead = ();
+    pub(in crate::sync) type ReleasedMessage = ();
     pub(super) type FlagInvariant<T> = std::marker::PhantomData<T>;
 }
 
@@ -43,6 +44,8 @@ type Instance = ownership::ClaimOwnership::Instance;
 type ClaimToken = ownership::ClaimOwnership::guard;
 #[cfg(verus_keep_ghost)]
 pub(super) type FailedRead = ownership::ClaimOwnership::failed_reads;
+#[cfg(verus_keep_ghost)]
+pub(super) type ReleasedMessage = ownership::ClaimOwnership::released_messages;
 #[cfg(verus_keep_ghost)]
 type FlagInvariant<T> = euhedral_weak_memory::invariant::ObjectiveInvariant<
     (

@@ -63,6 +63,17 @@ impl FiredFlag {
         self.inv@.constant().0.get_timestamp(view)
     }
 
+    pub proof fn timestamp_monotone(&self, before: ThreadView, after: ThreadView)
+        requires
+            after.contains(before),
+            self.timestamp(before).is_some(),
+        ensures
+            self.timestamp(after).is_some(),
+            self.timestamp(before).unwrap() <= self.timestamp(after).unwrap(),
+    {
+        self.inv@.constant().0.get_timestamp_monotonic(after, before);
+    }
+
     #[inline]
     pub(super) const fn new(Ghost(namespace): Ghost<int>) -> (flag: Self)
         ensures
@@ -238,7 +249,9 @@ impl FiredFlag {
                 _ => false,
             },
             match read@.kind() {
-                EventKind::Load { location, source } => location == self.loc() && (fired == (self.initial() < source)),
+                EventKind::Load { location, source } =>
+                    location == self.loc() && (fired == (self.initial() < source))
+                    && (self.timestamp(initial_view@).is_some() ==> self.timestamp(initial_view@).unwrap() <= source),
                 _ => false,
             },
         opens_invariants [slot.cell().namespace(), self.namespace()]
@@ -247,6 +260,11 @@ impl FiredFlag {
         let ghost cell = slot.cell();
         let (unlock, fence, _fencing, Tracked(mut view)) = slot.release_seq_cst_with_view(local, Tracked(initial_view));
         let ghost released_at = view@;
+        proof {
+            if self.timestamp(initial_view@).is_some() {
+                self.timestamp_monotone(initial_view@, released_at);
+            }
+        }
         let (fired, read, _rechecking) = self.recheck(local, Tracked(&mut view));
         proof {
             _fencing.get().agrees(_rechecking.get());
@@ -339,9 +357,13 @@ impl FiredFlag {
                 _ => false,
             },
             match read@.kind() {
-                EventKind::Load { location, source } => location == self.loc() && (fired == (self.initial() < source)),
+                EventKind::Load { location, source } =>
+                    location == self.loc() && (fired == (self.initial() < source))
+                    && (self.timestamp(initial_view@).is_some() ==> self.timestamp(initial_view@).unwrap() <= source),
                 _ => false,
             },
+            self.timestamp(guard.claim_view()).is_some()
+                && self.initial() < self.timestamp(guard.claim_view()).unwrap() ==> fired,
             !fired ==> claimed.is_none() && retry@.is_none() && failed@.is_none(),
             fired ==> {
                 &&& retry@.is_some()
@@ -370,6 +392,11 @@ impl FiredFlag {
         opens_invariants [self.namespace(), slot.namespace()]
         no_unwind
     {
+        proof {
+            if self.timestamp(guard.claim_view()).is_some() {
+                self.timestamp_monotone(guard.claim_view(), initial_view@);
+            }
+        }
         let (fired, unlock, fence, read, _rechecking, Tracked(mut view)) = self.recheck_after_releasing(guard, local, Tracked(initial_view));
         if !fired {
             return (fired, None, unlock, fence, read, Ghost(None), Tracked(None), Tracked(view));
