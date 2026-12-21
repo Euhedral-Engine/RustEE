@@ -1,5 +1,48 @@
-use super::loom::{AtomicBool, Ordering};
+// verus: trusted
+#[cfg(loom)]
+use super::loom::AtomicBool;
+#[cfg(loom)]
+use super::loom::Ordering;
+#[cfg(not(loom))]
+use euhedral_weak_memory::atomic_weak::full_fence::LocalOrder;
+#[cfg(not(loom))]
+use vstd::prelude::*;
+#[cfg(not(loom))]
+use vstd::thread::IsThread;
+
+#[cfg(not(loom))]
+mod fired;
+mod slot;
+
+#[cfg(verus_keep_ghost)]
+#[path = "completion_hook/verus/fired_history.rs"]
+mod fired_history;
+#[cfg(verus_keep_ghost)]
+#[path = "completion_hook/verus/wake.rs"]
+mod wake;
+
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+type FireInvariant = ();
+#[cfg(verus_keep_ghost)]
+type FireInvariant = euhedral_weak_memory::invariant::ObjectiveInvariant<
+    (vstd::cell::CellId, vstd::prelude::nat),
+    euhedral_weak_memory::atomic_weak::AtomicPointsTo<bool>,
+    fired_history::FirePredicate,
+>;
 use super::{ClaimCell, ClaimGuard};
+
+#[cfg(not(loom))]
+type HookOrder = LocalOrder;
+
+#[cfg(loom)]
+struct HookOrder;
+
+#[cfg(loom)]
+impl HookOrder {
+    fn begin() -> Self {
+        Self
+    }
+}
 
 /// What a [`CompletionHook`] runs.
 pub type Callback = Box<dyn FnOnce() + Send>;
@@ -18,7 +61,10 @@ pub type Callback = Box<dyn FnOnce() + Send>;
 ///
 /// The callback runs after the hook has let go of it, so it may register again; it must not wait.
 pub struct CompletionHook {
+    #[cfg(loom)]
     fired: AtomicBool,
+    #[cfg(not(loom))]
+    fired: fired::FiredFlag,
     slot: ClaimCell<Option<Callback>>,
 }
 
@@ -26,7 +72,7 @@ impl CompletionHook {
     #[cfg(not(loom))]
     pub const fn new() -> Self {
         Self {
-            fired: AtomicBool::new(false),
+            fired: fired::FiredFlag::new(Ghost::assume_new()),
             slot: ClaimCell::new(None),
         }
     }
@@ -42,19 +88,20 @@ impl CompletionHook {
     /// Runs `callback` when the hook fires, or at once if it already has. Returns the callback untouched
     /// when one is already registered or another registration is in progress.
     pub fn register(&self, callback: Callback) -> Result<(), Callback> {
-        if self.fired.load(Ordering::SeqCst) {
+        let mut order = HookOrder::begin();
+        if self.load_fired(&mut order) {
             callback();
             return Ok(());
         }
-        let Some(slot) = self.slot.try_claim() else {
+        let Some(slot) = self.claim_slot(&mut order) else {
             // The claim is held by a firing, or by another registration.
-            if self.fired.load(Ordering::SeqCst) {
+            if self.load_fired(&mut order) {
                 callback();
                 return Ok(());
             }
             return Err(callback);
         };
-        self.register_claimed(slot, callback)
+        self.register_claimed(slot, callback, &mut order)
     }
 
     #[inline]
@@ -62,40 +109,69 @@ impl CompletionHook {
         &self,
         mut slot: ClaimGuard<'_, Option<Callback>>,
         callback: Callback,
+        order: &mut HookOrder,
     ) -> Result<(), Callback> {
-        if slot.is_some() {
-            slot.release_seq_cst();
-            self.run_if_fired();
-            return Err(callback);
-        }
-        *slot = Some(callback);
-        slot.release_seq_cst();
-        self.run_if_fired();
-        Ok(())
+        let result = slot::register(&mut *slot, callback);
+        self.recheck_after_releasing(slot, order);
+        result
     }
 
     /// Fires the hook and runs the registered callback. Returns whether this call fired it; a later call
     /// does nothing.
     pub fn fire(&self) -> bool {
-        if self.fired.swap(true, Ordering::SeqCst) {
+        let mut order = HookOrder::begin();
+        #[cfg(not(loom))]
+        let already = self.fired.publish(&mut order, Tracked::assume_new()).0;
+        #[cfg(loom)]
+        let already = self.fired.swap(true, Ordering::SeqCst);
+        if already {
             return false;
         }
-        self.run_stored();
+        self.run_stored(&mut order);
         true
     }
 
-    /// A fire that found the slot claimed left the stored callback to the claimer's check.
-    fn run_if_fired(&self) {
-        if self.fired.load(Ordering::SeqCst) {
-            self.run_stored();
+    #[inline]
+    fn load_fired(&self, _order: &mut HookOrder) -> bool {
+        #[cfg(not(loom))]
+        {
+            self.fired.recheck(_order, Tracked::assume_new()).0
+        }
+        #[cfg(loom)]
+        self.fired.load(Ordering::SeqCst)
+    }
+
+    #[inline]
+    fn claim_slot(&self, _order: &mut HookOrder) -> Option<ClaimGuard<'_, Option<Callback>>> {
+        #[cfg(not(loom))]
+        {
+            self.slot.try_claim_ordered(_order)
+        }
+        #[cfg(loom)]
+        self.slot.try_claim()
+    }
+
+    // When fire cannot claim the slot, the registering holder rechecks after releasing it.
+    #[inline]
+    fn recheck_after_releasing(
+        &self,
+        slot: ClaimGuard<'_, Option<Callback>>,
+        order: &mut HookOrder,
+    ) {
+        #[cfg(not(loom))]
+        slot.release_seq_cst_ordered(order);
+        #[cfg(loom)]
+        slot.release_seq_cst();
+        if self.load_fired(order) {
+            self.run_stored(order);
         }
     }
 
-    fn run_stored(&self) {
-        let Some(mut slot) = self.slot.try_claim() else {
+    fn run_stored(&self, order: &mut HookOrder) {
+        let Some(mut slot) = self.claim_slot(order) else {
             return;
         };
-        let callback = slot.take();
+        let callback = slot::take(&mut *slot);
         drop(slot);
         if let Some(callback) = callback {
             callback();
@@ -111,8 +187,12 @@ impl Default for CompletionHook {
 
 impl std::fmt::Debug for CompletionHook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        #[cfg(not(loom))]
+        let fired = self.fired.hint();
+        #[cfg(loom)]
+        let fired = self.fired.load(Ordering::Relaxed);
         f.debug_struct("CompletionHook")
-            .field("fired", &self.fired.load(Ordering::Relaxed))
+            .field("fired", &fired)
             .finish_non_exhaustive()
     }
 }

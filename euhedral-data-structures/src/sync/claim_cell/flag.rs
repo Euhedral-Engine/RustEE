@@ -1,0 +1,220 @@
+// verus: proven
+//! Acquires and returns the exclusive token at the native claim flag.
+
+use super::IsThread;
+#[cfg(verus_keep_ghost)]
+use super::ownership::{
+    ClaimOwnership, claim_history, initialized, released_claim, successful_claim,
+};
+use core::sync::atomic::Ordering;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
+use euhedral_weak_memory::atomic_weak::PAtomicWeakBool;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::full_fence::EventKind;
+use euhedral_weak_memory::atomic_weak::full_fence::{Event, LocalOrder};
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::group_view_history;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::invariant::ObjectiveInvariant;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::ThreadView;
+use euhedral_weak_memory::thread_view::ViewSeen;
+#[cfg(verus_keep_ghost)]
+use vstd::cell::CellId;
+use vstd::open_atomic_invariant;
+use vstd::prelude::*;
+
+use super::{ClaimToken, FlagInvariant, Instance};
+
+verus! {
+
+pub(super) struct ClaimFlag {
+    atomic: PAtomicWeakBool,
+    #[allow(dead_code, reason = "the fields carry erased proof state")]
+    instance: Tracked<Instance>,
+    #[allow(dead_code, reason = "the fields carry erased proof state")]
+    inv: Tracked<FlagInvariant>,
+}
+
+impl ClaimFlag {
+    pub closed spec fn wf(&self) -> bool {
+        &&& self.inv@.constant() == (self.loc(), self.instance@.id())
+        &&& self.instance@.atomic().loc() == self.loc()
+    }
+
+    pub closed spec fn loc(&self) -> CellId {
+        self.atomic.loc()
+    }
+
+    pub closed spec fn namespace(&self) -> int {
+        self.inv@.namespace()
+    }
+
+    pub closed spec fn owns(&self, token: ClaimToken) -> bool {
+        token.instance_id() == self.instance@.id()
+    }
+
+    pub closed spec fn timestamp(&self, view: ThreadView) -> Option<nat> {
+        self.instance@.atomic().get_timestamp(view)
+    }
+
+    #[inline]
+    pub(super) const fn new(Ghost(namespace): Ghost<int>) -> (flag: Self)
+        ensures
+            flag.wf(),
+            flag.namespace() == namespace,
+    {
+        let (atomic, Tracked(points_to), Tracked(view), Ghost(initial)) = PAtomicWeakBool::new(false);
+        proof {
+            initialized(points_to.hist(), initial, view@);
+        }
+        let tracked (
+            Tracked(instance),
+            Tracked(current),
+            _,
+        ) = ClaimOwnership::Instance::start(initial, points_to);
+        let tracked inv = FlagInvariant::new((atomic.loc(), instance.id()), (points_to, current), namespace);
+        ClaimFlag { atomic, instance: Tracked(instance), inv: Tracked(inv) }
+    }
+
+    #[inline]
+    pub(super) fn is_claimed(&self) -> bool
+        requires self.wf(),
+        opens_invariants [self.namespace()]
+        no_unwind
+    {
+        let tracked mut view = ViewSeen::new();
+        let claimed;
+        open_atomic_invariant!(self.inv.borrow().inner() => state => {
+            let (value, _) = self.atomic.load(Ordering::Relaxed, Tracked(&mut view), Tracked(&state.0));
+            claimed = value;
+        });
+        claimed
+    }
+
+    #[inline]
+    pub(super) fn claim(
+        &self,
+        order: &mut LocalOrder,
+        Tracked(view): Tracked<&mut ViewSeen>,
+    ) -> ((claimed, token, attempt, thread): (
+        bool, Tracked<Option<ClaimToken>>, Ghost<Event>, Tracked<IsThread>,
+    ))
+        requires
+            self.wf(),
+        ensures
+            final(view)@.contains(old(view)@),
+            claimed == token@.is_some(),
+            claimed ==> {
+                &&& self.owns(token@.unwrap())
+                &&& self.timestamp(final(view)@).is_some()
+                &&& token@.unwrap().value() <= self.timestamp(final(view)@).unwrap()
+                &&& attempt@.kind() == (EventKind::Write {
+                    location: self.loc(), timestamp: token@.unwrap().value(), seq_cst: true,
+                })
+            },
+            !claimed ==> match attempt@.kind() {
+                EventKind::FailedCas { location, .. } => location == self.loc(),
+                _ => false,
+            },
+            attempt@.occurred(),
+            attempt@.execution() == euhedral_weak_memory::atomic_weak::full_fence::execution(),
+            attempt@.thread() == thread@@,
+            final(order).last() == Some(attempt@),
+            old(order).last().is_some() && old(order).last().unwrap().thread() == attempt@.thread()
+                ==> euhedral_weak_memory::atomic_weak::full_fence::sequenced_before(
+                    old(order).last().unwrap(), attempt@,
+                ),
+        opens_invariants [self.namespace()]
+        no_unwind
+    {
+        broadcast use group_view_history;
+        let claimed;
+        let tracked mut token = None;
+        let attempt;
+        let thread;
+        open_atomic_invariant!(self.inv.borrow().inner() => state => {
+            let tracked (mut points_to, mut current) = state;
+            let ghost before = points_to.hist();
+            let (result, Ghost(update), observed, witness) = self.atomic.compare_exchange_sc_event(
+                false, true, order, Tracked(view), Tracked(&mut points_to),
+            );
+            match result {
+                Ok(_) => {
+                    proof {
+                        successful_claim(before, current.value(), update.load_timestamp, update.store_message_view);
+                        let tracked held = self.instance.borrow().claim(update.load_timestamp, &mut current);
+                        token = Some(held);
+                        self.instance@.atomic().get_timestamp_loc(points_to, view@);
+                    }
+                    claimed = true;
+                },
+                Err(_) => {
+                    claimed = false;
+                },
+            }
+            proof { state = (points_to, current); }
+            attempt = observed;
+            thread = witness;
+        });
+        (claimed, Tracked(token), attempt, thread)
+    }
+
+    #[inline]
+    pub(super) fn release(
+        &self,
+        order: &mut LocalOrder,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(held): Tracked<ClaimToken>,
+    ) -> ((unlock, thread): (Ghost<Event>, Tracked<IsThread>))
+        requires
+            self.wf(),
+            self.owns(held),
+            self.timestamp(old(view)@).is_some(),
+            held.value() <= self.timestamp(old(view)@).unwrap(),
+        ensures
+            final(view)@.contains(old(view)@),
+            match unlock@.kind() {
+                EventKind::Write { location, timestamp, seq_cst } =>
+                    location == self.loc() && held.value() < timestamp && !seq_cst,
+                _ => false,
+            },
+            unlock@.occurred(),
+            unlock@.execution() == euhedral_weak_memory::atomic_weak::full_fence::execution(),
+            unlock@.thread() == thread@@,
+            final(order).last() == Some(unlock@),
+            old(order).last().is_some() && old(order).last().unwrap().thread() == unlock@.thread()
+                ==> euhedral_weak_memory::atomic_weak::full_fence::sequenced_before(
+                    old(order).last().unwrap(), unlock@,
+                ),
+        opens_invariants [self.namespace()]
+        no_unwind
+    {
+        broadcast use group_view_history;
+        let unlock;
+        let thread;
+        open_atomic_invariant!(self.inv.borrow().inner() => state => {
+            let tracked (mut points_to, mut current) = state;
+            let ghost before = points_to.hist();
+            let ghost claim = held.value();
+            proof {
+                self.instance.borrow().guard_is_current(claim, &current, &held);
+                self.instance@.atomic().get_timestamp_loc(points_to, view@);
+            }
+            let (Ghost(store), observed, witness) = self.atomic.store_event(
+                false, Ordering::Release, order, Tracked(view), Tracked(&mut points_to),
+            );
+            proof {
+                released_claim(before, claim, store.timestamp, store.message_view);
+                self.instance.borrow().release(claim, store.timestamp, &mut current, held);
+                state = (points_to, current);
+            }
+            unlock = observed;
+            thread = witness;
+        });
+        (unlock, thread)
+    }
+}
+
+} // verus!

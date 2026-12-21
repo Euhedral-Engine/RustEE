@@ -141,6 +141,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-20 | data-structures | `build` | None | Check claim tokens and callback handoffs | [Details](docs/changelog/2026-12.md#check-claim-and-callback-handoffs-euhedral-data-structures-2026-12-20) |
 | 2026-12-20 | weak-memory | `build` | None | Verify Boolean publication and retries across a full fence | [Details](docs/changelog/2026-12.md#verify-boolean-publication-across-a-full-fence-euhedral-weak-memory-2026-12-20) |
 | 2026-12-20 | data-structures | `build` | None | Verify padded atomics and striped counters | [Details](docs/changelog/2026-12.md#verify-padded-atomics-and-striped-counters-euhedral-data-structures-2026-12-20) |
 | 2026-12-20 | data-structures | `fix` | Behavior | Verify synchronization contracts, preserve nested wait registrations, and retire duplicate collection and queue tests | [Details](docs/changelog/2026-12.md#verify-synchronization-contracts-euhedral-data-structures-2026-12-20) |

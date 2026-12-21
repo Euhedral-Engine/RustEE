@@ -132,7 +132,8 @@ fn an_occupied_slot_registrant_runs_the_stored_callback_after_a_concurrent_fire(
         .is_ok()
     );
 
-    assert!(!hook.fired.load(Ordering::SeqCst));
+    let mut order = HookOrder::begin();
+    assert!(!hook.load_fired(&mut order));
     let slot = hook
         .slot
         .try_claim()
@@ -149,7 +150,7 @@ fn an_occupied_slot_registrant_runs_the_stored_callback_after_a_concurrent_fire(
     let callback = counting(&refused_runs);
     let identity = &*callback as *const (dyn FnOnce() + Send);
     let refused = hook
-        .register_claimed(slot, callback)
+        .register_claimed(slot, callback, &mut order)
         .expect_err("the slot is occupied");
     assert_eq!(ran_on.get(), Some(&thread::current().id()));
     assert!(std::ptr::addr_eq(identity, &*refused));

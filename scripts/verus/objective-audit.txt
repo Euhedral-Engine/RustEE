@@ -30,6 +30,7 @@ euhedral-data-structures/src/sync/lifecycle/verus/specifications.rs ExPoisonErro
 euhedral-data-structures/src/sync/lifecycle/verus/specifications.rs ExRwLock objective
 euhedral-data-structures/src/sync/lifecycle/verus/specifications.rs ExRwLockReadGuard objective
 euhedral-data-structures/src/sync/lifecycle/verus/specifications.rs ExRwLockWriteGuard objective
+euhedral-data-structures/src/sync/claim_cell.rs ClaimPayload objective
 euhedral-data-structures/src/sync/owned/trusted.rs RawCell objective
 euhedral-data-structures/src/sync/owned/trusted.rs RawRead objective
 euhedral-data-structures/src/sync/owned/trusted.rs RawWrite objective
