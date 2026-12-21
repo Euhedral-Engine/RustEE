@@ -1345,6 +1345,11 @@ impl BankedLifo {
                 let loaded = outcome@.raw.unwrap();
                 &&& loaded.witnessed(self.records@[id as int].ref_count(), old(vs)@, loaded.terminal.returned)
                 &&& final(vs)@.contains(loaded.terminal.returned)
+                &&& loaded.units.is_some() ==> {
+                    let units = loaded.units.unwrap();
+                    &&& carries_raw(units.token.multiset(), Some(actor.key()))
+                    &&& units.epoch_registered(self.free_epochs.start_id())
+                }
             },
             outcome@.pin.is_some() == (pinned && id != FIRST_EPOCH),
             outcome@.pin.is_some() ==> {
