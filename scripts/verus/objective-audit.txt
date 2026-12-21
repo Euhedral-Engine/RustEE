@@ -59,6 +59,7 @@ euhedral-data-structures/src/pool/banked_lifo/verus/tags.rs LatestSample objecti
 euhedral-data-structures/src/pool/banked_lifo/verus/tags.rs ReadGuard objective
 euhedral-data-structures/src/pool/banked_lifo/verus/tags.rs TagHistory objective
 euhedral-data-structures/src/pool/banked_lifo/verus/tags.rs TaggedMutation objective
+euhedral-data-structures/src/pool/free_index_stack/verus/bitmap.rs WordMutation objective
 euhedral-data-structures/src/pool/object.rs Checkout objective
 euhedral-data-structures/src/pool/object.rs CheckoutReceipt objective
 euhedral-data-structures/src/pool/object.rs FactoryReceipt objective
