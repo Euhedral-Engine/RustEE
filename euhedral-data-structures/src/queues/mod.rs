@@ -7,6 +7,7 @@ pub mod partitioned;
 pub mod plain_queue;
 pub mod queue;
 pub mod queue_utils;
+mod sp_access;
 #[cfg(verus_keep_ghost)]
 mod verus;
 #[cfg(verus_keep_ghost)]

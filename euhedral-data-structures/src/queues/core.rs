@@ -10,21 +10,29 @@
 use super::chunk::{Chunk, ChunkPool, FULL, LINK, SlotStorage, TaggedSlot};
 use super::consumer_claim::{ConsumerLock, QueueClaim};
 use super::queue::Sink;
-use super::queue_utils::{INCREMENT, MAX_SIZE, RESIZING, RingLayout, SHIFT, sp_credit_epoch};
+use super::queue_utils::{INCREMENT, MAX_SIZE, RESIZING, RingLayout, SHIFT};
+use super::sp_access::{ChunkEntry, QueueWord};
 use crate::atomics::CachePadded;
 use std::cell::UnsafeCell;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicUsize, Ordering};
 
+const _: () = {
+    assert!(size_of::<ChunkEntry>() == size_of::<AtomicBool>());
+    assert!(align_of::<ChunkEntry>() == align_of::<AtomicBool>());
+    assert!(size_of::<QueueWord>() == size_of::<AtomicI64>());
+    assert!(align_of::<QueueWord>() == align_of::<AtomicI64>());
+};
+
 /// State only the consumer writes; producers read `head` to learn how much room there is.
 struct ConsumerState<T, S: SlotStorage<T> = TaggedSlot<T>> {
-    head: AtomicI64,
+    head: QueueWord,
     head_chunk: UnsafeCell<*mut Chunk<T, S>>,
 }
 
 /// State only the producer (or, for multiple producers, the one resizing) writes.
 struct ProducerState<T, S: SlotStorage<T> = TaggedSlot<T>> {
-    epoch: AtomicI64,
+    epoch: QueueWord,
     tail_chunk: AtomicPtr<Chunk<T, S>>,
     /// Only the single producer accesses this between links and entry acquisitions.
     waiting_for_entry: UnsafeCell<bool>,
@@ -118,11 +126,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         Self {
             tail: CachePadded::new(AtomicI64::new(0)),
             consumer: CachePadded::new(ConsumerState {
-                head: AtomicI64::new(0),
+                head: QueueWord::new(0),
                 head_chunk: UnsafeCell::new(first),
             }),
             producer: CachePadded::new(ProducerState {
-                epoch: AtomicI64::new(window),
+                epoch: QueueWord::new(window),
                 tail_chunk: AtomicPtr::new(first),
                 waiting_for_entry: UnsafeCell::new(false),
             }),
@@ -223,7 +231,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     fn allocate_chunk<const CONSUMER_ENTERED: bool>(&self) -> *mut Chunk<T, S> {
         let chunk = if let Some(chunk) = self.shared.pool.pop() {
             if !CONSUMER_ENTERED {
-                chunk.consumer_entered.store(false, Ordering::Relaxed);
+                chunk.consumer_entered.reset();
             }
             chunk
         } else {
@@ -332,7 +340,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let chunk = self.producer.tail_chunk.load(Ordering::Relaxed);
             // SAFETY: this producer cannot retire the tail chunk before linking its successor.
             // Entry orders the following head sample after this activation's boundary store.
-            *waiting_for_entry = !unsafe { &*chunk }.consumer_entered.load(Ordering::Acquire);
+            unsafe { &*chunk }
+                .consumer_entered
+                .observe(waiting_for_entry);
         }
         // SAFETY: a clear cache means the initial chunk or an acquired entry.
         if !*waiting_for_entry && let Some(epoch) = unsafe { self.sp_refresh_credit(tail) } {
@@ -341,12 +351,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 
         let old = self.producer.tail_chunk.load(Ordering::Relaxed);
         let next = self.allocate_chunk::<false>();
-        *waiting_for_entry = true;
+        ChunkEntry::wait_for_entry(waiting_for_entry);
         unsafe { self.link(old, next, tail) };
         self.producer.tail_chunk.store(next, Ordering::Relaxed);
-        let epoch = tail.wrapping_add(self.config.window);
-        self.producer.epoch.store(epoch, Ordering::Relaxed);
-        Some(epoch)
+        Some(self.producer.epoch.grant_window(tail, self.config.window))
     }
 
     /// # Safety
@@ -354,10 +362,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// The sole producer has exhausted the epoch at `tail` and established entry into this chunk.
     #[inline]
     unsafe fn sp_refresh_credit(&self, tail: i64) -> Option<i64> {
-        let head = self.consumer.head.load(Ordering::Acquire);
-        let epoch = sp_credit_epoch(head, tail, self.config.window)?;
-        self.producer.epoch.store(epoch, Ordering::Relaxed);
-        Some(epoch)
+        self.consumer
+            .head
+            .refresh(&self.producer.epoch, tail, self.config.window)
     }
 
     // ----- Multiple producers -----
@@ -505,7 +512,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         self.producer.tail_chunk.store(next, Ordering::Relaxed);
         self.producer
             .epoch
-            .store(tail.wrapping_add(self.config.window), Ordering::Relaxed);
+            .store_relaxed(tail.wrapping_add(self.config.window));
         unsafe { self.link(old, next, tail) };
         // Clears the flag and takes the first slot of `next` for this producer. The release makes the
         // new chunk, epoch and link visible to the producers waiting on the flag.
@@ -528,7 +535,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         let item = unsafe { slot.take() };
         self.consumer
             .head
-            .store(head.wrapping_add(INCREMENT), Ordering::Release);
+            .publish_head(head.wrapping_add(INCREMENT));
         Some(item)
     }
 
@@ -651,12 +658,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             next
         };
         unsafe { *self.consumer.head_chunk.get() = next };
-        self.consumer.head.store(head, Ordering::Release);
+        self.consumer.head.publish_boundary(head);
         // SAFETY: the sole consumer now holds the successor as its head chunk.
-        let entered = &unsafe { &*next }.consumer_entered;
-        if !entered.load(Ordering::Relaxed) {
-            entered.store(true, Ordering::Release);
-        }
+        unsafe { &*next }.consumer_entered.publish();
         unsafe { self.release_chunk(chunk_ptr) };
     }
 }
@@ -762,14 +766,14 @@ impl<T> Drop for VecPrefixDrain<'_, T> {
 
 /// Publishes the consumer's head when a drain finishes or unwinds.
 struct HeadCommit<'a> {
-    cell: &'a AtomicI64,
+    cell: &'a QueueWord,
     head: i64,
 }
 
 impl Drop for HeadCommit<'_> {
     #[inline]
     fn drop(&mut self) {
-        self.cell.store(self.head, Ordering::Release);
+        self.cell.publish_head(self.head);
     }
 }
 

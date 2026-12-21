@@ -1,45 +1,47 @@
 # Single-producer queue credit
 
-Each active chunk has a credit limit. The initial limit grants one window
-of slots from the chunk's starting position. Once those slots have been
-offered, the producer needs evidence that the consumer entered this use
-of the chunk before it can renew credit from the global head.
+Each active chunk grants one window from its starting position. After
+exhausting that window, the producer can renew its credit once it has
+seen the consumer enter the chunk.
 
 ## Verified guarantees
 
-- [Credit calculation](../../src/queues/queue_utils.rs) returns a new
-  epoch exactly when the signed wrapping difference leaves positive room
-  within the configured window. A successful refresh advances the epoch
-  beyond the exhausted tail.
-- [Credit proof](../../src/queues/verus/sp_credit.rs) shows that a coherent
-  head sample at exhaustion lies within one window of the producer's
-  position. Under that bound the wrapping calculation gives the exact
-  available credit for the sample at any ticket phase. The accepted
-  sample becomes the origin of the next limit, so the same bound applies
-  when that limit is exhausted.
-- The entry proof treats each reset and each release as a new write in
-  the marker's modification order. A true observation at or after the
-  reset is evidence of entry for that use. The head proof uses the
-  consumer's ordered, nondecreasing logical head publications.
+- The [native marker accesses](../../src/queues/sp_access.rs) identify
+  each activation by the marker's atomic location and its initial or
+  reset write. The consumer publishes the boundary head with Release
+  before releasing the marker for that activation.
+- The producer's Acquire that observes `true` reads the current
+  activation's entry release. The producer's view then covers the
+  boundary head publication. The cache retains that evidence for its
+  current activation. Linking a successor replaces the cached entry.
+- The [credit proof](../../src/queues/verus/sp_credit.rs) uses the
+  boundary head for the first renewal and the accepted head sample
+  for subsequent renewals. A coherent sample at exhaustion lies within
+  one window of the tail. The signed wrapping subtraction gives the
+  exact available credit for that sample across ticket wrap. A
+  renewal returns the exact result of the credit calculation for its
+  Acquire sample. A positive result publishes the calculated epoch and
+  keeps the accepted sample as its next origin. A refusal leaves the
+  epoch and cached origin intact.
 
-## Native ordering obligations
+## Caller obligations
 
-The [queue core](../../src/queues/core.rs) starts a fresh successor's marker
-false and resets it on reuse before publishing the link. The consumer acquires the link, publishes its
-head at the boundary, and releases the marker. The producer's acquire
-establishes the entry head store as a lower bound on subsequent head
-reads. After any successful renewal, read-read coherence on the head
-word preserves its most recent sample as the lower bound. Producer and
-consumer role handoffs preserve those orderings. Only the producer that
-owns the active chunk updates the cached entry state, and it clears
-that evidence when linking a successor. The initial chunk starts at the
-consumer's initial head. A bounded queue keeps that chunk for its whole
-lifetime and uses its initial entry to refresh credit. A successful
-refresh or a link grants positive room for the next offer or fill.
-A fill uses the granted epoch to bound the batch from its current tail.
+The access contracts require the [queue core](../../src/queues/core.rs)
+to supply the active chunk reference, the sole producer's cache, the
+consumer's boundary position, and custody of the marker and head
+histories. A successor's cache is usable only with the current marker
+right for that reset. The consumer must see the
+successor reset through link publication. The producer must hold the
+view from its reset or previous renewal, including across producer
+handoffs. The consumer publishes a nondecreasing logical head, including
+across consumer handoffs.
 
-Manual review checks these native atomic operations, pointer lifetime,
-payload publication, and ring capacity. The proof takes those facts as
-premises and covers the credit calculation and its ordering bounds.
-The [FIFO test](../../tests/spsc_queue.rs) exercises stalled consumers,
+At renewal, the caller supplies the exhausted logical tail and shows
+that the head history cannot advance beyond it. The access proof checks
+the lower bound and the resulting credit against the actual head
+sample. The initial chunk starts at the initial head. Bounded queues
+stay in that chunk. The caller continues to own chunk lifetime, slot
+publication, the link boundary, and batch room use.
+
+The [FIFO tests](../../tests/spsc_queue.rs) exercise stalled consumers,
 fill and offer, producer handoff, and chunk reuse.

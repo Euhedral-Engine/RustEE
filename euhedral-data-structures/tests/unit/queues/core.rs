@@ -47,11 +47,11 @@ fn drain_all_sc<T>(core: &Core<T>) -> Vec<T> {
 }
 
 fn set_empty_tickets(core: &Core<u64>, position: i64) {
-    core.consumer.head.store(position, Ordering::Relaxed);
+    core.consumer.head.store_relaxed(position);
     core.tail.store(position, Ordering::Relaxed);
     core.producer
         .epoch
-        .store(position.wrapping_add(core.config.window), Ordering::Relaxed);
+        .store_relaxed(position.wrapping_add(core.config.window));
 }
 
 const WRAP_STARTS: [i64; 2] = [i64::MAX - 3, -4];
