@@ -1,0 +1,281 @@
+// verus: proven
+//! Transfers of exclusive bitmap IDs at their physical atomic updates.
+
+use core::sync::atomic::Ordering;
+
+use euhedral_weak_memory::atomic_weak::*;
+use euhedral_weak_memory::invariant::ObjectiveInvariant;
+use vstd::cell::CellId;
+use vstd::invariant::InvariantPredicate;
+use vstd::open_atomic_invariant;
+use vstd::prelude::*;
+use vstd::tokens::InstanceId;
+
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
+
+#[cfg(verus_keep_ghost)]
+use crate::pool::trusted::history::{advance, contiguous, last_is_unique, last_of};
+
+use super::super::trusted::WordIds;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::id_model::{IdLease, advance_stamps, has_bit, toggle, valid_stamps};
+
+verus! {
+
+broadcast use {group_view_history, group_thread_view_axioms};
+
+type Key = (CellId, nat, InstanceId, u64);
+type State = (AtomicPointsTo<u64>, (WordIds::free, WordIds::stamps));
+type WordInvariant = ObjectiveInvariant<Key, State, FreeWordPred>;
+
+pub(super) struct FreeWord {
+    atomic: PAtomicWeakU64,
+    #[allow(dead_code, reason = "ID ownership is read only by the proofs")]
+    ids: Tracked<WordIds::Instance>,
+    #[allow(dead_code, reason = "physical availability is shared between proof transitions")]
+    invariant: Tracked<WordInvariant>,
+}
+
+struct FreeWordPred;
+
+impl InvariantPredicate<Key, State> for FreeWordPred {
+    closed spec fn inv(key: Key, state: State) -> bool {
+        let (point, (free, stamps)) = state;
+        let last = last_of(point, key.1);
+        &&& point.loc() == key.0
+        &&& free.instance_id() == key.2
+        &&& stamps.instance_id() == key.2
+        &&& valid_stamps(point, key.1, last, free.value(), stamps.value())
+    }
+}
+
+impl FreeWord {
+    pub(super) closed spec fn wf(&self) -> bool {
+        &&& self.invariant@.constant().0 == self.atomic.loc()
+        &&& self.invariant@.constant().2 == self.ids@.id()
+        &&& self.invariant@.constant().3 == self.ids@.allowed()
+    }
+
+    pub(super) closed spec fn loc(&self) -> CellId {
+        self.atomic.loc()
+    }
+
+    pub(super) closed spec fn identity(&self) -> InstanceId {
+        self.ids@.id()
+    }
+
+    pub(super) closed spec fn allowed(&self) -> u64 {
+        self.ids@.allowed()
+    }
+
+    pub(super) closed spec fn namespace(&self) -> int {
+        self.invariant@.namespace()
+    }
+}
+
+} // verus!
+
+#[verus_verify]
+impl FreeWord {
+    #[verus_spec(word =>
+        with Ghost(ns): Ghost<int>, Tracked(initial): Tracked<ViewSeen> -> installed: Tracked<ViewSeen>
+        ensures word.wf(), word.allowed() == bits, word.namespace() == ns, installed@@.contains(initial@),
+    )]
+    #[inline]
+    pub(super) fn new(bits: u64) -> Self {
+        proof_decl! { let tracked installed; }
+        let word = verus_exec_expr! {{
+            let (atomic, Tracked(point), Tracked(new_view), Ghost(first)) = PAtomicWeakU64::new_incl(bits, Tracked(initial));
+            let tracked (Tracked(ids), Tracked(free), _, Tracked(stamps)) = WordIds::Instance::new(bits, first);
+            let ghost initial_stamps = stamps.value();
+            proof {
+                assert(contiguous(point.hist(), first, first));
+                last_is_unique(point, first, first);
+                assert forall|bit: u32| bit < 64 && #[trigger] has_bit(bits, bit) implies {
+                    &&& first <= initial_stamps[bit as int] <= first
+                    &&& has_bit(point.hist().value(initial_stamps[bit as int]), bit)
+                    &&& forall|time: nat| point.hist().contains_timestamp(time) && initial_stamps[bit as int] <= time <= first
+                        ==> #[trigger] has_bit(point.hist().value(time), bit)
+                    &&& point.hist().thread_view(first).contains(point.hist().thread_view(initial_stamps[bit as int]))
+                } by {
+                    assert(point.hist().get(first) == Some((bits, new_view@)));
+                }
+                installed = new_view;
+            }
+            let tracked invariant = WordInvariant::new(
+                (atomic.loc(), first, ids.id(), bits), (point, (free, stamps)), ns,
+            );
+            Self { atomic, ids: Tracked(ids), invariant: Tracked(invariant) }
+        }};
+        proof_with! { |= Tracked(installed) }
+        word
+    }
+
+    #[inline]
+    #[verus_spec(bits =>
+        with Tracked(vs): Tracked<&mut ViewSeen> -> evidence: Ghost<(AtomicPointsTo<u64>, LoadData)>
+        requires self.wf(),
+        ensures evidence@.0.loc() == self.loc(), final(vs)@.contains(old(vs)@),
+            load_relaxed(evidence@.0, old(vs)@, final(vs)@, bits, evidence@.1.timestamp, evidence@.1.message_view),
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    pub(super) fn read(&self) -> u64 {
+        proof_decl! { let ghost evidence; }
+        let bits = verus_exec_expr! {{
+            let result;
+            open_atomic_invariant!(self.invariant.borrow().inner() => state => {
+                let tracked (point, _) = &state;
+                let (bits, Ghost(event)) = self.atomic.load(Ordering::Relaxed, Tracked(vs), Tracked(point));
+                result = bits;
+                proof { evidence = (*point, event); }
+            });
+            result
+        }};
+        proof_with! { |= Ghost(evidence) }
+        bits
+    }
+
+    #[inline]
+    #[verus_spec(bits =>
+        with Tracked(vs): Tracked<&mut ViewSeen> -> evidence: Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>
+        requires self.wf(),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            evidence@.0.loc() == self.loc(), evidence@.1.loc() == self.loc(),
+            evidence@.0.hist().is_max_timestamp(evidence@.2.load_timestamp),
+            evidence@.1.hist().is_max_timestamp(evidence@.2.load_timestamp + 1),
+            update_success(evidence@.0, evidence@.1, old(vs)@, final(vs)@, bits, bits, Ordering::Relaxed, evidence@.2),
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    pub(super) fn sample(&self) -> u64 {
+        proof_decl! { let ghost evidence; }
+        let bits = verus_exec_expr! {{
+            let result;
+            open_atomic_invariant!(self.invariant.borrow().inner() => state => {
+                let tracked (mut point, (free, stamps)) = state;
+                let ghost before = point;
+                let (bits, Ghost(event)) = self.atomic.fetch_or(0, Ordering::Relaxed, Tracked(vs), Tracked(&mut point));
+                result = bits;
+                proof {
+                    let first = self.invariant@.constant().1;
+                    let last = last_of(before, first);
+                    assert(bits | 0u64 == bits) by (bit_vector);
+                    advance(before, point, first, last, bits, bits, event);
+                    last_is_unique(point, first, last + 1);
+                    ThreadView::contains_strict_contains(event.store_message_view, event.load_message_view);
+                    advance_stamps(before, point, first, last, bits, bits, stamps.value(), None);
+                    evidence = (before, point, event);
+                    state = (point, (free, stamps));
+                }
+            });
+            result
+        }};
+        proof_with! { |= Ghost(evidence) }
+        bits
+    }
+
+    #[inline]
+    #[verus_spec(out =>
+        with Tracked(vs): Tracked<&mut ViewSeen>
+            -> receipt: Tracked<(Option<IdLease>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>)>
+        requires self.wf(), bit < 64, has_bit(expected, bit),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            receipt@.1@.0.loc() == self.loc(), receipt@.1@.1.loc() == self.loc(),
+            match out {
+                Ok(observed) => {
+                    let lease = receipt@.0.unwrap();
+                    let (before, after, event) = receipt@.1@;
+                    &&& observed == expected
+                    &&& receipt@.0.is_some()
+                    &&& lease.instance_id() == self.identity()
+                    &&& lease.bit() == bit
+                    &&& lease.released_at <= event.load_timestamp
+                    &&& before.hist().contains_timestamp(lease.released_at)
+                    &&& before.hist().thread_view(lease.released_at) == lease.release_view
+                    &&& final(vs)@.contains(lease.release_view)
+                    &&& update_success(before, after, old(vs)@, final(vs)@, expected,
+                        toggle(expected, bit, false), Ordering::AcqRel, event)
+                },
+                Err(actual) => receipt@.0.is_none() && actual != expected
+                    && update_fail(receipt@.1@.0, receipt@.1@.1, old(vs)@, final(vs)@, actual, Ordering::Relaxed, receipt@.1@.2),
+            },
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    pub(super) fn claim(&self, expected: u64, bit: u32) -> Result<u64, u64> {
+        let next = expected & !(1u64 << bit);
+        proof_decl! { let tracked lease; let ghost evidence; }
+        let result = verus_exec_expr! {{
+            let result;
+            open_atomic_invariant!(self.invariant.borrow().inner() => state => {
+                let tracked (mut point, (mut free, stamps)) = state;
+                let ghost before = point;
+                let (result_value, Ghost(event)) = self.atomic.compare_exchange(
+                    expected, next, Ordering::AcqRel, Ordering::Relaxed, Tracked(vs), Tracked(&mut point),
+                );
+                result = result_value;
+                proof {
+                    let first = self.invariant@.constant().1;
+                    let last = last_of(before, first);
+                    if result_value.is_ok() {
+                        advance(before, point, first, last, expected, next, event);
+                        last_is_unique(point, first, last + 1);
+                        ThreadView::contains_strict_contains(event.store_message_view, event.load_message_view);
+                        let prior_stamps = stamps.value();
+                        let at = prior_stamps[bit as int];
+                        let tracked token = self.ids.borrow().claim(bit, &mut free);
+                        advance_stamps(before, point, first, last, expected, next, prior_stamps, Some((bit, false)));
+                        lease = Some(IdLease { token, released_at: at, release_view: before.hist().thread_view(at) });
+                        state = (point, (free, stamps));
+                    } else {
+                        lease = None;
+                        state = (point, (free, stamps));
+                    }
+                    evidence = (before, point, event);
+                }
+            });
+            result
+        }};
+        proof_with! { |= Tracked((lease, Ghost(evidence))) }
+        result
+    }
+
+    #[inline]
+    #[verus_spec(before =>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(lease): Tracked<IdLease>
+        requires self.wf(), bit < 64, lease.instance_id() == self.identity(), lease.bit() == bit,
+        ensures final(vs)@.contains(old(vs)@), !has_bit(before, bit),
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    pub(super) fn release(&self, bit: u32) -> u64 {
+        let mask = 1u64 << bit;
+        verus_exec_expr! {{
+            let result;
+            open_atomic_invariant!(self.invariant.borrow().inner() => state => {
+                let tracked (mut point, (mut free, mut stamps)) = state;
+                let ghost before = point;
+                let (word, Ghost(event)) = self.atomic.fetch_or(mask, Ordering::Release, Tracked(vs), Tracked(&mut point));
+                result = word;
+                proof {
+                    let first = self.invariant@.constant().1;
+                    let last = last_of(before, first);
+                    let next = word | mask;
+                    advance(before, point, first, last, word, next, event);
+                    last_is_unique(point, first, last + 1);
+                    self.ids.borrow().can_return(bit, &free, &lease.token);
+                    let prior_stamps = stamps.value();
+                    self.ids.borrow().give_back(bit, last + 1, &mut free, lease.token, &mut stamps);
+                    ThreadView::contains_strict_contains(event.store_message_view, event.load_message_view);
+                    advance_stamps(before, point, first, last, word, next, prior_stamps, Some((bit, true)));
+                    state = (point, (free, stamps));
+                }
+            });
+            result
+        }}
+    }
+}

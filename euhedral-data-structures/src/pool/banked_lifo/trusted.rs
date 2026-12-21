@@ -49,6 +49,22 @@ mod encoding_model;
 #[path = "verus/gate.rs"]
 pub(super) mod gate_model;
 #[cfg(verus_keep_ghost)]
+#[path = "verus/ids.rs"]
+pub(super) mod id_model;
+#[cfg(verus_keep_ghost)]
+pub(super) use id_model::word_ids as WordIds;
+#[cfg(not(verus_keep_ghost))]
+#[allow(
+    non_snake_case,
+    non_camel_case_types,
+    reason = "erased metadata ID token names"
+)]
+pub(super) mod WordIds {
+    pub type Instance = ();
+    pub type free = ();
+    pub type stamps = ();
+}
+#[cfg(verus_keep_ghost)]
 #[path = "verus/link.rs"]
 pub(super) mod link_model;
 #[cfg(verus_keep_ghost)]

@@ -16,6 +16,7 @@ euhedral-data-structures/src/pool/banked_lifo/verus/chain.rs OwnedChain objectiv
 euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs Admission objective
 euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs GateState objective
 euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs Reopened objective
+euhedral-data-structures/src/pool/banked_lifo/verus/ids.rs IdLease objective
 euhedral-data-structures/src/pool/banked_lifo/verus/link.rs LinkOwner objective
 euhedral-data-structures/src/pool/banked_lifo/verus/link.rs LinkPublication objective
 euhedral-data-structures/src/pool/banked_lifo/verus/link.rs LinkWrite objective
