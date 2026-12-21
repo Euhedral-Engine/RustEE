@@ -19,6 +19,8 @@ use trusted::{Availability, ViewSeen};
 
 #[cfg(verus_keep_ghost)]
 pub(super) use trusted::axiom_u64_trailing_zeros;
+#[cfg(verus_keep_ghost)]
+pub(in crate::pool::size_class_pool) use trusted::values;
 
 #[cfg(verus_keep_ghost)]
 use crate::pool::trusted::history::{advance, contiguous, last_is_unique, last_of};
@@ -31,11 +33,11 @@ pub(super) mod physical_word;
 #[cfg(verus_keep_ghost)]
 pub use model::CreditEvent;
 #[cfg(verus_keep_ghost)]
-use model::initial_words;
+pub(super) use model::initial_words;
 #[cfg(verus_keep_ghost)]
 pub(super) use model::{
-    AvailabilityState, initial_bitmap, initial_bitmap_valid, is_free, reserved_has_free_bit,
-    word_of, word_value,
+    AvailabilityState, bit_of, initial_bitmap, initial_bitmap_valid, is_free,
+    reserved_has_free_bit, word_of, word_value,
 };
 #[cfg(verus_keep_ghost)]
 use reads::ReadHistory;

@@ -1,6 +1,7 @@
 // verus: proven
 //! Exact admission and lock-free checkout of reusable slots.
 
+use super::super::banked_lifo::StorageError;
 use bits::low_bits;
 #[cfg(verus_keep_ghost)]
 pub(super) use credits::CreditIssuer;
@@ -10,9 +11,11 @@ use credits::physical_word::CurrentWord;
 use credits::physical_word::PhysicalWord;
 pub(super) use credits::physical_word::{SlotLease, SlotPublication};
 #[cfg(verus_keep_ghost)]
+pub(super) use credits::values;
+#[cfg(verus_keep_ghost)]
 use credits::{
-    AvailabilityState, initial_bitmap, initial_bitmap_valid, is_free, reserved_has_free_bit,
-    word_of, word_value,
+    AvailabilityState, bit_of, initial_bitmap, initial_bitmap_valid, is_free,
+    reserved_has_free_bit, word_of, word_value,
 };
 pub(super) use credits::{CreditCall, CreditReceipt};
 use credits::{Seen, SlotState, SlotView};
@@ -20,6 +23,11 @@ use credits::{Seen, SlotState, SlotView};
 use euhedral_weak_memory::atomic_weak::group_view_history;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ThreadView;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::ViewSeen;
+#[cfg(verus_keep_ghost)]
+use values::{ValueOwner, extract_values, pending_values};
+use vstd::cell::CellId;
 use vstd::prelude::*;
 
 mod bits;
@@ -36,6 +44,8 @@ broadcast use group_view_history;
 pub(super) struct AvailableSlots {
     credits: Credits,
     words: Vec<PhysicalWord>,
+    #[allow(dead_code, reason = "the layout is used only in proofs")]
+    value_locations: Ghost<Seq<CellId>>,
 }
 
 #[allow(dead_code, reason = "the return receipt is used only in proofs")]
@@ -100,21 +110,27 @@ impl AvailableSlots {
         self.credits.slots()
     }
 
+    pub closed spec fn value_locations(&self) -> Seq<CellId> {
+        self.value_locations@
+    }
+
     pub closed spec fn wf(&self, bitmap_ns: int) -> bool {
         &&& self.credits.wf()
         &&& 0 < self.slots() <= u32::MAX
+        &&& self.value_locations().len() == self.slots()
         &&& self.words@.len() == (self.slots() + 63) / 64
         &&& forall|word: int| 0 <= word < self.words@.len()
-            ==> word_layout(#[trigger] self.words@[word], self.credits, word, bitmap_ns)
+            ==> word_layout(#[trigger] self.words@[word], self.credits, word, bitmap_ns, self.value_locations())
     }
 }
 
-spec fn word_layout(word: PhysicalWord, credits: Credits, index: int, ns: int) -> bool {
+spec fn word_layout(word: PhysicalWord, credits: Credits, index: int, ns: int, locations: Seq<CellId>) -> bool {
     &&& word.wf()
     &&& word.identity() == credits.identity()
     &&& word.slots() == credits.slots()
     &&& word.word_index() == index
     &&& word.namespace() == ns
+    &&& word.value_locations() == locations
 }
 
 } // verus!
@@ -153,6 +169,8 @@ impl AvailableSlots {
                     &&& slot.instance_id() == self.identity()
                     &&& final(vs)@.contains(slot.released_view())
                     &&& slot.valid_publication()
+                    &&& slot.value_owner().valid(self.value_locations()[slot.element() as int])
+                    &&& slot.value_owner().seen(final(vs)@)
                     &&& receipt.instance_id() == self.identity()
                     &&& receipt.element().0 == call.key()
                     &&& receipt.element().2.granted()
@@ -186,20 +204,32 @@ impl AvailableSlots {
         result
     }
 
+    #[verus_spec(result => requires capacity != 0, ensures result.is_ok() ==> result->Ok_0@.len() == 0)]
+    pub(super) fn reserve_words(capacity: u32) -> Result<Vec<PhysicalWord>, StorageError> {
+        let mut words = Vec::new();
+        words
+            .try_reserve_exact(((capacity - 1) / 64 + 1) as usize)
+            .map_err(|_| StorageError)?;
+        Ok(words)
+    }
+
     #[verus_spec(result =>
-        with Ghost(credit_ns): Ghost<int>, Ghost(bitmap_ns): Ghost<int>
-            -> issuer: Tracked<CreditIssuer>
-        requires capacity != 0, words@.len() == 0,
+        with Ghost(credit_ns): Ghost<int>, Ghost(bitmap_ns): Ghost<int>,
+            Ghost(locations): Ghost<Seq<CellId>>, Tracked(owners): Tracked<Map<nat, ValueOwner>>,
+            Tracked(view): Tracked<ViewSeen> -> issuer: Tracked<CreditIssuer>
+        requires capacity != 0, words@.len() == 0, locations.len() == capacity,
+            pending_values(locations, owners, 0, view@),
         ensures result.wf(bitmap_ns), result.slots() == capacity as nat,
+            result.value_locations() == locations,
             result.credit_ns() == credit_ns, issuer@.instance_id() == result.identity(),
             issuer@.value() == 0,
     )]
-    fn initialize(capacity: u32, mut words: Vec<PhysicalWord>) -> Self {
+    pub(super) fn initialize(capacity: u32, mut words: Vec<PhysicalWord>) -> Self {
         let word_count = (capacity - 1) / 64 + 1;
         let tail_bits = capacity & WORD_MASK;
         proof_decl! {
             let ghost layout = initial_bitmap(capacity as nat);
-
+            let tracked mut owners = owners;
         }
         proof! {
             initial_bitmap_valid(capacity as nat);
@@ -218,6 +248,7 @@ impl AvailableSlots {
             invariant
                 credits.wf(),
                 layout == initial_bitmap(capacity as nat),
+                credits::initial_words(layout, capacity as nat),
                 credits.slots() == capacity,
                 credits.namespace() == credit_ns,
                 instance.id() == credits.identity(),
@@ -232,9 +263,11 @@ impl AvailableSlots {
                 words@.len() == index,
                 word_count as nat == (capacity as nat + 63) / 64,
                 capacity > 0,
+                locations.len() == capacity,
+                pending_values(locations, owners, index as nat, view@),
                 tail_bits == capacity % 64u32,
                 forall|old: int| 0 <= old < index
-                    ==> word_layout(#[trigger] words@[old], credits, old, bitmap_ns),
+                    ==> word_layout(#[trigger] words@[old], credits, old, bitmap_ns, locations),
                 forall|at: nat| index <= at < word_count
                     ==> #[trigger] tokens.dom().contains(at),
                 forall|at: nat| 0 <= at < word_count
@@ -254,15 +287,27 @@ impl AvailableSlots {
             let tracked word_token = tokens.remove(index as nat);
             let tracked returns = stamps.remove(index as nat);
             assert(value == word_value(capacity as nat, index as nat));
+            assert forall|idx: nat| word_of(idx) == index implies
+                #[trigger] is_free(value, bit_of(idx)) == (idx < capacity) by {
+                assert(idx == word_of(idx) * 64 + bit_of(idx));
+                if idx < capacity {
+                    assert(is_free(layout[word_of(idx)], bit_of(idx)));
+                } else {
+                    assert(!is_free(layout[index as nat], bit_of(idx)));
+                }
+            }
+            let tracked free = extract_values(locations, &mut owners, index as nat, view@);
             let word = PhysicalWord::new(
                 value, Ghost(bitmap_ns), Tracked(instance.clone()), Tracked(word_token), Tracked(returns),
+                Ghost(locations), Tracked((free, view)),
             );
             words.push(word);
             index += 1;
         }
         }
+        let slots = verus_exec_expr! { Self { credits, words, value_locations: Ghost(locations) } };
         proof_with! { |= Tracked(issuer) }
-        Self { credits, words }
+        slots
     }
 
     #[verus_spec(
@@ -275,6 +320,8 @@ impl AvailableSlots {
             slot.instance_id() == self.identity(),
             slot.element() == idx as nat,
             vs@.contains(slot.released_view()),
+            slot.value_owner().valid(self.value_locations()[idx as int]),
+            slot.value_owner().seen(vs@),
             call.instance_id() == self.identity(),
             call.value() == Some(idx as nat),
         ensures
@@ -298,7 +345,7 @@ impl AvailableSlots {
             assert(idx >> 6 == idx / 64u32) by (bit_vector);
             assert(index as nat == word_of(idx as nat));
             assert(index < self.words@.len());
-            assert(word_layout(self.words@[index as int], self.credits, index as int, bitmap_ns));
+            assert(word_layout(self.words@[index as int], self.credits, index as int, bitmap_ns, self.value_locations()));
         }
         let word = &self.words[index];
         let (_credit, _publication) = verus_exec_expr! {
@@ -384,6 +431,8 @@ impl AvailableSlots {
                 && out.1@.0->0.element() == out.0->0
                 && final(vs)@.contains(out.1@.0->0.released_view())
                 && out.1@.0->0.valid_publication()
+                && out.1@.0->0.value_owner().valid(self.value_locations()[out.1@.0->0.element() as int])
+                && out.1@.0->0.value_owner().seen(final(vs)@)
                 && out.0->0 < self.slots(),
             out.1@.1.instance_id() == self.identity(),
             out.1@.1.element().0 == call.key(),
@@ -425,6 +474,8 @@ impl AvailableSlots {
                 && out.1@->Ok_0.element() == out.0->0
                 && final(vs)@.contains(out.1@->Ok_0.released_view())
                 && out.1@->Ok_0.valid_publication()
+                && out.1@->Ok_0.value_owner().valid(self.value_locations()[out.1@->Ok_0.element() as int])
+                && out.1@->Ok_0.value_owner().seen(final(vs)@)
                 && out.0->0 < self.slots(),
             out.0 is None ==> out.1@ == Err(reserved),
     {
@@ -460,6 +511,8 @@ impl AvailableSlots {
                 && out.1@->Ok_0.element() == out.0->0
                 && final(vs)@.contains(out.1@->Ok_0.released_view())
                 && out.1@->Ok_0.valid_publication()
+                && out.1@->Ok_0.value_owner().valid(self.value_locations()[out.1@->Ok_0.element() as int])
+                && out.1@->Ok_0.value_owner().seen(final(vs)@)
                 && out.0->0 < self.slots(),
             out.0 is None ==> out.1@ == Err(reserved)
                 && out.2@ is Some
@@ -532,6 +585,8 @@ impl AvailableSlots {
             out.1@.element() == out.0,
             final(vs)@.contains(out.1@.released_view()),
             out.1@.valid_publication(),
+            out.1@.value_owner().valid(self.value_locations()[out.1@.element() as int]),
+            out.1@.value_owner().seen(final(vs)@),
             out.0 < self.slots(),
     {
         let words_for_credits = ((available - 1) / 64 + 1) as usize;
@@ -570,6 +625,8 @@ impl AvailableSlots {
                 && out.1@->Ok_0.element() == out.0->0
                 && final(vs)@.contains(out.1@->Ok_0.released_view())
                 && out.1@->Ok_0.valid_publication()
+                && out.1@->Ok_0.value_owner().valid(self.value_locations()[out.1@->Ok_0.element() as int])
+                && out.1@->Ok_0.value_owner().seen(final(vs)@)
                 && out.0->0 < self.slots(),
             out.0 is None ==> out.1@ == Err(reserved),
     {
@@ -618,6 +675,8 @@ impl AvailableSlots {
             out.1@.element() == out.0,
             final(vs)@.contains(out.1@.released_view()),
             out.1@.valid_publication(),
+            out.1@.value_owner().valid(self.value_locations()[out.1@.element() as int]),
+            out.1@.value_owner().seen(final(vs)@),
             out.0 < self.slots(),
     {
         let ghost initial_view = vs@;
