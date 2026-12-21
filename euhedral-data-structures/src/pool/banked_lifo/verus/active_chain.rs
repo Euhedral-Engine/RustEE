@@ -156,7 +156,7 @@ pub(in crate::pool::banked_lifo) open spec fn member_support(
     &&& unit.is_some() ==> {
         let held = unit.unwrap();
         let published = held.publication.value();
-        &&& positive_units(held, published.binding.key, held.birth)
+        &&& positive_units(held, published.binding.key, held.birth) && held.ordinary()
         &&& published.epoch == identity
         &&& published.epoch_reset.pending == Some(instance)
         &&& root.is_some() ==> {

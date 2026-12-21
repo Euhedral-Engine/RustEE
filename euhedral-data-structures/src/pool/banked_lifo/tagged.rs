@@ -359,7 +359,7 @@ pub(super) open spec fn matches_admission(handle: MemberHandle, prior: CohortMes
         let published = prior.publication.unwrap();
         let held = handle.value().record().unwrap();
         &&& handle.value().record().is_some()
-        &&& held.acquired_for(published.binding.key, view, amount)
+        &&& held.acquired_for(published.binding.key, view, amount) && held.ordinary()
         &&& held.publication.value() == published
         &&& prior.identity == Some((held.publication.instance_id(), held.birth))
     } else {
@@ -1893,7 +1893,7 @@ impl TaggedHead {
                     &&& roots.0.is_some()
                     &&& retired.publication.value() == start
                     &&& prior.value().identity == Some((retired.publication.instance_id(), retired.birth))
-                    &&& retired.acquired_for(start.binding.key, final(vs)@, amount as u64)
+                    &&& retired.acquired_for(start.binding.key, final(vs)@, amount as u64) && retired.ordinary()
                 }
             },
             match result {

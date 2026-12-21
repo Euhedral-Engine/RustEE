@@ -93,6 +93,25 @@ pub open spec fn carries_raw(held: Multiset<RefUnit>, actor: Option<nat>) -> boo
     }
 }
 
+pub(in crate::pool::banked_lifo) proof fn carries_raw_join(
+    ordinary: Multiset<RefUnit>, pinned: Multiset<RefUnit>, actor: nat,
+)
+    requires carries_raw(ordinary, None), carries_raw(pinned, Some(actor)),
+    ensures carries_raw(ordinary.add(pinned), Some(actor)),
+        carries_raw(pinned.add(ordinary), Some(actor)),
+{
+    let raw = raw_unit(pinned, actor);
+    let joined = ordinary.add(pinned);
+    assert(ordinary.count(raw) == 0);
+    assert(joined.count(raw) == 1);
+    assert forall|unit: RefUnit| #[trigger] joined.count(unit) > 0 && unit.raw.is_some() implies unit == raw by {
+        assert(ordinary.count(unit) == 0);
+        assert(pinned.count(unit) > 0);
+    }
+    assert(raw_unit(joined, actor) == raw);
+    assert(joined =~= pinned.add(ordinary));
+}
+
 pub ghost struct RecordDecrement {
     pub subject: ((InstanceId, nat), RecordPublication),
     pub before: u64,
@@ -1155,6 +1174,7 @@ impl ReferenceUnits {
             old(self).birth == other.birth, left + right <= u64::MAX,
         ensures final(self).acquired(cell, view, (left + right) as u64),
             final(self).birth == old(self).birth, final(self).publication == old(self).publication,
+            final(self).token.multiset() == old(self).token.multiset().add(other.token.multiset()),
             old(self).ordinary() && other.ordinary() ==> final(self).ordinary(),
     {
         self.join_for(other, cell.key(), view, left, right);
@@ -1167,6 +1187,7 @@ impl ReferenceUnits {
             old(self).birth == other.birth, left + right <= u64::MAX,
         ensures final(self).acquired_for(key, view, (left + right) as u64),
             final(self).birth == old(self).birth, final(self).publication == old(self).publication,
+            final(self).token.multiset() == old(self).token.multiset().add(other.token.multiset()),
             old(self).ordinary() && other.ordinary() ==> final(self).ordinary(),
     {
         let birth = self.birth;
