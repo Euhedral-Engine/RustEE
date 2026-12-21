@@ -75,6 +75,7 @@ impl BankedLifo {
                 right.key() == actor.key(), right.value().is_none(),
                 invoked == old(vs)@, vs@.contains(initial.returned),
                 initial.point.loc() == refs.loc() && initial.event.order == Relaxed,
+                initial.count <= pin_limit(refs.slot_catalog().1),
                 load_relaxed(initial.point, invoked, initial.returned, initial.count, initial.event.timestamp,
                     initial.event.message_view),
                 observed.witnessed(refs.history_id(), refs.loc()), observed.count() == count,

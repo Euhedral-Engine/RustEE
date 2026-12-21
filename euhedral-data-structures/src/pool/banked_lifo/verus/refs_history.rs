@@ -2,6 +2,7 @@
 //! History regions for private reference counts that can be reused.
 
 use super::super::references::ReferenceCount;
+use super::super::references::pin_limit;
 use super::metadata::MetadataKey;
 use super::refs_model::ReferenceUnits;
 use core::sync::atomic::Ordering;
@@ -177,9 +178,11 @@ impl<'a> RawRecordPin<'a> {
         let step = self.terminal;
         let first = self.initial;
         let observed = self.read.count();
+        let limit = pin_limit(count.slot_catalog().1);
         &&& count.wf()
         &&& self.count == count && self.key == count.key() && first.point.loc() == count.loc()
         &&& first.event.order == Ordering::Relaxed
+        &&& first.count <= limit && observed <= limit
         &&& load_relaxed(first.point, invoked, first.returned, first.count, first.event.timestamp,
             first.event.message_view)
         &&& step.entered.contains(first.returned) && step.returned == returned
@@ -187,8 +190,10 @@ impl<'a> RawRecordPin<'a> {
         &&& first.event.timestamp <= step.event.load_timestamp
         &&& if self.units.is_some() {
             &&& 0 < observed < u64::MAX
+            &&& observed as nat + 1 <= limit
             &&& self.units.unwrap().acquired(count, returned, 1)
             &&& self.units.unwrap().point == step.after
+            &&& (RefRegion { first: self.units.unwrap().birth, last: step.event.load_timestamp }).covers(step.before.hist())
             &&& self.read.point == step.before && self.read.at() == step.event.load_timestamp
             &&& self.read.message() == step.event.load_message_view
             &&& step.before.loc() == count.loc() && step.after.loc() == count.loc()
