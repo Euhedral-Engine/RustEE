@@ -2,9 +2,9 @@
 //! Binds the claim token to the Rust guard and consumes it through the native release.
 
 use super::flag::ClaimFlag;
-#[cfg(verus_keep_ghost)]
-use super::ownership::{ReleaseData, release_still_in_history};
-use super::{ClaimCell, ClaimGuard, ClaimPayload, FailedRead, IsThread, ReleaseOwner, ReleasedMessage};
+use super::{
+    ClaimCell, ClaimGuard, ClaimPayload, FailedRead, IsThread, ReleaseOwner, ReleasedMessage,
+};
 use core::marker::PhantomData;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::AtomicHistory;
@@ -17,6 +17,8 @@ use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(verus_keep_ghost)]
 use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::InstanceId;
 
 verus! {
 
@@ -36,15 +38,46 @@ impl<T> ClaimCell<T> {
         self.claimed.loc()
     }
 
-    pub(in crate::sync) closed spec fn witnesses_failure(&self, witness: FailedRead, attempt: Event) -> bool {
-        self.claimed.witnesses_failure(witness, attempt)
+    pub(in crate::sync) proof fn proof_state(tracked &self)
+        -> (tracked state: (&super::FlagInvariant<T>, &super::Instance))
+        requires self.wf(),
+        ensures
+            state.0.namespace() == self.namespace(),
+            state.0.constant().0 == self.location(),
+            state.0.constant().1 == self.proof_instance(),
+            state.1.id() == self.proof_instance(),
+    {
+        self.claimed.proof_state()
     }
 
-    pub(in crate::sync) proof fn failed_source(&self, witness: FailedRead, attempt: Event)
-        requires self.witnesses_failure(witness, attempt),
-        ensures attempt.kind() == (EventKind::FailedCas { location: self.location(), source: witness.element() }),
+    pub(in crate::sync) closed spec fn proof_instance(&self) -> InstanceId {
+        self.claimed.proof_instance()
+    }
+
+    pub(in crate::sync) proof fn failure_witness_identity(&self, witness: FailedRead, attempt: Event)
+        ensures self.witnesses_failure(witness, attempt) == (
+            witness.instance_id() == self.proof_instance()
+            && attempt.occurred()
+            && attempt.execution() == execution()
+            && attempt.kind() == (EventKind::FailedCas { location: self.location(), source: witness.element() })
+        ),
     {
-        self.claimed.failed_source(witness, attempt);
+        self.claimed.failure_witness_identity(witness, attempt);
+    }
+
+    pub(in crate::sync) proof fn release_witness_identity(&self, witness: ReleasedMessage, write: Event)
+        ensures self.witnesses_release(witness, write) == (
+            witness.instance_id() == self.proof_instance()
+            && write.occurred()
+            && write.execution() == execution()
+            && write.kind() == (EventKind::Write { location: self.location(), timestamp: witness.element().stamp, seq_cst: false })
+        ),
+    {
+        self.claimed.release_witness_identity(witness, write);
+    }
+
+    pub(in crate::sync) closed spec fn witnesses_failure(&self, witness: FailedRead, attempt: Event) -> bool {
+        self.claimed.witnesses_failure(witness, attempt)
     }
 
     pub(in crate::sync) proof fn read_failed_source(
@@ -64,54 +97,8 @@ impl<T> ClaimCell<T> {
         self.claimed.read_failed_source(credit, witness, attempt)
     }
 
-    pub(in crate::sync) proof fn cut_with_attempts(
-        tracked &self,
-        tracked credit: OpenInvariantCredit,
-        tracked firing: Option<&FailedRead>,
-        firing_claim: Event,
-        tracked retry: Option<&FailedRead>,
-        retry_claim: Event,
-        tracked release: Option<&ReleasedMessage>,
-        release_write: Event,
-        tracked first_release: Option<&ReleasedMessage>,
-        first_write: Event,
-    ) -> ((history, current, payload, last): (AtomicHistory<bool>, (nat, bool), Option<T>, Option<ReleaseData>))
-        requires
-            self.wf(),
-            firing.is_some() ==> self.witnesses_failure(*firing.unwrap(), firing_claim),
-            retry.is_some() ==> self.witnesses_failure(*retry.unwrap(), retry_claim),
-            release.is_some() ==> self.witnesses_release(*release.unwrap(), release_write),
-            first_release.is_some() ==> self.witnesses_release(*first_release.unwrap(), first_write),
-        ensures
-            firing.is_some() ==> history.get_value(firing.unwrap().element()) == Some(true),
-            retry.is_some() ==> history.get_value(retry.unwrap().element()) == Some(true),
-            release.is_some() ==> release_still_in_history(history, release.unwrap().element()),
-            first_release.is_some() ==> {
-                let data = first_release.unwrap().element();
-                &&& release_still_in_history(history, data)
-                &&& last.is_some() && current.0 == data.stamp ==> last.unwrap() == data
-            },
-            last.is_some() ==> {
-                &&& current == (last.unwrap().stamp, false)
-                &&& release_still_in_history(history, last.unwrap())
-            },
-            super::ownership::claim_history(history, current),
-            super::ownership::ordered_messages(history),
-            payload.is_some() == !current.1,
-        opens_invariants [self.namespace()]
-    {
-        self.claimed.cut_with_attempts(credit, firing, firing_claim, retry, retry_claim, release, release_write, first_release, first_write)
-    }
-
     pub(in crate::sync) closed spec fn witnesses_release(&self, message: ReleasedMessage, write: Event) -> bool {
         self.claimed.witnesses_release(message, write)
-    }
-
-    pub(in crate::sync) proof fn release_stamp(&self, message: ReleasedMessage, write: Event)
-        requires self.witnesses_release(message, write),
-        ensures write.kind() == (EventKind::Write { location: self.location(), timestamp: message.element().stamp, seq_cst: false }),
-    {
-        self.claimed.release_stamp(message, write);
     }
 
     pub(in crate::sync) closed spec fn timestamp(&self, view: ThreadView) -> Option<nat> {
@@ -133,13 +120,34 @@ impl<T> ClaimCell<T> {
         self.claimed.timestamp_monotone(before, after);
     }
 
+    pub(in crate::sync) closed spec fn valid(&self, value: T) -> bool {
+        self.claimed.valid(value)
+    }
+
+    pub(in crate::sync) const fn new_with_namespace(value: T, Ghost(namespace): Ghost<int>) -> (cell: Self)
+        ensures
+            cell.wf(),
+            cell.namespace() == namespace,
+            forall|payload: T| #[trigger] cell.valid(payload),
+    {
+        Self::new_with_predicate(value, Ghost(namespace), Ghost(|_: T| true))
+    }
+
     #[allow(unused_mut, reason = "the constructor moves the erased permission into the flag")]
-    pub(super) const fn new_with_namespace(value: T, Ghost(namespace): Ghost<int>) -> (cell: Self)
-        ensures cell.wf(), cell.namespace() == namespace,
+    pub(in crate::sync) const fn new_with_predicate(
+        value: T,
+        Ghost(namespace): Ghost<int>,
+        Ghost(predicate): Ghost<spec_fn(T) -> bool>,
+    ) -> (cell: Self)
+        requires predicate(value),
+        ensures
+            cell.wf(),
+            cell.namespace() == namespace,
+            forall|payload: T| #[trigger] cell.valid(payload) == predicate(payload),
     {
         let mut value = ClaimPayload::initialize(value);
         let tracked permission = value.initialized.borrow_mut().tracked_take();
-        let claimed = ClaimFlag::new(Tracked(permission), Ghost(namespace));
+        let claimed = ClaimFlag::new(Tracked(permission), Ghost(namespace), Ghost(predicate));
         Self { claimed, value }
     }
 
@@ -154,6 +162,7 @@ impl<T> ClaimCell<T> {
             guard.is_some() ==> {
                 &&& guard.unwrap().cell() == self
                 &&& guard.unwrap().active()
+                &&& self.valid(*guard.unwrap().payload_value())
                 &&& guard.unwrap().ready(final(view)@)
                 &&& guard.unwrap().claim_view().contains(final(view)@)
                 &&& attempt@.kind() == (EventKind::Write {
@@ -287,7 +296,7 @@ impl<T> ClaimGuard<'_, T> {
     #[inline]
     pub(super) fn release_inner(&mut self, order: &mut LocalOrder)
         -> ((unlock, thread, view): (Ghost<Event>, Tracked<IsThread>, Tracked<ViewSeen>))
-        requires old(self).active(),
+        requires old(self).active(), old(self).cell().valid(*old(self).payload_value()),
         ensures
             final(self).token@.is_none(),
             final(self).cell() == old(self).cell(),
@@ -319,7 +328,7 @@ impl<T> ClaimGuard<'_, T> {
         Tracked(view): Tracked<&mut ViewSeen>,
         Ghost(owner): Ghost<ReleaseOwner>,
     ) -> ((unlock, thread, message): (Ghost<Event>, Tracked<IsThread>, Tracked<ReleasedMessage>))
-        requires old(self).active(), old(self).ready(old(view)@),
+        requires old(self).active(), old(self).ready(old(view)@), old(self).cell().valid(*old(self).payload_value()),
         ensures
             final(self).token@.is_none(),
             final(view)@.contains(old(view)@),
@@ -356,7 +365,7 @@ impl<T> ClaimGuard<'_, T> {
         Tracked(view): Tracked<ViewSeen>,
         Ghost(owner): Ghost<ReleaseOwner>,
     ) -> ((write, message): (Ghost<Event>, Tracked<ReleasedMessage>))
-        requires self.active(), self.ready(view@),
+        requires self.active(), self.ready(view@), self.cell().valid(*self.payload_value()),
         ensures
             self.cell().witnesses_release(message@, write@),
             self.claim_timestamp() < message@.element().stamp,
@@ -377,7 +386,7 @@ impl<T> ClaimGuard<'_, T> {
         -> ((unlock, fence, thread, view): (
             Ghost<Event>, Ghost<Event>, Tracked<IsThread>, Tracked<ViewSeen>,
         ))
-        requires self.active(),
+        requires self.active(), self.cell().valid(*self.payload_value()),
         ensures
             unlock@.occurred(),
             fence@.occurred(),
@@ -412,7 +421,7 @@ impl<T> ClaimGuard<'_, T> {
         Ghost(owner): Ghost<ReleaseOwner>,
     )
         -> ((unlock, fence, thread, view, message): FencedRelease)
-        requires self.active(), self.ready(initial_view@),
+        requires self.active(), self.ready(initial_view@), self.cell().valid(*self.payload_value()),
         ensures
             view@@.contains(initial_view@),
             self.cell().witnesses_release(message@, unlock@),

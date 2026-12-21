@@ -25,9 +25,9 @@ mod flag;
 mod guard;
 
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
-pub(super) use self::flag_erased::{FailedRead, ReleaseOwner, ReleasedMessage};
-#[cfg(all(not(loom), not(verus_keep_ghost)))]
 use self::flag_erased::{ClaimToken, FlagInvariant, Instance};
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+pub(super) use self::flag_erased::{FailedRead, ReleaseOwner, ReleasedMessage};
 
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 mod flag_erased {
@@ -43,19 +43,21 @@ mod flag_erased {
 pub(super) use ownership::ReleaseOwner;
 
 #[cfg(verus_keep_ghost)]
-type Instance = ownership::ClaimOwnership::Instance;
+pub(super) type Instance = ownership::ClaimOwnership::Instance;
 #[cfg(verus_keep_ghost)]
 type ClaimToken = ownership::ClaimOwnership::guard;
 #[cfg(verus_keep_ghost)]
 pub(super) type FailedRead = ownership::ClaimOwnership::failed_reads;
 #[cfg(verus_keep_ghost)]
 pub(super) type ReleasedMessage = ownership::ClaimOwnership::released_messages;
+verus! {
 #[cfg(verus_keep_ghost)]
-type FlagInvariant<T> = euhedral_weak_memory::invariant::ObjectiveInvariant<
+pub(super) type FlagInvariant<T> = euhedral_weak_memory::invariant::ObjectiveInvariant<
     (
         vstd::cell::CellId,
         vstd::tokens::InstanceId,
         vstd::cell::CellId,
+        spec_fn(T) -> bool,
     ),
     (
         euhedral_weak_memory::atomic_weak::AtomicPointsTo<bool>,
@@ -66,6 +68,8 @@ type FlagInvariant<T> = euhedral_weak_memory::invariant::ObjectiveInvariant<
     ),
     ownership::FlagPredicate,
 >;
+
+} // verus!
 
 #[cfg(not(loom))]
 use vstd::thread::IsThread;

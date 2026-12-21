@@ -171,7 +171,7 @@ fn a_callback_panic_propagates_after_releasing_the_slot() {
         catch_unwind(AssertUnwindSafe(|| hook.fire())).expect_err("callback panic propagates");
     assert_eq!(panic.downcast_ref::<&str>(), Some(&"stored callback"));
     assert!(
-        !hook.slot.is_claimed(),
+        hook.claim_slot(&mut HookOrder::begin()).is_some(),
         "invocation must happen after release"
     );
     assert!(!hook.fire(), "the firing transition already happened");

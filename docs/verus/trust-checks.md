@@ -84,7 +84,10 @@ proven file: the stub `#[verus_spec]` writes beside each verified function, the 
 `tokenized_state_machine!` writes in the machine's module, and the `const _` of `objective_tokens!`. A crate whose
 manifest sets `[package.metadata.verus] verify = true` with no log fails. The audit also recognizes inferred
 resolution records for enum moves. For the named methods, it checks the enum, variant, local, and payload type, and
-requires the verifier's inferred read kind for both reads. Verification covers the release build.
+requires the verifier's inferred read kind for both reads. The completion journal has one manual
+`Objective` implementation for its map of immutable event facts and persistent claim receipts.
+The audit checks the journal and receipt fields in the compiled VIR, including their modes.
+Verification covers the release build.
 
 `scripts/verus/check_verified.py` checks the output of the verify step itself: it fails unless Verus printed a
 `verification results` line with a nonzero count and no errors for vstd and each crate. The checker also rejects

@@ -21,11 +21,13 @@ use vstd::open_atomic_invariant;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::fired_history::fire_history;
-use super::{FireInvariant, IsThread};
-use super::progress::{Pending, Progress};
-#[cfg(verus_keep_ghost)]
 use super::Phase;
+#[cfg(verus_keep_ghost)]
+use super::ProtocolKey;
+#[cfg(verus_keep_ghost)]
+use super::fired_history::fire_history;
+use super::progress::{Pending, Progress};
+use super::{FireInvariant, IsThread, ProgressSeed};
 
 verus! {
 
@@ -51,6 +53,8 @@ impl FiredFlag {
         &&& self.inv@.constant().0.loc() == self.loc()
         &&& self.ledger().wf()
         &&& self.ledger().namespace() == self.namespace()
+        &&& self.ledger().key().initial == self.initial()
+        &&& self.ledger().key().publication == self.inv@.constant().0
     }
 
     #[inline]
@@ -66,6 +70,22 @@ impl FiredFlag {
     pub closed spec fn ledger(&self) -> &Progress {
         &self.progress
     }
+
+    pub(super) proof fn tracked_ledger(tracked &self) -> (tracked progress: &Progress)
+        ensures progress == self.ledger(),
+    {
+        &self.progress
+    }
+
+    pub proof fn protocol_key_agrees(&self)
+        requires self.wf(),
+        ensures
+            self.ledger().wf(),
+            self.ledger().namespace() == self.namespace(),
+            self.ledger().key().initial == self.initial(),
+            self.ledger().key().publication.loc() == self.loc(),
+            forall|view: ThreadView| #[trigger] self.ledger().key().timestamp(view) == self.timestamp(view),
+    {}
 
     pub closed spec fn namespace(&self) -> int {
         self.inv@.namespace()
@@ -95,10 +115,17 @@ impl FiredFlag {
     }
 
     #[inline]
-    pub(super) const fn new(Ghost(namespace): Ghost<int>) -> (flag: Self)
+    pub(super) const fn new<T>(
+        _slot: &ClaimCell<T>,
+        seed: Tracked<ProgressSeed>,
+        Ghost(namespace): Ghost<int>,
+    ) -> (flag: Self)
+        requires _slot.wf(), forall|key: ProtocolKey| #[trigger] seed@.wf(key),
         ensures
             flag.wf(),
             flag.namespace() == namespace,
+            flag.ledger().key().names(_slot),
+            flag.ledger().id() == seed@.id(),
     {
         broadcast use group_view_history;
         let (atomic, Tracked(points_to), Tracked(view), Ghost(initial)) = PAtomicWeakBool::new(false);
@@ -110,8 +137,11 @@ impl FiredFlag {
                 assert(history.get(t).is_some());
             }
         }
+        let ghost key = ProtocolKey {
+            publication: points_to, initial, slot: _slot.location(), slot_instance: _slot.proof_instance(),
+        };
         let tracked inv = FireInvariant::new((points_to, initial), points_to, namespace);
-        let progress = Progress::new(Ghost(namespace));
+        let progress = Progress::new(seed, Ghost(namespace), Ghost(key));
         FiredFlag { atomic, progress, inv: Tracked(inv) }
     }
 
@@ -251,6 +281,7 @@ impl FiredFlag {
             self.wf(),
             slot.active(),
             slot.ready(initial_view@),
+            slot.cell().valid(*slot.payload_value()),
         ensures
             slot.cell().witnesses_release(message@, unlock@),
             message@.element().owner == owner,
@@ -328,6 +359,7 @@ impl FiredFlag {
                     &&& guard.unwrap().active()
                     &&& guard.unwrap().ready(final_view@@)
                     &&& guard.unwrap().cell() == slot
+                    &&& slot.valid(*guard.unwrap().payload_value())
                     &&& self.timestamp(guard.unwrap().claim_view()).is_some()
                     &&& self.initial() < self.timestamp(guard.unwrap().claim_view()).unwrap()
                 }
@@ -377,6 +409,7 @@ impl FiredFlag {
             guard.active(),
             guard.ready(initial_view@),
             guard.cell() == slot,
+            slot.valid(*guard.payload_value()),
             self.ledger().owns(ticket@),
             ticket@.element().1 == Phase::Rechecking,
         ensures
@@ -417,6 +450,7 @@ impl FiredFlag {
                     &&& claimed.unwrap().active()
                     &&& claimed.unwrap().ready(final_view@@)
                     &&& claimed.unwrap().cell() == slot
+                    &&& slot.valid(*claimed.unwrap().payload_value())
                     &&& retry@.unwrap().kind() == (EventKind::Write {
                         location: slot.location(), timestamp: claimed.unwrap().claim_timestamp(), seq_cst: true,
                     })

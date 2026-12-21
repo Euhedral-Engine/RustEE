@@ -1,10 +1,14 @@
 // verus: proven
 //! Recheck and retry obligations at a final fenced unlock.
 
+use super::ProtocolKey;
 use super::fired::FiredFlag;
 use super::registration::{FireTrace, RecheckTrace};
 use crate::sync::ClaimCell;
-use crate::sync::claim_cell::ownership::{ReleaseData, failure_precedes_free_tip, ordered_messages};
+use crate::sync::claim_cell::ownership::{
+    ReleaseData, claim_history, failure_precedes_free_tip, ordered_messages,
+    release_still_in_history,
+};
 use euhedral_weak_memory::atomic_weak::full_fence::{
     Event, EventKind, recheck_after_publication, retry_after_fence, sequenced_before,
 };
@@ -12,6 +16,7 @@ use euhedral_weak_memory::atomic_weak::{AtomicHistory, AtomicPointsTo, group_vie
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::cell::CellId;
 use vstd::invariant::OpenInvariantCredit;
+use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 
 verus! {
@@ -169,140 +174,147 @@ pub proof fn retry_precludes_a_final_register_unlock(
     }
 }
 
-/// Samples the actual claim flag once. A completed registration cannot own the
-/// final unlock after the first fire failed to claim.
-pub(super) proof fn after_failed_fire<T>(
-    fired: &FiredFlag,
-    tracked slot: &ClaimCell<T>,
-    tracked fire: &FireTrace,
-    tracked registration: &RecheckTrace,
-    tracked credit: OpenInvariantCredit,
-) -> (current: (nat, bool))
-    requires
-        slot.wf(),
-        fire.matches_failed(fired, slot),
-        registration.matches(fired, slot),
-    ensures
-        match registration.unlock.kind() {
-            EventKind::Write { timestamp, .. } => current != (timestamp, false),
-            _ => false,
-        },
-    opens_invariants [slot.namespace()]
-{
-    let tracked firing_failure = fire.failed.tracked_borrow();
-    let tracked retry_failure = if registration.failed.is_some() {
-        Some(registration.failed.tracked_borrow())
-    } else {
-        None
-    };
-    let tracked retry_release = if registration.drained.is_some() {
-        Some(&registration.drained.tracked_borrow().message)
-    } else {
-        None
-    };
-    let (history, current, _, _) = slot.cut_with_attempts(
-        credit, Some(firing_failure), fire.claim.unwrap(),
-        retry_failure, registration.retry.unwrap(),
-        retry_release, registration.drained.unwrap().write, None, arbitrary(),
-    );
-    assert(registration.matches(fired, slot));
-    assert(fire.matches_failed(fired, slot));
-    if let (EventKind::Write { timestamp, .. }, EventKind::Load { source, .. }) =
-        (registration.unlock.kind(), registration.read.kind()) {
-        if current == (timestamp, false) {
-            assert(firing_failure.element() == fire.failed.unwrap().element());
-            assert(fire.claim.unwrap().execution() == registration.unlock.execution());
-            failure_precedes_free_tip(history, timestamp, firing_failure.element());
-            recheck_observes_first_fire(
-                fire.publication, fire.claim.unwrap(), registration.unlock, registration.fence, registration.read,
-                fired.loc(), slot.location(), fired.initial(), firing_failure.element(), timestamp, source,
-                registration.fired,
-            );
-            if retry_failure.is_some() {
-                last_unlock_excludes_failed_retry(
-                    registration.unlock, registration.fence, registration.retry.unwrap(), slot.location(),
-                    timestamp, retry_failure.unwrap().element(), history,
-                );
-            } else {
-                let released = retry_release.unwrap().element().stamp;
-                assert(history.get(released).is_some());
-                euhedral_weak_memory::atomic_weak::history_get_contains_timestamp(history, released);
-                assert(timestamp < released);
-            }
-        }
-    }
-    current
+pub(super) ghost struct TerminalCut<T> {
+    pub active: Set<nat>,
+    pub started: nat,
+    pub first_completed: bool,
+    pub last: Option<ReleaseData>,
+    pub payload: Option<T>,
+    pub unresolved: Set<nat>,
+    pub outcomes: Map<nat, bool>,
+    pub registration_record: Option<ReleaseData>,
 }
 
-/// A firing thread may take an empty slot. Its release still carries the
-/// publication into any registration whose unlock could be the last one.
-pub(super) proof fn after_successful_fire<T>(
-    fired: &FiredFlag,
-    tracked slot: &ClaimCell<T>,
-    tracked fire: &FireTrace,
-    tracked registration: &RecheckTrace,
-    tracked credit: OpenInvariantCredit,
-) -> (last: Option<ReleaseData>)
+proof fn retired_recheck_excludes_latest(
+    key: ProtocolKey,
+    history: AtomicHistory<bool>,
+    last: ReleaseData,
+    registration: RecheckTrace,
+    fire: FireTrace,
+)
     requires
-        slot.wf(),
-        fire.matches_release(fired, slot),
-        registration.matches(fired, slot),
-    ensures last != Some(registration.unlocked.element()),
-    opens_invariants [slot.namespace()]
+        claim_history(history, (last.stamp, false)),
+        ordered_messages(history),
+        release_still_in_history(history, last),
+        registration.valid(key),
+        registration.unlocked.element() == last,
+        fire.first,
+        fire.valid(key),
+        fire.failed_in(key) ==> {
+            history.get_value(fire.failed.unwrap().element()) == Some(true)
+        },
+        !fire.failed_in(key) ==> {
+            let release = fire.drained.unwrap().message.element();
+            &&& release_still_in_history(history, release)
+            &&& release.stamp != last.stamp
+        },
+        registration.failed.is_some()
+            ==> history.get_value(registration.failed.unwrap().element()) == Some(true),
+        registration.drained.is_some()
+            ==> release_still_in_history(history, registration.drained.unwrap().message.element()),
+    ensures false,
 {
-    let tracked firing_release = &fire.drained.tracked_borrow().message;
-    let tracked retry_failure = if registration.failed.is_some() {
-        Some(registration.failed.tracked_borrow())
-    } else {
-        None
-    };
-    let tracked retry_release = if registration.drained.is_some() {
-        Some(&registration.drained.tracked_borrow().message)
-    } else {
-        None
-    };
-    let (history, current, _, last) = slot.cut_with_attempts(
-        credit, None, arbitrary(),
-        retry_failure, registration.retry.unwrap(), retry_release, registration.drained.unwrap().write,
-        Some(firing_release), fire.drained.unwrap().write,
-    );
-    if last == Some(registration.unlocked.element()) {
-        broadcast use group_view_history;
-        let unlocked = registration.unlocked.element();
-        let published = firing_release.element();
-        assert(history.get(published.stamp).is_some());
-        assert(history.contains_timestamp(published.stamp));
-        assert(published.stamp <= current.0);
-        if published.stamp == current.0 {
-            assert(published == unlocked);
-            assert(false);
-        }
-        assert(published.stamp <= unlocked.acquired.0);
-        assert(history.get(unlocked.acquired.0).is_some());
-        assert(unlocked.acquired.1.contains(published.view));
-        fired.timestamp_monotone(published.view, unlocked.acquired.1);
-        if let EventKind::Load { source, .. } = registration.read.kind() {
-            assert(fired.initial() < source);
+    if let EventKind::Load { source, .. } = registration.read.kind() {
+        if fire.failed_in(key) {
+            let failed_source = fire.failed.unwrap().element();
+            failure_precedes_free_tip(history, last.stamp, failed_source);
+            recheck_observes_first_fire(
+                fire.publication, fire.claim.unwrap(), registration.unlock, registration.fence, registration.read,
+                key.publication.loc(), key.slot, key.initial, failed_source, last.stamp, source, registration.fired,
+            );
+        } else {
+            broadcast use group_view_history;
+            let release = fire.drained.unwrap().message.element();
+            assert(history.get(release.stamp).is_some());
+            assert(history.contains_timestamp(release.stamp));
+            assert(release.stamp < last.stamp);
+            assert(release.stamp <= last.acquired.0);
+            assert(history.get(last.acquired.0).is_some());
+            assert(last.acquired.1.contains(release.view));
+            key.publication.get_timestamp_monotonic(last.acquired.1, release.view);
+            assert(key.initial < source);
             assert(registration.fired);
         }
-        if let EventKind::Write { timestamp, .. } = registration.unlock.kind() {
-            assert(timestamp == unlocked.stamp) by {
-                slot.release_stamp(registration.unlocked, registration.unlock);
-            }
-            if retry_failure.is_some() {
-                last_unlock_excludes_failed_retry(
-                    registration.unlock, registration.fence, registration.retry.unwrap(), slot.location(),
-                    timestamp, retry_failure.unwrap().element(), history,
-                );
-            } else {
-                let released = retry_release.unwrap().element().stamp;
-                assert(history.get(released).is_some());
-                assert(history.contains_timestamp(released));
-                assert(timestamp < released);
-            }
-        }
     }
-    last
+    if registration.failed.is_some() {
+        last_unlock_excludes_failed_retry(
+            registration.unlock, registration.fence, registration.retry.unwrap(), key.slot, last.stamp,
+            registration.failed.unwrap().element(), history,
+        );
+    } else {
+        let released = registration.drained.unwrap().message.element().stamp;
+        assert(history.get(released).is_some());
+        euhedral_weak_memory::atomic_weak::history_get_contains_timestamp(history, released);
+        assert(last.stamp < released);
+    }
+}
+
+pub(super) proof fn sample_terminal<T>(
+    tracked fired: &FiredFlag,
+    tracked slot: &ClaimCell<T>,
+    tracked slot_credit: OpenInvariantCredit,
+    tracked ledger_credit: OpenInvariantCredit,
+) -> (cut: TerminalCut<T>)
+    requires
+        fired.wf(),
+        slot.wf(),
+        fired.ledger().key().names(slot),
+        fired.namespace() != slot.namespace(),
+    ensures
+        cut.active.is_empty() && cut.first_completed && cut.last.is_some()
+            && cut.last.unwrap().owner.is_registration()
+            ==> cut.registration_record != cut.last,
+    opens_invariants [fired.namespace(), slot.namespace()]
+{
+    fired.protocol_key_agrees();
+    let tracked ledger = fired.tracked_ledger();
+    let key = ledger.key();
+    let tracked (flag, instance) = slot.proof_state();
+    let sampled;
+    open_atomic_invariant_in_proof!(slot_credit => flag.inner() => state => {
+        let tracked (points, (current, stored)) = state;
+        instance.latest_release(&current);
+        let last = current.value().4;
+        let owner = if last.is_some() { last.unwrap().owner.operation } else { 0 };
+        let tracked operations = ledger.completed_at_cut(ledger_credit, owner);
+        let registration_record = if operations.registrar.is_some() {
+            Some(operations.registrar.unwrap().unlocked.element())
+        } else {
+            None
+        };
+        let payload = if stored.is_some() { Some(*stored.unwrap().value().value()) } else { None };
+        if operations.active.is_empty() && operations.fired.is_some() && last.is_some()
+            && last.unwrap().owner.is_registration() && registration_record == last
+        {
+            let tracked trace = operations.registrar.tracked_borrow();
+            let tracked fire = operations.fired.tracked_borrow();
+            if fire.failed_in(key) {
+                let tracked failed = fire.failed.tracked_borrow();
+                instance.failure_is_in_history(failed.element(), &current, failed);
+            } else {
+                let tracked released = &fire.drained.tracked_borrow().message;
+                instance.release_is_in_history(released.element(), &current, released);
+                assert(released.element().stamp != last.unwrap().stamp);
+            }
+            if trace.failed.is_some() {
+                let tracked failed = trace.failed.tracked_borrow();
+                instance.failure_is_in_history(failed.element(), &current, failed);
+            }
+            if trace.drained.is_some() {
+                let tracked released = &trace.drained.tracked_borrow().message;
+                instance.release_is_in_history(released.element(), &current, released);
+            }
+            retired_recheck_excludes_latest(key, points.hist(), last.unwrap(), *trace, *fire);
+        }
+        sampled = TerminalCut {
+            active: operations.active,
+            started: operations.issued,
+            first_completed: operations.fired.is_some(),
+            last, payload, unresolved: operations.callbacks, outcomes: operations.outcomes, registration_record,
+        };
+        state = (points, (current, stored));
+    });
+    sampled
 }
 
 } // verus!

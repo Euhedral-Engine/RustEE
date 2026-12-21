@@ -3,9 +3,9 @@
 use super::loom::AtomicBool;
 #[cfg(loom)]
 use super::loom::Ordering;
-#[cfg(not(loom))]
+#[cfg(all(not(loom), test))]
 use euhedral_weak_memory::atomic_weak::full_fence::LocalOrder;
-#[cfg(not(loom))]
+#[cfg(all(not(loom), test))]
 use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(not(loom))]
 use vstd::prelude::*;
@@ -15,17 +15,33 @@ use vstd::thread::IsThread;
 #[cfg(not(loom))]
 mod fired;
 #[cfg(not(loom))]
-mod registration;
-#[cfg(not(loom))]
 mod progress;
+#[cfg(not(loom))]
+mod registration;
 mod slot;
+
+#[cfg(verus_keep_ghost)]
+#[path = "completion_hook/verus/protocol_key.rs"]
+mod protocol_key;
+#[cfg(verus_keep_ghost)]
+use protocol_key::ProtocolKey;
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+type ProtocolKey = ();
+
+#[cfg(verus_keep_ghost)]
+#[path = "completion_hook/verus/progress_journal.rs"]
+mod progress_journal;
 
 #[cfg(verus_keep_ghost)]
 #[path = "completion_hook/verus/progress_machine.rs"]
 mod progress_machine;
 
 #[cfg(verus_keep_ghost)]
-use progress_machine::{Instance as ProgressInstance, Pending, Phase, ProgressInvariant, Submission};
+use progress_journal::TraceReceipt as RecordedCall;
+#[cfg(verus_keep_ghost)]
+use progress_machine::{
+    Instance as ProgressInstance, Pending, Phase, ProgressInvariant, ProgressSeed, Submission,
+};
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type ProgressInstance = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
@@ -33,9 +49,13 @@ type Pending = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type Submission = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
+type RecordedCall = ();
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
 type Phase = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type ProgressInvariant = ();
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+type ProgressSeed = ();
 
 #[cfg(verus_keep_ghost)]
 #[path = "completion_hook/verus/fired_history.rs"]
@@ -55,9 +75,12 @@ type FireInvariant = euhedral_weak_memory::invariant::ObjectiveInvariant<
     euhedral_weak_memory::atomic_weak::AtomicPointsTo<bool>,
     fired_history::FirePredicate,
 >;
-use super::{ClaimCell, ClaimGuard};
+#[cfg(loom)]
+use super::ClaimCell;
+#[cfg(any(loom, test))]
+use super::ClaimGuard;
 
-#[cfg(not(loom))]
+#[cfg(all(not(loom), test))]
 type HookOrder = LocalOrder;
 
 #[cfg(loom)]
@@ -72,7 +95,7 @@ impl HookOrder {
 
 #[cfg(loom)]
 type StoredCallback = Callback;
-#[cfg(not(loom))]
+#[cfg(all(not(loom), test))]
 type StoredCallback = registration::Entry<Callback>;
 
 /// What a [`CompletionHook`] runs.
@@ -96,17 +119,17 @@ pub type Callback = Box<dyn FnOnce() + Send>;
 pub struct CompletionHook {
     #[cfg(loom)]
     fired: AtomicBool,
-    #[cfg(not(loom))]
-    fired: fired::FiredFlag,
+    #[cfg(loom)]
     slot: ClaimCell<Option<StoredCallback>>,
+    #[cfg(not(loom))]
+    protocol: registration::Hook<Callback>,
 }
 
 impl CompletionHook {
     #[cfg(not(loom))]
     pub const fn new() -> Self {
         Self {
-            fired: fired::FiredFlag::new(Ghost::assume_new()),
-            slot: ClaimCell::new(None),
+            protocol: registration::Hook::new(Ghost::assume_new()),
         }
     }
 
@@ -121,33 +144,20 @@ impl CompletionHook {
     /// Runs `callback` when the hook fires, or at once if it already has. Returns the callback untouched
     /// when one is already registered or another registration is in progress.
     pub fn register(&self, callback: Callback) -> Result<(), Callback> {
-        let mut order = HookOrder::begin();
         #[cfg(not(loom))]
         {
-            use registration::Registration;
-            let (decision, view, ticket, submission) = registration::begin(&self.fired, &self.slot, &mut order);
-            let offered = registration::Entry::new(callback, submission);
-            match decision {
-                Registration::Run => {
-                    registration::finish_registration(self.fired.progress(), ticket, Ok(()), Some(offered)).0
-                }
-                Registration::Refused => {
-                    registration::finish_registration(self.fired.progress(), ticket, Err(offered), None).0
-                }
-                Registration::Held(slot) => {
-                    self.register_with_view(slot, offered, &mut order, view, ticket)
-                }
-            }
+            self.protocol.register(callback, |callback| callback()).0
         }
         #[cfg(loom)]
         {
+            let mut order = HookOrder::begin();
             if self.load_fired(&mut order) {
-                slot::invoke_once(callback);
+                callback();
                 return Ok(());
             }
             let Some(slot) = self.claim_slot(&mut order) else {
                 if self.load_fired(&mut order) {
-                    slot::invoke_once(callback);
+                    callback();
                     return Ok(());
                 }
                 return Err(callback);
@@ -156,7 +166,7 @@ impl CompletionHook {
         }
     }
 
-    #[cfg(not(loom))]
+    #[cfg(all(not(loom), test))]
     #[inline]
     fn register_with_view(
         &self,
@@ -166,9 +176,24 @@ impl CompletionHook {
         view: Tracked<ViewSeen>,
         ticket: Tracked<Pending>,
     ) -> Result<(), Callback> {
-        let (result, callback, _, ticket, _) =
-            registration::finish(&self.fired, &self.slot, slot, callback, order, view, ticket);
-        registration::finish_registration(self.fired.progress(), ticket, result, callback).0
+        let (result, callback, _, ticket, trace) = registration::finish(
+            &self.protocol.fired,
+            &self.protocol.slot,
+            slot,
+            callback,
+            order,
+            view,
+            ticket,
+        );
+        registration::finish_registration(
+            self.protocol.fired.progress(),
+            ticket,
+            result,
+            callback,
+            registration::with_recheck(trace),
+            |callback| callback(),
+        )
+        .0
     }
 
     #[cfg(any(loom, test))]
@@ -181,7 +206,7 @@ impl CompletionHook {
     ) -> Result<(), Callback> {
         #[cfg(not(loom))]
         {
-            let (ticket, submission) = registration::start_registration(&self.fired);
+            let (ticket, submission) = registration::start_registration(&self.protocol.fired);
             let offered = registration::Entry::new(callback, submission);
             self.register_with_view(slot, offered, order, Tracked::assume_new(), ticket)
         }
@@ -200,14 +225,13 @@ impl CompletionHook {
     /// Marks the hook fired and tries to take the stored callback. An overlapping registration can
     /// run the stored callback after this call returns. Returns whether this call marked the hook fired.
     pub fn fire(&self) -> bool {
-        let mut order = HookOrder::begin();
         #[cfg(not(loom))]
         {
-            let (first, callback, ticket, _) = registration::prepare_fire(&self.fired, &self.slot, &mut order);
-            registration::finish_fire(self.fired.progress(), ticket, first, callback).0
+            self.protocol.fire(|callback| callback()).0
         }
         #[cfg(loom)]
         {
+            let mut order = HookOrder::begin();
             if self.fired.swap(true, Ordering::SeqCst) {
                 return false;
             }
@@ -221,7 +245,7 @@ impl CompletionHook {
     fn load_fired(&self, _order: &mut HookOrder) -> bool {
         #[cfg(not(loom))]
         {
-            self.fired.recheck(_order, Tracked::assume_new()).0
+            self.protocol.fired.recheck(_order, Tracked::assume_new()).0
         }
         #[cfg(loom)]
         self.fired.load(Ordering::SeqCst)
@@ -232,7 +256,7 @@ impl CompletionHook {
     fn claim_slot(&self, _order: &mut HookOrder) -> Option<ClaimGuard<'_, Option<StoredCallback>>> {
         #[cfg(not(loom))]
         {
-            self.slot.try_claim_ordered(_order)
+            self.protocol.slot.try_claim_ordered(_order)
         }
         #[cfg(loom)]
         self.slot.try_claim()
@@ -251,7 +275,7 @@ impl CompletionHook {
         let callback = slot::take(&mut *slot);
         drop(slot);
         if let Some(callback) = callback {
-            slot::invoke_once(callback);
+            callback();
         }
     }
 }
@@ -265,7 +289,7 @@ impl Default for CompletionHook {
 impl std::fmt::Debug for CompletionHook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         #[cfg(not(loom))]
-        let fired = self.fired.hint();
+        let fired = self.protocol.fired.hint();
         #[cfg(loom)]
         let fired = self.fired.load(Ordering::Relaxed);
         f.debug_struct("CompletionHook")

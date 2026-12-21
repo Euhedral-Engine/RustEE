@@ -250,11 +250,11 @@ objective_tokens!(ClaimOwnership { current, guard, failed_reads, released_messag
 pub struct FlagPredicate;
 
 impl<T> InvariantPredicate<
-    (CellId, InstanceId, CellId),
+    (CellId, InstanceId, CellId, spec_fn(T) -> bool),
     (AtomicPointsTo<bool>, (ClaimOwnership::current, Option<ViewAt<PayloadPointsTo<T>>>)),
 > for FlagPredicate {
     open spec fn inv(
-        key: (CellId, InstanceId, CellId),
+        key: (CellId, InstanceId, CellId, spec_fn(T) -> bool),
         state: (AtomicPointsTo<bool>, (ClaimOwnership::current, Option<ViewAt<PayloadPointsTo<T>>>)),
     ) -> bool {
         &&& key.0 == state.0.loc()
@@ -266,6 +266,7 @@ impl<T> InvariantPredicate<
         &&& state.1.1.is_some() == !state.1.0.value().1
         &&& state.1.1.is_some() ==> {
             &&& state.1.1.unwrap().value().id() == key.2
+            &&& (key.3)(*state.1.1.unwrap().value().value())
             &&& state.1.0.value().2.contains(state.1.1.unwrap().thread_view())
         }
     }

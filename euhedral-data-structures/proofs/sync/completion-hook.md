@@ -49,6 +49,17 @@ operation ledger retains pending rechecks, retries, fire claims, and
 invocations. A normal return consumes the token. Each submission also
 gets its own permit, which follows the actual callback into and out of
 the slot. Normal invocation and refusal resolve that permit exactly once.
-Two equal callback values still represent separate submissions. Applying the final-cut implications to a whole execution still needs to
-associate the last slot release with the completed operation's receipt. The Rust guard lifetime and boxed
-callback dispatch are part of the reviewed boundary.
+Two equal callback values still represent separate submissions.
+
+The operation journal retains normally completed firing and rechecking
+receipts. Its key binds the fired allocation and the slot's allocation and
+claim instance. The terminal observation samples the journal and slot
+invariants together. When the first fire and the exact last registration
+unlock have matching receipts, the slot cannot end at that unlock.
+
+The native API delegates to the same checked registration and firing
+functions. Its callback dispatcher invokes the supplied box when given
+ownership. The terminal proof still needs to establish that every last
+registration release has a matching completed receipt and that every
+unresolved callback at a quiescent cut is in the slot. The Rust guard
+lifetime and boxed dispatch are part of the reviewed boundary.

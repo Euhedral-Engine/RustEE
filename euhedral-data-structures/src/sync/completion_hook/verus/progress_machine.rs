@@ -6,6 +6,8 @@
     reason = "the state machine macro names its module after the machine"
 )]
 
+use super::ProtocolKey;
+use super::progress_journal::TraceJournal;
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use euhedral_weak_memory::objective_tokens;
 use verus_state_machines_macros::tokenized_state_machine;
@@ -44,6 +46,12 @@ tokenized_state_machine!(CompletionProgress {
         #[sharding(variable)]
         pub active: Set<(nat, Phase)>,
 
+        #[sharding(variable)]
+        pub active_ids: Set<nat>,
+
+        #[sharding(variable)]
+        pub completed: Set<nat>,
+
         #[sharding(set)]
         pub pending: Set<(nat, Phase)>,
 
@@ -61,6 +69,8 @@ tokenized_state_machine!(CompletionProgress {
         empty() {
             init next = 0;
             init active = Set::empty();
+            init active_ids = Set::empty();
+            init completed = Set::empty();
             init pending = Set::empty();
             init callbacks = Set::empty();
             init awaiting_callback = Set::empty();
@@ -74,6 +84,7 @@ tokenized_state_machine!(CompletionProgress {
             add callbacks += set { pre.next };
             update active = pre.active.insert((pre.next, Phase::Registering));
             update awaiting_callback = pre.awaiting_callback.insert(pre.next);
+            update active_ids = pre.active_ids.insert(pre.next);
             update next = pre.next + 1;
         }
     }
@@ -82,6 +93,7 @@ tokenized_state_machine!(CompletionProgress {
         begin_fire() {
             add pending += set { (pre.next, Phase::Publishing) };
             update active = pre.active.insert((pre.next, Phase::Publishing));
+            update active_ids = pre.active_ids.insert(pre.next);
             update next = pre.next + 1;
         }
     }
@@ -106,13 +118,37 @@ tokenized_state_machine!(CompletionProgress {
     transition! {
         finish(id: nat) {
             remove pending -= set { (id, Phase::Returning) };
+            assert !pre.completed.contains(id);
             update active = pre.active.remove((id, Phase::Returning));
+            update active_ids = pre.active_ids.remove(id);
+            update completed = pre.completed.insert(id);
         }
     }
 
     #[invariant]
     pub fn active_matches_pending(&self) -> bool {
         self.active =~= self.pending
+    }
+
+    property! {
+        has_finished(id: nat) {
+            assert id < pre.next && !pre.active_ids.contains(id) ==> pre.completed.contains(id);
+        }
+    }
+
+    #[invariant]
+    pub fn every_started_operation_is_tracked(&self) -> bool {
+        forall|id: nat| #![trigger self.active_ids.contains(id)] #![trigger self.completed.contains(id)]
+            (id < self.next) == (self.active_ids.contains(id) || self.completed.contains(id))
+            && !(self.active_ids.contains(id) && self.completed.contains(id))
+    }
+
+    #[invariant]
+    pub fn active_ids_match_pending(&self) -> bool {
+        &&& forall|entry: (nat, Phase)| #[trigger] self.active.contains(entry)
+            ==> self.active_ids.contains(entry.0)
+        &&& forall|id: nat| #[trigger] self.active_ids.contains(id)
+            ==> exists|phase: Phase| #[trigger] self.active.contains((id, phase))
     }
 
     #[invariant]
@@ -142,40 +178,94 @@ tokenized_state_machine!(CompletionProgress {
     fn empty_inductive(post: Self) {}
 
     #[inductive(begin_registration)]
-    fn begin_registration_inductive(pre: Self, post: Self) {}
+    fn begin_registration_inductive(pre: Self, post: Self) {
+        assert forall|id: nat| #[trigger] post.active_ids.contains(id)
+            implies exists|phase: Phase| #[trigger] post.active.contains((id, phase)) by {
+            let phase = if id == pre.next { Phase::Registering } else {
+                choose|phase: Phase| #[trigger] pre.active.contains((id, phase))
+            };
+            assert(post.active.contains((id, phase)));
+        }
+    }
 
     #[inductive(begin_fire)]
-    fn begin_fire_inductive(pre: Self, post: Self) {}
+    fn begin_fire_inductive(pre: Self, post: Self) {
+        assert forall|id: nat| #[trigger] post.active_ids.contains(id)
+            implies exists|phase: Phase| #[trigger] post.active.contains((id, phase)) by {
+            let phase = if id == pre.next { Phase::Publishing } else {
+                choose|phase: Phase| #[trigger] pre.active.contains((id, phase))
+            };
+            assert(post.active.contains((id, phase)));
+        }
+    }
 
     #[inductive(resolve_callback)]
     fn resolve_callback_inductive(pre: Self, post: Self, id: nat, invoked: bool) {}
 
     #[inductive(advance)]
-    fn advance_inductive(pre: Self, post: Self, id: nat, before: Phase, after: Phase) {}
+    fn advance_inductive(pre: Self, post: Self, id: nat, before: Phase, after: Phase) {
+        assert forall|active: nat| #[trigger] post.active_ids.contains(active)
+            implies exists|phase: Phase| #[trigger] post.active.contains((active, phase)) by {
+            let phase = if active == id { after } else {
+                choose|phase: Phase| #[trigger] pre.active.contains((active, phase))
+            };
+            assert(post.active.contains((active, phase)));
+        }
+    }
 
     #[inductive(finish)]
     fn finish_inductive(pre: Self, post: Self, id: nat) {}
 });
 
-objective_tokens!(CompletionProgress { next, active, pending, callbacks, awaiting_callback, outcomes });
+objective_tokens!(CompletionProgress { next, active, active_ids, completed, pending, callbacks, awaiting_callback, outcomes });
 
 pub(super) type Instance = CompletionProgress::Instance;
 pub(super) type Pending = CompletionProgress::pending;
 pub(super) type Submission = CompletionProgress::callbacks;
 type State = (
-    (CompletionProgress::next, CompletionProgress::active),
-    (CompletionProgress::awaiting_callback, CompletionProgress::outcomes),
+    ((CompletionProgress::next, CompletionProgress::active), (CompletionProgress::active_ids, CompletionProgress::completed)),
+    ((CompletionProgress::awaiting_callback, CompletionProgress::outcomes), TraceJournal),
 );
-pub(super) type ProgressInvariant = ObjectiveInvariant<InstanceId, State, ProgressPredicate>;
+
+pub(super) tracked struct ProgressSeed {
+    pub tracked instance: Instance,
+    pub tracked state: State,
+}
+
+impl ProgressSeed {
+    pub(super) open spec fn id(&self) -> InstanceId {
+        self.instance.id()
+    }
+
+    pub(super) open spec fn wf(&self, key: ProtocolKey) -> bool {
+        ProgressPredicate::inv((self.id(), key), self.state)
+    }
+}
+
+pub(super) type ProgressInvariant = ObjectiveInvariant<(InstanceId, ProtocolKey), State, ProgressPredicate>;
 
 pub(super) struct ProgressPredicate;
 
-impl InvariantPredicate<InstanceId, State> for ProgressPredicate {
-    open spec fn inv(id: InstanceId, state: State) -> bool {
-        &&& state.0.0.instance_id() == id
-        &&& state.0.1.instance_id() == id
-        &&& state.1.0.instance_id() == id
-        &&& state.1.1.instance_id() == id
+impl InvariantPredicate<(InstanceId, ProtocolKey), State> for ProgressPredicate {
+    open spec fn inv(key: (InstanceId, ProtocolKey), state: State) -> bool {
+        let id = key.0;
+        let ((next, active), (active_ids, completed)) = state.0;
+        let ((awaiting, outcomes), journal) = state.1;
+        &&& next.instance_id() == id
+        &&& active.instance_id() == id
+        &&& active_ids.instance_id() == id
+        &&& completed.instance_id() == id
+        &&& awaiting.instance_id() == id
+        &&& outcomes.instance_id() == id
+        &&& journal.entries.dom() =~= completed.value()
+        &&& journal.first.is_some() ==> {
+            let first = journal.first.unwrap();
+            &&& journal.entries.dom().contains(first)
+            &&& journal.entries[first].fire.is_some()
+            &&& journal.entries[first].fire.unwrap().first
+        }
+        &&& forall|operation: nat| #[trigger] journal.entries.dom().contains(operation)
+            ==> journal.entries[operation].valid(key.1, operation)
     }
 }
 

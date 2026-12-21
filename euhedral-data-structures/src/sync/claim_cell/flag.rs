@@ -4,7 +4,8 @@
 use super::IsThread;
 #[cfg(verus_keep_ghost)]
 use super::ownership::{
-    ClaimOwnership, ReleaseData, append_message, release_still_in_history, claim_history, initialized, released_claim, successful_claim,
+    ClaimOwnership, ReleaseData, append_message, claim_history, initialized, released_claim,
+    successful_claim,
 };
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::PAtomicWeakBool;
@@ -28,8 +29,12 @@ use vstd::open_atomic_invariant;
 #[cfg(verus_keep_ghost)]
 use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::InstanceId;
 
-use super::{ClaimToken, FailedRead, FlagInvariant, Instance, PayloadPointsTo, ReleaseOwner, ReleasedMessage};
+use super::{
+    ClaimToken, FailedRead, FlagInvariant, Instance, PayloadPointsTo, ReleaseOwner, ReleasedMessage,
+};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ViewAt;
 
@@ -63,6 +68,22 @@ impl<T> ClaimFlag<T> {
         self.atomic.loc()
     }
 
+    pub(super) proof fn proof_state(tracked &self)
+        -> (tracked state: (&FlagInvariant<T>, &Instance))
+        requires self.wf(),
+        ensures
+            state.0.namespace() == self.namespace(),
+            state.0.constant().0 == self.loc(),
+            state.0.constant().1 == self.proof_instance(),
+            state.1.id() == self.proof_instance(),
+    {
+        (self.inv.borrow(), self.instance.borrow())
+    }
+
+    pub closed spec fn valid(&self, value: T) -> bool {
+        (self.inv@.constant().3)(value)
+    }
+
     pub closed spec fn payload(&self) -> CellId {
         self.inv@.constant().2
     }
@@ -70,6 +91,28 @@ impl<T> ClaimFlag<T> {
     pub closed spec fn namespace(&self) -> int {
         self.inv@.namespace()
     }
+
+    pub closed spec fn proof_instance(&self) -> InstanceId {
+        self.instance@.id()
+    }
+
+    pub proof fn failure_witness_identity(&self, witness: FailedRead, attempt: Event)
+        ensures self.witnesses_failure(witness, attempt) == (
+            witness.instance_id() == self.proof_instance()
+            && attempt.occurred()
+            && attempt.execution() == euhedral_weak_memory::atomic_weak::full_fence::execution()
+            && attempt.kind() == (EventKind::FailedCas { location: self.loc(), source: witness.element() })
+        ),
+    {}
+
+    pub proof fn release_witness_identity(&self, witness: ReleasedMessage, write: Event)
+        ensures self.witnesses_release(witness, write) == (
+            witness.instance_id() == self.proof_instance()
+            && write.occurred()
+            && write.execution() == euhedral_weak_memory::atomic_weak::full_fence::execution()
+            && write.kind() == (EventKind::Write { location: self.loc(), timestamp: witness.element().stamp, seq_cst: false })
+        ),
+    {}
 
     pub closed spec fn owns(&self, token: ClaimToken) -> bool {
         token.instance_id() == self.instance@.id()
@@ -81,11 +124,6 @@ impl<T> ClaimFlag<T> {
         &&& attempt.execution() == euhedral_weak_memory::atomic_weak::full_fence::execution()
         &&& attempt.kind() == (EventKind::FailedCas { location: self.loc(), source: witness.element() })
     }
-
-    pub(super) proof fn failed_source(&self, witness: FailedRead, attempt: Event)
-        requires self.witnesses_failure(witness, attempt),
-        ensures attempt.kind() == (EventKind::FailedCas { location: self.loc(), source: witness.element() }),
-    {}
 
     pub(super) proof fn read_failed_source(
         tracked &self,
@@ -111,76 +149,12 @@ impl<T> ClaimFlag<T> {
         snapshot
     }
 
-    pub(super) proof fn cut_with_attempts(
-        tracked &self,
-        tracked credit: OpenInvariantCredit,
-        tracked firing: Option<&FailedRead>,
-        firing_claim: Event,
-        tracked retry: Option<&FailedRead>,
-        retry_claim: Event,
-        tracked release: Option<&ReleasedMessage>,
-        release_write: Event,
-        tracked first_release: Option<&ReleasedMessage>,
-        first_write: Event,
-    ) -> ((history, current, payload, last): (AtomicHistory<bool>, (nat, bool), Option<T>, Option<ReleaseData>))
-        requires
-            self.wf(),
-            firing.is_some() ==> self.witnesses_failure(*firing.unwrap(), firing_claim),
-            retry.is_some() ==> self.witnesses_failure(*retry.unwrap(), retry_claim),
-            release.is_some() ==> self.witnesses_release(*release.unwrap(), release_write),
-            first_release.is_some() ==> self.witnesses_release(*first_release.unwrap(), first_write),
-        ensures
-            firing.is_some() ==> history.get_value(firing.unwrap().element()) == Some(true),
-            retry.is_some() ==> history.get_value(retry.unwrap().element()) == Some(true),
-            release.is_some() ==> release_still_in_history(history, release.unwrap().element()),
-            first_release.is_some() ==> {
-                let data = first_release.unwrap().element();
-                &&& release_still_in_history(history, data)
-                &&& last.is_some() && current.0 == data.stamp ==> last.unwrap() == data
-            },
-            last.is_some() ==> {
-                &&& current == (last.unwrap().stamp, false)
-                &&& release_still_in_history(history, last.unwrap())
-            },
-            claim_history(history, current),
-            super::ownership::ordered_messages(history),
-            payload.is_some() == !current.1,
-        opens_invariants [self.namespace()]
-    {
-        let snapshot;
-        open_atomic_invariant_in_proof!(credit => self.inv.borrow().inner() => state => {
-            let tracked (points_to, (current, stored)) = state;
-            if let Some(failed) = firing {
-                self.instance.borrow().failure_is_in_history(failed.element(), &current, failed);
-            }
-            if let Some(failed) = retry {
-                self.instance.borrow().failure_is_in_history(failed.element(), &current, failed);
-            }
-            if let Some(message) = release {
-                self.instance.borrow().release_is_in_history(message.element(), &current, message);
-            }
-            if let Some(message) = first_release {
-                self.instance.borrow().release_is_in_history(message.element(), &current, message);
-            }
-            self.instance.borrow().latest_release(&current);
-            let payload = if stored.is_some() { Some(*stored.unwrap().value().value()) } else { None };
-            snapshot = (points_to.hist(), (current.value().0, current.value().1), payload, current.value().4);
-            state = (points_to, (current, stored));
-        });
-        snapshot
-    }
-
     pub closed spec fn witnesses_release(&self, message: ReleasedMessage, write: Event) -> bool {
         &&& message.instance_id() == self.instance@.id()
         &&& write.occurred()
         &&& write.execution() == euhedral_weak_memory::atomic_weak::full_fence::execution()
         &&& write.kind() == (EventKind::Write { location: self.loc(), timestamp: message.element().stamp, seq_cst: false })
     }
-
-    pub(super) proof fn release_stamp(&self, message: ReleasedMessage, write: Event)
-        requires self.witnesses_release(message, write),
-        ensures write.kind() == (EventKind::Write { location: self.loc(), timestamp: message.element().stamp, seq_cst: false }),
-    {}
 
     pub(super) proof fn acquire_includes_release(
         tracked &self,
@@ -230,11 +204,14 @@ impl<T> ClaimFlag<T> {
     pub(super) const fn new(
         Tracked(payload): Tracked<PayloadPointsTo<T>>,
         Ghost(namespace): Ghost<int>,
+        Ghost(predicate): Ghost<spec_fn(T) -> bool>,
     ) -> (flag: Self)
+        requires predicate(*payload.value()),
         ensures
             flag.wf(),
             flag.namespace() == namespace,
             flag.payload() == payload.id(),
+            forall|value: T| #[trigger] flag.valid(value) == predicate(value),
     {
         let ghost payload_id = payload.id();
         let tracked (frozen, initialized_at) = ViewAt::new(payload);
@@ -251,7 +228,7 @@ impl<T> ClaimFlag<T> {
             _,
         ) = ClaimOwnership::Instance::start(initial, view@, points_to);
         let tracked inv = FlagInvariant::<T>::new(
-            (atomic.loc(), instance.id(), payload_id), (points_to, (current, Some(frozen))), namespace,
+            (atomic.loc(), instance.id(), payload_id, predicate), (points_to, (current, Some(frozen))), namespace,
         );
         ClaimFlag { atomic, instance: Tracked(instance), inv: Tracked(inv) }
     }
@@ -287,6 +264,7 @@ impl<T> ClaimFlag<T> {
             claimed ==> {
                 &&& self.owns(token@.unwrap().0)
                 &&& token@.unwrap().1.id() == self.payload()
+                &&& self.valid(*token@.unwrap().1.value())
                 &&& final(view)@.contains(token@.unwrap().0.value().1)
                 &&& token@.unwrap().0.value().1.contains(final(view)@)
                 &&& self.timestamp(final(view)@).is_some()
@@ -369,6 +347,7 @@ impl<T> ClaimFlag<T> {
             self.wf(),
             self.owns(held),
             payload.id() == self.payload(),
+            self.valid(*payload.value()),
             self.timestamp(old(view)@).is_some(),
             held.value().0 <= self.timestamp(old(view)@).unwrap(),
             old(view)@.contains(held.value().1),

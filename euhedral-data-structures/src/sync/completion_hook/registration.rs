@@ -2,8 +2,12 @@
 //! Connects the registration decision and slot access to the same acquired view.
 
 #[cfg(verus_keep_ghost)]
-use super::Phase;
-use super::{fired::FiredFlag, progress::{Pending, Progress, Submission}, slot};
+use super::{Phase, ProtocolKey, progress::RecordedCall};
+use super::{
+    fired::FiredFlag,
+    progress::{Pending, Progress, Submission},
+    slot,
+};
 use crate::sync::claim_cell::{FailedRead, ReleaseOwner, ReleasedMessage};
 use crate::sync::{ClaimCell, ClaimGuard};
 use euhedral_weak_memory::atomic_weak::full_fence::{Event, LocalOrder};
@@ -15,6 +19,8 @@ use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(verus_keep_ghost)]
 use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::InstanceId;
 
 verus! {
 
@@ -25,53 +31,80 @@ type PreparedFire<T> = (bool, Option<Entry<T>>, Tracked<Pending>, Tracked<FireTr
 type Invocation<T> = Ghost<Option<(T, nat)>>;
 
 #[allow(dead_code, reason = "the trace is erased in native builds")]
-pub(super) tracked struct DrainRelease {
+pub tracked struct DrainRelease {
     pub ghost write: Event,
     pub tracked message: ReleasedMessage,
 }
 
+impl DrainRelease {
+    pub(super) proof fn duplicate(tracked &self) -> (tracked copy: Self)
+        ensures copy == *self,
+    {
+        Self { write: self.write, message: self.message }
+    }
+}
+
 #[allow(dead_code, reason = "the trace is erased in native builds")]
-pub(super) tracked struct FireTrace {
+pub tracked struct FireTrace {
     pub ghost publication: Event,
+    pub ghost first: bool,
     pub ghost claim: Option<Event>,
     pub tracked failed: Option<FailedRead>,
     pub tracked drained: Option<DrainRelease>,
 }
 
 impl FireTrace {
-    pub(super) open spec fn matches_failed<T>(self, fired: &FiredFlag, slot: &ClaimCell<T>) -> bool {
+    pub(super) proof fn duplicate(tracked &self) -> (tracked copy: Self)
+        ensures copy == *self,
+    {
+        let tracked failed = if self.failed.is_some() { Some(*self.failed.tracked_borrow()) } else { None };
+        let tracked drained = if self.drained.is_some() {
+            Some(self.drained.tracked_borrow().duplicate())
+        } else {
+            None
+        };
+        Self { publication: self.publication, first: self.first, claim: self.claim, failed, drained }
+    }
+
+    pub open spec fn failed_in(self, key: ProtocolKey) -> bool {
+        &&& self.first
         &&& self.publication.occurred()
         &&& self.publication.execution() == execution()
         &&& self.publication.kind() == (EventKind::Write {
-            location: fired.loc(), timestamp: fired.initial() + 1, seq_cst: true,
+            location: key.publication.loc(), timestamp: key.initial + 1, seq_cst: true,
         })
         &&& self.claim.is_some()
         &&& self.failed.is_some()
         &&& self.publication.execution() == self.claim.unwrap().execution()
         &&& sequenced_before(self.publication, self.claim.unwrap())
-        &&& slot.witnesses_failure(self.failed.unwrap(), self.claim.unwrap())
+        &&& key.failed(self.failed.unwrap(), self.claim.unwrap())
         &&& self.claim.unwrap().occurred()
         &&& self.claim.unwrap().kind() == (EventKind::FailedCas {
-            location: slot.location(), source: self.failed.unwrap().element(),
+            location: key.slot, source: self.failed.unwrap().element(),
         })
     }
 
-    pub(super) open spec fn matches_release<T>(self, fired: &FiredFlag, slot: &ClaimCell<T>) -> bool {
+    pub open spec fn released_in(self, key: ProtocolKey) -> bool {
+        &&& self.first
         &&& self.publication.occurred()
         &&& self.publication.execution() == execution()
         &&& self.publication.kind() == (EventKind::Write {
-            location: fired.loc(), timestamp: fired.initial() + 1, seq_cst: true,
+            location: key.publication.loc(), timestamp: key.initial + 1, seq_cst: true,
         })
         &&& self.drained.is_some()
         &&& self.drained.unwrap().message.element().owner.is_drain()
-        &&& slot.witnesses_release(self.drained.unwrap().message, self.drained.unwrap().write)
-        &&& fired.timestamp(self.drained.unwrap().message.element().view).is_some()
-        &&& fired.initial() < fired.timestamp(self.drained.unwrap().message.element().view).unwrap()
+        &&& key.released(self.drained.unwrap().message, self.drained.unwrap().write)
+        &&& key.timestamp(self.drained.unwrap().message.element().view).is_some()
+        &&& key.initial < key.timestamp(self.drained.unwrap().message.element().view).unwrap()
     }
+    pub open spec fn valid(self, key: ProtocolKey) -> bool {
+        self.first ==> self.failed_in(key) || self.released_in(key)
+    }
+
 }
 
 #[allow(dead_code, reason = "the trace is erased in native builds")]
-pub(super) tracked struct RecheckTrace {
+pub tracked struct RecheckTrace {
     pub ghost unlock: Event,
     pub tracked unlocked: ReleasedMessage,
     pub ghost fence: Event,
@@ -83,9 +116,24 @@ pub(super) tracked struct RecheckTrace {
 }
 
 impl RecheckTrace {
-    pub(super) open spec fn matches<T>(self, fired: &FiredFlag, slot: &ClaimCell<T>) -> bool {
+    pub(super) proof fn duplicate(tracked &self) -> (tracked copy: Self)
+        ensures copy == *self,
+    {
+        let tracked failed = if self.failed.is_some() { Some(*self.failed.tracked_borrow()) } else { None };
+        let tracked drained = if self.drained.is_some() {
+            Some(self.drained.tracked_borrow().duplicate())
+        } else {
+            None
+        };
+        Self {
+            unlock: self.unlock, unlocked: self.unlocked, fence: self.fence, read: self.read,
+            fired: self.fired, retry: self.retry, failed, drained,
+        }
+    }
+
+    pub open spec fn valid(self, key: ProtocolKey) -> bool {
         &&& self.unlocked.element().owner.is_registration()
-        &&& slot.witnesses_release(self.unlocked, self.unlock)
+        &&& key.released(self.unlocked, self.unlock)
         &&& self.unlock.occurred()
         &&& self.fence.occurred()
         &&& self.read.occurred()
@@ -96,14 +144,14 @@ impl RecheckTrace {
         &&& sequenced_before(self.fence, self.read)
         &&& self.fence.kind() == EventKind::Fence
         &&& match self.unlock.kind() {
-            EventKind::Write { location, seq_cst, .. } => !seq_cst && location == slot.location(),
+            EventKind::Write { location, seq_cst, .. } => !seq_cst && location == key.slot,
             _ => false,
         }
         &&& match self.read.kind() {
             EventKind::Load { location, source } =>
-                location == fired.loc() && (self.fired == (fired.initial() < source))
-                && (fired.timestamp(self.unlocked.element().acquired.1).is_some()
-                    ==> fired.timestamp(self.unlocked.element().acquired.1).unwrap() <= source),
+                location == key.publication.loc() && (self.fired == (key.initial < source))
+                && (key.timestamp(self.unlocked.element().acquired.1).is_some()
+                    ==> key.timestamp(self.unlocked.element().acquired.1).unwrap() <= source),
             _ => false,
         }
         &&& !self.fired ==> self.failed.is_none() && self.drained.is_none()
@@ -114,14 +162,14 @@ impl RecheckTrace {
             &&& sequenced_before(self.fence, self.retry.unwrap())
             &&& self.failed.is_some() != self.drained.is_some()
             &&& self.failed.is_some() ==> {
-                &&& slot.witnesses_failure(self.failed.unwrap(), self.retry.unwrap())
+                &&& key.failed(self.failed.unwrap(), self.retry.unwrap())
                 &&& self.retry.unwrap().kind() == (EventKind::FailedCas {
-                    location: slot.location(), source: self.failed.unwrap().element(),
+                    location: key.slot, source: self.failed.unwrap().element(),
                 })
             }
             &&& self.drained.is_some() ==> {
                 let drained = self.drained.unwrap();
-                &&& slot.witnesses_release(drained.message, drained.write)
+                &&& key.released(drained.message, drained.write)
                 &&& match self.unlock.kind() {
                     EventKind::Write { timestamp, .. } => timestamp < drained.message.element().stamp,
                     _ => false,
@@ -164,6 +212,80 @@ pub(super) open spec fn identity<T>(entry: Option<Entry<T>>) -> Option<(T, nat)>
 }
 
 #[verifier::reject_recursive_types(T)]
+pub(super) struct Hook<T> {
+    pub fired: FiredFlag,
+    pub slot: ClaimCell<Option<Entry<T>>>,
+}
+
+pub(super) open spec fn valid_callback<T>(owner: InstanceId, item: Option<Entry<T>>) -> bool {
+    item.is_some() ==> item.unwrap().permit().instance_id() == owner
+}
+
+impl<T> Hook<T> {
+    pub(super) open spec fn wf(&self) -> bool {
+        &&& self.fired.wf()
+        &&& self.slot.wf()
+        &&& self.fired.ledger().key().names(&self.slot)
+        &&& self.fired.namespace() != self.slot.namespace()
+        &&& forall|item: Option<Entry<T>>| #[trigger] self.slot.valid(item)
+            == valid_callback(self.fired.ledger().id(), item)
+    }
+
+    #[inline]
+    pub(super) const fn new(Ghost(slot_namespace): Ghost<int>) -> (hook: Self)
+        ensures hook.wf(),
+    {
+        let seed = Progress::seed();
+        let ghost owner = seed@.id();
+        let ghost predicate = |item: Option<Entry<T>>| valid_callback(owner, item);
+        let slot = ClaimCell::new_with_predicate(None, Ghost(slot_namespace), Ghost(predicate));
+        let fired = FiredFlag::new(&slot, seed, Ghost(slot_namespace + 1));
+        Self { fired, slot }
+    }
+
+    #[inline]
+    pub(super) fn register<C: FnOnce(T)>(&self, offered: T, runner: C) -> ((result, id): (Result<(), T>, Ghost<nat>))
+        requires self.wf(), forall|callback: T| #[trigger] call_requires(runner, (callback,)),
+        ensures result.is_err() ==> result.unwrap_err() == offered,
+    {
+        let mut order = LocalOrder::begin();
+        let (decision, view, ticket, submission) = begin(&self.fired, &self.slot, &mut order);
+        let ghost id = ticket@.element().0;
+        let entry = Entry::new(offered, submission);
+        let progress = self.fired.progress();
+        proof {
+            progress.submission_owner_agrees(entry.permit());
+            assert(self.slot.valid(Some(entry)));
+            assert(self.slot.valid(None));
+        }
+        let (result, _) = match decision {
+            Registration::Run => finish_registration(progress, ticket, Ok(()), Some(entry), without_recheck(), runner),
+            Registration::Refused => finish_registration(progress, ticket, Err(entry), None, without_recheck(), runner),
+            Registration::Held(guard) => {
+                let (result, pending, _, ticket, trace) =
+                    finish(&self.fired, &self.slot, guard, entry, &mut order, view, ticket);
+                proof { if pending.is_some() { progress.submission_owner_agrees(pending.unwrap().permit()); } }
+                finish_registration(progress, ticket, result, pending, with_recheck(trace), runner)
+            }
+        };
+        (result, Ghost(id))
+    }
+
+    #[inline]
+    pub(super) fn fire<C: FnOnce(T)>(&self, runner: C) -> ((first, called): (bool, Invocation<T>))
+        requires self.wf(), forall|callback: T| #[trigger] call_requires(runner, (callback,)),
+        ensures called@.is_some() ==> call_ensures(runner, (called@.unwrap().0,), ()),
+    {
+        let mut order = LocalOrder::begin();
+        assert(self.slot.valid(None));
+        let (first, pending, ticket, trace) = prepare_fire(&self.fired, &self.slot, &mut order);
+        let progress = self.fired.progress();
+        proof { if pending.is_some() { progress.submission_owner_agrees(pending.unwrap().permit()); } }
+        finish_fire(progress, ticket, first, pending, trace, runner)
+    }
+}
+
+#[verifier::reject_recursive_types(T)]
 pub(super) enum Registration<'a, T> {
     Run,
     Refused,
@@ -185,7 +307,8 @@ pub(super) fn begin<'a, T>(
         submission@.element() == ticket@.element().0,
         match decision {
             Registration::Held(guard) =>
-                guard.active() && guard.cell() == slot && guard.ready(view@@) && ticket@.element().1 == Phase::Registering,
+                guard.active() && guard.cell() == slot && guard.ready(view@@) && slot.valid(*guard.payload_value())
+                && ticket@.element().1 == Phase::Registering,
             Registration::Run => ticket@.element().1 == Phase::Invoking,
             Registration::Refused => ticket@.element().1 == Phase::Returning,
         },
@@ -220,9 +343,11 @@ pub(super) fn install<T>(
     Tracked(view): Tracked<ViewSeen>,
 ) -> (result: Result<(), Entry<T>>)
     requires old(guard).active(), old(guard).ready(view@),
+        old(guard).cell().valid(*old(guard).payload_value()), old(guard).cell().valid(Some(offered)),
     ensures
         final(guard).active(),
         final(guard).ready(view@),
+        final(guard).cell().valid(*final(guard).payload_value()),
         final(guard).cell() == old(guard).cell(),
         final(guard).claim_view() == old(guard).claim_view(),
         match result {
@@ -243,8 +368,10 @@ pub(super) fn take_and_release<T>(
     Ghost(owner): Ghost<ReleaseOwner>,
 ) -> ((taken, write, message): (Option<Entry<T>>, Ghost<Event>, Tracked<ReleasedMessage>))
     requires guard.active(), guard.ready(view@),
+        guard.cell().valid(*guard.payload_value()), guard.cell().valid(None),
     ensures
         taken == *guard.payload_value(),
+        guard.cell().valid(taken),
         guard.cell().witnesses_release(message@, write@),
         message@.element().owner == owner,
         guard.claim_timestamp() < message@.element().stamp,
@@ -253,6 +380,7 @@ pub(super) fn take_and_release<T>(
     no_unwind
 {
     let taken = slot::take(guard.borrow_payload_mut_with_view(Tracked(view)));
+    assert(*guard.payload_value() == None);
     let (write, message) = guard.release_with_view(order, Tracked(view), Ghost(owner));
     (taken, write, message)
 }
@@ -268,10 +396,13 @@ pub(super) fn take_after_fire<T>(
     requires
         guard.active(),
         guard.ready(view@),
+        guard.cell().valid(*guard.payload_value()),
+        guard.cell().valid(None),
         _fired.timestamp(guard.claim_view()).is_some(),
         _fired.initial() < _fired.timestamp(guard.claim_view()).unwrap(),
     ensures
         taken == *guard.payload_value(),
+        guard.cell().valid(taken),
         guard.cell().witnesses_release(message@, write@),
         message@.element().owner == owner,
         _fired.timestamp(message@.element().view).is_some(),
@@ -294,12 +425,14 @@ pub(super) fn prepare_fire<T>(
     slot: &ClaimCell<Option<Entry<T>>>,
     order: &mut LocalOrder,
 ) -> ((first, callback, pending, trace): PreparedFire<T>)
-    requires fired.wf(), slot.wf(),
+    requires fired.wf(), slot.wf(), fired.ledger().key().names(slot), slot.valid(None),
     ensures
         fired.ledger().owns(pending@),
         pending@.element().1 == if callback.is_some() { Phase::Invoking } else { Phase::Returning },
         !first ==> callback.is_none(),
-        first ==> trace@.matches_failed(fired, slot) || trace@.matches_release(fired, slot),
+        slot.valid(callback),
+        first == trace@.first,
+        trace@.valid(fired.ledger().key()),
     opens_invariants [fired.namespace(), slot.namespace()]
     no_unwind
 {
@@ -318,8 +451,19 @@ pub(super) fn prepare_fire<T>(
     };
     let ghost phase = if callback.is_some() { Phase::Invoking } else { Phase::Returning };
     let pending = fired.progress().advance(pending, Ghost(phase));
-    proof { if failed.is_some() { slot.failed_source(failed.unwrap(), _attempted@.unwrap()); } }
-    let tracked trace = FireTrace { publication: _publication@, claim: _attempted@, failed, drained };
+    proof {
+        fired.protocol_key_agrees();
+        if failed.is_some() {
+            slot.failure_witness_identity(failed.unwrap(), _attempted@.unwrap());
+        }
+        if drained.is_some() {
+            let release = drained.unwrap();
+            slot.release_witness_identity(release.message, release.write);
+            assert(fired.ledger().key().timestamp(release.message.element().view)
+                == fired.timestamp(release.message.element().view));
+        }
+    }
+    let tracked trace = FireTrace { publication: _publication@, first: !already, claim: _attempted@, failed, drained };
     (!already, callback, pending, Tracked(trace))
 }
 
@@ -373,14 +517,20 @@ pub(super) fn finish<'a, T>(
     requires
         fired.wf(),
         slot.wf(),
+        fired.ledger().key().names(slot),
         guard.active(),
         guard.cell() == slot,
         guard.ready(view@),
+        slot.valid(*guard.payload_value()),
+        slot.valid(Some(offered)),
+        slot.valid(None),
         fired.ledger().owns(ticket@),
         ticket@.element().1 == Phase::Registering,
     ensures
         result.is_err() ==> result == Err(offered),
-        trace@.matches(fired, slot),
+        slot.valid(callback),
+        trace@.valid(fired.ledger().key()),
+        trace@.unlocked.element().owner.operation == ticket@.element().0,
         trace@.fired == rechecked@,
         fired.ledger().owns(pending@),
         pending@.element().0 == ticket@.element().0,
@@ -408,57 +558,95 @@ pub(super) fn finish<'a, T>(
     };
     let ghost phase = if callback.is_some() { Phase::Invoking } else { Phase::Returning };
     let ticket = fired.progress().advance(ticket, Ghost(phase));
-    proof { if failed.is_some() { slot.failed_source(failed.unwrap(), _retry@.unwrap()); } }
+    proof {
+        fired.protocol_key_agrees();
+        slot.release_witness_identity(unlocked, _unlock@);
+        assert(fired.ledger().key().timestamp(unlocked.element().acquired.1)
+            == fired.timestamp(unlocked.element().acquired.1));
+        if failed.is_some() {
+            slot.failure_witness_identity(failed.unwrap(), _retry@.unwrap());
+        }
+        if drained.is_some() {
+            let release = drained.unwrap();
+            slot.release_witness_identity(release.message, release.write);
+        }
+    }
     let tracked trace = RecheckTrace { unlock: _unlock@, unlocked, fence: _fence@, read: _read@, fired: _rechecked, retry: _retry@, failed, drained };
     (result, callback, Ghost(_rechecked), ticket, Tracked(trace))
 }
 
 #[inline]
-pub(super) fn deliver<R, F: FnOnce()>(
+pub(super) fn deliver<R, T, C: FnOnce(T)>(
     progress: &Progress,
     ticket: Tracked<Pending>,
     result: R,
-    pending: Option<Entry<F>>,
-) -> ((returned, called, completed): (R, Invocation<F>, Tracked<Pending>))
+    pending: Option<Entry<T>>,
+    runner: C,
+) -> ((returned, called, completed): (R, Invocation<T>, Tracked<Pending>))
     requires
         progress.wf(),
         progress.owns(ticket@),
         ticket@.element().1 == if pending.is_some() { Phase::Invoking } else { Phase::Returning },
         pending.is_some() ==> {
             &&& progress.owns_submission(pending.unwrap().permit())
-            &&& call_requires(pending.unwrap().value(), ())
+            &&& call_requires(runner, (pending.unwrap().value(),))
         },
     ensures
         returned == result,
         progress.owns(completed@),
         completed@.element() == (ticket@.element().0, Phase::Returning),
         called@ == identity(pending),
-        called@.is_some() ==> call_ensures(called@.unwrap().0, (), ()),
+        called@.is_some() ==> call_ensures(runner, (called@.unwrap().0,), ()),
 {
     match pending {
         Some(entry) => {
             let ghost id = entry.permit().element();
             let value = entry.value;
             let permit = entry.permit;
-            let _invoked = slot::invoke_once(value);
+            let ghost invoked = value;
+            runner(value);
             progress.resolve(permit, Ghost(true));
             let ticket = progress.advance(ticket, Ghost(Phase::Returning));
-            (result, Ghost(Some((_invoked@, id))), ticket)
+            (result, Ghost(Some((invoked, id))), ticket)
         }
         None => (result, Ghost(None), ticket),
     }
 }
 
 #[inline]
-pub(super) fn finish_registration<F: FnOnce()>(
+pub(super) fn without_recheck() -> (trace: Tracked<Option<RecheckTrace>>)
+    ensures trace@.is_none(),
+    opens_invariants none
+    no_unwind
+{
+    Tracked(None)
+}
+
+#[inline]
+pub(super) fn with_recheck(Tracked(recheck): Tracked<RecheckTrace>) -> (trace: Tracked<Option<RecheckTrace>>)
+    ensures trace@ == Some(recheck),
+    opens_invariants none
+    no_unwind
+{
+    Tracked(Some(recheck))
+}
+
+#[inline]
+pub(super) fn finish_registration<T, C: FnOnce(T)>(
     progress: &Progress,
     ticket: Tracked<Pending>,
-    result: Result<(), Entry<F>>,
-    pending: Option<Entry<F>>,
-) -> ((returned, called): (Result<(), F>, Invocation<F>))
+    result: Result<(), Entry<T>>,
+    pending: Option<Entry<T>>,
+    Tracked(recheck): Tracked<Option<RecheckTrace>>,
+    runner: C,
+) -> ((returned, called): (Result<(), T>, Invocation<T>))
     requires
         progress.wf(),
         progress.owns(ticket@),
+        recheck.is_some() ==> {
+            &&& recheck.unwrap().valid(progress.key())
+            &&& recheck.unwrap().unlocked.element().owner.operation == ticket@.element().0
+        },
         ticket@.element().1 == if pending.is_some() { Phase::Invoking } else { Phase::Returning },
         result.is_err() ==> {
             &&& progress.owns_submission(result.unwrap_err().permit())
@@ -466,15 +654,15 @@ pub(super) fn finish_registration<F: FnOnce()>(
         },
         pending.is_some() ==> {
             &&& progress.owns_submission(pending.unwrap().permit())
-            &&& call_requires(pending.unwrap().value(), ())
+            &&& call_requires(runner, (pending.unwrap().value(),))
         },
     ensures
         returned.is_ok() == result.is_ok(),
         returned.is_err() ==> returned.unwrap_err() == result.unwrap_err().value(),
         called@ == identity(pending),
-        called@.is_some() ==> call_ensures(called@.unwrap().0, (), ()),
+        called@.is_some() ==> call_ensures(runner, (called@.unwrap().0,), ()),
 {
-    let (outcome, called, ticket) = deliver(progress, ticket, result, pending);
+    let (outcome, called, ticket) = deliver(progress, ticket, result, pending, runner);
     let returned = match outcome {
         Ok(()) => Ok(()),
         Err(entry) => {
@@ -484,32 +672,37 @@ pub(super) fn finish_registration<F: FnOnce()>(
             Err(value)
         }
     };
-    progress.finish(ticket);
+    let tracked receipt = RecordedCall { id: ticket@.element().0, fire: None, recheck };
+    progress.finish(ticket, Tracked(receipt));
     (returned, called)
 }
 
 #[inline]
-pub(super) fn finish_fire<F: FnOnce()>(
+pub(super) fn finish_fire<T, C: FnOnce(T)>(
     progress: &Progress,
     ticket: Tracked<Pending>,
     first: bool,
-    pending: Option<Entry<F>>,
-) -> ((result, called): (bool, Invocation<F>))
+    pending: Option<Entry<T>>,
+    Tracked(fire): Tracked<FireTrace>,
+    runner: C,
+) -> ((result, called): (bool, Invocation<T>))
     requires
         progress.wf(),
         progress.owns(ticket@),
+        fire.valid(progress.key()),
         ticket@.element().1 == if pending.is_some() { Phase::Invoking } else { Phase::Returning },
         pending.is_some() ==> {
             &&& progress.owns_submission(pending.unwrap().permit())
-            &&& call_requires(pending.unwrap().value(), ())
+            &&& call_requires(runner, (pending.unwrap().value(),))
         },
     ensures
         result == first,
         called@ == identity(pending),
-        called@.is_some() ==> call_ensures(called@.unwrap().0, (), ()),
+        called@.is_some() ==> call_ensures(runner, (called@.unwrap().0,), ()),
 {
-    let (result, called, ticket) = deliver(progress, ticket, first, pending);
-    progress.finish(ticket);
+    let (result, called, ticket) = deliver(progress, ticket, first, pending, runner);
+    let tracked receipt = RecordedCall { id: ticket@.element().0, fire: Some(fire), recheck: None };
+    progress.finish(ticket, Tracked(receipt));
     (result, called)
 }
 

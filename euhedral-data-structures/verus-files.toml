@@ -56,7 +56,9 @@ proven = [
     "src/sync/completion_hook/registration.rs",
     "src/sync/completion_hook/slot.rs",
     "src/sync/completion_hook/verus/fired_history.rs",
+    "src/sync/completion_hook/verus/progress_journal.rs",
     "src/sync/completion_hook/verus/progress_machine.rs",
+    "src/sync/completion_hook/verus/protocol_key.rs",
     "src/sync/completion_hook/verus/wake.rs",
     "src/sync/lifecycle/locks.rs",
     "src/sync/owned.rs",
@@ -86,8 +88,8 @@ proven = [
 "src/queues/partitioned/trusted.rs" = "054dfc16539d580267b0b450a56f02e24119bcda40c9e476ba1d7793b1715b11"
 "src/queues/plain_queue/std_glue.rs" = "8a7609269c9429d89cdc9dc81fbdf9c0bb4f1ccaad50138dff57d653f1b06c05"
 "src/queues/queue/consumer_claims/trusted.rs" = "6ed476353b113013bae807f56c3e0b99e2478a82c122d2ce3db6a836216b39da"
-"src/sync/claim_cell.rs" = "4129ed511334ea9b051602bb6820df23fd0daa93d34e488b37ba94a960332eba"
-"src/sync/completion_hook.rs" = "a3290fb0c70cdbd3b267af493c1cf880c80b6adca4d77d6246177f0de971502d"
+"src/sync/claim_cell.rs" = "63f1cb602f1e56b9a98ddf57f36a32c19281b2d95f446d84423604cbe2271e11"
+"src/sync/completion_hook.rs" = "4222ebecfbbcdd42af848b54e8fd63babce98064c4791765e6c7415123232b9f"
 "src/sync/lifecycle.rs" = "27a2ea2210d60a56b5056df6ab57c1eb5def345fe25d882d83e310816aa89faa"
 "src/sync/lifecycle/verus/specifications.rs" = "0e58a112bd631fdaacf2c5f24bb158ee3138beca2837b545530df708ad8cbf7d"
 "src/sync/owned/trusted.rs" = "98ce3bd560e55dd67cce4bdb31e7f169562389e346c4770cb5436aa37e8921ef"

@@ -53,6 +53,7 @@ STUB = "_VERUS_VERIFIED_"
 INFERRED_SPEC_READ = ["UnfinalizedReadKind", ":preliminary_kind", ["ReadKind", "Spec"], ":id", "18446744073709551615"]
 SCOPED_ENUM_MOVES = {
     "euhedral_data_structures::sync::completion_hook::registration": {
+        "register": "hook_claim",
         "begin": "slot_claim",
         "finish": "slot_claim",
         "prepare_fire": "slot_claim",
@@ -86,15 +87,15 @@ POOL_PANIC_PAYLOAD = [
 ]
 ENTRY = ["Dt", "Path", "euhedral_data_structures::t%sync::t%completion_hook::t%registration::t%Entry"]
 OFFERED_ENTRY = ["Typ", "Datatype", ENTRY, [POOL_PARAM], []]
-CALLABLE_ENTRY = ["Typ", "Datatype", ENTRY, [["Typ", "TypParam", '"F"']], []]
 SLOT_CLAIM = [
     "Typ", "Datatype", ["Dt", "Path", "euhedral_data_structures::t%sync::t%claim_cell::t%ClaimGuard"],
     [["Typ", "Datatype", ["Dt", "Path", "core::t%option::t%Option"], [OFFERED_ENTRY], []]], [],
 ]
 SCOPED_ENUM_PAYLOAD = {
     "slot_claim": ('"Some"', SLOT_CLAIM),
-    "slot_callback": ('"Some"', CALLABLE_ENTRY),
-    "registration_refusal": ('"Err"', CALLABLE_ENTRY),
+    "hook_claim": ('"Held"', SLOT_CLAIM),
+    "slot_callback": ('"Some"', OFFERED_ENTRY),
+    "registration_refusal": ('"Err"', OFFERED_ENTRY),
     "option_value": ('"Some"', POOL_PARAM),
     "option_box": ('"Some"', POOL_BOX),
     "result_value": ('"Err"', POOL_PARAM),
@@ -102,6 +103,7 @@ SCOPED_ENUM_PAYLOAD = {
 }
 SCOPED_ENUM_LOCAL = {
     "slot_claim": '"claim"',
+    "hook_claim": '"decision"',
     "slot_callback": '"pending"',
     "registration_refusal": '"outcome"',
     "option_value": '"item"',
@@ -200,6 +202,7 @@ def is_resolved_enum_temporary(expr, scoped_move=None):
             pass
         case _:
             return False
+    registration = "euhedral_data_structures::t%sync::t%completion_hook::t%registration::t%Registration"
     match datatype, variant:
         case ["Dt", "Path", "core::t%option::t%Option"], '"Some"':
             arity = 1
@@ -207,6 +210,8 @@ def is_resolved_enum_temporary(expr, scoped_move=None):
             arity = 2
         case ["Dt", "Path", "core::t%result::t%Result"], '"Err"' if scoped_move:
             arity = 2
+        case ["Dt", "Path", name], '"Held"' if scoped_move == "hook_claim" and name == registration:
+            arity = 1
         case _:
             return False
     # The ordinary path requires a verifier-created temporary. The scoped paths also match
@@ -236,14 +241,15 @@ def is_resolved_enum_temporary(expr, scoped_move=None):
         case ["@@", _, [">", "ReadPlace", ["@@", _, ["Place", "Field", field_op, ["@@", _, base, base_type]],
                                           payload_type], payload_kind], read_type]:
             old_form = (
-                variant != '"Err"' and temporary and isinstance(payload_type, list)
+                variant not in {'"Err"', '"Held"'} and temporary and isinstance(payload_type, list)
                 and len(payload_type) == 3 and payload_type[:2] == ["Typ", "MutRef"]
             )
             allowed_type = old_form or SCOPED_ENUM_PAYLOAD.get(scoped_move) == (variant, payload_type)
             return (
                 allowed_type and base == scrutinee and base_type == scrutinee_type
                 and guard_kind == payload_kind == INFERRED_SPEC_READ
-                and resolved_type == read_type == payload_type == type_arguments[-1]
+                and resolved_type == read_type == payload_type
+                and (type_arguments == [POOL_PARAM] if variant == '"Held"' else payload_type == type_arguments[-1])
                 and field_op == ["FieldOpr", ":datatype", datatype, ":variant", variant, ":field", '"0"',
                                  ":get_variant", "false", ":check", ["VariantCheck", "None"]]
             )
@@ -407,6 +413,9 @@ class ProvenFile:
         self.machines = set(MACHINE.findall(code))
         self.objective_tokens = "objective_tokens!" in code
         self.defines_fn = FN.search(code) is not None
+        self.journal_impl = re.search(
+            r"unsafe\s+impl\s+euhedral_weak_memory::thread_view::Objective\s+for\s+TraceJournal\s*\{\s*\}", code
+        ) is not None
 
 
 def module_of(crate, relative):
@@ -486,6 +495,92 @@ def accepted(file, module, pattern, item, functions):
     return pattern == "external_fn" and item == "_" and file.objective_tokens
 
 
+JOURNAL_MODULE = "euhedral_data_structures::sync::completion_hook::progress_journal"
+
+
+def journal_fields():
+    """Exact types and modes permitted by the hook journal's Objective impl."""
+
+    def datatype(path, *args):
+        return ["Typ", "Datatype", ["Dt", "Path", path], list(args), []]
+
+    def option(value):
+        return datatype("core::t%option::t%Option", value)
+
+    hook = "euhedral_data_structures::t%sync::t%completion_hook"
+    journal = f"{hook}::t%progress_journal"
+    registration = f"{hook}::t%registration"
+    ownership = "euhedral_data_structures::t%sync::t%claim_cell::t%ownership"
+    tokens = f"{ownership}::t%ClaimOwnership::t%__verus_sm_private_structs"
+    event = datatype("euhedral_weak_memory::t%atomic_weak::t%full_fence::t%Event")
+    natural = ["Typ", "Int", ["IntRange", "Nat"]]
+    boolean = ["Typ", "Bool"]
+    failures = option(datatype(f"{tokens}::t%failed_reads"))
+    release = datatype(f"{tokens}::t%released_messages")
+    drain = option(datatype(f"{registration}::t%DrainRelease"))
+    return {
+        f"{journal}::t%TraceJournal": [
+            ("entries", datatype("vstd::t%map::t%Map", natural, datatype(f"{journal}::t%TraceReceipt")), "Proof"),
+            ("first", option(natural), "Spec"),
+        ],
+        f"{journal}::t%TraceReceipt": [
+            ("id", natural, "Spec"),
+            ("fire", option(datatype(f"{registration}::t%FireTrace")), "Proof"),
+            ("recheck", option(datatype(f"{registration}::t%RecheckTrace")), "Proof"),
+        ],
+        f"{registration}::t%FireTrace": [
+            ("publication", event, "Spec"), ("first", boolean, "Spec"),
+            ("claim", option(event), "Spec"), ("failed", failures, "Proof"), ("drained", drain, "Proof"),
+        ],
+        f"{registration}::t%RecheckTrace": [
+            ("unlock", event, "Spec"), ("unlocked", release, "Proof"), ("fence", event, "Spec"), ("read", event, "Spec"),
+            ("fired", boolean, "Spec"), ("retry", option(event), "Spec"), ("failed", failures, "Proof"),
+            ("drained", drain, "Proof"),
+        ],
+        f"{registration}::t%DrainRelease": [
+            ("write", event, "Spec"), ("message", release, "Proof"),
+        ],
+    }
+
+
+def journal_problems(items, file, counts):
+    """Reject changes that could hide a subjective permission or local thread view in the journal."""
+    expected = journal_fields()
+    observed = {}
+    for item in items:
+        datatype = spanned(item, "Datatype")
+        if datatype is None:
+            continue
+        match field(datatype, ":name"):
+            case ["Dt", "Path", path] if path in expected:
+                pass
+            case _:
+                continue
+        match field(datatype, ":variants"):
+            case [variant] if field(variant, ":name") == '"' + last(path) + '"':
+                pass
+            case _:
+                continue
+        if field(datatype, ":typ_params") != [] or field(datatype, ":proxy") != "None":
+            continue
+        fields = []
+        for declaration in field(variant, ":fields") or []:
+            match declaration:
+                case ["->", name, ["tuple", typ, mode, _]]:
+                    fields.append((name, typ, mode))
+                case _:
+                    fields.append(None)
+        observed.setdefault(path, []).append(fields)
+    problems = [
+        f"{file.path}: changed Objective journal shape for {last(path)}"
+        for path, fields in expected.items()
+        if observed.get(path) != [fields]
+    ]
+    if counts.get((JOURNAL_MODULE, "objective_impl")) != 1 or not file.journal_impl:
+        problems.append(f"{file.path}: expected one manual Objective impl for TraceJournal")
+    return problems
+
+
 def check(logs, proven, crates=(), sourced=None):
     """The problems found in each crate's log (logs: crate -> log text or None) for the proven files (crate ->
     [ProvenFile]); `crates`, more crates whose log must be there; `sourced`, crate -> the modules with a file of their
@@ -498,12 +593,14 @@ def check(logs, proven, crates=(), sourced=None):
             continue
         items = parse(text)
         by_item = {}
-        crate_uses(items, crate, by_item)
+        counts, _ = crate_uses(items, crate, by_item)
         functions, files = function_paths(items, crate)
         if not functions:
             problems.append(f"{crate}: the VIR log holds none of the crate's functions")
             continue
         for file in proven.get(crate, []):
+            if file.module == JOURNAL_MODULE:
+                problems.extend(journal_problems(items, file, counts))
             if file.defines_fn and file.path not in files:
                 problems.append(f"{file.path}: proven, but Verus checked none of its functions")
             elif file.defines_fn and not any(path.startswith(file.module + "::") for path in functions):

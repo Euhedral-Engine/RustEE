@@ -70,15 +70,17 @@ class VirTrust(unittest.TestCase):
     def test_scoped_moves_accept_only_the_inferred_enum_read_of_the_same_payload(self):
         entry = "(Dt Path euhedral_data_structures::t%sync::t%completion_hook::t%registration::t%Entry)"
         offered = f'(Typ Datatype {entry} ((Typ TypParam "T")) ())'
-        callable_entry = f'(Typ Datatype {entry} ((Typ TypParam "F")) ())'
+        registration = "euhedral_data_structures::t%sync::t%completion_hook::t%registration::t%Registration"
         claim = ('(Typ Datatype (Dt Path euhedral_data_structures::t%sync::t%claim_cell::t%ClaimGuard) '
                  f'((Typ Datatype (Dt Path core::t%option::t%Option) ({offered}) ())) ())')
         cases = (
             ("option::t%Option", "Some", '"claim"', claim,
              "euhedral_data_structures::sync::completion_hook::registration", "begin"),
-            ("option::t%Option", "Some", '"pending"', callable_entry,
+            (registration, "Held", '"decision"', claim,
+             "euhedral_data_structures::sync::completion_hook::registration", "register"),
+            ("option::t%Option", "Some", '"pending"', offered,
              "euhedral_data_structures::sync::completion_hook::registration", "deliver"),
-            ("result::t%Result", "Err", '"outcome"', callable_entry,
+            ("result::t%Result", "Err", '"outcome"', offered,
              "euhedral_data_structures::sync::completion_hook::registration", "finish_registration"),
             ("option::t%Option", "Some", '"item"', '(Typ TypParam "T")',
              "euhedral_data_structures::pool::object", "_VERUS_VERIFIED_get_or_create"),
@@ -87,8 +89,12 @@ class VirTrust(unittest.TestCase):
         )
         read = "(UnfinalizedReadKind :preliminary_kind (ReadKind Spec) :id 18446744073709551615)"
         for kind, variant, local, payload, module, method in cases:
-            datatype = f"(Dt Path core::t%{kind})"
-            args = payload if variant == "Some" else f"(Typ Datatype (Dt Tuple 0) () ()) {payload}"
+            if variant == "Held":
+                datatype = f"(Dt Path {kind})"
+                args = '(Typ TypParam "T")'
+            else:
+                datatype = f"(Dt Path core::t%{kind})"
+                args = payload if variant == "Some" else f"(Typ Datatype (Dt Tuple 0) () ()) {payload}"
             enum_type = f"(Typ Datatype {datatype} ({args}) ())"
             place = f'(@@ "span" (Place Local (VarIdent {local} (VarIdentDisambiguate RustcId 12))) {enum_type})'
             field = f'(FieldOpr :datatype {datatype} :variant "{variant}" :field "0" :get_variant false :check (VariantCheck None))'
@@ -147,6 +153,26 @@ class VirTrust(unittest.TestCase):
         ):
             with self.subTest(forged=forged):
                 self.assertFalse(vir_trust.is_has_resolved(vir_trust.parse(forged)[0]))
+
+    def test_completion_journal_rejects_executable_and_subjective_fields(self):
+        source = "unsafe impl euhedral_weak_memory::thread_view::Objective for TraceJournal {}"
+        file = vir_trust.ProvenFile("journal.rs", vir_trust.JOURNAL_MODULE, source)
+        expected = vir_trust.journal_fields()
+        records = []
+        for path, fields in expected.items():
+            body = [["->", name, ["tuple", typ, mode, ["Visibility"]]] for name, typ, mode in fields]
+            datatype = ["Datatype", ":name", ["Dt", "Path", path], ":proxy", "None", ":typ_params", [],
+                        ":variants", [["Variant", ":name", '"' + vir_trust.last(path) + '"', ":fields", body]]]
+            records.append(["@", '"span"', datatype])
+        counts = {(vir_trust.JOURNAL_MODULE, "objective_impl"): 1}
+        self.assertEqual(vir_trust.journal_problems(records, file, counts), [])
+        self.assertEqual(len(vir_trust.journal_problems(records, file, {})), 1)
+        fields = vir_trust.field(vir_trust.field(records[0][2], ":variants")[0], ":fields")
+        fields.append(["->", "local", ["tuple", ["Typ", "Datatype", vir_trust.VIEW_TYPE], "Proof", ["Visibility"]]])
+        self.assertEqual(len(vir_trust.journal_problems(records, file, counts)), 1)
+        fields.pop()
+        fields[0][2][2] = "Exec"
+        self.assertEqual(len(vir_trust.journal_problems(records, file, counts)), 1)
 
     def test_every_planted_spelling_is_counted(self):
         found, functions = vir_trust.crate_uses(vir_trust.parse(PLANTED), CRATE)
