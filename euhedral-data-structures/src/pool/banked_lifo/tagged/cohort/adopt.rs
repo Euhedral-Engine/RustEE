@@ -98,6 +98,7 @@ proof fn finish_handoff(
         },
     ensures
         cohort_valid(key, (point, output.0)),
+        output.0.1.value().inline_tip == held.1.value().inline_tip,
         FieldsPred::inv(field_key, output.1),
         output.1.0.0 == fields.0.0,
         FieldsPred::writer(output.1) == FieldsPred::writer(fields),

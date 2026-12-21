@@ -2,12 +2,15 @@
 //! Physical cohort observations and live record revalidation.
 
 #[cfg(verus_keep_ghost)]
+use super::super::super::trusted::EpochRegistration;
+#[cfg(verus_keep_ghost)]
 use super::super::super::trusted::backings::{BackingInvariant, BackingPred};
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::create_open_invariant_credit;
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::root_records::{
-    CohortSample, RootDependency, debt_on_head, exact_debt, registered_publication,
+    CohortSample, RootDependency, debt_on_head, exact_debt, registered_epoch,
+    registered_publication,
 };
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::tags::CohortReady;
@@ -54,14 +57,14 @@ impl TaggedHead {
             backing.constant().1 == self.backing_id(),
             backing.namespace() != self.namespace(),
             pin.count.namespace() != self.namespace() && pin.count.namespace() != backing.namespace(),
-            pin.count.backing_id() == self.backing_id(),
+            pin.count.backing_id() == self.backing_id(), pin.for_backing(self.backing_id()),
             self.registered_records().dom().contains(expected.1 as nat),
             self.registered_records()[expected.1 as nat] == pin.count.key(),
             pin.acquired(self.record_registry(), expected.1, entered),
         ensures
-            state.1.value().publication() == Some(pin.units.publication.value()),
-            state.1.value().root == Some((pin.units.publication.instance_id(), pin.units.birth)),
-            pin.units.acquired(pin.count, viewed, pin.amount),
+            state.1.value().publication() == Some(pin.snapshot().unwrap().publication.value()),
+            state.1.value().root == Some((pin.snapshot().unwrap().publication.instance_id(), pin.snapshot().unwrap().birth)),
+            pin.snapshot().unwrap().acquired(pin.count, viewed, pin.amount),
         opens_invariants [backing.namespace(), pin.count.namespace()]
     {
         let key = self.invariant@.constant();
@@ -79,10 +82,11 @@ impl TaggedHead {
             BackingPred::opened(backing.constant(), &registered);
             let tracked (units, Ghost(amount)) =
                 budget.live(&registered, publication, birth, key.13, expected.0, step.store_message_view);
-            pin.units.forward(pin.count, entered, viewed, pin.amount);
+            let tracked selected = pin.borrow_units(&registered, self.backing_id());
+            selected.forward(pin.count, entered, viewed, pin.amount);
             units.forward_for(pin.count.key(), step.store_message_view, viewed, amount);
-            pin.count.agree_live(units, pin.units, pin_credit, viewed, amount, pin.amount);
-            assert(publication == pin.units.publication.value());
+            pin.count.agree_live(units, selected, pin_credit, viewed, amount, pin.amount);
+            assert(publication == pin.snapshot().unwrap().publication.value());
         });
     }
 }
@@ -141,7 +145,7 @@ impl TaggedHead {
                 &&& backing.constant().1 == self.backing_id()
                 &&& backing.namespace() != self.namespace()
                 &&& pin.count.namespace() != self.namespace() && pin.count.namespace() != backing.namespace()
-                &&& pin.count.backing_id() == self.backing_id()
+                &&& pin.count.backing_id() == self.backing_id() && pin.for_backing(self.backing_id())
                 &&& self.registered_records().dom().contains(expected.1 as nat)
                 &&& self.registered_records()[expected.1 as nat] == pin.count.key()
                 &&& pin.acquired(self.record_registry(), expected.1, old(vs)@)
@@ -149,9 +153,9 @@ impl TaggedHead {
         ensures
             recheck.is_some() && word == cohort_encoding(self.capacity()).word(expected.0, expected.1) ==> {
                 let pin = recheck.unwrap().1;
-                &&& evidence@.message.value().identity == Some((pin.units.publication.instance_id(), pin.units.birth))
-                &&& evidence@.message.value().publication == Some(pin.units.publication.value())
-                &&& pin.units.acquired(pin.count, final(vs)@, pin.amount)
+                &&& evidence@.message.value().identity == Some((pin.snapshot().unwrap().publication.instance_id(), pin.snapshot().unwrap().birth))
+                &&& evidence@.message.value().publication == Some(pin.snapshot().unwrap().publication.value())
+                &&& pin.snapshot().unwrap().acquired(pin.count, final(vs)@, pin.amount)
             },
             evidence@.message.instance_id() == self.record_log_id(),
             evidence@.message.key() == evidence@.event.load_timestamp,
@@ -160,8 +164,12 @@ impl TaggedHead {
             evidence@.message.value().decoded(cohort_encoding(self.capacity()), self.record_registry()),
             evidence@.message.value().decoded_tip(cohort_encoding(self.capacity()), (self.directory(), self.capacity())),
             evidence@.message.value().decoded_closure(cohort_encoding(self.capacity()), self.inline_registration()),
-            evidence@.message.value().publication.is_some() ==>
-                registered_publication(evidence@.message.value().publication.unwrap(), self.registered_records()),
+            evidence@.message.value().publication.is_some() ==> {
+                let publication = evidence@.message.value().publication.unwrap();
+                &&& registered_publication(publication, self.registered_records())
+                &&& registered_epoch(publication, self.registered_epochs(), self.inline_registration())
+                &&& EpochRegistration::described_by(publication)
+            },
             final(vs)@.contains(evidence@.message.value().view),
             evidence@.message.value().describes_debt(self.cohort_loc()),
             exact_debt(evidence@.debt, evidence@.message.value(), self.debt_id()),
@@ -210,7 +218,7 @@ impl TaggedHead {
                 &&& backing.constant().1 == self.backing_id()
                 &&& backing.namespace() != self.namespace()
                 &&& pin.count.namespace() != self.namespace() && pin.count.namespace() != backing.namespace()
-                &&& pin.count.backing_id() == self.backing_id()
+                &&& pin.count.backing_id() == self.backing_id() && pin.for_backing(self.backing_id())
                 &&& self.registered_records().dom().contains(expected.1 as nat)
                 &&& self.registered_records()[expected.1 as nat] == pin.count.key()
                 &&& pin.acquired(self.record_registry(), expected.1, old(vs)@)
@@ -218,9 +226,9 @@ impl TaggedHead {
         ensures
             recheck.is_some() && word == cohort_encoding(self.capacity()).word(expected.0, expected.1) ==> {
                 let pin = recheck.unwrap().1;
-                &&& evidence@.message.value().identity == Some((pin.units.publication.instance_id(), pin.units.birth))
-                &&& evidence@.message.value().publication == Some(pin.units.publication.value())
-                &&& pin.units.acquired(pin.count, final(vs)@, pin.amount)
+                &&& evidence@.message.value().identity == Some((pin.snapshot().unwrap().publication.instance_id(), pin.snapshot().unwrap().birth))
+                &&& evidence@.message.value().publication == Some(pin.snapshot().unwrap().publication.value())
+                &&& pin.snapshot().unwrap().acquired(pin.count, final(vs)@, pin.amount)
             },
             evidence@.message.instance_id() == self.record_log_id(),
             evidence@.message.key() == evidence@.event.load_timestamp,
@@ -229,8 +237,12 @@ impl TaggedHead {
             evidence@.message.value().decoded(cohort_encoding(self.capacity()), self.record_registry()),
             evidence@.message.value().decoded_tip(cohort_encoding(self.capacity()), (self.directory(), self.capacity())),
             evidence@.message.value().decoded_closure(cohort_encoding(self.capacity()), self.inline_registration()),
-            evidence@.message.value().publication.is_some() ==>
-                registered_publication(evidence@.message.value().publication.unwrap(), self.registered_records()),
+            evidence@.message.value().publication.is_some() ==> {
+                let publication = evidence@.message.value().publication.unwrap();
+                &&& registered_publication(publication, self.registered_records())
+                &&& registered_epoch(publication, self.registered_epochs(), self.inline_registration())
+                &&& EpochRegistration::described_by(publication)
+            },
             final(vs)@.contains(evidence@.message.value().view),
             evidence@.message.value().describes_debt(self.cohort_loc()),
             exact_debt(evidence@.debt, evidence@.message.value(), self.debt_id()),

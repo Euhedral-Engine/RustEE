@@ -65,6 +65,7 @@ impl TaggedHead {
             final(stored).value().is_none(),
             chain.valid(self.directory(), before),
             chain.order == old(stored).value().unwrap().order,
+            chain.top_publication() == old(stored).value().unwrap().top_publication(),
             top(chain.order) == frozen as u32,
             point.hist().value(last_of(point, self.invariant@.constant().1)) == frozen,
             result == Some(chain.order.len() as u32),
@@ -139,9 +140,13 @@ impl TaggedHead {
                         let last = last_of(before, first);
                         advance(before, point, first, last, UNINITIALIZED, word, step);
                         last_is_unique(point, first, last + 1);
+                        let selector_last = last_of(tagged, self.invariant@.constant().1);
+                        let frozen_tip = ledger.value().marks[selector_last].successor;
                         let tracked chain = self.take_frozen_chain(&mut stored, &ledger, &stamp, &trace,
                             tagged, generations(design.1), links, frozen, walk_view, Some(length));
                         initial_order = Some(chain.order);
+                        assert(chain.top_publication() == frozen_tip);
+                        assert(top(chain.order) == ledger.value().marks[selector_last].word as u32);
                         assert(length <= self.capacity());
                         let record = if length == 0 { (2 * self.capacity()) as usize } else { FIRST_EPOCH };
                         assert(encoding.valid(length, record));
@@ -187,6 +192,8 @@ impl TaggedHead {
                         assert(now.matches_word(encoding, key.10.0, word));
                         assert(now.budget_matches(encoding, word, step.store_message_view));
                         assert(now.seen(step.store_message_view));
+                        assert(now.inline_tip.is_some() ==> now.inline_tip ==
+                            Some((ledger.value().marks[selector_last].word as u32, frozen_tip)));
                         assert(cohort_valid(key, (point, ((held, started), records))));
 
                     } else {

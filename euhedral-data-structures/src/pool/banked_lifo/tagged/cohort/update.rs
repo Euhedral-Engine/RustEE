@@ -292,12 +292,12 @@ impl TaggedHead {
                     let guarded = dependency.unwrap();
                     &&& guarded.acquired(self.record_registry(), previous.1, old(vs)@)
                     &&& guarded.count.namespace() != self.namespace() && guarded.count.namespace() != backing.namespace()
-                    &&& guarded.count.backing_id() == self.backing_id()
+                    &&& guarded.count.backing_id() == self.backing_id() && guarded.for_backing(self.backing_id())
                     &&& self.registered_records().dom().contains(previous.1 as nat)
                     &&& self.registered_records()[previous.1 as nat] == guarded.count.key()
                     &&& edit.observed.is_some()
-                    &&& edit.observed.unwrap().value().identity == Some((guarded.units.publication.instance_id(), guarded.units.birth))
-                    &&& edit.observed.unwrap().value().publication == Some(guarded.units.publication.value())
+                    &&& edit.observed.unwrap().value().identity == Some((guarded.snapshot().unwrap().publication.instance_id(), guarded.snapshot().unwrap().birth))
+                    &&& edit.observed.unwrap().value().publication == Some(guarded.snapshot().unwrap().publication.value())
                 }
             }),
         ensures
@@ -335,14 +335,18 @@ impl TaggedHead {
                 &&& prior.value().describes(encoding, self.record_registry(), previous)
                 &&& prior.value().publication.is_some() ==> {
                     &&& registered_publication(prior.value().publication.unwrap(), self.registered_records())
+                    &&& registered_epoch(prior.value().publication.unwrap(), self.registered_epochs(), self.inline_registration())
+                    &&& EpochRegistration::described_by(prior.value().publication.unwrap())
                     &&& prior.value().publication.unwrap().backed_by(self.backing_id())
                 }
                 &&& following.value().publication.is_some() ==> {
                     &&& registered_publication(following.value().publication.unwrap(), self.registered_records())
+                    &&& registered_epoch(following.value().publication.unwrap(), self.registered_epochs(), self.inline_registration())
+                    &&& EpochRegistration::described_by(following.value().publication.unwrap())
                     &&& following.value().publication.unwrap().backed_by(self.backing_id())
                 }
                 &&& (dependency.is_some() || push_pin.is_some()) ==> {
-                    let held = if dependency.is_some() { *dependency.unwrap().units } else { push_pin.unwrap().1 };
+                    let held = if dependency.is_some() { dependency.unwrap().snapshot().unwrap() } else { push_pin.unwrap().1 };
                     &&& prior.value().identity == Some((held.publication.instance_id(), held.birth))
                     &&& prior.value().publication == Some(held.publication.value())
                 }
@@ -489,9 +493,9 @@ impl TaggedHead {
                             let tracked pin;
                             let ghost amount;
                             if dependency.is_some() {
-                                let tracked pinned = dependency.tracked_unwrap();
+                                let tracked pinned = dependency.tracked_borrow();
                                 count = pinned.count;
-                                pin = pinned.units;
+                                pin = pinned.borrow_units(&registered, self.backing_id());
                                 amount = pinned.amount;
                             } else {
                                 let tracked pinned = push_pin.tracked_borrow();
@@ -608,6 +612,7 @@ impl TaggedHead {
                         records.value().record_match(encoding, registry, new, next);
                         records.value().record_budget(encoding, new, next, step.store_message_view);
                         let following = records.value();
+                        assert(following.inline_tip == preceding.1.value().inline_tip);
                         assert(following.current_tip() == tip);
                         assert(following.snapshot(new, step.store_message_view).describes_debt(key.7));
                         if next.1 != encoding.empty_id() {

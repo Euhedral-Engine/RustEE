@@ -10,9 +10,13 @@ use super::link::NextLink;
 use super::link::{initial_links, keep_initialized_links_in_view};
 use super::record::{NO_DEBT, Record};
 #[cfg(verus_keep_ghost)]
+use super::references::ReferenceCount;
+#[cfg(verus_keep_ghost)]
 use super::tagged::{cohort_encoding, tag};
 #[cfg(verus_keep_ghost)]
 use super::trusted::AvailabilityObservation;
+#[cfg(verus_keep_ghost)]
+use super::trusted::CohortRoots;
 #[cfg(verus_keep_ghost)]
 use super::trusted::RawActorRight;
 #[cfg(verus_keep_ghost)]
@@ -36,7 +40,7 @@ use super::trusted::refs_model::carries_raw;
 #[cfg(verus_keep_ghost)]
 use super::trusted::root_records::{
     CohortPin, RootBudget, RootDependency, debt_on_head, exact_debt, has_predecessor,
-    registered_publication,
+    registered_epoch, registered_publication,
 };
 #[cfg(verus_keep_ghost)]
 use super::trusted::tags::{CohortAvailability, CohortReady, MarkObservation};
@@ -47,7 +51,9 @@ use super::word::{COHORT, END};
 #[cfg(verus_keep_ghost)]
 use core::sync::atomic::Ordering;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, LoadData, load_relaxed, update_success};
+use euhedral_weak_memory::atomic_weak::{
+    AtomicPointsTo, LoadData, load_acquire, load_relaxed, update_success,
+};
 #[cfg(verus_keep_ghost)]
 use vstd::cell::CellId;
 #[cfg(verus_keep_ghost)]
@@ -813,43 +819,116 @@ impl BankedLifo {
         next
     }
 
+    #[inline]
+    #[verus_spec(slot =>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(stamp): Tracked<&MarkObservation>,
+            Tracked(reference): Tracked<&CohortRoots::messages>, Tracked(access): Tracked<&RecordSupport>,
+            Ghost(available): Ghost<u32>, Ghost(amount): Ghost<u64>, Ghost(link_ns): Ghost<int>
+            -> read: Ghost<(Option<AtomicPointsTo<u64>>, Option<AtomicPointsTo<u32>>, LoadData)>
+        requires
+            head.uses(self, link_ns), id != self.encoding.empty_id(),
+            reference.instance_id() == head.fast.tagged.record_log_id(),
+            reference.value().describes(cohort_encoding(self.capacity()), self.free_records.start_id(), (available, id)),
+            reference.value().tip_describes(cohort_encoding(self.capacity()), (self.link_directory(), self.capacity()), (available, id)),
+            if id == FIRST_EPOCH {
+                tag(stamp.element().1.word) == COHORT && head.fast.tagged.observes(stamp.element().1.word, *stamp, old(vs)@)
+            } else {
+                let record = self.records@[id as int];
+                &&& self.record_at(id)
+                &&& self.backing_namespace() != record.namespace()
+                &&& self.backing_namespace() != record.ref_count().namespace()
+                &&& access.snapshot().is_some() && access.for_registry(self.backing_id())
+                &&& access.snapshot().unwrap().acquired(record.ref_count(), old(vs)@, amount)
+                &&& Some(access.snapshot().unwrap().publication.value()) == reference.value().publication
+                &&& Some((access.snapshot().unwrap().publication.instance_id(), access.snapshot().unwrap().birth)) == reference.value().identity
+            },
+        ensures
+            final(vs)@.contains(old(vs)@), slot < self.capacity(), slot == reference.value().tip.0,
+            if id == FIRST_EPOCH {
+                let point = read@.0.unwrap();
+                &&& read@.0.is_some() && read@.1.is_none()
+                &&& point.loc() == head.fast.tagged.loc()
+                &&& read@.2.timestamp >= stamp.element().1.revision && read@.2.order == Ordering::Acquire
+                &&& load_acquire(point, old(vs)@, final(vs)@, stamp.element().1.word, read@.2.timestamp, read@.2.message_view)
+            } else {
+                let point = read@.1.unwrap();
+                let written = reference.value().publication.unwrap().fields.slot;
+                &&& read@.0.is_none() && read@.1.is_some()
+                &&& point == written.point && point.loc() == self.records@[id as int].slot_loc()
+                &&& read@.2.timestamp == written.last && read@.2.order == Ordering::Relaxed
+                &&& load_relaxed(point, old(vs)@, final(vs)@, slot, read@.2.timestamp, read@.2.message_view)
+            },
+        no_unwind
+    )]
+    pub(super) fn record_slot(&self, head: &LifoHead, id: usize) -> u32 {
+        if id == FIRST_EPOCH {
+            proof_decl! { let ghost observed; }
+            let slot = {
+                proof_with! { Tracked(vs), Tracked(stamp), Tracked(reference) => Ghost(observed) }
+                head.fast.tagged.inline_slot()
+            };
+            return {
+                proof_decl! { let ghost read = (Some(observed.0), None, observed.1); }
+                proof_with! { |= Ghost(read) }
+                slot
+            };
+        }
+        proof_decl! { let ghost observed; }
+        let slot = {
+            proof_with! { Tracked(vs), Tracked(access), Tracked(self.backing.borrow()), Ghost(amount) => Ghost(observed) }
+            self.records[id].slot()
+        };
+        proof_decl! { let ghost read = (None, Some(observed.0), observed.1); }
+        proof_with! { |= Ghost(read) }
+        slot
+    }
+
     #[verus_spec(id =>
-        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(held): Tracked<Option<&ReferenceUnits>>, Ghost(amount): Ghost<u64>
-            -> received: Ghost<Option<(AtomicPointsTo<u64>, LoadData)>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(held): Tracked<Option<&RecordSupport>>, Ghost(amount): Ghost<u64>
+            -> received: Tracked<(Ghost<Option<(AtomicPointsTo<u64>, LoadData)>>, Option<&'a ReferenceCount>)>
         requires
             held.is_none() == (record == FIRST_EPOCH),
             held.is_some() ==> {
                 &&& self.record_at(record)
-                &&& held.unwrap().acquired(self.records@[record as int].ref_count(), old(view)@, amount)
+                &&& held.unwrap().snapshot().is_some() && held.unwrap().for_registry(self.backing_id())
+                &&& held.unwrap().snapshot().unwrap().acquired(self.records@[record as int].ref_count(), old(view)@, amount)
+                &&& self.backing_namespace() != self.records@[record as int].namespace()
             },
         ensures
-            final(view)@.contains(old(view)@), received@.is_some() == held.is_some(),
+            final(view)@.contains(old(view)@), received@.0@.is_some() == held.is_some(),
+            received@.1.is_some() == held.is_some(),
+            received@.1.is_some() ==> received@.1.unwrap() == self.records@[record as int].ref_count(),
             if held.is_some() {
-                let value = held.unwrap().publication.value();
+                let value = held.unwrap().snapshot().unwrap().publication.value();
                 &&& id == value.epoch.index()
-                &&& received@.unwrap().0 == value.fields.epoch.point
-                &&& received@.unwrap().0.loc() == self.records@[record as int].epoch_loc()
-                &&& received@.unwrap().1.order == Ordering::Relaxed
-                &&& received@.unwrap().1.timestamp == value.fields.epoch.last
-                &&& load_relaxed(received@.unwrap().0, old(view)@, final(view)@, id as u64,
-                    received@.unwrap().1.timestamp, received@.unwrap().1.message_view)
+                &&& received@.0@.unwrap().0 == value.fields.epoch.point
+                &&& received@.0@.unwrap().0.loc() == self.records@[record as int].epoch_loc()
+                &&& received@.0@.unwrap().1.order == Ordering::Relaxed
+                &&& received@.0@.unwrap().1.timestamp == value.fields.epoch.last
+                &&& load_relaxed(received@.0@.unwrap().0, old(view)@, final(view)@, id as u64,
+                    received@.0@.unwrap().1.timestamp, received@.0@.unwrap().1.message_view)
             } else { id == FIRST_EPOCH && final(view)@ == old(view)@ },
         no_unwind
     )]
-    pub(super) fn record_epoch(&self, record: usize) -> usize {
+    #[allow(
+        clippy::needless_lifetimes,
+        reason = "the proof receipt borrows the record counter"
+    )]
+    pub(super) fn record_epoch<'a>(&'a self, record: usize) -> usize {
         if record == FIRST_EPOCH {
             return {
-                proof_with! { |= Ghost(None) }
+                proof_with! { |= Tracked((Ghost(None), None)) }
                 FIRST_EPOCH
             };
         }
         let entry = &self.records[record];
         proof_decl! { let ghost observed; let tracked pin = held.tracked_unwrap(); }
         let epoch = {
-            proof_with! { Tracked(view), Tracked(EpochRead::Live(pin)), Ghost(amount) => Ghost(observed) }
+            proof_with! { Tracked(view), Tracked(EpochRead::Live(pin, self.backing.borrow())), Ghost(amount) => Ghost(observed) }
             entry.epoch()
         };
-        proof_with! { |= Ghost(Some(observed)) }
+        proof_decl! { let tracked receipt = (Ghost(Some(observed)), Some(entry.borrow_count())); }
+        proof_with! { |= Tracked(receipt) }
         epoch as usize
     }
 
@@ -1386,8 +1465,12 @@ impl BankedLifo {
                 &&& sample.message.value().decoded_tip(cohort_encoding(self.capacity()), (self.link_directory(), self.capacity()))
                 &&& sample.message.value().decoded_closure(cohort_encoding(self.capacity()), head.fast.tagged.inline_registration())
                 &&& final(vs)@.contains(sample.message.value().view)
-                &&& sample.message.value().publication.is_some() ==>
-                    registered_publication(sample.message.value().publication.unwrap(), self.free_records.keys())
+                &&& sample.message.value().publication.is_some() ==> {
+                    let publication = sample.message.value().publication.unwrap();
+                    &&& registered_publication(publication, self.free_records.keys())
+                    &&& registered_epoch(publication, self.free_epochs.keys(), head.fast.tagged.inline_registration())
+                    &&& EpochRegistration::described_by(publication)
+                }
                 &&& sample.message.value().describes_debt(head.fast.tagged.cohort_loc())
                 &&& exact_debt(sample.debt, sample.message.value(), self.debt_id())
                 &&& sample.debt.is_some() ==> debt_on_head(sample.debt.unwrap().value(),
@@ -1457,7 +1540,7 @@ impl BankedLifo {
             };
         }
         proof_decl! {
-            let tracked dependency = RootDependency { count: pin.count, units: pin.units.tracked_borrow(), amount: 1 };
+            let tracked dependency = RootDependency::raw(pin.count, pin.units.tracked_borrow(), 1);
             let ghost tagged = &head.fast.tagged;
             let ghost bound = cohort_encoding(tagged.capacity());
             assert(tagged.capacity() == self.capacity());

@@ -10,6 +10,8 @@ use vstd::invariant::InvariantPredicate;
 #[cfg(verus_keep_ghost)]
 use vstd::multiset::Multiset;
 use vstd::open_atomic_invariant;
+#[cfg(verus_keep_ghost)]
+use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 use vstd::resource::Loc;
 use vstd::resource::ghost_var::GhostVarAuth;
@@ -33,6 +35,8 @@ use super::trusted::IdStart;
 use super::trusted::MetadataKey;
 #[cfg(verus_keep_ghost)]
 use super::trusted::backings::{BackingInvariant, BackingPred, RecordSupport};
+#[cfg(verus_keep_ghost)]
+use super::trusted::create_open_invariant_credit;
 #[cfg(verus_keep_ghost)]
 use super::trusted::debt_calls::{
     DebtCheck, DebtCommitted, DebtCustody, DebtInvariant, DebtResult,
@@ -141,6 +145,12 @@ impl Record {
     pub(super) closed spec fn debt_source(&self) -> InstanceId { self.debt_calls@.id() }
 
     pub(super) closed spec fn ref_count(&self) -> &ReferenceCount { &self.refs }
+
+    pub(super) proof fn borrow_count(tracked &self) -> (tracked count: &ReferenceCount)
+        ensures count == self.ref_count(),
+    {
+        &self.refs
+    }
 
     pub(super) proof fn expose_count(&self)
         requires self.wf(),
@@ -676,34 +686,48 @@ impl Record {
 
     #[inline]
     #[verus_spec(value =>
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<&ReferenceUnits>, Ghost(amount): Ghost<u64>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(access): Tracked<&RecordSupport>,
+            Tracked(backing): Tracked<&BackingInvariant>, Ghost(amount): Ghost<u64>
             -> seen: Ghost<(AtomicPointsTo<u32>, LoadData)>
         requires
             self.wf(),
-            held.acquired(self.ref_count(), old(vs)@, amount),
+            access.snapshot().is_some(), access.for_registry(backing.constant().1),
+            access.snapshot().unwrap().acquired(self.ref_count(), old(vs)@, amount),
+            backing.constant().1 == self.ref_count().backing_id(),
+            backing.namespace() != self.namespace() && backing.namespace() != self.ref_count().namespace(),
         ensures
             final(vs)@.contains(old(vs)@), seen@.0.loc() == self.slot_loc(),
             load_relaxed(seen@.0, old(vs)@, final(vs)@, value, seen@.1.timestamp, seen@.1.message_view),
-            seen@.1.timestamp == held.publication.value().fields.slot.last,
-            value == held.publication.value().fields.slot.point.hist().value(seen@.1.timestamp),
-        opens_invariants [self.namespace(), self.ref_count().namespace()]
+            seen@.0 == access.snapshot().unwrap().publication.value().fields.slot.point,
+            seen@.1.order == Ordering::Relaxed,
+            seen@.1.timestamp == access.snapshot().unwrap().publication.value().fields.slot.last,
+            value == access.snapshot().unwrap().publication.value().fields.slot.point.hist().value(seen@.1.timestamp),
+        opens_invariants [self.namespace(), self.ref_count().namespace(), backing.namespace()]
         no_unwind
     )]
     pub(super) fn slot(&self) -> u32 {
         proof_decl! { let ghost seen; }
         let value = verus_exec_expr! {{
             let value;
+            let tracked credit = create_open_invariant_credit();
             let tracked invariant = self.refs.proof_invariant();
             open_atomic_invariant!(invariant.inner() => reference => {
-                let ghost publication = held.publication.value();
-                let tracked lease = self.refs.live_record(&reference, held, vs@, amount);
+                let ghost publication = access.snapshot().unwrap().publication.value();
+                let tracked writer;
+                proof {
+                    open_atomic_invariant_in_proof!(credit => backing.inner() => registered => {
+                        BackingPred::opened(backing.constant(), &registered);
+                        let tracked held = access.borrow_record(&registered);
+                        let tracked lease = self.refs.live_record(&reference, held, vs@, amount);
+                        writer = lease.writer();
+                    });
+                }
                 open_atomic_invariant!(self.metadata.borrow().inner() => fields => {
                     let tracked point = &fields.0.1.0;
                     let ghost caller = vs@;
                     let (word, Ghost(event)) = self.slot.load(Ordering::Relaxed, Tracked(vs), Tracked(point));
                     value = word;
                     proof {
-                        let tracked writer = lease.writer();
                         fields.1.agree(writer);
                         let stamp = publication.fields.slot;
                         assert(stamp.point == *point);
@@ -786,12 +810,13 @@ impl Record {
             seen@.1.timestamp == right.stamp().last && seen@.1.order == Ordering::Relaxed,
             value == right.stamp().point.hist().value(seen@.1.timestamp),
             value == right.identity().index() as u64,
-        opens_invariants [self.namespace(), self.ref_count().namespace()]
+        opens_invariants [self.namespace(), self.ref_count().namespace(), right.backing_namespace(self.namespace())]
         no_unwind
     )]
     pub(super) fn epoch(&self) -> u64 {
         proof_decl! { let ghost seen; }
         let value = verus_exec_expr! {{
+            let tracked credit = create_open_invariant_credit();
             let value;
             let tracked invariant = self.refs.proof_invariant();
             open_atomic_invariant!(invariant.inner() => reference => {
@@ -799,12 +824,16 @@ impl Record {
                 let tracked writer;
                 proof {
                     match &right {
-                        EpochRead::Live(held) => {
-                            let publication = held.publication.value();
-                            let tracked lease = self.refs.live_record(&reference, *held, caller, amount);
-                            assert(lease.fields().epoch == right.stamp());
-                            right.stamp().forward(publication.view, caller);
-                            writer = lease.writer();
+                        EpochRead::Live(access, backing) => {
+                            open_atomic_invariant_in_proof!(credit => backing.inner() => registered => {
+                                BackingPred::opened(backing.constant(), &registered);
+                                let tracked held = access.borrow_record(&registered);
+                                let publication = held.publication.value();
+                                let tracked lease = self.refs.live_record(&reference, held, caller, amount);
+                                assert(lease.fields().epoch == right.stamp());
+                                right.stamp().forward(publication.view, caller);
+                                writer = lease.writer();
+                            });
                         },
                         EpochRead::Retired(lease, _) => { writer = (*lease).writer(); },
                     }

@@ -11,7 +11,7 @@ use super::super::trusted::tags::{
     ReadGuard, TaggedMutation,
 };
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::{Activation, StampLog};
+use super::super::trusted::{Activation, CohortRoots, StampLog};
 #[cfg(verus_keep_ghost)]
 use super::super::word::{COHORT, FROZEN};
 use super::TaggedHead;
@@ -121,6 +121,62 @@ impl TaggedHead {
 
 #[verus_verify]
 impl TaggedHead {
+    #[inline]
+    #[verus_spec(slot =>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(stamp): Tracked<&MarkObservation>,
+            Tracked(reference): Tracked<&CohortRoots::messages>
+            -> sample: Ghost<(AtomicPointsTo<u64>, LoadData)>
+        requires
+            self.wf(), self.observes(stamp.element().1.word, *stamp, old(vs)@),
+            tag(stamp.element().1.word) == COHORT,
+            reference.instance_id() == self.record_log_id(), reference.value().inline, reference.value().identity.is_none(),
+        ensures
+            final(vs)@.contains(old(vs)@), slot == reference.value().tip.0,
+            sample@.0.loc() == self.loc(), sample@.1.order == Ordering::Acquire,
+            sample@.1.timestamp >= stamp.element().1.revision,
+            load_acquire(sample@.0, old(vs)@, final(vs)@, stamp.element().1.word, sample@.1.timestamp, sample@.1.message_view),
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    pub(in crate::pool::banked_lifo) fn inline_slot(&self) -> u32 {
+        proof_decl! { let ghost sample; }
+        let word = verus_exec_expr! {{
+            let result;
+            open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
+                let tracked ((point, (((_, _), ledger), _)), (_, ((_, _), records))) = &contents;
+                let ghost entered = vs@;
+                let (word, Ghost(event)) = self.atomic.load(Ordering::Acquire, Tracked(vs), Tracked(point));
+                result = word;
+                proof {
+                    let last = last_of(*point, self.invariant@.constant().1);
+                    let (known, frozen) = stamp.element();
+                    self.stamp_log.borrow().observed(known, frozen, ledger, stamp);
+                    assert(point.hist().contains_timestamp(known));
+                    assert(known <= last);
+                    assert(ledger.value().marks[known] == ledger.value().marks[last]);
+                    let view = frozen.cohort_view.unwrap();
+                    assert(entered.contains(view));
+                    assert(point.get_timestamp(view).unwrap() >= frozen.revision);
+                    point.get_timestamp_monotonic(entered, view);
+                    assert(event.timestamp >= frozen.revision);
+                    assert(frozen.revision <= known);
+                    assert(point.hist().contains_timestamp(frozen.revision));
+                    assert(ledger.value().marks[frozen.revision] == frozen);
+                    assert(point.hist().contains_timestamp(event.timestamp));
+                    assert(event.timestamp <= last);
+                    assert(ledger.value().marks[event.timestamp] == frozen);
+                    self.record_roots.borrow().observed_tip(reference.key(), reference.value(), records, reference);
+                    assert(reference.value().tip == records.value().inline_tip.unwrap());
+                    assert(reference.value().tip == (word as u32, frozen.successor));
+                    sample = (*point, event);
+                }
+            });
+            result
+        }};
+        proof_with! { |= Ghost(sample) }
+        word as u32
+    }
+
     #[inline]
     #[verus_spec(word =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(guard): Tracked<Option<ReadGuard<'_>>>
