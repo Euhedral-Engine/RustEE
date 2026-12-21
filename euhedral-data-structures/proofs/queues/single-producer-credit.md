@@ -6,14 +6,18 @@ seen the consumer enter the chunk.
 
 ## Verified guarantees
 
-- The [native marker accesses](../../src/queues/sp_access.rs) identify
-  each activation by the marker's atomic location and its initial or
-  reset write. The consumer publishes the boundary head with Release
-  before releasing the marker for that activation.
-- The producer's Acquire that observes `true` reads the current
-  activation's entry release. The producer's view then covers the
-  boundary head publication. The cache retains that evidence for its
-  current activation. Linking a successor replaces the cached entry.
+- The [native marker accesses](../../src/queues/sp_access.rs) bind the
+  initial marker to the queue's head. Fresh and reused successors
+  register one pending activation at the exhausted tail. The link
+  grant makes that activation current, and the producer's cache can
+  establish entry only for that activation.
+- At a successor boundary, the consumer publishes the head with
+  Release at the logical start carried by that marker, then releases
+  the marker. This can happen before the producer grants the new epoch
+  or while the producer holds a later successor. The consumer uses
+  the marker right and its own head right. The producer's Acquire
+  that observes `true` reads the current activation's release and
+  carries the boundary publication into its view.
 - The [credit proof](../../src/queues/verus/sp_credit.rs) uses the
   boundary head for the first renewal and the accepted head sample
   for subsequent renewals. A coherent sample at exhaustion lies within
@@ -45,15 +49,18 @@ seen the consumer enter the chunk.
 The access contracts require the [queue core](../../src/queues/core.rs)
 to supply the active chunk reference, the sole producer's cache, the
 consumer's boundary position, and custody of the marker and head
-histories. A successor's cache is usable only with the current marker
-right for that reset. The consumer must see the
-successor reset through link publication. The producer must hold the
+histories. The caller ties each marker right to its live chunk and
+delivers the successor's initialization or reset to the consumer
+through link publication. Reset requires a retired marker of this
+queue that differs from the current producer marker. The producer must hold the
 view from its reset or previous renewal, including across producer
 handoffs. The consumer publishes a nondecreasing logical head, including
 across consumer handoffs.
 
-At renewal, the caller supplies the exhausted logical tail and shows
-that the head history cannot advance beyond it. The access proof checks
+At renewal, the caller establishes that the latest logical head is
+at or below the producer's exhausted tail. That bound applies at
+renewal. A consumer may advance beyond the committed tail while a
+producer publishes a batch. The access proof checks
 the lower bound and the resulting credit against the actual head
 sample. The initial chunk starts at the initial head. Bounded queues
 stay in that chunk. The caller continues to own chunk lifetime, slot
