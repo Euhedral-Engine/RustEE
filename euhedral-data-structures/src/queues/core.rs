@@ -12,8 +12,8 @@ use super::consumer_claim::{ConsumerLock, QueueClaim};
 use super::core_config::Config;
 use super::queue::Sink;
 use super::queue_utils::{
-    INCREMENT, MAX_SIZE, RESIZING, SHIFT, sp_batch_count, sp_credit_exhausted, sp_next_ticket,
-    sp_room,
+    INCREMENT, MAX_SIZE, RESIZING, SHIFT, mp_min_count, mp_room, sp_batch_count,
+    sp_credit_exhausted, sp_next_ticket, sp_room,
 };
 use super::role_access::{RoleFlag, RoleFlags};
 use super::sp_access::{ChunkEntry, QueueWord};
@@ -416,21 +416,21 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     #[inline]
     unsafe fn mp_reserve<const SINGLE: bool>(&self, wanted: i64) -> Reservation<T, S> {
         loop {
-            let tail = self.tail.load(Ordering::Acquire);
+            let tail = self.tail.mp_observe();
             if tail & RESIZING != 0 {
                 // Another producer is installing a chunk and will clear the flag in a moment.
                 #[allow(clippy::disallowed_methods, reason = "JAVA-BACKOFF")]
                 std::hint::spin_loop();
                 continue;
             }
-            let epoch = self.producer.epoch.load(Ordering::Acquire);
+            let epoch = self.producer.epoch.mp_observe();
             // Acquiring tail sees its chunk publication. Claim CAS checks that the sampled ticket still owns it.
             let chunk = self.producer.tail_chunk.load(Ordering::Relaxed);
 
             let mut limit = epoch;
             // Each published tail carries the epoch that authorized it.
             if epoch == tail {
-                let head = self.consumer.head.load(Ordering::Acquire);
+                let head = self.consumer.head.mp_observe();
                 let used = tail.wrapping_sub(head) as u64;
                 if used >= self.config.window() as u64 {
                     if self.config.is_bounded() {
@@ -450,13 +450,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     }
                     continue;
                 }
-                let next_epoch = head.wrapping_add(self.config.window());
-                if self
-                    .producer
-                    .epoch
-                    .compare_exchange(epoch, next_epoch, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_err()
-                {
+                let (next_epoch, refresh) =
+                    self.producer
+                        .epoch
+                        .mp_renew_epoch(epoch, head, self.config.window());
+                if refresh.is_err() {
                     continue;
                 }
                 limit = next_epoch;
@@ -465,22 +463,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let count = if SINGLE {
                 INCREMENT
             } else {
-                let room = limit.wrapping_sub(tail);
+                let room = mp_room(limit, tail);
                 if room <= 0 {
                     continue;
                 }
-                wanted.min(room)
+                mp_min_count(wanted, room)
             };
-            if self
-                .tail
-                .compare_exchange(
-                    tail,
-                    tail.wrapping_add(count),
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                )
-                .is_ok()
-            {
+            if self.tail.mp_claim::<SINGLE>(tail, count).is_ok() {
                 return Reservation::Reserved { chunk, tail, count };
             }
         }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::queues::chunk::EMPTY;
 use std::cell::{Cell, RefCell};
 use std::mem::{align_of, offset_of, size_of};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -266,6 +267,97 @@ fn a_linked_chunk_preserves_fifo_when_the_advanced_tail_wraps() {
             assert_eq!(core.pooled_chunks(), 1);
             assert_eq!(core.size_long(), 0);
         }
+    }
+}
+
+#[test]
+fn the_consumer_waits_at_the_first_reserved_slot_until_its_item_is_ready() {
+    for prefix in [0, 3] {
+        let core = Core::<u64>::new(4, 0, false, false);
+        // SAFETY: the test sequences the producer calls and owns the sole consumer role.
+        unsafe {
+            for item in 0..prefix {
+                assert_eq!(core.mp_offer(item), Ok(()));
+            }
+            let Reservation::Reserved { chunk, tail, count } = core.mp_reserve::<true>(INCREMENT)
+            else {
+                panic!("expected the first reservation");
+            };
+            assert_eq!(count, INCREMENT);
+            assert_eq!(core.mp_offer(prefix + 1), Ok(()));
+            for item in 0..prefix {
+                assert_eq!(core.sc_poll(), Some(item));
+            }
+
+            let first = core.slot_at(&*chunk, tail);
+            assert_eq!(
+                core.slot_at(&*chunk, tail.wrapping_add(INCREMENT)).state(),
+                FULL
+            );
+            assert_eq!(core.size_long(), 2);
+            assert_eq!(core.sc_peek(), None);
+            assert_eq!(core.sc_poll(), None);
+            assert_eq!(first.state(), EMPTY);
+            first.publish(prefix);
+
+            assert_eq!(drain_all_sc(&core), [prefix, prefix + 1]);
+        }
+    }
+}
+
+#[test]
+fn another_producer_can_claim_the_room_opened_by_an_epoch_renewal() {
+    let core = Core::<u64>::bounded(3, false, false);
+    // SAFETY: the test sequences the producer calls and owns the sole consumer role.
+    unsafe {
+        for item in [0, 1, 2] {
+            assert_eq!(core.mp_offer(item), Ok(()));
+        }
+        assert_eq!(core.sc_poll(), Some(0));
+
+        let tail = core.tail.mp_observe();
+        let epoch = core.producer.epoch.mp_observe();
+        assert_eq!(tail, epoch);
+        let head = core.consumer.head.mp_observe();
+        let (limit, renewal) =
+            core.producer
+                .epoch
+                .mp_renew_epoch(epoch, head, core.config.window());
+        assert_eq!(renewal, Ok(epoch));
+        assert_eq!(limit, tail.wrapping_add(INCREMENT));
+
+        assert_eq!(core.mp_offer(3), Ok(()));
+        assert_eq!(core.tail.mp_claim::<true>(tail, INCREMENT), Err(limit));
+        assert_eq!(drain_all_sc(&core), [1, 2, 3]);
+    }
+}
+
+#[test]
+fn a_producer_with_a_retired_chunk_sample_must_retry_its_reservation() {
+    let core = Core::<u64>::new(4, 1, false, false);
+    // SAFETY: the test sequences the producer calls and owns the sole consumer role.
+    unsafe {
+        assert_eq!(core.mp_offer(0), Ok(()));
+        assert_eq!(core.mp_offer(1), Ok(()));
+
+        let tail = core.tail.mp_observe();
+        let limit = core.producer.epoch.mp_observe();
+        let old = core.producer.tail_chunk.load(Ordering::Relaxed);
+        assert_eq!(limit, tail.wrapping_add(INCREMENT));
+
+        assert_eq!(core.mp_offer(2), Ok(()));
+        assert_eq!(core.mp_offer(3), Ok(()));
+        assert_eq!(drain_all_sc(&core), [0, 1, 2, 3]);
+        assert_eq!(core.pooled_chunks(), 1);
+        assert_ne!(core.producer.tail_chunk.load(Ordering::Relaxed), old);
+
+        assert_eq!(
+            core.tail.mp_claim::<true>(tail, INCREMENT),
+            Err(limit.wrapping_add(INCREMENT))
+        );
+        assert_eq!(core.mp_offer(4), Ok(()));
+        assert_eq!(core.sc_poll(), Some(4));
+        assert_eq!(core.sc_poll(), None);
     }
 }
 

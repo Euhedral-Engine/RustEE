@@ -1,6 +1,6 @@
 // verus: proven
 use euhedral_weak_memory::atomic_weak::{
-    AtomicPointsTo, LoadData, StoreData, UpdateData, group_view_history,
+    AtomicPointsTo, LoadData, StoreData, UpdateData, group_view_history, store_insert_history,
 };
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::cell::CellId;
@@ -13,6 +13,105 @@ use crate::queues::verus::sp_credit::{represents, sees_latest};
 verus! {
 
 broadcast use group_view_history;
+
+pub(in crate::queues) ghost struct TicketObservation {
+    pub word: CellId,
+    pub ticket: i64,
+    pub stamp: nat,
+    pub message: ThreadView,
+    pub seen: ThreadView,
+}
+
+pub(in crate::queues) ghost struct TicketEvidence {
+    pub(super) observation: TicketObservation,
+}
+
+pub(in crate::queues) ghost struct MpQueueWords {
+    tail: CellId,
+    epoch: CellId,
+    head: CellId,
+    window: i64,
+}
+
+impl MpQueueWords {
+    pub(in crate::queues) closed spec fn tail(self) -> CellId { self.tail }
+
+    pub(in crate::queues) closed spec fn epoch(self) -> CellId { self.epoch }
+
+    pub(in crate::queues) closed spec fn head(self) -> CellId { self.head }
+
+    pub(in crate::queues) closed spec fn window(self) -> i64 { self.window }
+}
+
+/// One successful tail update's claim on a logical ticket interval.
+pub(in crate::queues) tracked struct TailReservation {
+    pub(super) ghost interval: (CellId, nat, int, int),
+}
+
+impl TailReservation {
+    pub(in crate::queues) closed spec fn interval(self) -> (CellId, nat, int, int) {
+        self.interval
+    }
+}
+
+impl TicketEvidence {
+    pub(in crate::queues) closed spec fn observation(self) -> TicketObservation {
+        self.observation
+    }
+
+    pub(in crate::queues) open spec fn recorded(self, point: AtomicPointsTo<i64>, view: ThreadView) -> bool {
+        let found = self.observation();
+        &&& found.word == point.loc()
+        &&& point.hist().get(found.stamp) == Some((found.ticket, found.message))
+        &&& point.get_timestamp(view) matches Some(seen) && found.stamp <= seen
+        &&& view.contains(found.seen)
+        &&& found.seen.contains(found.message)
+    }
+}
+
+pub(in crate::queues) open spec fn no_ticket_gaps(point: AtomicPointsTo<i64>) -> bool {
+    forall |older: nat, newer: nat| #![trigger point.hist().contains_timestamp(older), point.hist().contains_timestamp(newer)]
+        point.hist().contains_timestamp(older) && point.hist().contains_timestamp(newer) && older < newer
+            ==> point.hist().contains_timestamp(older + 1)
+}
+
+pub(in crate::queues) open spec fn same_ticket(point: AtomicPointsTo<i64>, stamp: nat, ticket: i64) -> bool {
+    forall |other: nat| #[trigger] point.hist().get_value(other) == Some(ticket) && stamp <= other ==> other == stamp
+}
+
+pub(super) proof fn mp_tail_step(
+    prior: AtomicPointsTo<i64>, after: AtomicPointsTo<i64>, value: i64, event: UpdateData,
+)
+    requires
+        no_ticket_gaps(prior), prior.hist().contains_timestamp(event.load_timestamp),
+        store_insert_history(prior, after, value, event.load_timestamp + 1, event.store_message_view),
+    ensures
+        prior.hist().is_max_timestamp(event.load_timestamp),
+        after.hist().is_max_timestamp(event.load_timestamp + 1),
+        no_ticket_gaps(after),
+{
+    let read = event.load_timestamp;
+    let write = read + 1;
+    assert forall |stamp: nat| #[trigger] prior.hist().contains_timestamp(stamp) implies stamp <= read by {
+        if read < stamp {
+            assert(prior.hist().contains_timestamp(read + 1));
+        }
+    };
+    assert forall |stamp: nat| #[trigger] after.hist().contains_timestamp(stamp) implies stamp <= write by {
+        if stamp != write {
+            assert(prior.hist().contains_timestamp(stamp));
+        }
+    };
+    assert forall |older: nat, newer: nat|
+        #![trigger after.hist().contains_timestamp(older), after.hist().contains_timestamp(newer)]
+        after.hist().contains_timestamp(older) && after.hist().contains_timestamp(newer) && older < newer
+        implies after.hist().contains_timestamp(older + 1) by {
+        assert(prior.hist().contains_timestamp(older));
+        if older < read {
+            assert(prior.hist().contains_timestamp(older + 1));
+        }
+    };
+}
 
 pub(in crate::queues) ghost struct ResizeSample {
     pub tail: CellId,
@@ -92,6 +191,12 @@ pub(in crate::queues) tracked struct HeadRight {
 impl HeadRight {
     pub(in crate::queues) closed spec fn word(self) -> AtomicPointsTo<i64> {
         self.point
+    }
+
+    pub(in crate::queues) proof fn borrow_word(tracked &self) -> (tracked point: &AtomicPointsTo<i64>)
+        ensures *point == self.word(),
+    {
+        &self.point
     }
 
     pub(in crate::queues) closed spec fn positions(self) -> Map<nat, int> {
@@ -186,6 +291,21 @@ pub(in crate::queues) tracked struct ProducerTickets {
 }
 
 impl ProducerTickets {
+    pub(in crate::queues) proof fn into_mp(tracked self)
+        -> (tracked words: (AtomicPointsTo<i64>, AtomicPointsTo<i64>, Ghost<MpQueueWords>))
+        requires self.valid(), self.positions().pending.is_none(), self.positions().current.is_none(),
+        ensures
+            words.0 == self.tail_word(), words.1 == self.epoch_word(),
+            words.2@.tail() == words.0.loc(), words.2@.epoch() == words.1.loc(),
+            words.2@.head() == self.positions().head, words.2@.window() == self.positions().window,
+            0 < words.2@.window(), words.2@.window() % 2 == 0,
+    {
+        let words = MpQueueWords {
+            tail: self.tail.loc(), epoch: self.epoch.loc(), head: self.positions.head, window: self.positions.window,
+        };
+        (self.tail, self.epoch, Ghost(words))
+    }
+
     pub(in crate::queues) closed spec fn tail_word(self) -> AtomicPointsTo<i64> {
         self.tail
     }
@@ -510,6 +630,16 @@ pub(super) broadcast proof fn resize_fields(claim: ResizeClaim)
         claim.freeze() == claim.freeze,
         claim.installed() == claim.installed,
         claim.linked() == claim.linked,
+{
+}
+
+pub(super) broadcast proof fn ticket_observation(evidence: TicketEvidence)
+    ensures #[trigger] evidence.observation() == evidence.observation,
+{
+}
+
+pub(super) broadcast proof fn tail_reservation(reservation: TailReservation)
+    ensures #[trigger] reservation.interval() == reservation.interval,
 {
 }
 

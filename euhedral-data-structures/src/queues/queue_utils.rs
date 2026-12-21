@@ -313,6 +313,26 @@ pub(super) fn sp_room(epoch: i64, tail: i64) -> i64 {
 }
 
 #[inline(always)]
+#[verus_spec(room =>
+    ensures room == wrapping_sub(limit, tail),
+    opens_invariants none
+    no_unwind
+)]
+pub(super) fn mp_room(limit: i64, tail: i64) -> i64 {
+    limit.wrapping_sub(tail)
+}
+
+#[inline(always)]
+#[verus_spec(count =>
+    ensures count == if wanted < room { wanted } else { room },
+    opens_invariants none
+    no_unwind
+)]
+pub(super) fn mp_min_count(wanted: i64, room: i64) -> i64 {
+    if wanted < room { wanted } else { room }
+}
+
+#[inline(always)]
 #[verus_spec(count =>
     with Ghost(config): Ghost<Config>
     requires config.valid_credit_window(), 0 <= room <= config.credit_window(), room % 2 == 0,
