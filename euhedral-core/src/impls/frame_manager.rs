@@ -45,11 +45,11 @@ impl<D, F: Frame> FrameManager<D, F> {
     /// [`MAX_CAPACITY`]. Nothing is allocated on error.
     pub fn with_capacity(capacity: usize) -> Result<Self, PoolCapacityError> {
         let capacity = rounded_capacity(capacity)?;
-        let queue = MpscQueue::bounded(capacity);
+        let (_, queue_producer, queue_consumer) = MpscQueue::bounded_with_handles(capacity);
         let batch = capacity.min(MAX_BATCH);
         Ok(Self {
-            consumer: queue.consumer(),
-            producer: Arc::new(queue.producer()),
+            consumer: queue_consumer,
+            producer: Arc::new(queue_producer),
             buffer: Vec::with_capacity(batch),
             batch,
             capacity,

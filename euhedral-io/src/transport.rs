@@ -173,15 +173,16 @@ impl CancelTable {
             .map(|_| OnceLock::new())
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        let queue = MpmcQueue::with_pool(CANCEL_CHUNK_LEN, 2);
+        let (_, queue_producer, queue_consumer) =
+            MpmcQueue::with_pool_and_handles(CANCEL_CHUNK_LEN, 2);
         Arc::new(Self {
             engine_id: NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed),
             max_slots,
             next_new: AtomicUsize::new(0),
             next_token: AtomicU64::new(1),
             chunks,
-            free_producer: queue.producer(),
-            free_consumer: queue.consumer(),
+            free_producer: queue_producer,
+            free_consumer: queue_consumer,
         })
     }
 

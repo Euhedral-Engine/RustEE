@@ -15,9 +15,7 @@ fn clear_refuses_contention_and_reuses_claims_without_allocating() {
     drop(black_box(Box::new(7u64)));
     assert!(allocations() > probe);
 
-    let queue = PartitionedMpmcQueue::with_partitions(2, 4);
-    let producer = queue.producer();
-    let consumer = queue.consumer();
+    let (queue, producer, consumer) = PartitionedMpmcQueue::with_partitions_and_handles(2, 4);
     assert_eq!(producer.offer_to(0, 3u64), Ok(()));
     assert_eq!(producer.offer_to(1, 5), Ok(()));
 

@@ -600,7 +600,7 @@ impl UpstreamRegistry {
                 return;
             }
             let _cold = HotScope::leave();
-            let queue = MpscQueue::new(64);
+            let (_, queue_producer, queue_consumer) = MpscQueue::new_with_handles(64);
             let mut store = self.views().store.lock();
             let reader_id = store.next_reader;
             store.next_reader += 1;
@@ -610,12 +610,12 @@ impl UpstreamRegistry {
                 evicted: AtomicBool::new(false),
                 light_reads: std::cell::Cell::new(0),
                 values: RefCell::new(slots),
-                mailbox: RefCell::new(queue.consumer()),
+                mailbox: RefCell::new(queue_consumer),
             });
             store.readers.push(Reader {
                 id: reader_id,
                 kind,
-                mailbox: queue.producer(),
+                mailbox: queue_producer,
                 state: state.clone(),
             });
             drop(store);

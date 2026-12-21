@@ -109,8 +109,8 @@ fn bounded_native<T, C: Role>(capacity: usize) -> ((consumer, producer): (Consum
         consumer_id(consumer) == producer_id(producer),
         queue_capacity(producer_id(producer)) == capacity,
 {
-    let queue = Queue::<T, Multi, C>::bounded(capacity);
-    (queue.consumer(), queue.producer())
+    let (_, producer, consumer) = Queue::<T, Multi, C>::bounded_with_handles(capacity);
+    (consumer, producer)
 }
 
 #[inline]

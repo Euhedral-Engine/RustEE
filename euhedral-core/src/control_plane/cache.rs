@@ -177,11 +177,12 @@ impl ControlPlaneCache {
         let topology = directory.topology();
         let partitions = config.partitions().get();
         let chunk_size = chunk_size(config, topology.cache_layout(cpu), smt_enabled);
-        let queue = PartitionedPointerMpscQueue::<FrameBox>::with_pool(
-            partitions,
-            chunk_size,
-            config.max_pooled_chunks(),
-        );
+        let (queue, producer, consumers) =
+            PartitionedPointerMpscQueue::<FrameBox>::with_pool_and_handles(
+                partitions,
+                chunk_size,
+                config.max_pooled_chunks(),
+            );
         let socket = topology
             .core_info(clone.core_id())
             .map_or(0, |core| core.socket);
@@ -211,10 +212,11 @@ impl ControlPlaneCache {
                 config: config.clone(),
                 directory: directory.clone(),
                 edge: LatticeEdge::for_node(directory.registry(), Default::default(), node),
-                producer: queue.producer(),
-                partitions: queue
-                    .iter_partitions()
-                    .map(|partition| CachePadded::new(ClaimCell::new(partition.consumer())))
+                producer,
+                partitions: consumers
+                    .into_partitions()
+                    .into_iter()
+                    .map(|consumer| CachePadded::new(ClaimCell::new(consumer)))
                     .collect(),
                 chunk_size,
                 frame_quota: (chunk_size * partitions) as u64,

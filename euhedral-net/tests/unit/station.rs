@@ -136,15 +136,13 @@ fn two_stations_spread_key_frame_routing_hashes() {
 
     let a = Owner::new(Clock::wall());
     let b = Owner::new(Clock::wall());
-    let qa = MpscQueue::<FrameBox>::with_pool(16, 2);
-    let qb = MpscQueue::<FrameBox>::with_pool(16, 2);
-    let mut rx_a = qa.consumer();
-    let mut rx_b = qb.consumer();
+    let (_, qa_producer, mut rx_a) = MpscQueue::<FrameBox>::with_pool_and_handles(16, 2);
+    let (_, qb_producer, mut rx_b) = MpscQueue::<FrameBox>::with_pool_and_handles(16, 2);
     let cap_a = Arc::new(Capture {
-        producer: qa.producer(),
+        producer: qa_producer,
     });
     let cap_b = Arc::new(Capture {
-        producer: qb.producer(),
+        producer: qb_producer,
     });
     a.clone().add_downstream(cap_a);
     b.clone().add_downstream(cap_b);
@@ -227,10 +225,9 @@ fn two_stations_spread_key_frame_routing_hashes() {
 #[test]
 fn station_pull_drains_until_stop_retains_peeked_and_never_pushes_or_takes_key() {
     let owner = Owner::new(Clock::wall());
-    let q = MpscQueue::<FrameBox>::with_pool(16, 2);
-    let mut rx = q.consumer();
+    let (_, q_producer, mut rx) = MpscQueue::<FrameBox>::with_pool_and_handles(16, 2);
     let cap = Arc::new(Capture {
-        producer: q.producer(),
+        producer: q_producer,
     });
     owner.clone().add_downstream(cap);
 
@@ -318,10 +315,9 @@ fn station_pull_drains_until_stop_retains_peeked_and_never_pushes_or_takes_key()
 fn station_request_drains_ordered_and_unordered_ready_frames_before_pushing_key() {
     let clock = StepClock::new();
     let owner = Owner::new(Clock::stepped(clock.clone()));
-    let q = MpscQueue::<FrameBox>::with_pool(16, 2);
-    let mut rx = q.consumer();
+    let (_, q_producer, mut rx) = MpscQueue::<FrameBox>::with_pool_and_handles(16, 2);
     let cap = Arc::new(Capture {
-        producer: q.producer(),
+        producer: q_producer,
     });
     owner.clone().add_downstream(cap);
 
@@ -436,11 +432,10 @@ fn station_drop_cleans_up_peeked_and_queued_ready_frames_plainly() {
 fn station_finish_drains_ready_frames_via_pull_and_request_before_completing() {
     // Case 1: finish() with mixed unordered + ordered ready frames and pending inbox work.
     let owner = Owner::new(Clock::wall());
-    let q = MpscQueue::<FrameBox>::with_pool(16, 2);
-    let mut rx = q.consumer();
+    let (_, q_producer, mut rx) = MpscQueue::<FrameBox>::with_pool_and_handles(16, 2);
     let completes = Arc::new(AtomicUsize::new(0));
     owner.clone().add_downstream(Arc::new(CountingCapture {
-        producer: q.producer(),
+        producer: q_producer,
         completes: completes.clone(),
     }));
 
@@ -609,7 +604,9 @@ fn key_execute_checks_finishing_before_popping_next_event() {
     // Case 1: station enters finishing before an already-dispatched Key executes.
     let owner = Owner::new(Clock::wall());
     let q = MpscQueue::<FrameBox>::with_pool(16, 2);
-    let mut rx = q.consumer();
+    let Some(mut rx) = q.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     owner.clone().add_downstream(Arc::new(Capture {
         producer: q.producer(),
     }));
@@ -635,7 +632,9 @@ fn key_execute_checks_finishing_before_popping_next_event() {
     // Case 2: owner.run(1) calls finish() while event 2 is still queued.
     let owner2 = FinishOnFirstOwner::new(Clock::wall());
     let q2 = MpscQueue::<FrameBox>::with_pool(16, 2);
-    let mut rx2 = q2.consumer();
+    let Some(mut rx2) = q2.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     owner2.clone().add_downstream(Arc::new(Capture {
         producer: q2.producer(),
     }));

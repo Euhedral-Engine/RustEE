@@ -504,9 +504,12 @@ impl<H: HttpService> QuicEndpointSource<H> {
         let local_addr = std_udp.local_addr()?;
         let owned_sock: OwnedSock = std_udp.into();
 
-        let control_q = MpscQueue::<QuicControl>::with_pool(32, 2);
-        let frame_control_q = MpscQueue::<ControlEvent>::with_pool(32, 2);
-        let outbound_q = MpscQueue::<OutboundCmd>::with_pool(64, 4);
+        let (_, control_q_producer, control_q_consumer) =
+            MpscQueue::<QuicControl>::with_pool_and_handles(32, 2);
+        let (_, frame_control_q_producer, frame_control_q_consumer) =
+            MpscQueue::<ControlEvent>::with_pool_and_handles(32, 2);
+        let (_, outbound_q_producer, outbound_q_consumer) =
+            MpscQueue::<OutboundCmd>::with_pool_and_handles(64, 4);
         let events_pending = Arc::new(AtomicU64::new(0));
         let wake: Arc<dyn ShardWake> = Arc::new(QuicWakeImpl {
             events_pending: Arc::clone(&events_pending),
@@ -524,9 +527,9 @@ impl<H: HttpService> QuicEndpointSource<H> {
                 events_pending,
                 frame_seed: AtomicU64::new(seed),
                 key: KeySlot::with_key(QuicKeyFrame::new(me.clone())),
-                control_tx: control_q.producer(),
-                frame_control_tx: frame_control_q.producer(),
-                outbound_tx: outbound_q.producer(),
+                control_tx: control_q_producer,
+                frame_control_tx: frame_control_q_producer,
+                outbound_tx: outbound_q_producer,
                 wake,
                 timer_armed: AtomicBool::new(false),
                 barrier,
@@ -539,9 +542,9 @@ impl<H: HttpService> QuicEndpointSource<H> {
                     clock,
                     timeouts,
                     counters,
-                    control_rx: control_q.consumer(),
-                    frame_control_rx: frame_control_q.consumer(),
-                    outbound_rx: outbound_q.consumer(),
+                    control_rx: control_q_consumer,
+                    frame_control_rx: frame_control_q_consumer,
+                    outbound_rx: outbound_q_consumer,
                     core,
                     udp_sock: Some(owned_sock),
                     udp_caps,

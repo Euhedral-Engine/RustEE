@@ -3,7 +3,7 @@ use crate::frames::FrameBox;
 use crate::utils::math::unsigned_multiply_high;
 use crate::utils::{ACQUIRE_CONTENTION_SCALE, AverageFlow, FlowContext};
 use euhedral_data_structures::atomics::PaddedAtomicLong;
-use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
+use euhedral_data_structures::queues::{Consumer, Multi, Producer, Single};
 use euhedral_data_structures::sync::HotScope;
 use euhedral_hashing::hasher_api;
 use std::any::Any;
@@ -373,22 +373,19 @@ impl UpstreamQueue {
     pub const DEFAULT_PULL_BUCKET_TARGET: NonZeroU64 = NonZeroU64::new(2048).unwrap();
 
     /// A queue consuming `handles`, whose live handle count is `upstream_count`. Handles are
-    /// shuffled back into the queue in batches of up to `shuffle_window`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the consumer of `handles` is already taken.
+    /// shuffled back through `requeue` in batches of up to `shuffle_window`.
     pub(crate) fn new(
         cpu: Option<usize>,
-        handles: &MpscQueue<Entry>,
+        handles: Consumer<Entry, Single>,
+        requeue: Producer<Entry, Multi>,
         upstream_count: Arc<PaddedAtomicLong>,
         shuffle_window: usize,
     ) -> Self {
         let shuffle_window = shuffle_window.max(1);
         Self {
             cpu,
-            handles: handles.consumer(),
-            requeue: handles.producer(),
+            handles,
+            requeue,
             shuffle: Vec::with_capacity(shuffle_window),
             shuffle_window,
             seed: crate::utils::random::next_u64(),

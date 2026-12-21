@@ -208,8 +208,8 @@ fn overlapping_quanta(window: usize) {
         module.kernel("spin").unwrap(),
     );
     let lanes = lanes(&gpu, 2);
-    let queue = MpmcQueue::<FrameBox>::bounded(1024);
-    let frames: Consumer<FrameBox, Multi> = queue.consumer();
+    let (_, queue_producer, queue_consumer) = MpmcQueue::<FrameBox>::bounded_with_handles(1024);
+    let frames: Consumer<FrameBox, Multi> = queue_consumer;
     let mut spec = StageGraphSpec::new();
     let first = spec.stage(StageSpec {
         name: "set",
@@ -251,7 +251,7 @@ fn overlapping_quanta(window: usize) {
     let source = graph.source().expect("an unattached graph has a source");
     source
         .clone()
-        .add_downstream(Arc::new(Collect(queue.producer())));
+        .add_downstream(Arc::new(Collect(queue_producer)));
     let inside = Arc::new(ClaimCell::new(()));
     let done = Arc::new(AtomicBool::new(false));
     let workers: Vec<_> = (0..4)

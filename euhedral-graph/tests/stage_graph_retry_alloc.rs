@@ -164,8 +164,7 @@ impl World {
             completed: AtomicU64::new(0),
         });
         let pool = Arc::new(LanePool::new(vec![hand.clone() as Arc<dyn Timeline>]).unwrap());
-        let queue = MpscQueue::<FrameBox>::bounded(1024);
-        let frames = queue.consumer();
+        let (_, queue_producer, frames) = MpscQueue::<FrameBox>::bounded_with_handles(1024);
         let mut spec = StageGraphSpec::new();
         spec.stage(StageSpec {
             name: "flaky",
@@ -198,7 +197,7 @@ impl World {
         let source = graph.source().expect("an unattached graph has a source");
         source
             .clone()
-            .add_downstream(Arc::new(Collect(queue.producer())));
+            .add_downstream(Arc::new(Collect(queue_producer)));
         Self {
             hand,
             source,

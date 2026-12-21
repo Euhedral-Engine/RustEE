@@ -482,15 +482,16 @@ impl RepeatingSource {
         // Many workers return frames; the one request or pull in progress takes them.
         // `length + 1` ensures the single-chunk window (`chunk_len - 1`) fits all `length` frames
         // without allocating a second chunk, and pooling 2 chunks absorbs any transient burst.
-        let queue = PointerMpscQueue::with_pool((length + 1).next_power_of_two(), 2);
-        let home: Home = Box::leak(Box::new(queue.producer()));
+        let (_, queue_producer, queue_consumer) =
+            PointerMpscQueue::with_pool_and_handles((length + 1).next_power_of_two(), 2);
+        let home: Home = Box::leak(Box::new(queue_producer));
         for frame in generate(id_hash, length, seed, tally, latency, home) {
             let _ = home.offer(frame);
         }
         Arc::new(Self {
             downstream: DownstreamSlot::new(),
             inner: SourceCell::new(Inner {
-                frames: Some(queue.consumer()),
+                frames: Some(queue_consumer),
                 demand: 0,
                 pushes: 0,
             }),

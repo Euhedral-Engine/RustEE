@@ -34,10 +34,10 @@ struct TestReceiver {
 
 impl TestReceiver {
     fn new() -> Arc<Self> {
-        let q = MpscQueue::<FrameBox>::with_pool(16, 2);
+        let (_, q_producer, q_consumer) = MpscQueue::<FrameBox>::with_pool_and_handles(16, 2);
         Arc::new(Self {
-            tx: q.producer(),
-            rx: SourceCell::new(q.consumer()),
+            tx: q_producer,
+            rx: SourceCell::new(q_consumer),
         })
     }
 
@@ -732,10 +732,10 @@ fn h2_abort_conn_calls_derives_receive_stage_per_stream_from_head_delivered() {
     for (idx, (input_stage, failure, net_err)) in cases.into_iter().enumerate() {
         let expected_disc = discriminant(&net_err);
         let stop_source = ClientStopSource::new();
-        let retry_q = MpscQueue::<(RetryCallStage, TransportFailure)>::with_pool(8, 1);
-        let mut retry_rx = retry_q.consumer();
+        let (_, retry_q_producer, mut retry_rx) =
+            MpscQueue::<(RetryCallStage, TransportFailure)>::with_pool_and_handles(8, 1);
         let cfg = Arc::new(ClientConfig::with_retry_policy(RecordingRetryPolicy {
-            triggers: retry_q.producer(),
+            triggers: retry_q_producer,
         }));
         let pool = ConnectionPool::new(cfg.pool).expect("pool");
         let coord = ClientCoordinator::new(
@@ -769,7 +769,9 @@ fn h2_abort_conn_calls_derives_receive_stage_per_stream_from_head_delivered() {
         Arc::clone(&conn).add_downstream(conn_rx.clone());
 
         let err_q = MpscQueue::<(u64, NetError)>::with_pool(8, 1);
-        let mut err_rx = err_q.consumer();
+        let Some(mut err_rx) = err_q.try_consumer() else {
+            panic!("expected the test consumer to be available");
+        };
         let call_after_head = make_recording_call(1, true, err_q.producer());
         let call_before_head = make_recording_call(3, false, err_q.producer());
 
@@ -873,10 +875,10 @@ fn activation_refusal_fails_the_tcp_owned_call_once_and_aborts_the_transport() {
     );
     let conn_rx = TestReceiver::new();
     Arc::clone(&conn).add_downstream(conn_rx.clone());
-    let errors = MpscQueue::<(u64, NetError)>::with_pool(4, 1);
-    let mut err_rx = errors.consumer();
+    let (_, errors_producer, mut err_rx) =
+        MpscQueue::<(u64, NetError)>::with_pool_and_handles(4, 1);
     conn.state.enter().h1_call = Some(ActiveH1Call {
-        call: make_recording_call(9, false, errors.producer()),
+        call: make_recording_call(9, false, errors_producer),
         request_body_done: true,
         response_keep_alive: true,
         is_read_to_close: false,
@@ -910,10 +912,10 @@ fn h1_abort_conn_calls_derives_receive_stage_from_head_delivered() {
         (false, CallStage::SendBody, CallStage::SendBody),
     ] {
         let stop_source = ClientStopSource::new();
-        let retry_q = MpscQueue::<(RetryCallStage, TransportFailure)>::with_pool(4, 1);
-        let mut retry_rx = retry_q.consumer();
+        let (_, retry_q_producer, mut retry_rx) =
+            MpscQueue::<(RetryCallStage, TransportFailure)>::with_pool_and_handles(4, 1);
         let cfg = Arc::new(ClientConfig::with_retry_policy(RecordingRetryPolicy {
-            triggers: retry_q.producer(),
+            triggers: retry_q_producer,
         }));
         let pool = ConnectionPool::new(cfg.pool).expect("pool");
         let coord = ClientCoordinator::new(
@@ -946,9 +948,9 @@ fn h1_abort_conn_calls_derives_receive_stage_from_head_delivered() {
         let conn_rx = TestReceiver::new();
         Arc::clone(&conn).add_downstream(conn_rx.clone());
 
-        let err_q = MpscQueue::<(u64, NetError)>::with_pool(4, 1);
-        let mut err_rx = err_q.consumer();
-        let call = make_recording_call(7, head_delivered, err_q.producer());
+        let (_, err_q_producer, mut err_rx) =
+            MpscQueue::<(u64, NetError)>::with_pool_and_handles(4, 1);
+        let call = make_recording_call(7, head_delivered, err_q_producer);
 
         {
             let mut st = conn.state.enter();

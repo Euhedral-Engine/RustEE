@@ -26,10 +26,10 @@
 
 [`Queue<T, P, C, S>`](../../../../euhedral-data-structures/src/queues/queue.rs) (`SpscQueue`, `MpscQueue`, `SpmcQueue`, `MpmcQueue`, plus `Pointer*` aliases) separates the shared storage from its producer (`Producer<T, P, S>`) and consumer (`Consumer<T, C, S>`) handles:
 
-- **`Single` role:** At most one live handle may exist at a time (`producer_taken` / `consumer_taken` `AtomicBool` in `Shared`). Requesting a second handle while the first is live panics; dropping the handle clears the flag so a new handle can be acquired. All `Single` methods take `&mut self`, proving exclusive access at compile time with zero runtime lock overhead on `sp_*` / `sc_*` paths.
-- **`Multi` role:** Handle implements `Clone` and takes `&self`.
-  - Multiple producers coordinate via atomic `tail` / `epoch` CAS and `RESIZING` bit handoff.
-  - Multiple consumers coordinate via `Core::try_lock_consumers()` (`mc_lock: CachePadded<AtomicU64>` storing `thread_token()`): `poll()` returns `None` and `drain*()` stops early if another consumer holds `mc_lock`, bounded per hold by `with_max_consume_batch`. Only `Consumer<_, Multi>::clear()` spins via `lock_consumers()` (`LIFECYCLE(D2)`), panicking on reentrant self-deadlock if called from inside a consumer callback of the same queue.
+- **`Single` role:** At most one live handle may exist at a time. `try_producer` and `try_consumer` return `None` while the role is held. Dropping the handle makes the role available again. All `Single` methods take `&mut self`.
+- **`Multi` role:** `producer` and `consumer` issue cloneable handles. Their methods take `&self`. A contended consumer returns `None` from `poll`, stops early from `drain`, or returns `false` from `clear`.
+
+The constructors ending in `_with_handles` or `_and_handles` issue the initial producer and consumer with the queue.
 
 ### Six-Block 128-Byte Padded `Core` Layout
 

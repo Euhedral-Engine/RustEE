@@ -435,9 +435,7 @@ fn paused_sibling_stream_never_starves_healthy_stream_and_recycle_wakes_it() {
         .unwrap();
 
     // Attach a StreamCredit to stream 1 to exercise cross-worker recycle wakeup too.
-    let control = MpscQueue::<ControlEvent>::with_pool(16, 4);
-    let ctrl_tx = control.producer();
-    let mut ctrl_rx = control.consumer();
+    let (_, ctrl_tx, mut ctrl_rx) = MpscQueue::<ControlEvent>::with_pool_and_handles(16, 4);
     let wake = Arc::new(CountingWake::default());
     let credit = Arc::new(StreamCredit::new(
         StreamToken::new(0, s1),

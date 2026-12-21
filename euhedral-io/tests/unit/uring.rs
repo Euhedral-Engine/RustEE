@@ -3766,7 +3766,9 @@ fn concurrent_multi_thread_submit_cancel_short_piece_and_limits_race_reap() {
 
     let cancel_q: MpscQueue<OpId> = MpscQueue::with_pool(64, 2);
     let cancel_tx = cancel_q.producer();
-    let mut cancel_rx = cancel_q.consumer();
+    let Some(mut cancel_rx) = cancel_q.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
 
     const WORKERS: usize = READ_THREADS + SOCK_THREADS + 2; // +1 canceller, +1 reaper
     let ready = AtomicUsize::new(0);

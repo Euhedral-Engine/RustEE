@@ -279,8 +279,7 @@ impl World {
             ])
             .unwrap(),
         );
-        let queue = MpscQueue::<FrameBox>::bounded(1024);
-        let frames = queue.consumer();
+        let (_, queue_producer, frames) = MpscQueue::<FrameBox>::bounded_with_handles(1024);
         let mut spec = StageGraphSpec::new();
         for name in ["waiter", "follower"] {
             spec.stage(StageSpec {
@@ -320,7 +319,7 @@ impl World {
         let source = graph.source().expect("an unattached graph has a source");
         source
             .clone()
-            .add_downstream(Arc::new(Collect(queue.producer())));
+            .add_downstream(Arc::new(Collect(queue_producer)));
         let releaser = matches!(release, Release::Thread).then(|| Releaser::start(parked.clone()));
         Self {
             source,

@@ -56,8 +56,7 @@ fn a_new_queue_is_empty_unbounded_and_unpooled() {
 
 #[test]
 fn poll_and_peek_on_an_empty_queue_return_none() {
-    let queue = SpscQueue::<i32>::new(4);
-    let mut consumer = queue.consumer();
+    let (_, _, mut consumer) = SpscQueue::<i32>::new_with_handles(4);
 
     assert_eq!(consumer.poll(), None);
     assert_eq!(consumer.peek(), None);
@@ -66,8 +65,8 @@ fn poll_and_peek_on_an_empty_queue_return_none() {
 #[test]
 fn elements_come_out_in_order_across_many_chunk_rollovers() {
     let count = if cfg!(miri) { 20 } else { 100 };
-    let queue = SpscQueue::new(4);
-    let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+    let (queue, queue_producer, queue_consumer) = SpscQueue::new_with_handles(4);
+    let (mut producer, mut consumer) = (queue_producer, queue_consumer);
 
     for value in 0..count {
         assert_eq!(producer.offer(value), Ok(()));
@@ -83,8 +82,8 @@ fn elements_come_out_in_order_across_many_chunk_rollovers() {
 #[test]
 fn order_holds_when_offers_and_polls_interleave() {
     let count = if cfg!(miri) { 40 } else { 500 };
-    let queue = SpscQueue::new(2);
-    let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+    let (_, queue_producer, queue_consumer) = SpscQueue::new_with_handles(2);
+    let (mut producer, mut consumer) = (queue_producer, queue_consumer);
     let mut next_out = 0;
 
     for value in 0..count {
@@ -103,8 +102,8 @@ fn order_holds_when_offers_and_polls_interleave() {
 
 #[test]
 fn peek_leaves_the_element_queued_even_across_a_chunk_boundary() {
-    let queue = SpscQueue::new(2);
-    let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+    let (_, queue_producer, queue_consumer) = SpscQueue::new_with_handles(2);
+    let (mut producer, mut consumer) = (queue_producer, queue_consumer);
     for value in 0..10 {
         producer.offer(value).unwrap();
     }
@@ -119,8 +118,8 @@ fn peek_leaves_the_element_queued_even_across_a_chunk_boundary() {
 
 #[test]
 fn size_tracks_offers_and_polls() {
-    let queue = SpscQueue::new(4);
-    let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+    let (queue, queue_producer, queue_consumer) = SpscQueue::new_with_handles(4);
+    let (mut producer, mut consumer) = (queue_producer, queue_consumer);
 
     for value in 0..7 {
         producer.offer(value).unwrap();
@@ -142,8 +141,7 @@ fn a_bounded_queue_holds_exactly_its_capacity() {
         &[1, 2, 3, 4, 5, 7, 8, 9, 100]
     };
     for &capacity in capacities {
-        let queue = SpscQueue::bounded(capacity);
-        let mut producer = queue.producer();
+        let (queue, mut producer, _) = SpscQueue::bounded_with_handles(capacity);
 
         assert_eq!(queue.capacity(), capacity as u64);
         for value in 0..capacity {
@@ -161,8 +159,8 @@ fn a_bounded_queue_holds_exactly_its_capacity() {
 #[test]
 fn a_bounded_queue_recovers_room_after_polls_and_wraps_its_ring() {
     let rounds = if cfg!(miri) { 20 } else { 200 };
-    let queue = SpscQueue::bounded(3);
-    let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+    let (queue, queue_producer, queue_consumer) = SpscQueue::bounded_with_handles(3);
+    let (mut producer, mut consumer) = (queue_producer, queue_consumer);
     let mut next_in = 0;
     let mut next_out = 0;
 
@@ -185,8 +183,7 @@ fn a_bounded_queue_recovers_room_after_polls_and_wraps_its_ring() {
 
 #[test]
 fn a_rejected_offer_hands_the_element_back() {
-    let queue = SpscQueue::bounded(1);
-    let mut producer = queue.producer();
+    let (_, mut producer, _) = SpscQueue::bounded_with_handles(1);
     producer.offer(String::from("kept")).unwrap();
 
     assert_eq!(
@@ -203,8 +200,8 @@ fn a_bounded_queue_needs_room_for_at_least_one_element() {
 
 #[test]
 fn drain_hands_over_up_to_the_limit_in_order() {
-    let queue = SpscQueue::new(4);
-    let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+    let (_, queue_producer, queue_consumer) = SpscQueue::new_with_handles(4);
+    let (mut producer, mut consumer) = (queue_producer, queue_consumer);
     for value in 0..10 {
         producer.offer(value).unwrap();
     }
@@ -228,8 +225,8 @@ fn drain_while_stops_before_the_first_match_and_leaves_it_queued() {
         (3, 100, 25, 10)
     };
     let rest = total - stop_at - step;
-    let queue = SpscQueue::new(4);
-    let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+    let (_, queue_producer, queue_consumer) = SpscQueue::new_with_handles(4);
+    let (mut producer, mut consumer) = (queue_producer, queue_consumer);
 
     for _generation in 0..generations {
         for value in 0..total {
@@ -256,8 +253,8 @@ fn drain_while_stops_before_the_first_match_and_leaves_it_queued() {
 
 #[test]
 fn the_stop_predicate_only_ever_sees_queued_elements() {
-    let queue = SpscQueue::new(2);
-    let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+    let (_, queue_producer, queue_consumer) = SpscQueue::new_with_handles(2);
+    let (mut producer, mut consumer) = (queue_producer, queue_consumer);
     for value in 0..60 {
         producer.offer(value).unwrap();
     }
@@ -278,8 +275,8 @@ fn the_stop_predicate_only_ever_sees_queued_elements() {
 
 #[test]
 fn a_panicking_consumer_still_counts_the_element_it_took() {
-    let queue = SpscQueue::new(4);
-    let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+    let (queue, queue_producer, queue_consumer) = SpscQueue::new_with_handles(4);
+    let (mut producer, mut consumer) = (queue_producer, queue_consumer);
     for value in 0..10 {
         producer.offer(value).unwrap();
     }
@@ -303,8 +300,8 @@ fn a_panicking_consumer_still_counts_the_element_it_took() {
 
 #[test]
 fn a_panicking_stop_predicate_leaves_the_element_queued() {
-    let queue = SpscQueue::new(4);
-    let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+    let (_, queue_producer, queue_consumer) = SpscQueue::new_with_handles(4);
+    let (mut producer, mut consumer) = (queue_producer, queue_consumer);
     for value in 0..5 {
         producer.offer(value).unwrap();
     }
@@ -328,8 +325,8 @@ fn a_panicking_stop_predicate_leaves_the_element_queued() {
 
 #[test]
 fn clear_removes_everything_and_the_queue_stays_usable() {
-    let queue = SpscQueue::new(4);
-    let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+    let (queue, queue_producer, queue_consumer) = SpscQueue::new_with_handles(4);
+    let (mut producer, mut consumer) = (queue_producer, queue_consumer);
     for value in 0..50 {
         producer.offer(value).unwrap();
     }
@@ -344,8 +341,8 @@ fn clear_removes_everything_and_the_queue_stays_usable() {
 
 #[test]
 fn fill_moves_every_element_of_an_unbounded_queue_in_order() {
-    let queue = SpscQueue::new(4);
-    let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+    let (_, queue_producer, queue_consumer) = SpscQueue::new_with_handles(4);
+    let (mut producer, mut consumer) = (queue_producer, queue_consumer);
     let mut items: Vec<i32> = (0..50).collect();
 
     assert_eq!(producer.fill(&mut items), 50);
@@ -358,8 +355,8 @@ fn fill_moves_every_element_of_an_unbounded_queue_in_order() {
 
 #[test]
 fn fill_into_a_bounded_queue_leaves_the_rest_with_the_caller() {
-    let queue = SpscQueue::bounded(3);
-    let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+    let (_, queue_producer, queue_consumer) = SpscQueue::bounded_with_handles(3);
+    let (mut producer, mut consumer) = (queue_producer, queue_consumer);
     let mut items = vec![1, 2, 3, 4, 5];
 
     assert_eq!(producer.fill(&mut items), 3);
@@ -377,8 +374,7 @@ fn fill_into_a_bounded_queue_leaves_the_rest_with_the_caller() {
 
 #[test]
 fn fill_of_nothing_inserts_nothing() {
-    let queue = SpscQueue::<i32>::new(4);
-    let mut producer = queue.producer();
+    let (queue, mut producer, _) = SpscQueue::<i32>::new_with_handles(4);
 
     assert_eq!(producer.fill(&mut Vec::new()), 0);
     assert!(queue.is_empty());
@@ -386,8 +382,8 @@ fn fill_of_nothing_inserts_nothing() {
 
 #[test]
 fn fill_and_offer_interleave_in_order() {
-    let queue = SpscQueue::new(2);
-    let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+    let (_, queue_producer, queue_consumer) = SpscQueue::new_with_handles(2);
+    let (mut producer, mut consumer) = (queue_producer, queue_consumer);
 
     producer.offer(0).unwrap();
     producer.fill(&mut vec![1, 2, 3, 4, 5]);
@@ -401,8 +397,8 @@ fn fill_and_offer_interleave_in_order() {
 
 #[test]
 fn retired_chunks_are_reused_instead_of_reallocated() {
-    let queue = SpscQueue::with_pool(4, 8);
-    let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+    let (queue, queue_producer, queue_consumer) = SpscQueue::with_pool_and_handles(4, 8);
+    let (mut producer, mut consumer) = (queue_producer, queue_consumer);
 
     for value in 0..24 {
         producer.offer(value).unwrap();
@@ -427,8 +423,8 @@ fn retired_chunks_are_reused_instead_of_reallocated() {
 
 #[test]
 fn without_a_pool_every_growth_allocates() {
-    let queue = SpscQueue::new(4);
-    let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+    let (queue, queue_producer, queue_consumer) = SpscQueue::new_with_handles(4);
+    let (mut producer, mut consumer) = (queue_producer, queue_consumer);
 
     for round in 1..=3 {
         for value in 0..24 {
@@ -443,8 +439,8 @@ fn without_a_pool_every_growth_allocates() {
 #[test]
 fn the_pool_never_holds_more_than_its_maximum() {
     let count = if cfg!(miri) { 20 } else { 100 };
-    let queue = SpscQueue::with_pool(4, 2);
-    let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+    let (queue, queue_producer, queue_consumer) = SpscQueue::with_pool_and_handles(4, 2);
+    let (mut producer, mut consumer) = (queue_producer, queue_consumer);
     assert_eq!(queue.max_pooled_chunks(), 2);
 
     for value in 0..count {
@@ -459,8 +455,8 @@ fn the_pool_never_holds_more_than_its_maximum() {
 fn reused_chunks_do_not_replay_old_payloads() {
     // Port of the upstream retiredChunkIsActuallyReused test: after reuse the new payloads, and only
     // those, come out in order.
-    let queue = SpscQueue::with_pool(4, 8);
-    let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+    let (queue, queue_producer, queue_consumer) = SpscQueue::with_pool_and_handles(4, 8);
+    let (mut producer, mut consumer) = (queue_producer, queue_consumer);
 
     for generation in 0..5 {
         let payloads: Vec<String> = (0..20).map(|i| format!("g{generation}-{i}")).collect();
@@ -479,8 +475,8 @@ fn reused_chunks_do_not_replay_old_payloads() {
 fn dropping_the_queue_drops_each_remaining_element_exactly_once() {
     let dropped = Arc::new(Mutex::new(Vec::new()));
     {
-        let queue = SpscQueue::with_pool(4, 3);
-        let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+        let (_, queue_producer, queue_consumer) = SpscQueue::with_pool_and_handles(4, 3);
+        let (mut producer, mut consumer) = (queue_producer, queue_consumer);
         for id in 0..30 {
             producer.offer(Tracked::new(id, &dropped)).ok().unwrap();
         }
@@ -498,8 +494,7 @@ fn dropping_the_queue_drops_each_remaining_element_exactly_once() {
 #[test]
 fn elements_outlive_the_queue_value_while_a_handle_remains() {
     let dropped = Arc::new(Mutex::new(Vec::new()));
-    let queue = SpscQueue::new(4);
-    let mut producer = queue.producer();
+    let (queue, mut producer, _) = SpscQueue::new_with_handles(4);
     producer.offer(Tracked::new(1, &dropped)).ok().unwrap();
 
     drop(queue);
@@ -512,8 +507,7 @@ fn elements_outlive_the_queue_value_while_a_handle_remains() {
 #[test]
 fn a_rejected_element_is_dropped_by_the_caller_not_the_queue() {
     let dropped = Arc::new(Mutex::new(Vec::new()));
-    let queue = SpscQueue::bounded(1);
-    let mut producer = queue.producer();
+    let (_, mut producer, _) = SpscQueue::bounded_with_handles(1);
     producer.offer(Tracked::new(0, &dropped)).ok().unwrap();
 
     let rejected = producer.offer(Tracked::new(1, &dropped)).err().unwrap();
@@ -525,43 +519,38 @@ fn a_rejected_element_is_dropped_by_the_caller_not_the_queue() {
 }
 
 #[test]
-#[should_panic(expected = "single producer handle is already in use")]
 fn a_second_producer_handle_is_refused_while_the_first_lives() {
-    let queue = SpscQueue::<i32>::new(4);
-    let _first = queue.producer();
-    let _second = queue.producer();
+    let (queue, _first, _) = SpscQueue::<i32>::new_with_handles(4);
+    assert!(queue.try_producer().is_none());
 }
 
 #[test]
-#[should_panic(expected = "single consumer handle is already in use")]
 fn a_second_consumer_handle_is_refused_while_the_first_lives() {
-    let queue = SpscQueue::<i32>::new(4);
-    let _first = queue.consumer();
-    let _second = queue.consumer();
+    let (queue, _, _first) = SpscQueue::<i32>::new_with_handles(4);
+    assert!(queue.try_consumer().is_none());
 }
 
 #[test]
 fn a_role_can_be_taken_again_after_its_handle_is_dropped() {
-    let queue = SpscQueue::new(4);
-
-    let mut producer = queue.producer();
+    let (queue, mut producer, mut consumer) = SpscQueue::new_with_handles(4);
     producer.offer(1).unwrap();
     drop(producer);
-    let mut producer = queue.producer();
+    let Some(mut producer) = queue.try_producer() else {
+        panic!("the dropped handle must release the producer");
+    };
     producer.offer(2).unwrap();
 
-    let mut consumer = queue.consumer();
     assert_eq!(consumer.poll(), Some(1));
     drop(consumer);
-    assert_eq!(queue.consumer().poll(), Some(2));
+    let Some(mut consumer) = queue.try_consumer() else {
+        panic!("the dropped handle must release the consumer");
+    };
+    assert_eq!(consumer.poll(), Some(2));
 }
 
 #[test]
 fn the_producer_and_consumer_roles_are_independent() {
-    let queue = SpscQueue::<i32>::new(4);
-
-    let _producer = queue.producer();
-    let _consumer = queue.consumer();
+    let (_, _producer, _consumer) = SpscQueue::<i32>::new_with_handles(4);
 }
 
 #[test]
@@ -581,8 +570,8 @@ fn a_producer_thread_and_a_consumer_thread_keep_order() {
     } else {
         (200_000_u64, 64)
     };
-    let queue = SpscQueue::new(chunk_size);
-    let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+    let (queue, queue_producer, queue_consumer) = SpscQueue::new_with_handles(chunk_size);
+    let (mut producer, mut consumer) = (queue_producer, queue_consumer);
 
     thread::scope(|scope| {
         scope.spawn(move || {
@@ -614,8 +603,8 @@ fn a_producer_thread_and_a_consumer_thread_keep_order() {
 #[test]
 fn a_pooled_queue_keeps_order_under_concurrent_reuse() {
     let count = if cfg!(miri) { 60_u64 } else { 200_000_u64 };
-    let queue = SpscQueue::with_pool(4, 4);
-    let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+    let (_, queue_producer, queue_consumer) = SpscQueue::with_pool_and_handles(4, 4);
+    let (mut producer, mut consumer) = (queue_producer, queue_consumer);
 
     thread::scope(|scope| {
         scope.spawn(move || {
@@ -656,8 +645,8 @@ fn heap_data_written_before_offer_is_visible_after_poll() {
     } else {
         (50_000_u64, 16)
     };
-    let queue = SpscQueue::new(8);
-    let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+    let (_, queue_producer, queue_consumer) = SpscQueue::new_with_handles(8);
+    let (mut producer, mut consumer) = (queue_producer, queue_consumer);
     let torn = AtomicUsize::new(0);
 
     thread::scope(|scope| {
@@ -699,8 +688,8 @@ fn heap_data_written_before_offer_is_visible_after_poll() {
 #[test]
 fn a_bounded_queue_carries_every_element_between_threads() {
     let count = if cfg!(miri) { 48_u64 } else { 100_000_u64 };
-    let queue = SpscQueue::bounded(8);
-    let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+    let (_, queue_producer, queue_consumer) = SpscQueue::bounded_with_handles(8);
+    let (mut producer, mut consumer) = (queue_producer, queue_consumer);
 
     thread::scope(|scope| {
         scope.spawn(move || {

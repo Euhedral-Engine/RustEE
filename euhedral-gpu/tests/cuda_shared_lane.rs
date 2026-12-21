@@ -230,8 +230,8 @@ fn stages_submit_on_their_lanes_and_the_boundary_covers_both() {
     let axpb = module.kernel("axpb").unwrap();
     let spin = module.kernel("spin").unwrap();
     let lanes = lanes(&gpu, 2);
-    let queue = MpmcQueue::<FrameBox>::bounded(1024);
-    let frames: Consumer<FrameBox, Multi> = queue.consumer();
+    let (_, queue_producer, queue_consumer) = MpmcQueue::<FrameBox>::bounded_with_handles(1024);
+    let frames: Consumer<FrameBox, Multi> = queue_consumer;
     let mut spec = StageGraphSpec::new();
     let first = spec.stage(StageSpec {
         name: "set",
@@ -271,7 +271,7 @@ fn stages_submit_on_their_lanes_and_the_boundary_covers_both() {
     let source = graph.source().expect("an unattached graph has a source");
     source
         .clone()
-        .add_downstream(Arc::new(Collect(queue.producer())));
+        .add_downstream(Arc::new(Collect(queue_producer)));
     let inside = Arc::new(ClaimCell::new(()));
     let done = Arc::new(AtomicBool::new(false));
     let workers: Vec<_> = (0..4)
@@ -405,8 +405,8 @@ fn what_stages_hold_is_released_by_their_hooks_once_per_quantum() {
     let Some(module) = module(&gpu) else { return };
     let spin = module.kernel("spin").unwrap();
     let lanes = lanes(&gpu, 2);
-    let queue = MpmcQueue::<FrameBox>::bounded(1024);
-    let frames: Consumer<FrameBox, Multi> = queue.consumer();
+    let (_, queue_producer, queue_consumer) = MpmcQueue::<FrameBox>::bounded_with_handles(1024);
+    let frames: Consumer<FrameBox, Multi> = queue_consumer;
     let mut spec = StageGraphSpec::new();
     let first = spec.stage(StageSpec {
         name: "one",
@@ -481,7 +481,7 @@ fn what_stages_hold_is_released_by_their_hooks_once_per_quantum() {
     let source = graph.source().expect("an unattached graph has a source");
     source
         .clone()
-        .add_downstream(Arc::new(Collect(queue.producer())));
+        .add_downstream(Arc::new(Collect(queue_producer)));
     let inside = Arc::new(ClaimCell::new(()));
     let done = Arc::new(AtomicBool::new(false));
     let workers: Vec<_> = (0..4)

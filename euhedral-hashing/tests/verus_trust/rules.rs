@@ -530,7 +530,7 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
         "queue_boundary.rs" => &[
             (
                 "bounded_native",
-                "let queue = Queue::<T, Multi, C>::bounded(capacity); (queue.consumer(), queue.producer())",
+                "let (_, producer, consumer) = Queue::<T, Multi, C>::bounded_with_handles(capacity); (consumer, producer)",
             ),
             (
                 "bounded_pair",

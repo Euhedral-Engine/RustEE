@@ -541,9 +541,8 @@ impl Planner {
             .ok()
             .and_then(|n| FreeIndexStack::new_empty(n).ok())
             .expect("Planner owner count must be less than u32::MAX");
-        let orders = MpscQueue::<(GiveBackHandler, GiveBack)>::new(64);
-        let orders_producer = orders.producer();
-        let orders_consumer = orders.consumer();
+        let (_, orders_producer, orders_consumer) =
+            MpscQueue::<(GiveBackHandler, GiveBack)>::new_with_handles(64);
         Arc::new_cyclic(|weak| Planner {
             locations,
             slots,

@@ -630,9 +630,8 @@ fn pointer_queues_carry_frame_box_and_typed_frame_with_8_byte_slots() {
     impl Frame for Tracked {}
 
     let drops = Arc::new(AtomicUsize::new(0));
-    let queue = PointerMpscQueue::<TypedFrame<Tracked>>::with_pool(4, 2);
-    let producer = queue.producer();
-    let mut consumer = queue.consumer();
+    let (queue, producer, mut consumer) =
+        PointerMpscQueue::<TypedFrame<Tracked>>::with_pool_and_handles(4, 2);
 
     for id in 0..10_u64 {
         let frame = TypedFrame::new(
@@ -657,9 +656,8 @@ fn pointer_queues_carry_frame_box_and_typed_frame_with_8_byte_slots() {
     assert_eq!(drops.load(Ordering::Acquire), 10);
 
     // PartitionedPointerMpscQueue with FrameBox across multiple partitions and chunks.
-    let pqueue = PartitionedPointerMpscQueue::<FrameBox>::with_pool(2, 4, 1);
-    let pprod = pqueue.producer();
-    let mut pcons = pqueue.consumer();
+    let (_, pprod, mut pcons) =
+        PartitionedPointerMpscQueue::<FrameBox>::with_pool_and_handles(2, 4, 1);
     for id in 0..12_u64 {
         let frame = FrameBox::new(
             FrameHeader::new(id),

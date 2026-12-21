@@ -687,10 +687,12 @@ fn concurrent_returns_to_single_pool_preserve_every_identity_without_duplication
         assert!(pool.recycle(Box::new(id)));
     }
 
-    let work_a = MpscQueue::<Box<u64>>::bounded(item_count);
-    let work_b = MpscQueue::<Box<u64>>::bounded(item_count);
-    let (prod_a, cons_a) = (work_a.producer(), work_a.consumer());
-    let (prod_b, cons_b) = (work_b.producer(), work_b.consumer());
+    let (_, work_a_producer, work_a_consumer) =
+        MpscQueue::<Box<u64>>::bounded_with_handles(item_count);
+    let (_, work_b_producer, work_b_consumer) =
+        MpscQueue::<Box<u64>>::bounded_with_handles(item_count);
+    let (prod_a, cons_a) = (work_a_producer, work_a_consumer);
+    let (prod_b, cons_b) = (work_b_producer, work_b_consumer);
 
     let stop = AtomicBool::new(false);
     let gate = StartGate::new(2);

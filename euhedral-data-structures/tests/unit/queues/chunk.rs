@@ -196,9 +196,8 @@ fn pointer_queues_preserve_order_across_chunks_and_drop_remaining() {
     use std::sync::atomic::AtomicUsize;
 
     let drops = Arc::new(AtomicUsize::new(0));
-    let queue = PointerMpscQueue::<AlignedItem>::with_pool(4, 2);
-    let producer = queue.producer();
-    let mut consumer = queue.consumer();
+    let (queue, producer, mut consumer) =
+        PointerMpscQueue::<AlignedItem>::with_pool_and_handles(4, 2);
 
     for id in 0..14_u64 {
         assert!(producer.offer(AlignedItem::new(id, drops.clone())).is_ok());
@@ -216,9 +215,8 @@ fn pointer_queues_preserve_order_across_chunks_and_drop_remaining() {
     drop(queue);
     assert_eq!(drops.load(Ordering::Acquire), 14);
 
-    let pqueue = PartitionedPointerMpscQueue::<AlignedItem>::with_pool(3, 4, 2);
-    let pprod = pqueue.producer();
-    let mut pcons = pqueue.consumer();
+    let (_, pprod, mut pcons) =
+        PartitionedPointerMpscQueue::<AlignedItem>::with_pool_and_handles(3, 4, 2);
     for id in 0..9_u64 {
         let part = (id as usize) % 3;
         assert!(

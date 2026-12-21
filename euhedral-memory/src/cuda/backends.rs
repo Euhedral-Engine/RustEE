@@ -511,9 +511,8 @@ const CLASSES: usize = 48;
 
 impl PinnedHost {
     pub fn new(device: Arc<Device>, location: LocationId, keep: u64) -> Self {
-        let overflow = MpscQueue::new(16);
-        let overflow_prod = overflow.producer();
-        let overflow_cons = SourceCell::new(overflow.consumer());
+        let (_, overflow_prod, overflow_consumer) = MpscQueue::new_with_handles(16);
+        let overflow_cons = SourceCell::new(overflow_consumer);
         PinnedHost {
             device,
             location,

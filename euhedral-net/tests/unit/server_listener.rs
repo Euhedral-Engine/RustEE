@@ -61,10 +61,9 @@ fn the_accept_backoff_ends_at_its_deadline_and_not_before() {
         Arc::new(AtomicBool::new(false)),
     )
     .expect("bind listener");
-    let queue = MpscQueue::<FrameBox>::with_pool(16, 2);
-    let mut frames = queue.consumer();
+    let (_, queue_producer, mut frames) = MpscQueue::<FrameBox>::with_pool_and_handles(16, 2);
     source.clone().add_downstream(Arc::new(Capture {
-        producer: queue.producer(),
+        producer: queue_producer,
     }));
     let mut visit = || {
         source.request(1);

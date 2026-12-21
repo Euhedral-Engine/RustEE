@@ -18,6 +18,14 @@ use vstd::resource::Loc;
 verus! {
 
 impl<T, C: Role, S: SlotStorage<T>> PartitionedConsumer<T, C, S> {
+    /// Moves the held consumer handles out in partition order.
+    pub fn into_partitions(self) -> (consumers: Vec<Consumer<T, C, S>>)
+        ensures consumers@ == self.consumer_partitions(),
+    {
+        proof { self.consumer_view(); }
+        self.consumers
+    }
+
     pub closed spec fn dispatch_identity(&self) -> Loc {
         self._identity@.id()
     }

@@ -210,9 +210,8 @@ impl World {
             )
             .unwrap(),
         );
-        let queue = MpscQueue::<FrameBox>::bounded(1024);
-        let frames = queue.consumer();
-        let collect = Arc::new(Collect(queue.producer()));
+        let (_, queue_producer, frames) = MpscQueue::<FrameBox>::bounded_with_handles(1024);
+        let collect = Arc::new(Collect(queue_producer));
         // Stage 0 on lane 0 feeds stage 1 on lane 1 (a timeline wait) and, through a completion edge, a CPU stage 2;
         // the join, stage 3 on lane 0, follows both.
         let mut spec = StageGraphSpec::new();

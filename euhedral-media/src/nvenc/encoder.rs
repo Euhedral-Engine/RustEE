@@ -276,9 +276,7 @@ impl NvencEncoder {
         }
         let nvenc = NvencLib::shared()?;
         let lanes_query = lanes.as_queues();
-        let lock_timings_queue = MpscQueue::with_pool(64, 2);
-        let lock_timings_tx = lock_timings_queue.producer();
-        let lock_timings_rx = lock_timings_queue.consumer();
+        let (_, lock_timings_tx, lock_timings_rx) = MpscQueue::with_pool_and_handles(64, 2);
 
         Ok(Self {
             nvenc,

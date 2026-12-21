@@ -2363,7 +2363,8 @@ impl StreamSourceHandle {
         wake: Option<Arc<dyn ShardWake>>,
     ) -> Arc<Self> {
         let cap = queue_capacity.get();
-        let queue = PointerMpscQueue::<FrameBox>::bounded(cap);
+        let (_, queue_producer, queue_consumer) =
+            PointerMpscQueue::<FrameBox>::bounded_with_handles(cap);
         Arc::new(Self {
             token,
             downstream: DownstreamSlot::new(),
@@ -2371,9 +2372,9 @@ impl StreamSourceHandle {
             closed: AtomicBool::new(false),
             queued: ClosableCount::new(),
             capacity: cap,
-            producer: queue.producer(),
+            producer: queue_producer,
             local: SourceCell::new(StreamSourceLocal {
-                consumer: queue.consumer(),
+                consumer: queue_consumer,
                 peeked: None,
             }),
             credit,

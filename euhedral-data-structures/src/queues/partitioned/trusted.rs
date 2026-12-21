@@ -423,7 +423,29 @@ pub uninterp spec fn consumer_queue<T, P: Role, C: Role, S: SlotStorage<T>>(
 #[inline]
 pub(super) fn make_producer<T, P: Role, C: Role, S: SlotStorage<T>>(
     queue: &Queue<T, P, C, S>,
-) -> (producer: Producer<T, P, S>)
+) -> (producer: Option<Producer<T, P, S>>)
+    ensures
+        producer.is_some() ==> producer_queue(producer.unwrap()) == *queue,
+{
+    queue.try_issue_producer()
+}
+
+#[verifier::external_body]
+#[inline]
+pub(super) fn make_consumer<T, P: Role, C: Role, S: SlotStorage<T>>(
+    queue: &Queue<T, P, C, S>,
+) -> (consumer: Option<Consumer<T, C, S>>)
+    ensures
+        consumer.is_some() ==> consumer_queue(consumer.unwrap()) == *queue,
+{
+    queue.try_issue_consumer()
+}
+
+#[verifier::external_body]
+#[inline]
+pub(super) fn make_multi_producer<T, C: Role, S: SlotStorage<T>>(
+    queue: &Queue<T, Multi, C, S>,
+) -> (producer: Producer<T, Multi, S>)
     ensures producer_queue(producer) == *queue,
 {
     queue.producer()
@@ -431,9 +453,9 @@ pub(super) fn make_producer<T, P: Role, C: Role, S: SlotStorage<T>>(
 
 #[verifier::external_body]
 #[inline]
-pub(super) fn make_consumer<T, P: Role, C: Role, S: SlotStorage<T>>(
-    queue: &Queue<T, P, C, S>,
-) -> (consumer: Consumer<T, C, S>)
+pub(super) fn make_multi_consumer<T, P: Role, S: SlotStorage<T>>(
+    queue: &Queue<T, P, Multi, S>,
+) -> (consumer: Consumer<T, Multi, S>)
     ensures consumer_queue(consumer) == *queue,
 {
     queue.consumer()
@@ -453,6 +475,22 @@ pub(super) fn make_queue<T, P: Role, C: Role, S: SlotStorage<T>>(
         !_prior@.contains(queue),
 {
     Queue::with_pool(chunk_size, max_pooled_chunks)
+}
+
+type InitialPartition<T, P, C, S> = (Queue<T, P, C, S>, Producer<T, P, S>, Consumer<T, C, S>);
+
+#[verifier::external_body]
+#[inline]
+pub(super) fn make_queue_with_handles<T, P: Role, C: Role, S: SlotStorage<T>>(
+    chunk_size: usize, max_pooled_chunks: usize, _prior: Ghost<Seq<Queue<T, P, C, S>>>,
+) -> ((queue, producer, consumer): InitialPartition<T, P, C, S>)
+    ensures
+        queue_parameters(queue) == (chunk_size, max_pooled_chunks),
+        !_prior@.contains(queue),
+        producer_queue(producer) == queue,
+        consumer_queue(consumer) == queue,
+{
+    Queue::with_pool_and_handles(chunk_size, max_pooled_chunks)
 }
 
 type QueueSample<R, Q> = (R, Ghost<(Q, R)>);

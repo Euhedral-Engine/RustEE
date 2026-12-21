@@ -124,8 +124,7 @@ fn queue_drop_destroys_each_item_across_chunks_and_partitions() {
 
     check_drop(
         |record| {
-            let queue = SpscQueue::with_pool(4, 2);
-            let mut producer = queue.producer();
+            let (queue, mut producer, _) = SpscQueue::with_pool_and_handles(4, 2);
             for id in 0..8 {
                 producer.offer(Item::new(id, record)).unwrap();
             }

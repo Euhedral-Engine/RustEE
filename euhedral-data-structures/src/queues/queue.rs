@@ -130,48 +130,75 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         }
     }
 
-    /// The producer handle.
-    ///
-    /// # Panics
-    ///
-    /// For a [`Single`] producer, panics if its handle is still alive.
-    pub fn producer(&self) -> Producer<T, P, S> {
-        if !P::MULTI {
-            assert!(
-                self.core
-                    .shared
-                    .producer_taken
-                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                    .is_ok(),
-                "the single producer handle is already in use"
-            );
-        }
+    /// Creates an unbounded queue and its initial producer and consumer.
+    pub fn new_with_handles(chunk_size: usize) -> (Self, Producer<T, P, S>, Consumer<T, C, S>) {
+        Self::with_pool_and_handles(chunk_size, 0)
+    }
+
+    /// Creates an unbounded queue with chunk reuse and its initial handles.
+    pub fn with_pool_and_handles(
+        chunk_size: usize,
+        max_pooled_chunks: usize,
+    ) -> (Self, Producer<T, P, S>, Consumer<T, C, S>) {
+        Self::from_core_with_handles(Core::new(chunk_size, max_pooled_chunks))
+    }
+
+    /// Creates a bounded queue and its initial handles.
+    pub fn bounded_with_handles(capacity: usize) -> (Self, Producer<T, P, S>, Consumer<T, C, S>) {
+        Self::from_core_with_handles(Core::bounded(capacity))
+    }
+
+    fn from_core_with_handles(
+        mut core: Core<T, S>,
+    ) -> (Self, Producer<T, P, S>, Consumer<T, C, S>) {
+        *core.shared.producer_taken.get_mut() = !P::MULTI;
+        *core.shared.consumer_taken.get_mut() = !C::MULTI;
+        let queue = Self::from_core(core);
+        let producer = queue.producer_handle();
+        let consumer = queue.consumer_handle();
+        (queue, producer, consumer)
+    }
+
+    fn producer_handle(&self) -> Producer<T, P, S> {
         Producer {
             core: Arc::clone(&self.core),
             role: PhantomData,
         }
     }
 
-    /// The consumer handle.
-    ///
-    /// # Panics
-    ///
-    /// For a [`Single`] consumer, panics if its handle is still alive.
-    pub fn consumer(&self) -> Consumer<T, C, S> {
-        if !C::MULTI {
-            assert!(
-                self.core
-                    .shared
-                    .consumer_taken
-                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                    .is_ok(),
-                "the single consumer handle is already in use"
-            );
-        }
+    fn consumer_handle(&self) -> Consumer<T, C, S> {
         Consumer {
             core: Arc::clone(&self.core),
             role: PhantomData,
         }
+    }
+
+    pub(super) fn try_issue_producer(&self) -> Option<Producer<T, P, S>> {
+        if !P::MULTI
+            && self
+                .core
+                .shared
+                .producer_taken
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+        {
+            return None;
+        }
+        Some(self.producer_handle())
+    }
+
+    pub(super) fn try_issue_consumer(&self) -> Option<Consumer<T, C, S>> {
+        if !C::MULTI
+            && self
+                .core
+                .shared
+                .consumer_taken
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+        {
+            return None;
+        }
+        Some(self.consumer_handle())
     }
 
     /// Reserved slots, including any a producer has claimed but not yet published.
@@ -206,7 +233,33 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     }
 }
 
+impl<T, C: Role, S: SlotStorage<T>> Queue<T, Single, C, S> {
+    /// Takes the single producer if no live handle owns it.
+    pub fn try_producer(&self) -> Option<Producer<T, Single, S>> {
+        self.try_issue_producer()
+    }
+}
+
+impl<T, C: Role, S: SlotStorage<T>> Queue<T, Multi, C, S> {
+    /// Creates a producer handle.
+    pub fn producer(&self) -> Producer<T, Multi, S> {
+        self.producer_handle()
+    }
+}
+
+impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Single, S> {
+    /// Takes the single consumer if no live handle owns it.
+    pub fn try_consumer(&self) -> Option<Consumer<T, Single, S>> {
+        self.try_issue_consumer()
+    }
+}
+
 impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Multi, S> {
+    /// Creates a consumer handle.
+    pub fn consumer(&self) -> Consumer<T, Multi, S> {
+        self.consumer_handle()
+    }
+
     /// Caps how many elements one consumer takes per lock hold. A `drain` above the cap releases the
     /// lock between batches so other consumers can interleave.
     ///

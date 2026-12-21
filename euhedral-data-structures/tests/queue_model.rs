@@ -82,13 +82,18 @@ impl Rng {
     }
 }
 
-fn run<P: Role, C: Role>(queue: Queue<u64, P, C>, capacity: Option<usize>, seed: u64, steps: usize)
-where
+type QueueHandles<P, C> = (Queue<u64, P, C>, Producer<u64, P>, Consumer<u64, C>);
+
+fn run<P: Role, C: Role>(
+    (queue, mut producer, mut consumer): QueueHandles<P, C>,
+    capacity: Option<usize>,
+    seed: u64,
+    steps: usize,
+) where
     Producer<u64, P>: ModelProducer,
     Consumer<u64, C>: ModelConsumer,
 {
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-    let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
     let mut model: VecDeque<u64> = VecDeque::new();
     let mut next_value = 0_u64;
     let room = |len: usize| capacity.map_or(usize::MAX, |c| c - len);
@@ -238,7 +243,12 @@ macro_rules! model_tests {
                 for &chunk_size in chunk_sizes {
                     for &max_pooled in max_pooled_values {
                         for seed in seeds.clone() {
-                            run($queue::with_pool(chunk_size, max_pooled), None, seed, steps);
+                            run(
+                                $queue::with_pool_and_handles(chunk_size, max_pooled),
+                                None,
+                                seed,
+                                steps,
+                            );
                         }
                     }
                 }
@@ -255,7 +265,12 @@ macro_rules! model_tests {
                 let steps = if cfg!(miri) { 60 } else { 600 };
                 for &capacity in capacities {
                     for seed in seeds.clone() {
-                        run($queue::bounded(capacity), Some(capacity), seed, steps);
+                        run(
+                            $queue::bounded_with_handles(capacity),
+                            Some(capacity),
+                            seed,
+                            steps,
+                        );
                     }
                 }
             }

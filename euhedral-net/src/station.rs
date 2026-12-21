@@ -115,11 +115,12 @@ impl ReadyQueue {
     /// Creates a ready queue with `chunk_size` slots per chunk (rounded up to a power of two,
     /// minimum 2) and up to `pooled` recycled chunks.
     pub fn with_pool(chunk_size: usize, pooled: usize) -> Self {
-        let queue = PointerMpscQueue::<FrameBox>::with_pool(chunk_size, pooled);
+        let (_, queue_producer, queue_consumer) =
+            PointerMpscQueue::<FrameBox>::with_pool_and_handles(chunk_size, pooled);
         Self {
-            tx: queue.producer(),
+            tx: queue_producer,
             frames: SourceCell::new(ReadyFrames {
-                rx: queue.consumer(),
+                rx: queue_consumer,
                 peeked: None,
             }),
             has_peeked: AtomicBool::new(false),
@@ -508,11 +509,12 @@ impl<T: Drive> Station<T> {
         timeouts: Timeouts<T::Event>,
     ) -> Self {
         let id = owner_id(&owner);
-        let queue = MpscQueue::<T::Event>::with_pool(16, 2);
+        let (_, queue_producer, queue_consumer) =
+            MpscQueue::<T::Event>::with_pool_and_handles(16, 2);
         Self {
-            producer: queue.producer(),
+            producer: queue_producer,
             inbox: SourceCell::new(Inbox {
-                events: queue.consumer(),
+                events: queue_consumer,
                 timeouts,
             }),
             ready: ReadyQueue::new(),

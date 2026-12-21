@@ -181,7 +181,7 @@ impl<F: Deferrable> WorkSource<F> {
             Some(handle) => OnceLock::from(handle),
             None => OnceLock::new(),
         };
-        let queue = MpscQueue::new(spec.chunk_size);
+        let (_, queue_producer, queue_consumer) = MpscQueue::new_with_handles(spec.chunk_size);
         Ok(Self {
             partition: spec.partition,
             timelines: spec.timelines,
@@ -194,9 +194,9 @@ impl<F: Deferrable> WorkSource<F> {
             kill_switch: spec.kill_switch,
             entries: ClosableCount::new(),
             finish: AtomicBool::new(false),
-            producer: queue.producer(),
+            producer: queue_producer,
             state: SourceCell::new(Partition {
-                incoming: queue.consumer(),
+                incoming: queue_consumer,
                 deferred: Deferred::new(spec.timelines),
             }),
             drain_fn: drain_partition::<F>,

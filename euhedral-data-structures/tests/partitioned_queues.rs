@@ -153,8 +153,29 @@ impl_take!(
     |c: &mut PartitionedConsumer<u64, Multi>| c.peek_with(|v| *v)
 );
 
+macro_rules! checkout_leaf {
+    ($queue:expr, producer, multi) => {
+        $queue.producer()
+    };
+    ($queue:expr, consumer, multi) => {
+        $queue.consumer()
+    };
+    ($queue:expr, producer, single) => {{
+        let Some(producer) = $queue.try_producer() else {
+            panic!("expected an available producer");
+        };
+        producer
+    }};
+    ($queue:expr, consumer, single) => {{
+        let Some(consumer) = $queue.try_consumer() else {
+            panic!("expected an available consumer");
+        };
+        consumer
+    }};
+}
+
 macro_rules! shared_tests {
-    ($module:ident, $queue:ident) => {
+    ($module:ident, $queue:ident, $p:ident, $c:ident) => {
         mod $module {
             use super::*;
 
@@ -195,8 +216,8 @@ macro_rules! shared_tests {
             #[test]
             fn queue_wide_operations_cover_every_partition() {
                 // Port of the upstream queueWideOperationsCoverEveryPartition test.
-                let queue = queue(3);
-                let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+                let (queue, mut producer, mut consumer) =
+                    $queue::<u64>::with_pool_and_handles(3, 4, 2);
                 producer.put_to(2, 3).unwrap();
                 producer.put_to(0, 1).unwrap();
                 producer.put_to(1, 2).unwrap();
@@ -212,8 +233,8 @@ macro_rules! shared_tests {
 
             #[test]
             fn offers_land_in_the_named_partition_only() {
-                let queue = queue(3);
-                let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+                let (queue, mut producer, mut consumer) =
+                    $queue::<u64>::with_pool_and_handles(3, 4, 2);
 
                 producer.put_to(1, 10).unwrap();
                 producer.put_to(1, 11).unwrap();
@@ -233,8 +254,7 @@ macro_rules! shared_tests {
 
             #[test]
             fn a_seed_picks_its_partition_by_multiply_high() {
-                let queue = queue(4);
-                let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+                let (_, mut producer, mut consumer) = $queue::<u64>::with_pool_and_handles(4, 4, 2);
 
                 producer.put_seeded(0, 100).unwrap();
                 producer.put_seeded(u64::MAX, 101).unwrap();
@@ -250,8 +270,8 @@ macro_rules! shared_tests {
 
             #[test]
             fn an_unseeded_offer_goes_to_exactly_one_partition() {
-                let queue = queue(5);
-                let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+                let (queue, mut producer, mut consumer) =
+                    $queue::<u64>::with_pool_and_handles(5, 4, 2);
 
                 for value in 0..200 {
                     producer.put_anywhere(value).unwrap();
@@ -270,8 +290,8 @@ macro_rules! shared_tests {
             #[test]
             fn clearing_one_partition_leaves_the_others_alone() {
                 // Port of the upstream clearOnlyRemovesTheSelectedPartition test.
-                let queue = queue(2);
-                let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+                let (queue, mut producer, mut consumer) =
+                    $queue::<u64>::with_pool_and_handles(2, 4, 2);
                 producer.put_to(0, 1).unwrap();
                 producer.put_to(0, 2).unwrap();
                 producer.put_to(1, 3).unwrap();
@@ -287,8 +307,8 @@ macro_rules! shared_tests {
             #[test]
             fn a_quiescent_partition_clear_does_not_replay_old_payloads_or_touch_others() {
                 // Port of the upstream quiescentPartitionClearDoesNotReplayOldPayloads... test.
-                let queue = queue(2);
-                let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+                let (queue, mut producer, mut consumer) =
+                    $queue::<u64>::with_pool_and_handles(2, 4, 2);
                 producer.put_to(1, 999).unwrap();
 
                 for generation in 0..4 {
@@ -315,8 +335,8 @@ macro_rules! shared_tests {
             #[test]
             fn drain_visits_partitions_in_order_up_to_the_limit() {
                 // Port of the upstream drainsAcrossPartitionsUpToTheRequestedLimit test.
-                let queue = queue(3);
-                let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+                let (queue, mut producer, mut consumer) =
+                    $queue::<u64>::with_pool_and_handles(3, 4, 2);
                 producer.put_to(0, 1).unwrap();
                 producer.put_to(1, 2).unwrap();
                 producer.put_to(2, 3).unwrap();
@@ -330,8 +350,8 @@ macro_rules! shared_tests {
             #[test]
             fn the_whole_queue_budget_continues_past_a_partition_that_stopped() {
                 // Port of the upstream wholeQueueBudgetContinuesPastAStoppedPartition... test.
-                let queue = queue(3);
-                let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+                let (queue, mut producer, mut consumer) =
+                    $queue::<u64>::with_pool_and_handles(3, 4, 2);
                 const STOPPED: u64 = 1000;
                 producer.put_to(0, STOPPED).unwrap();
                 producer.put_to(0, 1001).unwrap();
@@ -354,8 +374,8 @@ macro_rules! shared_tests {
 
             #[test]
             fn a_stop_condition_applies_to_each_partition_separately() {
-                let queue = queue(2);
-                let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+                let (queue, mut producer, mut consumer) =
+                    $queue::<u64>::with_pool_and_handles(2, 4, 2);
                 for value in [1, 2, 3] {
                     producer.put_to(0, value).unwrap();
                 }
@@ -371,8 +391,8 @@ macro_rules! shared_tests {
 
             #[test]
             fn drain_from_starts_at_the_given_partition_and_wraps_once() {
-                let queue = queue(3);
-                let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+                let (queue, mut producer, mut consumer) =
+                    $queue::<u64>::with_pool_and_handles(3, 4, 2);
                 for partition in 0..3 {
                     for n in 0..2 {
                         producer
@@ -389,8 +409,7 @@ macro_rules! shared_tests {
             #[test]
             fn a_drain_start_past_the_last_partition_wraps_instead_of_failing() {
                 // Upstream did not normalize the starting partition.
-                let queue = queue(3);
-                let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+                let (_, mut producer, mut consumer) = $queue::<u64>::with_pool_and_handles(3, 4, 2);
                 for partition in 0..3 {
                     producer.put_to(partition, partition as u64).unwrap();
                 }
@@ -402,8 +421,8 @@ macro_rules! shared_tests {
             #[test]
             fn a_single_partition_drain_respects_its_limit_and_stop() {
                 // Port of the upstream stopConditionLeavesTheRemainingValuesQueued test.
-                let queue = queue(1);
-                let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+                let (queue, mut producer, mut consumer) =
+                    $queue::<u64>::with_pool_and_handles(1, 4, 2);
                 for value in 0..6 {
                     producer.put_to(0, value).unwrap();
                 }
@@ -416,8 +435,7 @@ macro_rules! shared_tests {
 
             #[test]
             fn queue_wide_poll_and_peek_search_from_partition_zero() {
-                let queue = queue(3);
-                let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+                let (_, mut producer, mut consumer) = $queue::<u64>::with_pool_and_handles(3, 4, 2);
                 producer.put_to(2, 30).unwrap();
                 producer.put_to(1, 20).unwrap();
 
@@ -433,13 +451,13 @@ macro_rules! shared_tests {
                 let queue = queue(2);
 
                 #[allow(unused_mut)] // only the single-producer flavours need `mut`
-                let mut producer = queue.partition(1).unwrap().producer();
+                let mut producer = checkout_leaf!(queue.partition(1).unwrap(), producer, $p);
                 producer.offer(7).unwrap();
                 drop(producer);
 
                 assert_eq!(queue.size(1), Some(1));
                 #[allow(unused_mut)]
-                let mut consumer = queue.partition(1).unwrap().consumer();
+                let mut consumer = checkout_leaf!(queue.partition(1).unwrap(), consumer, $c);
                 let mut drained = Vec::new();
                 consumer.drain_all(|v| drained.push(v));
                 assert_eq!(drained, [7]);
@@ -459,7 +477,8 @@ macro_rules! shared_tests {
                     let queue: PartitionedQueue<Tracked, _, _> = $queue::with_pool(3, 4, 2);
                     for partition in 0..3 {
                         #[allow(unused_mut)]
-                        let mut p = queue.partition(partition).unwrap().producer();
+                        let mut p =
+                            checkout_leaf!(queue.partition(partition).unwrap(), producer, $p);
                         for n in 0..20 {
                             let id = partition as u64 * 100 + n;
                             assert!(p.offer(Tracked(id, Arc::clone(&dropped))).is_ok());
@@ -479,17 +498,16 @@ macro_rules! shared_tests {
     };
 }
 
-shared_tests!(spsc, PartitionedSpscQueue);
-shared_tests!(mpsc, PartitionedMpscQueue);
-shared_tests!(spmc, PartitionedSpmcQueue);
-shared_tests!(mpmc, PartitionedMpmcQueue);
+shared_tests!(spsc, PartitionedSpscQueue, single, single);
+shared_tests!(mpsc, PartitionedMpscQueue, multi, single);
+shared_tests!(spmc, PartitionedSpmcQueue, single, multi);
+shared_tests!(mpmc, PartitionedMpmcQueue, multi, multi);
 
 #[test]
 fn a_missing_partition_refuses_without_touching_items_or_callbacks() {
-    let queue = PartitionedSpscQueue::<u64>::with_pool(2, 4, 2);
+    let (queue, mut producer, mut consumer) =
+        PartitionedSpscQueue::<u64>::with_pool_and_handles(2, 4, 2);
     assert_eq!(queue.iter_partitions().len(), 2);
-    let mut producer = queue.producer();
-    let mut consumer = queue.consumer();
     assert_eq!(producer.put_to(0, 7), Ok(()));
     assert_eq!(producer.put_to(1, 9), Ok(()));
 
@@ -513,32 +531,34 @@ fn a_missing_partition_refuses_without_touching_items_or_callbacks() {
 }
 
 #[test]
-#[should_panic(expected = "single producer handle is already in use")]
 fn a_single_producer_queue_refuses_a_second_whole_queue_producer() {
-    let queue = PartitionedSpscQueue::<u64>::with_partitions(2, 4);
-    let _first = queue.producer();
-    let _second = queue.producer();
+    let (queue, _first, _) = PartitionedSpscQueue::<u64>::with_partitions_and_handles(2, 4);
+    assert!(queue.try_producer().is_none());
 }
 
 #[test]
-#[should_panic(expected = "single producer handle is already in use")]
 fn a_partition_producer_conflicts_with_the_whole_queue_producer() {
-    let queue = PartitionedSpscQueue::<u64>::with_partitions(2, 4);
-    let _whole = queue.producer();
-    let _one = queue.partition(1).unwrap().producer();
+    let (queue, _whole, _) = PartitionedSpscQueue::<u64>::with_partitions_and_handles(2, 4);
+    assert!(queue.partition(1).unwrap().try_producer().is_none());
 }
 
 #[test]
 fn single_role_partitions_hand_their_roles_back_when_a_handle_is_dropped() {
-    let queue = PartitionedSpscQueue::<u64>::with_partitions(2, 4);
+    let (queue, producer, consumer) =
+        PartitionedSpscQueue::<u64>::with_partitions_and_handles(2, 4);
 
-    drop(queue.producer());
-    drop(queue.consumer());
-    let mut producer = queue.partition(0).unwrap().producer();
+    drop(producer);
+    drop(consumer);
+    let Some(mut producer) = queue.partition(0).unwrap().try_producer() else {
+        panic!("the dropped handle must release this partition's producer");
+    };
     producer.offer(1).unwrap();
     drop(producer);
 
-    assert_eq!(queue.consumer().poll(), Some(1));
+    let Some(mut consumer) = queue.try_consumer() else {
+        panic!("the dropped handle must release every consumer");
+    };
+    assert_eq!(consumer.poll(), Some(1));
 }
 
 #[test]
@@ -560,8 +580,8 @@ fn value(producer: u64, item: u64) -> u64 {
 fn spsc_one_producer_and_one_consumer_keep_order_across_chunk_rollover() {
     // Port of the upstream singleProducerAndConsumerPreserveOrderAcrossChunkRollover test.
     let count = 100_000_u64;
-    let queue = PartitionedSpscQueue::with_pool(1, 8, 2);
-    let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
+    let (_, queue_producer, queue_consumer) = PartitionedSpscQueue::with_pool_and_handles(1, 8, 2);
+    let (mut producer, mut consumer) = (queue_producer, queue_consumer);
 
     thread::scope(|scope| {
         scope.spawn(move || {
@@ -592,12 +612,16 @@ fn spsc_one_producer_and_one_consumer_keep_order_across_chunk_rollover() {
 fn spsc_each_partition_has_its_own_producer_thread() {
     let (partitions, per_partition) = (4, 25_000_u64);
     let queue = PartitionedSpscQueue::with_pool(partitions, 8, 2);
-    let mut consumer = queue.consumer();
+    let Some(mut consumer) = queue.try_consumer() else {
+        panic!("expected the partitioned consumer");
+    };
     let mut received: Vec<Vec<u64>> = vec![Vec::new(); partitions];
 
     thread::scope(|scope| {
         for partition in 0..partitions {
-            let mut producer = queue.partition(partition).unwrap().producer();
+            let Some(mut producer) = queue.partition(partition).unwrap().try_producer() else {
+                panic!("expected this partition's independent producer");
+            };
             scope.spawn(move || {
                 for item in 0..per_partition {
                     producer.offer(item).unwrap();
@@ -631,13 +655,12 @@ fn spsc_each_partition_has_its_own_producer_thread() {
 fn mpsc_multiple_producers_on_one_partition_lose_and_duplicate_nothing() {
     // Port of the upstream multipleProducersDoNotLoseOrDuplicateValues test.
     let (producers, per_producer) = (4_u64, 10_000_u64);
-    let queue = PartitionedMpscQueue::with_pool(1, 8, 2);
-    let mut consumer = queue.consumer();
+    let (_, producer, mut consumer) = PartitionedMpscQueue::with_pool_and_handles(1, 8, 2);
     let mut seen = HashSet::new();
 
     thread::scope(|scope| {
         for id in 0..producers {
-            let producer = queue.producer();
+            let producer = producer.clone();
             scope.spawn(move || {
                 for item in 0..per_producer {
                     producer.offer_to(0, value(id, item)).unwrap();
@@ -663,13 +686,13 @@ fn mpsc_multiple_producers_on_one_partition_lose_and_duplicate_nothing() {
 fn mpmc_random_partitions_with_many_producers_and_consumers_deliver_everything_once() {
     let (producers, consumers, partitions, per_producer) = (4_u64, 3, 4, 10_000_u64);
     let total = (producers * per_producer) as usize;
-    let queue = PartitionedMpmcQueue::with_pool(partitions, 8, 2);
+    let (queue, producer, consumer) = PartitionedMpmcQueue::with_pool_and_handles(partitions, 8, 2);
     let seen = Mutex::new(HashSet::new());
     let consumed = AtomicUsize::new(0);
 
     thread::scope(|scope| {
         for id in 0..producers {
-            let producer = queue.producer();
+            let producer = producer.clone();
             scope.spawn(move || {
                 for item in 0..per_producer {
                     producer.offer(value(id, item)).unwrap();
@@ -677,8 +700,8 @@ fn mpmc_random_partitions_with_many_producers_and_consumers_deliver_everything_o
             });
         }
         for _ in 0..consumers {
-            let consumer = queue.consumer();
             let (seen, consumed) = (&seen, &consumed);
+            let consumer = consumer.clone();
             scope.spawn(move || {
                 let limit = deadline();
                 while consumed.load(Ordering::Relaxed) < total {
@@ -706,8 +729,7 @@ fn mpmc_random_partitions_with_many_producers_and_consumers_deliver_everything_o
 fn spmc_many_consumers_share_one_partition_without_loss_or_duplication() {
     // Port of the upstream multipleConsumersDoNotLoseOrDuplicateValues test.
     let (consumers, count) = (4, 20_000_u64);
-    let queue = PartitionedSpmcQueue::with_pool(1, 8, 2);
-    let mut producer = queue.producer();
+    let (queue, mut producer, consumer) = PartitionedSpmcQueue::with_pool_and_handles(1, 8, 2);
     for item in 0..count {
         producer.offer_to(0, item).unwrap();
     }
@@ -716,8 +738,8 @@ fn spmc_many_consumers_share_one_partition_without_loss_or_duplication() {
 
     thread::scope(|scope| {
         for _ in 0..consumers {
-            let consumer = queue.consumer();
             let (seen, consumed) = (&seen, &consumed);
+            let consumer = consumer.clone();
             scope.spawn(move || {
                 let limit = deadline();
                 while consumed.load(Ordering::Relaxed) < count as usize {
@@ -776,14 +798,22 @@ mod model {
         out
     }
 
-    fn run<P: Role, C: Role>(queue: PartitionedQueue<u64, P, C>, seed: u64, steps: usize)
-    where
+    type QueueHandles<P, C> = (
+        PartitionedQueue<u64, P, C>,
+        PartitionedProducer<u64, P>,
+        PartitionedConsumer<u64, C>,
+    );
+
+    fn run<P: Role, C: Role>(
+        (queue, mut producer, mut consumer): QueueHandles<P, C>,
+        seed: u64,
+        steps: usize,
+    ) where
         PartitionedProducer<u64, P>: Put,
         PartitionedConsumer<u64, C>: Take,
     {
         let partitions = queue.partitions();
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-        let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
         let mut model: Vec<VecDeque<u64>> = vec![VecDeque::new(); partitions];
         let mut next = 0_u64;
         let ctx = |step: usize, op: &str| format!("seed {seed} step {step} op {op}");
@@ -950,7 +980,9 @@ mod model {
                         for max_pooled in [0, 2] {
                             for seed in 1..=25 {
                                 run(
-                                    $queue::with_pool(partitions, chunk_size, max_pooled),
+                                    $queue::with_pool_and_handles(
+                                        partitions, chunk_size, max_pooled,
+                                    ),
                                     seed,
                                     500,
                                 );
@@ -985,25 +1017,27 @@ fn an_unavailable_partition_releases_roles_already_claimed_by_the_wrapper() {
     let queue = PartitionedSpscQueue::<u64>::with_partitions(2, 4);
     let busy = queue.partition(1).unwrap();
 
-    let producer = busy.producer();
-    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| queue.producer())).is_err());
-    drop(queue.partition(0).unwrap().producer());
+    let Some(producer) = busy.try_producer() else {
+        panic!("expected the second partition's producer");
+    };
+    assert!(queue.try_producer().is_none());
+    assert!(queue.partition(0).unwrap().try_producer().is_some());
     drop(producer);
 
-    let consumer = busy.consumer();
-    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| queue.consumer())).is_err());
-    drop(queue.partition(0).unwrap().consumer());
+    let Some(consumer) = busy.try_consumer() else {
+        panic!("expected the second partition's consumer");
+    };
+    assert!(queue.try_consumer().is_none());
+    assert!(queue.partition(0).unwrap().try_consumer().is_some());
     drop(consumer);
 
-    drop(queue.producer());
-    drop(queue.consumer());
+    assert!(queue.try_producer().is_some());
+    assert!(queue.try_consumer().is_some());
 }
 
 #[test]
 fn clearing_contended_partitions_leaves_every_partition_intact() {
-    let queue = PartitionedMpmcQueue::with_partitions(2, 4);
-    let producer = queue.producer();
-    let consumer = queue.consumer();
+    let (queue, producer, consumer) = PartitionedMpmcQueue::with_partitions_and_handles(2, 4);
     assert_eq!(producer.offer_to(0, 7), Ok(()));
     assert_eq!(producer.offer_to(1, 9), Ok(()));
 
@@ -1036,9 +1070,7 @@ fn a_destructor_unwind_releases_every_partition_claim() {
         }
     }
 
-    let queue = PartitionedMpmcQueue::with_partitions(2, 4);
-    let producer = queue.producer();
-    let consumer = queue.consumer();
+    let (queue, producer, consumer) = PartitionedMpmcQueue::with_partitions_and_handles(2, 4);
     assert!(
         producer
             .offer_to(

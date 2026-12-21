@@ -396,7 +396,9 @@ fn concurrent_alloc_and_slot_at_across_chunks_is_linearizable() {
     std::thread::scope(|scope| {
         let slab = &slab;
         let aborted = &aborted;
-        let mut consumer = queue.consumer();
+        let Some(mut consumer) = queue.try_consumer() else {
+            panic!("expected the test consumer to be available");
+        };
         let reader = scope.spawn(move || {
             let mut seen = HashSet::with_capacity(total);
             let stranger = 7u32;

@@ -26,8 +26,12 @@ Padded atomics, queues, sync cells and plain collections for RustEE.
 A queue hands out **role handles**, so the whole public API is safe:
 
 - A **`Single`** role has at most one live handle at a time, and its methods take `&mut self`.
-  Asking for a second handle while the first is alive panics; dropping the handle frees the role.
-- A **`Multi`** role's handle is `Clone` and may be used from many threads at once.
+  `try_producer` and `try_consumer` return `None` while that role is held. Dropping its handle makes it available again.
+- A **`Multi`** role's `producer` or `consumer` returns a cloneable handle that may be used from many threads at once.
+
+Use `new_with_handles`, `with_pool_and_handles`, or `bounded_with_handles` to construct a fresh queue and
+its initial producer and consumer together. Partitioned queues also provide `with_partitions_and_handles`.
+A failed partitioned checkout releases the acquired prefix before returning and leaves queued items intact.
 
 So `MpscQueue<T>` gives a cloneable `Producer<T, Multi>` and one `Consumer<T, Single>`.
 
@@ -65,9 +69,7 @@ ordering between partitions. A partitioned queue with one partition is FIFO.
 use euhedral_data_structures::queues::{MpscQueue, PartitionedMpscQueue};
 
 // Many producers, one consumer.
-let queue = MpscQueue::<u32>::new(64);
-let producer = queue.producer();
-let mut consumer = queue.consumer();
+let (_, producer, mut consumer) = MpscQueue::<u32>::new_with_handles(64);
 producer.clone().offer(1).unwrap();
 producer.offer(2).unwrap();
 let mut taken = Vec::new();
@@ -75,9 +77,8 @@ assert_eq!(consumer.drain_all(|item| taken.push(item)), 2);
 assert_eq!(taken, [1, 2]);
 
 // Four partitions; the same seed always lands in the same partition, in order.
-let partitioned = PartitionedMpscQueue::<u32>::with_partitions(4, 64);
-let producer = partitioned.producer();
-let mut consumer = partitioned.consumer();
+let (partitioned, producer, mut consumer) =
+    PartitionedMpscQueue::<u32>::with_partitions_and_handles(4, 64);
 for item in 0..3 {
     producer.offer_seeded(7, item).unwrap();
 }
