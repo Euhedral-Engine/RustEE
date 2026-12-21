@@ -1,0 +1,313 @@
+// verus: proven
+//! Physical reference-count updates for reusable cohort records.
+
+use core::sync::atomic::Ordering;
+
+use euhedral_weak_memory::atomic_weak::*;
+use euhedral_weak_memory::invariant::ObjectiveInvariant;
+use vstd::cell::CellId;
+use vstd::invariant::InvariantPredicate;
+#[cfg(verus_keep_ghost)]
+use vstd::multiset::group_multiset_axioms;
+use vstd::open_atomic_invariant;
+use vstd::prelude::*;
+use vstd::tokens::InstanceId;
+
+use super::trusted::RefModel;
+#[cfg(verus_keep_ghost)]
+use super::trusted::refs_history::{apply_ref_update, initial_ref_region, publish_region};
+#[cfg(verus_keep_ghost)]
+use super::trusted::refs_model::{ReferenceUnits, ZeroReferenceCount, units, units_weight};
+#[cfg(verus_keep_ghost)]
+use super::trusted::wrapping_sub;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
+
+verus! {
+
+broadcast use {group_view_history, group_thread_view_axioms, group_multiset_axioms};
+
+type Key = (CellId, InstanceId);
+type State = (AtomicPointsTo<u64>, RefModel::state);
+type Inv = ObjectiveInvariant<Key, State, RefPred>;
+
+pub(super) struct ReferenceCount {
+    atomic: PAtomicWeakU64,
+    #[allow(dead_code, reason = "only proofs use the reference ledger")]
+    model: Tracked<RefModel::Instance>,
+    #[allow(dead_code, reason = "only proofs open the physical invariant")]
+    invariant: Tracked<Inv>,
+}
+
+struct RefPred;
+
+impl InvariantPredicate<Key, State> for RefPred {
+    closed spec fn inv(key: Key, state: State) -> bool {
+        let (point, model) = state;
+        let phase = model.value().region;
+        &&& point.loc() == key.0
+        &&& model.instance_id() == key.1
+        &&& phase.covers(point.hist())
+        &&& model.value().count == point.hist().value(phase.last)
+        &&& point.hist().thread_view(phase.first) == model.value().start_view
+        &&& point.hist().thread_view(phase.last).contains(model.value().start_view)
+    }
+}
+
+impl ReferenceCount {
+    pub(in crate::pool::banked_lifo) closed spec fn wf(&self) -> bool {
+        &&& self.invariant@.constant() == (self.atomic.loc(), self.model@.id())
+    }
+
+    pub(in crate::pool::banked_lifo) closed spec fn loc(&self) -> CellId { self.atomic.loc() }
+    pub(in crate::pool::banked_lifo) closed spec fn id(&self) -> InstanceId { self.model@.id() }
+    pub(in crate::pool::banked_lifo) closed spec fn namespace(&self) -> int { self.invariant@.namespace() }
+}
+
+} // verus!
+
+#[verus_verify]
+impl ReferenceCount {
+    #[inline]
+    #[verus_spec(cell =>
+        with Ghost(ns): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
+            -> created: Tracked<(ZeroReferenceCount, ViewSeen)>
+        ensures cell.wf(), cell.namespace() == ns,
+            created@.0.ready(&cell, created@.1@), created@.1@.contains(initial@),
+    )]
+    pub(super) fn new() -> Self {
+        proof_decl! { let tracked created; }
+        let cell = verus_exec_expr! {{
+            let (atomic, Tracked(point), Tracked(view), Ghost(at)) = PAtomicWeakU64::new_incl(0, Tracked(initial));
+            let tracked (Tracked(model), Tracked(state), Tracked(zero), _) = RefModel::Instance::start(at, view@);
+            proof {
+                initial_ref_region(point, at, view@);
+                let tracked receipt = zero.tracked_unwrap();
+                created = (ZeroReferenceCount { receipt, point }, view);
+            }
+            let tracked invariant = Inv::new((atomic.loc(), model.id()), (point, state), ns);
+            Self { atomic, model: Tracked(model), invariant: Tracked(invariant) }
+        }};
+        proof_with! { |= Tracked(created) }
+        cell
+    }
+
+    #[inline]
+    #[verus_spec(
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(zero): Tracked<ZeroReferenceCount>
+            -> references: Tracked<ReferenceUnits>
+        requires self.wf(), zero.ready(self, old(vs)@), count > 0,
+        ensures
+            final(vs)@.contains(old(vs)@), references@.acquired(self, final(vs)@, count),
+            references@.publication_view == final(vs)@,
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "the proof attaches the reference units to the unit return"
+    )]
+    pub(super) fn publish(&self, count: u64) {
+        proof_decl! { let tracked references; }
+        verus_exec_expr! {{
+            open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
+                let tracked (mut point, mut state) = contents;
+                let ghost old = point;
+                let ghost before = vs@;
+                let Ghost(event) = self.atomic.store(count, Ordering::Release, Tracked(vs), Tracked(&mut point));
+                proof {
+                    let previous = zero.receipt.value();
+                    self.model.borrow().zero_owner(previous, &state, &zero.receipt);
+                    zero.point.get_timestamp_loc(old, before);
+                    publish_region(old, point, state.value().region, count, event.timestamp, before, event.message_view);
+                    let tracked token = self.model.borrow().publish(previous, event.timestamp, count as nat, event.message_view,
+                        &mut state, zero.receipt);
+                    units_weight(event.timestamp, count as nat);
+                    references = ReferenceUnits { token, birth: event.timestamp, publication_view: event.message_view, point };
+                    contents = (point, state);
+                }
+            });
+        }};
+        proof_with! { |= Tracked(references) }
+        ()
+    }
+
+    #[inline]
+    #[verus_spec(value =>
+        with Tracked(vs): Tracked<&mut ViewSeen> -> seen: Ghost<(AtomicPointsTo<u64>, LoadData)>
+        requires self.wf(), order == Ordering::Relaxed || order == Ordering::Acquire,
+        ensures
+            final(vs)@.contains(old(vs)@),
+            seen@.0.loc() == self.loc(),
+            order == Ordering::Relaxed ==> load_relaxed(seen@.0, old(vs)@, final(vs)@, value, seen@.1.timestamp, seen@.1.message_view),
+            order == Ordering::Acquire ==> load_acquire(seen@.0, old(vs)@, final(vs)@, value, seen@.1.timestamp, seen@.1.message_view),
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    pub(super) fn load(&self, order: Ordering) -> u64 {
+        proof_decl! { let ghost seen; }
+        let value = verus_exec_expr! {{
+            let value;
+            open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
+                let tracked (point, _) = &contents;
+                let (observed, Ghost(event)) = self.atomic.load(order, Tracked(vs), Tracked(point));
+                value = observed;
+                proof { seen = (*point, event); }
+            });
+            value
+        }};
+        proof_with! { |= Ghost(seen) }
+        value
+    }
+
+    #[inline]
+    #[verus_spec(value =>
+        with Tracked(vs): Tracked<&mut ViewSeen>
+            -> sampled: Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>
+        requires self.wf(),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            sampled@.0.loc() == self.loc(), sampled@.1.loc() == self.loc(),
+            value > 0 ==> sampled@.0.hist().is_max_timestamp(sampled@.2.load_timestamp),
+            update_success(sampled@.0, sampled@.1, old(vs)@, final(vs)@, value, value, Ordering::Relaxed, sampled@.2),
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    pub(super) fn sample(&self) -> u64 {
+        proof_decl! { let ghost sampled; }
+        let value = verus_exec_expr! {{
+            let value;
+            open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
+                let tracked (mut point, mut state) = contents;
+                let ghost before = point;
+                let (word, Ghost(event)) = self.atomic.fetch_or(0, Ordering::Relaxed, Tracked(vs), Tracked(&mut point));
+                value = word;
+                proof {
+                    assert(word | 0u64 == word) by (bit_vector);
+                    let old_region = state.value().region;
+                    let region = apply_ref_update(before, point, old_region, word, word, event);
+                    assert(region.first == old_region.first);
+                    if region.last != old_region.last {
+                        assert(event.load_timestamp == old_region.last);
+                        assert(event.load_message_view.contains(state.value().start_view));
+                    }
+                    self.model.borrow().sample(region, &mut state);
+                    sampled = (before, point, event);
+                    contents = (point, state);
+                }
+            });
+            value
+        }};
+        proof_with! { |= Ghost(sampled) }
+        value
+    }
+
+    #[inline]
+    #[verus_spec(result =>
+        with Tracked(vs): Tracked<&mut ViewSeen> -> held: Tracked<Option<ReferenceUnits>>
+        requires self.wf(), 0 < expected < u64::MAX,
+        ensures
+            final(vs)@.contains(old(vs)@),
+            held@.is_some() == result.is_ok(),
+            result.is_ok() ==> result.unwrap() == expected && held@.unwrap().acquired(self, final(vs)@, 1),
+            result.is_err() ==> result.unwrap_err() != expected,
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    pub(super) fn try_pin(&self, expected: u64) -> Result<u64, u64> {
+        let next = expected + 1;
+        proof_decl! { let tracked held; }
+        let result = verus_exec_expr! {{
+            let result;
+            open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
+                let tracked (mut point, mut state) = contents;
+                let ghost before = point;
+                let (out, Ghost(event)) = self.atomic.compare_exchange(
+                    expected, next, Ordering::AcqRel, Ordering::Relaxed, Tracked(vs), Tracked(&mut point),
+                );
+                result = out;
+                proof {
+                    if out.is_ok() {
+                        let old_region = state.value().region;
+                        let region = apply_ref_update(before, point, old_region, expected, next, event);
+                        let tracked unit = self.model.borrow().take(region, &mut state);
+                        let tracked mut token = RefModel::refs_multiset::empty(self.id());
+                        token.insert(unit);
+                        units_weight(region.first, 1);
+                        assert(token.multiset() =~= units(region.first, 1));
+                        let publication_view = state.value().start_view;
+                        assert(event.load_timestamp == old_region.last);
+                        assert(event.load_message_view.contains(publication_view));
+                        held = Some(ReferenceUnits { token, birth: region.first, publication_view, point });
+                    } else {
+                        held = None;
+                    }
+                    contents = (point, state);
+                }
+            });
+            result
+        }};
+        proof_with! { |= Tracked(held) }
+        result
+    }
+
+    #[inline]
+    #[verus_spec(before =>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<ReferenceUnits>
+            -> zero: Tracked<Option<ZeroReferenceCount>>
+        requires self.wf(), held.acquired(self, old(vs)@, amount),
+        ensures
+            final(vs)@.contains(old(vs)@), amount <= before,
+            zero@.is_some() == (before == amount),
+            zero@.is_some() ==> zero@.unwrap().ready(self, final(vs)@),
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    pub(super) fn release(&self, amount: u64) -> u64 {
+        proof_decl! { let tracked zero; }
+        let value = verus_exec_expr! {{
+            let value;
+            open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
+                let tracked (mut point, mut state) = contents;
+                let ghost before = point;
+                let ghost caller = vs@;
+                let (word, Ghost(event)) = self.atomic.fetch_sub_wrapping(amount, Ordering::AcqRel, Tracked(vs), Tracked(&mut point));
+                value = word;
+                proof {
+                    let old_region = state.value().region;
+                    units_weight(held.birth, amount as nat);
+                    self.model.borrow().live_refs(held.token.multiset(), held.birth, &state, &held.token);
+                    assert(old_region.first == held.birth);
+                    held.point.get_timestamp_loc(before, caller);
+                    let read = event.load_timestamp;
+                    assert(read >= old_region.first);
+                    assert(before.hist().contains_timestamp(read));
+                    assert(before.hist().value(read) == word);
+                    assert(word != 0);
+                    assert(read == old_region.last) by {
+                        if read < old_region.last {
+                            assert(before.hist().contains_timestamp(read + 1));
+                        }
+                    }
+                    assert(word >= amount);
+                    assert(event.load_message_view.contains(state.value().start_view));
+                    let next = wrapping_sub(word, amount);
+                    assert(next == word - amount) by (bit_vector) requires word >= amount, next == (word - amount) as u64,;
+                    let region = apply_ref_update(before, point, old_region, word, next, event);
+                    if word == amount {
+                        let tracked receipt = self.model.borrow().release_last(held.token.multiset(), region, event.store_message_view,
+                            &mut state, held.token);
+                        zero = Some(ZeroReferenceCount { receipt, point });
+                    } else {
+                        self.model.borrow().release_some(held.token.multiset(), region, &mut state, held.token);
+                        zero = None;
+                    }
+                    contents = (point, state);
+                }
+            });
+            value
+        }};
+        proof_with! { |= Tracked(zero) }
+        value
+    }
+}

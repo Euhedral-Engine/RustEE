@@ -9,6 +9,7 @@ use fast::FastHead;
 pub(super) use free_ids::StorageError;
 use free_ids::{FreeIds, FreeWord};
 use link::NextLink;
+use references::ReferenceCount;
 pub(super) use word::END;
 use word::{CLOSED, COHORT, cursor};
 #[cfg(test)]
@@ -20,6 +21,7 @@ mod fast;
 mod free_ids;
 mod gate;
 mod link;
+mod references;
 mod tagged;
 mod trusted;
 mod wide;
@@ -31,6 +33,8 @@ const _: () = assert!(size_of::<NextLink>() == size_of::<AtomicU32>());
 const _: () = assert!(align_of::<NextLink>() == align_of::<AtomicU32>());
 const _: () = assert!(size_of::<FreeWord>() == size_of::<AtomicU64>());
 const _: () = assert!(align_of::<FreeWord>() == align_of::<AtomicU64>());
+const _: () = assert!(size_of::<ReferenceCount>() == size_of::<AtomicU64>());
+const _: () = assert!(align_of::<ReferenceCount>() == align_of::<AtomicU64>());
 #[cfg(test)]
 const LAST_STAMP: u32 = (FROZEN - 2) >> 1;
 
@@ -63,7 +67,7 @@ impl LifoHead {
 }
 
 struct Record {
-    refs: AtomicU64,
+    refs: ReferenceCount,
     debt: AtomicU64,
     slot: AtomicU32,
     birth: AtomicU32,
@@ -105,7 +109,7 @@ impl BankedLifo {
             free_records: FreeIds::new(record_count)?,
             free_epochs: FreeIds::new(epoch_count)?,
             records: allocate(record_count, |_| Record {
-                refs: AtomicU64::new(0),
+                refs: ReferenceCount::new(),
                 debt: AtomicU64::new(NO_DEBT as u64),
                 slot: AtomicU32::new(END),
                 birth: AtomicU32::new(0),
@@ -216,7 +220,7 @@ impl BankedLifo {
         record.slot.store(slot, Relaxed);
         record.birth.store(available, Relaxed);
         record.epoch.store(epoch as u64, Relaxed);
-        record.refs.store(u64::from(available) + 1, Release);
+        record.refs.publish(u64::from(available) + 1);
     }
 
     fn release_record(&self, id: usize, refs: u64) {
@@ -224,7 +228,7 @@ impl BankedLifo {
             return;
         }
         let record = &self.records[id];
-        let before = record.refs.fetch_sub(refs, AcqRel);
+        let before = record.refs.release(refs);
         debug_assert!(before >= refs);
         if before == refs {
             self.release_epoch(record.epoch.load(Relaxed) as usize);
@@ -241,12 +245,12 @@ impl BankedLifo {
         loop {
             // A read-only zero can be stale. Confirm zero in modification order.
             if count == 0 {
-                count = refs.fetch_or(0, Relaxed);
+                count = refs.sample();
                 if count == 0 {
                     return false;
                 }
             }
-            match refs.compare_exchange(count, count + 1, AcqRel, Relaxed) {
+            match refs.try_pin(count) {
                 Ok(_) => {
                     if head.fast.tagged.current() == expected {
                         return true;

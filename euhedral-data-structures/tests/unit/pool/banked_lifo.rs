@@ -1,6 +1,6 @@
 use super::{
-    AcqRel, Acquire, BankedLifo, CLOSED, COHORT, FIRST_EPOCH, FROZEN, LAST_STAMP, LifoHead,
-    UNINITIALIZED, cursor,
+    Acquire, BankedLifo, CLOSED, COHORT, FIRST_EPOCH, FROZEN, LAST_STAMP, LifoHead, UNINITIALIZED,
+    cursor,
 };
 
 #[test]
@@ -139,10 +139,7 @@ fn canceling_a_proposal_leaves_the_predecessor_owned_by_the_stack() {
         .unwrap();
     lifo.write_record(candidate, 1, lifo.record_epoch(predecessor), 2, predecessor);
     let candidate_refs = &lifo.records[candidate].refs;
-    assert_eq!(
-        candidate_refs.compare_exchange(3, 4, AcqRel, Acquire),
-        Ok(3)
-    );
+    assert_eq!(candidate_refs.try_pin(3), Ok(3));
 
     lifo.push(&head, 2);
     assert!(!BankedLifo::replace(

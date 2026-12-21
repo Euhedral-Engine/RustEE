@@ -23,6 +23,10 @@ euhedral-data-structures/src/pool/banked_lifo/verus/link.rs LinkPublication obje
 euhedral-data-structures/src/pool/banked_lifo/verus/link.rs LinkWrite objective
 euhedral-data-structures/src/pool/banked_lifo/verus/link.rs SeenLink objective
 euhedral-data-structures/src/pool/banked_lifo/verus/link.rs TaggedPop objective
+euhedral-data-structures/src/pool/banked_lifo/verus/refs_history.rs RefRegion objective
+euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs RefState objective
+euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs ReferenceUnits objective
+euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs ZeroReferenceCount objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots.rs PushAdmission objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots.rs SlotReturn objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/physical_word.rs CurrentWord objective

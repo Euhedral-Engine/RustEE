@@ -68,6 +68,24 @@ pub(super) type LinkLog = ();
 #[cfg(not(verus_keep_ghost))]
 pub(super) type LinkWrites = ();
 #[cfg(verus_keep_ghost)]
+#[path = "verus/refs_model.rs"]
+pub(super) mod refs_model;
+#[cfg(verus_keep_ghost)]
+pub(super) use refs_model::ref_model as RefModel;
+#[cfg(not(verus_keep_ghost))]
+#[allow(
+    non_snake_case,
+    non_camel_case_types,
+    reason = "erased reference ledger token names"
+)]
+pub(super) mod RefModel {
+    pub type Instance = ();
+    pub type state = ();
+}
+#[cfg(verus_keep_ghost)]
+#[path = "verus/refs_history.rs"]
+pub(super) mod refs_history;
+#[cfg(verus_keep_ghost)]
 #[path = "verus/tags.rs"]
 pub(super) mod tags;
 #[cfg(verus_keep_ghost)]

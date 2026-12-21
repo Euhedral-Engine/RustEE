@@ -41,6 +41,17 @@ debt. A pop revalidates the current counted head before comparing its
 epoch to the epoch of its admission. Slot recycling happens after all
 of the operation's metadata cleanup.
 
+The [physical snapshot reference count](../../src/pool/banked_lifo/references.rs)
+checks each native acquire-release pin and decrement. The positive count
+matches its weighted reference units for a single publication. A final
+decrement hands a unique zero-count receipt to the reclaimer. Republishing
+consumes that receipt and requires a view covering the final decrement.
+The count proof distinguishes historical zero samples from the positive
+frontier. A successful pin acquires the view of the publication that
+created its units. The count, snapshot fields and bitmap lease still need
+to be composed in the stack's reclaim and publication paths. Epoch
+references need their own accounting.
+
 Positive availability rows admit the required prefix of snapshot IDs
 and the permanent transition ID. The zero row also contains the empty
 code. This layout fits into 64 bits at the largest logical capacity
