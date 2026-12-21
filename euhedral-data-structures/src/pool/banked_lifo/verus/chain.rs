@@ -11,6 +11,7 @@ use vstd::tokens::UniqueValueToken;
 
 use super::super::link::{NextLink, initial_links};
 use super::super::word::END;
+use super::lemma_len_subset;
 use super::link_model::{LinkOwner, LinkPublication, SeenLink, matches_publication};
 
 euhedral_weak_memory::objective_tokens!(chain_storage { Instance, state });
@@ -413,6 +414,39 @@ impl OwnedChain {
             assert(order[at] == self.order[at + 1]);
         }
         (Self { owners, order }, owner)
+    }
+}
+
+
+impl OwnedChain {
+    pub(in crate::pool::banked_lifo) proof fn bound_to_directory(
+        self, directory: LinkDirectory, view: ThreadView, capacity: u32,
+    )
+        requires
+            self.valid(directory, view),
+            forall|slot: nat| #[trigger] directory.dom().contains(slot) ==> slot < capacity,
+        ensures
+            self.order.len() <= capacity,
+            forall|index: int| 0 <= index < self.order.len() ==> #[trigger] self.order[index] < capacity,
+    {
+        let order = self.order;
+        assert forall|index: int| 0 <= index < order.len() implies #[trigger] order[index] < capacity by {
+            assert(owns_write(directory, order[index] as nat, self.owners[order[index] as nat], view));
+        }
+        let dense = initial_order(capacity, true);
+        assert(dense.no_duplicates());
+        dense.unique_seq_to_set();
+        order.unique_seq_to_set();
+        assert(order.to_set().subset_of(dense.to_set())) by {
+            assert forall|slot: u32| #[trigger] order.to_set().contains(slot) implies dense.to_set().contains(slot) by {
+                assert(order.contains(slot));
+                let index = choose|i: int| 0 <= i < order.len() && #[trigger] order[i] == slot;
+                assert(order[index] < capacity);
+                assert(dense[slot as int] == slot);
+                assert(dense.contains(slot));
+            }
+        }
+        lemma_len_subset(order.to_set(), dense.to_set());
     }
 }
 

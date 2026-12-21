@@ -89,7 +89,7 @@ impl FastHead {
             TaggedHead::start(slot)
         };
         proof_decl! {
-            let ghost identity = (atomic.loc(), head_init.identity());
+            let ghost identity = (atomic.0.loc(), head_init.identity());
             let tracked initial;
             let tracked unused;
         }

@@ -92,12 +92,15 @@ pub(super) type MarkObservation = ();
 pub(super) mod StampLog {
     pub type Instance = ();
     pub type ledger = ();
+    pub type cohort_started = ();
 }
 
 #[cfg(verus_keep_ghost)]
 pub(super) use gate_model::{Activation, Admission, Published, gate_model as GateModel};
 #[cfg(verus_keep_ghost)]
 pub(super) use vstd::multiset::lemma_multiset_empty_len;
+#[cfg(verus_keep_ghost)]
+pub(super) use vstd::set_lib::lemma_len_subset;
 #[cfg(verus_keep_ghost)]
 pub(super) use vstd::std_specs::bits::axiom_u64_trailing_zeros;
 #[cfg(verus_keep_ghost)]

@@ -10,9 +10,9 @@ pub(super) use free_ids::StorageError;
 use free_ids::{FreeIds, FreeWord};
 use link::NextLink;
 pub(super) use word::END;
-#[cfg(test)]
-use word::FROZEN;
 use word::{CLOSED, COHORT, cursor};
+#[cfg(test)]
+use word::{FROZEN, UNINITIALIZED};
 
 mod banks;
 mod encoding;
@@ -27,7 +27,6 @@ mod word;
 
 const INIT: u32 = END - 1;
 const NO_DEBT: usize = usize::MAX;
-const UNINITIALIZED: u64 = u64::MAX;
 const _: () = assert!(size_of::<NextLink>() == size_of::<AtomicU32>());
 const _: () = assert!(align_of::<NextLink>() == align_of::<AtomicU32>());
 const _: () = assert!(size_of::<FreeWord>() == size_of::<AtomicU64>());
@@ -47,7 +46,6 @@ pub(super) fn allocate<T>(
 
 pub(super) struct LifoHead {
     fast: FastHead,
-    cohort: AtomicU64,
     initial_epoch: Epoch,
 }
 
@@ -55,7 +53,6 @@ impl LifoHead {
     fn new(slot: u32) -> Self {
         Self {
             fast: FastHead::new(slot),
-            cohort: AtomicU64::new(UNINITIALIZED),
             initial_epoch: Epoch {
                 refs: AtomicU64::new(0),
                 cursor: AtomicU64::new(cursor(INIT, 0)),
@@ -136,32 +133,17 @@ impl BankedLifo {
     }
 
     fn current(head: &LifoHead) -> u64 {
-        head.cohort.fetch_or(0, Acquire)
+        head.fast.tagged.sample_cohort(Acquire)
     }
 
     fn replace(head: &LifoHead, old: u64, new: u64) -> bool {
-        head.cohort
-            .compare_exchange(old, new, AcqRel, Acquire)
-            .is_ok()
+        head.fast.tagged.compare_cohort(old, new).is_ok()
     }
 
     fn prepare_cohort(&self, head: &LifoHead, tagged: u64) {
-        if head.cohort.load(Acquire) != UNINITIALIZED {
-            return;
-        }
-        let slot = tagged as u32;
-        let initial = if slot == END {
-            self.empty()
-        } else {
-            // Until the first installation, the tagged chain is frozen. A late walk can
-            // see reuse, but its installation must lose. Acquire the winning publication.
-            let Some(length) = self.chain_length(slot) else {
-                assert_ne!(head.cohort.fetch_or(0, AcqRel), UNINITIALIZED);
-                return;
-            };
-            self.encoding.pack(length, FIRST_EPOCH)
-        };
-        let _ = Self::replace(head, UNINITIALIZED, initial);
+        head.fast
+            .tagged
+            .prepare_cohort(&self.encoding, &self.links, tagged);
     }
 
     fn chain_length(&self, slot: u32) -> Option<u32> {

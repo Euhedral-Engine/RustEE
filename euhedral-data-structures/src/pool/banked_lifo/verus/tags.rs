@@ -17,7 +17,7 @@ use vstd::tokens::InstanceId;
 
 use super::super::gate::HeadIdentity;
 use super::super::tagged::{in_range, tag};
-use super::super::word::{COHORT, FROZEN};
+use super::super::word::{COHORT, FROZEN, UNINITIALIZED};
 use super::chain::{LinkDirectory, OwnedChain, top};
 use super::gate_model::ReaderLease;
 use super::link_model::LinkPublication;
@@ -25,7 +25,9 @@ use super::link_model::LinkPublication;
 euhedral_weak_memory::objective_tokens!(stamp_log {
     Instance,
     ledger,
-    observations
+    observations,
+    cohort_started,
+    readiness
 });
 
 verus! {
@@ -394,6 +396,10 @@ tokenized_state_machine! {
             pub ledger: TagHistory,
             #[sharding(persistent_set)]
             pub observations: Set<(nat, HeadMark)>,
+            #[sharding(variable)]
+            pub cohort_started: bool,
+            #[sharding(persistent_set)]
+            pub readiness: Set<()>,
         }
 
         #[invariant]
@@ -402,10 +408,17 @@ tokenized_state_machine! {
                 ==> self.ledger.marks.dom().contains(entry.0) && self.ledger.marks[entry.0] == entry.1
         }
 
+        #[invariant]
+        pub fn observed_initialization_is_sticky(&self) -> bool {
+            self.readiness.contains(()) ==> self.cohort_started
+        }
+
         init! {
             new(ledger: TagHistory) {
                 init ledger = ledger;
                 init observations = Set::empty();
+                init cohort_started = false;
+                init readiness = Set::empty();
             }
         }
 
@@ -431,6 +444,34 @@ tokenized_state_machine! {
             }
         }
 
+        transition! {
+            start_cohort() {
+                require(!pre.cohort_started);
+                update cohort_started = true;
+                add readiness (union)= set { () };
+            }
+        }
+
+        transition! {
+            observe_cohort() {
+                require(pre.cohort_started);
+                add readiness (union)= set { () };
+            }
+        }
+
+        property! {
+            cohort_is_ready() {
+                have readiness >= set { () };
+                assert(pre.cohort_started);
+            }
+        }
+
+        #[inductive(start_cohort)]
+        fn start_cohort_inductive(pre: Self, post: Self) {}
+
+        #[inductive(observe_cohort)]
+        fn observe_cohort_inductive(pre: Self, post: Self) {}
+
         #[inductive(new)]
         fn new_inductive(post: Self, ledger: TagHistory) {}
 
@@ -446,6 +487,9 @@ verus! {
 
 pub(in crate::pool::banked_lifo) tracked struct HeadInit {
     pub tracked point: AtomicPointsTo<u64>,
+    pub tracked cohort_point: AtomicPointsTo<u64>,
+    pub tracked cohort_started: stamp_log::cohort_started,
+    pub ghost cohort_first: nat,
     pub tracked log: stamp_log::Instance,
     pub tracked ledger: stamp_log::ledger,
     pub tracked chain: OwnedChain,
@@ -455,8 +499,14 @@ pub(in crate::pool::banked_lifo) tracked struct HeadInit {
 }
 
 impl HeadInit {
-    pub(in crate::pool::banked_lifo) open spec fn matches(self, atomic: PAtomicWeakU64, capacity: u32) -> bool {
-        &&& self.point.loc() == atomic.loc()
+    pub(in crate::pool::banked_lifo) open spec fn matches(self, atomic: (PAtomicWeakU64, PAtomicWeakU64), capacity: u32) -> bool {
+        &&& self.point.loc() == atomic.0.loc()
+        &&& self.cohort_started.instance_id() == self.log.id()
+        &&& !self.cohort_started.value()
+        &&& self.cohort_point.loc() == atomic.1.loc()
+        &&& self.cohort_point.hist().is_max_timestamp(self.cohort_first)
+        &&& forall|at: nat| #[trigger] self.cohort_point.hist().contains_timestamp(at) <==> at == self.cohort_first
+        &&& self.cohort_point.hist().value(self.cohort_first) == UNINITIALIZED
         &&& self.ledger.instance_id() == self.log.id()
         &&& self.point.hist().dom() == set![self.time]
         &&& self.point.hist().value(self.time) == self.word
@@ -472,6 +522,8 @@ impl HeadInit {
         self.log.id()
     }
 }
+
+pub(in crate::pool::banked_lifo) type CohortReady = stamp_log::readiness;
 
 pub(in crate::pool::banked_lifo) type MarkObservation = stamp_log::observations;
 

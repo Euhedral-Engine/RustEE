@@ -134,7 +134,13 @@ of that mark and the acquired publication view to the cohort boundary.
 The bounded link walk records the actual relaxed read at each visited
 index. A caller with ownership of the frozen chain and its publication
 view can prove the walk returns that chain's exact order and length.
-The first cohort CAS still needs to perform that ownership transfer.
+The [first cohort CAS](../../src/pool/banked_lifo/tagged.rs) checks that
+walk against the still-owned frozen chain and moves its exact authorities
+to shared cohort custody. An invalid speculative walk confirms the root
+with an AcqRel RMW. The ownership proof rules out a miss while the root
+remains uninitialized. The winning CAS issues a persistent readiness
+receipt. A losing contender or a later reader obtains that receipt from
+its observation of the initialized root.
 
 Verified tagged construction covers full and empty initial chains.
 The physical blind push writes the reserved link to the observed top.
@@ -142,8 +148,8 @@ Its winning CAS publishes that owner. A failed attempt returns the
 write authority for retry, and a transition to cohort passes it to
 the cohort path. Tagged detach transfers the full chain on the winning
 CAS. The link constructor collects one write authority per allocated
-slot and a view covering its initial write. The public constructors,
-drain callbacks and permanent cohort handoff still need to carry
+slot and a view covering its initial write. Public constructors, drain
+callbacks, and mutations of the initialized cohort still need to carry
 these authorities through their interfaces.
 
 Verus checks the admission loops on return. A failed strong admission
