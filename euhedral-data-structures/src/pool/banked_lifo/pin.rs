@@ -42,6 +42,10 @@ impl BankedLifo {
             pinned ==> carries_raw(result@.0.units.unwrap().token.multiset(), Some(actor.key())),
         no_unwind
     )]
+    #[allow(
+        clippy::needless_lifetimes,
+        reason = "the proof receipt borrows the physical record counter"
+    )]
     #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
     pub(super) fn try_pin_record<'a>(&'a self, id: usize) -> bool {
         proof_decl! {
