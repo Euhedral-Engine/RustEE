@@ -1,0 +1,148 @@
+// verus: proven
+//! Generation-indexed custody of initialized detached epoch fields.
+
+use super::super::metadata::MetadataKey;
+use super::super::pending::PendingBinding;
+use super::{EpochReset, EpochSegments};
+use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
+use verus_state_machines_macros::tokenized_state_machine;
+use vstd::cell::CellId;
+use vstd::prelude::*;
+use vstd::resource::Loc;
+use vstd::resource::ghost_var::GhostVarAuth;
+use vstd::tokens::InstanceId;
+
+euhedral_weak_memory::objective_tokens!(epoch_presence {
+    Instance,
+    current,
+    published
+});
+
+verus! {
+pub ghost struct EpochPresence {
+    pub generation: nat,
+    pub present: bool,
+    pub active: Option<EpochSegments>,
+}
+}
+
+tokenized_state_machine! {
+    epoch_presence {
+        fields {
+            #[sharding(variable)]
+            pub current: EpochPresence,
+            #[sharding(storage_map)]
+            pub segments: Map<nat, EpochSegments>,
+            #[sharding(persistent_set)]
+            pub published: Set<nat>,
+        }
+
+        #[invariant]
+        pub fn tracks_generation(&self) -> bool {
+            let at = self.current.generation;
+            &&& self.published.contains(at) == self.current.present
+            &&& self.current.active.is_some() ==> self.current.present
+            &&& self.segments.get(at) == self.current.active
+            &&& forall|earlier: nat| #[trigger] self.published.contains(earlier) ==> earlier <= at
+            &&& forall|earlier: nat| #[trigger] self.segments.dom().contains(earlier) ==> earlier <= at
+        }
+
+        init! {
+            initialize(generation: nat) {
+                init current = EpochPresence { generation, present: false, active: None };
+                init segments = Map::empty();
+                init published = Set::empty();
+            }
+        }
+
+        transition! {
+            reset(generation: nat) {
+                require(pre.current.generation < generation);
+                require(!pre.current.present);
+                update current = EpochPresence { generation, present: false, active: None };
+            }
+        }
+
+        transition! {
+            retire_empty(generation: nat, state: EpochSegments) {
+                require(pre.current.generation < generation);
+                require(pre.current.active == Some(state));
+                require(state.empty_for_retirement());
+                withdraw segments -= [pre.current.generation => state];
+                update current = EpochPresence { generation, present: false, active: None };
+            }
+        }
+
+        transition! {
+            publish(state: EpochSegments) {
+                require(!pre.current.present);
+                let at = pre.current.generation;
+                add published (union)= set {at};
+                deposit segments += [at => state];
+                update current = EpochPresence { generation: at, present: true, active: Some(state) };
+            }
+        }
+
+        transition! {
+            take(state: EpochSegments) {
+                require(pre.current.active == Some(state));
+                withdraw segments -= [pre.current.generation => state];
+                update current = EpochPresence { active: None, ..pre.current };
+            }
+        }
+
+        transition! {
+            put(state: EpochSegments) {
+                require(pre.current.present && pre.current.active.is_none());
+                deposit segments += [pre.current.generation => state];
+                update current = EpochPresence { active: Some(state), ..pre.current };
+            }
+        }
+
+        property! {
+            borrow_state(state: EpochSegments) {
+                require(pre.current.active == Some(state));
+                guard segments >= [pre.current.generation => state];
+            }
+        }
+
+        property! {
+            observed(generation: nat) {
+                have published >= set {generation};
+                assert(pre.current.generation == generation ==> pre.current.present);
+            }
+        }
+
+        #[inductive(initialize)]
+        fn initialize_inductive(post: Self, generation: nat) {}
+
+        #[inductive(reset)]
+        fn reset_inductive(pre: Self, post: Self, generation: nat) {}
+
+        #[inductive(retire_empty)]
+        fn retire_empty_inductive(pre: Self, post: Self, generation: nat, state: EpochSegments) {}
+
+        #[inductive(publish)]
+        fn publish_inductive(pre: Self, post: Self, state: EpochSegments) {}
+
+        #[inductive(take)]
+        fn take_inductive(pre: Self, post: Self, state: EpochSegments) {}
+
+        #[inductive(put)]
+        fn put_inductive(pre: Self, post: Self, state: EpochSegments) {}
+    }
+}
+
+verus! {
+
+pub(in crate::pool::banked_lifo) type EpochFieldKey = (CellId, CellId, Loc, MetadataKey, InstanceId, InstanceId, bool);
+type Points = (AtomicPointsTo<u64>, AtomicPointsTo<u32>);
+type Presence = (epoch_presence::Instance, (epoch_presence::current, Option<epoch_presence::published>));
+pub(in crate::pool::banked_lifo) type EpochFields = (Points, (GhostVarAuth<EpochReset>, Presence));
+
+pub tracked struct EpochAdoption {
+    pub tracked present: epoch_presence::published,
+    pub tracked binding: PendingBinding,
+}
+
+} // verus!

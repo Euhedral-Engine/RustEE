@@ -2169,7 +2169,7 @@ impl TaggedHead {
                     &&& update_fail(before, after, old(vs)@, final(vs)@, result.unwrap_err(), Ordering::Acquire, event)
                 }
             },
-        opens_invariants [self.namespace(), epoch.namespace(), epoch.ref_count().namespace()]
+        opens_invariants iset![self.namespace(), epoch.namespace(), epoch.ref_count().namespace()].union(access.namespaces())
         no_unwind
     )]
     pub(super) fn adopt_epoch_cursor(&self, epoch: &Epoch, top_slot: u32) -> Result<u64, u64> {
@@ -2179,11 +2179,13 @@ impl TaggedHead {
         proof_decl! { let tracked receipt; }
         let result = verus_exec_expr! {{
             let result;
+            let tracked backing_credit = create_open_invariant_credit();
+            let tracked record_credit = create_open_invariant_credit();
             let tracked count_invariant = _count.proof_invariant();
             let tracked fields_invariant = epoch.fields_invariant();
             open_atomic_invariant!(count_invariant.inner() => count_state => {
                 let ghost caller = vs@;
-                let tracked writer = epoch.live_writer(&count_state, access, caller);
+                let tracked writer = epoch.live_writer(&count_state, access, caller, backing_credit, record_credit);
                 open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
                     let tracked (tagged, (root, held)) = contents;
                     open_atomic_invariant!(fields_invariant.inner() => fields => {
