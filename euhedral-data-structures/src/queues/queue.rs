@@ -1,8 +1,8 @@
-//! Queue flavours and their producer and consumer handles.
+//! Queue variants and their producer and consumer handles.
 //!
-//! Upstream lets any thread call any method and documents who may call what. Here a queue hands out
-//! role handles instead: a *single* role has at most one live handle and takes `&mut self`; a *multi*
-//! role can be cloned freely. That keeps the whole API safe.
+//! A [`Queue`] enforces single-role exclusion by issuing at most one live handle for that role.
+//! Producing or consuming items through that handle requires `&mut self`. Multi-role handles can be
+//! cloned.
 
 use super::chunk::{PointerSlot, SlotStorage, TaggedSlot};
 use super::core::Core;
@@ -97,7 +97,9 @@ pub type PointerMpmcQueue<T> = Queue<T, Multi, Multi, PointerSlot<T>>;
 /// Multi-producer reservation and resize proofs require less than one full counter cycle between each
 /// tail or epoch write actually observed and a dependent compare-and-exchange. A full cycle spans
 /// `2^63` item positions. The condition applies per observation regardless of elapsed time, throughput,
-/// or total queue lifetime. Safe-API behavior across a full cycle in this interval remains unresolved.
+/// or total queue lifetime. The queue-level proof still needs to establish coherence across the tail,
+/// epoch, and head observations, logical ticket progress, and custody of chunks and slots.
+/// Safe-API behavior across a full cycle in this interval remains unresolved.
 ///
 /// The queue's tail, head, epoch, configuration and consumer lock each live alone in a 128-byte block,
 /// in the order and with the isolation upstream gets from its `TailPad`/`MidPad` chain; see

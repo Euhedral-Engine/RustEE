@@ -20,18 +20,23 @@ The checked [ticket receipt](../../src/queues/sp_access/verus/mod.rs)
 identifies the physical atomic word and the exact write stamp. The
 [arithmetic lemma](../../src/queues/verus/ticket_period.rs) proves that equal
 ticket bits denote the same even logical position when the positions
-differ by less than a full cycle. A caller can use that result to prove
-`same_ticket` once it has tied the observed and candidate write stamps to
-the logical history and established that every later eligible matching
-write advances the logical position. The contracts for epoch renewal,
-tail reservation, and tail freeze require `same_ticket` for the word
-they update. The caller still supplies the logical relationship between
-the tail, epoch, and head receipts.
+differ by less than a full cycle. The contracts for epoch renewal, tail
+reservation, and tail freeze require `same_ticket` for the word they update.
+
+The queue-level proof still needs to establish three properties.
+
+- **Coherence across words.** Relate the actual tail, epoch, and head
+  receipts so the observed epoch and head justify credit at the sampled tail.
+- **Logical ticket progress.** Tie the observed and candidate write stamps
+  to logical positions and establish that every later eligible matching write
+  advances the logical position. With those facts, the arithmetic result
+  gives `same_ticket`.
+- **Chunk and slot custody.** Tie the sampled generation and reserved
+  positions to the live chunk and its slots.
 
 The condition has no runtime enforcement. A stale expected value can
 match a different write after the bits recur, and safe-API behavior in
-that case remains unresolved. The arithmetic also leaves chunk identity
-and slot custody as separate proof obligations.
+that case remains unresolved.
 
 ## Ordinary reservation
 

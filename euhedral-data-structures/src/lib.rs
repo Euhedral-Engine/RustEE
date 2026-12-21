@@ -5,9 +5,8 @@
 //! job, applied to the same groups of fields in the same order. Java's `getPlain`/`setPlain` have no
 //! atomic-free counterpart on a shared `&self`, so they map to relaxed operations.
 //!
-//! The queues replace "any thread may call any method, by convention" with role handles: a queue hands
-//! out producer and consumer handles, a *single* role has at most one live handle and takes `&mut self`,
-//! and a *multi* role is `Clone`. The public API is entirely safe.
+//! A [`queues::Queue`] issues at most one live handle for a single role. Producing or consuming items
+//! through that handle requires `&mut self`. Multi-role handles can be cloned.
 
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 #![cfg_attr(
