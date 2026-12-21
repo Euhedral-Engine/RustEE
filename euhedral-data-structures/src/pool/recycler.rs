@@ -301,7 +301,7 @@ impl<T> ReturnOwner<T> {
             final(self).gate_id() == old(self).gate_id(), final(self).is_closed(),
             closed@.is_some() == !old(self).is_closed(),
             closed@ matches Some(witness) ==> witness.id() == old(self).gate_id() && witness@,
-        opens_invariants [old(self).namespace()]
+        opens_invariants any
     )]
     #[allow(
         clippy::mem_replace_option_with_none,
