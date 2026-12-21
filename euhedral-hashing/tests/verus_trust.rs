@@ -36,7 +36,7 @@ use rules::{
 };
 use sha256::sha256;
 use tokens::{Token, tokens};
-use workspace::{Source, members, sources, workspace};
+use workspace::{Source, members, read_source, sources, workspace};
 
 /// The folder whose proven files may name any `vstd` path: the layer that wraps vstd's invariants and atomics for the
 /// rest of the workspace.
@@ -489,8 +489,8 @@ fn only_approved_pool_retry_loops_may_omit_their_decreases_clauses() {
 #[test]
 fn size_class_array_requires_the_recorded_callback_and_contract() {
     let root = workspace();
-    let step = fs::read_to_string(root.join(SIZE_CLASS_CONSTRUCTION)).unwrap();
-    let adapter = fs::read_to_string(root.join(SIZE_CLASS_ARRAY_ADAPTER)).unwrap();
+    let step = read_source(&root.join(SIZE_CLASS_CONSTRUCTION));
+    let adapter = read_source(&root.join(SIZE_CLASS_ARRAY_ADAPTER));
     let problems = |step: &str, adapter: &str| {
         let member = "euhedral-data-structures";
         let sources = [

@@ -15,6 +15,11 @@ pub(super) fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
 }
 
+/// Read source with the committed line endings so CRLF checkouts hash the same bytes.
+pub(super) fn read_source(path: &Path) -> String {
+    fs::read_to_string(path).unwrap().replace("\r\n", "\n")
+}
+
 /// The member names listed in the workspace manifest's `members = [...]`.
 pub(super) fn members(root_manifest: &str) -> Vec<String> {
     toml_tables(root_manifest)
@@ -75,10 +80,7 @@ pub(super) fn sources(members: &[String]) -> Vec<Source> {
         let probes = format!("{member}/{PROBES}");
         collect(&root.join(&member), &member, &probes, &mut files).unwrap();
         for path in files {
-            // Line endings as committed, so a checkout that writes CRLF hashes the same bytes.
-            let text = fs::read_to_string(root.join(&path))
-                .unwrap()
-                .replace("\r\n", "\n");
+            let text = read_source(&root.join(&path));
             out.push(Source {
                 path,
                 member: member.clone(),
