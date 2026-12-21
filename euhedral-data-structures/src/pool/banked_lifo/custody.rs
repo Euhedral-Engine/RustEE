@@ -140,6 +140,17 @@ impl LifoHead {
         }
     }
 
+    pub(super) proof fn project_link(&self, lifo: &BankedLifo, slot: u32, link_ns: int)
+        requires self.uses(lifo, link_ns), slot < lifo.capacity(),
+        ensures
+            slot < lifo.links@.len(), lifo.links@[slot as int].wf(),
+            lifo.links@[slot as int].capacity() == lifo.capacity(),
+            lifo.link_directory().dom().contains(slot as nat),
+            lifo.link_directory()[slot as nat] == (lifo.links@[slot as int].loc(), lifo.links@[slot as int].history_id()),
+    {
+        assert(self.fast.uses_links(lifo.links@, link_ns));
+    }
+
     pub(super) proof fn project_inline_backing(&self, lifo: &BankedLifo, link_ns: int)
         requires self.uses(lifo, link_ns),
         ensures
