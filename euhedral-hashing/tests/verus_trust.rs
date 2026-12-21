@@ -844,6 +844,145 @@ fn automatic_cleanup_audit_requires_the_original_payload_and_one_secondary_dispo
 }
 
 #[test]
+fn chunk_reuse_audit_checks_each_native_dispatch_path() {
+    let (_, _, sources) = read_workspace();
+    let source = |path: &str| {
+        sources
+            .iter()
+            .find(|source| source.path == format!("euhedral-data-structures/src/queues/{path}"))
+            .unwrap()
+    };
+    for (file, original, replacement, diagnostic) in [
+        (
+            "chunk.rs",
+            "mod access;",
+            "#[cfg(any())] mod access;",
+            "checked native access and Loom instrumentation",
+        ),
+        (
+            "chunk/ring.rs",
+            "cell.stage(raw)",
+            "cell.stage(std::ptr::null_mut())",
+            "chunk reuse ring: push",
+        ),
+        (
+            "chunk/ring.rs",
+            "let chunk = unsafe {",
+            "let chunk = unsafe { let raw = std::ptr::null_mut();",
+            "chunk reuse ring: pop",
+        ),
+        (
+            "chunk.rs",
+            "self.ring.destroy(self.ring_mask);",
+            "",
+            "Drop for ChunkPool",
+        ),
+        (
+            "chunk/ring.rs",
+            "let index = cell_index(at, mask);",
+            "let index = cell_index(tail, mask);",
+            "chunk reuse ring: destroy must execute",
+        ),
+        (
+            "chunk/ring.rs",
+            "self.destroy_entry(index);",
+            "",
+            "chunk reuse ring: destroy must execute",
+        ),
+        (
+            "chunk/ring.rs",
+            "self.destroy_entry(index);",
+            "#[cfg(verus_keep_ghost)] self.destroy_entry(index);",
+            "chunk reuse ring: destroy must execute",
+        ),
+        (
+            "chunk/ring.rs",
+            "at = at.wrapping_add(1);",
+            "at = at.wrapping_sub(1);",
+            "chunk reuse ring: destroy must execute",
+        ),
+        (
+            "chunk/ring.rs",
+            "drop_value(unsafe {",
+            "std::mem::forget(unsafe {",
+            "chunk reuse ring: destroy_entry",
+        ),
+        (
+            "chunk/loom_access.rs",
+            "self.0.store(next, Ordering::Release)",
+            "self.0.store(next, Ordering::Relaxed)",
+            "publish must execute",
+        ),
+        (
+            "chunk/access.rs",
+            "box_lease::into_box(raw,",
+            "box_lease::into_box(raw.wrapping_add(1),",
+            "recover must execute",
+        ),
+        (
+            "chunk/loom_access.rs",
+            "self.0.store(raw, Ordering::Relaxed)",
+            "self.0.store(raw, Ordering::Release)",
+            "stage must execute",
+        ),
+        (
+            "chunk/loom_access.rs",
+            "self.0.store(raw, Ordering::Relaxed)",
+            "self.0.store(raw.wrapping_add(1), Ordering::Relaxed)",
+            "stage must execute",
+        ),
+        (
+            "chunk/loom_access.rs",
+            "self.0.load(Ordering::Relaxed)",
+            "self.0.load(Ordering::Acquire)",
+            "read must execute",
+        ),
+        (
+            "chunk/loom_access.rs",
+            "Box::from_raw(raw)",
+            "Box::from_raw(raw.wrapping_add(1))",
+            "recover must execute",
+        ),
+    ] {
+        let actual = source(file);
+        assert!(cleanup_effect_problems(&actual.path, &tokens(&actual.text)).is_empty());
+        assert_eq!(
+            actual.text.matches(original).count(),
+            1,
+            "{file}: {original}"
+        );
+        let mutant = actual.text.replacen(original, replacement, 1);
+        let problems = cleanup_effect_problems(&actual.path, &tokens(&mutant));
+        assert_eq!(problems.len(), 1, "{file}: {problems:?}");
+        assert!(problems[0].1.contains(diagnostic), "{file}: {problems:?}");
+    }
+}
+
+#[test]
+fn teardown_only_gates_the_decreasing_loop_specification() {
+    let path = "euhedral-data-structures/src/queues/chunk/ring.rs";
+    let ring = "impl<T> Ring<T> { fn destroy() {
+        #[cfg_attr(verus_keep_ghost, verus_spec(invariant at <= tail, decreases snapshot.end() - ticket))]
+        while at != tail {}
+    } }";
+    let check = |source: &str| proven_problems(path, &tokens(source), false, true, None);
+    assert!(check(ring).is_empty());
+    for changed in [
+        ring.replace("fn destroy", "fn push"),
+        ring.replace("while at != tail", "if at != tail"),
+        ring.replace("cfg_attr(verus_keep_ghost,", "cfg_attr(any(),"),
+        ring.replace("ticket))]", "ticket), inline)]"),
+        ring.replace("snapshot.end() - ticket", "ticket"),
+    ] {
+        assert!(
+            check(&changed)
+                .iter()
+                .any(|(_, problem)| problem.contains("build switch"))
+        );
+    }
+}
+
+#[test]
 fn the_tls_effect_audit_requires_one_advance_and_its_receipt() {
     let next = "fn next_u64() -> u64 {
         let (state, _receipt) = advance();

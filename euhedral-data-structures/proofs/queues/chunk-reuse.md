@@ -1,0 +1,86 @@
+# Chunk reuse
+
+The queue keeps a bounded number of retired chunks for later allocation.
+The queue consumer returns chunks and the producer that grows the queue takes
+them. The configured limit caps occupancy. A power-of-two allocation lets
+the ring address its cells with a mask. A limit of zero allocates no cells
+and retains no chunks.
+
+## Verified arithmetic
+
+The [production helpers](../../src/queues/chunk/reuse.rs) round a positive
+limit to the smallest representable power of two that can hold it. An
+unrepresentable limit is rejected before allocating cells. A logical
+position maps to its cell by masking the unsigned counter, including across
+wraparound. The logical cap controls admission even when the rounding adds physical cells.
+
+The [window proof](../../src/queues/verus/chunk_reuse.rs) shows that under a
+coherent head sample and the returning side's previous capacity bound, an
+accepted push leaves enough room for the new entry. Its cell differs from
+each occupied cell's index. With a coherent tail sample, the allocating
+side advances only when the sample covers the current head. Exclusive
+teardown can walk the remaining positions with the same wrapping increment.
+
+A head and tail sampled from one idle state give the exact count. While
+reuse is in progress, each count candidate is accepted only if it is
+within the configured limit. A first sample outside that range triggers
+one further tail read. If that sample is also outside the range, the
+observer returns zero. The arithmetic proof covers the individual count
+candidates. The native `len` dispatch still supplies those observations
+outside the ring proof. The position counters here are unsigned and
+independent of the queue's signed item tickets.
+
+## Concurrent reuse
+
+The [native ring operations](../../src/queues/chunk/ring.rs) use one
+[shared interval](../../src/queues/verus/chunk_window.rs). The head and tail
+histories relate each release's exact atomic timestamp to its logical position.
+Each side holds a linear right and remembers its latest peer sample. The
+thread's view covers that sample, so a later read cannot use an older position.
+
+An admitted return stages its Box lease at the cell selected by the tail.
+It has a distinct physical index from every live entry. A tail release then
+extends the published interval. An allocator that acquires a tail covering
+the current head can read the exact cell, take the original Box lease, and
+release the head. The head release comes after the pointer read and before
+Box recovery. Between those atomic steps, the staged tail and the
+read-but-unreleased head have distinct states. A full or disabled return
+drops its input box before any raw conversion. Checked push and pop
+callers receive proof receipts for the logical ticket and exact cell lease.
+The receipts tie the input and recovered Box values to that lease. The
+invariant's fixed payload predicate holds for every staged or published box.
+Callers establish it on return and receive it with a recovered box.
+
+Verus checks these operations on the native atomic path. The native path
+uses the same relaxed cell accesses and release/acquire cursor accesses as
+the Loom path. The shared Rust ring body uses instrumented atomics under
+Loom. Both native wrapper sizes and alignments match the original atomics.
+
+## Construction, handoff, and teardown
+
+The interval requires a binding to the ring's actual head, tail, and
+cell locations. Its ghost initialization consumes the exact atomic
+authorities and returns both side rights. The native boxed-slice collection
+in [ChunkPool's constructor](../../src/queues/chunk.rs) remains a native
+construction obligation.
+The pinned verifier lacks a specification for the Vec-to-boxed-slice
+conversion needed by a reserve-and-fill constructor.
+
+The [queue callers](../../src/queues/core.rs) supply exclusive operation
+rights, preserve each side's view across a handoff, and supply a uniquely
+owned retired chunk with empty slots and a null successor. The consumer
+role or multi-consumer claim supplies the return right. The producer role
+or resize claim supplies the allocation right. Native Core dispatch into
+the ring has yet to supply those tracked rights and views.
+
+Exclusive teardown consumes both idle rights and takes the exact head and
+tail snapshot while preserving the physical ring. Its wrapping distance is
+the exact number of live entries. Each disposal step consumes the matching
+active cell's lease and recovers the original pointer. These steps require
+a view covering the last operations of both sides. The checked native
+traversal walks the interval in wrapping order and exhausts the detached
+lease map. The source-audited destructor dispatches to that traversal.
+Its caller must supply both idle rights and their covering view. Existing
+native tests exercise the zero limit, rounded capacity, FIFO order, and
+cleanup. The Loom model exercises concurrent custody transfer and
+publication visibility.

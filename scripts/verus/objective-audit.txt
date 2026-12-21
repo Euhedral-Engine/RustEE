@@ -49,6 +49,13 @@ euhedral-data-structures/src/queues/sp_access/verus/mod.rs EntryRight objective
 euhedral-data-structures/src/queues/sp_access/verus/mod.rs EntryWrite objective
 euhedral-data-structures/src/queues/sp_access/verus/mod.rs HeadFloor objective
 euhedral-data-structures/src/queues/sp_access/verus/mod.rs HeadRight objective
+euhedral-data-structures/src/queues/verus/chunk_access.rs CellLease objective
+euhedral-data-structures/src/queues/verus/chunk_history.rs CursorHistory objective
+euhedral-data-structures/src/queues/verus/chunk_window.rs PhysicalCell objective
+euhedral-data-structures/src/queues/verus/chunk_window.rs RingKey objective
+euhedral-data-structures/src/queues/verus/chunk_window.rs SampleFrom objective
+euhedral-data-structures/src/queues/verus/chunk_window.rs Side objective
+euhedral-data-structures/src/queues/verus/chunk_window.rs Window objective
 euhedral-data-structures/src/queues/verus/ownership.rs LedgerEvent objective
 euhedral-data-structures/src/queues/verus/ownership.rs Occurrence objective
 euhedral-data-structures/src/queues/verus/ownership.rs OwnsOccurrence objective

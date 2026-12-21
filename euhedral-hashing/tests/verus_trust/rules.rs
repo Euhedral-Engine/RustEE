@@ -40,8 +40,10 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::arithmetic::div_mod::lemma_add_mod_noop_right",
     "vstd::arithmetic::div_mod::lemma_fundamental_div_mod",
     "vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse_mod",
+    "vstd::arithmetic::div_mod::lemma_mod_multiples_vanish",
     "vstd::arithmetic::div_mod::lemma_small_div_converse",
     "vstd::arithmetic::div_mod::lemma_small_mod",
+    "vstd::arithmetic::div_mod::lemma_sub_mod_noop",
     "vstd::arithmetic::div_mod::rust_rem",
     "vstd::arithmetic::power2::lemma_pow2_adds",
     "vstd::arithmetic::power2::lemma_pow2_pos",
@@ -54,6 +56,11 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::bits::lemma_u64_pow2_no_overflow",
     "vstd::bits::lemma_u64_shl_is_mul",
     "vstd::bits::lemma_u64_shr_is_div",
+    "vstd::bits::lemma_unsigned_int_max_is_pow2_minus_1",
+    "vstd::bits::lemma_usize_low_bits_mask_is_mod",
+    "vstd::bits::lemma_usize_pow2_no_overflow",
+    "vstd::bits::lemma_usize_shl_is_mul",
+    "vstd::bits::lemma_usize_shr_is_div",
     "vstd::bits::low_bits_mask",
     "vstd::cell::CellId",
     "vstd::float::FloatBitsProperties",
@@ -80,7 +87,9 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::set_lib::range_set_properties",
     "vstd::shared::Shared",
     "vstd::std_specs::bits::axiom_u64_leading_zeros",
+    "vstd::std_specs::bits::axiom_usize_leading_zeros",
     "vstd::std_specs::bits::u64_leading_zeros",
+    "vstd::std_specs::bits::usize_leading_zeros",
     "vstd::std_specs::cmp::PartialEqSpecImpl",
     "vstd::std_specs::iter::DoubleEndedIteratorSpecImpl",
     "vstd::std_specs::iter::ExactSizeIteratorSpecImpl",
@@ -226,9 +235,10 @@ pub(super) fn proven_problems(
                 .enumerate()
                 .all(|(k, want)| text(at + 1 + k) == *want);
             if !lint_only
-                && !at
-                    .checked_sub(2)
-                    .is_some_and(|start| allows_waiter_loop(path, tokens, start))
+                && !at.checked_sub(2).is_some_and(|start| {
+                    allows_waiter_loop(path, tokens, start)
+                        || chunk_teardown_loop_start(path, tokens, start).is_some()
+                })
             {
                 add(
                     at,
@@ -241,9 +251,10 @@ pub(super) fn proven_problems(
         } else if name == "verus_keep_ghost" {
             let keep_ghost = before(at, 1) == "(" && before(at, 2) == "cfg";
             if !keep_ghost
-                && !at
-                    .checked_sub(4)
-                    .is_some_and(|start| allows_waiter_loop(path, tokens, start))
+                && !at.checked_sub(4).is_some_and(|start| {
+                    allows_waiter_loop(path, tokens, start)
+                        || chunk_teardown_loop_start(path, tokens, start).is_some()
+                })
             {
                 add(
                     at,
@@ -753,34 +764,38 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
     };
     let implementations: &[(&str, &str)] = match file {
         "queues/chunk.rs" => &[
-            ("impl<T, S: SlotStorage<T>> Drop for Chunk<T, S> {",
+            (
+                "impl<T, S: SlotStorage<T>> Drop for Chunk<T, S> {",
                 "fn drop(&mut self) { for slot in self.slots.iter_mut() {
                     unsafe { slot.drop_if_full() };
-                } } }"),
-            ("impl<T, S: SlotStorage<T>> Drop for ChunkPool<T, S> {",
+                } } }",
+            ),
+            (
+                "impl<T, S: SlotStorage<T>> Drop for ChunkPool<T, S> {",
                 "fn drop(&mut self) {
-                    let ring = &mut *self.ring;
-                    let (head, tail) = (ring.head.load(Ordering::Relaxed), ring.tail.load(Ordering::Relaxed),);
-                    let mut at = head;
-                    while at != tail {
-                        let chunk = ring.cells[at & self.ring_mask].load(Ordering::Relaxed);
-                        drop(unsafe { Box::from_raw(chunk) });
-                        at = at.wrapping_add(1);
-                    }
-                } }"),
+                    self.ring.destroy(self.ring_mask);
+                } }",
+            ),
         ],
-        "queues/core.rs" => &[("impl<T, S: SlotStorage<T>> Drop for Core<T, S> {",
+        "queues/core.rs" => &[(
+            "impl<T, S: SlotStorage<T>> Drop for Core<T, S> {",
             "fn drop(&mut self) {
                 let mut chunk = *self.consumer.head_chunk.get_mut();
                 while !chunk.is_null() {
                     let boxed = unsafe { Box::from_raw(chunk) };
                     chunk = boxed.next.load(Ordering::Relaxed);
                 }
-            } }")],
+            } }",
+        )],
         "queues/plain_queue/std_glue.rs" => &[
-            ("impl<T> Drop for PlainQueue<T> {", "fn drop(&mut self) { self.clear_items(true); } }"),
-            ("impl<T> Drop for ClearGuard<'_, T> {",
-                "fn drop(&mut self) { if let Some(queue) = &mut self.queue { queue.clear_items(true); } } }"),
+            (
+                "impl<T> Drop for PlainQueue<T> {",
+                "fn drop(&mut self) { self.clear_items(true); } }",
+            ),
+            (
+                "impl<T> Drop for ClearGuard<'_, T> {",
+                "fn drop(&mut self) { if let Some(queue) = &mut self.queue { queue.clear_items(true); } } }",
+            ),
         ],
         _ => &[],
     };
@@ -795,6 +810,41 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         })
         .collect();
     if file == "queues/chunk.rs" {
+        let dispatch = super::tokens::tokens(
+            "#[cfg(not(loom))]
+             mod access;
+             #[cfg(loom)]
+             mod loom_access;
+             #[cfg(not(loom))]
+             use access::{Cell, Cursor};
+             #[cfg(loom)]
+             use loom_access::{Cell, Cursor};
+             mod reuse;
+             mod ring;",
+        );
+        if !tokens.get(..dispatch.len()).is_some_and(|prefix| {
+            prefix
+                .iter()
+                .map(|token| &token.text)
+                .eq(dispatch.iter().map(|token| &token.text))
+        }) {
+            problems.push((
+                1,
+                "chunk reuse must use checked native access and Loom instrumentation".to_owned(),
+            ));
+        }
+
+        let pool =
+            unique_item_body(tokens, "impl<T, S: SlotStorage<T>> ChunkPool<T, S> {").unwrap_or(&[]);
+        problems.extend(required_effects(
+            pool,
+            &[
+                ("push", "self.ring.push(self.max, self.ring_mask, chunk);"),
+                ("pop", "self.ring.pop(self.max, self.ring_mask)"),
+            ],
+            "chunk reuse dispatch",
+        ));
+
         for (head, expected) in [
             (
                 "impl<T> SlotStorage<T> for TaggedSlot<T> {",
@@ -820,7 +870,102 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             ));
         }
     }
+    if file == "queues/chunk/ring.rs" {
+        let mut native = Vec::new();
+        let mut at = 0;
+        while at < tokens.len() {
+            let proof_block = tokens.get(at..at + 5).is_some_and(|prefix| {
+                prefix.iter().map(|token| token.text.as_str()).eq([
+                    "verus_exec_expr",
+                    "!",
+                    "{",
+                    "proof",
+                    "{",
+                ])
+            });
+            if proof_block {
+                let proof_end = close_of(tokens, at + 4);
+                let macro_end = close_of(tokens, at + 2);
+                if proof_end + 1 == macro_end {
+                    at = macro_end + 1;
+                    continue;
+                }
+            }
+            if let Some(loop_start) = chunk_teardown_loop_start(path, tokens, at) {
+                at = loop_start;
+                continue;
+            }
+            native.push(tokens[at].clone());
+            at += 1;
+        }
+        problems.extend(required_effects(
+            &native,
+            &[
+                (
+                    "push",
+                    "if max == 0 { return { () }; }
+                     let tail_cursor = padded_get(&self.tail);
+                     let tail = { tail_cursor.sample::<T>(Ordering::Relaxed) };
+                     let head = { padded_get(&self.head).sample::<T>(Ordering::Acquire) };
+                     if !has_room(max, tail, head) { return { () }; }
+                     let index = cell_index(tail, mask);
+                     let cell = &self.cells[index];
+                     let (raw, _lease, _ready) = box_lease::into_raw(chunk);
+                     { cell.stage(raw); }
+                     { tail_cursor.publish::<T>(tail.wrapping_add(1)); } ()",
+                ),
+                (
+                    "pop",
+                    "if max == 0 { return { None }; }
+                     let head_cursor = padded_get(&self.head);
+                     let head = { head_cursor.sample::<T>(Ordering::Relaxed) };
+                     let tail = { padded_get(&self.tail).sample::<T>(Ordering::Acquire) };
+                     if head == tail { return { None }; }
+                     let index = cell_index(head, mask);
+                     let raw = { self.cells[index].read() };
+                     { head_cursor.publish::<T>(head.wrapping_add(1)); }
+                     let chunk = unsafe { Cell::recover(raw) }; Some(chunk)",
+                ),
+                (
+                    "prepare_teardown",
+                    "let head = { padded_get(&self.head).load(Ordering::Relaxed) };
+                     let tail = { padded_get(&self.tail).load(Ordering::Relaxed) };
+                     (head, tail)",
+                ),
+                (
+                    "destroy",
+                    "let (head, tail) = { self.prepare_teardown(mask) };
+                     let mut at = head;
+                     while at != tail {
+                         let index = cell_index(at, mask);
+                         { self.destroy_entry(index); }
+                         at = at.wrapping_add(1);
+                     } ()",
+                ),
+                (
+                    "destroy_entry",
+                    "let raw = { self.cells[index].read_detached() };
+                     drop_value(unsafe { Cell::recover(raw) }); ()",
+                ),
+            ],
+            "chunk reuse ring",
+        ));
+    }
     let methods: &[(&str, &str)] = match file {
+        "queues/chunk/access.rs" => &[
+            (
+                "recover",
+                "verus_exec_expr! { unsafe { box_lease::into_box(raw, Tracked(lease), Tracked(view)) } }",
+            ),
+        ],
+        "queues/chunk/loom_access.rs" => &[
+            ("sample", "self.0.load(order)"),
+            ("publish", "self.0.store(next, Ordering::Release);"),
+            ("stage", "self.0.store(raw, Ordering::Relaxed);"),
+            ("read_detached", "self.read()"),
+            ("read", "self.0.load(Ordering::Relaxed)"),
+            ("recover", "unsafe { Box::from_raw(raw) }"),
+        ],
         "cleanup.rs" => &[
             (
                 "drop_and_record",
@@ -1109,6 +1254,45 @@ fn allows_waiter_loop(path: &str, tokens: &[Token], start: usize) -> bool {
         return false;
     }
     implementation_item(tokens, start, &["impl", "Waiters", "{"])
+}
+
+/// The invariant attribute leaves the Rust teardown loop active in every build.
+fn chunk_teardown_loop_start(path: &str, tokens: &[Token], start: usize) -> Option<usize> {
+    const PREFIX: &[&str] = &[
+        "#",
+        "[",
+        "cfg_attr",
+        "(",
+        "verus_keep_ghost",
+        ",",
+        "verus_spec",
+        "(",
+        "invariant",
+    ];
+    const MEASURE: &[&str] = &["decreases", "snapshot", ".", "end", "(", ")", "-", "ticket"];
+    const LOOP: &[&str] = &[")", ")", "]", "while", "at", "!", "=", "tail", "{"];
+    let matches = |at, expected: &[&str]| {
+        tokens.get(at..at + expected.len()).is_some_and(|part| {
+            part.iter()
+                .map(|token| token.text.as_str())
+                .eq(expected.iter().copied())
+        })
+    };
+    if path != "euhedral-data-structures/src/queues/chunk/ring.rs" || !matches(start, PREFIX) {
+        return None;
+    }
+    let spec_end = close_of(tokens, start + PREFIX.len() - 2);
+    let measure_start = spec_end.checked_sub(MEASURE.len())?;
+    if measure_start < start + PREFIX.len()
+        || !matches(measure_start, MEASURE)
+        || !matches(spec_end, LOOP)
+    {
+        return None;
+    }
+    method_body(tokens, "destroy")?
+        .iter()
+        .any(|token| std::ptr::eq(token, &tokens[start]))
+        .then_some(spec_end + 3)
 }
 
 /// The callback contract names the final state of its mutable argument.
