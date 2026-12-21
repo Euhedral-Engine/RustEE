@@ -152,11 +152,12 @@ impl BankedLifo {
         ensures
             result.0 == initial.owners(), self.head_input(result.0, view, link_ns, full),
             !full ==> self.initial_loose_links(result.0, view, false),
-            self.storage_ready(result.1), self.epoch_storage_started(result.1),
+            self.storage_ready(result.1), self.epoch_storage_started(result.1), self.quota_layout(capacity),
             result.1.available_epoch_charges() == Set::<int>::range(2 * capacity as int, 3 * capacity as int),
             self.backing_namespace() == backing_namespace(record_ns, epoch_ns),
     {
         self.confirm_head_input(initial.owners(), view, link_ns, full);
+        self.project_quota_layout(capacity);
         let tracked records = self.free_records.start(initial.record_start);
         let tracked epochs = self.free_epochs.start(initial.epoch_start);
         (initial.owners, BankedReady { records, epochs, charges: initial.charges, epoch_ns: (epoch_ns.0, epoch_ns.1),

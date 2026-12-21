@@ -150,8 +150,8 @@ incarnation's publication. Publication consumes that receipt and
 starts a new incarnation. The backing registry binds each counted
 charge to its record generation or direct epoch membership. The last
 count release proves that the retired generation has no live
-membership. The bitmap quota proof still needs to account for each
-record and direct charge against an outstanding physical slot.
+membership. The actor ledger must still account for the bitmap's occupied
+records and epochs at the sampled revision.
 
 The [epoch cursor and suffix](../../src/pool/banked_lifo/epoch.rs) keep
 separate atomic histories with dense timestamps after each reset.
@@ -256,8 +256,19 @@ prefix was occupied at that revision. A sweep that spans revisions
 identifies the earlier and later observations and the physical bit
 transition recorded at the later revision. The transition identifies its
 physical word in the allocator directory and can fall anywhere within
-the allocator's capacity. A zero-length prefix uses the initial inventory. The stack still needs to compose those receipts with
-its record and epoch charges to establish progress across prefix misses.
+the allocator's capacity. A zero-length prefix uses the initial inventory.
+
+The [quota proof](../../src/pool/banked_lifo/verus/quota.rs) counts one
+authenticated bitmap revision. With capacity N and A excluded slot
+actors, each of the other N-A actors can account for two records. One
+additional record can belong to the structural root. For A greater than
+zero, this leaves room in the actual record search below 2*(N-A+1).
+The zero-availability row searches below 2*N. Its requester needs an
+unused position, or both positions unused when the structural record is
+present. Epoch charges occupy 2*N record positions and N direct
+positions. A requester holding its unused direct charge leaves room
+below 3*N. The caller supplies the injective accounting for the same
+revision. A sweep that observes a revision change can still miss.
 
 Verus checks the [live bank counter](../../src/pool/banked_lifo/gate.rs)
 on its actual acquire-release atomics. Entering issues one reader lease

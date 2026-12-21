@@ -308,3 +308,7 @@ pub(super) use inventory::{Inventory, bitmap_inventory::words as InventoryWord};
 pub(super) type Inventory = ();
 #[cfg(not(verus_keep_ghost))]
 pub(super) type InventoryWord = ();
+
+#[cfg(verus_keep_ghost)]
+#[path = "verus/quota.rs"]
+pub(super) mod quota;
