@@ -1025,13 +1025,13 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
         ),
         (
             "chunk.rs",
-            "self.state.store(LINK, Ordering::Release)",
+            "self.state.publish_link::<Chunk<T, Self>>();",
             "self.state.store(LINK, Ordering::Relaxed)",
             "chunk LINK handoff: link",
         ),
         (
             "chunk.rs",
-            "compact_slot_state(self.ptr.load(Ordering::Acquire).addr())",
+            "compact_slot_state(self.ptr.observe_link::<Chunk<T, Self>>().addr())",
             "compact_slot_state(self.ptr.load(Ordering::Relaxed).addr())",
             "chunk LINK handoff: state",
         ),
@@ -1051,6 +1051,97 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
         assert_eq!(problems.len(), 1, "{file}: {problems:?}");
         assert!(problems[0].1.contains(diagnostic), "{file}: {problems:?}");
     }
+}
+
+#[test]
+fn compact_slots_borrow_only_their_existing_words() {
+    let (_, _, sources) = read_workspace();
+    for (path, original, replacement, diagnostic) in [
+        (
+            "euhedral-weak-memory/src/atomic_weak/pointer/peek.rs",
+            "self.store(value, Ordering::Release, Tracked(view), Tracked(point))",
+            "self.store(value, Ordering::Relaxed, Tracked(view), Tracked(point))",
+            "compact peek publication must store once with Release",
+        ),
+        (
+            "euhedral-weak-memory/src/atomic_weak.rs",
+            "self.ato.get_mut()",
+            "panic!()",
+            "slot word access: word_for_drop",
+        ),
+        (
+            "euhedral-weak-memory/src/atomic_weak/pointer.rs",
+            "unsafe { &*self.atomic.as_ptr() }",
+            "panic!()",
+            "slot word access: borrow_word_for_peek",
+        ),
+        (
+            "euhedral-data-structures/src/queues/chunk/slot_link.rs",
+            "native::publish_pointer_link::<T>(&self.atomic, marker);",
+            "native::publish_pointer_link::<T>(&self.atomic, core::ptr::null_mut());",
+            "checked slot tag dispatch: publish_link",
+        ),
+        (
+            "euhedral-data-structures/src/queues/chunk.rs",
+            "ptr::from_ref(word).cast::<T>()",
+            "ptr::null::<T>()",
+            "compact pointer storage: peek",
+        ),
+        (
+            "euhedral-core/src/frames/mod.rs",
+            "this.ptr.as_ptr().cast::<u8>()",
+            "panic!()",
+            "compact pointer conversions: into_raw",
+        ),
+        (
+            "euhedral-core/src/frames/mod.rs",
+            "raw: unsafe { FrameBox::from_raw(ptr) },",
+            "raw: panic!(),",
+            "compact pointer conversions: from_raw",
+        ),
+        (
+            "euhedral-core/src/frames/mod.rs",
+            "pub struct FrameBox {\n    ptr: NonNull<FrameHead>,",
+            "pub struct FrameBox {\n    ptr: Cell<NonNull<FrameHead>>,",
+            "compact pointer representation",
+        ),
+        (
+            "euhedral-core/src/frames/mod.rs",
+            "pub struct TypedFrame<F> {\n    raw: FrameBox,",
+            "pub struct TypedFrame<F> {\n    raw: Cell<FrameBox>,",
+            "compact pointer representation",
+        ),
+        (
+            "euhedral-data-structures/tests/unit/queues/chunk.rs",
+            "struct AlignedItem {\n    ptr: ptr::NonNull<AlignedInner>,",
+            "struct AlignedItem {\n    ptr: Cell<ptr::NonNull<AlignedInner>>,",
+            "compact pointer representation",
+        ),
+    ] {
+        let source = sources.iter().find(|source| source.path == path).unwrap();
+        assert!(cleanup_effect_problems(path, &tokens(&source.text)).is_empty());
+        assert_eq!(source.text.matches(original).count(), 1);
+        let mutant = source.text.replacen(original, replacement, 1);
+        let problems = cleanup_effect_problems(path, &tokens(&mutant));
+        assert_eq!(problems.len(), 1, "{path}: {problems:?}");
+        assert!(problems[0].1.contains(diagnostic), "{path}: {problems:?}");
+    }
+    let violations = cleanup_effect_problems(
+        "euhedral-data-structures/src/queues/foreign.rs",
+        &tokens("fn misuse(tag: &mut Tag) { tag.word_for_drop(); }"),
+    );
+    assert_eq!(violations.len(), 1);
+    assert!(violations[0].1.contains("unexpected use of word_for_drop"));
+    let violations = cleanup_effect_problems(
+        "euhedral-data-structures/src/queues/foreign.rs",
+        &tokens("unsafe impl CompactPointer for SharedCell {}"),
+    );
+    assert_eq!(violations.len(), 1);
+    assert!(
+        violations[0]
+            .1
+            .contains("compact pointer implementations must be audited")
+    );
 }
 
 #[test]

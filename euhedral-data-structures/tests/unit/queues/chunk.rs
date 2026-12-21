@@ -1,4 +1,5 @@
 use super::*;
+use std::cell::Cell;
 use std::sync::Arc;
 use std::thread;
 
@@ -97,10 +98,12 @@ fn one_thread_frees_while_another_allocates_and_every_chunk_is_used_once() {
 }
 
 #[repr(transparent)]
-struct AlignedItem(ptr::NonNull<AlignedInner>);
+struct AlignedItem {
+    ptr: ptr::NonNull<AlignedInner>,
+}
 
 struct AlignedInner {
-    id: u64,
+    id: Cell<u64>,
     drops: Arc<std::sync::atomic::AtomicUsize>,
     panics: bool,
 }
@@ -111,37 +114,51 @@ impl AlignedItem {
     }
 
     fn with_drop(id: u64, drops: Arc<std::sync::atomic::AtomicUsize>, panics: bool) -> Self {
-        let ptr = Box::into_raw(Box::new(AlignedInner { id, drops, panics }));
+        let ptr = Box::into_raw(Box::new(AlignedInner {
+            id: Cell::new(id),
+            drops,
+            panics,
+        }));
         // SAFETY: `Box::into_raw` is non-null and aligned to `align_of::<AlignedInner>() >= 8`.
-        Self(unsafe { ptr::NonNull::new_unchecked(ptr) })
+        Self {
+            ptr: unsafe { ptr::NonNull::new_unchecked(ptr) },
+        }
     }
 
     fn id(&self) -> u64 {
-        // SAFETY: `self.0` points to a live `AlignedInner` owned by `self`.
-        unsafe { self.0.as_ref().id }
+        // SAFETY: `self.ptr` points to a live `AlignedInner` owned by `self`.
+        unsafe { self.ptr.as_ref().id.get() }
+    }
+
+    fn update_id(&self, id: u64) {
+        // SAFETY: The shared reference reaches the `Cell` inside the live pointee.
+        unsafe { self.ptr.as_ref().id.set(id) }
     }
 }
 
 impl Drop for AlignedItem {
     fn drop(&mut self) {
-        // SAFETY: `self.0` was allocated with `Box::into_raw` and is dropped once.
-        let inner = unsafe { Box::from_raw(self.0.as_ptr()) };
+        // SAFETY: `self.ptr` was allocated with `Box::into_raw` and is dropped once.
+        let inner = unsafe { Box::from_raw(self.ptr.as_ptr()) };
         inner.drops.fetch_add(1, Ordering::AcqRel);
         assert!(!inner.panics, "pointer item destructor panicked");
     }
 }
 
-// SAFETY: `AlignedItem` is `#[repr(transparent)]` over `NonNull<AlignedInner>`, where
-// `align_of::<AlignedInner>() >= 8 >= 2`.
+// SAFETY: `AlignedItem` is transparent over an owned `NonNull<AlignedInner>` with at least
+// two-byte alignment. A shared reference reads the separate allocation and preserves the
+// pointer word and ownership. Both conversions preserve provenance and return normally.
 unsafe impl CompactPointer for AlignedItem {
     fn into_raw(self) -> *mut u8 {
         let this = std::mem::ManuallyDrop::new(self);
-        this.0.as_ptr().cast::<u8>()
+        this.ptr.as_ptr().cast::<u8>()
     }
 
     unsafe fn from_raw(ptr: *mut u8) -> Self {
         // SAFETY: caller guarantees `ptr` came from `AlignedItem::into_raw`.
-        Self(unsafe { ptr::NonNull::new_unchecked(ptr.cast::<AlignedInner>()) })
+        Self {
+            ptr: unsafe { ptr::NonNull::new_unchecked(ptr.cast::<AlignedInner>()) },
+        }
     }
 }
 
@@ -159,12 +176,17 @@ fn pointer_slot_is_8_bytes_and_handles_empty_link_full_transitions_and_drop() {
     assert_eq!(slot.state(), EMPTY);
 
     // EMPTY -> FULL -> peek -> take -> EMPTY
-    unsafe { slot.publish(AlignedItem::new(42, drops.clone())) };
+    let item = AlignedItem::new(42, drops.clone());
+    let owned = item.ptr;
+    unsafe { slot.publish(item) };
     assert_eq!(slot.state(), FULL);
-    assert_eq!(unsafe { slot.peek().id() }, 42);
+    let peeked = unsafe { slot.peek() };
+    assert_eq!(peeked.id(), 42);
+    peeked.update_id(43);
     let taken = unsafe { slot.take() };
     assert_eq!(slot.state(), EMPTY);
-    assert_eq!(taken.id(), 42);
+    assert_eq!(taken.ptr, owned);
+    assert_eq!(taken.id(), 43);
     assert_eq!(drops.load(Ordering::Acquire), 0);
     drop(taken);
     assert_eq!(drops.load(Ordering::Acquire), 1);

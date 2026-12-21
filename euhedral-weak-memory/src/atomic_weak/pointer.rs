@@ -18,6 +18,10 @@ use super::{
 };
 use crate::thread_view::ViewSeen;
 
+#[path = "pointer/peek.rs"]
+mod peek;
+pub use peek::PeekPublication;
+
 verus! {
 
 type OrderedPointerResult<T, Data> = (*mut T, Ghost<Data>, Ghost<Option<Event>>, Tracked<Option<IsThread>>);
@@ -308,6 +312,47 @@ impl<T> PAtomicWeakPtr<T> {
         let (value, read) = self.load(Ordering::SeqCst, Tracked(view), Tracked(point));
         let tracked thread = ghost_thread_id();
         (value, read, Ghost::assume_new(), Tracked(thread))
+    }
+}
+
+impl PAtomicWeakPtr<u8> {
+    /// Borrows the pointer word while a compact slot's consumer peeks at it.
+    ///
+    /// # Safety
+    /// Prior writes to the pointer word must happen before the borrow. Later writes must
+    /// happen after the borrow ends.
+    #[inline(always)]
+    #[verifier::external_body]
+    pub unsafe fn borrow_word_for_peek<'a>(
+        &'a self, Tracked(point): Tracked<&'a AtomicPointsTo<*mut u8>>,
+        Tracked(view): Tracked<&ViewSeen>, Tracked(publication): Tracked<&PeekPublication>,
+    ) -> (word: &'a *mut u8)
+        requires
+            self.loc() == point.loc(),
+            publication.recorded_by(*point),
+            point.hist().is_max_timestamp(publication.timestamp()),
+            point.get_timestamp(view@) matches Some(seen) && publication.timestamp() <= seen,
+            view@.contains(publication.message_view()),
+        ensures *word == point.hist().value(publication.timestamp()),
+        opens_invariants none
+        no_unwind
+    {
+        // SAFETY: The caller synchronizes with the last write and holds the word stable.
+        unsafe { &*self.atomic.as_ptr() }
+    }
+
+    /// Borrows the pointer word for exclusive destruction and consumes its history authority.
+    #[inline(always)]
+    #[verifier::external_body]
+    pub fn word_for_drop<'a>(
+        &'a mut self, Tracked(point): Tracked<AtomicPointsTo<*mut u8>>, Ghost(tip): Ghost<nat>,
+    ) -> (word: &'a mut *mut u8)
+        requires old(self).loc() == point.loc(), point.hist().is_max_timestamp(tip),
+        ensures *word == point.hist().value(tip),
+        opens_invariants none
+        no_unwind
+    {
+        self.atomic.get_mut()
     }
 }
 

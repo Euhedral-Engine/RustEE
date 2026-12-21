@@ -73,7 +73,11 @@ wrap. The runtime can accept a stale sample after a full cycle, and safe-API beh
    - `ptr::without_provenance_mut(1)` (`LINK_PTR`) -> `LINK`
    - Any non-null, `>= 2`-byte aligned pointer (`addr & 1 == 0`) -> `FULL`
 
-   **`unsafe trait CompactPointer` safety contract:** `Self` must have the exact size, alignment, and bit pattern of `*mut u8` (e.g., `#[repr(transparent)]` around `NonNull<U>`), `into_raw` must return a non-null pointer aligned to at least 2 bytes preserving allocation provenance, and `from_raw` must reconstruct `Self` losslessly. Eight `PointerSlot`s fit into a single 64-byte cache line, and publishing is a single `Release` store.
+   A compact slot lends a shared reference directly from the stored pointer word. Shared access
+   preserves the word without writing to it and retains the original pointer and ownership for
+   recovery. The [`CompactPointer` safety contract](../../../../euhedral-data-structures/src/queues/chunk.rs)
+   covers representation, shared access, and conversions. Eight `PointerSlot`s fit into a single
+   64-byte cache line on 64-bit targets, and publishing is a single `Release` store.
 
 ### `PartitionedQueue` and `PlainQueue`
 
