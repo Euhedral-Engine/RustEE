@@ -44,6 +44,7 @@ impl<'a, T> VecPrefixDrain<'a, T> {
         ensures
             drain.valid(),
             drain.incoming() == old(items)@,
+            drain.pending() == old(items)@,
             drain.cursor() == 0,
             drain.capacity() == allocated_capacity(*old(items)),
             allocated_capacity(*final(items)) == drain.capacity(),

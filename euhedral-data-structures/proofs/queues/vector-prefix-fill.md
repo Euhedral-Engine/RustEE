@@ -13,7 +13,8 @@ The [ticket conversions](../../src/queues/queue_utils.rs) bound a
 single-producer batch by its credit and input, and bound a positive
 multi-producer request and its reserved item count by the available input.
 
-The source audit pins both producer entries, the native fill loops, and
+The source audit pins the batch loop and its one callback per index and
+item. It also pins both producer entries, the native fill loops, and
 the multi-producer reservation dispatch. A normal reservation takes the
 minimum of the outstanding request and room. A resize claims one item
 from a nonempty request. The native loops connect these limits to each

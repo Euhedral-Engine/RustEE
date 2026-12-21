@@ -58,8 +58,9 @@ including recovery of each cell before the cursor advances.
 
 The queue fill source pins bind both producer entries, both native fill loops,
 and multi-producer reservation dispatch to the checked vector prefix cursor.
-The pins include literal values so changes to the native reservation counts
-require review.
+The batch loop pin binds one callback invocation to each moved index and
+item. The pins include literal values so changes to the dispatch and
+reservation counts require review.
 
 A crate with labelled files depends (in `[dependencies]`) only on path crates with labelled files or on Verus's own
 crates, each non-path one at an exact `=` version (rules "crate dependency", "loose version"); the workspace root has no

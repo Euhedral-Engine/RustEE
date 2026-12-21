@@ -15,6 +15,8 @@ mod crates;
 mod labels;
 #[path = "verus_trust/lists.rs"]
 mod lists;
+#[path = "verus_trust/prefix_fill.rs"]
+mod prefix_fill;
 #[path = "verus_trust/rules.rs"]
 mod rules;
 #[path = "verus_trust/sha256.rs"]
@@ -72,7 +74,7 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             .collect();
         lines.extend(pool_effect_problems(&source.path, tokens));
         lines.extend(cleanup_effect_problems(&source.path, tokens));
-        lines.extend(rules::prefix_fill_source_problems(
+        lines.extend(prefix_fill::prefix_fill_source_problems(
             &source.path,
             &source.text,
             tokens,
@@ -997,43 +999,6 @@ fn chunk_reuse_audit_checks_each_native_dispatch_path() {
         let problems = cleanup_effect_problems(&actual.path, &tokens(&mutant));
         assert_eq!(problems.len(), 1, "{file}: {problems:?}");
         assert!(problems[0].1.contains(diagnostic), "{file}: {problems:?}");
-    }
-}
-
-#[test]
-fn queue_fill_cannot_bypass_the_checked_prefix_or_overrun_its_reservation() {
-    let (_, _, sources) = read_workspace();
-    for (name, original, replacement, method) in [
-        (
-            "core.rs",
-            "let count = mp_fill_count(count);",
-            "let count = mp_fill_count(count) + 1;",
-            "mp_fill",
-        ),
-        (
-            "core.rs",
-            "count: INCREMENT,",
-            "count: 2 * INCREMENT,",
-            "mp_reserve",
-        ),
-        (
-            "queue.rs",
-            "unsafe { self.core.mp_fill(items) }",
-            "unsafe { self.core.sp_fill(items) }",
-            "fill",
-        ),
-    ] {
-        let path = format!("euhedral-data-structures/src/queues/{name}");
-        let source = sources.iter().find(|source| source.path == path).unwrap();
-        assert!(
-            rules::prefix_fill_source_problems(&path, &source.text, &tokens(&source.text))
-                .is_empty()
-        );
-        assert_eq!(source.text.matches(original).count(), 1);
-        let mutant = source.text.replacen(original, replacement, 1);
-        let problems = rules::prefix_fill_source_problems(&path, &mutant, &tokens(&mutant));
-        assert_eq!(problems.len(), 1, "{path}: {problems:?}");
-        assert!(problems[0].1.contains(method), "{path}: {problems:?}");
     }
 }
 
