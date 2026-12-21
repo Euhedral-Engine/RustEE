@@ -26,6 +26,7 @@ impl BankedLifo {
         &&& self.free_records.keys().dom().contains(id as nat)
         &&& claim.key == self.free_records.keys()[id as nat]
         &&& claim.key == self.records@[id as int].key()
+        &&& claim.key.budget == (self.backing_budget(), self.epochs@.len() as int)
         &&& !claim.key.is_epoch && claim.key.index == id && claim.key.registry == self.free_records.start_id()
         &&& self.free_records.owns(id, claim.bit)
         &&& returned.contains(claim.bit.release_view)

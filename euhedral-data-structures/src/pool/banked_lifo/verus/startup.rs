@@ -116,8 +116,11 @@ impl BankedLifo {
     pub(in crate::pool::banked_lifo) proof fn epoch_allocation_entry(
         &self, ready: BankedReady, id: usize,
     )
-        requires self.epoch_storage_started(ready), id < self.epochs@.len(),
+        requires
+            self.epoch_storage_started(ready),
+            id < self.epochs@.len() || self.free_epochs.keys().dom().contains(id as nat),
         ensures
+            id < self.epochs@.len(),
             self.free_epochs.wf(), self.free_epochs.started(ready.epoch_registration().0),
             self.free_epochs.keys().dom().contains(id as nat),
             self.free_epochs.keys()[id as nat] == self.epochs@[id as int].key(),
