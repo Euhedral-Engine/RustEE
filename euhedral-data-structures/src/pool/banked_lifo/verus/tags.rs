@@ -594,6 +594,7 @@ impl AvailabilityObservation {
                 || before.get_timestamp(invoked).unwrap() < event.load_timestamp + 1)
             &&& after.get_timestamp(returned).is_some()
             &&& after.get_timestamp(returned).unwrap() >= event.load_timestamp + 1
+            &&& self.cohort_step().is_some() == ((word >> 32) as u32 == u32::MAX)
             &&& self.cohort_step().is_none() ==> empty == (word as u32 == u32::MAX)
         }
         &&& self.cohort_step().is_some() ==> {
