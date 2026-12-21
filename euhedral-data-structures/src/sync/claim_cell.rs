@@ -16,6 +16,16 @@ use vstd::cell::pcell::PointsTo as PayloadPointsTo;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
+#[path = "claim_cell/verus/slot_occupancy.rs"]
+pub(super) mod slot_occupancy;
+#[cfg(verus_keep_ghost)]
+pub(super) use slot_occupancy::{SlotRegistry, SlotToken};
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+pub(super) type SlotRegistry = ();
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+pub(super) type SlotToken = ();
+
+#[cfg(verus_keep_ghost)]
 #[path = "claim_cell/verus/release_site.rs"]
 pub(super) mod release_site;
 #[cfg(verus_keep_ghost)]
@@ -72,12 +82,17 @@ pub(super) type FlagInvariant<T> = euhedral_weak_memory::invariant::ObjectiveInv
         spec_fn(T) -> bool,
         Option<vstd::tokens::InstanceId>,
         spec_fn(T, Option<ReleaseOwner>) -> bool,
+        Option<vstd::tokens::InstanceId>,
+        spec_fn(T) -> Option<nat>,
     ),
     (
         euhedral_weak_memory::atomic_weak::AtomicPointsTo<bool>,
         (
             ownership::ClaimOwnership::current,
-            (Option<euhedral_weak_memory::thread_view::ViewAt<PayloadPointsTo<T>>>, Option<RecordedSite>),
+            (
+                (Option<euhedral_weak_memory::thread_view::ViewAt<PayloadPointsTo<T>>>, Option<RecordedSite>),
+                Option<SlotToken>,
+            ),
         ),
     ),
     ownership::FlagPredicate,
@@ -316,6 +331,9 @@ pub struct ClaimGuard<'a, T> {
     #[cfg(not(loom))]
     #[allow(dead_code, reason = "the claim token is erased")]
     token: Tracked<Option<(ClaimToken, PayloadPointsTo<T>)>>,
+    #[cfg(not(loom))]
+    #[allow(dead_code, reason = "the slot authority is erased")]
+    occupancy: Tracked<Option<SlotToken>>,
 }
 
 } // verus!

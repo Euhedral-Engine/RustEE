@@ -9,6 +9,7 @@
 use super::ProtocolKey;
 use super::progress_journal::{TraceJournal, saved_contents};
 use crate::sync::claim_cell::release_site::ReleaseSites;
+use crate::sync::claim_cell::slot_occupancy::SlotOccupancy;
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use euhedral_weak_memory::objective_tokens;
 use verus_state_machines_macros::tokenized_state_machine;
@@ -39,6 +40,10 @@ pub open spec fn advances(before: Phase, after: Phase) -> bool {
     }
 }
 
+pub open spec fn held_by_someone(hands: Map<nat, Set<nat>>, callback: nat) -> bool {
+    exists|id: nat| #[trigger] hands.dom().contains(id) && hands[id].contains(callback)
+}
+
 tokenized_state_machine!(CompletionProgress {
     fields {
         #[sharding(variable)]
@@ -56,6 +61,15 @@ tokenized_state_machine!(CompletionProgress {
         #[sharding(set)]
         pub pending: Set<(nat, Phase)>,
 
+        #[sharding(map)]
+        pub hands: Map<nat, Set<nat>>,
+
+        #[sharding(variable)]
+        pub hand_contents: Map<nat, Set<nat>>,
+
+        #[sharding(variable)]
+        pub stored: Option<nat>,
+
         #[sharding(set)]
         pub callbacks: Set<nat>,
 
@@ -64,6 +78,12 @@ tokenized_state_machine!(CompletionProgress {
 
         #[sharding(variable)]
         pub outcomes: Map<nat, bool>,
+
+        #[sharding(persistent_set)]
+        pub registrations: Set<nat>,
+
+        #[sharding(persistent_set)]
+        pub decisions: Set<(nat, bool)>,
     }
 
     init! {
@@ -73,9 +93,14 @@ tokenized_state_machine!(CompletionProgress {
             init active_ids = Set::empty();
             init completed = Set::empty();
             init pending = Set::empty();
+            init hands = Map::empty();
+            init hand_contents = Map::empty();
+            init stored = None;
             init callbacks = Set::empty();
             init awaiting_callback = Set::empty();
             init outcomes = Map::empty();
+            init registrations = Set::empty();
+            init decisions = Set::empty();
         }
     }
 
@@ -83,6 +108,9 @@ tokenized_state_machine!(CompletionProgress {
         begin_registration() {
             add pending += set { (pre.next, Phase::Registering) };
             add callbacks += set { pre.next };
+            add registrations (union)= set { pre.next };
+            add hands += [pre.next => Set::empty().insert(pre.next)];
+            update hand_contents = pre.hand_contents.insert(pre.next, Set::empty().insert(pre.next));
             update active = pre.active.insert((pre.next, Phase::Registering));
             update awaiting_callback = pre.awaiting_callback.insert(pre.next);
             update active_ids = pre.active_ids.insert(pre.next);
@@ -93,6 +121,8 @@ tokenized_state_machine!(CompletionProgress {
     transition! {
         begin_fire() {
             add pending += set { (pre.next, Phase::Publishing) };
+            add hands += [pre.next => Set::empty()];
+            update hand_contents = pre.hand_contents.insert(pre.next, Set::empty());
             update active = pre.active.insert((pre.next, Phase::Publishing));
             update active_ids = pre.active_ids.insert(pre.next);
             update next = pre.next + 1;
@@ -100,10 +130,35 @@ tokenized_state_machine!(CompletionProgress {
     }
 
     transition! {
-        resolve_callback(id: nat, invoked: bool) {
+        deposit(operation: nat, offered: nat, held: Set<nat>) {
+            require held.contains(offered) && pre.stored.is_none();
+            remove hands -= [operation => held];
+            add hands += [operation => held.remove(offered)];
+            update hand_contents = pre.hand_contents.insert(operation, held.remove(offered));
+            update stored = Some(offered);
+        }
+    }
+
+    transition! {
+        withdraw(operation: nat, claimed: nat, held: Set<nat>) {
+            require pre.stored == Some(claimed);
+            remove hands -= [operation => held];
+            assert !held.contains(claimed);
+            add hands += [operation => held.insert(claimed)];
+            update hand_contents = pre.hand_contents.insert(operation, held.insert(claimed));
+            update stored = None;
+        }
+    }
+
+    transition! {
+        invoke_callback(operation: nat, id: nat, held: Set<nat>) {
+            require held.contains(id);
+            remove hands -= [operation => held];
+            add hands += [operation => held.remove(id)];
+            update hand_contents = pre.hand_contents.insert(operation, held.remove(id));
             remove callbacks -= set { id };
             update awaiting_callback = pre.awaiting_callback.remove(id);
-            update outcomes = pre.outcomes.insert(id, invoked);
+            update outcomes = pre.outcomes.insert(id, true);
         }
     }
 
@@ -119,10 +174,43 @@ tokenized_state_machine!(CompletionProgress {
     transition! {
         finish(id: nat) {
             remove pending -= set { (id, Phase::Returning) };
+            remove hands -= [id => Set::empty()];
+            update hand_contents = pre.hand_contents.remove(id);
             assert !pre.completed.contains(id);
             update active = pre.active.remove((id, Phase::Returning));
             update active_ids = pre.active_ids.remove(id);
             update completed = pre.completed.insert(id);
+        }
+    }
+
+    transition! {
+        finish_acceptance(id: nat) {
+            have registrations >= set { id };
+            remove pending -= set { (id, Phase::Returning) };
+            remove hands -= [id => Set::empty()];
+            update hand_contents = pre.hand_contents.remove(id);
+            assert !pre.completed.contains(id);
+            update active = pre.active.remove((id, Phase::Returning));
+            update active_ids = pre.active_ids.remove(id);
+            update completed = pre.completed.insert(id);
+            add decisions (union)= set { (id, true) };
+        }
+    }
+
+    transition! {
+        finish_refusal(id: nat) {
+            have registrations >= set { id };
+            remove pending -= set { (id, Phase::Returning) };
+            remove hands -= [id => Set::empty().insert(id)];
+            update hand_contents = pre.hand_contents.remove(id);
+            remove callbacks -= set { id };
+            update awaiting_callback = pre.awaiting_callback.remove(id);
+            update outcomes = pre.outcomes.insert(id, false);
+            assert !pre.completed.contains(id);
+            update active = pre.active.remove((id, Phase::Returning));
+            update active_ids = pre.active_ids.remove(id);
+            update completed = pre.completed.insert(id);
+            add decisions (union)= set { (id, false) };
         }
     }
 
@@ -152,6 +240,44 @@ tokenized_state_machine!(CompletionProgress {
             ==> exists|phase: Phase| #[trigger] self.active.contains((id, phase))
     }
 
+    property! {
+        terminal_occupant() {
+            assert pre.active_ids.is_empty() && pre.stored.is_none() ==> pre.awaiting_callback =~= Set::empty();
+        }
+    }
+
+    property! {
+        completed_registration(id: nat, accepted: bool) {
+            have decisions >= set { (id, accepted) };
+            assert if accepted {
+                pre.awaiting_callback.contains(id) || (pre.outcomes.dom().contains(id) && pre.outcomes[id])
+            } else {
+                pre.outcomes.dom().contains(id) && !pre.outcomes[id]
+            };
+        }
+    }
+
+    #[invariant]
+    pub fn hands_belong_to_active_operations(&self) -> bool {
+        self.hands == self.hand_contents && self.hand_contents.dom() =~= self.active_ids
+    }
+
+    #[invariant]
+    pub fn unresolved_have_custody(&self) -> bool {
+        forall|callback: nat| #[trigger] self.awaiting_callback.contains(callback)
+            == (self.stored == Some(callback) || held_by_someone(self.hand_contents, callback))
+    }
+
+    #[invariant]
+    pub fn no_double_custody(&self) -> bool {
+        &&& forall|id: nat| #[trigger] self.hand_contents.dom().contains(id) && self.stored.is_some()
+            ==> !self.hand_contents[id].contains(self.stored.unwrap())
+        &&& forall|a: nat, b: nat, callback: nat|
+            #![trigger self.hand_contents[a].contains(callback), self.hand_contents[b].contains(callback)]
+            self.hand_contents.dom().contains(a) && self.hand_contents.dom().contains(b)
+            && self.hand_contents[a].contains(callback) && self.hand_contents[b].contains(callback) ==> a == b
+    }
+
     #[invariant]
     pub fn unresolved_matches_callbacks(&self) -> bool {
         self.awaiting_callback =~= self.callbacks
@@ -162,6 +288,21 @@ tokenized_state_machine!(CompletionProgress {
         &&& forall|id: nat| #[trigger] self.awaiting_callback.contains(id)
             ==> id < self.next && !self.outcomes.dom().contains(id)
         &&& forall|id: nat| #[trigger] self.outcomes.dom().contains(id) ==> id < self.next
+    }
+
+    #[invariant]
+    pub fn every_registration_has_a_callback(&self) -> bool {
+        forall|id: nat| #[trigger] self.registrations.contains(id)
+            ==> self.awaiting_callback.contains(id) || self.outcomes.dom().contains(id)
+    }
+
+    #[invariant]
+    pub fn decisions_match_outcomes(&self) -> bool {
+        &&& forall|id: nat| #[trigger] self.decisions.contains((id, true))
+            ==> self.completed.contains(id) && self.registrations.contains(id) && !self.decisions.contains((id, false))
+        &&& forall|id: nat| #[trigger] self.decisions.contains((id, false))
+            <==> self.outcomes.dom().contains(id) && !self.outcomes[id]
+        &&& forall|id: nat| #[trigger] self.decisions.contains((id, false)) ==> self.completed.contains(id)
     }
 
     #[invariant]
@@ -200,8 +341,28 @@ tokenized_state_machine!(CompletionProgress {
         }
     }
 
-    #[inductive(resolve_callback)]
-    fn resolve_callback_inductive(pre: Self, post: Self, id: nat, invoked: bool) {}
+    #[inductive(invoke_callback)]
+    fn invoke_callback_inductive(
+        pre: Self, post: Self, operation: nat, id: nat, held: Set<nat>,
+    ) {
+        assert(pre.hand_contents.dom().contains(operation));
+        assert(post.hand_contents.dom() =~= pre.hand_contents.dom());
+        assert(post.hands =~= post.hand_contents);
+    }
+
+    #[inductive(deposit)]
+    fn deposit_inductive(pre: Self, post: Self, operation: nat, offered: nat, held: Set<nat>) {
+        assert(pre.hand_contents.dom().contains(operation));
+        assert(post.hand_contents.dom() =~= pre.hand_contents.dom());
+        assert(post.hands =~= post.hand_contents);
+    }
+
+    #[inductive(withdraw)]
+    fn withdraw_inductive(pre: Self, post: Self, operation: nat, claimed: nat, held: Set<nat>) {
+        assert(pre.hand_contents.dom().contains(operation));
+        assert(post.hand_contents.dom() =~= pre.hand_contents.dom());
+        assert(post.hands =~= post.hand_contents);
+    }
 
     #[inductive(advance)]
     fn advance_inductive(pre: Self, post: Self, id: nat, before: Phase, after: Phase) {
@@ -216,21 +377,77 @@ tokenized_state_machine!(CompletionProgress {
 
     #[inductive(finish)]
     fn finish_inductive(pre: Self, post: Self, id: nat) {}
+
+    #[inductive(finish_acceptance)]
+    fn finish_acceptance_inductive(pre: Self, post: Self, id: nat) {}
+
+    #[inductive(finish_refusal)]
+    fn finish_refusal_inductive(pre: Self, post: Self, id: nat) {
+        assert(pre.hand_contents.dom().contains(id));
+        assert(pre.hand_contents[id] =~= Set::empty().insert(id));
+        assert(pre.hand_contents[id].contains(id));
+        assert(pre.stored != Some(id));
+        assert forall|callback: nat| #[trigger] post.awaiting_callback.contains(callback)
+            == (post.stored == Some(callback) || held_by_someone(post.hand_contents, callback)) by {
+            if held_by_someone(post.hand_contents, callback) {
+                let holder = choose|operation: nat| #[trigger] post.hand_contents.dom().contains(operation)
+                    && post.hand_contents[operation].contains(callback);
+                assert(holder != id);
+                assert(pre.hand_contents.dom().contains(holder));
+                assert(pre.hand_contents[holder].contains(callback));
+                assert(held_by_someone(pre.hand_contents, callback));
+                if callback == id {
+                    assert(pre.hand_contents[id].contains(callback));
+                    assert(holder == id);
+                }
+            }
+            if post.awaiting_callback.contains(callback) && held_by_someone(pre.hand_contents, callback) {
+                let holder = choose|operation: nat| #[trigger] pre.hand_contents.dom().contains(operation)
+                    && pre.hand_contents[operation].contains(callback);
+                assert(callback != id);
+                assert(holder != id);
+                assert(post.hand_contents.dom().contains(holder));
+                assert(post.hand_contents[holder].contains(callback));
+            }
+        }
+    }
 });
 
-objective_tokens!(CompletionProgress { next, active, active_ids, completed, pending, callbacks, awaiting_callback, outcomes });
+objective_tokens!(CompletionProgress { next, active, active_ids, completed, pending, hands, hand_contents, stored, callbacks, awaiting_callback, outcomes });
 
 pub(super) type Instance = CompletionProgress::Instance;
-pub(super) type Pending = CompletionProgress::pending;
+pub tracked struct Pending {
+    pub tracked phase: CompletionProgress::pending,
+    pub tracked held: CompletionProgress::hands,
+}
+
+impl Pending {
+    pub open spec fn element(&self) -> (nat, Phase) { self.phase.element() }
+
+    pub open spec fn wf(&self) -> bool {
+        self.held.instance_id() == self.phase.instance_id() && self.held.key() == self.phase.element().0
+    }
+
+    pub open spec fn instance_id(&self) -> InstanceId { self.phase.instance_id() }
+
+    pub open spec fn callbacks(&self) -> Set<nat> { self.held.value() }
+}
+
 pub(super) type Submission = CompletionProgress::callbacks;
+pub(super) type RegistrationStart = CompletionProgress::registrations;
+pub(super) type RegistrationDecision = CompletionProgress::decisions;
 type State = (
     ((CompletionProgress::next, CompletionProgress::active), (CompletionProgress::active_ids, CompletionProgress::completed)),
-    (((CompletionProgress::awaiting_callback, CompletionProgress::outcomes), TraceJournal), ReleaseSites::issued),
+    (
+        (((CompletionProgress::awaiting_callback, CompletionProgress::outcomes), TraceJournal), ReleaseSites::issued),
+        ((CompletionProgress::hand_contents, CompletionProgress::stored), SlotOccupancy::mirror),
+    ),
 );
 
 pub(super) tracked struct ProgressSeed {
     pub tracked instance: Instance,
     pub tracked sites: ReleaseSites::Instance,
+    pub tracked occupancy: SlotOccupancy::Instance,
     pub tracked state: State,
 }
 
@@ -240,19 +457,23 @@ impl ProgressSeed {
     }
 
     pub(super) open spec fn wf(&self, key: ProtocolKey) -> bool {
-        ProgressPredicate::inv((self.id(), key, self.sites.id()), self.state)
+        ProgressPredicate::inv((self.id(), key, self.sites.id(), self.occupancy.id()), self.state)
     }
 }
 
-pub(super) type ProgressInvariant = ObjectiveInvariant<(InstanceId, ProtocolKey, InstanceId), State, ProgressPredicate>;
+pub(super) type ProgressInvariant = ObjectiveInvariant<(InstanceId, ProtocolKey, InstanceId, InstanceId), State, ProgressPredicate>;
 
 pub(super) struct ProgressPredicate;
 
-impl InvariantPredicate<(InstanceId, ProtocolKey, InstanceId), State> for ProgressPredicate {
-    open spec fn inv(key: (InstanceId, ProtocolKey, InstanceId), state: State) -> bool {
+impl InvariantPredicate<(InstanceId, ProtocolKey, InstanceId, InstanceId), State> for ProgressPredicate {
+    open spec fn inv(key: (InstanceId, ProtocolKey, InstanceId, InstanceId), state: State) -> bool {
         let id = key.0;
         let ((next, active), (active_ids, completed)) = state.0;
-        let (((awaiting, outcomes), journal), issued) = state.1;
+        let ((((awaiting, outcomes), journal), issued), ((hands, stored), occupant)) = state.1;
+        &&& hands.instance_id() == id
+        &&& stored.instance_id() == id
+        &&& occupant.instance_id() == key.3
+        &&& occupant.value() == stored.value()
         &&& issued.instance_id() == key.2
         &&& next.value() == issued.value()
         &&& next.instance_id() == id

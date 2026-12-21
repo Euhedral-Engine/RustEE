@@ -129,6 +129,7 @@ impl FiredFlag {
             flag.ledger().key().names(_slot),
             flag.ledger().id() == seed@.id(),
             flag.ledger().registry() == seed@.sites.id(),
+            flag.ledger().occupant_owner() == seed@.occupancy.id(),
     {
         broadcast use group_view_history;
         let (atomic, Tracked(points_to), Tracked(view), Ghost(initial)) = PAtomicWeakBool::new(false);
@@ -283,6 +284,7 @@ impl FiredFlag {
         requires
             self.wf(),
             slot.active(),
+            slot.custody_matches(),
             slot.ready(initial_view@),
             slot.cell().valid(*slot.payload_value()),
             slot.cell().valid_site(ReleaseOwner::registration(site.site.element()), Some(site)),
@@ -351,6 +353,7 @@ impl FiredFlag {
             slot.wf(),
         ensures
             self.ledger().owns(ticket@),
+            ticket@.callbacks().is_empty(),
             recorded@.instance_id() == self.ledger().registry(),
             recorded@.element() == (ticket@.element().0, None),
             ticket@.element().1 == if already { Phase::Publishing } else { Phase::Claiming },
@@ -367,6 +370,7 @@ impl FiredFlag {
                 &&& sequenced_before(publication@, attempted@.unwrap())
                 &&& guard.is_some() ==> {
                     &&& guard.unwrap().active()
+                    &&& guard.unwrap().custody_matches()
                     &&& guard.unwrap().ready(final_view@@)
                     &&& guard.unwrap().cell() == slot
                     &&& slot.valid(*guard.unwrap().payload_value())
@@ -418,6 +422,7 @@ impl FiredFlag {
             self.wf(),
             slot.wf(),
             guard.active(),
+            guard.custody_matches(),
             guard.ready(initial_view@),
             guard.cell() == slot,
             slot.valid(*guard.payload_value()),
@@ -429,6 +434,7 @@ impl FiredFlag {
         ensures
             self.ledger().owns(pending@),
             pending@.element().0 == ticket@.element().0,
+            pending@.callbacks() == ticket@.callbacks(),
             pending@.element().1 == if fired { Phase::Retrying } else { Phase::Rechecking },
             slot.witnesses_release(message@, unlock@),
             message@.element().owner == ReleaseOwner::registration(ticket@.element().0),
@@ -464,6 +470,7 @@ impl FiredFlag {
                 &&& sequenced_before(fence@, retry@.unwrap())
                 &&& claimed.is_some() ==> {
                     &&& claimed.unwrap().active()
+                    &&& claimed.unwrap().custody_matches()
                     &&& claimed.unwrap().ready(final_view@@)
                     &&& claimed.unwrap().cell() == slot
                     &&& slot.valid(*claimed.unwrap().payload_value())

@@ -2,6 +2,7 @@
 //! Acquires and returns the exclusive token at the native claim flag.
 
 use super::IsThread;
+use super::SlotToken;
 #[cfg(verus_keep_ghost)]
 use super::ownership::{
     ClaimOwnership, ReleaseData, append_message, claim_history, initialized, released_claim,
@@ -48,6 +49,7 @@ type ClaimResult<T> = (
     Ghost<Event>,
     Tracked<IsThread>,
     Tracked<Option<FailedRead>>,
+    Tracked<Option<SlotToken>>,
 );
 
 #[verifier::reject_recursive_types(T)]
@@ -78,6 +80,8 @@ impl<T> ClaimFlag<T> {
             state.0.constant().0 == self.loc(),
             state.0.constant().1 == self.proof_instance(),
             state.0.constant().4 == self.registry(),
+            state.0.constant().6 == self.occupant_owner(),
+            forall|value: T| #[trigger] self.payload_identity(value) == (state.0.constant().7)(value),
             forall|value: T, owner: Option<ReleaseOwner>| #[trigger] self.valid_release(value, owner)
                 == (state.0.constant().5)(value, owner),
             state.1.id() == self.proof_instance(),
@@ -100,6 +104,14 @@ impl<T> ClaimFlag<T> {
             &&& Some(site.unwrap().instance.id()) == self.registry()
             &&& site.unwrap().site.element() == owner.operation
         }
+    }
+
+    pub closed spec fn occupant_owner(&self) -> Option<InstanceId> {
+        self.inv@.constant().6
+    }
+
+    pub closed spec fn payload_identity(&self, value: T) -> Option<nat> {
+        (self.inv@.constant().7)(value)
     }
 
     pub closed spec fn valid(&self, value: T) -> bool {
@@ -229,13 +241,18 @@ impl<T> ClaimFlag<T> {
         Ghost(predicate): Ghost<spec_fn(T) -> bool>,
         Ghost(registry): Ghost<Option<InstanceId>>,
         Ghost(release): Ghost<spec_fn(T, Option<ReleaseOwner>) -> bool>,
+        Tracked(occupancy): Tracked<Option<SlotToken>>,
+        Ghost(identity): Ghost<spec_fn(T) -> Option<nat>>,
     ) -> (flag: Self)
         requires predicate(*payload.value()), release(*payload.value(), None),
+            occupancy.is_some() ==> occupancy.unwrap().value() == identity(*payload.value()),
         ensures
             flag.wf(),
             flag.namespace() == namespace,
             flag.payload() == payload.id(),
             flag.registry() == registry,
+            flag.occupant_owner() == if occupancy.is_some() { Some(occupancy.unwrap().instance_id()) } else { None },
+            forall|value: T| #[trigger] flag.payload_identity(value) == identity(value),
             forall|value: T, owner: Option<ReleaseOwner>| #[trigger] flag.valid_release(value, owner) == release(value, owner),
             forall|value: T| #[trigger] flag.valid(value) == predicate(value),
     {
@@ -254,7 +271,9 @@ impl<T> ClaimFlag<T> {
             _,
         ) = ClaimOwnership::Instance::start(initial, view@, points_to);
         let tracked inv = FlagInvariant::<T>::new(
-            (atomic.loc(), instance.id(), payload_id, predicate, registry, release), (points_to, (current, (Some(frozen), None))), namespace,
+            (atomic.loc(), instance.id(), payload_id, predicate, registry, release,
+                if occupancy.is_some() { Some(occupancy.unwrap().instance_id()) } else { None }, identity),
+            (points_to, (current, ((Some(frozen), None), occupancy))), namespace,
         );
         ClaimFlag { atomic, instance: Tracked(instance), inv: Tracked(inv) }
     }
@@ -279,7 +298,7 @@ impl<T> ClaimFlag<T> {
         &self,
         order: &mut LocalOrder,
         Tracked(view): Tracked<&mut ViewSeen>,
-    ) -> ((claimed, token, attempt, thread, failed): ClaimResult<T>)
+    ) -> ((claimed, token, attempt, thread, failed, occupancy): ClaimResult<T>)
         requires
             self.wf(),
         ensures
@@ -291,6 +310,11 @@ impl<T> ClaimFlag<T> {
                 &&& self.owns(token@.unwrap().0)
                 &&& token@.unwrap().1.id() == self.payload()
                 &&& self.valid(*token@.unwrap().1.value())
+                &&& occupancy@.is_some() == self.occupant_owner().is_some()
+                &&& occupancy@.is_some() ==> {
+                    &&& Some(occupancy@.unwrap().instance_id()) == self.occupant_owner()
+                    &&& occupancy@.unwrap().value() == self.payload_identity(*token@.unwrap().1.value())
+                }
                 &&& final(view)@.contains(token@.unwrap().0.value().1)
                 &&& token@.unwrap().0.value().1.contains(final(view)@)
                 &&& self.timestamp(final(view)@).is_some()
@@ -320,10 +344,11 @@ impl<T> ClaimFlag<T> {
         let claimed;
         let tracked mut token = None;
         let tracked mut failed = None;
+        let tracked mut occupancy = None;
         let attempt;
         let thread;
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
-            let tracked (mut points_to, (mut current, (mut payload, mut last_site))) = state;
+            let tracked (mut points_to, (mut current, ((mut payload, mut last_site), mut in_slot))) = state;
             let ghost before = points_to.hist();
             proof { self.instance@.atomic().get_timestamp_loc(points_to, view@); }
             let (result, Ghost(update), observed, witness) = self.atomic.compare_exchange_sc_event(
@@ -342,6 +367,8 @@ impl<T> ClaimFlag<T> {
                         let tracked acquired = frozen.into_inner(*view);
                         token = Some((held, acquired));
                         last_site = None;
+                        occupancy = in_slot;
+                        in_slot = None;
                         self.instance@.atomic().get_timestamp_loc(points_to, view@);
                     }
                     claimed = true;
@@ -354,11 +381,11 @@ impl<T> ClaimFlag<T> {
                     claimed = false;
                 },
             }
-            proof { state = (points_to, (current, (payload, last_site))); }
+            proof { state = (points_to, (current, ((payload, last_site), in_slot))); }
             attempt = observed;
             thread = witness;
         });
-        (claimed, Tracked(token), attempt, thread, Tracked(failed))
+        (claimed, Tracked(token), attempt, thread, Tracked(failed), Tracked(occupancy))
     }
 
     #[inline]
@@ -369,7 +396,7 @@ impl<T> ClaimFlag<T> {
         Tracked(held): Tracked<ClaimToken>,
         Tracked(payload): Tracked<PayloadPointsTo<T>>,
         Ghost(owner): Ghost<ReleaseOwner>,
-        Tracked(site): Tracked<Option<ReleaseSite>>,
+        resources: (Tracked<Option<ReleaseSite>>, Tracked<Option<SlotToken>>),
     ) -> ((unlock, thread, message, recorded): FlagRelease)
         requires
             self.wf(),
@@ -377,7 +404,12 @@ impl<T> ClaimFlag<T> {
             payload.id() == self.payload(),
             self.valid(*payload.value()),
             self.valid_release(*payload.value(), Some(owner)),
-            self.valid_site(owner, site),
+            self.valid_site(owner, resources.0@),
+            resources.1@.is_some() == self.occupant_owner().is_some(),
+            resources.1@.is_some() ==> {
+                &&& Some(resources.1@.unwrap().instance_id()) == self.occupant_owner()
+                &&& resources.1@.unwrap().value() == self.payload_identity(*payload.value())
+            },
             self.timestamp(old(view)@).is_some(),
             held.value().0 <= self.timestamp(old(view)@).unwrap(),
             old(view)@.contains(held.value().1),
@@ -386,7 +418,7 @@ impl<T> ClaimFlag<T> {
             self.witnesses_release(message@, unlock@),
             held.value().0 < message@.element().stamp,
             message@.element().owner == owner,
-            recorded@.is_some() == site.is_some(),
+            recorded@.is_some() == resources.0@.is_some(),
             recorded@.is_some() ==> {
                 &&& Some(recorded@.unwrap().instance_id()) == self.registry()
                 &&& recorded@.unwrap().element() == (owner.operation, Some(message@.element()))
@@ -410,6 +442,7 @@ impl<T> ClaimFlag<T> {
         opens_invariants [self.namespace()]
         no_unwind
     {
+        let (Tracked(site), Tracked(occupancy)) = resources;
         broadcast use group_view_history;
         let tracked (frozen, publish_at) = ViewAt::new_incl(payload, *view);
         proof { *view = publish_at; }
@@ -439,7 +472,7 @@ impl<T> ClaimFlag<T> {
                 } else {
                     None
                 };
-                state = (points_to, (current, (Some(frozen), recorded)));
+                state = (points_to, (current, ((Some(frozen), recorded), occupancy)));
             }
             unlock = observed;
             thread = witness;

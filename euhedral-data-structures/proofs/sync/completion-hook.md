@@ -48,18 +48,28 @@ its atomic steps and until any callback that it takes has returned. The
 operation ledger retains pending rechecks, retries, fire claims, and
 invocations. A normal return consumes the token. Each submission also
 gets its own permit, which follows the actual callback into and out of
-the slot. Normal invocation and refusal resolve that permit exactly once.
+the slot. A submission stays in the submitting operation's hand, the
+slot, or the taking operation's hand until invocation or refusal resolves
+it. The slot token moves with the guard and records the same identity as
+the payload when the slot is released.
 Two equal callback values still represent separate submissions.
 
 The operation journal retains normally completed firing and rechecking
 receipts. Its key binds the fired allocation and the slot's allocation and
 claim instance. The terminal observation samples the journal and slot
-invariants together. A one-shot site token ties each native registration release to its
-normally completed receipt. If the first fire and all operations have
-returned, the final free slot contains no callback.
+invariants together. A one-shot site token ties each native registration
+release to its normally completed receipt. At a cut with a free slot,
+the first firing call normally completed, and no pending operations, the
+slot is empty and every submission has resolved. The proof excludes a
+final registration release using its recorded recheck and uses tracked
+ownership to rule out a remaining callback elsewhere.
 
 The native API delegates to the same checked registration and firing
 functions. Its callback dispatcher invokes the supplied box when given
-ownership. The terminal proof still needs to establish that every unresolved
-callback at a quiescent cut is in the slot. The Rust guard
-lifetime and boxed dispatch are part of the reviewed boundary.
+ownership. A normal registration records the disposition of its exact
+submission. A refusal consumes that permit and returns the original
+callback. An acceptance can still be awaiting delivery. The checked
+terminal caller connects its registration receipt to the simultaneous
+cut and recovers one normal invocation for that submission after firing.
+The Rust guard lifetime and boxed dispatch are part of the reviewed
+boundary.

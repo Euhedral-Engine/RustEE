@@ -42,7 +42,8 @@ mod progress_machine;
 use progress_journal::TraceReceipt as RecordedCall;
 #[cfg(verus_keep_ghost)]
 use progress_machine::{
-    Instance as ProgressInstance, Pending, Phase, ProgressInvariant, ProgressSeed, Submission,
+    Instance as ProgressInstance, Pending, Phase, ProgressInvariant, ProgressSeed,
+    RegistrationDecision, RegistrationStart, Submission,
 };
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type ProgressInstance = ();
@@ -50,6 +51,10 @@ type ProgressInstance = ();
 type Pending = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type Submission = ();
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+type RegistrationStart = ();
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+type RegistrationDecision = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type RecordedCall = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
@@ -177,7 +182,7 @@ impl CompletionHook {
         order: &mut HookOrder,
         view: Tracked<ViewSeen>,
         ticket: Tracked<Pending>,
-        site: Tracked<ReleaseSite>,
+        (site, started): (Tracked<ReleaseSite>, Tracked<RegistrationStart>),
     ) -> Result<(), Callback> {
         let (result, callback, _, ticket, trace, recorded) = registration::finish(
             &self.protocol.fired,
@@ -194,7 +199,7 @@ impl CompletionHook {
             result,
             callback,
             registration::with_recheck(trace),
-            recorded,
+            (recorded, started),
             |callback| callback(),
         )
         .0
@@ -210,9 +215,17 @@ impl CompletionHook {
     ) -> Result<(), Callback> {
         #[cfg(not(loom))]
         {
-            let (ticket, submission, site) = registration::start_registration(&self.protocol.fired);
+            let (ticket, submission, site, started) =
+                registration::start_registration(&self.protocol.fired);
             let offered = registration::Entry::new(callback, submission);
-            self.register_with_view(slot, offered, order, Tracked::assume_new(), ticket, site)
+            self.register_with_view(
+                slot,
+                offered,
+                order,
+                Tracked::assume_new(),
+                ticket,
+                (site, started),
+            )
         }
         #[cfg(loom)]
         {

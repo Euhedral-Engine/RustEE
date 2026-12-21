@@ -3,6 +3,7 @@
 
 use super::ProtocolKey;
 use super::fired::FiredFlag;
+use super::progress::RegistrationDecision;
 use super::registration::{Entry, FireTrace, RecheckTrace};
 use crate::sync::ClaimCell;
 use crate::sync::claim_cell::ReleaseOwner;
@@ -186,6 +187,12 @@ pub(super) ghost struct TerminalCut<T> {
     pub registration_record: Option<ReleaseData>,
 }
 
+impl<T> TerminalCut<T> {
+    pub(super) open spec fn quiescent_after_fire(&self) -> bool {
+        self.active.is_empty() && self.first_completed && self.payload.is_some()
+    }
+}
+
 proof fn retired_recheck_excludes_latest(
     key: ProtocolKey,
     history: AtomicHistory<bool>,
@@ -255,20 +262,30 @@ pub(super) proof fn sample_terminal<T>(
     tracked slot: &ClaimCell<Option<Entry<T>>>,
     tracked slot_credit: OpenInvariantCredit,
     tracked ledger_credit: OpenInvariantCredit,
+    tracked decision: Option<&RegistrationDecision>,
 ) -> (cut: TerminalCut<Option<Entry<T>>>)
     requires
         fired.wf(),
         slot.wf(),
         slot.registry() == Some(fired.ledger().registry()),
+        slot.occupant_owner() == Some(fired.ledger().occupant_owner()),
+        forall|item: Option<Entry<T>>| #[trigger] slot.payload_identity(item)
+            == super::registration::callback_id(item),
         forall|item: Option<Entry<T>>, owner: Option<ReleaseOwner>| #[trigger] slot.valid_release(item, owner)
             ==> (item.is_some() ==> owner.is_some() && owner.unwrap().is_registration()),
         fired.ledger().key().names(slot),
         fired.namespace() != slot.namespace(),
+        decision.is_some() ==> decision.unwrap().instance_id() == fired.ledger().id(),
     ensures
         cut.active.is_empty() && cut.first_completed && cut.payload.is_some()
-            ==> cut.payload.unwrap().is_none(),
+            ==> cut.payload.unwrap().is_none() && cut.unresolved.is_empty(),
         cut.active.is_empty() && cut.first_completed && cut.last.is_some()
             ==> !cut.last.unwrap().owner.is_registration(),
+        decision.is_some() && cut.active.is_empty() && cut.first_completed && cut.payload.is_some() ==> {
+            let (id, accepted) = decision.unwrap().element();
+            &&& cut.outcomes.dom().contains(id)
+            &&& cut.outcomes[id] == accepted
+        },
     opens_invariants [fired.namespace(), slot.namespace()]
 {
     fired.protocol_key_agrees();
@@ -277,12 +294,14 @@ pub(super) proof fn sample_terminal<T>(
     let tracked (flag, instance) = slot.proof_state();
     let sampled;
     open_atomic_invariant_in_proof!(slot_credit => flag.inner() => state => {
-        let tracked (points, (current, (stored, last_site))) = state;
+        let tracked (points, (current, ((stored, last_site), occupant))) = state;
         instance.latest_release(&current);
         let last = current.value().4;
         let owner = if last.is_some() { last.unwrap().owner.operation } else { 0 };
         let tracked physical = if last_site.is_some() { Some(last_site.tracked_borrow()) } else { None };
-        let tracked operations = ledger.completed_at_cut(ledger_credit, owner, physical);
+        let tracked tracked_occupant = if occupant.is_some() { Some(occupant.tracked_borrow()) } else { None };
+        assert(occupant.is_some() ==> Some(occupant.unwrap().instance_id()) == slot.occupant_owner());
+        let tracked operations = ledger.completed_at_cut(ledger_credit, owner, physical, tracked_occupant, decision);
         let registration_record = if operations.registrar.is_some() {
             Some(operations.registrar.unwrap().unlocked.element())
         } else {
@@ -318,6 +337,12 @@ pub(super) proof fn sample_terminal<T>(
             let release = if last.is_some() { Some(last.unwrap().owner) } else { None };
             assert(slot.valid_release(payload.unwrap(), release));
             assert(payload.unwrap().is_none());
+            assert(occupant.is_some());
+            assert(occupant.unwrap().value() == (flag.constant().7)(payload.unwrap()));
+            assert((flag.constant().7)(payload.unwrap()) == slot.payload_identity(payload.unwrap()));
+            assert(slot.payload_identity(payload.unwrap()) == super::registration::callback_id(payload.unwrap()));
+            assert(occupant.unwrap().value().is_none());
+            assert(operations.callbacks.is_empty());
         }
         sampled = TerminalCut {
             active: operations.active,
@@ -325,7 +350,7 @@ pub(super) proof fn sample_terminal<T>(
             first_completed: operations.fired.is_some(),
             last, payload, unresolved: operations.callbacks, outcomes: operations.outcomes, registration_record,
         };
-        state = (points, (current, (stored, last_site)));
+        state = (points, (current, ((stored, last_site), occupant)));
     });
     sampled
 }

@@ -6,7 +6,7 @@
     reason = "the state machine macro names its module after the machine"
 )]
 
-use super::{PayloadPointsTo, RecordedSite};
+use super::{PayloadPointsTo, RecordedSite, SlotToken};
 use euhedral_weak_memory::atomic_weak::{AtomicHistory, AtomicPointsTo, group_view_history};
 use euhedral_weak_memory::objective_tokens;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewAt};
@@ -250,12 +250,12 @@ objective_tokens!(ClaimOwnership { current, guard, failed_reads, released_messag
 pub struct FlagPredicate;
 
 impl<T> InvariantPredicate<
-    (CellId, InstanceId, CellId, spec_fn(T) -> bool, Option<InstanceId>, spec_fn(T, Option<ReleaseOwner>) -> bool),
-    (AtomicPointsTo<bool>, (ClaimOwnership::current, (Option<ViewAt<PayloadPointsTo<T>>>, Option<RecordedSite>))),
+    (CellId, InstanceId, CellId, spec_fn(T) -> bool, Option<InstanceId>, spec_fn(T, Option<ReleaseOwner>) -> bool, Option<InstanceId>, spec_fn(T) -> Option<nat>),
+    (AtomicPointsTo<bool>, (ClaimOwnership::current, ((Option<ViewAt<PayloadPointsTo<T>>>, Option<RecordedSite>), Option<SlotToken>))),
 > for FlagPredicate {
     open spec fn inv(
-        key: (CellId, InstanceId, CellId, spec_fn(T) -> bool, Option<InstanceId>, spec_fn(T, Option<ReleaseOwner>) -> bool),
-        state: (AtomicPointsTo<bool>, (ClaimOwnership::current, (Option<ViewAt<PayloadPointsTo<T>>>, Option<RecordedSite>))),
+        key: (CellId, InstanceId, CellId, spec_fn(T) -> bool, Option<InstanceId>, spec_fn(T, Option<ReleaseOwner>) -> bool, Option<InstanceId>, spec_fn(T) -> Option<nat>),
+        state: (AtomicPointsTo<bool>, (ClaimOwnership::current, ((Option<ViewAt<PayloadPointsTo<T>>>, Option<RecordedSite>), Option<SlotToken>))),
     ) -> bool {
         &&& key.0 == state.0.loc()
         &&& key.1 == state.1.0.instance_id()
@@ -263,23 +263,28 @@ impl<T> InvariantPredicate<
         &&& claim_history(state.0.hist(), (state.1.0.value().0, state.1.0.value().1))
         &&& state.0.hist().get_thread_view(state.1.0.value().0) == Some(state.1.0.value().2)
         &&& ordered_messages(state.0.hist())
-        &&& state.1.1.1.is_some() == (
+        &&& state.1.1.0.1.is_some() == (
             state.1.0.value().4.is_some() && state.1.0.value().4.unwrap().owner.is_registration()
         )
-        &&& state.1.1.1.is_some() ==> {
+        &&& state.1.1.0.1.is_some() ==> {
             let tag = state.1.0.value().4.unwrap();
-            &&& key.4 == Some(state.1.1.1.unwrap().instance_id())
-            &&& state.1.1.1.unwrap().element() == (tag.owner.operation, Some(tag))
+            &&& key.4 == Some(state.1.1.0.1.unwrap().instance_id())
+            &&& state.1.1.0.1.unwrap().element() == (tag.owner.operation, Some(tag))
         }
-        &&& state.1.1.0.is_some() == !state.1.0.value().1
-        &&& state.1.1.0.is_some() ==> {
-            &&& state.1.1.0.unwrap().value().id() == key.2
-            &&& (key.3)(*state.1.1.0.unwrap().value().value())
+        &&& state.1.1.1.is_some() == (state.1.1.0.0.is_some() && key.6.is_some())
+        &&& state.1.1.1.is_some() ==> {
+            &&& Some(state.1.1.1.unwrap().instance_id()) == key.6
+            &&& state.1.1.1.unwrap().value() == (key.7)(*state.1.1.0.0.unwrap().value().value())
+        }
+        &&& state.1.1.0.0.is_some() == !state.1.0.value().1
+        &&& state.1.1.0.0.is_some() ==> {
+            &&& state.1.1.0.0.unwrap().value().id() == key.2
+            &&& (key.3)(*state.1.1.0.0.unwrap().value().value())
             &&& (key.5)(
-                *state.1.1.0.unwrap().value().value(),
+                *state.1.1.0.0.unwrap().value().value(),
                 if state.1.0.value().4.is_some() { Some(state.1.0.value().4.unwrap().owner) } else { None },
             )
-            &&& state.1.0.value().2.contains(state.1.1.0.unwrap().thread_view())
+            &&& state.1.0.value().2.contains(state.1.1.0.0.unwrap().thread_view())
         }
     }
 }
