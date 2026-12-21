@@ -1,0 +1,16 @@
+# Owned state
+
+A verified [`Owned`](../../src/sync/owned.rs) caller holds a permission for the cell
+and a thread view. Each access requires the caller's view to include the prior
+owner's access. Reads use a positive share and writes require the full
+permission. A write callback's result and final mutable reference value agree
+with the returned proof state. Each access supplies the view for the next handoff.
+
+Plain Rust callers establish the ordering required by the safety contract.
+During a write, access goes through the callback's reference, including access
+on the same thread. The [raw cell boundary](../../src/sync/owned/trusted.rs) translates
+permissions into Rust references. It relies on native `UnsafeCell` access,
+Rust destruction and borrow lifetimes, and the [thread-view contracts](../../../euhedral-weak-memory/PROOFS.md).
+The [runtime tests](../../tests/public_api.rs) exercise ordered handoff in both
+directions, copy access, and destruction when a callback unwinds. Miri runs
+these cases against the native cell.
