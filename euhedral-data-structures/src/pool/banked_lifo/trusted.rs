@@ -139,6 +139,9 @@ pub(super) mod CohortRoots {
 }
 
 #[cfg(verus_keep_ghost)]
+#[path = "verus/pending.rs"]
+pub(super) mod pending;
+#[cfg(verus_keep_ghost)]
 #[path = "verus/refs_history.rs"]
 pub(super) mod refs_history;
 #[cfg(verus_keep_ghost)]
