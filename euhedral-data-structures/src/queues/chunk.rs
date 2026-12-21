@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 
 use super::sp_access::ChunkEntry;
 
-use reuse::{observed_count, ring_length};
+use reuse::ring_length;
 use ring::Ring;
 
 pub(crate) use super::queue_utils::{EMPTY, FULL, LINK};
@@ -363,18 +363,7 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
 
     /// Idle chunks at rest, or a bounded estimate during concurrent reuse.
     pub(crate) fn len(&self) -> usize {
-        let tail = self.ring.tail.load(Ordering::Acquire);
-        self.len_from_tail_sample(tail)
-    }
-
-    fn len_from_tail_sample(&self, tail: usize) -> usize {
-        let head = self.ring.head.load(Ordering::Acquire);
-        if let Some(count) = observed_count(self.max, tail, head) {
-            return count;
-        }
-
-        // A pop may have passed the sampled tail. Use one more tail observation.
-        observed_count(self.max, self.ring.tail.load(Ordering::Acquire), head).unwrap_or(0)
+        self.ring.len(self.max)
     }
 }
 

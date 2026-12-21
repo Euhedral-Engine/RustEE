@@ -48,6 +48,8 @@ impl SampleFrom {
 
 pub(in crate::queues) type SideRight = GhostVar<Side>;
 
+pub(in crate::queues) type IdleRights<'a> = Option<(&'a SideRight, &'a SideRight)>;
+
 #[verifier::reject_recursive_types(T)]
 pub(in crate::queues) ghost struct RingKey<T> {
     pub(in crate::queues) head: CellId,
@@ -62,6 +64,15 @@ pub(in crate::queues) ghost struct RingKey<T> {
 }
 
 impl<T> RingKey<T> {
+    pub(in crate::queues) open spec fn observes_idle(&self, rights: IdleRights, view: ThreadView) -> bool {
+        rights matches Some((head, tail)) ==> {
+            &&& head.id() == self.head_owner
+            &&& tail.id() == self.tail_owner
+            &&& !head@.pending && !tail@.pending
+            &&& view.contains(head@.view) && view.contains(tail@.view)
+        }
+    }
+
     pub(in crate::queues) open spec fn layout(&self) -> bool {
         &&& self.shift < usize::BITS
         &&& self.mask == pow2(self.shift) - 1

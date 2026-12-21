@@ -15,6 +15,39 @@ verus! {
 
 broadcast use group_view_history;
 
+pub(in crate::queues) ghost struct CursorObservation {
+    pub(in crate::queues) location: CellId,
+    pub(in crate::queues) position: int,
+    pub(in crate::queues) read: LoadData,
+}
+
+pub(in crate::queues) ghost struct CountSamples {
+    pub(in crate::queues) first_tail: CursorObservation,
+    pub(in crate::queues) head: CursorObservation,
+    pub(in crate::queues) retry_tail: Option<CursorObservation>,
+}
+
+impl CountSamples {
+    pub(in crate::queues) open spec fn valid(self, max: usize, head: CellId, tail: CellId) -> bool {
+        &&& self.first_tail.location == tail && self.head.location == head
+        &&& self.first_tail.read.order == Ordering::Acquire && self.head.read.order == Ordering::Acquire
+        &&& self.retry_tail.is_some() == (counter(self.first_tail.position).wrapping_sub(counter(self.head.position)) > max)
+        &&& self.retry_tail matches Some(retry) ==> retry.location == tail && retry.read.order == Ordering::Acquire
+    }
+
+    pub(in crate::queues) open spec fn count(self, max: usize) -> usize {
+        let first = counter(self.first_tail.position).wrapping_sub(counter(self.head.position));
+        if first <= max {
+            first
+        } else if let Some(retry) = self.retry_tail {
+            let second = counter(retry.position).wrapping_sub(counter(self.head.position));
+            if second <= max { second } else { 0 }
+        } else {
+            0
+        }
+    }
+}
+
 pub(in crate::queues) tracked struct CursorHistory {
     pub(in crate::queues) point: AtomicPointsTo<usize>,
     pub(in crate::queues) positions: Ghost<Map<nat, int>>,

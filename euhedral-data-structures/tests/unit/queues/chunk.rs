@@ -48,7 +48,7 @@ fn an_idle_chunk_sample_accounts_for_a_pop_past_its_first_tail_sample() {
         pool.push(marked(4, 1));
         assert_eq!(pool.pop().expect("the sole retired chunk").slots.len(), 4);
 
-        assert_eq!(pool.len_from_tail_sample(sampled_tail), 0);
+        assert_eq!(pool.ring.len_from_tail_sample(pool.max, sampled_tail), 0);
         assert_eq!(pool.len(), 0);
     }
 }

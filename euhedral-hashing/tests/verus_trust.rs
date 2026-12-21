@@ -873,6 +873,43 @@ fn chunk_reuse_audit_checks_each_native_dispatch_path() {
         ),
         (
             "chunk.rs",
+            "self.ring.len(self.max)",
+            "0",
+            "chunk reuse dispatch: len",
+        ),
+        (
+            "chunk/ring.rs",
+            "padded_get(&self.head).observe::<T>()",
+            "padded_get(&self.tail).observe::<T>()",
+            "chunk reuse ring: len_from_tail_sample",
+        ),
+        (
+            "chunk/ring.rs",
+            "self.len_from_tail_sample(max, tail)",
+            "self.len_from_tail_sample(max, 0)",
+            "chunk reuse ring: len",
+        ),
+        (
+            "chunk/access.rs",
+            "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(&cursor.point))",
+            "self.atomic.load(Ordering::Relaxed, Tracked(view), Tracked(&cursor.point))",
+            "chunk reuse observation must acquire its cursor once",
+        ),
+        (
+            "chunk/access.rs",
+            "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(&cursor.point))",
+            "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(&cursor.point));\n\
+             self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(&cursor.point))",
+            "chunk reuse observation must acquire its cursor once",
+        ),
+        (
+            "chunk/loom_access.rs",
+            "self.0.load(Ordering::Acquire)",
+            "self.0.load(Ordering::Relaxed)",
+            "observe must execute",
+        ),
+        (
+            "chunk.rs",
             "self.ring.destroy(self.ring_mask);",
             "",
             "Drop for ChunkPool",

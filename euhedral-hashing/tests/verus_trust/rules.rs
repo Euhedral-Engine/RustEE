@@ -841,6 +841,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             &[
                 ("push", "self.ring.push(self.max, self.ring_mask, chunk);"),
                 ("pop", "self.ring.pop(self.max, self.ring_mask)"),
+                ("len", "self.ring.len(self.max)"),
             ],
             "chunk reuse dispatch",
         ));
@@ -902,6 +903,20 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             &native,
             &[
                 (
+                    "len",
+                    "let tail = { padded_get(&self.tail).observe::<T>() };
+                     let count = { self.len_from_tail_sample(max, tail) }; count",
+                ),
+                (
+                    "len_from_tail_sample",
+                    "let head = { padded_get(&self.head).observe::<T>() };
+                     if let Some(count) = observed_count(max, tail, head) { return { count }; }
+                     let tail = { padded_get(&self.tail).observe::<T>() };
+                     let count = match observed_count(max, tail, head) {
+                         Some(count) => count, None => 0,
+                     }; count",
+                ),
+                (
                     "push",
                     "if max == 0 { return { () }; }
                      let tail_cursor = padded_get(&self.tail);
@@ -951,6 +966,29 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             "chunk reuse ring",
         ));
     }
+    if file == "queues/chunk/access.rs" {
+        let expected = super::tokens::tokens(
+            "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(&cursor.point))",
+        );
+        if !method_body(tokens, "observe").is_some_and(|body| {
+            body.windows(2)
+                .filter(|pair| {
+                    matches!(pair[0].text.as_str(), "load" | "store") && pair[1].text == "("
+                })
+                .count()
+                == 1
+                && body.windows(expected.len()).any(|site| {
+                    site.iter()
+                        .map(|token| &token.text)
+                        .eq(expected.iter().map(|token| &token.text))
+                })
+        }) {
+            problems.push((
+                1,
+                "chunk reuse observation must acquire its cursor once".to_owned(),
+            ));
+        }
+    }
     let methods: &[(&str, &str)] = match file {
         "queues/chunk/access.rs" => &[
             (
@@ -960,6 +998,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         ],
         "queues/chunk/loom_access.rs" => &[
             ("sample", "self.0.load(order)"),
+            ("observe", "self.0.load(Ordering::Acquire)"),
             ("publish", "self.0.store(next, Ordering::Release);"),
             ("stage", "self.0.store(raw, Ordering::Relaxed);"),
             ("read_detached", "self.read()"),

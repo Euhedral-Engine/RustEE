@@ -26,6 +26,15 @@ impl Cursor {
         clippy::extra_unused_type_parameters,
         reason = "the native proof uses the chunk type"
     )]
+    pub(super) fn observe<T>(&self) -> usize {
+        self.0.load(Ordering::Acquire)
+    }
+
+    #[inline(always)]
+    #[allow(
+        clippy::extra_unused_type_parameters,
+        reason = "the native proof uses the chunk type"
+    )]
     pub(super) fn publish<T>(&self, next: usize) {
         self.0.store(next, Ordering::Release);
     }

@@ -26,9 +26,12 @@ reuse is in progress, each count candidate is accepted only if it is
 within the configured limit. A first sample outside that range triggers
 one further tail read. If that sample is also outside the range, the
 observer returns zero. The arithmetic proof covers the individual count
-candidates. The native `len` dispatch still supplies those observations
-outside the ring proof. The position counters here are unsigned and
-independent of the queue's signed item tickets.
+candidates. The checked native observation binds the tail, head, and
+optional retry to the actual acquire loads and cursor histories. A
+checked caller holding both idle rights and their covering view gets the
+exact count. Concurrent callers get a bounded estimate from those same
+loads. The position counters here are unsigned and independent of the
+queue's signed item tickets.
 
 ## Concurrent reuse
 

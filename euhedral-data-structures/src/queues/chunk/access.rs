@@ -22,11 +22,13 @@ use vstd::cell::CellId;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::chunk_access::CellLease;
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::chunk_history::CursorHistory;
+use crate::queues::verus::chunk_history::{CursorHistory, CursorObservation};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::chunk_reuse::counter;
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::chunk_window::{RingInvariant, SampleFrom, SideRight, Window};
+use crate::queues::verus::chunk_window::{
+    IdleRights, RingInvariant, SampleFrom, SideRight, Window,
+};
 use vstd::open_atomic_invariant;
 
 verus! {
@@ -210,6 +212,68 @@ impl Cursor {
     }
 
     #[inline(always)]
+    #[allow(
+        clippy::extra_unused_type_parameters,
+        reason = "the reuse interval is erased"
+    )]
+    #[verus_spec(result =>
+        with Tracked(invariant): Tracked<&RingInvariant<T>>, Tracked(view): Tracked<&mut ViewSeen>,
+            Ghost(head): Ghost<bool>, Tracked(idle): Tracked<IdleRights>
+            -> observation: Ghost<CursorObservation>
+        requires
+            self.loc() == if head { invariant.constant().head } else { invariant.constant().tail },
+            (invariant.constant().observes_idle(idle, old(view)@)),
+        ensures
+            observation@.location == self.loc(),
+            observation@.read.order == Ordering::Acquire,
+            result == counter(observation@.position),
+            idle matches Some((taker, returner)) ==> {
+                &&& observation@.position == if head { taker@.position } else { returner@.position }
+                &&& 0 <= returner@.position - taker@.position <= invariant.constant().max
+            },
+            final(view)@.contains(old(view)@),
+        opens_invariants [invariant.namespace()]
+        no_unwind
+    )]
+    pub(super) fn observe<T>(&self) -> usize {
+        proof_decl! { let ghost observed; }
+        let value = verus_exec_expr! {{
+            let raw;
+            open_atomic_invariant!(invariant.inner() => state => {
+                let ghost key = invariant.constant();
+                let tracked window = Window::unpack(state, key);
+                let tracked cursor = if head { &window.head } else { &window.tail };
+                let ghost before = view@;
+                proof {
+                    if let Some((taker, returner)) = idle {
+                        window.taker.agree(taker);
+                        window.returner.agree(returner);
+                        let ghost covering = if head { taker@.view } else { returner@.view };
+                        cursor.point.get_timestamp_monotonic(before, covering);
+                        assert(cursor.seen(before, cursor.stamp()));
+                    }
+                }
+                let (value, Ghost(read)) = self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(&cursor.point));
+                raw = value;
+                proof {
+                    assert(read.order == Ordering::Acquire);
+                    assert(load_acquire(cursor.point, before, view@, raw, read.timestamp, read.message_view));
+                    assert(cursor.has(read.timestamp));
+                    if idle.is_some() {
+                        cursor.read_position(raw, read, before, view@, cursor.stamp());
+                    }
+                    observed = CursorObservation { location: self.loc(), position: cursor.position(read.timestamp), read };
+                    state = window.pack(key);
+                }
+            });
+            raw
+        }};
+        proof_with! { |= Ghost(observed) }
+        value
+    }
+
+    #[inline(always)]
+    #[allow(dead_code, reason = "the wraparound fixture samples the native cursor")]
     #[verus_spec(result =>
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(point): Tracked<&AtomicPointsTo<usize>>
             -> observation: Ghost<LoadData>

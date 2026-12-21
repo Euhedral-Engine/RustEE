@@ -1,7 +1,7 @@
 // verus: proven
 //! The single-returner, single-allocator reuse ring.
 
-use super::reuse::{cell_index, has_room};
+use super::reuse::{cell_index, has_room, observed_count};
 use super::{Cell, Cursor};
 use crate::atomics::padding::{CachePadded, padded_get};
 use crate::box_lease;
@@ -16,9 +16,13 @@ use crate::box_lease::BoxLease;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::chunk_access::CellLease;
 #[cfg(verus_keep_ghost)]
+use crate::queues::verus::chunk_history::{CountSamples, CursorObservation};
+#[cfg(verus_keep_ghost)]
 use crate::queues::verus::chunk_reuse::{counter, wrapping_distance, wrapping_successor};
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::chunk_window::{RingInvariant, RingKey, SampleFrom, SideRight, Window};
+use crate::queues::verus::chunk_window::{
+    IdleRights, RingInvariant, RingKey, SampleFrom, SideRight, Window,
+};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 #[cfg(verus_keep_ghost)]
@@ -61,6 +65,99 @@ impl<T> Ring<T> {
 
 #[verus_verify]
 impl<T> Ring<T> {
+    #[inline]
+    #[verus_spec(result =>
+        with Tracked(invariant): Tracked<&RingInvariant<T>>, Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(idle): Tracked<IdleRights>, Ghost(mask): Ghost<usize> -> sampled: Ghost<CountSamples>
+        requires
+            self.matches(invariant.constant(), max, mask),
+            (invariant.constant().observes_idle(idle, old(view)@)),
+        ensures
+            result <= max, result == sampled@.count(max),
+            idle matches Some((head, tail)) ==> result == tail@.position - head@.position,
+            sampled@.valid(max, invariant.constant().head, invariant.constant().tail),
+            final(view)@.contains(old(view)@),
+        opens_invariants [invariant.namespace()]
+        no_unwind
+    )]
+    pub(super) fn len(&self, max: usize) -> usize {
+        proof_decl! { let ghost first_tail; let ghost sampled; }
+        let tail = {
+            proof_with! { Tracked(invariant), Tracked(&mut *view), Ghost(false), Tracked(idle) => Ghost(first_tail) }
+            padded_get(&self.tail).observe::<T>()
+        };
+        let count = {
+            proof_with! { Tracked(invariant), Tracked(view), Tracked(idle), Ghost(mask), Ghost(first_tail) => Ghost(sampled) }
+            self.len_from_tail_sample(max, tail)
+        };
+        proof_with! { |= Ghost(sampled) }
+        count
+    }
+
+    #[inline]
+    #[allow(
+        clippy::manual_unwrap_or,
+        clippy::manual_unwrap_or_default,
+        reason = "the library specifications can open arbitrary invariants"
+    )]
+    #[verus_spec(result =>
+        with Tracked(invariant): Tracked<&RingInvariant<T>>, Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(idle): Tracked<IdleRights>, Ghost(mask): Ghost<usize>, Ghost(first_tail): Ghost<CursorObservation>
+            -> sampled: Ghost<CountSamples>
+        requires
+            self.matches(invariant.constant(), max, mask),
+            (invariant.constant().observes_idle(idle, old(view)@)),
+            first_tail.location == invariant.constant().tail,
+            first_tail.read.order == Ordering::Acquire,
+            tail == counter(first_tail.position),
+            idle matches Some((_, returner)) ==> first_tail.position == returner@.position,
+        ensures
+            result <= max, result == sampled@.count(max),
+            idle matches Some((head, tail)) ==> result == tail@.position - head@.position,
+            sampled@.first_tail == first_tail,
+            sampled@.valid(max, invariant.constant().head, invariant.constant().tail),
+            final(view)@.contains(old(view)@),
+        opens_invariants [invariant.namespace()]
+        no_unwind
+    )]
+    pub(super) fn len_from_tail_sample(&self, max: usize, tail: usize) -> usize {
+        proof_decl! { let ghost head_sample; }
+        let head = {
+            proof_with! { Tracked(invariant), Tracked(&mut *view), Ghost(true), Tracked(idle) => Ghost(head_sample) }
+            padded_get(&self.head).observe::<T>()
+        };
+        if let Some(count) = observed_count(max, tail, head) {
+            verus_exec_expr! { proof {
+                if let Some((taker, returner)) = idle {
+                    wrapping_distance(taker@.position, returner@.position);
+                }
+            } }
+            return {
+                proof_with! { |= Ghost(CountSamples { first_tail, head: head_sample, retry_tail: None }) }
+                count
+            };
+        }
+
+        verus_exec_expr! { proof {
+            if let Some((taker, returner)) = idle {
+                wrapping_distance(taker@.position, returner@.position);
+                assert(false);
+            }
+        } }
+        // A pop can pass the first tail sample.
+        proof_decl! { let ghost retry_tail; }
+        let tail = {
+            proof_with! { Tracked(invariant), Tracked(view), Ghost(false), Tracked(idle) => Ghost(retry_tail) }
+            padded_get(&self.tail).observe::<T>()
+        };
+        let count = match observed_count(max, tail, head) {
+            Some(count) => count,
+            None => 0,
+        };
+        proof_with! { |= Ghost(CountSamples { first_tail, head: head_sample, retry_tail: Some(retry_tail) }) }
+        count
+    }
+
     #[inline]
     #[allow(
         clippy::unused_unit,
