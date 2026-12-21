@@ -42,6 +42,11 @@ euhedral-data-structures/src/pool/banked_lifo/verus/metadata.rs MetadataBinding 
 euhedral-data-structures/src/pool/banked_lifo/verus/metadata.rs MetadataKey objective
 euhedral-data-structures/src/pool/banked_lifo/verus/metadata.rs MetadataVacancy objective
 euhedral-data-structures/src/pool/banked_lifo/verus/metadata.rs VacantEpoch objective
+euhedral-data-structures/src/pool/banked_lifo/verus/pending.rs DrainEntitlement objective
+euhedral-data-structures/src/pool/banked_lifo/verus/pending.rs PendingBindingData objective
+euhedral-data-structures/src/pool/banked_lifo/verus/pending.rs PendingEpoch objective
+euhedral-data-structures/src/pool/banked_lifo/verus/pending.rs PendingPop objective
+euhedral-data-structures/src/pool/banked_lifo/verus/pending.rs PendingState objective
 euhedral-data-structures/src/pool/banked_lifo/verus/record.rs EpochRead objective
 euhedral-data-structures/src/pool/banked_lifo/verus/record.rs FieldStamp objective
 euhedral-data-structures/src/pool/banked_lifo/verus/record.rs FieldState objective
