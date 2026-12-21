@@ -76,8 +76,9 @@ class VirTrust(unittest.TestCase):
             ("result::t%Result", "Err", '"result"',
              "(Typ Datatype (Dt Path euhedral_data_structures::t%cleanup::t%native::t%PanicPayload) () ())",
              "euhedral_data_structures::cleanup", "clear_remaining"),
-            ("option::t%Option", "Some", '"item"', '(Typ TypParam "T")',
-             "euhedral_data_structures::cleanup", "clear_remaining"),
+            ("result::t%Result", "Err", '"result"',
+             "(Typ Datatype (Dt Path euhedral_data_structures::t%cleanup::t%native::t%PanicPayload) () ())",
+             "euhedral_data_structures::queues::plain_queue", "clear_items"),
         )
         read = "(UnfinalizedReadKind :preliminary_kind (ReadKind Spec) :id 18446744073709551615)"
         for kind, variant, local, payload, module, method in cases:

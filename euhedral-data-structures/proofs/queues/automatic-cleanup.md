@@ -17,10 +17,14 @@ return queue. Explicit concurrent queue clear and drain preserve their
 callback and item ownership rules. A `Pooled` reset failure still follows
 the [reset policy](../pool/object-pools.md).
 
-The [checked cleanup loops](../../src/cleanup.rs) use the existing vector
-drain contracts. The [native panic boundary](../../src/cleanup/native.rs)
-captures one unwinding destructor panic per item and contains a panic from
-dropping that panic's payload. It forgets the final secondary payload to
+The [checked cleanup loops](../../src/cleanup.rs) destroy items in place so
+large values stay in their existing storage. The vector cleanup owns the
+initialized slots until their destructors finish. PlainQueue restores each
+consumed head from the ring's vacant slot and advances its bookkeeping
+before propagating an explicit clear panic. The
+[native boundary](../../src/cleanup/native.rs) captures one unwinding
+destructor panic per item and contains a panic from dropping that panic's
+payload. It forgets the final secondary payload to
 avoid another destructor call. The boundary relies on Rust's unwind and
 destructor dispatch and allocates no storage on the successful path. Rust's
 panic hook still runs for caught panics. Concurrent chunk traversal and slot
@@ -31,6 +35,8 @@ The [compiled regressions](../../tests/automatic_cleanup.rs) check exact
 destructor calls across chunks, partitions, and the object pool's separate
 storage during normal drop and an active unwind. They also check preservation
 of the first explicit-clear panic and explicit boxed return behavior. The
+[worker-stack cases](../../tests/automatic_cleanup.rs) exercise empty
+containers and large populated items alongside unwind cleanup. The
 [pointer slot test](../../tests/unit/queues/chunk.rs) checks cleanup across
 multiple compact-pointer chunks. The [last-producer regression](../../tests/unit/pool/recycler.rs)
 checks that a recycler gets its original refused box while its final producer

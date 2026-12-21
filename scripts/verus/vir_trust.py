@@ -68,8 +68,11 @@ POOL_ENUM_MOVES = {
     "euhedral_data_structures::cleanup": {
         "drop_quietly": ("result_panic",),
         "discard_panic": ("result_panic",),
-        "clear_remaining": ("option_value", "result_panic"),
-        "discard_remaining": ("option_value",),
+        "clear_remaining": ("result_panic",),
+        "discard_remaining": ("result_panic",),
+    },
+    "euhedral_data_structures::queues::plain_queue": {
+        "clear_items": ("result_panic",),
     },
 }
 POOL_PARAM = ["Typ", "TypParam", '"T"']

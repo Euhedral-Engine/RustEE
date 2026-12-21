@@ -5,6 +5,7 @@ euhedral-data-structures/src/atomics/atomic_long.rs RetryAttempt objective
 euhedral-data-structures/src/atomics/thread_random/state.rs RandomStep objective
 euhedral-data-structures/src/atomics/verus/padding.rs ExCachePadded objective
 euhedral-data-structures/src/cleanup/native.rs PanicPayload objective
+euhedral-data-structures/src/cleanup/native.rs VecDropRange objective
 euhedral-data-structures/src/collections/intrusive_list.rs LinkProjection objective
 euhedral-data-structures/src/collections/vec_support.rs WholeVecDrain objective
 euhedral-data-structures/src/pool/object.rs Checkout objective

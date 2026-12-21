@@ -670,30 +670,41 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             ),
             (
                 "discard_vec",
-                "let mut drain = vec_drain_all(values); discard_remaining(&mut drain);",
+                "let mut drain = take_vec_slots(values); discard_remaining(&mut drain);",
             ),
             (
                 "clear_vec",
-                "let mut drain = vec_drain_all(values); clear_remaining(&mut drain);",
+                "let mut drain = take_vec_slots(values); clear_remaining(&mut drain);",
             ),
             (
                 "clear_remaining",
-                "loop decreases drain_items(*drain).len(), {
-                    match vec_drain_next(drain) {
-                        Some(item) => { if let Err(panic) = catch_drop(item) {
-                            discard_remaining(drain); resume(panic);
-                        } } None => return,
-                    }
+                "loop decreases remaining(*drain).len(), {
+                    let (dropped, result) = drop_vec_next(drain);
+                    if let Err(panic) = result { discard_remaining(drain); resume(panic); }
+                    if !dropped { return; }
                 }",
             ),
             (
                 "discard_remaining",
-                "loop decreases drain_items(*drain).len(), {
-                match vec_drain_next(drain) { Some(item) => drop_quietly(item), None => return, }
-            }",
+                "loop decreases remaining(*drain).len(), {
+                    let (dropped, result) = drop_vec_next(drain);
+                    if let Err(panic) = result { discard_panic(panic); }
+                    if !dropped { return; }
+                }",
             ),
         ],
         "cleanup/native.rs" => &[
+            ("take_vec_slots", "let data = values.as_mut_ptr(); let len = values.len();
+                unsafe { values.set_len(0) };
+                VecDropRange { data, next: 0, len, _borrow: PhantomData }"),
+            ("drop_vec_next", "if range.next == range.len { return (false, Ok(())); }
+                let index = range.next; range.next += 1;
+                let result = catch_unwind(AssertUnwindSafe(|| unsafe { range.data.add(index).drop_in_place() }));
+                (true, result.map_err(PanicPayload))"),
+            ("catch_slot_drop", "let data = slots.as_mut_ptr();
+                let result = catch_unwind(AssertUnwindSafe(|| unsafe { data.add(occupied).drop_in_place() }));
+                unsafe { ptr::copy_nonoverlapping(data.add(vacant), data.add(occupied), 1) };
+                result.map_err(PanicPayload)"),
             (
                 "catch_drop",
                 "catch_unwind(AssertUnwindSafe(move || drop(value))).map_err(PanicPayload)",
@@ -707,10 +718,6 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 super::discard_panic(PanicPayload(payload));
             }",
             ),
-        ],
-        "collections/vec_support.rs" => &[
-            ("vec_drain_all", "WholeVecDrain(values.drain(..))"),
-            ("vec_drain_next", "drain.0.next()"),
         ],
         "queues/plain_queue.rs" => &[
             (
@@ -729,11 +736,16 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                         self.ring_slots() == old(self).ring_slots(),
                     decreases self.contents().len(),
                 {
-                    let discarded = self.poll();
-                    if quietly { drop_quietly(discarded); } else { drop_value(discarded); }
+                    if let Err(payload) = self.items.discard_front() {
+                        if quietly { discard_panic(payload); } else { resume(payload); }
+                    }
                 }",
             ),
         ],
+        "queues/plain_queue/ring.rs" => &[("discard_front", "let ghost before = *self;
+            let head = self.head; let tail = self.tail;
+            let result = catch_slot_drop(&mut self.slots, head, tail);
+            self.advance_past_vacant_head(Ghost(before)); result")],
         _ => &[],
     };
     problems.extend(required_effects(tokens, methods, "cleanup effects"));

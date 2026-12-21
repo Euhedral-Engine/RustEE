@@ -109,25 +109,24 @@ pub(super) fn vec_swap_remove<T>(values: &mut Vec<T>, index: usize) -> (removed:
 
 #[verifier::external_body]
 #[verifier::reject_recursive_types(T)]
-pub(crate) struct WholeVecDrain<'a, T>(Drain<'a, T>);
+pub(super) struct WholeVecDrain<'a, T>(Drain<'a, T>);
 
-pub(crate) uninterp spec fn drain_items<T>(drain: WholeVecDrain<'_, T>) -> Seq<T>;
+pub(super) uninterp spec fn drain_items<T>(drain: WholeVecDrain<'_, T>) -> Seq<T>;
 
 #[verifier::external_body]
 #[inline]
-pub(crate) fn vec_drain_all<T>(values: &mut Vec<T>) -> (drain: WholeVecDrain<'_, T>)
+pub(super) fn vec_drain_all<T>(values: &mut Vec<T>) -> (drain: WholeVecDrain<'_, T>)
     ensures
         drain_items(drain) == old(values)@,
         final(values)@.len() == 0,
         allocated_capacity(*final(values)) == allocated_capacity(*old(values)),
-    no_unwind
 {
     WholeVecDrain(values.drain(..))
 }
 
 #[verifier::external_body]
 #[inline]
-pub(crate) fn vec_drain_next<T>(drain: &mut WholeVecDrain<'_, T>) -> (value: Option<T>)
+pub(super) fn vec_drain_next<T>(drain: &mut WholeVecDrain<'_, T>) -> (value: Option<T>)
     ensures
         value.is_some() == (drain_items(*old(drain)).len() > 0),
         value is Some ==> value.unwrap() == drain_items(*old(drain))[0]

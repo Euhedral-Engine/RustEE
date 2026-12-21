@@ -50,7 +50,7 @@ object checkout and return need no steady allocation in that storage or
 the bounded return queue. A factory, a reset callback, or a destructor
 can have its own allocation effects. The native weak-handle contracts
 carry the identity and temporary strong lifetime of the producer. Rust
-dispatches the two native destructor entries. The workspace source audit
+dispatches the native destructor entries. The workspace source audit
 checks their exact delegation and the pool's cleanup call sites. The
 [reset boundary](../../src/pool/return_drop/native.rs) supplies the native
 function pointer call and the unwind state. The shared cleanup boundary

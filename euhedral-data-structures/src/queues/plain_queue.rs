@@ -3,7 +3,7 @@ use super::queue::Sink;
 use super::queue_utils::RingLayout;
 #[cfg(verus_keep_ghost)]
 use super::queue_utils::rounded_slots;
-use crate::cleanup::{drop_quietly, drop_value};
+use crate::cleanup::{PanicPayload, discard_panic, resume};
 use vstd::prelude::*;
 
 use callbacks::Callbacks;
@@ -231,33 +231,78 @@ impl<T> QueueState<T> {
         if self.count == 0 {
             return None;
         }
-        let ghost before = self.rings();
-        let ghost slots = self._slots@;
+        let ghost before = *self;
         let head = chain_front_mut(&mut self.chunks);
         proof {
             reveal_with_fuel(chunk_contents, 2);
-            if before.len() == 1 {
-                assert(before.skip(1) =~= Seq::<RingChunk<T>>::empty());
-            }
             assert(head.contents().len() > 0);
         }
         let item = head.pop();
         let empty = head.is_empty();
+        proof { assert(self.rings().skip(1) =~= before.rings().skip(1)); }
+        self.finish_removal(empty, Ghost(before));
+        Some(item)
+    }
+
+    #[inline]
+    fn discard_front(&mut self) -> Result<(), PanicPayload>
+        requires old(self).valid(), old(self).contents().len() > 0,
+        ensures
+            final(self).valid(),
+            final(self)._slots@ == old(self)._slots@,
+            final(self).rings().len() <= old(self).rings().len(),
+            final(self).contents() == old(self).contents().skip(1),
+        no_unwind
+    {
+        let ghost before = *self;
+        let head = chain_front_mut(&mut self.chunks);
+        proof {
+            reveal_with_fuel(chunk_contents, 2);
+            assert(head.contents().len() > 0);
+        }
+        let result = head.discard_front();
+        let empty = head.is_empty();
+        proof { assert(self.rings().skip(1) =~= before.rings().skip(1)); }
+        self.finish_removal(empty, Ghost(before));
+        result
+    }
+
+    #[inline]
+    fn finish_removal(&mut self, empty: bool, Ghost(before): Ghost<Self>)
+        requires
+            before.valid(), before.count > 0,
+            old(self).count == before.count, old(self)._slots@ == before._slots@,
+            old(self).rings().len() == before.rings().len(),
+            old(self).rings().skip(1) == before.rings().skip(1),
+            old(self).rings()[0].valid(),
+            old(self).rings()[0].slot_count() == before._slots@,
+            before.rings()[0].contents().len() > 0,
+            old(self).rings()[0].contents() == before.rings()[0].contents().skip(1),
+            empty == (old(self).rings()[0].contents().len() == 0),
+        ensures
+            final(self).valid(),
+            final(self)._slots@ == before._slots@,
+            final(self).rings().len() <= before.rings().len(),
+            final(self).contents() == before.contents().skip(1),
+        no_unwind
+    {
+        let ghost rings = before.rings();
+        let ghost slots = before._slots@;
         let ghost updated = self.rings();
         proof {
-            assert(updated.skip(1) =~= before.skip(1));
-            assert(chunk_contents(updated) =~= chunk_contents(before).skip(1));
+            reveal_with_fuel(chunk_contents, 2);
+            assert(chunk_contents(updated) =~= chunk_contents(rings).skip(1));
         }
         if empty && chain_len(&self.chunks) > 1 {
             let _retired = chain_pop_front(&mut self.chunks);
             proof {
-                assert(self.rings() =~= before.skip(1));
+                assert(self.rings() =~= rings.skip(1));
                 assert(self.contents() =~= chunk_contents(updated));
                 assert forall|i: int| 0 <= i < self.rings().len() implies {
                     let ring = #[trigger] self.rings()[i];
                     ring.valid() && ring.slot_count() == slots && ring.contents().len() > 0
                 } by {
-                    assert(self.rings()[i] == before[i + 1]);
+                    assert(self.rings()[i] == rings[i + 1]);
                 }
             }
         } else {
@@ -268,13 +313,14 @@ impl<T> QueueState<T> {
                         && (updated.len() > 1 ==> ring.contents().len() > 0)
                 } by {
                     if i > 0 {
-                        assert(updated[i] == before[i]);
+                        assert(updated.skip(1)[i - 1] == updated[i]);
+                        assert(rings.skip(1)[i - 1] == rings[i]);
+                        assert(updated[i] == rings[i]);
                     }
                 }
             }
         }
         self.count -= 1;
-        Some(item)
     }
 }
 
@@ -628,11 +674,12 @@ impl<T> PlainQueue<T> {
                 self.ring_slots() == old(self).ring_slots(),
             decreases self.contents().len(),
         {
-            let discarded = self.poll();
-            if quietly {
-                drop_quietly(discarded);
-            } else {
-                drop_value(discarded);
+            if let Err(payload) = self.items.discard_front() {
+                if quietly {
+                    discard_panic(payload);
+                } else {
+                    resume(payload);
+                }
             }
         }
     }

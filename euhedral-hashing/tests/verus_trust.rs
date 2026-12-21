@@ -664,7 +664,24 @@ fn object_pool_return_audit_requires_the_automatic_cleanup_policy() {
 #[test]
 fn automatic_cleanup_audit_requires_the_original_payload_and_one_secondary_disposal() {
     let path = "euhedral-data-structures/src/cleanup/native.rs";
-    let cleanup = "fn catch_drop<T>(value: T) -> Result<(), PanicPayload> {
+    let cleanup = "fn take_vec_slots<T>(values: &mut Vec<T>) -> VecDropRange<'_, T> {
+        let data = values.as_mut_ptr(); let len = values.len();
+        unsafe { values.set_len(0) };
+        VecDropRange { data, next: 0, len, _borrow: PhantomData }
+    }
+    fn drop_vec_next<T>(range: &mut VecDropRange<'_, T>) -> (bool, Result<(), PanicPayload>) {
+        if range.next == range.len { return (false, Ok(())); }
+        let index = range.next; range.next += 1;
+        let result = catch_unwind(AssertUnwindSafe(|| unsafe { range.data.add(index).drop_in_place() }));
+        (true, result.map_err(PanicPayload))
+    }
+    fn catch_slot_drop<T>(slots: &mut Vec<Option<T>>, occupied: usize, vacant: usize) -> Result<(), PanicPayload> {
+        let data = slots.as_mut_ptr();
+        let result = catch_unwind(AssertUnwindSafe(|| unsafe { data.add(occupied).drop_in_place() }));
+        unsafe { ptr::copy_nonoverlapping(data.add(vacant), data.add(occupied), 1) };
+        result.map_err(PanicPayload)
+    }
+    fn catch_drop<T>(value: T) -> Result<(), PanicPayload> {
         catch_unwind(AssertUnwindSafe(move || drop(value))).map_err(PanicPayload)
     }
     fn drop_value<T>(value: T) { drop(value); }
@@ -679,6 +696,12 @@ fn automatic_cleanup_audit_requires_the_original_payload_and_one_secondary_dispo
     assert!(check(cleanup).is_empty());
     for changed in [
         cleanup.replace("resume_unwind(payload.0)", "panic!(\"replacement\")"),
+        cleanup.replace("values.set_len(0)", "values.set_len(len)"),
+        cleanup.replace("range.next += 1;", ""),
+        cleanup.replace(
+            "data.add(vacant), data.add(occupied)",
+            "data.add(occupied), data.add(vacant)",
+        ),
         cleanup.replace("forget(payload);", "drop(payload);"),
         cleanup.replace(
             "super::discard_panic(PanicPayload(payload));",
