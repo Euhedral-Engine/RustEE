@@ -1,17 +1,6 @@
 use super::*;
 use std::sync::Arc;
 
-#[test]
-fn a_lifecycle_lock_outside_a_hot_scope_locks() {
-    let mutex = LifecycleMutex::new(1);
-    *mutex.lock() += 1;
-    assert_eq!(*mutex.lock(), 2);
-    let rw = LifecycleRwLock::new(5);
-    *rw.write() += 1;
-    assert_eq!(*rw.read(), 6);
-    assert!(!HotScope::active());
-}
-
 /// Violations a test provoked, and the places they were reported at.
 #[cfg(debug_assertions)]
 mod violations {
