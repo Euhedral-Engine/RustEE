@@ -2,14 +2,21 @@
 //! Exact admission and lock-free checkout of reusable slots.
 
 use super::super::banked_lifo::StorageError;
+#[cfg(verus_keep_ghost)]
+use super::super::banked_lifo::trusted::owns_write;
 use bits::low_bits;
 #[cfg(verus_keep_ghost)]
 pub(super) use credits::CreditIssuer;
 use credits::Credits;
+pub(super) use credits::LinkDirectory;
+#[cfg(verus_keep_ghost)]
+pub(super) use credits::LinkOwner;
 #[cfg(verus_keep_ghost)]
 use credits::physical_word::CurrentWord;
 use credits::physical_word::PhysicalWord;
-pub(super) use credits::physical_word::{SlotLease, SlotPublication};
+#[cfg(verus_keep_ghost)]
+pub(super) use credits::physical_word::SlotLease;
+pub(super) use credits::physical_word::{SlotCheckout, SlotPublication};
 #[cfg(verus_keep_ghost)]
 pub(super) use credits::values;
 #[cfg(verus_keep_ghost)]
@@ -26,7 +33,7 @@ use euhedral_weak_memory::thread_view::ThreadView;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(verus_keep_ghost)]
-use values::{ValueOwner, extract_values, pending_values};
+use values::{SlotCustody, extract_slots, pending_slots};
 use vstd::cell::CellId;
 use vstd::prelude::*;
 
@@ -46,6 +53,8 @@ pub(super) struct AvailableSlots {
     words: Vec<PhysicalWord>,
     #[allow(dead_code, reason = "the layout is used only in proofs")]
     value_locations: Ghost<Seq<CellId>>,
+    #[allow(dead_code, reason = "the link directory is used only in proofs")]
+    link_directory: Ghost<LinkDirectory>,
 }
 
 #[allow(dead_code, reason = "the return receipt is used only in proofs")]
@@ -58,7 +67,7 @@ pub tracked struct SlotReturn {
 pub tracked enum PushAdmission {
     Invalid(CreditCall),
     Full(CreditReceipt),
-    Granted(SlotLease, CreditReceipt),
+    Granted(SlotCheckout, CreditReceipt),
 }
 
 impl AvailableSlots {
@@ -114,23 +123,42 @@ impl AvailableSlots {
         self.value_locations@
     }
 
+    pub closed spec fn link_directory(&self) -> LinkDirectory {
+        self.link_directory@
+    }
+
+    pub(super) open spec fn owns_checkout(&self, idx: u32, checkout: SlotCheckout, view: ThreadView) -> bool {
+        let lease = checkout.lease;
+        &&& idx < self.slots()
+        &&& lease.element() == idx
+        &&& lease.instance_id() == self.identity()
+        &&& lease.valid_publication()
+        &&& lease.value_owner().valid(self.value_locations()[idx as int])
+        &&& lease.value_owner().seen(view)
+        &&& view.contains(lease.released_view())
+        &&& owns_write(self.link_directory(), idx as nat, checkout.link, view)
+    }
+
     pub closed spec fn wf(&self, bitmap_ns: int) -> bool {
         &&& self.credits.wf()
         &&& 0 < self.slots() <= u32::MAX
         &&& self.value_locations().len() == self.slots()
         &&& self.words@.len() == (self.slots() + 63) / 64
         &&& forall|word: int| 0 <= word < self.words@.len()
-            ==> word_layout(#[trigger] self.words@[word], self.credits, word, bitmap_ns, self.value_locations())
+            ==> word_layout(#[trigger] self.words@[word], self.credits, word, bitmap_ns, self.value_locations(), self.link_directory())
     }
 }
 
-spec fn word_layout(word: PhysicalWord, credits: Credits, index: int, ns: int, locations: Seq<CellId>) -> bool {
+spec fn word_layout(word: PhysicalWord, credits: Credits, index: int, ns: int, locations: Seq<CellId>,
+    directory: LinkDirectory,
+) -> bool {
     &&& word.wf()
     &&& word.identity() == credits.identity()
     &&& word.slots() == credits.slots()
     &&& word.word_index() == index
     &&& word.namespace() == ns
     &&& word.value_locations() == locations
+    &&& word.link_directory() == directory
 }
 
 } // verus!
@@ -164,13 +192,7 @@ impl AvailableSlots {
                 PushAdmission::Granted(slot, receipt) => {
                     &&& class < CLASSES
                     &&& result is Ok
-                    &&& result->Ok_0 < self.slots()
-                    &&& slot.element() == result->Ok_0
-                    &&& slot.instance_id() == self.identity()
-                    &&& final(vs)@.contains(slot.released_view())
-                    &&& slot.valid_publication()
-                    &&& slot.value_owner().valid(self.value_locations()[slot.element() as int])
-                    &&& slot.value_owner().seen(final(vs)@)
+                    &&& self.owns_checkout(result->Ok_0, slot, final(vs)@)
                     &&& receipt.instance_id() == self.identity()
                     &&& receipt.element().0 == call.key()
                     &&& receipt.element().2.granted()
@@ -215,12 +237,14 @@ impl AvailableSlots {
 
     #[verus_spec(result =>
         with Ghost(credit_ns): Ghost<int>, Ghost(bitmap_ns): Ghost<int>,
-            Ghost(locations): Ghost<Seq<CellId>>, Tracked(owners): Tracked<Map<nat, ValueOwner>>,
+            Ghost(locations): Ghost<Seq<CellId>>, Ghost(directory): Ghost<LinkDirectory>,
+            Tracked(owners): Tracked<Map<nat, SlotCustody>>,
             Tracked(view): Tracked<ViewSeen> -> issuer: Tracked<CreditIssuer>
         requires capacity != 0, words@.len() == 0, locations.len() == capacity,
-            pending_values(locations, owners, 0, view@),
+            pending_slots(locations, directory, owners, 0, view@),
         ensures result.wf(bitmap_ns), result.slots() == capacity as nat,
             result.value_locations() == locations,
+            result.link_directory() == directory,
             result.credit_ns() == credit_ns, issuer@.instance_id() == result.identity(),
             issuer@.value() == 0,
     )]
@@ -264,10 +288,10 @@ impl AvailableSlots {
                 word_count as nat == (capacity as nat + 63) / 64,
                 capacity > 0,
                 locations.len() == capacity,
-                pending_values(locations, owners, index as nat, view@),
+                pending_slots(locations, directory, owners, index as nat, view@),
                 tail_bits == capacity % 64u32,
                 forall|old: int| 0 <= old < index
-                    ==> word_layout(#[trigger] words@[old], credits, old, bitmap_ns, locations),
+                    ==> word_layout(#[trigger] words@[old], credits, old, bitmap_ns, locations, directory),
                 forall|at: nat| index <= at < word_count
                     ==> #[trigger] tokens.dom().contains(at),
                 forall|at: nat| 0 <= at < word_count
@@ -296,23 +320,26 @@ impl AvailableSlots {
                     assert(!is_free(layout[index as nat], bit_of(idx)));
                 }
             }
-            let tracked free = extract_values(locations, &mut owners, index as nat, view@);
+            let tracked free = extract_slots(locations, directory, &mut owners, index as nat, view@);
             let word = PhysicalWord::new(
                 value, Ghost(bitmap_ns), Tracked(instance.clone()), Tracked(word_token), Tracked(returns),
-                Ghost(locations), Tracked((free, view)),
+                Ghost((locations, directory)), Tracked((free, view)),
             );
             words.push(word);
             index += 1;
         }
         }
-        let slots = verus_exec_expr! { Self { credits, words, value_locations: Ghost(locations) } };
+        let slots = verus_exec_expr! {
+            Self { credits, words, value_locations: Ghost(locations), link_directory: Ghost(directory) }
+        };
         proof_with! { |= Tracked(issuer) }
         slots
     }
 
     #[verus_spec(
         with Tracked(vs): Tracked<&mut SlotView>, Ghost(bitmap_ns): Ghost<int>,
-            Tracked(slot): Tracked<SlotLease>, Tracked(call): Tracked<CreditCall>
+            Tracked(slot): Tracked<SlotLease>, Tracked(link): Tracked<LinkOwner>,
+            Tracked(call): Tracked<CreditCall>
             -> returned: Tracked<SlotReturn>
         requires
             self.wf(bitmap_ns),
@@ -322,6 +349,7 @@ impl AvailableSlots {
             vs@.contains(slot.released_view()),
             slot.value_owner().valid(self.value_locations()[idx as int]),
             slot.value_owner().seen(vs@),
+            owns_write(self.link_directory(), idx as nat, link, vs@),
             call.instance_id() == self.identity(),
             call.value() == Some(idx as nat),
         ensures
@@ -345,11 +373,11 @@ impl AvailableSlots {
             assert(idx >> 6 == idx / 64u32) by (bit_vector);
             assert(index as nat == word_of(idx as nat));
             assert(index < self.words@.len());
-            assert(word_layout(self.words@[index as int], self.credits, index as int, bitmap_ns, self.value_locations()));
+            assert(word_layout(self.words@[index as int], self.credits, index as int, bitmap_ns, self.value_locations(), self.link_directory()));
         }
         let word = &self.words[index];
         let (_credit, _publication) = verus_exec_expr! {
-            word.publish_return(idx, Tracked(vs), Tracked(slot))
+            word.publish_return(idx, Tracked(vs), Tracked(SlotCheckout { lease: slot, link }))
         };
         proof_decl! { let tracked credit = _credit.get(); }
         proof_decl! { let tracked receipt: CreditReceipt; }
@@ -365,7 +393,7 @@ impl AvailableSlots {
 
 verus! {
 
-type ClaimToken = Result<SlotLease, SlotState::reserved>;
+type ClaimToken = Result<SlotCheckout, SlotState::reserved>;
 
 spec fn inspected(miss: (CurrentWord, Seen<u64>), index: int, read_id: vstd::tokens::InstanceId) -> bool {
     &&& miss.0.index == index
@@ -419,7 +447,7 @@ impl AvailableSlots {
         Tracked(vs): Tracked<&mut SlotView>,
         Ghost(ns): Ghost<int>,
         Tracked(call): Tracked<CreditCall>,
-    ) -> (out: (Option<u32>, Tracked<(Option<SlotLease>, CreditReceipt)>))
+    ) -> (out: (Option<u32>, Tracked<(Option<SlotCheckout>, CreditReceipt)>))
         requires
             self.wf(ns),
             call.instance_id() == self.identity(),
@@ -427,13 +455,7 @@ impl AvailableSlots {
         ensures
             final(vs)@.contains(old(vs)@),
             out.0 is Some <==> out.1@.0 is Some,
-            out.0 is Some ==> out.1@.0->0.instance_id() == self.identity()
-                && out.1@.0->0.element() == out.0->0
-                && final(vs)@.contains(out.1@.0->0.released_view())
-                && out.1@.0->0.valid_publication()
-                && out.1@.0->0.value_owner().valid(self.value_locations()[out.1@.0->0.element() as int])
-                && out.1@.0->0.value_owner().seen(final(vs)@)
-                && out.0->0 < self.slots(),
+            out.0 is Some ==> self.owns_checkout(out.0->0, out.1@.0->0, final(vs)@),
             out.1@.1.instance_id() == self.identity(),
             out.1@.1.element().0 == call.key(),
             out.0 is None <==> out.1@.1.element().2.full(),
@@ -470,13 +492,7 @@ impl AvailableSlots {
         ensures
             final(vs)@.contains(old(vs)@),
             out.0 is Some ==> out.1@ is Ok
-                && out.1@->Ok_0.instance_id() == self.identity()
-                && out.1@->Ok_0.element() == out.0->0
-                && final(vs)@.contains(out.1@->Ok_0.released_view())
-                && out.1@->Ok_0.valid_publication()
-                && out.1@->Ok_0.value_owner().valid(self.value_locations()[out.1@->Ok_0.element() as int])
-                && out.1@->Ok_0.value_owner().seen(final(vs)@)
-                && out.0->0 < self.slots(),
+                && self.owns_checkout(out.0->0, out.1@->Ok_0, final(vs)@),
             out.0 is None ==> out.1@ == Err(reserved),
     {
         let word = &self.words[index];
@@ -507,13 +523,7 @@ impl AvailableSlots {
         ensures
             final(vs)@.contains(old(vs)@),
             out.0 is Some ==> out.1@ is Ok
-                && out.1@->Ok_0.instance_id() == self.identity()
-                && out.1@->Ok_0.element() == out.0->0
-                && final(vs)@.contains(out.1@->Ok_0.released_view())
-                && out.1@->Ok_0.valid_publication()
-                && out.1@->Ok_0.value_owner().valid(self.value_locations()[out.1@->Ok_0.element() as int])
-                && out.1@->Ok_0.value_owner().seen(final(vs)@)
-                && out.0->0 < self.slots(),
+                && self.owns_checkout(out.0->0, out.1@->Ok_0, final(vs)@),
             out.0 is None ==> out.1@ == Err(reserved)
                 && out.2@ is Some
                 && self.words@[index as int].knows(out.2@->0, 0, final(vs)@)
@@ -548,7 +558,7 @@ impl AvailableSlots {
             proof { ThreadView::contains_trans(vs@, prior_view, initial_view); }
             match claim {
                 Ok(bit) => {
-                    assert(token->Ok_0.element() == index * 64 + bit);
+                    assert(token->Ok_0.lease.element() == index * 64 + bit);
                     assert(index * 64 + bit < self.slots());
                     assert(index * 64 + bit <= u32::MAX);
                     assert(index <= u32::MAX);
@@ -573,7 +583,7 @@ impl AvailableSlots {
         Tracked(vs): Tracked<&mut SlotView>,
         Tracked(reserved): Tracked<SlotState::reserved>,
         Ghost(ns): Ghost<int>,
-    ) -> (out: (u32, Tracked<SlotLease>))
+    ) -> (out: (u32, Tracked<SlotCheckout>))
         requires
             self.wf(ns),
             0 < available <= self.slots(),
@@ -581,13 +591,7 @@ impl AvailableSlots {
             reserved.instance_id() == self.identity(),
         ensures
             final(vs)@.contains(old(vs)@),
-            out.1@.instance_id() == self.identity(),
-            out.1@.element() == out.0,
-            final(vs)@.contains(out.1@.released_view()),
-            out.1@.valid_publication(),
-            out.1@.value_owner().valid(self.value_locations()[out.1@.element() as int]),
-            out.1@.value_owner().seen(final(vs)@),
-            out.0 < self.slots(),
+            self.owns_checkout(out.0, out.1@, final(vs)@),
     {
         let words_for_credits = ((available - 1) / 64 + 1) as usize;
         let hint = self.words.len() - words_for_credits;
@@ -621,13 +625,7 @@ impl AvailableSlots {
         ensures
             final(vs)@.contains(old(vs)@),
             out.0 is Some ==> out.1@ is Ok
-                && out.1@->Ok_0.instance_id() == self.identity()
-                && out.1@->Ok_0.element() == out.0->0
-                && final(vs)@.contains(out.1@->Ok_0.released_view())
-                && out.1@->Ok_0.valid_publication()
-                && out.1@->Ok_0.value_owner().valid(self.value_locations()[out.1@->Ok_0.element() as int])
-                && out.1@->Ok_0.value_owner().seen(final(vs)@)
-                && out.0->0 < self.slots(),
+                && self.owns_checkout(out.0->0, out.1@->Ok_0, final(vs)@),
             out.0 is None ==> out.1@ == Err(reserved),
     {
         let ghost initial_view = vs@;
@@ -664,20 +662,14 @@ impl AvailableSlots {
         Tracked(vs): Tracked<&mut SlotView>,
         Tracked(reserved): Tracked<SlotState::reserved>,
         Ghost(ns): Ghost<int>,
-    ) -> (out: (u32, Tracked<SlotLease>))
+    ) -> (out: (u32, Tracked<SlotCheckout>))
         requires
             self.wf(ns),
             reserved.count() == 1,
             reserved.instance_id() == self.identity(),
         ensures
             final(vs)@.contains(old(vs)@),
-            out.1@.instance_id() == self.identity(),
-            out.1@.element() == out.0,
-            final(vs)@.contains(out.1@.released_view()),
-            out.1@.valid_publication(),
-            out.1@.value_owner().valid(self.value_locations()[out.1@.element() as int]),
-            out.1@.value_owner().seen(final(vs)@),
-            out.0 < self.slots(),
+            self.owns_checkout(out.0, out.1@, final(vs)@),
     {
         let ghost initial_view = vs@;
         let tracked mut held = reserved;

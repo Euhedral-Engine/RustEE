@@ -9,6 +9,7 @@ use vstd::cell::CellId;
 use vstd::prelude::*;
 
 use super::super::super::SlotLease;
+use crate::pool::banked_lifo::trusted::{LinkDirectory, LinkOwner, owns_write};
 
 verus! {
 
@@ -77,42 +78,76 @@ impl ValueOwner {
     }
 }
 
+pub(in crate::pool::size_class_pool) tracked struct SlotCustody {
+    pub tracked word: ValueOwner,
+    pub tracked link: LinkOwner,
+}
+
+impl SlotCustody {
+    pub(in crate::pool::size_class_pool) open spec fn ready(
+        self, location: CellId, directory: LinkDirectory, index: nat, view: ThreadView,
+    ) -> bool {
+        &&& self.word.valid(location)
+        &&& self.word.seen(view)
+        &&& owns_write(directory, index, self.link, view)
+    }
+
+    pub(in crate::pool::size_class_pool) proof fn seen_after(
+        self, location: CellId, directory: LinkDirectory, index: nat,
+        before: ThreadView, after: ThreadView,
+    )
+        requires self.ready(location, directory, index, before), after.contains(before),
+        ensures self.ready(location, directory, index, after),
+    {
+        self.word.seen_after(before, after);
+        self.link.point.get_timestamp_monotonic(after, before);
+    }
+}
+
+pub(in crate::pool::size_class_pool) open spec fn pending_links(
+    directory: LinkDirectory, owners: Map<nat, LinkOwner>, from: nat, capacity: nat, view: ThreadView,
+) -> bool {
+    &&& forall|idx: nat| #[trigger] owners.dom().contains(idx) <==> from <= idx < capacity
+    &&& forall|idx: nat| #[trigger] owners.dom().contains(idx)
+        ==> owns_write(directory, idx, owners[idx], view)
+}
+
 pub(in crate::pool::size_class_pool) open spec fn locations(values: Seq<PAtomicWeakU64>) -> Seq<CellId> {
     Seq::new(values.len(), |idx: int| values[idx].loc())
 }
 
-pub(in crate::pool::size_class_pool) open spec fn initial_values(
-    values: Seq<PAtomicWeakU64>, owners: Map<nat, ValueOwner>, view: ThreadView,
+pub(in crate::pool::size_class_pool) open spec fn initial_slots(
+    values: Seq<PAtomicWeakU64>, directory: LinkDirectory, owners: Map<nat, SlotCustody>, view: ThreadView,
 ) -> bool {
     &&& forall|idx: nat| #[trigger] owners.dom().contains(idx) <==> idx < values.len()
     &&& forall|idx: nat| idx < values.len() ==> {
         let owner = #[trigger] owners[idx];
-        &&& owner.valid(values[idx as int].loc())
-        &&& owner.value == 0
-        &&& owner.seen(view)
+        &&& owner.ready(values[idx as int].loc(), directory, idx, view)
+        &&& owner.word.value == 0
     }
 }
 
-pub(in crate::pool::size_class_pool) open spec fn pending_values(
-    locations: Seq<CellId>, owners: Map<nat, ValueOwner>, word: nat, view: ThreadView,
+pub(in crate::pool::size_class_pool) open spec fn pending_slots(
+    locations: Seq<CellId>, directory: LinkDirectory, owners: Map<nat, SlotCustody>, word: nat, view: ThreadView,
 ) -> bool {
     &&& forall|idx: nat| #[trigger] owners.dom().contains(idx) <==> 64 * word <= idx < locations.len()
     &&& forall|idx: nat| #[trigger] owners.dom().contains(idx)
-        ==> owners[idx].valid(locations[idx as int]) && owners[idx].seen(view)
+        ==> owners[idx].ready(locations[idx as int], directory, idx, view)
 }
 
-pub(in crate::pool::size_class_pool) proof fn extract_values(
+pub(in crate::pool::size_class_pool) proof fn extract_slots(
     locations: Seq<CellId>,
-    tracked owners: &mut Map<nat, ValueOwner>,
+    directory: LinkDirectory,
+    tracked owners: &mut Map<nat, SlotCustody>,
     word: nat,
     view: ThreadView,
-) -> (tracked local: Map<nat, ValueOwner>)
-    requires pending_values(locations, *old(owners), word, view),
+) -> (tracked local: Map<nat, SlotCustody>)
+    requires pending_slots(locations, directory, *old(owners), word, view),
     ensures
-        pending_values(locations, *final(owners), word + 1, view),
+        pending_slots(locations, directory, *final(owners), word + 1, view),
         forall|idx: nat| #[trigger] local.dom().contains(idx) <==> idx < locations.len() && idx / 64 == word,
         forall|idx: nat| #[trigger] local.dom().contains(idx)
-            ==> local[idx].valid(locations[idx as int]) && local[idx].seen(view),
+            ==> local[idx].ready(locations[idx as int], directory, idx, view),
 {
     let ghost before = *owners;
     let extracted = before.dom().filter(|idx: nat| idx / 64 == word);
@@ -122,7 +157,7 @@ pub(in crate::pool::size_class_pool) proof fn extract_values(
     let tracked local = owners.tracked_remove_keys(extracted);
     assert forall|idx: nat| #[trigger] owners.dom().contains(idx) <==> 64 * (word + 1) <= idx < locations.len() by {}
     assert forall|idx: nat| #[trigger] owners.dom().contains(idx) implies
-        owners[idx].valid(locations[idx as int]) && owners[idx].seen(view) by {
+        owners[idx].ready(locations[idx as int], directory, idx, view) by {
         assert(owners[idx] == before[idx]);
     }
     local
@@ -137,15 +172,15 @@ pub(in crate::pool::size_class_pool) tracked struct PublishedValue {
 
 use verus_state_machines_macros::tokenized_state_machine;
 
-euhedral_weak_memory::objective_tokens!(value_storage { Instance, ready });
+euhedral_weak_memory::objective_tokens!(slot_storage { Instance, ready });
 
 tokenized_state_machine! {
-    value_storage {
+    slot_storage {
         fields {
             #[sharding(variable)]
-            pub ready: Map<nat, ValueOwner>,
+            pub ready: Map<nat, SlotCustody>,
             #[sharding(storage_map)]
-            pub stored: Map<nat, ValueOwner>,
+            pub stored: Map<nat, SlotCustody>,
         }
 
         #[invariant]
@@ -154,7 +189,7 @@ tokenized_state_machine! {
         }
 
         init! {
-            initialize(owners: Map<nat, ValueOwner>) {
+            initialize(owners: Map<nat, SlotCustody>) {
                 init ready = owners;
                 init stored = owners;
             }
@@ -169,7 +204,7 @@ tokenized_state_machine! {
         }
 
         transition! {
-            put(idx: nat, owner: ValueOwner) {
+            put(idx: nat, owner: SlotCustody) {
                 require(!pre.ready.dom().contains(idx));
                 deposit stored += [idx => owner];
                 update ready = pre.ready.insert(idx, owner);
@@ -177,7 +212,7 @@ tokenized_state_machine! {
         }
 
         #[inductive(initialize)]
-        fn initialize_inductive(post: Self, owners: Map<nat, ValueOwner>) {}
+        fn initialize_inductive(post: Self, owners: Map<nat, SlotCustody>) {}
 
         #[inductive(take)]
         fn take_inductive(pre: Self, post: Self, idx: nat) {
@@ -185,7 +220,7 @@ tokenized_state_machine! {
         }
 
         #[inductive(put)]
-        fn put_inductive(pre: Self, post: Self, idx: nat, owner: ValueOwner) {
+        fn put_inductive(pre: Self, post: Self, idx: nat, owner: SlotCustody) {
             assert(post.ready =~= post.stored);
         }
     }
