@@ -48,6 +48,10 @@ type CohortState = (AtomicPointsTo<u64>, (ChainStorage::state, StampLog::cohort_
 type Contents = (TaggedState, CohortState);
 type Inv = ObjectiveInvariant<Key, Contents, TagPred>;
 
+pub(super) open spec fn cohort_encoding(capacity: u32) -> Encoding {
+    Encoding { capacity }
+}
+
 pub(super) struct TaggedHead {
     atomic: PAtomicWeakU64,
     cohort: PAtomicWeakU64,
@@ -107,13 +111,14 @@ spec fn cohort_valid(key: Key, state: CohortState) -> bool {
     let last = last_of(point, key.8);
     let history = point.hist();
     &&& point.loc() == key.7
+    &&& cohort_encoding(key.2).wf()
     &&& held.instance_id() == key.9
     &&& started.instance_id() == key.4
     &&& started.value() == held.value().is_some()
     &&& contiguous(history, key.8, last)
     &&& held.value().is_some() == (history.value(last) != UNINITIALIZED)
     &&& forall|at: nat| #[trigger] history.contains_timestamp(at) && history.value(at) != UNINITIALIZED
-        ==> held.value().is_some()
+        ==> held.value().is_some() && cohort_encoding(key.2).valid_word(history.value(at))
     &&& held.value().is_some() ==> held.value().unwrap().valid(key.5, history.thread_view(last))
 }
 
@@ -124,6 +129,7 @@ proof fn advance_cohort(
     requires
         cohort_valid(key, (before, *held)),
         (current == UNINITIALIZED) == (next == UNINITIALIZED),
+        next != UNINITIALIZED ==> cohort_encoding(key.2).valid_word(next),
         before.hist().contains_timestamp(step.load_timestamp),
         before.hist().get(step.load_timestamp) == Some((current, step.load_message_view)),
         store_insert_history(before, *after, next, step.load_timestamp + 1, step.store_message_view),
@@ -142,7 +148,8 @@ proof fn advance_cohort(
         held.0.value().unwrap().preserve_view(key.5, step.load_message_view, step.store_message_view);
     }
     assert forall|at: nat| #[trigger] after.hist().contains_timestamp(at)
-        && after.hist().value(at) != UNINITIALIZED implies held.0.value().is_some() by {
+        && after.hist().value(at) != UNINITIALIZED implies held.0.value().is_some()
+            && cohort_encoding(key.2).valid_word(after.hist().value(at)) by {
         if at != last + 1 {
             assert(before.hist().contains_timestamp(at));
             assert(before.hist().value(at) == after.hist().value(at));
@@ -242,6 +249,7 @@ impl TaggedHead {
         &&& self.invariant@.constant().6 == self.chain_storage@.id()
         &&& self.invariant@.constant().7 == self.cohort.loc()
         &&& self.invariant@.constant().9 == self.cohort_storage@.id()
+        &&& cohort_encoding(self.capacity()).wf()
     }
 
     pub(super) closed spec fn capacity(&self) -> u32 {
@@ -447,6 +455,7 @@ impl TaggedHead {
             Tracked(chain): Tracked<OwnedChain>, Tracked(initial): Tracked<ViewSeen> -> init: Tracked<HeadInit>
         requires
             slot < capacity || slot == END,
+            cohort_encoding(capacity).wf(),
             chain.valid(directory, initial@),
             top(chain.order) == slot,
         ensures init@.matches(atomic, capacity), init@.directory == directory,
@@ -482,6 +491,7 @@ impl TaggedHead {
             Tracked(models): Tracked<BankModels>, Tracked(activation): Tracked<Activation>
         requires
             init.matches(atomic, capacity),
+            cohort_encoding(capacity).wf(),
             activation.instance_id() == models.0.id(),
             activation.value() == (0nat, false),
         ensures
@@ -829,6 +839,7 @@ impl TaggedHead {
         requires self.wf(),
         ensures
             final(vs)@.contains(old(vs)@),
+            word == UNINITIALIZED || cohort_encoding(self.capacity()).valid_word(word),
             ready@.is_some() == (word != UNINITIALIZED),
             ready@.is_some() ==> ready@.unwrap().instance_id() == self.history_id(),
         opens_invariants [self.namespace()]
@@ -869,6 +880,7 @@ impl TaggedHead {
             evidence@.0.hist().is_max_timestamp(evidence@.2.load_timestamp),
             evidence@.1.hist().is_max_timestamp(evidence@.2.load_timestamp + 1),
             update_success(evidence@.0, evidence@.1, old(vs)@, final(vs)@, word, word, order, evidence@.2),
+            word == UNINITIALIZED || cohort_encoding(self.capacity()).valid_word(word),
             final(vs)@.contains(old(vs)@),
         opens_invariants [self.namespace()]
         no_unwind
@@ -884,6 +896,8 @@ impl TaggedHead {
                 result = word;
                 proof {
                     assert(word | 0u64 == word) by (bit_vector);
+                    assert(before.hist().contains_timestamp(step.load_timestamp));
+                    assert(before.hist().value(step.load_timestamp) == word);
                     advance_cohort(self.invariant@.constant(), before, &point, &held, word, word, step);
                     evidence = (before, point, step);
                     contents = (tagged, (point, held));
@@ -896,15 +910,34 @@ impl TaggedHead {
     }
 
     #[inline]
-    #[verus_spec(changed =>
+    #[verus_spec(result =>
         with Tracked(vs): Tracked<&mut ViewSeen>
-        requires self.wf(), expected != UNINITIALIZED, new != UNINITIALIZED,
-        ensures final(vs)@.contains(old(vs)@),
+            -> evidence: Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>
+        requires
+            self.wf(), expected != UNINITIALIZED, new != UNINITIALIZED,
+            cohort_encoding(self.capacity()).valid_word(new),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            evidence@.0.loc() == self.cohort_loc(), evidence@.1.loc() == self.cohort_loc(),
+            match result {
+                Ok(word) => {
+                    &&& word == expected
+                    &&& evidence@.0.hist().is_max_timestamp(evidence@.2.load_timestamp)
+                    &&& evidence@.1.hist().is_max_timestamp(evidence@.2.load_timestamp + 1)
+                    &&& update_success(evidence@.0, evidence@.1, old(vs)@, final(vs)@,
+                        expected, new, Ordering::AcqRel, evidence@.2)
+                    &&& cohort_encoding(self.capacity()).valid_word(word)
+                },
+                Err(actual) => actual != expected
+                    && (actual == UNINITIALIZED || cohort_encoding(self.capacity()).valid_word(actual))
+                    && update_fail(evidence@.0, evidence@.1, old(vs)@, final(vs)@, actual, Ordering::Acquire, evidence@.2),
+            },
         opens_invariants [self.namespace()]
         no_unwind
     )]
     pub(super) fn compare_cohort(&self, expected: u64, new: u64) -> Result<u64, u64> {
-        verus_exec_expr! {{
+        proof_decl! { let ghost evidence; }
+        let out = verus_exec_expr! {{
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
                 let tracked (tagged, (mut point, held)) = contents;
@@ -914,14 +947,20 @@ impl TaggedHead {
                 );
                 result = word;
                 proof {
+                    let observed = if word.is_ok() { expected } else { word.unwrap_err() };
+                    assert(before.hist().contains_timestamp(step.load_timestamp));
+                    assert(before.hist().value(step.load_timestamp) == observed);
                     if word.is_ok() {
                         advance_cohort(self.invariant@.constant(), before, &point, &held, expected, new, step);
                     }
+                    evidence = (before, point, step);
                     contents = (tagged, (point, held));
                 }
             });
             result
-        }}
+        }};
+        proof_with! { |= Ghost(evidence) }
+        out
     }
 
     #[inline]
@@ -969,6 +1008,17 @@ impl TaggedHead {
                         let tracked chain = self.take_frozen_chain(&mut stored, &ledger, &stamp, &trace,
                             tagged, generations(design.1), links, frozen, walk_view, Some(length));
                         initial_order = Some(chain.order);
+                        assert(length <= self.capacity());
+                        let record = if length == 0 { (2 * self.capacity()) as usize } else { FIRST_EPOCH };
+                        assert(encoding.valid(length, record));
+                        assert(encoding.word(length, record) == word);
+                        assert(encoding.valid_word(word)) by {
+                            let entry = (length, record);
+                            assert(encoding.valid(entry.0, entry.1));
+                            assert(encoding.word(entry.0, entry.1) == word);
+                        }
+                        assert(encoding == cohort_encoding(self.capacity()));
+                        assert(cohort_encoding(self.capacity()).valid_word(word));
                         assert(step.store_message_view.contains(walk_view));
                         chain.preserve_view(self.directory(), walk_view, step.store_message_view);
                         self.cohort_storage.borrow().put(chain, &mut held, chain.owners);
@@ -1021,6 +1071,8 @@ impl TaggedHead {
                 observed = word;
                 proof {
                     assert(word | 0u64 == word) by (bit_vector);
+                    assert(before.hist().contains_timestamp(step.load_timestamp));
+                    assert(before.hist().value(step.load_timestamp) == word);
                     advance_cohort(self.invariant@.constant(), before, &point, &held, word, word, step);
                     if word == UNINITIALIZED {
                         let tracked _chain = self.take_frozen_chain(&mut stored, &ledger, &stamp, &trace,

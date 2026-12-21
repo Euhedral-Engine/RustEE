@@ -9,7 +9,7 @@ use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_
 use super::gate::{BankGate, BankReader};
 use super::tagged::TaggedHead;
 #[cfg(verus_keep_ghost)]
-use super::tagged::{bank_of, in_range, tag, valid_step};
+use super::tagged::{bank_of, cohort_encoding, in_range, tag, valid_step};
 #[cfg(verus_keep_ghost)]
 use super::trusted::chain::{
     ChainEdit, ChainEditResult, LinkDirectory, OwnedChain, publication_in, top,
@@ -74,6 +74,7 @@ impl FastHead {
             Ghost(directory): Ghost<LinkDirectory>, Tracked(chain): Tracked<OwnedChain>, Tracked(initial_view): Tracked<ViewSeen>
         requires
             slot < capacity || slot == END,
+            cohort_encoding(capacity).wf(),
             chain.valid(directory, initial_view@),
             top(chain.order) == slot,
         ensures

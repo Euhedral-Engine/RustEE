@@ -141,6 +141,9 @@ with an AcqRel RMW. The ownership proof rules out a miss while the root
 remains uninitialized. The winning CAS issues a persistent readiness
 receipt. A losing contender or a later reader obtains that receipt from
 its observation of the initialized root.
+After initialization every root word fits the cohort encoding. The
+physical primitives distinguish a latest RMW from a failed CAS's
+historical observation and expose the actual replaced word on success.
 
 Verified tagged construction covers full and empty initial chains.
 The physical blind push writes the reserved link to the observed top.
