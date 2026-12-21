@@ -11,6 +11,7 @@ use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use vstd::cell::CellId;
 use vstd::invariant::InvariantPredicate;
 use vstd::prelude::*;
+use vstd::raw_ptr::Provenance;
 use vstd::tokens::InstanceId;
 
 verus! {
@@ -24,15 +25,21 @@ pub open spec fn sealed_address(reason: Sealed) -> usize {
     if reason == Sealed::Delivered { 1 } else { 2 }
 }
 
+pub open spec fn pointer_origins<N>(pointers: Map<usize, *mut N>, origins: Map<usize, Provenance>) -> bool {
+    &&& pointers.dom() =~= origins.dom()
+    &&& forall|address: usize| #[trigger] pointers.dom().contains(address)
+        ==> pointers[address].addr() == address && pointers[address]@.provenance == origins[address]
+}
+
 pub open spec fn sealed_history<N>(
     history: euhedral_weak_memory::atomic_weak::AtomicHistory<*mut N>,
     begin: nat,
     tip: nat,
-    reason: Option<Sealed>,
+    sealed: Option<(Sealed, nat)>,
 ) -> bool {
     forall|stamp: nat| #[trigger] history.contains_timestamp(stamp) && begin <= stamp && (
         history.value(stamp).addr() == 1 || history.value(stamp).addr() == 2
-    ) ==> stamp == tip && reason.is_some() && history.value(stamp).addr() == sealed_address(reason.unwrap())
+    ) ==> stamp == tip && sealed.is_some() && sealed.unwrap().1 == stamp && history.value(stamp).addr() == sealed_address(sealed.unwrap().0)
 }
 
 pub type HeadKey<N> = (CellId, InstanceId, InstanceId, InstanceId, Ghost<*mut N>);
@@ -68,25 +75,27 @@ impl<N> InvariantPredicate<HeadKey<N>, HeadState<N>> for HeadPredicate {
             &&& frozen.value().unwrap().0 == facts@.tip
             &&& has_seen(atomic, frozen.value().unwrap().1, facts@.tip)
             &&& offers.value().is_empty()
-            &&& (current.reason.is_some() || current.pushed.len() == 0)
+            &&& (current.sealed.is_some() || current.pushed.len() == 0)
         }
         &&& key.4@.addr() == 0
         &&& current.generation == epoch.generation
         &&& has_seen(atomic, epoch.publication_view, epoch.first_write)
         &&& epoch_history(hist, epoch.first_write, facts@.tip)
+        &&& hist.value(epoch.first_write) == key.4@
         &&& versions_match(versions.value(), hist)
         &&& epoch_pointers(hist, epoch.first_write, facts@.pointers, key.4@)
-        &&& sealed_history(hist, epoch.first_write, facts@.tip, current.reason)
+        &&& sealed_history(hist, epoch.first_write, facts@.tip, current.sealed)
         &&& facts@.pointers.dom() =~= current.pushed.to_set()
+        &&& pointer_origins(facts@.pointers, current.origins)
         &&& forall|address: usize| #[trigger] leases.dom().contains(address)
             ==> current.linked.contains(leases[address].0@.cell)
-        &&& if current.reason.is_some() {
+        &&& if current.sealed.is_some() {
             leases.dom().is_empty()
         } else {
             chain_matches(leases, current.pushed, facts@.pointers, key.4@, hist.thread_view(facts@.tip))
         }
-        &&& if current.reason.is_some() {
-            top.addr() == sealed_address(current.reason.unwrap())
+        &&& if current.sealed.is_some() {
+            top.addr() == sealed_address(current.sealed.unwrap().0)
         } else if current.pushed.len() == 0 {
             top == key.4@
         } else {
@@ -113,7 +122,10 @@ pub(super) proof fn record_sealed_history<N>(
         } else {
             written.addr() != 1 && written.addr() != 2
         },
-    ensures sealed_history(before.insert(tip + 1, written, published), begin, tip + 1, reason),
+    ensures sealed_history(
+        before.insert(tip + 1, written, published), begin, tip + 1,
+        if reason.is_some() { Some((reason.unwrap(), tip + 1)) } else { None },
+    ),
 {
     broadcast use euhedral_weak_memory::atomic_weak::group_view_history;
     let after = before.insert(tip + 1, written, published);

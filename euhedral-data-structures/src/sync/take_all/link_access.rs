@@ -1,7 +1,7 @@
 // verus: proven
 //! Reads and changes the intrusive link under its actual cell permission.
 
-use super::Link;
+use super::{Link, LinkWord};
 use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::prelude::*;
 
@@ -35,7 +35,7 @@ impl<N> Link<N> {
         proof_decl! {
             let tracked (binding, permission) = _before.get();
             let tracked ready = OwnedPermission::from_frozen(permission);
-            let tracked after: (OwnedPermission<*mut N>, ViewSeen);
+            let tracked after: (OwnedPermission<LinkWord<N>>, ViewSeen);
         }
         // SAFETY: The lease holds the full permission at the observed view.
         let value = unsafe {
@@ -47,7 +47,7 @@ impl<N> Link<N> {
             let tracked lease = (binding, updated.freeze());
         }
         (
-            value,
+            value.0,
             verus_exec_expr! { Tracked(lease) },
             verus_exec_expr! { Tracked(view) },
         )
@@ -75,12 +75,12 @@ impl<N> Link<N> {
         proof_decl! {
             let tracked (binding, permission) = _before.get();
             let tracked ready = OwnedPermission::from_frozen(permission);
-            let tracked after: (OwnedPermission<*mut N>, ViewSeen);
+            let tracked after: (OwnedPermission<LinkWord<N>>, ViewSeen);
         }
         // SAFETY: The lease holds the full permission at the observed view.
         unsafe {
             proof_with! { Tracked(ready), _seen => Tracked(after) }
-            self.0.set(next)
+            self.0.set(LinkWord(next))
         };
         proof_decl! {
             let tracked (updated, view) = after;

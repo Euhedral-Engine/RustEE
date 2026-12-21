@@ -33,6 +33,9 @@ mod epoch_access;
 #[cfg(verus_keep_ghost)]
 #[path = "take_all/verus/epochs.rs"]
 mod epochs;
+#[cfg(verus_keep_ghost)]
+#[path = "take_all/verus/handoff.rs"]
+mod handoff;
 #[cfg(not(loom))]
 mod head;
 #[cfg(verus_keep_ghost)]
@@ -75,6 +78,8 @@ mod types {
     #[cfg(verus_keep_ghost)]
     pub(super) type Seal = super::order::StackOrder::seals;
     #[cfg(verus_keep_ghost)]
+    pub(super) type Winner = super::order::StackOrder::winners;
+    #[cfg(verus_keep_ghost)]
     pub(super) type Reset = super::epoch_access::EpochAccess::reset;
 
     #[cfg(not(verus_keep_ghost))]
@@ -89,6 +94,8 @@ mod types {
     pub(super) type Admission = ();
     #[cfg(not(verus_keep_ghost))]
     pub(super) type Seal = ();
+    #[cfg(not(verus_keep_ghost))]
+    pub(super) type Winner = ();
     #[cfg(not(verus_keep_ghost))]
     pub(super) type Reset = ();
     #[cfg(not(verus_keep_ghost))]
@@ -107,8 +114,19 @@ mod types {
     pub(super) type EpochPublication = ();
 }
 
-verus! {
+mod link_word {
+    use vstd::prelude::*;
 
+    verus! {
+        #[repr(transparent)]
+        #[verifier::accept_recursive_types(N)]
+        pub struct LinkWord<N>(pub *mut N);
+    }
+}
+
+use link_word::LinkWord;
+
+verus! {
     /// Why a stack was sealed.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Sealed {
@@ -157,7 +175,7 @@ verus! {
     ///
     /// Written before publishing the node and read by the thread whose seal took the list.
     #[verifier::accept_recursive_types(N)]
-    pub struct Link<N>(Owned<*mut N>);
+    pub struct Link<N>(Owned<LinkWord<N>>);
 
     impl<N> Link<N> {
         pub closed spec fn id(&self) -> vstd::resource::Loc {
@@ -167,15 +185,23 @@ verus! {
 
 } // verus!
 
-// SAFETY: the pointer is only read and written under the stack's ordering, and only dereferenced by the stack, whose
-// `push` contract makes the node valid.
-unsafe impl<N> Send for Link<N> {}
-// SAFETY: as above.
-unsafe impl<N> Sync for Link<N> {}
+impl<N> Copy for LinkWord<N> {}
+
+impl<N> Clone for LinkWord<N> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+// SAFETY: Moving a link word only copies the pointer and its provenance. Link cell access and
+// pointee access still require the stack's independent permissions.
+unsafe impl<N> Send for LinkWord<N> {}
+// SAFETY: Sharing the word grants neither permission.
+unsafe impl<N> Sync for LinkWord<N> {}
 
 impl<N> Link<N> {
     pub fn new() -> Self {
-        Self(Owned::new(ptr::null_mut()))
+        Self(Owned::new(LinkWord(ptr::null_mut())))
     }
 
     /// # Safety
@@ -184,7 +210,7 @@ impl<N> Link<N> {
     #[cfg(any(loom, test))]
     unsafe fn set(&self, next: *mut N) {
         // SAFETY: the caller's contract.
-        unsafe { self.0.set(next) }
+        unsafe { self.0.set(LinkWord(next)) }
     }
 
     /// # Safety
@@ -193,7 +219,7 @@ impl<N> Link<N> {
     #[cfg(any(loom, test))]
     unsafe fn get(&self) -> *mut N {
         // SAFETY: the caller's contract.
-        unsafe { self.0.get() }
+        unsafe { self.0.get() }.0
     }
 }
 
@@ -222,6 +248,19 @@ pub struct TakeAllStack<N: Linked> {
     #[cfg(not(loom))]
     head: head::Head<N>,
 }
+
+#[cfg(verus_keep_ghost)]
+const _: fn() = || {
+    fn require_send_sync<T: Send + Sync>() {}
+    #[allow(
+        dead_code,
+        reason = "the compiler checks sharing for every linked node type"
+    )]
+    fn check_stack<N: Linked>() {
+        require_send_sync::<TakeAllStack<N>>();
+    }
+    require_send_sync::<head::Head<u64>>();
+};
 
 impl<N: Linked> TakeAllStack<N> {
     /// An open, empty stack.
@@ -256,7 +295,8 @@ impl<N: Linked> TakeAllStack<N> {
         #[cfg(not(loom))]
         // SAFETY: the caller orders the empty stack between its previous and next users.
         unsafe {
-            checked::reopen(&self.head)
+            let (reset, view) = raw::ready_to_reopen(&self.head);
+            checked::reopen(&self.head, reset, view)
         };
     }
 
@@ -268,7 +308,7 @@ impl<N: Linked> TakeAllStack<N> {
         }
         #[cfg(not(loom))]
         {
-            checked::sealed(&self.head)
+            checked::sealed(&self.head).0
         }
     }
 
@@ -283,7 +323,10 @@ impl<N: Linked> TakeAllStack<N> {
         #[cfg(not(loom))]
         {
             // SAFETY: the caller owns this node's link and keeps the node valid.
-            unsafe { checked::push(&self.head, node) }.0
+            unsafe {
+                let (lease, seen) = raw::incoming_link(node);
+                checked::push(&self.head, node, lease, seen).0
+            }
         }
         #[cfg(loom)]
         {
@@ -323,7 +366,7 @@ impl<N: Linked> TakeAllStack<N> {
     pub fn seal(&self, sealed: Sealed) -> Taken<N> {
         #[cfg(not(loom))]
         {
-            checked::seal(&self.head, sealed)
+            checked::seal(&self.head, sealed).0
         }
         #[cfg(loom)]
         {
@@ -376,7 +419,7 @@ impl<N: Linked> Iterator for Taken<N> {
 
     #[inline]
     fn next(&mut self) -> Option<NonNull<N>> {
-        self.next_owned()
+        self.next_owned().0
     }
 }
 

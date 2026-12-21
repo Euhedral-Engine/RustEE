@@ -18,7 +18,9 @@ use super::epochs::{
     fresh_successor_reads_the_tip, has_seen, initialize_epoch, reopen_epoch, version,
 };
 #[cfg(verus_keep_ghost)]
-use super::head_state::{HeadFacts, extend_pointer_index, record_sealed_history, sealed_address};
+use super::head_state::{
+    HeadFacts, extend_pointer_index, pointer_origins, record_sealed_history, sealed_address,
+};
 #[cfg(verus_keep_ghost)]
 use super::links::{add_link, chain_matches, chain_visible_at, next_pointer, owns_link};
 #[cfg(verus_keep_ghost)]
@@ -30,7 +32,7 @@ use vstd::tokens::InstanceId;
 
 use super::types::{
     Admission, EpochInstance, EpochPublication, EpochUse, HeadInvariant, HeadRead, LinkBinding,
-    LinkLease, Offer, OrderInstance, Reset, Seal, TakenLinks, Versions,
+    LinkLease, Offer, OrderInstance, Reset, Seal, TakenLinks, Versions, Winner,
 };
 
 verus! {
@@ -38,7 +40,7 @@ verus! {
 type Read<N> = (*mut N, Tracked<HeadRead>);
 type InitialHead<N> = (Head<N>, Tracked<ViewSeen>);
 type OfferedLink<N> = (Offer, LinkLease<N>);
-type ClosedHead<N> = (Seal, TakenLinks<N>);
+type ClosedHead<N> = (Seal, Winner, TakenLinks<N>);
 type Exchange<N> = (
     Result<*mut N, *mut N>, Tracked<Option<HeadRead>>, Tracked<Option<OfferedLink<N>>>,
     Tracked<Option<Admission>>, Tracked<Option<ClosedHead<N>>>,
@@ -96,7 +98,7 @@ impl<N> Head<N> {
         no_unwind
     {
         let (atomic, Tracked(point), Tracked(view), Ghost(initial)) = PAtomicWeakPtr::new(null);
-        let tracked (Tracked(order), Tracked(current), _, _, Tracked(offers), _) = StackOrder::Instance::open();
+        let tracked (Tracked(order), Tracked(current), _, _, Tracked(offers), _, _) = StackOrder::Instance::open();
         let tracked (Tracked(versions), Tracked(written), _) = HeadVersions::Instance::initialize(version(initial, null));
         let tracked (Tracked(epochs), Tracked(epoch), Tracked(next), Tracked(active), Tracked(frozen), _, _) =
             EpochAccess::Instance::initialize(EpochPublication {
@@ -173,12 +175,12 @@ impl<N> Head<N> {
             proof {
                 let current = state.0.1.0.0.value();
                 let tip = state.0.1.1.1.1@.tip;
-                let tracked (_, (active, frozen)) = &mut state.0.1.1.1.0;
+                let tracked ((publication, _), (active, frozen)) = &mut state.0.1.1.1.0;
                 if frozen.value().is_none() && active.value().is_empty() && state.0.1.0.1.value().is_empty()
-                    && (current.reason.is_some() || current.pushed.len() == 0)
+                    && (current.sealed.is_some() || current.pushed.len() == 0)
                     && has_seen(state.0.0, view@, tip)
                 {
-                    ready = Some(self.epochs.borrow().freeze((tip, view@), active, frozen));
+                    ready = Some(self.epochs.borrow().freeze((tip, view@, current.generation), publication, active, frozen));
                 } else {
                     ready = None;
                 }
@@ -193,33 +195,42 @@ impl<N> Head<N> {
         null: *mut N,
         Tracked(ready): Tracked<Reset>,
         Tracked(view): Tracked<&mut ViewSeen>,
-    ) -> (publication: Ghost<EpochPublication>)
+    ) -> ((publication, written): (Ghost<EpochPublication>, Tracked<HeadRead>))
         requires
             self.wf(),
             null == self.null(),
             ready.instance_id() == self.epoch_id(),
             ready.value().1 == old(view)@,
-        ensures final(view)@ == publication@.publication_view,
+        ensures
+            final(view)@ == publication@.publication_view,
+            publication@.publication_view.contains(ready.value().1),
+            publication@.generation == ready.value().2 + 1,
+            ready.value().0 < publication@.first_write,
+            written@.instance_id() == self.versions_id(),
+            written@.element() == version(publication@.first_write, null),
         opens_invariants [self.namespace()]
         no_unwind
     {
         let ghost publication;
+        let tracked written;
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
             let ghost prior = state.0.0;
             let ghost facts = state.0.1.1.1.1@;
             let ghost old_epoch = state.0.1.1.1.0.0.0.value();
             let ghost cut = ready.value();
             proof {
-                let tracked (_, (active, frozen)) = &state.0.1.1.1.0;
-                self.epochs.borrow().frozen_at(cut, active, frozen, &ready);
+                let tracked ((epoch, _), (active, frozen)) = &state.0.1.1.1.0;
+                self.epochs.borrow().frozen_at(cut, epoch, active, frozen, &ready);
                 assert(has_seen(prior, view@, facts.tip));
             }
             let Ghost(write) = self.atomic.store(null, Ordering::Release, Tracked(&mut *view), Tracked(&mut state.0.0));
             proof {
                 broadcast use group_view_history;
+                ThreadView::contains_strict_contains(view@, cut.1);
                 reopen_epoch(prior, state.0.0, cut.1, view@, old_epoch.first_write, facts.tip, null, write);
                 append_version(state.0.1.1.0.value(), prior.hist(), write.timestamp, null, write.message_view);
                 self.versions.borrow().append(version(write.timestamp, null), &mut state.0.1.1.0);
+                written = self.versions.borrow().observe(version(write.timestamp, null), &state.0.1.1.0);
                 self.order.borrow().reopen(&mut state.0.1.0.0, &state.0.1.0.1);
                 publication = EpochPublication {
                     generation: old_epoch.generation + 1,
@@ -231,7 +242,7 @@ impl<N> Head<N> {
                 state.0.1.1.1.1 = Ghost(HeadFacts { tip: write.timestamp, pointers: Map::empty() });
             }
         });
-        Ghost(publication)
+        (Ghost(publication), Tracked(written))
     }
 
     #[inline]
@@ -239,7 +250,7 @@ impl<N> Head<N> {
         &self,
         Tracked(epoch): Tracked<&EpochUse>,
         Tracked(view): Tracked<&mut ViewSeen>,
-    ) -> ((pointer, observed): Read<N>)
+    ) -> (((pointer, observed), receipt): (Read<N>, Tracked<Option<Seal>>))
         requires
             self.wf(),
             epoch.instance_id() == self.epoch_id(),
@@ -250,11 +261,22 @@ impl<N> Head<N> {
             epoch.value().first_write <= observed@.element().stamp,
             pointer.addr() != 3,
             final(view)@.contains(old(view)@),
+            if pointer.addr() == 1 || pointer.addr() == 2 {
+                &&& receipt@.is_some()
+                &&& receipt@.unwrap().instance_id() == self.order_id()
+                &&& receipt@.unwrap().element().generation == epoch.value().generation
+                &&& receipt@.unwrap().element().stamp == observed@.element().stamp
+                &&& receipt@.unwrap().element().stamp > epoch.value().first_write
+                &&& pointer.addr() == sealed_address(receipt@.unwrap().element().reason)
+            } else {
+                receipt@.is_none()
+            },
         opens_invariants [self.namespace()]
         no_unwind
     {
         let pointer;
         let tracked observed;
+        let tracked receipt;
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
             proof {
                 self.epochs.borrow().in_epoch(
@@ -272,9 +294,17 @@ impl<N> Head<N> {
                 assert(history.contains_timestamp(read.timestamp));
                 assert(history.value(read.timestamp) == value);
                 observed = self.versions.borrow().observe(version(read.timestamp, value), &state.0.1.1.0);
+                receipt = if value.addr() == 1 || value.addr() == 2 {
+                    let sealed = state.0.1.0.0.value().sealed.unwrap();
+                    assert(sealed.1 == read.timestamp);
+                    assert(read.timestamp != epoch.value().first_write);
+                    Some(self.order.borrow().observe_seal(sealed.0, sealed.1, &state.0.1.0.0))
+                } else {
+                    None
+                };
             }
         });
-        (pointer, Tracked(observed))
+        ((pointer, Tracked(observed)), Tracked(receipt))
     }
 
     #[inline]
@@ -355,14 +385,19 @@ impl<N> Head<N> {
                     &&& closed@.is_some() == request.1@.is_some()
                     &&& pushed@.is_some() ==> {
                         &&& pushed@.unwrap().instance_id() == self.order_id()
-                        &&& pushed@.unwrap().element() == (epoch.value().generation, replacement.addr())
+                        &&& pushed@.unwrap().element() == (epoch.value().generation, replacement.addr(), replacement@.provenance)
                     }
                     &&& closed@.is_some() ==> {
-                        let (record, (facts, chain, ready)) = closed@.unwrap();
+                        let (record, winner, (facts, chain, ready)) = closed@.unwrap();
                         &&& record.instance_id() == self.order_id()
                         &&& record.element().generation == epoch.value().generation
                         &&& record.element().reason == request.1@.unwrap()
+                        &&& record.element().stamp > epoch.value().first_write
+                        &&& winner.instance_id() == self.order_id()
+                        &&& winner.element() == record.element().generation
                         &&& record.element().pushed == facts@.0
+                        &&& pointer_origins(facts@.1, record.element().origins)
+                        &&& facts@.1.dom() =~= facts@.0.to_set()
                         &&& facts@.0.no_duplicates()
                         &&& chain_matches(chain, facts@.0, facts@.1, self.null(), ready@)
                         &&& previous == (if facts@.0.len() == 0 { self.null() } else { facts@.1[facts@.0.last()] })
@@ -435,7 +470,7 @@ impl<N> Head<N> {
                         assert(history.get_value(old_source) == Some(expected));
                         address_agrees_in_epoch(history, first, earlier.pointers, self.null(), old_source, source, expected, _actual);
                         fresh_successor_reads_the_tip(history, first, earlier.tip, source);
-                        assert(state.0.1.0.0.value().reason.is_none());
+                        assert(state.0.1.0.0.value().sealed.is_none());
                         let pointers;
                         if seal.is_some() {
                             pointers = earlier.pointers;
@@ -444,10 +479,10 @@ impl<N> Head<N> {
                                 history.thread_view(source), view@,
                             );
                             self.order.borrow().unique_list(&state.0.1.0.0);
-                            let tracked record = self.order.borrow().seal(seal.unwrap(), &mut state.0.1.0.0);
+                            let tracked (Tracked(record), Tracked(winner)) = self.order.borrow().seal(seal.unwrap(), write, &mut state.0.1.0.0);
                             let tracked taken = state.1;
                             state.1 = Map::tracked_empty();
-                            closed = Some((record, (Ghost((earlier_order.pushed, pointers)), taken, *view)));
+                            closed = Some((record, winner, (Ghost((earlier_order.pushed, pointers)), taken, *view)));
                             pushed = None;
                         } else {
                             let tracked (offer, lease) = offered.tracked_unwrap();
@@ -463,7 +498,7 @@ impl<N> Head<N> {
                             state.1.tracked_insert(replacement.addr(), lease);
                             pointers = earlier.pointers.insert(replacement.addr(), replacement);
                             assert(!earlier.pointers.dom().contains(replacement.addr()));
-                            pushed = Some(self.order.borrow().record_push(replacement.addr(), link, &mut state.0.1.0.0, offer, &mut state.0.1.0.1));
+                            pushed = Some(self.order.borrow().record_push(replacement.addr(), link, replacement@.provenance, &mut state.0.1.0.0, offer, &mut state.0.1.0.1));
                             closed = None;
                         }
                         failed = None;
@@ -483,37 +518,79 @@ impl<N> Head<N> {
     }
 
     #[inline]
-    pub(super) fn refuse(
+    pub(super) fn observe_seal(
         &self,
         Tracked(epoch): Tracked<&EpochUse>,
-        Tracked(offer): Tracked<Offer>,
-        Tracked(observed): Tracked<HeadRead>,
+        Tracked(offer): Tracked<Option<Offer>>,
+        Tracked(observed): Tracked<&HeadRead>,
         Ghost(reason): Ghost<Sealed>,
-    )
+    ) -> (receipt: Tracked<Seal>)
         requires
             self.wf(),
             epoch.instance_id() == self.epoch_id(),
-            offer.instance_id() == self.order_id(),
+            offer.is_some() ==> offer.unwrap().instance_id() == self.order_id(),
             observed.instance_id() == self.versions_id(),
             epoch.value().first_write <= observed.element().stamp,
             observed.element().address == sealed_address(reason),
+        ensures
+            receipt@.instance_id() == self.order_id(),
+            receipt@.element().generation == epoch.value().generation,
+            receipt@.element().reason == reason,
+            receipt@.element().stamp == observed.element().stamp,
+            receipt@.element().stamp > epoch.value().first_write,
         opens_invariants [self.namespace()]
         no_unwind
     {
+        let tracked receipt;
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
             proof {
                 self.epochs.borrow().in_epoch(
                     epoch.key(), epoch.value(), &state.0.1.1.1.0.0.0, &state.0.1.1.1.0.1.1, epoch,
                 );
-                self.versions.borrow().occurred(observed.element(), &state.0.1.1.0, &observed);
+                self.versions.borrow().occurred(observed.element(), &state.0.1.1.0, observed);
                 let history = state.0.0.hist();
                 let stamp = observed.element().stamp;
                 assert(history.contains_timestamp(stamp));
                 assert(history.value(stamp).addr() == sealed_address(reason));
-                assert(state.0.1.0.0.value().reason == Some(reason));
-                self.order.borrow().refuse(offer.element().0, offer.element().1, &state.0.1.0.0, offer, &mut state.0.1.0.1);
+                assert(state.0.1.0.0.value().sealed == Some((reason, stamp)));
+                receipt = self.order.borrow().observe_seal(reason, stamp, &state.0.1.0.0);
+                if offer.is_some() {
+                    let tracked token = offer.tracked_unwrap();
+                    self.order.borrow().refuse(token.element().0, token.element().1, &state.0.1.0.0, token, &mut state.0.1.0.1);
+                }
             }
         });
+        Tracked(receipt)
+    }
+
+    pub(super) proof fn admission_in_seal(
+        tracked &self,
+        tracked admission: &Admission,
+        tracked receipt: &Seal,
+    )
+        requires
+            self.wf(),
+            admission.instance_id() == self.order_id(),
+            receipt.instance_id() == self.order_id(),
+            admission.element().0 == receipt.element().generation,
+        ensures
+            receipt.element().pushed.contains(admission.element().1),
+            receipt.element().origins.dom().contains(admission.element().1),
+            receipt.element().origins[admission.element().1] == admission.element().2,
+    {
+        let (generation, address, origin) = admission.element();
+        self.order.borrow().matches_seal(generation, address, origin, receipt.element(), admission, receipt);
+    }
+
+    pub(super) proof fn same_seal(tracked &self, tracked first: &Seal, tracked second: &Seal)
+        requires
+            self.wf(),
+            first.instance_id() == self.order_id(),
+            second.instance_id() == self.order_id(),
+            first.element().generation == second.element().generation,
+        ensures first.element() == second.element(),
+    {
+        self.order.borrow().same_seal(first.element(), second.element(), first, second);
     }
 }
 

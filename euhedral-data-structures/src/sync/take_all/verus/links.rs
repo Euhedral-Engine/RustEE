@@ -1,6 +1,7 @@
 // verus: proven
 //! Exclusive link ownership and the exact intrusive chain.
 
+use super::LinkWord;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, ViewSeen};
 use vstd::prelude::*;
 use vstd::resource::Loc;
@@ -13,7 +14,7 @@ pub ghost struct LinkBinding<N> {
     pub cell: Loc,
 }
 
-pub type LinkLease<N> = (Ghost<LinkBinding<N>>, ViewAt<FracGhost<*mut N>>);
+pub type LinkLease<N> = (Ghost<LinkBinding<N>>, ViewAt<FracGhost<LinkWord<N>>>);
 pub type ChainLeases<N> = Map<usize, LinkLease<N>>;
 pub type TakenLinks<N> = (Ghost<(Seq<usize>, Map<usize, *mut N>)>, ChainLeases<N>, ViewSeen);
 
@@ -22,7 +23,7 @@ pub open spec fn owns_link<N>(lease: LinkLease<N>) -> bool {
 }
 
 pub open spec fn next_pointer<N>(lease: LinkLease<N>) -> *mut N {
-    lease.1.value()@
+    lease.1.value()@.0
 }
 
 pub open spec fn entry_matches<N>(

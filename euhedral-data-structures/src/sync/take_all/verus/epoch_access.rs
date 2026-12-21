@@ -23,11 +23,11 @@ tokenized_state_machine!(EpochAccess {
         #[sharding(variable)]
         pub active: Set<nat>,
         #[sharding(variable)]
-        pub frozen: Option<(nat, ThreadView)>,
+        pub frozen: Option<(nat, ThreadView, nat)>,
         #[sharding(map)]
         pub users: Map<nat, EpochPublication>,
         #[sharding(option)]
-        pub reset: Option<(nat, ThreadView)>,
+        pub reset: Option<(nat, ThreadView, nat)>,
     }
 
     init! {
@@ -58,16 +58,17 @@ tokenized_state_machine!(EpochAccess {
     }
 
     transition! {
-        freeze(cut: (nat, ThreadView)) {
-            require pre.frozen.is_none() && pre.active.is_empty();
+        freeze(cut: (nat, ThreadView, nat)) {
+            require pre.frozen.is_none() && pre.active.is_empty() && cut.2 == pre.publication.generation;
             add reset += Some(cut);
             update frozen = Some(cut);
         }
     }
 
     transition! {
-        resume(cut: (nat, ThreadView), next_epoch: EpochPublication) {
+        resume(cut: (nat, ThreadView, nat), next_epoch: EpochPublication) {
             remove reset -= Some(cut);
+            require next_epoch.generation == cut.2 + 1 && cut.0 < next_epoch.first_write;
             update publication = next_epoch;
             update frozen = None;
         }
@@ -81,9 +82,9 @@ tokenized_state_machine!(EpochAccess {
     }
 
     property! {
-        frozen_at(cut: (nat, ThreadView)) {
+        frozen_at(cut: (nat, ThreadView, nat)) {
             have reset >= Some(cut);
-            assert pre.frozen == Some(cut) && pre.active.is_empty();
+            assert pre.frozen == Some(cut) && pre.active.is_empty() && pre.publication.generation == cut.2;
         }
     }
 
@@ -96,7 +97,10 @@ tokenized_state_machine!(EpochAccess {
 
     #[invariant]
     pub fn exclusive_reset(&self) -> bool {
-        self.reset == self.frozen && (self.frozen.is_some() ==> self.active.is_empty())
+        self.reset == self.frozen && (self.frozen.is_some() ==> {
+            &&& self.active.is_empty()
+            &&& self.publication.generation == self.frozen.unwrap().2
+        })
     }
 
     #[inductive(initialize)]
@@ -109,10 +113,10 @@ tokenized_state_machine!(EpochAccess {
     fn leave_inductive(pre: Self, post: Self, id: nat, epoch: EpochPublication) {}
 
     #[inductive(freeze)]
-    fn freeze_inductive(pre: Self, post: Self, cut: (nat, ThreadView)) {}
+    fn freeze_inductive(pre: Self, post: Self, cut: (nat, ThreadView, nat)) {}
 
     #[inductive(resume)]
-    fn resume_inductive(pre: Self, post: Self, cut: (nat, ThreadView), next_epoch: EpochPublication) {}
+    fn resume_inductive(pre: Self, post: Self, cut: (nat, ThreadView, nat), next_epoch: EpochPublication) {}
 });
 
 objective_tokens!(EpochAccess { publication, next, active, frozen, users, reset });

@@ -12,20 +12,30 @@ update carries the view it read as well as the newly published link. The
 taken list reads each link before releasing that node and yields the nodes
 newest first. The owner must iterate the list to recover its intrusive nodes.
 
-Each generation has a single winning seal receipt, which records the admitted
-sequence. The head proof associates actual read and write timestamps with the
-generation. Within it, an address match identifies the same pointer because
-admitted nodes stay live. The native pointer compare-and-exchange alone
-establishes only address equality.
+The winning seal holds exclusive custody of the generation's chain and a
+linear winner token. Its durable receipt names the seal write, the reason,
+and the admitted sequence with pointer provenance. A later seal in the same
+generation returns an empty list and the same receipt. Refusal and sealed
+observations also identify the seal write they read. A refusal returns the
+original link permission and pointer value. Each list step returns the
+same pointer submitted by the pusher, with the link permission for that node.
+
+Addresses identify the corresponding live pointers within a generation.
+The native pointer compare-and-exchange checks addresses, and head history
+preserves the provenance of the actual pointer it read.
 
 Reopening needs an empty stack and an ordered handoff. Previous access must
 complete before the release store, and later users must acquire the new
 generation before using the head. A fresh empty stack can also reopen.
 Tracked access and reset permissions ensure that a checked operation cannot
-carry a read receipt across reopening.
+carry a read receipt across reopening. The reopen receipt names the actual
+release write, its view, and the successor generation.
 
 The reviewed Rust boundary supplies the live reference's acquired view,
 the exclusive link authority from the unsafe push contract, stable link
 identity, and cleanup of an access scope during unwind. The checked paths
-use the actual pointer operations and the actual link cells. The Loom
-configuration uses modeled atomics and cell accesses.
+use the actual pointer operations and link cells. Each link stores a
+transparent pointer word. The word can cross threads while access to its cell
+and its pointee remains under their separate permissions. The taken list
+stays with its sealing thread. The Loom configuration uses modeled atomics
+and cell accesses.

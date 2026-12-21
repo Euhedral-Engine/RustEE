@@ -82,27 +82,25 @@ pub(super) fn begin<N>(head: &Head<N>) -> ((access, seen): (Access<'_, N>, Track
     opens_invariants [head.namespace()]
     no_unwind
 {
-    let tracked seen = ViewSeen::new();
+    let Tracked(seen) = Tracked::<ViewSeen>::assume_new();
     let epoch = head.begin_access(Tracked(&seen));
     (Access { head, epoch }, Tracked(seen))
 }
 
-/// The caller's push contract grants exclusive access before publication.
+/// The caller owns this node's stable link and has seen its last private write.
 #[inline(always)]
 #[verifier::external_body]
-pub(super) unsafe fn new_link_lease<'a, N: Linked>(
-    node: NonNull<N>,
-    Tracked(seen): Tracked<ViewSeen>,
-) -> ((link, lease): (&'a Link<N>, Tracked<LinkLease<N>>))
+pub(super) unsafe fn incoming_link<N: Linked>(node: NonNull<N>)
+    -> ((lease, seen): (Tracked<LinkLease<N>>, Tracked<ViewSeen>))
     ensures
         owns_link(lease@),
         lease@.0@.node == node.as_ptr(),
-        lease@.0@.cell == link.id(),
-        seen@.contains(lease@.1.thread_view()),
+        seen@@.contains(lease@.1.thread_view()),
     opens_invariants none
+    no_unwind
 {
-    // SAFETY: the push caller keeps the node valid and grants exclusive access to its link.
-    (unsafe { node.as_ref().link() }, Tracked::assume_new())
+    let _ = node;
+    (Tracked::assume_new(), Tracked::assume_new())
 }
 
 /// The lease keeps the node's link alive and identifies the same cell used by its push.
@@ -152,7 +150,7 @@ pub(super) unsafe fn ready_to_reopen<N>(head: &Head<N>) -> ((reset, seen): (Trac
     opens_invariants [head.namespace()]
     no_unwind
 {
-    let tracked seen = ViewSeen::new();
+    let Tracked(seen) = Tracked::<ViewSeen>::assume_new();
     let Tracked(reset) = head.begin_reopen(Tracked(&seen));
     (Tracked(reset.tracked_unwrap()), Tracked(seen))
 }
