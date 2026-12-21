@@ -46,6 +46,8 @@ tokenized_state_machine! {
         fields {
             #[sharding(constant)]
             pub identity: EpochIdentity,
+            #[sharding(constant)]
+            pub domain: (LinkDirectory, u32),
             #[sharding(variable)]
             pub state: PendingState,
             #[sharding(set)]
@@ -70,6 +72,7 @@ tokenized_state_machine! {
             &&& self.binding.is_some() ==> {
                 let binding = self.binding.unwrap();
                 &&& binding.identity == self.identity
+                &&& (binding.directory, binding.limit) == self.domain
                 &&& self.state.cut == Some(binding.cut)
             }
             &&& forall|id: nat| #[trigger] self.pops.contains(id) ==> id < self.state.next
@@ -77,8 +80,9 @@ tokenized_state_machine! {
         }
 
         init! {
-            start(identity: EpochIdentity) {
+            start(identity: EpochIdentity, domain: (LinkDirectory, u32)) {
                 init identity = identity;
+                init domain = domain;
                 init state = PendingState {
                     next: 0, pops: Set::empty(), cut: None, suffix: None,
                     binding: None, seal: None, suffix_notice: None,
@@ -153,6 +157,7 @@ tokenized_state_machine! {
         transition! {
             bind(data: PendingBindingData) {
                 require(pre.state.binding.is_none() && data.identity == pre.identity && pre.state.cut == Some(data.cut));
+                require((data.directory, data.limit) == pre.domain);
                 add binding (union)= Some(data);
                 update state = PendingState { binding: Some(data), ..pre.state };
             }
@@ -207,7 +212,7 @@ tokenized_state_machine! {
         fn publish_suffix_inductive(pre: Self, post: Self, at: nat, slot: u32) {}
 
         #[inductive(start)]
-        fn start_inductive(post: Self, identity: EpochIdentity) {}
+        fn start_inductive(post: Self, identity: EpochIdentity, domain: (LinkDirectory, u32)) {}
 
         #[inductive(issue_pop)]
         fn issue_pop_inductive(pre: Self, post: Self, last: bool) {}
@@ -232,11 +237,13 @@ pub(in crate::pool::banked_lifo) type PendingSuffix = epoch_pending::suffix_noti
 pub(in crate::pool::banked_lifo) tracked struct PendingPop {
     tracked ticket: epoch_pending::pops,
     ghost epoch: EpochIdentity,
+    ghost domain: (LinkDirectory, u32),
 }
 
 pub(in crate::pool::banked_lifo) tracked struct DrainEntitlement {
     tracked ticket: epoch_pending::drain,
     ghost epoch: EpochIdentity,
+    ghost domain: (LinkDirectory, u32),
 }
 
 pub(in crate::pool::banked_lifo) tracked struct PendingEpoch {
@@ -247,11 +254,15 @@ pub(in crate::pool::banked_lifo) tracked struct PendingEpoch {
 impl PendingPop {
     pub(in crate::pool::banked_lifo) closed spec fn epoch(self) -> EpochIdentity { self.epoch }
 
+    pub(in crate::pool::banked_lifo) closed spec fn domain(self) -> (LinkDirectory, u32) { self.domain }
+
     pub(in crate::pool::banked_lifo) closed spec fn instance(self) -> InstanceId { self.ticket.instance_id() }
 }
 
 impl DrainEntitlement {
     pub(in crate::pool::banked_lifo) closed spec fn epoch(self) -> EpochIdentity { self.epoch }
+
+    pub(in crate::pool::banked_lifo) closed spec fn domain(self) -> (LinkDirectory, u32) { self.domain }
 
     pub(in crate::pool::banked_lifo) closed spec fn instance(self) -> InstanceId { self.ticket.instance_id() }
 
@@ -260,6 +271,8 @@ impl DrainEntitlement {
 
 impl PendingEpoch {
     pub(in crate::pool::banked_lifo) closed spec fn epoch(self) -> EpochIdentity { self.model.identity() }
+
+    pub(in crate::pool::banked_lifo) closed spec fn domain(self) -> (LinkDirectory, u32) { self.model.domain() }
 
     pub(in crate::pool::banked_lifo) closed spec fn instance(self) -> InstanceId { self.model.id() }
 
@@ -283,20 +296,22 @@ impl PendingEpoch {
         &&& self.wf()
         &&& pop.epoch() == self.epoch()
         &&& pop.instance() == self.instance()
+        &&& pop.domain() == self.domain()
     }
 
     pub(in crate::pool::banked_lifo) open spec fn owns_drain(self, drain: DrainEntitlement) -> bool {
         &&& self.wf()
         &&& drain.epoch() == self.epoch()
         &&& drain.instance() == self.instance()
+        &&& drain.domain() == self.domain()
     }
 
-    pub(in crate::pool::banked_lifo) proof fn start(epoch: EpochIdentity) -> (tracked state: Self)
+    pub(in crate::pool::banked_lifo) proof fn start(epoch: EpochIdentity, domain: (LinkDirectory, u32)) -> (tracked state: Self)
         ensures
-            state.wf(), state.epoch() == epoch, state.pending() == 0, state.cut().is_none(), state.suffix().is_none(),
+            state.wf(), state.epoch() == epoch, state.domain() == domain, state.pending() == 0, state.cut().is_none(), state.suffix().is_none(),
             state.binding().is_none(), state.sealed().is_none(), state.installed().is_none(),
     {
-        let tracked (Tracked(model), Tracked(state), _, _, _, _, _) = epoch_pending::Instance::start(epoch);
+        let tracked (Tracked(model), Tracked(state), _, _, _, _, _) = epoch_pending::Instance::start(epoch, domain);
         Self { model, state }
     }
 
@@ -305,28 +320,28 @@ impl PendingEpoch {
         ensures
             final(self).wf(), final(self).epoch() == old(self).epoch(), final(self).owns_pop(pop),
             final(self).pending() == old(self).pending() + 1,
-            final(self).instance() == old(self).instance(),
+            final(self).instance() == old(self).instance(), final(self).domain() == old(self).domain(),
             final(self).cut() == if last { Some(0u32) } else { None },
             final(self).suffix() == old(self).suffix(),
             final(self).binding() == old(self).binding(), final(self).sealed() == old(self).sealed(),
             final(self).installed() == old(self).installed(),
     {
         let tracked ticket = self.model.issue_pop(last, &mut self.state);
-        PendingPop { ticket, epoch: self.epoch() }
+        PendingPop { ticket, epoch: self.epoch(), domain: self.domain() }
     }
 
     pub(in crate::pool::banked_lifo) proof fn close_for_drain(tracked &mut self, cut: u32) -> (tracked drain: DrainEntitlement)
         requires old(self).wf(), old(self).cut().is_none(), cut > 0,
         ensures
             final(self).owns_drain(drain), final(self).epoch() == old(self).epoch(), drain.cut() == cut,
-            final(self).instance() == old(self).instance(),
+            final(self).instance() == old(self).instance(), final(self).domain() == old(self).domain(),
             final(self).pending() == old(self).pending(), final(self).cut() == Some(cut), final(self).suffix() == Some(cut),
             final(self).binding() == old(self).binding(), final(self).sealed() == old(self).sealed(),
             final(self).installed() == old(self).installed(),
     {
         self.model.observe_open(&self.state);
         let tracked ticket = self.model.close_for_drain(cut, &mut self.state);
-        DrainEntitlement { ticket, epoch: self.epoch() }
+        DrainEntitlement { ticket, epoch: self.epoch(), domain: self.domain() }
     }
 
     pub(in crate::pool::banked_lifo) proof fn observe_pop(tracked &self, tracked pop: &PendingPop)
@@ -348,7 +363,7 @@ impl PendingEpoch {
         ensures
             final(self).wf(), final(self).epoch() == old(self).epoch(),
             final(self).pending() + 1 == old(self).pending(),
-            final(self).instance() == old(self).instance(),
+            final(self).instance() == old(self).instance(), final(self).domain() == old(self).domain(),
             final(self).cut() == old(self).cut(), final(self).suffix() == old(self).suffix(),
             final(self).binding() == old(self).binding(), final(self).sealed() == old(self).sealed(),
             final(self).installed() == old(self).installed(),
@@ -363,7 +378,7 @@ impl PendingEpoch {
         ensures
             old(self).suffix() == Some(drain.cut()),
             final(self).wf(), final(self).epoch() == old(self).epoch(),
-            final(self).instance() == old(self).instance(),
+            final(self).instance() == old(self).instance(), final(self).domain() == old(self).domain(),
             final(self).pending() == old(self).pending(),
             final(self).cut() == old(self).cut(), final(self).suffix().is_none(),
             final(self).binding() == old(self).binding(), final(self).sealed() == old(self).sealed(),
@@ -376,6 +391,7 @@ impl PendingEpoch {
         &&& self.wf()
         &&& self.epoch() == before.epoch()
         &&& self.instance() == before.instance()
+        &&& self.domain() == before.domain()
         &&& self.pending() == before.pending()
         &&& self.cut() == before.cut()
         &&& self.suffix() == before.suffix()
@@ -386,6 +402,7 @@ impl PendingEpoch {
     ) -> (tracked binding: PendingBinding)
         requires
             old(self).wf(), old(self).epoch() == data.identity,
+            old(self).domain() == (data.directory, data.limit),
             old(self).cut() == Some(data.cut), old(self).binding().is_none(),
         ensures
             final(self).same_membership(*old(self)), final(self).binding() == Some(data),
