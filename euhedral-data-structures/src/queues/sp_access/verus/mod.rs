@@ -1,14 +1,86 @@
 // verus: proven
-use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, LoadData, StoreData, group_view_history};
+use euhedral_weak_memory::atomic_weak::{
+    AtomicPointsTo, LoadData, StoreData, UpdateData, group_view_history,
+};
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::cell::CellId;
 use vstd::prelude::*;
 
+use crate::queues::chunk::successor::verus::LinkPublication;
+use crate::queues::queue_utils::RESIZING;
 use crate::queues::verus::sp_credit::{represents, sees_latest};
 
 verus! {
 
 broadcast use group_view_history;
+
+pub(in crate::queues) ghost struct ResizeSample {
+    pub tail: CellId,
+    pub epoch: CellId,
+    pub tail_stamp: nat,
+    pub epoch_stamp: nat,
+    pub ticket: i64,
+    pub logical_tail: int,
+    pub window: i64,
+    pub link_slot: CellId,
+    pub successor_cell: CellId,
+}
+
+pub(in crate::queues) tracked struct ResizeClaim {
+    pub(super) ghost sample: ResizeSample,
+    pub(super) ghost freeze: UpdateData,
+    pub(super) ghost installed: Option<(StoreData, ThreadView)>,
+    pub(super) ghost linked: Option<StoreData>,
+}
+
+impl ResizeClaim {
+    pub(in crate::queues) closed spec fn sample(self) -> ResizeSample { self.sample }
+
+    pub(in crate::queues) closed spec fn freeze(self) -> UpdateData { self.freeze }
+
+    pub(in crate::queues) closed spec fn installed(self) -> Option<(StoreData, ThreadView)> {
+        self.installed
+    }
+
+    pub(in crate::queues) closed spec fn linked(self) -> Option<StoreData> { self.linked }
+
+    pub(in crate::queues) open spec fn frozen(self, point: AtomicPointsTo<i64>, view: ThreadView) -> bool {
+        let stamp = self.freeze().load_timestamp + 1;
+        &&& self.sample().tail == point.loc()
+        &&& sees_latest(point, view, stamp)
+        &&& point.hist().get(stamp) == Some((self.sample().ticket | RESIZING, self.freeze().store_message_view))
+        &&& view.contains(self.freeze().store_message_view)
+    }
+
+    pub(super) proof fn begin(sample: ResizeSample, freeze: UpdateData) -> (tracked claim: Self)
+        ensures
+            claim.sample() == sample, claim.freeze() == freeze,
+            claim.installed().is_none(), claim.linked().is_none(),
+    {
+        Self { sample, freeze, installed: None, linked: None }
+    }
+
+    pub(in crate::queues) proof fn record_link<T, A>(
+        tracked &mut self, tracked publication: &LinkPublication<T, A>, point: AtomicPointsTo<A>,
+    )
+        requires
+            old(self).installed().is_some(),
+            old(self).linked().is_none(),
+            publication.recorded_by(point),
+            point.hist().is_max_timestamp(publication.receipt().timestamp),
+            publication.successor().slot == old(self).sample().link_slot,
+            publication.successor().cell.loc() == old(self).sample().successor_cell,
+            publication.successor().activation.is_none(),
+            publication.receipt().message_view.contains(old(self).installed().unwrap().1),
+        ensures
+            final(self).sample() == old(self).sample(),
+            final(self).freeze() == old(self).freeze(),
+            final(self).installed() == old(self).installed(),
+            final(self).linked() == Some(publication.receipt()),
+    {
+        self.linked = Some(publication.receipt());
+    }
+}
 
 /// The sole writer's logical positions, keyed by actual head writes.
 pub(in crate::queues) tracked struct HeadRight {
@@ -428,12 +500,26 @@ pub(super) broadcast proof fn consumer_fields(cursor: HeadCursor)
 {
 }
 
+pub(super) broadcast proof fn resize_fields(claim: ResizeClaim)
+    ensures
+        #![trigger claim.sample()]
+        #![trigger claim.freeze()]
+        #![trigger claim.installed()]
+        #![trigger claim.linked()]
+        claim.sample() == claim.sample,
+        claim.freeze() == claim.freeze,
+        claim.installed() == claim.installed,
+        claim.linked() == claim.linked,
+{
+}
+
 pub(super) broadcast group group_access_fields {
     head_fields,
     consumer_fields,
     ticket_fields,
     marker_fields,
     cache_fields,
+    resize_fields,
 }
 
 } // verus!

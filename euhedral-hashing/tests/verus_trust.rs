@@ -1018,6 +1018,12 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
             "chunk successor dispatch: sc_advance_chunk",
         ),
         (
+            "core.rs",
+            "unsafe { self.link(old, next, tail) };\n        // Clears",
+            "self.tail.mp_finish_resize();\n        unsafe { self.link(old, next, tail) };\n        // Clears",
+            "chunk successor dispatch: mp_resize",
+        ),
+        (
             "chunk.rs",
             "self.state.store(LINK, Ordering::Release)",
             "self.state.store(LINK, Ordering::Relaxed)",

@@ -12,7 +12,7 @@ use loom_access::{Cell, Cursor};
 
 mod reuse;
 mod ring;
-mod successor;
+pub(super) mod successor;
 
 use crate::atomics::CachePadded;
 use crate::cleanup::run_quietly;

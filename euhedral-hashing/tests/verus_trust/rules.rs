@@ -821,7 +821,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
              use loom_access::{Cell, Cursor};
              mod reuse;
              mod ring;
-             mod successor;",
+             pub(super) mod successor;",
         );
         if !tokens.get(..dispatch.len()).is_some_and(|prefix| {
             prefix
@@ -951,6 +951,14 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                     self.consumer.head.publish_boundary(head);
                     unsafe { &*next }.consumer_entered.publish();
                     unsafe { self.release_chunk(chunk_ptr) };",
+                ),
+                (
+                    "mp_resize",
+                    "let next = self.allocate_chunk::<true>();
+                    self.producer.tail_chunk.store(next, Ordering::Relaxed);
+                    self.producer.epoch.mp_install_epoch(tail, self.config.window());
+                    unsafe { self.link(old, next, tail) };
+                    self.tail.mp_finish_resize(); next",
                 ),
             ],
             "chunk successor dispatch",

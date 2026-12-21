@@ -230,6 +230,7 @@ impl<T> ChunkNext<T> {
         ensures
             final(point).loc() == self.loc(),
             staged.0@.matches(*final(point)),
+            staged.0@.write().cell.loc() == self.loc(),
             staged.0@.write().cell.lease == lease,
             staged.0@.write().cell.lease.pointer() == raw,
             staged.0@.write().cell.stored_at() == final(view)@,
