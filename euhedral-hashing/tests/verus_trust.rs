@@ -619,6 +619,14 @@ fn an_object_pool_owner_closes_its_gate_once_on_drop() {
 fn object_pool_checkout_audit_checks_factory_and_poll_dispatch() {
     let path = "euhedral-data-structures/src/pool/object.rs";
     let source = fs::read_to_string(workspace().join(path)).unwrap();
+    let crlf = source.replace("\r\n", "\n").replace('\n', "\r\n");
+    for checkout in [&source, &crlf] {
+        check_object_pool_checkout_dispatch(path, checkout);
+    }
+}
+
+fn check_object_pool_checkout_dispatch(path: &str, checkout: &str) {
+    let source = checkout.replace("\r\n", "\n");
     let check = |body: &str| pool_effect_problems(path, &tokens(body));
     assert!(check(&source).is_empty());
     let lazy = "let value = match item {
