@@ -22,6 +22,8 @@ pub(super) use free_index_bitmap::{
     Key as FreeIndexBitmapKey, Owners as FreeIndexBitmapOwners, State as FreeIndexBitmapState,
     bitmap_owners::Instance as FreeIndexBitmapInstance,
 };
+#[cfg(verus_keep_ghost)]
+pub(super) use vstd::tokens::InstanceId as FreeIndexBitmapCatalog;
 #[cfg(not(verus_keep_ghost))]
 pub(super) type FreeIndexBitmapKey = ();
 #[cfg(not(verus_keep_ghost))]
@@ -34,3 +36,6 @@ pub(super) type FreeIndexBitmapDirectory = ();
 pub(super) type FreeIndexBitmapOwners = ();
 #[cfg(not(verus_keep_ghost))]
 pub(super) type FreeIndexBitmapView = ();
+
+#[cfg(not(verus_keep_ghost))]
+pub(super) type FreeIndexBitmapCatalog = ();
