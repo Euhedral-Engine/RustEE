@@ -8,9 +8,9 @@ use vstd::wrapping::i64_specs::wrapping_sub;
 
 verus! {
 
-spec const TICKET_PERIOD: int = 0x1_0000_0000_0000_0000;
+pub(in crate::queues) spec const TICKET_PERIOD: int = 0x1_0000_0000_0000_0000;
 
-spec fn represents(ticket: i64, position: int) -> bool {
+pub(in crate::queues) open spec fn represents(ticket: i64, position: int) -> bool {
     (position - ticket as int) % TICKET_PERIOD == 0
 }
 
@@ -20,41 +20,8 @@ pub(in crate::queues) open spec fn credit_epoch(head: i64, tail: i64, window: i6
     if 0 < room <= window { Some(next) } else { None }
 }
 
-/// Write-read coherence excludes releases from previous uses of the same chunk.
-proof fn entry_acquire_reads_this_activation(reset: nat, entry: nat, source: nat, entered: bool)
-    requires
-        entry == reset + 1,
-        reset <= source <= entry,
-        source == reset ==> !entered,
-        entered,
-    ensures source == entry,
-{
-}
-
-/// The first credit origin is the entry position; later origins are accepted head samples.
-proof fn coherent_head_at_exhaustion(
-    head_stores: Seq<int>,
-    origin_store: int,
-    sample_store: int,
-    origin: int,
-    tail: int,
-    window: i64,
-)
-    requires
-        0 <= origin_store <= sample_store < head_stores.len(),
-        forall|i: int, j: int| 0 <= i <= j < head_stores.len()
-            ==> #[trigger] head_stores[i] <= #[trigger] head_stores[j],
-        head_stores[origin_store] == origin,
-        head_stores[sample_store] <= tail,
-        tail == origin + window,
-        0 < window,
-    ensures tail - window <= head_stores[sample_store] <= tail,
-{
-    assert(head_stores[origin_store] <= head_stores[sample_store]);
-}
-
 /// The executable calculation has no wrap alias once the sample is in the exhausted window.
-proof fn exact_wrapping_credit(
+pub(in crate::queues) proof fn exact_wrapping_credit(
     head: i64,
     tail: i64,
     window: i64,
@@ -98,7 +65,7 @@ proof fn exact_wrapping_credit(
 }
 
 /// A positive refresh stays within the consumer's freed capacity and carries its next origin.
-proof fn refreshed_credit_is_safe(
+pub(in crate::queues) proof fn refreshed_credit_is_safe(
     head: i64,
     tail: i64,
     window: i64,

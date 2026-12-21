@@ -129,6 +129,8 @@ pub(super) fn sp_credit_epoch(head: i64, tail: i64, window: i64) -> (epoch: Opti
     ensures
         epoch == credit_epoch(head, tail, window),
         epoch.is_some() ==> epoch.unwrap() != tail,
+    opens_invariants none
+    no_unwind
 {
     let next = head.wrapping_add(window);
     let room = next.wrapping_sub(tail);

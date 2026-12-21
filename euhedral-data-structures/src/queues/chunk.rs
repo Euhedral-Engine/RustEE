@@ -7,7 +7,9 @@ use std::cell::UnsafeCell;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
+
+use super::sp_access::ChunkEntry;
 
 pub(crate) use super::queue_utils::{EMPTY, FULL, LINK};
 use super::queue_utils::{LINK_ADDRESS, compact_slot_state};
@@ -254,7 +256,7 @@ pub(crate) struct Chunk<T, S: SlotStorage<T> = TaggedSlot<T>> {
     /// The chunk that continues this one; set before the `LINK` slot is published.
     pub(crate) next: AtomicPtr<Chunk<T, S>>,
     /// False while a single-producer successor awaits consumer entry.
-    pub(crate) consumer_entered: AtomicBool,
+    pub(crate) consumer_entered: ChunkEntry,
     _marker: PhantomData<T>,
 }
 
@@ -267,7 +269,7 @@ impl<T, S: SlotStorage<T>> Chunk<T, S> {
         Box::new(Self {
             slots: (0..len).map(|_| S::new_empty()).collect(),
             next: AtomicPtr::new(ptr::null_mut()),
-            consumer_entered: AtomicBool::new(entered),
+            consumer_entered: ChunkEntry::new(entered),
             _marker: PhantomData,
         })
     }

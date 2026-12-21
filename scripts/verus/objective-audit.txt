@@ -41,6 +41,12 @@ euhedral-data-structures/src/queues/plain_queue/std_glue.rs ChunkList objective
 euhedral-data-structures/src/queues/plain_queue/std_glue.rs PrefixDrain objective
 euhedral-data-structures/src/queues/queue/consumer_claims/trusted.rs Claim contains-negative
 euhedral-data-structures/src/queues/queue/consumer_claims/trusted.rs Progress objective
+euhedral-data-structures/src/queues/sp_access/verus/mod.rs BoundaryHead objective
+euhedral-data-structures/src/queues/sp_access/verus/mod.rs EntryCache objective
+euhedral-data-structures/src/queues/sp_access/verus/mod.rs EntryRight objective
+euhedral-data-structures/src/queues/sp_access/verus/mod.rs EntryWrite objective
+euhedral-data-structures/src/queues/sp_access/verus/mod.rs HeadFloor objective
+euhedral-data-structures/src/queues/sp_access/verus/mod.rs HeadRight objective
 euhedral-data-structures/src/queues/verus/ownership.rs LedgerEvent objective
 euhedral-data-structures/src/queues/verus/ownership.rs Occurrence objective
 euhedral-data-structures/src/queues/verus/ownership.rs OwnsOccurrence objective
