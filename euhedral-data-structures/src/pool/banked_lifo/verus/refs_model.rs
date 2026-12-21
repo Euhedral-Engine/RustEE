@@ -8,13 +8,14 @@ use vstd::cell::CellId;
 use vstd::multiset::Multiset;
 use vstd::multiset::group_multiset_axioms;
 use vstd::prelude::*;
+use vstd::resource::ghost_var::GhostVarAuth;
 use vstd::tokens::InstanceId;
 
 use super::super::free_ids::FreeIds;
 use super::super::references::ReferenceCount;
 use super::id_model::IdLease;
 use super::lemma_multiset_empty_len;
-use super::record_fields::{FieldState, FieldWriter, RecordKey, VacantRecord};
+use super::record_fields::{FieldStamp, FieldState, FieldWriter, RecordKey, VacantRecord};
 use super::refs_history::RefRegion;
 
 euhedral_weak_memory::objective_tokens!(ref_model {
@@ -34,6 +35,8 @@ pub ghost struct RefState {
     pub start_view: ThreadView,
     pub lease: Option<RecordLease>,
     pub publication: Option<RecordPublication>,
+    pub units: Multiset<RefUnit>,
+    pub taking_debt: Option<RecordBinding>,
 }
 
 pub ghost struct RecordBinding {
@@ -106,6 +109,20 @@ impl RecordLease {
         &self.writer
     }
 
+    pub(in crate::pool::banked_lifo) proof fn update_writer(
+        tracked &mut self, tracked authority: &mut GhostVarAuth<FieldState>, state: FieldState,
+    )
+        requires old(self).writer_matches(), old(authority).id() == old(self).key().writer,
+        ensures
+            final(self).binding() == old(self).binding(),
+            final(self).writer_matches(),
+            final(self).fields() == state,
+            final(authority).id() == old(authority).id(),
+            final(authority)@ == state,
+    {
+        authority.update(&mut self.writer, state);
+    }
+
     pub(in crate::pool::banked_lifo) proof fn for_return(
         tracked self, ids: &FreeIds, id: usize, view: ThreadView, tracked zero: ZeroReferenceCount,
     ) -> (tracked result: (IdLease, VacantRecord))
@@ -116,32 +133,86 @@ impl RecordLease {
     }
 }
 
-pub open spec fn units(birth: nat, n: nat) -> Multiset<nat>
-    decreases n,
-{
-    if n == 0 { Multiset::empty() } else { units(birth, (n - 1) as nat).insert(birth) }
+pub ghost struct RefUnit {
+    pub birth: nat,
+    pub view: ThreadView,
 }
 
-pub(in crate::pool::banked_lifo) proof fn units_weight(birth: nat, n: nat)
+pub open spec fn units(unit: RefUnit, n: nat) -> Multiset<RefUnit>
+    decreases n,
+{
+    if n == 0 { Multiset::empty() } else { units(unit, (n - 1) as nat).insert(unit) }
+}
+
+pub(in crate::pool::banked_lifo) proof fn units_weight(unit: RefUnit, n: nat)
     ensures
-        units(birth, n).len() == n,
-        forall|generation: nat| #[trigger] units(birth, n).count(generation)
-            == if generation == birth { n } else { 0 },
+        units(unit, n).len() == n,
+        forall|key: RefUnit| #[trigger] units(unit, n).count(key)
+            == if key == unit { n } else { 0 },
     decreases n,
 {
     if n != 0 {
-        units_weight(birth, (n - 1) as nat);
-        assert(units(birth, n) == units(birth, (n - 1) as nat).insert(birth));
+        units_weight(unit, (n - 1) as nat);
+        assert(units(unit, n) == units(unit, (n - 1) as nat).insert(unit));
     }
 }
 
-proof fn independent_bundle(old: Multiset<nat>, taken: Multiset<nat>, birth: nat)
+pub(in crate::pool::banked_lifo) open spec fn view_covers(units: Multiset<RefUnit>, birth: nat, view: ThreadView) -> bool {
+    forall|unit: RefUnit| #[trigger] units.count(unit) > 0 ==> unit.birth == birth && view.contains(unit.view)
+}
+
+pub(in crate::pool::banked_lifo) open spec fn debt_covered(
+    debt: FieldStamp<u64>, available: Multiset<RefUnit>, view: ThreadView,
+) -> bool {
+    debt.seen(view) || exists|unit: RefUnit| #[trigger] available.count(unit) > 0 && debt.seen(unit.view)
+}
+
+pub(in crate::pool::banked_lifo) proof fn preserve_debt_cover(
+    debt: FieldStamp<u64>, available: Multiset<RefUnit>, next: Multiset<RefUnit>,
+    before: ThreadView, after: ThreadView,
+)
+    requires debt_covered(debt, available, before), available.subset_of(next), after.contains(before),
+    ensures debt_covered(debt, next, after),
+{
+    if debt.seen(before) {
+        debt.forward(before, after);
+    } else {
+        let unit = choose|unit: RefUnit| available.count(unit) > 0 && #[trigger] debt.seen(unit.view);
+        assert(next.count(unit) > 0);
+    }
+}
+
+pub(in crate::pool::banked_lifo) proof fn release_debt_cover(
+    debt: FieldStamp<u64>, available: Multiset<RefUnit>, removed: Multiset<RefUnit>,
+    before: ThreadView, held: ThreadView, after: ThreadView, birth: nat,
+)
+    requires
+        debt_covered(debt, available, before),
+        view_covers(removed, birth, held),
+        removed.subset_of(available),
+        after.contains(held), after.contains(before),
+    ensures debt_covered(debt, available.sub(removed), after),
+{
+    if debt.seen(before) {
+        debt.forward(before, after);
+    } else {
+        let unit = choose|unit: RefUnit| available.count(unit) > 0 && #[trigger] debt.seen(unit.view);
+        if removed.count(unit) > 0 {
+            debt.forward(unit.view, held);
+            debt.forward(held, after);
+        } else {
+            assert(available.sub(removed).count(unit) > 0);
+        }
+    }
+}
+
+proof fn independent_bundle(old: Multiset<RefUnit>, taken: Multiset<RefUnit>, birth: nat)
     requires
         taken.subset_of(old),
-        forall|generation: nat| #[trigger] old.count(generation) > 0 ==> generation == birth,
+        forall|unit: RefUnit| #[trigger] old.count(unit) > 0 ==> unit.birth == birth,
     ensures
         taken.len() <= old.len(),
-        forall|generation: nat| #[trigger] taken.count(generation) > 0 ==> generation == birth,
+        forall|unit: RefUnit| #[trigger] taken.count(unit) > 0 ==> unit.birth == birth,
 {
     assert(taken.add(old.sub(taken)) =~= old);
 }
@@ -156,7 +227,7 @@ tokenized_state_machine! {
             #[sharding(option)]
             pub zero: Option<(nat, ThreadView)>,
             #[sharding(multiset)]
-            pub refs: Multiset<nat>,
+            pub refs: Multiset<RefUnit>,
             #[sharding(storage_option)]
             pub stored_lease: Option<RecordLease>,
             #[sharding(persistent_map)]
@@ -166,7 +237,8 @@ tokenized_state_machine! {
         #[invariant]
         pub fn live_lease(&self) -> bool {
             &&& self.stored_lease == self.state.lease
-            &&& self.state.lease.is_some() == (self.state.count > 0)
+            &&& !(self.state.lease.is_some() && self.state.taking_debt.is_some())
+            &&& (self.state.lease.is_some() || self.state.taking_debt.is_some()) == (self.state.count > 0)
         }
 
         #[invariant]
@@ -178,20 +250,22 @@ tokenized_state_machine! {
                 let current = self.state.publication.unwrap();
                 &&& self.publications.dom().contains(birth)
                 &&& self.publications[birth] == current
-                &&& self.state.lease.unwrap().binding() == current.binding
+                &&& self.state.lease.is_some() ==> self.state.lease.unwrap().binding() == current.binding
+                &&& self.state.taking_debt.is_some() ==> self.state.taking_debt.unwrap() == current.binding
                 &&& current.view == self.state.start_view
             }
         }
 
         #[invariant]
         pub fn count_refs(&self) -> bool {
-            self.state.count == self.refs.len()
+            &&& self.state.count == self.refs.len()
+            &&& self.state.units == self.refs
         }
 
         #[invariant]
         pub fn only_current_refs(&self) -> bool {
-            forall|generation: nat| #[trigger] self.refs.count(generation) > 0
-                ==> generation == self.state.region.first
+            forall|unit: RefUnit| #[trigger] self.refs.count(unit) > 0
+                ==> unit.birth == self.state.region.first
         }
 
         #[invariant]
@@ -202,7 +276,7 @@ tokenized_state_machine! {
 
         init! {
             start(first: nat, view: ThreadView) {
-                init state = RefState { region: RefRegion { first, last: first }, count: 0, start_view: view, lease: None, publication: None };
+                init state = RefState { region: RefRegion { first, last: first }, count: 0, start_view: view, lease: None, publication: None, units: Multiset::empty(), taking_debt: None };
                 init zero = Some((first, view));
                 init refs = Multiset::empty();
                 init stored_lease = None;
@@ -214,13 +288,14 @@ tokenized_state_machine! {
             publish(previous: (nat, ThreadView), at: nat, count: nat, message: ThreadView, lease: RecordLease) {
                 require(count != 0 && at > pre.state.region.first);
                 remove zero -= Some(previous);
-                add refs += (units(at, count));
+                let introduced = units(RefUnit { birth: at, view: message }, count);
+                add refs += (introduced);
                 deposit stored_lease += Some(lease);
                 let made = lease.publication(message);
                 add publications (union)= [at => made];
                 update state = RefState {
                     region: RefRegion { first: at, last: at }, count, start_view: message,
-                    lease: Some(lease), publication: Some(made),
+                    lease: Some(lease), publication: Some(made), units: introduced, taking_debt: None,
                 };
             }
         }
@@ -235,28 +310,34 @@ tokenized_state_machine! {
         transition! {
             take(region: RefRegion) {
                 require(pre.state.count != 0 && region.first == pre.state.region.first);
-                add refs += { region.first };
+                let unit = RefUnit { birth: region.first, view: pre.state.start_view };
+                add refs += { unit };
                 add publications (union)= [region.first => pre.state.publication.unwrap()];
-                update state = RefState { region, count: pre.state.count + 1, ..pre.state };
+                update state = RefState { region, count: pre.state.count + 1, units: pre.state.units.insert(unit), ..pre.state };
             }
         }
 
         transition! {
-            release_some(held: Multiset<nat>, region: RefRegion) {
+            release_some(held: Multiset<RefUnit>, region: RefRegion) {
                 require(0 < held.len() < pre.state.count);
                 require(region.first == pre.state.region.first);
                 remove refs -= (held);
-                update state = RefState { region, count: (pre.state.count - held.len()) as nat, ..pre.state };
+                update state = RefState {
+                    region, count: (pre.state.count - held.len()) as nat, units: pre.state.units.sub(held), ..pre.state
+                };
             }
         }
 
         transition! {
-            release_last(held: Multiset<nat>, region: RefRegion, message: ThreadView) {
-                require(0 < held.len() == pre.state.count && region.first > pre.state.region.first);
+            release_last(held: Multiset<RefUnit>, region: RefRegion, message: ThreadView) {
+                require(0 < held.len() == pre.state.count && region.first > pre.state.region.first && pre.state.lease.is_some());
                 remove refs -= (held);
                 add zero += Some((region.first, message));
                 withdraw stored_lease -= Some(pre.state.lease.unwrap());
-                update state = RefState { region, count: 0, start_view: message, lease: None, publication: None };
+                update state = RefState {
+                    region, count: 0, start_view: message, lease: None, publication: None,
+                    units: Multiset::empty(), taking_debt: None,
+                };
             }
         }
 
@@ -268,12 +349,41 @@ tokenized_state_machine! {
             }
         }
 
+        transition! {
+            begin_debt() {
+                require(pre.state.lease.is_some());
+                let lease = pre.state.lease.unwrap();
+                withdraw stored_lease -= Some(lease);
+                update state = RefState { lease: None, taking_debt: Some(lease.binding()), ..pre.state };
+            }
+        }
+
+        transition! {
+            finish_debt(lease: RecordLease, taken: RefUnit, seen: ThreadView) {
+                require(pre.state.taking_debt == Some(lease.binding()));
+                remove refs -= { taken };
+                let replacement = RefUnit { birth: pre.state.region.first, view: seen };
+                add refs += { replacement };
+                deposit stored_lease += Some(lease);
+                update state = RefState {
+                    lease: Some(lease), taking_debt: None, units: pre.state.units.remove(taken).insert(replacement),
+                    ..pre.state
+                };
+            }
+        }
+
+        #[inductive(begin_debt)]
+        fn begin_debt_inductive(pre: Self, post: Self) {}
+
+        #[inductive(finish_debt)]
+        fn finish_debt_inductive(pre: Self, post: Self, lease: RecordLease, taken: RefUnit, seen: ThreadView) {}
+
         property! {
             current_publication(at: nat, publication: RecordPublication) {
                 have publications >= [at => publication];
                 require(pre.state.count > 0 && at == pre.state.region.first);
                 assert(pre.state.publication == Some(publication));
-                assert(pre.state.lease.unwrap().binding() == publication.binding);
+                assert(pre.state.lease.is_some() ==> pre.state.lease.unwrap().binding() == publication.binding);
                 assert(pre.state.start_view == publication.view);
             }
         }
@@ -286,11 +396,13 @@ tokenized_state_machine! {
         }
 
         property! {
-            live_refs(held: Multiset<nat>, generation: nat) {
+            live_refs(held: Multiset<RefUnit>, generation: nat) {
                 have refs >= (held);
-                require(held.count(generation) > 0);
+                require(held.len() > 0 && held.choose().birth == generation);
+                assert(held.subset_of(pre.state.units));
                 assert(pre.state.region.first == generation && held.len() <= pre.state.count) by {
                     independent_bundle(pre.refs, held, pre.state.region.first);
+                    assert(held.count(held.choose()) > 0);
                 };
             }
         }
@@ -302,10 +414,11 @@ tokenized_state_machine! {
         fn publish_inductive(
             pre: Self, post: Self, previous: (nat, ThreadView), at: nat, count: nat, message: ThreadView, lease: RecordLease,
         ) {
-            units_weight(at, count);
+            units_weight(RefUnit { birth: at, view: message }, count);
             assert(pre.refs.len() == 0);
             assert(!pre.publications.dom().contains(at));
             lemma_multiset_empty_len(pre.refs);
+            assert(post.refs =~= units(RefUnit { birth: at, view: message }, count));
         }
 
         #[inductive(sample)]
@@ -315,10 +428,10 @@ tokenized_state_machine! {
         fn take_inductive(pre: Self, post: Self, region: RefRegion) {}
 
         #[inductive(release_some)]
-        fn release_some_inductive(pre: Self, post: Self, held: Multiset<nat>, region: RefRegion) {}
+        fn release_some_inductive(pre: Self, post: Self, held: Multiset<RefUnit>, region: RefRegion) {}
 
         #[inductive(release_last)]
-        fn release_last_inductive(pre: Self, post: Self, held: Multiset<nat>, region: RefRegion, message: ThreadView) {
+        fn release_last_inductive(pre: Self, post: Self, held: Multiset<RefUnit>, region: RefRegion, message: ThreadView) {
             assert(post.refs.len() == 0);
             lemma_multiset_empty_len(post.refs);
         }
@@ -368,7 +481,7 @@ impl ReferenceUnits {
         &&& self.publication.key() == self.birth
         &&& self.publication.value().view == self.publication_view
         &&& self.publication.value().binding.key.refs == (cell.loc(), cell.id())
-        &&& self.token.multiset() == units(self.birth, count as nat)
+        &&& view_covers(self.token.multiset(), self.birth, view)
         &&& self.token.multiset().len() == count
         &&& count > 0
         &&& self.point.loc() == cell.loc()
@@ -386,37 +499,48 @@ impl ReferenceUnits {
         ensures self.acquired(cell, after, count),
     {
         self.point.get_timestamp_monotonic(after, before);
+        assert forall|unit: RefUnit| #[trigger] self.token.multiset().count(unit) > 0 implies
+            unit.birth == self.birth && after.contains(unit.view) by {}
     }
 }
 
 proof fn move_units(
     tracked source: &mut ref_model::refs_multiset,
     tracked target: &mut ref_model::refs_multiset,
-    birth: nat,
     count: nat,
 )
     requires
         old(source).instance_id() == old(target).instance_id(),
-        old(source).multiset().count(birth) >= count,
+        old(source).multiset().len() >= count,
     ensures
         final(source).instance_id() == old(source).instance_id(),
         final(target).instance_id() == old(target).instance_id(),
-        final(source).multiset() == old(source).multiset().sub(units(birth, count)),
-        final(target).multiset() == old(target).multiset().add(units(birth, count)),
+        final(source).multiset().len() + count == old(source).multiset().len(),
+        final(target).multiset().len() == old(target).multiset().len() + count,
+        final(source).multiset().add(final(target).multiset()) == old(source).multiset().add(old(target).multiset()),
     decreases count,
 {
-    units_weight(birth, count);
     if count > 0 {
-        let tracked one = source.remove(birth);
+        let unit = source.multiset().choose();
+        let tracked one = source.remove(unit);
         target.insert(one);
-        let remaining = (count - 1) as nat;
-        units_weight(birth, remaining);
-        move_units(source, target, birth, remaining);
-        assert(final(source).multiset() =~= old(source).multiset().sub(units(birth, count)));
-        assert(final(target).multiset() =~= old(target).multiset().add(units(birth, count)));
-    } else {
-        assert(final(source).multiset() =~= old(source).multiset().sub(units(birth, count)));
-        assert(final(target).multiset() =~= old(target).multiset().add(units(birth, count)));
+        move_units(source, target, (count - 1) as nat);
+        assert(final(source).multiset().add(final(target).multiset()) =~= old(source).multiset().add(old(target).multiset()));
+    }
+}
+
+proof fn keep_coverage(
+    left: Multiset<RefUnit>, right: Multiset<RefUnit>, have: Multiset<RefUnit>, birth: nat, view: ThreadView,
+)
+    requires
+        have.subset_of(left.add(right)),
+        view_covers(left, birth, view), view_covers(right, birth, view),
+    ensures view_covers(have, birth, view),
+{
+    assert forall|unit: RefUnit| #[trigger] have.count(unit) > 0 implies
+        unit.birth == birth && view.contains(unit.view) by {
+        assert(left.add(right).count(unit) > 0);
+        assert(left.count(unit) > 0 || right.count(unit) > 0);
     }
 }
 
@@ -431,13 +555,12 @@ impl ReferenceUnits {
             final(self).publication == old(self).publication, part.publication == old(self).publication,
     {
         let birth = self.birth;
+        let old_units = self.token.multiset();
         let tracked mut token = ref_model::refs_multiset::empty(cell.id());
-        units_weight(birth, total as nat);
-        units_weight(birth, moved as nat);
-        units_weight(birth, (total - moved) as nat);
-        move_units(&mut self.token, &mut token, birth, moved as nat);
-        assert(token.multiset() =~= units(birth, moved as nat));
-        assert(self.token.multiset() =~= units(birth, (total - moved) as nat));
+        move_units(&mut self.token, &mut token, moved as nat);
+        assert(self.token.multiset().add(token.multiset()) =~= old_units);
+        keep_coverage(old_units, Multiset::empty(), token.multiset(), birth, view);
+        keep_coverage(old_units, Multiset::empty(), self.token.multiset(), birth, view);
         Self { token, publication: self.publication.clone(), birth, publication_view: self.publication_view, point: self.point }
     }
 
@@ -450,12 +573,16 @@ impl ReferenceUnits {
             final(self).birth == old(self).birth, final(self).publication == old(self).publication,
     {
         let birth = self.birth;
+        let earlier = self.token.multiset();
+        let incoming = other.token.multiset();
         let tracked mut source = other.token;
-        units_weight(birth, left as nat);
-        units_weight(birth, right as nat);
-        units_weight(birth, (left + right) as nat);
-        move_units(&mut source, &mut self.token, birth, right as nat);
-        assert(self.token.multiset() =~= units(birth, (left + right) as nat));
+        move_units(&mut source, &mut self.token, right as nat);
+        assert(source.multiset().len() == 0);
+        lemma_multiset_empty_len(source.multiset());
+        assert(source.multiset() == Multiset::empty());
+        assert(self.token.multiset() =~= incoming.add(earlier));
+        assert(incoming.add(earlier) =~= earlier.add(incoming));
+        keep_coverage(earlier, incoming, self.token.multiset(), birth, view);
     }
 }
 

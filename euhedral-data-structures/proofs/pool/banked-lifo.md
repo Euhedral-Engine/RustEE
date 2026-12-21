@@ -63,15 +63,25 @@ The field writer's linear handle agrees with the physical histories.
 Publication binds to the fresh final stamp of each of the four stores.
 A later write changes the handle and prevents an earlier stamp from
 satisfying the publication contract. Pin and decrement receipts bind
-their results to the physical transitions, including the unchanged
-counter on a failed pin. Reference publication takes the bitmap lease and the field writer
-for the snapshot. The final decrement returns both with the zero
-receipt. The checked recycle helper returns the vacancy to the same
-bitmap position. Slot, birth and epoch reads use a live reference
-whose authenticated publication names the immutable field stamps.
-The stack operation proofs still need to transfer these rights from
-the head, account for the predecessor debt and its field writer,
-and complete the epoch cleanup before record reuse.
+their results to the physical transitions, including an unchanged
+counter on a failed pin. Reference publication takes the bitmap lease
+and writer for the snapshot. The final decrement returns both with the
+zero receipt, and recycling returns the vacancy to the same bitmap
+position. Slot and birth reads require a live reference for the exact
+published incarnation. The epoch read can also use the retired record's
+zero receipt and exclusive lease during final cleanup.
+
+The relaxed debt read returns a same-incarnation observation of the
+published predecessor or a later cleared value. The acquire-release debt
+exchange borrows the writer within its atomic step and advances the
+cleared suffix. It attaches the new view to the updater's retained
+reference. A physical decrement folds the views of its released units into
+the count message. The last decrement covers the newest debt stamp, even
+when a different caller cleared the debt. A later reuse acquires that
+view through the bitmap. The root CAS still needs to prove the transfer
+of the predecessor's reference budget to a successful proposal. While
+the debt field and count are checked, settling that numeric debt has no
+complete ownership proof yet.
 
 Positive availability rows admit the required prefix of snapshot IDs
 and the permanent transition ID. The zero row also contains the empty

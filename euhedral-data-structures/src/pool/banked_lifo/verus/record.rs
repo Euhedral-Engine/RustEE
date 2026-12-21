@@ -13,7 +13,7 @@ use vstd::tokens::InstanceId;
 
 use super::refs_model::ZeroReferenceCount;
 
-use super::super::record::Record;
+use super::super::record::{NO_DEBT, Record};
 
 verus! {
 
@@ -79,6 +79,17 @@ impl FieldState {
         &&& self.debt.point.hist().is_max_timestamp(self.debt.last)
         &&& forall|at: nat| self.first_debt <= at <= self.debt.last
             ==> #[trigger] self.debt.point.hist().contains_timestamp(at)
+        &&& forall|at: nat| self.first_debt < at <= self.debt.last
+            ==> #[trigger] self.debt.point.hist().value(at) == NO_DEBT as u64
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn same_publication(self, original: Self) -> bool {
+        &&& self.slot == original.slot
+        &&& self.birth == original.birth
+        &&& self.epoch == original.epoch
+        &&& self.first_debt == original.debt.last
+        &&& self.debt.point.loc() == original.debt.point.loc()
+        &&& self.debt.point.hist().get(self.first_debt) == original.debt.point.hist().get(original.debt.last)
     }
 
     pub(in crate::pool::banked_lifo) open spec fn seen(self, view: ThreadView) -> bool {

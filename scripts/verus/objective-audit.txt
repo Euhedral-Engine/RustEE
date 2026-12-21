@@ -10,6 +10,7 @@ euhedral-data-structures/src/cleanup/native.rs PanicPayload objective
 euhedral-data-structures/src/cleanup/native.rs VecDropRange objective
 euhedral-data-structures/src/collections/intrusive_list.rs LinkProjection objective
 euhedral-data-structures/src/collections/vec_support.rs WholeVecDrain objective
+euhedral-data-structures/src/pool/banked_lifo/record.rs EpochRead objective
 euhedral-data-structures/src/pool/banked_lifo/verus/chain.rs ChainEdit objective
 euhedral-data-structures/src/pool/banked_lifo/verus/chain.rs ChainEditResult objective
 euhedral-data-structures/src/pool/banked_lifo/verus/chain.rs OwnedChain objective
@@ -34,6 +35,7 @@ euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs RecordBinding 
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs RecordLease objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs RecordPublication objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs RefState objective
+euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs RefUnit objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs ReferenceUnits objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs ZeroReferenceCount objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots.rs PushAdmission objective

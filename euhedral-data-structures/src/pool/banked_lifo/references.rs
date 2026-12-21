@@ -18,7 +18,8 @@ use super::trusted::RefModel;
 use super::trusted::refs_history::{apply_ref_update, initial_ref_region, publish_region};
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_model::{
-    RecordLease, ReferenceUnits, ZeroReferenceCount, units, units_weight,
+    RecordLease, RefUnit, ReferenceUnits, ZeroReferenceCount, debt_covered, preserve_debt_cover,
+    release_debt_cover, units, units_weight,
 };
 #[cfg(verus_keep_ghost)]
 use super::trusted::wrapping_sub;
@@ -43,24 +44,33 @@ pub(super) struct ReferenceCount {
 
 pub(super) struct RefPred;
 
+pub(super) open spec fn reference_state(key: Key, state: State) -> bool {
+    let (point, model) = state;
+    let phase = model.value().region;
+    &&& point.loc() == key.0
+    &&& model.instance_id() == key.1
+    &&& phase.covers(point.hist())
+    &&& model.value().count == point.hist().value(phase.last)
+    &&& point.hist().thread_view(phase.first) == model.value().start_view
+    &&& point.hist().thread_view(phase.last).contains(model.value().start_view)
+    &&& model.value().lease.is_some() == (model.value().count > 0)
+    &&& model.value().units.len() == model.value().count
+    &&& model.value().lease.is_some() ==> {
+        let lease = model.value().lease.unwrap();
+        &&& lease.key().refs == key
+        &&& lease.writer_matches()
+        &&& model.value().publication.is_some()
+        &&& lease.binding() == model.value().publication.unwrap().binding
+        &&& model.value().publication.unwrap().view == model.value().start_view
+        &&& lease.fields().same_publication(model.value().publication.unwrap().fields)
+        &&& model.value().publication.unwrap().fields.seen(model.value().start_view)
+        &&& debt_covered(lease.fields().debt, model.value().units, point.hist().thread_view(phase.last))
+    }
+}
+
 impl InvariantPredicate<Key, State> for RefPred {
     closed spec fn inv(key: Key, state: State) -> bool {
-        let (point, model) = state;
-        let phase = model.value().region;
-        &&& point.loc() == key.0
-        &&& model.instance_id() == key.1
-        &&& phase.covers(point.hist())
-        &&& model.value().count == point.hist().value(phase.last)
-        &&& point.hist().thread_view(phase.first) == model.value().start_view
-        &&& point.hist().thread_view(phase.last).contains(model.value().start_view)
-        &&& model.value().lease.is_some() == (model.value().count > 0)
-        &&& model.value().lease.is_some() ==> {
-            let lease = model.value().lease.unwrap();
-            &&& lease.key().refs == key
-            &&& lease.writer_matches()
-            &&& lease.fields().seen(model.value().start_view)
-            &&& model.value().publication == Some(lease.publication(model.value().start_view))
-        }
+        reference_state(key, state)
     }
 }
 
@@ -79,6 +89,24 @@ impl ReferenceCount {
         self.invariant.borrow()
     }
 
+    pub(super) proof fn proof_model(tracked &self) -> (tracked model: &RefModel::Instance)
+        ensures model.id() == self.id(),
+    {
+        self.model.borrow()
+    }
+
+    pub(super) proof fn take_state_facts(&self, state: State)
+        requires RefPred::inv((self.loc(), self.id()), state),
+        ensures reference_state((self.loc(), self.id()), state),
+    {
+    }
+
+    pub(super) proof fn put_state_facts(&self, state: State)
+        requires reference_state((self.loc(), self.id()), state),
+        ensures RefPred::inv((self.loc(), self.id()), state),
+    {
+    }
+
     pub(super) proof fn live_record<'a>(
         tracked &'a self, tracked reference: &'a State, tracked held: &ReferenceUnits, view: ThreadView, count: u64,
     ) -> (tracked lease: &'a RecordLease)
@@ -86,13 +114,13 @@ impl ReferenceCount {
             held.acquired(self, view, count),
         ensures
             lease.writer_matches(), lease.binding() == held.publication.value().binding,
-            lease.fields() == held.publication.value().fields,
-            lease.fields().seen(held.publication.value().view),
+            lease.fields().same_publication(held.publication.value().fields),
+            held.publication.value().fields.seen(held.publication.value().view),
     {
         let tracked (_, ledger) = reference;
         let publication = held.publication.value();
         let tracked model = self.model.borrow();
-        units_weight(held.birth, count as nat);
+        assert(held.token.multiset().count(held.token.multiset().choose()) > 0);
         model.live_refs(held.token.multiset(), held.birth, ledger, &held.token);
         model.current_publication(held.birth, publication, ledger, &held.publication);
         model.guard_record(ledger.value().lease.unwrap(), ledger)
@@ -134,7 +162,7 @@ impl ReferenceCount {
         requires
             self.wf(), zero.ready(self, old(vs)@), count > 0,
             lease.key().refs == (self.loc(), self.id()), lease.writer_matches(),
-            lease.fields().seen(old(vs)@),
+            lease.fields().seen(old(vs)@), lease.fields().first_debt == lease.fields().debt.last,
         ensures
             final(vs)@.contains(old(vs)@), references@.acquired(self, final(vs)@, count),
             references@.publication_view == final(vs)@,
@@ -163,7 +191,7 @@ impl ReferenceCount {
                     let tracked (Tracked(token), Tracked(publication)) = self.model.borrow().publish(
                         previous, event.timestamp, count as nat, event.message_view, lease, &mut state, zero.receipt, lease,
                     );
-                    units_weight(event.timestamp, count as nat);
+                    units_weight(RefUnit { birth: event.timestamp, view: event.message_view }, count as nat);
                     assert(publication.value().binding.key.refs == (self.loc(), self.id()));
                     assert(publication.value().view == vs@);
                     references = ReferenceUnits { token, publication, birth: event.timestamp, publication_view: event.message_view, point };
@@ -233,6 +261,11 @@ impl ReferenceCount {
                     if region.last != old_region.last {
                         assert(event.load_timestamp == old_region.last);
                         assert(event.load_message_view.contains(state.value().start_view));
+                        if state.value().lease.is_some() {
+                            let debt = state.value().lease.unwrap().fields().debt;
+                            preserve_debt_cover(debt, state.value().units, state.value().units,
+                                event.load_message_view, event.store_message_view);
+                        }
                     }
                     self.model.borrow().sample(region, &mut state);
                     sampled = (before, point, event);
@@ -289,11 +322,15 @@ impl ReferenceCount {
                     if out.is_ok() {
                         let old_region = state.value().region;
                         let region = apply_ref_update(before, point, old_region, expected, next, event);
+                        let old_model = state.value();
                         let tracked (Tracked(unit), Tracked(publication)) = self.model.borrow().take(region, &mut state);
+                        preserve_debt_cover(old_model.lease.unwrap().fields().debt, old_model.units, state.value().units,
+                            event.load_message_view, event.store_message_view);
                         let tracked mut token = RefModel::refs_multiset::empty(self.id());
                         token.insert(unit);
-                        units_weight(region.first, 1);
-                        assert(token.multiset() =~= units(region.first, 1));
+                        let normal = RefUnit { birth: region.first, view: state.value().start_view };
+                        units_weight(normal, 1);
+                        assert(token.multiset() =~= units(normal, 1));
                         let publication_view = state.value().start_view;
                         assert(publication.value().binding.key.refs == (self.loc(), self.id()));
                         assert(publication.value().view == publication_view);
@@ -334,6 +371,7 @@ impl ReferenceCount {
                 &&& lease.binding() == held.publication.value().binding
                 &&& lease.writer_matches()
                 &&& lease.fields().seen(final(vs)@)
+                &&& lease.fields().same_publication(held.publication.value().fields)
             }
         }),
         opens_invariants [self.namespace()]
@@ -351,7 +389,7 @@ impl ReferenceCount {
                 value = word;
                 proof {
                     let old_region = state.value().region;
-                    units_weight(held.birth, amount as nat);
+                    assert(held.token.multiset().count(held.token.multiset().choose()) > 0);
                     self.model.borrow().live_refs(held.token.multiset(), held.birth, &state, &held.token);
                     assert(old_region.first == held.birth);
                     held.point.get_timestamp_loc(before, caller);
@@ -370,15 +408,28 @@ impl ReferenceCount {
                     let next = wrapping_sub(word, amount);
                     assert(next == word - amount) by (bit_vector) requires word >= amount, next == (word - amount) as u64,;
                     let region = apply_ref_update(before, point, old_region, word, next, event);
+                    let old_model = state.value();
+                    let debt = old_model.lease.unwrap().fields().debt;
+                    let held_units = held.token.multiset();
+                    let left = old_model.units.sub(held_units);
+                    release_debt_cover(debt, old_model.units, held_units, event.load_message_view, caller,
+                        event.store_message_view, held.birth);
                     if word == amount {
                         let old_lease = state.value().lease.unwrap();
+                        let published_fields = held.publication.value().fields;
+                        assert(held_units.add(left) =~= old_model.units);
+                        assert(left.len() == 0);
+                        super::trusted::lemma_multiset_empty_len(left);
+                        assert(debt.seen(event.store_message_view));
                         self.model.borrow().current_publication(held.birth, held.publication.value(), &state, &held.publication);
                         let published_view = state.value().start_view;
                         let tracked (Tracked(receipt), Tracked(lease)) = self.model.borrow().release_last(
                             held.token.multiset(), region, event.store_message_view, &mut state, held.token,
                         );
                         assert(lease == old_lease);
-                        lease.fields().forward(published_view, vs@);
+                        debt.forward(event.store_message_view, vs@);
+                        published_fields.forward(published_view, vs@);
+                        assert(lease.fields().seen(vs@));
                         zero = Some((ZeroReferenceCount { receipt, point }, lease));
                     } else {
                         self.model.borrow().release_some(held.token.multiset(), region, &mut state, held.token);
