@@ -11,7 +11,10 @@ use super::chunk::{Chunk, ChunkPool, FULL, LINK, SlotStorage, TaggedSlot};
 use super::consumer_claim::{ConsumerLock, QueueClaim};
 use super::core_config::Config;
 use super::queue::Sink;
-use super::queue_utils::{INCREMENT, MAX_SIZE, RESIZING, SHIFT};
+use super::queue_utils::{
+    INCREMENT, MAX_SIZE, RESIZING, SHIFT, sp_batch_count, sp_credit_exhausted, sp_next_ticket,
+    sp_room,
+};
 use super::role_access::{RoleFlag, RoleFlags};
 use super::sp_access::{ChunkEntry, QueueWord};
 use crate::atomics::CachePadded;
@@ -76,7 +79,7 @@ pub(crate) struct Shared<T, S: SlotStorage<T> = TaggedSlot<T>> {
 /// | 6     | `mc_lock`                       | `mcFlag` + the `MultiConsumer` padding |
 #[repr(C)]
 pub(crate) struct Core<T, S: SlotStorage<T> = TaggedSlot<T>> {
-    tail: CachePadded<AtomicI64>,
+    tail: CachePadded<QueueWord>,
     consumer: CachePadded<ConsumerState<T, S>>,
     producer: CachePadded<ProducerState<T, S>>,
     config: CachePadded<Config>,
@@ -123,7 +126,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         let pool = ChunkPool::new(max_pooled_chunks);
         let first = Box::into_raw(first);
         Self {
-            tail: CachePadded::new(AtomicI64::new(0)),
+            tail: CachePadded::new(QueueWord::new(0)),
             consumer: CachePadded::new(ConsumerState {
                 head: QueueWord::new(0),
                 head_chunk: UnsafeCell::new(first),
@@ -264,16 +267,15 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// At most one thread may call the `sp_*` methods at a time, and none may call the `mp_*` ones.
     #[inline]
     pub(crate) unsafe fn sp_offer(&self, item: T) -> Result<(), T> {
-        let tail = self.tail.load(Ordering::Relaxed);
-        if self.producer.epoch.load(Ordering::Relaxed) == tail
+        let tail = self.tail.sp_load_latest();
+        if sp_credit_exhausted(self.producer.epoch.sp_load_latest(), tail)
             && unsafe { self.sp_make_room(tail) }.is_none()
         {
             return Err(item);
         }
         let chunk = unsafe { &*self.producer.tail_chunk.load(Ordering::Relaxed) };
         unsafe { self.slot_at(chunk, tail).publish(item) };
-        self.tail
-            .store(tail.wrapping_add(INCREMENT), Ordering::Release);
+        self.tail.sp_publish_tail(sp_next_ticket(tail));
         Ok(())
     }
 
@@ -288,29 +290,25 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         }
         let mut drain = VecPrefixDrain::new(items);
         while drain.remaining() > 0 {
-            let tail = self.tail.load(Ordering::Relaxed);
-            let mut room = self
-                .producer
-                .epoch
-                .load(Ordering::Relaxed)
-                .wrapping_sub(tail);
+            let tail = self.tail.sp_load_latest();
+            let mut room = sp_room(self.producer.epoch.sp_load_latest(), tail);
             if room <= 0 {
                 let Some(epoch) = (unsafe { self.sp_make_room(tail) }) else {
                     break;
                 };
-                room = epoch.wrapping_sub(tail);
+                room = sp_room(epoch, tail);
             }
 
-            let count = ((room >> SHIFT) as usize).min(drain.remaining());
+            let count = sp_batch_count(room, drain.remaining());
             let chunk = unsafe { &*self.producer.tail_chunk.load(Ordering::Relaxed) };
             let mut position = tail;
             for _ in 0..count {
                 // SAFETY: `count <= drain.remaining()`, so the cursor stays below `original_len`.
                 let item = unsafe { drain.take_next() };
                 unsafe { self.slot_at(chunk, position).publish(item) };
-                position = position.wrapping_add(INCREMENT);
+                position = sp_next_ticket(position);
             }
-            self.tail.store(position, Ordering::Release);
+            self.tail.sp_publish_tail(position);
         }
         drain.taken()
     }
@@ -508,7 +506,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         unsafe { self.link(old, next, tail) };
         // Clears the flag and takes the first slot of `next` for this producer. The release makes the
         // new chunk, epoch and link visible to the producers waiting on the flag.
-        self.tail.fetch_add(RESIZING, Ordering::Release);
+        self.tail.fetch_add_release(RESIZING);
         next
     }
 

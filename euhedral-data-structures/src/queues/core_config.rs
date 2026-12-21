@@ -29,9 +29,16 @@ impl Config {
 
     pub(super) closed spec fn batch_limit(&self) -> u64 { self.max_consume_batch }
 
+    pub(in crate::queues) open spec fn valid_credit_window(&self) -> bool {
+        let window = self.credit_window() as int;
+        &&& 0 < window <= 2 * ((MAX_SIZE as int) - 1)
+        &&& window % 2 == 0
+    }
+
     pub(super) fn new(chunk_size: usize) -> (config: Self)
         ensures
             !config.bounded_mode(),
+            config.valid_credit_window(),
             config.ring_layout().slots() == rounded_slots(if chunk_size < 2 { 2 } else { chunk_size as u64 }),
             config.ring_layout().slots() >= 2,
             config.credit_window() as int == 2 * (config.ring_layout().slots() as int - 1),
@@ -50,6 +57,7 @@ impl Config {
         requires 1 <= capacity < MAX_SIZE,
         ensures
             config.bounded_mode(),
+            config.valid_credit_window(),
             config.ring_layout().slots() == rounded_slots((capacity as u64 + 1) as u64),
             config.ring_layout().slots() > capacity,
             config.credit_window() as int == 2 * capacity as int,

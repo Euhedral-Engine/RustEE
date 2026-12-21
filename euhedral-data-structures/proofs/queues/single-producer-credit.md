@@ -23,6 +23,16 @@ seen the consumer enter the chunk.
   Acquire sample. A positive result publishes the calculated epoch and
   keeps the accepted sample as its next origin. A refusal leaves the
   epoch and cached origin intact.
+- The producer reads the latest tail and epoch writes when its view
+  covers both timestamps. A role release carries those timestamps to
+  the next producer that acquires it. A successful renewal or link
+  grants credit from the exhausted epoch and records the new epoch
+  timestamp. A tail commit publishes the advanced ticket with Release.
+- [Offer and fill arithmetic](../../src/queues/queue_utils.rs) detects
+  exhaustion across signed wrap and reserves the smaller of the
+  remaining slot credit and the requested count. Each slot advance
+  preserves the logical position across wrap. The batch's final
+  position stays within the granted epoch.
 
 ## Caller obligations
 
@@ -41,7 +51,10 @@ that the head history cannot advance beyond it. The access proof checks
 the lower bound and the resulting credit against the actual head
 sample. The initial chunk starts at the initial head. Bounded queues
 stay in that chunk. The caller continues to own chunk lifetime, slot
-publication, the link boundary, and batch room use.
+publication, and the link boundary. The caller carries the tail and
+epoch positions with their actual write timestamps. It supplies whole
+slots within the configured window and commits the number of slots
+published by the batch.
 
 The [FIFO tests](../../tests/spsc_queue.rs) exercise stalled consumers,
 fill and offer, producer handoff, and chunk reuse.

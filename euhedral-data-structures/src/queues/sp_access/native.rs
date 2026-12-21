@@ -9,14 +9,18 @@ use vstd::prelude::*;
 use crate::queues::queue_utils::sp_credit_epoch;
 
 #[cfg(verus_keep_ghost)]
+use crate::queues::queue_utils::INCREMENT;
+#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{
-    AtomicPointsTo, LoadData, StoreData, group_view_history, load_acquire, load_relaxed,
-    store_relaxed, store_release, store_timestamp_in_view,
+    AtomicPointsTo, LoadData, StoreData, UpdateData, group_view_history, load_acquire,
+    load_relaxed, store_relaxed, store_release, store_timestamp_in_view, update_success,
 };
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(verus_keep_ghost)]
 use vstd::cell::CellId;
+#[cfg(verus_keep_ghost)]
+use vstd::wrapping::i64_specs::wrapping_add;
 
 #[cfg(verus_keep_ghost)]
 use super::verus::{
@@ -25,7 +29,8 @@ use super::verus::{
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::{
-    credit_epoch, exact_wrapping_credit, refreshed_credit_is_safe, represents,
+    credit_epoch, exact_wrapping_credit, published_latest, refreshed_credit_is_safe, represents,
+    sees_latest,
 };
 
 verus! {
@@ -351,6 +356,87 @@ impl QueueWord {
     }
 
     #[inline(always)]
+    #[verus_spec(value =>
+        with Tracked(point): Tracked<&AtomicPointsTo<i64>>, Tracked(view): Tracked<&mut ViewSeen>,
+            Ghost(latest): Ghost<nat> -> read: Ghost<LoadData>
+        requires self.loc() == point.loc(), sees_latest(*point, old(view)@, latest),
+        ensures
+            read@.order == Ordering::Relaxed,
+            read@.timestamp == latest,
+            value == point.hist().value(latest),
+            load_relaxed(*point, old(view)@, final(view)@, value, read@.timestamp, read@.message_view),
+            sees_latest(*point, final(view)@, latest),
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::queues) fn sp_load_latest(&self) -> i64 {
+        let (value, _read) = verus_exec_expr! {
+            self.0.load(Ordering::Relaxed, Tracked(view), Tracked(point))
+        };
+        proof! { assert(point.hist().contains_timestamp(_read@.timestamp)); }
+        proof_with! { |= _read }
+        value
+    }
+
+    #[inline(always)]
+    #[verus_spec(
+        with Tracked(point): Tracked<&mut AtomicPointsTo<i64>>, Tracked(view): Tracked<&mut ViewSeen>,
+            Ghost(latest): Ghost<nat>, Ghost(positions): Ghost<(int, int)>, Ghost(count): Ghost<usize>
+            -> write: Ghost<StoreData>
+        requires
+            self.loc() == old(point).loc(),
+            sees_latest(*old(point), old(view)@, latest),
+            represents(old(point).hist().value(latest), positions.0),
+            0 < count,
+            positions.0 + count as int * INCREMENT as int <= positions.1,
+            represents(value, positions.0 + count as int * INCREMENT as int),
+        ensures
+            write@.order == Ordering::Release,
+            latest < write@.timestamp,
+            sees_latest(*final(point), final(view)@, write@.timestamp),
+            store_release(*old(point), *final(point), old(view)@, final(view)@,
+                value, write@.timestamp, write@.message_view),
+            represents(final(point).hist().value(write@.timestamp),
+                positions.0 + count as int * INCREMENT as int),
+        opens_invariants none
+        no_unwind
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "Verus returns the tail write receipt with unit"
+    )]
+    pub(in crate::queues) fn sp_publish_tail(&self, value: i64) {
+        proof_decl! { let ghost before = *point; let ghost seen = view@; }
+        let _write = verus_exec_expr! {
+            self.0.store(value, Ordering::Release, Tracked(view), Tracked(point))
+        };
+        proof! { published_latest(before, *point, seen, view@, value, latest, _write@); }
+        proof_with! { |= _write }
+        ()
+    }
+
+    #[inline(always)]
+    #[verus_spec(previous =>
+        with Tracked(point): Tracked<&mut AtomicPointsTo<i64>>, Tracked(view): Tracked<&mut ViewSeen>
+            -> exchange: Ghost<UpdateData>
+        requires self.loc() == old(point).loc(),
+        ensures
+            exchange@.success_order == Ordering::Release,
+            exchange@.failure_order.is_none(),
+            update_success(*old(point), *final(point), old(view)@, final(view)@,
+                previous, wrapping_add(previous, delta), Ordering::Release, exchange@),
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::queues) fn fetch_add_release(&self, delta: i64) -> i64 {
+        let (previous, _exchange) = verus_exec_expr! {
+            self.0.fetch_add_wrapping(delta, Ordering::Release, Tracked(view), Tracked(point))
+        };
+        proof_with! { |= _exchange }
+        previous
+    }
+
+    #[inline(always)]
     #[verus_spec(result =>
         with Tracked(point): Tracked<&mut AtomicPointsTo<i64>>, Tracked(view): Tracked<&mut ViewSeen>
         requires self.loc() == old(point).loc(), success == Ordering::AcqRel, failure == Ordering::Relaxed,
@@ -530,9 +616,11 @@ impl QueueWord {
     #[inline(always)]
     #[verus_spec(result =>
         with Tracked(point): Tracked<&mut AtomicPointsTo<i64>>, Tracked(view): Tracked<&mut ViewSeen>,
-            Tracked(cache): Tracked<&EntryCache> -> write: Ghost<StoreData>
+            Tracked(cache): Tracked<&EntryCache>, Ghost(latest): Ghost<nat> -> write: Ghost<StoreData>
         requires
             self.loc() == old(point).loc(),
+            sees_latest(*old(point), old(view)@, latest),
+            old(point).hist().get_value(latest) == Some(tail),
             cache.marker().is_some(),
             cache.floor().is_none(),
             cache.renewed().is_none(),
@@ -541,6 +629,8 @@ impl QueueWord {
         ensures
             represents(result, cache.start() + window),
             write@.order == Ordering::Relaxed,
+            latest < write@.timestamp,
+            sees_latest(*final(point), final(view)@, write@.timestamp),
             final(view)@.contains(old(view)@),
             store_relaxed(*old(point), *final(point), old(view)@, final(view)@,
                 result, write@.timestamp, write@.message_view),
@@ -556,11 +646,14 @@ impl QueueWord {
         proof_decl! {
             exact_wrapping_credit(tail, tail, window, cache.start, cache.start);
             let ghost write;
+            let ghost before = *point;
+            let ghost seen = view@;
         }
         {
             proof_with! { Tracked(point), Tracked(view) => Ghost(write) }
             self.store_relaxed(granted)
         };
+        proof! { published_latest(before, *point, seen, view@, granted, latest, write); }
         proof_with! { |= Ghost(write) }
         granted
     }
@@ -570,10 +663,12 @@ impl QueueWord {
         with Tracked(head): Tracked<&HeadRight>, Tracked(epoch_right): Tracked<&mut AtomicPointsTo<i64>>,
             Tracked(view): Tracked<&mut ViewSeen>, Tracked(cache): Tracked<&mut EntryCache>,
             Tracked(entry): Tracked<Option<&EntryRight>>,
-            Ghost(logical_tail): Ghost<int> -> renewal: Ghost<CreditRenewal>
+            Ghost(logical_tail): Ghost<int>, Ghost(latest): Ghost<nat> -> renewal: Ghost<CreditRenewal>
         requires
             self.loc() == head.word().loc(),
             epoch.loc() == old(epoch_right).loc(),
+            sees_latest(*old(epoch_right), old(view)@, latest),
+            old(epoch_right).hist().get_value(latest) == Some(tail),
             head.valid(),
             old(cache).entered(*head, entry),
             old(view)@.contains(old(cache).origin().seen),
@@ -597,6 +692,8 @@ impl QueueWord {
             if result.is_some() {
                 &&& renewal@.epoch_write.is_some()
                 &&& renewal@.epoch_write.unwrap().order == Ordering::Relaxed
+                &&& latest < renewal@.epoch_write.unwrap().timestamp
+                &&& sees_latest(*final(epoch_right), final(view)@, renewal@.epoch_write.unwrap().timestamp)
                 &&& final(cache).renewed() == Some(renewal@.floor)
                 &&& final(view)@.contains(final(cache).origin().seen)
                 &&& old(cache).origin().position < final(cache).origin().position <= head.positions()[head.tip()]
@@ -609,6 +706,7 @@ impl QueueWord {
                 &&& final(view)@ == renewal@.floor.seen
                 &&& *final(cache) == *old(cache)
                 &&& *final(epoch_right) == *old(epoch_right)
+                &&& sees_latest(*final(epoch_right), final(view)@, latest)
             },
         opens_invariants none
         no_unwind
@@ -623,7 +721,13 @@ impl QueueWord {
         tail: i64,
         window: i64,
     ) -> Option<i64> {
-        proof_decl! { let ghost _renewal; let ghost observation; let ghost origin = cache.origin(); }
+        proof_decl! {
+            let ghost _renewal;
+            let ghost observation;
+            let ghost origin = cache.origin();
+            let ghost before = *epoch_right;
+            let ghost seen = view@;
+        }
         let value = verus_exec_expr! {{
             proof { head.point.get_timestamp_monotonic(view@, origin.seen); }
             let (value, Ghost(read)) = self.0.load(Ordering::Acquire, Tracked(view), Tracked(&head.point));
@@ -633,6 +737,7 @@ impl QueueWord {
                 assert(origin.position <= head.logical@[stamp] <= head.logical@[head.tip@]);
                 refreshed_credit_is_safe(value, tail, window, head.logical@[stamp], logical_tail,
                     head.logical@[head.tip@]);
+                epoch_right.get_timestamp_monotonic(view@, seen);
                 observation = read;
                 _renewal = HeadFloor { head: self.loc(), stamp, position: head.logical@[stamp], seen: view@ };
             }
@@ -644,7 +749,10 @@ impl QueueWord {
                 proof_with! { Tracked(epoch_right), Tracked(view) => Ghost(write) }
                 epoch.store_relaxed(granted)
             };
-            proof! { cache.renewed = Some(_renewal); }
+            proof! {
+                published_latest(before, *epoch_right, _renewal.seen, view@, granted, latest, write);
+                cache.renewed = Some(_renewal);
+            }
             proof_decl! {
                 let ghost renewal = CreditRenewal {
                     sampled: value, read: observation, floor: _renewal, epoch_write: Some(write),

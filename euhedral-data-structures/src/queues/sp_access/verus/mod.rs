@@ -30,8 +30,8 @@ impl HeadRight {
         self.tip@
     }
 
-    /// Releases the word right when the caller uses this word as an epoch.
-    pub(in crate::queues) proof fn into_epoch(tracked self) -> (tracked word: AtomicPointsTo<i64>)
+    /// Releases the atomic word right for a tail or epoch.
+    pub(in crate::queues) proof fn into_word(tracked self) -> (tracked word: AtomicPointsTo<i64>)
         ensures word == self.word(),
     {
         self.point

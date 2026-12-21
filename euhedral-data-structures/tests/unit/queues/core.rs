@@ -48,7 +48,7 @@ fn drain_all_sc<T>(core: &Core<T>) -> Vec<T> {
 
 fn set_empty_tickets(core: &Core<u64>, position: i64) {
     core.consumer.head.store_relaxed(position);
-    core.tail.store(position, Ordering::Relaxed);
+    core.tail.store_relaxed(position);
     core.producer
         .epoch
         .store_relaxed(position.wrapping_add(core.config.window()));
@@ -91,8 +91,7 @@ fn size_is_empty_when_the_consumer_wraps_before_the_producer_commits_its_tail() 
         assert_eq!(unsafe { core.sc_poll() }, Some(42));
         assert_eq!(core.size_long(), 0);
 
-        core.tail
-            .store(position.wrapping_add(INCREMENT), Ordering::Release);
+        core.tail.sp_publish_tail(position.wrapping_add(INCREMENT));
         assert_eq!(unsafe { core.sp_offer(43) }, Ok(()));
         assert_eq!(unsafe { core.sc_poll() }, Some(43));
     }
