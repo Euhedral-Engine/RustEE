@@ -23,7 +23,9 @@ pub(super) fn discard_released(reader: BankReader<'_>)
 #[path = "verus/chain.rs"]
 pub(super) mod chain;
 #[cfg(verus_keep_ghost)]
-pub(super) use chain::{LinkDirectory, chain_storage as ChainStorage};
+pub(super) use chain::chain_storage as ChainStorage;
+#[cfg(verus_keep_ghost)]
+pub(in crate::pool) use chain::{LinkDirectory, owns_write};
 #[cfg(not(verus_keep_ghost))]
 #[allow(
     non_snake_case,
@@ -88,6 +90,8 @@ pub(super) mod ZeroStorage {
 pub(super) mod link_model;
 #[cfg(verus_keep_ghost)]
 pub(super) use link_model::link_log::{Instance as LinkLog, writes as LinkWrites};
+#[cfg(verus_keep_ghost)]
+pub(in crate::pool) use link_model::{LinkOwner, LinkPublication};
 #[cfg(not(verus_keep_ghost))]
 pub(super) type LinkLog = ();
 #[cfg(not(verus_keep_ghost))]
