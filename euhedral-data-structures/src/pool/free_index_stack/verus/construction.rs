@@ -2,7 +2,9 @@
 //! Startup custody and invariant namespaces for a constructed free-index stack.
 
 use euhedral_weak_memory::thread_view::ThreadView;
+use vstd::cell::CellId;
 use vstd::prelude::*;
+use vstd::tokens::InstanceId;
 
 use crate::pool::banked_lifo::trusted::BankedReady;
 use crate::pool::banked_lifo::trusted::LinkOwner;
@@ -14,6 +16,19 @@ pub tracked struct FreeIndexStackInitial {
     pub(in crate::pool) ghost owners: Map<nat, LinkOwner>,
     pub(in crate::pool) ghost allocated: ThreadView,
     pub(in crate::pool) ghost headed: ThreadView,
+    pub(in crate::pool) ghost identity: (CellId, InstanceId),
+}
+
+impl FreeIndexStackInitial {
+    /// The physical selector and history installed by this construction.
+    pub closed spec fn identity(&self) -> (CellId, InstanceId) {
+        self.identity
+    }
+
+    pub(in crate::pool) proof fn project_identity(&self)
+        ensures self.identity() == self.identity,
+    {
+    }
 }
 
 pub(in crate::pool) ghost struct StackNamespaces {

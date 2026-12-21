@@ -12,8 +12,14 @@ deposits that owner at the Release update. A return takes the owner at
 the Acquire-Release update and acquires its published link view. An
 out-of-range return reaches no bitmap word. A duplicate return observes
 a clear bit, acquires no owner, and leaves the word's value unchanged.
-Each update checks the physical word, the previous and resulting values,
-the actual ordering, and its position at the end of the word's history.
+The stack adapters bind each update to its physical word, index,
+invocation and return views, ordering, and position in the word's
+history. Checkout deposits the exact linked owner at the store view.
+Return withdraws the owner resident at the observed bit and carries its
+link publication from the load view to the caller's return view. Each
+physical word update opens its own invariant. The adapters use the
+standard vector indexing contract and require callers to invoke them
+outside open invariants.
 
 [Construction](../../src/pool/free_index_stack.rs) keeps the linked stack
 head and bitmap on the same link directory. A full stack gives every
@@ -23,18 +29,26 @@ contains the head produced by construction. The bitmap allocation checks
 that its word count fits the layout on the target. A constructor requests
 linked storage exactly when the capacity and bitmap layout checks pass,
 including at zero capacity. Successful construction returns the requested
-capacity. Every failure returns that capacity in its error and publishes
-no stack or startup custody.
+capacity, the physical selector's identity, and a structural invariant
+relating each bitmap word to the linked stack's directory. This relation
+remains available across operations. Every failure returns the requested
+capacity in its error and publishes no stack or startup custody.
 
 The pinned allocation specification allows a reservation to fail even
 when its requested length is zero. The admission proof covers the request
 for linked storage at zero capacity. The native tests check that both
 zero-capacity constructors succeed and yield empty stacks.
 
-The [public mutation adapter](../../src/pool/free_index_stack/stack.rs)
-still depends on the linked stack contracts. A pop must supply the exact
-index owner for checkout, and a push must consume the owner acquired by
-the successful bitmap return.
+The public emptiness check uses the linked stack's actual observations.
+The receipt identifies the physical selector and its history, and the
+cohort word when the selector chose the cohort path. It binds the
+observed words, Acquire order, and timestamps to this invocation. The
+result reflects the selected observation under concurrent updates.
+
+The [public mutation paths](../../src/pool/free_index_stack/stack.rs)
+use the checked bitmap adapters. Verification of the full operations
+depends on the linked stack pop supplying the exact owner for checkout
+and on linked push consuming the owner acquired by bitmap return.
 
 The existing native integration tests exercise construction, word
 boundaries, duplicate and invalid returns, LIFO order, and concurrent

@@ -351,6 +351,7 @@ pub(in crate::pool) ghost struct WordMutation {
     pub before: AtomicPointsTo<u64>,
     pub after: AtomicPointsTo<u64>,
     pub event: UpdateData,
+    pub bit: u32,
     pub observed: u64,
 }
 

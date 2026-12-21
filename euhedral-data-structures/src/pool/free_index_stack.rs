@@ -18,6 +18,8 @@ use euhedral_weak_memory::thread_view::ThreadView;
 #[cfg(verus_keep_ghost)]
 use vstd::cell::CellId;
 use vstd::invariant::InvariantPredicate;
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::InstanceId;
 
 mod stack;
 
@@ -37,10 +39,13 @@ use bitmap::{
 };
 
 use crate::atomics::CachePadded;
+use crate::atomics::padding::padded_get;
 #[cfg(verus_keep_ghost)]
 use crate::atomics::verus::padding::padded_inner;
 
 use super::EMPTY_INDEX;
+#[cfg(verus_keep_ghost)]
+pub use super::banked_lifo::trusted::AvailabilityObservation;
 #[cfg(verus_keep_ghost)]
 use super::banked_lifo::trusted::{LinkOwner, owns_write};
 use super::banked_lifo::{BankedLifo, LifoHead, StorageError};
@@ -95,6 +100,16 @@ impl FreeIndexStack {
         &&& self.in_use.wf(namespaces.bitmap, self.link_directory())
     }
 
+    /// The physical selector and its history identify this stack.
+    pub closed spec fn identity(&self) -> (CellId, InstanceId) {
+        padded_inner(self.head).selector_identity()
+    }
+
+    /// The physical count observed when the selector uses the cohort.
+    pub closed spec fn cohort_location(&self) -> CellId {
+        padded_inner(self.head).cohort_location()
+    }
+
     pub(super) closed spec fn link_directory(&self) -> LinkDirectory {
         self.lifo.link_directory()
     }
@@ -108,6 +123,7 @@ impl FreeIndexStack {
     ) -> bool {
         let bit = idx & 63;
         &&& idx < self.slots()
+        &&& mutation.bit == bit
         &&& !set_bit(mutation.observed, bit)
         &&& mutation.checks(self.bitmap_word_location(idx), entered, returned,
             mutation.observed | (1u64 << bit), Ordering::Release)
@@ -122,6 +138,7 @@ impl FreeIndexStack {
             let mutation = event.unwrap();
             let bit = idx & 63;
             &&& event.is_some()
+            &&& mutation.bit == bit
             &&& accepted == set_bit(mutation.observed, bit)
             &&& mutation.checks(self.bitmap_word_location(idx), entered, returned,
                 mutation.observed & !(1u64 << bit), Ordering::AcqRel)
@@ -166,6 +183,7 @@ impl FreeIndexStack {
         let bitmap_owners = if full { Map::empty() } else { startup.owners };
         &&& self.in_use.capacity == capacity
         &&& self.wf(namespace)
+        &&& self.identity() == startup.identity()
         &&& BankedLifo::storage_fits(capacity)
         &&& self.lifo.storage_ready(startup.lifo)
         &&& word_count(capacity as nat) * size_of::<Word>() as nat <= isize::MAX as nat
@@ -194,7 +212,10 @@ impl FreeIndexStack {
             -> publication: Tracked<(ViewSeen, Option<FreeIndexStackInitial>, Ghost<bool>)>
         ensures
             Self::construction_result(result, capacity, true, namespace, view@, publication@),
-            result.is_ok() ==> result.unwrap().slots() == capacity && result.unwrap().wf(namespace),
+            result.is_ok() ==> {
+                &&& result.unwrap().slots() == capacity && result.unwrap().wf(namespace)
+                &&& result.unwrap().identity() == publication@.1.unwrap().identity()
+            },
             result.is_err() ==> result.unwrap_err().requested == capacity,
             capacity > Self::MAX_CAPACITY ==> result.is_err() && !publication@.2@,
             capacity == 0 ==> publication@.2@,
@@ -224,7 +245,10 @@ impl FreeIndexStack {
             -> publication: Tracked<(ViewSeen, Option<FreeIndexStackInitial>, Ghost<bool>)>
         ensures
             Self::construction_result(result, capacity, false, namespace, view@, publication@),
-            result.is_ok() ==> result.unwrap().slots() == capacity && result.unwrap().wf(namespace),
+            result.is_ok() ==> {
+                &&& result.unwrap().slots() == capacity && result.unwrap().wf(namespace)
+                &&& result.unwrap().identity() == publication@.1.unwrap().identity()
+            },
             result.is_err() ==> result.unwrap_err().requested == capacity,
             capacity > Self::MAX_CAPACITY ==> result.is_err() && !publication@.2@,
             capacity == 0 ==> publication@.2@,
@@ -244,8 +268,13 @@ impl FreeIndexStack {
         with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<ViewSeen>
             -> publication: Tracked<(ViewSeen, Option<FreeIndexStackInitial>, Ghost<bool>)>
         ensures Self::construction_result(result, capacity, full, namespace, view@, publication@),
+            capacity == 0 ==> publication@.2@,
     )]
     fn new(capacity: u32, full: bool) -> Result<Self, FreeIndexStackCapacityError> {
+        proof! {
+            assert(word_count(0) == 0);
+            assert(Self::requests_storage(0));
+        }
         let rejected = FreeIndexStackCapacityError {
             requested: capacity,
         };
@@ -352,7 +381,11 @@ impl FreeIndexStack {
         }
         let in_use = in_use.unwrap();
         proof_decl! {
-            let tracked startup = FreeIndexStackInitial { lifo: ready, owners: original, allocated, headed: head_view };
+            let tracked startup = FreeIndexStackInitial {
+                lifo: ready, owners: original, allocated, headed: head_view,
+                identity: padded_inner(head).selector_identity(),
+            };
+            startup.project_identity();
             let tracked publication = (initialized, Some(startup), Ghost(storage_requested));
         }
         proof_with! { |= Tracked(publication) }
@@ -471,6 +504,7 @@ impl Word {
             owns_write(self.directory(), index(self.word(), bit), owner, old(view)@),
         ensures
             final(view)@.contains(old(view)@),
+            mutation@.bit == bit,
             !set_bit(mutation@.observed, bit),
             owns_write(self.directory(), index(self.word(), bit), owner, mutation@.event.store_message_view),
             mutation@.checks(self.loc(), old(view)@, final(view)@,
@@ -500,7 +534,7 @@ impl Word {
                         old(view)@, event.store_message_view);
                     install_owner(self.owners.borrow(), &mut owners, owner, self.directory(), self.word(), self.width(),
                         bit, _old_bits, event.load_message_view, event.store_message_view);
-                    mutation = WordMutation { before, after: point, event, observed: _old_bits };
+                    mutation = WordMutation { before, after: point, event, bit, observed: _old_bits };
                     state = (point, owners);
                 }
             });
@@ -515,6 +549,7 @@ impl Word {
         requires self.wf(), bit < self.width() <= 64,
         ensures
             final(view)@.contains(old(view)@),
+            evidence@.1@.bit == bit,
             returned_bit == set_bit(evidence@.1@.observed, bit),
             returned_bit == evidence@.0.is_some(),
             returned_bit ==> {
@@ -544,7 +579,7 @@ impl Word {
                     last_is_unique(point, first, last + 1);
                     returned = withdraw_owner(self.owners.borrow(), &mut owners, self.directory(), self.word(), self.width(),
                         bit, old_bits, event.load_message_view, event.store_message_view, view@);
-                    mutation = WordMutation { before, after: point, event, observed: old_bits };
+                    mutation = WordMutation { before, after: point, event, bit, observed: old_bits };
                     state = (point, owners);
                 }
             });
@@ -716,6 +751,33 @@ impl Bitmap {
 
 #[verus_verify]
 impl FreeIndexStack {
+    /// Returns `true` if no free index is currently available.
+    #[inline]
+    #[verus_spec(empty =>
+        with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<&mut ViewSeen>
+            -> observation: Ghost<AvailabilityObservation>
+        requires self.wf(namespace),
+        ensures final(view)@.contains(old(view)@),
+            observation@.during(self.identity(), self.cohort_location(), empty, old(view)@, final(view)@),
+    )]
+    pub fn is_empty(&self) -> bool {
+        let head = padded_get(&self.head);
+        proof_decl! {
+            let ghost invoked = view@;
+            let ghost namespaces = constructor_namespaces(namespace);
+            let ghost observation;
+        }
+        let empty = {
+            proof_with! { Tracked(view), Ghost(namespaces.links) => Ghost(observation) }
+            self.lifo.is_empty(head)
+        };
+        proof! {
+            head.project_emptiness(&self.lifo, empty, invoked, view@, observation);
+        }
+        proof_with! { |= Ghost(observation) }
+        empty
+    }
+
     #[inline]
     #[verus_spec(
         with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<&mut ViewSeen>, Tracked(owner): Tracked<LinkOwner>

@@ -1,4 +1,4 @@
-//! Runtime stack operations whose LIFO composition is pending.
+//! Native mutation entry points and formatting for a free-index stack.
 
 use std::error::Error;
 use std::fmt;
@@ -57,12 +57,6 @@ impl FreeIndexStack {
         }
         self.lifo.push(&self.head, idx);
         true
-    }
-
-    /// Returns `true` if no free index is currently available.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.lifo.is_empty(&self.head)
     }
 }
 
