@@ -15,14 +15,14 @@ use vstd::tokens::InstanceId;
 
 use super::super::bits::take_low_bit;
 #[cfg(verus_keep_ghost)]
-use super::history::{
-    contiguous, extend_read_log, last_is_unique, last_of, newer_failure, read_log, record_read,
-};
+use super::history::{extend_read_log, newer_failure, read_log, record_read};
 #[cfg(verus_keep_ghost)]
 use super::model::{WordStamps, bit_of, covers, is_free, word_of};
 #[cfg(verus_keep_ghost)]
 use super::reads::ReadHistory;
 use super::trusted::{Availability, ReadLog, Seen, ViewSeen};
+#[cfg(verus_keep_ghost)]
+use crate::pool::trusted::history::{contiguous, last_is_unique, last_of};
 use euhedral_weak_memory::thread_view::ThreadView;
 
 verus! {
@@ -240,7 +240,7 @@ proof fn advance(
         new.hist().value(last + 1) == after,
         chained_views(new.hist()),
 {
-    super::history::advance(old, new, first, last, before, after, up);
+    crate::pool::trusted::history::advance(old, new, first, last, before, after, up);
     assert forall|earlier: nat, later: nat|
         #[trigger] new.hist().get(earlier).is_some() && #[trigger] new.hist().get(later).is_some()
             && earlier <= later

@@ -1,19 +1,16 @@
 //! Guarded fast-head mutation and rollover.
 
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::{AcqRel, Acquire};
 
-use super::{BankedLifo, CLOSED, COHORT, FROZEN, LAST_STAMP, LifoHead, cursor};
+use super::{BankedLifo, CLOSED, COHORT, FROZEN, LifoHead, cursor};
 
-pub(super) struct BankReader<'a> {
-    gate: &'a AtomicU64,
-    bank: u32,
-}
+use super::word::{MAX_READERS, advance_tag};
+
+use super::gate::BankReader;
 
 impl Drop for BankReader<'_> {
     fn drop(&mut self) {
-        let before = self.gate.fetch_sub(1, AcqRel);
-        debug_assert_ne!(before & !CLOSED, 0);
+        self.leave_now();
     }
 }
 
@@ -22,13 +19,13 @@ impl BankedLifo {
     // for an activator because its reserved bank has never been published by that activator.
     fn change_bank(head: &LifoHead, frozen: u64) {
         for (bank, gate) in head.banks.iter().enumerate() {
-            if gate.compare_exchange(CLOSED, 0, AcqRel, Acquire).is_ok() {
+            if gate.try_reopen().is_ok() {
                 if head
                     .tagged
                     .compare_exchange(frozen, cursor(frozen as u32, bank as u32), AcqRel, Acquire)
                     .is_err()
                 {
-                    gate.fetch_or(CLOSED, AcqRel);
+                    gate.close();
                 }
                 return;
             }
@@ -53,13 +50,13 @@ impl BankedLifo {
             }
             let bank = tag & 1;
             let gate = &head.banks[bank as usize];
-            let mut state = gate.load(Acquire);
+            let mut state = gate.load();
             loop {
                 if state & CLOSED != 0 {
                     expected = head.tagged.fetch_or(0, Acquire);
                     break;
                 }
-                if state == CLOSED - 1 {
+                if state == MAX_READERS {
                     let _ = head.tagged.compare_exchange(
                         expected,
                         cursor(expected as u32, COHORT),
@@ -69,9 +66,8 @@ impl BankedLifo {
                     expected = head.tagged.fetch_or(0, Acquire);
                     break;
                 }
-                match gate.compare_exchange(state, state + 1, AcqRel, Acquire) {
-                    Ok(_) => {
-                        let reader = BankReader { gate, bank };
+                match gate.try_enter(state, bank) {
+                    Ok(reader) => {
                         // An increment in a reused bank acquires the freeze and all prior exits.
                         // The first load chose a bank; this load chooses the head we may dereference.
                         let fresh = head.tagged.load(Acquire);
@@ -118,11 +114,7 @@ impl BankedLifo {
 
     pub(super) fn replace_tagged(head: &LifoHead, old: u64, slot: u32) -> bool {
         let previous = (old >> 32) as u32;
-        let tag = if previous >> 1 == LAST_STAMP {
-            FROZEN
-        } else {
-            previous + 2
-        };
+        let tag = advance_tag(previous);
         if head
             .tagged
             .compare_exchange(old, cursor(slot, tag), AcqRel, Acquire)
@@ -132,7 +124,7 @@ impl BankedLifo {
         }
         // The old bank stays unavailable until the winner closes it.
         if tag == FROZEN {
-            head.banks[(previous & 1) as usize].fetch_or(CLOSED, AcqRel);
+            head.banks[(previous & 1) as usize].close();
         }
         true
     }

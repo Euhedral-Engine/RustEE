@@ -21,10 +21,9 @@ use trusted::{Availability, ViewSeen};
 pub(super) use trusted::axiom_u64_trailing_zeros;
 
 #[cfg(verus_keep_ghost)]
-use history::{
-    advance, contiguous, extend_read_log, last_is_unique, last_of, newer_failure, read_log,
-    record_read,
-};
+use crate::pool::trusted::history::{advance, contiguous, last_is_unique, last_of};
+#[cfg(verus_keep_ghost)]
+use history::{extend_read_log, newer_failure, read_log, record_read};
 use trusted::ReadLog;
 pub(super) use trusted::Seen;
 pub(super) mod physical_word;

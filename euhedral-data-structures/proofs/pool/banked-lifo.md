@@ -48,10 +48,31 @@ code. This layout fits into 64 bits at the largest logical capacity
 can refuse insufficient storage. All operation storage is reserved before
 construction succeeds.
 
-The executable bank and fallback protocols are pending Verus refinement.
-The checked [size-class bitmap](size-class-pool.md) supplies slot ownership
-and release views independently. The outstanding proof obligations include
-exact snapshot and epoch accounting through failed CAS and cleanup,
-per-class linearization, the acquired views of values and successors, and
-lock-free progress of both paths. Rollover, drain and paused-participant
-interleavings have deterministic coverage in the [stack tests](../../tests/unit/pool/banked_lifo.rs).
+Verus checks the [live bank counter](../../src/pool/banked_lifo/gate.rs)
+on its actual acquire-release atomics. Entering issues one reader lease
+tied to the gate and its incarnation. Leaving consumes that lease.
+Reopening issues one activation receipt only at a closed, zero-reader
+gate. Closing consumes the activation receipt. A reader admitted after
+reopening acquires the view published by the previous close. The
+[gate model](../../src/pool/banked_lifo/verus/gate.rs) relates the physical
+count to the exact set of readers and prevents two incarnations from
+holding live reader leases concurrently. Guard destruction invokes the
+checked leave operation. Rust's destructor invocation supplies the
+call, including during unwinding.
+
+The [packed head arithmetic](../../src/pool/banked_lifo/word.rs) checks
+stamp advancement without overflow and preserves the bank on each
+nonterminal step. The [fallback encoding](../../src/pool/banked_lifo/encoding.rs)
+checks decoding, state bounds, and the reserved sentinel at full logical
+capacity. The 64-bit row layout has a monotone bounded lookup when the
+count and snapshot ID exceed the widths of the ordinary packed layout.
+
+The tagged-head calls still need a proof that activation and terminal
+CAS transfer the gate receipt and that a guarded successor read uses the
+validated incarnation. The checked [size-class bitmap](size-class-pool.md)
+supplies slot ownership and release views independently. The fallback
+protocol and pool contracts still need executable proofs of snapshot and
+epoch accounting, per-class linearization, acquired views of values and
+successors, and lock-free progress. Rollover, drain and paused-participant
+interleavings have deterministic coverage in the
+[stack tests](../../tests/unit/pool/banked_lifo.rs).

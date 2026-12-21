@@ -1,0 +1,54 @@
+// verus: proven
+//! Head words and progression within one stamp range.
+
+use vstd::prelude::*;
+
+verus! {
+
+pub const MAX_READERS: u64 = 0x7fff_ffff_ffff_ffff;
+pub(super) const CLOSED: u64 = MAX_READERS + 1;
+
+pub(super) const FROZEN: u32 = u32::MAX - 1;
+
+#[inline]
+pub(super) fn cursor(slot: u32, tag: u32) -> (word: u64)
+    ensures
+        word == ((tag as u64) << 32) | slot as u64,
+        word as u32 == slot,
+        (word >> 32) as u32 == tag,
+    opens_invariants none
+    no_unwind
+{
+    let word = ((tag as u64) << 32) | slot as u64;
+    proof {
+        assert(word as u32 == slot) by (bit_vector)
+            requires word == ((tag as u64) << 32) | slot as u64,;
+        assert((word >> 32) as u32 == tag) by (bit_vector)
+            requires word == ((tag as u64) << 32) | slot as u64,;
+    }
+    word
+}
+
+#[inline]
+pub(super) fn advance_tag(previous: u32) -> (next: u32)
+    requires previous < FROZEN,
+    ensures
+        previous < next <= FROZEN,
+        next == FROZEN <==> previous >= FROZEN - 2,
+        next < FROZEN ==> next == previous + 2 && next & 1 == previous & 1,
+    opens_invariants none
+    no_unwind
+{
+    if previous >= FROZEN - 2 {
+        FROZEN
+    } else {
+        let next = previous + 2;
+        proof {
+            assert(next & 1 == previous & 1) by (bit_vector)
+                requires next == (previous + 2) as u32,;
+        }
+        next
+    }
+}
+
+} // verus!

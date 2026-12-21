@@ -10,6 +10,7 @@
 mod banked_lifo;
 pub mod free_index_stack;
 pub mod size_class_pool;
+mod trusted;
 
 pub use free_index_stack::{FreeIndexStack, FreeIndexStackCapacityError};
 pub use size_class_pool::{SizeClassPool, SizeClassPoolCapacityError};

@@ -1,0 +1,32 @@
+// verus: trusted
+//! Build glue for the banked stack's ghost-only models and erased token types.
+
+#[cfg(verus_keep_ghost)]
+#[path = "verus/encoding.rs"]
+mod encoding_model;
+#[cfg(verus_keep_ghost)]
+#[path = "verus/gate.rs"]
+pub(super) mod gate_model;
+#[cfg(verus_keep_ghost)]
+#[path = "verus/wide.rs"]
+pub(super) mod wide_model;
+
+#[cfg(verus_keep_ghost)]
+pub(super) use gate_model::{Admission, gate_model as GateModel};
+#[cfg(verus_keep_ghost)]
+pub(super) use vstd::multiset::lemma_multiset_empty_len;
+#[cfg(verus_keep_ghost)]
+pub(super) use vstd::wrapping::u64_specs::wrapping_sub;
+
+#[cfg(not(verus_keep_ghost))]
+pub(super) type Admission = ();
+#[cfg(not(verus_keep_ghost))]
+#[allow(
+    non_snake_case,
+    non_camel_case_types,
+    reason = "plain replacements for erased bank accounting tokens"
+)]
+pub(super) mod GateModel {
+    pub type Instance = ();
+    pub type state = ();
+}

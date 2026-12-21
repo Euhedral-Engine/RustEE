@@ -6,20 +6,25 @@ use std::sync::atomic::{AtomicU32, AtomicU64};
 
 use super::EMPTY_INDEX as END;
 
-use encoding::Encoding;
+use encoding::{Encoding, FIRST_EPOCH};
 use free_ids::FreeIds;
+use gate::BankGate;
+use word::{CLOSED, FROZEN, cursor};
 
 mod banks;
 mod encoding;
 mod free_ids;
+mod gate;
+mod trusted;
+mod wide;
+mod word;
+
 const INIT: u32 = END - 1;
 const NO_DEBT: usize = usize::MAX;
-const FIRST_EPOCH: usize = usize::MAX - 1;
 const UNINITIALIZED: u64 = u64::MAX;
-const FROZEN: u32 = u32::MAX - 1;
 const COHORT: u32 = u32::MAX;
-const CLOSED: u64 = 1 << 63;
-const LAST_STAMP: u32 = (1 << 31) - 2;
+#[cfg(test)]
+const LAST_STAMP: u32 = (FROZEN - 2) >> 1;
 
 #[derive(Debug)]
 pub(super) struct StorageError;
@@ -38,7 +43,7 @@ pub(super) struct LifoHead {
     tagged: AtomicU64,
     cohort: AtomicU64,
     initial_epoch: Epoch,
-    banks: [AtomicU64; 2],
+    banks: [BankGate; 2],
 }
 
 impl LifoHead {
@@ -46,7 +51,7 @@ impl LifoHead {
         Self {
             tagged: AtomicU64::new(cursor(slot, 0)),
             cohort: AtomicU64::new(UNINITIALIZED),
-            banks: [AtomicU64::new(0), AtomicU64::new(CLOSED)],
+            banks: [BankGate::new(false), BankGate::new(true)],
             initial_epoch: Epoch {
                 refs: AtomicU64::new(0),
                 cursor: AtomicU64::new(cursor(INIT, 0)),
@@ -77,10 +82,6 @@ pub(super) struct BankedLifo {
     records: Vec<Record>,
     epochs: Vec<Epoch>,
     links: Vec<AtomicU32>,
-}
-
-fn cursor(slot: u32, cut: u32) -> u64 {
-    (u64::from(cut) << 32) | u64::from(slot)
 }
 
 impl BankedLifo {

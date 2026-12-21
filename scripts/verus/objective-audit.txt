@@ -1,6 +1,9 @@
 euhedral-data-structures/src/atomics/verus/padding.rs ExCachePadded objective
 euhedral-data-structures/src/collections/intrusive_list.rs LinkProjection objective
 euhedral-data-structures/src/collections/vec_support.rs WholeVecDrain objective
+euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs Admission objective
+euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs GateState objective
+euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs Reopened objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots.rs PushAdmission objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots.rs SlotReturn objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/physical_word.rs CurrentWord objective
