@@ -81,20 +81,6 @@ impl BankedLifo {
         }
     }
 
-    fn pin(&self, head: &LifoHead, expected: u64, id: usize) -> bool {
-        if id == FIRST_EPOCH {
-            return head.fast.tagged.current() == expected;
-        }
-        if !self.try_pin_record(id) {
-            return false;
-        }
-        if head.fast.tagged.current() == expected {
-            return true;
-        }
-        self.release_record(id, 1);
-        false
-    }
-
     fn clear(&self, head: &LifoHead, expected: u64, id: usize) {
         self.settle_debt(id);
         let epoch = self.epoch(head, self.record_epoch(id));

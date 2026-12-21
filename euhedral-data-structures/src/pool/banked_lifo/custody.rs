@@ -10,11 +10,13 @@ use super::link::NextLink;
 use super::link::{initial_links, keep_initialized_links_in_view};
 use super::record::{NO_DEBT, Record};
 #[cfg(verus_keep_ghost)]
-use super::tagged::tag;
+use super::tagged::{cohort_encoding, tag};
 #[cfg(verus_keep_ghost)]
 use super::trusted::AvailabilityObservation;
 #[cfg(verus_keep_ghost)]
 use super::trusted::RawActorRight;
+#[cfg(verus_keep_ghost)]
+use super::trusted::SlotActor;
 #[cfg(verus_keep_ghost)]
 use super::trusted::active_chain::EpochRegistration;
 #[cfg(verus_keep_ghost)]
@@ -32,7 +34,10 @@ use super::trusted::link_model::{describes_links, matches_publication};
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_model::carries_raw;
 #[cfg(verus_keep_ghost)]
-use super::trusted::root_records::{RootBudget, has_predecessor};
+use super::trusted::root_records::{
+    CohortPin, RootBudget, RootDependency, debt_on_head, exact_debt, has_predecessor,
+    registered_publication,
+};
 #[cfg(verus_keep_ghost)]
 use super::trusted::tags::{CohortAvailability, CohortReady, MarkObservation};
 use super::trusted::{BackingInvariant, DebtInvariant, SlotActorCatalog};
@@ -309,7 +314,7 @@ impl BankedLifo {
         let size = capacity as nat;
         let records = 2 * size;
         let epochs = 3 * size;
-        &&& epochs <= usize::MAX
+        &&& epochs < FIRST_EPOCH
         &&& size * size_of::<NextLink>() as nat <= isize::MAX as nat
         &&& records * size_of::<Record>() as nat <= isize::MAX as nat
         &&& epochs * size_of::<Epoch>() as nat <= isize::MAX as nat
@@ -328,6 +333,7 @@ impl BankedLifo {
         &&& self.records@[id as int].ref_count().backing_id() == self.backing_id()
         &&& self.records@[id as int].ref_count().slot_catalog() == (self.slot_actor_id(), self.capacity())
         &&& self.slot_actor_capacity() == self.capacity()
+        &&& self.records@[id as int].ref_count().epoch_ids() == self.free_epochs.start_id()
         &&& self.records@[id as int].ref_count().namespace() != self.backing_namespace()
         &&& self.records@[id as int].key().registry == self.free_records.start_id()
     }
@@ -345,12 +351,12 @@ impl BankedLifo {
             self.free_records.wf(), self.free_records.capacity() == self.records@.len(),
             self.backing_namespace() != ns.1, self.slot_actor_capacity() == self.capacity(),
             super::record::directory(self.records@, self.free_records.keys(), ns.0, ns.1, ns.2,
-                (self.backing_budget(), self.epochs@.len() as int), self.backing_id(), (self.slot_actor_id(), self.capacity())),
+                (self.backing_budget(), self.epochs@.len() as int), self.backing_id(), (self.slot_actor_id(), self.capacity()), self.free_epochs.start_id()),
         ensures self.record_allocation_shape(),
     {
         assert forall|id: usize| id < self.records@.len() implies #[trigger] self.record_at(id) by {
             super::record::directory_entry(self.records@, self.free_records.keys(), ns,
-                (self.backing_budget(), self.epochs@.len() as int), self.backing_id(), (self.slot_actor_id(), self.capacity()), id);
+                (self.backing_budget(), self.epochs@.len() as int), self.backing_id(), (self.slot_actor_id(), self.capacity()), self.free_epochs.start_id(), id);
             self.free_records.registered_key(id);
         }
     }
@@ -365,6 +371,7 @@ impl BankedLifo {
             self.records@[id as int].ref_count().backing_id() == self.backing_id(),
             self.records@[id as int].ref_count().slot_catalog() == (self.slot_actor_id(), self.capacity()),
             self.slot_actor_capacity() == self.capacity(),
+            self.records@[id as int].ref_count().epoch_ids() == self.free_epochs.start_id(),
             self.free_records.keys().dom().contains(id as nat),
             self.free_records.keys()[id as nat] == self.records@[id as int].key(),
             self.records@[id as int].key().budget == (self.backing_budget(), self.epochs@.len() as int),
@@ -394,6 +401,24 @@ impl BankedLifo {
         }
     }
 
+    pub(super) proof fn published_epoch_at(
+        &self, tracked ready: &super::trusted::BankedReady, tracked units: &ReferenceUnits,
+    )
+        requires
+            self.epoch_storage_started(*ready),
+            units.epoch_registered(self.free_epochs.start_id()),
+        ensures self.epoch_at(units.publication.value().epoch.index(), units.publication.value().epoch),
+    {
+        let epoch = units.publication.value().epoch;
+        if epoch.birth.is_some() {
+            let tracked registered = units.epoch_directory.tracked_borrow();
+            let tracked canonical = ready.borrow_epochs();
+            self.epoch_allocation_range(*ready);
+            registered.agree(canonical);
+            self.confirm_counted_epoch_at(*ready, epoch);
+        }
+    }
+
     pub(super) proof fn confirm_counted_epoch_at(
         &self, ready: super::trusted::BankedReady, epoch: EpochIdentity,
     )
@@ -419,7 +444,7 @@ impl BankedLifo {
 } // verus!
 
 #[cfg(verus_keep_ghost)]
-use super::trusted::startup::BankedInitial;
+use super::trusted::startup::{BankedInitial, BankedReady};
 
 #[verus_verify]
 impl BankedLifo {
@@ -430,7 +455,7 @@ impl BankedLifo {
                 let (size, records, epochs) = result.unwrap();
                 &&& size == capacity
                 &&& records == 2 * (capacity as int)
-                &&& epochs == 3 * (capacity as int)
+                &&& epochs == 3 * (capacity as int) && epochs < usize::MAX - 1
             },
         opens_invariants none
         no_unwind
@@ -439,7 +464,7 @@ impl BankedLifo {
         capacity: u32,
     ) -> Result<(usize, usize, usize), StorageError> {
         let size = capacity as usize;
-        if size as u128 != capacity as u128 || size > usize::MAX / 3 {
+        if size as u128 != capacity as u128 || size > (FIRST_EPOCH - 1) / 3 {
             return Err(StorageError);
         }
         let records = size * 2;
@@ -502,7 +527,7 @@ impl BankedLifo {
         requires
             capacity < u32::MAX, 2 * (capacity as int) + 1 < usize::MAX,
             record_count == 2 * (capacity as int), epoch_count == 3 * (capacity as int),
-            epoch_count <= u64::MAX,
+            epoch_count < FIRST_EPOCH && epoch_count <= u64::MAX,
             record_ns.0 != record_ns.1, record_ns.0 != record_ns.2, record_ns.1 != record_ns.2,
             epoch_ns.0 != epoch_ns.1,
         ensures
@@ -526,11 +551,14 @@ impl BankedLifo {
             let tracked (Tracked(budget), Tracked(mut charges)) = epoch_charges::Instance::new(epoch_count as int);
             let tracked backing = BackingPred::initialize(budget.id(), super::trusted::startup::backing_namespace(record_ns, epoch_ns));
             let tracked (Tracked(catalog), Tracked(actors), Tracked(raw_rights)) = SlotActorCatalog::new(capacity);
+            let tracked (Tracked(epoch_ids), Tracked(epoch_unstarted), _) = IdStart::Instance::new();
+            let tracked epoch_permit = epoch_unstarted.tracked_unwrap();
+            let ghost epoch_registry = epoch_ids.id();
             let tracked recorded;
         }
         let record_allocation = {
             proof_with! { Ghost(record_ns.0), Ghost(record_ns.1), Ghost(record_ns.2), Ghost(record_ns.3),
-            Tracked(initial), Ghost(epoch_count as int), Ghost(backing.constant().1), Ghost((catalog.id(), capacity)), Tracked(&mut charges) => Tracked(recorded) }
+            Tracked(initial), Ghost(epoch_count as int), Ghost(backing.constant().1), Ghost((catalog.id(), capacity)), Ghost(epoch_registry), Tracked(&mut charges) => Tracked(recorded) }
             Record::allocate(record_count)
         };
         if record_allocation.is_err() {
@@ -544,7 +572,7 @@ impl BankedLifo {
         proof_decl! { let tracked epochs_ready; }
         let epoch_allocation = {
             proof_with! { Ghost(epoch_ns.0), Ghost(epoch_ns.1), Ghost(budget.id()), Ghost(epoch_ns.2), Ghost(backing.constant().1),
-            Tracked(recorded.0) => Tracked(epochs_ready) }
+            Tracked(recorded.0), Tracked(epoch_ids), Tracked(epoch_permit) => Tracked(epochs_ready) }
             Epoch::allocate(epoch_count)
         };
         if epoch_allocation.is_err() {
@@ -1290,6 +1318,191 @@ impl BankedLifo {
         }
         proof_with! { |= Tracked((updated, Ghost(receipt))) }
         ()
+    }
+
+    #[verus_spec(pinned =>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
+            Tracked(cohort): Tracked<&CohortReady>, Tracked(actor): Tracked<&SlotActor>,
+            Tracked(raw): Tracked<RawActorRight>, Ghost(link_ns): Ghost<int>, Ghost(available): Ghost<u32>
+            -> outcome: Tracked<CohortPin<'a>>
+        requires
+            head.uses(self, link_ns),
+            self.encoding.valid(available, id), self.encoding.word(available, id) == expected,
+            id != self.encoding.empty_id(),
+            cohort.instance_id() == head.fast.tagged.history_id(),
+            self.epoch_storage_started(*ready), self.free_records.started(ready.record_registration().0),
+            actor.instance_id() == self.slot_actor_id(), actor.value().can_pin(),
+            raw.instance_id() == self.slot_actor_id(), raw.key() == actor.key(), raw.value().is_none(),
+            id != FIRST_EPOCH ==> {
+                &&& self.record_at(id)
+                &&& self.backing_namespace() != head.fast.tagged.namespace()
+                &&& self.records@[id as int].ref_count().namespace() != head.fast.tagged.namespace()
+            },
+        ensures
+            final(vs)@.contains(old(vs)@),
+            outcome@.raw.is_some() == (id != FIRST_EPOCH),
+            outcome@.raw.is_some() ==> {
+                let loaded = outcome@.raw.unwrap();
+                &&& loaded.witnessed(self.records@[id as int].ref_count(), old(vs)@, loaded.terminal.returned)
+                &&& final(vs)@.contains(loaded.terminal.returned)
+            },
+            outcome@.pin.is_some() == (pinned && id != FIRST_EPOCH),
+            outcome@.pin.is_some() ==> {
+                let pin = outcome@.pin.unwrap();
+                let units = pin.units.unwrap();
+                let sample = outcome@.sample.unwrap();
+                &&& Some(pin) == outcome@.raw && pin.units.is_some()
+                &&& units.acquired(pin.count, final(vs)@, 1)
+                &&& units.epoch_registered(self.free_epochs.start_id())
+                &&& carries_raw(units.token.multiset(), Some(actor.key()))
+                &&& sample.message.value().identity == Some((units.publication.instance_id(), units.birth))
+                &&& sample.message.value().publication == Some(units.publication.value())
+            },
+            outcome@.sample.is_some() == (id == FIRST_EPOCH || outcome@.raw.unwrap().units.is_some()),
+            outcome@.sample.is_some() == outcome@.sampled.is_some(),
+            pinned == (outcome@.sample.is_some() && outcome@.sample.unwrap().message.value().word == expected),
+            outcome@.sample.is_some() ==> {
+                let sample = outcome@.sample.unwrap();
+                let (entered, returned) = outcome@.sampled.unwrap();
+                let word = sample.message.value().word;
+                &&& entered == if outcome@.raw.is_some() { outcome@.raw.unwrap().terminal.returned } else { old(vs)@ }
+                &&& final(vs)@.contains(returned)
+                &&& sample.before.loc() == head.fast.tagged.cohort_loc()
+                &&& sample.after.loc() == head.fast.tagged.cohort_loc()
+                &&& sample.event.success_order == Ordering::Acquire
+                &&& sample.event.failure_order.is_none() && sample.event.weak.is_none()
+                &&& sample.before.hist().is_max_timestamp(sample.event.load_timestamp)
+                &&& sample.after.hist().is_max_timestamp(sample.event.load_timestamp + 1)
+                &&& update_success(sample.before, sample.after, entered, returned, word, word, Ordering::Acquire, sample.event)
+                &&& sample.message.instance_id() == head.fast.tagged.record_log_id()
+                &&& sample.message.key() == sample.event.load_timestamp
+                &&& sample.message.value().view == sample.event.load_message_view
+                &&& sample.message.value().decoded(cohort_encoding(self.capacity()), head.fast.tagged.record_registry())
+                &&& sample.message.value().decoded_tip(cohort_encoding(self.capacity()), (self.link_directory(), self.capacity()))
+                &&& sample.message.value().decoded_closure(cohort_encoding(self.capacity()), head.fast.tagged.inline_registration())
+                &&& final(vs)@.contains(sample.message.value().view)
+                &&& sample.message.value().publication.is_some() ==>
+                    registered_publication(sample.message.value().publication.unwrap(), self.free_records.keys())
+                &&& sample.message.value().describes_debt(head.fast.tagged.cohort_loc())
+                &&& exact_debt(sample.debt, sample.message.value(), self.debt_id())
+                &&& sample.debt.is_some() ==> debt_on_head(sample.debt.unwrap().value(),
+                    cohort_encoding(self.capacity()), self.free_records.keys(), self.backing_id(),
+                    self.free_epochs.keys(), head.fast.tagged.inline_registration())
+            },
+            outcome@.idle.is_some() == !outcome@.pin.is_some(),
+            outcome@.idle.is_some() ==> {
+                let right = outcome@.idle.unwrap();
+                &&& right.instance_id() == self.slot_actor_id() && right.key() == actor.key() && right.value().is_none()
+            },
+            (id == FIRST_EPOCH || !outcome@.raw.unwrap().units.is_some()) ==> outcome@.idle == Some(raw),
+            outcome@.released.is_some() == (id != FIRST_EPOCH && outcome@.raw.unwrap().units.is_some() && !pinned),
+            outcome@.released.is_some() ==> {
+                let released = outcome@.released.unwrap();
+                let previous = outcome@.raw.unwrap().units.unwrap();
+                &&& released.0.subject == ((previous.publication.instance_id(), previous.birth), previous.publication.value())
+                &&& released.0.witnessed(self.records@[id as int].ref_count(), 1, outcome@.sampled.unwrap().1)
+                &&& released.0.before >= 1 && final(vs)@.contains(released.0.view)
+                &&& released.1.is_some() ==> {
+                    let (bit, returned) = released.1.unwrap();
+                    &&& returned.contains(released.0.view)
+                    &&& self.free_records.released(id, bit, returned, final(vs)@)
+                }
+                &&& released.1.is_some() == (released.0.before == 1)
+            },
+        no_unwind
+    )]
+    #[allow(
+        clippy::needless_lifetimes,
+        reason = "the proof receipt borrows the physical record counter"
+    )]
+    pub(super) fn pin<'a>(&'a self, head: &LifoHead, expected: u64, id: usize) -> bool {
+        if id == FIRST_EPOCH {
+            proof_decl! { let tracked sample; let ghost entered = vs@; }
+            let observed = {
+                proof_with! { Tracked(vs), Tracked(cohort), Tracked(None), Ghost((available, id)) => Tracked(sample) }
+                head.fast.tagged.current()
+            };
+            proof_decl! {
+                let tracked outcome = CohortPin { pin: None, sample: Some(sample), sampled: Some((entered, vs@)), idle: Some(raw), raw: None, released: None };
+            }
+            return {
+                proof_with! { |= Tracked(outcome) }
+                observed == expected
+            };
+        }
+        proof_decl! {
+            self.project_record_at(id);
+            let tracked acquired;
+        }
+        let acquired_pin = {
+            proof_with! { Tracked(&mut *vs), Tracked(actor), Tracked(raw) => Tracked(acquired) }
+            self.try_pin_record(id)
+        };
+        proof_decl! {
+            let tracked (pin, idle) = acquired;
+            let ghost attempted = pin;
+        }
+        if !acquired_pin {
+            return {
+                proof_decl! {
+                    let tracked outcome = CohortPin { pin: None, sample: None, sampled: None, idle, raw: Some(attempted), released: None };
+                }
+                proof_with! { |= Tracked(outcome) }
+                false
+            };
+        }
+        proof_decl! {
+            let tracked dependency = RootDependency { count: pin.count, units: pin.units.tracked_borrow(), amount: 1 };
+            let ghost tagged = &head.fast.tagged;
+            let ghost bound = cohort_encoding(tagged.capacity());
+            assert(tagged.capacity() == self.capacity());
+            assert(bound == self.encoding);
+            assert(bound.valid(available, id) && bound.record_id(id));
+            assert(self.backing@.constant().1 == tagged.backing_id());
+            assert(self.backing@.namespace() != tagged.namespace());
+            assert(pin.count.namespace() != tagged.namespace() && pin.count.namespace() != self.backing@.namespace());
+            assert(pin.count.backing_id() == tagged.backing_id());
+            assert(tagged.registered_records().dom().contains(id as nat));
+            assert(tagged.registered_records()[id as nat] == pin.count.key());
+            assert(dependency.acquired(tagged.record_registry(), id, vs@));
+            let tracked sample;
+            let ghost entered = vs@;
+        }
+        let observed = {
+            proof_with! {
+                Tracked(&mut *vs), Tracked(cohort), Tracked(Some((self.backing.borrow(), dependency))),
+                Ghost((available, id)) => Tracked(sample)
+            }
+            head.fast.tagged.current()
+        };
+        proof_decl! { let ghost sampled = Some((entered, vs@)); }
+        if observed == expected {
+            return {
+                proof_decl! {
+                    let tracked outcome = CohortPin { pin: Some(pin), sample: Some(sample), sampled, idle: None,
+                        raw: Some(attempted), released: None };
+                }
+                proof_with! { |= Tracked(outcome) }
+                true
+            };
+        }
+        proof_decl! {
+            let tracked epochs = ready.borrow_epochs();
+            let tracked records = ready.borrow_records();
+            self.epoch_allocation_range(*ready);
+            self.published_epoch_at(ready, pin.units.tracked_borrow());
+            let tracked released;
+        }
+        proof_with! {
+            Tracked(vs), Tracked(pin.units), Tracked(records), Tracked(epochs), Ghost(Some(actor.key())) => Tracked(released)
+        }
+        self.release_record(id, 1);
+        proof_decl! {
+            let tracked outcome = CohortPin { pin: None, sample: Some(sample), sampled, idle: released.1,
+                raw: Some(attempted), released: Some((released.0@.0.unwrap(), released.0@.1)) };
+        }
+        proof_with! { |= Tracked(outcome) }
+        false
     }
 
     #[inline]

@@ -161,7 +161,7 @@ impl Record {
 
 pub(super) closed spec fn directory(
     records: Seq<Record>, keys: Map<nat, MetadataKey>, ns: int, refs_ns: int, debt_ns: int,
-    budget: (InstanceId, int), backing: InstanceId, catalog: (InstanceId, u32),
+    budget: (InstanceId, int), backing: InstanceId, catalog: (InstanceId, u32), epoch_ids: InstanceId,
 ) -> bool {
     &&& forall|id: nat| #[trigger] keys.dom().contains(id) <==> id < records.len()
     &&& forall|id: nat| #[trigger] keys.dom().contains(id) ==> {
@@ -174,20 +174,21 @@ pub(super) closed spec fn directory(
         &&& record.key().budget == budget
         &&& record.ref_count().backing_id() == backing
         &&& record.ref_count().slot_catalog() == catalog
+        &&& record.ref_count().epoch_ids() == epoch_ids
     }
 }
 
 pub(super) proof fn directory_entry(
     records: Seq<Record>, keys: Map<nat, MetadataKey>, ns: (int, int, int),
-    budget: (InstanceId, int), backing: InstanceId, catalog: (InstanceId, u32), id: usize,
+    budget: (InstanceId, int), backing: InstanceId, catalog: (InstanceId, u32), epoch_ids: InstanceId, id: usize,
 )
-    requires directory(records, keys, ns.0, ns.1, ns.2, budget, backing, catalog), id < records.len(),
+    requires directory(records, keys, ns.0, ns.1, ns.2, budget, backing, catalog, epoch_ids), id < records.len(),
     ensures
         keys.dom().contains(id as nat), keys[id as nat] == records[id as int].key(),
         records[id as int].wf(), records[id as int].key().budget == budget,
         records[id as int].ref_count().namespace() == ns.1,
         records[id as int].ref_count().backing_id() == backing,
-        records[id as int].ref_count().slot_catalog() == catalog,
+        records[id as int].ref_count().slot_catalog() == catalog, records[id as int].ref_count().epoch_ids() == epoch_ids,
 {
     assert(keys.dom().contains(id as nat));
     let record = records[id as int];
@@ -211,7 +212,7 @@ impl Record {
     #[inline]
     #[verus_spec(record =>
         with Ghost(ns): Ghost<int>, Ghost(refs_ns): Ghost<int>, Ghost(debt_ns): Ghost<int>,
-            Ghost(registry): Ghost<InstanceId>, Ghost(index): Ghost<usize>, Ghost(limit): Ghost<int>, Ghost(backing): Ghost<InstanceId>, Ghost(catalog): Ghost<(InstanceId, u32)>,
+            Ghost(registry): Ghost<InstanceId>, Ghost(index): Ghost<usize>, Ghost(limit): Ghost<int>, Ghost(backing): Ghost<InstanceId>, Ghost(catalog): Ghost<(InstanceId, u32)>, Ghost(epoch_ids): Ghost<InstanceId>,
             Tracked(charge): Tracked<epoch_charges::slots>, Tracked(initial): Tracked<ViewSeen>
             -> created: Tracked<(VacantRecord, ViewSeen)>
         requires
@@ -220,7 +221,7 @@ impl Record {
             record.wf(), record.namespace() == ns, record.refs.namespace() == refs_ns, record.debt_namespace() == debt_ns,
             record.key().registry == registry, record.key().index == index,
             record.key().budget == (charge.instance_id(), limit), record.ref_count().backing_id() == backing,
-            record.ref_count().slot_catalog() == catalog,
+            record.ref_count().slot_catalog() == catalog, record.ref_count().epoch_ids() == epoch_ids,
             created@.0.ready_at(record.key(), created@.1@),
             created@.1@.contains(initial@),
 
@@ -234,7 +235,7 @@ impl Record {
             let tracked issuer = Issuer::new(calls.id(), next, debt_ns);
         }
         let refs = {
-            proof_with! { Ghost(refs_ns), Ghost(writer.id()), Ghost(calls.id()), Ghost(registry), Ghost(index), Ghost((charge.instance_id(), limit)), Ghost(backing), Ghost(catalog), Tracked(initial) => Tracked(ready) }
+            proof_with! { Ghost(refs_ns), Ghost(writer.id()), Ghost(calls.id()), Ghost(registry), Ghost(index), Ghost((charge.instance_id(), limit)), Ghost(backing), Ghost(catalog), Ghost(epoch_ids), Tracked(initial) => Tracked(ready) }
             ReferenceCount::new()
         };
         let record = verus_exec_expr! {{
@@ -272,7 +273,7 @@ impl Record {
 
     #[verus_spec(result =>
         with Ghost(ns): Ghost<int>, Ghost(refs_ns): Ghost<int>, Ghost(debt_ns): Ghost<int>, Ghost(bitmap_ns): Ghost<int>, Tracked(initial): Tracked<ViewSeen>,
-            Ghost(limit): Ghost<int>, Ghost(backing): Ghost<InstanceId>, Ghost(catalog): Ghost<(InstanceId, u32)>, Tracked(charges): Tracked<&mut epoch_charges::slots_set>
+            Ghost(limit): Ghost<int>, Ghost(backing): Ghost<InstanceId>, Ghost(catalog): Ghost<(InstanceId, u32)>, Ghost(epoch_ids): Ghost<InstanceId>, Tracked(charges): Tracked<&mut epoch_charges::slots_set>
             -> installed: Tracked<(ViewSeen, Option<IdStart::unstarted>)>
         requires
             ns != refs_ns && debt_ns != ns && debt_ns != refs_ns,
@@ -289,7 +290,7 @@ impl Record {
                     let after_debt = if debt_ns > after_refs { debt_ns } else { after_refs };
                     1 + if bitmap_ns > after_debt { bitmap_ns } else { after_debt }
                 }
-                &&& directory(records@, ids.keys(), ns, refs_ns, debt_ns, (old(charges).instance_id(), limit), backing, catalog)
+                &&& directory(records@, ids.keys(), ns, refs_ns, debt_ns, (old(charges).instance_id(), limit), backing, catalog, epoch_ids)
                 &&& final(charges).instance_id() == old(charges).instance_id()
                 &&& final(charges).set() == Set::<int>::range(count as int, limit)
                 &&& installed@.1.unwrap().instance_id() == ids.start_id()
@@ -314,7 +315,7 @@ impl Record {
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
                 index <= count <= limit, records@.len() == index,
-                directory(records@, keys, ns, refs_ns, debt_ns, (old(charges).instance_id(), limit), backing, catalog),
+                directory(records@, keys, ns, refs_ns, debt_ns, (old(charges).instance_id(), limit), backing, catalog, epoch_ids),
                 charges.instance_id() == old(charges).instance_id(),
                 charges.set() == Set::<int>::range(index as int, limit),
                 ns != refs_ns && debt_ns != ns && debt_ns != refs_ns,
@@ -334,51 +335,52 @@ impl Record {
             }
             let record = {
                 proof_with! { Ghost(ns), Ghost(refs_ns), Ghost(debt_ns), Ghost(startup.id()), Ghost(index),
-                Ghost(limit), Ghost(backing), Ghost(catalog), Tracked(charge), Tracked(view) => Tracked(created) }
+                Ghost(limit), Ghost(backing), Ghost(catalog), Ghost(epoch_ids), Tracked(charge), Tracked(view) => Tracked(created) }
                 Self::new()
             };
             proof_decl! { let ghost key = record.key(); }
             records.push(record);
             proof! {
-                let ghost previous_keys = keys;
-                let ghost previous_zeroes = zeroes;
-                let ghost previous_view = view@;
-                let tracked (zero, updated) = created;
-                keys = keys.insert(index as nat, key);
-                zeroes.tracked_insert(index as nat, MetadataVacancy::for_record(zero));
-                view = updated;
-                assert forall|id: nat| #[trigger] keys.dom().contains(id) <==> id < records@.len() by {
-                    if id != index { assert(previous_keys.dom().contains(id) == (id < old_records.len())); }
+            let ghost previous_keys = keys;
+            let ghost previous_zeroes = zeroes;
+            let ghost previous_view = view@;
+            let tracked (zero, updated) = created;
+            keys = keys.insert(index as nat, key);
+            zeroes.tracked_insert(index as nat, MetadataVacancy::for_record(zero));
+            view = updated;
+            assert forall|id: nat| #[trigger] keys.dom().contains(id) <==> id < records@.len() by {
+                if id != index { assert(previous_keys.dom().contains(id) == (id < old_records.len())); }
+            }
+            assert forall|id: nat| #[trigger] keys.dom().contains(id) implies {
+                let record = records@[id as int];
+                &&& record.wf()
+                &&& record.namespace() == ns
+                &&& record.refs.namespace() == refs_ns
+                &&& record.debt_namespace() == debt_ns
+                &&& keys[id] == record.key()
+                &&& record.key().budget == (old(charges).instance_id(), limit)
+                &&& record.ref_count().backing_id() == backing
+                &&& record.ref_count().slot_catalog() == catalog
+                &&& record.ref_count().epoch_ids() == epoch_ids
+            } by {
+                if id != index {
+                    assert(previous_keys.dom().contains(id));
+                    assert(records@[id as int] == old_records[id as int]);
                 }
-                assert forall|id: nat| #[trigger] keys.dom().contains(id) implies {
-                    let record = records@[id as int];
-                    &&& record.wf()
-                    &&& record.namespace() == ns
-                    &&& record.refs.namespace() == refs_ns
-                    &&& record.debt_namespace() == debt_ns
-                    &&& keys[id] == record.key()
-                    &&& record.key().budget == (old(charges).instance_id(), limit)
-                    &&& record.ref_count().backing_id() == backing
-                    &&& record.ref_count().slot_catalog() == catalog
-                } by {
-                    if id != index {
-                        assert(previous_keys.dom().contains(id));
-                        assert(records@[id as int] == old_records[id as int]);
-                    }
+            }
+            assert forall|id: nat| #[trigger] keys.dom().contains(id) implies
+                id < count && keys[id].registry == startup.id() && keys[id].index == id by {}
+            assert forall|id: nat| #[trigger] zeroes.dom().contains(id) <==> keys.dom().contains(id) by {
+                if id != index { assert(previous_zeroes.dom().contains(id) == previous_keys.dom().contains(id)); }
+            }
+            assert forall|id: nat| #[trigger] zeroes.dom().contains(id) implies
+                id < count && zeroes[id].ready_at(keys[id], view@) by {
+                if id != index {
+                    assert(previous_zeroes.dom().contains(id));
+                    assert(previous_zeroes[id] == zeroes[id]);
+                    zeroes[id].forward(keys[id], previous_view, view@);
                 }
-                assert forall|id: nat| #[trigger] keys.dom().contains(id) implies
-                    id < count && keys[id].registry == startup.id() && keys[id].index == id by {}
-                assert forall|id: nat| #[trigger] zeroes.dom().contains(id) <==> keys.dom().contains(id) by {
-                    if id != index { assert(previous_zeroes.dom().contains(id) == previous_keys.dom().contains(id)); }
-                }
-                assert forall|id: nat| #[trigger] zeroes.dom().contains(id) implies
-                    id < count && zeroes[id].ready_at(keys[id], view@) by {
-                    if id != index {
-                        assert(previous_zeroes.dom().contains(id));
-                        assert(previous_zeroes[id] == zeroes[id]);
-                        zeroes[id].forward(keys[id], previous_view, view@);
-                    }
-                }
+            }
             }
             index += 1;
         }
@@ -415,6 +417,7 @@ impl Record {
             ids.wf(), ids.started(*ready), vacant.fields_ready(self.key(), old(vs)@), vacant.charge.is_none(),
             ids.owns(id, bit), ids.keys().dom().contains(id as nat), ids.keys()[id as nat] == self.key(),
             lifetime.seen(old(vs)@), lifetime.identity().index() == epoch,
+            lifetime.identity().birth.is_some() ==> lifetime.identity().key.registry == self.ref_count().epoch_ids(),
             record_epoch_charge(self.key(), lifetime, inline_charge), lifetime.idle(),
             backing.constant() == (self.key().budget.0, self.ref_count().backing_id()),
             backing.namespace() != self.ref_count().namespace(),

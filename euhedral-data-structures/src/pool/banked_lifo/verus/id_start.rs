@@ -6,9 +6,11 @@ use vstd::cell::CellId;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
+use super::metadata::MetadataKey;
+
 verus! {
 
-pub type IdDirectory = (usize, Seq<(CellId, InstanceId)>);
+pub type IdDirectory = (usize, Seq<(CellId, InstanceId)>, Map<nat, MetadataKey>);
 
 } // verus!
 

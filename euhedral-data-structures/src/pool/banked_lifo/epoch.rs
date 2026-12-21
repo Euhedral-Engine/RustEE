@@ -916,9 +916,10 @@ impl Epoch {
     }
 
     #[verus_spec(result =>
-        with Ghost(ns): Ghost<int>, Ghost(refs_ns): Ghost<int>, Ghost(budget): Ghost<InstanceId>, Ghost(bitmap_ns): Ghost<int>, Ghost(backing): Ghost<InstanceId>, Tracked(initial): Tracked<ViewSeen>
+        with Ghost(ns): Ghost<int>, Ghost(refs_ns): Ghost<int>, Ghost(budget): Ghost<InstanceId>, Ghost(bitmap_ns): Ghost<int>, Ghost(backing): Ghost<InstanceId>, Tracked(initial): Tracked<ViewSeen>,
+            Tracked(startup): Tracked<IdStart::Instance>, Tracked(permit): Tracked<IdStart::unstarted>
             -> installed: Tracked<(ViewSeen, Option<IdStart::unstarted>)>
-        requires ns != refs_ns,
+        requires ns != refs_ns, permit.instance_id() == startup.id(),
         ensures
             installed@.0@.contains(initial@),
             installed@.1.is_some() == result.is_ok(),
@@ -932,6 +933,7 @@ impl Epoch {
                 }
                 &&& directory(epochs@, ids.keys(), ns, refs_ns, budget, count as int, backing)
                 &&& installed@.1.unwrap().instance_id() == ids.start_id()
+                &&& ids.start_id() == startup.id()
             },
     )]
     pub(super) fn allocate(count: usize) -> Result<(Vec<Self>, FreeIds), StorageError> {
@@ -943,8 +945,6 @@ impl Epoch {
             };
         }
         proof_decl! {
-            let tracked (Tracked(startup), Tracked(start), _) = IdStart::Instance::new();
-            let tracked permit = start.tracked_unwrap();
             let tracked mut view = initial;
             let tracked mut zeroes = Map::tracked_empty();
             let ghost mut keys = Map::empty();

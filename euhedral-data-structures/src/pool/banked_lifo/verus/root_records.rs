@@ -1,7 +1,7 @@
 // verus: proven
 //! Publication rights for records installed as the cohort root.
 
-use super::UniqueKeyValueToken;
+use super::{RawActorRight, UniqueKeyValueToken};
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, UpdateData};
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use verus_state_machines_macros::tokenized_state_machine;
@@ -18,10 +18,12 @@ use super::backings::{BackingPred, BackingState, RootHold};
 use super::chain::{LinkDirectory, publication_in};
 use super::debt_calls::{DebtCommitted, DebtCustody, DebtInstall, DebtInvariant, DebtOrigin};
 use super::epoch_word::EpochAdoption;
+use super::id_model::IdRelease;
 use super::link_model::LinkPublication;
 use super::metadata::MetadataKey;
+use super::refs_history::RawRecordPin;
 use super::refs_model::{
-    DebtDraft, EscrowRight, RecordPublication, ReferenceUnits, RootPublication,
+    DebtDraft, EscrowRight, RecordDecrement, RecordPublication, ReferenceUnits, RootPublication,
 };
 
 euhedral_weak_memory::objective_tokens!(cohort_roots {
@@ -60,6 +62,15 @@ pub(in crate::pool::banked_lifo) tracked struct CohortSample {
     pub ghost before: AtomicPointsTo<u64>,
     pub ghost after: AtomicPointsTo<u64>,
     pub ghost event: UpdateData,
+}
+
+pub(in crate::pool::banked_lifo) tracked struct CohortPin<'a> {
+    pub tracked pin: Option<RawRecordPin<'a>>,
+    pub tracked sample: Option<CohortSample>,
+    pub ghost sampled: Option<(ThreadView, ThreadView)>,
+    pub tracked idle: Option<RawActorRight>,
+    pub ghost raw: Option<RawRecordPin<'a>>,
+    pub ghost released: Option<(RecordDecrement, Option<(IdRelease, ThreadView)>)>,
 }
 
 pub ghost struct CohortMessage {

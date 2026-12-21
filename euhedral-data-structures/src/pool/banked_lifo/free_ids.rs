@@ -104,14 +104,14 @@ impl FreeIds {
     pub(super) closed spec fn start_id(&self) -> InstanceId { self.startup@.id() }
 
     pub(super) closed spec fn directory(&self) -> IdDirectory {
-        (self.capacity(), self.words@.map_values(|word: FreeWord| (word.loc(), word.identity())))
+        (self.capacity(), self.words@.map_values(|word: FreeWord| (word.loc(), word.identity())), self.keys())
     }
 
     pub(super) open spec fn started(&self, ready: IdStart::ready) -> bool {
         &&& ready.instance_id() == self.start_id()
         &&& ready.key() == ()
         &&& ready.value() == self.directory()
-        &&& ready.value().0 == self.capacity()
+        &&& ready.value().0 == self.capacity() && ready.value().2 == self.keys()
     }
 
     pub(super) proof fn start(tracked &self, tracked permit: IdStart::unstarted) -> (tracked ready: IdStart::ready)
@@ -442,6 +442,7 @@ impl FreeIds {
                 let ids = result.unwrap();
                 &&& ids.wf() && ids.capacity() == capacity && ids.namespace() == ns && ids.keys() == keys
                 &&& installed@.1.unwrap().instance_id() == ids.start_id()
+                &&& ids.start_id() == startup.id() && installed@.1 == Some(start)
                 &&& ids.inventory_namespace() == inventory_ns
             },
     )]

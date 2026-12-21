@@ -46,10 +46,11 @@ pub ghost struct MetadataBinding {
 
 impl MetadataBinding {
     pub(in crate::pool::banked_lifo) open spec fn registered_by(self, ready: IdStart::ready) -> bool {
-        let (capacity, words) = ready.value();
+        let (capacity, words, keys) = ready.value();
         &&& ready.key() == ()
         &&& ready.instance_id() == self.key.registry
         &&& self.key.index < capacity
+        &&& keys.get(self.key.index as nat) == Some(self.key)
         &&& self.key.index / 64 < words.len()
         &&& words[(self.key.index / 64) as int].1 == self.instance
         &&& self.bit == (self.key.index % 64) as u32

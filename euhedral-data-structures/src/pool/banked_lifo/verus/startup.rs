@@ -5,6 +5,7 @@ use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
 use super::super::BankedLifo;
+use super::super::encoding::FIRST_EPOCH;
 use super::super::link::initial_links;
 use super::super::trusted::epoch_charges::epoch_charges;
 use super::super::trusted::{ActorPhase, IdStart, LinkOwner, SlotActorCatalog, SlotActorPermits};
@@ -136,7 +137,7 @@ impl BankedLifo {
     }
 
     pub(in crate::pool) closed spec fn epoch_storage_started(&self, ready: BankedReady) -> bool {
-        &&& self.free_epochs.wf() && self.free_epochs.capacity() == self.epochs@.len()
+        &&& self.free_epochs.wf() && self.free_epochs.capacity() == self.epochs@.len() < FIRST_EPOCH
         &&& self.free_epochs.started(ready.epoch_registration().0)
         &&& self.backing_budget() == ready.charges.instance_id()
         &&& epoch::directory(self.epochs@, self.free_epochs.keys(), ready.epoch_ns.0, ready.epoch_ns.1,
@@ -152,7 +153,7 @@ impl BankedLifo {
         &&& self.epoch_storage_started(ready)
         &&& ready.charges.set() == Set::<int>::range(self.records@.len() as int, self.epochs@.len() as int)
         &&& record::directory(self.records@, self.free_records.keys(), ready.record_ns.0, ready.record_ns.1, ready.record_ns.2,
-            (ready.charges.instance_id(), self.epochs@.len() as int), self.backing_id(), (self.slot_actor_id(), self.capacity()))
+            (ready.charges.instance_id(), self.epochs@.len() as int), self.backing_id(), (self.slot_actor_id(), self.capacity()), self.free_epochs.start_id())
         &&& self.backing_namespace() != ready.record_ns.1
     }
 
@@ -208,7 +209,7 @@ impl BankedLifo {
     pub(in crate::pool::banked_lifo) proof fn epoch_allocation_range(&self, ready: BankedReady)
         requires self.epoch_storage_started(ready),
         ensures self.free_epochs.wf(), self.free_epochs.started(ready.epoch_registration().0),
-            self.free_epochs.capacity() == self.epochs@.len(),
+            self.free_epochs.capacity() == self.epochs@.len() < FIRST_EPOCH,
     {}
 
     pub(in crate::pool) proof fn split_initial(
@@ -263,7 +264,7 @@ impl BankedLifo {
         let record_count = 2 * (capacity as int);
         let epoch_count = 3 * (capacity as int);
         &&& self.encoding.wf() && self.encoding.capacity() == capacity
-        &&& self.records@.len() == record_count && self.epochs@.len() == epoch_count
+        &&& self.records@.len() == record_count && self.epochs@.len() == epoch_count < FIRST_EPOCH
         &&& self.links@.len() == capacity
         &&& initial_links(self.links@, initial.owners, view, capacity, full, link_ns)
         &&& self.fresh_slot_actors(initial.actors)
@@ -272,7 +273,7 @@ impl BankedLifo {
         &&& self.free_epochs.wf() && self.free_epochs.capacity() == epoch_count
         &&& self.free_records.namespace() == record_ns.3 && self.free_epochs.namespace() == epoch_ns.2
         &&& record::directory(self.records@, self.free_records.keys(), record_ns.0, record_ns.1, record_ns.2,
-            (initial.charges.instance_id(), epoch_count), self.backing_id(), (self.slot_actor_id(), self.capacity()))
+            (initial.charges.instance_id(), epoch_count), self.backing_id(), (self.slot_actor_id(), self.capacity()), self.free_epochs.start_id())
         &&& epoch::directory(self.epochs@, self.free_epochs.keys(), epoch_ns.0, epoch_ns.1,
             initial.charges.instance_id(), epoch_count, self.backing_id())
         &&& self.backing_budget() == initial.charges.instance_id()

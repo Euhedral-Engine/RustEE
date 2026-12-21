@@ -1030,6 +1030,7 @@ pub tracked struct ReferenceUnits {
     pub(in crate::pool::banked_lifo) tracked token: ref_model::refs_multiset,
     pub(in crate::pool::banked_lifo) tracked publication: ref_model::publications,
     pub(in crate::pool::banked_lifo) tracked registry: IdStart::ready,
+    pub(in crate::pool::banked_lifo) tracked epoch_directory: Option<IdStart::ready>,
     pub(in crate::pool::banked_lifo) ghost birth: nat,
     pub(in crate::pool::banked_lifo) ghost publication_view: ThreadView,
     pub(in crate::pool::banked_lifo) ghost point: AtomicPointsTo<u64>,
@@ -1038,6 +1039,17 @@ pub tracked struct ReferenceUnits {
 impl ReferenceUnits {
     pub(in crate::pool::banked_lifo) open spec fn ordinary(self) -> bool {
         carries_raw(self.token.multiset(), None)
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn epoch_registered(self, allocator: InstanceId) -> bool {
+        let epoch = self.publication.value().epoch;
+        &&& self.epoch_directory.is_some() == epoch.birth.is_some()
+        &&& self.epoch_directory.is_some() ==> {
+            let ready = self.epoch_directory.unwrap();
+            &&& ready.instance_id() == allocator && epoch.key.registry == allocator
+            &&& epoch.index() < ready.value().0
+            &&& ready.value().2.get(epoch.index() as nat) == Some(epoch.key)
+        }
     }
 
     pub(in crate::pool::banked_lifo) open spec fn raw_actor(self) -> Option<nat> {
@@ -1057,6 +1069,7 @@ impl ReferenceUnits {
         &&& self.publication.value().view == self.publication_view
         &&& self.publication.value().binding.key == key
         &&& self.publication.value().binding.registered_by(self.registry)
+        &&& self.epoch_registered(self.publication.value().epoch.key.registry)
         &&& {
             let published = self.publication.value();
             published.fields.epoch.point.hist().value(published.fields.epoch.last) == published.epoch.index() as u64
@@ -1164,7 +1177,10 @@ impl ReferenceUnits {
         assert(self.token.multiset().add(token.multiset()) =~= old_units);
         keep_coverage(old_units, Multiset::empty(), token.multiset(), birth, view);
         keep_coverage(old_units, Multiset::empty(), self.token.multiset(), birth, view);
-        Self { token, publication: self.publication.clone(), registry: self.registry.clone(), birth, publication_view: self.publication_view, point: self.point }
+        let tracked epoch_directory = if self.epoch_directory.is_some() {
+            Some(self.epoch_directory.tracked_borrow().clone())
+        } else { None };
+        Self { token, publication: self.publication.clone(), registry: self.registry.clone(), epoch_directory, birth, publication_view: self.publication_view, point: self.point }
     }
 
     pub(in crate::pool::banked_lifo) proof fn join(

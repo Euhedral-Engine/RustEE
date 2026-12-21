@@ -40,6 +40,7 @@ impl BankedLifo {
             result@.0.units.is_some() == pinned,
             result@.1 == if pinned { None } else { Some(raw) },
             pinned ==> carries_raw(result@.0.units.unwrap().token.multiset(), Some(actor.key())),
+            pinned ==> result@.0.units.unwrap().epoch_registered(self.free_epochs.start_id()),
         no_unwind
     )]
     #[allow(
@@ -70,6 +71,7 @@ impl BankedLifo {
                 id < self.records@.len(), refs == self.records@[id as int].ref_count(), refs.wf(),
                 refs.key().index == id && refs.key().registry == self.free_records.start_id(),
                 (catalog.id(), catalog.capacity()) == refs.slot_catalog(),
+                refs.epoch_ids() == self.free_epochs.start_id(),
                 actor.instance_id() == catalog.id(), actor.value().can_pin(),
                 right == original, original == raw, right.instance_id() == catalog.id(),
                 right.key() == actor.key(), right.value().is_none(),

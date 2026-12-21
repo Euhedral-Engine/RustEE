@@ -126,7 +126,7 @@ impl EpochLease {
         -> (tracked ready: IdStart::ready)
         requires self.registered(),
         ensures
-            self.origin.value().binding.is_some(),
+            ready == self.registry, self.origin.value().binding.is_some(),
             self.origin.value().binding.unwrap().key == self.origin.value().key,
             self.origin.value().binding.unwrap().registered_by(ready),
     {
@@ -308,6 +308,18 @@ impl EpochLifetime {
             copied.reset() == self.reset(),
     {
         Self { counted: None, permanent: self.permanent }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn project_allocator(tracked &self, view: ThreadView)
+        -> (tracked ready: IdStart::ready)
+        requires self.seen(view), self.identity().birth.is_some(),
+        ensures
+            self.pin().is_some(), ready == self.pin().unwrap().registry,
+            ready.instance_id() == self.identity().key.registry, self.identity().index() < ready.value().0,
+            ready.value().2.get(self.identity().index() as nat) == Some(self.identity().key),
+    {
+        let tracked pin = self.borrow_pin(view);
+        pin.registration()
     }
 
     pub(in crate::pool::banked_lifo) proof fn borrow_pin(tracked &self, view: ThreadView) -> (tracked pin: &EpochLease)

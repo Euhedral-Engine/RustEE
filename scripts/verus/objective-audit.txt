@@ -110,6 +110,7 @@ euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs RootBudget o
 euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs CohortAction objective
 euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs CohortCas objective
 euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs CohortSample objective
+euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs CohortPin objective
 euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs CohortMessage objective
 euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs CohortRecords objective
 euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs RootDependency objective
