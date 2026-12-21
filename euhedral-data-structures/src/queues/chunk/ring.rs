@@ -37,7 +37,7 @@ pub(super) struct Ring<T> {
 }
 
 impl<T> Ring<T> {
-    pub(super) closed spec fn matches(&self, key: RingKey, max: usize, mask: usize) -> bool {
+    pub(super) closed spec fn matches(&self, key: RingKey<T>, max: usize, mask: usize) -> bool {
         &&& key.layout()
         &&& key.head == padded_inner(self.head).loc()
         &&& key.tail == padded_inner(self.tail).loc()
@@ -47,7 +47,7 @@ impl<T> Ring<T> {
         &&& forall|i: int| 0 <= i < self.cells@.len() ==> #[trigger] self.cells@[i].loc() == key.cells[i]
     }
 
-    pub(super) proof fn matched_cell(&self, key: RingKey, max: usize, mask: usize, ticket: int)
+    pub(super) proof fn matched_cell(&self, key: RingKey<T>, max: usize, mask: usize, ticket: int)
         requires self.matches(key, max, mask), key.index(ticket) < key.cells.len(),
         ensures
             key.mask == mask,
@@ -72,6 +72,7 @@ impl<T> Ring<T> {
             -> transfer: Ghost<Option<(int, CellLease<T>)>>
         requires
             self.matches(invariant.constant(), max, mask),
+            (invariant.constant().accepts)(*chunk),
             old(owner).id() == invariant.constant().tail_owner,
             !old(owner)@.pending,
             old(view)@.contains(old(owner)@.view),
@@ -152,6 +153,7 @@ impl<T> Ring<T> {
             final(owner)@.position == old(owner)@.position + if result.is_some() { 1int } else { 0int },
             result.is_some() <==> max > 0 && old(owner)@.position < final(owner)@.peer_position,
             transfer@.is_some() == result.is_some(),
+            result.is_some() ==> (invariant.constant().accepts)(*result.unwrap()),
             transfer@ matches Some((ticket, lease)) ==> {
                 &&& ticket == old(owner)@.position
                 &&& lease.loc() == invariant.constant().cells[invariant.constant().index(ticket) as int]
@@ -231,6 +233,8 @@ impl<T> Ring<T> {
             detached@.end() == tail_owner@.position,
             result.0 == counter(detached@.first()),
             result.1 == counter(detached@.end()),
+            result.1.wrapping_sub(result.0) == detached@.end() - detached@.first(),
+            result.1.wrapping_sub(result.0) <= invariant.constant().max,
             final(view)@.contains(old(view)@),
             final(view)@.contains(detached@.returner@.view),
         opens_invariants [invariant.namespace()]
@@ -263,7 +267,10 @@ impl<T> Ring<T> {
             padded_get(&self.tail).load(Ordering::Relaxed)
         };
         verus_exec_expr! { proof {
+            assert(read_head.order == Ordering::Relaxed);
+            assert(read_tail.order == Ordering::Relaxed);
             window.tail.read_position(tail, read_tail, before_tail, view@, window.tail.stamp());
+            wrapping_distance(window.first(), window.end());
         } }
         proof_with! { |= Tracked(window) }
         (head, tail)

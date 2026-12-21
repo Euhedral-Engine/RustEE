@@ -48,7 +48,8 @@ impl SampleFrom {
 
 pub(in crate::queues) type SideRight = GhostVar<Side>;
 
-pub(in crate::queues) ghost struct RingKey {
+#[verifier::reject_recursive_types(T)]
+pub(in crate::queues) ghost struct RingKey<T> {
     pub(in crate::queues) head: CellId,
     pub(in crate::queues) tail: CellId,
     pub(in crate::queues) head_owner: Loc,
@@ -57,9 +58,10 @@ pub(in crate::queues) ghost struct RingKey {
     pub(in crate::queues) max: usize,
     pub(in crate::queues) shift: nat,
     pub(in crate::queues) mask: usize,
+    pub(in crate::queues) accepts: spec_fn(T) -> bool,
 }
 
-impl RingKey {
+impl<T> RingKey<T> {
     pub(in crate::queues) open spec fn layout(&self) -> bool {
         &&& self.shift < usize::BITS
         &&& self.mask == pow2(self.shift) - 1
@@ -105,7 +107,7 @@ type WindowParts<T> = (
     ((GhostVarAuth<Side>, GhostVarAuth<Side>), (Map<usize, CellParts<T>>, Map<int, LeaseParts<T>>)),
 );
 
-pub(in crate::queues) open spec fn physical_cells<T>(key: RingKey, cells: Map<usize, CellParts<T>>, view: ThreadView) -> bool {
+pub(in crate::queues) open spec fn physical_cells<T>(key: RingKey<T>, cells: Map<usize, CellParts<T>>, view: ThreadView) -> bool {
     &&& forall|index: usize| #[trigger] cells.contains_key(index) <==> index < key.cells.len()
     &&& forall|index: usize| index < key.cells.len() ==> {
         let (point, last) = #[trigger] cells[index];
@@ -115,7 +117,7 @@ pub(in crate::queues) open spec fn physical_cells<T>(key: RingKey, cells: Map<us
 }
 
 pub(in crate::queues) open spec fn live_entry<T>(
-    key: RingKey, cells: Map<usize, CellParts<T>>, leased: Map<int, LeaseParts<T>>, ticket: int,
+    key: RingKey<T>, cells: Map<usize, CellParts<T>>, leased: Map<int, LeaseParts<T>>, ticket: int,
 ) -> bool {
     let (sealed, write) = leased[ticket];
     let index = key.index(ticket);
@@ -124,10 +126,11 @@ pub(in crate::queues) open spec fn live_entry<T>(
     &&& index < key.cells.len()
     &&& PhysicalCell { point, last }.owns(lease)
     &&& lease.stored_at().contains(sealed.thread_view())
+    &&& (key.accepts)(lease.lease.value())
 }
 
 pub(in crate::queues) open spec fn live_leases<T>(
-    key: RingKey, cells: Map<usize, CellParts<T>>, leased: Map<int, LeaseParts<T>>, first: int, end: int,
+    key: RingKey<T>, cells: Map<usize, CellParts<T>>, leased: Map<int, LeaseParts<T>>, first: int, end: int,
 ) -> bool {
     &&& forall|ticket: int| #[trigger] leased.contains_key(ticket) <==> first <= ticket < end
     &&& forall|ticket: int| first <= ticket < end ==> #[trigger] live_entry(key, cells, leased, ticket)
@@ -142,7 +145,7 @@ pub(in crate::queues) open spec fn publications<T>(
 }
 
 proof fn preserve_physical<T>(
-    key: RingKey, cells: Map<usize, CellParts<T>>, prior: ThreadView, next: ThreadView,
+    key: RingKey<T>, cells: Map<usize, CellParts<T>>, prior: ThreadView, next: ThreadView,
 )
     requires physical_cells(key, cells, prior), next.contains(prior),
     ensures physical_cells(key, cells, next),
@@ -186,7 +189,7 @@ impl<T> Window<T> {
         }
     }
 
-    pub(in crate::queues) proof fn unpack(tracked parts: WindowParts<T>, key: RingKey) -> (tracked window: Self)
+    pub(in crate::queues) proof fn unpack(tracked parts: WindowParts<T>, key: RingKey<T>) -> (tracked window: Self)
         requires ReuseInterval::inv(key, parts),
         ensures window == Self::from_parts(parts), window.valid(key),
     {
@@ -199,7 +202,7 @@ impl<T> Window<T> {
         }
     }
 
-    pub(in crate::queues) proof fn pack(tracked self, key: RingKey) -> (tracked parts: WindowParts<T>)
+    pub(in crate::queues) proof fn pack(tracked self, key: RingKey<T>) -> (tracked parts: WindowParts<T>)
         requires self.valid(key),
         ensures Self::from_parts(parts) == self, ReuseInterval::inv(key, parts),
     {
@@ -216,7 +219,7 @@ impl<T> Window<T> {
         self.tail.tip() + if self.returner@.pending { 1int } else { 0int }
     }
 
-    pub(in crate::queues) open spec fn valid(&self, key: RingKey) -> bool {
+    pub(in crate::queues) open spec fn valid(&self, key: RingKey<T>) -> bool {
         let returning = self.returner@;
         let taking = self.taker@;
         let head = self.head.tip();
@@ -249,7 +252,7 @@ impl<T> Window<T> {
         &&& publications(self.tail, self.leased, self.first(), self.end())
     }
 
-    pub(in crate::queues) proof fn allocated_cell(&self, key: RingKey, idx: usize)
+    pub(in crate::queues) proof fn allocated_cell(&self, key: RingKey<T>, idx: usize)
         requires self.valid(key), idx < key.cells.len(),
         ensures
             self.cells.contains_key(idx), self.cell(idx).valid(key.cells[idx as int]),
@@ -260,18 +263,19 @@ impl<T> Window<T> {
         assert(self.cell(idx).valid(key.cells[idx as int]));
     }
 
-    pub(in crate::queues) proof fn live_cell(&self, key: RingKey, ticket: int)
+    pub(in crate::queues) proof fn live_cell(&self, key: RingKey<T>, ticket: int)
         requires self.valid(key), self.first() <= ticket < self.end(),
         ensures
             self.leased.contains_key(ticket), key.index(ticket) < key.cells.len(),
             self.cell(key.index(ticket)).owns(self.lease(ticket)),
             self.lease(ticket).stored_at().contains(self.leased[ticket].0.thread_view()),
+            (key.accepts)(self.lease(ticket).lease.value()),
     {
         assert(self.leased.contains_key(ticket));
         assert(live_entry(key, self.cells, self.leased, ticket));
     }
 
-    pub(in crate::queues) proof fn published_cell(&self, key: RingKey, ticket: int, stamp: nat)
+    pub(in crate::queues) proof fn published_cell(&self, key: RingKey<T>, ticket: int, stamp: nat)
         requires self.valid(key), self.first() <= ticket < self.end(),
             self.tail.has(stamp), ticket < self.tail.position(stamp),
         ensures self.tail.message(stamp).contains(self.lease(ticket).stored_at()),
@@ -280,7 +284,7 @@ impl<T> Window<T> {
     }
 
     pub(in crate::queues) proof fn sample_head(
-        tracked &mut self, key: RingKey, tracked owner: &mut SideRight,
+        tracked &mut self, key: RingKey<T>, tracked owner: &mut SideRight,
         sample: nat, view: ThreadView,
     )
         requires
@@ -309,7 +313,7 @@ impl<T> Window<T> {
     }
 
     pub(in crate::queues) proof fn sample_tail(
-        tracked &mut self, key: RingKey, tracked owner: &mut SideRight,
+        tracked &mut self, key: RingKey<T>, tracked owner: &mut SideRight,
         sample: nat, view: ThreadView,
     )
         requires
@@ -334,7 +338,7 @@ impl<T> Window<T> {
     }
     /// Attaches the staged lease to the new physical write before publishing the tail.
     pub(in crate::queues) proof fn stage(
-        tracked &mut self, prior: Self, key: RingKey, tracked right: &mut SideRight,
+        tracked &mut self, prior: Self, key: RingKey<T>, tracked right: &mut SideRight,
         index: usize, view: ThreadView, tracked lease: LeaseParts<T>,
     )
         requires
@@ -351,6 +355,7 @@ impl<T> Window<T> {
             old(self).cell(index).owns(CellLease { lease: lease.0.value(), write: lease.1 }),
             lease.1@.2 == view,
             view.contains(lease.0.thread_view()),
+            (key.accepts)(lease.0.value().value()),
             view.contains(prior.returner@.view),
         ensures
             final(self).valid(key),
@@ -420,7 +425,7 @@ impl<T> Window<T> {
 
     /// Removes the exact lease after loading its pointer and before advancing the head.
     pub(in crate::queues) proof fn take(
-        tracked &mut self, key: RingKey, tracked right: &mut SideRight, view: ThreadView,
+        tracked &mut self, key: RingKey<T>, tracked right: &mut SideRight, view: ThreadView,
     ) -> (tracked lease: LeaseParts<T>)
         requires
             old(self).valid(key), old(right).id() == key.head_owner,
@@ -469,7 +474,7 @@ impl<T> Window<T> {
 
     /// The head release returns the already-read physical cell to the recycling side.
     pub(in crate::queues) proof fn publish_head(
-        tracked &mut self, prior: Self, key: RingKey, tracked owner: &mut SideRight,
+        tracked &mut self, prior: Self, key: RingKey<T>, tracked owner: &mut SideRight,
         view: ThreadView,
     )
         requires
@@ -498,7 +503,7 @@ impl<T> Window<T> {
 
     /// The tail release makes the staged cell visible to a covering acquire.
     pub(in crate::queues) proof fn publish_tail(
-        tracked &mut self, prior: Self, key: RingKey, tracked owner: &mut SideRight,
+        tracked &mut self, prior: Self, key: RingKey<T>, tracked owner: &mut SideRight,
         view: ThreadView,
     )
         requires
@@ -555,7 +560,7 @@ impl<T> Window<T> {
 }
 
 pub(in crate::queues) open spec fn initial_cells<T>(
-    key: RingKey, cells: Map<usize, CellParts<T>>, view: ThreadView,
+    key: RingKey<T>, cells: Map<usize, CellParts<T>>, view: ThreadView,
 ) -> bool {
     &&& forall|index: usize| #[trigger] cells.contains_key(index) <==> index < key.cells.len()
     &&& forall|index: usize| index < key.cells.len() ==> {
@@ -567,7 +572,7 @@ pub(in crate::queues) open spec fn initial_cells<T>(
 }
 
 pub(in crate::queues) proof fn open_empty_ring<T>(
-    key: RingKey, tracked head: CursorHistory, tracked tail: CursorHistory,
+    key: RingKey<T>, tracked head: CursorHistory, tracked tail: CursorHistory,
     tracked cells: Map<usize, CellParts<T>>, initial_view: ThreadView, ns: int,
 ) -> (tracked result: (RingInvariant<T>, SideRight, SideRight))
     requires
@@ -611,10 +616,10 @@ pub(in crate::queues) proof fn open_empty_ring<T>(
 
 pub(in crate::queues) struct ReuseInterval;
 
-impl<T> InvariantPredicate<RingKey, WindowParts<T>> for ReuseInterval {
-    closed spec fn inv(key: RingKey, window: WindowParts<T>) -> bool { Window::from_parts(window).valid(key) }
+impl<T> InvariantPredicate<RingKey<T>, WindowParts<T>> for ReuseInterval {
+    closed spec fn inv(key: RingKey<T>, window: WindowParts<T>) -> bool { Window::from_parts(window).valid(key) }
 }
 
-pub(in crate::queues) type RingInvariant<T> = ObjectiveInvariant<RingKey, WindowParts<T>, ReuseInterval>;
+pub(in crate::queues) type RingInvariant<T> = ObjectiveInvariant<RingKey<T>, WindowParts<T>, ReuseInterval>;
 
 } // verus!

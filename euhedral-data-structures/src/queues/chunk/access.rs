@@ -287,6 +287,7 @@ impl<T> Cell<T> {
             -> staged: Ghost<CellLease<T>>
         requires
             raw == lease.pointer(), raw.addr() != 0,
+            (invariant.constant().accepts)(lease.value()),
             ready@ == lease.initialized_at(),
             index < invariant.constant().cells.len(),
             index == invariant.constant().index(old(owner)@.position),
@@ -381,6 +382,7 @@ impl<T> Cell<T> {
             final(owner)@.view == final(view)@,
             final(view)@.contains(old(view)@),
             removed.0@ == removed.1@.lease,
+            (invariant.constant().accepts)(removed.0@.value()),
             removed.1@.loc() == self.loc(),
             result == removed.0@.pointer(), result.addr() != 0,
             final(view)@.contains(removed.0@.initialized_at()),

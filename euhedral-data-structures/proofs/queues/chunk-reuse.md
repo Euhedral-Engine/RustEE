@@ -47,7 +47,9 @@ Box recovery. Between those atomic steps, the staged tail and the
 read-but-unreleased head have distinct states. A full or disabled return
 drops its input box before any raw conversion. Checked push and pop
 callers receive proof receipts for the logical ticket and exact cell lease.
-The receipts tie the input and recovered Box values to that lease.
+The receipts tie the input and recovered Box values to that lease. The
+invariant's fixed payload predicate holds for every staged or published box.
+Callers establish it on return and receive it with a recovered box.
 
 Verus checks these operations on the native atomic path. The native path
 uses the same relaxed cell accesses and release/acquire cursor accesses as
@@ -72,8 +74,9 @@ or resize claim supplies the allocation right. Native Core dispatch into
 the ring has yet to supply those tracked rights and views.
 
 Exclusive teardown consumes both idle rights and takes the exact head and
-tail snapshot while preserving the physical ring. Each disposal step consumes the matching active cell's
-lease and recovers the original pointer. These steps require a view covering
+tail snapshot while preserving the physical ring. Its wrapping distance is
+the exact number of live entries. Each disposal step consumes the matching
+active cell's lease and recovers the original pointer. These steps require a view covering
 the last operations of both sides. The source-audited native destructor
 walks that interval in wrapping order. Its loop has yet to thread the
 tracked snapshot and leases through the disposal calls. Existing native
