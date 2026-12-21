@@ -529,9 +529,9 @@ impl BankedLifo {
         proof_decl! { let tracked ready; }
         proof_with! { Tracked(&mut *vs), Tracked(observed.stamp), Ghost(link_ns) => Tracked(ready) }
         self.prepare_cohort(head, tagged);
-        proof_decl! { let ghost before = vs@; let ghost evidence; }
+        proof_decl! { let ghost before = vs@; let tracked evidence; }
         let word = {
-            proof_with! { Tracked(&mut *vs), Tracked(&ready) => Ghost(evidence) }
+            proof_with! { Tracked(&mut *vs), Tracked(&ready) => Tracked(evidence) }
             head.fast.tagged.current()
         };
         let (available, _id) = self.encoding.unpack(word);
@@ -541,7 +541,7 @@ impl BankedLifo {
         }
         proof_decl! {
             let ghost cohort = CohortAvailability {
-                word, available, record: _id, entered: before, before: evidence.0, after: evidence.1, event: evidence.2,
+                word, available, record: _id, entered: before, before: evidence.before, after: evidence.after, event: evidence.event,
             };
             let ghost witness = AvailabilityObservation { tagged, selector: sampled, cohort: Some(cohort) };
         }

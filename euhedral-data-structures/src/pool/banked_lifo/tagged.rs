@@ -34,8 +34,8 @@ use super::trusted::link_model::{ChainWalk, describes_links};
 use super::trusted::refs_model::ReferenceUnits;
 #[cfg(verus_keep_ghost)]
 use super::trusted::root_records::{
-    CohortAction, CohortCas, CohortRecords, RootDependency, RootProposal, candidate_key,
-    registered_publication,
+    CohortAction, CohortCas, CohortRecords, CohortSample, RootDependency, RootProposal,
+    candidate_key, registered_publication,
 };
 #[cfg(verus_keep_ghost)]
 use super::trusted::tags::{
@@ -215,6 +215,8 @@ proof fn advance_cohort(
         observed.0.instance_id() == roots.id() && observed.0.key() == step.load_timestamp,
         observed.1.instance_id() == roots.id() && observed.1.key() == step.load_timestamp + 1,
         observed.0.value() == preceding.value().snapshot(current, step.load_message_view),
+        current != UNINITIALIZED ==> observed.0.value().decoded(cohort_encoding(key.2), key.10.0),
+        observed.0.value().publication.is_some() ==> registered_publication(observed.0.value().publication.unwrap(), key.10.1),
         observed.1.value() == old(held).1.value().snapshot(next, step.store_message_view),
         final(held).1.value() == (CohortRecords { messages: final(held).1.value().messages, ..old(held).1.value() }),
         before.hist().is_max_timestamp(step.load_timestamp),
@@ -243,6 +245,9 @@ proof fn advance_cohort(
         }
     }
     let prior = preceding.value();
+    if current != UNINITIALIZED {
+        prior.describe_word(cohort_encoding(key.2), key.10.0, current, step.load_message_view);
+    }
     let tracked previous = roots.read_message(last, &held.1);
     let unlogged = held.1.value();
     let tracked updated = roots.write_message(last + 1, next, step.store_message_view, &mut held.1);
@@ -1017,22 +1022,30 @@ impl TaggedHead {
     #[inline]
     #[verus_spec(word =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&CohortReady>
-            -> evidence: Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>
+            -> evidence: Tracked<CohortSample>
         requires self.wf(), ready.instance_id() == self.history_id(),
             order == Ordering::Acquire || order == Ordering::AcqRel,
         ensures
-            evidence@.0.loc() == self.cohort_loc(),
-            evidence@.1.loc() == self.cohort_loc(),
-            evidence@.0.hist().is_max_timestamp(evidence@.2.load_timestamp),
-            evidence@.1.hist().is_max_timestamp(evidence@.2.load_timestamp + 1),
-            update_success(evidence@.0, evidence@.1, old(vs)@, final(vs)@, word, word, order, evidence@.2),
+            evidence@.message.instance_id() == self.record_log_id(),
+            evidence@.message.key() == evidence@.event.load_timestamp,
+            evidence@.message.value().view == evidence@.event.load_message_view,
+            evidence@.message.value().word == word,
+            evidence@.message.value().decoded(cohort_encoding(self.capacity()), self.record_registry()),
+            evidence@.message.value().publication.is_some() ==>
+                registered_publication(evidence@.message.value().publication.unwrap(), self.registered_records()),
+            final(vs)@.contains(evidence@.message.value().view),
+            evidence@.before.loc() == self.cohort_loc(),
+            evidence@.after.loc() == self.cohort_loc(),
+            evidence@.before.hist().is_max_timestamp(evidence@.event.load_timestamp),
+            evidence@.after.hist().is_max_timestamp(evidence@.event.load_timestamp + 1),
+            update_success(evidence@.before, evidence@.after, old(vs)@, final(vs)@, word, word, order, evidence@.event),
             word != UNINITIALIZED && cohort_encoding(self.capacity()).valid_word(word),
             final(vs)@.contains(old(vs)@),
         opens_invariants [self.namespace()]
         no_unwind
     )]
     pub(super) fn sample_cohort(&self, order: Ordering) -> u64 {
-        proof_decl! { let ghost evidence; }
+        proof_decl! { let tracked evidence; }
         let word = verus_exec_expr! {{
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
@@ -1046,15 +1059,15 @@ impl TaggedHead {
                     assert(before.hist().value(step.load_timestamp) == word);
                     self.stamp_log.borrow().cohort_is_ready(ready.element(), &held.0.1, ready);
                     let ghost preceding = held.1;
-                    let tracked _messages = advance_cohort(self.record_roots.borrow(), self.invariant@.constant(),
+                    let tracked messages = advance_cohort(self.record_roots.borrow(), self.invariant@.constant(),
                         before, &point, &mut held, preceding, word, word, step);
-                    evidence = (before, point, step);
+                    evidence = CohortSample { message: messages.0, before, after: point, event: step };
                     contents = (tagged, (point, held));
                 }
             });
             result
         }};
-        proof_with! { |= Ghost(evidence) }
+        proof_with! { |= Tracked(evidence) }
         word
     }
 
@@ -1447,25 +1460,33 @@ impl TaggedHead {
     #[inline]
     #[verus_spec(word =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&CohortReady>
-            -> evidence: Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>
+            -> evidence: Tracked<CohortSample>
         requires self.wf(), ready.instance_id() == self.history_id(),
         ensures
+            evidence@.message.instance_id() == self.record_log_id(),
+            evidence@.message.key() == evidence@.event.load_timestamp,
+            evidence@.message.value().view == evidence@.event.load_message_view,
+            evidence@.message.value().word == word,
+            evidence@.message.value().decoded(cohort_encoding(self.capacity()), self.record_registry()),
+            evidence@.message.value().publication.is_some() ==>
+                registered_publication(evidence@.message.value().publication.unwrap(), self.registered_records()),
+            final(vs)@.contains(evidence@.message.value().view),
             word != UNINITIALIZED && cohort_encoding(self.capacity()).valid_word(word),
-            evidence@.0.loc() == self.cohort_loc(),
-            evidence@.1.loc() == self.cohort_loc(),
-            evidence@.0.hist().is_max_timestamp(evidence@.2.load_timestamp),
-            update_success(evidence@.0, evidence@.1, old(vs)@, final(vs)@, word, word, Ordering::Acquire, evidence@.2),
+            evidence@.before.loc() == self.cohort_loc(),
+            evidence@.after.loc() == self.cohort_loc(),
+            evidence@.before.hist().is_max_timestamp(evidence@.event.load_timestamp),
+            update_success(evidence@.before, evidence@.after, old(vs)@, final(vs)@, word, word, Ordering::Acquire, evidence@.event),
             final(vs)@.contains(old(vs)@),
         opens_invariants [self.namespace()]
         no_unwind
     )]
     pub(super) fn current(&self) -> u64 {
-        proof_decl! { let ghost evidence; }
+        proof_decl! { let tracked evidence; }
         let word = {
-            proof_with! { Tracked(vs), Tracked(ready) => Ghost(evidence) }
+            proof_with! { Tracked(vs), Tracked(ready) => Tracked(evidence) }
             self.sample_cohort(Ordering::Acquire)
         };
-        proof_with! { |= Ghost(evidence) }
+        proof_with! { |= Tracked(evidence) }
         word
     }
 }

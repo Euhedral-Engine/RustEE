@@ -62,6 +62,7 @@ euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs ReferenceUnits
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs ZeroReferenceCount objective
 euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs CohortAction objective
 euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs CohortCas objective
+euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs CohortSample objective
 euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs CohortMessage objective
 euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs CohortRecords objective
 euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs RootDependency objective

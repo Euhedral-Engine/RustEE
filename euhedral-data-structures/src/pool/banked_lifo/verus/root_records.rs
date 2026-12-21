@@ -33,6 +33,13 @@ pub(in crate::pool::banked_lifo) tracked struct CohortCas {
     pub tracked roots: Option<(cohort_roots::messages, cohort_roots::messages)>,
 }
 
+pub(in crate::pool::banked_lifo) tracked struct CohortSample {
+    pub tracked message: cohort_roots::messages,
+    pub ghost before: AtomicPointsTo<u64>,
+    pub ghost after: AtomicPointsTo<u64>,
+    pub ghost event: UpdateData,
+}
+
 pub ghost struct CohortMessage {
     pub word: u64,
     pub view: ThreadView,
@@ -41,6 +48,23 @@ pub ghost struct CohortMessage {
 }
 
 impl CohortMessage {
+    pub(in crate::pool::banked_lifo) open spec fn decoded(self, encoding: Encoding, registry: InstanceId) -> bool {
+        exists|pair: (u32, usize)| encoding.valid(pair.0, pair.1)
+            && #[trigger] encoding.word(pair.0, pair.1) == self.word && self.describes(encoding, registry, pair)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn decode(
+        &self, encoding: Encoding, registry: InstanceId, pair: (u32, usize),
+    )
+        requires encoding.wf(), self.decoded(encoding, registry), encoding.valid(pair.0, pair.1),
+            encoding.word(pair.0, pair.1) == self.word,
+        ensures self.describes(encoding, registry, pair),
+    {
+        let known = choose|known: (u32, usize)| encoding.valid(known.0, known.1)
+            && #[trigger] encoding.word(known.0, known.1) == self.word && self.describes(encoding, registry, known);
+        encoding.same_word(pair, known);
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn describes(
         self, encoding: Encoding, registry: InstanceId, pair: (u32, usize),
     ) -> bool {
@@ -236,6 +260,17 @@ impl CohortRecords {
 
     pub open spec fn snapshot(self, word: u64, view: ThreadView) -> CohortMessage {
         CohortMessage { word, view, identity: self.root, publication: self.publication() }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn describe_word(
+        &self, encoding: Encoding, registry: InstanceId, word: u64, view: ThreadView,
+    )
+        requires self.matches_word(encoding, registry, word), self.seen(view), word != UNINITIALIZED,
+        ensures self.snapshot(word, view).decoded(encoding, registry),
+    {
+        let pair = choose|pair: (u32, usize)| encoding.valid(pair.0, pair.1)
+            && #[trigger] encoding.word(pair.0, pair.1) == word && self.matches(encoding, registry, pair.1);
+        self.describe_snapshot(encoding, registry, pair, view);
     }
 
     pub(in crate::pool::banked_lifo) proof fn describe_snapshot(

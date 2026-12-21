@@ -87,6 +87,9 @@ incarnation and acquired publication view. A lost CAS hands the right
 back unchanged. Each successful CAS carries two immutable messages
 indexed by its actual load and store timestamps. Both messages identify
 the registered record, its count birth, and the physical message view.
+A cohort read obtains its own immutable record message at the acquire
+RMW timestamp. The message decodes to the observed word and remains
+valid if the numeric record ID is later reused.
 A counted root holds its available count plus one
 structural reference. Admission transfers one reference, drain transfers
 the remaining availability, and removing the root transfers its full
