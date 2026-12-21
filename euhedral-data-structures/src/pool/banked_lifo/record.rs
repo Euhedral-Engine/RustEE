@@ -24,11 +24,13 @@ use super::references::ReferenceCount;
 #[cfg(verus_keep_ghost)]
 use super::trusted::IdStart;
 #[cfg(verus_keep_ghost)]
-use super::trusted::RecordKey;
+use super::trusted::MetadataKey;
 #[cfg(verus_keep_ghost)]
 use super::trusted::debt_calls::{DebtCheck, DebtResult};
 #[cfg(verus_keep_ghost)]
 use super::trusted::id_model::{IdLease, IdRelease};
+#[cfg(verus_keep_ghost)]
+use super::trusted::metadata::MetadataVacancy;
 #[cfg(verus_keep_ghost)]
 use super::trusted::record_fields::{
     EpochRead, FieldStamp, FieldWriter, FieldWrites, VacantRecord, newest_store,
@@ -121,7 +123,7 @@ impl Record {
 
     pub(super) closed spec fn ref_count(&self) -> &ReferenceCount { &self.refs }
 
-    pub(super) open spec fn key(&self) -> RecordKey {
+    pub(super) open spec fn key(&self) -> MetadataKey {
         self.ref_count().key()
     }
 
@@ -131,7 +133,7 @@ impl Record {
     pub(super) closed spec fn epoch_loc(&self) -> CellId { self.epoch.loc() }
 }
 
-pub(super) closed spec fn directory(records: Seq<Record>, keys: Map<nat, RecordKey>, ns: int, refs_ns: int, debt_ns: int) -> bool {
+pub(super) closed spec fn directory(records: Seq<Record>, keys: Map<nat, MetadataKey>, ns: int, refs_ns: int, debt_ns: int) -> bool {
     &&& forall|id: nat| #[trigger] keys.dom().contains(id) <==> id < records.len()
     &&& forall|id: nat| #[trigger] keys.dom().contains(id) ==> {
         let record = records[id as int];
@@ -259,7 +261,7 @@ impl Record {
                 let ghost previous_view = view@;
                 let tracked (zero, updated) = created;
                 keys = keys.insert(index as nat, key);
-                zeroes.tracked_insert(index as nat, zero);
+                zeroes.tracked_insert(index as nat, MetadataVacancy::Record(zero));
                 view = updated;
                 assert forall|id: nat| #[trigger] keys.dom().contains(id) <==> id < records@.len() by {
                     if id != index { assert(previous_keys.dom().contains(id) == (id < old_records.len())); }
@@ -461,7 +463,7 @@ impl Record {
             let tracked (bit, vacant) = lease.for_return(ids, id, vs@, zero);
             let ghost released;
         }
-        proof_with! { Tracked(vs), Tracked(bit), Tracked(Some(vacant)) => Ghost(released) }
+        proof_with! { Tracked(vs), Tracked(bit), Tracked(Some(MetadataVacancy::Record(vacant))) => Ghost(released) }
         ids.release(id);
         proof_with! { |= Ghost(released) }
         ()

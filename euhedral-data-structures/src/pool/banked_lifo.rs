@@ -97,12 +97,13 @@ impl BankedLifo {
     pub(super) fn new(capacity: u32, full: bool) -> Result<Self, StorageError> {
         let (_, record_count, epoch_count) = Self::checked_lengths(capacity)?;
         let (records, free_records) = Record::allocate(record_count)?;
+        let (epochs, free_epochs) = Epoch::allocate(epoch_count)?;
         Ok(Self {
             encoding: Encoding::new(capacity),
             free_records,
-            free_epochs: FreeIds::new(epoch_count)?,
+            free_epochs,
             records,
-            epochs: allocate(epoch_count, |_| Epoch::new())?,
+            epochs,
             links: NextLink::allocate(capacity, full).ok_or(StorageError)?,
         })
     }
@@ -177,8 +178,7 @@ impl BankedLifo {
         loop {
             if let Some(id) = self.free_epochs.take_below(self.epochs.len()) {
                 let epoch = &self.epochs[id];
-                epoch.reset();
-                epoch.refs.publish();
+                epoch.start();
                 return id;
             }
         }
@@ -188,10 +188,11 @@ impl BankedLifo {
         if id == FIRST_EPOCH {
             return;
         }
-        let before = self.epochs[id].refs.release();
+        let epoch = &self.epochs[id];
+        let before = epoch.refs.release();
         debug_assert!(before > 0);
         if before == 1 {
-            self.free_epochs.release(id);
+            epoch.return_slot(&self.free_epochs, id);
         }
     }
 

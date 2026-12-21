@@ -17,11 +17,20 @@ use vstd::tokens::InstanceId;
 use super::epoch_count::EpochCount;
 #[cfg(verus_keep_ghost)]
 use super::epoch_count::{EpochPred, State as CountState};
+use super::free_ids::{FreeIds, StorageError};
+#[cfg(verus_keep_ghost)]
+use super::trusted::epoch_charges::epoch_charges;
+#[cfg(verus_keep_ghost)]
+use super::trusted::id_model::{IdLease, IdRelease};
+#[cfg(verus_keep_ghost)]
+use super::trusted::metadata::{EpochSlot, MetadataVacancy, VacantEpoch};
 use super::trusted::{EpochReset, EpochWriter};
+#[cfg(verus_keep_ghost)]
+use super::trusted::{IdStart, MetadataKey};
 use super::word::INIT;
 
 #[cfg(verus_keep_ghost)]
-use super::trusted::epoch_refs::EpochZero;
+use super::trusted::epoch_refs::{EpochLease, EpochZero};
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_word::{
     EpochAccess, EpochRegion, advance_epoch_word, epoch_last, reset_epoch_word, start_epoch_word,
@@ -68,14 +77,16 @@ impl InvariantPredicate<Key, Fields> for FieldsPred {
 impl Epoch {
     pub(super) closed spec fn wf(&self) -> bool {
         let key = self.fields@.constant();
-        &&& self.refs.wf()
+        &&& self.refs.wf() && self.key().is_epoch
         &&& self.ref_count().namespace() != self.namespace()
         &&& key.0 == self.cursor.loc() && key.1 == self.suffix.loc()
-        &&& key.2 == self.ref_count().key().3
+        &&& key.2 == self.key().writer
         &&& self.permanent@.is_some() ==> self.permanent@.unwrap().id() == key.2
     }
 
     pub(super) closed spec fn namespace(&self) -> int { self.fields@.namespace() }
+
+    pub(super) open spec fn key(&self) -> MetadataKey { self.ref_count().key().0 }
 
     pub(super) closed spec fn ref_count(&self) -> &EpochCount { &self.refs }
 
@@ -87,13 +98,13 @@ impl Epoch {
 
     pub(super) open spec fn vacant(&self, zero: EpochZero, writer: EpochWriter, view: ThreadView) -> bool {
         &&& !self.permanent()
-        &&& zero.acquired(self.ref_count().key().0, view)
-        &&& writer.id() == self.ref_count().key().3 && writer@.seen(view)
+        &&& zero.acquired(self.key().refs, view)
+        &&& writer.id() == self.key().writer && writer@.seen(view)
     }
     pub(super) open spec fn can_access(&self, access: EpochAccess, view: ThreadView) -> bool {
         match access {
             EpochAccess::Permanent => self.initial_seen(view),
-            EpochAccess::Counted(lease) => !self.permanent() && lease.acquired(self.ref_count().key().0, view),
+            EpochAccess::Counted(lease) => !self.permanent() && lease.acquired(self.key().refs, view),
         }
     }
 
@@ -105,7 +116,7 @@ impl Epoch {
         tracked &'a self, tracked count: &'a CountState, tracked access: &EpochAccess, view: ThreadView,
     ) -> (tracked writer: &'a EpochWriter)
         requires self.wf(), self.can_access(*access, view), EpochPred::inv(self.ref_count().key(), *count),
-        ensures writer.id() == self.ref_count().key().3, writer@.seen(view),
+        ensures writer.id() == self.key().writer, writer@.seen(view),
     {
         match access {
             EpochAccess::Permanent => self.permanent.borrow().tracked_borrow(),
@@ -115,6 +126,19 @@ impl Epoch {
 
 }
 
+pub(super) closed spec fn directory(
+    epochs: Seq<Epoch>, keys: Map<nat, MetadataKey>, ns: int, refs_ns: int, budget: InstanceId, limit: int,
+) -> bool {
+    &&& forall|id: nat| #[trigger] keys.dom().contains(id) <==> id < epochs.len()
+    &&& forall|id: nat| #[trigger] keys.dom().contains(id) ==> {
+        let epoch = epochs[id as int];
+        &&& epoch.wf() && !epoch.permanent()
+        &&& epoch.namespace() == ns && epoch.ref_count().namespace() == refs_ns
+        &&& epoch.ref_count().key().1 == budget && epoch.ref_count().key().2 == limit
+        &&& keys[id] == epoch.key()
+    }
+}
+
 } // verus!
 
 #[verus_verify]
@@ -122,17 +146,20 @@ impl Epoch {
     #[inline]
     #[verus_spec(epoch =>
         with Ghost(ns): Ghost<int>, Ghost(refs_ns): Ghost<int>, Ghost(budget): Ghost<InstanceId>,
-            Ghost(limit): Ghost<int>, Ghost(permanent): Ghost<bool>, Tracked(initial): Tracked<ViewSeen>
-            -> created: Tracked<(Option<(EpochZero, EpochWriter)>, ViewSeen)>
+            Ghost(limit): Ghost<int>, Ghost(permanent): Ghost<bool>, Ghost(registry): Ghost<InstanceId>,
+            Ghost(index): Ghost<usize>, Tracked(initial): Tracked<ViewSeen>
+            -> created: Tracked<(Option<VacantEpoch>, ViewSeen)>
         requires ns != refs_ns, 0 <= limit <= u64::MAX,
         ensures
             epoch.wf(), epoch.namespace() == ns, epoch.ref_count().namespace() == refs_ns,
             epoch.ref_count().key().1 == budget, epoch.ref_count().key().2 == limit, epoch.permanent() == permanent,
+            epoch.key().registry == registry, epoch.key().index == index, epoch.key().is_epoch,
             created@.1@.contains(initial@),
             created@.0.is_some() == !permanent,
             if permanent { epoch.initial_seen(created@.1@) } else {
-                let (zero, writer) = created@.0.unwrap();
-                epoch.vacant(zero, writer, created@.1@)
+                let vacancy = created@.0.unwrap();
+                epoch.vacant(vacancy.zero, vacancy.writer, created@.1@)
+                    && vacancy.ready_at(epoch.key(), created@.1@)
             },
     )]
     pub(super) fn new() -> Self {
@@ -142,7 +169,7 @@ impl Epoch {
             let tracked (mut authority, mut writer) = GhostVarAuth::<EpochReset>::new(arbitrary());
         }
         let refs = {
-            proof_with! { Ghost(refs_ns), Ghost(budget), Ghost(limit), Ghost(writer.id()), Tracked(initial) => Tracked(counted) }
+            proof_with! { Ghost(refs_ns), Ghost(budget), Ghost(limit), Ghost(writer.id()), Ghost(registry), Ghost(index), Tracked(initial) => Tracked(counted) }
             EpochCount::new()
         };
         let epoch = verus_exec_expr! {{
@@ -175,13 +202,185 @@ impl Epoch {
                     created = (None, view);
                 } else {
                     stored = None;
-                    created = (Some((zero, writer)), view);
+                    created = (Some(VacantEpoch { zero, writer }), view);
                 }
             }
             Self { refs, cursor, suffix, fields: Tracked(fields), permanent: Tracked(stored) }
         }};
         proof_with! { |= Tracked(created) }
         epoch
+    }
+
+    #[verus_spec(result =>
+        with Ghost(ns): Ghost<int>, Ghost(refs_ns): Ghost<int>, Ghost(budget): Ghost<InstanceId>, Ghost(bitmap_ns): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
+            -> installed: Tracked<(ViewSeen, Option<IdStart::unstarted>)>
+        requires ns != refs_ns,
+        ensures
+            installed@.0@.contains(initial@),
+            installed@.1.is_some() == result.is_ok(),
+            result.is_ok() ==> {
+                let (epochs, ids) = result.unwrap();
+                &&& epochs@.len() == count
+                &&& ids.wf() && ids.capacity() == count && ids.namespace() == bitmap_ns
+                &&& directory(epochs@, ids.keys(), ns, refs_ns, budget, count as int)
+                &&& installed@.1.unwrap().instance_id() == ids.start_id()
+            },
+    )]
+    pub(super) fn allocate(count: usize) -> Result<(Vec<Self>, FreeIds), StorageError> {
+        let mut epochs = Vec::new();
+        if epochs.try_reserve_exact(count).is_err() {
+            return {
+                proof_with! { |= Tracked((initial, None)) }
+                Err(StorageError)
+            };
+        }
+        proof_decl! {
+            let tracked (Tracked(startup), Tracked(start), _) = IdStart::Instance::new();
+            let tracked permit = start.tracked_unwrap();
+            let tracked mut view = initial;
+            let tracked mut zeroes = Map::tracked_empty();
+            let ghost mut keys = Map::empty();
+        }
+        let mut index = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                index <= count, epochs@.len() == index, directory(epochs@, keys, ns, refs_ns, budget, count as int),
+                ns != refs_ns,
+                super::free_ids::pending_zeroes(keys, zeroes, 0, count, view@),
+                view@.contains(initial@),
+                super::free_ids::registered_keys(keys, startup.id(), count), permit.instance_id() == startup.id(),
+            decreases count - index,
+        ))]
+        while index < count {
+            proof_decl! { let ghost old_epochs = epochs@; let tracked created; }
+            let epoch = {
+                proof_with! { Ghost(ns), Ghost(refs_ns), Ghost(budget), Ghost(count as int), Ghost(false), Ghost(startup.id()), Ghost(index), Tracked(view) => Tracked(created) }
+                Self::new()
+            };
+            proof_decl! { let ghost key = epoch.key(); }
+            epochs.push(epoch);
+            proof! {
+                let ghost previous_keys = keys;
+                let ghost previous_zeroes = zeroes;
+                let ghost previous_view = view@;
+                let tracked (zero, updated) = created;
+                keys = keys.insert(index as nat, key);
+                zeroes.tracked_insert(index as nat, MetadataVacancy::Epoch(zero.tracked_unwrap()));
+                view = updated;
+                assert forall|id: nat| #[trigger] keys.dom().contains(id) <==> id < epochs@.len() by {
+                    if id != index { assert(previous_keys.dom().contains(id) == (id < old_epochs.len())); }
+                }
+                assert forall|id: nat| #[trigger] keys.dom().contains(id) implies {
+                    let epoch = epochs@[id as int];
+                    &&& epoch.wf() && !epoch.permanent()
+                    &&& epoch.namespace() == ns
+                    &&& epoch.ref_count().namespace() == refs_ns
+                    &&& epoch.ref_count().key().1 == budget && epoch.ref_count().key().2 == count as int
+                    &&& keys[id] == epoch.key()
+                } by {
+                    if id != index {
+                        assert(previous_keys.dom().contains(id));
+                        assert(epochs@[id as int] == old_epochs[id as int]);
+                    }
+                }
+                assert forall|id: nat| #[trigger] keys.dom().contains(id) implies
+                    id < count && keys[id].registry == startup.id() && keys[id].index == id by {}
+                assert forall|id: nat| #[trigger] zeroes.dom().contains(id) <==> keys.dom().contains(id) by {
+                    if id != index { assert(previous_zeroes.dom().contains(id) == previous_keys.dom().contains(id)); }
+                }
+                assert forall|id: nat| #[trigger] zeroes.dom().contains(id) implies
+                    id < count && zeroes[id].ready_at(keys[id], view@) by {
+                    if id != index {
+                        assert(previous_zeroes.dom().contains(id));
+                        assert(previous_zeroes[id] == zeroes[id]);
+                        zeroes[id].forward(keys[id], previous_view, view@);
+                    }
+                }
+            }
+            index += 1;
+        }
+        proof_decl! { let tracked installed; }
+        let ids = {
+            proof_with! { Ghost(bitmap_ns), Tracked(view), Ghost(keys), Tracked(zeroes),
+            Tracked(startup), Tracked(permit) => Tracked(installed) }
+            FreeIds::new(count)
+        };
+        if ids.is_err() {
+            return {
+                proof_with! { |= Tracked(installed) }
+                Err(StorageError)
+            };
+        }
+        let ids = ids.unwrap();
+        proof_with! { |= Tracked(installed) }
+        Ok((epochs, ids))
+    }
+
+    #[inline]
+    #[verus_spec(
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(vacancy): Tracked<VacantEpoch>,
+            Tracked(bit): Tracked<IdLease>, Tracked(ready): Tracked<&IdStart::ready>,
+            Tracked(charge): Tracked<epoch_charges::slots>, Ghost(ids): Ghost<&FreeIds>, Ghost(id): Ghost<usize>
+            -> published: Tracked<EpochLease>
+        requires
+            self.wf(), self.vacant(vacancy.zero, vacancy.writer, old(vs)@),
+            ids.wf(), ids.started(*ready), ids.owns(id, bit), ids.keys().dom().contains(id as nat),
+            ids.keys()[id as nat] == self.key(), self.key().is_epoch, self.ref_count().accepts(charge),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            published@.acquired(self.key().refs, final(vs)@),
+            published@.pin.element().0 == charge.element(),
+            published@.written() == final(vs)@,
+        opens_invariants [self.namespace(), self.ref_count().namespace()]
+        no_unwind
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "the proof attaches the published epoch pin to the unit result"
+    )]
+    pub(super) fn start(&self) {
+        proof_decl! {
+            let tracked VacantEpoch { zero, mut writer } = vacancy;
+            let tracked counts;
+        }
+        proof_with! { Tracked(&mut *vs), Tracked(&zero), Tracked(&mut writer) }
+        self.reset();
+        proof_decl! {
+            let tracked slot = EpochSlot::claim(ids, id, bit, writer, ready.clone(), self.key(), vs@);
+        }
+        proof_with! { Tracked(vs), Tracked(zero), Tracked(charge), Tracked(slot) => Tracked(counts) }
+        self.refs.publish();
+        proof_decl! { let tracked (published, _) = counts; }
+        proof_with! { |= Tracked(published) }
+        ()
+    }
+
+    #[inline]
+    #[verus_spec(
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(zero): Tracked<EpochZero>,
+            Tracked(slot): Tracked<EpochSlot>, Tracked(ready): Tracked<&IdStart::ready>
+            -> released: Ghost<IdRelease>
+        requires
+            self.wf(), !self.permanent(), slot.key() == self.key(), slot.ready(old(vs)@),
+            zero.acquired(self.key().refs, old(vs)@),
+            ids.wf(), ids.started(*ready), ids.keys().dom().contains(id as nat),
+            ids.keys()[id as nat] == self.key(), self.key().index == id, self.key().registry == ids.start_id(),
+        ensures final(vs)@.contains(old(vs)@), ids.released(id, released@, old(vs)@, final(vs)@),
+        no_unwind
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "the proof attaches the epoch ID return to the unit result"
+    )]
+    pub(super) fn return_slot(&self, ids: &FreeIds, id: usize) {
+        proof_decl! {
+            let tracked (bit, vacancy) = slot.for_return(ids, id, ready, zero, vs@);
+            let ghost released;
+        }
+        proof_with! { Tracked(vs), Tracked(bit), Tracked(Some(vacancy)) => Ghost(released) }
+        ids.release(id);
+        proof_with! { |= Ghost(released) }
+        ()
     }
 
     #[inline]

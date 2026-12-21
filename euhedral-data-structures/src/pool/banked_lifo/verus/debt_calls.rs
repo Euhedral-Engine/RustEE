@@ -6,8 +6,8 @@ use verus_state_machines_macros::tokenized_state_machine;
 use vstd::prelude::*;
 
 use super::super::record::NO_DEBT;
-use super::record_fields::{FieldState, RecordKey};
-use super::refs_model::RecordBinding;
+use super::metadata::{MetadataBinding, MetadataKey};
+use super::record_fields::FieldState;
 
 euhedral_weak_memory::objective_tokens!(debt_calls {
     Instance,
@@ -18,7 +18,7 @@ euhedral_weak_memory::objective_tokens!(debt_calls {
 verus! {
 
 pub ghost struct DebtCheck {
-    pub record: RecordKey,
+    pub record: MetadataKey,
     pub birth: nat,
     pub value: u64,
     pub event: LoadData,
@@ -30,7 +30,7 @@ pub ghost struct DebtResult {
 }
 
 pub ghost struct DebtCheckout {
-    pub binding: RecordBinding,
+    pub binding: MetadataBinding,
     pub fields: FieldState,
     pub call: nat,
 }

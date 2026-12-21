@@ -18,7 +18,8 @@ use super::IdStart;
 use super::debt_calls::{DebtCheckout, DebtResult, debt_calls};
 use super::id_model::IdLease;
 use super::lemma_multiset_empty_len;
-use super::record_fields::{FieldStamp, FieldState, FieldWriter, RecordKey, VacantRecord};
+use super::metadata::{MetadataBinding, MetadataKey};
+use super::record_fields::{FieldStamp, FieldState, FieldWriter, VacantRecord};
 use super::refs_history::RefRegion;
 
 euhedral_weak_memory::objective_tokens!(ref_model {
@@ -43,57 +44,28 @@ pub ghost struct RefState {
     pub attempts: Map<nat, debt_calls::issued>,
 }
 
-pub ghost struct RecordBinding {
-    pub index: usize,
-    pub key: RecordKey,
-    pub instance: InstanceId,
-    pub bit: u32,
-}
-
-impl RecordBinding {
-    pub(in crate::pool::banked_lifo) open spec fn registered_by(self, ready: IdStart::ready) -> bool {
-        let (capacity, words) = ready.value();
-        &&& ready.key() == ()
-        &&& ready.instance_id() == self.key.registry
-        &&& self.index == self.key.index && self.index < capacity
-        &&& self.index / 64 < words.len()
-        &&& words[(self.index / 64) as int].1 == self.instance
-        &&& self.bit == (self.index % 64) as u32
-    }
-
-    pub(in crate::pool::banked_lifo) open spec fn matches(self, ids: &FreeIds, id: usize) -> bool {
-        &&& self.index == id
-        &&& ids.word_at(id).is_some()
-        &&& ids.word_at(id).unwrap().1 == self.instance
-        &&& self.bit == (id % 64) as u32
-        &&& ids.keys().dom().contains(id as nat)
-        &&& ids.keys()[id as nat] == self.key
-    }
-}
-
 pub ghost struct RecordPublication {
-    pub binding: RecordBinding,
+    pub binding: MetadataBinding,
     pub fields: FieldState,
     pub view: ThreadView,
 }
 
 pub tracked struct RecordLease {
-    ghost index: usize,
-    ghost key: RecordKey,
+    ghost key: MetadataKey,
     tracked token: IdLease,
     tracked writer: FieldWriter,
     tracked registry: IdStart::ready,
 }
 
 impl RecordLease {
-    pub(in crate::pool::banked_lifo) open spec fn key(self) -> RecordKey { self.binding().key }
+    pub(in crate::pool::banked_lifo) open spec fn key(self) -> MetadataKey { self.binding().key }
 
     pub closed spec fn fields(self) -> FieldState { self.writer@ }
 
     pub(in crate::pool::banked_lifo) closed spec fn writer_matches(self) -> bool { self.writer.id() == self.key.writer }
 
-    pub closed spec fn binding(self) -> RecordBinding {
-        RecordBinding { index: self.index, key: self.key, instance: self.token.instance_id(), bit: self.token.bit() }
+    pub closed spec fn binding(self) -> MetadataBinding {
+        MetadataBinding { key: self.key, instance: self.token.instance_id(), bit: self.token.bit() }
     }
 
     pub(in crate::pool::banked_lifo) open spec fn matches(self, ids: &FreeIds, id: usize) -> bool {
@@ -125,9 +97,7 @@ impl RecordLease {
             ids.keys().dom().contains(id as nat), ids.keys()[id as nat] == self.key(),
         ensures self.matches(ids, id),
     {
-        self.registry.agree(ready);
-        ids.registered_key(id);
-        ids.registered_word(id, *ready);
+        self.binding().matches_directory(ids, id, &self.registry, ready);
     }
 
     pub(in crate::pool::banked_lifo) proof fn from_claim(
@@ -136,6 +106,7 @@ impl RecordLease {
     ) -> (tracked result: Self)
         requires
             ids.wf(), ids.started(ready), ids.owns(id, lease), ids.keys().dom().contains(id as nat),
+            !ids.keys()[id as nat].is_epoch,
             writer.id() == ids.keys()[id as nat].writer,
         ensures
             result.matches(ids, id), result.key() == ids.keys()[id as nat],
@@ -143,7 +114,7 @@ impl RecordLease {
     {
         ids.registered_key(id);
         ids.registered_word(id, ready);
-        Self { index: id, key: ids.keys()[id as nat], token: lease, writer, registry: ready }
+        Self { key: ids.keys()[id as nat], token: lease, writer, registry: ready }
     }
 
     pub(in crate::pool::banked_lifo) proof fn writer(tracked &self) -> (tracked have: &FieldWriter)
@@ -171,7 +142,8 @@ impl RecordLease {
     pub(in crate::pool::banked_lifo) proof fn for_return(
         tracked self, ids: &FreeIds, id: usize, view: ThreadView, tracked zero: ZeroReferenceCount,
     ) -> (tracked result: (IdLease, VacantRecord))
-        requires self.matches(ids, id), self.writer_matches(), self.fields().seen(view), zero.ready_at(self.key().refs, view),
+        requires self.matches(ids, id), self.writer_matches(), self.fields().seen(view),
+            !self.key().is_epoch, zero.ready_at(self.key().refs, view),
         ensures ids.owns(id, result.0), result.1.ready_at(ids.keys()[id as nat], view),
     {
         (self.token, VacantRecord { zero, writer: self.writer })

@@ -7,7 +7,7 @@ use super::trusted::id_model::{IdLease, IdRelease, has_bit};
 #[cfg(verus_keep_ghost)]
 use super::trusted::id_start::IdDirectory;
 #[cfg(verus_keep_ghost)]
-use super::trusted::record_fields::VacantRecord;
+use super::trusted::metadata::MetadataVacancy;
 #[cfg(verus_keep_ghost)]
 use super::trusted::{WordIds, axiom_u64_trailing_zeros};
 #[cfg(verus_keep_ghost)]
@@ -18,7 +18,7 @@ use vstd::prelude::*;
 
 mod word;
 
-use super::trusted::RecordKey;
+use super::trusted::MetadataKey;
 pub(super) use word::FreeWord;
 #[cfg(verus_keep_ghost)]
 use word::initial_zeroes;
@@ -37,7 +37,7 @@ pub(super) struct FreeIds {
     #[allow(dead_code, reason = "proofs record the shared bitmap invariant namespace")]
     ns: Ghost<int>,
     #[allow(dead_code, reason = "proofs bind each metadata ID to its reference counter")]
-    keys: Ghost<Map<nat, RecordKey>>,
+    keys: Ghost<Map<nat, MetadataKey>>,
     #[allow(dead_code, reason = "only proofs open the allocator's startup protocol")]
     startup: Tracked<IdStart::Instance>,
 }
@@ -64,7 +64,7 @@ impl FreeIds {
         &&& registered_keys(self.keys@, self.start_id(), self.capacity())
     }
 
-    pub(super) closed spec fn keys(&self) -> Map<nat, RecordKey> { self.keys@ }
+    pub(super) closed spec fn keys(&self) -> Map<nat, MetadataKey> { self.keys@ }
 
     pub(super) closed spec fn start_id(&self) -> InstanceId { self.startup@.id() }
 
@@ -108,7 +108,7 @@ impl FreeIds {
     }
 
     pub(super) open spec fn returns_zero(
-        &self, index: nat, zero: Option<VacantRecord>, view: ThreadView,
+        &self, index: nat, zero: Option<MetadataVacancy>, view: ThreadView,
     ) -> bool {
         &&& zero.is_some() == self.keys().dom().contains(index)
         &&& zero.is_some() ==> zero.unwrap().ready_at(self.keys()[index], view)
@@ -151,7 +151,7 @@ impl FreeIds {
     }
 }
 
-pub(super) open spec fn registered_keys(keys: Map<nat, RecordKey>, registry: InstanceId, capacity: usize) -> bool {
+pub(super) open spec fn registered_keys(keys: Map<nat, MetadataKey>, registry: InstanceId, capacity: usize) -> bool {
     forall|id: nat| #[trigger] keys.dom().contains(id) ==> id < capacity && keys[id].registry == registry && keys[id].index == id
 }
 
@@ -159,28 +159,28 @@ spec fn checked_words(checks: Map<nat, WordIds::samples>, inspected: nat) -> boo
     forall|index: nat| #[trigger] checks.dom().contains(index) <==> index < inspected
 }
 
-spec fn word_ids(keys: Map<nat, RecordKey>, word: nat) -> Map<u32, nat> {
+spec fn word_ids(keys: Map<nat, MetadataKey>, word: nat) -> Map<u32, nat> {
     let bits = Seq::new(64, |i: int| i as u32).to_set();
     Map::new(bits.filter(|bit: u32| keys.dom().contains((64 * word + bit) as nat)),
         |bit: u32| (64 * word + bit) as nat)
 }
 
-spec fn word_keys(keys: Map<nat, RecordKey>, word: nat) -> Map<u32, RecordKey> {
+spec fn word_keys(keys: Map<nat, MetadataKey>, word: nat) -> Map<u32, MetadataKey> {
     let ids = word_ids(keys, word);
     Map::new(ids.dom(), |bit: u32| keys[ids[bit]])
 }
 
 pub(super) open spec fn pending_zeroes(
-    keys: Map<nat, RecordKey>, zeroes: Map<nat, VacantRecord>, start: nat, capacity: usize, view: ThreadView,
+    keys: Map<nat, MetadataKey>, zeroes: Map<nat, MetadataVacancy>, start: nat, capacity: usize, view: ThreadView,
 ) -> bool {
     &&& forall|id: nat| #[trigger] zeroes.dom().contains(id) <==> id >= start && keys.dom().contains(id)
     &&& forall|id: nat| #[trigger] zeroes.dom().contains(id) ==> id < capacity && zeroes[id].ready_at(keys[id], view)
 }
 
 proof fn extract_word_zeroes(
-    keys: Map<nat, RecordKey>, tracked remaining: &mut Map<nat, VacantRecord>,
+    keys: Map<nat, MetadataKey>, tracked remaining: &mut Map<nat, MetadataVacancy>,
     word: nat, capacity: usize, mask: u64, initial: ThreadView, view: ThreadView,
-) -> (tracked local: Map<u32, VacantRecord>)
+) -> (tracked local: Map<u32, MetadataVacancy>)
     requires
         pending_zeroes(keys, *old(remaining), (64 * word) as nat, capacity, initial),
         view.contains(initial),
@@ -225,7 +225,7 @@ proof fn extract_word_zeroes(
     local
 }
 
-spec fn valid_words(words: Seq<FreeWord>, capacity: usize, ns: int, keys: Map<nat, RecordKey>, start: InstanceId) -> bool {
+spec fn valid_words(words: Seq<FreeWord>, capacity: usize, ns: int, keys: Map<nat, MetadataKey>, start: InstanceId) -> bool {
     forall|index: int| 0 <= index < words.len() ==> {
         let word = #[trigger] words[index];
         &&& word.wf()
@@ -281,8 +281,8 @@ fn mask_for(capacity: usize, word: usize) -> (mask: u64)
 #[verus_verify]
 impl FreeIds {
     #[verus_spec(result =>
-        with Ghost(ns): Ghost<int>, Tracked(initial): Tracked<ViewSeen>, Ghost(keys): Ghost<Map<nat, RecordKey>>,
-            Tracked(zeroes): Tracked<Map<nat, VacantRecord>>, Tracked(startup): Tracked<IdStart::Instance>,
+        with Ghost(ns): Ghost<int>, Tracked(initial): Tracked<ViewSeen>, Ghost(keys): Ghost<Map<nat, MetadataKey>>,
+            Tracked(zeroes): Tracked<Map<nat, MetadataVacancy>>, Tracked(startup): Tracked<IdStart::Instance>,
             Tracked(start): Tracked<IdStart::unstarted>
             -> installed: Tracked<(ViewSeen, Option<IdStart::unstarted>)>
         requires
@@ -350,7 +350,7 @@ impl FreeIds {
 
     #[verus_spec(out =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&IdStart::ready>
-            -> scanned: Tracked<(Option<IdLease>, Map<nat, WordIds::samples>, Option<VacantRecord>)>
+            -> scanned: Tracked<(Option<IdLease>, Map<nat, WordIds::samples>, Option<MetadataVacancy>)>
         requires self.wf(), bound <= self.capacity(), self.started(*ready),
         ensures
             final(vs)@.contains(old(vs)@),
@@ -432,7 +432,7 @@ impl FreeIds {
     #[inline]
     #[verus_spec(out =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&IdStart::ready>
-            -> held: Tracked<(Option<IdLease>, Option<WordIds::samples>, Option<VacantRecord>)>
+            -> held: Tracked<(Option<IdLease>, Option<WordIds::samples>, Option<MetadataVacancy>)>
         requires word.wf(), ready.instance_id() == word.start_id(),
         ensures
             final(vs)@.contains(old(vs)@),
@@ -506,7 +506,7 @@ impl FreeIds {
 
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(token): Tracked<IdLease>,
-            Tracked(zero): Tracked<Option<VacantRecord>> -> released: Ghost<IdRelease>
+            Tracked(zero): Tracked<Option<MetadataVacancy>> -> released: Ghost<IdRelease>
         requires self.wf(), self.owns(index, token), self.returns_zero(index as nat, zero, old(vs)@),
         ensures
             final(vs)@.contains(old(vs)@),

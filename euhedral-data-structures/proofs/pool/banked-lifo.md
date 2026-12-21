@@ -98,10 +98,8 @@ charge uniqueness under the counter invariant proves that the
 increment has room. A release returns its exact charge, and the last
 decrement also issues the sole zero receipt with the retired
 incarnation's publication. Publication consumes that receipt and
-starts a new incarnation. The allocation and root proofs still need
-to associate these charges with actual record IDs and outstanding
-slot reservations, and to carry the epoch's reset history and lease
-through the bitmap.
+starts a new incarnation. The root and caller proofs still need to associate these charges with
+actual record IDs and outstanding slot reservations.
 
 The [epoch cursor and suffix](../../src/pool/banked_lifo/epoch.rs) keep
 separate atomic histories with dense timestamps after each reset.
@@ -125,14 +123,21 @@ can refuse insufficient storage. All operation storage is reserved before
 construction succeeds.
 
 The [metadata bitmap](../../src/pool/banked_lifo/free_ids.rs) reserves the
-full word vector up front and checks the mask of each initial word. It
+full word vector up front and checks the mask of each initial word.
+Record and epoch bits share that allocator. Their registered keys
+identify which zero receipt and field writer each bit holds. An epoch
+claim takes its exact vacancy, resets the cursor and suffix, and
+publishes the bit lease and writer in the epoch count. The last
+decrement returns those resources with the zero receipt. The actual
+bitmap return publishes them to the same bit after cleanup. It
 returns a unique ID lease below the requested bound or a latest masked-zero
 receipt for each word in the prefix. Each receipt identifies its own word's
 Relaxed RMW. Simultaneous emptiness requires a no-interference argument.
 A successful AcqRel claim acquires the view
 published when its bit most recently became free. Return consumes that
-lease at the Release RMW. Record and epoch charges still need to carry
-these ownership proofs and establish progress across prefix misses.
+lease at the Release RMW. The stack still needs to carry the record and
+epoch charges through each call and establish progress across prefix
+misses.
 
 Verus checks the [live bank counter](../../src/pool/banked_lifo/gate.rs)
 on its actual acquire-release atomics. Entering issues one reader lease

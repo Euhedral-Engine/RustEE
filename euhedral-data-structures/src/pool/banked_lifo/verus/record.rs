@@ -11,6 +11,7 @@ use vstd::resource::Loc;
 use vstd::resource::ghost_var::GhostVar;
 use vstd::tokens::InstanceId;
 
+use super::metadata::MetadataKey;
 use super::refs_model::{RecordLease, ReferenceUnits, ZeroReferenceCount};
 
 use super::super::record::{NO_DEBT, Record};
@@ -21,26 +22,20 @@ broadcast use {group_view_history, group_thread_view_axioms};
 
 pub(in crate::pool::banked_lifo) type FieldWriter = GhostVar<FieldState>;
 
-pub ghost struct RecordKey {
-    pub refs: (CellId, InstanceId),
-    pub writer: Loc,
-    pub registry: InstanceId,
-    pub index: usize,
-}
-
 pub tracked struct VacantRecord {
     pub(in crate::pool::banked_lifo) tracked zero: ZeroReferenceCount,
     pub(in crate::pool::banked_lifo) tracked writer: FieldWriter,
 }
 
 impl VacantRecord {
-    pub(in crate::pool::banked_lifo) open spec fn ready_at(self, key: RecordKey, view: ThreadView) -> bool {
+    pub(in crate::pool::banked_lifo) open spec fn ready_at(self, key: MetadataKey, view: ThreadView) -> bool {
+        &&& !key.is_epoch
         &&& self.zero.ready_at(key.refs, view)
         &&& self.writer.id() == key.writer
         &&& self.writer@.seen(view)
     }
 
-    pub(in crate::pool::banked_lifo) proof fn forward(&self, key: RecordKey, before: ThreadView, after: ThreadView)
+    pub(in crate::pool::banked_lifo) proof fn forward(&self, key: MetadataKey, before: ThreadView, after: ThreadView)
         requires self.ready_at(key, before), after.contains(before),
         ensures self.ready_at(key, after),
     {

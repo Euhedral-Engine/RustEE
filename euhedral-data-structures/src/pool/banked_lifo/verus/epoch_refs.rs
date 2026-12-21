@@ -9,7 +9,7 @@ use vstd::prelude::*;
 use vstd::set_lib::range_set_properties;
 use vstd::tokens::InstanceId;
 
-use super::epoch_word::EpochWriter;
+use super::metadata::EpochSlot;
 use super::refs_history::RefRegion;
 
 use super::epoch_charges::epoch_charges;
@@ -31,7 +31,7 @@ pub ghost struct EpochPhase {
     pub charges: Set<int>,
     pub publication: ThreadView,
     pub assignments: Map<int, epoch_charges::slots>,
-    pub writer: Option<EpochWriter>,
+    pub slot: Option<EpochSlot>,
 }
 
 pub(in crate::pool::banked_lifo) tracked struct EpochLease {
@@ -79,6 +79,16 @@ impl EpochZero {
             &&& view.contains(origin.value())
         }
     }
+
+    pub(in crate::pool::banked_lifo) proof fn forward(
+        &self, key: (CellId, InstanceId), before: ThreadView, after: ThreadView,
+    )
+        requires self.acquired(key, before), after.contains(before),
+        ensures self.acquired(key, after),
+    {
+        self.point.get_timestamp_monotonic(after, before);
+    }
+
 }
 
 pub(in crate::pool::banked_lifo) proof fn room(
@@ -125,7 +135,7 @@ tokenized_state_machine! {
             #[sharding(storage_map)]
             pub assigned: Map<int, epoch_charges::slots>,
             #[sharding(storage_option)]
-            pub held_writer: Option<EpochWriter>,
+            pub held_slot: Option<EpochSlot>,
             #[sharding(persistent_map)]
             pub publications: Map<nat, ThreadView>,
         }
@@ -154,8 +164,8 @@ tokenized_state_machine! {
         }
 
         #[invariant]
-        pub fn shared_writer(&self) -> bool {
-            self.held_writer == self.state.writer && self.held_writer.is_some() == !self.state.charges.is_empty()
+        pub fn shared_slot(&self) -> bool {
+            self.held_slot == self.state.slot && self.held_slot.is_some() == !self.state.charges.is_empty()
         }
 
         #[invariant]
@@ -169,28 +179,28 @@ tokenized_state_machine! {
             new(start: nat, view: ThreadView) {
                 init state = EpochPhase {
                     region: RefRegion { first: start, last: start },
-                    charges: Set::empty(), publication: view, assignments: Map::empty(), writer: None,
+                    charges: Set::empty(), publication: view, assignments: Map::empty(), slot: None,
                 };
                 init live = Set::empty();
                 init zero = Some((start, view));
                 init assigned = Map::empty();
                 init publications = Map::empty();
-                init held_writer = None;
+                init held_slot = None;
             }
         }
 
         transition! {
-            publish(id: int, birth: nat, view: ThreadView, prior: (nat, ThreadView), charge: epoch_charges::slots, writer: EpochWriter) {
+            publish(id: int, birth: nat, view: ThreadView, prior: (nat, ThreadView), charge: epoch_charges::slots, slot: EpochSlot) {
                 require birth > pre.state.region.first;
                 remove zero -= Some(prior);
                 add live += set { (id, birth) };
                 deposit assigned += [id => charge];
                 add publications (union)= [birth => view];
-                deposit held_writer += Some(writer);
+                deposit held_slot += Some(slot);
                 update state = EpochPhase {
                     region: RefRegion { first: birth, last: birth },
                     charges: Set::empty().insert(id), publication: view,
-                    assignments: Map::empty().insert(id, charge), writer: Some(writer),
+                    assignments: Map::empty().insert(id, charge), slot: Some(slot),
                 };
             }
         }
@@ -229,15 +239,15 @@ tokenized_state_machine! {
                 let assignments = pre.state.assignments.remove(id);
                 require left.is_empty() && region.first > pre.state.region.first;
                 add zero += Some((region.first, message));
-                withdraw held_writer -= Some(pre.state.writer.unwrap());
-                update state = EpochPhase { region, charges: left, publication: message, assignments, writer: None };
+                withdraw held_slot -= Some(pre.state.slot.unwrap());
+                update state = EpochPhase { region, charges: left, publication: message, assignments, slot: None };
             }
         }
 
         property! {
-            live_writer(writer: EpochWriter) {
-                require pre.state.writer == Some(writer);
-                guard held_writer >= Some(writer);
+            live_slot(slot: EpochSlot) {
+                require pre.state.slot == Some(slot);
+                guard held_slot >= Some(slot);
             }
         }
 
@@ -272,7 +282,7 @@ tokenized_state_machine! {
         fn new_inductive(post: Self, start: nat, view: ThreadView) {}
 
         #[inductive(publish)]
-        fn publish_inductive(pre: Self, post: Self, id: int, birth: nat, view: ThreadView, prior: (nat, ThreadView), charge: epoch_charges::slots, writer: EpochWriter) {
+        fn publish_inductive(pre: Self, post: Self, id: int, birth: nat, view: ThreadView, prior: (nat, ThreadView), charge: epoch_charges::slots, slot: EpochSlot) {
             assert(!pre.publications.dom().contains(birth));
             assert(pre.assigned =~= Map::empty());
             assert(pre.live.is_empty()) by {

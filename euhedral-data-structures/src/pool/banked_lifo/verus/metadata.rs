@@ -1,0 +1,178 @@
+// verus: proven
+//! Registered zero-count custody for record and epoch bitmap entries.
+
+use euhedral_weak_memory::thread_view::ThreadView;
+use vstd::cell::CellId;
+use vstd::prelude::*;
+use vstd::resource::Loc;
+use vstd::tokens::InstanceId;
+
+use super::super::free_ids::FreeIds;
+use super::IdStart;
+use super::epoch_refs::EpochZero;
+use super::epoch_word::EpochWriter;
+use super::id_model::IdLease;
+use super::record_fields::VacantRecord;
+
+verus! {
+
+pub ghost struct MetadataKey {
+    pub refs: (CellId, InstanceId),
+    pub writer: Loc,
+    pub registry: InstanceId,
+    pub index: usize,
+    pub is_epoch: bool,
+}
+
+pub ghost struct MetadataBinding {
+    pub key: MetadataKey,
+    pub instance: InstanceId,
+    pub bit: u32,
+}
+
+impl MetadataBinding {
+    pub(in crate::pool::banked_lifo) open spec fn registered_by(self, ready: IdStart::ready) -> bool {
+        let (capacity, words) = ready.value();
+        &&& ready.key() == ()
+        &&& ready.instance_id() == self.key.registry
+        &&& self.key.index < capacity
+        &&& self.key.index / 64 < words.len()
+        &&& words[(self.key.index / 64) as int].1 == self.instance
+        &&& self.bit == (self.key.index % 64) as u32
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn matches(self, ids: &FreeIds, id: usize) -> bool {
+        &&& self.key.index == id
+        &&& ids.word_at(id).is_some()
+        &&& ids.word_at(id).unwrap().1 == self.instance
+        &&& self.bit == (id % 64) as u32
+        &&& ids.keys().dom().contains(id as nat)
+        &&& ids.keys()[id as nat] == self.key
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn matches_directory(
+        self, ids: &FreeIds, id: usize, tracked bound: &IdStart::ready, tracked ready: &IdStart::ready,
+    )
+        requires
+            self.registered_by(*bound), ids.wf(), ids.started(*ready),
+            self.key.registry == ids.start_id(), self.key.index == id,
+            ids.keys().dom().contains(id as nat), ids.keys()[id as nat] == self.key,
+        ensures self.matches(ids, id),
+    {
+        bound.agree(ready);
+        ids.registered_key(id);
+        ids.registered_word(id, *ready);
+    }
+}
+
+pub tracked struct VacantEpoch {
+    pub tracked zero: EpochZero,
+    pub tracked writer: EpochWriter,
+}
+
+impl VacantEpoch {
+    pub(in crate::pool::banked_lifo) open spec fn ready_at(self, key: MetadataKey, view: ThreadView) -> bool {
+        &&& key.is_epoch
+        &&& self.zero.acquired(key.refs, view)
+        &&& self.writer.id() == key.writer
+        &&& self.writer@.seen(view)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn forward(&self, key: MetadataKey, prior: ThreadView, later: ThreadView)
+        requires self.ready_at(key, prior), later.contains(prior),
+        ensures self.ready_at(key, later),
+    {
+        self.zero.forward(key.refs, prior, later);
+        self.writer@.forward(prior, later);
+    }
+}
+
+pub tracked enum MetadataVacancy {
+    Record(tracked VacantRecord),
+    Epoch(tracked VacantEpoch),
+}
+
+impl MetadataVacancy {
+    pub(in crate::pool::banked_lifo) open spec fn ready_at(self, key: MetadataKey, view: ThreadView) -> bool {
+        match self {
+            Self::Record(record) => record.ready_at(key, view),
+            Self::Epoch(epoch) => epoch.ready_at(key, view),
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn forward(&self, key: MetadataKey, prior: ThreadView, later: ThreadView)
+        requires self.ready_at(key, prior), later.contains(prior),
+        ensures self.ready_at(key, later),
+    {
+        match self {
+            Self::Record(record) => record.forward(key, prior, later),
+            Self::Epoch(epoch) => epoch.forward(key, prior, later),
+        }
+    }
+}
+
+pub tracked struct EpochSlot {
+    tracked bit: IdLease,
+    tracked writer: EpochWriter,
+    tracked registry: IdStart::ready,
+    ghost key: MetadataKey,
+}
+
+impl EpochSlot {
+    pub(in crate::pool::banked_lifo) closed spec fn binding(self) -> MetadataBinding {
+        MetadataBinding { key: self.key, instance: self.bit.instance_id(), bit: self.bit.bit() }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn key(self) -> MetadataKey { self.binding().key }
+
+    pub(in crate::pool::banked_lifo) closed spec fn ready(self, view: ThreadView) -> bool {
+        &&& self.key.is_epoch
+        &&& self.writer.id() == self.key.writer
+        &&& self.writer@.seen(view)
+        &&& self.binding().registered_by(self.registry)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn writer(tracked &self, view: ThreadView) -> (tracked writer: &EpochWriter)
+        requires self.ready(view),
+        ensures writer.id() == self.key().writer, writer@.seen(view),
+    {
+        &self.writer
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn forward(&self, prior: ThreadView, later: ThreadView)
+        requires self.ready(prior), later.contains(prior),
+        ensures self.ready(later),
+    {
+        self.writer@.forward(prior, later);
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn claim(
+        ids: &FreeIds, id: usize, tracked bit: IdLease, tracked writer: EpochWriter,
+        tracked ready: IdStart::ready, key: MetadataKey, view: ThreadView,
+    ) -> (tracked slot: Self)
+        requires
+            ids.wf(), ids.started(ready), ids.owns(id, bit), ids.keys().dom().contains(id as nat),
+            ids.keys()[id as nat] == key, key.is_epoch, writer.id() == key.writer, writer@.seen(view),
+        ensures slot.key() == key, slot.ready(view), slot.binding().matches(ids, id),
+    {
+        ids.registered_key(id);
+        ids.registered_word(id, ready);
+        Self { bit, writer, registry: ready, key }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn for_return(
+        tracked self, ids: &FreeIds, id: usize, tracked ready: &IdStart::ready,
+        tracked zero: EpochZero, view: ThreadView,
+    ) -> (tracked returned: (IdLease, MetadataVacancy))
+        requires
+            self.ready(view), zero.acquired(self.key().refs, view),
+            ids.wf(), ids.started(*ready), ids.keys().dom().contains(id as nat),
+            ids.keys()[id as nat] == self.key(), self.key().index == id, self.key().registry == ids.start_id(),
+        ensures ids.owns(id, returned.0), returned.1.ready_at(self.key(), view),
+    {
+        self.binding().matches_directory(ids, id, &self.registry, ready);
+        (self.bit, MetadataVacancy::Epoch(VacantEpoch { zero, writer: self.writer }))
+    }
+}
+
+} // verus!

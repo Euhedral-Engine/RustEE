@@ -100,11 +100,13 @@ pub(super) type LinkWrites = ();
 #[path = "verus/record.rs"]
 pub(super) mod record_fields;
 #[cfg(verus_keep_ghost)]
-pub(super) use record_fields::{FieldState, RecordKey};
+pub(super) use metadata::MetadataKey;
+#[cfg(verus_keep_ghost)]
+pub(super) use record_fields::FieldState;
 #[cfg(not(verus_keep_ghost))]
 pub(super) type FieldState = ();
 #[cfg(not(verus_keep_ghost))]
-pub(super) type RecordKey = ();
+pub(super) type MetadataKey = ();
 #[cfg(verus_keep_ghost)]
 #[path = "verus/refs_model.rs"]
 pub(super) mod refs_model;
@@ -225,3 +227,7 @@ pub(super) use epoch_word::{EpochReset, EpochWriter};
 pub(super) type EpochReset = ();
 #[cfg(not(verus_keep_ghost))]
 pub(super) type EpochWriter = ();
+
+#[cfg(verus_keep_ghost)]
+#[path = "verus/metadata.rs"]
+pub(super) mod metadata;

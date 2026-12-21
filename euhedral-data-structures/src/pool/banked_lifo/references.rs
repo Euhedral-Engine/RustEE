@@ -26,7 +26,7 @@ use super::trusted::refs_model::{
 };
 #[cfg(verus_keep_ghost)]
 use super::trusted::wrapping_sub;
-use super::trusted::{RecordKey, RefModel};
+use super::trusted::{MetadataKey, RefModel};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
 
@@ -34,7 +34,7 @@ verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms, group_multiset_axioms};
 
-pub(super) type Key = RecordKey;
+pub(super) type Key = MetadataKey;
 pub(super) type State = (AtomicPointsTo<u64>, RefModel::state);
 pub(super) type Inv = ObjectiveInvariant<Key, State, RefPred>;
 
@@ -81,12 +81,12 @@ impl InvariantPredicate<Key, State> for RefPred {
 
 impl ReferenceCount {
     pub(in crate::pool::banked_lifo) open spec fn wf(&self) -> bool {
-        self.key().refs == (self.loc(), self.id())
+        self.key().refs == (self.loc(), self.id()) && !self.key().is_epoch
     }
 
     pub(super) closed spec fn debt_source(&self) -> InstanceId { self.model@.debt_source() }
 
-    pub(super) closed spec fn key(&self) -> RecordKey { self.invariant@.constant() }
+    pub(super) closed spec fn key(&self) -> MetadataKey { self.invariant@.constant() }
 
     pub(in crate::pool::banked_lifo) closed spec fn loc(&self) -> CellId { self.atomic.loc() }
     pub(in crate::pool::banked_lifo) closed spec fn id(&self) -> InstanceId { self.model@.id() }
@@ -146,7 +146,7 @@ impl ReferenceCount {
             Ghost(registry): Ghost<InstanceId>, Ghost(index): Ghost<usize>, Tracked(initial): Tracked<ViewSeen>
             -> created: Tracked<(ZeroReferenceCount, ViewSeen)>
         ensures cell.wf(), cell.namespace() == ns, cell.key().writer == writer, cell.debt_source() == debt_source,
-            cell.key().registry == registry, cell.key().index == index,
+            cell.key().registry == registry, cell.key().index == index, !cell.key().is_epoch,
             created@.0.ready(&cell, created@.1@), created@.1@.contains(initial@),
     )]
     pub(super) fn new() -> Self {
@@ -160,7 +160,7 @@ impl ReferenceCount {
                 let tracked receipt = zero.tracked_unwrap();
                 created = (ZeroReferenceCount { receipt, point }, view);
             }
-            let tracked invariant = Inv::new(RecordKey { refs: (atomic.loc(), model.id()), writer, registry, index }, (point, state), ns);
+            let tracked invariant = Inv::new(MetadataKey { refs: (atomic.loc(), model.id()), writer, registry, index, is_epoch: false }, (point, state), ns);
             Self { atomic, model: Tracked(model), invariant: Tracked(invariant) }
         }};
         proof_with! { |= Tracked(created) }
