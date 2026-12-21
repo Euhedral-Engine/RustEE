@@ -307,6 +307,7 @@ impl FiredFlag {
             self.ledger().owns(ticket@),
             ticket@.element().1 == if already { Phase::Publishing } else { Phase::Claiming },
             publication@.occurred(),
+            publication@.execution() == euhedral_weak_memory::atomic_weak::full_fence::execution(),
             already ==> guard.is_none() && attempted@.is_none() && failed@.is_none(),
             !already ==> {
                 &&& attempted@.is_some()
@@ -378,6 +379,7 @@ impl FiredFlag {
             unlock@.occurred(),
             fence@.occurred(),
             read@.occurred(),
+            read@.execution() == euhedral_weak_memory::atomic_weak::full_fence::execution(),
             unlock@.execution() == fence@.execution(),
             fence@.execution() == read@.execution(),
             fence@.kind() == EventKind::Fence,

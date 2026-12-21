@@ -1,6 +1,9 @@
 // verus: proven
 //! Recheck and retry obligations at a final fenced unlock.
 
+use super::fired::FiredFlag;
+use super::registration::{FireTrace, RecheckTrace};
+use crate::sync::ClaimCell;
 use crate::sync::claim_cell::ownership::{failure_precedes_free_tip, ordered_messages};
 use euhedral_weak_memory::atomic_weak::full_fence::{
     Event, EventKind, recheck_after_publication, retry_after_fence, sequenced_before,
@@ -8,6 +11,7 @@ use euhedral_weak_memory::atomic_weak::full_fence::{
 use euhedral_weak_memory::atomic_weak::{AtomicHistory, AtomicPointsTo, group_view_history};
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::cell::CellId;
+use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
 
 verus! {
@@ -163,6 +167,71 @@ pub proof fn retry_precludes_a_final_register_unlock(
     } else {
         last_unlock_excludes_failed_retry(final_unlock, barrier, retry, claim_location, unlock_time, retry_time, cut);
     }
+}
+
+/// Samples the actual claim flag once. A completed registration cannot own the
+/// final unlock after the first fire failed to claim.
+pub(super) proof fn after_failed_fire<T>(
+    fired: &FiredFlag,
+    tracked slot: &ClaimCell<T>,
+    tracked fire: &FireTrace,
+    tracked registration: &RecheckTrace,
+    tracked credit: OpenInvariantCredit,
+) -> (current: (nat, bool))
+    requires
+        slot.wf(),
+        fire.matches_failed(fired, slot),
+        registration.matches(fired, slot),
+    ensures
+        match registration.unlock.kind() {
+            EventKind::Write { timestamp, .. } => current != (timestamp, false),
+            _ => false,
+        },
+    opens_invariants [slot.namespace()]
+{
+    let tracked firing_failure = fire.failed.tracked_borrow();
+    let tracked retry_failure = if registration.failed.is_some() {
+        Some(registration.failed.tracked_borrow())
+    } else {
+        None
+    };
+    let tracked retry_release = if registration.drained.is_some() {
+        Some(&registration.drained.tracked_borrow().message)
+    } else {
+        None
+    };
+    let (history, current, _) = slot.cut_with_attempts(
+        credit, firing_failure, fire.claim.unwrap(),
+        retry_failure, registration.retry.unwrap(),
+        retry_release, registration.drained.unwrap().write,
+    );
+    assert(registration.matches(fired, slot));
+    assert(fire.matches_failed(fired, slot));
+    if let (EventKind::Write { timestamp, .. }, EventKind::Load { source, .. }) =
+        (registration.unlock.kind(), registration.read.kind()) {
+        if current == (timestamp, false) {
+            assert(firing_failure.element() == fire.failed.unwrap().element());
+            assert(fire.claim.unwrap().execution() == registration.unlock.execution());
+            failure_precedes_free_tip(history, timestamp, firing_failure.element());
+            recheck_observes_first_fire(
+                fire.publication, fire.claim.unwrap(), registration.unlock, registration.fence, registration.read,
+                fired.loc(), slot.location(), fired.initial(), firing_failure.element(), timestamp, source,
+                registration.fired,
+            );
+            if retry_failure.is_some() {
+                last_unlock_excludes_failed_retry(
+                    registration.unlock, registration.fence, registration.retry.unwrap(), slot.location(),
+                    timestamp, retry_failure.unwrap().element(), history,
+                );
+            } else {
+                let released = retry_release.unwrap().element().0;
+                assert(history.get(released).is_some());
+                euhedral_weak_memory::atomic_weak::history_get_contains_timestamp(history, released);
+                assert(timestamp < released);
+            }
+        }
+    }
+    current
 }
 
 } // verus!

@@ -166,7 +166,7 @@ impl CompletionHook {
         view: Tracked<ViewSeen>,
         ticket: Tracked<Pending>,
     ) -> Result<(), Callback> {
-        let (result, callback, _, ticket) =
+        let (result, callback, _, ticket, _) =
             registration::finish(&self.fired, &self.slot, slot, callback, order, view, ticket);
         registration::finish_registration(self.fired.progress(), ticket, result, callback).0
     }
@@ -203,7 +203,7 @@ impl CompletionHook {
         let mut order = HookOrder::begin();
         #[cfg(not(loom))]
         {
-            let (first, callback, ticket) = registration::prepare_fire(&self.fired, &self.slot, &mut order);
+            let (first, callback, ticket, _) = registration::prepare_fire(&self.fired, &self.slot, &mut order);
             registration::finish_fire(self.fired.progress(), ticket, first, callback).0
         }
         #[cfg(loom)]

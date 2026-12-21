@@ -37,6 +37,13 @@ impl<T> ClaimCell<T> {
         self.claimed.witnesses_failure(witness, attempt)
     }
 
+    pub(in crate::sync) proof fn failed_source(&self, witness: FailedRead, attempt: Event)
+        requires self.witnesses_failure(witness, attempt),
+        ensures attempt.kind() == (EventKind::FailedCas { location: self.location(), source: witness.element() }),
+    {
+        self.claimed.failed_source(witness, attempt);
+    }
+
     pub(in crate::sync) proof fn read_failed_source(
         tracked &self,
         tracked credit: OpenInvariantCredit,
@@ -52,6 +59,33 @@ impl<T> ClaimCell<T> {
         opens_invariants [self.namespace()]
     {
         self.claimed.read_failed_source(credit, witness, attempt)
+    }
+
+    pub(in crate::sync) proof fn cut_with_attempts(
+        tracked &self,
+        tracked credit: OpenInvariantCredit,
+        tracked firing: &FailedRead,
+        firing_claim: Event,
+        tracked retry: Option<&FailedRead>,
+        retry_claim: Event,
+        tracked release: Option<&ReleasedMessage>,
+        release_write: Event,
+    ) -> ((history, current, payload): (AtomicHistory<bool>, (nat, bool), Option<T>))
+        requires
+            self.wf(),
+            self.witnesses_failure(*firing, firing_claim),
+            retry.is_some() ==> self.witnesses_failure(*retry.unwrap(), retry_claim),
+            release.is_some() ==> self.witnesses_release(*release.unwrap(), release_write),
+        ensures
+            history.get_value(firing.element()) == Some(true),
+            retry.is_some() ==> history.get_value(retry.unwrap().element()) == Some(true),
+            release.is_some() ==> history.get(release.unwrap().element().0) == Some((false, release.unwrap().element().1)),
+            super::ownership::claim_history(history, current),
+            super::ownership::ordered_messages(history),
+            payload.is_some() == !current.1,
+        opens_invariants [self.namespace()]
+    {
+        self.claimed.cut_with_attempts(credit, firing, firing_claim, retry, retry_claim, release, release_write)
     }
 
     pub(in crate::sync) closed spec fn witnesses_release(&self, message: ReleasedMessage, write: Event) -> bool {
@@ -267,6 +301,7 @@ impl<T> ClaimGuard<'_, T> {
             final(self).token@.is_none(),
             final(view)@.contains(old(view)@),
             old(self).cell().witnesses_release(message@, unlock@),
+            old(self).claim_timestamp() < message@.element().0,
             message@.element().1 == final(view)@,
             final(self).cell() == old(self).cell(),
             unlock@.occurred(),
@@ -298,6 +333,7 @@ impl<T> ClaimGuard<'_, T> {
         requires self.active(), self.ready(view@),
         ensures
             self.cell().witnesses_release(message@, write@),
+            self.claim_timestamp() < message@.element().0,
             message@.element().1.contains(view@),
         opens_invariants [self.cell().namespace()]
         no_unwind

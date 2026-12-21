@@ -82,6 +82,11 @@ impl<T> ClaimFlag<T> {
         &&& attempt.kind() == (EventKind::FailedCas { location: self.loc(), source: witness.element() })
     }
 
+    pub(super) proof fn failed_source(&self, witness: FailedRead, attempt: Event)
+        requires self.witnesses_failure(witness, attempt),
+        ensures attempt.kind() == (EventKind::FailedCas { location: self.loc(), source: witness.element() }),
+    {}
+
     pub(super) proof fn read_failed_source(
         tracked &self,
         tracked credit: OpenInvariantCredit,
@@ -102,6 +107,47 @@ impl<T> ClaimFlag<T> {
             self.instance.borrow().failure_is_in_history(witness.element(), &current, witness);
             snapshot = (points_to.hist(), (current.value().0, current.value().1));
             state = (points_to, (current, payload));
+        });
+        snapshot
+    }
+
+    pub(super) proof fn cut_with_attempts(
+        tracked &self,
+        tracked credit: OpenInvariantCredit,
+        tracked firing: &FailedRead,
+        firing_claim: Event,
+        tracked retry: Option<&FailedRead>,
+        retry_claim: Event,
+        tracked release: Option<&ReleasedMessage>,
+        release_write: Event,
+    ) -> ((history, current, payload): (AtomicHistory<bool>, (nat, bool), Option<T>))
+        requires
+            self.wf(),
+            self.witnesses_failure(*firing, firing_claim),
+            retry.is_some() ==> self.witnesses_failure(*retry.unwrap(), retry_claim),
+            release.is_some() ==> self.witnesses_release(*release.unwrap(), release_write),
+        ensures
+            history.get_value(firing.element()) == Some(true),
+            retry.is_some() ==> history.get_value(retry.unwrap().element()) == Some(true),
+            release.is_some() ==> history.get(release.unwrap().element().0) == Some((false, release.unwrap().element().1)),
+            claim_history(history, current),
+            super::ownership::ordered_messages(history),
+            payload.is_some() == !current.1,
+        opens_invariants [self.namespace()]
+    {
+        let snapshot;
+        open_atomic_invariant_in_proof!(credit => self.inv.borrow().inner() => state => {
+            let tracked (points_to, (current, stored)) = state;
+            self.instance.borrow().failure_is_in_history(firing.element(), &current, firing);
+            if let Some(failed) = retry {
+                self.instance.borrow().failure_is_in_history(failed.element(), &current, failed);
+            }
+            if let Some(message) = release {
+                self.instance.borrow().release_is_in_history(message.element(), &current, message);
+            }
+            let payload = if stored.is_some() { Some(*stored.unwrap().value().value()) } else { None };
+            snapshot = (points_to.hist(), (current.value().0, current.value().1), payload);
+            state = (points_to, (current, stored));
         });
         snapshot
     }
@@ -305,6 +351,7 @@ impl<T> ClaimFlag<T> {
         ensures
             final(view)@.contains(old(view)@),
             self.witnesses_release(message@, unlock@),
+            held.value().0 < message@.element().0,
             message@.element().1 == final(view)@,
             match unlock@.kind() {
                 EventKind::Write { location, timestamp, seq_cst } =>
