@@ -72,6 +72,7 @@ impl FastHead {
     #[verus_spec(head =>
         with Ghost(capacity): Ghost<u32>, Ghost(ns): Ghost<(int, int, int)>,
             Ghost(directory): Ghost<LinkDirectory>, Tracked(chain): Tracked<OwnedChain>, Tracked(initial_view): Tracked<ViewSeen>
+            -> initialized: Tracked<ViewSeen>
         requires
             slot < capacity || slot == END,
             cohort_encoding(capacity).wf(),
@@ -82,14 +83,17 @@ impl FastHead {
             head.capacity() == capacity,
             head.namespaces() === seq![ns.0, ns.1, ns.2],
             head.tagged.directory() == directory,
+            head.tagged.initial_chain() == chain,
+            initialized@@.contains(initial_view@),
     )]
     pub(super) fn new(slot: u32) -> Self {
-        proof_decl! { let tracked head_init; }
+        proof_decl! { let tracked started; }
         let atomic = {
-            proof_with! { Ghost(capacity), Ghost(directory), Tracked(chain), Tracked(initial_view) => Tracked(head_init) }
+            proof_with! { Ghost(capacity), Ghost(directory), Tracked(chain), Tracked(initial_view) => Tracked(started) }
             TaggedHead::start(slot)
         };
         proof_decl! {
+            let tracked (head_init, initialized) = started;
             let ghost identity = (atomic.0.loc(), head_init.identity());
             let tracked initial;
             let tracked unused;
@@ -110,6 +114,7 @@ impl FastHead {
             proof_with! { Ghost(ns.0), Ghost(capacity), Tracked(head_init), Tracked(models), Tracked(activation) }
             TaggedHead::finish(atomic)
         };
+        proof_with! { |= Tracked(initialized) }
         Self {
             tagged,
             banks: [zero, one],

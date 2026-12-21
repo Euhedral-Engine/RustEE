@@ -125,6 +125,15 @@ code. This layout fits into 64 bits at the largest logical capacity
 can refuse insufficient storage. All operation storage is reserved before
 construction succeeds.
 
+The [storage constructor](../../src/pool/banked_lifo/custody.rs)
+checks each array's physical byte bound before allocation. A
+successful construction returns the original link owners, the
+unused metadata startup permits, and the complete epoch charge
+budget. Head construction transfers the exact initial chain into
+the tagged head. An empty head returns every original link owner
+for its caller's slot or index accounting. Its permanent epoch
+has its own verified cursor and suffix initialization.
+
 The [record storage](../../src/pool/banked_lifo/custody.rs) retains a
 counted epoch before writing its ID into a record. Each record publication
 keeps that epoch's identity and owns a pin for it. The inline first epoch

@@ -1,13 +1,11 @@
 //! Fixed-capacity linked stacks with guarded tags and a bounded fallback.
 
-use std::alloc::Layout;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
 use std::sync::atomic::{AtomicU32, AtomicU64};
 
-use encoding::{Encoding, FIRST_EPOCH};
+use encoding::FIRST_EPOCH;
 use epoch::Epoch;
 use epoch_count::EpochCount;
-use fast::FastHead;
 use free_ids::FreeWord;
 pub(super) use free_ids::StorageError;
 use link::NextLink;
@@ -20,7 +18,7 @@ use word::{FROZEN, UNINITIALIZED};
 
 mod banks;
 mod custody;
-pub(super) use custody::BankedLifo;
+pub(super) use custody::{BankedLifo, LifoHead};
 mod encoding;
 mod epoch;
 mod epoch_count;
@@ -50,55 +48,7 @@ const _: () = assert!(align_of::<Record>() == align_of::<AtomicU64>());
 #[cfg(test)]
 const LAST_STAMP: u32 = (FROZEN - 2) >> 1;
 
-pub(super) struct LifoHead {
-    fast: FastHead,
-    initial_epoch: Epoch,
-}
-
-impl LifoHead {
-    fn new(slot: u32) -> Self {
-        Self {
-            fast: FastHead::new(slot),
-            initial_epoch: Epoch::new(),
-        }
-    }
-}
-
 impl BankedLifo {
-    pub(super) fn checked_lengths(capacity: u32) -> Result<(usize, usize, usize), StorageError> {
-        let size = usize::try_from(capacity).map_err(|_| StorageError)?;
-        let record_count = size.checked_mul(2).ok_or(StorageError)?;
-        let epoch_count = size.checked_mul(3).ok_or(StorageError)?;
-        Layout::array::<NextLink>(size).map_err(|_| StorageError)?;
-        Layout::array::<Record>(record_count).map_err(|_| StorageError)?;
-        Layout::array::<Epoch>(epoch_count).map_err(|_| StorageError)?;
-        Layout::array::<AtomicU64>(record_count.div_ceil(64)).map_err(|_| StorageError)?;
-        Layout::array::<AtomicU64>(epoch_count.div_ceil(64)).map_err(|_| StorageError)?;
-        Ok((size, record_count, epoch_count))
-    }
-
-    pub(super) fn new(capacity: u32, full: bool) -> Result<Self, StorageError> {
-        let (_, record_count, epoch_count) = Self::checked_lengths(capacity)?;
-        let (records, free_records) = Record::allocate(record_count)?;
-        let (epochs, free_epochs) = Epoch::allocate(epoch_count)?;
-        Ok(Self {
-            encoding: Encoding::new(capacity),
-            free_records,
-            free_epochs,
-            records,
-            epochs,
-            links: NextLink::allocate(capacity, full).ok_or(StorageError)?,
-        })
-    }
-
-    pub(super) fn head(&self, full: bool) -> LifoHead {
-        LifoHead::new(if full && !self.links.is_empty() {
-            0
-        } else {
-            END
-        })
-    }
-
     fn empty(&self) -> u64 {
         self.encoding.pack(0, self.records.len())
     }

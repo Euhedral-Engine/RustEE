@@ -237,7 +237,7 @@ spec fn valid_words(words: Seq<FreeWord>, capacity: usize, ns: int, keys: Map<na
 }
 
 #[inline]
-fn words_for(capacity: usize) -> (count: usize)
+pub(super) fn words_for(capacity: usize) -> (count: usize)
     ensures count == ceil_words(capacity as nat),
     opens_invariants none
     no_unwind

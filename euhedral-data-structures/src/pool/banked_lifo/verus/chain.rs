@@ -226,7 +226,11 @@ impl OwnedChain {
         ensures
             result.0.valid(initial_directory(links, owners.dom()), view),
             result.0.order == initial_order(capacity, full),
-            if full { result.1.dom().is_empty() } else { result.1 == owners },
+            if full {
+                result.0.owners == owners && result.1.dom().is_empty()
+            } else {
+                result.0.owners.dom().is_empty() && result.1 == owners
+            },
     {
         let directory = initial_directory(links, owners.dom());
         let order = initial_order(capacity, full);
@@ -461,6 +465,8 @@ impl OwnedChain {
 tokenized_state_machine! {
     chain_storage {
         fields {
+            #[sharding(constant)]
+            pub initial: OwnedChain,
             #[sharding(variable)]
             pub state: Option<OwnedChain>,
             #[sharding(storage_map)]
@@ -477,6 +483,7 @@ tokenized_state_machine! {
 
         init! {
             initialize(chain: OwnedChain) {
+                init initial = chain;
                 init state = Some(chain);
                 init stored = chain.owners;
             }

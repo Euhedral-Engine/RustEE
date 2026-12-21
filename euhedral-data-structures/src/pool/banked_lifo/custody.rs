@@ -3,10 +3,22 @@
 
 use super::encoding::{Encoding, FIRST_EPOCH};
 use super::epoch::Epoch;
-use super::free_ids::FreeIds;
+use super::fast::FastHead;
+use super::free_ids::{FreeIds, FreeWord, StorageError, words_for};
 use super::link::NextLink;
+#[cfg(verus_keep_ghost)]
+use super::link::{initial_links, keep_initialized_links_in_view};
 use super::record::Record;
+#[cfg(verus_keep_ghost)]
+use super::trusted::chain::{OwnedChain, initial_directory, initial_order, top};
+#[cfg(verus_keep_ghost)]
+use super::trusted::{LinkDirectory, LinkOwner};
+use super::word::END;
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::set_lib::range_set_properties;
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::InstanceId;
 
 #[cfg(verus_keep_ghost)]
 use super::epoch::EpochRetirement;
@@ -33,6 +45,20 @@ verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};
 
+fn array_fits<T>(count: usize) -> (fits: bool)
+    ensures fits == (count as nat * size_of::<T>() as nat <= isize::MAX as nat),
+    opens_invariants none
+    no_unwind
+{
+    let count = count as u128;
+    let width = size_of::<T>() as u128;
+    proof {
+        assert(count * width <= (u64::MAX as int) * (u64::MAX as int)) by (nonlinear_arith)
+            requires count <= u64::MAX, width <= u64::MAX,;
+    }
+    count * width <= isize::MAX as u128
+}
+
 pub(in crate::pool) struct BankedLifo {
     pub(super) encoding: Encoding,
     pub(super) free_records: FreeIds,
@@ -42,7 +68,71 @@ pub(in crate::pool) struct BankedLifo {
     pub(super) links: Vec<NextLink>,
 }
 
+pub(in crate::pool) struct LifoHead {
+    pub(super) fast: FastHead,
+    pub(super) initial_epoch: Epoch,
+}
+
+impl LifoHead {
+    pub(in crate::pool) closed spec fn links(&self) -> LinkDirectory {
+        self.fast.tagged.directory()
+    }
+
+    pub(in crate::pool) closed spec fn started(
+        &self, lifo: &BankedLifo, view: ThreadView, owners: Map<nat, LinkOwner>,
+        ns: int, head_ns: (int, int, int), epoch_ns: (int, int), full: bool,
+    ) -> bool {
+        &&& self.fast.wf()
+        &&& self.fast.tagged.directory() == initial_directory(lifo.links@, owners.dom())
+        &&& self.fast.uses_links(lifo.links@, ns)
+        &&& self.fast.namespaces() === seq![head_ns.0, head_ns.1, head_ns.2]
+        &&& self.fast.tagged.initial_chain().order == initial_order(lifo.encoding.capacity(), full)
+        &&& if full { self.fast.tagged.initial_chain().owners == owners }
+            else { self.fast.tagged.initial_chain().owners.dom().is_empty() }
+        &&& self.initial_epoch.wf() && self.initial_epoch.permanent()
+        &&& self.initial_epoch.key().index == FIRST_EPOCH
+        &&& self.initial_epoch.namespace() == epoch_ns.0
+        &&& self.initial_epoch.ref_count().namespace() == epoch_ns.1
+        &&& self.initial_epoch.initial_seen(view)
+    }
+}
+
 impl BankedLifo {
+    pub(in crate::pool) closed spec fn link_directory(&self) -> LinkDirectory {
+        initial_directory(self.links@, Set::<nat>::range(0, self.links@.len()))
+    }
+
+    pub(in crate::pool) closed spec fn head_input(
+        &self, owners: Map<nat, LinkOwner>, view: ThreadView, link_ns: int, full: bool,
+    ) -> bool {
+        &&& self.encoding.wf()
+        &&& self.links@.len() == self.encoding.capacity()
+        &&& initial_links(self.links@, owners, view, self.encoding.capacity(), full, link_ns)
+    }
+
+    proof fn confirm_head_input(
+        &self, owners: Map<nat, LinkOwner>, view: ThreadView, link_ns: int, full: bool,
+    )
+        requires
+            self.encoding.wf(),
+            self.links@.len() == self.encoding.capacity(),
+            initial_links(self.links@, owners, view, self.encoding.capacity(), full, link_ns),
+        ensures self.head_input(owners, view, link_ns, full),
+    {
+    }
+
+    pub(in crate::pool) closed spec fn storage_fits(capacity: u32) -> bool {
+        let size = capacity as nat;
+        let records = 2 * size;
+        let epochs = 3 * size;
+        &&& epochs <= usize::MAX
+        &&& size * size_of::<NextLink>() as nat <= isize::MAX as nat
+        &&& records * size_of::<Record>() as nat <= isize::MAX as nat
+        &&& epochs * size_of::<Epoch>() as nat <= isize::MAX as nat
+        &&& super::free_ids::ceil_words(records) * size_of::<FreeWord>() as nat <= isize::MAX as nat
+        &&& super::free_ids::ceil_words(epochs) * size_of::<FreeWord>() as nat <= isize::MAX as nat
+    }
+
     pub(super) closed spec fn record_at(&self, id: usize) -> bool {
         &&& id != FIRST_EPOCH && id < self.records@.len()
         &&& self.records@[id as int].wf()
@@ -80,8 +170,229 @@ impl BankedLifo {
 
 } // verus!
 
+#[cfg(verus_keep_ghost)]
+mod startup;
+#[cfg(verus_keep_ghost)]
+use startup::BankedInitial;
+
 #[verus_verify]
 impl BankedLifo {
+    #[verus_spec(result =>
+        ensures
+            result.is_ok() == Self::storage_fits(capacity),
+            result.is_ok() ==> {
+                let (size, records, epochs) = result.unwrap();
+                &&& size == capacity
+                &&& records == 2 * (capacity as int)
+                &&& epochs == 3 * (capacity as int)
+            },
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::pool) fn checked_lengths(
+        capacity: u32,
+    ) -> Result<(usize, usize, usize), StorageError> {
+        let size = capacity as usize;
+        if size as u128 != capacity as u128 || size > usize::MAX / 3 {
+            return Err(StorageError);
+        }
+        let records = size * 2;
+        let epochs = size * 3;
+        if !array_fits::<NextLink>(size)
+            || !array_fits::<Record>(records)
+            || !array_fits::<Epoch>(epochs)
+            || !array_fits::<FreeWord>(words_for(records))
+            || !array_fits::<FreeWord>(words_for(epochs))
+        {
+            return Err(StorageError);
+        }
+        Ok((size, records, epochs))
+    }
+
+    #[verus_spec(result =>
+        with Ghost(record_ns): Ghost<(int, int, int, int)>, Ghost(epoch_ns): Ghost<(int, int, int)>,
+            Ghost(link_ns): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
+            -> built: Tracked<(ViewSeen, Option<BankedInitial>)>
+        requires
+            capacity < u32::MAX, 2 * (capacity as int) + 1 < usize::MAX,
+            record_ns.0 != record_ns.1, record_ns.0 != record_ns.2, record_ns.1 != record_ns.2,
+            epoch_ns.0 != epoch_ns.1,
+        ensures
+            built@.0@.contains(initial@), built@.1.is_some() == result.is_ok(),
+            result.is_ok() ==> {
+                let initial = built@.1.unwrap();
+                &&& result.unwrap().prepared(initial, built@.0@, record_ns, epoch_ns, link_ns, capacity, full)
+                &&& result.unwrap().head_input(initial.owners(), built@.0@, link_ns, full)
+            },
+    )]
+    pub(in crate::pool) fn new(capacity: u32, full: bool) -> Result<Self, StorageError> {
+        let (_, records, epochs) = match Self::checked_lengths(capacity) {
+            Ok(lengths) => lengths,
+            Err(error) => {
+                return {
+                    proof_decl! { let tracked refused = (initial, None::<BankedInitial>); }
+                    proof_with! { |= Tracked(refused) }
+                    Err(error)
+                };
+            }
+        };
+        proof_decl! { let tracked built; }
+        let lifo = {
+            proof_with! { Ghost(record_ns), Ghost(epoch_ns), Ghost(link_ns), Tracked(initial) => Tracked(built) }
+            Self::allocate(capacity, full, records, epochs)
+        };
+        proof_with! { |= Tracked(built) }
+        lifo
+    }
+
+    #[verus_spec(result =>
+        with Ghost(record_ns): Ghost<(int, int, int, int)>, Ghost(epoch_ns): Ghost<(int, int, int)>,
+            Ghost(link_ns): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
+            -> built: Tracked<(ViewSeen, Option<BankedInitial>)>
+        requires
+            capacity < u32::MAX, 2 * (capacity as int) + 1 < usize::MAX,
+            record_count == 2 * (capacity as int), epoch_count == 3 * (capacity as int),
+            epoch_count <= u64::MAX,
+            record_ns.0 != record_ns.1, record_ns.0 != record_ns.2, record_ns.1 != record_ns.2,
+            epoch_ns.0 != epoch_ns.1,
+        ensures
+            built@.0@.contains(initial@), built@.1.is_some() == result.is_ok(),
+            result.is_ok() ==> {
+                let initial = built@.1.unwrap();
+                &&& result.unwrap().prepared(initial, built@.0@, record_ns, epoch_ns, link_ns, capacity, full)
+                &&& result.unwrap().head_input(initial.owners(), built@.0@, link_ns, full)
+            },
+    )]
+    fn allocate(
+        capacity: u32,
+        full: bool,
+        record_count: usize,
+        epoch_count: usize,
+    ) -> Result<Self, StorageError> {
+        proof_decl! { let tracked recorded; }
+        let record_allocation = {
+            proof_with! { Ghost(record_ns.0), Ghost(record_ns.1), Ghost(record_ns.2), Ghost(record_ns.3),
+            Tracked(initial) => Tracked(recorded) }
+            Record::allocate(record_count)
+        };
+        if record_allocation.is_err() {
+            return {
+                proof_decl! { let tracked failure = (recorded.0, None::<BankedInitial>); }
+                proof_with! { |= Tracked(failure) }
+                Err(StorageError)
+            };
+        }
+        let (records, free_records) = record_allocation.unwrap();
+        proof_decl! {
+            let tracked (Tracked(budget), Tracked(charges)) = epoch_charges::Instance::new(epoch_count as int);
+            let tracked epochs_ready;
+        }
+        let epoch_allocation = {
+            proof_with! { Ghost(epoch_ns.0), Ghost(epoch_ns.1), Ghost(budget.id()), Ghost(epoch_ns.2),
+            Tracked(recorded.0) => Tracked(epochs_ready) }
+            Epoch::allocate(epoch_count)
+        };
+        if epoch_allocation.is_err() {
+            return {
+                proof_decl! { let tracked failure = (epochs_ready.0, None::<BankedInitial>); }
+                proof_with! { |= Tracked(failure) }
+                Err(StorageError)
+            };
+        }
+        let (epochs, free_epochs) = epoch_allocation.unwrap();
+        let encoding = Encoding::new(capacity);
+        proof_decl! { let tracked assembled; }
+        let linked = {
+            proof_with! { Tracked(epochs_ready.0), Ghost(link_ns) => Tracked(assembled) }
+            NextLink::allocate(capacity, full)
+        };
+        if linked.is_none() {
+            return {
+                proof_decl! { let tracked failure = (assembled.1, None::<BankedInitial>); }
+                proof_with! { |= Tracked(failure) }
+                Err(StorageError)
+            };
+        }
+        let links = linked.unwrap();
+        let lifo = Self {
+            encoding,
+            free_records,
+            free_epochs,
+            records,
+            epochs,
+            links,
+        };
+        proof_decl! {
+            let tracked built = BankedInitial {
+                owners: assembled.0, charges, record_start: recorded.1.tracked_unwrap(),
+                epoch_start: epochs_ready.1.tracked_unwrap(),
+            };
+            lifo.confirm_prepared(built, assembled.1@, record_ns, epoch_ns, link_ns, capacity, full);
+        }
+        proof_decl! { let tracked success = (assembled.1, Some(built)); }
+        proof_with! { |= Tracked(success) }
+        Ok(lifo)
+    }
+
+    #[verus_spec(head =>
+        with Ghost(link_ns): Ghost<int>, Ghost(head_ns): Ghost<(int, int, int)>,
+            Ghost(epoch_ns): Ghost<(int, int)>, Tracked(owners): Tracked<Map<nat, LinkOwner>>,
+            Tracked(initial): Tracked<ViewSeen>
+            -> built: Tracked<(Map<nat, LinkOwner>, ViewSeen)>
+        requires self.head_input(owners, initial@, link_ns, full), epoch_ns.0 != epoch_ns.1,
+        ensures
+            built@.1@.contains(initial@),
+            head.links() == self.link_directory(),
+            if full {
+                built@.0.dom().is_empty()
+            } else {
+                built@.0 == owners && self.head_input(built@.0, built@.1@, link_ns, false)
+            },
+            head.started(self, built@.1@, owners, link_ns, head_ns, epoch_ns, full),
+    )]
+    pub(in crate::pool) fn head(&self, full: bool) -> LifoHead {
+        let slot = if full && !self.links.is_empty() {
+            0
+        } else {
+            END
+        };
+        proof_decl! {
+            let ghost capacity = self.encoding.capacity();
+            let ghost directory = initial_directory(self.links@, owners.dom());
+            range_set_properties(0nat, self.links@.len());
+            assert(owners.dom() =~= Set::<nat>::range(0, self.links@.len()));
+            let tracked (chain, remaining) =
+                OwnedChain::from_initial_links(self.links@, owners, initial@, capacity, full, link_ns);
+            assert(top(chain.order) == slot);
+            let tracked fast_ready;
+        }
+        let fast = {
+            proof_with! { Ghost(capacity), Ghost(head_ns), Ghost(directory),
+            Tracked(chain), Tracked(initial) => Tracked(fast_ready) }
+            FastHead::new(slot)
+        };
+        proof_decl! {
+            let ghost unused = arbitrary::<InstanceId>();
+            let tracked epoch_ready;
+        }
+        let initial_epoch = {
+            proof_with! { Ghost(epoch_ns.0), Ghost(epoch_ns.1), Ghost(unused), Ghost(0int), Ghost(true),
+            Ghost(unused), Ghost(FIRST_EPOCH), Tracked(fast_ready) => Tracked(epoch_ready) }
+            Epoch::new()
+        };
+        proof_decl! {
+            if !full {
+                keep_initialized_links_in_view(self.links@, remaining, initial@, epoch_ready.1@, capacity, false, link_ns);
+            }
+            let tracked built = (remaining, epoch_ready.1);
+        }
+        proof_with! { |= Tracked(built) }
+        LifoHead {
+            fast,
+            initial_epoch,
+        }
+    }
+
     #[inline]
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(origin): Tracked<&EpochLifetime>,

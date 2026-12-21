@@ -78,7 +78,7 @@ fn a_paused_freezer_leaves_the_other_bank_and_then_the_cohort_available() {
 
 #[test]
 fn the_head_encoding_preserves_the_largest_logical_capacity() {
-    use super::Encoding;
+    use super::encoding::Encoding;
 
     let capacity = u32::MAX - 1;
     let encoding = Encoding::new(capacity);

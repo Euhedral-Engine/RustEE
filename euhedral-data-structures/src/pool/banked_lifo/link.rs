@@ -55,7 +55,7 @@ pub(super) open spec fn initial_links(
     }
 }
 
-proof fn keep_initialized_links_in_view(
+pub(super) proof fn keep_initialized_links_in_view(
     links: Seq<NextLink>, owners: Map<nat, LinkOwner>, before: ThreadView, after: ThreadView,
     capacity: u32, full: bool, ns: int,
 )

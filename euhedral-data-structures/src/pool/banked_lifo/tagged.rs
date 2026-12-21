@@ -279,6 +279,10 @@ impl TaggedHead {
         self.stamp_log@.id()
     }
 
+    pub(super) closed spec fn initial_chain(&self) -> OwnedChain {
+        self.chain_storage@.initial()
+    }
+
     pub(super) closed spec fn directory(&self) -> LinkDirectory {
         self.invariant@.constant().5
     }
@@ -463,13 +467,15 @@ broadcast use group_view_history;
 impl TaggedHead {
     #[verus_spec(atomic =>
         with Ghost(capacity): Ghost<u32>, Ghost(directory): Ghost<LinkDirectory>,
-            Tracked(chain): Tracked<OwnedChain>, Tracked(initial): Tracked<ViewSeen> -> init: Tracked<HeadInit>
+            Tracked(chain): Tracked<OwnedChain>, Tracked(initial): Tracked<ViewSeen> -> init: Tracked<(HeadInit, ViewSeen)>
         requires
             slot < capacity || slot == END,
             cohort_encoding(capacity).wf(),
             chain.valid(directory, initial@),
             top(chain.order) == slot,
-        ensures init@.matches(atomic, capacity), init@.directory == directory,
+        ensures
+            init@.0.matches(atomic, capacity), init@.0.directory == directory,
+            init@.0.chain == chain, init@.1@.contains(initial@),
     )]
     pub(super) fn start(slot: u32) -> (PAtomicWeakU64, PAtomicWeakU64) {
         proof_decl! { let tracked init; }
@@ -490,7 +496,7 @@ impl TaggedHead {
             }
             let tracked (Tracked(log), Tracked(ledger), _, Tracked(cohort_started), _) =
                 StampLog::Instance::new(tags::initial(word, time, successor));
-            proof { init = HeadInit { point: pt, log, ledger, chain, directory, time, word, cohort_point, cohort_first, cohort_started }; }
+            proof { init = (HeadInit { point: pt, log, ledger, chain, directory, time, word, cohort_point, cohort_first, cohort_started }, view); }
             (atomic, cohort)
         }};
         proof_with! { |= Tracked(init) }
@@ -513,6 +519,7 @@ impl TaggedHead {
             head.history_id() == init.identity(),
             head.loc() == atomic.0.loc(),
             head.directory() == init.directory,
+            head.initial_chain() == init.chain,
     )]
     pub(super) fn finish(atomic: (PAtomicWeakU64, PAtomicWeakU64)) -> Self {
         verus_exec_expr! {{
