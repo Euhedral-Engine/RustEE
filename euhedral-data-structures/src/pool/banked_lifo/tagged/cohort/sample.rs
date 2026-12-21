@@ -1,0 +1,291 @@
+// verus: proven
+//! Physical cohort observations and live record revalidation.
+
+#[cfg(verus_keep_ghost)]
+use super::super::super::trusted::backings::{BackingInvariant, BackingPred};
+#[cfg(verus_keep_ghost)]
+use super::super::super::trusted::create_open_invariant_credit;
+#[cfg(verus_keep_ghost)]
+use super::super::super::trusted::root_records::{
+    CohortSample, RootDependency, debt_on_head, exact_debt, registered_publication,
+};
+#[cfg(verus_keep_ghost)]
+use super::super::super::trusted::tags::CohortReady;
+#[cfg(verus_keep_ghost)]
+use super::super::super::word::UNINITIALIZED;
+use super::super::TaggedHead;
+#[cfg(verus_keep_ghost)]
+use super::super::{CohortHeld, cohort_encoding};
+#[cfg(verus_keep_ghost)]
+use super::verus::{advance_cohort, cohort_valid};
+#[cfg(verus_keep_ghost)]
+use crate::pool::trusted::history::last_of;
+use core::sync::atomic::Ordering;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::*;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+#[cfg(verus_keep_ghost)]
+use vstd::invariant::OpenInvariantCredit;
+use vstd::open_atomic_invariant;
+#[cfg(verus_keep_ghost)]
+use vstd::open_atomic_invariant_in_proof;
+use vstd::prelude::*;
+
+verus! {
+
+broadcast use group_view_history;
+
+impl TaggedHead {
+    proof fn confirm_sample_pin(
+        tracked &self, point: AtomicPointsTo<u64>, tracked state: &CohortHeld,
+        word: u64, step: UpdateData, expected: (u32, usize), entered: ThreadView, viewed: ThreadView,
+        tracked pin: RootDependency<'_>, tracked backing: &BackingInvariant,
+        tracked backing_credit: OpenInvariantCredit, tracked pin_credit: OpenInvariantCredit,
+    )
+        requires
+            self.wf(), word != UNINITIALIZED, cohort_valid(self.invariant@.constant(), (point, *state)),
+            point.hist().is_max_timestamp(step.load_timestamp + 1),
+            point.hist().get(step.load_timestamp + 1) == Some((word, step.store_message_view)),
+            viewed.contains(entered), viewed.contains(step.store_message_view),
+            cohort_encoding(self.capacity()).valid(expected.0, expected.1),
+            cohort_encoding(self.capacity()).record_id(expected.1),
+            word == cohort_encoding(self.capacity()).word(expected.0, expected.1),
+            backing.constant().1 == self.backing_id(),
+            backing.namespace() != self.namespace(),
+            pin.count.namespace() != self.namespace() && pin.count.namespace() != backing.namespace(),
+            pin.count.backing_id() == self.backing_id(),
+            self.registered_records().dom().contains(expected.1 as nat),
+            self.registered_records()[expected.1 as nat] == pin.count.key(),
+            pin.acquired(self.record_registry(), expected.1, entered),
+        ensures
+            state.1.value().publication() == Some(pin.units.publication.value()),
+            state.1.value().root == Some((pin.units.publication.instance_id(), pin.units.birth)),
+            pin.units.acquired(pin.count, viewed, pin.amount),
+        opens_invariants [backing.namespace(), pin.count.namespace()]
+    {
+        let key = self.invariant@.constant();
+        let encoding = cohort_encoding(self.capacity());
+        let row = state.1.value();
+        let last = last_of(point, key.8);
+        assert(point.hist().is_max_timestamp(last));
+        assert(last == step.load_timestamp + 1);
+        row.recover_match(encoding, self.record_registry(), word, expected);
+        row.recover_budget(encoding, word, expected, step.store_message_view);
+        let tracked budget = self.record_roots.borrow().live_budget(row.budget.unwrap(), &state.1);
+        let publication = row.publication().unwrap();
+        let birth = row.root.unwrap().1;
+        open_atomic_invariant_in_proof!(backing_credit => backing.inner() => registered => {
+            BackingPred::opened(backing.constant(), &registered);
+            let tracked (units, Ghost(amount)) =
+                budget.live(&registered, publication, birth, key.13, expected.0, step.store_message_view);
+            pin.units.forward(pin.count, entered, viewed, pin.amount);
+            units.forward_for(pin.count.key(), step.store_message_view, viewed, amount);
+            pin.count.agree_live(units, pin.units, pin_credit, viewed, amount, pin.amount);
+            assert(publication == pin.units.publication.value());
+        });
+    }
+}
+
+} // verus!
+
+#[verus_verify]
+impl TaggedHead {
+    #[inline]
+    #[verus_spec(word =>
+        with Tracked(vs): Tracked<&mut ViewSeen> -> ready: Tracked<Option<CohortReady>>
+        requires self.wf(),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            word == UNINITIALIZED || cohort_encoding(self.capacity()).valid_word(word),
+            ready@.is_some() == (word != UNINITIALIZED),
+            ready@.is_some() ==> ready@.unwrap().instance_id() == self.history_id(),
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    pub(in crate::pool::banked_lifo) fn read_cohort(&self) -> u64 {
+        proof_decl! { let tracked ready; }
+        let word = verus_exec_expr! {{
+            let result;
+            open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
+                let tracked (_, (point, ((_, started), _))) = &contents;
+                let (word, Ghost(event)) = self.cohort.load(Ordering::Acquire, Tracked(vs), Tracked(point));
+                result = word;
+                proof {
+                    if word == UNINITIALIZED {
+                        ready = None;
+                    } else {
+                        assert(point.hist().contains_timestamp(event.timestamp));
+                        assert(point.hist().value(event.timestamp) == word);
+                        ready = Some(self.stamp_log.borrow().observe_cohort(started.value().unwrap(), started));
+                    }
+                }
+            });
+            result
+        }};
+        proof_with! { |= Tracked(ready) }
+        word
+    }
+
+    #[inline]
+    #[verus_spec(word =>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&CohortReady>,
+            Tracked(recheck): Tracked<Option<(&BackingInvariant, RootDependency<'_>)>>,
+            Ghost(expected): Ghost<(u32, usize)>
+            -> evidence: Tracked<CohortSample>
+        requires self.wf(), ready.instance_id() == self.history_id(),
+            recheck.is_some() ==> {
+                let (backing, pin) = recheck.unwrap();
+                let encoding = cohort_encoding(self.capacity());
+                &&& encoding.valid(expected.0, expected.1) && encoding.record_id(expected.1)
+                &&& backing.constant().1 == self.backing_id()
+                &&& backing.namespace() != self.namespace()
+                &&& pin.count.namespace() != self.namespace() && pin.count.namespace() != backing.namespace()
+                &&& pin.count.backing_id() == self.backing_id()
+                &&& self.registered_records().dom().contains(expected.1 as nat)
+                &&& self.registered_records()[expected.1 as nat] == pin.count.key()
+                &&& pin.acquired(self.record_registry(), expected.1, old(vs)@)
+            },
+        ensures
+            recheck.is_some() && word == cohort_encoding(self.capacity()).word(expected.0, expected.1) ==> {
+                let pin = recheck.unwrap().1;
+                &&& evidence@.message.value().identity == Some((pin.units.publication.instance_id(), pin.units.birth))
+                &&& evidence@.message.value().publication == Some(pin.units.publication.value())
+                &&& pin.units.acquired(pin.count, final(vs)@, pin.amount)
+            },
+            evidence@.message.instance_id() == self.record_log_id(),
+            evidence@.message.key() == evidence@.event.load_timestamp,
+            evidence@.message.value().view == evidence@.event.load_message_view,
+            evidence@.message.value().word == word,
+            evidence@.message.value().decoded(cohort_encoding(self.capacity()), self.record_registry()),
+            evidence@.message.value().decoded_tip(cohort_encoding(self.capacity()), (self.directory(), self.capacity())),
+            evidence@.message.value().decoded_closure(cohort_encoding(self.capacity()), self.inline_registration()),
+            evidence@.message.value().publication.is_some() ==>
+                registered_publication(evidence@.message.value().publication.unwrap(), self.registered_records()),
+            final(vs)@.contains(evidence@.message.value().view),
+            evidence@.message.value().describes_debt(self.cohort_loc()),
+            exact_debt(evidence@.debt, evidence@.message.value(), self.debt_id()),
+            evidence@.debt.is_some() ==> debt_on_head(evidence@.debt.unwrap().value(),
+                cohort_encoding(self.capacity()), self.registered_records(), self.backing_id(),
+                self.registered_epochs(), self.inline_registration()),
+            word != UNINITIALIZED && cohort_encoding(self.capacity()).valid_word(word),
+            evidence@.before.loc() == self.cohort_loc(),
+            evidence@.after.loc() == self.cohort_loc(),
+            evidence@.event.success_order == Ordering::Acquire,
+            evidence@.event.failure_order.is_none(), evidence@.event.weak.is_none(),
+            evidence@.before.hist().is_max_timestamp(evidence@.event.load_timestamp),
+            evidence@.after.hist().is_max_timestamp(evidence@.event.load_timestamp + 1),
+            update_success(evidence@.before, evidence@.after, old(vs)@, final(vs)@, word, word, Ordering::Acquire, evidence@.event),
+            final(vs)@.contains(old(vs)@),
+        opens_invariants [self.namespace(),
+            if recheck.is_some() { recheck.unwrap().0.namespace() } else { self.namespace() },
+            if recheck.is_some() { recheck.unwrap().1.count.namespace() } else { self.namespace() }]
+        no_unwind
+    )]
+    pub(in crate::pool::banked_lifo) fn current(&self) -> u64 {
+        proof_decl! { let tracked evidence; }
+        let word = {
+            proof_with! { Tracked(vs), Tracked(ready), Tracked(recheck), Ghost(expected) => Tracked(evidence) }
+            self.sample_cohort(Ordering::Acquire)
+        };
+        proof_with! { |= Tracked(evidence) }
+        word
+    }
+}
+
+impl TaggedHead {
+    #[inline]
+    #[verus_verify(rlimit(20))]
+    #[verus_spec(word =>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&CohortReady>,
+            Tracked(recheck): Tracked<Option<(&BackingInvariant, RootDependency<'_>)>>,
+            Ghost(expected): Ghost<(u32, usize)>
+            -> evidence: Tracked<CohortSample>
+        requires self.wf(), ready.instance_id() == self.history_id(),
+            order == Ordering::Acquire || order == Ordering::AcqRel,
+            recheck.is_some() ==> {
+                let (backing, pin) = recheck.unwrap();
+                let encoding = cohort_encoding(self.capacity());
+                &&& encoding.valid(expected.0, expected.1) && encoding.record_id(expected.1)
+                &&& backing.constant().1 == self.backing_id()
+                &&& backing.namespace() != self.namespace()
+                &&& pin.count.namespace() != self.namespace() && pin.count.namespace() != backing.namespace()
+                &&& pin.count.backing_id() == self.backing_id()
+                &&& self.registered_records().dom().contains(expected.1 as nat)
+                &&& self.registered_records()[expected.1 as nat] == pin.count.key()
+                &&& pin.acquired(self.record_registry(), expected.1, old(vs)@)
+            },
+        ensures
+            recheck.is_some() && word == cohort_encoding(self.capacity()).word(expected.0, expected.1) ==> {
+                let pin = recheck.unwrap().1;
+                &&& evidence@.message.value().identity == Some((pin.units.publication.instance_id(), pin.units.birth))
+                &&& evidence@.message.value().publication == Some(pin.units.publication.value())
+                &&& pin.units.acquired(pin.count, final(vs)@, pin.amount)
+            },
+            evidence@.message.instance_id() == self.record_log_id(),
+            evidence@.message.key() == evidence@.event.load_timestamp,
+            evidence@.message.value().view == evidence@.event.load_message_view,
+            evidence@.message.value().word == word,
+            evidence@.message.value().decoded(cohort_encoding(self.capacity()), self.record_registry()),
+            evidence@.message.value().decoded_tip(cohort_encoding(self.capacity()), (self.directory(), self.capacity())),
+            evidence@.message.value().decoded_closure(cohort_encoding(self.capacity()), self.inline_registration()),
+            evidence@.message.value().publication.is_some() ==>
+                registered_publication(evidence@.message.value().publication.unwrap(), self.registered_records()),
+            final(vs)@.contains(evidence@.message.value().view),
+            evidence@.message.value().describes_debt(self.cohort_loc()),
+            exact_debt(evidence@.debt, evidence@.message.value(), self.debt_id()),
+            evidence@.debt.is_some() ==> debt_on_head(evidence@.debt.unwrap().value(),
+                cohort_encoding(self.capacity()), self.registered_records(), self.backing_id(),
+                self.registered_epochs(), self.inline_registration()),
+            evidence@.before.loc() == self.cohort_loc(),
+            evidence@.after.loc() == self.cohort_loc(),
+            evidence@.event.success_order == order, evidence@.event.failure_order.is_none(), evidence@.event.weak.is_none(),
+            evidence@.before.hist().is_max_timestamp(evidence@.event.load_timestamp),
+            evidence@.after.hist().is_max_timestamp(evidence@.event.load_timestamp + 1),
+            update_success(evidence@.before, evidence@.after, old(vs)@, final(vs)@, word, word, order, evidence@.event),
+            word != UNINITIALIZED && cohort_encoding(self.capacity()).valid_word(word),
+            final(vs)@.contains(old(vs)@),
+        opens_invariants [self.namespace(),
+            if recheck.is_some() { recheck.unwrap().0.namespace() } else { self.namespace() },
+            if recheck.is_some() { recheck.unwrap().1.count.namespace() } else { self.namespace() }]
+        no_unwind
+    )]
+    pub(in crate::pool::banked_lifo) fn sample_cohort(&self, order: Ordering) -> u64 {
+        proof_decl! { let tracked evidence; }
+        let word = verus_exec_expr! {{
+            let tracked backing_credit = create_open_invariant_credit();
+            let tracked pin_credit = create_open_invariant_credit();
+            let result;
+            open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
+                let tracked (tagged, (mut point, mut held)) = contents;
+                let ghost before = point;
+                let ghost entered = vs@;
+                let (word, Ghost(step)) = self.cohort.fetch_or(0, order, Tracked(vs), Tracked(&mut point));
+                result = word;
+                proof {
+                    assert(word | 0u64 == word) by (bit_vector);
+                    assert(before.hist().contains_timestamp(step.load_timestamp));
+                    assert(before.hist().value(step.load_timestamp) == word);
+                    self.stamp_log.borrow().cohort_is_ready(ready.element(), &held.0.1, ready);
+                    let ghost preceding = held;
+                    let tracked messages = advance_cohort(self.record_roots.borrow(), self.invariant@.constant(),
+                        before, &point, &mut held, preceding, word, word, step);
+                    let tracked debt = self.record_roots.borrow().read_debt(&held.1, &messages.0);
+                    let encoding = cohort_encoding(self.capacity());
+                    if recheck.is_some() && word == encoding.word(expected.0, expected.1) {
+                        let tracked (backing, pin) = recheck.tracked_unwrap();
+                        self.confirm_sample_pin(point, &held, word, step, expected, entered, vs@,
+                            pin, backing, backing_credit, pin_credit);
+                        assert(messages.0.value().publication == held.1.value().publication());
+                        assert(messages.0.value().identity == held.1.value().root);
+                    }
+                    evidence = CohortSample { message: messages.0, debt, before, after: point, event: step };
+                    contents = (tagged, (point, held));
+                }
+            });
+            result
+        }};
+        proof_with! { |= Tracked(evidence) }
+        word
+    }
+}
