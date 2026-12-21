@@ -142,6 +142,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-21 | data-structures, weak-memory | `build` | None | Verify mailbox ownership, exclusive cleanup, and fenced stop handoffs | [Details](docs/changelog/2026-12.md#verify-mailbox-ownership-and-fenced-stop-handoffs-euhedral-data-structures-euhedral-weak-memory-2026-12-21) |
 | 2026-12-20 | data-structures | `breaking` | Breaking | Require four-byte alignment for TakeAllStack nodes and leave refused nodes untouched | [Details](docs/changelog/2026-12.md#align-takeallstack-nodes-euhedral-data-structures-2026-12-20) |
 | 2026-12-20 | data-structures | `build` | None | Check claim tokens and callback handoffs | [Details](docs/changelog/2026-12.md#check-claim-and-callback-handoffs-euhedral-data-structures-2026-12-20) |
 | 2026-12-20 | weak-memory | `build` | None | Verify Boolean publication and retries across a full fence | [Details](docs/changelog/2026-12.md#verify-boolean-publication-across-a-full-fence-euhedral-weak-memory-2026-12-20) |
