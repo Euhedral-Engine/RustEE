@@ -3,6 +3,7 @@ use super::queue::Sink;
 use super::queue_utils::RingLayout;
 #[cfg(verus_keep_ghost)]
 use super::queue_utils::rounded_slots;
+use crate::cleanup::{drop_quietly, drop_value};
 use vstd::prelude::*;
 
 use callbacks::Callbacks;
@@ -73,6 +74,8 @@ pub open spec fn observed_drain<T, C: FnMut(T), S: FnMut(&T) -> bool>(
 }
 
 /// A FIFO queue for one thread. Fixed-size rings extend the queue when the tail ring fills.
+/// Dropping the queue contains each remaining item's destructor panic and continues cleanup.
+/// Values borrowed by queued items must outlive the queue's destruction.
 #[repr(C)]
 #[verifier::reject_recursive_types(T)]
 pub struct PlainQueue<T> {
@@ -482,6 +485,7 @@ impl<T> PlainQueue<T> {
                     && final(self).contents() == old(self).contents().skip(1),
                 None => old(self).contents().len() == 0 && final(self).contents() == old(self).contents(),
             },
+        no_unwind
     {
         self.items.pop()
     }
@@ -588,6 +592,8 @@ impl<T> PlainQueue<T> {
         (total, callbacks.finish())
     }
 
+    /// Removes every queued item. If an item destructor panics, cleanup of the remaining items
+    /// finishes before the original panic continues.
     pub fn clear(&mut self)
         requires old(self).well_formed(),
         ensures
@@ -599,18 +605,19 @@ impl<T> PlainQueue<T> {
     {
         let mut guard = ClearGuard { queue: Some(self) };
         let queue = guard.queue.as_mut().expect("clear guard owns the queue");
-        queue.clear_items();
+        queue.clear_items(false);
         let _empty = guard.queue.take();
     }
 
     #[inline]
-    fn clear_items(&mut self)
+    fn clear_items(&mut self, quietly: bool)
         ensures
             final(self).well_formed(),
             final(self).limit() == old(self).limit(),
             final(self).ring_slots() == old(self).ring_slots(),
             final(self).limit() < u64::MAX ==> final(self).ring_count() == 1,
             final(self).contents().len() == 0,
+        no_unwind when quietly
     {
         proof { use_type_invariant(&*self); }
         let ghost capacity = self.limit();
@@ -621,7 +628,12 @@ impl<T> PlainQueue<T> {
                 self.ring_slots() == old(self).ring_slots(),
             decreases self.contents().len(),
         {
-            let _discarded = self.poll();
+            let discarded = self.poll();
+            if quietly {
+                drop_quietly(discarded);
+            } else {
+                drop_value(discarded);
+            }
         }
     }
 
@@ -629,6 +641,7 @@ impl<T> PlainQueue<T> {
     pub fn size_long(&self) -> (size: u64)
         requires self.well_formed(),
         ensures size == self.contents().len(),
+        no_unwind
     {
         self.items.count
     }
@@ -637,6 +650,7 @@ impl<T> PlainQueue<T> {
     pub fn is_empty(&self) -> (empty: bool)
         requires self.well_formed(),
         ensures empty == (self.contents().len() == 0),
+        no_unwind
     {
         self.size_long() == 0
     }

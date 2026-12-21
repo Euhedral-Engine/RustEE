@@ -1,36 +1,29 @@
 // verus: proven
 use vstd::prelude::*;
 
-use native::{catch_drop, drop_value, forget_secondary};
+use crate::cleanup::{drop_quietly, drop_value};
 
-pub(super) use native::{Reset, catch_reset, resume, unwinding};
+pub(super) use native::{Reset, catch_reset, unwinding};
 
 mod native;
 
 verus! {
 
-#[cold]
-pub(super) fn drop_quietly<T>(value: T)
-    no_unwind
+#[inline]
+pub(super) fn recycle_outcome<T>(result: Result<(), T>) -> (returned: bool)
+    ensures returned == result.is_ok(),
 {
-    match catch_drop(value) {
-        Ok(()) => {}
-        Err(payload) => {
-            if let Err(secondary) = catch_drop(payload) {
-                forget_secondary(secondary);
-            }
-        }
-    }
+    finish_return(result, false)
 }
 
 #[inline]
-pub(super) fn recycle_outcome<T>(result: Result<(), T>) -> (returned: bool)
+pub(super) fn finish_return<T>(result: Result<(), T>, automatic: bool) -> (returned: bool)
     ensures returned == result.is_ok(),
 {
     match result {
         Ok(()) => true,
         Err(rejected) => {
-            if unwinding() {
+            if automatic || unwinding() {
                 drop_quietly(rejected);
             } else {
                 drop_value(rejected);

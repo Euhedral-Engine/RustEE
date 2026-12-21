@@ -174,26 +174,54 @@ impl<T> PoolRecycler<T> {
     pub fn try_recycle(&self, item: T) -> Result<(), T> {
         match upgrade(&self.producer) {
             Some(producer) => {
-                proof_decl! { let ghost admission; }
-                let accepted = {
-                    proof_with! { Tracked(&mut *view), Tracked(closed) => Ghost(admission) }
-                    producer.gate.accepts_return()
+                proof_decl! { let ghost receipt; }
+                let result = {
+                    proof_with! { Tracked(&mut *view), Tracked(closed) => Ghost(receipt) }
+                    self.try_recycle_with_producer(producer, item)
                 };
-                if accepted {
-                    let (result, _offered) = offer(&producer.producer, item);
-                    proof_decl! { let ghost receipt = RecycleAttempt::Offered { open_gate: admission.1, observed: _offered@ }; }
-                    proof_with! { |= Ghost(receipt) }
-                    result
-                } else {
-                    proof_decl! { let ghost receipt = RecycleAttempt::OwnerClosed { closed_gate: admission.1 }; }
-                    proof_with! { |= Ghost(receipt) }
-                    Err(item)
-                }
+                proof_with! { |= Ghost(receipt) }
+                result
             }
             None => {
                 proof_with! { |= Ghost(RecycleAttempt::NoProducer) }
                 Err(item)
             }
+        }
+    }
+
+    #[verus_spec(result =>
+        with Tracked(view): Tracked<&mut ViewSeen>,
+             Tracked(closed): Tracked<Option<&GhostVar<bool>>>
+             -> receipt: Ghost<RecycleAttempt<T>>
+        requires
+            *producer == weak_target(self.producer),
+            closed is Some ==> closed.unwrap().id() == self.gate_id() && closed.unwrap()@,
+        ensures
+            result matches Err(rejected) ==> rejected == item,
+            closed is Some ==> result == Err(item),
+            match receipt@ {
+                RecycleAttempt::NoProducer => false,
+                RecycleAttempt::OwnerClosed { closed_gate } => closed_gate == self.gate_location() && result == Err(item),
+                RecycleAttempt::Offered { open_gate, observed } => open_gate == self.gate_location()
+                    && observed == (self.return_producer(), item, result) && closed is None,
+            },
+    )]
+    #[inline]
+    fn try_recycle_with_producer(&self, producer: Arc<ReturnQueue<T>>, item: T) -> Result<(), T> {
+        proof_decl! { let ghost admission; }
+        let accepted = {
+            proof_with! { Tracked(&mut *view), Tracked(closed) => Ghost(admission) }
+            producer.gate.accepts_return()
+        };
+        if accepted {
+            let (result, _offered) = offer(&producer.producer, item);
+            proof_decl! { let ghost receipt = RecycleAttempt::Offered { open_gate: admission.1, observed: _offered@ }; }
+            proof_with! { |= Ghost(receipt) }
+            result
+        } else {
+            proof_decl! { let ghost receipt = RecycleAttempt::OwnerClosed { closed_gate: admission.1 }; }
+            proof_with! { |= Ghost(receipt) }
+            Err(item)
         }
     }
 

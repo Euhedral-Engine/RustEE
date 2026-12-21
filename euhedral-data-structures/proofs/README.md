@@ -29,6 +29,7 @@ which functions Verus verified.
 - [Queue sizing and indexing](queues/sizing-and-indexing.md)
 - [PlainQueue](queues/plain-queue.md)
 - [Partitioned queues](queues/partitioned-queues.md)
+- [Automatic queue and pool cleanup](queues/automatic-cleanup.md)
 
 ## Synchronization
 

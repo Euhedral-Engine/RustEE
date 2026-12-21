@@ -31,8 +31,8 @@ use crates::crate_problems;
 use labels::{Label, label};
 use lists::{COMMITTED, FILE_LIST, render};
 use rules::{
-    atomic_effect_problems, callback_invocation_problems, ghost_mounts, plain_problems,
-    pool_effect_problems, proven_problems,
+    atomic_effect_problems, callback_invocation_problems, cleanup_effect_problems, ghost_mounts,
+    plain_problems, pool_effect_problems, proven_problems,
 };
 use sha256::sha256;
 use tokens::{Token, tokens};
@@ -71,6 +71,7 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             .map(|(line, what)| (line, format!("label: {what}")))
             .collect();
         lines.extend(pool_effect_problems(&source.path, tokens));
+        lines.extend(cleanup_effect_problems(&source.path, tokens));
         match found {
             Label::Proven => lines.extend(proven_problems(
                 &source.path,
@@ -596,6 +597,7 @@ fn the_atomic_effect_audit_requires_the_recorded_primitive_sites() {
 fn an_object_pool_owner_closes_its_gate_once_on_drop() {
     let path = "euhedral-data-structures/src/pool/mod.rs";
     let owner = "impl<T> Drop for ReturnOwner<T> { fn drop(&mut self) { self.close(); } }
+        impl<T> Drop for CheckoutBuffer<T> { fn drop(&mut self) { self.discard(); } }
         impl<T> Drop for Pooled<T> { fn drop(&mut self) { self.return_on_drop(); } }
         impl<T> Pooled<T> {
             #[inline] pub fn new(value: Box<T>, recycler: PoolRecycler<Box<T>>, reset: fn(&mut T)) -> Self {
@@ -621,6 +623,7 @@ fn an_object_pool_owner_closes_its_gate_once_on_drop() {
         owner.replace("self.close();", "self.close(); self.close();"),
         owner.replace("self.close();", "other.close();"),
         owner.replace("ReturnOwner", "Other"),
+        owner.replace("self.discard();", ""),
         owner.replace("self.return_on_drop();", ""),
         owner.replacen("Reset(reset)", "Reset(noop)", 1),
         format!(
@@ -632,21 +635,14 @@ fn an_object_pool_owner_closes_its_gate_once_on_drop() {
 }
 
 #[test]
-fn object_pool_quiet_cleanup_consumes_each_payload_once() {
+fn object_pool_return_audit_requires_the_automatic_cleanup_policy() {
     let path = "euhedral-data-structures/src/pool/return_drop.rs";
-    let cleanup = "fn drop_quietly(value: T) {
-        match catch_drop(value) {
-            Ok(()) => {}
-            Err(payload) => {
-                if let Err(secondary) = catch_drop(payload) { forget_secondary(secondary); }
-            }
-        }
-    }
-    fn recycle_outcome(result: Result<(), T>) -> bool {
+    let cleanup = "fn recycle_outcome(result: Result<(), T>) -> bool { finish_return(result, false) }
+    fn finish_return(result: Result<(), T>, automatic: bool) -> bool {
         match result {
             Ok(()) => true,
             Err(rejected) => {
-                if unwinding() { drop_quietly(rejected); } else { drop_value(rejected); }
+                if automatic || unwinding() { drop_quietly(rejected); } else { drop_value(rejected); }
                 false
             }
         }
@@ -654,9 +650,40 @@ fn object_pool_quiet_cleanup_consumes_each_payload_once() {
     let check = |body: &str| pool_effect_problems(path, &tokens(body));
     assert!(check(cleanup).is_empty());
     for changed in [
-        cleanup.replace("catch_drop(payload)", "catch_drop(value)"),
-        cleanup.replace("forget_secondary(secondary);", ""),
+        cleanup.replace("automatic || unwinding()", "unwinding()"),
+        cleanup.replace(
+            "finish_return(result, false)",
+            "finish_return(result, true)",
+        ),
         cleanup.replace("drop_quietly(rejected);", "drop_value(rejected);"),
+    ] {
+        assert_eq!(check(&changed).len(), 1);
+    }
+}
+
+#[test]
+fn automatic_cleanup_audit_requires_the_original_payload_and_one_secondary_disposal() {
+    let path = "euhedral-data-structures/src/cleanup/native.rs";
+    let cleanup = "fn catch_drop<T>(value: T) -> Result<(), PanicPayload> {
+        catch_unwind(AssertUnwindSafe(move || drop(value))).map_err(PanicPayload)
+    }
+    fn drop_value<T>(value: T) { drop(value); }
+    fn resume(payload: PanicPayload) -> ! { resume_unwind(payload.0) }
+    fn forget_secondary(payload: PanicPayload) { forget(payload); }
+    fn run_quietly(cleanup: impl FnOnce()) {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(cleanup)) {
+            super::discard_panic(PanicPayload(payload));
+        }
+    }";
+    let check = |body: &str| cleanup_effect_problems(path, &tokens(body));
+    assert!(check(cleanup).is_empty());
+    for changed in [
+        cleanup.replace("resume_unwind(payload.0)", "panic!(\"replacement\")"),
+        cleanup.replace("forget(payload);", "drop(payload);"),
+        cleanup.replace(
+            "super::discard_panic(PanicPayload(payload));",
+            "drop(payload);",
+        ),
     ] {
         assert_eq!(check(&changed).len(), 1);
     }

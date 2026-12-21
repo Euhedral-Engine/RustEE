@@ -1,7 +1,8 @@
 // verus: proven
 use vstd::prelude::*;
 
-use crate::collections::vec_support::{vec_clear, vec_pop_reserved, vec_with_capacity};
+use crate::cleanup::{clear_vec, discard_vec};
+use crate::collections::vec_support::{vec_pop_reserved, vec_with_capacity};
 use crate::queues::{Consumer, Multi, Single};
 
 #[cfg(verus_keep_ghost)]
@@ -49,11 +50,12 @@ proof fn default_capacity_is_valid()
 /// Single-consumer bounded object pool (`&mut self` checkout, multi-producer return).
 ///
 /// Any thread may return items through [`recycle`](Self::recycle) or a [`PoolRecycler<T>`].
+/// Automatic cleanup contains destructor panics and continues through buffered and queued items.
 #[verifier::reject_recursive_types(T)]
 pub struct SinglePool<T> {
     consumer: Consumer<T, Single>,
     producer: ReturnOwner<T>,
-    buffer: Vec<T>,
+    buffer: CheckoutBuffer<T>,
     batch: usize,
     capacity: usize,
 }
@@ -61,11 +63,23 @@ pub struct SinglePool<T> {
 /// Multi-consumer bounded object pool (`&self` checkout and return from any thread).
 ///
 /// [`take`](Self::take) polls once and returns `None` at once on a miss.
+/// Automatic cleanup contains destructor panics and continues through queued items.
 #[verifier::reject_recursive_types(T)]
 pub struct SharedPool<T> {
     consumer: Consumer<T, Multi>,
     producer: ReturnOwner<T>,
     capacity: usize,
+}
+
+#[repr(transparent)]
+pub(super) struct CheckoutBuffer<T>(Vec<T>);
+
+impl<T> CheckoutBuffer<T> {
+    pub(super) fn discard(&mut self)
+        no_unwind
+    {
+        discard_vec(&mut self.0);
+    }
 }
 
 /// A checkout either serves its existing buffer or refills it from the queue.
@@ -93,7 +107,7 @@ impl<T> SinglePool<T> {
     }
 
     pub closed spec fn buffer(&self) -> Seq<T> {
-        self.buffer@
+        self.buffer.0@
     }
 
     pub closed spec fn batch_bound(&self) -> usize {
@@ -111,7 +125,7 @@ impl<T> SinglePool<T> {
     pub closed spec fn valid(&self) -> bool {
         &&& 1 <= self.capacity <= MAX_CAPACITY
         &&& self.batch == if self.capacity < MAX_BATCH { self.capacity } else { MAX_BATCH }
-        &&& self.buffer@.len() <= self.batch <= allocated_capacity(self.buffer)
+        &&& self.buffer().len() <= self.batch <= allocated_capacity(self.buffer.0)
         &&& consumer_id(self.consumer) == producer_id(self.producer.producer())
         &&& queue_capacity(consumer_id(self.consumer)) == self.capacity
     }
@@ -189,7 +203,7 @@ impl<T> SinglePool<T> {
         Ok(Self {
             consumer,
             producer,
-            buffer: vec_with_capacity(batch),
+            buffer: CheckoutBuffer(vec_with_capacity(batch)),
             batch,
             capacity,
         })
@@ -254,7 +268,7 @@ impl<T> SinglePool<T> {
     )]
     #[inline]
     pub fn take(&mut self) -> Option<T> {
-        match vec_pop_reserved(&mut self.buffer) {
+        match vec_pop_reserved(&mut self.buffer.0) {
             Some(item) => {
                 proof_with! { |= Ghost(Checkout::Buffered) }
                 Some(item)
@@ -285,9 +299,9 @@ impl<T> SinglePool<T> {
     )]
     #[cold]
     fn refill_and_pop(&mut self) -> Option<T> {
-        let _removed = refill(&mut self.consumer, &mut self.buffer, self.batch);
+        let _removed = refill(&mut self.consumer, &mut self.buffer.0, self.batch);
         proof_with! { |= _removed }
-        vec_pop_reserved(&mut self.buffer)
+        vec_pop_reserved(&mut self.buffer.0)
     }
 
     /// Checks out a recycled item or constructs a fresh item with the supplied factory.
@@ -333,7 +347,7 @@ impl<T> SinglePool<T> {
         reason = "Verus returns a proof receipt alongside unit"
     )]
     pub fn clear(&mut self) {
-        vec_clear(&mut self.buffer);
+        clear_vec(&mut self.buffer.0);
         let _observed = clear_single(&mut self.consumer);
         proof_with! { |= _observed }
         ()

@@ -28,10 +28,10 @@ for reset and possible return. Its destructor processes only an occupied
 guard. The checked return path offers the box following a successful
 reset. After a reset panic it quietly drops the modified box, and resumes
 the reset payload when the thread was outside an existing unwind.
-During an active unwind it quietly drops that payload. Quiet destruction
-catches one error from destroying the supplied value and one error from
-destroying that error's payload. It forgets only the final secondary
-payload.
+During an active unwind it quietly drops that payload. Automatic return also
+contains destructor panics when a successfully reset box is refused. The
+[automatic cleanup contract](../queues/automatic-cleanup.md) covers remaining
+buffered and queued items.
 
 ## Dependencies and runtime coverage
 
@@ -52,9 +52,9 @@ can have its own allocation effects. The native weak-handle contracts
 carry the identity and temporary strong lifetime of the producer. Rust
 dispatches the two native destructor entries. The workspace source audit
 checks their exact delegation and the pool's cleanup call sites. The
-[panic boundary](../../src/pool/return_drop/native.rs) supplies the native
-catch, drop, resume, and forget operations and the reset function
-pointer.
+[reset boundary](../../src/pool/return_drop/native.rs) supplies the native
+function pointer call and the unwind state. The shared cleanup boundary
+supplies the native destructor panic operations.
 
 The [object pool tests](../../tests/object_pool.rs) cover live handle
 handoff, contention, exact refusal, partial reset, and nested unwinding.

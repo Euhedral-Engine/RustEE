@@ -2,7 +2,8 @@
 use vstd::prelude::*;
 
 use super::PoolRecycler;
-use super::return_drop::{Reset, catch_reset, drop_quietly, recycle_outcome, resume, unwinding};
+use super::return_drop::{Reset, catch_reset, finish_return, unwinding};
+use crate::cleanup::{drop_quietly, resume};
 
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ViewSeen;
@@ -24,6 +25,7 @@ verus! {
 ///
 /// If `reset` panics during [`recycle`](Self::recycle) or [`Drop`], the `Box<T>` is dropped without
 /// returning a partially reset object to the pool.
+/// When automatic return is refused, `Drop` contains a panic from destroying the rejected box.
 #[verifier::reject_recursive_types(T)]
 pub struct Pooled<T> {
     value: Option<Box<T>>,
@@ -102,7 +104,7 @@ impl<T> Pooled<T> {
         proof_decl! { let ghost outcome; }
         let returned = {
             proof_with! { Tracked(view) => Ghost(outcome) }
-            self.return_box(boxed)
+            self.return_box(boxed, false)
         };
         proof_with! { |= Ghost(outcome) }
         returned
@@ -116,7 +118,7 @@ impl<T> Pooled<T> {
         if let Some(boxed) = self.value.take() {
             proof_decl! { let ghost _receipt; }
             proof_with! { Tracked(view) => Ghost(_receipt) }
-            self.return_box(boxed);
+            self.return_box(boxed, true);
         }
     }
 
@@ -129,7 +131,7 @@ impl<T> Pooled<T> {
             },
     )]
     #[inline]
-    fn return_box(&self, mut boxed: Box<T>) -> bool {
+    fn return_box(&self, mut boxed: Box<T>, automatic: bool) -> bool {
         match catch_reset(&mut *boxed, &self.reset) {
             Ok(()) => {
                 proof_decl! { let ghost _offer; }
@@ -137,7 +139,7 @@ impl<T> Pooled<T> {
                     proof_with! { Tracked(&mut *view), Tracked(None) => Ghost(_offer) }
                     self.recycler.try_recycle(boxed)
                 };
-                let returned = recycle_outcome(offer);
+                let returned = finish_return(offer, automatic);
                 proof_with! { |= Ghost(BoxReturn::Recycled(returned)) }
                 returned
             }

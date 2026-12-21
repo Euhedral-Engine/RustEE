@@ -39,6 +39,21 @@ A consumer can `poll` one element, `peek` at it, `drain` up to a limit into a cl
 up to the first element a `stop` predicate matches (leaving it queued), or `drain_to` another
 queue's producer or a `Vec`. With a `Multi` consumer, `poll` returns `None` and `drain` stops early if another consumer is in the queue. `with_max_consume_batch` caps how many elements one consumer takes at a time.
 
+### Plain queue
+
+`PlainQueue` is a single-threaded FIFO. Its destructor consumes any remaining
+items and contains each unwinding destructor panic. Declare borrowed values
+before the queue so those values also outlive its destructor during an unwind.
+
+```rust
+use euhedral_data_structures::queues::PlainQueue;
+
+let message = String::from("ready");
+let mut queue = PlainQueue::new(4);
+queue.offer(message.as_str()).unwrap();
+drop(queue);
+```
+
 ### Partitioned queues
 
 A **partitioned queue** is several independent queues behind one handle pair. Producers pick a

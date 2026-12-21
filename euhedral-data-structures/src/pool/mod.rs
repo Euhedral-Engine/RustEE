@@ -42,6 +42,7 @@ use std::ops::{Deref, DerefMut};
 
 #[cfg(all(test, not(loom)))]
 use self::capacity::validate_capacity;
+use self::object::CheckoutBuffer;
 use self::recycler::ReturnOwner;
 use self::return_drop::{Reset, recycle_outcome};
 
@@ -68,6 +69,12 @@ impl Error for PoolCapacityError {}
 impl<T> Drop for ReturnOwner<T> {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+impl<T> Drop for CheckoutBuffer<T> {
+    fn drop(&mut self) {
+        self.discard();
     }
 }
 

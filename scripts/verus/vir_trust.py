@@ -53,18 +53,23 @@ STUB = "_VERUS_VERIFIED_"
 INFERRED_SPEC_READ = ["UnfinalizedReadKind", ":preliminary_kind", ["ReadKind", "Spec"], ":id", "18446744073709551615"]
 POOL_ENUM_MOVES = {
     "euhedral_data_structures::pool::object": {
-        "_VERUS_VERIFIED_take": "option_value",
-        "_VERUS_VERIFIED_get_or_create": "option_value",
-        "_VERUS_VERIFIED_take_with_reset": "option_box",
-        "_VERUS_VERIFIED_get_or_create_with_reset": "option_box",
+        "_VERUS_VERIFIED_take": ("option_value",),
+        "_VERUS_VERIFIED_get_or_create": ("option_value",),
+        "_VERUS_VERIFIED_take_with_reset": ("option_box",),
+        "_VERUS_VERIFIED_get_or_create_with_reset": ("option_box",),
     },
     "euhedral_data_structures::pool::pooled": {
-        "_VERUS_VERIFIED_return_on_drop": "option_box",
-        "_VERUS_VERIFIED_return_box": "result_panic",
+        "_VERUS_VERIFIED_return_on_drop": ("option_box",),
+        "_VERUS_VERIFIED_return_box": ("result_panic",),
     },
     "euhedral_data_structures::pool::return_drop": {
-        "drop_quietly": "result_panic",
-        "recycle_outcome": "result_value",
+        "finish_return": ("result_value",),
+    },
+    "euhedral_data_structures::cleanup": {
+        "drop_quietly": ("result_panic",),
+        "discard_panic": ("result_panic",),
+        "clear_remaining": ("option_value", "result_panic"),
+        "discard_remaining": ("option_value",),
     },
 }
 POOL_PARAM = ["Typ", "TypParam", '"T"']
@@ -75,7 +80,7 @@ POOL_BOX = [
 ]
 POOL_PANIC_PAYLOAD = [
     "Typ", "Datatype",
-    ["Dt", "Path", "euhedral_data_structures::t%pool::t%return_drop::t%native::t%PanicPayload"], [], [],
+    ["Dt", "Path", "euhedral_data_structures::t%cleanup::t%native::t%PanicPayload"], [], [],
 ]
 POOL_ENUM_PAYLOAD = {
     "option_value": ('"Some"', POOL_PARAM),
@@ -163,7 +168,7 @@ def view_constructors(items):
     return found
 
 
-def is_resolved_enum_temporary(expr, pool_move=None):
+def is_resolved_enum_temporary(expr, pool_moves=()):
     """Recognize the pinned verifier's inferred resolution of an enum payload."""
     match expr:
         case ["@@", _, [">", "Logical", ["LogicalOp", "Implies"],
@@ -179,7 +184,7 @@ def is_resolved_enum_temporary(expr, pool_move=None):
             arity = 1
         case ["Dt", "Path", "core::t%ops::t%control_flow::t%ControlFlow"], '"Continue"':
             arity = 2
-        case ["Dt", "Path", "core::t%result::t%Result"], '"Err"' if pool_move:
+        case ["Dt", "Path", "core::t%result::t%Result"], '"Err"' if pool_moves:
             arity = 2
         case _:
             return False
@@ -193,7 +198,7 @@ def is_resolved_enum_temporary(expr, pool_move=None):
                 case ["Place", "Local", ["VarIdent", '"tmp"', ["VarIdentDisambiguate", "ResInfTemp", number]]]:
                     temporary = True
                 case ["Place", "Local", ["VarIdent", name, ["VarIdentDisambiguate", "RustcId", number]]] if (
-                    pool_move and (variant, name) in {('"Some"', '"item"'), ('"Err"', '"result"')}
+                    pool_moves and (variant, name) in {('"Some"', '"item"'), ('"Err"', '"result"')}
                 ):
                     temporary = False
                 case _:
@@ -213,7 +218,7 @@ def is_resolved_enum_temporary(expr, pool_move=None):
                 variant != '"Err"' and temporary and isinstance(payload_type, list)
                 and len(payload_type) == 3 and payload_type[:2] == ["Typ", "MutRef"]
             )
-            allowed_type = old_form or POOL_ENUM_PAYLOAD.get(pool_move) == (variant, payload_type)
+            allowed_type = old_form or any(POOL_ENUM_PAYLOAD.get(move) == (variant, payload_type) for move in pool_moves)
             return (
                 allowed_type and base == scrutinee and base_type == scrutinee_type
                 and guard_kind == payload_kind == INFERRED_SPEC_READ
@@ -225,12 +230,12 @@ def is_resolved_enum_temporary(expr, pool_move=None):
             return False
 
 
-def is_has_resolved(assumption, pool_move=None):
+def is_has_resolved(assumption, pool_moves=()):
     """Whether an `AssertAssume` form is Verus's own assumption that a moved value is resolved."""
     if len(assumption) != 8 or field(assumption, ":msg") != "None":
         return False
     expr = field(assumption, ":expr")
-    if is_resolved_enum_temporary(expr, pool_move):
+    if is_resolved_enum_temporary(expr, pool_moves):
         return True
     match expr:
         case ["@@", _, [">", "UnaryOpr", ["UnaryOpr", "HasResolved", resolved_type],
@@ -247,9 +252,9 @@ def uses_in_body(function, views):
     found = {}
     module = field(function, ":owning_module")
     path = fun_path(field(function, ":name"))
-    pool_move = (
-        POOL_ENUM_MOVES.get(module_name(module), {}).get(last(path))
-        if isinstance(module, str) and path is not None else None
+    pool_moves = (
+        POOL_ENUM_MOVES.get(module_name(module), {}).get(last(path), ())
+        if isinstance(module, str) and path is not None else ()
     )
 
     def add(pattern):
@@ -259,7 +264,7 @@ def uses_in_body(function, views):
         if not isinstance(node, list) or len(node) < 2:
             continue
         if node[0] == ">" and node[1] == "AssertAssume" and field(node, ":is_assume") == "true":
-            if not is_has_resolved(node, pool_move):
+            if not is_has_resolved(node, pool_moves):
                 add("assume")
         if node[0] == ">" and node[1] == "Call":
             target = field(node, ":target")
