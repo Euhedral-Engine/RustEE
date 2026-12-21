@@ -15,12 +15,17 @@ use euhedral_weak_memory::atomic_weak::{
     store_relaxed, store_release, store_timestamp_in_view,
 };
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, ViewSeen};
 #[cfg(verus_keep_ghost)]
 use vstd::cell::CellId;
 
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::chunk_access::CellLease;
+use crate::queues::verus::chunk_history::CursorHistory;
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::chunk_reuse::counter;
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::chunk_window::{RingInvariant, SampleFrom, SideRight, Window};
+use vstd::open_atomic_invariant;
 
 verus! {
 
@@ -65,6 +70,143 @@ impl Cursor {
     }
 
     #[inline(always)]
+    #[allow(
+        dead_code,
+        clippy::extra_unused_type_parameters,
+        reason = "the reuse interval is erased"
+    )]
+    #[verus_spec(result =>
+        with Tracked(invariant): Tracked<&RingInvariant<T>>,
+            Tracked(owner): Tracked<&mut SideRight>, Tracked(view): Tracked<&mut ViewSeen>,
+            Ghost(source): Ghost<SampleFrom>
+        requires
+            self.loc() == if source.head() { invariant.constant().head } else { invariant.constant().tail },
+            order == if source.peer() { Ordering::Acquire } else { Ordering::Relaxed },
+            old(owner).id() == if source is OwnHead || source is PeerTail {
+                invariant.constant().head_owner
+            } else {
+                invariant.constant().tail_owner
+            },
+            old(view)@.contains(old(owner)@.view),
+        ensures
+            final(owner).id() == old(owner).id(),
+            final(owner)@.position == old(owner)@.position,
+            final(owner)@.pending == old(owner)@.pending,
+            final(view)@.contains(old(view)@),
+            final(view)@.contains(final(owner)@.view),
+            if source.peer() {
+                result == counter(final(owner)@.peer_position)
+                    && old(owner)@.peer_position <= final(owner)@.peer_position
+                    && (if source is PeerHead {
+                        0 <= final(owner)@.position - final(owner)@.peer_position <= invariant.constant().max
+                    } else {
+                        0 <= final(owner)@.peer_position - final(owner)@.position <= invariant.constant().max
+                    })
+            } else {
+                final(owner)@ == old(owner)@ && result == counter(old(owner)@.position)
+            },
+        opens_invariants [invariant.namespace()]
+        no_unwind
+    )]
+    pub(super) fn sample<T>(&self, order: Ordering) -> usize {
+        verus_exec_expr! {{
+            let value;
+            open_atomic_invariant!(invariant.inner() => state => {
+                let ghost key = invariant.constant();
+                let tracked mut window = Window::unpack(state, key);
+                let ghost before = view@;
+                proof {
+                    if source is OwnHead || source is PeerTail {
+                        window.taker.agree(owner);
+                    } else {
+                        window.returner.agree(owner);
+                    }
+                }
+                let tracked cursor = if source.head() { &window.head } else { &window.tail };
+                let ghost floor = if source.peer() { owner@.peer_sample } else { cursor.stamp() };
+                proof { cursor.point.get_timestamp_monotonic(view@, owner@.view); }
+                let (raw, Ghost(read)) = self.atomic.load(order, Tracked(view), Tracked(&cursor.point));
+                value = raw;
+                proof {
+                    cursor.read_position(raw, read, before, view@, floor);
+                    if source is PeerHead {
+                        cursor.position_at_most_tip(read.timestamp);
+                        window.sample_head(key, owner, read.timestamp, view@);
+                    } else if source is PeerTail {
+                        cursor.position_at_most_tip(read.timestamp);
+                        window.sample_tail(key, owner, read.timestamp, view@);
+                    }
+                    state = window.pack(key);
+                }
+            });
+            value
+        }}
+    }
+
+    #[inline(always)]
+    #[allow(
+        dead_code,
+        clippy::extra_unused_type_parameters,
+        clippy::unused_unit,
+        reason = "the reuse interval is erased"
+    )]
+    #[verus_spec(
+        with Tracked(invariant): Tracked<&RingInvariant<T>>,
+            Tracked(owner): Tracked<&mut SideRight>, Tracked(view): Tracked<&mut ViewSeen>,
+            Ghost(head): Ghost<bool>
+        requires
+            self.loc() == if head { invariant.constant().head } else { invariant.constant().tail },
+            old(owner).id() == if head { invariant.constant().head_owner } else { invariant.constant().tail_owner },
+            old(owner)@.pending,
+            old(view)@.contains(old(owner)@.view),
+            next == counter(old(owner)@.position + 1),
+        ensures
+            final(owner).id() == old(owner).id(),
+            final(owner)@.position == old(owner)@.position + 1,
+            final(owner)@.peer_position == old(owner)@.peer_position,
+            !final(owner)@.pending,
+            final(view)@ == final(owner)@.view,
+            final(view)@.contains(old(view)@),
+        opens_invariants [invariant.namespace()]
+        no_unwind
+    )]
+    pub(super) fn publish<T>(&self, next: usize) {
+        verus_exec_expr! {{
+            open_atomic_invariant!(invariant.inner() => state => {
+                let ghost key = invariant.constant();
+                let tracked mut window = Window::unpack(state, key);
+                proof {
+                    if head {
+                        window.taker.agree(owner);
+                    } else {
+                        window.returner.agree(owner);
+                    }
+                }
+                let ghost before = view@;
+                let ghost prior = window;
+                let tracked (mut changing, fixed) =
+                    if head { (window.head, window.tail) } else { (window.tail, window.head) };
+                let ghost past_cursor = changing;
+                proof { changing.point.get_timestamp_monotonic(view@, owner@.view); }
+                let Ghost(written) = self.atomic.store(next, Ordering::Release, Tracked(view), Tracked(&mut changing.point));
+                proof {
+                    let tracked successor = CursorHistory::advance(past_cursor, changing.point, next, before, view@, written);
+                    if head {
+                        window.head = successor;
+                        window.tail = fixed;
+                        window.publish_head(prior, key, owner, view@);
+                    } else {
+                        window.head = fixed;
+                        window.tail = successor;
+                        window.publish_tail(prior, key, owner, view@);
+                    }
+                    state = window.pack(key);
+                }
+            });
+        }}
+    }
+
+    #[inline(always)]
     #[verus_spec(result =>
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(point): Tracked<&AtomicPointsTo<usize>>
             -> observation: Ghost<LoadData>
@@ -88,7 +230,11 @@ impl Cursor {
     }
 
     #[inline(always)]
-    #[allow(clippy::unused_unit, reason = "the proof returns the write receipt")]
+    #[allow(
+        dead_code,
+        clippy::unused_unit,
+        reason = "the wraparound fixture seeds native cursor positions"
+    )]
     #[verus_spec(
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(point): Tracked<&mut AtomicPointsTo<usize>>
             -> publication: Ghost<StoreData>
@@ -130,106 +276,179 @@ impl<T> Cell<T> {
     }
 
     #[inline(always)]
-    #[allow(clippy::unused_unit, reason = "the proof returns the staged box lease")]
+    #[allow(clippy::unused_unit, reason = "the proof carries the staged box lease")]
     #[verus_spec(
-        with Tracked(point): Tracked<&mut AtomicPointsTo<*mut T>>,
-            Tracked(view): Tracked<&mut ViewSeen>, Ghost(tip): Ghost<nat>,
-            Tracked(lease): Tracked<BoxLease<T>>, Tracked(ready): Tracked<ViewSeen>
-            -> staged: (Tracked<CellLease<T>>, Ghost<StoreData>)
+        with Tracked(invariant): Tracked<&RingInvariant<T>>,
+            Tracked(owner): Tracked<&mut SideRight>, Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(lease): Tracked<BoxLease<T>>, Tracked(ready): Tracked<ViewSeen>, Ghost(index): Ghost<usize>
         requires
-            raw == lease.pointer(),
-            raw.addr() != 0,
+            raw == lease.pointer(), raw.addr() != 0,
             ready@ == lease.initialized_at(),
-            self.loc() == old(point).loc(),
-            old(point).hist().is_max_timestamp(tip),
-            old(point).get_timestamp(old(view)@).is_some(),
-            tip <= old(point).get_timestamp(old(view)@).unwrap(),
+            index < invariant.constant().cells.len(),
+            index == invariant.constant().index(old(owner)@.position),
+            self.loc() == invariant.constant().cells[index as int],
+            old(owner).id() == invariant.constant().tail_owner,
+            !old(owner)@.pending,
+            old(owner)@.position - old(owner)@.peer_position < invariant.constant().max,
+            old(view)@.contains(old(owner)@.view),
         ensures
-            staged.0@.matches(*final(point)),
-            staged.0@.lease == lease,
-            staged.0@.lease.pointer() == raw,
-            staged.0@.loc() == self.loc(),
-            staged.0@.stamp() == staged.1@.timestamp,
-            staged.0@.stored_at() == final(view)@,
-            staged.1@.order == Ordering::Relaxed,
-            old(point).loc() == final(point).loc(),
-            tip < staged.1@.timestamp,
+            final(owner).id() == old(owner).id(),
+            final(owner)@.position == old(owner)@.position,
+            final(owner)@.peer_position == old(owner)@.peer_position,
+            final(owner)@.pending,
+            final(owner)@.view == final(view)@,
             final(view)@.contains(old(view)@),
-            final(view)@.contains(ready@),
-            store_relaxed(*old(point), *final(point), old(view)@.join(ready@), final(view)@,
-                raw, staged.1@.timestamp, staged.1@.message_view),
-        opens_invariants none
+        opens_invariants [invariant.namespace()]
         no_unwind
     )]
     pub(super) fn stage(&self, raw: *mut T) {
-        proof_decl! { let tracked staged; let ghost receipt; }
         verus_exec_expr! {{
-            proof {
-                let before = view@;
-                *view = view.join(ready);
-                point.get_timestamp_monotonic(view@, before);
-            }
-            let ghost prior = *point;
-            let ghost before = view@;
-            let Ghost(write) = self.atomic.store(raw, Ordering::Relaxed, Tracked(view), Tracked(point));
-            proof {
-                assert(store_timestamp_in_view(prior, *point, before, view@, write.message_view, write.timestamp));
-                assert(store_insert_history(prior, *point, raw, write.timestamp, write.message_view));
-                assert(tip < write.timestamp);
-                assert(point.hist().is_max_timestamp(write.timestamp)) by {
-                    assert forall |t: nat| #[trigger] point.hist().contains_timestamp(t) implies t <= write.timestamp by {
-                        if t != write.timestamp {
-                            assert(prior.hist().contains_timestamp(t));
-                        }
-                    }
-                };
-            }
-            proof {
-                staged = CellLease { lease, write: Ghost((self.atomic.loc(), write.timestamp, view@)) };
-                receipt = write;
-            }
-        }};
-        proof_with! { |= (Tracked(staged), Ghost(receipt)) }
-        ()
+            open_atomic_invariant!(invariant.inner() => state => {
+                let ghost key = invariant.constant();
+                let tracked mut window = Window::unpack(state, key);
+                let ghost prior = window;
+                let tracked sealed;
+                proof {
+                    window.returner.agree(owner);
+                    window.allocated_cell(key, index);
+                    let tracked (packed, seen) = ViewAt::new_incl(lease, view.join(ready));
+                    sealed = packed;
+                    *view = seen;
+                }
+                let tracked cell = window.cells.tracked_borrow_mut(index);
+                let ghost previous = cell.0;
+                let ghost before = view@;
+                let ghost tip = cell.1@.0;
+                proof {
+                    assert(prior.returner@.view.contains(cell.1@.1));
+                    assert(view@.contains(prior.returner@.view));
+                    assert(cell.0.loc() == self.loc());
+                    cell.0.get_timestamp_monotonic(view@, cell.1@.1);
+                }
+                let Ghost(write) = self.atomic.store(raw, Ordering::Relaxed, Tracked(view), Tracked(&mut cell.0));
+                proof {
+                    assert(store_timestamp_in_view(previous, cell.0, before, view@, write.message_view, write.timestamp));
+                    assert(store_insert_history(previous, cell.0, raw, write.timestamp, write.message_view));
+                    assert(tip < write.timestamp);
+                    assert(cell.0.hist().is_max_timestamp(write.timestamp)) by {
+                        assert forall |at: nat| #[trigger] cell.0.hist().contains_timestamp(at)
+                            implies at <= write.timestamp by {
+                            if at != write.timestamp {
+                                assert(previous.hist().contains_timestamp(at));
+                            }
+                        };
+                    };
+                    cell.1 = Ghost((write.timestamp, view@));
+                    window.stage(prior, key, owner, index, view@,
+                        (sealed, Ghost((self.loc(), write.timestamp, view@))));
+                    state = window.pack(key);
+                }
+            });
+        }}
     }
 
     #[inline(always)]
     #[verus_spec(result =>
-        with Tracked(point): Tracked<&AtomicPointsTo<*mut T>>, Tracked(view): Tracked<&mut ViewSeen>,
-            Tracked(staged): Tracked<CellLease<T>> -> recovered: (Tracked<BoxLease<T>>, Ghost<LoadData>)
-        requires self.loc() == point.loc(), staged.matches(*point), old(view)@.contains(staged.stored_at()),
+        with Tracked(invariant): Tracked<&RingInvariant<T>>,
+            Tracked(owner): Tracked<&mut SideRight>, Tracked(view): Tracked<&mut ViewSeen>,
+            Ghost(index): Ghost<usize> -> held: Tracked<BoxLease<T>>
+        requires
+            index < invariant.constant().cells.len(),
+            index == invariant.constant().index(old(owner)@.position),
+            self.loc() == invariant.constant().cells[index as int],
+            old(owner).id() == invariant.constant().head_owner,
+            !old(owner)@.pending,
+            old(owner)@.position < old(owner)@.peer_position,
+            old(view)@.contains(old(owner)@.view),
         ensures
-            recovered.0@ == staged.lease,
-            result == recovered.0@.pointer(),
-            result == staged.lease.pointer(),
-            result.addr() != 0,
-            recovered.1@.order == Ordering::Relaxed,
-            recovered.1@.timestamp == staged.stamp(),
+            final(owner).id() == old(owner).id(),
+            final(owner)@.position == old(owner)@.position,
+            final(owner)@.peer_position == old(owner)@.peer_position,
+            final(owner)@.pending,
+            final(owner)@.view == final(view)@,
             final(view)@.contains(old(view)@),
-            final(view)@.contains(recovered.0@.initialized_at()),
-            load_relaxed(*point, old(view)@, final(view)@, result, recovered.1@.timestamp, recovered.1@.message_view),
-        opens_invariants none
+            result == held@.pointer(), result.addr() != 0,
+            final(view)@.contains(held@.initialized_at()),
+        opens_invariants [invariant.namespace()]
         no_unwind
     )]
     pub(super) fn read(&self) -> *mut T {
-        proof_decl! { let tracked lease; let ghost receipt; }
-        let raw = verus_exec_expr! {{
-            let ghost prior = view@;
-            proof { point.get_timestamp_monotonic(prior, staged.stored_at()); }
-            let (raw, Ghost(read)) = self.atomic.load(Ordering::Relaxed, Tracked(view), Tracked(point));
-            proof {
-                assert(load_relaxed(*point, prior, view@, raw, read.timestamp, read.message_view));
-                assert(staged.stamp() <= read.timestamp);
-                assert(read.timestamp == staged.stamp());
-                ThreadView::contains_trans(prior, staged.stored_at(), staged.lease.initialized_at());
-            }
-            proof {
-                lease = staged.lease;
-                receipt = read;
-            }
+        proof_decl! { let tracked owned; }
+        let result = verus_exec_expr! {{
+            let raw;
+            open_atomic_invariant!(invariant.inner() => state => {
+                let ghost key = invariant.constant();
+                let tracked mut window = Window::unpack(state, key);
+                let ghost before = view@;
+                let ghost head = window.head.tip();
+                let ghost sample = window.taker@.peer_sample;
+                let ghost staged = window.lease(head);
+                let tracked cell = window.cells.tracked_borrow(index);
+                proof {
+                    window.taker.agree(owner);
+                    window.tail.position_at_most_tip(sample);
+                    window.live_cell(key, head);
+                    window.published_cell(key, head, sample);
+                    window.allocated_cell(key, index);
+                    assert(index == key.index(head));
+                    assert(window.cell(index).owns(staged));
+                    assert(cell.0.loc() == self.loc());
+                    assert(window.tail.message(sample).contains(staged.stored_at()));
+                    assert(before.contains(staged.stored_at()));
+                    cell.0.get_timestamp_monotonic(before, staged.stored_at());
+                }
+                let (found, Ghost(read)) = self.atomic.load(Ordering::Relaxed, Tracked(view), Tracked(&cell.0));
+                raw = found;
+                proof {
+                    assert(load_relaxed(cell.0, before, view@, raw, read.timestamp, read.message_view));
+                    assert(staged.stamp() <= read.timestamp);
+                    assert(read.timestamp == staged.stamp());
+                    assert(view@.contains(staged.lease.initialized_at()));
+                    let tracked (sealed, _) = window.take(key, owner, view@);
+                    assert(staged.stored_at().contains(sealed.thread_view()));
+                    assert(view@.contains(staged.stored_at()));
+                    owned = sealed.into_inner(*view);
+                    state = window.pack(key);
+                }
+            });
             raw
         }};
-        proof_with! { |= (Tracked(lease), Ghost(receipt)) }
+        proof_with! { |= Tracked(owned) }
+        result
+    }
+
+    #[inline(always)]
+    #[verus_spec(result =>
+        with Tracked(point): Tracked<&AtomicPointsTo<*mut T>>,
+            Tracked(view): Tracked<&mut ViewSeen>, Tracked(sealed): Tracked<ViewAt<BoxLease<T>>>,
+            Ghost(stamp): Ghost<nat> -> held: Tracked<BoxLease<T>>
+        requires
+            self.loc() == point.loc(),
+            point.hist().is_max_timestamp(stamp),
+            point.hist().value(stamp) == sealed.value().pointer(),
+            point.get_timestamp(old(view)@) matches Some(seen) && stamp <= seen,
+            old(view)@.contains(sealed.thread_view()),
+            old(view)@.contains(sealed.value().initialized_at()),
+            sealed.value().pointer().addr() != 0,
+        ensures
+            final(view)@.contains(old(view)@),
+            result == held@.pointer(), result.addr() != 0,
+            held@ == sealed.value(),
+            final(view)@.contains(held@.initialized_at()),
+        opens_invariants none
+        no_unwind
+    )]
+    pub(super) fn read_detached(&self) -> *mut T {
+        proof_decl! { let tracked owned; }
+        let raw = verus_exec_expr! {{
+            let (value, Ghost(read)) = self.atomic.load(Ordering::Relaxed, Tracked(view), Tracked(point));
+            proof {
+                assert(read.timestamp == stamp);
+                owned = sealed.into_inner(*view);
+            }
+            value
+        }};
+        proof_with! { |= Tracked(owned) }
         raw
     }
 

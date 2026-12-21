@@ -762,34 +762,44 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
     };
     let implementations: &[(&str, &str)] = match file {
         "queues/chunk.rs" => &[
-            ("impl<T, S: SlotStorage<T>> Drop for Chunk<T, S> {",
+            (
+                "impl<T, S: SlotStorage<T>> Drop for Chunk<T, S> {",
                 "fn drop(&mut self) { for slot in self.slots.iter_mut() {
                     unsafe { slot.drop_if_full() };
-                } } }"),
-            ("impl<T, S: SlotStorage<T>> Drop for ChunkPool<T, S> {",
+                } } }",
+            ),
+            (
+                "impl<T, S: SlotStorage<T>> Drop for ChunkPool<T, S> {",
                 "fn drop(&mut self) {
                     let ring = &mut *self.ring;
-                    let (head, tail) = (ring.head.load(Ordering::Relaxed), ring.tail.load(Ordering::Relaxed),);
+                    let (head, tail) = ring.prepare_teardown(self.ring_mask);
                     let mut at = head;
                     while at != tail {
-                        let chunk = ring.cells[cell_index(at, self.ring_mask)].read();
-                        drop(unsafe { Cell::recover(chunk) });
+                        ring.destroy_entry(cell_index(at, self.ring_mask));
                         at = at.wrapping_add(1);
                     }
-                } }"),
+                } }",
+            ),
         ],
-        "queues/core.rs" => &[("impl<T, S: SlotStorage<T>> Drop for Core<T, S> {",
+        "queues/core.rs" => &[(
+            "impl<T, S: SlotStorage<T>> Drop for Core<T, S> {",
             "fn drop(&mut self) {
                 let mut chunk = *self.consumer.head_chunk.get_mut();
                 while !chunk.is_null() {
                     let boxed = unsafe { Box::from_raw(chunk) };
                     chunk = boxed.next.load(Ordering::Relaxed);
                 }
-            } }")],
+            } }",
+        )],
         "queues/plain_queue/std_glue.rs" => &[
-            ("impl<T> Drop for PlainQueue<T> {", "fn drop(&mut self) { self.clear_items(true); } }"),
-            ("impl<T> Drop for ClearGuard<'_, T> {",
-                "fn drop(&mut self) { if let Some(queue) = &mut self.queue { queue.clear_items(true); } } }"),
+            (
+                "impl<T> Drop for PlainQueue<T> {",
+                "fn drop(&mut self) { self.clear_items(true); } }",
+            ),
+            (
+                "impl<T> Drop for ClearGuard<'_, T> {",
+                "fn drop(&mut self) { if let Some(queue) = &mut self.queue { queue.clear_items(true); } } }",
+            ),
         ],
         _ => &[],
     };
@@ -813,7 +823,8 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
              use access::{Cell, Cursor};
              #[cfg(loom)]
              use loom_access::{Cell, Cursor};
-             mod reuse;",
+             mod reuse;
+             mod ring;",
         );
         if !tokens.get(..dispatch.len()).is_some_and(|prefix| {
             prefix
@@ -832,25 +843,8 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         problems.extend(required_effects(
             pool,
             &[
-                (
-                    "push",
-                    "if self.max == 0 { return; }
-                     let tail = self.ring.tail.load(Ordering::Relaxed);
-                     if !has_room(self.max, tail, self.ring.head.load(Ordering::Acquire)) { return; }
-                     let cell = &self.ring.cells[cell_index(tail, self.ring_mask)];
-                     let (raw, _, _) = box_lease::into_raw(chunk);
-                     cell.stage(raw);
-                     self.ring.tail.store(tail.wrapping_add(1), Ordering::Release);",
-                ),
-                (
-                    "pop",
-                    "if self.max == 0 { return None; }
-                     let head = self.ring.head.load(Ordering::Relaxed);
-                     if head == self.ring.tail.load(Ordering::Acquire) { return None; }
-                     let chunk = self.ring.cells[cell_index(head, self.ring_mask)].read();
-                     self.ring.head.store(head.wrapping_add(1), Ordering::Release);
-                     Some(unsafe { Cell::recover(chunk) })",
-                ),
+                ("push", "self.ring.push(self.max, self.ring_mask, chunk);"),
+                ("pop", "self.ring.pop(self.max, self.ring_mask)"),
             ],
             "chunk reuse dispatch",
         ));
@@ -880,6 +874,73 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             ));
         }
     }
+    if file == "queues/chunk/ring.rs" {
+        let mut native = Vec::new();
+        let mut at = 0;
+        while at < tokens.len() {
+            let proof_block = tokens.get(at..at + 5).is_some_and(|prefix| {
+                prefix.iter().map(|token| token.text.as_str()).eq([
+                    "verus_exec_expr",
+                    "!",
+                    "{",
+                    "proof",
+                    "{",
+                ])
+            });
+            if proof_block {
+                let proof_end = close_of(tokens, at + 4);
+                let macro_end = close_of(tokens, at + 2);
+                if proof_end + 1 == macro_end {
+                    at = macro_end + 1;
+                    continue;
+                }
+            }
+            native.push(tokens[at].clone());
+            at += 1;
+        }
+        problems.extend(required_effects(
+            &native,
+            &[
+                (
+                    "push",
+                    "if max == 0 { return; }
+                     let tail_cursor = padded_get(&self.tail);
+                     let tail = { tail_cursor.sample::<T>(Ordering::Relaxed) };
+                     let head = { padded_get(&self.head).sample::<T>(Ordering::Acquire) };
+                     if !has_room(max, tail, head) { return; }
+                     let index = cell_index(tail, mask);
+                     let cell = &self.cells[index];
+                     let (raw, _lease, _ready) = box_lease::into_raw(chunk);
+                     { cell.stage(raw); }
+                     { tail_cursor.publish::<T>(tail.wrapping_add(1)); }",
+                ),
+                (
+                    "pop",
+                    "if max == 0 { return None; }
+                     let head_cursor = padded_get(&self.head);
+                     let head = { head_cursor.sample::<T>(Ordering::Relaxed) };
+                     let tail = { padded_get(&self.tail).sample::<T>(Ordering::Acquire) };
+                     if head == tail { return None; }
+                     let index = cell_index(head, mask);
+                     let raw = { self.cells[index].read() };
+                     { head_cursor.publish::<T>(head.wrapping_add(1)); }
+                     Some(unsafe { Cell::recover(raw) })",
+                ),
+                (
+                    "prepare_teardown",
+                    "let head = { padded_get(&self.head).load(Ordering::Relaxed) };
+                     let tail = { padded_get(&self.tail).load(Ordering::Relaxed) };
+                     (head, tail)",
+                ),
+                (
+                    "destroy_entry",
+                    "let raw = { self.cells[index].read_detached() };
+                     drop_value(unsafe { Cell::recover(raw) });",
+                ),
+            ],
+            "chunk reuse ring",
+        ));
+    }
     let methods: &[(&str, &str)] = match file {
         "queues/chunk/access.rs" => &[
             (
@@ -888,7 +949,10 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             ),
         ],
         "queues/chunk/loom_access.rs" => &[
+            ("sample", "self.0.load(order)"),
+            ("publish", "self.0.store(next, Ordering::Release);"),
             ("stage", "self.0.store(raw, Ordering::Relaxed);"),
+            ("read_detached", "self.read()"),
             ("read", "self.0.load(Ordering::Relaxed)"),
             ("recover", "unsafe { Box::from_raw(raw) }"),
         ],

@@ -121,7 +121,7 @@ pub(in crate::queues) proof fn wrapping_distance(head: int, tail: int)
     }
 }
 
-pub(super) proof fn wrapping_successor(position: int)
+pub(in crate::queues) proof fn wrapping_successor(position: int)
     ensures counter(position).wrapping_add(1) == counter(position + 1),
 {
     let modulus = word_modulus();

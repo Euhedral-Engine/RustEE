@@ -11,9 +11,9 @@ use access::{Cell, Cursor};
 use loom_access::{Cell, Cursor};
 
 mod reuse;
+mod ring;
 
 use crate::atomics::CachePadded;
-use crate::box_lease;
 use crate::cleanup::run_quietly;
 use std::cell::UnsafeCell;
 use std::marker::PhantomData;
@@ -23,7 +23,8 @@ use std::ptr;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
 
-use reuse::{cell_index, has_room, observed_count, ring_length};
+use reuse::{cell_index, observed_count, ring_length};
+use ring::Ring;
 
 pub(crate) use super::queue_utils::{EMPTY, FULL, LINK};
 use super::queue_utils::{LINK_ADDRESS, compact_slot_state};
@@ -323,15 +324,7 @@ pub(crate) struct ChunkPool<T, S: SlotStorage<T> = TaggedSlot<T>> {
     ring_mask: usize,
     /// The ring, in an allocation of its own (as upstream's allocator is its own queue), so that its padded indexes
     /// do not widen the queue's shared block.
-    ring: Box<Ring<T, S>>,
-}
-
-struct Ring<T, S: SlotStorage<T>> {
-    /// The next cell [`pop`](Self::pop) takes. Written by the allocating side only.
-    head: CachePadded<Cursor>,
-    /// The next cell [`push`](Self::push) fills. Written by the freeing side only.
-    tail: CachePadded<Cursor>,
-    cells: Box<[Cell<Chunk<T, S>>]>,
+    ring: Box<Ring<Chunk<T, S>>>,
 }
 
 impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
@@ -356,38 +349,14 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
     /// A retired chunk, if one is waiting. The allocating side only.
     #[inline]
     pub(crate) fn pop(&self) -> Option<Box<Chunk<T, S>>> {
-        if self.max == 0 {
-            return None;
-        }
-        let head = self.ring.head.load(Ordering::Relaxed);
-        if head == self.ring.tail.load(Ordering::Acquire) {
-            return None;
-        }
-        let chunk = self.ring.cells[cell_index(head, self.ring_mask)].read();
-        self.ring
-            .head
-            .store(head.wrapping_add(1), Ordering::Release);
-        // SAFETY: the cell held a pointer from `Box::into_raw` in `push`, which this side alone takes out.
-        Some(unsafe { Cell::recover(chunk) })
+        self.ring.pop(self.max, self.ring_mask)
     }
 
     /// Keeps `chunk` for reuse if there is room, otherwise drops it. All of the chunk's slots must be `EMPTY` and
     /// its `next` null. The freeing side only.
     #[inline]
     pub(crate) fn push(&self, chunk: Box<Chunk<T, S>>) {
-        if self.max == 0 {
-            return;
-        }
-        let tail = self.ring.tail.load(Ordering::Relaxed);
-        if !has_room(self.max, tail, self.ring.head.load(Ordering::Acquire)) {
-            return;
-        }
-        let cell = &self.ring.cells[cell_index(tail, self.ring_mask)];
-        let (raw, _, _) = box_lease::into_raw(chunk);
-        cell.stage(raw);
-        self.ring
-            .tail
-            .store(tail.wrapping_add(1), Ordering::Release);
+        self.ring.push(self.max, self.ring_mask, chunk);
     }
 
     /// Idle chunks at rest, or a bounded estimate during concurrent reuse.
@@ -410,15 +379,10 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
 impl<T, S: SlotStorage<T>> Drop for ChunkPool<T, S> {
     fn drop(&mut self) {
         let ring = &mut *self.ring;
-        let (head, tail) = (
-            ring.head.load(Ordering::Relaxed),
-            ring.tail.load(Ordering::Relaxed),
-        );
+        let (head, tail) = ring.prepare_teardown(self.ring_mask);
         let mut at = head;
         while at != tail {
-            let chunk = ring.cells[cell_index(at, self.ring_mask)].read();
-            // SAFETY: each cell between head and tail holds a pointer from `Box::into_raw` in `push`.
-            drop(unsafe { Cell::recover(chunk) });
+            ring.destroy_entry(cell_index(at, self.ring_mask));
             at = at.wrapping_add(1);
         }
     }

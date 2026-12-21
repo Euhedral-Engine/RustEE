@@ -28,37 +28,51 @@ one further tail read. If that sample is also outside the range, the
 observer returns zero. The position counters and arithmetic here are
 unsigned and independent of the queue's signed item tickets.
 
-## Native access proofs
+## Concurrent reuse
 
-The [cursor and cell operations](../../src/queues/chunk/access.rs) used by
-the pool have checked contracts for the relaxed and acquire observations,
-release publication, and box ownership transfer. Each receipt records the
-order used by its atomic operation. Staging preserves the cell identity,
-adds the relaxed pointer write to its history, and retains the original
-box lease. A relaxed read with that lease and the required view returns
-the same pointer and lease at the write's timestamp. Recovery consumes that
-lease to restore the original box. The cursor and cell wrappers preserve the
-native atomic sizes and alignments. The Loom build uses the same ring
-with instrumented accesses.
+The [native ring operations](../../src/queues/chunk/ring.rs) use one
+[shared interval](../../src/queues/verus/chunk_window.rs). The head and tail
+histories relate each release's exact atomic timestamp to its logical position.
+Each side holds a linear right and remembers its latest peer sample. The
+thread's view covers that sample, so a later read cannot use an older position.
 
-## Composition obligations
+An admitted return stages its Box lease at the cell selected by the tail.
+It has a distinct physical index from every live entry. A tail release then
+extends the published interval. An allocator that acquires a tail covering
+the current head can read the exact cell, take the original Box lease, and
+release the head. The head release comes after the pointer read and before
+Box recovery. Between those atomic steps, the staged tail and the
+read-but-unreleased head have distinct states. A full or disabled return
+drops its input box before any raw conversion.
 
-The [pool](../../src/queues/chunk.rs) publishes the cell pointer with a
-relaxed store before the tail release. The allocating side acquires the
-tail before reading the pointer. Its head release follows the pointer
-read. The returning side acquires the head before deciding that the cell
-can be overwritten. Rejection destroys the input box. The allocating side
-recovers a box from the original pointer after returning the cell to the
-ring. Exclusive teardown starts at the current head and frees the boxes
-up to the current tail.
+Verus checks these operations on the native atomic path. The native path
+uses the same relaxed cell accesses and release/acquire cursor accesses as
+the Loom path. The shared Rust ring body uses instrumented atomics under
+Loom. Both native wrapper sizes and alignments match the original atomics.
 
-The [callers](../../src/queues/core.rs) supply exclusive operation rights
-and preserve each side's observations across handoff. A single queue role
-owns its corresponding side. Multi-consumer claims serialize returns, and
-the resize claim serializes allocation among multiple producers. The queue
-also supplies a uniquely owned retired chunk with empty slots and a null
-successor. The pool's native shells still have to connect the position and cell
-histories, supply the role view at each access, and discharge every live
-lease at teardown. Existing native tests exercise the zero limit, rounded
-capacity, FIFO order, and cleanup. The Loom model exercises concurrent
-custody transfer and publication visibility.
+## Construction, handoff, and teardown
+
+The interval requires a binding to the ring's actual head, tail, and
+cell locations. Its ghost initialization consumes the exact atomic
+authorities and returns both side rights. The native boxed-slice collection
+in [ChunkPool's constructor](../../src/queues/chunk.rs) remains a native
+construction obligation.
+The pinned verifier lacks a specification for the Vec-to-boxed-slice
+conversion needed by a reserve-and-fill constructor.
+
+The [queue callers](../../src/queues/core.rs) supply exclusive operation
+rights, preserve each side's view across a handoff, and supply a uniquely
+owned retired chunk with empty slots and a null successor. The consumer
+role or multi-consumer claim supplies the return right. The producer role
+or resize claim supplies the allocation right. Native Core dispatch into
+the ring has yet to supply those tracked rights and views.
+
+Exclusive teardown consumes both idle rights and takes the exact head and
+tail snapshot. Each disposal step consumes the matching active cell's
+lease and recovers the original pointer. These steps require a view covering
+the last operations of both sides. The source-audited native destructor
+walks that interval in wrapping order. Its loop has yet to thread the
+tracked snapshot and leases through the disposal calls. Existing native
+tests exercise the zero limit, rounded capacity, FIFO order, and cleanup.
+The Loom model exercises concurrent custody transfer and publication
+visibility.
