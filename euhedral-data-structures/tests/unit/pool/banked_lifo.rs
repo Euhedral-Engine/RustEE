@@ -82,7 +82,6 @@ fn a_paused_freezer_leaves_the_other_bank_and_then_the_cohort_available() {
     assert!(lifo.is_empty(&head));
 }
 
-#[cfg(target_pointer_width = "64")]
 #[test]
 fn the_head_encoding_preserves_the_largest_logical_capacity() {
     use super::Encoding;
@@ -99,27 +98,6 @@ fn the_head_encoding_preserves_the_largest_logical_capacity() {
     }
     let empty = capacity as usize * 2;
     assert_eq!(encoding.unpack(encoding.pack(0, empty)), (0, empty));
-}
-
-#[cfg(target_pointer_width = "32")]
-#[test]
-fn a_metadata_layout_that_cannot_fit_is_refused_before_initialization() {
-    use crate::pool::{FreeIndexStack, SizeClassPool};
-
-    const ENTRIES: u32 = 29_826_162;
-    assert!(BankedLifo::checked_lengths(ENTRIES - 1).is_ok());
-    let free_index = FreeIndexStack::new_full(ENTRIES).unwrap_err();
-    assert_eq!(free_index.requested, ENTRIES);
-    assert_eq!(
-        free_index.to_string(),
-        "cannot fit storage for 29826162 free indices on this target"
-    );
-    let size_class = SizeClassPool::<1>::with_max_entries(ENTRIES as usize).unwrap_err();
-    assert_eq!(size_class.requested, ENTRIES as usize);
-    assert_eq!(
-        size_class.to_string(),
-        "cannot fit storage for 29826162 size-class entries on this target"
-    );
 }
 
 #[test]

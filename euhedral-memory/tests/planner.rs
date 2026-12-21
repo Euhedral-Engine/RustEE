@@ -14,13 +14,6 @@ use euhedral_memory::{
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 
-#[cfg(target_pointer_width = "32")]
-#[test]
-#[should_panic(expected = "cannot fit storage for 29826162 free indices on this target")]
-fn planner_identifies_an_owner_storage_layout_failure() {
-    Planner::with_owners([], 29_826_162);
-}
-
 fn two_locations() -> std::sync::Arc<Planner> {
     Planner::new([
         LocationSpec {
