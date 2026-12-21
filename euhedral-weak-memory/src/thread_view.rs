@@ -292,4 +292,12 @@ unsafe impl<A: Objective, B: Objective> Objective for (A, B) {}
 #[cfg(verus_keep_ghost)]
 unsafe impl<T: Objective> Objective for Option<T> {}
 
+// SAFETY: Ghost<T> exposes its value only in spec mode.
+#[cfg(verus_keep_ghost)]
+unsafe impl<T> Objective for Ghost<T> {}
+
+// SAFETY: The map can expose only its own keys and values. Both must be objective.
+#[cfg(verus_keep_ghost)]
+unsafe impl<K: Objective, V: Objective> Objective for vstd::map::Map<K, V> {}
+
 } // verus!
