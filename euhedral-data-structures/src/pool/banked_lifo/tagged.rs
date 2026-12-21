@@ -344,6 +344,7 @@ proof fn apply_root_chain(
         },
         updated.1.owner.is_some() ==> {
             &&& owns_write(key.5, chain.tip().0 as nat, updated.1.owner.unwrap(), after)
+            &&& chain.tip().1 == Some(updated.1.owner.unwrap().publication())
             &&& updated.1.owner.unwrap().write.value().at == edit.link.unwrap().load.timestamp
             &&& updated.1.owner.unwrap().write.value().successor == updated.0.tip().0
         },
@@ -1421,6 +1422,7 @@ impl TaggedHead {
                     }
                     &&& effect.owner.is_some() ==> {
                         &&& owns_write(self.directory(), prior.value().tip.0 as nat, effect.owner.unwrap(), final(vs)@)
+                        &&& prior.value().tip.1 == Some(effect.owner.unwrap().publication())
                         &&& effect.owner.unwrap().write.value().at == edit.link.unwrap().load.timestamp
                         &&& effect.owner.unwrap().write.value().successor == following.value().tip.0
                         &&& effect.owner.unwrap().write.value().successor == edit.link.unwrap().receipt.element().1

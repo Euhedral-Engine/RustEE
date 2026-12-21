@@ -255,6 +255,7 @@ impl RootChain {
                     &&& result.0.ready(prior_epoch, available, after)
                     &&& result.0.tip().0 == next_slot
                     &&& owns_write(prior_epoch.domain.0, self.tip().0 as nat, owner, after)
+                    &&& self.tip().1 == Some(owner.publication())
                     &&& owner.write.value().at == edit.link.unwrap().load.timestamp
                     &&& owner.write.value().successor == next_slot
                 },
@@ -446,6 +447,7 @@ impl ActiveChain {
             updated.0.pending.instance() == self.pending.instance(),
             updated.0.chain.order == self.chain.order.drop_first(), top(updated.0.chain.order) == next,
             owns_write(domain.0, top(self.chain.order) as nat, updated.1, after),
+            self.chain.top_publication() == Some(updated.1.publication()),
             updated.1.write.value().at == seen.load.timestamp, updated.1.write.value().successor == next,
     {
         self.chain.preserve_view(domain.0, before, after);
