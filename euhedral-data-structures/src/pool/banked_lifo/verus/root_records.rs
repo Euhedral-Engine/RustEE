@@ -1127,7 +1127,7 @@ impl cohort_roots::Instance {
             unit.is_some() ==> {
                 let held = unit.unwrap();
                 let publication = old(state).value().publication().unwrap();
-                &&& held.acquired_for(publication.binding.key, after, amount as u64)
+                &&& held.acquired_for(publication.binding.key, after, amount as u64) && held.ordinary()
                 &&& held.birth == old(state).value().root.unwrap().1 && held.publication.value() == publication
                 &&& super::backings::positive_units(held, publication.binding.key, held.birth)
                 &&& final(state).value().budget.unwrap().hold == old(state).value().budget.unwrap().hold
