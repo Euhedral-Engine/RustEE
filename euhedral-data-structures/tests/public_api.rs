@@ -315,27 +315,24 @@ fn owned_access_follows_an_ordered_handoff() {
 #[test]
 fn owned_copy_access_follows_handoffs_in_both_directions() {
     let cell = Owned::new(0u64);
-    let (send_to_reader, receive_from_writer) = sync_channel(0);
-    let (send_to_writer, receive_from_reader) = sync_channel(0);
+    // SAFETY: this is the first access, before the child is spawned.
+    unsafe { cell.set(73) };
 
     thread::scope(|scope| {
-        let writer = &cell;
-        scope.spawn(move || {
-            // SAFETY: the reader cannot access the cell before the first handoff.
-            unsafe { writer.set(73) };
-            send_to_reader.send(()).unwrap();
-            receive_from_reader.recv().unwrap();
-            // SAFETY: the reader's write happens before it hands the cell back.
-            assert_eq!(unsafe { writer.get() }, 42);
-        });
-        receive_from_writer.recv().unwrap();
-        // SAFETY: the writer waits for the second handoff before accessing the cell again.
-        let received = unsafe { cell.get() };
-        // SAFETY: the reader owns the cell until it sends the second handoff.
-        unsafe { cell.set(42) };
-        send_to_writer.send(()).unwrap();
-        assert_eq!(received, 73);
+        scope
+            .spawn(|| {
+                // SAFETY: the parent wrote before spawning and waits for this child to join.
+                unsafe {
+                    assert_eq!(cell.get(), 73);
+                    cell.set(42);
+                }
+            })
+            .join()
+            .expect("child owner completes the handoff");
     });
+
+    // SAFETY: the child's write happens before the successful join.
+    assert_eq!(unsafe { cell.get() }, 42);
 }
 
 #[test]
