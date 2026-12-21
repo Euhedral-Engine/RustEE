@@ -9,12 +9,15 @@
 pub use weak_atomic_types::*;
 #[path = "atomic_weak/full_fence.rs"]
 pub mod full_fence;
+#[path = "atomic_weak/pointer.rs"]
+mod pointer;
+pub use pointer::PAtomicWeakPtr;
 
 mod weak_atomic_types {
 
     use core::sync::atomic::{
-        AtomicBool, AtomicI8, AtomicI16, AtomicI32, AtomicIsize, AtomicPtr, AtomicU8, AtomicU16,
-        AtomicU32, AtomicUsize, Ordering,
+        AtomicBool, AtomicI8, AtomicI16, AtomicI32, AtomicIsize, AtomicU8, AtomicU16, AtomicU32,
+        AtomicUsize, Ordering,
     };
 
     #[cfg(target_has_atomic = "64")]
@@ -1149,6 +1152,5 @@ mod weak_atomic_types {
     #[cfg(target_has_atomic_primitive_alignment = "ptr")]
     make_signed_integer_atomic!(PAtomicWeakIsize, AtomicIsize, isize, isize_specs);
 
-    // TODO - AtomicPtr
     } // verus!
 }

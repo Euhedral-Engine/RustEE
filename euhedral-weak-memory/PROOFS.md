@@ -63,6 +63,14 @@ A spurious weak compare-exchange failure, including one that reads the expected
 value, is a load under the failure ordering. It follows the AT-READ-SN or
 AT-READ-SN-ACQ rule (Dang, Figure 10.3).
 
+The [pointer bridge](src/atomic_weak/pointer.rs) applies the same history rules
+to native pointer loads, release stores, weak compare-and-exchange, and swaps.
+The history records the full pointer read and the full pointer written. Rust's
+compare-and-exchange compares addresses. A success establishes address equality
+with the expected pointer, while the returned pointer has the provenance of
+the actual read. The operation supplies neither pointee ownership nor evidence
+that equal addresses belong to the same allocation.
+
 **Target assumption.** The model relies on RC11's requirement that program order and
 reads-from together are acyclic (Dang, Definition 2.14). On AArch64, rustc and LLVM
 do not guarantee the resulting restriction on load buffering. Proofs involving
@@ -122,7 +130,9 @@ edges. A failure must read an older claim modification for the publication
 result to apply. The result is a lower bound on the recheck's reads-from
 timestamp. Any value or guard interpretation, later overwrites, participation
 in the protocol, or progress still needs a client proof. The scope of the
-binding covers Boolean atomics and the two fence consequences.
+binding covers Boolean atomics and the two fence consequences. The pointer
+wrappers use the same event binding for sequentially consistent loads and
+swaps, with the swap's write at the successor of its actual read source.
 
 ## What the probes test
 

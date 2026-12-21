@@ -7,9 +7,10 @@ proven = [
 ]
 
 [trusted]
-"src/atomic_weak.rs" = "def1e522d366a6529cc7989d7c6e39556e3845152eb711d091a93b18bf0437d0"
+"src/atomic_weak.rs" = "4b1a09f3aff95e803e4433e250228159becca042a28664a33026bb79d9b39d53"
 "src/atomic_weak/full_fence.rs" = "7fcf6bd3460ff17258b7c513b50550f3001e50bc5fb21e7c6712e6e6b47c8e9f"
 "src/atomic_weak/full_fence/verus/proofs.rs" = "93863ab925d8d713072808453967e1780216f751f2feacbe61d222864cb9f4aa"
+"src/atomic_weak/pointer.rs" = "066184b90a7ed45a16b90b34c76d624b872afd280a7f2827e7405f8c2f5b88d6"
 "src/lib.rs" = "2458ad6c0bfc456264eb402112b14f533c27ffa9bc97b040eee7b77517fce623"
 "src/objective.rs" = "26aa52db33ec42ae8ae3f4724a2895445a0845be869dbf3dbbe06818269a8184"
 "src/objective_auto.rs" = "1314cfd35c1904f4b0089c4c456e73897bbb90aff2a450a6c6471f8ee89e29c2"
