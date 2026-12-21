@@ -207,7 +207,7 @@ impl TaggedHead {
                 let reset = epoch.access_reset(*access);
                 &&& closure.tip.0 == top_slot
                 &&& closure.epoch.identity == epoch.access_identity(*access)
-                &&& closure.epoch.presence == epoch.presence_id()
+                &&& closure.epoch.presence == if epoch.permanent() { epoch.presence_id() } else { reset.presence }
                 &&& closure.epoch.reset_at == reset.cursor.last
                 &&& Some(closure.epoch.pending) == reset.pending
                 &&& Some(closure.epoch.domain) == reset.domain
@@ -217,6 +217,7 @@ impl TaggedHead {
             final(vs)@.contains(old(vs)@),
             receipt@.0.instance_id() == self.record_log_id(),
             receipt@.0.key() == closed.value().closure.unwrap().epoch,
+            receipt@.0.key().presence == epoch.presence_id(),
             receipt@.0.value() == epoch.access_reset(*access).cursor.last + 1,
             epoch.cursor_published(*access, final(vs)@),
             {
@@ -272,6 +273,7 @@ impl TaggedHead {
                         proof {
                             fields.1.0.agree(writer);
                             let reset = epoch.access_reset(*access);
+                            assert(reset.presence == epoch.presence_id());
                             epoch.access_is_counted(*access, caller);
                             let physical_after = fields.0.0;
                             assert(before.loc() == epoch.cursor_loc() && physical_after.loc() == epoch.cursor_loc());

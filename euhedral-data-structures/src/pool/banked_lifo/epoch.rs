@@ -148,6 +148,7 @@ impl Epoch {
     pub(super) proof fn fields_invariant(tracked &self) -> (tracked fields: &FieldInvariant)
         requires self.wf(),
         ensures self.owns_fields(*fields), fields.namespace() == self.namespace(),
+            self.namespace() != self.ref_count().namespace(),
             fields.constant().0 == self.cursor_loc(), fields.constant().1 == self.suffix_loc(),
             fields.constant().2 == self.key().writer, fields.constant().3 == self.key(),
             fields.constant().4 == self.presence_id(),

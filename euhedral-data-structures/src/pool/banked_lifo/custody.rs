@@ -140,12 +140,34 @@ impl LifoHead {
         }
     }
 
+    pub(super) proof fn project_cohort(&self, lifo: &BankedLifo, link_ns: int)
+        requires self.uses(lifo, link_ns),
+        ensures
+            self.fast.tagged.wf(), lifo.encoding == cohort_encoding(self.fast.tagged.capacity()),
+            lifo.encoding.wf(), self.fast.tagged.directory() == lifo.link_directory(),
+            lifo.capacity() == self.fast.tagged.capacity(),
+            self.fast.tagged.record_registry() == lifo.free_records.start_id(),
+            self.fast.tagged.registered_records() == lifo.free_records.keys(),
+            self.fast.tagged.registered_epochs() == lifo.free_epochs.keys(),
+            self.fast.tagged.backing_id() == lifo.backing_id(),
+            self.fast.tagged.debt_id() == lifo.debt_id(),
+    {
+    }
+
     pub(super) proof fn project_inline_backing(&self, lifo: &BankedLifo, link_ns: int)
         requires self.uses(lifo, link_ns),
         ensures
             self.initial_epoch.wf(), self.initial_epoch.permanent(),
             self.initial_epoch.ref_count().owns_backing(lifo.backing@),
+            self.initial_epoch.ref_count().key().3 == lifo.backing_id(),
             self.initial_epoch.namespace() != lifo.backing@.namespace(),
+            self.fast.tagged.inline_registration() == (EpochRegistration {
+                identity: EpochIdentity { key: self.initial_epoch.key(), birth: None },
+                presence: self.initial_epoch.presence_id(),
+                reset_at: self.initial_epoch.access_reset(EpochAccess::Permanent).cursor.last,
+                pending: self.initial_epoch.access_pending_id(EpochAccess::Permanent).unwrap(),
+                domain: (lifo.link_directory(), lifo.capacity()),
+            }),
             self.initial_epoch.access_domain(EpochAccess::Permanent) == Some((lifo.link_directory(), lifo.capacity())),
             describes_links(lifo.link_directory(), lifo.links@), lifo.links@.len() == lifo.capacity(),
     {
@@ -243,6 +265,48 @@ impl BankedLifo {
             backing.namespace() == self.backing_namespace(),
     {
         self.backing.borrow()
+    }
+
+    pub(super) open spec fn debt_settlement_input(
+        &self, id: usize, held: RecordSupport, amount: u64, commit: Option<&DebtCommitted>, view: ThreadView,
+    ) -> bool {
+        &&& held.snapshot().is_some() == (id != FIRST_EPOCH)
+        &&& id == FIRST_EPOCH ==> commit.is_none()
+        &&& self.owns_debt_registry() && held.for_registry(self.backing_id())
+        &&& held.snapshot().is_some() ==> {
+            let units = held.snapshot().unwrap();
+            let cell = self.records@[id as int];
+            &&& self.record_at(id)
+            &&& units.acquired(cell.ref_count(), view, amount)
+            &&& self.backing_namespace() != cell.namespace()
+            &&& self.backing_namespace() != cell.debt_namespace()
+            &&& self.backing_namespace() != self.debt_namespace()
+            &&& self.debt_namespace() != cell.namespace()
+            &&& self.debt_namespace() != cell.ref_count().namespace()
+            &&& commit.is_some() == has_predecessor(units.publication.value())
+            &&& commit.is_some() ==> {
+                let receipt = commit.unwrap();
+                &&& receipt.instance_id() == self.debt_id()
+                &&& receipt.key() == (cell.ref_count().id(), units.birth)
+                &&& receipt.value().candidate == units.publication.value()
+                &&& view.contains(receipt.value().view)
+                &&& receipt.value().units.is_some() ==> {
+                    let previous = receipt.value().units.unwrap().publication.value();
+                    &&& self.record_at(previous.binding.key.index)
+                    &&& previous.backed_by(self.backing_id())
+                    &&& self.records@[previous.binding.key.index as int].key() == previous.binding.key
+                    &&& self.epoch_at(previous.epoch.index(), previous.epoch)
+                }
+            }
+        }
+    }
+
+    pub(super) proof fn allocator_debts(tracked &self) -> (tracked debts: &DebtInvariant)
+        requires self.owns_debt_registry(),
+        ensures debts.constant() == (self.free_records.start_id(), self.debt_id()),
+            debts.namespace() == self.debt_namespace(),
+    {
+        self.debt_custody.borrow()
     }
 
     pub(in crate::pool) fn array_fits<T>(count: usize) -> (fits: bool)
@@ -375,6 +439,7 @@ impl BankedLifo {
             self.records@[id as int].key().registry == self.free_records.start_id(),
             self.records@[id as int].key().index == id,
             self.records@[id as int].ref_count().backing_id() == self.backing_id(),
+            self.records@[id as int].ref_count().namespace() != self.backing_namespace(),
             self.records@[id as int].ref_count().slot_catalog() == (self.slot_actor_id(), self.capacity()),
             self.slot_actor_capacity() == self.capacity(),
             self.records@[id as int].ref_count().epoch_ids() == self.free_epochs.start_id(),
@@ -405,6 +470,24 @@ impl BankedLifo {
             &&& self.free_epochs.keys()[id as nat] == epoch.key
             &&& epoch.key.index == id && epoch.key.registry == self.free_epochs.start_id()
         }
+    }
+
+    pub(super) proof fn project_counted_epoch(&self, id: usize, epoch: EpochIdentity)
+        requires self.epoch_at(id, epoch), id != FIRST_EPOCH,
+        ensures
+            id < self.epochs@.len(), self.epochs@[id as int].wf(), !self.epochs@[id as int].permanent(),
+            self.epochs@[id as int].key() == epoch.key,
+            self.epochs@[id as int].ref_count().key().3 == self.backing_id(),
+            self.epochs@[id as int].ref_count().key().1 == self.backing_budget(),
+            self.epochs@[id as int].ref_count().namespace() != self.backing_namespace(),
+            self.epochs@[id as int].namespace() != self.backing_namespace(),
+    {
+    }
+
+    pub(super) proof fn permanent_epoch_at(&self, epoch: EpochIdentity)
+        requires epoch.birth.is_none(),
+        ensures self.epoch_at(FIRST_EPOCH, epoch),
+    {
     }
 
     pub(super) proof fn published_epoch_at(
@@ -1179,38 +1262,8 @@ impl BankedLifo {
             Tracked(records): Tracked<&IdStart::ready>, Tracked(epochs): Tracked<&IdStart::ready>
             -> result: Tracked<(RecordSupport, Ghost<DebtSettlement>)>
         requires
-            held.snapshot().is_some() == (id != FIRST_EPOCH),
-            id == FIRST_EPOCH ==> commit.is_none(),
-            self.owns_debt_registry(), held.for_registry(self.backing_id()),
+            self.debt_settlement_input(id, held, amount, commit, old(vs)@),
             self.free_records.started(*records), self.free_epochs.started(*epochs),
-            held.snapshot().is_some() ==> {
-                let units = held.snapshot().unwrap();
-                &&& self.record_at(id)
-                &&& {
-                let cell = self.records@[id as int];
-                &&& units.acquired(cell.ref_count(), old(vs)@, amount)
-                &&& self.backing_namespace() != cell.namespace()
-                &&& self.backing_namespace() != cell.debt_namespace()
-                &&& self.backing_namespace() != self.debt_namespace()
-                &&& self.debt_namespace() != cell.namespace()
-                &&& self.debt_namespace() != cell.ref_count().namespace()
-                &&& commit.is_some() == has_predecessor(units.publication.value())
-                &&& commit.is_some() ==> {
-                    let receipt = commit.unwrap();
-                    &&& receipt.instance_id() == self.debt_id()
-                    &&& receipt.key() == (cell.ref_count().id(), units.birth)
-                    &&& receipt.value().candidate == units.publication.value()
-                    &&& old(vs)@.contains(receipt.value().view)
-                    &&& receipt.value().units.is_some() ==> {
-                        let previous = receipt.value().units.unwrap().publication.value();
-                        &&& self.record_at(previous.binding.key.index)
-                        &&& previous.backed_by(self.backing_id())
-                        &&& self.records@[previous.binding.key.index as int].key() == previous.binding.key
-                        &&& self.epoch_at(previous.epoch.index(), previous.epoch)
-                    }
-                }
-                }
-            },
         ensures
             final(vs)@.contains(old(vs)@),
             result@.0.snapshot().is_some() == held.snapshot().is_some(),

@@ -64,6 +64,13 @@ pub(in crate::pool::banked_lifo) tracked struct CohortSample {
     pub ghost event: UpdateData,
 }
 
+pub(in crate::pool::banked_lifo) tracked struct ClearedRoot {
+    pub tracked cas: CohortCas,
+    pub ghost entered: ThreadView,
+    pub ghost compared: ThreadView,
+    pub ghost released: Option<(RecordDecrement, Option<(IdRelease, ThreadView)>)>,
+}
+
 pub(in crate::pool::banked_lifo) tracked struct CohortPin<'a> {
     pub tracked pin: Option<RawRecordPin<'a>>,
     pub tracked sample: Option<CohortSample>,
@@ -102,7 +109,9 @@ pub(in crate::pool::banked_lifo) open spec fn registered_epoch(
     if epoch.birth.is_some() {
         epoch.index() != FIRST_EPOCH && keys.dom().contains(index) && keys[index] == epoch.key
     } else {
-        epoch == inline.identity && epoch.index() == FIRST_EPOCH
+        EpochRegistration::from_record(record) == inline
+            && EpochRegistration::described_by(record)
+            && epoch.index() == FIRST_EPOCH
     }
 }
 
