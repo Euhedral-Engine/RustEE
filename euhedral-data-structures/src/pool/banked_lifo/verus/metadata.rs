@@ -196,7 +196,10 @@ impl EpochSlot {
         requires
             ids.wf(), ids.started(ready), ids.owns(id, bit), ids.keys().dom().contains(id as nat),
             ids.keys()[id as nat] == key, key.is_epoch, writer.id() == key.writer, writer@.seen(view), writer@.initialized(),
-        ensures slot.key() == key, slot.ready(view), slot.binding().matches(ids, id), slot.reset() == writer@,
+        ensures
+            slot.key() == key, slot.ready(view), slot.binding().matches(ids, id), slot.reset() == writer@,
+            slot.binding().instance == bit.instance_id(), slot.binding().bit == bit.bit(),
+            slot.binding().registered_by(ready),
     {
         ids.registered_key(id);
         ids.registered_word(id, ready);

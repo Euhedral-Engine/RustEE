@@ -203,6 +203,13 @@ impl BankedLifo {
         self.backing@.constant().0
     }
 
+    pub(super) proof fn allocator_backing(tracked &self) -> (tracked backing: &BackingInvariant)
+        ensures backing.constant() == (self.backing_budget(), self.backing_id()),
+            backing.namespace() == self.backing_namespace(),
+    {
+        self.backing.borrow()
+    }
+
     pub(in crate::pool) fn array_fits<T>(count: usize) -> (fits: bool)
         ensures fits == (count as nat * size_of::<T>() as nat <= isize::MAX as nat),
         opens_invariants none

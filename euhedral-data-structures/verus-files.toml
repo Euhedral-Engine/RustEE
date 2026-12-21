@@ -39,6 +39,7 @@ proven = [
     "src/pool/banked_lifo/custody.rs",
     "src/pool/banked_lifo/encoding.rs",
     "src/pool/banked_lifo/epoch.rs",
+    "src/pool/banked_lifo/epoch_allocate.rs",
     "src/pool/banked_lifo/epoch_count.rs",
     "src/pool/banked_lifo/fast.rs",
     "src/pool/banked_lifo/free_ids.rs",

@@ -1,7 +1,11 @@
 // verus: proven
 //! Charges and acquisition receipts for reusable epoch counts.
 
-use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, UpdateData, group_view_history};
+use core::sync::atomic::Ordering;
+
+use euhedral_weak_memory::atomic_weak::{
+    AtomicPointsTo, StoreData, UpdateData, group_view_history, store_release,
+};
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use verus_state_machines_macros::tokenized_state_machine;
 use vstd::cell::CellId;
@@ -35,6 +39,31 @@ broadcast use {group_view_history, group_thread_view_axioms};
 
 pub(in crate::pool::banked_lifo) type RetainEvent = (u64, AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData);
 pub(in crate::pool::banked_lifo) type RetainedEpoch = (EpochLease, Ghost<RetainEvent>);
+
+pub(in crate::pool::banked_lifo) ghost struct EpochStartPublication {
+    pub entered: ThreadView,
+    pub before: AtomicPointsTo<u64>,
+    pub after: AtomicPointsTo<u64>,
+    pub event: StoreData,
+}
+
+impl EpochStartPublication {
+    pub(in crate::pool::banked_lifo) open spec fn witnessed(
+        self, key: MetadataKey, prior_zero: (nat, ThreadView), invoked: ThreadView, returned: ThreadView,
+    ) -> bool {
+        &&& self.entered.contains(invoked)
+        &&& self.before.loc() == key.refs.0 && self.after.loc() == key.refs.0
+        &&& self.before.hist().is_max_timestamp(prior_zero.0)
+        &&& self.before.hist().value(prior_zero.0) == 0
+        &&& self.before.hist().thread_view(prior_zero.0) == prior_zero.1
+        &&& prior_zero.0 < self.event.timestamp
+        &&& self.after.hist().is_max_timestamp(self.event.timestamp)
+        &&& self.after.hist().value(self.event.timestamp) == 1
+        &&& self.event.order == Ordering::Release
+        &&& store_release(self.before, self.after, self.entered, returned, 1,
+            self.event.timestamp, self.event.message_view)
+    }
+}
 
 pub ghost struct EpochPhase {
     pub region: RefRegion,
@@ -428,8 +457,10 @@ tokenized_state_machine! {
         #[invariant]
         pub fn vacant(&self) -> bool {
             &&& self.zero.is_some() == self.state.charges.is_empty()
-            &&& self.zero.is_some() ==> self.zero.unwrap()
-                == (self.state.region.first, self.state.publication)
+            &&& self.zero.is_some() ==> {
+                &&& self.zero.unwrap() == (self.state.region.first, self.state.publication)
+                &&& self.state.region.last == self.state.region.first
+            }
         }
 
         init! {
@@ -499,7 +530,7 @@ tokenized_state_machine! {
                 withdraw assigned -= [id => pre.state.assignments[id]];
                 let left = pre.state.charges.remove(id);
                 let assignments = pre.state.assignments.remove(id);
-                require left.is_empty() && region.first > pre.state.region.first;
+                require left.is_empty() && region.first > pre.state.region.first && region.last == region.first;
                 add zero += Some((region.first, message));
                 withdraw held_slot -= Some(pre.state.slot.unwrap());
                 update state = EpochPhase { region, charges: left, publication: message, assignments, slot: None };
@@ -544,6 +575,7 @@ tokenized_state_machine! {
             current_zero(receipt: (nat, ThreadView)) {
                 have zero >= Some(receipt);
                 assert(pre.state.charges.is_empty() && receipt == (pre.state.region.first, pre.state.publication));
+                assert(pre.state.region.last == pre.state.region.first);
             }
         }
 

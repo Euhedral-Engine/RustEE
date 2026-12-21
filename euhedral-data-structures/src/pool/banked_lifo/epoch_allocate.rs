@@ -1,0 +1,109 @@
+// verus: proven
+//! One bounded claim and publication of a reusable counted epoch.
+
+use super::BankedLifo;
+#[cfg(verus_keep_ghost)]
+use super::free_ids::ceil_words;
+#[cfg(verus_keep_ghost)]
+use super::trusted::BankedReady;
+#[cfg(verus_keep_ghost)]
+use super::trusted::epoch_charges::epoch_charges;
+#[cfg(verus_keep_ghost)]
+use super::trusted::metadata::MetadataVacancy;
+#[cfg(verus_keep_ghost)]
+use super::trusted::startup::{EpochAllocation, StartedEpoch};
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
+use vstd::prelude::*;
+
+verus! {
+
+broadcast use group_thread_view_axioms;
+
+} // verus!
+
+#[verus_verify]
+impl BankedLifo {
+    #[inline]
+    #[allow(
+        dead_code,
+        reason = "the checked cohort caller is integrated separately"
+    )]
+    #[verus_spec(id =>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
+            Tracked(charge): Tracked<epoch_charges::slots> -> attempt: Tracked<EpochAllocation>
+        requires
+            self.epoch_storage_started(*ready),
+            charge.instance_id() == self.backing_budget(),
+            self.records@.len() <= charge.element() < self.epochs@.len(),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            match id {
+                Some(id) => {
+                    &&& attempt@.started.is_some() && attempt@.charge.is_none() && attempt@.sweep.is_none()
+                    &&& self.witnessed_epoch_start(*ready, id, attempt@.started.unwrap(), charge, old(vs)@, final(vs)@)
+                },
+                None => {
+                    let bound = self.epochs@.len() as usize;
+                    &&& attempt@.started.is_none() && attempt@.charge == Some(charge)
+                    &&& self.free_epochs.missed(bound, ceil_words(bound as nat), attempt@.inspected)
+                    &&& attempt@.sweep.is_some()
+                    &&& self.free_epochs.completed(bound, attempt@.inspected, attempt@.sweep.unwrap())
+                    &&& attempt@.sweep.unwrap().witnessed(self.free_epochs.inventory_id(), bound as nat)
+                },
+            },
+    )]
+    pub(super) fn try_allocate_epoch(&self) -> Option<usize> {
+        proof_decl! {
+            self.epoch_allocation_range(*ready);
+            let tracked epochs = ready.borrow_epochs();
+            let tracked scanned;
+        }
+        let id = {
+            proof_with! { Tracked(&mut *vs), Tracked(epochs) => Tracked(scanned) }
+            self.free_epochs.take_below(self.epochs.len())
+        };
+        if let Some(index) = id {
+            let epoch = &self.epochs[index];
+            proof_decl! {
+                let ghost claimed = vs@;
+                self.epoch_allocation_entry(*ready, index);
+                let tracked backing = self.allocator_backing();
+                let tracked bit = scanned.0.tracked_unwrap();
+                let ghost selected = bit;
+                let tracked vacancy = scanned.2.tracked_unwrap();
+                assert(vacancy.ready_at(epoch.key(), claimed));
+                let tracked vacant = match vacancy {
+                    MetadataVacancy::Epoch(vacant) => vacant,
+                    MetadataVacancy::Record(_) => proof_from_false(),
+                };
+                let ghost vacancy = vacant;
+                let tracked published;
+            }
+            proof_with! { Tracked(&mut *vs), Tracked(vacant), Tracked(bit), Tracked(epochs), Tracked(charge),
+            Ghost(&self.free_epochs), Ghost(index), Ghost((self.link_directory(), self.capacity())),
+            Tracked(backing) => Tracked(published) }
+            epoch.start();
+            proof_decl! {
+                let tracked (lease, pending, write) = published;
+                let tracked started = StartedEpoch {
+                    lease, pending, revision: scanned.3.tracked_unwrap(), bit: selected, vacancy, claimed, publication: write@,
+                };
+                let tracked attempt = EpochAllocation {
+                    started: Some(started), charge: None, inspected: scanned.1, sweep: None,
+                };
+            }
+            return {
+                proof_with! { |= Tracked(attempt) }
+                id
+            };
+        }
+        proof_decl! {
+            let tracked attempt = EpochAllocation {
+                started: None, charge: Some(charge), inspected: scanned.1, sweep: scanned.4@,
+            };
+        }
+        proof_with! { |= Tracked(attempt) }
+        None
+    }
+}

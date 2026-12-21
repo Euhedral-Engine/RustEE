@@ -21,6 +21,7 @@ mod custody;
 pub(super) use custody::{BankedLifo, LifoHead};
 mod encoding;
 mod epoch;
+mod epoch_allocate;
 mod epoch_count;
 mod fast;
 mod free_ids;
