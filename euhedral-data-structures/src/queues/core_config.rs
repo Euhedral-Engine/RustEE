@@ -1,0 +1,102 @@
+// verus: proven
+//! Queue geometry and initial capacity.
+
+use super::queue_utils::{RingLayout, SHIFT};
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+use super::queue_utils::{MAX_SIZE, rounded_slots};
+
+verus! {
+
+pub(super) struct Config {
+    pub(super) ring: RingLayout,
+    /// How far past the head a producer may write, in counter units.
+    pub(super) window: i64,
+    pub(super) bounded: bool,
+    capacity: u64,
+    max_consume_batch: u64,
+}
+
+impl Config {
+    pub(super) closed spec fn ring_layout(&self) -> RingLayout { self.ring }
+
+    pub(super) closed spec fn credit_window(&self) -> i64 { self.window }
+
+    pub(super) closed spec fn is_bounded(&self) -> bool { self.bounded }
+
+    pub(super) closed spec fn configured_capacity(&self) -> u64 { self.capacity }
+
+    pub(super) closed spec fn batch_limit(&self) -> u64 { self.max_consume_batch }
+
+    pub(super) fn new(chunk_size: usize) -> (config: Self)
+        ensures
+            !config.is_bounded(),
+            config.ring_layout().slots() == rounded_slots(if chunk_size < 2 { 2 } else { chunk_size as u64 }),
+            config.ring_layout().slots() >= 2,
+            config.credit_window() as int == 2 * (config.ring_layout().slots() as int - 1),
+            config.configured_capacity() == u64::MAX,
+            config.batch_limit() == u64::MAX,
+    {
+        let minimum = if chunk_size < 2 { 2 } else { chunk_size };
+        let ring = RingLayout::new(minimum as u64);
+        let mask = ring.mask();
+        proof { assert(MAX_SIZE <= i64::MAX / 2) by (compute); }
+        let window = mask as i64;
+        Self { ring, window, bounded: false, capacity: u64::MAX, max_consume_batch: u64::MAX }
+    }
+
+    pub(super) fn bounded(capacity: usize) -> (config: Self)
+        requires 1 <= capacity < MAX_SIZE,
+        ensures
+            config.is_bounded(),
+            config.ring_layout().slots() == rounded_slots((capacity as u64 + 1) as u64),
+            config.ring_layout().slots() > capacity,
+            config.credit_window() as int == 2 * capacity as int,
+            config.configured_capacity() == capacity,
+            config.batch_limit() == u64::MAX,
+    {
+        // The spare slot distinguishes a full ring from an empty one.
+        let ring = RingLayout::new(capacity as u64 + 1);
+        let window = (capacity as i64) << SHIFT;
+        proof {
+            assert(window == 2 * capacity as i64) by (bit_vector)
+                requires window == (capacity as i64) << SHIFT, capacity < MAX_SIZE;
+        }
+        Self { ring, window, bounded: true, capacity: capacity as u64, max_consume_batch: u64::MAX }
+    }
+
+    #[inline]
+    pub(super) fn capacity(&self) -> (capacity: u64)
+        ensures capacity == self.configured_capacity(),
+        opens_invariants none
+        no_unwind
+    {
+        self.capacity
+    }
+
+    #[inline]
+    pub(super) fn max_consume_batch(&self) -> (batch: u64)
+        ensures batch == self.batch_limit(),
+        opens_invariants none
+        no_unwind
+    {
+        self.max_consume_batch
+    }
+
+    #[inline]
+    pub(super) fn set_max_consume_batch(&mut self, batch: u64)
+        ensures
+            final(self).batch_limit() == batch,
+            final(self).configured_capacity() == old(self).configured_capacity(),
+            final(self).ring_layout() == old(self).ring_layout(),
+            final(self).credit_window() == old(self).credit_window(),
+            final(self).is_bounded() == old(self).is_bounded(),
+        opens_invariants none
+        no_unwind
+    {
+        self.max_consume_batch = batch;
+    }
+}
+
+} // verus!

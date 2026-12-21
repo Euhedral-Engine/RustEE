@@ -572,6 +572,22 @@ fn a_second_consumer_handle_is_refused_while_the_first_lives() {
 }
 
 #[test]
+fn a_queue_created_without_handles_starts_with_both_roles_free() {
+    for queue in [SpscQueue::new(4), SpscQueue::bounded(1)] {
+        let mut producer = queue
+            .try_producer()
+            .expect("initial producer role must be free");
+        let mut consumer = queue
+            .try_consumer()
+            .expect("initial consumer role must be free");
+        assert!(queue.try_producer().is_none());
+        assert!(queue.try_consumer().is_none());
+        producer.offer(1).unwrap();
+        assert_eq!(consumer.poll(), Some(1));
+    }
+}
+
+#[test]
 fn a_role_can_be_taken_again_after_its_handle_is_dropped() {
     let (queue, mut producer, mut consumer) = SpscQueue::bounded_with_handles(2);
     producer.offer(1).unwrap();

@@ -2,11 +2,13 @@
 mod chunk;
 mod consumer_claim;
 mod core;
+mod core_config;
 mod partition_traversal;
 pub mod partitioned;
 pub mod plain_queue;
 pub mod queue;
 pub mod queue_utils;
+mod role_access;
 mod sp_access;
 #[cfg(verus_keep_ghost)]
 mod verus;

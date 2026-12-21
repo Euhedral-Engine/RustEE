@@ -9,7 +9,6 @@ use super::core::Core;
 use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 pub(super) mod consumer_claims;
 
@@ -111,7 +110,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
 
     /// Like [`new`](Self::new), keeping up to `max_pooled_chunks` retired chunks for reuse.
     pub fn with_pool(chunk_size: usize, max_pooled_chunks: usize) -> Self {
-        Self::from_core(Core::new(chunk_size, max_pooled_chunks))
+        Self::from_core(Core::new(chunk_size, max_pooled_chunks, false, false))
     }
 
     /// A queue that holds exactly `capacity` elements: `offer` fails when it is full.
@@ -120,7 +119,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     ///
     /// Panics if `capacity` is zero.
     pub fn bounded(capacity: usize) -> Self {
-        Self::from_core(Core::bounded(capacity))
+        Self::from_core(Core::bounded(capacity, false, false))
     }
 
     fn from_core(core: Core<T, S>) -> Self {
@@ -149,7 +148,12 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         chunk_size: usize,
         max_pooled_chunks: usize,
     ) -> (Self, Producer<T, P, S>, Consumer<T, C, S>) {
-        Self::from_core_with_handles(Core::new(chunk_size, max_pooled_chunks))
+        Self::from_core_with_handles(Core::new(
+            chunk_size,
+            max_pooled_chunks,
+            !P::MULTI,
+            !C::MULTI,
+        ))
     }
 
     /// Creates a bounded queue and its initial handles.
@@ -159,14 +163,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     /// Panics unless `1 <= capacity < MAX_SIZE` (`1 << 30`), or if the chunk's slot allocation
     /// exceeds `isize::MAX` bytes.
     pub fn bounded_with_handles(capacity: usize) -> (Self, Producer<T, P, S>, Consumer<T, C, S>) {
-        Self::from_core_with_handles(Core::bounded(capacity))
+        Self::from_core_with_handles(Core::bounded(capacity, !P::MULTI, !C::MULTI))
     }
 
-    fn from_core_with_handles(
-        mut core: Core<T, S>,
-    ) -> (Self, Producer<T, P, S>, Consumer<T, C, S>) {
-        *core.shared.producer_taken.get_mut() = !P::MULTI;
-        *core.shared.consumer_taken.get_mut() = !C::MULTI;
+    fn from_core_with_handles(core: Core<T, S>) -> (Self, Producer<T, P, S>, Consumer<T, C, S>) {
         let queue = Self::from_core(core);
         let producer = queue.producer_handle();
         let consumer = queue.consumer_handle();
@@ -188,28 +188,14 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     }
 
     pub(super) fn try_issue_producer(&self) -> Option<Producer<T, P, S>> {
-        if !P::MULTI
-            && self
-                .core
-                .shared
-                .producer_taken
-                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_err()
-        {
+        if !P::MULTI && !self.core.shared.roles.producer().try_take() {
             return None;
         }
         Some(self.producer_handle())
     }
 
     pub(super) fn try_issue_consumer(&self) -> Option<Consumer<T, C, S>> {
-        if !C::MULTI
-            && self
-                .core
-                .shared
-                .consumer_taken
-                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_err()
-        {
+        if !C::MULTI && !self.core.shared.roles.consumer().try_take() {
             return None;
         }
         Some(self.consumer_handle())
@@ -321,10 +307,7 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
 impl<T, P: Role, S: SlotStorage<T>> Drop for Producer<T, P, S> {
     fn drop(&mut self) {
         if !P::MULTI {
-            self.core
-                .shared
-                .producer_taken
-                .store(false, Ordering::Release);
+            self.core.shared.roles.producer().release();
         }
     }
 }
@@ -398,10 +381,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
 impl<T, C: Role, S: SlotStorage<T>> Drop for Consumer<T, C, S> {
     fn drop(&mut self) {
         if !C::MULTI {
-            self.core
-                .shared
-                .consumer_taken
-                .store(false, Ordering::Release);
+            self.core.shared.roles.consumer().release();
         }
     }
 }

@@ -59,7 +59,7 @@ const WRAP_STARTS: [i64; 2] = [i64::MAX - 3, -4];
 #[test]
 fn single_producer_offers_keep_fifo_and_exact_capacity_across_ticket_wrap() {
     for position in WRAP_STARTS {
-        let core = Core::bounded(3);
+        let core = Core::bounded(3, false, false);
         set_empty_tickets(&core, position);
 
         for item in [1, 2, 3] {
@@ -82,7 +82,7 @@ fn single_producer_offers_keep_fifo_and_exact_capacity_across_ticket_wrap() {
 #[test]
 fn size_is_empty_when_the_consumer_wraps_before_the_producer_commits_its_tail() {
     for position in [i64::MAX - 1, -2] {
-        let core = Core::bounded(3);
+        let core = Core::bounded(3, false, false);
         set_empty_tickets(&core, position);
         // SAFETY: this test owns both roles and runs the consumer between payload and tail publication.
         let chunk = unsafe { &*core.producer.tail_chunk.load(Ordering::Relaxed) };
@@ -101,7 +101,7 @@ fn size_is_empty_when_the_consumer_wraps_before_the_producer_commits_its_tail() 
 #[test]
 fn a_claimed_consumer_can_drain_and_clear_batches_across_ticket_wrap() {
     for position in WRAP_STARTS {
-        let core = Core::bounded(3);
+        let core = Core::bounded(3, false, false);
         set_empty_tickets(&core, position);
         let mut items = vec![1, 2, 3, 4];
         // SAFETY: this test is the queue's only producer.
@@ -135,7 +135,7 @@ fn a_claimed_consumer_can_drain_and_clear_batches_across_ticket_wrap() {
 fn drain_takes_only_the_available_prefix_up_to_its_limit_across_ticket_wrap() {
     for position in WRAP_STARTS {
         for limit in [0, 1, 2, 3, 4, u64::MAX] {
-            let core = Core::bounded(3);
+            let core = Core::bounded(3, false, false);
             set_empty_tickets(&core, position);
             let mut received = Vec::new();
 
@@ -155,7 +155,7 @@ fn drain_takes_only_the_available_prefix_up_to_its_limit_across_ticket_wrap() {
 #[test]
 fn a_claimed_drain_stops_at_an_unpublished_slot_across_ticket_wrap() {
     for position in [i64::MAX - 1, -2] {
-        let core = Core::bounded(3);
+        let core = Core::bounded(3, false, false);
         set_empty_tickets(&core, position);
 
         // SAFETY: all offers use the multi-producer path, and only this test owns the reservation.
@@ -198,7 +198,7 @@ fn a_transfer_refusal_at_ticket_wrap_keeps_the_item_at_the_front() {
     }
 
     for position in WRAP_STARTS {
-        let core = Core::bounded(3);
+        let core = Core::bounded(3, false, false);
         set_empty_tickets(&core, position);
         let mut sink = OneItem(None);
         // SAFETY: this test is the only producer and consumer throughout both transfers.
@@ -221,7 +221,7 @@ fn a_transfer_refusal_at_ticket_wrap_keeps_the_item_at_the_front() {
 #[test]
 fn multi_producer_batches_keep_fifo_and_exact_capacity_across_ticket_wrap() {
     for position in WRAP_STARTS {
-        let core = Core::bounded(3);
+        let core = Core::bounded(3, false, false);
         set_empty_tickets(&core, position);
 
         // SAFETY: every producer call uses the multi-producer path.
@@ -247,7 +247,7 @@ fn multi_producer_batches_keep_fifo_and_exact_capacity_across_ticket_wrap() {
 fn a_linked_chunk_preserves_fifo_when_the_advanced_tail_wraps() {
     for position in [i64::MAX - 7, -8] {
         for multi_producer in [false, true] {
-            let core = Core::new(4, 2);
+            let core = Core::new(4, 2, false, false);
             set_empty_tickets(&core, position);
             let mut items = vec![1, 2, 3, 4];
 
@@ -302,14 +302,14 @@ fn the_queue_is_aligned_so_the_arc_header_sits_in_a_block_of_its_own() {
     assert_eq!(size_of::<Core<u64>>() % 128, 0);
     // `ArcInner` puts its two counters in front of the value; the value's 128-byte alignment
     // pushes it to the next block, so the counters share a line with nothing hot.
-    let shared = Arc::new(Core::<u64>::new(8, 0));
+    let shared = Arc::new(Core::<u64>::new(8, 0, false, false));
     assert_eq!(Arc::as_ptr(&shared) as usize % 128, 0);
 }
 
 #[test]
 fn partitions_do_not_share_a_core() {
-    let a = Arc::new(Core::<u64>::new(8, 0));
-    let b = Arc::new(Core::<u64>::new(8, 0));
+    let a = Arc::new(Core::<u64>::new(8, 0, false, false));
+    let b = Arc::new(Core::<u64>::new(8, 0, false, false));
     let (a, b) = (Arc::as_ptr(&a) as usize, Arc::as_ptr(&b) as usize);
 
     assert!(a.abs_diff(b) >= size_of::<Core<u64>>());
@@ -319,7 +319,7 @@ fn partitions_do_not_share_a_core() {
 fn sp_fill_moves_multi_chunk_batches_in_order_and_drops_each_item_once() {
     let drops = Rc::new(RefCell::new(Vec::new()));
     // Chunk size 4 holds 3 items per chunk (1 spare slot), so 25 items span > 8 chunks.
-    let core = Core::<DropTracked>::new(4, 0);
+    let core = Core::<DropTracked>::new(4, 0, false, false);
     let mut items: Vec<DropTracked> = (0..25).map(|id| DropTracked::new(id, &drops)).collect();
     let cap = items.capacity();
 
@@ -340,7 +340,7 @@ fn sp_fill_moves_multi_chunk_batches_in_order_and_drops_each_item_once() {
 #[test]
 fn mp_fill_moves_multi_chunk_batches_in_order_and_drops_each_item_once() {
     let drops = Rc::new(RefCell::new(Vec::new()));
-    let core = Core::<DropTracked>::new(4, 0);
+    let core = Core::<DropTracked>::new(4, 0, false, false);
     let mut items: Vec<DropTracked> = (0..25).map(|id| DropTracked::new(id, &drops)).collect();
 
     // SAFETY: only `mp_*` producer calls and single-thread consumer in this test.
@@ -360,7 +360,7 @@ fn mp_fill_moves_multi_chunk_batches_in_order_and_drops_each_item_once() {
 fn sp_fill_and_mp_fill_retain_unconsumed_suffix_in_order_on_bounded_partial_fill() {
     for use_mp in [false, true] {
         let drops = Rc::new(RefCell::new(Vec::new()));
-        let core = Core::<DropTracked>::bounded(5);
+        let core = Core::<DropTracked>::bounded(5, false, false);
         let mut items: Vec<DropTracked> = (0..12).map(|id| DropTracked::new(id, &drops)).collect();
 
         // First fill takes 5, leaving [5..12] in order.
@@ -419,21 +419,21 @@ fn sp_fill_and_mp_fill_handle_empty_and_zero_sized_types_including_drop() {
     assert_eq!(size_of::<ZstTracked>(), 0);
 
     // Empty Vec (including unallocated).
-    let core_sp = Core::<u32>::new(4, 0);
-    let core_mp = Core::<u32>::new(4, 0);
+    let core_sp = Core::<u32>::new(4, 0, false, false);
+    let core_mp = Core::<u32>::new(4, 0, false, false);
     let mut empty = Vec::<u32>::new();
     assert_eq!(unsafe { core_sp.sp_fill(&mut empty) }, 0);
     assert_eq!(unsafe { core_mp.mp_fill(&mut empty) }, 0);
     assert!(empty.is_empty());
 
     // Unit `()` across multiple chunks and bounded partial fill.
-    let unit_unbounded = Core::<()>::new(4, 0);
+    let unit_unbounded = Core::<()>::new(4, 0, false, false);
     let mut units = vec![(); 17];
     assert_eq!(unsafe { unit_unbounded.sp_fill(&mut units) }, 17);
     assert!(units.is_empty());
     assert_eq!(drain_all_sc(&unit_unbounded).len(), 17);
 
-    let unit_bounded = Core::<()>::bounded(3);
+    let unit_bounded = Core::<()>::bounded(3, false, false);
     let mut units = vec![(); 8];
     assert_eq!(unsafe { unit_bounded.mp_fill(&mut units) }, 3);
     assert_eq!(units.len(), 5);
@@ -442,7 +442,7 @@ fn sp_fill_and_mp_fill_handle_empty_and_zero_sized_types_including_drop() {
     // Drop-tracking ZST: every element dropped exactly once on partial fill.
     for use_mp in [false, true] {
         ZST_DROPS.with(|count| count.set(0));
-        let core = Core::<ZstTracked>::bounded(4);
+        let core = Core::<ZstTracked>::bounded(4, false, false);
         let mut items: Vec<ZstTracked> = (0..10).map(|_| ZstTracked).collect();
         let moved = if use_mp {
             unsafe { core.mp_fill(&mut items) }

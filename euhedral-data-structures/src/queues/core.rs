@@ -9,8 +9,10 @@
 
 use super::chunk::{Chunk, ChunkPool, FULL, LINK, SlotStorage, TaggedSlot};
 use super::consumer_claim::{ConsumerLock, QueueClaim};
+use super::core_config::Config;
 use super::queue::Sink;
-use super::queue_utils::{INCREMENT, MAX_SIZE, RESIZING, RingLayout, SHIFT};
+use super::queue_utils::{INCREMENT, MAX_SIZE, RESIZING, SHIFT};
+use super::role_access::{RoleFlag, RoleFlags};
 use super::sp_access::{ChunkEntry, QueueWord};
 use crate::atomics::CachePadded;
 use std::cell::UnsafeCell;
@@ -18,6 +20,10 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicUsize, Ordering};
 
 const _: () = {
+    assert!(size_of::<RoleFlag>() == size_of::<AtomicBool>());
+    assert!(align_of::<RoleFlag>() == align_of::<AtomicBool>());
+    assert!(size_of::<RoleFlags>() == size_of::<[AtomicBool; 2]>());
+    assert!(align_of::<RoleFlags>() == align_of::<AtomicBool>());
     assert!(size_of::<ChunkEntry>() == size_of::<AtomicBool>());
     assert!(align_of::<ChunkEntry>() == align_of::<AtomicBool>());
     assert!(size_of::<QueueWord>() == size_of::<AtomicI64>());
@@ -38,24 +44,12 @@ struct ProducerState<T, S: SlotStorage<T> = TaggedSlot<T>> {
     waiting_for_entry: UnsafeCell<bool>,
 }
 
-/// Fixed at construction and read by every operation.
-struct Config {
-    ring: RingLayout,
-    /// How far past `head` a producer may write, in counter units.
-    window: i64,
-    bounded: bool,
-    capacity: u64,
-    /// The most a multi-consumer drain takes per hold of the consumer lock.
-    max_consume_batch: u64,
-}
-
 /// Written only occasionally: the pool at chunk boundaries, the role flags when a handle is made, and
 /// the statistics. Kept off the hot lines so that traffic never invalidates them.
 pub(crate) struct Shared<T, S: SlotStorage<T> = TaggedSlot<T>> {
     pool: ChunkPool<T, S>,
     chunks_allocated: AtomicUsize,
-    pub(crate) producer_taken: AtomicBool,
-    pub(crate) consumer_taken: AtomicBool,
+    pub(super) roles: RoleFlags,
 }
 
 /// The queue's state, padded the way upstream pads it.
@@ -96,31 +90,36 @@ unsafe impl<T: Send, S: SlotStorage<T>> Sync for Core<T, S> {}
 
 impl<T, S: SlotStorage<T>> Core<T, S> {
     /// An unbounded queue whose chunks hold `round_chunk_size(chunk_size)` ring slots.
-    pub(crate) fn new(chunk_size: usize, max_pooled_chunks: usize) -> Self {
-        let ring = RingLayout::new(chunk_size.max(2) as u64);
-        Self::build(ring.mask() as i64, ring, false, u64::MAX, max_pooled_chunks)
+    pub(super) fn new(
+        chunk_size: usize,
+        max_pooled_chunks: usize,
+        producer_held: bool,
+        consumer_held: bool,
+    ) -> Self {
+        Self::build(
+            Config::new(chunk_size),
+            max_pooled_chunks,
+            (producer_held, consumer_held),
+        )
     }
 
     /// A queue that holds exactly `capacity` elements and never allocates another chunk.
-    pub(crate) fn bounded(capacity: usize) -> Self {
+    pub(super) fn bounded(capacity: usize, producer_held: bool, consumer_held: bool) -> Self {
         assert!(capacity > 0, "capacity must be positive");
         assert!(
             (capacity as u64) < MAX_SIZE,
             "capacity must be below {MAX_SIZE}"
         );
-        // One spare slot lets a full ring be told apart from an empty one.
-        let ring = RingLayout::new(capacity as u64 + 1);
-        Self::build((capacity as i64) << SHIFT, ring, true, capacity as u64, 0)
+        Self::build(Config::bounded(capacity), 0, (producer_held, consumer_held))
     }
 
     fn build(
-        window: i64,
-        ring: RingLayout,
-        bounded: bool,
-        capacity: u64,
+        config: Config,
         max_pooled_chunks: usize,
+        (producer_held, consumer_held): (bool, bool),
     ) -> Self {
-        let first = Chunk::new(ring.len());
+        let roles = RoleFlags::new(producer_held, consumer_held).0;
+        let first = Chunk::new(config.ring.len());
         let pool = ChunkPool::new(max_pooled_chunks);
         let first = Box::into_raw(first);
         Self {
@@ -130,30 +129,23 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 head_chunk: UnsafeCell::new(first),
             }),
             producer: CachePadded::new(ProducerState {
-                epoch: QueueWord::new(window),
+                epoch: QueueWord::new(config.window),
                 tail_chunk: AtomicPtr::new(first),
                 waiting_for_entry: UnsafeCell::new(false),
             }),
             shared: CachePadded::new(Shared {
                 pool,
                 chunks_allocated: AtomicUsize::new(0),
-                producer_taken: AtomicBool::new(false),
-                consumer_taken: AtomicBool::new(false),
+                roles,
             }),
-            config: CachePadded::new(Config {
-                ring,
-                window,
-                bounded,
-                capacity,
-                max_consume_batch: u64::MAX,
-            }),
+            config: CachePadded::new(config),
             mc_lock: CachePadded::new(QueueClaim::new()),
         }
     }
 
     #[inline]
     pub(crate) fn capacity(&self) -> u64 {
-        self.config.capacity
+        self.config.capacity()
     }
 
     pub(crate) fn max_pooled_chunks(&self) -> usize {
@@ -170,12 +162,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 
     #[inline]
     pub(crate) fn max_consume_batch(&self) -> u64 {
-        self.config.max_consume_batch
+        self.config.max_consume_batch()
     }
 
     /// Sets the batch cap while the queue is still unshared.
     pub(crate) fn set_max_consume_batch(&mut self, batch: u64) {
-        self.config.max_consume_batch = batch;
+        self.config.set_max_consume_batch(batch);
     }
 
     // ----- Consumer lock (multiple consumers) -----
