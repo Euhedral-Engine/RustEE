@@ -269,6 +269,7 @@ impl<T> Slab<T> {
             final(self).size() == old(self).size(),
             final(self).vacancy_order() == old(self).vacancy_order(),
             final(self).reserved_slots() >= old(self).reserved_slots(),
+            old(self).size() + additional <= old(self).reserved_slots() ==> result.is_ok(),
             result.is_ok() ==> final(self).reserved_slots()
                 == if old(self).reserved_slots() >= old(self).size() + additional {
                     old(self).reserved_slots()

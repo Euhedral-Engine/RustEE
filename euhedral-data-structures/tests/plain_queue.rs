@@ -46,6 +46,27 @@ fn a_bounded_queue_needs_room_for_at_least_one_element() {
 }
 
 #[test]
+fn fill_takes_what_fits_and_leaves_the_rest() {
+    let mut queue = PlainQueue::bounded(3);
+    let mut items = vec![1, 2, 3, 4, 5];
+
+    assert_eq!(queue.fill(&mut items), 3);
+    assert_eq!(items, [4, 5]);
+    assert_eq!(queue.fill(&mut items), 0);
+    assert_eq!(items, [4, 5]);
+    assert_eq!(queue.poll(), Some(1));
+    assert_eq!(queue.poll(), Some(2));
+    assert_eq!(queue.poll(), Some(3));
+    assert_eq!(queue.poll(), None);
+
+    let mut unbounded = PlainQueue::new(2);
+    let mut all: Vec<i32> = (0..40).collect();
+    assert_eq!(unbounded.fill(&mut all), 40);
+    assert!(all.is_empty());
+    assert_eq!(unbounded.fill(&mut all), 0);
+}
+
+#[test]
 fn drain_hands_over_up_to_the_limit_in_order() {
     let mut queue = PlainQueue::new(4);
     queue.fill(&mut (0..10).collect());

@@ -1,10 +1,10 @@
 //! The rules a file's label sets, read from its tokens (comments and strings dropped), with no name resolution:
 //!
-//! - proven: no attribute or name that makes Verus take code unchecked (only the `verifier::` attributes in
-//!   `ALLOWED_VERIFIER`), no `assume` or `admit`, no build switch but `#[cfg(verus_keep_ghost)]` (and the lint-only
-//!   `#[cfg_attr(not(doc), allow(..))]`), no `#[path]` or `include!`, code only Verus compiles is spec or proof and an
-//!   item under `#[cfg(verus_keep_ghost)]` is no inline module; outside the exempt folder, a `vstd` path is one on
-//!   `ALLOWED_VSTD`, written whole, and vstd's invariant macros are not used;
+//! - proven: the general attributes and build switches follow `ALLOWED_VERIFIER`, `#[cfg(verus_keep_ghost)]`,
+//!   and the lint-only `#[cfg_attr(not(doc), allow(..))]`. The trust guide lists the scoped exceptions for prophetic
+//!   specs, waiter loop bounds, and test mounts. No unchecked bodies, assumptions, or `include!` are allowed.
+//!   Code only Verus compiles is spec or proof, and a Verus-only module keeps its own label. Outside the exempt
+//!   folder, each `vstd` path is written whole and belongs to `ALLOWED_VSTD`.
 //! - plain: nothing of Verus at all (no `verus!`, `vstd`, `verifier::` or `#[verifier(..)]`, `verus_keep_ghost`, nor
 //!   Verus's attribute macros).
 //!
@@ -12,7 +12,7 @@
 
 use super::tokens::{Token, is_ident_start};
 
-/// The `verifier::` attributes a proven file may use: none of them switches checking off.
+/// The `verifier::` attributes allowed in every proven file.
 const ALLOWED_VERIFIER: &[&str] = &[
     "accept_recursive_types",
     "reject_recursive_types",

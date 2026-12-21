@@ -40,8 +40,17 @@
   "crate": "euhedral-data-structures",
   "seeds": 1,
   "commands": [
-   "cargo miri test -p euhedral-data-structures --test plain_queue -- --exact a_panicking_consumer_still_counts_the_element_it_took clear_leaves_the_queue_empty_and_reusable_when_a_destructor_unwinds",
+   "cargo miri test -p euhedral-data-structures --test plain_queue -- --exact fill_takes_what_fits_and_leaves_the_rest a_panicking_consumer_still_counts_the_element_it_took clear_leaves_the_queue_empty_and_reusable_when_a_destructor_unwinds",
    "cargo miri test -p euhedral-data-structures --test partitioned_queues -- --exact spsc::drain_visits_partitions_in_order_up_to_the_limit mpmc::the_whole_queue_budget_continues_past_a_partition_that_stopped an_unavailable_partition_releases_roles_already_claimed_by_the_wrapper clearing_contended_partitions_leaves_every_partition_intact a_destructor_unwind_releases_every_partition_claim"
+  ]
+ },
+ {
+  "name": "data-structures: native synchronization contracts",
+  "crate": "euhedral-data-structures",
+  "seeds": 1,
+  "commands": [
+   "cargo miri test -p euhedral-data-structures --lib -- --exact sync::lifecycle::tests::a_poisoned_lifecycle_lock_still_locks sync::lifecycle::tests::try_lock_reports_a_held_mutex sync::lifecycle::tests::a_poisoned_lock_gives_its_exclusive_owner_the_value sync::lifecycle::tests::reacquiring_a_lifecycle_lock_observes_the_last_write sync::waiters::registrations::tests::a_nested_wait_that_returns_keeps_the_outer_wait_registered sync::waiters::registrations::tests::a_nested_wait_that_unwinds_keeps_the_outer_wait_registered sync::waiters::registrations::tests::a_nested_wake_drains_the_list_and_the_outer_wait_registers_again sync::waiters::registrations::tests::a_new_registration_has_its_own_identity_while_an_old_handle_is_live sync::waiters::registrations::tests::a_wait_that_unwinds_releases_its_registration_and_keeps_the_peer",
+   "cargo miri test -p euhedral-data-structures --test public_api -- --exact owned_access_follows_an_ordered_handoff owned_copy_access_follows_handoffs_in_both_directions owned_drops_its_value_once_after_a_callback_unwinds waiters_park_until_wakes_multiple_threads_on_wake_all waiters_park_until_deadline_handles_woken_expired_and_already_done"
   ]
  },
  {

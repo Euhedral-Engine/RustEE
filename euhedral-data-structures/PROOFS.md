@@ -185,7 +185,9 @@ the source suffix in order. The verified queue chooses the prefix length,
 every ring transition, and every item handed to each callback. The cleanup
 routine also runs from a Rust destructor if a payload destructor unwinds.
 Runtime tests exercise the destructor and allocator, including reuse of the
-last ring, allocation only on growth, and release of retired rings.
+last ring, allocation only on growth, and release of retired rings. A Miri
+case exercises suffix preservation across a partial fill and a full queue's
+zero-prefix fill.
 
 Verified PlainQueue callers can import `prepare_callbacks` with
 `broadcast use`. Its lemmas establish the
@@ -286,8 +288,9 @@ sequence agrees with the physical links. A successful insertion reuses its
 head or uses a reserved slot. A full slab returns the value or the uncalled
 constructor and keeps its capacity. A checked lookup returns the corresponding value
 or reports absence. Mutable access can change only the returned value.
-Reserve preserves the values and vacancy order, and clear leaves no live
-slots.
+Reserve preserves the values and vacancy order. It succeeds without growing
+storage when the occupied count plus the request fits the reserved slots.
+Clear leaves no live slots.
 
 The [free-list proofs](src/collections/verus/slab.rs) use Verus's vector
 sequence model and the [Rust replacement contract](src/collections/verus/std_specs.rs).
@@ -425,8 +428,9 @@ During a write, access goes through the callback's reference, including access
 on the same thread. The [raw cell boundary](src/sync/owned/trusted.rs) translates
 permissions into Rust references. It relies on native `UnsafeCell` access,
 Rust destruction and borrow lifetimes, and the [thread-view contracts](../euhedral-weak-memory/PROOFS.md).
-The [runtime tests](tests/public_api.rs) exercise ordered handoff and destruction
-when a callback unwinds.
+The [runtime tests](tests/public_api.rs) exercise ordered handoff in both
+directions, copy access, and destruction when a callback unwinds. Miri runs
+these cases against the native cell.
 
 ## Lifecycle locks
 
@@ -444,6 +448,7 @@ standard-library acquisition, exclusion, guard identity, access, and poison
 ownership. A value observed within one guard or borrow has no proof of continuity
 across released acquisitions. The [runtime tests](tests/unit/sync/lifecycle.rs)
 exercise re-locking after a write, poison recovery, and debug hot-scope checks.
+Miri selects native contention, poison recovery, and re-locking.
 
 ## Waiters
 
@@ -473,4 +478,5 @@ identity, the vector storage operations, and Rust destructor dispatch during
 unwind. The pinned verifier handles by-value predicate calls. Verified closures
 with mutable-reference captures are outside that support. The
 [registration tests](tests/unit/sync/waiters/registrations.rs) exercise nested
-cleanup, unwinding, and re-registration after a wake.
+cleanup, allocation identity, unwinding, and re-registration after a wake.
+Miri runs these cases alongside the public wake and deadline tests.
