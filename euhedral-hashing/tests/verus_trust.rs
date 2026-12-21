@@ -50,6 +50,26 @@ const PLAIN_QUEUE_CALLBACKS_SHA256: &str =
 const CALLBACK_INVOCATIONS: &str =
     "euhedral-data-structures/src/queues/plain_queue/callbacks/invocation.rs";
 
+const SIZE_CLASS_POOL: &str = "euhedral-data-structures/src/pool/size_class_pool.rs";
+const SIZE_CLASS_CONSTRUCTION: &str =
+    "euhedral-data-structures/src/pool/size_class_pool/construction.rs";
+const SIZE_CLASS_ARRAY_ADAPTER: &str =
+    "euhedral-data-structures/src/pool/size_class_pool/construction/native.rs";
+// The native initializer uses the checked step's exact receiver, precondition, and transition.
+// Pin the model, the step, and the adapter together. Verus still verifies the construction file.
+const SIZE_CLASS_ARRAY_SOURCES: [(&str, Label, &str); 2] = [
+    (
+        SIZE_CLASS_CONSTRUCTION,
+        Label::Proven,
+        "e7d622b4cc6467d3c4a20906592deb85b1d961eb2c4ce44e787c37ef843dd752",
+    ),
+    (
+        SIZE_CLASS_ARRAY_ADAPTER,
+        Label::Trusted,
+        "5a41429394799ac379694b710a819fd9df3e4156c6eca23590188ad6c51fad3c",
+    ),
+];
+
 /// What the check finds: the problems, and the file list each crate with labelled files should have.
 struct Checked {
     problems: Vec<String>,
@@ -91,6 +111,16 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
                 "callback ownership: audited source differs from its pin".to_owned(),
             ));
         }
+        if let Some((_, expected_label, expected_sha)) = SIZE_CLASS_ARRAY_SOURCES
+            .iter()
+            .find(|(path, _, _)| source.path == *path)
+            && (found != *expected_label || sha256(source.text.as_bytes()) != *expected_sha)
+        {
+            lines.push((
+                1,
+                "size-class array: audited source differs from its pin".to_owned(),
+            ));
+        }
         if source.path == CALLBACK_INVOCATIONS {
             lines.extend(callback_invocation_problems(tokens));
             if found != Label::Proven {
@@ -130,6 +160,20 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             problems.push(format!(
                 "{child}:1: callback ownership: missing callback boundary source"
             ));
+        }
+    }
+    if sources.iter().any(|source| {
+        source.path == SIZE_CLASS_POOL
+            || SIZE_CLASS_ARRAY_SOURCES
+                .iter()
+                .any(|(path, _, _)| source.path == *path)
+    }) {
+        for (path, _, _) in SIZE_CLASS_ARRAY_SOURCES {
+            if !sources.iter().any(|source| source.path == path) {
+                problems.push(format!(
+                    "{path}:1: size-class array: missing audited source"
+                ));
+            }
         }
     }
     let labelled_members: BTreeSet<String> = labelled.keys().cloned().collect();
@@ -439,6 +483,63 @@ fn only_approved_pool_retry_loops_may_omit_their_decreases_clauses() {
         format!("impl Credits {{ pub fn outer() {{ {retry} }} }}"),
     ] {
         assert!(names(&check_retry(path, &wrong), "unchecked code"));
+    }
+}
+
+#[test]
+fn size_class_array_requires_the_recorded_callback_and_contract() {
+    let root = workspace();
+    let step = fs::read_to_string(root.join(SIZE_CLASS_CONSTRUCTION)).unwrap();
+    let adapter = fs::read_to_string(root.join(SIZE_CLASS_ARRAY_ADAPTER)).unwrap();
+    let problems = |step: &str, adapter: &str| {
+        let member = "euhedral-data-structures";
+        let sources = [
+            Source {
+                path: SIZE_CLASS_CONSTRUCTION.to_owned(),
+                member: member.to_owned(),
+                text: step.to_owned(),
+            },
+            Source {
+                path: SIZE_CLASS_ARRAY_ADAPTER.to_owned(),
+                member: member.to_owned(),
+                text: adapter.to_owned(),
+            },
+        ];
+        check("", &[(member.to_owned(), MANIFEST.to_owned())], &sources).problems
+    };
+    assert!(problems(&step, &adapter).is_empty());
+    for (anchor, replacement) in [
+        (
+            "requires old(self).wf(),",
+            "requires old(self).wf() && false,",
+        ),
+        (
+            "ensures final(self).step_from(*old(self), result),",
+            "ensures true,",
+        ),
+    ] {
+        assert!(step.contains(anchor));
+        let changed = step.replacen(anchor, replacement, 1);
+        assert!(problems(&changed, &adapter).contains(&format!(
+            "{SIZE_CLASS_CONSTRUCTION}:1: size-class array: audited source differs from its pin"
+        )));
+    }
+    for (anchor, replacement) in [
+        ("builder.step()", "other.step()"),
+        (
+            "builder.step()",
+            "{ let _ = builder.step(); builder.step() }",
+        ),
+        (
+            "steps@[N as int] == *final(builder)",
+            "steps@[N as int] == *old(builder)",
+        ),
+    ] {
+        assert!(adapter.contains(anchor));
+        let changed = adapter.replacen(anchor, replacement, 1);
+        assert!(problems(&step, &changed).contains(&format!(
+            "{SIZE_CLASS_ARRAY_ADAPTER}:1: size-class array: audited source differs from its pin"
+        )));
     }
 }
 
