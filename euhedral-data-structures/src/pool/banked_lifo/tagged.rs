@@ -23,8 +23,8 @@ use super::trusted::chain::{ChainEdit, ChainEditResult, OwnedChain, publication_
 use super::trusted::gate_model::publish_bank;
 #[cfg(verus_keep_ghost)]
 use super::trusted::tags::{
-    self, DependentRead, FrozenObservation, Generations, HeadInit, HeadMark, MarkObservation,
-    ReadGuard, TagHistory,
+    self, DependentRead, FrozenObservation, Generations, HeadInit, HeadMark, LatestSample,
+    MarkObservation, ReadGuard, TagHistory,
 };
 use super::trusted::{Activation, ChainStorage, GateModel, LinkDirectory, Published, StampLog};
 use super::word::cursor;
@@ -464,23 +464,18 @@ impl TaggedHead {
     #[inline]
     #[verus_spec(word =>
         with Tracked(vs): Tracked<&mut ViewSeen>
-            -> observation: Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>
+            -> observation: Tracked<LatestSample>
         requires self.wf(),
         ensures
             in_range(word, self.capacity()),
-            observation@.0.loc() == self.loc(),
-            observation@.1.loc() == self.loc(),
-            observation@.0.hist().is_max_timestamp(observation@.2.load_timestamp),
-            observation@.1.hist().is_max_timestamp(observation@.2.load_timestamp + 1),
-            update_success(observation@.0, observation@.1, old(vs)@, final(vs)@, word, word, Ordering::Acquire, observation@.2),
+            final(vs)@.contains(old(vs)@),
+            observation@.witnessed(self.loc(), self.history_id(), word, old(vs)@, final(vs)@),
         opens_invariants [self.namespace()]
         no_unwind
     )]
     pub(super) fn sample(&self) -> u64 {
         proof_decl! {
-            let ghost prior;
-            let ghost post;
-            let ghost event;
+            let tracked observation;
         }
         let word = verus_exec_expr! {{
             let result;
@@ -497,9 +492,6 @@ impl TaggedHead {
                     assert(word | 0u64 == word) by (bit_vector);
                     advance(before, pt, first, last, word, word, step);
                     last_is_unique(pt, first, last + 1);
-                    prior = before;
-                    post = pt;
-                    event = step;
                     let previous = ledger.value();
                     let mark = previous.marks[last];
                     let known = generations(design.1);
@@ -509,12 +501,14 @@ impl TaggedHead {
                     tags::append_valid(previous, before.hist(), last, known, mark, step.store_message_view, known, false);
                     register_top(self.directory(), previous, last + 1, mark, false);
                     self.stamp_log.borrow().append(tags::append(previous, last + 1, mark, false), &mut ledger);
+                    let tracked stamp = self.stamp_log.borrow().observe(last + 1, mark, &ledger);
+                    observation = LatestSample { stamp, before, after: pt, update: step };
                     contents = (pt, ((design, ledger), stored));
                 }
             });
             result
         }};
-        proof_with! { |= Ghost((prior, post, event)) }
+        proof_with! { |= Tracked(observation) }
         word
     }
 

@@ -1,13 +1,19 @@
 // verus: proven
 //! Mutation identities for issued bank stamps.
 
+use core::sync::atomic::Ordering;
+
 use euhedral_weak_memory::atomic_weak::AtomicHistory;
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use euhedral_weak_memory::atomic_weak::PAtomicWeakU64;
+use euhedral_weak_memory::atomic_weak::UpdateData;
 use euhedral_weak_memory::atomic_weak::group_view_history;
+use euhedral_weak_memory::atomic_weak::update_success;
 use euhedral_weak_memory::thread_view::ThreadView;
 use verus_state_machines_macros::tokenized_state_machine;
+use vstd::cell::CellId;
 use vstd::prelude::*;
+use vstd::tokens::InstanceId;
 
 use super::super::gate::HeadIdentity;
 use super::super::tagged::{in_range, tag};
@@ -449,6 +455,59 @@ impl HeadInit {
 }
 
 pub(in crate::pool::banked_lifo) type MarkObservation = stamp_log::observations;
+
+pub tracked struct LatestSample {
+    pub(in crate::pool::banked_lifo) tracked stamp: MarkObservation,
+    pub(in crate::pool::banked_lifo) ghost before: AtomicPointsTo<u64>,
+    pub(in crate::pool::banked_lifo) ghost after: AtomicPointsTo<u64>,
+    pub(in crate::pool::banked_lifo) ghost update: UpdateData,
+}
+
+impl LatestSample {
+    pub(in crate::pool::banked_lifo) open spec fn witnessed(
+        self, loc: CellId, history: InstanceId, word: u64, prior: ThreadView, current: ThreadView,
+    ) -> bool {
+        &&& self.before.loc() == loc
+        &&& self.after.loc() == loc
+        &&& self.before.hist().is_max_timestamp(self.update.load_timestamp)
+        &&& self.after.hist().is_max_timestamp(self.update.load_timestamp + 1)
+        &&& self.stamp.instance_id() == history
+        &&& self.stamp.element().0 == self.update.load_timestamp + 1
+        &&& self.stamp.element().1.word == word
+        &&& update_success(self.before, self.after, prior, current, word, word,
+            Ordering::Acquire, self.update)
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn during(
+        self, loc: CellId, history: InstanceId, word: u64, invoked: ThreadView, returned: ThreadView,
+    ) -> bool {
+        &&& self.before.loc() == loc
+        &&& self.after.loc() == loc
+        &&& self.stamp.instance_id() == history
+        &&& self.stamp.element().0 == self.update.load_timestamp + 1
+        &&& self.stamp.element().1.word == word
+        &&& self.before.hist().is_max_timestamp(self.update.load_timestamp)
+        &&& self.before.hist().value(self.update.load_timestamp) == word
+        &&& self.after.hist().is_max_timestamp(self.stamp.element().0)
+        &&& self.after.hist().value(self.stamp.element().0) == word
+        &&& (self.before.get_timestamp(invoked).is_none()
+            || self.before.get_timestamp(invoked).unwrap() < self.stamp.element().0)
+        &&& self.after.get_timestamp(returned).is_some()
+        &&& self.after.get_timestamp(returned).unwrap() >= self.stamp.element().0
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn bound_to_invocation(
+        &self, loc: CellId, history: InstanceId, word: u64, invoked: ThreadView,
+        before: ThreadView, after: ThreadView, returned: ThreadView,
+    )
+        requires self.witnessed(loc, history, word, before, after),
+            before.contains(invoked), returned.contains(after),
+        ensures self.during(loc, history, word, invoked, returned),
+    {
+        self.before.get_timestamp_monotonic(before, invoked);
+        self.after.get_timestamp_monotonic(returned, after);
+    }
+}
 
 pub(in crate::pool::banked_lifo) tracked struct ReadGuard<'a> {
     pub tracked lease: &'a ReaderLease,

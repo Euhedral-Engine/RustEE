@@ -18,7 +18,7 @@ use super::trusted::chain::{ChainEdit, ChainEditResult, OwnedChain, owns_write, 
 #[cfg(verus_keep_ghost)]
 use super::trusted::link_model::{LinkOwner, SeenLink, TaggedPop};
 #[cfg(verus_keep_ghost)]
-use super::trusted::tags::{DependentRead, MarkObservation};
+use super::trusted::tags::{DependentRead, LatestSample, MarkObservation};
 use super::word::{CLOSED, COHORT, END, FROZEN, MAX_READERS, low_index};
 
 verus! {
@@ -90,9 +90,9 @@ impl FastHead {
             if current_tag == FROZEN {
                 proof_with! { Tracked(&mut *vs) }
                 self.change_bank(expected);
-                proof_decl! { let ghost _observed; }
+                proof_decl! { let tracked _observed; }
                 expected = {
-                    proof_with! { Tracked(&mut *vs) => Ghost(_observed) }
+                    proof_with! { Tracked(&mut *vs) => Tracked(_observed) }
                     self.tagged.sample()
                 };
                 continue;
@@ -117,9 +117,9 @@ impl FastHead {
             ))]
             loop {
                 if state & CLOSED != 0 {
-                    proof_decl! { let ghost _observed; }
+                    proof_decl! { let tracked _observed; }
                     expected = {
-                        proof_with! { Tracked(&mut *vs) => Ghost(_observed) }
+                        proof_with! { Tracked(&mut *vs) => Tracked(_observed) }
                         self.tagged.sample()
                     };
                     continue 'attempt;
@@ -127,9 +127,9 @@ impl FastHead {
                 if state == MAX_READERS {
                     proof_with! { Tracked(&mut *vs) }
                     self.use_fallback(expected);
-                    proof_decl! { let ghost _observed; }
+                    proof_decl! { let tracked _observed; }
                     expected = {
-                        proof_with! { Tracked(&mut *vs) => Ghost(_observed) }
+                        proof_with! { Tracked(&mut *vs) => Tracked(_observed) }
                         self.tagged.sample()
                     };
                     continue 'attempt;
@@ -163,9 +163,9 @@ impl FastHead {
                         }
                         proof_with! { Tracked(&mut *vs) }
                         reader.release();
-                        proof_decl! { let ghost _observed; }
+                        proof_decl! { let tracked _observed; }
                         expected = {
-                            proof_with! { Tracked(&mut *vs) => Ghost(_observed) }
+                            proof_with! { Tracked(&mut *vs) => Tracked(_observed) }
                             self.tagged.sample()
                         };
                         continue 'attempt;
@@ -178,7 +178,7 @@ impl FastHead {
 
     #[verus_spec(out =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Ghost(links_ns): Ghost<int>
-            -> replaced: Tracked<Option<TaggedPop>>
+            -> outcome: Tracked<(Option<TaggedPop>, Option<LatestSample>)>
         requires
             self.wf(),
             self.uses_links(links@, links_ns),
@@ -186,17 +186,18 @@ impl FastHead {
             final(vs)@.contains(old(vs)@),
             match out {
                 Ok(Some(slot)) => {
-                    &&& replaced@.is_some()
+                    &&& outcome@.0.is_some()
+                    &&& outcome@.1.is_none()
                     &&& slot < self.capacity()
-                    &&& replaced@.unwrap().slot == slot
-                    &&& valid_successor(replaced@.unwrap().seen.receipt.element().1, self.capacity())
-                    &&& replaced@.unwrap().seen.point.loc() == links@[slot as int].loc()
-                    &&& replaced@.unwrap().seen.receipt.instance_id() == links@[slot as int].history_id()
-                    &&& replaced@.unwrap().seen.witnessed()
-                    &&& replaced@.unwrap().effect.owner.is_some()
+                    &&& outcome@.0.unwrap().slot == slot
+                    &&& valid_successor(outcome@.0.unwrap().seen.receipt.element().1, self.capacity())
+                    &&& outcome@.0.unwrap().seen.point.loc() == links@[slot as int].loc()
+                    &&& outcome@.0.unwrap().seen.receipt.instance_id() == links@[slot as int].history_id()
+                    &&& outcome@.0.unwrap().seen.witnessed()
+                    &&& outcome@.0.unwrap().effect.owner.is_some()
                     &&& {
-                        let owner = replaced@.unwrap().effect.owner.unwrap();
-                        let seen = replaced@.unwrap().seen;
+                        let owner = outcome@.0.unwrap().effect.owner.unwrap();
+                        let seen = outcome@.0.unwrap().seen;
                         &&& owns_write(self.tagged.directory(), slot as nat, owner, final(vs)@)
                         &&& owner.publication().id == links@[slot as int].history_id()
                         &&& owner.publication().point.loc() == links@[slot as int].loc()
@@ -204,9 +205,17 @@ impl FastHead {
                         &&& owner.write.value().successor == seen.receipt.element().1
                     }
                 },
-                Ok(None) => replaced@.is_none(),
+                Ok(None) => {
+                    let empty = outcome@.1.unwrap();
+                    let word = empty.stamp.element().1.word;
+                    &&& outcome@.0.is_none()
+                    &&& outcome@.1.is_some()
+                    &&& word as u32 == END
+                    &&& tag(word) < FROZEN
+                    &&& empty.during(self.tagged.loc(), self.tagged.history_id(), word, old(vs)@, final(vs)@)
+                },
                 Err(cohort) =>
-                    replaced@.is_none() && in_range(cohort, self.capacity()) && tag(cohort) == COHORT,
+                    outcome@.0.is_none() && outcome@.1.is_none() && in_range(cohort, self.capacity()) && tag(cohort) == COHORT,
             },
         opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace(), links_ns]
         no_unwind
@@ -231,7 +240,7 @@ impl FastHead {
                 Ok(current) => current,
                 Err(cohort) => {
                     return {
-                        proof_with! { |= Tracked(None) }
+                        proof_with! { |= Tracked((None, None)) }
                         Err(cohort)
                     };
                 }
@@ -243,16 +252,24 @@ impl FastHead {
             }
             let slot = low_index(word);
             if slot == END {
-                proof_decl! { let ghost _sample; }
+                proof_decl! {
+                    let ghost before = vs@;
+                    let tracked sample;
+                }
                 let confirmed = {
-                    proof_with! { Tracked(&mut *vs) => Ghost(_sample) }
+                    proof_with! { Tracked(&mut *vs) => Tracked(sample) }
                     self.tagged.sample()
                 };
+                proof_decl! { let ghost after = vs@; }
                 proof_with! { Tracked(&mut *vs) }
                 reader.release();
                 if confirmed == word {
+                    proof! {
+                        sample.bound_to_invocation(self.tagged.loc(), self.tagged.history_id(), confirmed,
+                            initial, before, after, vs@);
+                    }
                     return {
-                        proof_with! { |= Tracked(None) }
+                        proof_with! { |= Tracked((None, Some(sample))) }
                         Ok(None)
                     };
                 }
@@ -291,7 +308,7 @@ impl FastHead {
                     let tracked replaced = Some(TaggedPop { slot, revision: changed_at.0@.0.unwrap(), seen: observed, effect });
                 }
                 return {
-                    proof_with! { |= Tracked(replaced) }
+                    proof_with! { |= Tracked((replaced, None)) }
                     Ok(Some(slot))
                 };
             }
@@ -381,8 +398,8 @@ impl FastHead {
             proof_with! { Tracked(&mut *vs) }
             self.change_bank(word);
             word = {
-                proof_decl! { let ghost _sample; }
-                proof_with! { Tracked(&mut *vs) => Ghost(_sample) }
+                proof_decl! { let tracked _sample; }
+                proof_with! { Tracked(&mut *vs) => Tracked(_sample) }
                 self.tagged.sample()
             };
         }
@@ -469,20 +486,29 @@ impl FastHead {
     }
 
     #[verus_spec(out =>
-        with Tracked(vs): Tracked<&mut ViewSeen> -> removed: Tracked<Option<OwnedChain>>
+        with Tracked(vs): Tracked<&mut ViewSeen> -> outcome: Tracked<(Option<OwnedChain>, Option<LatestSample>)>
         requires self.wf(),
         ensures
             final(vs)@.contains(old(vs)@),
             match out {
                 Ok(slot) => {
                     &&& (slot < self.capacity() || slot == END)
-                    &&& removed@.is_some() == (slot != END)
-                    &&& removed@.is_some() ==> {
-                        let chain = removed@.unwrap();
+                    &&& outcome@.0.is_some() == (slot != END)
+                    &&& outcome@.1.is_some() == (slot == END)
+                    &&& outcome@.0.is_some() ==> {
+                        let chain = outcome@.0.unwrap();
                         chain.valid(self.tagged.directory(), final(vs)@) && top(chain.order) == slot
                     }
+                    &&& outcome@.1.is_some() ==> {
+                        let empty = outcome@.1.unwrap();
+                        let word = empty.stamp.element().1.word;
+                        &&& word as u32 == END
+                        &&& tag(word) < FROZEN
+                        &&& empty.during(self.tagged.loc(), self.tagged.history_id(), word, old(vs)@, final(vs)@)
+                    }
                 },
-                Err(word) => removed@.is_none() && tag(word) == COHORT && in_range(word, self.capacity()),
+                Err(word) => outcome@.0.is_none() && outcome@.1.is_none()
+                    && tag(word) == COHORT && in_range(word, self.capacity()),
             },
         opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace()]
         no_unwind
@@ -502,21 +528,28 @@ impl FastHead {
                 Ok(word) => word,
                 Err(cohort) => {
                     return {
-                        proof_with! { |= Tracked(None) }
+                        proof_with! { |= Tracked((None, None)) }
                         Err(cohort)
                     };
                 }
             };
             let slot = low_index(word);
             if slot == END {
-                proof_decl! { let ghost _sample; }
+                proof_decl! {
+                    let ghost before = vs@;
+                    let tracked sample;
+                }
                 let confirmed = {
-                    proof_with! { Tracked(&mut *vs) => Ghost(_sample) }
+                    proof_with! { Tracked(&mut *vs) => Tracked(sample) }
                     self.tagged.sample()
                 };
                 if confirmed == word {
+                    proof! {
+                        sample.bound_to_invocation(self.tagged.loc(), self.tagged.history_id(), confirmed,
+                            initial, before, vs@, vs@);
+                    }
                     return {
-                        proof_with! { |= Tracked(None) }
+                        proof_with! { |= Tracked((None, Some(sample))) }
                         Ok(END)
                     };
                 }
@@ -536,7 +569,7 @@ impl FastHead {
                     removed.unwrap().preserve_view(self.tagged.directory(), edited.0@.1, vs@);
                 }
                 return {
-                    proof_with! { |= Tracked(removed) }
+                    proof_with! { |= Tracked((removed, None)) }
                     Ok(slot)
                 };
             }

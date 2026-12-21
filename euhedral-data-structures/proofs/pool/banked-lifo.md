@@ -113,6 +113,11 @@ bound the actual relaxed read from both sides. The installed successor
 is the one written by the removed slot's publisher, and the caller gets
 that slot's unique write authority.
 
+Tagged pop and detach return an empty result only with a receipt for a
+matching latest head sample. The Acquire RMW records that sample in the
+same head's history. Its timestamp is newer than the invocation's entry
+view, and the view at return covers it.
+
 Verified tagged construction covers full and empty initial chains.
 The physical blind push writes the reserved link to the observed top.
 Its winning CAS publishes that owner. A failed attempt returns the

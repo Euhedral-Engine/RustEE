@@ -31,6 +31,7 @@ euhedral-data-structures/src/pool/banked_lifo/verus/tags.rs DependentRead object
 euhedral-data-structures/src/pool/banked_lifo/verus/tags.rs FrozenObservation objective
 euhedral-data-structures/src/pool/banked_lifo/verus/tags.rs HeadInit objective
 euhedral-data-structures/src/pool/banked_lifo/verus/tags.rs HeadMark objective
+euhedral-data-structures/src/pool/banked_lifo/verus/tags.rs LatestSample objective
 euhedral-data-structures/src/pool/banked_lifo/verus/tags.rs ReadGuard objective
 euhedral-data-structures/src/pool/banked_lifo/verus/tags.rs TagHistory objective
 euhedral-data-structures/src/pool/object.rs Checkout objective
