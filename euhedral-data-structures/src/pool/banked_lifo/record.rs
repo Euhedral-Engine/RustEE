@@ -30,7 +30,9 @@ use super::trusted::IdStart;
 #[cfg(verus_keep_ghost)]
 use super::trusted::MetadataKey;
 #[cfg(verus_keep_ghost)]
-use super::trusted::debt_calls::{DebtCheck, DebtResult};
+use super::trusted::debt_calls::{
+    DebtCheck, DebtCommitted, DebtCustody, DebtInvariant, DebtResult,
+};
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_charges::epoch_charges;
 #[cfg(verus_keep_ghost)]
@@ -533,6 +535,7 @@ impl Record {
             self.wf(), held.acquired(self.ref_count(), old(vs)@, amount),
         ensures
             final(vs)@.contains(old(vs)@), outcome@.0@.0.loc() == self.debt_loc(),
+            outcome@.0@.1.order == Ordering::Relaxed,
             load_relaxed(outcome@.0@.0, old(vs)@, final(vs)@, value, outcome@.0@.1.timestamp, outcome@.0@.1.message_view),
             {
                 let initial = held.publication.value().fields.debt;
@@ -548,6 +551,8 @@ impl Record {
                 let issued = outcome@.1.unwrap();
                 &&& issued.instance_id() == self.debt_source()
                 &&& issued.value() == (DebtCheck { record: self.key(), birth: held.birth, value, event: outcome@.0@.1 })
+                &&& issued.value().event.timestamp == held.publication.value().fields.debt.last
+                &&& issued.value().event.order == Ordering::Relaxed
             },
         opens_invariants [self.namespace(), self.ref_count().namespace(), self.debt_namespace()]
         no_unwind
@@ -657,7 +662,8 @@ impl Record {
         ensures
             final(vs)@.contains(old(vs)@), seen@.0.loc() == self.birth_loc(),
             load_relaxed(seen@.0, old(vs)@, final(vs)@, value, seen@.1.timestamp, seen@.1.message_view),
-            seen@.1.timestamp == held.publication.value().fields.birth.last,
+            seen@.0 == held.publication.value().fields.birth.point,
+            seen@.1.timestamp == held.publication.value().fields.birth.last && seen@.1.order == Ordering::Relaxed,
             value == held.publication.value().fields.birth.point.hist().value(seen@.1.timestamp),
         opens_invariants [self.namespace(), self.ref_count().namespace()]
         no_unwind
@@ -753,134 +759,176 @@ impl Record {
     #[inline]
     #[verus_spec(previous =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<&mut ReferenceUnits>,
-            Ghost(amount): Ghost<u64>, Tracked(attempt): Tracked<DebtCalls::issued>
-            -> exchanged: Tracked<(Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>, RefModel::exchanges)>
+            Ghost(amount): Ghost<u64>, Tracked(attempt): Tracked<DebtCalls::issued>,
+            Tracked(custody): Tracked<&DebtInvariant>, Tracked(commit): Tracked<&DebtCommitted>
+            -> exchanged: Tracked<(Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>, RefModel::exchanges, Option<ReferenceUnits>)>
         requires
             self.wf(), old(held).acquired(self.ref_count(), old(vs)@, amount),
             attempt.instance_id() == self.debt_source(),
             attempt.value().birth == old(held).birth, attempt.value().record == self.key(),
             attempt.value().value != NO_DEBT as u64,
+            attempt.value().event.timestamp == old(held).publication.value().fields.debt.last,
+            attempt.value().event.order == Ordering::Relaxed,
+            custody.constant().0 == self.key().registry, custody.namespace() != self.namespace(),
+            custody.namespace() != self.ref_count().namespace(),
+            commit.instance_id() == custody.constant().1,
+            commit.key() == (self.ref_count().id(), old(held).birth),
+            commit.value().candidate == old(held).publication.value(),
+            old(vs)@.contains(commit.value().view),
         ensures
             final(vs)@.contains(old(vs)@), exchanged@.0@.0.loc() == self.debt_loc(), exchanged@.0@.1.loc() == self.debt_loc(),
             exchanged@.0@.0.hist().is_max_timestamp(exchanged@.0@.2.load_timestamp),
             exchanged@.0@.1.hist().is_max_timestamp(exchanged@.0@.2.load_timestamp + 1),
+            exchanged@.0@.2.success_order == Ordering::AcqRel,
+            exchanged@.0@.2.failure_order.is_none(), exchanged@.0@.2.weak.is_none(),
             update_success(exchanged@.0@.0, exchanged@.0@.1, old(vs)@, final(vs)@, previous, NO_DEBT as u64, Ordering::AcqRel, exchanged@.0@.2),
             final(held).acquired(self.ref_count(), final(vs)@, amount),
             final(held).publication == old(held).publication,
             exchanged@.1.instance_id() == self.ref_count().id(),
             exchanged@.1.key() == attempt.key(),
-            exchanged@.1.value() == (DebtResult { value: previous, event: exchanged@.0@.2 }),
+            exchanged@.1.value() == (DebtResult { record: self.key(), birth: old(held).birth, value: previous, event: exchanged@.0@.2 }),
+            exchanged@.2 == if previous == NO_DEBT as u64 { None } else { commit.value().units },
+            exchanged@.2.is_some() ==> {
+                let units = exchanged@.2.unwrap();
+                let key = units.publication.value().binding.key;
+                &&& key.index as u64 == previous && key.registry == self.key().registry
+                &&& units.acquired_for(key, final(vs)@, commit.value().amount)
+            },
             previous != NO_DEBT as u64 ==> {
                 let debt = old(held).publication.value().fields.debt;
                 &&& exchanged@.0@.2.load_timestamp == debt.last
                 &&& previous == debt.point.hist().value(debt.last)
+                &&& previous == commit.value().previous as u64
+                &&& exchanged@.2.is_some() == (previous != super::encoding::FIRST_EPOCH as u64)
+                &&& commit.value().amount ==
+                    old(held).publication.value().fields.birth.point.hist().value(old(held).publication.value().fields.birth.last) + 1
             },
-        opens_invariants [self.namespace(), self.ref_count().namespace()]
+        opens_invariants [self.namespace(), self.ref_count().namespace(), custody.namespace()]
         no_unwind
     )]
     pub(super) fn take_debt(&self) -> u64 {
-        proof_decl! { let ghost evidence; let tracked paid; }
+        proof_decl! { let ghost evidence; let tracked paid; let tracked predecessor; }
         let value = verus_exec_expr! {{
             let value;
             let tracked invariant = self.refs.proof_invariant();
             let tracked model = self.refs.proof_model();
-            open_atomic_invariant!(invariant.inner() => reference => {
-                let tracked (counter, mut ledger) = reference;
-                let ghost caller = vs@;
-                let ghost publication = held.publication.value();
-                let ghost original_units = held.token.multiset();
-                let ghost unit = original_units.choose();
-                proof {
-                    self.refs.take_state_facts((counter, ledger));
-                    assert(original_units.count(unit) > 0);
-                    model.live_refs(original_units, held.birth, &ledger, &held.token);
-                    model.current_publication(held.birth, publication, &ledger, &held.publication);
-                }
-                let ghost previous_lease = ledger.value().lease.unwrap();
-                let tracked mut attempt = attempt;
-                proof {
-                    let key = attempt.key();
-                    if ledger.value().attempts.dom().contains(key) {
-                        let tracked duplicate = model.used_debt(key, ledger.value().attempts[key], &ledger);
-                        attempt.unique(duplicate);
-                        assert(false);
-                    }
-                }
-                let tracked mut lease = model.begin_debt(attempt, &mut ledger, attempt);
-                proof { assert(lease == previous_lease); }
-                let tracked removed = held.token.remove(unit);
-                open_atomic_invariant!(self.metadata.borrow().inner() => fields => {
-                    let tracked (mut permissions, mut authority) = fields;
-                    let ghost before = permissions.0;
-                    let (word, Ghost(event)) = self.debt.swap(NO_DEBT as u64, Ordering::AcqRel, Tracked(vs), Tracked(&mut permissions.0));
-                    value = word;
+            open_atomic_invariant!(custody.inner() => debts => {
+                open_atomic_invariant!(invariant.inner() => reference => {
+                    let tracked (counter, mut ledger) = reference;
+                    let ghost caller = vs@;
+                    let ghost publication = held.publication.value();
+                    let ghost original_units = held.token.multiset();
+                    let ghost unit = original_units.choose();
                     proof {
-                        let tracked writer = lease.writer();
-                        authority.agree(writer);
-                        let previous = writer@;
-                        let first = publication.fields.debt;
-                        assert(previous == previous_lease.fields());
-                        assert(previous.same_publication(publication.fields));
-                        assert(before.hist().contains_timestamp(event.load_timestamp));
-                        assert(before.hist().value(event.load_timestamp) == word);
-                        first.forward(publication.view, caller);
-                        first.point.get_timestamp_loc(before, caller);
-                        assert(previous.first_debt <= event.load_timestamp <= previous.debt.last);
-                        if event.load_timestamp < previous.debt.last {
-                            assert(before.hist().contains_timestamp(event.load_timestamp + 1));
+                        DebtCustody::confirm(&debts, commit);
+                        commit.value().facts(commit.key(), self.key().registry);
+                        self.refs.take_state_facts((counter, ledger));
+                        assert(original_units.count(unit) > 0);
+                        model.live_refs(original_units, held.birth, &ledger, &held.token);
+                        model.current_publication(held.birth, publication, &ledger, &held.publication);
+                    }
+                    let ghost previous_lease = ledger.value().lease.unwrap();
+                    let tracked mut attempt = attempt;
+                    proof {
+                        let key = attempt.key();
+                        if ledger.value().attempts.dom().contains(key) {
+                            let tracked duplicate = model.used_debt(key, ledger.value().attempts[key], &ledger);
+                            attempt.unique(duplicate);
                             assert(false);
                         }
-                        assert(event.load_timestamp == previous.debt.last);
-                        if word != NO_DEBT as u64 {
-                            assert(event.load_timestamp == previous.first_debt);
-                            assert(before.hist().get(previous.first_debt) == first.point.hist().get(first.last));
+                    }
+                    let tracked mut lease = model.begin_debt(attempt, &mut ledger, attempt);
+                    proof { assert(lease == previous_lease); }
+                    let tracked removed = held.token.remove(unit);
+                    open_atomic_invariant!(self.metadata.borrow().inner() => fields => {
+                        let tracked (mut permissions, mut authority) = fields;
+                        let ghost before = permissions.0;
+                        let (word, Ghost(event)) = self.debt.swap(NO_DEBT as u64, Ordering::AcqRel, Tracked(vs), Tracked(&mut permissions.0));
+                        value = word;
+                        proof {
+                            let tracked writer = lease.writer();
+                            authority.agree(writer);
+                            let previous = writer@;
+                            let first = publication.fields.debt;
+                            assert(previous == previous_lease.fields());
+                            assert(previous.same_publication(publication.fields));
+                            assert(before.hist().contains_timestamp(event.load_timestamp));
+                            assert(before.hist().value(event.load_timestamp) == word);
+                            first.forward(publication.view, caller);
+                            first.point.get_timestamp_loc(before, caller);
+                            assert(previous.first_debt <= event.load_timestamp <= previous.debt.last);
+                            if event.load_timestamp < previous.debt.last {
+                                assert(before.hist().contains_timestamp(event.load_timestamp + 1));
+                                assert(false);
+                            }
+                            assert(event.load_timestamp == previous.debt.last);
+                            if word != NO_DEBT as u64 {
+                                assert(event.load_timestamp == previous.first_debt);
+                                assert(before.hist().get(previous.first_debt) == first.point.hist().get(first.last));
+                                if debts.1.value().paid.dom().contains(commit.key()) {
+                                    let tracked earlier = DebtCustody::payment(&debts, commit);
+                                    model.predecessor_paid(earlier.key(), earlier.value(), &ledger, earlier);
+                                    assert(false);
+                                }
+                            }
+                            let stamp = FieldStamp { point: permissions.0, last: event.load_timestamp + 1 };
+                            assert(permissions.0.hist().contains_timestamp(stamp.last));
+                            assert forall|at: nat| #[trigger] permissions.0.hist().contains_timestamp(at)
+                                implies at <= stamp.last by {
+                                if at != stamp.last { assert(before.hist().contains_timestamp(at)); }
+                            }
+                            assert forall|at: nat| previous.first_debt <= at <= stamp.last
+                                implies #[trigger] permissions.0.hist().contains_timestamp(at) by {
+                                if at != stamp.last { assert(before.hist().contains_timestamp(at)); }
+                            }
+                            assert forall|at: nat| previous.first_debt < at <= stamp.last
+                                implies #[trigger] permissions.0.hist().value(at) == NO_DEBT as u64 by {
+                                if at != stamp.last { assert(before.hist().value(at) == NO_DEBT as u64); }
+                            }
+                            let updated = FieldState { debt: stamp, ..previous };
+                            lease.update_writer(&mut authority, updated);
+                            evidence = (before, permissions.0, event);
+                            fields = (permissions, authority);
                         }
-                        let stamp = FieldStamp { point: permissions.0, last: event.load_timestamp + 1 };
-                        assert(permissions.0.hist().contains_timestamp(stamp.last));
-                        assert forall|at: nat| #[trigger] permissions.0.hist().contains_timestamp(at)
-                            implies at <= stamp.last by {
-                            if at != stamp.last { assert(before.hist().contains_timestamp(at)); }
+                    });
+                    proof {
+                        let new_unit = RefUnit { birth: held.birth, view: vs@ };
+                        let debt = lease.fields().debt;
+                        assert(lease.binding() == previous_lease.binding());
+                        assert(lease.fields().same_publication(publication.fields));
+                        assert(debt.seen(vs@));
+                        let result = DebtResult { record: self.key(), birth: held.birth, value, event: evidence.2 };
+                        let tracked (Tracked(replacement), Tracked(receipt)) =
+                            model.finish_debt(lease, unit, vs@, result, &mut ledger, removed, lease);
+                        if value != NO_DEBT as u64 {
+                            let tracked units = DebtCustody::withdraw(&mut debts, commit, receipt.clone());
+                            if units.is_some() {
+                                let tracked held = units.tracked_borrow();
+                                let key = held.publication.value().binding.key;
+                                held.forward_for(key, commit.value().view, vs@, commit.value().amount);
+                            }
+                            predecessor = units;
+                        } else {
+                            predecessor = None;
                         }
-                        assert forall|at: nat| previous.first_debt <= at <= stamp.last
-                            implies #[trigger] permissions.0.hist().contains_timestamp(at) by {
-                            if at != stamp.last { assert(before.hist().contains_timestamp(at)); }
+                        paid = receipt;
+                        held.token.insert(replacement);
+                        assert(ledger.value().units.count(new_unit) > 0);
+                        assert(debt_covered(debt, ledger.value().units, counter.hist().thread_view(ledger.value().region.last)));
+                        assert forall|item: RefUnit| #[trigger] held.token.multiset().count(item) > 0 implies
+                            item.birth == held.birth && vs@.contains(item.view) by {
+                            if item != new_unit {
+                                assert(original_units.count(item) > 0);
+                            }
                         }
-                        assert forall|at: nat| previous.first_debt < at <= stamp.last
-                            implies #[trigger] permissions.0.hist().value(at) == NO_DEBT as u64 by {
-                            if at != stamp.last { assert(before.hist().value(at) == NO_DEBT as u64); }
-                        }
-                        let updated = FieldState { debt: stamp, ..previous };
-                        lease.update_writer(&mut authority, updated);
-                        evidence = (before, permissions.0, event);
-                        fields = (permissions, authority);
+                        self.refs.put_state_facts((counter, ledger));
+                        reference = (counter, ledger);
                     }
                 });
-                proof {
-                    let new_unit = RefUnit { birth: held.birth, view: vs@ };
-                    let debt = lease.fields().debt;
-                    assert(lease.binding() == previous_lease.binding());
-                    assert(lease.fields().same_publication(publication.fields));
-                    assert(debt.seen(vs@));
-                    let result = DebtResult { value, event: evidence.2 };
-                    let tracked (Tracked(replacement), Tracked(receipt)) =
-                        model.finish_debt(lease, unit, vs@, result, &mut ledger, removed, lease);
-                    paid = receipt;
-                    held.token.insert(replacement);
-                    assert(ledger.value().units.count(new_unit) > 0);
-                    assert(debt_covered(debt, ledger.value().units, counter.hist().thread_view(ledger.value().region.last)));
-                    assert forall|item: RefUnit| #[trigger] held.token.multiset().count(item) > 0 implies
-                        item.birth == held.birth && vs@.contains(item.view) by {
-                        if item != new_unit {
-                            assert(original_units.count(item) > 0);
-                        }
-                    }
-                    self.refs.put_state_facts((counter, ledger));
-                    reference = (counter, ledger);
-                }
             });
             value
         }};
-        proof_with! { |= Tracked((Ghost(evidence), paid)) }
+        proof_with! { |= Tracked((Ghost(evidence), paid, predecessor)) }
         value
     }
 }

@@ -23,6 +23,9 @@ euhedral-data-structures/src/pool/banked_lifo/verus/chain.rs ChainEditResult obj
 euhedral-data-structures/src/pool/banked_lifo/verus/chain.rs OwnedChain objective
 euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtCheck objective
 euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtCheckout objective
+euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtInstall objective
+euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtLedger objective
+euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtOrigin objective
 euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtResult objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochIdentity objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochLease objective

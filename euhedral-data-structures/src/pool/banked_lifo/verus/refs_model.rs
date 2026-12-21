@@ -4,7 +4,7 @@
 use core::sync::atomic::Ordering;
 
 use euhedral_weak_memory::atomic_weak::{
-    AtomicPointsTo, UpdateData, group_view_history, update_success,
+    AtomicPointsTo, UpdateData, group_view_history, store_insert_history, update_success,
 };
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use verus_state_machines_macros::tokenized_state_machine;
@@ -35,7 +35,8 @@ euhedral_weak_memory::objective_tokens!(ref_model {
     state,
     refs,
     zero,
-    root_candidates
+    root_candidates,
+    debt_drafts
 });
 
 verus! {
@@ -400,6 +401,8 @@ tokenized_state_machine! {
             pub publications: Map<nat, RecordPublication>,
             #[sharding(map)]
             pub root_candidates: Map<nat, RecordPublication>,
+            #[sharding(map)]
+            pub debt_drafts: Map<nat, RecordPublication>,
             #[sharding(storage_map)]
             pub consumed: Map<nat, debt_calls::issued>,
             #[sharding(persistent_map)]
@@ -436,8 +439,10 @@ tokenized_state_machine! {
 
         #[invariant]
         pub fn root_candidates_are_publications(&self) -> bool {
-            forall|at: nat| #[trigger] self.root_candidates.dom().contains(at) ==>
+            &&& forall|at: nat| #[trigger] self.root_candidates.dom().contains(at) ==>
                 self.publications.dom().contains(at) && self.root_candidates[at] == self.publications[at]
+            &&& forall|at: nat| #[trigger] self.debt_drafts.dom().contains(at) ==>
+                self.publications.dom().contains(at) && self.debt_drafts[at] == self.publications[at]
         }
 
         #[invariant]
@@ -452,6 +457,26 @@ tokenized_state_machine! {
                 let call = self.state.taking_debt.unwrap().call;
                 &&& self.state.attempts.dom().contains(call)
                 &&& !self.exchanges.dom().contains(call)
+            }
+        }
+
+        #[invariant]
+        pub fn debt_paid(&self) -> bool {
+            forall|call: nat| #[trigger] self.exchanges.dom().contains(call) ==> {
+                let result = self.exchanges[call];
+                &&& result.birth <= self.state.region.first
+                &&& result.birth == self.state.region.first && result.value != NO_DEBT as u64 ==> {
+                    &&& self.state.publication.is_some()
+                    &&& result.record == self.state.publication.unwrap().binding.key
+                    &&& self.state.lease.is_some() ==> {
+                        let fields = self.state.lease.unwrap().fields();
+                        fields.debt.last > fields.first_debt
+                    }
+                    &&& self.state.taking_debt.is_some() ==> {
+                        let fields = self.state.taking_debt.unwrap().fields;
+                        fields.debt.last > fields.first_debt
+                    }
+                }
             }
         }
 
@@ -482,6 +507,7 @@ tokenized_state_machine! {
                 init stored_lease = None;
                 init publications = Map::empty();
                 init root_candidates = Map::empty();
+                init debt_drafts = Map::empty();
                 init consumed = Map::empty();
                 init exchanges = Map::empty();
             }
@@ -497,6 +523,7 @@ tokenized_state_machine! {
                 let made = lease.publication(message);
                 add publications (union)= [at => made];
                 add root_candidates += [at => made];
+                add debt_drafts += [at => made];
                 update state = RefState {
                     region: RefRegion { first: at, last: at }, count, start_view: message,
                     lease: Some(lease), publication: Some(made), units: introduced, taking_debt: None, attempts: pre.state.attempts,
@@ -580,6 +607,10 @@ tokenized_state_machine! {
                 require(checkout.binding == lease.binding() && checkout.epoch == lease.epoch());
                 require(checkout.epoch_identity == lease.epoch_identity());
                 require(checkout.inline_charge == lease.inline_charge());
+                require(result.record == checkout.binding.key && result.birth == pre.state.region.first);
+                require(result.event.success_order == Ordering::AcqRel && result.event.failure_order.is_none() && result.event.weak.is_none());
+                require(lease.fields().first_debt == checkout.fields.first_debt);
+                require(result.value != NO_DEBT as u64 ==> result.event.load_timestamp == checkout.fields.first_debt);
                 let debt = checkout.fields.debt;
                 let replacement_debt = lease.fields().debt;
                 require(debt.last == result.event.load_timestamp);
@@ -587,6 +618,8 @@ tokenized_state_machine! {
                 require(debt.point.hist().value(debt.last) == result.value);
                 require(replacement_debt.point.loc() == debt.point.loc());
                 require(replacement_debt.last == debt.last + 1);
+                require(store_insert_history(debt.point, replacement_debt.point, NO_DEBT as u64,
+                    replacement_debt.last, result.event.store_message_view));
                 require(replacement_debt.point.hist().contains_timestamp(replacement_debt.last));
                 require(replacement_debt.point.hist().value(replacement_debt.last) == NO_DEBT as u64);
                 require(replacement_debt.point.hist().thread_view(replacement_debt.last) == result.event.store_message_view);
@@ -599,6 +632,16 @@ tokenized_state_machine! {
                     lease: Some(lease), taking_debt: None, units: pre.state.units.remove(taken).insert(replacement),
                     ..pre.state
                 };
+            }
+        }
+
+        property! {
+            predecessor_paid(call: nat, result: DebtResult) {
+                have exchanges >= [call => result];
+                require(pre.state.taking_debt.is_some());
+                require(result.birth == pre.state.region.first && result.value != NO_DEBT as u64);
+                let fields = pre.state.taking_debt.unwrap().fields;
+                assert(fields.debt.last > fields.first_debt);
             }
         }
 
@@ -707,6 +750,7 @@ impl ZeroReferenceCount {
 }
 
 pub(in crate::pool::banked_lifo) type RootPublication = ref_model::root_candidates;
+pub(in crate::pool::banked_lifo) type DebtDraft = ref_model::debt_drafts;
 
 pub(in crate::pool::banked_lifo) open spec fn root_publication(
     candidate: RootPublication, units: ReferenceUnits,
