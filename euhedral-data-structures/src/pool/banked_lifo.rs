@@ -14,6 +14,11 @@ use record::{NO_DEBT, Record};
 use references::ReferenceCount;
 pub(super) use word::END;
 use word::{CLOSED, COHORT, cursor};
+
+#[cfg(verus_keep_ghost)]
+pub(super) use trusted::chain::{LinkDirectory, owns_write};
+#[cfg(verus_keep_ghost)]
+pub(super) use trusted::link_model::{LinkOwner, LinkPublication};
 #[cfg(test)]
 use word::{FROZEN, UNINITIALIZED};
 

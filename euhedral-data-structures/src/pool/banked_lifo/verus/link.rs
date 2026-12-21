@@ -96,7 +96,7 @@ tokenized_state_machine! {
 
 verus! {
 
-pub(in crate::pool::banked_lifo) tracked struct LinkOwner {
+pub(in crate::pool) tracked struct LinkOwner {
     pub tracked write: link_log::current,
     pub tracked log: link_log::Instance,
     pub ghost point: AtomicPointsTo<u32>,
@@ -109,21 +109,21 @@ pub ghost struct LinkPublication {
 }
 
 impl LinkOwner {
-    pub(in crate::pool::banked_lifo) open spec fn valid(self) -> bool {
+    pub(in crate::pool) open spec fn valid(self) -> bool {
         self.log.id() == self.write.instance_id()
     }
 
-    pub(in crate::pool::banked_lifo) open spec fn publication(self) -> LinkPublication {
+    pub(in crate::pool) open spec fn publication(self) -> LinkPublication {
         LinkPublication { id: self.write.instance_id(), write: self.write.value(), point: self.point }
     }
 }
 
 impl LinkPublication {
-    pub(in crate::pool::banked_lifo) open spec fn seen(self, view: ThreadView) -> bool {
+    pub(in crate::pool) open spec fn seen(self, view: ThreadView) -> bool {
         self.point.get_timestamp(view).is_some() && self.write.at <= self.point.get_timestamp(view).unwrap()
     }
 
-    pub(in crate::pool::banked_lifo) proof fn preserve(self, before: ThreadView, after: ThreadView)
+    pub(in crate::pool) proof fn preserve(self, before: ThreadView, after: ThreadView)
         requires self.seen(before), after.contains(before),
         ensures self.seen(after),
     {
