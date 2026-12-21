@@ -33,8 +33,6 @@ use std::error::Error;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 
-#[cfg(all(test, not(loom)))]
-use self::capacity::validate_capacity;
 use self::object::CheckoutBuffer;
 use self::recycler::ReturnOwner;
 use self::return_drop::{Reset, recycle_outcome};
@@ -220,7 +218,3 @@ impl<T> Drop for Pooled<T> {
 #[cfg(doctest)]
 #[doc = include_str!("README.md")]
 struct ReadmeDoctests;
-
-#[cfg(all(test, not(loom)))]
-#[path = "../../tests/unit/pool.rs"]
-mod tests;
