@@ -16,6 +16,18 @@ use vstd::cell::pcell::PointsTo as PayloadPointsTo;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
+#[path = "claim_cell/verus/release_site.rs"]
+pub(super) mod release_site;
+#[cfg(verus_keep_ghost)]
+pub(super) use release_site::{RecordedSite, ReleaseRegistry, ReleaseSite};
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+pub(super) type RecordedSite = ();
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+pub(super) type ReleaseSite = ();
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+pub(super) type ReleaseRegistry = ();
+
+#[cfg(verus_keep_ghost)]
 #[path = "claim_cell/verus/ownership.rs"]
 pub(super) mod ownership;
 
@@ -58,12 +70,14 @@ pub(super) type FlagInvariant<T> = euhedral_weak_memory::invariant::ObjectiveInv
         vstd::tokens::InstanceId,
         vstd::cell::CellId,
         spec_fn(T) -> bool,
+        Option<vstd::tokens::InstanceId>,
+        spec_fn(T, Option<ReleaseOwner>) -> bool,
     ),
     (
         euhedral_weak_memory::atomic_weak::AtomicPointsTo<bool>,
         (
             ownership::ClaimOwnership::current,
-            Option<euhedral_weak_memory::thread_view::ViewAt<PayloadPointsTo<T>>>,
+            (Option<euhedral_weak_memory::thread_view::ViewAt<PayloadPointsTo<T>>>, Option<RecordedSite>),
         ),
     ),
     ownership::FlagPredicate,

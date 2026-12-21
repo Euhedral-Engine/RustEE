@@ -8,6 +8,9 @@ use super::progress_machine::{CompletionProgress, advances};
 pub(super) use super::{Pending, RecordedCall, Submission};
 use super::{Phase, ProgressInstance, ProgressInvariant, ProgressSeed, ProtocolKey};
 #[cfg(verus_keep_ghost)]
+use crate::sync::claim_cell::release_site::ReleaseSites;
+use crate::sync::claim_cell::{RecordedSite, ReleaseRegistry, ReleaseSite};
+#[cfg(verus_keep_ghost)]
 use vstd::invariant::OpenInvariantCredit;
 use vstd::open_atomic_invariant;
 #[cfg(verus_keep_ghost)]
@@ -21,13 +24,19 @@ verus! {
 pub(super) struct Progress {
     #[allow(dead_code, reason = "operation identities and phases are erased")]
     instance: Tracked<ProgressInstance>,
+    #[allow(dead_code, reason = "release sites are erased proof state")]
+    sites: Tracked<ReleaseRegistry>,
     #[allow(dead_code, reason = "the operation ledger is erased")]
     inv: Tracked<ProgressInvariant>,
 }
 
 impl Progress {
     pub closed spec fn wf(&self) -> bool {
-        self.inv@.constant().0 == self.instance@.id()
+        self.inv@.constant().0 == self.instance@.id() && self.inv@.constant().2 == self.sites@.id()
+    }
+
+    pub closed spec fn registry(&self) -> InstanceId {
+        self.inv@.constant().2
     }
 
     pub closed spec fn key(&self) -> ProtocolKey {
@@ -65,8 +74,9 @@ impl Progress {
             Tracked(awaiting), Tracked(outcomes),
         ) = CompletionProgress::Instance::empty();
         let tracked journal: TraceJournal = (Map::tracked_empty(), Ghost(None));
-        let tracked state = (((next, active), (active_ids, completed)), ((awaiting, outcomes), journal));
-        Tracked(ProgressSeed { instance, state })
+        let tracked (Tracked(sites), Tracked(issued), _, _) = ReleaseSites::Instance::initialize();
+        let tracked state = (((next, active), (active_ids, completed)), (((awaiting, outcomes), journal), issued));
+        Tracked(ProgressSeed { instance, sites, state })
     }
 
     #[inline]
@@ -76,53 +86,65 @@ impl Progress {
         Ghost(key): Ghost<ProtocolKey>,
     ) -> (ledger: Self)
         requires seed.wf(key),
-        ensures ledger.wf(), ledger.namespace() == namespace, ledger.key() == key, ledger.id() == seed.id(),
+        ensures ledger.wf(), ledger.namespace() == namespace, ledger.key() == key, ledger.id() == seed.id(), ledger.registry() == seed.sites.id(),
         opens_invariants none
         no_unwind
     {
-        let tracked ProgressSeed { instance, state } = seed;
-        let tracked inv = ProgressInvariant::new((instance.id(), key), state, namespace);
-        Self { instance: Tracked(instance), inv: Tracked(inv) }
+        let tracked ProgressSeed { instance, sites, state } = seed;
+        let tracked inv = ProgressInvariant::new((instance.id(), key, sites.id()), state, namespace);
+        Self { instance: Tracked(instance), sites: Tracked(sites), inv: Tracked(inv) }
     }
 
     #[inline]
     pub(super) fn begin_registration(&self)
-        -> ((operation, submission): (Tracked<Pending>, Tracked<Submission>))
+        -> ((operation, submission, site): (Tracked<Pending>, Tracked<Submission>, Tracked<ReleaseSite>))
         requires self.wf(),
         ensures
             self.owns(operation@),
             operation@.element().1 == Phase::Registering,
             self.owns_submission(submission@),
             submission@.element() == operation@.element().0,
+            site@.wf(),
+            site@.instance.id() == self.registry(),
+            site@.site.element() == operation@.element().0,
         opens_invariants [self.namespace()]
         no_unwind
     {
         let tracked operation;
         let tracked submission;
+        let tracked site;
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
             proof {
                 let tracked (Tracked(op), Tracked(item)) = self.instance.borrow().begin_registration(
-                    &mut state.0.0.0, &mut state.0.0.1, &mut state.0.1.0, &mut state.1.0.0,
+                    &mut state.0.0.0, &mut state.0.0.1, &mut state.0.1.0, &mut state.1.0.0.0,
                 );
+                let tracked permit = self.sites.borrow().open(&mut state.1.1);
+                site = ReleaseSite { instance: self.sites.borrow().clone(), site: permit };
                 operation = op;
                 submission = item;
             }
         });
-        (Tracked(operation), Tracked(submission))
+        (Tracked(operation), Tracked(submission), Tracked(site))
     }
 
     #[inline]
-    pub(super) fn begin_fire(&self) -> (operation: Tracked<Pending>)
+    pub(super) fn begin_fire(&self) -> ((operation, site): (Tracked<Pending>, Tracked<RecordedSite>))
         requires self.wf(),
         ensures self.owns(operation@), operation@.element().1 == Phase::Publishing,
+            site@.instance_id() == self.registry(), site@.element() == (operation@.element().0, None),
         opens_invariants [self.namespace()]
         no_unwind
     {
         let tracked operation;
+        let tracked unused;
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
-            proof { operation = self.instance.borrow().begin_fire(&mut state.0.0.0, &mut state.0.0.1, &mut state.0.1.0); }
+            proof {
+                operation = self.instance.borrow().begin_fire(&mut state.0.0.0, &mut state.0.0.1, &mut state.0.1.0);
+                let tracked site = self.sites.borrow().open(&mut state.1.1);
+                unused = self.sites.borrow().record(site.element(), None, site);
+            }
         });
-        Tracked(operation)
+        (Tracked(operation), Tracked(unused))
     }
 
     #[inline]
@@ -134,7 +156,7 @@ impl Progress {
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
             proof {
                 self.instance.borrow().resolve_callback(
-                    submission.element(), invoked, submission, &mut state.1.0.0, &mut state.1.0.1,
+                    submission.element(), invoked, submission, &mut state.1.0.0.0, &mut state.1.0.0.1,
                 );
             }
         });
@@ -164,10 +186,19 @@ impl Progress {
         tracked &self,
         tracked credit: OpenInvariantCredit,
         operation: nat,
+        tracked latest: Option<&RecordedSite>,
     ) -> (tracked cut: CompletedCalls)
         requires self.wf(),
+            latest.is_some() ==> {
+                &&& latest.unwrap().instance_id() == self.registry()
+                &&& latest.unwrap().element().0 == operation
+            },
         ensures
             cut.active.is_empty() && operation < cut.issued ==> cut.matched_operation,
+            cut.active.is_empty() && latest.is_some() && latest.unwrap().element().1.is_some() ==> {
+                &&& cut.registrar.is_some()
+                &&& latest.unwrap().element().1 == Some(cut.registrar.unwrap().unlocked.element())
+            },
             cut.fired.is_some() ==> cut.fired.unwrap().first && cut.fired.unwrap().valid(self.key()),
             cut.registrar.is_some() ==> {
                 &&& cut.registrar.unwrap().valid(self.key())
@@ -180,13 +211,22 @@ impl Progress {
             let tracked next = &state.0.0.0;
             let tracked active = &state.0.1.0;
             let tracked completed = &state.0.1.1;
-            let tracked awaiting = &state.1.0.0;
-            let tracked outcomes = &state.1.0.1;
+            let tracked awaiting = &state.1.0.0.0;
+            let tracked outcomes = &state.1.0.0.1;
             self.instance.borrow().has_finished(operation, next, active, completed);
-            let tracked journal = &state.1.1;
+            let tracked sites = self.sites.borrow();
+            if latest.is_some() {
+                let tracked physical = *latest.tracked_borrow();
+                sites.recorded_site_was_issued(physical.element(), &state.1.1, physical);
+            }
+            let tracked journal = &state.1.0.1;
             let matched = journal.0.dom().contains(operation);
             let tracked registrar = if matched {
                 let tracked receipt = copy_call(journal.0.tracked_borrow(operation));
+                if latest.is_some() {
+                    let tracked physical = *latest.tracked_borrow();
+                    sites.agrees(physical.element(), receipt.site.element(), physical, &receipt.site);
+                }
                 if receipt.recheck.is_some() {
                     Some(receipt.recheck.tracked_unwrap())
                 } else {
@@ -212,26 +252,26 @@ impl Progress {
     #[inline]
     pub(super) fn finish(&self, Tracked(ticket): Tracked<Pending>, Tracked(receipt): Tracked<RecordedCall>)
         requires self.wf(), self.owns(ticket), ticket.element().1 == Phase::Returning,
-            receipt.valid(self.key(), ticket.element().0),
+            receipt.valid(self.key(), self.registry(), ticket.element().0),
         opens_invariants [self.namespace()]
         no_unwind
     {
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
             proof {
                 let id = ticket.element().0;
-                let old_entries = state.1.1.0;
-                let old_first = state.1.1.1@;
+                let old_entries = state.1.0.1.0;
+                let old_first = state.1.0.1.1@;
                 let first_fire = receipt.fire.is_some() && receipt.fire.unwrap().first;
                 let recorded = receipt;
                 self.instance.borrow().finish(
                     id, &mut state.0.0.1, &mut state.0.1.0, &mut state.0.1.1, ticket,
                 );
-                state.1.1.0.tracked_insert(id, save_call(receipt));
-                let tracked journal = &mut state.1.1;
+                state.1.0.1.0.tracked_insert(id, save_call(receipt));
+                let tracked journal = &mut state.1.0.1;
                 assert(journal.0.dom() =~= state.0.1.1.value());
                 assert(saved_contents(journal.0[id]) == recorded);
                 assert forall|operation: nat| #[trigger] journal.0.dom().contains(operation)
-                    implies saved_contents(journal.0[operation]).valid(self.key(), operation) by {
+                    implies saved_contents(journal.0[operation]).valid(self.key(), self.registry(), operation) by {
                     if operation != id {
                         assert(old_entries.dom().contains(operation));
                         assert(journal.0[operation] == old_entries[operation]);

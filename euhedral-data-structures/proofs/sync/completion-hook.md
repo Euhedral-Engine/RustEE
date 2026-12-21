@@ -54,12 +54,12 @@ Two equal callback values still represent separate submissions.
 The operation journal retains normally completed firing and rechecking
 receipts. Its key binds the fired allocation and the slot's allocation and
 claim instance. The terminal observation samples the journal and slot
-invariants together. When the first fire and the exact last registration
-unlock have matching receipts, the slot cannot end at that unlock.
+invariants together. A one-shot site token ties each native registration release to its
+normally completed receipt. If the first fire and all operations have
+returned, the final free slot contains no callback.
 
 The native API delegates to the same checked registration and firing
 functions. Its callback dispatcher invokes the supplied box when given
-ownership. The terminal proof still needs to establish that every last
-registration release has a matching completed receipt and that every
-unresolved callback at a quiescent cut is in the slot. The Rust guard
+ownership. The terminal proof still needs to establish that every unresolved
+callback at a quiescent cut is in the slot. The Rust guard
 lifetime and boxed dispatch are part of the reviewed boundary.

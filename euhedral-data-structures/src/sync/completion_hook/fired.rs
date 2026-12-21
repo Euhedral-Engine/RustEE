@@ -1,7 +1,9 @@
 // verus: proven
 //! The first publication of the fired flag and the sources read by its rechecks.
 
-use crate::sync::claim_cell::{FailedRead, ReleaseOwner, ReleasedMessage};
+#[cfg(verus_keep_ghost)]
+use crate::sync::claim_cell::ReleaseOwner;
+use crate::sync::claim_cell::{FailedRead, RecordedSite, ReleaseSite, ReleasedMessage};
 use crate::sync::{ClaimCell, ClaimGuard};
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::PAtomicWeakBool;
@@ -32,13 +34,13 @@ use super::{FireInvariant, IsThread, ProgressSeed};
 verus! {
 
 type RecheckResult = (
-    bool, Ghost<Event>, Ghost<Event>, Ghost<Event>, Tracked<IsThread>, Tracked<ViewSeen>, Tracked<ReleasedMessage>,
+    bool, Ghost<Event>, Ghost<Event>, Ghost<Event>, Tracked<IsThread>, Tracked<ViewSeen>, Tracked<ReleasedMessage>, Tracked<RecordedSite>,
 );
 type FireAttempt<'a, T> = (
-    bool, Option<ClaimGuard<'a, T>>, Ghost<Event>, Ghost<Option<Event>>, Tracked<Option<FailedRead>>, Tracked<ViewSeen>, Tracked<Pending>,
+    bool, Option<ClaimGuard<'a, T>>, Ghost<Event>, Ghost<Option<Event>>, Tracked<Option<FailedRead>>, Tracked<ViewSeen>, Tracked<Pending>, Tracked<RecordedSite>,
 );
 type RetryResult<'a, T> = (
-    bool, Option<ClaimGuard<'a, T>>, Ghost<Event>, Ghost<Event>, Ghost<Event>, Ghost<Option<Event>>, Tracked<Option<FailedRead>>, Tracked<ViewSeen>, Tracked<Pending>, Tracked<ReleasedMessage>,
+    bool, Option<ClaimGuard<'a, T>>, Ghost<Event>, Ghost<Event>, Ghost<Event>, Ghost<Option<Event>>, Tracked<Option<FailedRead>>, Tracked<ViewSeen>, Tracked<Pending>, Tracked<ReleasedMessage>, Tracked<RecordedSite>,
 );
 
 pub(super) struct FiredFlag {
@@ -126,6 +128,7 @@ impl FiredFlag {
             flag.namespace() == namespace,
             flag.ledger().key().names(_slot),
             flag.ledger().id() == seed@.id(),
+            flag.ledger().registry() == seed@.sites.id(),
     {
         broadcast use group_view_history;
         let (atomic, Tracked(points_to), Tracked(view), Ghost(initial)) = PAtomicWeakBool::new(false);
@@ -275,16 +278,20 @@ impl FiredFlag {
         slot: ClaimGuard<'_, T>,
         local: &mut LocalOrder,
         Tracked(initial_view): Tracked<ViewSeen>,
-        Ghost(owner): Ghost<ReleaseOwner>,
-    ) -> ((fired, unlock, fence, read, witness, view, message): RecheckResult)
+        Tracked(site): Tracked<ReleaseSite>,
+    ) -> ((fired, unlock, fence, read, witness, view, message, recorded): RecheckResult)
         requires
             self.wf(),
             slot.active(),
             slot.ready(initial_view@),
             slot.cell().valid(*slot.payload_value()),
+            slot.cell().valid_site(ReleaseOwner::registration(site.site.element()), Some(site)),
+            slot.cell().valid_release(*slot.payload_value(), Some(ReleaseOwner::registration(site.site.element()))),
         ensures
             slot.cell().witnesses_release(message@, unlock@),
-            message@.element().owner == owner,
+            message@.element().owner == ReleaseOwner::registration(site.site.element()),
+            Some(recorded@.instance_id()) == slot.cell().registry(),
+            recorded@.element() == (site.site.element(), Some(message@.element())),
             message@.element().acquired == (slot.claim_timestamp(), slot.claim_view()),
             unlock@.occurred(),
             fence@.occurred(),
@@ -315,8 +322,9 @@ impl FiredFlag {
     {
         let ghost cell = slot.cell();
         let ghost claim_view = slot.claim_view();
-        let (unlock, fence, _fencing, Tracked(mut view), message) =
-            slot.release_seq_cst_with_view(local, Tracked(initial_view), Ghost(owner));
+        let ghost owner = ReleaseOwner::registration(site.site.element());
+        let (unlock, fence, _fencing, Tracked(mut view), message, Tracked(recorded)) =
+            slot.release_seq_cst_with_view(local, Tracked(initial_view), Ghost(owner), Tracked(Some(site)));
         let ghost released_at = view@;
         proof {
             if self.timestamp(claim_view).is_some() {
@@ -329,7 +337,7 @@ impl FiredFlag {
             _fencing.get().agrees(_rechecking.get());
             cell.timestamp_monotone(released_at, view@);
         }
-        (fired, unlock, fence, read, _rechecking, Tracked(view), message)
+        (fired, unlock, fence, read, _rechecking, Tracked(view), message, Tracked(recorded.tracked_unwrap()))
     }
 
     #[inline]
@@ -337,12 +345,14 @@ impl FiredFlag {
         &self,
         slot: &'a ClaimCell<T>,
         local: &mut LocalOrder,
-    ) -> ((already, guard, publication, attempted, failed, final_view, ticket): FireAttempt<'a, T>)
+    ) -> ((already, guard, publication, attempted, failed, final_view, ticket, recorded): FireAttempt<'a, T>)
         requires
             self.wf(),
             slot.wf(),
         ensures
             self.ledger().owns(ticket@),
+            recorded@.instance_id() == self.ledger().registry(),
+            recorded@.element() == (ticket@.element().0, None),
             ticket@.element().1 == if already { Phase::Publishing } else { Phase::Claiming },
             publication@.occurred(),
             publication@.execution() == euhedral_weak_memory::atomic_weak::full_fence::execution(),
@@ -374,11 +384,11 @@ impl FiredFlag {
         no_unwind
     {
         broadcast use group_view_history;
-        let ticket = self.progress().begin_fire();
+        let (ticket, recorded) = self.progress().begin_fire();
         let tracked mut view = ViewSeen::new();
         let (already, publication, _publisher) = self.publish(local, Tracked(&mut view));
         if already {
-            return (already, None, publication, Ghost(None), Tracked(None), Tracked(view), ticket);
+            return (already, None, publication, Ghost(None), Tracked(None), Tracked(view), ticket, recorded);
         }
         let ticket = self.progress().advance(ticket, Ghost(Phase::Claiming));
         let ghost published_view = view@;
@@ -391,7 +401,7 @@ impl FiredFlag {
                 self.inv@.constant().0.get_timestamp_monotonic(acquired, published_view);
             }
         }
-        (already, guard, publication, Ghost(Some(_claim@)), failed, Tracked(view), ticket)
+        (already, guard, publication, Ghost(Some(_claim@)), failed, Tracked(view), ticket, recorded)
     }
 
     #[inline]
@@ -402,7 +412,8 @@ impl FiredFlag {
         local: &mut LocalOrder,
         Tracked(initial_view): Tracked<ViewSeen>,
         ticket: Tracked<Pending>,
-    ) -> ((fired, claimed, unlock, fence, read, retry, failed, final_view, pending, message): RetryResult<'a, T>)
+        site: Tracked<ReleaseSite>,
+    ) -> ((fired, claimed, unlock, fence, read, retry, failed, final_view, pending, message, recorded): RetryResult<'a, T>)
         requires
             self.wf(),
             slot.wf(),
@@ -410,6 +421,9 @@ impl FiredFlag {
             guard.ready(initial_view@),
             guard.cell() == slot,
             slot.valid(*guard.payload_value()),
+            site@.site.element() == ticket@.element().0,
+            slot.valid_site(ReleaseOwner::registration(ticket@.element().0), Some(site@)),
+            slot.valid_release(*guard.payload_value(), Some(ReleaseOwner::registration(ticket@.element().0))),
             self.ledger().owns(ticket@),
             ticket@.element().1 == Phase::Rechecking,
         ensures
@@ -418,6 +432,8 @@ impl FiredFlag {
             pending@.element().1 == if fired { Phase::Retrying } else { Phase::Rechecking },
             slot.witnesses_release(message@, unlock@),
             message@.element().owner == ReleaseOwner::registration(ticket@.element().0),
+            Some(recorded@.instance_id()) == slot.registry(),
+            recorded@.element() == (ticket@.element().0, Some(message@.element())),
             message@.element().acquired == (guard.claim_timestamp(), guard.claim_view()),
             unlock@.occurred(),
             fence@.occurred(),
@@ -474,11 +490,11 @@ impl FiredFlag {
                 self.timestamp_monotone(guard.claim_view(), initial_view@);
             }
         }
-        let (fired, unlock, fence, read, _rechecking, Tracked(mut view), message) = self.recheck_after_releasing(
-            guard, local, Tracked(initial_view), Ghost(ReleaseOwner::registration(ticket@.element().0)),
+        let (fired, unlock, fence, read, _rechecking, Tracked(mut view), message, recorded) = self.recheck_after_releasing(
+            guard, local, Tracked(initial_view), site,
         );
         if !fired {
-            return (fired, None, unlock, fence, read, Ghost(None), Tracked(None), Tracked(view), ticket, message);
+            return (fired, None, unlock, fence, read, Ghost(None), Tracked(None), Tracked(view), ticket, message, recorded);
         }
         let ticket = self.progress().advance(ticket, Ghost(Phase::Retrying));
         let ghost retry_view = view@;
@@ -497,7 +513,7 @@ impl FiredFlag {
                 }
             }
         }
-        (fired, claimed, unlock, fence, read, Ghost(Some(_attempt@)), failed, Tracked(view), ticket, message)
+        (fired, claimed, unlock, fence, read, Ghost(Some(_attempt@)), failed, Tracked(view), ticket, message, recorded)
     }
 
     #[inline]

@@ -8,6 +8,7 @@
 
 use super::ProtocolKey;
 use super::progress_journal::{TraceJournal, saved_contents};
+use crate::sync::claim_cell::release_site::ReleaseSites;
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use euhedral_weak_memory::objective_tokens;
 use verus_state_machines_macros::tokenized_state_machine;
@@ -224,11 +225,12 @@ pub(super) type Pending = CompletionProgress::pending;
 pub(super) type Submission = CompletionProgress::callbacks;
 type State = (
     ((CompletionProgress::next, CompletionProgress::active), (CompletionProgress::active_ids, CompletionProgress::completed)),
-    ((CompletionProgress::awaiting_callback, CompletionProgress::outcomes), TraceJournal),
+    (((CompletionProgress::awaiting_callback, CompletionProgress::outcomes), TraceJournal), ReleaseSites::issued),
 );
 
 pub(super) tracked struct ProgressSeed {
     pub tracked instance: Instance,
+    pub tracked sites: ReleaseSites::Instance,
     pub tracked state: State,
 }
 
@@ -238,19 +240,21 @@ impl ProgressSeed {
     }
 
     pub(super) open spec fn wf(&self, key: ProtocolKey) -> bool {
-        ProgressPredicate::inv((self.id(), key), self.state)
+        ProgressPredicate::inv((self.id(), key, self.sites.id()), self.state)
     }
 }
 
-pub(super) type ProgressInvariant = ObjectiveInvariant<(InstanceId, ProtocolKey), State, ProgressPredicate>;
+pub(super) type ProgressInvariant = ObjectiveInvariant<(InstanceId, ProtocolKey, InstanceId), State, ProgressPredicate>;
 
 pub(super) struct ProgressPredicate;
 
-impl InvariantPredicate<(InstanceId, ProtocolKey), State> for ProgressPredicate {
-    open spec fn inv(key: (InstanceId, ProtocolKey), state: State) -> bool {
+impl InvariantPredicate<(InstanceId, ProtocolKey, InstanceId), State> for ProgressPredicate {
+    open spec fn inv(key: (InstanceId, ProtocolKey, InstanceId), state: State) -> bool {
         let id = key.0;
         let ((next, active), (active_ids, completed)) = state.0;
-        let ((awaiting, outcomes), journal) = state.1;
+        let (((awaiting, outcomes), journal), issued) = state.1;
+        &&& issued.instance_id() == key.2
+        &&& next.value() == issued.value()
         &&& next.instance_id() == id
         &&& active.instance_id() == id
         &&& active_ids.instance_id() == id
@@ -265,7 +269,7 @@ impl InvariantPredicate<(InstanceId, ProtocolKey), State> for ProgressPredicate 
             &&& saved_contents(journal.0[first]).fire.unwrap().first
         }
         &&& forall|operation: nat| #[trigger] journal.0.dom().contains(operation)
-            ==> saved_contents(journal.0[operation]).valid(key.1, operation)
+            ==> saved_contents(journal.0[operation]).valid(key.1, key.2, operation)
     }
 }
 

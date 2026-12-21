@@ -1,4 +1,6 @@
 // verus: trusted
+#[cfg(all(not(loom), test))]
+use super::claim_cell::ReleaseSite;
 #[cfg(loom)]
 use super::loom::AtomicBool;
 #[cfg(loom)]
@@ -175,15 +177,16 @@ impl CompletionHook {
         order: &mut HookOrder,
         view: Tracked<ViewSeen>,
         ticket: Tracked<Pending>,
+        site: Tracked<ReleaseSite>,
     ) -> Result<(), Callback> {
-        let (result, callback, _, ticket, trace) = registration::finish(
+        let (result, callback, _, ticket, trace, recorded) = registration::finish(
             &self.protocol.fired,
             &self.protocol.slot,
             slot,
             callback,
             order,
             view,
-            ticket,
+            (ticket, site),
         );
         registration::finish_registration(
             self.protocol.fired.progress(),
@@ -191,6 +194,7 @@ impl CompletionHook {
             result,
             callback,
             registration::with_recheck(trace),
+            recorded,
             |callback| callback(),
         )
         .0
@@ -206,9 +210,9 @@ impl CompletionHook {
     ) -> Result<(), Callback> {
         #[cfg(not(loom))]
         {
-            let (ticket, submission) = registration::start_registration(&self.protocol.fired);
+            let (ticket, submission, site) = registration::start_registration(&self.protocol.fired);
             let offered = registration::Entry::new(callback, submission);
-            self.register_with_view(slot, offered, order, Tracked::assume_new(), ticket)
+            self.register_with_view(slot, offered, order, Tracked::assume_new(), ticket, site)
         }
         #[cfg(loom)]
         {

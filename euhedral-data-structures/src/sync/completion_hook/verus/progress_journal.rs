@@ -3,21 +3,29 @@
 
 use super::ProtocolKey;
 use super::registration::{DrainRelease, FireTrace, RecheckTrace};
-use crate::sync::claim_cell::{FailedRead, ReleasedMessage};
+use crate::sync::claim_cell::{FailedRead, RecordedSite, ReleasedMessage};
 use euhedral_weak_memory::atomic_weak::full_fence::Event;
 use vstd::prelude::*;
+use vstd::tokens::InstanceId;
 
 verus! {
 
 pub tracked struct TraceReceipt {
     pub ghost id: nat,
+    pub tracked site: RecordedSite,
     pub tracked fire: Option<FireTrace>,
     pub tracked recheck: Option<RecheckTrace>,
 }
 
 impl TraceReceipt {
-    pub open spec fn valid(self, key: ProtocolKey, operation: nat) -> bool {
+    pub open spec fn valid(self, key: ProtocolKey, registry: InstanceId, operation: nat) -> bool {
         &&& self.id == operation
+        &&& self.site.instance_id() == registry
+        &&& self.site.element() == (operation, if self.recheck.is_some() {
+            Some(self.recheck.unwrap().unlocked.element())
+        } else {
+            None
+        })
         &&& self.fire.is_some() ==> self.fire.unwrap().valid(key)
         &&& self.recheck.is_some() ==> {
             &&& self.recheck.unwrap().valid(key)
@@ -43,7 +51,7 @@ pub ghost struct RecheckFacts {
 type SavedDrain = (Ghost<Event>, ReleasedMessage);
 type SavedFire = (Ghost<FireFacts>, (Option<FailedRead>, Option<SavedDrain>));
 type SavedRecheck = (Ghost<RecheckFacts>, (ReleasedMessage, (Option<FailedRead>, Option<SavedDrain>)));
-pub type SavedCall = ((Ghost<nat>, Option<SavedFire>), Option<SavedRecheck>);
+pub type SavedCall = (((Ghost<nat>, RecordedSite), Option<SavedFire>), Option<SavedRecheck>);
 pub type TraceJournal = (Map<nat, SavedCall>, Ghost<Option<nat>>);
 
 pub open spec fn saved_drain_contents(saved: Option<SavedDrain>) -> Option<DrainRelease> {
@@ -75,7 +83,7 @@ pub open spec fn saved_contents(saved: SavedCall) -> TraceReceipt {
     } else {
         None
     };
-    TraceReceipt { id: saved.0.0@, fire, recheck }
+    TraceReceipt { id: saved.0.0.0@, site: saved.0.0.1, fire, recheck }
 }
 
 proof fn save_drain(tracked drain: Option<DrainRelease>) -> (tracked saved: Option<SavedDrain>)
@@ -117,7 +125,7 @@ pub(super) proof fn save_call(tracked call: TraceReceipt) -> (tracked saved: Sav
     } else {
         None
     };
-    ((Ghost(call.id), fire), recheck)
+    (((Ghost(call.id), call.site), fire), recheck)
 }
 
 pub(super) proof fn copy_call(tracked saved: &SavedCall) -> (tracked call: TraceReceipt)
@@ -143,7 +151,7 @@ pub(super) proof fn copy_call(tracked saved: &SavedCall) -> (tracked call: Trace
     } else {
         None
     };
-    TraceReceipt { id: saved.0.0@, fire, recheck }
+    TraceReceipt { id: saved.0.0.0@, site: saved.0.0.1, fire, recheck }
 }
 
 pub(super) tracked struct CompletedCalls {

@@ -29,16 +29,18 @@ use vstd::open_atomic_invariant;
 #[cfg(verus_keep_ghost)]
 use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
-#[cfg(verus_keep_ghost)]
 use vstd::tokens::InstanceId;
 
 use super::{
-    ClaimToken, FailedRead, FlagInvariant, Instance, PayloadPointsTo, ReleaseOwner, ReleasedMessage,
+    ClaimToken, FailedRead, FlagInvariant, Instance, PayloadPointsTo, RecordedSite, ReleaseOwner,
+    ReleaseSite, ReleasedMessage,
 };
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ViewAt;
 
 verus! {
+
+pub(super) type FlagRelease = (Ghost<Event>, Tracked<IsThread>, Tracked<ReleasedMessage>, Tracked<Option<RecordedSite>>);
 
 type ClaimResult<T> = (
     bool,
@@ -75,9 +77,29 @@ impl<T> ClaimFlag<T> {
             state.0.namespace() == self.namespace(),
             state.0.constant().0 == self.loc(),
             state.0.constant().1 == self.proof_instance(),
+            state.0.constant().4 == self.registry(),
+            forall|value: T, owner: Option<ReleaseOwner>| #[trigger] self.valid_release(value, owner)
+                == (state.0.constant().5)(value, owner),
             state.1.id() == self.proof_instance(),
     {
         (self.inv.borrow(), self.instance.borrow())
+    }
+
+    pub closed spec fn registry(&self) -> Option<InstanceId> {
+        self.inv@.constant().4
+    }
+
+    pub closed spec fn valid_release(&self, value: T, owner: Option<ReleaseOwner>) -> bool {
+        (self.inv@.constant().5)(value, owner)
+    }
+
+    pub open spec fn valid_site(&self, owner: ReleaseOwner, site: Option<ReleaseSite>) -> bool {
+        &&& owner.is_registration() == site.is_some()
+        &&& site.is_some() ==> {
+            &&& site.unwrap().wf()
+            &&& Some(site.unwrap().instance.id()) == self.registry()
+            &&& site.unwrap().site.element() == owner.operation
+        }
     }
 
     pub closed spec fn valid(&self, value: T) -> bool {
@@ -205,12 +227,16 @@ impl<T> ClaimFlag<T> {
         Tracked(payload): Tracked<PayloadPointsTo<T>>,
         Ghost(namespace): Ghost<int>,
         Ghost(predicate): Ghost<spec_fn(T) -> bool>,
+        Ghost(registry): Ghost<Option<InstanceId>>,
+        Ghost(release): Ghost<spec_fn(T, Option<ReleaseOwner>) -> bool>,
     ) -> (flag: Self)
-        requires predicate(*payload.value()),
+        requires predicate(*payload.value()), release(*payload.value(), None),
         ensures
             flag.wf(),
             flag.namespace() == namespace,
             flag.payload() == payload.id(),
+            flag.registry() == registry,
+            forall|value: T, owner: Option<ReleaseOwner>| #[trigger] flag.valid_release(value, owner) == release(value, owner),
             forall|value: T| #[trigger] flag.valid(value) == predicate(value),
     {
         let ghost payload_id = payload.id();
@@ -228,7 +254,7 @@ impl<T> ClaimFlag<T> {
             _,
         ) = ClaimOwnership::Instance::start(initial, view@, points_to);
         let tracked inv = FlagInvariant::<T>::new(
-            (atomic.loc(), instance.id(), payload_id, predicate), (points_to, (current, Some(frozen))), namespace,
+            (atomic.loc(), instance.id(), payload_id, predicate, registry, release), (points_to, (current, (Some(frozen), None))), namespace,
         );
         ClaimFlag { atomic, instance: Tracked(instance), inv: Tracked(inv) }
     }
@@ -297,7 +323,7 @@ impl<T> ClaimFlag<T> {
         let attempt;
         let thread;
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
-            let tracked (mut points_to, (mut current, mut payload)) = state;
+            let tracked (mut points_to, (mut current, (mut payload, mut last_site))) = state;
             let ghost before = points_to.hist();
             proof { self.instance@.atomic().get_timestamp_loc(points_to, view@); }
             let (result, Ghost(update), observed, witness) = self.atomic.compare_exchange_sc_event(
@@ -315,6 +341,7 @@ impl<T> ClaimFlag<T> {
                         let tracked frozen = payload.tracked_take();
                         let tracked acquired = frozen.into_inner(*view);
                         token = Some((held, acquired));
+                        last_site = None;
                         self.instance@.atomic().get_timestamp_loc(points_to, view@);
                     }
                     claimed = true;
@@ -327,7 +354,7 @@ impl<T> ClaimFlag<T> {
                     claimed = false;
                 },
             }
-            proof { state = (points_to, (current, payload)); }
+            proof { state = (points_to, (current, (payload, last_site))); }
             attempt = observed;
             thread = witness;
         });
@@ -342,12 +369,15 @@ impl<T> ClaimFlag<T> {
         Tracked(held): Tracked<ClaimToken>,
         Tracked(payload): Tracked<PayloadPointsTo<T>>,
         Ghost(owner): Ghost<ReleaseOwner>,
-    ) -> ((unlock, thread, message): (Ghost<Event>, Tracked<IsThread>, Tracked<ReleasedMessage>))
+        Tracked(site): Tracked<Option<ReleaseSite>>,
+    ) -> ((unlock, thread, message, recorded): FlagRelease)
         requires
             self.wf(),
             self.owns(held),
             payload.id() == self.payload(),
             self.valid(*payload.value()),
+            self.valid_release(*payload.value(), Some(owner)),
+            self.valid_site(owner, site),
             self.timestamp(old(view)@).is_some(),
             held.value().0 <= self.timestamp(old(view)@).unwrap(),
             old(view)@.contains(held.value().1),
@@ -356,6 +386,11 @@ impl<T> ClaimFlag<T> {
             self.witnesses_release(message@, unlock@),
             held.value().0 < message@.element().stamp,
             message@.element().owner == owner,
+            recorded@.is_some() == site.is_some(),
+            recorded@.is_some() ==> {
+                &&& Some(recorded@.unwrap().instance_id()) == self.registry()
+                &&& recorded@.unwrap().element() == (owner.operation, Some(message@.element()))
+            },
             message@.element().acquired == held.value(),
             message@.element().view == final(view)@,
             match unlock@.kind() {
@@ -381,6 +416,7 @@ impl<T> ClaimFlag<T> {
         let unlock;
         let thread;
         let tracked message;
+        let tracked recorded;
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
             let tracked (mut points_to, (mut current, _)) = state;
             let ghost before = points_to.hist();
@@ -398,12 +434,17 @@ impl<T> ClaimFlag<T> {
                 let data = ReleaseData { stamp: store.timestamp, view: store.message_view, owner, acquired: claim };
                 message = self.instance.borrow().release(data, &mut current, held);
                 self.instance@.atomic().get_timestamp_loc(points_to, view@);
-                state = (points_to, (current, Some(frozen)));
+                recorded = if site.is_some() {
+                    Some(site.tracked_unwrap().conclude(Some(data)))
+                } else {
+                    None
+                };
+                state = (points_to, (current, (Some(frozen), recorded)));
             }
             unlock = observed;
             thread = witness;
         });
-        (unlock, thread, Tracked(message))
+        (unlock, thread, Tracked(message), Tracked(recorded))
     }
 }
 

@@ -34,6 +34,7 @@ euhedral-data-structures/src/sync/claim_cell.rs RawPayload objective
 euhedral-data-structures/src/sync/claim_cell/verus/ownership.rs ReleaseData objective
 euhedral-data-structures/src/sync/claim_cell/verus/ownership.rs ReleaseOwner objective
 euhedral-data-structures/src/sync/claim_cell/verus/ownership.rs ReleaseRole objective
+euhedral-data-structures/src/sync/claim_cell/verus/release_site.rs ReleaseSite objective
 euhedral-data-structures/src/sync/completion_hook/registration.rs DrainRelease objective
 euhedral-data-structures/src/sync/completion_hook/registration.rs FireTrace objective
 euhedral-data-structures/src/sync/completion_hook/registration.rs RecheckTrace objective

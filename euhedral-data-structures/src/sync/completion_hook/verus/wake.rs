@@ -3,8 +3,9 @@
 
 use super::ProtocolKey;
 use super::fired::FiredFlag;
-use super::registration::{FireTrace, RecheckTrace};
+use super::registration::{Entry, FireTrace, RecheckTrace};
 use crate::sync::ClaimCell;
+use crate::sync::claim_cell::ReleaseOwner;
 use crate::sync::claim_cell::ownership::{
     ReleaseData, claim_history, failure_precedes_free_tip, ordered_messages,
     release_still_in_history,
@@ -251,19 +252,23 @@ proof fn retired_recheck_excludes_latest(
 
 pub(super) proof fn sample_terminal<T>(
     tracked fired: &FiredFlag,
-    tracked slot: &ClaimCell<T>,
+    tracked slot: &ClaimCell<Option<Entry<T>>>,
     tracked slot_credit: OpenInvariantCredit,
     tracked ledger_credit: OpenInvariantCredit,
-) -> (cut: TerminalCut<T>)
+) -> (cut: TerminalCut<Option<Entry<T>>>)
     requires
         fired.wf(),
         slot.wf(),
+        slot.registry() == Some(fired.ledger().registry()),
+        forall|item: Option<Entry<T>>, owner: Option<ReleaseOwner>| #[trigger] slot.valid_release(item, owner)
+            ==> (item.is_some() ==> owner.is_some() && owner.unwrap().is_registration()),
         fired.ledger().key().names(slot),
         fired.namespace() != slot.namespace(),
     ensures
+        cut.active.is_empty() && cut.first_completed && cut.payload.is_some()
+            ==> cut.payload.unwrap().is_none(),
         cut.active.is_empty() && cut.first_completed && cut.last.is_some()
-            && cut.last.unwrap().owner.is_registration()
-            ==> cut.registration_record != cut.last,
+            ==> !cut.last.unwrap().owner.is_registration(),
     opens_invariants [fired.namespace(), slot.namespace()]
 {
     fired.protocol_key_agrees();
@@ -272,11 +277,12 @@ pub(super) proof fn sample_terminal<T>(
     let tracked (flag, instance) = slot.proof_state();
     let sampled;
     open_atomic_invariant_in_proof!(slot_credit => flag.inner() => state => {
-        let tracked (points, (current, stored)) = state;
+        let tracked (points, (current, (stored, last_site))) = state;
         instance.latest_release(&current);
         let last = current.value().4;
         let owner = if last.is_some() { last.unwrap().owner.operation } else { 0 };
-        let tracked operations = ledger.completed_at_cut(ledger_credit, owner);
+        let tracked physical = if last_site.is_some() { Some(last_site.tracked_borrow()) } else { None };
+        let tracked operations = ledger.completed_at_cut(ledger_credit, owner, physical);
         let registration_record = if operations.registrar.is_some() {
             Some(operations.registrar.unwrap().unlocked.element())
         } else {
@@ -284,8 +290,10 @@ pub(super) proof fn sample_terminal<T>(
         };
         let payload = if stored.is_some() { Some(*stored.unwrap().value().value()) } else { None };
         if operations.active.is_empty() && operations.fired.is_some() && last.is_some()
-            && last.unwrap().owner.is_registration() && registration_record == last
+            && last.unwrap().owner.is_registration()
         {
+            assert(last_site.is_some());
+            assert(registration_record == last);
             let tracked trace = operations.registrar.tracked_borrow();
             let tracked fire = operations.fired.tracked_borrow();
             if fire.failed_in(key) {
@@ -306,13 +314,18 @@ pub(super) proof fn sample_terminal<T>(
             }
             retired_recheck_excludes_latest(key, points.hist(), last.unwrap(), *trace, *fire);
         }
+        if operations.active.is_empty() && operations.fired.is_some() && payload.is_some() {
+            let release = if last.is_some() { Some(last.unwrap().owner) } else { None };
+            assert(slot.valid_release(payload.unwrap(), release));
+            assert(payload.unwrap().is_none());
+        }
         sampled = TerminalCut {
             active: operations.active,
             started: operations.issued,
             first_completed: operations.fired.is_some(),
             last, payload, unresolved: operations.callbacks, outcomes: operations.outcomes, registration_record,
         };
-        state = (points, (current, stored));
+        state = (points, (current, (stored, last_site)));
     });
     sampled
 }
