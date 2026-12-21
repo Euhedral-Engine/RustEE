@@ -57,7 +57,6 @@ impl<'a> EpochRead<'a> {
         match self {
             Self::Live(held) => {
                 &&& held.acquired(record.ref_count(), view, amount)
-                &&& held.publication.value().binding.key == record.key()
             },
             Self::Retired(lease, zero) => {
                 &&& lease.key() == record.key()

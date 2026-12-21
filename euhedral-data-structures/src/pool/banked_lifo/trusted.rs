@@ -150,7 +150,7 @@ pub(super) use vstd::set_lib::lemma_len_subset;
 #[cfg(verus_keep_ghost)]
 pub(super) use vstd::std_specs::bits::axiom_u64_trailing_zeros;
 #[cfg(verus_keep_ghost)]
-pub(super) use vstd::tokens::UniqueElementToken;
+pub(super) use vstd::tokens::{UniqueElementToken, UniqueKeyValueToken};
 #[cfg(verus_keep_ghost)]
 pub(super) use vstd::wrapping::u64_specs::{wrapping_add, wrapping_sub};
 
@@ -191,4 +191,22 @@ pub(super) use epoch_refs::epoch_refs as EpochRefs;
 pub(super) mod EpochRefs {
     pub type Instance = ();
     pub type state = ();
+}
+
+#[cfg(verus_keep_ghost)]
+#[path = "verus/debt_calls.rs"]
+pub(super) mod debt_calls;
+
+#[cfg(verus_keep_ghost)]
+pub(super) use debt_calls::debt_calls as DebtCalls;
+
+#[cfg(not(verus_keep_ghost))]
+#[allow(
+    non_snake_case,
+    non_camel_case_types,
+    reason = "erased debt exchange token names"
+)]
+pub(super) mod DebtCalls {
+    pub type Instance = ();
+    pub type next = ();
 }

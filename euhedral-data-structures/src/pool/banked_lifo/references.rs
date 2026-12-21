@@ -5,15 +5,18 @@ use core::sync::atomic::Ordering;
 
 use euhedral_weak_memory::atomic_weak::*;
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
+#[cfg(verus_keep_ghost)]
 use vstd::cell::CellId;
 use vstd::invariant::InvariantPredicate;
 #[cfg(verus_keep_ghost)]
 use vstd::multiset::group_multiset_axioms;
 use vstd::open_atomic_invariant;
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::resource::Loc;
+#[cfg(verus_keep_ghost)]
 use vstd::tokens::InstanceId;
 
-use super::trusted::RefModel;
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_history::{apply_ref_update, initial_ref_region, publish_region};
 #[cfg(verus_keep_ghost)]
@@ -23,6 +26,7 @@ use super::trusted::refs_model::{
 };
 #[cfg(verus_keep_ghost)]
 use super::trusted::wrapping_sub;
+use super::trusted::{RecordKey, RefModel};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
 
@@ -30,7 +34,7 @@ verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms, group_multiset_axioms};
 
-pub(super) type Key = (CellId, InstanceId);
+pub(super) type Key = RecordKey;
 pub(super) type State = (AtomicPointsTo<u64>, RefModel::state);
 pub(super) type Inv = ObjectiveInvariant<Key, State, RefPred>;
 
@@ -47,8 +51,8 @@ pub(super) struct RefPred;
 pub(super) open spec fn reference_state(key: Key, state: State) -> bool {
     let (point, model) = state;
     let phase = model.value().region;
-    &&& point.loc() == key.0
-    &&& model.instance_id() == key.1
+    &&& point.loc() == key.refs.0
+    &&& model.instance_id() == key.refs.1
     &&& phase.covers(point.hist())
     &&& model.value().count == point.hist().value(phase.last)
     &&& point.hist().thread_view(phase.first) == model.value().start_view
@@ -57,7 +61,7 @@ pub(super) open spec fn reference_state(key: Key, state: State) -> bool {
     &&& model.value().units.len() == model.value().count
     &&& model.value().lease.is_some() ==> {
         let lease = model.value().lease.unwrap();
-        &&& lease.key().refs == key
+        &&& lease.key() == key
         &&& lease.writer_matches()
         &&& model.value().publication.is_some()
         &&& lease.binding() == model.value().publication.unwrap().binding
@@ -75,42 +79,46 @@ impl InvariantPredicate<Key, State> for RefPred {
 }
 
 impl ReferenceCount {
-    pub(in crate::pool::banked_lifo) closed spec fn wf(&self) -> bool {
-        &&& self.invariant@.constant() == (self.atomic.loc(), self.model@.id())
+    pub(in crate::pool::banked_lifo) open spec fn wf(&self) -> bool {
+        self.key().refs == (self.loc(), self.id())
     }
+
+    pub(super) closed spec fn debt_source(&self) -> InstanceId { self.model@.debt_source() }
+
+    pub(super) closed spec fn key(&self) -> RecordKey { self.invariant@.constant() }
 
     pub(in crate::pool::banked_lifo) closed spec fn loc(&self) -> CellId { self.atomic.loc() }
     pub(in crate::pool::banked_lifo) closed spec fn id(&self) -> InstanceId { self.model@.id() }
     pub(in crate::pool::banked_lifo) closed spec fn namespace(&self) -> int { self.invariant@.namespace() }
 
     pub(super) proof fn proof_invariant(tracked &self) -> (tracked inv: &Inv)
-        ensures inv.namespace() == self.namespace(), self.wf() ==> inv.constant() == (self.loc(), self.id()),
+        ensures inv.namespace() == self.namespace(), self.wf() ==> inv.constant() == self.key(),
     {
         self.invariant.borrow()
     }
 
     pub(super) proof fn proof_model(tracked &self) -> (tracked model: &RefModel::Instance)
-        ensures model.id() == self.id(),
+        ensures model.id() == self.id(), model.debt_source() == self.debt_source(),
     {
         self.model.borrow()
     }
 
     pub(super) proof fn take_state_facts(&self, state: State)
-        requires RefPred::inv((self.loc(), self.id()), state),
-        ensures reference_state((self.loc(), self.id()), state),
+        requires RefPred::inv(self.key(), state),
+        ensures reference_state(self.key(), state),
     {
     }
 
     pub(super) proof fn put_state_facts(&self, state: State)
-        requires reference_state((self.loc(), self.id()), state),
-        ensures RefPred::inv((self.loc(), self.id()), state),
+        requires reference_state(self.key(), state),
+        ensures RefPred::inv(self.key(), state),
     {
     }
 
     pub(super) proof fn live_record<'a>(
         tracked &'a self, tracked reference: &'a State, tracked held: &ReferenceUnits, view: ThreadView, count: u64,
     ) -> (tracked lease: &'a RecordLease)
-        requires self.wf(), RefPred::inv((self.loc(), self.id()), *reference),
+        requires self.wf(), RefPred::inv(self.key(), *reference),
             held.acquired(self, view, count),
         ensures
             lease.writer_matches(), lease.binding() == held.publication.value().binding,
@@ -133,22 +141,23 @@ impl ReferenceCount {
 impl ReferenceCount {
     #[inline]
     #[verus_spec(cell =>
-        with Ghost(ns): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
+        with Ghost(ns): Ghost<int>, Ghost(writer): Ghost<Loc>, Ghost(debt_source): Ghost<InstanceId>, Tracked(initial): Tracked<ViewSeen>
             -> created: Tracked<(ZeroReferenceCount, ViewSeen)>
-        ensures cell.wf(), cell.namespace() == ns,
+        ensures cell.wf(), cell.namespace() == ns, cell.key().writer == writer, cell.debt_source() == debt_source,
             created@.0.ready(&cell, created@.1@), created@.1@.contains(initial@),
     )]
     pub(super) fn new() -> Self {
         proof_decl! { let tracked created; }
         let cell = verus_exec_expr! {{
             let (atomic, Tracked(point), Tracked(view), Ghost(at)) = PAtomicWeakU64::new_incl(0, Tracked(initial));
-            let tracked (Tracked(model), Tracked(state), Tracked(zero), _, _) = RefModel::Instance::start(at, view@, None);
+            let tracked (Tracked(model), Tracked(state), Tracked(zero), _, _, _) =
+                RefModel::Instance::start(at, view@, debt_source, None, Map::tracked_empty());
             proof {
                 initial_ref_region(point, at, view@);
                 let tracked receipt = zero.tracked_unwrap();
                 created = (ZeroReferenceCount { receipt, point }, view);
             }
-            let tracked invariant = Inv::new((atomic.loc(), model.id()), (point, state), ns);
+            let tracked invariant = Inv::new(RecordKey { refs: (atomic.loc(), model.id()), writer }, (point, state), ns);
             Self { atomic, model: Tracked(model), invariant: Tracked(invariant) }
         }};
         proof_with! { |= Tracked(created) }
@@ -161,7 +170,7 @@ impl ReferenceCount {
             Tracked(lease): Tracked<RecordLease> -> references: Tracked<ReferenceUnits>
         requires
             self.wf(), zero.ready(self, old(vs)@), count > 0,
-            lease.key().refs == (self.loc(), self.id()), lease.writer_matches(),
+            lease.key() == self.key(), lease.writer_matches(),
             lease.fields().seen(old(vs)@), lease.fields().first_debt == lease.fields().debt.last,
         ensures
             final(vs)@.contains(old(vs)@), references@.acquired(self, final(vs)@, count),
@@ -192,7 +201,7 @@ impl ReferenceCount {
                         previous, event.timestamp, count as nat, event.message_view, lease, &mut state, zero.receipt, lease,
                     );
                     units_weight(RefUnit { birth: event.timestamp, view: event.message_view }, count as nat);
-                    assert(publication.value().binding.key.refs == (self.loc(), self.id()));
+                    assert(publication.value().binding.key == self.key());
                     assert(publication.value().view == vs@);
                     references = ReferenceUnits { token, publication, birth: event.timestamp, publication_view: event.message_view, point };
                     contents = (point, state);
@@ -332,7 +341,7 @@ impl ReferenceCount {
                         units_weight(normal, 1);
                         assert(token.multiset() =~= units(normal, 1));
                         let publication_view = state.value().start_view;
-                        assert(publication.value().binding.key.refs == (self.loc(), self.id()));
+                        assert(publication.value().binding.key == self.key());
                         assert(publication.value().view == publication_view);
                         assert(event.load_timestamp == old_region.last);
                         assert(event.load_message_view.contains(publication_view));

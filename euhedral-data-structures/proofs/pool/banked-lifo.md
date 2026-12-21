@@ -65,17 +65,22 @@ A later write changes the handle and prevents an earlier stamp from
 satisfying the publication contract. Pin and decrement receipts bind
 their results to the physical transitions, including an unchanged
 counter on a failed pin. Reference publication takes the bitmap lease
-and writer for the snapshot. The final decrement returns both with the
-zero receipt, and recycling returns the vacancy to the same bitmap
-position. Slot and birth reads require a live reference for the exact
+and writer for the snapshot. Each count is permanently registered with
+its record's writer ID, so a successful pin authenticates the full
+record key before any root comparison. A speculative pin that loses
+validation still refers to the record that published it. The final
+decrement returns both with the zero receipt. Recycling returns the
+vacancy to the same bitmap position. Slot and birth reads require a live reference for the exact
 published incarnation. The epoch read can also use the retired record's
 zero receipt and exclusive lease during final cleanup.
 
 The relaxed debt read returns a same-incarnation observation of the
-published predecessor or a later cleared value. The acquire-release debt
-exchange borrows the writer within its atomic step and advances the
-cleared suffix. It attaches the new view to the updater's retained
-reference. A physical decrement folds the views of its released units into
+published predecessor or a later cleared value. A precheck that sees a
+predecessor issues one exchange right. The acquire-release exchange
+consumes that right as it borrows the live writer and advances the
+cleared suffix by one physical update. The receipt records that exact
+exchange and its old value. The exchange attaches the new view to one
+of the updater's retained references. A physical decrement folds the views of its released units into
 the count message. The last decrement covers the newest debt stamp, even
 when a different caller cleared the debt. A later reuse acquires that
 view through the bitmap. The root CAS still needs to prove the transfer

@@ -13,6 +13,9 @@ euhedral-data-structures/src/collections/vec_support.rs WholeVecDrain objective
 euhedral-data-structures/src/pool/banked_lifo/verus/chain.rs ChainEdit objective
 euhedral-data-structures/src/pool/banked_lifo/verus/chain.rs ChainEditResult objective
 euhedral-data-structures/src/pool/banked_lifo/verus/chain.rs OwnedChain objective
+euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtCheck objective
+euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtCheckout objective
+euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtResult objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochLease objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochPhase objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochZero objective

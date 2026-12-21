@@ -12,7 +12,9 @@ use vstd::resource::ghost_var::GhostVarAuth;
 use vstd::tokens::InstanceId;
 
 use super::super::free_ids::FreeIds;
+use super::super::record::NO_DEBT;
 use super::super::references::ReferenceCount;
+use super::debt_calls::{DebtCheckout, DebtResult, debt_calls};
 use super::id_model::IdLease;
 use super::lemma_multiset_empty_len;
 use super::record_fields::{FieldStamp, FieldState, FieldWriter, RecordKey, VacantRecord};
@@ -36,7 +38,8 @@ pub ghost struct RefState {
     pub lease: Option<RecordLease>,
     pub publication: Option<RecordPublication>,
     pub units: Multiset<RefUnit>,
-    pub taking_debt: Option<RecordBinding>,
+    pub taking_debt: Option<DebtCheckout>,
+    pub attempts: Map<nat, debt_calls::issued>,
 }
 
 pub ghost struct RecordBinding {
@@ -222,6 +225,8 @@ proof fn independent_bundle(old: Multiset<RefUnit>, taken: Multiset<RefUnit>, bi
 tokenized_state_machine! {
     ref_model {
         fields {
+            #[sharding(constant)]
+            pub debt_source: InstanceId,
             #[sharding(variable)]
             pub state: RefState,
             #[sharding(option)]
@@ -232,6 +237,10 @@ tokenized_state_machine! {
             pub stored_lease: Option<RecordLease>,
             #[sharding(persistent_map)]
             pub publications: Map<nat, RecordPublication>,
+            #[sharding(storage_map)]
+            pub consumed: Map<nat, debt_calls::issued>,
+            #[sharding(persistent_map)]
+            pub exchanges: Map<nat, DebtResult>,
         }
 
         #[invariant]
@@ -251,8 +260,23 @@ tokenized_state_machine! {
                 &&& self.publications.dom().contains(birth)
                 &&& self.publications[birth] == current
                 &&& self.state.lease.is_some() ==> self.state.lease.unwrap().binding() == current.binding
-                &&& self.state.taking_debt.is_some() ==> self.state.taking_debt.unwrap() == current.binding
+                &&& self.state.taking_debt.is_some() ==> self.state.taking_debt.unwrap().binding == current.binding
                 &&& current.view == self.state.start_view
+            }
+        }
+
+        #[invariant]
+        pub fn consumed_calls(&self) -> bool {
+            &&& self.consumed == self.state.attempts
+            &&& forall|id: nat| #[trigger] self.consumed.dom().contains(id) ==> {
+                &&& self.consumed[id].instance_id() == self.debt_source
+                &&& self.consumed[id].key() == id
+            }
+            &&& self.exchanges.dom().subset_of(self.state.attempts.dom())
+            &&& self.state.taking_debt.is_some() ==> {
+                let call = self.state.taking_debt.unwrap().call;
+                &&& self.state.attempts.dom().contains(call)
+                &&& !self.exchanges.dom().contains(call)
             }
         }
 
@@ -275,12 +299,15 @@ tokenized_state_machine! {
         }
 
         init! {
-            start(first: nat, view: ThreadView) {
-                init state = RefState { region: RefRegion { first, last: first }, count: 0, start_view: view, lease: None, publication: None, units: Multiset::empty(), taking_debt: None };
+            start(first: nat, view: ThreadView, debt_source: InstanceId) {
+                init debt_source = debt_source;
+                init state = RefState { region: RefRegion { first, last: first }, count: 0, start_view: view, lease: None, publication: None, units: Multiset::empty(), taking_debt: None, attempts: Map::empty() };
                 init zero = Some((first, view));
                 init refs = Multiset::empty();
                 init stored_lease = None;
                 init publications = Map::empty();
+                init consumed = Map::empty();
+                init exchanges = Map::empty();
             }
         }
 
@@ -295,7 +322,7 @@ tokenized_state_machine! {
                 add publications (union)= [at => made];
                 update state = RefState {
                     region: RefRegion { first: at, last: at }, count, start_view: message,
-                    lease: Some(lease), publication: Some(made), units: introduced, taking_debt: None,
+                    lease: Some(lease), publication: Some(made), units: introduced, taking_debt: None, attempts: pre.state.attempts,
                 };
             }
         }
@@ -336,7 +363,7 @@ tokenized_state_machine! {
                 withdraw stored_lease -= Some(pre.state.lease.unwrap());
                 update state = RefState {
                     region, count: 0, start_view: message, lease: None, publication: None,
-                    units: Multiset::empty(), taking_debt: None,
+                    units: Multiset::empty(), taking_debt: None, attempts: pre.state.attempts,
                 };
             }
         }
@@ -350,21 +377,45 @@ tokenized_state_machine! {
         }
 
         transition! {
-            begin_debt() {
+            begin_debt(attempt: debt_calls::issued) {
                 require(pre.state.lease.is_some());
+                require(attempt.instance_id() == pre.debt_source);
                 let lease = pre.state.lease.unwrap();
+                let key = attempt.key();
+                require(!pre.state.attempts.dom().contains(key));
+                require(attempt.value().record == lease.binding().key);
+                require(attempt.value().birth == pre.state.region.first);
                 withdraw stored_lease -= Some(lease);
-                update state = RefState { lease: None, taking_debt: Some(lease.binding()), ..pre.state };
+                // Keep consumed rights for the lifetime of the record.
+                deposit consumed += [key => attempt];
+                let checkout = DebtCheckout { binding: lease.binding(), fields: lease.fields(), call: key };
+                update state = RefState {
+                    lease: None, taking_debt: Some(checkout),
+                    attempts: pre.state.attempts.insert(key, attempt), ..pre.state
+                };
             }
         }
 
         transition! {
-            finish_debt(lease: RecordLease, taken: RefUnit, seen: ThreadView) {
-                require(pre.state.taking_debt == Some(lease.binding()));
+            finish_debt(lease: RecordLease, taken: RefUnit, seen: ThreadView, result: DebtResult) {
+                require(pre.state.taking_debt.is_some());
+                let checkout = pre.state.taking_debt.unwrap();
+                require(checkout.binding == lease.binding());
+                let debt = checkout.fields.debt;
+                let replacement_debt = lease.fields().debt;
+                require(debt.last == result.event.load_timestamp);
+                require(debt.point.hist().contains_timestamp(debt.last));
+                require(debt.point.hist().value(debt.last) == result.value);
+                require(replacement_debt.point.loc() == debt.point.loc());
+                require(replacement_debt.last == debt.last + 1);
+                require(replacement_debt.point.hist().contains_timestamp(replacement_debt.last));
+                require(replacement_debt.point.hist().value(replacement_debt.last) == NO_DEBT as u64);
+                require(replacement_debt.point.hist().thread_view(replacement_debt.last) == result.event.store_message_view);
                 remove refs -= { taken };
                 let replacement = RefUnit { birth: pre.state.region.first, view: seen };
                 add refs += { replacement };
                 deposit stored_lease += Some(lease);
+                add exchanges (union)= [checkout.call => result];
                 update state = RefState {
                     lease: Some(lease), taking_debt: None, units: pre.state.units.remove(taken).insert(replacement),
                     ..pre.state
@@ -372,11 +423,20 @@ tokenized_state_machine! {
             }
         }
 
+        property! {
+            used_debt(call: nat, saved: debt_calls::issued) {
+                require(pre.state.attempts.dom().contains(call));
+                require(pre.state.attempts[call] == saved);
+                assert(saved.instance_id() == pre.debt_source && saved.key() == call);
+                guard consumed >= [call => saved];
+            }
+        }
+
         #[inductive(begin_debt)]
-        fn begin_debt_inductive(pre: Self, post: Self) {}
+        fn begin_debt_inductive(pre: Self, post: Self, attempt: debt_calls::issued) {}
 
         #[inductive(finish_debt)]
-        fn finish_debt_inductive(pre: Self, post: Self, lease: RecordLease, taken: RefUnit, seen: ThreadView) {}
+        fn finish_debt_inductive(pre: Self, post: Self, lease: RecordLease, taken: RefUnit, seen: ThreadView, result: DebtResult) {}
 
         property! {
             current_publication(at: nat, publication: RecordPublication) {
@@ -408,7 +468,7 @@ tokenized_state_machine! {
         }
 
         #[inductive(start)]
-        fn start_inductive(post: Self, first: nat, view: ThreadView) {}
+        fn start_inductive(post: Self, first: nat, view: ThreadView, debt_source: InstanceId) {}
 
         #[inductive(publish)]
         fn publish_inductive(
@@ -480,7 +540,7 @@ impl ReferenceUnits {
         &&& self.publication.instance_id() == cell.id()
         &&& self.publication.key() == self.birth
         &&& self.publication.value().view == self.publication_view
-        &&& self.publication.value().binding.key.refs == (cell.loc(), cell.id())
+        &&& self.publication.value().binding.key == cell.key()
         &&& view_covers(self.token.multiset(), self.birth, view)
         &&& self.token.multiset().len() == count
         &&& count > 0
