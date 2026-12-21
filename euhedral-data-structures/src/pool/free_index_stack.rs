@@ -11,6 +11,8 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::group_view_history;
 #[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::ThreadView;
+#[cfg(verus_keep_ghost)]
 use vstd::cell::CellId;
 use vstd::invariant::InvariantPredicate;
 
@@ -23,8 +25,9 @@ use super::trusted::free_index_bitmap as bitmap;
 
 #[cfg(verus_keep_ghost)]
 use bitmap::{
-    WordMutation, bitmap_owners, carry_word, index, initial_bits, initial_owners, install_owner,
-    matches_word, set_bit, withdraw_owner, word_count, word_width,
+    WordInitialization, WordMutation, bitmap_owners, carry_word, index, indexed_owners,
+    initial_bits, initial_owners, initial_value, install_owner, matches_word, set_bit,
+    withdraw_owner, word_count, word_width,
 };
 
 use super::banked_lifo::StorageError;
@@ -52,6 +55,8 @@ impl InvariantPredicate<FreeIndexBitmapKey, FreeIndexBitmapState> for WordPred {
         &&& point.loc() == key.0
         &&& owners.instance_id() == key.5
         &&& contiguous(point.hist(), key.1, last)
+        &&& point.hist().get(key.1) == Some((key.6.bits, key.6.view))
+        &&& (last == key.1 ==> owners.value() == key.6.owners)
         &&& matches_word(owners.value(), key.4, key.2, key.3, point.hist().value(last),
                 point.hist().thread_view(last))
     }
@@ -68,6 +73,19 @@ struct Word {
 impl Word {
     closed spec fn loc(&self) -> CellId {
         self.atomic.loc()
+    }
+
+    closed spec fn initial(&self) -> WordInitialization {
+        self.invariant@.constant().6
+    }
+
+    closed spec fn initialized(&self, full: bool) -> bool {
+        let receipt = self.initial();
+        &&& receipt.full == full
+        &&& receipt.point.loc() == self.loc()
+        &&& receipt.point.hist().is_singleton(self.invariant@.constant().1, (receipt.bits, receipt.view))
+        &&& receipt.bits == initial_value(self.width(), full)
+        &&& initial_owners(receipt.owners, self.directory(), self.word(), self.width(), full, receipt.view)
     }
 
     closed spec fn word(&self) -> nat {
@@ -100,14 +118,17 @@ impl Word {
     ) -> ((result, initialized): (Self, Tracked<ViewSeen>))
         requires 0 < width <= 64, initial_owners(owners, directory, word, width as u32, full, view@),
         ensures result.wf(), result.namespace() == namespace, result.word() == word,
-            result.width() == width, result.directory() == directory, initialized@@.contains(view@),
+            result.width() == width, result.directory() == directory,
+            result.initialized(full), result.initial().owners == owners,
+            result.initial().view == initialized@@, initialized@@.contains(view@),
     {
         let bits = if full { 0 } else { u64::MAX >> (64 - width) };
         let (atomic, Tracked(point), Tracked(initial_view), Ghost(first)) =
             PAtomicWeakU64::new_incl(bits, Tracked(view));
         let tracked (Tracked(storage), Tracked(resident)) =
             bitmap_owners::Instance::initialize(owners, owners);
-        let ghost key = (atomic.loc(), first, word, width as u32, directory, storage.id());
+        let ghost initialization = WordInitialization { point, bits, view: initial_view@, owners, full };
+        let ghost key = (atomic.loc(), first, word, width as u32, directory, storage.id(), initialization);
         proof {
             assert(contiguous(point.hist(), first, first));
             last_is_unique(point, first, first);
@@ -234,16 +255,36 @@ impl Bitmap {
         bitmap_wf(self.words@, self.capacity as nat, namespace, directory)
     }
 
+    closed spec fn initialized(
+        &self, namespace: int, directory: LinkDirectory, full: bool,
+        owners: Map<nat, LinkOwner>, view: ThreadView,
+    ) -> bool {
+        initialized_prefix(self.words@, self.capacity as nat, namespace, directory, full, owners, view)
+    }
+
     closed spec fn word_location(&self, idx: u32) -> CellId {
         self.words@[(idx / 64) as int].loc()
     }
 }
 
 spec fn bitmap_wf(words: Seq<Word>, capacity: nat, namespace: int, directory: LinkDirectory) -> bool {
-    words.len() == word_count(capacity) && initialized_prefix(words, capacity, namespace, directory)
+    words.len() == word_count(capacity) && shaped_words(words, capacity, namespace, directory)
 }
 
-spec fn initialized_prefix(words: Seq<Word>, capacity: nat, namespace: int, directory: LinkDirectory) -> bool {
+spec fn initialized_prefix(
+    words: Seq<Word>, capacity: nat, namespace: int, directory: LinkDirectory, full: bool,
+    owners: Map<nat, LinkOwner>, view: ThreadView,
+) -> bool {
+    &&& shaped_words(words, capacity, namespace, directory)
+    &&& forall|i: int| 0 <= i < words.len() ==> {
+        let cell = #[trigger] words[i];
+        &&& cell.initialized(full)
+        &&& indexed_owners(cell.initial().owners, owners, i as nat)
+        &&& view.contains(cell.initial().view)
+    }
+}
+
+spec fn shaped_words(words: Seq<Word>, capacity: nat, namespace: int, directory: LinkDirectory) -> bool {
     forall|i: int| 0 <= i < words.len() ==> {
         let cell = #[trigger] words[i];
         &&& cell.wf()
@@ -277,10 +318,11 @@ impl Bitmap {
         Tracked(owners): Tracked<Map<nat, LinkOwner>>, Tracked(initial): Tracked<ViewSeen>
         -> initialized: Tracked<ViewSeen>
     requires words == word_count(len as nat), len == capacity,
-        bitmap::pending_owners(owners, directory, 0, len as nat, full, initial@),
+        bitmap::pending_owners(owners, owners, directory, 0, len as nat, full, initial@),
     ensures initialized@@.contains(initial@),
         result.is_ok() ==> result.unwrap().wf(namespace, directory)
-            && result.unwrap().capacity == capacity,
+            && result.unwrap().capacity == capacity
+            && result.unwrap().initialized(namespace, directory, full, owners, initialized@@),
 )]
     #[allow(
         clippy::question_mark,
@@ -303,9 +345,9 @@ impl Bitmap {
             while word < words
                 invariant
                     words == word_count(len as nat), word <= words, in_use@.len() == word,
-                    initialized_prefix(in_use@, len as nat, namespace, directory),
+                    initialized_prefix(in_use@, len as nat, namespace, directory, full, owners, view@),
                     view@.contains(initial@),
-                    bitmap::pending_owners(remaining, directory, index(word as nat, 0), len as nat, full, initial@),
+                    bitmap::pending_owners(remaining, owners, directory, index(word as nat, 0), len as nat, full, initial@),
                 decreases words - word,
             {
                 proof {
@@ -315,8 +357,9 @@ impl Bitmap {
                 let available = len - word * 64;
                 let valid_bits = if available < 64 { available } else { 64 };
                 let ghost before = in_use@;
+                let ghost previous_view = view@;
                 let tracked local = bitmap::extract_owners(
-                    &mut remaining, directory, word as nat, len as nat, full, initial@, view@,
+                    &mut remaining, owners, directory, word as nat, len as nat, full, initial@, view@,
                 );
                 proof { assert(valid_bits == word_width(len as nat, word as nat)); }
                 let (cell, Tracked(updated)) = Word::new(
@@ -330,9 +373,15 @@ impl Bitmap {
                         let entry = #[trigger] in_use@[i];
                         &&& entry.wf() && entry.word() == i && entry.width() == word_width(len as nat, i as nat)
                         &&& entry.namespace() == namespace && entry.directory() == directory
+                        &&& entry.initialized(full)
+                        &&& indexed_owners(entry.initial().owners, owners, i as nat)
+                        &&& view@.contains(entry.initial().view)
                     } by {
                         if i < word {
                             assert(in_use@[i] == before[i]);
+                            let installed_view = in_use@[i].initial().view;
+                            assert(previous_view.contains(installed_view));
+                            ThreadView::contains_trans(view@, previous_view, installed_view);
                         }
                     }
                 }

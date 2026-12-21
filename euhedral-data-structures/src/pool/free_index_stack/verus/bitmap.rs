@@ -73,7 +73,7 @@ verus! {
 broadcast use group_view_history;
 
 pub(in crate::pool) type Owners = Map<u32, LinkOwner>;
-pub(in crate::pool) type Key = (CellId, nat, nat, u32, LinkDirectory, InstanceId);
+pub(in crate::pool) type Key = (CellId, nat, nat, u32, LinkDirectory, InstanceId, WordInitialization);
 pub(in crate::pool) type State = (AtomicPointsTo<u64>, bitmap_owners::resident);
 
 pub(in crate::pool) open spec fn word_count(capacity: nat) -> nat {
@@ -129,6 +129,25 @@ pub(in crate::pool) open spec fn initial_owners(
 ) -> bool {
     &&& valid_owners(owners, directory, word, width, view)
     &&& forall|bit: u32| #[trigger] owners.dom().contains(bit) == (!full && bit < width)
+}
+
+pub(in crate::pool) ghost struct WordInitialization {
+    pub point: AtomicPointsTo<u64>,
+    pub bits: u64,
+    pub view: ThreadView,
+    pub owners: Owners,
+    pub full: bool,
+}
+
+pub(in crate::pool) open spec fn initial_value(width: u32, full: bool) -> u64 {
+    if full { 0 } else { u64::MAX >> ((64 - width) as u32) }
+}
+
+pub(in crate::pool) open spec fn indexed_owners(
+    local: Owners, original: Map<nat, LinkOwner>, word: nat,
+) -> bool {
+    forall|bit: u32| #[trigger] local.dom().contains(bit) ==>
+        original.dom().contains(index(word, bit)) && local[bit] == original[index(word, bit)]
 }
 
 pub(in crate::pool) proof fn carry_link(
@@ -234,25 +253,27 @@ pub(in crate::pool) proof fn withdraw_owner(
 }
 
 pub(in crate::pool) open spec fn pending_owners(
-    remaining: Map<nat, LinkOwner>, directory: LinkDirectory, start: nat,
+    remaining: Map<nat, LinkOwner>, original: Map<nat, LinkOwner>, directory: LinkDirectory, start: nat,
     capacity: nat, full: bool, view: ThreadView,
 ) -> bool {
     &&& forall|idx: nat| #[trigger] remaining.dom().contains(idx) <==> !full && start <= idx < capacity
     &&& forall|idx: nat| #[trigger] remaining.dom().contains(idx) ==>
-        owns_write(directory, idx, remaining[idx], view)
+        original.dom().contains(idx) && remaining[idx] == original[idx]
+            && owns_write(directory, idx, remaining[idx], view)
 }
 
 pub(in crate::pool) proof fn extract_owners(
-    tracked remaining: &mut Map<nat, LinkOwner>, directory: LinkDirectory,
+    tracked remaining: &mut Map<nat, LinkOwner>, original: Map<nat, LinkOwner>, directory: LinkDirectory,
     word: nat, capacity: nat, full: bool, initial: ThreadView, current: ThreadView,
 ) -> (tracked owners: Owners)
     requires
         word < word_count(capacity),
-        pending_owners(*old(remaining), directory, index(word, 0), capacity, full, initial),
+        pending_owners(*old(remaining), original, directory, index(word, 0), capacity, full, initial),
         current.contains(initial),
     ensures
         initial_owners(owners, directory, word, word_width(capacity, word), full, current),
-        pending_owners(*final(remaining), directory, index(word + 1, 0), capacity, full, initial),
+        indexed_owners(owners, original, word),
+        pending_owners(*final(remaining), original, directory, index(word + 1, 0), capacity, full, initial),
 {
     let prior = *remaining;
     let width = word_width(capacity, word);
@@ -294,26 +315,28 @@ pub(in crate::pool) proof fn extract_owners(
     }
     let tracked owners = Map::tracked_map_keys(local, keys);
     assert forall|bit: u32| #[trigger] owners.dom().contains(bit) implies
-        bit < width && owns_write(directory, index(word, bit), owners[bit], current) by {
+        bit < width && original.dom().contains(index(word, bit))
+            && owners[bit] == original[index(word, bit)]
+            && owns_write(directory, index(word, bit), owners[bit], current) by {
         assert(keys.dom().contains(bit));
         assert(owners[bit] == prior[index(word, bit)]);
         carry_link(directory, index(word, bit), owners[bit], initial, current);
     }
-    assert(pending_owners(*remaining, directory, index(word + 1, 0), capacity, full, initial));
+    assert(pending_owners(*remaining, original, directory, index(word + 1, 0), capacity, full, initial));
     owners
 }
 
 pub(in crate::pool) proof fn initial_bits(bits: u64, width: u32, full: bool)
     requires
         0 < width <= 64,
-        bits == if full { 0 } else { u64::MAX >> ((64 - width) as u32) },
+        bits == initial_value(width, full),
     ensures
         forall|bit: u32| bit < 64 ==> #[trigger] set_bit(bits, bit) == (!full && bit < width),
 {
     assert forall|bit: u32| bit < 64 implies #[trigger] set_bit(bits, bit) == (!full && bit < width) by {
         assert(set_bit(bits, bit) == (!full && bit < width)) by (bit_vector)
             requires 0 < width <= 64, bit < 64,
-                bits == if full { 0 } else { u64::MAX >> ((64 - width) as u32) };
+                bits == initial_value(width, full);
     }
 }
 

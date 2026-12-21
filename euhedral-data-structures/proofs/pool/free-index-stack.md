@@ -4,6 +4,8 @@ The [bitmap proof](../../src/pool/free_index_stack.rs) checks the physical
 atomic words used by the stack. A full stack initializes all bits clear.
 An empty stack initializes one set bit per valid index. Zero capacity
 allocates no words, and padding bits in the final word stay clear.
+Construction binds each word's initial atomic message and index owners
+to its position in the allocated bitmap.
 
 A checked-out bit holds the exclusive link owner for its index. Checkout
 deposits that owner at the Release update. A return takes the owner at
