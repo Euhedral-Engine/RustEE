@@ -50,6 +50,9 @@ euhedral-data-structures/src/sync/completion_hook/verus/wake.rs TerminalCut obje
 euhedral-data-structures/src/sync/owned/trusted.rs RawCell objective
 euhedral-data-structures/src/sync/owned/trusted.rs RawRead objective
 euhedral-data-structures/src/sync/owned/trusted.rs RawWrite objective
+euhedral-data-structures/src/sync/mailbox/boxes.rs BoxLease objective
+euhedral-data-structures/src/sync/mailbox/boxes.rs Disposal objective
+euhedral-data-structures/src/sync/mailbox/verus/handoff.rs HandoffCut objective
 euhedral-data-structures/src/sync/owned/verus/permission.rs OwnedPermission objective
 euhedral-data-structures/src/sync/take_all/verus/epochs.rs EpochPublication objective
 euhedral-data-structures/src/sync/take_all/verus/epochs.rs HeadVersion objective
