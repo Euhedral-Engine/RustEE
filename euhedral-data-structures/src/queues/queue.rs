@@ -216,6 +216,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     }
 
     /// Reserved slots, including any a producer has claimed but not yet published.
+    /// During a drain or transfer, completed progress becomes visible as the consumer crosses
+    /// chunk boundaries and when the batch ends.
     #[inline]
     pub fn size_long(&self) -> u64 {
         self.core.size_long()
