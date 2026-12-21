@@ -11,6 +11,8 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+pub(super) mod consumer_claims;
+
 pub(super) mod sealed {
     pub trait Sealed {}
 }
@@ -496,51 +498,5 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             }
         }
         total
-    }
-
-    /// Removes published elements, returning false without draining if a consumer is active.
-    pub fn clear(&self) -> bool {
-        Self::clear_all(std::slice::from_ref(self))
-    }
-
-    pub(super) fn clear_all(consumers: &[Self]) -> bool {
-        let Some(claims) = ConsumerClaims::try_all(consumers) else {
-            return false;
-        };
-        for consumer in claims.consumers {
-            // SAFETY: the claims guard acquired every consumer before anything was removed.
-            unsafe { consumer.core.sc_drain(&mut drop, &mut |_| false, u64::MAX) };
-        }
-        true
-    }
-}
-
-/// Holds precisely the acquired prefix, including during unwinding.
-struct ConsumerClaims<'a, T, S: SlotStorage<T>> {
-    consumers: &'a [Consumer<T, Multi, S>],
-    acquired: usize,
-}
-
-impl<'a, T, S: SlotStorage<T>> ConsumerClaims<'a, T, S> {
-    fn try_all(consumers: &'a [Consumer<T, Multi, S>]) -> Option<Self> {
-        let mut claims = Self {
-            consumers,
-            acquired: 0,
-        };
-        for consumer in consumers {
-            let guard = consumer.core.try_lock_consumers()?;
-            claims.acquired += 1;
-            std::mem::forget(guard);
-        }
-        Some(claims)
-    }
-}
-
-impl<T, S: SlotStorage<T>> Drop for ConsumerClaims<'_, T, S> {
-    fn drop(&mut self) {
-        for consumer in &self.consumers[..self.acquired] {
-            // SAFETY: this guard owns the transferred claim for every consumer in this prefix.
-            unsafe { consumer.core.release_consumer() };
-        }
     }
 }

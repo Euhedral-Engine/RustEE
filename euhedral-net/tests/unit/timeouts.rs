@@ -4,10 +4,45 @@ use std::time::{Duration, Instant};
 use super::Timeouts;
 
 #[test]
+fn full_timeout_heap_returns_the_uncalled_factory_until_a_slot_is_free() {
+    let now = Instant::now();
+    let mut timeouts = Timeouts::with_capacity(1).unwrap();
+    let original = timeouts.arm(now, |_| 7).ok().unwrap();
+    let calls = std::cell::Cell::new(0);
+    let factory = timeouts
+        .arm(now, |_| {
+            calls.set(calls.get() + 1);
+            19
+        })
+        .err()
+        .unwrap();
+    assert_eq!(calls.get(), 0);
+    assert!(timeouts.cancel(original));
+    assert!(timeouts.arm(now, factory).is_ok());
+    assert_eq!(calls.get(), 1);
+    assert_eq!(timeouts.pop_due(now), Some(19));
+}
+
+#[test]
+fn impossible_timeout_reservation_preserves_armed_events() {
+    let now = Instant::now();
+    let mut timeouts = Timeouts::new();
+    assert!(timeouts.arm(now, |_| 7).is_ok());
+    assert!(timeouts.reserve_slots(usize::MAX).is_err());
+    assert!(Timeouts::<u8>::with_capacity(usize::MAX).is_err());
+    assert!(timeouts.arm(now, |_| 19).is_ok());
+    assert_eq!(timeouts.pop_due(now), Some(7));
+    assert_eq!(timeouts.pop_due(now), Some(19));
+}
+
+#[test]
 fn an_event_comes_out_at_its_deadline_and_not_before() {
     let start = Instant::now();
     let mut timeouts = Timeouts::new();
-    timeouts.arm(start + Duration::from_secs(5), |_| "late");
+    timeouts
+        .arm(start + Duration::from_secs(5), |_| "late")
+        .ok()
+        .unwrap();
 
     assert_eq!(timeouts.pop_due(start + Duration::from_millis(4999)), None);
     assert_eq!(
@@ -21,10 +56,22 @@ fn an_event_comes_out_at_its_deadline_and_not_before() {
 fn events_come_out_by_deadline_then_by_arming_order() {
     let start = Instant::now();
     let mut timeouts = Timeouts::new();
-    timeouts.arm(start + Duration::from_secs(3), |_| "c");
-    timeouts.arm(start + Duration::from_secs(1), |_| "a");
-    timeouts.arm(start + Duration::from_secs(3), |_| "d");
-    timeouts.arm(start + Duration::from_secs(2), |_| "b");
+    timeouts
+        .arm(start + Duration::from_secs(3), |_| "c")
+        .ok()
+        .unwrap();
+    timeouts
+        .arm(start + Duration::from_secs(1), |_| "a")
+        .ok()
+        .unwrap();
+    timeouts
+        .arm(start + Duration::from_secs(3), |_| "d")
+        .ok()
+        .unwrap();
+    timeouts
+        .arm(start + Duration::from_secs(2), |_| "b")
+        .ok()
+        .unwrap();
 
     let now = start + Duration::from_secs(10);
     let order: Vec<_> = std::iter::from_fn(|| timeouts.pop_due(now)).collect();
@@ -36,8 +83,16 @@ fn events_come_out_by_deadline_then_by_arming_order() {
 fn each_arm_hands_the_event_a_generation_of_its_own() {
     let start = Instant::now();
     let mut timeouts = Timeouts::new();
-    let first = timeouts.arm(start, |generation| generation).generation;
-    let second = timeouts.arm(start, |generation| generation).generation;
+    let first = timeouts
+        .arm(start, |generation| generation)
+        .ok()
+        .unwrap()
+        .generation;
+    let second = timeouts
+        .arm(start, |generation| generation)
+        .ok()
+        .unwrap()
+        .generation;
 
     assert_ne!(first, second);
     assert_eq!(timeouts.pop_due(start), Some(first));
@@ -48,8 +103,14 @@ fn each_arm_hands_the_event_a_generation_of_its_own() {
 fn a_cancelled_event_never_comes_out_and_its_deadline_goes() {
     let start = Instant::now();
     let mut timeouts = Timeouts::new();
-    let early = timeouts.arm(start + Duration::from_secs(1), |_| "early");
-    timeouts.arm(start + Duration::from_secs(2), |_| "late");
+    let early = timeouts
+        .arm(start + Duration::from_secs(1), |_| "early")
+        .ok()
+        .unwrap();
+    timeouts
+        .arm(start + Duration::from_secs(2), |_| "late")
+        .ok()
+        .unwrap();
 
     assert!(timeouts.cancel(early));
     assert_eq!(
@@ -65,10 +126,13 @@ fn a_cancelled_event_never_comes_out_and_its_deadline_goes() {
 fn cancelling_a_timer_that_came_out_or_was_cancelled_touches_nothing() {
     let start = Instant::now();
     let mut timeouts = Timeouts::new();
-    let fired = timeouts.arm(start, |_| "fired");
+    let fired = timeouts.arm(start, |_| "fired").ok().unwrap();
     assert_eq!(timeouts.pop_due(start), Some("fired"));
     // The slot of the fired timer is free again: the new timer takes it.
-    let reused = timeouts.arm(start + Duration::from_secs(1), |_| "reused");
+    let reused = timeouts
+        .arm(start + Duration::from_secs(1), |_| "reused")
+        .ok()
+        .unwrap();
 
     assert!(!timeouts.cancel(fired), "a fired timer cancelled another");
     assert!(timeouts.cancel(reused));
@@ -81,10 +145,13 @@ fn a_cancelled_event_is_dropped_at_once() {
     let start = Instant::now();
     let mut timeouts = Timeouts::new();
     let held = Arc::new(());
-    let timer = timeouts.arm(start + Duration::from_secs(30), {
-        let held = Arc::clone(&held);
-        move |_| held
-    });
+    let timer = timeouts
+        .arm(start + Duration::from_secs(30), {
+            let held = Arc::clone(&held);
+            move |_| held
+        })
+        .ok()
+        .unwrap();
     assert_eq!(Arc::strong_count(&held), 2);
 
     timeouts.cancel(timer);

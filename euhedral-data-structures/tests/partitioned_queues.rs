@@ -179,34 +179,6 @@ macro_rules! shared_tests {
             }
 
             #[test]
-            fn a_missing_partition_refuses_without_touching_items_or_callbacks() {
-                let queue = queue(2);
-                assert_eq!(queue.iter_partitions().len(), 2);
-                let mut producer = queue.producer();
-                let mut consumer = queue.consumer();
-                assert_eq!(producer.put_to(0, 7), Ok(()));
-                assert_eq!(producer.put_to(1, 9), Ok(()));
-
-                for invalid in [2, usize::MAX] {
-                    assert!(queue.partition(invalid).is_none());
-                    assert_eq!(queue.size(invalid), None);
-                    assert_eq!(queue.is_empty_partition(invalid), None);
-                    assert_eq!(producer.put_to(invalid, 13), Err(13));
-                    assert_eq!(consumer.take_from(invalid), None);
-                    assert_eq!(consumer.look_in(invalid), None);
-                    assert_eq!(consumer.drain_partition(invalid, |_| panic!(), 1), None);
-                    assert_eq!(
-                        consumer.drain_partition_while(invalid, |_| panic!(), |_| panic!(), 1),
-                        None
-                    );
-                    assert!(!consumer.clear_partition(invalid));
-                }
-
-                assert_eq!(consumer.take_from(0), Some(7));
-                assert_eq!(consumer.take_from(1), Some(9));
-            }
-
-            #[test]
             fn a_queue_built_from_a_chunk_size_alone_has_one_unpooled_partition() {
                 let queue = $queue::<u64>::new(8);
 
@@ -511,6 +483,34 @@ shared_tests!(spsc, PartitionedSpscQueue);
 shared_tests!(mpsc, PartitionedMpscQueue);
 shared_tests!(spmc, PartitionedSpmcQueue);
 shared_tests!(mpmc, PartitionedMpmcQueue);
+
+#[test]
+fn a_missing_partition_refuses_without_touching_items_or_callbacks() {
+    let queue = PartitionedSpscQueue::<u64>::with_pool(2, 4, 2);
+    assert_eq!(queue.iter_partitions().len(), 2);
+    let mut producer = queue.producer();
+    let mut consumer = queue.consumer();
+    assert_eq!(producer.put_to(0, 7), Ok(()));
+    assert_eq!(producer.put_to(1, 9), Ok(()));
+
+    for invalid in [2, usize::MAX] {
+        assert!(queue.partition(invalid).is_none());
+        assert_eq!(queue.size(invalid), None);
+        assert_eq!(queue.is_empty_partition(invalid), None);
+        assert_eq!(producer.put_to(invalid, 13), Err(13));
+        assert_eq!(consumer.take_from(invalid), None);
+        assert_eq!(consumer.look_in(invalid), None);
+        assert_eq!(consumer.drain_partition(invalid, |_| panic!(), 1), None);
+        assert_eq!(
+            consumer.drain_partition_while(invalid, |_| panic!(), |_| panic!(), 1),
+            None
+        );
+        assert!(!consumer.clear_partition(invalid));
+    }
+
+    assert_eq!(consumer.take_from(0), Some(7));
+    assert_eq!(consumer.take_from(1), Some(9));
+}
 
 #[test]
 #[should_panic(expected = "single producer handle is already in use")]

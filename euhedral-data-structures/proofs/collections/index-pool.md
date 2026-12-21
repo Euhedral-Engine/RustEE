@@ -1,0 +1,13 @@
+# IndexPool
+
+The [pool](../../src/collections/index_pool.rs) starts with every index available
+and hands them out in ascending order. A release puts the index on top of the
+free stack. No index appears twice on the stack and the occupancy bitset
+tracks its complement. An exhausted acquire returns `None`. Out-of-range
+and duplicate releases return false and leave the pool intact. Reset restores
+the initial order.
+
+The bounds and state transitions use the [stack and bitset proof](../../src/collections/verus/index_pool.rs).
+Acquire, release, and reset keep both backing vectors at fixed lengths. The
+proof relies on Verus's standard `Vec` specifications. The Rust tests exercise
+the compiled allocation paths, including release and reset on a clone.

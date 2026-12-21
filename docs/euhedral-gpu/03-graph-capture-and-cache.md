@@ -95,6 +95,7 @@ sequenceDiagram
   - `GraphCache::with_eviction(policy)` and `GraphCache::with_capacity_and_eviction(graphs, policy)`
   - `SharedGraphCache::with_eviction(policy)`, `SharedGraphCache::with_capacity_and_eviction(instances, policy)`, and `SharedGraphCache::with_capacity_age_out_and_eviction(instances, failed_age_out_uses, policy)`
   - `CacheCore::with_policy(capacity, policy, key_states)` for bespoke cache wrappers.
+  - Implement `reserve_slots(capacity)` to reserve enough policy storage for every cache slot. A reservation failure aborts cache construction.
 
 If a custom policy returns a vacant or pinned slot from `evict_victim`, `CacheCore::evict_one` validates `is_idle_slot(slot)` before unlinking and refuses the insertion/reservation cleanly instead of corrupting state.
 

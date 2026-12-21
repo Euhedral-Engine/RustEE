@@ -25,6 +25,12 @@ use vstd::cell::CellId;
 #[cfg(verus_keep_ghost)]
 use vstd::float::FloatBitsProperties;
 
+#[cfg(verus_keep_ghost)]
+use super::verus::word::{append_view, chained_views};
+
+#[cfg(verus_keep_ghost)]
+use super::verus::word::{earlier_attempts_failed, retry_chain};
+
 verus! {
 
 broadcast use group_view_history;
@@ -131,8 +137,7 @@ impl PaddedAtomicDoubleArray {
     fn build(length: usize, bounds_check: bool, pad128: bool, Ghost(namespaces): Ghost<(int, int)>)
         -> (array: Self)
         requires length <= (i32::MAX as usize) / 2, namespaces.0 != namespaces.1,
-        ensures array.valid(), array.layout().logical_length() == length,
-            array.layout().uses_logical_indices() == bounds_check,
+        ensures array.valid(), array.layout().configured_for(length, bounds_check, pad128),
             array.namespace() == namespaces.0, array.padding_namespace() == namespaces.1,
     {
         let layout = PaddedLayout::new(length, bounds_check, pad128);
@@ -158,7 +163,7 @@ impl PaddedAtomicDoubleArray {
         Self { slots, namespaces: Ghost(namespaces) }
     }
 
-    pub closed spec fn stored_logical(&self, trace: Seq<DoubleStoreObservation>, value: f64, order: Ordering) -> bool {
+    pub open spec fn stored_logical(&self, trace: Seq<DoubleStoreObservation>, value: f64, order: Ordering) -> bool {
         forall|i: int| 0 <= i < trace.len() ==> {
             let (receipt, before, after) = #[trigger] trace[i];
             stored_to(receipt, self.logical_word(i).location(), before, after, value.to_bits_spec(), order)
@@ -177,11 +182,13 @@ impl PaddedAtomicDoubleArray {
         ensures
             trace@.len() == self.layout().logical_length(),
             self.stored_logical(trace@, value, order),
+            chained_views(trace@, |event: DoubleStoreObservation| (event.1, event.2), old(view)@, final(view)@),
         opens_invariants [self.namespace()]
         no_unwind
     {
         let length = self.slots.length();
         let mut idx = 0;
+        let ghost entry_view = view@;
         let ghost mut trace = Seq::empty();
         while idx < length
             invariant
@@ -191,11 +198,16 @@ impl PaddedAtomicDoubleArray {
                 idx == trace.len(),
                 idx <= length,
                 self.stored_logical(trace, value, order),
+                chained_views(trace, |event: DoubleStoreObservation| (event.1, event.2), entry_view, view@),
             decreases length - idx,
         {
             let ghost before = view@;
             let Ghost(receipt) = self.logical_slot(idx).store_with(value, order, Tracked(&mut *view));
-            proof { trace = trace.push((receipt, before, view@)); }
+            proof {
+                let event = (receipt, before, view@);
+                append_view(trace, event, |event: DoubleStoreObservation| (event.1, event.2), entry_view, before, view@);
+                trace = trace.push(event);
+            }
             idx += 1;
         }
         Ghost(trace)
@@ -211,8 +223,7 @@ impl PaddedAtomicDoubleArray {
     #[verus_spec(array =>
         with Ghost(namespace): Ghost<int>, Ghost(padding): Ghost<int>
         requires length <= (i32::MAX as usize) / 2, namespace != padding,
-        ensures array.valid(), array.layout().logical_length() == length,
-            array.layout().uses_logical_indices(),
+        ensures array.valid(), array.layout().configured_for(length, true, false),
             array.namespace() == namespace, array.padding_namespace() == padding,
     )]
     pub fn new(length: usize) -> Self {
@@ -224,8 +235,7 @@ impl PaddedAtomicDoubleArray {
     #[verus_spec(array =>
         with Ghost(namespace): Ghost<int>, Ghost(padding): Ghost<int>
         requires length <= (i32::MAX as usize) / 2, namespace != padding,
-        ensures array.valid(), array.layout().logical_length() == length,
-            array.layout().uses_logical_indices() == bounds_check,
+        ensures array.valid(), array.layout().configured_for(length, bounds_check, pad128),
             array.namespace() == namespace, array.padding_namespace() == padding,
     )]
     pub fn with_options(length: usize, bounds_check: bool, pad128: bool) -> Self {
@@ -686,6 +696,20 @@ impl PaddedAtomicDoubleArray {
         requires self.valid(), self.valid_index(idx),
             forall|seen: f64| #[trigger] call_requires(update, (seen,)),
         ensures
+            receipt@.attempts.len() > 0,
+            retry_chain(receipt@.attempts, self.location(idx), |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input,), output),
+                Ordering::Acquire, Ordering::SeqCst, true, old(view)@, final(view)@),
+            earlier_attempts_failed(receipt@.attempts),
+            receipt@.attempts.last().outcome == Ok(receipt@.previous.to_bits_spec()),
+            receipt@.attempts.last().load == receipt@.load,
+            receipt@.attempts.last().exchange == receipt@.exchange,
+            receipt@.attempts.last().previous == receipt@.previous,
+            receipt@.attempts.last().next == receipt@.next,
+            receipt@.attempts.last().before_exchange == receipt@.before_exchange,
+            read_from(receipt@.load, self.location(idx), receipt@.attempts.last().before_load,
+                receipt@.before_exchange, receipt@.previous.to_bits_spec(), Ordering::Acquire),
+            receipt@.load.0.hist().contains_timestamp(receipt@.load.1.timestamp),
+            receipt@.load.0.hist().value(receipt@.load.1.timestamp) == receipt@.previous.to_bits_spec(),
             result == receipt@.previous,
             receipt@.callback == update,
             call_ensures(receipt@.callback, (receipt@.previous,), receipt@.next),
@@ -709,6 +733,20 @@ impl PaddedAtomicDoubleArray {
         requires self.valid(), self.valid_index(idx),
             forall|seen: f64| #[trigger] call_requires(update, (seen,)),
         ensures
+            receipt@.attempts.len() > 0,
+            retry_chain(receipt@.attempts, self.location(idx), |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input,), output),
+                Ordering::Acquire, Ordering::SeqCst, true, old(view)@, final(view)@),
+            earlier_attempts_failed(receipt@.attempts),
+            receipt@.attempts.last().outcome == Ok(receipt@.previous.to_bits_spec()),
+            receipt@.attempts.last().load == receipt@.load,
+            receipt@.attempts.last().exchange == receipt@.exchange,
+            receipt@.attempts.last().previous == receipt@.previous,
+            receipt@.attempts.last().next == receipt@.next,
+            receipt@.attempts.last().before_exchange == receipt@.before_exchange,
+            read_from(receipt@.load, self.location(idx), receipt@.attempts.last().before_load,
+                receipt@.before_exchange, receipt@.previous.to_bits_spec(), Ordering::Acquire),
+            receipt@.load.0.hist().contains_timestamp(receipt@.load.1.timestamp),
+            receipt@.load.0.hist().value(receipt@.load.1.timestamp) == receipt@.previous.to_bits_spec(),
             result == receipt@.next,
             receipt@.callback == update,
             call_ensures(receipt@.callback, (receipt@.previous,), receipt@.next),
@@ -732,6 +770,20 @@ impl PaddedAtomicDoubleArray {
         requires self.valid(), self.valid_index(idx),
             forall|seen: f64| #[trigger] call_requires(update, (seen, value)),
         ensures
+            receipt@.attempts.len() > 0,
+            retry_chain(receipt@.attempts, self.location(idx), |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input, value), output),
+                Ordering::Acquire, Ordering::SeqCst, false, old(view)@, final(view)@),
+            earlier_attempts_failed(receipt@.attempts),
+            receipt@.attempts.last().outcome == Ok(receipt@.previous.to_bits_spec()),
+            receipt@.attempts.last().load == receipt@.load,
+            receipt@.attempts.last().exchange == receipt@.exchange,
+            receipt@.attempts.last().previous == receipt@.previous,
+            receipt@.attempts.last().next == receipt@.next,
+            receipt@.attempts.last().before_exchange == receipt@.before_exchange,
+            read_from(receipt@.load, self.location(idx), receipt@.attempts.last().before_load,
+                receipt@.before_exchange, receipt@.previous.to_bits_spec(), Ordering::Acquire),
+            receipt@.load.0.hist().contains_timestamp(receipt@.load.1.timestamp),
+            receipt@.load.0.hist().value(receipt@.load.1.timestamp) == receipt@.previous.to_bits_spec(),
             result == receipt@.previous,
             receipt@.callback == update,
             call_ensures(receipt@.callback, (receipt@.previous, value), receipt@.next),
@@ -760,6 +812,20 @@ impl PaddedAtomicDoubleArray {
         requires self.valid(), self.valid_index(idx),
             forall|seen: f64| #[trigger] call_requires(update, (seen, value)),
         ensures
+            receipt@.attempts.len() > 0,
+            retry_chain(receipt@.attempts, self.location(idx), |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input, value), output),
+                Ordering::Acquire, Ordering::SeqCst, false, old(view)@, final(view)@),
+            earlier_attempts_failed(receipt@.attempts),
+            receipt@.attempts.last().outcome == Ok(receipt@.previous.to_bits_spec()),
+            receipt@.attempts.last().load == receipt@.load,
+            receipt@.attempts.last().exchange == receipt@.exchange,
+            receipt@.attempts.last().previous == receipt@.previous,
+            receipt@.attempts.last().next == receipt@.next,
+            receipt@.attempts.last().before_exchange == receipt@.before_exchange,
+            read_from(receipt@.load, self.location(idx), receipt@.attempts.last().before_load,
+                receipt@.before_exchange, receipt@.previous.to_bits_spec(), Ordering::Acquire),
+            receipt@.load.0.hist().contains_timestamp(receipt@.load.1.timestamp),
+            receipt@.load.0.hist().value(receipt@.load.1.timestamp) == receipt@.previous.to_bits_spec(),
             result == receipt@.next,
             receipt@.callback == update,
             call_ensures(receipt@.callback, (receipt@.previous, value), receipt@.next),
@@ -807,6 +873,7 @@ impl PaddedAtomicDoubleArray {
         requires self.valid(),
         ensures trace@.len() == self.layout().logical_length(),
             self.stored_logical(trace@, value, Ordering::SeqCst),
+            chained_views(trace@, |event: DoubleStoreObservation| (event.1, event.2), old(view)@, final(view)@),
         opens_invariants [self.namespace()]
         no_unwind
     )]
@@ -829,6 +896,7 @@ impl PaddedAtomicDoubleArray {
         requires self.valid(),
         ensures trace@.len() == self.layout().logical_length(),
             self.stored_logical(trace@, value, Ordering::Release),
+            chained_views(trace@, |event: DoubleStoreObservation| (event.1, event.2), old(view)@, final(view)@),
         opens_invariants [self.namespace()]
         no_unwind
     )]
@@ -851,6 +919,7 @@ impl PaddedAtomicDoubleArray {
         requires self.valid(),
         ensures trace@.len() == self.layout().logical_length(),
             self.stored_logical(trace@, value, Ordering::Release),
+            chained_views(trace@, |event: DoubleStoreObservation| (event.1, event.2), old(view)@, final(view)@),
         opens_invariants [self.namespace()]
         no_unwind
     )]
@@ -873,6 +942,7 @@ impl PaddedAtomicDoubleArray {
         requires self.valid(),
         ensures trace@.len() == self.layout().logical_length(),
             self.stored_logical(trace@, value, Ordering::Relaxed),
+            chained_views(trace@, |event: DoubleStoreObservation| (event.1, event.2), old(view)@, final(view)@),
         opens_invariants [self.namespace()]
         no_unwind
     )]
@@ -895,6 +965,7 @@ impl PaddedAtomicDoubleArray {
         requires self.valid(),
         ensures trace@.len() == self.layout().logical_length(),
             self.stored_logical(trace@, value, Ordering::Relaxed),
+            chained_views(trace@, |event: DoubleStoreObservation| (event.1, event.2), old(view)@, final(view)@),
         opens_invariants [self.namespace()]
         no_unwind
     )]

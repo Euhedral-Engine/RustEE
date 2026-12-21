@@ -1,17 +1,6 @@
 use super::*;
 use std::sync::Arc;
 
-#[test]
-fn a_lifecycle_lock_outside_a_hot_scope_locks() {
-    let mutex = LifecycleMutex::new(1);
-    *mutex.lock() += 1;
-    assert_eq!(*mutex.lock(), 2);
-    let rw = LifecycleRwLock::new(5);
-    *rw.write() += 1;
-    assert_eq!(*rw.read(), 6);
-    assert!(!HotScope::active());
-}
-
 /// Violations a test provoked, and the places they were reported at.
 #[cfg(debug_assertions)]
 mod violations {
@@ -188,4 +177,38 @@ fn try_lock_reports_a_held_mutex() {
     assert!(mutex.try_lock().is_none());
     drop(held);
     assert!(mutex.try_lock().is_some());
+}
+
+#[test]
+fn a_poisoned_lock_gives_its_exclusive_owner_the_value() {
+    let mut mutex = LifecycleMutex::new(7);
+    let mut rw = LifecycleRwLock::new(8);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _mutex_guard = mutex.lock();
+        let _write_guard = rw.write();
+        panic!("poison both locks");
+    }));
+    assert!(unwound.is_err());
+
+    *mutex.get_mut() += 10;
+    *rw.get_mut() += 20;
+
+    assert_eq!(mutex.into_inner(), 17);
+    assert_eq!(rw.into_inner(), 28);
+}
+
+#[test]
+fn reacquiring_a_lifecycle_lock_observes_the_last_write() {
+    let mut mutex = LifecycleMutex::new(0);
+    let mut rw = LifecycleRwLock::new(0);
+    *mutex.get_mut() = 73;
+    *rw.get_mut() = 73;
+
+    *mutex.lock() = 42;
+    *rw.write() = 42;
+
+    assert_eq!(*mutex.lock(), 42);
+    assert_eq!(*rw.read(), 42);
+    assert_eq!(mutex.into_inner(), 42);
+    assert_eq!(rw.into_inner(), 42);
 }

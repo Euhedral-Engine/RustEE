@@ -1,5 +1,7 @@
 //! Eviction policy seam and built-in LRU and LFU policies for graph caches.
 
+use std::collections::TryReserveError;
+
 pub mod lfu;
 pub mod lru;
 
@@ -22,6 +24,10 @@ pub use lru::LruEviction;
 /// - `evict_victim()` pops and returns the least-preferred evictable slot, or `None` if empty or
 ///   all slots are pinned. It must never return a pinned slot.
 pub trait EvictionPolicy<K> {
+    /// Reserves policy storage for every slot the cache can supply.
+    /// The cache calls this during construction. Policies without slot storage can return `Ok(())`.
+    fn reserve_slots(&mut self, capacity: usize) -> Result<(), TryReserveError>;
+
     /// Registers a newly inserted idle slot. The cache supplies a dense, representable slab index.
     fn on_insert(&mut self, slot: usize, key: &K);
     /// Records an access on an existing slot.

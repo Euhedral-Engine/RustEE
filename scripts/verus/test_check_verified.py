@@ -61,6 +61,27 @@ class CheckVerified(unittest.TestCase):
         text = VERIFIED.read_text().replace("    Checking ", "\x1b[32m    Checking\x1b[0m ")
         self.assertEqual(check_verified.problems(text, REQUIRED), [])
 
+    def test_automatic_trigger_diagnostics_fail_even_when_verification_passes(self):
+        verified = VERIFIED.read_text()
+        messages = [
+            "automatically chose triggers for this expression:",
+            "Verus printed one or more automatically chosen quantifier triggers",
+        ]
+        for severity in ("note", "warning"):
+            for message in messages:
+                for color in (False, True):
+                    with self.subTest(severity=severity, message=message, color=color):
+                        label = f"\x1b[1;36m{severity}\x1b[0m" if color else severity
+                        text = f"{verified}\n{label}: {message}\n"
+                        self.assertEqual(
+                            check_verified.problems(text, REQUIRED),
+                            ["Verus reported automatic quantifier trigger selection"],
+                        )
+
+    def test_unrelated_notes_and_warnings_do_not_affect_verification_results(self):
+        text = VERIFIED.read_text() + "\nnote: verifying a selected module\nwarning: unused import\n"
+        self.assertEqual(check_verified.problems(text, REQUIRED), [])
+
 
 if __name__ == "__main__":
     unittest.main()

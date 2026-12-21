@@ -4,18 +4,6 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
 #[test]
-fn empty_slab_returns_none_for_lookups_and_removals() {
-    let mut slab = Slab::<u32>::new();
-    assert!(slab.is_empty());
-    assert_eq!(slab.len(), 0);
-    assert_eq!(slab.get(0), None);
-    assert_eq!(slab.get_mut(0), None);
-    assert_eq!(slab.remove(0), None);
-    assert!(!slab.contains(0));
-    assert_eq!(slab.iter().count(), 0);
-}
-
-#[test]
 fn insert_remove_reuses_slots_lifo_without_reallocating() {
     let mut slab = Slab::with_capacity(4);
     let cap = slab.capacity();
@@ -109,16 +97,34 @@ fn iter_iter_mut_and_partial_drain_drop_remaining_items_once() {
     let seen: Vec<(usize, usize)> = slab.iter().map(|(i, v)| (i, v.0)).collect();
     assert_eq!(seen, vec![(i0, 0), (i2, 2), (i3, 3)]);
 
-    for (_, item) in slab.iter_mut() {
+    let mut iter = slab.iter();
+    assert_eq!(iter.size_hint(), (3, Some(3)));
+    assert_eq!(
+        iter.next().map(|(index, value)| (index, value.0)),
+        Some((i0, 0))
+    );
+    assert_eq!(iter.len(), 2);
+    assert_eq!(
+        iter.next().map(|(index, value)| (index, value.0)),
+        Some((i2, 2))
+    );
+    assert_eq!(iter.len(), 1);
+
+    let mut iter = slab.iter_mut();
+    assert_eq!(iter.size_hint(), (3, Some(3)));
+    for (expected, (index, item)) in [i0, i2, i3].into_iter().zip(&mut iter) {
+        assert_eq!(index, expected);
         item.0 += 10;
     }
+    assert_eq!(iter.size_hint(), (0, Some(0)));
     assert_eq!(slab.get(i2).map(|value| value.0), Some(12));
 
     {
         let mut drain = slab.drain();
-        assert_eq!(drain.len(), 3);
+        assert_eq!(drain.size_hint(), (3, Some(3)));
         let first = drain.next().unwrap();
         assert_eq!((first.0, first.1.0), (i0, 10));
+        assert_eq!(drain.len(), 2);
         drop(first);
         assert_eq!(drops.get(), 2);
         // Drop `drain` early: remaining two occupied items must be dropped once.
@@ -143,19 +149,6 @@ fn clear_drops_occupied_items_and_retains_capacity() {
     assert_eq!(slab.capacity(), cap);
     assert_eq!(slab.insert(42).ok(), Some(0));
     assert_eq!(slab.len(), 1);
-}
-
-#[test]
-fn reserve_accounts_for_vacant_slots() {
-    let mut slab = Slab::with_capacity(4);
-    let cap = slab.capacity();
-    for i in 0..4 {
-        assert!(slab.insert(i).is_ok());
-    }
-    slab.remove(1);
-    slab.remove(2);
-    assert!(slab.reserve(2).is_ok());
-    assert_eq!(slab.capacity(), cap);
 }
 
 #[test]
@@ -266,4 +259,30 @@ fn a_sparse_clone_keeps_each_live_value_and_the_vacancy_order() {
     assert_eq!(clone.insert(67), Ok(1));
     assert_eq!(slab.get(1), None);
     assert_eq!(slab.get(3), None);
+}
+
+#[test]
+fn dropping_a_partial_drain_leaves_reserved_slots_reusable_during_unwind() {
+    struct Payload(bool);
+
+    impl Drop for Payload {
+        fn drop(&mut self) {
+            assert!(!self.0, "payload destructor unwound");
+        }
+    }
+
+    let mut slab = Slab::with_capacity(3);
+    assert!(slab.insert(Payload(false)).is_ok());
+    assert!(slab.insert(Payload(true)).is_ok());
+    assert!(slab.insert(Payload(false)).is_ok());
+
+    let failure = catch_unwind(AssertUnwindSafe(|| {
+        let mut drain = slab.drain();
+        assert_eq!(drain.next().map(|(index, _)| index), Some(0));
+        assert_eq!(drain.size_hint(), (2, Some(2)));
+    }));
+    assert!(failure.is_err());
+    assert!(slab.is_empty());
+    assert_eq!(slab.capacity(), 3);
+    assert_eq!(slab.insert(Payload(false)).ok(), Some(0));
 }

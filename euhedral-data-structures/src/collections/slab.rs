@@ -17,9 +17,14 @@ use super::verus::slab::{coherent, inserted, removed};
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::vec::axiom_spec_len;
 
-mod iterators;
+mod debug;
+mod drain;
+mod iter;
+mod iter_mut;
 
-pub use iterators::{SlabDrain, SlabIter, SlabIterMut};
+pub use drain::SlabDrain;
+pub use iter::SlabIter;
+pub use iter_mut::SlabIterMut;
 
 verus! {
 
@@ -165,15 +170,19 @@ impl<T> Slab<T> {
         self.len
     }
 
-    pub closed spec fn next_slot(&self) -> usize {
-        if self.free_head == NONE { self.slots@.len() as usize } else { self.free_head }
+    pub open spec fn next_slot(&self) -> usize {
+        if self.vacancy_order().len() == 0 {
+            self.slots_model().len() as usize
+        } else {
+            self.vacancy_order()[0]
+        }
     }
 
     pub closed spec fn reserved_slots(&self) -> usize {
         self.capacity
     }
 
-    pub closed spec fn has_insert_room(&self) -> bool {
+    pub open spec fn has_insert_room(&self) -> bool {
         self.size() < self.reserved_slots()
     }
 
@@ -197,7 +206,7 @@ impl<T> Slab<T> {
     /// Creates an empty slab. Call [`reserve`](Self::reserve) before inserting.
     pub fn new() -> (slab: Self)
         ensures
-            slab.well_formed(), slab.slots_model().len() == 0, slab.size() == 0,
+            slab.well_formed(), slab.slots_model().len() == 0, slab.size() == 0, slab.vacancy_order().len() == 0,
             slab.reserved_slots() == 0,
     {
         Self {
@@ -212,7 +221,7 @@ impl<T> Slab<T> {
     /// Creates an empty slab with exactly `capacity` slots available for insertion.
     pub fn with_capacity(capacity: usize) -> (slab: Self)
         ensures
-            slab.well_formed(), slab.slots_model().len() == 0, slab.size() == 0,
+            slab.well_formed(), slab.slots_model().len() == 0, slab.size() == 0, slab.vacancy_order().len() == 0,
             slab.reserved_slots() == capacity,
     {
         Self {
@@ -260,6 +269,7 @@ impl<T> Slab<T> {
             final(self).size() == old(self).size(),
             final(self).vacancy_order() == old(self).vacancy_order(),
             final(self).reserved_slots() >= old(self).reserved_slots(),
+            old(self).size() + additional <= old(self).reserved_slots() ==> result.is_ok(),
             result.is_ok() ==> final(self).reserved_slots()
                 == if old(self).reserved_slots() >= old(self).size() + additional {
                     old(self).reserved_slots()
@@ -282,6 +292,7 @@ impl<T> Slab<T> {
     /// Returns the slot index that the next successful [`insert`](Self::insert) will assign.
     #[inline]
     pub fn next_index(&self) -> (index: usize)
+        requires self.well_formed(),
         ensures index == self.next_slot(),
     {
         if self.free_head != NONE {

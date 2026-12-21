@@ -45,4 +45,4 @@ pub use verus::float::{
 };
 /// Atomic observations, publications, and exchange outcomes for verified callers.
 #[cfg(verus_keep_ghost)]
-pub use verus::word::{exchanged_at, read_from, replaced_at, stored_to};
+pub use verus::word::{chained_views, exchanged_at, read_from, replaced_at, stored_to};
