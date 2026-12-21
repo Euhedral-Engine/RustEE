@@ -5,7 +5,9 @@
     reason = "test fixtures: the test thread runs peer threads and waits on them and locks its records"
 )]
 
-use euhedral_data_structures::queues::{MpmcQueue, MpscQueue, Sink, SpscQueue};
+use euhedral_data_structures::queues::{
+    MpmcQueue, MpscQueue, Queue, Role, Single, Sink, SpscQueue,
+};
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
@@ -112,7 +114,16 @@ fn a_full_receiver_stops_the_transfer_and_the_rejected_element_stays_first_in_li
     let mut target_producer = target.producer();
     let mut target_consumer = target.consumer();
 
-    assert_eq!(consumer.drain_to(&mut target_producer, u64::MAX), 3);
+    let mut inspected = Vec::new();
+    assert_eq!(
+        consumer.drain_to_inspect(
+            &mut target_producer,
+            |item| inspected.push((*item, source.size_long())),
+            u64::MAX,
+        ),
+        3
+    );
+    assert_eq!(inspected, [(0, 10), (1, 10), (2, 10), (3, 7)]);
     assert_eq!(source.size_long(), 7);
     assert_eq!(
         consumer.peek(),
@@ -129,6 +140,71 @@ fn a_full_receiver_stops_the_transfer_and_the_rejected_element_stays_first_in_li
     let mut rest = Vec::new();
     consumer.drain_all(|v| rest.push(v));
     assert_eq!(rest, (4..10).collect::<Vec<_>>());
+}
+
+#[test]
+fn batches_publish_completed_chunks_and_deliver_items_offered_in_callbacks_in_order() {
+    for max_pooled_chunks in [0, 1] {
+        for transfer in [false, true] {
+            let single = SpscQueue::with_pool(4, max_pooled_chunks);
+            let mut producer = single.producer();
+            assert_batch_progress(&single, |item| producer.offer(item).unwrap(), transfer);
+
+            let multi = MpscQueue::with_pool(4, max_pooled_chunks);
+            let producers = [multi.producer(), multi.producer()];
+            assert_batch_progress(
+                &multi,
+                |item| producers[item & 1].offer(item).unwrap(),
+                transfer,
+            );
+        }
+    }
+}
+
+fn assert_batch_progress<P: Role>(
+    source: &Queue<usize, P, Single>,
+    mut offer: impl FnMut(usize),
+    transfer: bool,
+) {
+    struct CallbackSink<F>(F);
+
+    impl<F: FnMut(usize)> Sink<usize> for CallbackSink<F> {
+        fn push(&mut self, item: usize) -> Result<(), usize> {
+            (self.0)(item);
+            Ok(())
+        }
+    }
+
+    for item in 0..4 {
+        offer(item);
+    }
+
+    let mut received = Vec::new();
+    let mut remaining_at_chunk_start = Vec::new();
+    let consume = |item| {
+        received.push(item);
+        if [0, 3, 6].contains(&item) {
+            remaining_at_chunk_start.push(source.size_long());
+        }
+        if item == 3 {
+            for item in 4..7 {
+                offer(item);
+            }
+        }
+    };
+    let mut consumer = source.consumer();
+    let count = if transfer {
+        consumer.drain_to(&mut CallbackSink(consume), u64::MAX)
+    } else {
+        consumer.drain_all(consume)
+    };
+
+    assert_eq!(count, 7);
+    assert_eq!(received, [0, 1, 2, 3, 4, 5, 6]);
+    assert!(source.is_empty());
+    assert_eq!(remaining_at_chunk_start, [4, 1, 1]);
+    assert_eq!(source.pooled_chunks(), source.max_pooled_chunks());
+    assert_eq!(source.chunks_allocated(), 2 - source.max_pooled_chunks());
 }
 
 #[test]

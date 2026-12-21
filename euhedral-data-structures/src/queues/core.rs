@@ -515,8 +515,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 
     /// Hands up to `limit` elements to `consume`, stopping before the first one `stop` accepts.
     ///
-    /// The head is published when this returns or unwinds, so a panicking callback leaves the queue
-    /// consistent: the element it was given is gone, the rest are still queued.
+    /// The head is published at chunk boundaries and on return or unwind. If the consume callback
+    /// panics, the element it was given is consumed and the rest stay queued.
     ///
     /// # Safety
     ///
@@ -620,6 +620,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             next
         };
         unsafe { *self.consumer.head_chunk.get() = next };
+        self.consumer.head.store(head, Ordering::Release);
         unsafe { self.release_chunk(chunk_ptr) };
     }
 }
