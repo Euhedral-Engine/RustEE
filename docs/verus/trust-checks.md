@@ -62,3 +62,9 @@ impl by hand. The labels do not say which types are objective; the compiler's `O
 A trusted file may hold anything (a relaxed ordering, a view made from nothing, a raw `AtomicInvariant`): it is
 reviewed as a whole, and its hash marks each change for review. A proven file outside `euhedral-weak-memory/src/`
 names no raw `AtomicInvariant` and no sequentially consistent vstd atomic (rule "vstd name").
+
+The weak-memory crate pins the native Boolean event adapters and the two
+RC11 fence implications in its trusted manifest. The probes check the
+identity and ordering premises and reject cursor transfer. The
+[full-fence proof guide](../../euhedral-weak-memory/PROOFS.md#full-fence-event-binding)
+records the Rust-to-RC11 interpretation reviewed for that boundary.

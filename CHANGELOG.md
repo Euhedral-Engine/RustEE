@@ -140,6 +140,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-20 | weak-memory | `build` | None | Verify Boolean publication and retries across a full fence | [Details](docs/changelog/2026-12.md#verify-boolean-publication-across-a-full-fence-euhedral-weak-memory-2026-12-20) |
 | 2026-12-20 | data-structures | `build` | None | Verify padded atomics and striped counters | [Details](docs/changelog/2026-12.md#verify-padded-atomics-and-striped-counters-euhedral-data-structures-2026-12-20) |
 | 2026-12-20 | net | `breaking` | Breaking | Return ownership of foreign or stale permits and HTTP/1 connections on refusal | [Details](docs/changelog/2026-12.md#connection-pools-return-foreign-and-stale-handles-euhedral-net-2026-12-20) |
 | 2026-12-20 | data-structures, core | `breaking` | Breaking | Check slab and partition access, return refused slab and heap insertions, and report list and pipeline refusals through return values | [Details](docs/changelog/2026-12.md#collections-and-partitioned-queues-return-refusals-euhedral-data-structures-euhedral-core-2026-12-20) |

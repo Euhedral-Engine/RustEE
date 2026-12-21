@@ -7,6 +7,9 @@
 // ordering arguments and distinguish strong and weak compare-exchange; `from_mut`, `get_mut`, `into_inner`, `store_mut` and
 // `truncate_history` are removed, because no rule of the Rocq development (gpfsl) has the premise they would need.
 pub use weak_atomic_types::*;
+#[cfg(verus_keep_ghost)]
+#[path = "atomic_weak/verus/full_fence.rs"]
+pub mod full_fence;
 
 mod weak_atomic_types {
 
