@@ -4,6 +4,7 @@
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::arithmetic::div_mod::lemma_fundamental_div_mod;
+use vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse_mod;
 use vstd::prelude::*;
 use vstd::wrapping::i64_specs::wrapping_add;
 use vstd::wrapping::i64_specs::wrapping_sub;
@@ -57,6 +58,7 @@ pub(in crate::queues) proof fn same_ticket_before_recurrence(
     };
 }
 
+#[verifier::rlimit(18)]
 pub(in crate::queues) proof fn reservation_count<const SINGLE: bool>(
     tail: i64, limit: i64, positions: (int, int), wanted: i64, count: i64, window: i64,
 )
@@ -77,10 +79,23 @@ pub(in crate::queues) proof fn reservation_count<const SINGLE: bool>(
         count as int == if wanted <= positions.1 - positions.0 { wanted as int } else { positions.1 - positions.0 },
         represents(wrapping_add(tail, count), positions.0 + count),
 {
-    assert(INCREMENT == 2) by (compute);
-    assert(2 <= positions.1 - positions.0);
+    let available = positions.1 - positions.0;
+    lemma_fundamental_div_mod(positions.0, 2);
+    lemma_fundamental_div_mod(positions.1, 2);
+    lemma_fundamental_div_mod_converse_mod(available, 2, positions.1 / 2 - positions.0 / 2, 0);
+    assert(2 <= available <= i64::MAX);
     exact_ticket_distance(tail, limit, positions.0, positions.1);
-    assert(0 < count);
+    let room = wrapping_sub(limit, tail);
+    assert(room as int == available);
+    if SINGLE {
+        assert(INCREMENT == 2) by (compute);
+    } else if wanted < room {
+        assert(count == wanted);
+    } else {
+        assert(count as int == available);
+    }
+    assert(0 < count <= wanted && count <= available);
+    assert(count % 2 == 0);
     exact_wrapping_credit(tail, tail, count, positions.0, positions.0);
 }
 

@@ -1,0 +1,166 @@
+// verus: proven
+//! Multi-producer initialization, reservations, and resize custody.
+
+use euhedral_weak_memory::atomic_weak::{
+    AtomicPointsTo, StoreData, UpdateData, group_view_history,
+};
+use euhedral_weak_memory::thread_view::ThreadView;
+use vstd::cell::CellId;
+use vstd::prelude::*;
+
+use super::{MpEpochHistory, MpTailHistory, ProducerTickets, ticket_fields};
+use crate::queues::chunk::successor::verus::LinkPublication;
+use crate::queues::queue_utils::RESIZING;
+use crate::queues::verus::sp_credit::sees_latest;
+
+verus! {
+
+broadcast use group_view_history;
+
+pub(in crate::queues) ghost struct MpQueueWords {
+    tail: CellId,
+    epoch: CellId,
+    head: CellId,
+    window: i64,
+}
+
+impl MpQueueWords {
+    pub(in crate::queues) closed spec fn tail(self) -> CellId { self.tail }
+
+    pub(in crate::queues) closed spec fn epoch(self) -> CellId { self.epoch }
+
+    pub(in crate::queues) closed spec fn head(self) -> CellId { self.head }
+
+    pub(in crate::queues) closed spec fn window(self) -> i64 { self.window }
+}
+
+/// One successful tail update's claim on a logical ticket interval.
+pub(in crate::queues) tracked struct TailReservation {
+    pub(in crate::queues::sp_access) ghost interval: (CellId, nat, int, int),
+}
+
+impl TailReservation {
+    pub(in crate::queues) closed spec fn interval(self) -> (CellId, nat, int, int) {
+        self.interval
+    }
+}
+
+impl ProducerTickets {
+    pub(in crate::queues) proof fn into_mp(tracked self)
+        -> (tracked words: (AtomicPointsTo<i64>, AtomicPointsTo<i64>, Ghost<MpQueueWords>, MpTailHistory, MpEpochHistory))
+        requires
+            self.valid(), self.positions().pending.is_none(), self.positions().current.is_none(),
+            self.tail_word().hist().is_singleton(self.positions().tail_stamp,
+                (self.tail_word().hist().value(self.positions().tail_stamp),
+                 self.tail_word().hist().thread_view(self.positions().tail_stamp))),
+            self.epoch_word().hist().is_singleton(self.positions().epoch_stamp,
+                (self.epoch_word().hist().value(self.positions().epoch_stamp),
+                 self.epoch_word().hist().thread_view(self.positions().epoch_stamp))),
+        ensures
+            words.0 == self.tail_word(), words.1 == self.epoch_word(),
+            words.2@.tail() == words.0.loc(), words.2@.epoch() == words.1.loc(),
+            words.2@.head() == self.positions().head, words.2@.window() == self.positions().window,
+            0 < words.2@.window(), words.2@.window() % 2 == 0,
+            words.3.valid(words.0), words.3.tip() == self.positions().tail_stamp,
+            words.3.positions() == Map::empty().insert(self.positions().tail_stamp, self.positions().tail),
+            words.4.valid(words.1), words.4.installed() == self.positions().epoch_stamp,
+            words.4.tip() == self.positions().epoch_stamp,
+            words.4.positions() == Map::empty().insert(self.positions().epoch_stamp, self.positions().epoch),
+    {
+        broadcast use ticket_fields;
+        let words = MpQueueWords {
+            tail: self.tail.loc(), epoch: self.epoch.loc(), head: self.positions.head, window: self.positions.window,
+        };
+        let tracked tail = MpTailHistory::singleton(self.tail, self.positions.tail_stamp, self.positions.tail);
+        let tracked epoch = MpEpochHistory::singleton(self.epoch, self.positions.epoch_stamp, self.positions.epoch);
+        (self.tail, self.epoch, Ghost(words), tail, epoch)
+    }
+}
+
+pub(in crate::queues) ghost struct ResizeSample {
+    pub tail: CellId,
+    pub epoch: CellId,
+    pub tail_stamp: nat,
+    pub epoch_stamp: nat,
+    pub ticket: i64,
+    pub logical_tail: int,
+    pub window: i64,
+    pub link_slot: CellId,
+    pub successor_cell: CellId,
+}
+
+pub(in crate::queues) tracked struct ResizeClaim {
+    pub(in crate::queues::sp_access) ghost sample: ResizeSample,
+    pub(in crate::queues::sp_access) ghost freeze: UpdateData,
+    pub(in crate::queues::sp_access) ghost installed: Option<(StoreData, ThreadView)>,
+    pub(in crate::queues::sp_access) ghost linked: Option<StoreData>,
+}
+
+impl ResizeClaim {
+    pub(in crate::queues) closed spec fn sample(self) -> ResizeSample { self.sample }
+
+    pub(in crate::queues) closed spec fn freeze(self) -> UpdateData { self.freeze }
+
+    pub(in crate::queues) closed spec fn installed(self) -> Option<(StoreData, ThreadView)> {
+        self.installed
+    }
+
+    pub(in crate::queues) closed spec fn linked(self) -> Option<StoreData> { self.linked }
+
+    pub(in crate::queues) open spec fn frozen(self, point: AtomicPointsTo<i64>, view: ThreadView) -> bool {
+        let stamp = self.freeze().load_timestamp + 1;
+        &&& self.sample().tail == point.loc()
+        &&& sees_latest(point, view, stamp)
+        &&& point.hist().get(stamp) == Some((self.sample().ticket | RESIZING, self.freeze().store_message_view))
+        &&& view.contains(self.freeze().store_message_view)
+    }
+
+    pub(in crate::queues::sp_access) proof fn begin(sample: ResizeSample, freeze: UpdateData) -> (tracked claim: Self)
+        ensures
+            claim.sample() == sample, claim.freeze() == freeze,
+            claim.installed().is_none(), claim.linked().is_none(),
+    {
+        Self { sample, freeze, installed: None, linked: None }
+    }
+
+    pub(in crate::queues) proof fn record_link<T, A>(
+        tracked &mut self, tracked publication: &LinkPublication<T, A>, point: AtomicPointsTo<A>,
+    )
+        requires
+            old(self).installed().is_some(),
+            old(self).linked().is_none(),
+            publication.recorded_by(point),
+            point.hist().is_max_timestamp(publication.receipt().timestamp),
+            publication.successor().slot == old(self).sample().link_slot,
+            publication.successor().cell.loc() == old(self).sample().successor_cell,
+            publication.successor().activation.is_none(),
+            publication.receipt().message_view.contains(old(self).installed().unwrap().1),
+        ensures
+            final(self).sample() == old(self).sample(),
+            final(self).freeze() == old(self).freeze(),
+            final(self).installed() == old(self).installed(),
+            final(self).linked() == Some(publication.receipt()),
+    {
+        self.linked = Some(publication.receipt());
+    }
+}
+
+pub(in crate::queues::sp_access) broadcast proof fn resize_fields(claim: ResizeClaim)
+    ensures
+        #![trigger claim.sample()]
+        #![trigger claim.freeze()]
+        #![trigger claim.installed()]
+        #![trigger claim.linked()]
+        claim.sample() == claim.sample,
+        claim.freeze() == claim.freeze,
+        claim.installed() == claim.installed,
+        claim.linked() == claim.linked,
+{
+}
+
+pub(in crate::queues::sp_access) broadcast proof fn tail_reservation(reservation: TailReservation)
+    ensures #[trigger] reservation.interval() == reservation.interval,
+{
+}
+
+} // verus!

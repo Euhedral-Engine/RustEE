@@ -1,0 +1,160 @@
+// verus: proven
+//! Consumer head receipts and progress across batch operations.
+
+use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, group_view_history};
+use euhedral_weak_memory::thread_view::ThreadView;
+use vstd::cell::CellId;
+use vstd::prelude::*;
+
+use crate::queues::verus::sp_credit::represents;
+
+verus! {
+
+broadcast use group_view_history;
+
+/// The sole writer's logical positions, keyed by actual head writes.
+pub(in crate::queues) tracked struct HeadRight {
+    pub(in crate::queues::sp_access) point: AtomicPointsTo<i64>,
+    pub(in crate::queues::sp_access) logical: Ghost<Map<nat, int>>,
+    pub(in crate::queues::sp_access) tip: Ghost<nat>,
+}
+
+impl HeadRight {
+    pub(in crate::queues) closed spec fn word(self) -> AtomicPointsTo<i64> {
+        self.point
+    }
+
+    pub(in crate::queues) proof fn borrow_word(tracked &self) -> (tracked point: &AtomicPointsTo<i64>)
+        ensures *point == self.word(),
+    {
+        &self.point
+    }
+
+    pub(in crate::queues) closed spec fn positions(self) -> Map<nat, int> {
+        self.logical@
+    }
+
+    pub(in crate::queues) closed spec fn tip(self) -> nat {
+        self.tip@
+    }
+
+    pub(in crate::queues) open spec fn valid(self) -> bool {
+        &&& self.word().hist().is_max_timestamp(self.tip())
+        &&& self.positions().dom() == self.word().hist().dom()
+        &&& forall|stamp: nat| #[trigger] self.positions().contains_key(stamp) ==> {
+            &&& represents(self.word().hist().value(stamp), self.positions()[stamp])
+            &&& self.positions()[stamp] % 2 == 0
+        }
+        &&& forall|older: nat, newer: nat|
+            #![trigger self.positions()[older], self.positions()[newer]]
+            0 <= older <= newer && self.positions().contains_key(older)
+            && self.positions().contains_key(newer) ==>
+                self.positions()[older] <= self.positions()[newer]
+    }
+}
+
+/// Logical progress between the consumer's initial load and its last Release.
+pub(in crate::queues) ghost struct ConsumerPosition {
+    pub word: CellId,
+    pub first: int,
+    pub published_stamp: nat,
+    pub limit: u64,
+    pub completed: u64,
+    pub pending: bool,
+}
+
+impl ConsumerPosition {
+    pub(in crate::queues) open spec fn logical(self) -> int {
+        self.first + 2 * (self.completed as int + if self.pending { 1int } else { 0int })
+    }
+}
+
+/// Private cursor state. A pending transfer must be accepted or restored before
+/// normal publication.
+pub(in crate::queues) tracked struct HeadCursor {
+    pub(in crate::queues::sp_access) ghost position: ConsumerPosition,
+}
+
+impl HeadCursor {
+    pub(in crate::queues) closed spec fn position(self) -> ConsumerPosition {
+        self.position
+    }
+
+    pub(in crate::queues) open spec fn valid(self) -> bool {
+        let pos = self.position();
+        &&& pos.first % 2 == 0
+        &&& pos.completed <= pos.limit
+        &&& pos.pending ==> pos.completed < pos.limit
+    }
+
+    pub(in crate::queues) open spec fn at(self, ticket: i64) -> bool {
+        self.valid() && represents(ticket, self.position().logical())
+    }
+
+    pub(in crate::queues) open spec fn current_for(self, right: HeadRight) -> bool {
+        let pos = self.position();
+        &&& right.valid()
+        &&& pos.word == right.word().loc()
+        &&& pos.published_stamp == right.tip()
+        &&& right.positions()[right.tip()] <= pos.logical()
+    }
+}
+
+/// Evidence that a thread has seen a particular head publication or sample.
+pub(in crate::queues) ghost struct HeadFloor {
+    pub head: CellId,
+    pub stamp: nat,
+    pub position: int,
+    pub seen: ThreadView,
+}
+
+impl HeadFloor {
+    pub(in crate::queues) open spec fn matches(self, right: HeadRight) -> bool {
+        &&& right.word().loc() == self.head
+        &&& right.positions().contains_key(self.stamp)
+        &&& right.positions()[self.stamp] == self.position
+        &&& right.word().get_timestamp(self.seen).is_some()
+        &&& self.stamp <= right.word().get_timestamp(self.seen).unwrap()
+    }
+}
+
+/// The consumer's boundary receipt for the exact activation it entered.
+pub(in crate::queues) tracked struct BoundaryHead {
+    ghost marker: CellId,
+    ghost reset: nat,
+    ghost floor: HeadFloor,
+}
+
+impl BoundaryHead {
+    pub(in crate::queues) closed spec fn activation(self) -> (CellId, nat) {
+        (self.marker, self.reset)
+    }
+
+    pub(in crate::queues) closed spec fn floor(self) -> HeadFloor {
+        self.floor
+    }
+
+    pub(in crate::queues::sp_access) proof fn new(activation: (CellId, nat), floor: HeadFloor) -> (tracked boundary: Self)
+        ensures boundary.activation() == activation, boundary.floor() == floor,
+    {
+        Self { marker: activation.0, reset: activation.1, floor }
+    }
+}
+
+pub(in crate::queues::sp_access) broadcast proof fn head_fields(value: HeadRight)
+    ensures
+        #![trigger value.word()]
+        #![trigger value.positions()]
+        #![trigger value.tip()]
+        value.word() == value.point,
+        value.positions() == value.logical@,
+        value.tip() == value.tip@,
+{
+}
+
+pub(in crate::queues::sp_access) broadcast proof fn consumer_fields(cursor: HeadCursor)
+    ensures #[trigger] cursor.position() == cursor.position,
+{
+}
+
+} // verus!
