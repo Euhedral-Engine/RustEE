@@ -1,4 +1,5 @@
 use super::*;
+use crate::queues::queue_utils::MAX_SIZE;
 
 #[test]
 fn validate_capacity_exact_boundaries() {

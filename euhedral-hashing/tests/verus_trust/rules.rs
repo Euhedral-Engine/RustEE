@@ -1,10 +1,10 @@
 //! The rules a file's label sets, read from its tokens (comments and strings dropped), with no name resolution:
 //!
-//! - proven: no attribute or name that makes Verus take code unchecked (only the `verifier::` attributes in
-//!   `ALLOWED_VERIFIER`), no `assume` or `admit`, no build switch but `#[cfg(verus_keep_ghost)]` (and the lint-only
-//!   `#[cfg_attr(not(doc), allow(..))]`), no `#[path]` or `include!`, code only Verus compiles is spec or proof and an
-//!   item under `#[cfg(verus_keep_ghost)]` is no inline module; outside the exempt folder, a `vstd` path is one on
-//!   `ALLOWED_VSTD`, written whole, and vstd's invariant macros are not used;
+//! - proven: the general attributes and build switches follow `ALLOWED_VERIFIER`, `#[cfg(verus_keep_ghost)]`,
+//!   and the lint-only `#[cfg_attr(not(doc), allow(..))]`. The trust guide lists the scoped exceptions for prophetic
+//!   specs, waiter and CAS retry loop bounds, and test mounts. No unchecked bodies, assumptions, or `include!` are allowed.
+//!   Code only Verus compiles is spec or proof, and a Verus-only module keeps its own label. Outside the exempt
+//!   folder, each `vstd` path is written whole and belongs to `ALLOWED_VSTD`.
 //! - plain: nothing of Verus at all (no `verus!`, `vstd`, `verifier::` or `#[verifier(..)]`, `verus_keep_ghost`, nor
 //!   Verus's attribute macros).
 //!
@@ -12,12 +12,11 @@
 
 use super::tokens::{Token, is_ident_start};
 
-/// The `verifier::` attributes a proven file may use: none of them switches checking off.
+/// The `verifier::` attributes allowed in every proven file.
 const ALLOWED_VERIFIER: &[&str] = &[
     "accept_recursive_types",
     "reject_recursive_types",
     "type_invariant",
-    "prophetic",
     "opaque",
     "rlimit",
     "spinoff_prover",
@@ -39,8 +38,11 @@ const UNCHECKED: &[&str] = &[
 /// `prelude::*`): vstd's sequentially consistent atomics and its raw invariants are not among them.
 const ALLOWED_VSTD: &[&str] = &[
     "vstd::arithmetic::div_mod::lemma_add_mod_noop_right",
+    "vstd::arithmetic::div_mod::lemma_fundamental_div_mod",
+    "vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse_mod",
     "vstd::arithmetic::div_mod::lemma_small_div_converse",
     "vstd::arithmetic::div_mod::lemma_small_mod",
+    "vstd::arithmetic::div_mod::rust_rem",
     "vstd::arithmetic::power2::lemma_pow2_adds",
     "vstd::arithmetic::power2::lemma_pow2_pos",
     "vstd::arithmetic::power2::lemma_pow2_strictly_increases",
@@ -54,6 +56,7 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::bits::lemma_u64_shr_is_div",
     "vstd::bits::low_bits_mask",
     "vstd::cell::CellId",
+    "vstd::float::FloatBitsProperties",
     "vstd::invariant::InvariantPredicate",
     "vstd::invariant::OpenInvariantCredit",
     "vstd::multiset::Multiset",
@@ -65,6 +68,7 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::resource::Loc",
     "vstd::resource::frac::FracGhost",
     "vstd::resource::ghost_var::GhostVar",
+    "vstd::resource::ghost_var::GhostVarAuth",
     "vstd::seq_lib::lemma_seq_contains_after_push",
     "vstd::seq_lib::lemma_seq_take_contains",
     "vstd::seq_lib::lemma_seq_take_index",
@@ -81,6 +85,7 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::tokens::InstanceId",
     "vstd::wrapping::i64_specs::wrapping_add",
     "vstd::wrapping::i64_specs::wrapping_sub",
+    "vstd::wrapping::u64_specs::wrapping_mul",
 ];
 
 /// vstd's prelude macros that build an invariant directly; a proven file outside the exempt folder uses neither.
@@ -135,7 +140,16 @@ pub(super) fn proven_problems(
     let text = |at: usize| tokens.get(at).map_or("", |t| t.text.as_str());
     let before = |at: usize, back: usize| at.checked_sub(back).map_or("", text);
     let machine = machine_ranges(tokens);
-    let mut problems = Vec::new();
+    let mut problems = atomic_effect_problems(path, tokens);
+    if path == "euhedral-data-structures/src/sync/waiters/registrations.rs"
+        && !single_wake_entry(tokens)
+    {
+        problems.push((
+            1,
+            "waiter wake entry: wake_all must acquire and consume exactly one list lease"
+                .to_owned(),
+        ));
+    }
     let mut add = |at: usize, rule: &str, what: String| {
         problems.push((tokens[at].line, format!("{rule}: {what}")));
     };
@@ -147,11 +161,20 @@ pub(super) fn proven_problems(
             } else {
                 ""
             };
+            let waiter_loop = attribute == "exec_allows_no_decreases_clause"
+                && at
+                    .checked_sub(13)
+                    .is_some_and(|start| allows_waiter_loop(path, tokens, start));
             let cas_retry = attribute == "exec_allows_no_decreases_clause"
                 && at
                     .checked_sub(2)
                     .is_some_and(|start| allows_atomic_cas_retry(path, tokens, start));
-            if !ALLOWED_VERIFIER.contains(&attribute) && !cas_retry {
+            let prophetic = attribute == "prophetic"
+                && at.checked_sub(2).is_some_and(|start| {
+                    allows_owned_write_transition(path, tokens, start)
+                        || allows_collection_prophecy(path, tokens, start)
+                });
+            if !ALLOWED_VERIFIER.contains(&attribute) && !waiter_loop && !cas_retry && !prophetic {
                 add(
                     at,
                     "unchecked code",
@@ -193,7 +216,11 @@ pub(super) fn proven_problems(
                 .iter()
                 .enumerate()
                 .all(|(k, want)| text(at + 1 + k) == *want);
-            if !lint_only {
+            if !lint_only
+                && !at
+                    .checked_sub(2)
+                    .is_some_and(|start| allows_waiter_loop(path, tokens, start))
+            {
                 add(
                     at,
                     "build switch",
@@ -203,7 +230,12 @@ pub(super) fn proven_problems(
                 );
             }
         } else if name == "verus_keep_ghost" {
-            if before(at, 1) != "(" || before(at, 2) != "cfg" {
+            let keep_ghost = before(at, 1) == "(" && before(at, 2) == "cfg";
+            if !keep_ghost
+                && !at
+                    .checked_sub(4)
+                    .is_some_and(|start| allows_waiter_loop(path, tokens, start))
+            {
                 add(
                     at,
                     "build switch",
@@ -247,7 +279,563 @@ pub(super) fn proven_problems(
     problems
 }
 
-/// Credit reservation and the fallback sweep retry when another operation moves availability.
+/// A view is a lower bound on observations, so an extra load can leave it unchanged. Check that
+/// these loops call only the reviewed primitive sites with the view named by their trace.
+pub(super) fn atomic_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
+    let Some(file) = path.strip_prefix("euhedral-data-structures/src/atomics/") else {
+        return Vec::new();
+    };
+    if file == "thread_random.rs" {
+        let expected = super::tokens::tokens(
+            "let (state, _receipt) = advance();
+             let first = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+             let second = (first ^ (first >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+             proof_with! { |= _receipt }
+             second ^ (second >> 31)",
+        );
+        let valid = method_body(tokens, "next_u64").is_some_and(|body| {
+            body.iter()
+                .map(|token| &token.text)
+                .eq(expected.iter().map(|token| &token.text))
+        });
+        return if valid {
+            Vec::new()
+        } else {
+            vec![(
+                1,
+                "atomic effects: next_u64 must advance the TLS stream once and mix that state"
+                    .to_owned(),
+            )]
+        };
+    }
+
+    const LOAD_STRIPE: &str = "let (value, Ghost(receipt)) = self.array.logical_slot(idx).load(Ordering::Acquire, Tracked(&mut *view));";
+    const LOAD_FLOAT_STRIPE: &str = "let (value, Ghost(receipt)) = self.array.logical_slot(idx).load_with(Ordering::Acquire, Tracked(&mut *view));";
+    const INTEGER_LOAD: &str =
+        "let (previous, Ghost(load)) = self.load(load_order, Tracked(&mut *view));";
+    const FLOAT_LOAD: &str =
+        "let (word, Ghost(load)) = self.bits.load(load_order, Tracked(&mut *view));";
+    const TRANSFORM: &str = "let next = callable(previous);";
+    const COMBINE: &str = "let next = callable(previous, value);";
+    const INTEGER_EXCHANGE: &str = "let (outcome, Ghost(exchange)) = self.compare_exchange::<WEAK>(previous, next, Ordering::SeqCst, failure_order, Tracked(&mut *view),);";
+    const FLOAT_EXCHANGE: &str = "let (outcome, Ghost(exchange)) = self.bits.compare_exchange::<WEAK>(word, next.to_bits(), Ordering::SeqCst, Ordering::SeqCst, Tracked(&mut *view),);";
+    let methods: &[(&str, &[&str])] = match file {
+        "atomic_long.rs" => &[
+            ("transform", &[INTEGER_LOAD, TRANSFORM, INTEGER_EXCHANGE]),
+            ("combine", &[INTEGER_LOAD, COMBINE, INTEGER_EXCHANGE]),
+        ],
+        "atomic_double.rs" => &[
+            ("transform", &[FLOAT_LOAD, TRANSFORM, FLOAT_EXCHANGE]),
+            ("combine", &[FLOAT_LOAD, COMBINE, FLOAT_EXCHANGE]),
+        ],
+        "padded_atomic_long_array.rs" => &[(
+            "fill_with",
+            &[
+                "let Ghost(receipt) = self.logical_slot(idx).store(value, order, Tracked(&mut *view));",
+            ],
+        )],
+        "padded_atomic_double_array.rs" => &[(
+            "fill_with",
+            &[
+                "let Ghost(receipt) = self.logical_slot(idx).store_with(value, order, Tracked(&mut *view));",
+            ],
+        )],
+        "padded_long_adder.rs" => &[
+            ("min", &[LOAD_STRIPE]),
+            ("max", &[LOAD_STRIPE]),
+            ("sum", &[LOAD_STRIPE]),
+            ("mean", &[LOAD_STRIPE]),
+            (
+                "sum_and_reset",
+                &[
+                    "let (value, Ghost(receipt)) = self.array.logical_slot(idx).swap(0, Ordering::SeqCst, Tracked(&mut *view));",
+                ],
+            ),
+        ],
+        "padded_double_adder.rs" => &[
+            ("min", &[LOAD_FLOAT_STRIPE]),
+            ("max", &[LOAD_FLOAT_STRIPE]),
+            ("sum", &[LOAD_FLOAT_STRIPE]),
+            ("mean", &[LOAD_FLOAT_STRIPE]),
+            (
+                "sum_and_reset",
+                &[
+                    "let (value, Ghost(receipt)) = self.array.logical_slot(idx).swap_with(0.0, Ordering::SeqCst, Tracked(&mut *view));",
+                ],
+            ),
+        ],
+        _ => return Vec::new(),
+    };
+    methods
+        .iter()
+        .filter(|(method, effects)| {
+            !method_body(tokens, method).is_some_and(|body| exact_effect_sites(body, effects))
+        })
+        .map(|(method, _)| {
+            (
+                1,
+                format!("atomic effects: {method} must use the recorded primitive sites in order"),
+            )
+        })
+        .collect()
+}
+
+fn method_body<'a>(tokens: &'a [Token], method: &str) -> Option<&'a [Token]> {
+    let mut declarations = tokens
+        .windows(2)
+        .enumerate()
+        .filter(|(_, pair)| pair[0].text == "fn" && pair[1].text == method);
+    let (head, _) = declarations.next()?;
+    if declarations.next().is_some() {
+        return None;
+    }
+    let open = (head + 2..tokens.len()).find(|&at| tokens[at].text == "{")?;
+    let end = close_of(tokens, open);
+    tokens.get(open + 1..end)
+}
+
+fn exact_effect_sites(body: &[Token], effects: &[&str]) -> bool {
+    const EFFECT_NAMES: &[&str] = &[
+        "Tracked",
+        "ViewSeen",
+        "advance",
+        "add_with",
+        "callable",
+        "compare_exchange",
+        "compare_exchange_weak",
+        "fetch_add",
+        "fetch_add_wrapping",
+        "get",
+        "get_acquire",
+        "get_and_set",
+        "load",
+        "load_with",
+        "logical_slot",
+        "next_u64",
+        "raw_slot",
+        "set",
+        "set_release",
+        "slot",
+        "store",
+        "store_with",
+        "swap",
+        "swap_with",
+    ];
+    let count_calls = |tokens: &[Token]| {
+        tokens
+            .windows(2)
+            .filter(|pair| {
+                EFFECT_NAMES.contains(&pair[0].text.as_str())
+                    && matches!(pair[1].text.as_str(), "(" | "::")
+            })
+            .count()
+    };
+    let mut loops = body
+        .iter()
+        .enumerate()
+        .filter(|(_, token)| matches!(token.text.as_str(), "loop" | "while" | "for"));
+    let Some((head, keyword)) = loops.next() else {
+        return false;
+    };
+    if loops.next().is_some() || keyword.text == "for" {
+        return false;
+    }
+    let mut opening = body.iter().enumerate().skip(head + 1);
+    if keyword.text == "while" && !opening.any(|(_, token)| token.text == "decreases") {
+        return false;
+    }
+    let Some((open, _)) = opening.find(|(_, token)| token.text == "{") else {
+        return false;
+    };
+    let mut rest = &body[open + 1..close_of(body, open)];
+    let mut covered = 0;
+    for site in effects {
+        let expected = super::tokens::tokens(site);
+        let Some(start) = rest.windows(expected.len()).position(|window| {
+            window
+                .iter()
+                .map(|t| &t.text)
+                .eq(expected.iter().map(|t| &t.text))
+        }) else {
+            return false;
+        };
+        let braces = rest[..start]
+            .iter()
+            .fold(0, |depth, token| match token.text.as_str() {
+                "{" => depth + 1,
+                "}" => depth - 1,
+                _ => depth,
+            });
+        if braces != 0 {
+            return false;
+        }
+        covered += count_calls(&expected);
+        rest = &rest[start + expected.len()..];
+    }
+    count_calls(body) == covered
+}
+
+/// Check the native destructor dispatch and the pool's narrow cleanup and queue call sites.
+pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
+    let Some(file) = path.strip_prefix("euhedral-data-structures/src/pool/") else {
+        return Vec::new();
+    };
+    if file == "mod.rs" {
+        return [
+            ("ReturnOwner", "impl<T> Drop for ReturnOwner<T> {", "fn drop(&mut self) { self.close(); } }"),
+            ("CheckoutBuffer", "impl<T> Drop for CheckoutBuffer<T> {", "fn drop(&mut self) { self.discard(); } }"),
+            ("Pooled", "impl<T> Drop for Pooled<T> {", "fn drop(&mut self) { self.return_on_drop(); } }"),
+            ("Pooled::new", "impl<T> Pooled<T> {",
+                "#[inline] pub fn new(value: Box<T>, recycler: PoolRecycler<Box<T>>, reset: fn(&mut T)) -> Self {
+                    Self::with_reset(value, recycler, Reset(reset))
+                } }"),
+            ("SinglePool boxed entries", "impl<T> SinglePool<Box<T>> {",
+                "#[inline] pub fn take_pooled(&mut self, reset: fn(&mut T)) -> Option<Pooled<T>> { self.take_with_reset(Reset(reset)) }
+                 #[inline] pub fn get_or_create_pooled(&mut self, init: impl FnOnce() -> T, reset: fn(&mut T),) -> Pooled<T> {
+                     self.get_or_create_with_reset(init, Reset(reset))
+                 } }"),
+            ("SharedPool boxed entries", "impl<T> SharedPool<Box<T>> {",
+                "#[inline] pub fn take_pooled(&self, reset: fn(&mut T)) -> Option<Pooled<T>> { self.take_with_reset(Reset(reset)) }
+                 #[inline] pub fn get_or_create_pooled(&self, init: impl FnOnce() -> T, reset: fn(&mut T)) -> Pooled<T> {
+                     self.get_or_create_with_reset(init, Reset(reset))
+                 } }"),
+        ].iter().filter(|(_, head, body)| !one_pool_item(tokens, head, body))
+            .map(|(name, _, _)| (1, format!("object pool effects: {name} must delegate exactly once to the checked operation")))
+            .collect();
+    }
+
+    let methods: &[(&str, &str)] = match file {
+        "queue_boundary.rs" => &[
+            (
+                "bounded_pair",
+                "let queue = Queue::<T, Multi, C>::bounded(capacity); (queue.consumer(), queue.producer())",
+            ),
+            (
+                "refill",
+                "let ghost start = buffer@.len(); consumer.drain(|item| vec_push_reserved(buffer, item), limit as u64); Ghost(buffer@.skip(start as int))",
+            ),
+            (
+                "poll",
+                "let item = consumer.poll(); (item, Ghost((consumer_id(*consumer), item)))",
+            ),
+            (
+                "clear_single",
+                "let ghost id = consumer_id(*consumer); consumer.clear(); Ghost(id)",
+            ),
+            (
+                "clear_shared",
+                "let cleared = consumer.clear(); (cleared, Ghost((consumer_id(*consumer), cleared)))",
+            ),
+        ],
+        "recycler/native.rs" => &[
+            ("downgrade", "WeakReturn(Arc::downgrade(strong))"),
+            ("clone_weak", "WeakReturn(Weak::clone(&weak.0))"),
+            ("upgrade", "weak.0.upgrade()"),
+            (
+                "offer",
+                "let ghost original = item; let result = producer.offer(item); (result, Ghost((*producer, original, result)))",
+            ),
+        ],
+        "return_drop/native.rs" => &[
+            (
+                "catch_reset",
+                "catch_unwind(AssertUnwindSafe(|| (reset.0)(value))).map_err(PanicPayload)",
+            ),
+            ("unwinding", "panicking()"),
+        ],
+        "return_drop.rs" => &[
+            ("recycle_outcome", "finish_return(result, false)"),
+            (
+                "finish_return",
+                "match result { Ok(()) => true, Err(rejected) => {
+                if automatic || unwinding() { drop_quietly(rejected); } else { drop_value(rejected); } false
+            } }",
+            ),
+        ],
+        "recycler.rs" => &[("close", "if let Some(live) = replace(&mut self.live, None) {
+            live.queue.gate.close(); ()
+        } else { () }")],
+        "object.rs" => {
+            let mut problems = required_effects(tokens, &[("discard", "discard_vec(&mut self.0);")], "object pool effects");
+            for (header, body) in [
+                ("#[verus_verify] impl<T> SinglePool<T> {",
+                    "let Self { mut producer, consumer: _consumer, buffer: _buffer, .. } = self; producer.close(); ()"),
+                ("#[verus_verify] impl<T> SharedPool<T> {",
+                    "let Self { mut producer, consumer: _consumer, .. } = self; producer.close(); ()"),
+            ] {
+                let owner = unique_item_body(tokens, header).unwrap_or(&[]);
+                problems.extend(required_effects(owner, &[("close", body)], header));
+            }
+            return problems;
+        }
+        "pooled.rs" => &[
+            (
+                "return_on_drop",
+                "if let Some(boxed) = self.value.take() { self.return_box(boxed, true); }",
+            ),
+            (
+                "recycle",
+                "let boxed = self.take_box(); let returned = { self.return_box(boxed, false) }; returned",
+            ),
+            (
+                "return_box",
+                "match catch_reset(&mut *boxed, &self.reset) {
+                Ok(()) => {
+                    let offer = { self.recycler.try_recycle(boxed) };
+                    let returned = finish_return(offer, automatic);
+                    returned
+                }
+                Err(panic) => {
+                    drop_quietly(boxed);
+                    if unwinding() {
+                        drop_quietly(panic);
+                        false
+                    } else { resume(panic) }
+                }
+            }",
+            ),
+        ],
+        _ => return Vec::new(),
+    };
+    required_effects(tokens, methods, "object pool effects")
+}
+
+pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
+    let Some(file) = path.strip_prefix("euhedral-data-structures/src/") else {
+        return Vec::new();
+    };
+    let implementations: &[(&str, &str)] = match file {
+        "queues/chunk.rs" => &[
+            ("impl<T, S: SlotStorage<T>> Drop for Chunk<T, S> {",
+                "fn drop(&mut self) { for slot in self.slots.iter_mut() {
+                    unsafe { slot.drop_if_full() };
+                } } }"),
+            ("impl<T, S: SlotStorage<T>> Drop for ChunkPool<T, S> {",
+                "fn drop(&mut self) {
+                    let ring = &mut *self.ring;
+                    let (head, tail) = (ring.head.load(Ordering::Relaxed), ring.tail.load(Ordering::Relaxed),);
+                    let mut at = head;
+                    while at != tail {
+                        let chunk = ring.cells[at & self.ring_mask].load(Ordering::Relaxed);
+                        drop(unsafe { Box::from_raw(chunk) });
+                        at = at.wrapping_add(1);
+                    }
+                } }"),
+        ],
+        "queues/core.rs" => &[("impl<T, S: SlotStorage<T>> Drop for Core<T, S> {",
+            "fn drop(&mut self) {
+                let mut chunk = *self.consumer.head_chunk.get_mut();
+                while !chunk.is_null() {
+                    let boxed = unsafe { Box::from_raw(chunk) };
+                    chunk = boxed.next.load(Ordering::Relaxed);
+                }
+            } }")],
+        "queues/plain_queue/std_glue.rs" => &[
+            ("impl<T> Drop for PlainQueue<T> {", "fn drop(&mut self) { self.clear_items(true); } }"),
+            ("impl<T> Drop for ClearGuard<'_, T> {",
+                "fn drop(&mut self) { if let Some(queue) = &mut self.queue { queue.clear_items(true); } } }"),
+        ],
+        _ => &[],
+    };
+    let mut problems: Vec<_> = implementations
+        .iter()
+        .filter(|(head, body)| !one_pool_item(tokens, head, body))
+        .map(|(head, _)| {
+            (
+                1,
+                format!("cleanup effects: {head} must clean up every item"),
+            )
+        })
+        .collect();
+    if file == "queues/chunk.rs" {
+        for (head, expected) in [
+            (
+                "impl<T> SlotStorage<T> for TaggedSlot<T> {",
+                "if *self.state.get_mut() == FULL {
+                *self.state.get_mut() = EMPTY;
+                run_quietly(|| unsafe { self.value.get_mut().assume_init_drop() });
+            }",
+            ),
+            (
+                "impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {",
+                "let raw = *self.ptr.get_mut();
+            if !raw.is_null() && raw != LINK_PTR {
+                *self.ptr.get_mut() = ptr::null_mut();
+                run_quietly(|| drop(unsafe { T::from_raw(raw) }));
+            }",
+            ),
+        ] {
+            let implementation = unique_item_body(tokens, head).unwrap_or(&[]);
+            problems.extend(required_effects(
+                implementation,
+                &[("drop_if_full", expected)],
+                head,
+            ));
+        }
+    }
+    let methods: &[(&str, &str)] = match file {
+        "cleanup.rs" => &[
+            (
+                "drop_quietly",
+                "if let Err(payload) = catch_drop(value) { discard_panic(payload); }",
+            ),
+            (
+                "discard_panic",
+                "if let Err(secondary) = catch_drop(payload) { forget_secondary(secondary); }",
+            ),
+            (
+                "discard_vec",
+                "let mut drain = take_vec_slots(values); discard_remaining(&mut drain);",
+            ),
+            (
+                "clear_vec",
+                "let mut drain = take_vec_slots(values); clear_remaining(&mut drain);",
+            ),
+            (
+                "clear_remaining",
+                "loop decreases remaining(*drain).len(), {
+                    let (dropped, result) = drop_vec_next(drain);
+                    if let Err(panic) = result { discard_remaining(drain); resume(panic); }
+                    if !dropped { return; }
+                }",
+            ),
+            (
+                "discard_remaining",
+                "loop decreases remaining(*drain).len(), {
+                    let (dropped, result) = drop_vec_next(drain);
+                    if let Err(panic) = result { discard_panic(panic); }
+                    if !dropped { return; }
+                }",
+            ),
+        ],
+        "cleanup/native.rs" => &[
+            ("take_vec_slots", "let data = values.as_mut_ptr(); let len = values.len();
+                unsafe { values.set_len(0) };
+                VecDropRange { data, next: 0, len, _borrow: PhantomData }"),
+            ("drop_vec_next", "if range.next == range.len { return (false, Ok(())); }
+                let index = range.next; range.next += 1;
+                let result = catch_unwind(AssertUnwindSafe(|| unsafe { range.data.add(index).drop_in_place() }));
+                (true, result.map_err(PanicPayload))"),
+            ("catch_slot_drop", "let data = slots.as_mut_ptr();
+                let result = catch_unwind(AssertUnwindSafe(|| unsafe { data.add(occupied).drop_in_place() }));
+                unsafe { ptr::copy_nonoverlapping(data.add(vacant), data.add(occupied), 1) };
+                result.map_err(PanicPayload)"),
+            (
+                "catch_drop",
+                "catch_unwind(AssertUnwindSafe(move || drop(value))).map_err(PanicPayload)",
+            ),
+            ("drop_value", "drop(value);"),
+            ("resume", "resume_unwind(payload.0)"),
+            ("forget_secondary", "forget(payload);"),
+            (
+                "run_quietly",
+                "if let Err(payload) = catch_unwind(AssertUnwindSafe(cleanup)) {
+                super::discard_panic(PanicPayload(payload));
+            }",
+            ),
+        ],
+        "queues/plain_queue.rs" => &[
+            (
+                "clear",
+                "let mut guard = ClearGuard { queue: Some(self) };
+                let queue = guard.queue.as_mut().expect(\"clear guard owns the queue\");
+                queue.clear_items(false);
+                let _empty = guard.queue.take();",
+            ),
+            (
+                "clear_items",
+                "proof { use_type_invariant(&*self); }
+                let ghost capacity = self.limit();
+                while !self.is_empty()
+                    invariant self.well_formed(), self.limit() == capacity == old(self).limit(),
+                        self.ring_slots() == old(self).ring_slots(),
+                    decreases self.contents().len(),
+                {
+                    if let Err(payload) = self.items.discard_front() {
+                        if quietly { discard_panic(payload); } else { resume(payload); }
+                    }
+                }",
+            ),
+        ],
+        "queues/plain_queue/ring.rs" => &[("discard_front", "let ghost before = *self;
+            let head = self.head; let tail = self.tail;
+            let result = catch_slot_drop(&mut self.slots, head, tail);
+            self.advance_past_vacant_head(Ghost(before)); result")],
+        _ => &[],
+    };
+    problems.extend(required_effects(tokens, methods, "cleanup effects"));
+    problems
+}
+
+fn required_effects(
+    tokens: &[Token],
+    methods: &[(&str, &str)],
+    subject: &str,
+) -> Vec<(usize, String)> {
+    methods
+        .iter()
+        .filter(|(name, expected)| {
+            let expected = super::tokens::tokens(expected);
+            !method_body(tokens, name).is_some_and(|body| {
+                executable_pool_tokens(body).eq(expected.iter().map(|token| token.text.as_str()))
+            })
+        })
+        .map(|(name, _)| {
+            (
+                1,
+                format!("{subject}: {name} must execute the recorded operations"),
+            )
+        })
+        .collect()
+}
+
+fn executable_pool_tokens(tokens: &[Token]) -> impl Iterator<Item = &str> {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        while let Some(token) = tokens.get(at) {
+            if matches!(token.text.as_str(), "proof_decl" | "proof_with")
+                && tokens.get(at + 1).is_some_and(|token| token.text == "!")
+                && tokens.get(at + 2).is_some_and(|token| token.text == "{")
+            {
+                at = close_of(tokens, at + 2) + 1;
+            } else {
+                at += 1;
+                return Some(token.text.as_str());
+            }
+        }
+        None
+    })
+}
+
+fn one_pool_item(tokens: &[Token], head: &str, body: &str) -> bool {
+    let expected = super::tokens::tokens(body);
+    unique_item_body(tokens, head).is_some_and(|body| {
+        body.iter()
+            .map(|token| &token.text)
+            .eq(expected.iter().map(|token| &token.text))
+    })
+}
+
+fn unique_item_body<'a>(tokens: &'a [Token], head: &str) -> Option<&'a [Token]> {
+    let head = super::tokens::tokens(head);
+    let mut declarations = tokens
+        .windows(head.len())
+        .enumerate()
+        .filter(|(_, window)| {
+            window
+                .iter()
+                .map(|token| &token.text)
+                .eq(head.iter().map(|token| &token.text))
+        });
+    let (start, _) = declarations.next()?;
+    if declarations.next().is_some() {
+        return None;
+    }
+    let open = start + head.len() - 1;
+    tokens.get(open + 1..=close_of(tokens, open))
+}
+
+/// Each CAS retry can lose to another writer or fail spuriously.
 fn allows_atomic_cas_retry(path: &str, tokens: &[Token], start: usize) -> bool {
     const ATTRIBUTE: &[&str] = &[
         "#",
@@ -276,6 +864,16 @@ fn allows_atomic_cas_retry(path: &str, tokens: &[Token], start: usize) -> bool {
     };
     let name = |after: usize| tail.get(after).map(|token| token.text.as_str());
     match path {
+        "euhedral-data-structures/src/atomics/atomic_long.rs" => {
+            is_declared(&["pub", "fn"])
+                && matches!(name(2), Some("transform" | "combine"))
+                && implementation_item(tokens, start, &["impl", "AtomicLong", "{"])
+        }
+        "euhedral-data-structures/src/atomics/atomic_double.rs" => {
+            is_declared(&["pub", "(", "crate", ")", "fn"])
+                && matches!(name(5), Some("add_with" | "transform" | "combine"))
+                && implementation_item(tokens, start, &["impl", "AtomicDouble", "{"])
+        }
         "euhedral-data-structures/src/pool/size_class_pool/available_slots/credits.rs" => {
             is_declared(&["pub", "(", "super", ")", "fn"])
                 && name(5) == Some("reserve_with_progress")
@@ -290,7 +888,189 @@ fn allows_atomic_cas_retry(path: &str, tokens: &[Token], start: usize) -> bool {
     }
 }
 
-/// Whether an item is declared directly inside the named implementation.
+/// A public wake has one checked acquisition and one consuming transition.
+fn single_wake_entry(tokens: &[Token]) -> bool {
+    let expected = super::tokens::tokens(
+        "pub fn wake_all(&self) { let _wake = LockedList::acquire(self).wake_all(); proof_with! { |= _wake } () }",
+    );
+    let mut entries = tokens.windows(3).enumerate().filter(|(_, window)| {
+        window
+            .iter()
+            .map(|token| token.text.as_str())
+            .eq(["pub", "fn", "wake_all"])
+    });
+    let Some((start, _)) = entries.next() else {
+        return false;
+    };
+    entries.next().is_none()
+        && implementation_item(tokens, start, &["impl", "Waiters", "{"])
+        && tokens[start..]
+            .iter()
+            .take(expected.len())
+            .map(|token| &token.text)
+            .eq(expected.iter().map(|token| &token.text))
+}
+
+/// The two parks can wait indefinitely. Every other verified executable loop needs a bound.
+fn allows_waiter_loop(path: &str, tokens: &[Token], start: usize) -> bool {
+    if path != "euhedral-data-structures/src/sync/waiters/wait.rs" {
+        return false;
+    }
+    let token = |at: usize| tokens.get(at).map_or("", |t| t.text.as_str());
+    let prefix = [
+        "#",
+        "[",
+        "cfg_attr",
+        "(",
+        "verus_keep_ghost",
+        ",",
+        "verifier",
+        "::",
+        "loop_isolation",
+        "(",
+        "false",
+        ")",
+        ",",
+        "verifier",
+        "::",
+        "exec_allows_no_decreases_clause",
+        ")",
+        "]",
+        "pub",
+        "fn",
+    ];
+    if !prefix
+        .iter()
+        .enumerate()
+        .all(|(offset, want)| token(start + offset) == *want)
+        || !matches!(
+            token(start + prefix.len()),
+            "park_until" | "park_until_deadline"
+        )
+    {
+        return false;
+    }
+    implementation_item(tokens, start, &["impl", "Waiters", "{"])
+}
+
+/// The callback contract names the final state of its mutable argument.
+fn allows_owned_write_transition(path: &str, tokens: &[Token], start: usize) -> bool {
+    const DECLARATION: &[&str] = &[
+        "#",
+        "[",
+        "verifier",
+        "::",
+        "prophetic",
+        "]",
+        "pub",
+        "open",
+        "spec",
+        "fn",
+        "write_transition",
+        "<",
+        "R",
+        ",",
+        "F",
+        ":",
+        "FnOnce",
+        "(",
+        "&",
+        "mut",
+        "T",
+        ")",
+        "-",
+        ">",
+        "R",
+        ">",
+        "(",
+        "f",
+        ":",
+        "F",
+        ",",
+        "before",
+        ":",
+        "T",
+        ",",
+        "after",
+        ":",
+        "T",
+        ",",
+        "result",
+        ":",
+        "R",
+        ")",
+        "-",
+        ">",
+        "bool",
+        "{",
+    ];
+    path == "euhedral-data-structures/src/sync/owned.rs"
+        && tokens[start..]
+            .iter()
+            .take(DECLARATION.len())
+            .map(|token| token.text.as_str())
+            .eq(DECLARATION.iter().copied())
+        && implementation_item(
+            tokens,
+            start,
+            &["impl", "<", "T", ">", "Owned", "<", "T", ">", "{"],
+        )
+}
+
+/// Collection iterator and callback specs describe values observed at a later step.
+fn allows_collection_prophecy(path: &str, tokens: &[Token], start: usize) -> bool {
+    let Some(relative) = path.strip_prefix("euhedral-data-structures/src/") else {
+        return false;
+    };
+    let names: &[&str] = match relative {
+        "collections/indexed_heap.rs" => &[
+            "clones_preserve_key_order",
+            "inner_remaining",
+            "remaining_pairs",
+        ],
+        "collections/intrusive_list.rs" => &["reliable"],
+        "collections/slab/iter_mut.rs" => &["slots_later", "keeps_slot_links", "future_values"],
+        "collections/verus/intrusive_list.rs" => &["selects", "reads"],
+        "collections/verus/indexed_heap.rs"
+        | "collections/verus/slab.rs"
+        | "collections/verus/u32_slot_map.rs" => &["remaining", "produces", "peek"],
+        "queues/partition_traversal.rs" => &["future_partitions", "ready"],
+        "queues/partitioned/drains.rs" => &["future_partitions", "ready", "callbacks_ready"],
+        "queues/plain_queue.rs" => &["delivered_prefix", "observed_drain"],
+        "queues/plain_queue/callbacks.rs" => &["ready"],
+        "queues/plain_queue/callbacks/invocation.rs" => {
+            &["consume_ready", "stop_ready", "stop_observation"]
+        }
+        _ => return false,
+    };
+    let names_at = |at: usize, want: &[&str]| {
+        tokens[at..]
+            .iter()
+            .take(want.len())
+            .map(|token| token.text.as_str())
+            .eq(want.iter().copied())
+    };
+    if !names_at(start, &["#", "[", "verifier", "::", "prophetic", "]"]) {
+        return false;
+    }
+    let start = start + 6;
+    let start = if names_at(start, &["#", "[", "verifier", "::", "opaque", "]"]) {
+        start + 6
+    } else {
+        start
+    };
+    let modifiers = ["pub", "(", ")", "super", "open", "closed"];
+    let modifiers_len = tokens[start..]
+        .iter()
+        .take_while(|token| modifiers.contains(&token.text.as_str()))
+        .count();
+    let head = start + modifiers_len;
+    names_at(head, &["spec", "fn"])
+        && tokens
+            .get(head + 2)
+            .is_some_and(|name| names.contains(&name.text.as_str()))
+}
+
 fn implementation_item(tokens: &[Token], start: usize, header: &[&str]) -> bool {
     let Some(owner) = tokens[..start].windows(header.len()).rposition(|window| {
         window
@@ -396,6 +1176,71 @@ fn skip_attributes_and_visibility(tokens: &[Token], mut at: usize) -> usize {
             return at;
         }
     }
+}
+
+/// FnMut specifications describe a call's effects but do not count calls.
+/// Keep the executable parts of the two trace-writing helpers to one call each.
+pub(super) fn callback_invocation_problems(tokens: &[Token]) -> Vec<(usize, String)> {
+    let mut problems = Vec::new();
+    for (index, pair) in tokens.windows(2).enumerate() {
+        if pair[0].text == "fn"
+            && !matches!(pair[1].text.as_str(), "invoke_stop" | "invoke_consumer")
+            && !index
+                .checked_sub(1)
+                .is_some_and(|prior| matches!(tokens[prior].text.as_str(), "spec" | "proof"))
+        {
+            problems.push((
+                pair[0].line,
+                format!(
+                    "callback invocation: unexpected executable helper `{}`",
+                    pair[1].text
+                ),
+            ));
+        }
+    }
+    for (name, expected) in [
+        ("invoke_stop", "let stopped = callback ( value ) ; stopped"),
+        ("invoke_consumer", "callback ( item ) ;"),
+    ] {
+        let mut definitions = tokens
+            .windows(2)
+            .enumerate()
+            .filter(|(_, pair)| pair[0].text == "fn" && pair[1].text == name);
+        let definition = definitions.next().map(|(index, _)| index);
+        let body = definition.and_then(|index| {
+            let open = index + tokens[index..].iter().position(|token| token.text == "{")?;
+            tokens.get(open + 1..close_of(tokens, open))
+        });
+        let valid = body
+            .and_then(executable_callback_body)
+            .is_some_and(|body| body.into_iter().eq(expected.split_whitespace()));
+        if !valid || definitions.next().is_some() {
+            problems.push((
+                definition.map_or(1, |at| tokens[at].line),
+                format!("callback invocation: `{name}` must execute exactly its one callback call"),
+            ));
+        }
+    }
+    problems
+}
+
+/// Removes Verus proof blocks and ghost-local declarations, leaving executable tokens in order.
+fn executable_callback_body(tokens: &[Token]) -> Option<Vec<&str>> {
+    let mut executable = Vec::new();
+    let mut rest = tokens;
+    while let Some(token) = rest.first() {
+        let next = rest.get(1).map(|token| token.text.as_str());
+        let count = match (token.text.as_str(), next) {
+            ("proof", Some("{")) => close_of(rest, 1) + 1,
+            ("let", Some("ghost")) => rest.iter().position(|token| token.text == ";")? + 1,
+            (text, _) => {
+                executable.push(text);
+                1
+            }
+        };
+        rest = rest.get(count..)?;
+    }
+    Some(executable)
 }
 
 /// The index of the bracket that closes the one at `open`, or the last token.

@@ -30,13 +30,25 @@ use std::fs;
 use crates::crate_problems;
 use labels::{Label, label};
 use lists::{COMMITTED, FILE_LIST, render};
-use rules::{ghost_mounts, plain_problems, proven_problems};
+use rules::{
+    atomic_effect_problems, callback_invocation_problems, cleanup_effect_problems, ghost_mounts,
+    plain_problems, pool_effect_problems, proven_problems,
+};
+use sha256::sha256;
 use tokens::{Token, tokens};
 use workspace::{Source, members, sources, workspace};
 
 /// The folder whose proven files may name any `vstd` path: the layer that wraps vstd's invariants and atomics for the
 /// rest of the workspace.
 const VSTD_EXEMPT: &str = "euhedral-weak-memory/src/";
+
+const PLAIN_QUEUE: &str = "euhedral-data-structures/src/queues/plain_queue.rs";
+const PLAIN_QUEUE_CALLBACKS: &str = "euhedral-data-structures/src/queues/plain_queue/callbacks.rs";
+// Verus checks each history transition. The pin covers closure ownership across the entire interface.
+const PLAIN_QUEUE_CALLBACKS_SHA256: &str =
+    "769ea081719250d3fd80e829699c2c721a08e91168e4bd2092f5e5897480b678";
+const CALLBACK_INVOCATIONS: &str =
+    "euhedral-data-structures/src/queues/plain_queue/callbacks/invocation.rs";
 
 /// What the check finds: the problems, and the file list each crate with labelled files should have.
 struct Checked {
@@ -58,6 +70,8 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             .into_iter()
             .map(|(line, what)| (line, format!("label: {what}")))
             .collect();
+        lines.extend(pool_effect_problems(&source.path, tokens));
+        lines.extend(cleanup_effect_problems(&source.path, tokens));
         match found {
             Label::Proven => lines.extend(proven_problems(
                 &source.path,
@@ -68,6 +82,23 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             )),
             Label::Plain => lines.extend(plain_problems(tokens)),
             Label::Trusted => {}
+        }
+        if source.path == PLAIN_QUEUE_CALLBACKS
+            && sha256(source.text.as_bytes()) != PLAIN_QUEUE_CALLBACKS_SHA256
+        {
+            lines.push((
+                1,
+                "callback ownership: audited source differs from its pin".to_owned(),
+            ));
+        }
+        if source.path == CALLBACK_INVOCATIONS {
+            lines.extend(callback_invocation_problems(tokens));
+            if found != Label::Proven {
+                lines.push((
+                    1,
+                    "callback invocation: the invocation helpers must be proven".to_owned(),
+                ));
+            }
         }
         problems.extend(
             lines
@@ -86,6 +117,18 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             problems.push(format!(
                 "{}:1: label: only a crate's files carry a label",
                 source.path
+            ));
+        }
+    }
+    for (parent, child) in [
+        (PLAIN_QUEUE, PLAIN_QUEUE_CALLBACKS),
+        (PLAIN_QUEUE_CALLBACKS, CALLBACK_INVOCATIONS),
+    ] {
+        if sources.iter().any(|source| source.path == parent)
+            && !sources.iter().any(|source| source.path == child)
+        {
+            problems.push(format!(
+                "{child}:1: callback ownership: missing callback boundary source"
             ));
         }
     }
@@ -285,6 +328,41 @@ fn only_approved_pool_retry_loops_may_omit_their_decreases_clauses() {
 }
 
 #[test]
+fn recorded_callback_helpers_execute_one_call_each() {
+    let single = "
+        fn invoke_stop(callback: &mut F, value: &T) {
+            let ghost before = *callback;
+            let stopped = callback(value);
+            proof { record(before, stopped); }
+            stopped
+        }
+        fn invoke_consumer(callback: &mut F, item: T) {
+            callback(item);
+            proof { record(item); }
+        }
+    ";
+    assert!(callback_invocation_problems(&tokens(single)).is_empty());
+
+    let double_stop = single.replace(
+        "let stopped = callback(value);",
+        "let stopped = callback(value); let _again = callback(value);",
+    );
+    let problems = callback_invocation_problems(&tokens(&double_stop));
+    assert_eq!(problems.len(), 1);
+    assert!(problems[0].1.contains("invoke_stop"));
+
+    let double_consume = single.replace("callback(item);", "callback(item); callback(item);");
+    let problems = callback_invocation_problems(&tokens(&double_consume));
+    assert_eq!(problems.len(), 1);
+    assert!(problems[0].1.contains("invoke_consumer"));
+
+    let extra = format!("{single} fn call_again(callback: &mut F, item: T) {{ callback(item); }}");
+    let problems = callback_invocation_problems(&tokens(&extra));
+    assert_eq!(problems.len(), 1);
+    assert!(problems[0].1.contains("unexpected executable helper"));
+}
+
+#[test]
 fn a_proven_file_takes_nothing_unchecked() {
     assert!(names(
         &proven_file("#[verifier::external_body]\nfn f() {}\n"),
@@ -300,6 +378,406 @@ fn a_proven_file_takes_nothing_unchecked() {
     ));
     let allowed = "#[verifier::type_invariant]\nspec fn inv(&self) -> bool { true }\n// assume(false) in a comment\n";
     assert_eq!(proven_file(allowed), Vec::<String>::new());
+}
+
+#[test]
+fn only_the_owned_write_transition_can_name_its_final_mutable_argument() {
+    let path = "euhedral-data-structures/src/sync/owned.rs";
+    let check_owned = |path: &str, body: &str| {
+        check(
+            "",
+            &[("euhedral-data-structures".to_owned(), MANIFEST.to_owned())],
+            &[Source {
+                path: path.to_owned(),
+                member: "euhedral-data-structures".to_owned(),
+                text: format!("{PROVEN}{body}"),
+            }],
+        )
+        .problems
+    };
+    let declaration = "#[verifier::prophetic] pub open spec fn write_transition<R, F: FnOnce(&mut T) -> R>(f: F, before: T, after: T, result: R) -> bool { true }";
+    let owned = format!("impl<T> Owned<T> {{ {declaration} }}");
+    assert!(check_owned(path, &owned).is_empty());
+    for changed in [
+        declaration.to_owned(),
+        owned.replace("Owned", "Other"),
+        owned.replace("write_transition", "other"),
+        owned.replace("open spec fn", "fn"),
+        owned.replace("open spec fn", "proof fn"),
+        owned.replace("FnOnce(&mut T)", "FnOnce(&T)"),
+        owned.replace("-> bool { true }", "-> bool;"),
+        owned.replace("#[verifier", "#![verifier"),
+        format!("impl<T> Owned<T> {{ fn enclosing() {{ {declaration} }} }}"),
+    ] {
+        assert!(
+            names(&check_owned(path, &changed), "unchecked code"),
+            "{changed}"
+        );
+    }
+    assert!(names(
+        &check_owned("euhedral-data-structures/src/sync/other.rs", &owned),
+        "unchecked code"
+    ));
+    let unchecked = owned.replace("pub open", "#[verifier::external_body] pub open");
+    assert!(names(&check_owned(path, &unchecked), "unchecked code"));
+    let assumption = owned.replace("{ true }", "{ assume(false); true }");
+    assert!(names(&check_owned(path, &assumption), "assumption"));
+}
+
+#[test]
+fn a_collection_prophecy_belongs_to_its_listed_spec() {
+    let check_source = |path: &str, body: &str| {
+        check(
+            "",
+            &[("euhedral-data-structures".to_owned(), MANIFEST.to_owned())],
+            &[Source {
+                path: format!("euhedral-data-structures/src/{path}"),
+                member: "euhedral-data-structures".to_owned(),
+                text: format!("{PROVEN}{body}"),
+            }],
+        )
+        .problems
+    };
+    let path = "queues/partition_traversal.rs";
+    let declaration = "#[verifier::prophetic] spec fn future_partitions() -> bool { true }";
+    assert!(check_source(path, declaration).is_empty());
+    for invalid in [
+        declaration.replace("future_partitions", "unlisted"),
+        declaration.replace("spec fn", "fn"),
+        declaration.replace("spec fn", "proof fn"),
+        declaration.replace("#[verifier", "#![verifier"),
+    ] {
+        assert!(
+            names(&check_source(path, &invalid), "unchecked code"),
+            "{invalid}"
+        );
+    }
+    assert!(names(
+        &check_source("queues/other.rs", declaration),
+        "unchecked code"
+    ));
+    let assumption = declaration.replace("{ true }", "{ assume(false); true }");
+    assert!(names(&check_source(path, &assumption), "assumption"));
+}
+
+#[test]
+fn a_wake_call_consumes_exactly_one_acquired_list() {
+    let check_wake = |body: &str| {
+        check(
+            "",
+            &[("euhedral-data-structures".to_owned(), MANIFEST.to_owned())],
+            &[Source {
+                path: "euhedral-data-structures/src/sync/waiters/registrations.rs".to_owned(),
+                member: "euhedral-data-structures".to_owned(),
+                text: format!("{PROVEN}{body}"),
+            }],
+        )
+        .problems
+    };
+    let acquisition = "let _wake = LockedList::acquire(self).wake_all();";
+    let method =
+        format!("pub fn wake_all(&self) {{ {acquisition} proof_with! {{ |= _wake }} () }}");
+    let waiters = format!("impl Waiters {{ {method} }}");
+    assert!(check_wake(&waiters).is_empty());
+    for changed in [
+        method.clone(),
+        waiters.replace("Waiters", "Other"),
+        waiters.replace("pub fn wake_all", "pub fn wake_other"),
+        waiters.replace(
+            acquisition,
+            &format!("let _first = LockedList::acquire(self).wake_all(); {acquisition}"),
+        ),
+        waiters.replace(
+            acquisition,
+            &format!("{acquisition} LockedList::acquire(self).wake_all();"),
+        ),
+        waiters.replace(".wake_all();", ".drain();"),
+        format!("impl Waiters {{ {method} {method} }}"),
+    ] {
+        assert!(
+            names(&check_wake(&changed), "waiter wake entry"),
+            "{changed}"
+        );
+    }
+}
+
+#[test]
+fn only_the_waiter_parking_methods_may_verify_without_a_loop_bound() {
+    let check_wait = |path: &str, body: &str| {
+        check(
+            "",
+            &[("euhedral-data-structures".to_owned(), MANIFEST.to_owned())],
+            &[Source {
+                path: path.to_owned(),
+                member: "euhedral-data-structures".to_owned(),
+                text: format!("{PROVEN}{body}"),
+            }],
+        )
+        .problems
+    };
+    let path = "euhedral-data-structures/src/sync/waiters/wait.rs";
+    let parking = "#[cfg_attr(verus_keep_ghost, verifier::loop_isolation(false), verifier::exec_allows_no_decreases_clause)] pub fn park_until() {}";
+    let waiters = format!("impl Waiters {{ {parking} }}");
+    assert!(check_wait(path, &waiters).is_empty());
+    assert!(check_wait(path, &waiters.replace("park_until", "park_until_deadline")).is_empty());
+
+    for other in [
+        parking.to_owned(),
+        format!("impl Other {{ {parking} }}"),
+        format!("impl Waiters {{ pub fn other() {{ {parking} }} }}"),
+        waiters.replace("park_until", "wake_all"),
+        waiters.replace("#[cfg_attr", "#![cfg_attr"),
+        waiters.replace("verus_keep_ghost, ", "other, "),
+        waiters.replace(
+            "cfg_attr(verus_keep_ghost, verifier::loop_isolation(false), verifier::exec_allows_no_decreases_clause)",
+            "verifier::exec_allows_no_decreases_clause",
+        ),
+    ] {
+        assert!(
+            names(&check_wait(path, &other), "unchecked code"),
+            "{other}"
+        );
+    }
+    assert!(names(
+        &check_wait("euhedral-data-structures/src/sync/other.rs", &waiters),
+        "unchecked code",
+    ));
+}
+
+#[test]
+fn only_approved_atomics_retry_methods_may_verify_without_a_loop_bound() {
+    let check_retry = |path: &str, body: &str| {
+        check(
+            "",
+            &[("euhedral-data-structures".to_owned(), MANIFEST.to_owned())],
+            &[Source {
+                path: path.to_owned(),
+                member: "euhedral-data-structures".to_owned(),
+                text: format!("{PROVEN}{body}"),
+            }],
+        )
+        .problems
+    };
+    let path = "euhedral-data-structures/src/atomics/atomic_long.rs";
+    let retry = "#[verifier::exec_allows_no_decreases_clause] pub fn transform() {}";
+    let word = format!("impl AtomicLong {{ {retry} }}");
+    assert!(!names(&check_retry(path, &word), "unchecked code"));
+    assert!(!names(
+        &check_retry(path, &word.replace("transform", "combine")),
+        "unchecked code"
+    ));
+
+    let double_path = "euhedral-data-structures/src/atomics/atomic_double.rs";
+    let double_retry = "#[verifier::exec_allows_no_decreases_clause] pub(crate) fn add_with() {}";
+    let double_word = format!("impl AtomicDouble {{ {double_retry} }}");
+    assert!(!names(
+        &check_retry(double_path, &double_word),
+        "unchecked code"
+    ));
+    assert!(!names(
+        &check_retry(double_path, &double_word.replace("add_with", "transform")),
+        "unchecked code"
+    ));
+    assert!(!names(
+        &check_retry(double_path, &double_word.replace("add_with", "combine")),
+        "unchecked code"
+    ));
+    assert!(names(
+        &check_retry(double_path, &double_word.replace("add_with", "add_and_get")),
+        "unchecked code",
+    ));
+    assert!(names(&check_retry(path, &double_word), "unchecked code"));
+
+    for invalid in [
+        retry.to_owned(),
+        word.replace("AtomicLong", "Other"),
+        word.replace("transform", "store"),
+        word.replace("#[", "#!["),
+        format!("impl AtomicLong {{ pub fn outer() {{ {retry} }} }}"),
+    ] {
+        assert!(names(&check_retry(path, &invalid), "unchecked code"));
+    }
+    assert!(names(
+        &check_retry("euhedral-data-structures/src/atomics/other.rs", &word),
+        "unchecked code",
+    ));
+}
+
+#[test]
+fn the_atomic_effect_audit_requires_the_recorded_primitive_sites() {
+    let retry = "fn transform() { loop {
+        let (previous, Ghost(load)) = self.load(load_order, Tracked(&mut *view));
+        let next = callable(previous);
+        let (outcome, Ghost(exchange)) = self.compare_exchange::<WEAK>(
+            previous, next, Ordering::SeqCst, failure_order, Tracked(&mut *view),
+        );
+    } }
+    fn combine() { loop {
+        let (previous, Ghost(load)) = self.load(load_order, Tracked(&mut *view));
+        let next = callable(previous, value);
+        let (outcome, Ghost(exchange)) = self.compare_exchange::<WEAK>(
+            previous, next, Ordering::SeqCst, failure_order, Tracked(&mut *view),
+        );
+    } }";
+    let path = "euhedral-data-structures/src/atomics/atomic_long.rs";
+    let check = |body: &str| atomic_effect_problems(path, &tokens(body));
+    assert!(check(retry).is_empty());
+    for changed in [
+        retry.replace("callable(previous);", "callable(0);"),
+        retry.replace(
+            "let next = callable(previous);",
+            "self.load(load_order, Tracked(&mut *view)); let next = callable(previous);",
+        ),
+        retry.replace(
+            "let next = callable(previous);",
+            "unused(Tracked(&mut *view)); let next = callable(previous);",
+        ),
+        retry.replace(
+            "let next = callable(previous);",
+            "{ let next = callable(previous); }",
+        ),
+        retry.replace(
+            "let next = callable(previous);",
+            "loop { let next = callable(previous); }",
+        ),
+    ] {
+        assert_eq!(check(&changed).len(), 1);
+    }
+}
+
+#[test]
+fn an_object_pool_owner_closes_its_gate_once_on_drop() {
+    let path = "euhedral-data-structures/src/pool/mod.rs";
+    let owner = "impl<T> Drop for ReturnOwner<T> { fn drop(&mut self) { self.close(); } }
+        impl<T> Drop for CheckoutBuffer<T> { fn drop(&mut self) { self.discard(); } }
+        impl<T> Drop for Pooled<T> { fn drop(&mut self) { self.return_on_drop(); } }
+        impl<T> Pooled<T> {
+            #[inline] pub fn new(value: Box<T>, recycler: PoolRecycler<Box<T>>, reset: fn(&mut T)) -> Self {
+                Self::with_reset(value, recycler, Reset(reset))
+            }
+        }
+        impl<T> SinglePool<Box<T>> {
+            #[inline] pub fn take_pooled(&mut self, reset: fn(&mut T)) -> Option<Pooled<T>> { self.take_with_reset(Reset(reset)) }
+            #[inline] pub fn get_or_create_pooled(&mut self, init: impl FnOnce() -> T, reset: fn(&mut T),) -> Pooled<T> {
+                self.get_or_create_with_reset(init, Reset(reset))
+            }
+        }
+        impl<T> SharedPool<Box<T>> {
+            #[inline] pub fn take_pooled(&self, reset: fn(&mut T)) -> Option<Pooled<T>> { self.take_with_reset(Reset(reset)) }
+            #[inline] pub fn get_or_create_pooled(&self, init: impl FnOnce() -> T, reset: fn(&mut T)) -> Pooled<T> {
+                self.get_or_create_with_reset(init, Reset(reset))
+            }
+        }";
+    let check = |body: &str| pool_effect_problems(path, &tokens(body));
+    assert!(check(owner).is_empty());
+    for changed in [
+        owner.replace("self.close();", ""),
+        owner.replace("self.close();", "self.close(); self.close();"),
+        owner.replace("self.close();", "other.close();"),
+        owner.replace("ReturnOwner", "Other"),
+        owner.replace("self.discard();", ""),
+        owner.replace("self.return_on_drop();", ""),
+        owner.replacen("Reset(reset)", "Reset(noop)", 1),
+        format!(
+            "{owner} impl<T> Drop for ReturnOwner<T> {{ fn drop(&mut self) {{ self.close(); }} }}"
+        ),
+    ] {
+        assert_eq!(check(&changed).len(), 1);
+    }
+}
+
+#[test]
+fn object_pool_return_audit_requires_the_automatic_cleanup_policy() {
+    let path = "euhedral-data-structures/src/pool/return_drop.rs";
+    let cleanup = "fn recycle_outcome(result: Result<(), T>) -> bool { finish_return(result, false) }
+    fn finish_return(result: Result<(), T>, automatic: bool) -> bool {
+        match result {
+            Ok(()) => true,
+            Err(rejected) => {
+                if automatic || unwinding() { drop_quietly(rejected); } else { drop_value(rejected); }
+                false
+            }
+        }
+    }";
+    let check = |body: &str| pool_effect_problems(path, &tokens(body));
+    assert!(check(cleanup).is_empty());
+    for changed in [
+        cleanup.replace("automatic || unwinding()", "unwinding()"),
+        cleanup.replace(
+            "finish_return(result, false)",
+            "finish_return(result, true)",
+        ),
+        cleanup.replace("drop_quietly(rejected);", "drop_value(rejected);"),
+    ] {
+        assert_eq!(check(&changed).len(), 1);
+    }
+}
+
+#[test]
+fn automatic_cleanup_audit_requires_the_original_payload_and_one_secondary_disposal() {
+    let path = "euhedral-data-structures/src/cleanup/native.rs";
+    let cleanup = "fn take_vec_slots<T>(values: &mut Vec<T>) -> VecDropRange<'_, T> {
+        let data = values.as_mut_ptr(); let len = values.len();
+        unsafe { values.set_len(0) };
+        VecDropRange { data, next: 0, len, _borrow: PhantomData }
+    }
+    fn drop_vec_next<T>(range: &mut VecDropRange<'_, T>) -> (bool, Result<(), PanicPayload>) {
+        if range.next == range.len { return (false, Ok(())); }
+        let index = range.next; range.next += 1;
+        let result = catch_unwind(AssertUnwindSafe(|| unsafe { range.data.add(index).drop_in_place() }));
+        (true, result.map_err(PanicPayload))
+    }
+    fn catch_slot_drop<T>(slots: &mut Vec<Option<T>>, occupied: usize, vacant: usize) -> Result<(), PanicPayload> {
+        let data = slots.as_mut_ptr();
+        let result = catch_unwind(AssertUnwindSafe(|| unsafe { data.add(occupied).drop_in_place() }));
+        unsafe { ptr::copy_nonoverlapping(data.add(vacant), data.add(occupied), 1) };
+        result.map_err(PanicPayload)
+    }
+    fn catch_drop<T>(value: T) -> Result<(), PanicPayload> {
+        catch_unwind(AssertUnwindSafe(move || drop(value))).map_err(PanicPayload)
+    }
+    fn drop_value<T>(value: T) { drop(value); }
+    fn resume(payload: PanicPayload) -> ! { resume_unwind(payload.0) }
+    fn forget_secondary(payload: PanicPayload) { forget(payload); }
+    fn run_quietly(cleanup: impl FnOnce()) {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(cleanup)) {
+            super::discard_panic(PanicPayload(payload));
+        }
+    }";
+    let check = |body: &str| cleanup_effect_problems(path, &tokens(body));
+    assert!(check(cleanup).is_empty());
+    for changed in [
+        cleanup.replace("resume_unwind(payload.0)", "panic!(\"replacement\")"),
+        cleanup.replace("values.set_len(0)", "values.set_len(len)"),
+        cleanup.replace("range.next += 1;", ""),
+        cleanup.replace(
+            "data.add(vacant), data.add(occupied)",
+            "data.add(occupied), data.add(vacant)",
+        ),
+        cleanup.replace("forget(payload);", "drop(payload);"),
+        cleanup.replace(
+            "super::discard_panic(PanicPayload(payload));",
+            "drop(payload);",
+        ),
+    ] {
+        assert_eq!(check(&changed).len(), 1);
+    }
+}
+
+#[test]
+fn the_tls_effect_audit_requires_one_advance_and_its_receipt() {
+    let next = "fn next_u64() -> u64 {
+        let (state, _receipt) = advance();
+        let first = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let second = (first ^ (first >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        proof_with! { |= _receipt }
+        second ^ (second >> 31)
+    }";
+    let path = "euhedral-data-structures/src/atomics/thread_random.rs";
+    let check = |body: &str| atomic_effect_problems(path, &tokens(body));
+    assert!(check(next).is_empty());
+    let double_advance = next.replace("let (state", "let _ = advance(); let (state");
+    assert_eq!(check(&double_advance).len(), 1);
 }
 
 #[test]

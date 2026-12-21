@@ -544,6 +544,29 @@ fn panicking_reset_with_panicking_item_drop_propagates_reset_panic_without_abort
 }
 
 #[test]
+fn closing_each_pool_refuses_returns_with_the_original_allocation() {
+    fn check(recycler: PoolRecycler<Box<u64>>, close: impl FnOnce()) {
+        let recycler = recycler.clone();
+        close();
+
+        let original = Box::new(42);
+        let address = std::ptr::from_ref(original.as_ref());
+        let refused = recycler.try_recycle(original).unwrap_err();
+
+        assert_eq!(*refused, 42);
+        assert_eq!(std::ptr::from_ref(refused.as_ref()), address);
+    }
+
+    let single = SinglePool::with_capacity(2).unwrap();
+    assert!(single.try_recycle(Box::new(11)).is_ok());
+    check(single.recycler(), || single.close());
+
+    let shared = SharedPool::with_capacity(2).unwrap();
+    assert!(shared.try_recycle(Box::new(11)).is_ok());
+    check(shared.recycler(), || shared.close());
+}
+
+#[test]
 fn active_unwind_drop_with_full_or_dropped_pool_and_panicking_item_drop_never_aborts() {
     static REJECTED_DROPS: AtomicUsize = AtomicUsize::new(0);
 

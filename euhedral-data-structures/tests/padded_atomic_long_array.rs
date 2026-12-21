@@ -299,13 +299,18 @@ fn debug_lists_the_logical_elements() {
 fn fill_leaves_the_padding_slots_untouched() {
     let array = PaddedAtomicLongArray::with_options(3, false, false);
 
+    assert_eq!(array.get(0), 0);
+    assert_eq!(array.get(14), 0);
+    array.set(0, -1);
+    array.set(14, 19);
     array.fill(7);
 
     for logical in 0..3 {
         assert_eq!(array.get(array.physical_idx_for_raw(logical)), 7);
     }
-    // Physical slots 0..7 are padding in front of element 0, and 8..15 sit between elements 0 and 1.
-    assert!((0..7).chain(8..15).all(|physical| array.get(physical) == 0));
+    assert_eq!(array.get(0), -1);
+    assert_eq!(array.get(14), 19);
+    assert!((1..7).chain(8..14).all(|physical| array.get(physical) == 0));
 }
 
 #[test]

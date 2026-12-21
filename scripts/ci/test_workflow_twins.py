@@ -1191,9 +1191,14 @@ class Gitea(unittest.TestCase):
         sys.path.insert(0, os.path.join(ROOT, "scripts", "verus"))
         import probes
 
-        self.assertEqual(len(probes.SUITES), 1)
-        for _, args in probes.SUITES:
-            self.assertIn("--release", args[: args.index("--")])
+        expected_suites = {"euhedral-weak-memory/probes", "euhedral-data-structures/probes"}
+        self.assertEqual(len(probes.SUITES), len(expected_suites))
+        self.assertEqual({suite.relative_to(probes.ROOT).as_posix() for suite, _ in probes.SUITES}, expected_suites)
+        for suite, args in probes.SUITES:
+            self.assertEqual(args, ["focus", "--locked", "--release", "--features", "verus", "--", "--no-cheating"])
+            self.assertEqual(probes.verus_tables((suite / "Cargo.toml").read_text()), {"package": {"verify": True}})
+        for doc in (GITEA, GITHUB):
+            self.assertIn("/usr/bin/python3 -I scripts/verus/probes.py", [s.get("run") for s in steps(doc, "verus")])
 
     def test_the_windows_bazel_job_is_needed_by_ci_ok(self):
         self.assertNotIn("windows-workspace", GITEA["jobs"])

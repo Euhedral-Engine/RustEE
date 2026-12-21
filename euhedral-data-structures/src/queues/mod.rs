@@ -11,9 +11,10 @@ mod verus;
 
 pub use chunk::{CompactPointer, PointerSlot, SlotStorage, TaggedSlot};
 pub use partitioned::{
-    PartitionedConsumer, PartitionedMpmcQueue, PartitionedMpscQueue, PartitionedPointerMpmcQueue,
-    PartitionedPointerMpscQueue, PartitionedPointerSpmcQueue, PartitionedPointerSpscQueue,
-    PartitionedProducer, PartitionedQueue, PartitionedSpmcQueue, PartitionedSpscQueue,
+    Dispatch, DispatchHistory, PartitionedConsumer, PartitionedMpmcQueue, PartitionedMpscQueue,
+    PartitionedPointerMpmcQueue, PartitionedPointerMpscQueue, PartitionedPointerSpmcQueue,
+    PartitionedPointerSpscQueue, PartitionedProducer, PartitionedQueue, PartitionedSpmcQueue,
+    PartitionedSpscQueue,
 };
 pub use plain_queue::PlainQueue;
 pub use queue::{

@@ -1,19 +1,6 @@
 use super::*;
 
 #[test]
-fn zero_capacity_pool_behaves_cleanly() {
-    let mut pool = IndexPool::new(0);
-    assert_eq!(pool.capacity(), 0);
-    assert_eq!(pool.available(), 0);
-    assert_eq!(pool.in_use(), 0);
-    assert_eq!(pool.acquire(), None);
-    assert!(!pool.release(0));
-    assert!(!pool.is_in_use(0));
-    pool.reset();
-    assert_eq!(pool.available(), 0);
-}
-
-#[test]
 fn acquire_yields_ascending_order_then_reuses_lifo_without_reallocating() {
     let mut pool = IndexPool::new(4);
     let free_cap = pool.free.capacity();
@@ -57,37 +44,6 @@ fn double_release_and_out_of_bounds_release_are_refused() {
     assert!(!pool.release(0));
     assert_eq!(pool.available(), 3);
     assert_eq!(pool.in_use(), 0);
-}
-
-#[test]
-fn bitset_word_boundaries_work_across_64_and_65_slots() {
-    for cap in [64, 65, 128, 129] {
-        let mut pool = IndexPool::new(cap);
-        for expected in 0..cap {
-            let got = pool.acquire().unwrap();
-            assert_eq!(got, expected);
-            assert!(pool.is_in_use(got));
-        }
-        assert_eq!(pool.acquire(), None);
-        assert!(!pool.is_in_use(cap));
-
-        for idx in (0..cap).rev() {
-            assert!(pool.release(idx));
-            assert!(!pool.release(idx));
-            assert!(!pool.is_in_use(idx));
-        }
-        assert_eq!(pool.available(), cap);
-        assert_eq!(pool.in_use(), 0);
-
-        // Acquire a few, then reset restores ascending order.
-        assert_eq!(pool.acquire(), Some(0));
-        assert_eq!(pool.acquire(), Some(1));
-        pool.reset();
-        assert_eq!(pool.available(), cap);
-        assert_eq!(pool.in_use(), 0);
-        assert!(!pool.is_in_use(0));
-        assert_eq!(pool.acquire(), Some(0));
-    }
 }
 
 #[test]

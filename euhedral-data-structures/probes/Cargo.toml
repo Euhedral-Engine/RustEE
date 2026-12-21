@@ -1,0 +1,18 @@
+[package]
+name = "data-structures-probes"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+euhedral-data-structures = { path = ".." }
+euhedral-weak-memory = { path = "../../euhedral-weak-memory" }
+vstd = "=0.0.0-2026-12-13-1030"
+
+[features]
+verus = ["euhedral-data-structures/verus"]
+
+[package.metadata.verus]
+verify = true

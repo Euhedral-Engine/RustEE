@@ -1,3 +1,4 @@
+// verus: trusted
 //! Locks for start, stop and rebalance, and the debug check that keeps them off the hot path.
 //!
 //! Code that runs per unit of work takes no lock. Locks remain for lifecycle work only: start, stop (shutdown, drop,
@@ -19,8 +20,22 @@
 #![allow(clippy::disallowed_types)]
 
 use std::sync::{
-    Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
+    LockResult, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+    TryLockResult,
 };
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+pub(super) use specifications::mutex_value;
+#[cfg(verus_keep_ghost)]
+use specifications::{mutex_owner, poisoned_value, rw_read_owner, rw_write_owner};
+#[cfg(verus_keep_ghost)]
+use std::sync::TryLockError;
+
+mod locks;
+#[cfg(verus_keep_ghost)]
+#[path = "lifecycle/verus/specifications.rs"]
+mod specifications;
 
 #[cfg(debug_assertions)]
 use std::cell::Cell;
@@ -278,42 +293,17 @@ impl Drop for ColdGuard {
     }
 }
 
+verus! {
+
 /// A mutex for lifecycle state. Poison is ignored, and in debug builds taking it inside a [`HotScope`] is a
 /// violation.
 pub struct LifecycleMutex<T>(Mutex<T>);
+} // verus!
 
 impl<T> LifecycleMutex<T> {
     /// A mutex holding `value`.
     pub const fn new(value: T) -> Self {
         Self(Mutex::new(value))
-    }
-
-    /// Locks, waiting for the holder. Debug builds report a violation inside a hot scope.
-    #[track_caller]
-    pub fn lock(&self) -> MutexGuard<'_, T> {
-        HotScope::check_lifecycle_lock();
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Locks if the mutex is free. Debug builds report a violation inside a hot scope.
-    #[track_caller]
-    pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
-        HotScope::check_lifecycle_lock();
-        match self.0.try_lock() {
-            Ok(guard) => Some(guard),
-            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-            Err(TryLockError::WouldBlock) => None,
-        }
-    }
-
-    /// The value, for the mutex's exclusive owner.
-    pub fn get_mut(&mut self) -> &mut T {
-        self.0.get_mut().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Takes the value out of the mutex.
-    pub fn into_inner(self) -> T {
-        self.0.into_inner().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -329,38 +319,17 @@ impl<T: std::fmt::Debug> std::fmt::Debug for LifecycleMutex<T> {
     }
 }
 
+verus! {
+
 /// A read-write lock for lifecycle state. Poison is ignored, and in debug builds taking it inside a [`HotScope`] is
 /// a violation.
 pub struct LifecycleRwLock<T>(RwLock<T>);
+} // verus!
 
 impl<T> LifecycleRwLock<T> {
     /// A lock holding `value`.
     pub const fn new(value: T) -> Self {
         Self(RwLock::new(value))
-    }
-
-    /// Locks for reading, waiting for a writer. Debug builds report a violation inside a hot scope.
-    #[track_caller]
-    pub fn read(&self) -> RwLockReadGuard<'_, T> {
-        HotScope::check_lifecycle_lock();
-        self.0.read().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Locks for writing, waiting for the holders. Debug builds report a violation inside a hot scope.
-    #[track_caller]
-    pub fn write(&self) -> RwLockWriteGuard<'_, T> {
-        HotScope::check_lifecycle_lock();
-        self.0.write().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// The value, for the lock's exclusive owner.
-    pub fn get_mut(&mut self) -> &mut T {
-        self.0.get_mut().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Takes the value out of the lock.
-    pub fn into_inner(self) -> T {
-        self.0.into_inner().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -379,3 +348,137 @@ impl<T: std::fmt::Debug> std::fmt::Debug for LifecycleRwLock<T> {
 #[cfg(all(test, not(loom)))]
 #[path = "../../tests/unit/sync/lifecycle.rs"]
 mod tests;
+
+verus! {
+/// The access granted by the standard primitive while its result is held.
+pub ghost enum GrantedAccess {
+    Shared,
+    Exclusive,
+    Owner,
+}
+
+#[allow(dead_code, reason = "lock observations exist only in the proof")]
+pub ghost struct LockCall<L, R> {
+    lock: L,
+    outcome: R,
+    access: Option<GrantedAccess>,
+}
+
+impl<L, R> LockCall<L, R> {
+    pub closed spec fn lock(&self) -> L {
+        self.lock
+    }
+
+    pub closed spec fn access(&self) -> Option<GrantedAccess> {
+        self.access
+    }
+
+    pub closed spec fn outcome(&self) -> R {
+        self.outcome
+    }
+}
+
+type ObservedLockCall<L, R> = (R, Ghost<LockCall<L, R>>);
+
+#[verifier::external_body]
+fn lock_mutex<'a, T>(lock: &'a Mutex<T>) -> (out: ObservedLockCall<&'a Mutex<T>, LockResult<MutexGuard<'a, T>>>)
+    ensures out.1@.lock() == lock, out.1@.outcome() == out.0,
+        out.1@.access() == (Some(GrantedAccess::Exclusive)),
+        mutex_owner(if out.0 is Ok { out.0->Ok_0 } else { poisoned_value(out.0->Err_0) }) == lock,
+{
+    (lock.lock(), Ghost::assume_new())
+}
+
+#[verifier::external_body]
+fn try_lock_mutex<'a, T>(
+    lock: &'a Mutex<T>,
+    Tracked(held): Tracked<Option<&MutexGuard<'a, T>>>,
+) -> (out: ObservedLockCall<&'a Mutex<T>, TryLockResult<MutexGuard<'a, T>>>)
+    requires held.is_some() ==> mutex_owner(*held.unwrap()) == lock,
+    ensures
+        held.is_some() ==> out.0 is Err && out.0->Err_0 is WouldBlock,
+        match out.0 {
+            Ok(guard) => mutex_owner(guard) == lock,
+            Err(TryLockError::Poisoned(poisoned)) => mutex_owner(poisoned_value(poisoned)) == lock,
+            Err(TryLockError::WouldBlock) => true,
+        }, out.1@.lock() == lock, out.1@.outcome() == out.0,
+        out.1@.access() == (if out.0 is Err && out.0->Err_0 is WouldBlock { None } else { Some(GrantedAccess::Exclusive) }),
+{
+    (lock.try_lock(), Ghost::assume_new())
+}
+
+#[verifier::external_body]
+fn read_rwlock<'a, T>(lock: &'a RwLock<T>) -> (out: ObservedLockCall<&'a RwLock<T>, LockResult<RwLockReadGuard<'a, T>>>)
+    ensures out.1@.lock() == lock, out.1@.outcome() == out.0,
+        out.1@.access() == Some(GrantedAccess::Shared),
+        rw_read_owner(if out.0 is Ok { out.0->Ok_0 } else { poisoned_value(out.0->Err_0) }) == lock,
+{
+    (lock.read(), Ghost::assume_new())
+}
+
+#[verifier::external_body]
+fn write_rwlock<'a, T>(lock: &'a RwLock<T>) -> (out: ObservedLockCall<&'a RwLock<T>, LockResult<RwLockWriteGuard<'a, T>>>)
+    ensures out.1@.lock() == lock, out.1@.outcome() == out.0,
+        out.1@.access() == Some(GrantedAccess::Exclusive),
+        rw_write_owner(if out.0 is Ok { out.0->Ok_0 } else { poisoned_value(out.0->Err_0) }) == lock,
+{
+    (lock.write(), Ghost::assume_new())
+}
+
+#[verifier::external_body]
+fn mutex_get_mut<T>(lock: &mut Mutex<T>) -> (out: ObservedLockCall<Mutex<T>, LockResult<&mut T>>)
+    ensures out.1@.lock() == *old(lock), out.1@.outcome() == out.0,
+        out.1@.access() == (Some(GrantedAccess::Owner)),
+{
+    (lock.get_mut(), Ghost::assume_new())
+}
+
+#[verifier::external_body]
+fn rwlock_get_mut<T>(lock: &mut RwLock<T>) -> (out: ObservedLockCall<RwLock<T>, LockResult<&mut T>>)
+    ensures out.1@.lock() == *old(lock), out.1@.outcome() == out.0,
+        out.1@.access() == (Some(GrantedAccess::Owner)),
+{
+    (lock.get_mut(), Ghost::assume_new())
+}
+
+#[verifier::external_body]
+fn mutex_into_inner<T>(lock: Mutex<T>) -> (out: ObservedLockCall<Mutex<T>, LockResult<T>>)
+    ensures out.1@.lock() == lock, out.1@.outcome() == out.0,
+        out.1@.access() == (Some(GrantedAccess::Owner)),
+{
+    (lock.into_inner(), Ghost::assume_new())
+}
+
+#[verifier::external_body]
+fn rwlock_into_inner<T>(lock: RwLock<T>) -> (out: ObservedLockCall<RwLock<T>, LockResult<T>>)
+    ensures out.1@.lock() == lock, out.1@.outcome() == out.0,
+        out.1@.access() == (Some(GrantedAccess::Owner)),
+{
+    (lock.into_inner(), Ghost::assume_new())
+}
+
+impl<T> LifecycleMutex<T> {
+    pub open spec fn owns_guard(&self, guard: &MutexGuard<'_, T>) -> bool {
+        mutex_owner(*guard) == self.primitive()
+    }
+
+    pub closed spec fn primitive(&self) -> &Mutex<T> {
+        &self.0
+    }
+}
+
+impl<T> LifecycleRwLock<T> {
+    pub open spec fn owns_read_guard(&self, guard: &RwLockReadGuard<'_, T>) -> bool {
+        rw_read_owner(*guard) == self.primitive()
+    }
+
+    pub open spec fn owns_write_guard(&self, guard: &RwLockWriteGuard<'_, T>) -> bool {
+        rw_write_owner(*guard) == self.primitive()
+    }
+
+    pub closed spec fn primitive(&self) -> &RwLock<T> {
+        &self.0
+    }
+}
+
+} // verus!

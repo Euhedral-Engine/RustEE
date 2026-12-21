@@ -1,28 +1,59 @@
-//! A per-thread random stream.
+// verus: proven
+//! A per-thread SplitMix64 stream.
 
-use std::cell::Cell;
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
+use state::advance;
+use vstd::prelude::*;
 
-thread_local! {
-    static STATE: Cell<u64> = Cell::new(seed());
+#[cfg(verus_keep_ghost)]
+pub use state::RandomStep;
+#[cfg(verus_keep_ghost)]
+use vstd::wrapping::u64_specs::wrapping_mul;
+
+mod state;
+
+verus! {
+
+pub open spec fn mix(state: u64) -> u64 {
+    let first = wrapping_mul(state ^ (state >> 30), 0xbf58_476d_1ce4_e5b9);
+    let second = wrapping_mul(first ^ (first >> 27), 0x94d0_49bb_1331_11eb);
+    second ^ (second >> 31)
 }
 
-/// A distinct, unpredictable starting point per thread; `RandomState` is the only randomness in std.
-fn seed() -> u64 {
-    RandomState::new().build_hasher().finish()
+pub open spec fn signed(raw: u64) -> i64 {
+    if raw <= i64::MAX as u64 {
+        raw as i64
+    } else {
+        ((raw as int) - 0x1_0000_0000_0000_0000) as i64
+    }
 }
 
-/// The next value of a per-thread SplitMix64 stream, standing in for `ThreadLocalRandom.nextLong()`. Not for
-/// anything secret.
+#[inline]
+pub(crate) fn signed_word(raw: u64) -> (result: i64)
+    ensures result == signed(raw),
+    opens_invariants none
+    no_unwind
+{
+    if raw <= i64::MAX as u64 {
+        return raw as i64;
+    }
+    ((raw as i128) - 0x1_0000_0000_0000_0000i128) as i64
+}
+
+} // verus!
+
+/// Advances this thread's SplitMix64 stream. The first call seeds the thread's state.
+#[verus_spec(raw =>
+    with -> receipt: Ghost<RandomStep>
+    ensures
+        receipt@.after == receipt@.before.wrapping_add(0x9e37_79b9_7f4a_7c15u64),
+        raw == mix(receipt@.after),
+    opens_invariants none
+)]
 #[inline]
 pub fn next_u64() -> u64 {
-    STATE.with(|state| {
-        let next = state.get().wrapping_add(0x9e37_79b9_7f4a_7c15);
-        state.set(next);
-        let mut z = next;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    })
+    let (state, _receipt) = advance();
+    let first = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let second = (first ^ (first >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    proof_with! { |= _receipt }
+    second ^ (second >> 31)
 }

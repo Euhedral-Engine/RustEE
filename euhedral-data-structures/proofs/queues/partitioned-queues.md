@@ -1,0 +1,75 @@
+# Partitioned queues
+
+The [partition table](../../src/queues/partitioned/layout.rs) creates the requested
+number of partitions with the requested chunk and pool parameters. It acquires
+producer and consumer handles in configuration order and selects a queue for
+each checked size and emptiness query. A missing partition makes
+no lower-level call.
+
+The [producer entry points](../../src/queues/partitioned/producers.rs) select the
+named partition or map the supplied seed to the partition range. A named
+offer to an invalid partition returns the original item with no dispatch.
+An offer without a seed uses the queue's thread-local random source. The
+dispatch history records the actual selected producer, input, and returned
+result. For a random offer it also records the seed supplied by the
+thread-local source.
+
+Constructing a verified producer or consumer returns a tracked dispatch
+history bound to that wrapper. Verified calls borrow that same history.
+The concurrent primitives append the handles, inputs, and outcomes they
+actually dispatch. The wrapper proves the complete appended sequence.
+An invalid index appends nothing. A drain also owns a fresh tracked
+callback history. Each visit advances that same history with the supplied
+callbacks and their resulting states. The drain consumes it to issue a
+receipt. A checked caller supplies the dispatch history and receives the
+drain receipt in `proof_with!`. Ordinary Rust uses the same method
+signatures.
+
+The [public drain methods](../../src/queues/partitioned/drains.rs) pass the
+requested start and limit into the [traversal](../../src/queues/partition_traversal.rs).
+The traversal visits each partition at
+most once from the wrapped starting index. It passes the remaining budget to
+each partition, never adds more than the caller's limit, and stops when the
+budget is spent or every partition has been visited. The
+[single- and multi-consumer adapters](../../src/queues/partitioned/drains.rs)
+prove that each observation records the particular consumer selected,
+the budget it received, and the count it returned. The callback trace
+starts with the supplied callbacks and passes the resulting callback
+state to the next partition. The wrappers require the supplied callback
+preconditions before invoking a concurrent drain. Calls without a predicate
+select the underlying drain operation with no stop. They use the
+[concurrent queue dependency](../../src/queues/partitioned/trusted.rs).
+
+A [targeted drain](../../src/queues/partitioned/targeted.rs) records the actual
+consumer, requested budget, and callback arguments sent to that consumer.
+Poll records each attempt and returns the first successful result. A poll
+request is created only for an in-range partition and consumed by its poll. Checked
+poll, peek, clear, and targeted drain calls refuse an absent partition before
+dispatch. A queue-wide single-consumer peek checks in order and reads again
+from the first partition that reported a value. A multi-consumer peek passes
+the supplied callback forward unchanged across misses. Whole-queue size and
+emptiness reports combine the observations from the partitions visited.
+
+Single-consumer clear records a clear of every configured partition in order.
+Multi-consumer clear [claims the partitions in order](../../src/queues/queue/consumer_claims.rs).
+It can start clearing only after acquiring every requested claim. On a
+refusal, the guard releases precisely the acquired prefix without dispatching
+a clear. The guard also releases those claims during unwinding. Its
+[concurrent boundary](../../src/queues/queue/consumer_claims/trusted.rs) supplies
+the linear claim from a successful atomic acquisition, releases the
+corresponding claim, and drains one queue under that exclusive claim. The
+proof records release and discard at those operations and checks their
+complete ordered sequences. Acquisition stores each claim in the guard as
+it succeeds. Normal completion and refusal explicitly release through the
+same checked routine used by Drop. A discard requires a full claim set.
+Both the single-queue Multi clear entry and the set-clear helper require
+the private permit made by the dispatch-history adapters in verified code.
+
+Each concurrent offer must return a refused item intact. Each concurrent
+drain must return a count at most its budget and leave consumers in the
+same slots. The concurrent queue still owns FIFO within
+each partition, each delivery's identity, the callback's observed result and
+state, and role release.
+Those operations and partial acquisition rollback remain covered by the
+[partitioned queue tests](../../tests/partitioned_queues.rs) pending the concurrent
+queue proofs.

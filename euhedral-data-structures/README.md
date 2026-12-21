@@ -39,6 +39,21 @@ A consumer can `poll` one element, `peek` at it, `drain` up to a limit into a cl
 up to the first element a `stop` predicate matches (leaving it queued), or `drain_to` another
 queue's producer or a `Vec`. With a `Multi` consumer, `poll` returns `None` and `drain` stops early if another consumer is in the queue. `with_max_consume_batch` caps how many elements one consumer takes at a time.
 
+### Plain queue
+
+`PlainQueue` is a single-threaded FIFO. Its destructor consumes any remaining
+items and contains each unwinding destructor panic. Declare borrowed values
+before the queue so those values also outlive its destructor during an unwind.
+
+```rust
+use euhedral_data_structures::queues::PlainQueue;
+
+let message = String::from("ready");
+let mut queue = PlainQueue::new(4);
+queue.offer(message.as_str()).unwrap();
+drop(queue);
+```
+
 ### Partitioned queues
 
 A **partitioned queue** is several independent queues behind one handle pair. Producers pick a
@@ -161,11 +176,11 @@ assert_eq!(classes.pop(0), Some(42));
 
 ### Padded atomics
 
-The padded atomics follow Java's access modes: `get`/`set` are sequentially consistent, `*_acquire`/`*_release` match, and `*_opaque`/`*_plain` are relaxed. Integer arithmetic wraps. `AtomicDouble` compares raw bits, so `NaN` matches itself and `0.0` does not match `-0.0`. An adder's read is not a snapshot.
+The padded atomics follow Java's access modes: `get`/`set` are sequentially consistent, `*_acquire`/`*_release` match, and `*_opaque`/`*_plain` are relaxed. Integer arithmetic wraps. `AtomicDouble` compares raw bits, so the NaN payload and sign of zero matter. Logical array access addresses cache-spaced elements. Physical mode can access every backing slot, including padding. Fills and striped reductions visit logical elements only. A reduction reads each slot in order while writers can continue.
 
 ## Proofs
 
-[PROOFS.md](PROOFS.md) lists the crate's Verus guarantees, trusted dependencies, and runtime tests. Every user of this crate depends on `vstd` at the pinned version; a plain build needs no unstable feature.
+See the [proof index](proofs/README.md) for the crate's verified guarantees, trusted dependencies, and runtime coverage. Every user of this crate depends on `vstd` at the pinned version; a plain build needs no unstable feature.
 
 ## Build and test
 

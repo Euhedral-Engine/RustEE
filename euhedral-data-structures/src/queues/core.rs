@@ -723,7 +723,7 @@ impl Drop for HeadCommit<'_> {
 
 impl<T, S: SlotStorage<T>> Drop for Core<T, S> {
     fn drop(&mut self) {
-        // Only the chain from the head chunk is live; the chunk drop drops any elements still in it.
+        // The chain starts at the head chunk. Each chunk contains its own destructor panics.
         let mut chunk = *self.consumer.head_chunk.get_mut();
         while !chunk.is_null() {
             let boxed = unsafe { Box::from_raw(chunk) };

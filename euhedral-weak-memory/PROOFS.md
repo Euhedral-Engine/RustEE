@@ -31,6 +31,11 @@ operation can read and how it changes a thread's view. For `SeqCst`, the proof u
 only the corresponding acquire and release guarantees. It makes no use of a single
 global order of sequentially consistent operations.
 
+Load, store, and update receipts record the exact ordering argument sent to
+Rust. A compare-and-exchange receipt records both orderings and distinguishes
+strong and weak exchanges. Verified callers can check these fields against
+the required orderings while reasoning about the acquire and release effects.
+
 **Initialization and access.** The gpfsl rules `AtomicPtsTo_CON_from_na` and
 `AtomicPtsTo_CON_from_na_rel` in `atomic_preds.v` start the concurrent history from
 an initialized location. The access rules need an observed history fragment and

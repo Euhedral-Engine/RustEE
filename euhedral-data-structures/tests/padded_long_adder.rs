@@ -192,3 +192,9 @@ fn concurrent_random_increments_are_not_lost() {
 
     assert_eq!(adder.sum(), threads * per_thread);
 }
+
+#[test]
+#[should_panic(expected = "cannot map an index onto an empty array")]
+fn random_updates_on_empty_adders_report_the_bounds_panic() {
+    PaddedLongAdder::with_length(0).add(1);
+}
