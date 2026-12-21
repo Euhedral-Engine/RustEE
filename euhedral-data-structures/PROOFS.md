@@ -193,8 +193,10 @@ sealed readiness conditions for the supplied closures. The drain driver
 records each callback's input, result, and state handoff in a tracked
 history. The invocation helpers update that history directly and the
 source trust check requires one executable call in each helper. The
-drain consumes the history to return its receipt. Both unconditional
-drains prove that the supplied consumer received exactly the removed
+callback owner consumes the history to return its receipt. Its checked
+source pin covers the executable guarantee that the original closures
+stay with their history through finalization. Both unconditional drains
+prove that the supplied consumer received exactly the removed
 FIFO prefix. A zero limit requires no callable callback and produces an
 empty history. The rounded
 unbounded ring size and the bounded queue's single ring remain stable
