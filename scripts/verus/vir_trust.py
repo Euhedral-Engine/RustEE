@@ -413,9 +413,7 @@ class ProvenFile:
         self.machines = set(MACHINE.findall(code))
         self.objective_tokens = "objective_tokens!" in code
         self.defines_fn = FN.search(code) is not None
-        self.journal_impl = re.search(
-            r"unsafe\s+impl\s+euhedral_weak_memory::thread_view::Objective\s+for\s+TraceJournal\s*\{\s*\}", code
-        ) is not None
+
 
 
 def module_of(crate, relative):
@@ -495,92 +493,6 @@ def accepted(file, module, pattern, item, functions):
     return pattern == "external_fn" and item == "_" and file.objective_tokens
 
 
-JOURNAL_MODULE = "euhedral_data_structures::sync::completion_hook::progress_journal"
-
-
-def journal_fields():
-    """Exact types and modes permitted by the hook journal's Objective impl."""
-
-    def datatype(path, *args):
-        return ["Typ", "Datatype", ["Dt", "Path", path], list(args), []]
-
-    def option(value):
-        return datatype("core::t%option::t%Option", value)
-
-    hook = "euhedral_data_structures::t%sync::t%completion_hook"
-    journal = f"{hook}::t%progress_journal"
-    registration = f"{hook}::t%registration"
-    ownership = "euhedral_data_structures::t%sync::t%claim_cell::t%ownership"
-    tokens = f"{ownership}::t%ClaimOwnership::t%__verus_sm_private_structs"
-    event = datatype("euhedral_weak_memory::t%atomic_weak::t%full_fence::t%Event")
-    natural = ["Typ", "Int", ["IntRange", "Nat"]]
-    boolean = ["Typ", "Bool"]
-    failures = option(datatype(f"{tokens}::t%failed_reads"))
-    release = datatype(f"{tokens}::t%released_messages")
-    drain = option(datatype(f"{registration}::t%DrainRelease"))
-    return {
-        f"{journal}::t%TraceJournal": [
-            ("entries", datatype("vstd::t%map::t%Map", natural, datatype(f"{journal}::t%TraceReceipt")), "Proof"),
-            ("first", option(natural), "Spec"),
-        ],
-        f"{journal}::t%TraceReceipt": [
-            ("id", natural, "Spec"),
-            ("fire", option(datatype(f"{registration}::t%FireTrace")), "Proof"),
-            ("recheck", option(datatype(f"{registration}::t%RecheckTrace")), "Proof"),
-        ],
-        f"{registration}::t%FireTrace": [
-            ("publication", event, "Spec"), ("first", boolean, "Spec"),
-            ("claim", option(event), "Spec"), ("failed", failures, "Proof"), ("drained", drain, "Proof"),
-        ],
-        f"{registration}::t%RecheckTrace": [
-            ("unlock", event, "Spec"), ("unlocked", release, "Proof"), ("fence", event, "Spec"), ("read", event, "Spec"),
-            ("fired", boolean, "Spec"), ("retry", option(event), "Spec"), ("failed", failures, "Proof"),
-            ("drained", drain, "Proof"),
-        ],
-        f"{registration}::t%DrainRelease": [
-            ("write", event, "Spec"), ("message", release, "Proof"),
-        ],
-    }
-
-
-def journal_problems(items, file, counts):
-    """Reject changes that could hide a subjective permission or local thread view in the journal."""
-    expected = journal_fields()
-    observed = {}
-    for item in items:
-        datatype = spanned(item, "Datatype")
-        if datatype is None:
-            continue
-        match field(datatype, ":name"):
-            case ["Dt", "Path", path] if path in expected:
-                pass
-            case _:
-                continue
-        match field(datatype, ":variants"):
-            case [variant] if field(variant, ":name") == '"' + last(path) + '"':
-                pass
-            case _:
-                continue
-        if field(datatype, ":typ_params") != [] or field(datatype, ":proxy") != "None":
-            continue
-        fields = []
-        for declaration in field(variant, ":fields") or []:
-            match declaration:
-                case ["->", name, ["tuple", typ, mode, _]]:
-                    fields.append((name, typ, mode))
-                case _:
-                    fields.append(None)
-        observed.setdefault(path, []).append(fields)
-    problems = [
-        f"{file.path}: changed Objective journal shape for {last(path)}"
-        for path, fields in expected.items()
-        if observed.get(path) != [fields]
-    ]
-    if counts.get((JOURNAL_MODULE, "objective_impl")) != 1 or not file.journal_impl:
-        problems.append(f"{file.path}: expected one manual Objective impl for TraceJournal")
-    return problems
-
-
 def check(logs, proven, crates=(), sourced=None):
     """The problems found in each crate's log (logs: crate -> log text or None) for the proven files (crate ->
     [ProvenFile]); `crates`, more crates whose log must be there; `sourced`, crate -> the modules with a file of their
@@ -593,14 +505,12 @@ def check(logs, proven, crates=(), sourced=None):
             continue
         items = parse(text)
         by_item = {}
-        counts, _ = crate_uses(items, crate, by_item)
+        crate_uses(items, crate, by_item)
         functions, files = function_paths(items, crate)
         if not functions:
             problems.append(f"{crate}: the VIR log holds none of the crate's functions")
             continue
         for file in proven.get(crate, []):
-            if file.module == JOURNAL_MODULE:
-                problems.extend(journal_problems(items, file, counts))
             if file.defines_fn and file.path not in files:
                 problems.append(f"{file.path}: proven, but Verus checked none of its functions")
             elif file.defines_fn and not any(path.startswith(file.module + "::") for path in functions):

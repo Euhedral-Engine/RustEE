@@ -36,14 +36,6 @@ pub tracked struct DrainRelease {
     pub tracked message: ReleasedMessage,
 }
 
-impl DrainRelease {
-    pub(super) proof fn duplicate(tracked &self) -> (tracked copy: Self)
-        ensures copy == *self,
-    {
-        Self { write: self.write, message: self.message }
-    }
-}
-
 #[allow(dead_code, reason = "the trace is erased in native builds")]
 pub tracked struct FireTrace {
     pub ghost publication: Event,
@@ -54,18 +46,6 @@ pub tracked struct FireTrace {
 }
 
 impl FireTrace {
-    pub(super) proof fn duplicate(tracked &self) -> (tracked copy: Self)
-        ensures copy == *self,
-    {
-        let tracked failed = if self.failed.is_some() { Some(*self.failed.tracked_borrow()) } else { None };
-        let tracked drained = if self.drained.is_some() {
-            Some(self.drained.tracked_borrow().duplicate())
-        } else {
-            None
-        };
-        Self { publication: self.publication, first: self.first, claim: self.claim, failed, drained }
-    }
-
     pub open spec fn failed_in(self, key: ProtocolKey) -> bool {
         &&& self.first
         &&& self.publication.occurred()
@@ -116,21 +96,6 @@ pub tracked struct RecheckTrace {
 }
 
 impl RecheckTrace {
-    pub(super) proof fn duplicate(tracked &self) -> (tracked copy: Self)
-        ensures copy == *self,
-    {
-        let tracked failed = if self.failed.is_some() { Some(*self.failed.tracked_borrow()) } else { None };
-        let tracked drained = if self.drained.is_some() {
-            Some(self.drained.tracked_borrow().duplicate())
-        } else {
-            None
-        };
-        Self {
-            unlock: self.unlock, unlocked: self.unlocked, fence: self.fence, read: self.read,
-            fired: self.fired, retry: self.retry, failed, drained,
-        }
-    }
-
     pub open spec fn valid(self, key: ProtocolKey) -> bool {
         &&& self.unlocked.element().owner.is_registration()
         &&& key.released(self.unlocked, self.unlock)

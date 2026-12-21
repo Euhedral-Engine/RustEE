@@ -2,7 +2,7 @@
 //! Tracks calls until their handoffs and invocations have returned normally.
 
 #[cfg(verus_keep_ghost)]
-use super::progress_journal::{CompletedCalls, TraceJournal};
+use super::progress_journal::{CompletedCalls, TraceJournal, copy_call, save_call, saved_contents};
 #[cfg(verus_keep_ghost)]
 use super::progress_machine::{CompletionProgress, advances};
 pub(super) use super::{Pending, RecordedCall, Submission};
@@ -64,7 +64,7 @@ impl Progress {
             Tracked(instance), Tracked(next), Tracked(active), Tracked(active_ids), Tracked(completed), _, _,
             Tracked(awaiting), Tracked(outcomes),
         ) = CompletionProgress::Instance::empty();
-        let tracked journal = TraceJournal { entries: Map::tracked_empty(), first: None };
+        let tracked journal: TraceJournal = (Map::tracked_empty(), Ghost(None));
         let tracked state = (((next, active), (active_ids, completed)), ((awaiting, outcomes), journal));
         Tracked(ProgressSeed { instance, state })
     }
@@ -184,20 +184,20 @@ impl Progress {
             let tracked outcomes = &state.1.0.1;
             self.instance.borrow().has_finished(operation, next, active, completed);
             let tracked journal = &state.1.1;
-            let matched = journal.entries.dom().contains(operation);
+            let matched = journal.0.dom().contains(operation);
             let tracked registrar = if matched {
-                let tracked receipt = journal.entries.tracked_borrow(operation);
+                let tracked receipt = copy_call(journal.0.tracked_borrow(operation));
                 if receipt.recheck.is_some() {
-                    Some(receipt.recheck.tracked_borrow().duplicate())
+                    Some(receipt.recheck.tracked_unwrap())
                 } else {
                     None
                 }
             } else {
                 None
             };
-            let tracked fired = if journal.first.is_some() {
-                let tracked receipt = journal.entries.tracked_borrow(journal.first.unwrap());
-                Some(receipt.fire.tracked_borrow().duplicate())
+            let tracked fired = if journal.1@.is_some() {
+                let tracked receipt = copy_call(journal.0.tracked_borrow(journal.1@.unwrap()));
+                Some(receipt.fire.tracked_unwrap())
             } else {
                 None
             };
@@ -219,30 +219,30 @@ impl Progress {
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
             proof {
                 let id = ticket.element().0;
-                let old_entries = state.1.1.entries;
-                let old_first = state.1.1.first;
+                let old_entries = state.1.1.0;
+                let old_first = state.1.1.1@;
                 let first_fire = receipt.fire.is_some() && receipt.fire.unwrap().first;
                 let recorded = receipt;
                 self.instance.borrow().finish(
                     id, &mut state.0.0.1, &mut state.0.1.0, &mut state.0.1.1, ticket,
                 );
-                state.1.1.entries.tracked_insert(id, receipt);
+                state.1.1.0.tracked_insert(id, save_call(receipt));
                 let tracked journal = &mut state.1.1;
-                assert(journal.entries.dom() =~= state.0.1.1.value());
-                assert(journal.entries[id] == recorded);
-                assert forall|operation: nat| #[trigger] journal.entries.dom().contains(operation)
-                    implies journal.entries[operation].valid(self.key(), operation) by {
+                assert(journal.0.dom() =~= state.0.1.1.value());
+                assert(saved_contents(journal.0[id]) == recorded);
+                assert forall|operation: nat| #[trigger] journal.0.dom().contains(operation)
+                    implies saved_contents(journal.0[operation]).valid(self.key(), operation) by {
                     if operation != id {
                         assert(old_entries.dom().contains(operation));
-                        assert(journal.entries[operation] == old_entries[operation]);
+                        assert(journal.0[operation] == old_entries[operation]);
                     }
                 }
                 if first_fire {
-                    journal.first = Some(id);
+                    journal.1 = Ghost(Some(id));
                 } else if old_first.is_some() {
                     assert(old_entries.dom().contains(old_first.unwrap()));
                     assert(old_first.unwrap() != id);
-                    assert(journal.entries[old_first.unwrap()] == old_entries[old_first.unwrap()]);
+                    assert(journal.0[old_first.unwrap()] == old_entries[old_first.unwrap()]);
                 }
             }
         });

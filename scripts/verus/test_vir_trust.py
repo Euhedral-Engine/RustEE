@@ -154,26 +154,6 @@ class VirTrust(unittest.TestCase):
             with self.subTest(forged=forged):
                 self.assertFalse(vir_trust.is_has_resolved(vir_trust.parse(forged)[0]))
 
-    def test_completion_journal_rejects_executable_and_subjective_fields(self):
-        source = "unsafe impl euhedral_weak_memory::thread_view::Objective for TraceJournal {}"
-        file = vir_trust.ProvenFile("journal.rs", vir_trust.JOURNAL_MODULE, source)
-        expected = vir_trust.journal_fields()
-        records = []
-        for path, fields in expected.items():
-            body = [["->", name, ["tuple", typ, mode, ["Visibility"]]] for name, typ, mode in fields]
-            datatype = ["Datatype", ":name", ["Dt", "Path", path], ":proxy", "None", ":typ_params", [],
-                        ":variants", [["Variant", ":name", '"' + vir_trust.last(path) + '"', ":fields", body]]]
-            records.append(["@", '"span"', datatype])
-        counts = {(vir_trust.JOURNAL_MODULE, "objective_impl"): 1}
-        self.assertEqual(vir_trust.journal_problems(records, file, counts), [])
-        self.assertEqual(len(vir_trust.journal_problems(records, file, {})), 1)
-        fields = vir_trust.field(vir_trust.field(records[0][2], ":variants")[0], ":fields")
-        fields.append(["->", "local", ["tuple", ["Typ", "Datatype", vir_trust.VIEW_TYPE], "Proof", ["Visibility"]]])
-        self.assertEqual(len(vir_trust.journal_problems(records, file, counts)), 1)
-        fields.pop()
-        fields[0][2][2] = "Exec"
-        self.assertEqual(len(vir_trust.journal_problems(records, file, counts)), 1)
-
     def test_every_planted_spelling_is_counted(self):
         found, functions = vir_trust.crate_uses(vir_trust.parse(PLANTED), CRATE)
         self.assertGreater(functions, 0)

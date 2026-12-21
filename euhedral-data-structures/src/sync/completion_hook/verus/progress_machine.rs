@@ -7,7 +7,7 @@
 )]
 
 use super::ProtocolKey;
-use super::progress_journal::TraceJournal;
+use super::progress_journal::{TraceJournal, saved_contents};
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use euhedral_weak_memory::objective_tokens;
 use verus_state_machines_macros::tokenized_state_machine;
@@ -257,15 +257,15 @@ impl InvariantPredicate<(InstanceId, ProtocolKey), State> for ProgressPredicate 
         &&& completed.instance_id() == id
         &&& awaiting.instance_id() == id
         &&& outcomes.instance_id() == id
-        &&& journal.entries.dom() =~= completed.value()
-        &&& journal.first.is_some() ==> {
-            let first = journal.first.unwrap();
-            &&& journal.entries.dom().contains(first)
-            &&& journal.entries[first].fire.is_some()
-            &&& journal.entries[first].fire.unwrap().first
+        &&& journal.0.dom() =~= completed.value()
+        &&& journal.1@.is_some() ==> {
+            let first = journal.1@.unwrap();
+            &&& journal.0.dom().contains(first)
+            &&& saved_contents(journal.0[first]).fire.is_some()
+            &&& saved_contents(journal.0[first]).fire.unwrap().first
         }
-        &&& forall|operation: nat| #[trigger] journal.entries.dom().contains(operation)
-            ==> journal.entries[operation].valid(key.1, operation)
+        &&& forall|operation: nat| #[trigger] journal.0.dom().contains(operation)
+            ==> saved_contents(journal.0[operation]).valid(key.1, operation)
     }
 }
 
