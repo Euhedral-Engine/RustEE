@@ -70,6 +70,7 @@ impl Cursor {
             -> observation: Ghost<LoadData>
         requires self.loc() == point.loc(), order == Ordering::Relaxed || order == Ordering::Acquire,
         ensures
+            observation@.order == order,
             if order == Ordering::Relaxed {
                 load_relaxed(*point, old(view)@, final(view)@, result, observation@.timestamp, observation@.message_view)
             } else {
@@ -93,6 +94,7 @@ impl Cursor {
             -> publication: Ghost<StoreData>
         requires self.loc() == old(point).loc(), order == Ordering::Relaxed || order == Ordering::Release,
         ensures
+            publication@.order == order,
             if order == Ordering::Release {
                 store_release(*old(point), *final(point), old(view)@, final(view)@, value,
                     publication@.timestamp, publication@.message_view)
@@ -133,7 +135,7 @@ impl<T> Cell<T> {
         with Tracked(point): Tracked<&mut AtomicPointsTo<*mut T>>,
             Tracked(view): Tracked<&mut ViewSeen>, Ghost(tip): Ghost<nat>,
             Tracked(lease): Tracked<BoxLease<T>>, Tracked(ready): Tracked<ViewSeen>
-            -> staged: Tracked<CellLease<T>>
+            -> staged: (Tracked<CellLease<T>>, Ghost<StoreData>)
         requires
             raw == lease.pointer(),
             raw.addr() != 0,
@@ -143,14 +145,24 @@ impl<T> Cell<T> {
             old(point).get_timestamp(old(view)@).is_some(),
             tip <= old(point).get_timestamp(old(view)@).unwrap(),
         ensures
-            staged@.matches(*final(point)),
-            staged@.value() == lease.value(),
-            staged@.stored_at() == final(view)@,
+            staged.0@.matches(*final(point)),
+            staged.0@.lease == lease,
+            staged.0@.lease.pointer() == raw,
+            staged.0@.loc() == self.loc(),
+            staged.0@.stamp() == staged.1@.timestamp,
+            staged.0@.stored_at() == final(view)@,
+            staged.1@.order == Ordering::Relaxed,
+            old(point).loc() == final(point).loc(),
+            tip < staged.1@.timestamp,
+            final(view)@.contains(old(view)@),
+            final(view)@.contains(ready@),
+            store_relaxed(*old(point), *final(point), old(view)@.join(ready@), final(view)@,
+                raw, staged.1@.timestamp, staged.1@.message_view),
         opens_invariants none
         no_unwind
     )]
     pub(super) fn stage(&self, raw: *mut T) {
-        proof_decl! { let tracked staged; }
+        proof_decl! { let tracked staged; let ghost receipt; }
         verus_exec_expr! {{
             proof {
                 let before = view@;
@@ -165,34 +177,42 @@ impl<T> Cell<T> {
                 assert(store_insert_history(prior, *point, raw, write.timestamp, write.message_view));
                 assert(tip < write.timestamp);
                 assert(point.hist().is_max_timestamp(write.timestamp)) by {
-                    assert forall |t: nat| point.hist().contains_timestamp(t) implies t <= write.timestamp by {
+                    assert forall |t: nat| #[trigger] point.hist().contains_timestamp(t) implies t <= write.timestamp by {
                         if t != write.timestamp {
                             assert(prior.hist().contains_timestamp(t));
                         }
                     }
                 };
             }
-            proof { staged = CellLease { lease, write: Ghost((self.atomic.loc(), write.timestamp, view@)) }; }
+            proof {
+                staged = CellLease { lease, write: Ghost((self.atomic.loc(), write.timestamp, view@)) };
+                receipt = write;
+            }
         }};
-        proof_with! { |= Tracked(staged) }
+        proof_with! { |= (Tracked(staged), Ghost(receipt)) }
         ()
     }
 
     #[inline(always)]
     #[verus_spec(result =>
         with Tracked(point): Tracked<&AtomicPointsTo<*mut T>>, Tracked(view): Tracked<&mut ViewSeen>,
-            Tracked(staged): Tracked<CellLease<T>> -> lease: Tracked<BoxLease<T>>
+            Tracked(staged): Tracked<CellLease<T>> -> recovered: (Tracked<BoxLease<T>>, Ghost<LoadData>)
         requires self.loc() == point.loc(), staged.matches(*point), old(view)@.contains(staged.stored_at()),
         ensures
-            result == lease@.pointer(),
+            recovered.0@ == staged.lease,
+            result == recovered.0@.pointer(),
+            result == staged.lease.pointer(),
             result.addr() != 0,
-            lease@.value() == staged.value(),
-            final(view)@.contains(lease@.initialized_at()),
+            recovered.1@.order == Ordering::Relaxed,
+            recovered.1@.timestamp == staged.stamp(),
+            final(view)@.contains(old(view)@),
+            final(view)@.contains(recovered.0@.initialized_at()),
+            load_relaxed(*point, old(view)@, final(view)@, result, recovered.1@.timestamp, recovered.1@.message_view),
         opens_invariants none
         no_unwind
     )]
     pub(super) fn read(&self) -> *mut T {
-        proof_decl! { let tracked lease; }
+        proof_decl! { let tracked lease; let ghost receipt; }
         let raw = verus_exec_expr! {{
             let ghost prior = view@;
             proof { point.get_timestamp_monotonic(prior, staged.stored_at()); }
@@ -203,10 +223,13 @@ impl<T> Cell<T> {
                 assert(read.timestamp == staged.stamp());
                 ThreadView::contains_trans(prior, staged.stored_at(), staged.lease.initialized_at());
             }
-            proof { lease = staged.lease; }
+            proof {
+                lease = staged.lease;
+                receipt = read;
+            }
             raw
         }};
-        proof_with! { |= Tracked(lease) }
+        proof_with! { |= (Tracked(lease), Ghost(receipt)) }
         raw
     }
 

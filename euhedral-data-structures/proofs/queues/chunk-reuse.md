@@ -32,12 +32,14 @@ unsigned and independent of the queue's signed item tickets.
 
 The [cursor and cell operations](../../src/queues/chunk/access.rs) used by
 the pool have checked contracts for the relaxed and acquire observations,
-release publication, and box ownership transfer. Staging moves the original
-box into a lease for the exact cell and pointer write. A subsequent relaxed
-read with the matching lease and acquired view returns that allocation's
-pointer. Recovering or destroying it consumes that lease. The cursor and
-cell wrappers preserve the native atomic sizes and alignments. The Loom
-build uses the same ring with instrumented accesses.
+release publication, and box ownership transfer. Each receipt records the
+order used by its atomic operation. Staging preserves the cell identity,
+adds the relaxed pointer write to its history, and retains the original
+box lease. A relaxed read with that lease and the required view returns
+the same pointer and lease at the write's timestamp. Recovery consumes that
+lease to restore the original box. The cursor and cell wrappers preserve the
+native atomic sizes and alignments. The Loom build uses the same ring
+with instrumented accesses.
 
 ## Composition obligations
 

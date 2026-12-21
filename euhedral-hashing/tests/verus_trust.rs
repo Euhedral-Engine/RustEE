@@ -844,7 +844,7 @@ fn automatic_cleanup_audit_requires_the_original_payload_and_one_secondary_dispo
 }
 
 #[test]
-fn chunk_reuse_teardown_audit_checks_the_active_dispatch_and_each_box_recovery() {
+fn chunk_reuse_audit_checks_each_native_dispatch_path() {
     let (_, _, sources) = read_workspace();
     let source = |path: &str| {
         sources
@@ -852,37 +852,73 @@ fn chunk_reuse_teardown_audit_checks_the_active_dispatch_and_each_box_recovery()
             .find(|source| source.path == format!("euhedral-data-structures/src/queues/{path}"))
             .unwrap()
     };
-    for (file, original, replacement) in [
-        ("chunk.rs", "mod access;", "#[cfg(any())] mod access;"),
+    for (file, original, replacement, diagnostic) in [
         (
             "chunk.rs",
-            "Cell::recover(chunk)",
-            "Cell::recover(std::ptr::null_mut())",
+            "mod access;",
+            "#[cfg(any())] mod access;",
+            "checked native access and Loom instrumentation",
+        ),
+        (
+            "chunk.rs",
+            "cell.stage(raw)",
+            "cell.stage(std::ptr::null_mut())",
+            "chunk reuse dispatch: push",
+        ),
+        (
+            "chunk.rs",
+            "Some(unsafe { Cell::recover(chunk) })",
+            "Some(unsafe { Cell::recover(std::ptr::null_mut()) })",
+            "chunk reuse dispatch: pop",
+        ),
+        (
+            "chunk.rs",
+            "drop(unsafe { Cell::recover(chunk) })",
+            "drop(unsafe { Cell::recover(std::ptr::null_mut()) })",
+            "Drop for ChunkPool",
         ),
         (
             "chunk/access.rs",
             "box_lease::into_box(raw,",
             "box_lease::into_box(raw.wrapping_add(1),",
+            "recover must execute",
+        ),
+        (
+            "chunk/loom_access.rs",
+            "self.0.store(raw, Ordering::Relaxed)",
+            "self.0.store(raw, Ordering::Release)",
+            "stage must execute",
+        ),
+        (
+            "chunk/loom_access.rs",
+            "self.0.store(raw, Ordering::Relaxed)",
+            "self.0.store(raw.wrapping_add(1), Ordering::Relaxed)",
+            "stage must execute",
         ),
         (
             "chunk/loom_access.rs",
             "self.0.load(Ordering::Relaxed)",
             "self.0.load(Ordering::Acquire)",
+            "read must execute",
         ),
         (
             "chunk/loom_access.rs",
             "Box::from_raw(raw)",
             "Box::from_raw(raw.wrapping_add(1))",
+            "recover must execute",
         ),
     ] {
         let actual = source(file);
         assert!(cleanup_effect_problems(&actual.path, &tokens(&actual.text)).is_empty());
-        let mutant = actual.text.replace(original, replacement);
-        assert_ne!(mutant, actual.text);
         assert_eq!(
-            cleanup_effect_problems(&actual.path, &tokens(&mutant)).len(),
-            1
+            actual.text.matches(original).count(),
+            1,
+            "{file}: {original}"
         );
+        let mutant = actual.text.replacen(original, replacement, 1);
+        let problems = cleanup_effect_problems(&actual.path, &tokens(&mutant));
+        assert_eq!(problems.len(), 1, "{file}: {problems:?}");
+        assert!(problems[0].1.contains(diagnostic), "{file}: {problems:?}");
     }
 }
 

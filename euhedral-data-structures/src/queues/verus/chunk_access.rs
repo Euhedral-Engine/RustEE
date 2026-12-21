@@ -21,8 +21,6 @@ impl<T> CellLease<T> {
 
     pub(in crate::queues) open spec fn stored_at(&self) -> ThreadView { self.write@.2 }
 
-    pub(in crate::queues) open spec fn value(&self) -> T { self.lease.value() }
-
     pub(in crate::queues) open spec fn matches(&self, point: AtomicPointsTo<*mut T>) -> bool {
         &&& self.loc() == point.loc()
         &&& point.hist().is_max_timestamp(self.stamp())

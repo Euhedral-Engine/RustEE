@@ -827,6 +827,34 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             ));
         }
 
+        let pool =
+            unique_item_body(tokens, "impl<T, S: SlotStorage<T>> ChunkPool<T, S> {").unwrap_or(&[]);
+        problems.extend(required_effects(
+            pool,
+            &[
+                (
+                    "push",
+                    "if self.max == 0 { return; }
+                     let tail = self.ring.tail.load(Ordering::Relaxed);
+                     if !has_room(self.max, tail, self.ring.head.load(Ordering::Acquire)) { return; }
+                     let cell = &self.ring.cells[cell_index(tail, self.ring_mask)];
+                     let (raw, _, _) = box_lease::into_raw(chunk);
+                     cell.stage(raw);
+                     self.ring.tail.store(tail.wrapping_add(1), Ordering::Release);",
+                ),
+                (
+                    "pop",
+                    "if self.max == 0 { return None; }
+                     let head = self.ring.head.load(Ordering::Relaxed);
+                     if head == self.ring.tail.load(Ordering::Acquire) { return None; }
+                     let chunk = self.ring.cells[cell_index(head, self.ring_mask)].read();
+                     self.ring.head.store(head.wrapping_add(1), Ordering::Release);
+                     Some(unsafe { Cell::recover(chunk) })",
+                ),
+            ],
+            "chunk reuse dispatch",
+        ));
+
         for (head, expected) in [
             (
                 "impl<T> SlotStorage<T> for TaggedSlot<T> {",
@@ -860,6 +888,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             ),
         ],
         "queues/chunk/loom_access.rs" => &[
+            ("stage", "self.0.store(raw, Ordering::Relaxed);"),
             ("read", "self.0.load(Ordering::Relaxed)"),
             ("recover", "unsafe { Box::from_raw(raw) }"),
         ],
