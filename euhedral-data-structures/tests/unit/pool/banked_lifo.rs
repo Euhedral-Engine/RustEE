@@ -8,7 +8,7 @@ fn a_paused_guarded_bank_allows_other_bank_then_cohort_progress() {
     let lifo = BankedLifo::new(4, true).unwrap();
     let head = lifo.head(true);
     stage(&head, cursor(0, LAST_STAMP << 1));
-    let (stale, paused_first) = lifo.guarded_head(&head).unwrap();
+    let (stale, paused_first) = head.fast.guard_current().ok().unwrap();
     let stale_next = lifo.successor(0);
     assert_eq!(lifo.pop(&head), Some(0));
     lifo.push(&head, 0);
@@ -17,16 +17,11 @@ fn a_paused_guarded_bank_allows_other_bank_then_cohort_progress() {
     assert_eq!(BankedLifo::current(&head), UNINITIALIZED);
 
     stage(&head, cursor(0, (LAST_STAMP << 1) | 1));
-    let (_, paused_second) = lifo.guarded_head(&head).unwrap();
+    let (_, paused_second) = head.fast.guard_current().ok().unwrap();
     assert_eq!(lifo.pop(&head), Some(0));
     lifo.push(&head, 0);
     assert_eq!((head.fast.tagged.load() >> 32) as u32, COHORT);
-    assert!(!BankedLifo::replace_guarded(
-        &head,
-        &paused_first,
-        stale,
-        stale_next
-    ));
+    assert!(!head.fast.replace_guarded(&paused_first, stale, stale_next));
     for expected in 0..4 {
         assert_eq!(lifo.pop(&head), Some(expected));
     }
@@ -62,7 +57,7 @@ fn a_paused_freezer_leaves_the_other_bank_and_then_the_cohort_available() {
     assert_eq!((head.fast.tagged.load() >> 32) as u32 & 1, 1);
     assert_eq!(head.fast.banks[0].load(), 0);
     stage(&head, cursor(0, (LAST_STAMP << 1) | 1));
-    let (_, paused) = lifo.guarded_head(&head).unwrap();
+    let (_, paused) = head.fast.guard_current().ok().unwrap();
     assert_eq!(lifo.detach(&head), 0);
     assert!(lifo.is_empty(&head));
     for slot in (0..4).rev() {

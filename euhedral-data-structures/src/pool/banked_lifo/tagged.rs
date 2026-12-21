@@ -21,7 +21,8 @@ use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use super::trusted::gate_model::publish_bank;
 #[cfg(verus_keep_ghost)]
 use super::trusted::tags::{
-    self, DependentRead, FrozenObservation, Generations, HeadMark, MarkObservation, ReadGuard,
+    self, DependentRead, FrozenObservation, Generations, HeadInit, HeadMark, MarkObservation,
+    ReadGuard,
 };
 use super::trusted::{Activation, GateModel, Published, StampLog};
 use super::word::cursor;
@@ -64,32 +65,6 @@ spec fn known_bank(history: BankHistory, id: InstanceId) -> bool {
     &&& history.0.is_some() ==> history.0.unwrap().instance_id() == id
     &&& history.1.is_some() ==> history.0.is_some() && history.1.unwrap().instance_id() == id
         && history.1.unwrap().element() < history.0.unwrap().element()
-}
-
-#[cfg(verus_keep_ghost)]
-pub(super) tracked struct HeadInit {
-    tracked point: AtomicPointsTo<u64>,
-    tracked log: StampLog::Instance,
-    tracked ledger: StampLog::ledger,
-    ghost time: nat,
-    ghost word: u64,
-}
-
-#[cfg(verus_keep_ghost)]
-impl HeadInit {
-    pub(super) closed spec fn matches(self, atomic: PAtomicWeakU64, capacity: u32) -> bool {
-        &&& self.point.loc() == atomic.loc()
-        &&& self.ledger.instance_id() == self.log.id()
-        &&& self.point.hist().dom() == set![self.time]
-        &&& self.point.hist().value(self.time) == self.word
-        &&& in_range(self.word, capacity)
-        &&& tag(self.word) == 0
-        &&& tags::valid(self.ledger.value(), self.point.hist(), self.time, ((Some(0), None), (None, None)))
-    }
-
-    pub(super) closed spec fn identity(self) -> InstanceId {
-        self.log.id()
-    }
 }
 
 struct TagPred;
@@ -188,7 +163,7 @@ impl TaggedHead {
         self.atomic.loc()
     }
 
-    pub(super) closed spec fn valid_dependency(&self, expected: u64, dependency: DependentRead<'_>) -> bool {
+    pub(super) open spec fn valid_dependency(&self, expected: u64, dependency: DependentRead<'_>) -> bool {
         &&& tag(expected) < FROZEN
         &&& dependency.lease.instance_id() == bank_of(self.banks(), expected)
         &&& dependency.observation.instance_id() == self.history_id()
@@ -380,6 +355,7 @@ impl TaggedHead {
             let observation = receipt@.0;
             let mark = receipt@.1.element().1;
             &&& in_range(word, self.capacity())
+            &&& final(vs)@.contains(old(vs)@)
             &&& observation@.0.loc() == self.loc()
             &&& load_acquire(observation@.0, old(vs)@, final(vs)@, word, observation@.1.timestamp, observation@.1.message_view)
             &&& receipt@.1.instance_id() == self.history_id()

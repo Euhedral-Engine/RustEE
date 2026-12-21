@@ -316,6 +316,29 @@ fn only_approved_pool_retry_loops_may_omit_their_decreases_clauses() {
         &check_retry("euhedral-data-structures/src/other.rs", &credits),
         "unchecked code"
     ));
+    let banks_path = "euhedral-data-structures/src/pool/banked_lifo/banks.rs";
+    let bank = "impl FastHead { #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] pub(super) fn guard_current() {} }";
+    assert!(check_retry(banks_path, bank).is_empty());
+    let annotated_loop = bank.replace(
+        "guard_current() {}",
+        "guard_current() { #[cfg_attr(verus_keep_ghost, verus_spec(invariant self.wf()))] loop {} }",
+    );
+    assert!(check_retry(banks_path, &annotated_loop).is_empty());
+    for wrong in [
+        annotated_loop.replace("self.wf()))]", "self.wf()), inline)]"),
+        annotated_loop.replace("invariant self", "ensures self"),
+        annotated_loop.replace("loop {}", "return"),
+    ] {
+        assert!(names(&check_retry(banks_path, &wrong), "build switch"));
+    }
+    assert!(names(&check_retry(bitmap_path, bank), "unchecked code"));
+    for wrong in [
+        bank.replace("FastHead", "BankedLifo"),
+        bank.replace("guard_current", "replace_guarded"),
+        bank.replace("pub(super)", "pub(crate)"),
+    ] {
+        assert!(names(&check_retry(banks_path, &wrong), "unchecked code"));
+    }
     for wrong in [
         retry.to_owned(),
         credits.replace("Credits", "Other"),

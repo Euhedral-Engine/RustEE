@@ -169,12 +169,21 @@ pub(super) fn proven_problems(
                 && at
                     .checked_sub(2)
                     .is_some_and(|start| allows_atomic_cas_retry(path, tokens, start));
+            let guarded_retry = attribute == "exec_allows_no_decreases_clause"
+                && at
+                    .checked_sub(6)
+                    .is_some_and(|start| allows_guarded_retry_attribute(path, tokens, start));
             let prophetic = attribute == "prophetic"
                 && at.checked_sub(2).is_some_and(|start| {
                     allows_owned_write_transition(path, tokens, start)
                         || allows_collection_prophecy(path, tokens, start)
                 });
-            if !ALLOWED_VERIFIER.contains(&attribute) && !waiter_loop && !cas_retry && !prophetic {
+            if !ALLOWED_VERIFIER.contains(&attribute)
+                && !waiter_loop
+                && !cas_retry
+                && !guarded_retry
+                && !prophetic
+            {
                 add(
                     at,
                     "unchecked code",
@@ -217,9 +226,11 @@ pub(super) fn proven_problems(
                 .enumerate()
                 .all(|(k, want)| text(at + 1 + k) == *want);
             if !lint_only
-                && !at
-                    .checked_sub(2)
-                    .is_some_and(|start| allows_waiter_loop(path, tokens, start))
+                && !at.checked_sub(2).is_some_and(|start| {
+                    allows_waiter_loop(path, tokens, start)
+                        || allows_guarded_retry_attribute(path, tokens, start)
+                        || allows_guarded_loop_invariant(path, tokens, start)
+                })
             {
                 add(
                     at,
@@ -232,9 +243,11 @@ pub(super) fn proven_problems(
         } else if name == "verus_keep_ghost" {
             let keep_ghost = before(at, 1) == "(" && before(at, 2) == "cfg";
             if !keep_ghost
-                && !at
-                    .checked_sub(4)
-                    .is_some_and(|start| allows_waiter_loop(path, tokens, start))
+                && !at.checked_sub(4).is_some_and(|start| {
+                    allows_waiter_loop(path, tokens, start)
+                        || allows_guarded_retry_attribute(path, tokens, start)
+                        || allows_guarded_loop_invariant(path, tokens, start)
+                })
             {
                 add(
                     at,
@@ -886,6 +899,76 @@ fn allows_atomic_cas_retry(path: &str, tokens: &[Token], start: usize) -> bool {
         }
         _ => false,
     }
+}
+
+fn allows_guarded_retry_attribute(path: &str, tokens: &[Token], start: usize) -> bool {
+    if path != "euhedral-data-structures/src/pool/banked_lifo/banks.rs" {
+        return false;
+    }
+    let declaration = [
+        "#",
+        "[",
+        "cfg_attr",
+        "(",
+        "verus_keep_ghost",
+        ",",
+        "verifier",
+        "::",
+        "exec_allows_no_decreases_clause",
+        ")",
+        "]",
+        "pub",
+        "(",
+        "super",
+        ")",
+        "fn",
+        "guard_current",
+    ];
+    tokens
+        .get(start..start + declaration.len())
+        .is_some_and(|head| {
+            head.iter().map(|token| token.text.as_str()).eq(declaration)
+                && implementation_item(tokens, start, &["impl", "FastHead", "{"])
+        })
+}
+
+/// These attributes attach invariants to the checked loops without changing their Rust bodies.
+fn allows_guarded_loop_invariant(path: &str, tokens: &[Token], start: usize) -> bool {
+    if path != "euhedral-data-structures/src/pool/banked_lifo/banks.rs" {
+        return false;
+    }
+    let prefix = [
+        "#",
+        "[",
+        "cfg_attr",
+        "(",
+        "verus_keep_ghost",
+        ",",
+        "verus_spec",
+        "(",
+        "invariant",
+    ];
+    let Some(head) = tokens.get(start..start + prefix.len()) else {
+        return false;
+    };
+    if !head.iter().map(|token| token.text.as_str()).eq(prefix) {
+        return false;
+    }
+    let Some(body) = method_body(tokens, "guard_current") else {
+        return false;
+    };
+    if !body.iter().any(|token| std::ptr::eq(token, &tokens[start])) {
+        return false;
+    }
+    let spec_end = close_of(tokens, start + prefix.len() - 2);
+    let suffix = tokens.get(spec_end..).unwrap_or_default();
+    let suffix: Vec<_> = suffix
+        .iter()
+        .take(7)
+        .map(|token| token.text.as_str())
+        .collect();
+    suffix.starts_with(&[")", ")", "]", "loop", "{"])
+        || suffix.starts_with(&[")", ")", "]", "attempt", ":", "loop", "{"])
 }
 
 /// A public wake has one checked acquisition and one consuming transition.

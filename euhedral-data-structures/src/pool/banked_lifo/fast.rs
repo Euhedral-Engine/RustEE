@@ -28,7 +28,7 @@ pub(super) struct FastHead {
 }
 
 impl FastHead {
-    pub(super) closed spec fn wf(&self) -> bool {
+    pub(super) open spec fn wf(&self) -> bool {
         &&& self.tagged.wf()
         &&& self.banks[0].wf()
         &&& self.banks[1].wf()
@@ -37,7 +37,20 @@ impl FastHead {
             (#[trigger] self.banks[bank].head_identity()) == (self.tagged.loc(), self.tagged.history_id(), bank as u32)
     }
 
-    pub(super) closed spec fn capacity(&self) -> u32 {
+    pub(super) open spec fn ready_for_pop(
+        &self, reader: &BankReader<'_>, word: u64, stamp: MarkObservation,
+    ) -> bool {
+        &&& reader.wf()
+        &&& tag(word) < FROZEN
+        &&& in_range(word, self.capacity())
+        &&& tag(word) & 1 == reader.bank_id()
+        &&& reader.identity() == self.banks[reader.bank_id() as int].id()
+        &&& stamp.instance_id() == self.tagged.history_id()
+        &&& stamp.element().1.word == word
+        &&& stamp.element().1.generation == Some(reader.generation())
+    }
+
+    pub(super) open spec fn capacity(&self) -> u32 {
         self.tagged.capacity()
     }
 
@@ -222,10 +235,15 @@ impl FastHead {
     #[inline]
     #[verus_spec(changed =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(dependency): Tracked<Option<DependentRead<'_>>>
+            -> replaced: Ghost<Option<nat>>
         requires
             self.wf(), tag(expected) < FROZEN, slot == END || slot < self.capacity(),
             dependency.is_some() ==> self.tagged.valid_dependency(expected, dependency.unwrap()),
-        ensures final(vs)@.contains(old(vs)@),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            changed == replaced@.is_some(),
+            changed && dependency.is_some() ==>
+                replaced@ == Some(dependency.unwrap().observation.element().1.revision),
         opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace()]
         no_unwind
     )]
@@ -239,7 +257,13 @@ impl FastHead {
             proof_with! { Tracked(&mut *vs), Tracked(permit), Tracked(dependency) => Tracked(receipt) }
             self.tagged.replace(expected, proposed)
         };
-        let Ok(_) = result else { return false };
+        let Ok(_) = result else {
+            return {
+                proof_with! { |= Ghost(None) }
+                false
+            };
+        };
+        proof_decl! { let ghost revision = receipt.0@.3.revision; }
         if next == FROZEN {
             let bank = (previous & 1) as usize;
             proof! {
@@ -253,6 +277,7 @@ impl FastHead {
             proof_with! { Tracked(vs), Tracked(permit), Tracked(receipt.2) }
             gate.close()
         }
+        proof_with! { |= Ghost(Some(revision)) }
         true
     }
 }

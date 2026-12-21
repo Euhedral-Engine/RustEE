@@ -56,9 +56,11 @@ gate. Closing consumes the activation receipt. A reader admitted after
 reopening acquires the view published by the previous close. The
 [gate model](../../src/pool/banked_lifo/verus/gate.rs) relates the physical
 count to the exact set of readers and prevents two incarnations from
-holding live reader leases concurrently. Guard destruction invokes the
-checked leave operation. Rust's destructor invocation supplies the
-call, including during unwinding.
+holding live reader leases concurrently. A rejected refresh consumes
+its lease through the checked leave operation. The native guard shim
+discards the consumed guard to avoid invoking its destructor a second
+time. For guards that still carry a lease, Rust invokes the destructor
+once, including during unwinding.
 
 The [packed head arithmetic](../../src/pool/banked_lifo/word.rs) checks
 stamp advancement without overflow and preserves the bank on each
@@ -90,9 +92,22 @@ even if its own generation closes while it still holds the lease. The
 fresh Acquire load reuses that view. A matching bank observation has the
 admitted generation because the physical history rules out earlier
 publications at or after their retirement, and the live lease rules out
-later generations. The production pop uses this load after admission.
-The full pop still needs to transfer its observation to the dependent CAS
-and show that it reads the published successor. The checked [size-class bitmap](size-class-pool.md)
+later generations. The [guarded retry loops](../../src/pool/banked_lifo/banks.rs) return
+a live reader and a matching observation, or an observation of the
+permanent fallback. The guarded CAS uses that observation and checks
+the identity of the mutation it replaces. The full pop still needs to
+carry the observation across the physical link load and prove that a
+successful CAS reads the published successor.
+
+Verus checks the admission loops on return. A failed strong admission
+CAS observes a changed gate word. A frozen or saturated path attempts
+an actual head transition before resampling it. A closed-bank observation
+can come from old history. The latest head sample acquires the current
+active publication, including the preceding gate reopening. A subsequent
+observation of a closed gate for that incarnation requires a later head
+transition. A refreshed head with different parity or a terminal tag
+also requires a later head transition. The progress argument uses
+physical modification order and remains manual. The checked [size-class bitmap](size-class-pool.md)
 supplies slot ownership and release views independently. The fallback
 protocol and pool contracts still need executable proofs of snapshot and
 epoch accounting, per-class linearization, acquired views of values and

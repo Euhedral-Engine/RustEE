@@ -25,7 +25,7 @@ use super::CLOSED;
 use super::trusted::tags::{FrozenObservation, ReadGuard};
 #[cfg(verus_keep_ghost)]
 use super::trusted::wrapping_sub;
-use super::trusted::{Admission, GateModel, MarkObservation};
+use super::trusted::{Admission, GateModel, MarkObservation, discard_released};
 #[cfg(verus_keep_ghost)]
 use super::word::MAX_READERS;
 
@@ -46,15 +46,17 @@ pub(super) struct BankGate {
 
 pub(super) struct BankReader<'a> {
     gate: &'a BankGate,
-    pub(super) bank: u32,
     #[allow(dead_code, reason = "verification tracks the guard's acquired incarnation")]
     admission: Tracked<Option<Admission>>,
 }
 
 impl BankReader<'_> {
+    pub(super) closed spec fn released(&self) -> bool {
+        self.admission@.is_none()
+    }
+
     pub closed spec fn wf(&self) -> bool {
         &&& self.gate.wf()
-        &&& self.bank == self.head_identity().2
         &&& self.admission@.is_some()
         &&& self.admission@.unwrap().lease.instance_id() == self.gate.id()
         &&& self.prior_retirement().is_some() == self.retired().is_some()
@@ -71,7 +73,7 @@ impl BankReader<'_> {
     }
 
     pub closed spec fn bank_id(&self) -> u32 {
-        self.bank
+        self.head_identity().2
     }
 
     pub(super) closed spec fn head_identity(&self) -> HeadIdentity {
@@ -114,7 +116,7 @@ impl BankReader<'_> {
         ReadGuard {
             lease: self.lease(),
             retired: &self.admission.borrow().tracked_borrow().retired,
-            bank: self.bank,
+            bank: self.bank_id(),
         }
     }
 
@@ -242,11 +244,11 @@ impl BankGate {
     #[inline]
     #[verus_spec(out =>
         with Tracked(vs): Tracked<&mut ViewSeen>
-        requires self.wf(), expected < MAX_READERS, bank == self.head_identity().2,
+        requires self.wf(), expected < MAX_READERS,
         ensures
             final(vs)@.contains(old(vs)@),
             out.is_ok() ==> out->Ok_0.wf()
-                && out->Ok_0.bank_id() == bank
+                && out->Ok_0.bank_id() == self.head_identity().2
                 && out->Ok_0.identity() == self.id()
                 && out->Ok_0.head_identity() == self.head_identity()
                 && out->Ok_0.namespace() == self.namespace(),
@@ -255,7 +257,7 @@ impl BankGate {
         opens_invariants [self.namespace()]
         no_unwind
     )]
-    pub(super) fn try_enter(&self, expected: u64, bank: u32) -> Result<BankReader<'_>, u64> {
+    pub(super) fn try_enter(&self, expected: u64) -> Result<BankReader<'_>, u64> {
         verus_exec_expr! {{
             let result;
             let tracked mut lease = None;
@@ -298,7 +300,7 @@ impl BankGate {
                 }
             });
             match result {
-                Ok(_) => Ok(BankReader { gate: self, bank, admission: Tracked(lease) }),
+                Ok(_) => Ok(BankReader { gate: self, admission: Tracked(lease) }),
                 Err(actual) => Err(actual),
             }
         }}
@@ -476,10 +478,24 @@ impl BankGate {
 
 #[verus_verify]
 impl BankReader<'_> {
+    #[inline]
+    #[verus_spec(
+        with Tracked(vs): Tracked<&mut ViewSeen>
+        requires self.wf(),
+        ensures final(vs)@.contains(old(vs)@),
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    pub(super) fn release(mut self) {
+        proof_with! { Tracked(vs) }
+        self.leave_now();
+        discard_released(self);
+    }
+
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>
         requires old(self).wf(),
-        ensures final(vs)@.contains(old(vs)@),
+        ensures final(vs)@.contains(old(vs)@), final(self).released(),
         opens_invariants [old(self).namespace()]
         no_unwind
     )]

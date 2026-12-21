@@ -83,6 +83,23 @@ pub(super) struct BankedLifo {
 }
 
 impl BankedLifo {
+    fn blind_head(&self, head: &LifoHead) -> Option<u64> {
+        let mut expected = head.fast.tagged.load();
+        loop {
+            match (expected >> 32) as u32 {
+                COHORT => {
+                    self.prepare_cohort(head, expected);
+                    return None;
+                }
+                FROZEN => {
+                    head.fast.change_bank(expected);
+                    expected = head.fast.tagged.sample();
+                }
+                _ => return Some(expected),
+            }
+        }
+    }
+
     pub(super) fn checked_lengths(capacity: u32) -> Result<(usize, usize, usize), StorageError> {
         let size = usize::try_from(capacity).map_err(|_| StorageError)?;
         let record_count = size.checked_mul(2).ok_or(StorageError)?;
@@ -376,7 +393,11 @@ impl BankedLifo {
     }
 
     pub(super) fn pop(&self, head: &LifoHead) -> Option<u32> {
-        while let Some((expected, reader)) = self.guarded_head(head) {
+        let tagged = loop {
+            let (expected, reader) = match head.fast.guard_current() {
+                Ok(active) => active,
+                Err(cohort) => break cohort,
+            };
             let slot = expected as u32;
             if slot == END {
                 if head.fast.tagged.sample() == expected {
@@ -385,10 +406,11 @@ impl BankedLifo {
                 continue;
             }
             let next = self.links[slot as usize].load(Relaxed);
-            if Self::replace_guarded(head, &reader, expected, next) {
+            if head.fast.replace_guarded(&reader, expected, next) {
                 return Some(slot);
             }
-        }
+        };
+        self.prepare_cohort(head, tagged);
         self.pop_cohort(head)
     }
 

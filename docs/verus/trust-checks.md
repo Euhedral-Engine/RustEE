@@ -29,6 +29,14 @@ bodies and partial-correctness contracts. The
 [allocator proof](../../euhedral-data-structures/proofs/pool/size-class-pool.md)
 states the remaining manual progress argument.
 
+The banked stack admits readers with two checked retry loops in
+`FastHead::guard_current` in `pool/banked_lifo/banks.rs`. The source
+check allows the decreases exception on this method and the proof-only
+invariant attribute on its loops. Verus checks the executable bodies
+and their partial-correctness contracts. The
+[banked stack proof](../../euhedral-data-structures/proofs/pool/banked-lifo.md)
+records the remaining progress obligations.
+
 The two parking methods in `euhedral-data-structures/src/sync/waiters/wait.rs` may use
 `#[verifier::exec_allows_no_decreases_clause]`. A caller can wait for a condition that never becomes
 true, and the OS can wake it spuriously. Their loop isolation setting lets each exit carry

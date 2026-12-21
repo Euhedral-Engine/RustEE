@@ -1,5 +1,29 @@
 // verus: trusted
-//! Build glue for the banked stack's ghost-only models and erased token types.
+//! Build glue for erased proof state and the native disposal of a released bank guard.
+
+use vstd::prelude::*;
+
+use super::gate::BankReader;
+
+verus! {
+
+/// The bank lease has already been consumed. The guard holds no other resource.
+#[verifier::external_body]
+pub(super) fn discard_released(reader: BankReader<'_>)
+    requires reader.released(),
+    opens_invariants none
+    no_unwind
+{
+    core::mem::forget(reader);
+}
+
+} // verus!
+
+impl Drop for BankReader<'_> {
+    fn drop(&mut self) {
+        self.leave_now();
+    }
+}
 
 #[cfg(verus_keep_ghost)]
 #[path = "verus/encoding.rs"]

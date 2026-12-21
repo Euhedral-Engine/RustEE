@@ -3,13 +3,14 @@
 
 use euhedral_weak_memory::atomic_weak::AtomicHistory;
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
+use euhedral_weak_memory::atomic_weak::PAtomicWeakU64;
 use euhedral_weak_memory::atomic_weak::group_view_history;
 use euhedral_weak_memory::thread_view::ThreadView;
 use verus_state_machines_macros::tokenized_state_machine;
 use vstd::prelude::*;
 
 use super::super::gate::HeadIdentity;
-use super::super::tagged::tag;
+use super::super::tagged::{in_range, tag};
 use super::super::word::FROZEN;
 use super::gate_model::ReaderLease;
 
@@ -392,6 +393,30 @@ euhedral_weak_memory::objective_tokens!(stamp_log {
 });
 
 verus! {
+
+pub(in crate::pool::banked_lifo) tracked struct HeadInit {
+    pub tracked point: AtomicPointsTo<u64>,
+    pub tracked log: stamp_log::Instance,
+    pub tracked ledger: stamp_log::ledger,
+    pub ghost time: nat,
+    pub ghost word: u64,
+}
+
+impl HeadInit {
+    pub(in crate::pool::banked_lifo) open spec fn matches(self, atomic: PAtomicWeakU64, capacity: u32) -> bool {
+        &&& self.point.loc() == atomic.loc()
+        &&& self.ledger.instance_id() == self.log.id()
+        &&& self.point.hist().dom() == set![self.time]
+        &&& self.point.hist().value(self.time) == self.word
+        &&& in_range(self.word, capacity)
+        &&& tag(self.word) == 0
+        &&& valid(self.ledger.value(), self.point.hist(), self.time, ((Some(0), None), (None, None)))
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn identity(self) -> InstanceId {
+        self.log.id()
+    }
+}
 
 pub(in crate::pool::banked_lifo) type MarkObservation = stamp_log::observations;
 
