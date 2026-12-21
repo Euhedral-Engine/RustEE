@@ -2,6 +2,8 @@
 //! Transfers of the active bank's permit at the tagged head.
 
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::InstanceId;
 
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
@@ -70,7 +72,7 @@ impl FastHead {
 #[verus_verify]
 impl FastHead {
     #[verus_spec(head =>
-        with Ghost(capacity): Ghost<u32>, Ghost(ns): Ghost<(int, int, int)>,
+        with Ghost(registry): Ghost<InstanceId>, Ghost(capacity): Ghost<u32>, Ghost(ns): Ghost<(int, int, int)>,
             Ghost(directory): Ghost<LinkDirectory>, Tracked(chain): Tracked<OwnedChain>, Tracked(initial_view): Tracked<ViewSeen>
             -> initialized: Tracked<ViewSeen>
         requires
@@ -79,7 +81,7 @@ impl FastHead {
             chain.valid(directory, initial_view@),
             top(chain.order) == slot,
         ensures
-            head.wf(),
+            head.wf(), head.tagged.record_registry() == registry,
             head.capacity() == capacity,
             head.namespaces() === seq![ns.0, ns.1, ns.2],
             head.tagged.directory() == directory,
@@ -111,7 +113,7 @@ impl FastHead {
             let tracked models = (zero.model(), one.model());
         }
         let tagged = {
-            proof_with! { Ghost(ns.0), Ghost(capacity), Tracked(head_init), Tracked(models), Tracked(activation) }
+            proof_with! { Ghost(registry), Ghost(ns.0), Ghost(capacity), Tracked(head_init), Tracked(models), Tracked(activation) }
             TaggedHead::finish(atomic)
         };
         proof_with! { |= Tracked(initialized) }

@@ -55,6 +55,8 @@ euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs RefState objec
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs RefUnit objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs ReferenceUnits objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs ZeroReferenceCount objective
+euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs CohortCas objective
+euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs CohortRecords objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots.rs PushAdmission objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots.rs SlotReturn objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/physical_word.rs CurrentWord objective

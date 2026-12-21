@@ -81,8 +81,11 @@ The Release store that publishes a record issues one affine root
 publication right tied to its exact count birth and physical metadata.
 Speculative pins receive the observation of that publication. When two
 positive holdings open the same count invariant, the ledger identifies
-their common birth and publication. The root update must still transfer
-the publication right and the corresponding counted references.
+their common birth and publication. A successful cohort CAS that installs
+a new record deposits its right and publishes the exact registered record
+incarnation and acquired publication view. A lost CAS hands the right
+back unchanged. The root and operation proofs still need to transfer the
+corresponding counted references and the epoch's admitted prefix.
 
 The relaxed debt read returns a same-incarnation observation of the
 published predecessor or a later cleared value. A precheck that sees a

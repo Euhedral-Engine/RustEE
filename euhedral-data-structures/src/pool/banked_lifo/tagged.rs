@@ -26,11 +26,17 @@ use super::trusted::gate_model::publish_bank;
 #[cfg(verus_keep_ghost)]
 use super::trusted::link_model::{ChainWalk, describes_links};
 #[cfg(verus_keep_ghost)]
+use super::trusted::refs_model::RootPublication;
+#[cfg(verus_keep_ghost)]
+use super::trusted::root_records::{CohortCas, CohortRecords};
+#[cfg(verus_keep_ghost)]
 use super::trusted::tags::{
     self, CohortOrigin, CohortReady, DependentRead, FrozenObservation, Generations, HeadInit,
     HeadMark, LatestSample, MarkObservation, ReadGuard, TagHistory, TaggedMutation,
 };
-use super::trusted::{Activation, ChainStorage, GateModel, LinkDirectory, Published, StampLog};
+use super::trusted::{
+    Activation, ChainStorage, CohortRoots, GateModel, LinkDirectory, Published, StampLog,
+};
 #[cfg(verus_keep_ghost)]
 use super::word::{COHORT, FROZEN};
 use super::word::{END, UNINITIALIZED, cursor, low_index};
@@ -38,13 +44,14 @@ use super::word::{END, UNINITIALIZED, cursor, low_index};
 verus! {
 
 type BankIds = (InstanceId, InstanceId);
-type Key = (CellId, nat, u32, BankIds, InstanceId, LinkDirectory, InstanceId, CellId, nat, InstanceId);
+type Key = (CellId, nat, u32, BankIds, InstanceId, LinkDirectory, InstanceId, CellId, nat, InstanceId, InstanceId, InstanceId);
 type BankModels = (GateModel::Instance, GateModel::Instance);
 type BankHistory = (Option<Published>, Option<Published>);
 type Recent = (BankHistory, BankHistory);
 type Design = (Option<Activation>, Recent);
 type TaggedState = (AtomicPointsTo<u64>, ((Design, StampLog::ledger), ChainStorage::state));
-type CohortState = (AtomicPointsTo<u64>, (ChainStorage::state, StampLog::cohort_started));
+type CohortHeld = ((ChainStorage::state, StampLog::cohort_started), CohortRoots::state);
+type CohortState = (AtomicPointsTo<u64>, CohortHeld);
 type Contents = (TaggedState, CohortState);
 type Inv = ObjectiveInvariant<Key, Contents, TagPred>;
 
@@ -65,6 +72,8 @@ pub(super) struct TaggedHead {
     chain_storage: Tracked<ChainStorage::Instance>,
     #[allow(dead_code, reason = "cohort custody is shared only by proofs")]
     cohort_storage: Tracked<ChainStorage::Instance>,
+    #[allow(dead_code, reason = "only proofs track cohort root publication rights")]
+    record_roots: Tracked<CohortRoots::Instance>,
 }
 
 spec fn published_generation(published: Option<Published>) -> Option<nat> {
@@ -107,7 +116,7 @@ proof fn register_top(
 }
 
 spec fn cohort_valid(key: Key, state: CohortState) -> bool {
-    let (point, (held, started)) = state;
+    let (point, ((held, started), records)) = state;
     let last = last_of(point, key.8);
     let history = point.hist();
     &&& point.loc() == key.7
@@ -116,6 +125,9 @@ spec fn cohort_valid(key: Key, state: CohortState) -> bool {
     &&& started.instance_id() == key.4
     &&& started.value().is_some() == held.value().is_some()
     &&& contiguous(history, key.8, last)
+    &&& records.instance_id() == key.11
+    &&& records.value().matches_word(cohort_encoding(key.2), key.10, history.value(last))
+    &&& records.value().seen(history.thread_view(last))
     &&& held.value().is_some() == (history.value(last) != UNINITIALIZED)
     &&& forall|at: nat| #[trigger] history.contains_timestamp(at) && history.value(at) != UNINITIALIZED
         ==> held.value().is_some() && cohort_encoding(key.2).valid_word(history.value(at))
@@ -134,11 +146,14 @@ spec fn cohort_valid(key: Key, state: CohortState) -> bool {
 }
 
 proof fn advance_cohort(
-    key: Key, before: AtomicPointsTo<u64>, after: &AtomicPointsTo<u64>, held: &(ChainStorage::state, StampLog::cohort_started),
-    current: u64, next: u64, step: UpdateData,
+    key: Key, before: AtomicPointsTo<u64>, after: &AtomicPointsTo<u64>, held: &CohortHeld,
+    preceding: CohortRoots::state, current: u64, next: u64, step: UpdateData,
 )
     requires
-        cohort_valid(key, (before, *held)),
+        cohort_valid(key, (before, (held.0, preceding))),
+        held.1.value().matches_word(cohort_encoding(key.2), key.10, next),
+        held.1.instance_id() == preceding.instance_id(),
+        held.1 == preceding || held.1.value().seen(step.store_message_view),
         (current == UNINITIALIZED) == (next == UNINITIALIZED),
         next != UNINITIALIZED ==> cohort_encoding(key.2).valid_word(next),
         before.hist().contains_timestamp(step.load_timestamp),
@@ -155,11 +170,14 @@ proof fn advance_cohort(
     advance(before, *after, first, last, current, next, step);
     last_is_unique(*after, first, last + 1);
     ThreadView::contains_strict_contains(step.store_message_view, step.load_message_view);
-    if held.0.value().is_some() {
-        held.0.value().unwrap().preserve_view(key.5, step.load_message_view, step.store_message_view);
+    if held.1 == preceding {
+        held.1.value().forward(step.load_message_view, step.store_message_view);
+    }
+    if held.0.0.value().is_some() {
+        held.0.0.value().unwrap().preserve_view(key.5, step.load_message_view, step.store_message_view);
     }
     assert forall|at: nat| #[trigger] after.hist().contains_timestamp(at)
-        && after.hist().value(at) != UNINITIALIZED implies held.0.value().is_some()
+        && after.hist().value(at) != UNINITIALIZED implies held.0.0.value().is_some()
             && cohort_encoding(key.2).valid_word(after.hist().value(at)) by {
         if at != last + 1 {
             assert(before.hist().contains_timestamp(at));
@@ -180,8 +198,8 @@ impl InvariantPredicate<Key, Contents> for TagPred {
         &&& ledger.instance_id() == key.4
         &&& stored.instance_id() == key.6
         &&& cohort_valid(key, cohort)
-        &&& stored.value().is_some() == cohort.1.0.value().is_none()
-        &&& cohort.1.0.value().is_some() ==> tag(history.value(last)) == COHORT
+        &&& stored.value().is_some() == cohort.1.0.0.value().is_none()
+        &&& cohort.1.0.0.value().is_some() ==> tag(history.value(last)) == COHORT
         &&& tags::valid(ledger.value(), history, last, generations(recent))
         &&& linked_publications(key.5, ledger.value())
         &&& stored.value().is_some() ==> {
@@ -260,6 +278,7 @@ impl TaggedHead {
         &&& self.invariant@.constant().6 == self.chain_storage@.id()
         &&& self.invariant@.constant().7 == self.cohort.loc()
         &&& self.invariant@.constant().9 == self.cohort_storage@.id()
+        &&& self.invariant@.constant().11 == self.record_roots@.id()
         &&& cohort_encoding(self.capacity()).wf()
     }
 
@@ -286,6 +305,8 @@ impl TaggedHead {
     pub(super) closed spec fn directory(&self) -> LinkDirectory {
         self.invariant@.constant().5
     }
+
+    pub(super) closed spec fn record_registry(&self) -> InstanceId { self.invariant@.constant().10 }
 
     pub(super) closed spec fn cohort_loc(&self) -> CellId {
         self.cohort.loc()
@@ -504,7 +525,7 @@ impl TaggedHead {
     }
 
     #[verus_spec(head =>
-        with Ghost(ns): Ghost<int>, Ghost(capacity): Ghost<u32>, Tracked(init): Tracked<HeadInit>,
+        with Ghost(registry): Ghost<InstanceId>, Ghost(ns): Ghost<int>, Ghost(capacity): Ghost<u32>, Tracked(init): Tracked<HeadInit>,
             Tracked(models): Tracked<BankModels>, Tracked(activation): Tracked<Activation>
         requires
             init.matches(atomic, capacity),
@@ -512,7 +533,7 @@ impl TaggedHead {
             activation.instance_id() == models.0.id(),
             activation.value() == (0nat, false),
         ensures
-            head.wf(),
+            head.wf(), head.record_registry() == registry,
             head.capacity() == capacity,
             head.namespace() == ns,
             head.banks() == (models.0.id(), models.1.id()),
@@ -551,10 +572,12 @@ impl TaggedHead {
             let tracked empty = OwnedChain::empty(directory, cohort_point.hist().thread_view(cohort_first));
             let tracked (Tracked(cohort_storage), Tracked(mut cohort_held)) = ChainStorage::Instance::initialize(empty, empty.owners);
             proof { let tracked _empty = cohort_storage.take(empty, &mut cohort_held); }
+            let tracked (Tracked(record_roots), Tracked(records)) = CohortRoots::Instance::start(Map::tracked_empty());
+            proof { records.value().begin(cohort_encoding(capacity), registry); }
             let tracked invariant = Inv::new(
-                (atomic.loc(), time, capacity, banks, stamp_log.id(), directory, chain_storage.id(), cohort.loc(), cohort_first, cohort_storage.id()),
+                (atomic.loc(), time, capacity, banks, stamp_log.id(), directory, chain_storage.id(), cohort.loc(), cohort_first, cohort_storage.id(), registry, record_roots.id()),
                 ((pt, (((Some(active), ((Some(published), None), (None, None))), ledger), stored)),
-                    (cohort_point, (cohort_held, cohort_started))),
+                    (cohort_point, ((cohort_held, cohort_started), records))),
                 ns,
             );
             Self {
@@ -565,6 +588,7 @@ impl TaggedHead {
                 stamp_log: Tracked(stamp_log),
                 chain_storage: Tracked(chain_storage),
                 cohort_storage: Tracked(cohort_storage),
+                record_roots: Tracked(record_roots),
             }
         }}
     }
@@ -886,7 +910,7 @@ impl TaggedHead {
         let word = verus_exec_expr! {{
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked (_, (point, (_, started))) = &contents;
+                let tracked (_, (point, ((_, started), _))) = &contents;
                 let (word, Ghost(event)) = self.cohort.load(Ordering::Acquire, Tracked(vs), Tracked(point));
                 result = word;
                 proof {
@@ -935,8 +959,8 @@ impl TaggedHead {
                     assert(word | 0u64 == word) by (bit_vector);
                     assert(before.hist().contains_timestamp(step.load_timestamp));
                     assert(before.hist().value(step.load_timestamp) == word);
-                    self.stamp_log.borrow().cohort_is_ready(ready.element(), &held.1, ready);
-                    advance_cohort(self.invariant@.constant(), before, &point, &held, word, word, step);
+                    self.stamp_log.borrow().cohort_is_ready(ready.element(), &held.0.1, ready);
+                    advance_cohort(self.invariant@.constant(), before, &point, &held, held.1, word, word, step);
                     evidence = (before, point, step);
                     contents = (tagged, (point, held));
                 }
@@ -949,37 +973,52 @@ impl TaggedHead {
 
     #[inline]
     #[verus_spec(result =>
-        with Tracked(vs): Tracked<&mut ViewSeen>
-            -> evidence: Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(proposed): Tracked<Option<RootPublication>>,
+            Ghost(previous): Ghost<(u32, usize)>, Ghost(next): Ghost<(u32, usize)>
+            -> evidence: Tracked<(Ghost<CohortCas>, Option<RootPublication>)>
         requires
             self.wf(), expected != UNINITIALIZED, new != UNINITIALIZED,
-            cohort_encoding(self.capacity()).valid_word(new),
+            ({
+                let encoding = cohort_encoding(self.capacity());
+                &&& encoding.valid(previous.0, previous.1) && encoding.word(previous.0, previous.1) == expected
+                &&& encoding.valid(next.0, next.1) && encoding.word(next.0, next.1) == new
+                &&& CohortRecords::new_record(encoding, previous.1, next, self.record_registry(), proposed, old(vs)@)
+            }),
         ensures
             final(vs)@.contains(old(vs)@),
-            evidence@.0.loc() == self.cohort_loc(), evidence@.1.loc() == self.cohort_loc(),
+            evidence@.0@.before.loc() == self.cohort_loc(), evidence@.0@.after.loc() == self.cohort_loc(),
+            if result.is_ok() { evidence@.1.is_none() } else { evidence@.1 == proposed },
+            evidence@.0@.roots.is_some() == result.is_ok(),
+            result.is_ok() ==> {
+                let roots = evidence@.0@.roots.unwrap();
+                &&& proposed.is_some() ==> roots.1 == Some(proposed.unwrap().value())
+                &&& proposed.is_none() && cohort_encoding(self.capacity()).record_id(next.1) ==> roots.1 == roots.0
+                &&& !cohort_encoding(self.capacity()).record_id(next.1) ==> roots.1.is_none()
+            },
             match result {
                 Ok(word) => {
                     &&& word == expected
-                    &&& evidence@.0.hist().is_max_timestamp(evidence@.2.load_timestamp)
-                    &&& evidence@.1.hist().is_max_timestamp(evidence@.2.load_timestamp + 1)
-                    &&& update_success(evidence@.0, evidence@.1, old(vs)@, final(vs)@,
-                        expected, new, Ordering::AcqRel, evidence@.2)
+                    &&& evidence@.0@.before.hist().is_max_timestamp(evidence@.0@.event.load_timestamp)
+                    &&& evidence@.0@.after.hist().is_max_timestamp(evidence@.0@.event.load_timestamp + 1)
+                    &&& update_success(evidence@.0@.before, evidence@.0@.after, old(vs)@, final(vs)@,
+                        expected, new, Ordering::AcqRel, evidence@.0@.event)
                     &&& cohort_encoding(self.capacity()).valid_word(word)
                 },
                 Err(actual) => actual != expected
                     && (actual == UNINITIALIZED || cohort_encoding(self.capacity()).valid_word(actual))
-                    && update_fail(evidence@.0, evidence@.1, old(vs)@, final(vs)@, actual, Ordering::Acquire, evidence@.2),
+                    && update_fail(evidence@.0@.before, evidence@.0@.after, old(vs)@, final(vs)@, actual, Ordering::Acquire, evidence@.0@.event),
             },
         opens_invariants [self.namespace()]
         no_unwind
     )]
     pub(super) fn compare_cohort(&self, expected: u64, new: u64) -> Result<u64, u64> {
-        proof_decl! { let ghost evidence; }
+        proof_decl! { let tracked evidence; }
         let out = verus_exec_expr! {{
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked (tagged, (mut point, held)) = contents;
+                let tracked (tagged, (mut point, ((chain, started), mut records))) = contents;
                 let ghost before = point;
+                let ghost caller = vs@;
                 let (word, Ghost(step)) = self.cohort.compare_exchange(
                     expected, new, Ordering::AcqRel, Ordering::Acquire, Tracked(vs), Tracked(&mut point),
                 );
@@ -989,15 +1028,36 @@ impl TaggedHead {
                     assert(before.hist().contains_timestamp(step.load_timestamp));
                     assert(before.hist().value(step.load_timestamp) == observed);
                     if word.is_ok() {
-                        advance_cohort(self.invariant@.constant(), before, &point, &held, expected, new, step);
+                        let encoding = cohort_encoding(self.capacity());
+                        let registry = self.record_registry();
+                        let key = self.invariant@.constant();
+                        let last = last_of(before, key.8);
+                        advance(before, point, key.8, last, expected, new, step);
+                        let ghost preceding = records;
+                        records.value().recover_match(encoding, registry, expected, previous);
+                        ThreadView::contains_strict_contains(step.store_message_view, step.load_message_view);
+                        assert(step.store_message_view.contains(caller));
+                        if proposed.is_some() {
+                            let view = proposed.unwrap().value().view;
+                            ThreadView::contains_trans(step.store_message_view, caller, view);
+                        }
+                        self.record_roots.borrow().change(&mut records, encoding, registry, previous.1, next,
+                            proposed, step.load_message_view, step.store_message_view);
+                        records.value().record_match(encoding, registry, new, next);
+                        let roots = (preceding.value().publication(), records.value().publication());
+                        let tracked held = ((chain, started), records);
+                        advance_cohort(key, before, &point, &held, preceding, expected, new, step);
+                        evidence = (Ghost(CohortCas { before, after: point, event: step, roots: Some(roots) }), None);
+                        contents = (tagged, (point, held));
+                    } else {
+                        evidence = (Ghost(CohortCas { before, after: point, event: step, roots: None }), proposed);
+                        contents = (tagged, (point, ((chain, started), records)));
                     }
-                    evidence = (before, point, step);
-                    contents = (tagged, (point, held));
                 }
             });
             result
         }};
-        proof_with! { |= Ghost(evidence) }
+        proof_with! { |= Tracked(evidence) }
         out
     }
 
@@ -1032,7 +1092,7 @@ impl TaggedHead {
         let result = verus_exec_expr! {{
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked ((tagged, ((design, ledger), mut stored)), (mut point, (mut held, mut started))) = contents;
+                let tracked ((tagged, ((design, ledger), mut stored)), (mut point, ((mut held, mut started), records))) = contents;
                 let ghost before = point;
                 let ghost caller = vs@;
                 let (replaced, Ghost(step)) = self.cohort.compare_exchange(
@@ -1062,6 +1122,8 @@ impl TaggedHead {
                         assert(step.store_message_view.contains(walk_view));
                         chain.preserve_view(self.directory(), walk_view, step.store_message_view);
                         let origin = CohortOrigin { at: last + 1, word, count: length, chain };
+                        records.value().initialize(encoding, self.record_registry(), record);
+                        records.value().record_match(encoding, self.record_registry(), word, (length, record));
                         self.cohort_storage.borrow().put(chain, &mut held, chain.owners);
                         ready = self.stamp_log.borrow().start_cohort(origin, &mut started);
                     } else {
@@ -1072,7 +1134,7 @@ impl TaggedHead {
                         assert(observed != UNINITIALIZED);
                         ready = self.stamp_log.borrow().observe_cohort(started.value().unwrap(), &started);
                     }
-                    contents = ((tagged, ((design, ledger), stored)), (point, (held, started)));
+                    contents = ((tagged, ((design, ledger), stored)), (point, ((held, started), records)));
                 }
             });
             result
@@ -1114,13 +1176,13 @@ impl TaggedHead {
                     assert(word | 0u64 == word) by (bit_vector);
                     assert(before.hist().contains_timestamp(step.load_timestamp));
                     assert(before.hist().value(step.load_timestamp) == word);
-                    advance_cohort(self.invariant@.constant(), before, &point, &held, word, word, step);
+                    advance_cohort(self.invariant@.constant(), before, &point, &held, held.1, word, word, step);
                     if word == UNINITIALIZED {
                         let tracked _chain = self.take_frozen_chain(&mut stored, &ledger, &stamp, &trace,
                             tagged, generations(design.1), links, frozen, walk_view, None);
                         assert(false);
                     }
-                    ready = self.stamp_log.borrow().observe_cohort(held.1.value().unwrap(), &held.1);
+                    ready = self.stamp_log.borrow().observe_cohort(held.0.1.value().unwrap(), &held.0.1);
                     contents = ((tagged, ((design, ledger), stored)), (point, held));
                 }
             });

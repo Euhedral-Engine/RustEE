@@ -31,6 +31,33 @@ impl Encoding {
             || (available == 0 && id as int == self.physical_bound(available)))
     }
 
+    pub(in crate::pool::banked_lifo) open spec fn empty_id(&self) -> usize {
+        (2 * (self.capacity as int)) as usize
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn record_id(&self, id: usize) -> bool {
+        (id as int) < 2 * (self.capacity as int) && id != FIRST_EPOCH
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn same_word(
+        &self, left: (u32, usize), right: (u32, usize),
+    )
+        requires
+            self.wf(), self.valid(left.0, left.1), self.valid(right.0, right.1),
+            self.word(left.0, left.1) == self.word(right.0, right.1),
+        ensures left == right,
+    {
+        let word = self.word(left.0, left.1);
+        if self.capacity <= COMPACT_LIMIT {
+            self.compact_split(left.0, left.1, word);
+            self.compact_split(right.0, right.1, word);
+        } else {
+            self.wide_bounds(right.0, right.1);
+            self.wide_equal(left.0, left.1, self.row(right.0) as u64, self.raw(right.0, right.1) as u64, word);
+            self.wide_equal(right.0, right.1, self.row(right.0) as u64, self.raw(right.0, right.1) as u64, word);
+        }
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn raw(&self, available: u32, id: usize) -> int {
         if id != FIRST_EPOCH {
             id as int

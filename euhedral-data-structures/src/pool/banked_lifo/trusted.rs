@@ -123,6 +123,22 @@ pub(super) mod RefModel {
     pub type state = ();
 }
 #[cfg(verus_keep_ghost)]
+#[path = "verus/root_records.rs"]
+pub(super) mod root_records;
+#[cfg(verus_keep_ghost)]
+pub(super) use root_records::cohort_roots as CohortRoots;
+#[cfg(not(verus_keep_ghost))]
+#[allow(
+    non_snake_case,
+    non_camel_case_types,
+    reason = "erased cohort publication state machine"
+)]
+pub(super) mod CohortRoots {
+    pub type Instance = ();
+    pub type state = ();
+}
+
+#[cfg(verus_keep_ghost)]
 #[path = "verus/refs_history.rs"]
 pub(super) mod refs_history;
 #[cfg(verus_keep_ghost)]
