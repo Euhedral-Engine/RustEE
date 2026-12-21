@@ -48,6 +48,12 @@ impl BankedReady {
         (self.records, self.record_ns)
     }
 
+    pub(in crate::pool::banked_lifo) proof fn borrow_records(tracked &self) -> (tracked records: &IdStart::ready)
+        ensures *records == self.record_registration().0,
+    {
+        &self.records
+    }
+
     pub(in crate::pool::banked_lifo) closed spec fn epoch_registration(self) -> (IdStart::ready, (int, int)) {
         (self.epochs, self.epoch_ns)
     }
@@ -75,13 +81,20 @@ impl BankedLifo {
     }
 
     pub(in crate::pool) closed spec fn storage_ready(&self, ready: BankedReady) -> bool {
-        &&& self.free_records.started(ready.records)
+        &&& self.free_records.wf() && self.free_records.capacity() == self.records@.len()
+        &&& self.free_records.started(ready.record_registration().0)
         &&& self.epoch_storage_started(ready)
         &&& ready.charges.set() == Set::<int>::range(self.records@.len() as int, self.epochs@.len() as int)
         &&& record::directory(self.records@, self.free_records.keys(), ready.record_ns.0, ready.record_ns.1, ready.record_ns.2,
             (ready.charges.instance_id(), self.epochs@.len() as int), self.backing_id())
         &&& self.backing_namespace() != ready.record_ns.1
     }
+
+    pub(in crate::pool::banked_lifo) proof fn record_allocation_range(&self, ready: BankedReady)
+        requires self.storage_ready(ready),
+        ensures self.free_records.wf(), self.free_records.started(ready.record_registration().0),
+            self.free_records.capacity() == self.records@.len(),
+    {}
 
     pub(in crate::pool::banked_lifo) proof fn take_epoch_charge(
         &self, tracked ready: &mut BankedReady, index: int,
