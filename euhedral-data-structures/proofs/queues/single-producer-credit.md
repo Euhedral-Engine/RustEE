@@ -70,7 +70,9 @@ Both native slot layouts dispatch through the checked
 the publication at the tip of the pointer history and a view that covers
 its Release message. It keeps the history borrowed while the pointer word
 is shared. Core orders writes before and after the borrow through the
-slot and role handoffs. Exclusive slot cleanup consumes the tag history
+slot and role handoffs. The compact pointer contract permits shared access
+in place while preserving the word, provenance, and ownership for removal.
+Exclusive slot cleanup consumes the tag history
 before borrowing the same word mutably. The native rotation is
 source-audited. Core still has to supply
 the slot authority, the actual chunk-to-marker association, and the

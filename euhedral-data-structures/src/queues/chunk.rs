@@ -71,6 +71,12 @@ const LINK_PTR: *mut u8 = ptr::without_provenance_mut(LINK_ADDRESS);
 /// - [`from_raw`](Self::from_raw) reconstructs `Self` from a pointer previously returned by
 ///   [`into_raw`](Self::into_raw) without losing provenance.
 /// - Both conversions return normally on valid inputs.
+/// - Forming an in-place `&Self` over the stored pointer word is valid for the lifetime of
+///   the slot borrow.
+/// - Shared access must never write to that word, even to store the same bits. It must preserve
+///   the pointer's provenance and ownership so [`from_raw`](Self::from_raw) can recover the
+///   value after the borrow ends. Shared access may mutate the pointee when Rust's aliasing
+///   and synchronization rules permit it.
 pub unsafe trait CompactPointer: Sized {
     /// Consumes `self` and returns its non-null, at-least-2-byte-aligned raw pointer.
     fn into_raw(self) -> *mut u8;
@@ -79,7 +85,8 @@ pub unsafe trait CompactPointer: Sized {
     ///
     /// # Safety
     ///
-    /// `ptr` must have come from [`into_raw`](Self::into_raw) and not yet been reclaimed.
+    /// `ptr` must be the still-owned pointer from the matching [`into_raw`](Self::into_raw)
+    /// with its original provenance. All in-place borrows must have ended.
     unsafe fn from_raw(ptr: *mut u8) -> Self;
 }
 
@@ -255,12 +262,11 @@ impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {
 
     #[inline]
     unsafe fn peek(&self) -> &T {
-        // SAFETY:
-        // - The caller acquired the `FULL` publication and is the sole consumer. The producer
-        //   can overwrite the word after acquiring the consumer's later `head` publication.
-        // - `AtomicPtr<u8>` has the same in-memory layout as `*mut u8`, and `CompactPointer`
-        //   guarantees `T` has the exact same layout and bit representation as the stored pointer.
+        // SAFETY: The caller acquired the `FULL` publication. The sole consumer keeps the slot
+        // borrowed until the reference ends, and the producer acquires a later `head` before reuse.
         let word = unsafe { self.ptr.borrow_word_for_peek() };
+        // SAFETY: `CompactPointer` guarantees a valid in-place borrow with no writes to the word
+        // and preserves the pointer's ownership and provenance for subsequent recovery.
         unsafe { &*ptr::from_ref(word).cast::<T>() }
     }
 
@@ -270,7 +276,7 @@ impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {
         // Producers reuse the slot only after they acquire a head that the consumer has release-stored
         // after this, so a relaxed store is enough.
         self.ptr.store(ptr::null_mut(), Ordering::Relaxed);
-        // SAFETY: the slot was `FULL`, so `raw` came from `T::into_raw` and has not been reclaimed.
+        // SAFETY: The slot owns the original `T::into_raw` pointer, and all shared borrows ended.
         unsafe { T::from_raw(raw) }
     }
 

@@ -1091,13 +1091,31 @@ fn compact_slots_borrow_only_their_existing_words() {
             "euhedral-core/src/frames/mod.rs",
             "this.ptr.as_ptr().cast::<u8>()",
             "panic!()",
-            "compact frame conversions: into_raw",
+            "compact pointer conversions: into_raw",
         ),
         (
             "euhedral-core/src/frames/mod.rs",
             "raw: unsafe { FrameBox::from_raw(ptr) },",
             "raw: panic!(),",
-            "compact frame conversions: from_raw",
+            "compact pointer conversions: from_raw",
+        ),
+        (
+            "euhedral-core/src/frames/mod.rs",
+            "pub struct FrameBox {\n    ptr: NonNull<FrameHead>,",
+            "pub struct FrameBox {\n    ptr: Cell<NonNull<FrameHead>>,",
+            "compact pointer representation",
+        ),
+        (
+            "euhedral-core/src/frames/mod.rs",
+            "pub struct TypedFrame<F> {\n    raw: FrameBox,",
+            "pub struct TypedFrame<F> {\n    raw: Cell<FrameBox>,",
+            "compact pointer representation",
+        ),
+        (
+            "euhedral-data-structures/tests/unit/queues/chunk.rs",
+            "struct AlignedItem {\n    ptr: ptr::NonNull<AlignedInner>,",
+            "struct AlignedItem {\n    ptr: Cell<ptr::NonNull<AlignedInner>>,",
+            "compact pointer representation",
         ),
     ] {
         let source = sources.iter().find(|source| source.path == path).unwrap();
@@ -1114,6 +1132,16 @@ fn compact_slots_borrow_only_their_existing_words() {
     );
     assert_eq!(violations.len(), 1);
     assert!(violations[0].1.contains("unexpected use of word_for_drop"));
+    let violations = cleanup_effect_problems(
+        "euhedral-data-structures/src/queues/foreign.rs",
+        &tokens("unsafe impl CompactPointer for SharedCell {}"),
+    );
+    assert_eq!(violations.len(), 1);
+    assert!(
+        violations[0]
+            .1
+            .contains("compact pointer implementations must be audited")
+    );
 }
 
 #[test]

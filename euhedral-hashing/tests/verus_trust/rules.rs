@@ -840,34 +840,69 @@ fn slot_word_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
                 "checked slot tag dispatch",
             ));
         }
-        "euhedral-core/src/frames/mod.rs" => {
-            for (head, into_raw, from_raw) in [
-                (
-                    "unsafe impl CompactPointer for FrameBox {",
-                    "let this = ManuallyDrop::new(self); this.ptr.as_ptr().cast::<u8>()",
-                    "Self { ptr: unsafe { NonNull::new_unchecked(ptr.cast::<FrameHead>()) }, }",
-                ),
-                (
-                    "unsafe impl<F: Frame> CompactPointer for TypedFrame<F> {",
-                    "self.raw.into_raw()",
-                    "Self { raw: unsafe { FrameBox::from_raw(ptr) }, _marker: PhantomData, }",
-                ),
-            ] {
-                let implementation = unique_item_body(tokens, head).unwrap_or(&[]);
-                problems.extend(required_effects(
-                    implementation,
-                    &[("into_raw", into_raw), ("from_raw", from_raw)],
-                    "compact frame conversions",
-                ));
-            }
-        }
         _ => {}
+    }
+    problems
+}
+
+fn compact_pointer_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
+    let implementations: &[(&str, &str, &str, &str, &str)] = match path {
+        "euhedral-core/src/frames/mod.rs" => &[
+            (
+                "#[repr(transparent)] pub struct FrameBox {",
+                "ptr: NonNull<FrameHead>, }",
+                "unsafe impl CompactPointer for FrameBox {",
+                "let this = ManuallyDrop::new(self); this.ptr.as_ptr().cast::<u8>()",
+                "Self { ptr: unsafe { NonNull::new_unchecked(ptr.cast::<FrameHead>()) }, }",
+            ),
+            (
+                "#[repr(transparent)] pub struct TypedFrame<F> {",
+                "raw: FrameBox, _marker: PhantomData<F>, }",
+                "unsafe impl<F: Frame> CompactPointer for TypedFrame<F> {",
+                "self.raw.into_raw()",
+                "Self { raw: unsafe { FrameBox::from_raw(ptr) }, _marker: PhantomData, }",
+            ),
+        ],
+        "euhedral-data-structures/tests/unit/queues/chunk.rs" => &[(
+            "#[repr(transparent)] struct AlignedItem {",
+            "ptr: ptr::NonNull<AlignedInner>, }",
+            "unsafe impl CompactPointer for AlignedItem {",
+            "let this = std::mem::ManuallyDrop::new(self); this.ptr.as_ptr().cast::<u8>()",
+            "Self { ptr: unsafe { ptr::NonNull::new_unchecked(ptr.cast::<AlignedInner>()) }, }",
+        )],
+        _ => &[],
+    };
+    let mut problems = Vec::new();
+    let sites = tokens
+        .windows(2)
+        .filter(|pair| pair[0].text == "CompactPointer" && pair[1].text == "for")
+        .count();
+    if sites != implementations.len() {
+        problems.push((
+            1,
+            "compact pointer implementations must be audited".to_owned(),
+        ));
+    }
+    for (representation, fields, head, into_raw, from_raw) in implementations {
+        if !one_pool_item(tokens, representation, fields) {
+            problems.push((
+                1,
+                format!("compact pointer representation: {representation}"),
+            ));
+        }
+        let implementation = unique_item_body(tokens, head).unwrap_or(&[]);
+        problems.extend(required_effects(
+            implementation,
+            &[("into_raw", into_raw), ("from_raw", from_raw)],
+            "compact pointer conversions",
+        ));
     }
     problems
 }
 
 pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
     let mut problems = slot_word_problems(path, tokens);
+    problems.extend(compact_pointer_problems(path, tokens));
     let Some(file) = path.strip_prefix("euhedral-data-structures/src/") else {
         return problems;
     };
