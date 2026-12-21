@@ -11,7 +11,7 @@ use super::chunk::{Chunk, ChunkPool, FULL, LINK, SlotStorage, TaggedSlot};
 use super::consumer_claim::{ConsumerLock, QueueClaim};
 use super::queue::Sink;
 use super::queue_utils::{INCREMENT, MAX_SIZE, RESIZING, RingLayout, SHIFT};
-use super::sp_access::{ChunkEntry, QueueWord, wait_for_entry};
+use super::sp_access::{ChunkEntry, QueueWord};
 use crate::atomics::CachePadded;
 use std::cell::UnsafeCell;
 use std::ptr;
@@ -351,7 +351,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 
         let old = self.producer.tail_chunk.load(Ordering::Relaxed);
         let next = self.allocate_chunk::<false>();
-        wait_for_entry(waiting_for_entry);
+        ChunkEntry::wait_for_entry(waiting_for_entry);
         unsafe { self.link(old, next, tail) };
         self.producer.tail_chunk.store(next, Ordering::Relaxed);
         Some(self.producer.epoch.grant_window(tail, self.config.window))

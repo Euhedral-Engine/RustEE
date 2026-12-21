@@ -11,7 +11,7 @@ use crate::queues::queue_utils::sp_credit_epoch;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{
     AtomicPointsTo, LoadData, StoreData, group_view_history, load_acquire, load_relaxed,
-    store_insert_history, store_relaxed, store_release, store_timestamp_in_view,
+    store_relaxed, store_release, store_timestamp_in_view,
 };
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ViewSeen;
@@ -19,15 +19,18 @@ use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::cell::CellId;
 
 #[cfg(verus_keep_ghost)]
-use super::verus::{BoundaryHead, EntryCache, EntryRight, EntryWrite, HeadFloor, HeadRight};
+use super::verus::{
+    BoundaryHead, CreditRenewal, EntryCache, EntryPublication, EntryRight, EntryWrite, HeadFloor,
+    HeadRight, group_access_fields,
+};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::{
-    exact_wrapping_credit, refreshed_credit_is_safe, represents,
+    credit_epoch, exact_wrapping_credit, refreshed_credit_is_safe, represents,
 };
 
 verus! {
 
-broadcast use group_view_history;
+broadcast use {group_view_history, group_access_fields};
 
 #[repr(transparent)]
 pub(in crate::queues) struct ChunkEntry(PAtomicWeakBool);
@@ -51,11 +54,13 @@ impl ChunkEntry {
         with Ghost(start): Ghost<int> -> initial: (Tracked<EntryRight>, Tracked<ViewSeen>)
         ensures
             initial.0@.valid(),
-            initial.0@.point.loc() == result.loc(),
-            initial.0@.initial_entered@ == entered,
-            initial.0@.start@ == start,
-            initial.0@.reset_seen@ == initial.1@@,
-            initial.0@.entry@.is_none(),
+            initial.0@.word().loc() == result.loc(),
+            initial.0@.initial_entered() == entered,
+            initial.0@.start() == start,
+            initial.0@.reset_seen() == initial.1@@,
+            initial.0@.entry().is_none(),
+            initial.0@.word().hist().is_singleton(initial.0@.reset(), (entered, initial.1@@)),
+            initial.0@.word().get_timestamp(initial.1@@) == Some(initial.0@.reset()),
     )]
     pub(in crate::queues) fn new(entered: bool) -> Self {
         let (atomic, _point, _view, _stamp) = PAtomicWeakBool::new(entered);
@@ -76,25 +81,33 @@ impl ChunkEntry {
     #[inline(always)]
     #[verus_spec(
         with Tracked(right): Tracked<&mut EntryRight>, Tracked(view): Tracked<&mut ViewSeen>,
-            Ghost(start): Ghost<int>
+            Ghost(start): Ghost<int> -> write: Ghost<StoreData>
         requires
             old(right).valid(),
-            self.loc() == old(right).point.loc(),
-            old(right).point.get_timestamp(old(view)@).is_some(),
-            old(right).latest() <= old(right).point.get_timestamp(old(view)@).unwrap(),
+            self.loc() == old(right).word().loc(),
+            old(right).word().get_timestamp(old(view)@).is_some(),
+            old(right).latest() <= old(right).word().get_timestamp(old(view)@).unwrap(),
         ensures
             final(right).valid(),
-            final(right).point.loc() == self.loc(),
-            old(right).latest() < final(right).reset@,
-            !final(right).initial_entered@,
-            final(right).start@ == start,
-            final(right).entry@.is_none(),
-            final(right).reset_seen@ == final(view)@,
-            final(view)@.contains(old(view)@),
+            final(right).word().loc() == self.loc(),
+            old(right).latest() < final(right).reset(),
+            !final(right).initial_entered(),
+            final(right).start() == start,
+            final(right).entry().is_none(),
+            final(right).reset_seen() == final(view)@,
+            write@.order == Ordering::Relaxed,
+            write@.timestamp == final(right).reset(),
+            store_relaxed(old(right).word(), final(right).word(), old(view)@, final(view)@, false,
+                write@.timestamp, write@.message_view),
         opens_invariants none
         no_unwind
     )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "Verus returns the reset receipt with unit"
+    )]
     pub(in crate::queues) fn reset(&self) {
+        proof_decl! { let ghost reset; }
         verus_exec_expr! {{
             let ghost prior = *right;
             let Ghost(write) = self.0.store(false, Ordering::Relaxed, Tracked(view), Tracked(&mut right.point));
@@ -105,6 +118,7 @@ impl ChunkEntry {
                 right.initial_entered = Ghost(false);
                 right.start = Ghost(start);
                 right.entry = Ghost(None);
+                reset = write;
                 assert forall|stamp: nat| #[trigger] right.point.hist().contains_timestamp(stamp)
                     implies stamp <= write.timestamp by {
                     if stamp != write.timestamp {
@@ -113,48 +127,70 @@ impl ChunkEntry {
                 }
             }
         }};
+        proof_with! { |= Ghost(reset) }
+        ()
     }
 
     #[inline(always)]
     #[verus_spec(
         with Tracked(right): Tracked<&mut EntryRight>, Tracked(view): Tracked<&mut ViewSeen>,
             Tracked(boundary): Tracked<BoundaryHead>
+            -> event: Ghost<EntryPublication>
         requires
             old(right).valid(),
-            self.loc() == old(right).point.loc(),
+            self.loc() == old(right).word().loc(),
             self.loc() == boundary.activation().0,
-            old(right).reset@ == boundary.activation().1,
-            old(right).start@ == boundary.floor().position,
-            old(view)@.contains(old(right).reset_seen@),
+            old(right).reset() == boundary.activation().1,
+            old(right).start() == boundary.floor().position,
+            old(view)@.contains(old(right).reset_seen()),
             old(view)@.contains(boundary.floor().seen),
-            old(right).entry@.is_none(),
+            old(right).entry().is_none(),
         ensures
             final(right).valid(),
-            final(right).point.loc() == self.loc(),
-            final(right).reset@ == old(right).reset@,
-            final(right).reset_seen@ == old(right).reset_seen@,
-            final(right).initial_entered@ == old(right).initial_entered@,
-            final(right).start@ == old(right).start@,
+            final(right).word().loc() == self.loc(),
+            final(right).reset() == old(right).reset(),
+            final(right).reset_seen() == old(right).reset_seen(),
+            final(right).initial_entered() == old(right).initial_entered(),
+            final(right).start() == old(right).start(),
             final(view)@.contains(old(view)@),
-            if old(right).initial_entered@ {
-                *final(right) == *old(right)
+            event@.read.order == Ordering::Relaxed,
+            event@.read.timestamp == old(right).reset(),
+            load_relaxed(old(right).word(), old(view)@, event@.after_read, old(right).initial_entered(),
+                event@.read.timestamp, event@.read.message_view),
+            if old(right).initial_entered() {
+                &&& *final(right) == *old(right)
+                &&& event@.write.is_none()
+                &&& final(view)@ == event@.after_read
             } else {
-                final(right).entry@.is_some() && final(right).entry@.unwrap().floor == boundary.floor()
+                &&& final(right).entry().is_some()
+                &&& final(right).entry().unwrap().floor == boundary.floor()
+                &&& event@.write.is_some()
+                &&& event@.write.unwrap().order == Ordering::Release
+                &&& event@.write.unwrap().timestamp == final(right).latest()
+                &&& store_release(old(right).word(), final(right).word(), event@.after_read, final(view)@, true,
+                    event@.write.unwrap().timestamp, event@.write.unwrap().message_view)
             },
         opens_invariants none
         no_unwind
     )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "Verus returns the marker receipts with unit"
+    )]
     pub(in crate::queues) fn publish(&self) {
+        proof_decl! { let ghost event; }
         verus_exec_expr! {{
             let ghost prior = *right;
             proof { right.point.get_timestamp_monotonic(view@, right.reset_seen@); }
             let (entered, Ghost(read)) = self.0.load(Ordering::Relaxed, Tracked(view), Tracked(&right.point));
+            let ghost after_read = view@;
             proof { assert(read.timestamp == right.reset@); }
             if !entered {
                 let Ghost(write) = self.0.store(true, Ordering::Release, Tracked(view), Tracked(&mut right.point));
                 proof {
                     assert(prior.reset@ < write.timestamp);
                     right.entry = Ghost(Some(EntryWrite { stamp: write.timestamp, floor: boundary.floor() }));
+                    event = EntryPublication { read, after_read, write: Some(write) };
                     assert forall|stamp: nat| #[trigger] right.point.hist().contains_timestamp(stamp)
                         implies stamp <= write.timestamp by {
                         if stamp != write.timestamp {
@@ -162,8 +198,12 @@ impl ChunkEntry {
                         }
                     }
                 }
+            } else {
+                proof { event = EntryPublication { read, after_read, write: None }; }
             }
         }};
+        proof_with! { |= Ghost(event) }
+        ()
     }
 
     #[inline(always)]
@@ -172,23 +212,23 @@ impl ChunkEntry {
             Tracked(cache): Tracked<&mut EntryCache> -> read: Ghost<LoadData>
         requires
             right.valid(),
-            self.loc() == right.point.loc(),
+            self.loc() == right.word().loc(),
             old(cache).matches(*right, *old(waiting)),
             *old(waiting),
-            old(cache).renewed.is_none(),
-            old(view)@.contains(right.reset_seen@),
+            old(cache).renewed().is_none(),
+            old(view)@.contains(right.reset_seen()),
         ensures
             final(cache).matches(*right, *final(waiting)),
-            final(cache).renewed.is_none(),
+            final(cache).renewed().is_none(),
             final(view)@.contains(old(view)@),
             read@.order == Ordering::Acquire,
-            load_acquire(right.point, old(view)@, final(view)@, !*final(waiting),
+            load_acquire(right.word(), old(view)@, final(view)@, !*final(waiting),
                 read@.timestamp, read@.message_view),
             if *final(waiting) {
-                read@.timestamp == right.reset@
+                read@.timestamp == right.reset()
             } else {
-                &&& read@.timestamp == right.entry@.unwrap().stamp
-                &&& final(view)@.contains(final(cache).floor.unwrap().seen)
+                &&& read@.timestamp == right.entry().unwrap().stamp
+                &&& final(view)@.contains(final(cache).floor().unwrap().seen)
             },
         opens_invariants none
         no_unwind
@@ -215,6 +255,29 @@ impl ChunkEntry {
         proof_with! { |= _read }
         ()
     }
+
+    #[inline(always)]
+    #[verus_spec(
+        with Tracked(right): Tracked<&EntryRight>, Tracked(cache): Tracked<&mut EntryCache>
+        requires right.valid(), !right.initial_entered(),
+        ensures
+            final(cache).matches(*right, *final(waiting)),
+            *final(waiting),
+            final(cache).renewed().is_none(),
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::queues) fn wait_for_entry(waiting: &mut bool) {
+        *waiting = true;
+        proof! {
+            *cache = EntryCache {
+                marker: Some((right.point.loc(), right.reset@)),
+                start: right.start@,
+                floor: None,
+                renewed: None,
+            };
+        }
+    }
 }
 
 #[verus_verify]
@@ -224,11 +287,15 @@ impl QueueWord {
         with -> initial: (Tracked<HeadRight>, Tracked<ViewSeen>, Tracked<EntryCache>)
         ensures
             initial.0@.valid(),
-            initial.0@.point.loc() == result.loc(),
-            initial.2@.entered(initial.0@),
-            initial.2@.marker.is_none(),
-            initial.2@.renewed.is_none(),
-            initial.2@.start == value as int,
+            initial.0@.word().loc() == result.loc(),
+            initial.0@.word().hist().is_singleton(initial.0@.tip(), (value, initial.1@@)),
+            initial.0@.word().get_timestamp(initial.1@@) == Some(initial.0@.tip()),
+            initial.0@.positions() == Map::empty().insert(initial.0@.tip(), value as int),
+            initial.2@.entered(initial.0@, None),
+            initial.2@.marker().is_none(),
+            initial.2@.renewed().is_none(),
+            initial.2@.start() == value as int,
+            initial.2@.origin().stamp == initial.0@.tip(),
             initial.2@.origin().seen == initial.1@@,
     )]
     pub(in crate::queues) fn new(value: i64) -> Self {
@@ -311,6 +378,7 @@ impl QueueWord {
         requires self.loc() == old(point).loc(),
         ensures
             final(point).loc() == self.loc(),
+            write@.order == Ordering::Relaxed,
             store_relaxed(*old(point), *final(point), old(view)@, final(view)@,
                 value, write@.timestamp, write@.message_view),
         opens_invariants none
@@ -331,23 +399,26 @@ impl QueueWord {
     #[inline(always)]
     #[verus_spec(
         with Tracked(right): Tracked<&mut HeadRight>, Tracked(view): Tracked<&mut ViewSeen>,
-            Ghost(position): Ghost<int> -> floor: Ghost<HeadFloor>
+            Ghost(position): Ghost<int> -> publication: Ghost<(HeadFloor, StoreData)>
         requires
-            self.loc() == old(right).point.loc(),
+            self.loc() == old(right).word().loc(),
             old(right).valid(),
-            old(right).logical@[old(right).tip@] <= position,
+            old(right).positions()[old(right).tip()] <= position,
             represents(value, position),
-            old(right).point.get_timestamp(old(view)@).is_some(),
-            old(right).tip@ <= old(right).point.get_timestamp(old(view)@).unwrap(),
+            old(right).word().get_timestamp(old(view)@).is_some(),
+            old(right).tip() <= old(right).word().get_timestamp(old(view)@).unwrap(),
         ensures
             final(right).valid(),
-            final(right).point.loc() == self.loc(),
-            final(right).logical@ == old(right).logical@.insert(floor@.stamp, position),
-            old(right).tip@ < floor@.stamp == final(right).tip@,
-            floor@.matches(*final(right)),
-            floor@.position == position,
-            floor@.seen == final(view)@,
-            final(view)@.contains(old(view)@),
+            final(right).word().loc() == self.loc(),
+            final(right).positions() == old(right).positions().insert(publication@.0.stamp, position),
+            old(right).tip() < publication@.0.stamp == final(right).tip(),
+            publication@.0.matches(*final(right)),
+            publication@.0.position == position,
+            publication@.0.seen == final(view)@,
+            publication@.1.order == Ordering::Release,
+            publication@.1.timestamp == publication@.0.stamp,
+            store_release(old(right).word(), final(right).word(), old(view)@, final(view)@, value,
+                publication@.1.timestamp, publication@.1.message_view),
         opens_invariants none
         no_unwind
     )]
@@ -356,7 +427,7 @@ impl QueueWord {
         reason = "Verus returns the head receipt with unit"
     )]
     pub(in crate::queues) fn publish_head(&self, value: i64) {
-        proof_decl! { let ghost floor; }
+        proof_decl! { let ghost publication; }
         verus_exec_expr! {{
             let ghost prior = *right;
             let Ghost(write) = self.0.store(value, Ordering::Release, Tracked(view), Tracked(&mut right.point));
@@ -399,37 +470,41 @@ impl QueueWord {
                         assert(newer == write.timestamp);
                     }
                 }
-                floor = HeadFloor {
-                    head: self.loc(), stamp: write.timestamp, position, seen: view@
-                };
+                let floor = HeadFloor { head: self.loc(), stamp: write.timestamp, position, seen: view@ };
+                publication = (floor, write);
             }
         }};
-        proof_with! { |= Ghost(floor) }
+        proof_with! { |= Ghost(publication) }
         ()
     }
 
     #[inline(always)]
     #[verus_spec(
         with Tracked(right): Tracked<&mut HeadRight>, Tracked(view): Tracked<&mut ViewSeen>,
-            Ghost(position): Ghost<int>, Ghost(activation): Ghost<(CellId, nat)>
-            -> boundary: Tracked<BoundaryHead>
+            Ghost(position): Ghost<int>, Tracked(entry): Tracked<&EntryRight>
+            -> publication: (Tracked<BoundaryHead>, Ghost<StoreData>)
         requires
-            self.loc() == old(right).point.loc(),
+            self.loc() == old(right).word().loc(),
             old(right).valid(),
-            old(right).logical@[old(right).tip@] <= position,
+            old(right).positions()[old(right).tip()] <= position,
             represents(value, position),
-            old(right).point.get_timestamp(old(view)@).is_some(),
-            old(right).tip@ <= old(right).point.get_timestamp(old(view)@).unwrap(),
+            entry.valid(),
+            position == entry.start(),
+            old(right).word().get_timestamp(old(view)@).is_some(),
+            old(right).tip() <= old(right).word().get_timestamp(old(view)@).unwrap(),
         ensures
             final(right).valid(),
-            final(right).point.loc() == self.loc(),
-            final(right).logical@ == old(right).logical@.insert(boundary@.floor().stamp, position),
-            old(right).tip@ < boundary@.floor().stamp == final(right).tip@,
-            boundary@.activation() == activation,
-            boundary@.floor().matches(*final(right)),
-            boundary@.floor().position == position,
-            boundary@.floor().seen == final(view)@,
-            final(view)@.contains(old(view)@),
+            final(right).word().loc() == self.loc(),
+            final(right).positions() == old(right).positions().insert(publication.0@.floor().stamp, position),
+            old(right).tip() < publication.0@.floor().stamp == final(right).tip(),
+            publication.0@.activation() == entry.activation(),
+            publication.0@.floor().matches(*final(right)),
+            publication.0@.floor().position == position,
+            publication.0@.floor().seen == final(view)@,
+            publication.1@.order == Ordering::Release,
+            publication.1@.timestamp == publication.0@.floor().stamp,
+            store_release(old(right).word(), final(right).word(), old(view)@, final(view)@, value,
+                publication.1@.timestamp, publication.1@.message_view),
         opens_invariants none
         no_unwind
     )]
@@ -442,13 +517,13 @@ impl QueueWord {
         reason = "the block captures the head write receipt"
     )]
     pub(in crate::queues) fn publish_boundary(&self, value: i64) {
-        proof_decl! { let ghost floor; }
+        proof_decl! { let ghost output; }
         {
-            proof_with! { Tracked(right), Tracked(view), Ghost(position) => Ghost(floor) }
+            proof_with! { Tracked(right), Tracked(view), Ghost(position) => Ghost(output) }
             self.publish_head(value)
         };
-        proof_decl! { let tracked boundary = BoundaryHead::new(activation, floor); }
-        proof_with! { |= Tracked(boundary) }
+        proof_decl! { let tracked boundary = BoundaryHead::new(entry.activation(), output.0); let ghost write = output.1; }
+        proof_with! { |= (Tracked(boundary), Ghost(write)) }
         ()
     }
 
@@ -458,13 +533,14 @@ impl QueueWord {
             Tracked(cache): Tracked<&EntryCache> -> write: Ghost<StoreData>
         requires
             self.loc() == old(point).loc(),
-            cache.marker.is_some(),
-            cache.floor.is_none(),
-            cache.renewed.is_none(),
-            represents(tail, cache.start),
+            cache.marker().is_some(),
+            cache.floor().is_none(),
+            cache.renewed().is_none(),
+            represents(tail, cache.start()),
             0 < window,
         ensures
-            represents(result, cache.start + window),
+            represents(result, cache.start() + window),
+            write@.order == Ordering::Relaxed,
             final(view)@.contains(old(view)@),
             store_relaxed(*old(point), *final(point), old(view)@, final(view)@,
                 result, write@.timestamp, write@.message_view),
@@ -493,35 +569,44 @@ impl QueueWord {
     #[verus_spec(result =>
         with Tracked(head): Tracked<&HeadRight>, Tracked(epoch_right): Tracked<&mut AtomicPointsTo<i64>>,
             Tracked(view): Tracked<&mut ViewSeen>, Tracked(cache): Tracked<&mut EntryCache>,
-            Ghost(logical_tail): Ghost<int> -> renewal: Ghost<Option<StoreData>>
+            Tracked(entry): Tracked<Option<&EntryRight>>,
+            Ghost(logical_tail): Ghost<int> -> renewal: Ghost<CreditRenewal>
         requires
-            self.loc() == head.point.loc(),
+            self.loc() == head.word().loc(),
             epoch.loc() == old(epoch_right).loc(),
             head.valid(),
-            old(cache).entered(*head),
+            old(cache).entered(*head, entry),
             old(view)@.contains(old(cache).origin().seen),
             0 < window,
             represents(tail, logical_tail),
             logical_tail == old(cache).origin().position + window,
-            head.logical@[head.tip@] <= logical_tail,
+            head.positions()[head.tip()] <= logical_tail,
         ensures
             final(view)@.contains(old(view)@),
             final(epoch_right).loc() == epoch.loc(),
-            final(cache).entered(*head),
-            final(cache).marker == old(cache).marker,
-            final(cache).start == old(cache).start,
-            final(cache).floor == old(cache).floor,
+            final(cache).entered(*head, entry),
+            final(cache).marker() == old(cache).marker(),
+            final(cache).start() == old(cache).start(),
+            final(cache).floor() == old(cache).floor(),
+            renewal@.read.order == Ordering::Acquire,
+            renewal@.floor.matches(*head),
+            renewal@.floor.stamp == renewal@.read.timestamp,
+            load_acquire(head.word(), old(view)@, renewal@.floor.seen, renewal@.sampled,
+                renewal@.read.timestamp, renewal@.read.message_view),
+            result == credit_epoch(renewal@.sampled, tail, window),
             if result.is_some() {
-                &&& renewal@.is_some()
-                &&& final(cache).renewed.is_some()
+                &&& renewal@.epoch_write.is_some()
+                &&& renewal@.epoch_write.unwrap().order == Ordering::Relaxed
+                &&& final(cache).renewed() == Some(renewal@.floor)
                 &&& final(view)@.contains(final(cache).origin().seen)
-                &&& old(cache).origin().position < final(cache).origin().position <= head.logical@[head.tip@]
+                &&& old(cache).origin().position < final(cache).origin().position <= head.positions()[head.tip()]
                 &&& represents(result.unwrap(), final(cache).origin().position + window)
                 &&& 0 < final(cache).origin().position + window - logical_tail <= window
-                &&& store_insert_history(*old(epoch_right), *final(epoch_right), result.unwrap(),
-                    renewal@.unwrap().timestamp, renewal@.unwrap().message_view)
+                &&& store_relaxed(*old(epoch_right), *final(epoch_right), renewal@.floor.seen, final(view)@,
+                    result.unwrap(), renewal@.epoch_write.unwrap().timestamp, renewal@.epoch_write.unwrap().message_view)
             } else {
-                &&& renewal@.is_none()
+                &&& renewal@.epoch_write.is_none()
+                &&& final(view)@ == renewal@.floor.seen
                 &&& *final(cache) == *old(cache)
                 &&& *final(epoch_right) == *old(epoch_right)
             },
@@ -538,7 +623,7 @@ impl QueueWord {
         tail: i64,
         window: i64,
     ) -> Option<i64> {
-        proof_decl! { let ghost _renewal; let ghost origin = cache.origin(); }
+        proof_decl! { let ghost _renewal; let ghost observation; let ghost origin = cache.origin(); }
         let value = verus_exec_expr! {{
             proof { head.point.get_timestamp_monotonic(view@, origin.seen); }
             let (value, Ghost(read)) = self.0.load(Ordering::Acquire, Tracked(view), Tracked(&head.point));
@@ -548,6 +633,7 @@ impl QueueWord {
                 assert(origin.position <= head.logical@[stamp] <= head.logical@[head.tip@]);
                 refreshed_credit_is_safe(value, tail, window, head.logical@[stamp], logical_tail,
                     head.logical@[head.tip@]);
+                observation = read;
                 _renewal = HeadFloor { head: self.loc(), stamp, position: head.logical@[stamp], seen: view@ };
             }
             value
@@ -559,34 +645,21 @@ impl QueueWord {
                 epoch.store_relaxed(granted)
             };
             proof! { cache.renewed = Some(_renewal); }
-            proof_with! { |= Ghost(Some(write)) }
+            proof_decl! {
+                let ghost renewal = CreditRenewal {
+                    sampled: value, read: observation, floor: _renewal, epoch_write: Some(write),
+                };
+            }
+            proof_with! { |= Ghost(renewal) }
             Some(granted)
         } else {
-            proof_with! { |= Ghost(None) }
+            proof_decl! {
+                let ghost renewal = CreditRenewal {
+                    sampled: value, read: observation, floor: _renewal, epoch_write: None,
+                };
+            }
+            proof_with! { |= Ghost(renewal) }
             None
         }
-    }
-}
-
-#[inline(always)]
-#[verus_spec(
-    with Tracked(right): Tracked<&EntryRight>, Tracked(cache): Tracked<&mut EntryCache>
-    requires right.valid(), !right.initial_entered@,
-    ensures
-        final(cache).matches(*right, *final(waiting)),
-        *final(waiting),
-        final(cache).renewed.is_none(),
-    opens_invariants none
-    no_unwind
-)]
-pub(in crate::queues) fn wait_for_entry(waiting: &mut bool) {
-    *waiting = true;
-    proof! {
-        *cache = EntryCache {
-            marker: Some((right.point.loc(), right.reset@)),
-            start: right.start@,
-            floor: None,
-            renewed: None,
-        };
     }
 }

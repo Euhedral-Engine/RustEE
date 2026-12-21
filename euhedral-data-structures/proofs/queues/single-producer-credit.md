@@ -19,15 +19,18 @@ seen the consumer enter the chunk.
   for subsequent renewals. A coherent sample at exhaustion lies within
   one window of the tail. The signed wrapping subtraction gives the
   exact available credit for that sample across ticket wrap. A
-  successful renewal publishes the calculated epoch and keeps the
-  accepted sample as its next origin.
+  renewal returns the exact result of the credit calculation for its
+  Acquire sample. A positive result publishes the calculated epoch and
+  keeps the accepted sample as its next origin. A refusal leaves the
+  epoch and cached origin intact.
 
 ## Caller obligations
 
 The access contracts require the [queue core](../../src/queues/core.rs)
 to supply the active chunk reference, the sole producer's cache, the
 consumer's boundary position, and custody of the marker and head
-histories. The consumer must see the
+histories. A successor's cache is usable only with the current marker
+right for that reset. The consumer must see the
 successor reset through link publication. The producer must hold the
 view from its reset or previous renewal, including across producer
 handoffs. The consumer publishes a nondecreasing logical head, including
