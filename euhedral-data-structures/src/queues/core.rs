@@ -10,7 +10,7 @@
 use super::chunk::{Chunk, ChunkPool, FULL, LINK, SlotStorage, TaggedSlot};
 use super::consumer_claim::{ConsumerLock, QueueClaim};
 use super::queue::Sink;
-use super::queue_utils::{INCREMENT, MAX_SIZE, RESIZING, RingLayout, SHIFT};
+use super::queue_utils::{INCREMENT, MAX_SIZE, RESIZING, RingLayout, SHIFT, sp_credit_epoch};
 use crate::atomics::CachePadded;
 use std::cell::UnsafeCell;
 use std::ptr;
@@ -26,6 +26,8 @@ struct ConsumerState<T, S: SlotStorage<T> = TaggedSlot<T>> {
 struct ProducerState<T, S: SlotStorage<T> = TaggedSlot<T>> {
     epoch: AtomicI64,
     tail_chunk: AtomicPtr<Chunk<T, S>>,
+    /// Only the single producer accesses this between links and entry acquisitions.
+    waiting_for_entry: UnsafeCell<bool>,
 }
 
 /// Fixed at construction and read by every operation.
@@ -122,6 +124,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             producer: CachePadded::new(ProducerState {
                 epoch: AtomicI64::new(window),
                 tail_chunk: AtomicPtr::new(first),
+                waiting_for_entry: UnsafeCell::new(false),
             }),
             shared: CachePadded::new(Shared {
                 pool,
@@ -217,11 +220,16 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         unsafe { chunk.slots.get_unchecked(idx) }
     }
 
-    fn allocate_chunk(&self) -> *mut Chunk<T, S> {
-        let chunk = self.shared.pool.pop().unwrap_or_else(|| {
+    fn allocate_chunk<const CONSUMER_ENTERED: bool>(&self) -> *mut Chunk<T, S> {
+        let chunk = if let Some(chunk) = self.shared.pool.pop() {
+            if !CONSUMER_ENTERED {
+                chunk.consumer_entered.store(false, Ordering::Relaxed);
+            }
+            chunk
+        } else {
             self.shared.chunks_allocated.fetch_add(1, Ordering::Relaxed);
-            Chunk::new(self.config.ring.len())
-        });
+            Chunk::with_consumer_entry(self.config.ring.len(), CONSUMER_ENTERED)
+        };
         Box::into_raw(chunk)
     }
 
@@ -257,10 +265,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     #[inline]
     pub(crate) unsafe fn sp_offer(&self, item: T) -> Result<(), T> {
         let tail = self.tail.load(Ordering::Relaxed);
-        while self.producer.epoch.load(Ordering::Relaxed) == tail {
-            if !unsafe { self.sp_make_room(tail) } {
-                return Err(item);
-            }
+        if self.producer.epoch.load(Ordering::Relaxed) == tail
+            && unsafe { self.sp_make_room(tail) }.is_none()
+        {
+            return Err(item);
         }
         let chunk = unsafe { &*self.producer.tail_chunk.load(Ordering::Relaxed) };
         unsafe { self.slot_at(chunk, tail).publish(item) };
@@ -281,16 +289,16 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         let mut drain = VecPrefixDrain::new(items);
         while drain.remaining() > 0 {
             let tail = self.tail.load(Ordering::Relaxed);
-            let room = self
+            let mut room = self
                 .producer
                 .epoch
                 .load(Ordering::Relaxed)
                 .wrapping_sub(tail);
             if room <= 0 {
-                if !unsafe { self.sp_make_room(tail) } {
+                let Some(epoch) = (unsafe { self.sp_make_room(tail) }) else {
                     break;
-                }
-                continue;
+                };
+                room = epoch.wrapping_sub(tail);
             }
 
             let count = ((room >> SHIFT) as usize).min(drain.remaining());
@@ -307,28 +315,49 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         drain.taken()
     }
 
-    /// The producer has caught up with `epoch`. Raises it if the consumer freed room, otherwise starts
-    /// a new chunk; returns false only for a full bounded queue.
-    unsafe fn sp_make_room(&self, tail: i64) -> bool {
-        let head = self.consumer.head.load(Ordering::Acquire);
-        let next_epoch = head.wrapping_add(self.config.window);
-        let room = next_epoch.wrapping_sub(tail);
-        if room > 0 && room <= self.config.window {
-            self.producer.epoch.store(next_epoch, Ordering::Relaxed);
-            return true;
-        }
+    /// Grants room for the next offer and returns the new epoch.
+    ///
+    /// # Safety
+    ///
+    /// The sole producer has exhausted the current chunk's epoch at `tail`.
+    unsafe fn sp_make_room(&self, tail: i64) -> Option<i64> {
         if self.config.bounded {
-            return false;
+            // SAFETY: a bounded queue stays in its initial chunk.
+            return unsafe { self.sp_refresh_credit(tail) };
+        }
+
+        // SAFETY: this queue has one active producer, which owns this entry cache.
+        let waiting_for_entry = unsafe { &mut *self.producer.waiting_for_entry.get() };
+        if *waiting_for_entry {
+            let chunk = self.producer.tail_chunk.load(Ordering::Relaxed);
+            // SAFETY: this producer cannot retire the tail chunk before linking its successor.
+            // Entry orders the following head sample after this activation's boundary store.
+            *waiting_for_entry = !unsafe { &*chunk }.consumer_entered.load(Ordering::Acquire);
+        }
+        // SAFETY: a clear cache means the initial chunk or an acquired entry.
+        if !*waiting_for_entry && let Some(epoch) = unsafe { self.sp_refresh_credit(tail) } {
+            return Some(epoch);
         }
 
         let old = self.producer.tail_chunk.load(Ordering::Relaxed);
-        let next = self.allocate_chunk();
+        let next = self.allocate_chunk::<false>();
+        *waiting_for_entry = true;
         unsafe { self.link(old, next, tail) };
         self.producer.tail_chunk.store(next, Ordering::Relaxed);
-        self.producer
-            .epoch
-            .store(tail.wrapping_add(self.config.window), Ordering::Relaxed);
-        true
+        let epoch = tail.wrapping_add(self.config.window);
+        self.producer.epoch.store(epoch, Ordering::Relaxed);
+        Some(epoch)
+    }
+
+    /// # Safety
+    ///
+    /// The sole producer has exhausted the epoch at `tail` and established entry into this chunk.
+    #[inline]
+    unsafe fn sp_refresh_credit(&self, tail: i64) -> Option<i64> {
+        let head = self.consumer.head.load(Ordering::Acquire);
+        let epoch = sp_credit_epoch(head, tail, self.config.window)?;
+        self.producer.epoch.store(epoch, Ordering::Relaxed);
+        Some(epoch)
     }
 
     // ----- Multiple producers -----
@@ -472,7 +501,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     #[cold]
     #[inline(never)]
     unsafe fn mp_resize(&self, old: *mut Chunk<T, S>, tail: i64) -> *mut Chunk<T, S> {
-        let next = self.allocate_chunk();
+        let next = self.allocate_chunk::<true>();
         self.producer.tail_chunk.store(next, Ordering::Relaxed);
         self.producer
             .epoch
@@ -623,6 +652,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         };
         unsafe { *self.consumer.head_chunk.get() = next };
         self.consumer.head.store(head, Ordering::Release);
+        // SAFETY: the sole consumer now holds the successor as its head chunk.
+        let entered = &unsafe { &*next }.consumer_entered;
+        if !entered.load(Ordering::Relaxed) {
+            entered.store(true, Ordering::Release);
+        }
         unsafe { self.release_chunk(chunk_ptr) };
     }
 }
