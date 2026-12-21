@@ -39,7 +39,10 @@ The registering thread retains that view through its unlock, fence and
 recheck, so the recheck observes the publication or a later write.
 
 The native fire and registration recheck paths record the local order
-edges on their actual atomics. Applying the final-cut implications to a
+edges on their actual atomics. Each operation keeps a pending token through
+its atomic steps and until any callback that it takes has returned. The
+operation ledger retains pending rechecks, retries, fire claims, and
+invocations. A normal return consumes the token. Applying the final-cut implications to a
 whole execution still needs the identification of the final holder and of
 the matching modification history. The Rust guard lifetime and boxed
 callback dispatch are part of the reviewed boundary.

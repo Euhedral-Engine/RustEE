@@ -74,7 +74,7 @@ class VirTrust(unittest.TestCase):
             ("option::t%Option", "Some", '"claim"', claim,
              "euhedral_data_structures::sync::completion_hook::registration", "begin"),
             ("option::t%Option", "Some", '"pending"', '(Typ TypParam "F")',
-             "euhedral_data_structures::sync::completion_hook::slot", "deliver"),
+             "euhedral_data_structures::sync::completion_hook::registration", "deliver"),
             ("option::t%Option", "Some", '"item"', '(Typ TypParam "T")',
              "euhedral_data_structures::pool::object", "_VERUS_VERIFIED_get_or_create"),
             ("result::t%Result", "Err", '"result"', '(Typ TypParam "T")',
@@ -110,6 +110,7 @@ class VirTrust(unittest.TestCase):
                 self.assertEqual(uses(assumption, name="_VERUS_VERIFIED_take_with_reset"), {"assume": 1})
             elif local == '"claim"':
                 self.assertEqual(uses(assumption, name="finish"), {})
+                self.assertEqual(uses(assumption, name="prepare_fire"), {})
                 self.assertEqual(uses(assumption.replace(local, '"item"')), {"assume": 1})
             for forged in (
                 assumption.replace("RustcId 12", "RustcId untrusted"),

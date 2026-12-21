@@ -23,6 +23,9 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use super::fired_history::fire_history;
 use super::{FireInvariant, IsThread};
+use super::progress::{Pending, Progress};
+#[cfg(verus_keep_ghost)]
+use super::Phase;
 
 verus! {
 
@@ -30,21 +33,38 @@ type RecheckResult = (
     bool, Ghost<Event>, Ghost<Event>, Ghost<Event>, Tracked<IsThread>, Tracked<ViewSeen>,
 );
 type FireAttempt<'a, T> = (
-    bool, Option<ClaimGuard<'a, T>>, Ghost<Event>, Ghost<Option<Event>>, Tracked<Option<FailedRead>>, Tracked<ViewSeen>,
+    bool, Option<ClaimGuard<'a, T>>, Ghost<Event>, Ghost<Option<Event>>, Tracked<Option<FailedRead>>, Tracked<ViewSeen>, Tracked<Pending>,
 );
 type RetryResult<'a, T> = (
-    bool, Option<ClaimGuard<'a, T>>, Ghost<Event>, Ghost<Event>, Ghost<Event>, Ghost<Option<Event>>, Tracked<Option<FailedRead>>, Tracked<ViewSeen>,
+    bool, Option<ClaimGuard<'a, T>>, Ghost<Event>, Ghost<Event>, Ghost<Event>, Ghost<Option<Event>>, Tracked<Option<FailedRead>>, Tracked<ViewSeen>, Tracked<Pending>,
 );
 
 pub(super) struct FiredFlag {
     atomic: PAtomicWeakBool,
+    progress: Progress,
     #[allow(dead_code, reason = "the invariant is used only by Verus")]
     inv: Tracked<FireInvariant>,
 }
 
 impl FiredFlag {
     pub closed spec fn wf(&self) -> bool {
-        self.inv@.constant().0.loc() == self.loc()
+        &&& self.inv@.constant().0.loc() == self.loc()
+        &&& self.ledger().wf()
+        &&& self.ledger().namespace() == self.namespace()
+    }
+
+    #[inline]
+    pub(super) fn progress(&self) -> (progress: &Progress)
+        requires self.wf(),
+        ensures progress == self.ledger(), progress.wf(), progress.namespace() == self.namespace(),
+        opens_invariants none
+        no_unwind
+    {
+        &self.progress
+    }
+
+    pub closed spec fn ledger(&self) -> &Progress {
+        &self.progress
     }
 
     pub closed spec fn namespace(&self) -> int {
@@ -91,7 +111,8 @@ impl FiredFlag {
             }
         }
         let tracked inv = FireInvariant::new((points_to, initial), points_to, namespace);
-        FiredFlag { atomic, inv: Tracked(inv) }
+        let progress = Progress::new(Ghost(namespace));
+        FiredFlag { atomic, progress, inv: Tracked(inv) }
     }
 
     #[inline]
@@ -278,11 +299,13 @@ impl FiredFlag {
         &self,
         slot: &'a ClaimCell<T>,
         local: &mut LocalOrder,
-    ) -> ((already, guard, publication, attempted, failed, final_view): FireAttempt<'a, T>)
+    ) -> ((already, guard, publication, attempted, failed, final_view, ticket): FireAttempt<'a, T>)
         requires
             self.wf(),
             slot.wf(),
         ensures
+            self.ledger().owns(ticket@),
+            ticket@.element().1 == if already { Phase::Publishing } else { Phase::Claiming },
             publication@.occurred(),
             already ==> guard.is_none() && attempted@.is_none() && failed@.is_none(),
             !already ==> {
@@ -311,11 +334,13 @@ impl FiredFlag {
         no_unwind
     {
         broadcast use group_view_history;
+        let ticket = self.progress().begin(Ghost(Phase::Publishing));
         let tracked mut view = ViewSeen::new();
         let (already, publication, _publisher) = self.publish(local, Tracked(&mut view));
         if already {
-            return (already, None, publication, Ghost(None), Tracked(None), Tracked(view));
+            return (already, None, publication, Ghost(None), Tracked(None), Tracked(view), ticket);
         }
+        let ticket = self.progress().advance(ticket, Ghost(Phase::Claiming));
         let ghost published_view = view@;
         let (guard, _claim, _claimer, failed) = slot.try_claim_event(local, Tracked(&mut view));
         proof {
@@ -326,7 +351,7 @@ impl FiredFlag {
                 self.inv@.constant().0.get_timestamp_monotonic(acquired, published_view);
             }
         }
-        (already, guard, publication, Ghost(Some(_claim@)), failed, Tracked(view))
+        (already, guard, publication, Ghost(Some(_claim@)), failed, Tracked(view), ticket)
     }
 
     #[inline]
@@ -336,14 +361,20 @@ impl FiredFlag {
         guard: ClaimGuard<'a, T>,
         local: &mut LocalOrder,
         Tracked(initial_view): Tracked<ViewSeen>,
-    ) -> ((fired, claimed, unlock, fence, read, retry, failed, final_view): RetryResult<'a, T>)
+        ticket: Tracked<Pending>,
+    ) -> ((fired, claimed, unlock, fence, read, retry, failed, final_view, pending): RetryResult<'a, T>)
         requires
             self.wf(),
             slot.wf(),
             guard.active(),
             guard.ready(initial_view@),
             guard.cell() == slot,
+            self.ledger().owns(ticket@),
+            ticket@.element().1 == Phase::Rechecking,
         ensures
+            self.ledger().owns(pending@),
+            pending@.element().0 == ticket@.element().0,
+            pending@.element().1 == if fired { Phase::Retrying } else { Phase::Rechecking },
             unlock@.occurred(),
             fence@.occurred(),
             read@.occurred(),
@@ -399,8 +430,9 @@ impl FiredFlag {
         }
         let (fired, unlock, fence, read, _rechecking, Tracked(mut view)) = self.recheck_after_releasing(guard, local, Tracked(initial_view));
         if !fired {
-            return (fired, None, unlock, fence, read, Ghost(None), Tracked(None), Tracked(view));
+            return (fired, None, unlock, fence, read, Ghost(None), Tracked(None), Tracked(view), ticket);
         }
+        let ticket = self.progress().advance(ticket, Ghost(Phase::Retrying));
         let ghost retry_view = view@;
         let (claimed, _attempt, _claiming, failed) = slot.try_claim_event(local, Tracked(&mut view));
         proof {
@@ -417,7 +449,7 @@ impl FiredFlag {
                 }
             }
         }
-        (fired, claimed, unlock, fence, read, Ghost(Some(_attempt@)), failed, Tracked(view))
+        (fired, claimed, unlock, fence, read, Ghost(Some(_attempt@)), failed, Tracked(view), ticket)
     }
 
     #[inline]

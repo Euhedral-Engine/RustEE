@@ -1,7 +1,9 @@
 // verus: proven
 //! Connects the registration decision and slot access to the same acquired view.
 
-use super::{fired::FiredFlag, slot};
+#[cfg(verus_keep_ghost)]
+use super::Phase;
+use super::{fired::FiredFlag, progress::{Pending, Progress}, slot};
 use crate::sync::claim_cell::ReleasedMessage;
 use crate::sync::{ClaimCell, ClaimGuard};
 use euhedral_weak_memory::atomic_weak::full_fence::{Event, LocalOrder};
@@ -26,31 +28,40 @@ pub(super) fn begin<'a, T>(
     fired: &FiredFlag,
     slot: &'a ClaimCell<Option<T>>,
     order: &mut LocalOrder,
-) -> ((decision, view): (Registration<'a, T>, Tracked<ViewSeen>))
+) -> ((decision, view, ticket): (Registration<'a, T>, Tracked<ViewSeen>, Tracked<Pending>))
     requires
         fired.wf(),
         slot.wf(),
     ensures
+        fired.ledger().owns(ticket@),
         match decision {
             Registration::Held(guard) =>
-                guard.active() && guard.cell() == slot && guard.ready(view@@),
-            _ => true,
+                guard.active() && guard.cell() == slot && guard.ready(view@@) && ticket@.element().1 == Phase::Registering,
+            Registration::Run => ticket@.element().1 == Phase::Invoking,
+            Registration::Refused => ticket@.element().1 == Phase::Returning,
         },
     opens_invariants [fired.namespace(), slot.namespace()]
     no_unwind
 {
+    let ticket = start_registration(fired);
     let tracked mut view = ViewSeen::new();
     let (already, _, _) = fired.recheck(order, Tracked(&mut view));
     if already {
-        return (Registration::Run, Tracked(view));
+        let ticket = fired.progress().advance(ticket, Ghost(Phase::Invoking));
+        return (Registration::Run, Tracked(view), ticket);
     }
     let (claim, _, _, _) = slot.try_claim_event(order, Tracked(&mut view));
     if let Some(guard) = claim {
-        return (Registration::Held(guard), Tracked(view));
+        return (Registration::Held(guard), Tracked(view), ticket);
     }
     let (already, _, _) = fired.recheck(order, Tracked(&mut view));
-    let decision = if already { Registration::Run } else { Registration::Refused };
-    (decision, Tracked(view))
+    if already {
+        let ticket = fired.progress().advance(ticket, Ghost(Phase::Invoking));
+        (Registration::Run, Tracked(view), ticket)
+    } else {
+        let ticket = fired.progress().advance(ticket, Ghost(Phase::Returning));
+        (Registration::Refused, Tracked(view), ticket)
+    }
 }
 
 #[inline]
@@ -123,6 +134,40 @@ pub(super) fn take_after_fire<T>(
     (taken, write, message)
 }
 
+#[inline]
+pub(super) fn prepare_fire<T>(
+    fired: &FiredFlag,
+    slot: &ClaimCell<Option<T>>,
+    order: &mut LocalOrder,
+) -> ((first, callback, pending): (bool, Option<T>, Tracked<Pending>))
+    requires fired.wf(), slot.wf(),
+    ensures
+        fired.ledger().owns(pending@),
+        pending@.element().1 == if callback.is_some() { Phase::Invoking } else { Phase::Returning },
+        !first ==> callback.is_none(),
+    opens_invariants [fired.namespace(), slot.namespace()]
+    no_unwind
+{
+    let (already, claim, _, _, _, view, pending) = fired.publish_and_claim(slot, order);
+    let callback = match claim {
+        Some(guard) => take_after_fire(fired, guard, order, view).0,
+        None => None,
+    };
+    let ghost phase = if callback.is_some() { Phase::Invoking } else { Phase::Returning };
+    let pending = fired.progress().advance(pending, Ghost(phase));
+    (!already, callback, pending)
+}
+
+#[inline]
+pub(super) fn start_registration(fired: &FiredFlag) -> (ticket: Tracked<Pending>)
+    requires fired.wf(),
+    ensures fired.ledger().owns(ticket@), ticket@.element().1 == Phase::Registering,
+    opens_invariants [fired.namespace()]
+    no_unwind
+{
+    fired.progress().begin(Ghost(Phase::Registering))
+}
+
 pub(super) proof fn acquired_firing_message<T>(
     fired: &FiredFlag,
     tracked guard: &ClaimGuard<'_, Option<T>>,
@@ -153,27 +198,64 @@ pub(super) fn finish<'a, T>(
     offered: T,
     order: &mut LocalOrder,
     Tracked(view): Tracked<ViewSeen>,
-) -> ((result, callback, rechecked): (Result<(), T>, Option<T>, Ghost<bool>))
+    ticket: Tracked<Pending>,
+) -> ((result, callback, rechecked, pending): (Result<(), T>, Option<T>, Ghost<bool>, Tracked<Pending>))
     requires
         fired.wf(),
         slot.wf(),
         guard.active(),
         guard.cell() == slot,
         guard.ready(view@),
+        fired.ledger().owns(ticket@),
+        ticket@.element().1 == Phase::Registering,
     ensures
         result.is_err() ==> result == Err(offered),
+        fired.ledger().owns(pending@),
+        pending@.element().0 == ticket@.element().0,
+        pending@.element().1 == if callback.is_some() { Phase::Invoking } else { Phase::Returning },
         fired.timestamp(guard.claim_view()).is_some()
             && fired.initial() < fired.timestamp(guard.claim_view()).unwrap() ==> rechecked@,
     opens_invariants [fired.namespace(), slot.namespace()]
     no_unwind
 {
     let result = install(&mut guard, offered, Tracked(view));
-    let (_rechecked, claim, _, _, _, _, _, view) = fired.recheck_and_retry(slot, guard, order, Tracked(view));
+    let ticket = fired.progress().advance(ticket, Ghost(Phase::Rechecking));
+    let (_rechecked, claim, _, _, _, _, _, view, ticket) =
+        fired.recheck_and_retry(slot, guard, order, Tracked(view), ticket);
     let callback = match claim {
         Some(guard) => take_and_release(guard, order, view).0,
         None => None,
     };
-    (result, callback, Ghost(_rechecked))
+    let ghost phase = if callback.is_some() { Phase::Invoking } else { Phase::Returning };
+    let ticket = fired.progress().advance(ticket, Ghost(phase));
+    (result, callback, Ghost(_rechecked), ticket)
+}
+
+#[inline]
+pub(super) fn deliver<R, F: FnOnce()>(progress: &Progress, ticket: Tracked<Pending>, result: R, pending: Option<F>)
+    -> ((returned, called): (R, Ghost<Option<F>>))
+    requires
+        progress.wf(),
+        progress.owns(ticket@),
+        ticket@.element().1 == if pending.is_some() { Phase::Invoking } else { Phase::Returning },
+        pending.is_some() ==> call_requires(pending.unwrap(), ()),
+    ensures
+        returned == result,
+        called@ == pending,
+        called@.is_some() ==> call_ensures(called@.unwrap(), (), ()),
+{
+    match pending {
+        Some(callback) => {
+            let _invoked = slot::invoke_once(callback);
+            let ticket = progress.advance(ticket, Ghost(Phase::Returning));
+            progress.finish(ticket);
+            (result, Ghost(Some(_invoked@)))
+        }
+        None => {
+            progress.finish(ticket);
+            (result, Ghost(None))
+        }
+    }
 }
 
 } // verus!

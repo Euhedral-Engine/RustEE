@@ -49,22 +49,4 @@ pub(super) fn invoke_once<F: FnOnce()>(callback: F) -> (called: Ghost<F>)
     Ghost(supplied)
 }
 
-#[inline]
-pub(super) fn deliver<R, F: FnOnce()>(result: R, pending: Option<F>)
-    -> ((returned, called): (R, Ghost<Option<F>>))
-    requires pending.is_some() ==> call_requires(pending.unwrap(), ()),
-    ensures
-        returned == result,
-        called@ == pending,
-        called@.is_some() ==> call_ensures(called@.unwrap(), (), ()),
-{
-    match pending {
-        Some(callback) => {
-            let _invoked = invoke_once(callback);
-            (result, Ghost(Some(_invoked@)))
-        }
-        None => (result, Ghost(None)),
-    }
-}
-
 } // verus!

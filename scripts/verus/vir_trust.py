@@ -55,8 +55,7 @@ SCOPED_ENUM_MOVES = {
     "euhedral_data_structures::sync::completion_hook::registration": {
         "begin": "slot_claim",
         "finish": "slot_claim",
-    },
-    "euhedral_data_structures::sync::completion_hook::slot": {
+        "prepare_fire": "slot_claim",
         "deliver": "slot_callback",
     },
     "euhedral_data_structures::pool::object": {
