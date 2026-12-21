@@ -221,7 +221,7 @@ pub(super) fn clear_shared_batch<T>(consumer: &Consumer<T, Multi>, _access: &Que
         !cleared ==> observed@.discarded.len() == 0 && observed@.released.len() == 0,
         batch@.is_some() == cleared,
         batch@ matches Some(read) ==> read.observes(_access.id(), _access.capacity(), read.steps.len() + 1),
-    opens_invariants [_access.namespace()]
+    opens_invariants any
 {
     let (cleared, observed) = clear_shared(consumer);
     (cleared, observed, Ghost::assume_new())

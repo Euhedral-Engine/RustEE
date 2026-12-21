@@ -19,6 +19,8 @@ verus! {
 
 broadcast use euhedral_weak_memory::atomic_weak::group_view_history;
 
+pub(super) open spec fn claim_namespace() -> int { 0 }
+
 type Latest = (nat, bool, ThreadView);
 type Claim = GhostVar<Latest>;
 type State = (AtomicPointsTo<bool>, (GhostVarAuth<Latest>, Option<Claim>));
@@ -115,6 +117,7 @@ impl QueueClaim {
     #[verifier::type_invariant]
     closed spec fn wf(&self) -> bool {
         self.invariant@.constant().0 == self.native.loc()
+            && self.namespace() == claim_namespace()
     }
 
     pub closed spec fn id(&self) -> Loc {
@@ -126,7 +129,7 @@ impl QueueClaim {
     }
 
     pub(super) fn new() -> (claim: Self)
-        ensures claim.namespace() == 0,
+        ensures claim.namespace() == claim_namespace(),
     {
         let (native, Tracked(points), Tracked(view), Ghost(at)) = PAtomicWeakBool::new(false);
         let ghost latest = (at, false, view@);
@@ -138,7 +141,7 @@ impl QueueClaim {
         let tracked invariant = ObjectiveInvariant::<(CellId, Loc), State, ClaimPredicate>::new(
             (native.loc(), authority.id()),
             (points, (authority, Some(token))),
-            0,
+            claim_namespace(),
         );
         Self { native, invariant: Tracked(invariant) }
     }

@@ -1,11 +1,13 @@
 // verus: proven
 //! Nonblocking acquisition and release of a prefix of consumer claims.
 
+#[cfg(verus_keep_ghost)]
+use super::super::consumer_claim::claim_namespace;
 use super::super::partitioned::ClearPermit;
 use super::{Consumer, Multi, SlotStorage};
 use std::mem::replace;
 pub(in crate::queues) use trusted::singleton;
-use trusted::{Claim, discard_claimed, release_claim, retain_claim};
+use trusted::{Claim, discard_claimed, forget_empty_claims, release_claim, retain_claim};
 #[cfg(verus_keep_ghost)]
 use trusted::{Progress, owner, start_clear};
 use vstd::prelude::*;
@@ -75,6 +77,13 @@ impl<'a, T, S: SlotStorage<T>> ConsumerClaims<'a, T, S> {
         }
     }
 
+    closed spec fn acquired_prefix(&self) -> Seq<Consumer<T, Multi, S>> {
+        match self.count() {
+            Some(count) => self.consumers().take(count as int),
+            None => Seq::empty(),
+        }
+    }
+
     fn new(consumers: &'a [Consumer<T, Multi, S>]) -> (guard: Self)
         ensures guard.count() == Some(0), guard.consumers() == consumers@,
     {
@@ -90,6 +99,7 @@ impl<'a, T, S: SlotStorage<T>> ConsumerClaims<'a, T, S> {
             final(self).count().is_some(),
             final(self).consumers() == old(self).consumers(),
             attempted_claims(final(self).consumers(), final(self).count().unwrap(), attempts@),
+        opens_invariants [claim_namespace()]
         no_unwind
     {
         proof { use_type_invariant(&*self); }
@@ -138,12 +148,8 @@ impl<T, S: SlotStorage<T>> ConsumerClaims<'_, T, S> {
     fn release(&mut self) -> (released: Ghost<Seq<Consumer<T, Multi, S>>>)
         ensures
             final(self).count().is_none(),
-            if old(self).count() is Some {
-                released@ == old(self).consumers().take(old(self).count().unwrap() as int)
-            } else {
-                released@.len() == 0
-            },
-        opens_invariants none
+            released@ == old(self).acquired_prefix(),
+        opens_invariants [claim_namespace()]
         no_unwind
     {
         proof { use_type_invariant(&*self); }
@@ -175,16 +181,18 @@ impl<T, S: SlotStorage<T>> ConsumerClaims<'_, T, S> {
         proof { assert(released.completed() =~= expected); }
         Ghost(released.completed())
     }
-}
 
-impl<T, S: SlotStorage<T>> Drop for ConsumerClaims<'_, T, S> {
     #[inline]
-    fn drop(&mut self)
-        opens_invariants none
+    fn finish(mut self) -> (released: Ghost<Seq<Consumer<T, Multi, S>>>)
+        ensures released@ == self.acquired_prefix(),
+        opens_invariants [claim_namespace()]
         no_unwind
     {
-        let _released = self.release();
+        let released = self.release();
+        forget_empty_claims(self);
+        released
     }
+
 }
 
 pub(in crate::queues) type ClearObservation<P> = (Seq<ClaimAttempt<P>>, Seq<P>, Seq<P>);
@@ -204,6 +212,7 @@ pub(in crate::queues) fn clear_all<T, S: SlotStorage<T>>(
         !cleared ==> observed@.2 == consumers@.take(observed@.0.len() as int - 1),
         !cleared ==> 0 < observed@.0.len() <= consumers@.len(),
         !cleared ==> attempted_claims(consumers@, (observed@.0.len() - 1) as usize, observed@.0),
+    opens_invariants any
 {
     let mut claims = ConsumerClaims::new(consumers);
     let Ghost(attempts) = claims.acquire();
@@ -212,7 +221,7 @@ pub(in crate::queues) fn clear_all<T, S: SlotStorage<T>>(
     let count = _prefix.claimed;
     let len = consumers.len();
     if count != len {
-        let Ghost(released) = claims.release();
+        let Ghost(released) = claims.finish();
         return (false, Ghost((attempts, Seq::empty(), released)));
     }
     let tracked mut cleared = start_clear(consumers@, _prefix._tokens.borrow());
@@ -235,7 +244,7 @@ pub(in crate::queues) fn clear_all<T, S: SlotStorage<T>>(
         index += 1;
     }
     proof { assert(cleared.completed() =~= consumers@); }
-    let Ghost(released) = claims.release();
+    let Ghost(released) = claims.finish();
     (true, Ghost((attempts, cleared.completed(), released)))
 }
 

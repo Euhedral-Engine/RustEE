@@ -2,15 +2,23 @@
 //! Atomic claim transfer and draining under an exclusive consumer claim.
 
 use super::super::super::consumer_claim::ConsumerRight;
+#[cfg(verus_keep_ghost)]
+use super::super::super::consumer_claim::claim_namespace;
 use super::super::{Consumer, Multi, SlotStorage};
+use super::ConsumerClaims;
 use vstd::prelude::*;
 
 verus! {
 
-pub(super) type Claim<T, S> = (Ghost<Consumer<T, Multi, S>>, ConsumerRight);
+#[verifier::reject_recursive_types(T)]
+#[verifier::reject_recursive_types(S)]
+pub(super) tracked struct Claim<T, S: SlotStorage<T>> {
+    ghost _consumer: Consumer<T, Multi, S>,
+    tracked _right: ConsumerRight,
+}
 
-pub(super) open spec fn owner<T, S: SlotStorage<T>>(claim: Claim<T, S>) -> Consumer<T, Multi, S> {
-    claim.0@
+pub(super) closed spec fn owner<T, S: SlotStorage<T>>(claim: Claim<T, S>) -> Consumer<T, Multi, S> {
+    claim._consumer
 }
 
 #[verifier::reject_recursive_types(P)]
@@ -64,15 +72,16 @@ pub(super) fn retain_claim<T, S: SlotStorage<T>>(consumer: &Consumer<T, Multi, S
     ensures
         acquired == token@.is_some(),
         acquired ==> owner(token@.unwrap()) == *consumer,
-    opens_invariants none
+    opens_invariants [claim_namespace()]
     no_unwind
 {
-    let Some(mut guard) = consumer.core.try_lock_consumers() else {
-        return (false, Tracked(None));
+    let (acquired, Tracked(right)) = consumer.core.consumer_claim().try_take();
+    let tracked token = if acquired {
+        Some(Claim { _consumer: *consumer, _right: right.tracked_unwrap() })
+    } else {
+        None
     };
-    let Tracked(right) = guard.take_right();
-    std::mem::forget(guard);
-    (true, Tracked(Some((Ghost(*consumer), right))))
+    (acquired, Tracked(token))
 }
 
 #[verifier::external_body]
@@ -87,10 +96,10 @@ pub(super) fn release_claim<T, S: SlotStorage<T>>(
         !final(progress).is_clearing(),
         final(progress).expected() == old(progress).expected(),
         final(progress).completed() == old(progress).completed().push(*consumer),
-    opens_invariants none
+    opens_invariants [claim_namespace()]
     no_unwind
 {
-    consumer.core.consumer_claim().release_right(Tracked(_claim@.1));
+    consumer.core.consumer_claim().release_right(Tracked(_claim@._right));
     proof { progress._completed = progress._completed.push(*consumer); }
 }
 
@@ -106,6 +115,7 @@ pub(super) fn discard_claimed<T, S: SlotStorage<T>>(
         final(progress).is_clearing(),
         final(progress).expected() == old(progress).expected(),
         final(progress).completed() == old(progress).completed().push(*consumer),
+    opens_invariants any
 {
     // SAFETY: the borrowed claim keeps this caller the exclusive consumer throughout the drain.
     unsafe { consumer.core.sc_drain(&mut drop, &mut |_| false, u64::MAX) };
@@ -122,4 +132,23 @@ pub(in crate::queues) fn singleton<T>(value: &T) -> (slice: &[T])
     std::slice::from_ref(value)
 }
 
+#[verifier::external_body]
+#[inline]
+pub(super) fn forget_empty_claims<T, S: SlotStorage<T>>(guard: ConsumerClaims<'_, T, S>)
+    requires guard.count().is_none(),
+    opens_invariants none
+    no_unwind
+{
+    std::mem::forget(guard);
+}
+
 } // verus!
+
+// Verus only checks empty-mask Drop impls. Unwinding an item destructor in clear_all
+// can leave live claims here. The checked exits release and consume the guard.
+impl<T, S: SlotStorage<T>> Drop for ConsumerClaims<'_, T, S> {
+    #[inline]
+    fn drop(&mut self) {
+        self.release();
+    }
+}
