@@ -182,6 +182,13 @@ impl FreeIds {
             && #[trigger] checks.dom().contains(b) ==> ordered_observations(checks[a], checks[b])
     }
 
+    pub(super) proof fn missed_domain(&self, bound: usize, inspected: nat, checks: Map<nat, WordObservation>)
+        requires self.missed(bound, inspected, checks),
+        ensures checks.dom() == Set::<nat>::range(0, inspected),
+    {
+        assert(checks.dom() =~= Set::<nat>::range(0, inspected));
+    }
+
     pub(super) proof fn missed_word(
         &self, bound: usize, inspected: nat, checks: Map<nat, WordObservation>, word: nat,
     )

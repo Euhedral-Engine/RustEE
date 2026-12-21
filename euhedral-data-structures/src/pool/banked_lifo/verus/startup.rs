@@ -11,8 +11,9 @@ use super::super::{epoch, record};
 use super::epoch_refs::{EpochIdentity, EpochLease, EpochStartPublication};
 use super::id_model::IdLease;
 use super::inventory::{SweepResult, WordObservation, bitmap_inventory};
-use super::metadata::VacantEpoch;
+use super::metadata::{MetadataKey, VacantEpoch};
 use super::pending::PendingEpoch;
+use super::record_fields::VacantRecord;
 use euhedral_weak_memory::thread_view::ThreadView;
 
 verus! {
@@ -81,7 +82,7 @@ impl BankedLifo {
     }
 
     pub(in crate::pool) closed spec fn storage_ready(&self, ready: BankedReady) -> bool {
-        &&& self.free_records.wf() && self.free_records.capacity() == self.records@.len()
+        &&& self.record_allocation_shape()
         &&& self.free_records.started(ready.record_registration().0)
         &&& self.epoch_storage_started(ready)
         &&& ready.charges.set() == Set::<int>::range(self.records@.len() as int, self.epochs@.len() as int)
@@ -92,8 +93,8 @@ impl BankedLifo {
 
     pub(in crate::pool::banked_lifo) proof fn record_allocation_range(&self, ready: BankedReady)
         requires self.storage_ready(ready),
-        ensures self.free_records.wf(), self.free_records.started(ready.record_registration().0),
-            self.free_records.capacity() == self.records@.len(),
+        ensures self.record_allocation_shape(), self.free_records.started(ready.record_registration().0),
+            self.free_records.wf(), self.free_records.capacity() == self.records@.len(),
     {}
 
     pub(in crate::pool::banked_lifo) proof fn take_epoch_charge(
@@ -156,6 +157,7 @@ impl BankedLifo {
             self.backing_namespace() == backing_namespace(record_ns, epoch_ns),
     {
         self.confirm_head_input(initial.owners(), view, link_ns, full);
+        self.confirm_record_allocation_shape((record_ns.0, record_ns.1, record_ns.2));
         let tracked records = self.free_records.start(initial.record_start);
         let tracked epochs = self.free_epochs.start(initial.epoch_start);
         (initial.owners, BankedReady { records, epochs, charges: initial.charges, epoch_ns: (epoch_ns.0, epoch_ns.1),
@@ -207,6 +209,19 @@ impl BankedLifo {
         &&& initial.epoch_start.instance_id() == self.free_epochs.start_id()
         &&& initial.charges.set() == Set::<int>::range(record_count, epoch_count)
     }
+}
+
+pub(in crate::pool::banked_lifo) tracked struct RecordClaim {
+    pub ghost key: MetadataKey,
+    pub tracked bit: IdLease,
+    pub tracked vacancy: VacantRecord,
+    pub tracked revision: bitmap_inventory::samples,
+}
+
+pub(in crate::pool::banked_lifo) tracked struct RecordAllocation {
+    pub tracked claim: Option<RecordClaim>,
+    pub tracked inspected: Map<nat, WordObservation>,
+    pub ghost sweep: Option<SweepResult>,
 }
 
 pub(in crate::pool::banked_lifo) tracked struct StartedEpoch {

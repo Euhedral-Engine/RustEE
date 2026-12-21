@@ -48,6 +48,7 @@ proven = [
     "src/pool/banked_lifo/gate.rs",
     "src/pool/banked_lifo/link.rs",
     "src/pool/banked_lifo/record.rs",
+    "src/pool/banked_lifo/record_allocate.rs",
     "src/pool/banked_lifo/references.rs",
     "src/pool/banked_lifo/tagged.rs",
     "src/pool/banked_lifo/verus/active_chain.rs",

@@ -293,6 +293,29 @@ impl BankedLifo {
         &&& self.records@[id as int].key().registry == self.free_records.start_id()
     }
 
+    pub(super) open spec fn record_allocation_shape(&self) -> bool {
+        &&& self.encoding.wf()
+        &&& self.records@.len() == 2 * (self.encoding.capacity() as int)
+        &&& self.free_records.wf() && self.free_records.capacity() == self.records@.len()
+        &&& forall|id: usize| id < self.records@.len() ==> #[trigger] self.record_at(id)
+    }
+
+    pub(super) proof fn confirm_record_allocation_shape(&self, ns: (int, int, int))
+        requires
+            self.encoding.wf(), self.records@.len() == 2 * (self.encoding.capacity() as int),
+            self.free_records.wf(), self.free_records.capacity() == self.records@.len(),
+            self.backing_namespace() != ns.1,
+            super::record::directory(self.records@, self.free_records.keys(), ns.0, ns.1, ns.2,
+                (self.backing_budget(), self.epochs@.len() as int), self.backing_id()),
+        ensures self.record_allocation_shape(),
+    {
+        assert forall|id: usize| id < self.records@.len() implies #[trigger] self.record_at(id) by {
+            super::record::directory_entry(self.records@, self.free_records.keys(), ns,
+                (self.backing_budget(), self.epochs@.len() as int), self.backing_id(), id);
+            self.free_records.registered_key(id);
+        }
+    }
+
     pub(super) proof fn project_record_at(&self, id: usize)
         requires self.record_at(id),
         ensures
@@ -301,6 +324,9 @@ impl BankedLifo {
             self.records@[id as int].key().registry == self.free_records.start_id(),
             self.records@[id as int].key().index == id,
             self.records@[id as int].ref_count().backing_id() == self.backing_id(),
+            self.free_records.keys().dom().contains(id as nat),
+            self.free_records.keys()[id as nat] == self.records@[id as int].key(),
+            !self.records@[id as int].key().is_epoch,
     {
         let entry = self.records@[id as int];
         entry.expose_count();

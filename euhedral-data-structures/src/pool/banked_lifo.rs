@@ -28,6 +28,7 @@ mod free_ids;
 mod gate;
 mod link;
 mod record;
+mod record_allocate;
 mod references;
 mod tagged;
 pub(super) mod trusted;
@@ -146,7 +147,7 @@ impl BankedLifo {
             let expected = head.fast.tagged.current();
             let (available, id) = self.encoding.unpack(expected);
             if expected == self.empty() {
-                let Some(proposed) = self.free_records.take_below(self.encoding.bound(1)) else {
+                let Some(proposed) = self.try_allocate_record(1) else {
                     continue;
                 };
                 let epoch = self.new_epoch();
@@ -168,10 +169,7 @@ impl BankedLifo {
                 continue;
             }
             self.settle_debt(id);
-            let Some(proposed) = self
-                .free_records
-                .take_below(self.encoding.bound(available + 1))
-            else {
+            let Some(proposed) = self.try_allocate_record(available + 1) else {
                 self.release_record(id, 1);
                 continue;
             };
@@ -262,9 +260,7 @@ impl BankedLifo {
         self.settle_debt(id);
         let top = self.record_slot(head, id);
         let next = self.links[top as usize].load();
-        let proposed = self
-            .free_records
-            .take_below(self.encoding.bound(available))?;
+        let proposed = self.try_allocate_record(available)?;
         self.write_record(proposed, next, epoch, available, NO_DEBT);
         if Self::replace(head, expected, self.encoding.pack(available, proposed)) {
             self.release_record(id, u64::from(available) + 2);
