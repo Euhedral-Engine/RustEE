@@ -702,7 +702,8 @@ impl Record {
         ensures
             final(vs)@.contains(old(vs)@), seen@.0.loc() == self.epoch_loc(),
             load_relaxed(seen@.0, old(vs)@, final(vs)@, value, seen@.1.timestamp, seen@.1.message_view),
-            seen@.1.timestamp == right.stamp().last,
+            seen@.0 == right.stamp().point,
+            seen@.1.timestamp == right.stamp().last && seen@.1.order == Ordering::Relaxed,
             value == right.stamp().point.hist().value(seen@.1.timestamp),
             value == right.identity().index() as u64,
         opens_invariants [self.namespace(), self.ref_count().namespace()]

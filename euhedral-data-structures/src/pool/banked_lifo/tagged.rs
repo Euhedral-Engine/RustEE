@@ -612,7 +612,13 @@ proof fn finish_handoff(
         FieldsPred::writer(output.1) == FieldsPred::writer(fields),
         output.2.instance_id() == key.11 && output.2.key() == observed.value().closure.unwrap().epoch,
         output.2.value() == FieldsPred::writer(fields).cursor.last + 1,
-        result.is_ok() ==> event.load_timestamp == FieldsPred::writer(fields).cursor.last,
+        if result.is_ok() {
+            &&& event.load_timestamp == FieldsPred::writer(fields).cursor.last
+            &&& before.hist().is_max_timestamp(event.load_timestamp)
+            &&& fields.0.0.hist().is_max_timestamp(event.load_timestamp + 1)
+        } else {
+            event.load_timestamp >= output.2.value()
+        },
         before.get_timestamp(view).is_some(),
         before.get_timestamp(view).unwrap() > FieldsPred::writer(fields).cursor.last,
 {
@@ -1130,6 +1136,7 @@ impl TaggedHead {
             &&& in_range(word, self.capacity())
             &&& final(vs)@.contains(old(vs)@)
             &&& observation@.0.loc() == self.loc()
+            &&& observation@.1.order == Ordering::Acquire
             &&& load_acquire(observation@.0, old(vs)@, final(vs)@, word, observation@.1.timestamp, observation@.1.message_view)
             &&& receipt@.1.instance_id() == self.history_id()
             &&& receipt@.1.element().0 == observation@.1.timestamp
@@ -1474,6 +1481,7 @@ impl TaggedHead {
             final(vs)@.contains(evidence@.message.value().view),
             evidence@.before.loc() == self.cohort_loc(),
             evidence@.after.loc() == self.cohort_loc(),
+            evidence@.event.success_order == order, evidence@.event.failure_order.is_none(), evidence@.event.weak.is_none(),
             evidence@.before.hist().is_max_timestamp(evidence@.event.load_timestamp),
             evidence@.after.hist().is_max_timestamp(evidence@.event.load_timestamp + 1),
             update_success(evidence@.before, evidence@.after, old(vs)@, final(vs)@, word, word, order, evidence@.event),
@@ -1540,6 +1548,10 @@ impl TaggedHead {
         ensures
             final(vs)@.contains(old(vs)@),
             evidence@.0.before.loc() == self.cohort_loc(), evidence@.0.after.loc() == self.cohort_loc(),
+            evidence@.0.event.success_order == Ordering::AcqRel,
+            evidence@.0.event.failure_order == Some(Ordering::Acquire), evidence@.0.event.weak == Some(false),
+            evidence@.0.before.get_timestamp(old(vs)@).is_some() ==>
+                evidence@.0.before.get_timestamp(old(vs)@).unwrap() <= evidence@.0.event.load_timestamp,
             if result.is_ok() {
                 evidence@.1.is_none() && evidence@.3.is_none() && evidence@.4.is_some()
             } else {
@@ -1627,7 +1639,7 @@ impl TaggedHead {
                         expected, new, Ordering::AcqRel, evidence@.0.event)
                     &&& cohort_encoding(self.capacity()).valid_word(word)
                 },
-                Err(actual) => actual != expected
+                Err(actual) => actual != expected && evidence@.0.before == evidence@.0.after
                     && (actual == UNINITIALIZED || cohort_encoding(self.capacity()).valid_word(actual))
                     && update_fail(evidence@.0.before, evidence@.0.after, old(vs)@, final(vs)@, actual, Ordering::Acquire, evidence@.0.event),
             },
@@ -1785,14 +1797,19 @@ impl TaggedHead {
             {
                 let (before, after, event) = receipt@.1@;
                 &&& before.loc() == epoch.cursor_loc() && after.loc() == epoch.cursor_loc()
+                &&& event.success_order == Ordering::AcqRel && event.failure_order == Some(Ordering::Acquire)
+                &&& event.weak == Some(false)
                 &&& if result.is_ok() {
                     &&& result.unwrap() == INIT as u64
                     &&& event.load_timestamp + 1 == receipt@.0.value()
+                    &&& before.hist().is_max_timestamp(event.load_timestamp)
+                    &&& after.hist().is_max_timestamp(event.load_timestamp + 1)
                     &&& update_success(before, after, old(vs)@, final(vs)@, INIT as u64, top_slot as u64,
                         Ordering::AcqRel, event)
                 } else {
                     &&& result.unwrap_err() != INIT as u64
                     &&& before == after
+                    &&& event.load_timestamp >= receipt@.0.value()
                     &&& update_fail(before, after, old(vs)@, final(vs)@, result.unwrap_err(), Ordering::Acquire, event)
                 }
             },
@@ -2117,7 +2134,10 @@ impl TaggedHead {
             word != UNINITIALIZED && cohort_encoding(self.capacity()).valid_word(word),
             evidence@.before.loc() == self.cohort_loc(),
             evidence@.after.loc() == self.cohort_loc(),
+            evidence@.event.success_order == Ordering::Acquire,
+            evidence@.event.failure_order.is_none(), evidence@.event.weak.is_none(),
             evidence@.before.hist().is_max_timestamp(evidence@.event.load_timestamp),
+            evidence@.after.hist().is_max_timestamp(evidence@.event.load_timestamp + 1),
             update_success(evidence@.before, evidence@.after, old(vs)@, final(vs)@, word, word, Ordering::Acquire, evidence@.event),
             final(vs)@.contains(old(vs)@),
         opens_invariants [self.namespace()]

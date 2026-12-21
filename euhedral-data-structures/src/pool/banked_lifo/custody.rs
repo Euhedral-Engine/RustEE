@@ -583,6 +583,9 @@ impl BankedLifo {
             if held.is_some() {
                 let value = held.unwrap().publication.value();
                 &&& id == value.epoch.index()
+                &&& received@.unwrap().0 == value.fields.epoch.point
+                &&& received@.unwrap().0.loc() == self.records@[record as int].epoch_loc()
+                &&& received@.unwrap().1.order == Ordering::Relaxed
                 &&& received@.unwrap().1.timestamp == value.fields.epoch.last
                 &&& load_relaxed(received@.unwrap().0, old(view)@, final(view)@, id as u64,
                     received@.unwrap().1.timestamp, received@.unwrap().1.message_view)
