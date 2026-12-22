@@ -91,10 +91,12 @@ the registered record and epoch directories.
 
 A relaxed debt precheck observing a predecessor issues one exchange
 right. The acquire-release exchange consumes that right and records
-its exact previous value. The claimant receives the predecessor's
-reference budget and releases it using the record's published birth
-field. The settlement receipt identifies the predecessor generation,
-the birth read, and the bitmap return when the last reference falls.
+its exact previous value. The claimant takes the original predecessor
+references together with their release obligation. The count decrement
+consumes those references and supplies the evidence used to settle the
+checkout. The last decrement also requires the bitmap return for the
+same occupation. The settlement receipt identifies the predecessor
+generation, the birth read, and that return.
 A raw pin or a pending membership covers the debt operations.
 The exchange updates one of the updater's references with the new view.
 A membership keeps its backing until it completes or is promoted.

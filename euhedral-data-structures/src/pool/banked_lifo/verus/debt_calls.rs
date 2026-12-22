@@ -13,7 +13,7 @@ use vstd::invariant::InvariantPredicate;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
-use super::super::custody::DebtPaymentDone;
+use super::super::custody::{DebtPaymentDone, DebtReleaseSeal};
 use super::super::encoding::{Encoding, FIRST_EPOCH};
 
 use super::super::record::NO_DEBT;
@@ -255,6 +255,7 @@ pub ghost struct DebtLedger {
     pub paid: Map<DebtKey, ref_model::exchanges>,
     pub paying: Map<DebtKey, ReferenceUnits>,
     pub discharged: Map<DebtKey, DebtPaymentDone>,
+    pub seals: Map<DebtKey, DebtReleaseSeal>,
     pub drafts: Map<DebtKey, DebtDraft>,
 }
 
@@ -282,6 +283,8 @@ tokenized_state_machine! {
             #[sharding(persistent_map)]
             pub discharged: Map<DebtKey, DebtPaymentDone>,
             #[sharding(storage_map)]
+            pub seals: Map<DebtKey, DebtReleaseSeal>,
+            #[sharding(storage_map)]
             pub outstanding: Map<DebtKey, Option<ReferenceUnits>>,
             #[sharding(storage_map)]
             pub exchanges: Map<DebtKey, ref_model::exchanges>,
@@ -295,6 +298,9 @@ tokenized_state_machine! {
             &&& self.exchanges == self.state.paid
             &&& self.paying == self.state.paying
             &&& self.discharged == self.state.discharged
+            &&& self.seals == self.state.seals && self.seals.dom() == self.discharged.dom()
+            &&& forall|key: DebtKey| #[trigger] self.state.seals.dom().contains(key)
+                ==> self.state.seals[key].done() == self.state.discharged[key]
             &&& self.paying.dom().disjoint(self.discharged.dom())
             &&& self.discharged.dom().subset_of(self.state.paid.dom())
             &&& forall|key: DebtKey| #[trigger] self.state.discharged.dom().contains(key) ==>
@@ -325,10 +331,11 @@ tokenized_state_machine! {
         init! {
             start(registry: InstanceId) {
                 init registry = registry;
-                init state = DebtLedger { origins: Map::empty(), paid: Map::empty(), paying: Map::empty(), discharged: Map::empty(), drafts: Map::empty() };
+                init state = DebtLedger { origins: Map::empty(), paid: Map::empty(), paying: Map::empty(), discharged: Map::empty(), seals: Map::empty(), drafts: Map::empty() };
                 init committed = Map::empty();
                 init paying = Map::empty();
                 init discharged = Map::empty();
+                init seals = Map::empty();
                 init outstanding = Map::empty();
                 init exchanges = Map::empty();
                 init drafts = Map::empty();
@@ -367,19 +374,22 @@ tokenized_state_machine! {
         }
 
         transition! {
-            discharge(key: DebtKey, done: DebtPaymentDone) {
+            discharge(key: DebtKey, seal: DebtReleaseSeal) {
+                let done = seal.done();
                 require(done.key() == key);
                 remove paying -= [key => done.units()];
+                deposit seals += [key => seal];
                 add discharged (union)= [key => done];
                 update state = DebtLedger { paying: pre.state.paying.remove(key),
-                    discharged: pre.state.discharged.insert(key, done), ..pre.state };
+                    discharged: pre.state.discharged.insert(key, done), seals: pre.state.seals.insert(key, seal), ..pre.state };
             }
         }
 
         #[inductive(discharge)]
-        fn discharge_inductive(pre: Self, post: Self, key: DebtKey, done: DebtPaymentDone) {
+        fn discharge_inductive(pre: Self, post: Self, key: DebtKey, seal: DebtReleaseSeal) {
             assert(post.paying =~= pre.paying.remove(key));
-            assert(post.discharged =~= pre.discharged.insert(key, done));
+            assert(post.discharged =~= pre.discharged.insert(key, seal.done()));
+            assert(post.seals.dom() =~= post.discharged.dom());
         }
 
         property! {
@@ -468,7 +478,7 @@ impl DebtCustody {
         ensures custody.constant().0 == registry, custody.namespace() == namespace,
     {
         let tracked (Tracked(instance), Tracked(state), _, _, _) =
-            debt_storage::Instance::start(registry, Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty());
+            debt_storage::Instance::start(registry, Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty());
         let ghost key = (registry, instance.id());
         ObjectiveInvariant::new(key, (instance, state), namespace)
     }
@@ -544,48 +554,22 @@ impl DebtCustody {
         state.0.payment(commit.key(), commit.value(), state.1.value().paid[commit.key()], &state.1, commit)
     }
 
-    pub(in crate::pool::banked_lifo) proof fn withdraw(
-        tracked state: &mut DebtState, tracked commit: &DebtCommitted, tracked paid: ref_model::exchanges,
-    ) -> (tracked checkout: (Option<ReferenceUnits>, Option<DebtPayment>))
-        requires
-            old(state).0.id() == old(state).1.instance_id() && old(state).0.id() == commit.instance_id(),
-            !old(state).1.value().paid.dom().contains(commit.key()),
-            paid_matches(commit.key(), commit.value(), paid),
-        ensures
-            final(state).0 == old(state).0, final(state).1.instance_id() == old(state).1.instance_id(),
-            final(state).1.value().paid.get(commit.key()) == Some(paid),
-            checkout.0 == commit.value().units,
-            checkout.1.is_some() == checkout.0.is_some(),
-            checkout.1.is_some() ==> {
-                let payment = checkout.1.unwrap();
-                &&& payment.instance_id() == commit.instance_id() && payment.key() == commit.key()
-                &&& payment.value() == checkout.0.unwrap()
-                &&& final(state).1.value().paying.get(payment.key()) == Some(payment.value())
-            },
-    {
-        let tracked (Tracked(mut payments), Tracked(predecessor)) =
-            state.0.withdraw(commit.key(), commit.value(), paid, &mut state.1, commit, paid);
-        let tracked payment = if commit.value().units.is_some() {
-            Some(payments.remove(commit.key()))
-        } else { None };
-        (predecessor, payment)
-    }
-
     pub(in crate::pool::banked_lifo) proof fn discharge(
-        tracked state: &mut DebtState, tracked payment: DebtPayment, done: DebtPaymentDone,
+        tracked state: &mut DebtState, tracked payment: DebtPayment, tracked seal: DebtReleaseSeal,
     ) -> (tracked receipt: DebtDischarged)
         requires
             old(state).0.id() == old(state).1.instance_id(),
             payment.instance_id() == old(state).0.id(),
-            payment.key() == done.key(), payment.value() == done.units(),
+            seal.instance_id() == payment.instance_id(),
+            payment.key() == seal.done().key(), payment.value() == seal.done().units(),
         ensures
             final(state).0 == old(state).0, final(state).1.instance_id() == old(state).1.instance_id(),
             final(state).1.value().paying == old(state).1.value().paying.remove(payment.key()),
             receipt.instance_id() == payment.instance_id(),
-            receipt.key() == payment.key(), receipt.value() == done,
+            receipt.key() == payment.key(), receipt.value() == seal.done(),
     {
         state.0.checkout(payment.key(), payment.value(), &state.1, &payment);
-        state.0.discharge(payment.key(), done, &mut state.1, payment)
+        state.0.discharge(payment.key(), seal, &mut state.1, payment, seal)
     }
 }
 

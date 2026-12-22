@@ -2,12 +2,14 @@
 //! Proof that the helper released the exact predecessor occupation.
 
 use crate::pool::banked_lifo::BankedLifo;
-use crate::pool::banked_lifo::trusted::debt_calls::DebtKey;
+use crate::pool::banked_lifo::references::DebtCountRelease;
+use crate::pool::banked_lifo::trusted::debt_calls::{DebtKey, DebtPayment};
 use crate::pool::banked_lifo::trusted::id_model::IdRelease;
 use crate::pool::banked_lifo::trusted::inventory::bitmap_inventory;
 use crate::pool::banked_lifo::trusted::refs_model::{RecordDecrement, ReferenceUnits};
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::prelude::*;
+use vstd::tokens::InstanceId;
 
 verus! {
 
@@ -20,29 +22,48 @@ pub(in crate::pool::banked_lifo) ghost struct DebtPaymentDone {
     bitmap: Option<(IdRelease, ThreadView, bitmap_inventory::samples)>,
 }
 
-impl DebtPaymentDone {
+/// Affine evidence issued only after releasing the checkout's original units.
+pub(in crate::pool::banked_lifo) tracked struct DebtReleaseSeal {
+    ghost instance: InstanceId,
+    ghost done: DebtPaymentDone,
+}
+
+impl DebtReleaseSeal {
+    pub closed spec fn instance_id(self) -> InstanceId { self.instance }
+
+    pub closed spec fn done(self) -> DebtPaymentDone { self.done }
+
     pub(in crate::pool::banked_lifo::custody::retirement) proof fn from_release(
-        lifo: &BankedLifo, key: DebtKey, units: ReferenceUnits, entered: ThreadView, decrement: RecordDecrement,
-        returned: Option<(IdRelease, ThreadView)>, bitmap: Option<(IdRelease, ThreadView, bitmap_inventory::samples)>,
-        finished: ThreadView,
-    ) -> (done: Self)
+        lifo: &BankedLifo, tracked count: DebtCountRelease, returned: Option<(IdRelease, ThreadView)>,
+        bitmap: Option<(IdRelease, ThreadView, bitmap_inventory::samples)>, finished: ThreadView,
+    ) -> (tracked completion: (DebtPayment, Self))
         requires
-            decrement.subject == ((units.publication.instance_id(), units.birth), units.publication.value()),
-            bitmap.is_some() == decrement.zero.is_some(),
+            bitmap.is_some() == count.decrement().zero.is_some(),
             returned.is_some() == bitmap.is_some(),
             bitmap.is_some() ==> {
                 let (physical, observed, sample) = bitmap.unwrap();
                 &&& returned == Some((physical, observed))
-                &&& physical.occupation == units.publication.value().binding.occupation
-                &&& observed.contains(decrement.view)
-                &&& lifo.free_records.released_at_revision(units.publication.value().binding.key.index, physical,
+                &&& physical.occupation == count.units().publication.value().binding.occupation
+                &&& observed.contains(count.decrement().view)
+                &&& lifo.free_records.released_at_revision(count.units().publication.value().binding.key.index, physical,
                     sample, observed, finished)
             },
-        ensures done.witnessed(lifo, key, units, entered, decrement, returned, finished),
+        ensures
+            completion.0.instance_id() == count.instance_id() && completion.0.key() == count.key(),
+            completion.0.value() == count.units() && completion.1.instance_id() == count.instance_id(),
+            completion.1.done().key() == count.key(), completion.1.done().units() == count.units(),
+            completion.1.done().witnessed(lifo, count.key(), count.units(), count.entered(), count.decrement(), returned, finished),
     {
-        Self { key, units, entered, decrement, bitmap }
+        let ghost done = DebtPaymentDone {
+            key: count.key(), units: count.units(), entered: count.entered(), decrement: count.decrement(), bitmap,
+        };
+        let ghost instance = count.instance_id();
+        (count.into_payment(), Self { instance, done })
     }
 
+}
+
+impl DebtPaymentDone {
     pub closed spec fn key(self) -> DebtKey { self.key }
 
     pub closed spec fn units(self) -> ReferenceUnits { self.units }
@@ -58,6 +79,7 @@ impl DebtPaymentDone {
         requires self.witnessed(lifo, key, units, entered, decrement, returned, finished),
         ensures
             self.bitmap_receipt().is_some() == returned.is_some(),
+            returned.is_some() == decrement.zero.is_some(),
             returned.is_some() ==> {
                 let (physical, observed) = returned.unwrap();
                 &&& physical.occupation == units.publication.value().binding.occupation
@@ -79,6 +101,7 @@ impl DebtPaymentDone {
     ) -> bool {
         let index = units.publication.value().binding.key.index;
         &&& self.key == key && self.units == units && self.entered == entered && self.decrement == decrement
+        &&& returned.is_some() == decrement.zero.is_some()
         &&& returned.is_some() == self.bitmap.is_some()
         &&& self.bitmap.is_some() ==> {
             let (physical, observed, sample) = self.bitmap.unwrap();

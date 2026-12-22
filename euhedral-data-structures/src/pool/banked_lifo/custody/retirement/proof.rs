@@ -3,4 +3,4 @@
 
 mod verus;
 
-pub(in crate::pool::banked_lifo) use verus::DebtPaymentDone;
+pub(in crate::pool::banked_lifo) use verus::{DebtPaymentDone, DebtReleaseSeal};

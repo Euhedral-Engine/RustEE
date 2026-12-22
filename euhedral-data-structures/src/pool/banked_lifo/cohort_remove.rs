@@ -164,7 +164,7 @@ impl BankedLifo {
         let amount = available as u64 + 1;
         proof_decl! { let tracked released; }
         proof_with! {
-            Tracked(view), Tracked(Some(retired.0)), Tracked(records), Tracked(epochs), Ghost(None), Tracked(Some(retired.1)) => Tracked(released)
+            Tracked(view), Tracked(Some(retired.0)), Tracked(records), Tracked(epochs), Ghost(None), Tracked(Some(retired.1)), Tracked(None) => Tracked(released)
         }
         self.release_record(id, amount);
         proof_decl! { let tracked receipt = (Ghost((released.0@.0.unwrap(), released.0@.1)), released.2, released.3, released.4); }
@@ -415,7 +415,7 @@ impl BankedLifo {
             let tracked released;
         }
         let refs = available as u64 + 2;
-        proof_with! { Tracked(view), Tracked(remaining), Tracked(records), Tracked(epochs), Ghost(actor), Tracked(None) => Tracked(released) }
+        proof_with! { Tracked(view), Tracked(remaining), Tracked(records), Tracked(epochs), Ghost(actor), Tracked(None), Tracked(None) => Tracked(released) }
         self.release_record(id, refs);
         proof_decl! { let tracked returned = (released.0, released.1); }
         proof_with! { |= Tracked(returned) }
