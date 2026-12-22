@@ -20,6 +20,10 @@ use crate::pool::trusted::history::{advance, contiguous, last_is_unique, last_of
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::IdStart;
 #[cfg(verus_keep_ghost)]
+use super::super::trusted::epoch_anchors::EpochAnchorNumber;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::epoch_charges::epoch_charges;
+#[cfg(verus_keep_ghost)]
 use super::super::trusted::id_model::IdRelease;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::id_model::{
@@ -296,12 +300,13 @@ impl FreeWord {
     #[inline]
     #[verus_spec(out =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&IdStart::ready>,
-            Tracked(inventory): Tracked<&Inventory>
+            Tracked(inventory): Tracked<&Inventory>, Tracked(charge): Tracked<Option<epoch_charges::slots>>
             -> receipt: Tracked<(
                 Option<IdLease>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>,
-                Option<MetadataVacancy>, Option<bitmap_inventory::samples>,
+                Option<MetadataVacancy>, Option<bitmap_inventory::samples>, Option<epoch_charges::slots>,
+                Option<EpochAnchorNumber>,
             )>
-        requires self.wf(), self.matches_inventory(inventory),
+        requires self.wf(), self.matches_inventory(inventory), inventory.accepts_charge(charge),
             bit < 64, has_bit(expected, bit), ready.instance_id() == self.start_id(),
         ensures
             final(vs)@.contains(old(vs)@),
@@ -314,7 +319,9 @@ impl FreeWord {
                     let lease = receipt@.0.unwrap();
                     let (before, after, event) = receipt@.1@;
                     &&& observed == expected
-                    &&& receipt@.0.is_some()
+                    &&& receipt@.0.is_some() && receipt@.4.is_none()
+                    &&& inventory.owns_number(lease, receipt@.5)
+                    &&& charge.is_some() ==> receipt@.5.unwrap().value() == charge.unwrap().element()
                     &&& lease.instance_id() == self.identity()
                     &&& lease.bit() == bit
                     &&& lease.occupation_id().inventory == inventory.id()
@@ -334,7 +341,8 @@ impl FreeWord {
                         entered: old(vs)@, returned: final(vs)@,
                     })
                 },
-                Err(actual) => receipt@.0.is_none() && receipt@.2.is_none() && receipt@.3.is_none() && actual != expected
+                Err(actual) => receipt@.0.is_none() && receipt@.2.is_none() && receipt@.3.is_none()
+                    && receipt@.5.is_none() && actual != expected && receipt@.4 == charge
                     && update_fail(receipt@.1@.0, receipt@.1@.1, old(vs)@, final(vs)@, actual, Ordering::Relaxed, receipt@.1@.2),
             },
         opens_invariants [self.namespace(), inventory.namespace()]
@@ -342,7 +350,14 @@ impl FreeWord {
     )]
     pub(super) fn claim(&self, expected: u64, bit: u32) -> Result<u64, u64> {
         let next = expected & !(1u64 << bit);
-        proof_decl! { let tracked lease; let tracked returned; let ghost evidence; let tracked revision; }
+        proof_decl! {
+            let tracked lease;
+            let tracked returned;
+            let ghost evidence;
+            let tracked revision;
+            let tracked retained_charge;
+            let tracked anchor_number;
+        }
         let result = verus_exec_expr! {{
             let tracked credit = create_open_invariant_credit();
             let result;
@@ -370,10 +385,19 @@ impl FreeWord {
                             word: self.word_index(), bit, available: false, prior: expected, before, after: point, event,
                             entered: caller, returned: vs@,
                         };
-                        let tracked (bitmap, observed, occupation) = inventory.reserve(credit, bitmap, change);
+                        let tracked (bitmap, observed, occupation, anchor, number) = if charge.is_some() {
+                            let tracked (bitmap, observed, occupation, anchor, number) =
+                                inventory.reserve_epoch(credit, bitmap, change, charge.tracked_unwrap());
+                            (bitmap, observed, occupation, Some(anchor), Some(number))
+                        } else {
+                            let tracked (bitmap, observed, occupation) = inventory.reserve(credit, bitmap, change);
+                            (bitmap, observed, occupation, None, None)
+                        };
                         revision = Some(observed);
+                        retained_charge = None;
+                        anchor_number = number;
                         advance_stamps(before, point, first, last, expected, next, prior_stamps, Some((bit, false)));
-                        let tracked acquired = IdLease { token, occupation, released_at: at, release_view: before.hist().thread_view(at) };
+                        let tracked acquired = IdLease { token, occupation, anchor, released_at: at, release_view: before.hist().thread_view(at) };
                         assert(first <= at <= event.load_timestamp);
                         assert(at > 0 && before.hist().contains_timestamp((at - 1) as nat) ==> at != first);
                         assert(change.acquired(acquired, caller, vs@));
@@ -413,6 +437,8 @@ impl FreeWord {
                         lease = None;
                         returned = None;
                         revision = None;
+                        retained_charge = charge;
+                        anchor_number = None;
                         state = (point, (free, (stamps, (ready, bitmap))));
                     }
                     evidence = (before, point, event);
@@ -420,16 +446,18 @@ impl FreeWord {
             });
             result
         }};
-        proof_with! { |= Tracked((lease, Ghost(evidence), returned, revision)) }
+        proof_with! { |= Tracked((lease, Ghost(evidence), returned, revision, retained_charge, anchor_number)) }
         result
     }
 
     #[inline]
     #[verus_spec(before =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(lease): Tracked<IdLease>,
-            Tracked(zero): Tracked<Option<MetadataVacancy>>, Tracked(inventory): Tracked<&Inventory>
-            -> released: Tracked<(Ghost<IdRelease>, bitmap_inventory::samples)>
-        requires self.wf(), self.matches_inventory(inventory), bit < 64, lease.instance_id() == self.identity(), lease.bit() == bit,
+            Tracked(zero): Tracked<Option<MetadataVacancy>>, Tracked(inventory): Tracked<&Inventory>,
+            Tracked(number): Tracked<Option<EpochAnchorNumber>>
+            -> released: Tracked<(Ghost<IdRelease>, bitmap_inventory::samples, Option<epoch_charges::slots>)>
+        requires self.wf(), self.matches_inventory(inventory), inventory.owns_number(lease, number),
+            bit < 64, lease.instance_id() == self.identity(), lease.bit() == bit,
             lease.occupation_id().inventory == inventory.id(),
             lease.occupation_id().index == 64 * self.word_index() + bit,
             zero.is_some() == self.keys().dom().contains(bit),
@@ -441,6 +469,8 @@ impl FreeWord {
             zero.is_some() ==> zero.unwrap().ready_at(self.keys()[bit], released@.0@.event.store_message_view),
             released@.1.instance_id() == inventory.id() && released@.1.value().valid(),
             released@.1.key() == released@.1.value().revision,
+            inventory.accepts_charge(released@.2),
+            number.is_some() ==> released@.2.unwrap().element() == number.unwrap().value(),
             released@.0@.occupation == lease.occupation_id(),
             released@.1.value().changed_birth == Some(lease.occupation_id().birth),
             released@.1.value().change == Some(InventoryChange {
@@ -476,7 +506,15 @@ impl FreeWord {
                         entered: caller, returned: vs@,
                     };
                     let ghost occupation = lease.occupation_id();
-                    let tracked (bitmap, observed) = inventory.retire(credit, bitmap, change, lease.occupation);
+                    let tracked (bitmap, observed, charge) = if lease.anchor.is_some() {
+                        let tracked (bitmap, observed, charge) = inventory.retire_epoch(
+                            credit, bitmap, change, lease.occupation, lease.anchor.tracked_unwrap(),
+                            number.tracked_unwrap());
+                        (bitmap, observed, Some(charge))
+                    } else {
+                        let tracked (bitmap, observed) = inventory.retire(credit, bitmap, change, lease.occupation);
+                        (bitmap, observed, None)
+                    };
                     let prior_stamps = stamps.value();
                     self.ids.borrow().give_back(bit, last + 1, &mut free, lease.token, &mut stamps);
                     ThreadView::contains_strict_contains(event.store_message_view, event.load_message_view);
@@ -514,7 +552,8 @@ impl FreeWord {
                                 before.hist().thread_view(prior_stamps[other as int]));
                         }
                     }
-                    released = (Ghost(IdRelease { occupation, instance: self.identity(), bit, before, after: point, event, prior: word }), observed);
+                    released = (Ghost(IdRelease { occupation, instance: self.identity(), bit, before, after: point, event, prior: word }),
+                        observed, charge);
                     state = (point, (free, (stamps, (ready, bitmap))));
                 }
             });

@@ -55,11 +55,12 @@ impl BankedLifo {
     pub(super) fn try_allocate_epoch(&self) -> Option<usize> {
         proof_decl! {
             self.epoch_allocation_range(*ready);
+            self.free_epochs.ordinary_inventory();
             let tracked epochs = ready.borrow_epochs();
             let tracked scanned;
         }
         let id = {
-            proof_with! { Tracked(&mut *vs), Tracked(epochs), Tracked(floor) => Tracked(scanned) }
+            proof_with! { Tracked(&mut *vs), Tracked(epochs), Tracked(floor), Tracked(None) => Tracked(scanned) }
             self.free_epochs.take_below(self.epochs.len())
         };
         if let Some(index) = id {
