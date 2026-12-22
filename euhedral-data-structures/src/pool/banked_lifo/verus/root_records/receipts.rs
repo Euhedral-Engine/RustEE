@@ -1,6 +1,7 @@
 // verus: proven
 //! Cohort root observations, comparison receipts, and decoding.
 
+use super::super::super::custody::DebtSettlementReceipt;
 use super::super::super::encoding::{Encoding, FIRST_EPOCH};
 use super::super::super::references::ReferenceCount;
 use super::super::super::tagged::census::CohortCensus;
@@ -53,6 +54,7 @@ pub(in crate::pool::banked_lifo) tracked struct CohortCas {
 }
 
 pub(in crate::pool::banked_lifo) tracked struct CohortRemoval {
+    pub tracked settlement: DebtSettlementReceipt,
     pub tracked actor: Option<SlotActor>,
     pub tracked transferred_candidate: Option<RejectedHandoff>,
     pub tracked retired_candidate: Option<bitmap_inventory::samples>,

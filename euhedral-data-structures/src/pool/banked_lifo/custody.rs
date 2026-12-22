@@ -84,6 +84,8 @@ mod retirement;
 pub(super) use retirement::{DebtPaymentDone, DebtReleaseSeal};
 mod revalidation;
 mod settlement;
+#[cfg(verus_keep_ghost)]
+pub(super) use settlement::DebtSettlementReceipt;
 
 verus! {
 

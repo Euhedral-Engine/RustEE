@@ -28,6 +28,11 @@ use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
 use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+mod receipt;
+#[cfg(verus_keep_ghost)]
+pub(in crate::pool::banked_lifo) use receipt::DebtSettlementReceipt;
+
 verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};
@@ -47,6 +52,7 @@ impl BankedLifo {
         ensures
             final(vs)@.contains(old(vs)@),
             result@.2 == result@.1@.discharged,
+            result@.1@.returned.is_some() ==> result@.2.is_some(),
             result@.1@.discharged.is_some() == result@.1@.decremented.is_some(),
             result@.1@.discharged.is_some() ==> {
                 &&& result@.1@.decremented.is_some()
@@ -60,6 +66,7 @@ impl BankedLifo {
                     &&& result@.1@.predecessor == Some(decrement.subject)
                     &&& decrement.subject == ((units.publication.instance_id(), units.birth), units.publication.value())
                     &&& paid.instance_id() == self.debt_id() && paid.key() == commit.unwrap().key()
+                    &&& paid.value().units() == units
                     &&& paid.value().witnessed(self, paid.key(), units, entered,
                         decrement, result@.1@.returned, final(vs)@)
                 }

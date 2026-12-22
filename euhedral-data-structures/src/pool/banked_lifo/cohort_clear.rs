@@ -2,6 +2,8 @@
 //! Removing an adopted root and releasing its structural reference.
 
 #[cfg(verus_keep_ghost)]
+use super::custody::DebtSettlementReceipt;
+#[cfg(verus_keep_ghost)]
 use super::encoding::FIRST_EPOCH;
 #[cfg(verus_keep_ghost)]
 use super::epoch::Epoch;
@@ -11,6 +13,8 @@ use super::tagged::tag;
 use super::trusted::active_chain::{EpochRegistration, RootEdit, root_epoch};
 #[cfg(verus_keep_ghost)]
 use super::trusted::backings::RecordSupport;
+#[cfg(verus_keep_ghost)]
+use super::trusted::create_open_invariant_credit;
 #[cfg(verus_keep_ghost)]
 use super::trusted::debt_calls::DebtCommitted;
 #[cfg(verus_keep_ghost)]
@@ -168,7 +172,8 @@ impl BankedLifo {
             Tracked(stamp): Tracked<&MarkObservation>, Tracked(observed): Tracked<&CohortRoots::messages>,
             Tracked(held): Tracked<RecordSupport>, Tracked(commit): Tracked<Option<&DebtCommitted>>,
             Ghost(amount): Ghost<u64>, Ghost(link_ns): Ghost<int>
-            -> cleared: Tracked<(RecordSupport, CohortRoots::adopted, ClearedRoot, Ghost<EpochReset>)>
+            -> cleared: Tracked<(RecordSupport, CohortRoots::adopted, ClearedRoot, Ghost<EpochReset>,
+                DebtSettlementReceipt)>
         requires
             head.uses(self, link_ns), self.record_allocation_shape(),
             self.epoch_storage_started(*ready), self.free_records.started(ready.record_registration().0),
@@ -229,6 +234,13 @@ impl BankedLifo {
             cleared@.1.key() == observed.value().closure.unwrap().epoch,
             cleared@.1.value() == observed.value().closure.unwrap().epoch.reset_at + 1,
             cleared@.2.entered.contains(old(vs)@),
+            {
+                let root = observed.value();
+                let subject = if root.publication.is_some() { Some((root.identity.unwrap(), root.publication.unwrap())) }
+                    else { None };
+                &&& cleared@.4.for_head(self, subject, commit, final(vs)@)
+                &&& cleared@.2.entered.contains(cleared@.4.finished())
+            },
             cleared@.2.witnessed(self, head, expected, id, observed.value(), final(vs)@),
             {
                 let registration = cleared@.1.key();
@@ -277,8 +289,10 @@ impl BankedLifo {
         Tracked(records), Tracked(epochs) => Tracked(settled) }
         self.settle_debt(id);
         proof_decl! {
-            let tracked support = settled.0;
+            let tracked (support, Ghost(trace), discharged) = settled;
             let ghost settled_view = vs@;
+            let tracked credit = create_open_invariant_credit();
+            let tracked settlement = DebtSettlementReceipt::capture(self, trace, discharged, settled_view, credit);
             let tracked live = if id != FIRST_EPOCH { Some(&support) } else { None };
             let tracked epoch_read;
         }
@@ -408,7 +422,7 @@ impl BankedLifo {
                 implies selected.cursor_published(reader, vs@) by {
             }
 
-            let tracked cleared = (support, keep, root, Ghost(reset));
+            let tracked cleared = (support, keep, root, Ghost(reset), settlement);
         }
         proof_with! { |= Tracked(cleared) }
         ()
