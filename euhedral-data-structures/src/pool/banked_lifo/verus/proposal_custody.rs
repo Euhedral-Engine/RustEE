@@ -29,7 +29,7 @@ verus! {
 pub ghost struct InstalledOccupation {
     pub occupation: OccupationId,
     pub publication: CohortRoots::messages,
-    claim: bitmap_inventory::proposal_claims,
+    pub claim: bitmap_inventory::proposal_claims,
 }
 
 impl InstalledOccupation {
@@ -306,11 +306,11 @@ impl ProposalCustody {
         state.1.0.instance_id() == state.0.id() && state.1.1.instance_id() == state.0.id()
     }
 
-    pub(in crate::pool::banked_lifo) closed spec fn installed(state: ProposalState) -> Map<nat, InstalledOccupation> {
+    pub closed spec fn installed(state: ProposalState) -> Map<nat, InstalledOccupation> {
         state.1.1.value()
     }
 
-    pub(in crate::pool::banked_lifo) open spec fn installed_live(
+    pub open spec fn installed_live(
         state: ProposalState, snapshot: InventorySnapshot,
     ) -> bool {
         forall|index: nat| #[trigger] Self::installed(state).dom().contains(index) ==> {
