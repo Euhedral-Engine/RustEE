@@ -1,7 +1,10 @@
 // verus: proven
 //! Consumer head receipts and progress across batch operations.
 
-use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, group_view_history};
+use core::sync::atomic::Ordering;
+use euhedral_weak_memory::atomic_weak::{
+    AtomicPointsTo, LoadData, group_view_history, load_relaxed,
+};
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::cell::CellId;
 use vstd::prelude::*;
@@ -73,6 +76,32 @@ impl HeadRight {
             0 <= older <= newer && self.positions().contains_key(older)
             && self.positions().contains_key(newer) ==>
                 self.positions()[older] <= self.positions()[newer]
+    }
+}
+
+/// The exact word and view read from the bounded consumer head.
+pub(in crate::queues) ghost struct HeadSample {
+    pub head: HeadRight,
+    pub word: i64,
+    pub ticket: int,
+    pub before: ThreadView,
+    pub after: ThreadView,
+    pub read: LoadData,
+}
+
+impl HeadSample {
+    pub(in crate::queues) open spec fn at(
+        self, cell: CellId, ticket: int, before: ThreadView, after: ThreadView,
+    ) -> bool {
+        &&& self.head.valid()
+        &&& self.head.word().loc() == cell
+        &&& self.ticket == ticket
+        &&& self.before == before &&& self.after == after
+        &&& self.read.order == Ordering::Relaxed
+        &&& self.read.timestamp == self.head.tip()
+        &&& self.head.positions()[self.read.timestamp] == 2 * ticket
+        &&& self.head.word().hist().get(self.read.timestamp) == Some((self.word, self.read.message_view))
+        &&& load_relaxed(self.head.word(), before, after, self.word, self.read.timestamp, self.read.message_view)
     }
 }
 

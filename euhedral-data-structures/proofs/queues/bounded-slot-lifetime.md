@@ -62,8 +62,12 @@ The [bounded front reader](../../src/queues/chunk/bounded_read.rs) uses
 the reader's advertised position to sample the actual head word with
 Relaxed. The signed sample selects the same physical slot as the logical
 ticket, including across counter rollover. The subsequent slot Acquire can
-observe EMPTY or the matching FULL publication. EMPTY leaves reader and
-slot custody intact. The same-Core [checkout clients](../../tests/unit/queues/consumer_release.rs)
+observe EMPTY or the matching FULL publication. Both reads carry their
+original word, physical location, timestamp, and before and after views.
+A FULL receipt pairs the original tag byte or compact pointer with the
+exact publication message. EMPTY leaves reader and slot custody intact.
+The native adapters require exclusive access to the stationary consumer
+cursor for the duration of the read. The same-Core [checkout clients](../../tests/unit/queues/consumer_release.rs)
 exercise this path for both storage types.
 
 ## Checked callers and public dispatch

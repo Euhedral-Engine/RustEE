@@ -18,6 +18,44 @@ pub(in crate::queues) ghost struct FrontMessage<V> {
     pub(in crate::queues) message: ThreadView,
 }
 
+/// A single Acquire, tied to its selected physical cell and logical ticket.
+pub(in crate::queues) ghost struct FrontRead<V> {
+    pub point: AtomicPointsTo<V>,
+    pub ticket: int,
+    pub index: usize,
+    pub word: V,
+    pub before: ThreadView,
+    pub after: ThreadView,
+    pub read: LoadData,
+    pub empty: nat,
+    pub current: Option<FrontMessage<V>>,
+    pub publication: Option<FrontMessage<V>>,
+}
+
+impl<V> FrontRead<V> {
+    pub(in crate::queues) open spec fn at(
+        self, cell: vstd::cell::CellId, ticket: int, index: usize,
+        vacancy: V, before: ThreadView, after: ThreadView,
+    ) -> bool {
+        &&& self.point.loc() == cell
+        &&& self.ticket == ticket &&& self.index == index
+        &&& self.before == before &&& self.after == after
+        &&& self.read.order == Ordering::Acquire
+        &&& load_acquire(self.point, before, after, self.word, self.read.timestamp, self.read.message_view)
+        &&& front_history(self.point, self.empty, vacancy, self.current)
+        &&& if self.publication.is_none() {
+            self.word == vacancy && self.read.timestamp == self.empty
+        } else {
+            let full = self.publication.unwrap();
+            &&& self.current == Some(full)
+            &&& self.word == full.word &&& self.word != vacancy
+            &&& self.empty < self.read.timestamp
+            &&& self.read.timestamp == full.stamp &&& self.read.message_view == full.message
+            &&& after.contains(full.message)
+        }
+    }
+}
+
 pub(in crate::queues) open spec fn front_history<V>(
     point: AtomicPointsTo<V>, empty: nat, vacancy: V, published: Option<FrontMessage<V>>,
 ) -> bool {

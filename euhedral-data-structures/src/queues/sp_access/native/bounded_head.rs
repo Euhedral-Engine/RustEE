@@ -8,7 +8,9 @@ use vstd::open_atomic_invariant;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::super::verus::{ConsumerPosition, HeadCursor, HeadRight, consumer_fields, head_fields};
+use super::super::verus::{
+    ConsumerPosition, HeadCursor, HeadRight, HeadSample, consumer_fields, head_fields,
+};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::{
     PhysicalInvariant, PhysicalReader, live::live_parts_valid, physical_parts_valid,
@@ -18,7 +20,7 @@ use crate::queues::verus::bounded_spsc::Window;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::sees_latest;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::{LoadData, group_view_history};
+use euhedral_weak_memory::atomic_weak::group_view_history;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
 
@@ -37,7 +39,7 @@ impl QueueWord {
     #[verus_spec(value =>
         with Tracked(shared): Tracked<&PhysicalInvariant<R, E, V>>,
             Tracked(reader): Tracked<&PhysicalReader>, Tracked(view): Tracked<&mut ViewSeen>
-            -> sample: (Tracked<HeadCursor>, Ghost<LoadData>)
+            -> sample: (Tracked<HeadCursor>, Ghost<HeadSample>)
         requires
             self.loc() == shared.constant().window.head,
             reader.id() == shared.constant().reader,
@@ -45,11 +47,12 @@ impl QueueWord {
             old(view)@.contains(reader@.seen),
         ensures
             sample.0@.at(value),
+            sample.1@.word == value,
+            sample.1@.at(self.loc(), reader@.published, old(view)@, final(view)@),
             sample.0@.position() == (ConsumerPosition {
                 word: self.loc(), first: 2 * reader@.published,
-                published_stamp: sample.1@.timestamp, limit: 1, completed: 0, pending: false,
+                published_stamp: sample.1@.read.timestamp, limit: 1, completed: 0, pending: false,
             }),
-            sample.1@.order == Ordering::Relaxed,
             final(view)@.contains(old(view)@),
         opens_invariants [shared.namespace()]
         no_unwind
@@ -62,6 +65,7 @@ impl QueueWord {
                 let ghost key = shared.constant();
                 let tracked parts = &live.0.0.0.0;
                 let ghost right = HeadRight::from_parts(*parts);
+                let ghost before = view@;
                 proof {
                     live_parts_valid(key, live);
                     physical_parts_valid(key, live.0);
@@ -86,7 +90,9 @@ impl QueueWord {
                         published_stamp: read.timestamp, limit: 1, completed: 0, pending: false,
                     } };
                     assert(cursor.at(raw));
-                    receipt = read;
+                    receipt = HeadSample {
+                        head: right, word: raw, ticket: reader@.published, before, after: view@, read,
+                    };
                 }
             });
             value

@@ -11,9 +11,9 @@ use super::FirstChunkBinding;
 #[cfg(verus_keep_ghost)]
 use crate::queues::role_access::RoleRight;
 #[cfg(verus_keep_ghost)]
-use crate::queues::sp_access::verus::HeadCursor;
-#[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::ProducerPositions;
+#[cfg(verus_keep_ghost)]
+use crate::queues::sp_access::verus::{HeadCursor, HeadSample};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::live::PhysicalWriter;
 #[cfg(verus_keep_ghost)]
@@ -21,7 +21,7 @@ use crate::queues::verus::bounded_physical::{PhysicalInvariant, PhysicalReader};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::represents;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::{LoadData, StoreData, group_view_history, store_release};
+use euhedral_weak_memory::atomic_weak::{StoreData, group_view_history, store_release};
 use euhedral_weak_memory::thread_view::Objective;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
@@ -73,6 +73,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     }
 
     /// Samples the advertised head and borrows the slot for that exact logical ticket.
+    ///
+    /// # Safety
+    ///
+    /// The caller must be the sole consumer of this bounded Core and must cover its
+    /// initialization. The original chunk must remain the head chunk for the whole
+    /// borrow, and the reference must expire before any later consumer operation.
     #[inline(always)]
     #[allow(
         dead_code,
@@ -84,7 +90,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             Tracked(shared): Tracked<&PhysicalInvariant<R, E, V>>,
             Tracked(role): Tracked<&RoleRight>, Tracked(reader): Tracked<&PhysicalReader>,
             Tracked(view): Tracked<&mut ViewSeen>
-            -> sample: (Tracked<HeadCursor>, Ghost<LoadData>)
+            -> sample: (Tracked<HeadCursor>, Ghost<HeadSample>)
         requires
             shared.constant().window.matches_core(self),
             self.retains_first_chunk(binding.pointer(), binding.slot_values()),
@@ -99,10 +105,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             shared.constant().index(reader@.ticket) < binding.slot_values().len(),
             *slot == binding.slot_values()[shared.constant().index(reader@.ticket) as int],
             sample.0@.position().first == 2 * reader@.ticket,
-            sample.1@.order == std::sync::atomic::Ordering::Relaxed,
+            sample.1@.at(self.head_counter().loc(), reader@.ticket, old(view)@, final(view)@),
         opens_invariants [shared.namespace()]
     )]
-    pub(in crate::queues) fn bounded_front_slot<R: Objective, E: Objective, V>(&self) -> &S {
+    pub(in crate::queues) unsafe fn bounded_front_slot<R: Objective, E: Objective, V>(&self) -> &S {
         proof_decl! { let tracked cursor; let ghost head; }
         let position = {
             proof_with! { Tracked(shared), Tracked(reader), Tracked(view) => (Tracked(cursor), Ghost(head)) }
@@ -110,6 +116,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         };
         self.ring_config().slots_are_power_of_two();
         proof! { self.index_matches_ticket(position, reader@.ticket); }
+        // SAFETY: The caller holds the sole reader, and the loan uses the stationary head chunk.
         let slot = unsafe {
             proof_with! { Ghost(binding), Tracked(role), Tracked(&*view) }
             self.bounded_head_slot(position)

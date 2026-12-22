@@ -148,7 +148,8 @@ fn the_issued_tagged_reader_acquires_its_actual_bounded_front() {
             let ghost before_read = view@;
             let ghost sample;
         }
-        let state = {
+        // SAFETY: Checkout supplies the sole reader of this stationary bounded Core.
+        let state = unsafe {
             proof_with! { Tracked(role), Tracked(reader), Tracked(&mut view) => Ghost(sample) }
             handle.core.observe_tagged_bounded_front()
         };
@@ -157,7 +158,11 @@ fn the_issued_tagged_reader_acquires_its_actual_bounded_front() {
             ThreadView::contains_trans(view@, before_read, role.required_view());
             handle.can_release_at(view@);
             assert(handle.can_release(view@));
-            assert(sample.0.order == Ordering::Relaxed && sample.1.order == Ordering::Acquire);
+            assert(sample.head.read.order == Ordering::Relaxed && sample.slot.read.order == Ordering::Acquire);
+            assert(sample.head.head.word().loc() == core.head_counter().loc());
+            assert(sample.head.after == sample.slot.before);
+            assert(sample.slot.publication matches Some(full) ==> full.word == sample.slot.word
+                && full.stamp == sample.slot.read.timestamp && full.message == sample.slot.read.message_view);
             assert(state == crate::queues::queue_utils::EMPTY || state == crate::queues::queue_utils::FULL);
         }
     }
@@ -208,7 +213,8 @@ fn the_issued_compact_reader_acquires_its_actual_bounded_front<T: CompactPointer
             let ghost before_read = view@;
             let ghost sample;
         }
-        let state = {
+        // SAFETY: Checkout supplies the sole reader of this stationary bounded Core.
+        let state = unsafe {
             proof_with! { Tracked(role), Tracked(reader), Tracked(&mut view) => Ghost(sample) }
             handle.core.observe_compact_bounded_front()
         };
@@ -217,7 +223,11 @@ fn the_issued_compact_reader_acquires_its_actual_bounded_front<T: CompactPointer
             ThreadView::contains_trans(view@, before_read, role.required_view());
             handle.can_release_at(view@);
             assert(handle.can_release(view@));
-            assert(sample.0.order == Ordering::Relaxed && sample.1.order == Ordering::Acquire);
+            assert(sample.head.read.order == Ordering::Relaxed && sample.slot.read.order == Ordering::Acquire);
+            assert(sample.head.head.word().loc() == core.head_counter().loc());
+            assert(sample.head.after == sample.slot.before);
+            assert(sample.slot.publication matches Some(full) ==> full.word == sample.slot.word
+                && full.stamp == sample.slot.read.timestamp && full.message == sample.slot.read.message_view);
             assert(state == crate::queues::queue_utils::EMPTY || state == crate::queues::queue_utils::FULL);
         }
     }

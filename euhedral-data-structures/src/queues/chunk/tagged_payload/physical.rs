@@ -159,6 +159,7 @@ impl<T> TaggedBoundedState<T> {
         ensures
             core.retains_slot_values(self.slot_values()),
             shared.constant() == self.shared_key(),
+            shared.constant().window == self.window_key(),
             shared.namespace() == self.namespace(),
             shared.constant().window.matches_core(core),
             shared.constant().window.cells == physical_cells(self.slot_values(),
