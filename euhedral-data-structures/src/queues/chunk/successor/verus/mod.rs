@@ -129,12 +129,39 @@ pub(in crate::queues) tracked struct LinkPublication<T, A> {
     release: Ghost<StoreData>,
 }
 
+/// Evidence for cursor advancement. The consumer's successor lease stays separate.
+pub(in crate::queues) tracked struct ReleasedSuccessor<T> {
+    successor: Ghost<SuccessorWrite<T>>,
+    release: Ghost<StoreData>,
+}
+
+impl<T> ReleasedSuccessor<T> {
+    pub(in crate::queues) closed spec fn successor(&self) -> SuccessorWrite<T> { self.successor@ }
+
+    pub(in crate::queues) closed spec fn receipt(&self) -> StoreData { self.release@ }
+
+    pub(in crate::queues) open spec fn valid(&self) -> bool {
+        &&& self.receipt().order == Ordering::Release
+        &&& self.receipt().message_view.contains(self.successor().cell.stored_at())
+    }
+}
+
 impl<T, A> LinkPublication<T, A> {
     pub(in crate::queues) closed spec fn successor(&self) -> SuccessorWrite<T> { self.successor@ }
 
     pub(in crate::queues) closed spec fn marker(&self) -> A { self.marker@ }
 
     pub(in crate::queues) closed spec fn receipt(&self) -> StoreData { self.release@ }
+
+    pub(in crate::queues) proof fn released_successor(&self, point: AtomicPointsTo<A>)
+        -> (tracked released: ReleasedSuccessor<T>)
+        requires self.recorded_by(point),
+        ensures
+            released.valid(),
+            released.successor() == self.successor(), released.receipt() == self.receipt(),
+    {
+        ReleasedSuccessor { successor: Ghost(self.successor()), release: Ghost(self.receipt()) }
+    }
 
     pub(in crate::queues) closed spec fn recorded_by(&self, point: AtomicPointsTo<A>) -> bool {
         &&& point.loc() == self.successor@.slot

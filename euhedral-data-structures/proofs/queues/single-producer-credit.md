@@ -65,6 +65,16 @@ model the byte tag `2` and the pointer sentinel at address `1`. Following
 the successor transfers the original lease and activation and a view
 covering the staged successor. It also yields the right to reset the
 predecessor's pointer to null with Relaxed.
+
+For single-producer growth, the [cursor transition](../../src/queues/core/storage.rs)
+requires the Release for the same successor pointer and entry activation.
+It writes the successor cursor with Relaxed before granting the new epoch
+with Relaxed. The
+[growing boundary client](../../tests/unit/queues/chunk/growing_boundary.rs)
+recycles the old chunk after LINK and before either producer store. Live
+Core composition still needs to carry the producer's successor loan and
+supply the LINK receipt.
+
 Both native slot layouts dispatch through the checked
 [tag operations](../../src/queues/chunk/slot_link.rs). Compact peek requires
 the publication at the tip of the pointer history and a view that covers
