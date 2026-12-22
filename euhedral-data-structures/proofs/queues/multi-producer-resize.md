@@ -113,13 +113,25 @@ A producer that acquires the reopened tail receives its publication
 view. A successful ordinary reservation carries that view forward to
 later readers.
 
+The consumer acquires the old slot's LINK before releasing the head
+at the chunk boundary. The boundary head write therefore carries the
+epoch install for that LINK. A head write can already hold the same
+ticket before the consumer crosses the boundary. The
+[head-history proof](../../src/queues/sp_access/verus/multi_producer/head_boundary.rs)
+uses the boundary's physical write stamp. Earlier observations are at or
+below the frozen tail. Observations of that write or a later head write
+receive the install, provided each later head writer keeps the previous
+publication view. The [checked callers](../../tests/unit/queues/chunk/multi_producer_head.rs)
+use the native LINK Release and Acquire and the head Release and Acquire.
+The full queue still needs to preserve that view across consumer changes.
+
 ## Remaining caller obligations
 
 The queue-level proof still needs to establish these properties.
 
 - **Coherence across words.** The observed epoch and head must justify credit
-  at the sampled tail. Across intervening installs, the caller must connect
-  its observed head to the relevant frozen tail or learn the install's view.
+  at the sampled tail. The caller needs to retain the checked head
+  boundary across the relevant installs and consumer handoffs.
   A resize installs credit at or above prior epoch
   positions and must see the preceding install. CAS writes are consecutive
   after that install, so the next install follows the whole suffix, including

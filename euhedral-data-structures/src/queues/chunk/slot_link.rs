@@ -170,7 +170,7 @@ impl ByteTag {
             observed.0@ matches Some(handoff) ==> {
                 &&& result == published.unwrap().marker()
                 &&& handoff.receipt() == observed.1@
-                &&& handoff.covers(published.unwrap().successor(), final(view)@)
+                &&& handoff.acquired_from(published.unwrap(), final(view)@)
             },
         opens_invariants none
         no_unwind
@@ -441,7 +441,7 @@ impl PointerTag {
             observed.0@ matches Some(handoff) ==> {
                 &&& result == published.unwrap().marker()
                 &&& handoff.receipt() == observed.1@
-                &&& handoff.covers(published.unwrap().successor(), final(view)@)
+                &&& handoff.acquired_from(published.unwrap(), final(view)@)
             },
         opens_invariants none
         no_unwind

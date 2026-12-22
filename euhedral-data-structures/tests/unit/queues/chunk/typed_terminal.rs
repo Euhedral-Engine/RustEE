@@ -454,6 +454,7 @@ fn publishes_acquires_and_takes_the_item_in_the_original_compact_slot<T: Compact
 mod compact_reuse;
 mod front_loan;
 mod growing_boundary;
+mod multi_producer_head;
 mod parked_compact_front;
 mod payload_clearance;
 mod publication_registry;

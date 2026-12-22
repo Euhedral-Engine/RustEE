@@ -123,7 +123,7 @@ pub(in crate::queues) fn publish_byte_link<T>(tag: &PAtomicWeakU8) {
         observed.0@ matches Some(handoff) ==> {
             &&& result == published.unwrap().marker()
             &&& handoff.receipt() == observed.1@
-            &&& handoff.covers(published.unwrap().successor(), final(view)@)
+            &&& handoff.acquired_from(published.unwrap(), final(view)@)
         },
     opens_invariants none
     no_unwind
@@ -215,7 +215,7 @@ pub(in crate::queues) fn publish_pointer_link<T>(tag: &PAtomicWeakPtr<u8>, marke
         observed.0@ matches Some(handoff) ==> {
             &&& result == published.unwrap().marker()
             &&& handoff.receipt() == observed.1@
-            &&& handoff.covers(published.unwrap().successor(), final(view)@)
+            &&& handoff.acquired_from(published.unwrap(), final(view)@)
         },
     opens_invariants none
     no_unwind
