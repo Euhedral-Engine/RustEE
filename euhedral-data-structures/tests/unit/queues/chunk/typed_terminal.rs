@@ -448,7 +448,9 @@ fn publishes_acquires_and_takes_the_item_in_the_original_compact_slot<T: Compact
 mod terminal_scan;
 
 #[verus_verify]
-fn releases_the_original_compact_item_into_the_adopted_bounded_allocation<T: CompactPointer>(item: T) {
+fn releases_the_original_compact_item_into_the_adopted_bounded_allocation<T: CompactPointer>(
+    item: T,
+) {
     proof! { assert(1 < crate::queues::queue_utils::MAX_SIZE) by (compute); }
     proof_decl! {
         let tracked producer;
@@ -521,7 +523,9 @@ fn releases_the_original_compact_item_into_the_adopted_bounded_allocation<T: Com
         proof_with! {
             Tracked(invariant), Tracked(&reader), Tracked(&mut seen) => (Ghost(acquired), Ghost(published))
         }
-        front.ptr.observe_bounded::<compact::PublicationParts<T>, ()>()
+        front
+            .ptr
+            .observe_bounded::<compact::PublicationParts<T>, ()>()
     };
     proof! {
         assert(observed.addr() != crate::queues::queue_utils::LINK_ADDRESS);

@@ -5,8 +5,8 @@ pub(in crate::queues) mod physical;
 
 use super::{Config, FirstChunkSlots, QueueWord};
 use crate::queues::chunk::SlotStorage;
-use crate::queues::verus::bounded_reuse_view::covers_head_message;
 use crate::queues::sp_access::verus::{EntryCache, HeadRight, ProducerTickets};
+use crate::queues::verus::bounded_reuse_view::covers_head_message;
 use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::prelude::*;
 
