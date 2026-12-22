@@ -685,7 +685,9 @@ impl Inventory {
 
     pub proof fn initial_witness(&self)
         requires self.valid(),
-        ensures Revision::of(self.initial()) == (Revision { inventory: self.id(), snapshot: InventorySnapshot::initial() }),
+        ensures
+            Revision::of(self.initial()) == (Revision { inventory: self.id(), snapshot: InventorySnapshot::initial() }),
+            self.initial().value().valid(), self.initial().value().registered_claims(self.capacity(), self.locations()),
     {
     }
 

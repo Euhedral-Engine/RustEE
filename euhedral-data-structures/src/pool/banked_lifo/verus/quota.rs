@@ -135,8 +135,7 @@ pub(in crate::pool::banked_lifo) proof fn rejected_positions(
             && positions[payer] == census.rejected()[key].binding.occupation by {
         let row = census.rejected()[key];
         assert(row.valid(key));
-        let actor = row.payers().choose();
-        assert(row.payers().contains(actor));
+        let actor = row.payer(key);
         assert(lanes.get(actor) == Some(key));
         assert(billable.contains(actor));
         let payer = second(actor);
@@ -151,7 +150,7 @@ pub(in crate::pool::banked_lifo) open spec fn covers_occupations(
     sample: Revision, structural: Option<nat>, positions: Map<(nat, nat), OccupationId>,
 ) -> bool {
     &&& structural.is_some() ==> sample.snapshot.occupied.contains(structural.unwrap())
-    &&& forall|id: nat| sample.snapshot.occupied.contains(id) && Some(id) != structural ==>
+    &&& forall|id: nat| #[trigger] sample.snapshot.occupied.contains(id) && Some(id) != structural ==>
         exists|payer: (nat, nat)| #[trigger] positions.dom().contains(payer)
             && positions[payer] == (OccupationId {
                 inventory: sample.inventory, index: id, birth: sample.snapshot.occupations[id],

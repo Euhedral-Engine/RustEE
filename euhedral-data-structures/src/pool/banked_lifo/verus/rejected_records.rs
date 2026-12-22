@@ -69,6 +69,17 @@ impl RejectedRecord {
         }
     }
 
+    pub(in crate::pool::banked_lifo) proof fn payer(self, key: RejectedKey) -> (actor: nat)
+        requires self.valid(key),
+        ensures self.payers().contains(actor),
+    {
+        if self.raw.is_some() {
+            self.raw.unwrap().choose()
+        } else {
+            self.retiring_actor.unwrap()
+        }
+    }
+
     pub open spec fn describes(self, update: RejectedCoverage) -> bool {
         &&& self.catalog == update.catalog && self.binding == update.binding && self.birth == update.birth
         &&& self.at == update.at && self.raw == update.raw && self.retiring_actor == update.retiring_actor
