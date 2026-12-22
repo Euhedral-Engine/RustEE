@@ -4,11 +4,13 @@
 use super::encoding::{Encoding, FIRST_EPOCH};
 use super::epoch::Epoch;
 use super::fast::FastHead;
-use super::free_ids::{FreeIds, FreeWord, StorageError, words_for};
+use super::free_ids::FreeIds;
+#[cfg(verus_keep_ghost)]
+use super::free_ids::FreeWord;
 use super::link::NextLink;
 #[cfg(verus_keep_ghost)]
-use super::link::{initial_links, keep_initialized_links_in_view};
-use super::record::{NO_DEBT, Record};
+use super::link::initial_links;
+use super::record::Record;
 #[cfg(verus_keep_ghost)]
 use super::references::ReferenceCount;
 #[cfg(verus_keep_ghost)]
@@ -18,23 +20,19 @@ use super::trusted::AvailabilityObservation;
 #[cfg(verus_keep_ghost)]
 use super::trusted::CohortRoots;
 #[cfg(verus_keep_ghost)]
-use super::trusted::RawActorRight;
-#[cfg(verus_keep_ghost)]
 use super::trusted::active_chain::EpochRegistration;
 #[cfg(verus_keep_ghost)]
 use super::trusted::backings::{BackingPred, MemberHandle, MemberMode, RecordSupport};
 #[cfg(verus_keep_ghost)]
-use super::trusted::chain::{OwnedChain, initial_directory, initial_order, top};
+use super::trusted::chain::{initial_directory, initial_order};
 #[cfg(verus_keep_ghost)]
 use super::trusted::create_open_invariant_credit;
 #[cfg(verus_keep_ghost)]
-use super::trusted::debt_calls::{DebtCommitted, DebtCustody, DebtSettlement};
+use super::trusted::debt_calls::DebtCommitted;
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_word::EpochAccess;
 #[cfg(verus_keep_ghost)]
 use super::trusted::link_model::{describes_links, matches_publication};
-#[cfg(verus_keep_ghost)]
-use super::trusted::refs_model::carries_raw;
 #[cfg(verus_keep_ghost)]
 use super::trusted::root_records::{RootBudget, has_predecessor};
 #[cfg(verus_keep_ghost)]
@@ -55,8 +53,6 @@ use vstd::cell::CellId;
 use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
-use vstd::set_lib::range_set_properties;
-#[cfg(verus_keep_ghost)]
 use vstd::tokens::InstanceId;
 
 #[cfg(verus_keep_ghost)]
@@ -68,17 +64,13 @@ use super::trusted::epoch_charges::epoch_charges;
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_refs::{EpochIdentity, EpochLifetime, RetainOrigin};
 #[cfg(verus_keep_ghost)]
-use super::trusted::id_model::{IdLease, IdRelease};
-#[cfg(verus_keep_ghost)]
-use super::trusted::inventory::bitmap_inventory;
+use super::trusted::id_model::IdLease;
 #[cfg(verus_keep_ghost)]
 use super::trusted::record_fields::{EpochRead, FieldState, FieldWrites, VacantRecord};
 #[cfg(verus_keep_ghost)]
-use super::trusted::refs_model::{DebtDraft, EscrowRight, RawRetainer, RootPublication};
+use super::trusted::refs_model::ReferenceUnits;
 #[cfg(verus_keep_ghost)]
-use super::trusted::refs_model::{RecordDecrement, ReferenceUnits};
-#[cfg(verus_keep_ghost)]
-use super::trusted::rejected_records::{RejectedHandoff, RejectedRetirement, covers_handoff};
+use super::trusted::refs_model::{DebtDraft, RootPublication};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::group_view_history;
 #[cfg(verus_keep_ghost)]
@@ -86,6 +78,8 @@ use euhedral_weak_memory::thread_view::ThreadView;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
 
+mod construction;
+mod retirement;
 mod revalidation;
 
 verus! {
@@ -628,287 +622,10 @@ impl BankedLifo {
 } // verus!
 
 #[cfg(verus_keep_ghost)]
-use super::trusted::SlotActorPermits;
-#[cfg(verus_keep_ghost)]
-use super::trusted::slot_actors::{InitialHeadActors, RosterStartup};
-#[cfg(verus_keep_ghost)]
-use super::trusted::startup::{BankedInitial, BankedReady};
+use super::trusted::startup::BankedReady;
 
 #[verus_verify]
 impl BankedLifo {
-    #[verus_spec(result =>
-        ensures
-            result.is_ok() == Self::storage_fits(capacity),
-            result.is_ok() ==> {
-                let (size, records, epochs) = result.unwrap();
-                &&& size == capacity
-                &&& records == 2 * (capacity as int)
-                &&& epochs == 3 * (capacity as int) && epochs < usize::MAX - 1
-            },
-        opens_invariants none
-        no_unwind
-    )]
-    pub(in crate::pool) fn checked_lengths(
-        capacity: u32,
-    ) -> Result<(usize, usize, usize), StorageError> {
-        let size = capacity as usize;
-        if size as u128 != capacity as u128 || size > (FIRST_EPOCH - 1) / 3 {
-            return Err(StorageError);
-        }
-        let records = size * 2;
-        let epochs = size * 3;
-        if !Self::array_fits::<NextLink>(size)
-            || !Self::array_fits::<Record>(records)
-            || !Self::array_fits::<Epoch>(epochs)
-            || !Self::array_fits::<FreeWord>(words_for(records))
-            || !Self::array_fits::<FreeWord>(words_for(epochs))
-        {
-            return Err(StorageError);
-        }
-        Ok((size, records, epochs))
-    }
-
-    #[verus_spec(result =>
-        with Ghost(record_ns): Ghost<(int, int, int, int)>, Ghost(epoch_ns): Ghost<(int, int, int)>,
-            Ghost(link_ns): Ghost<int>, Ghost(debt_ns): Ghost<int>, Ghost(head_count): Ghost<nat>, Tracked(initial): Tracked<ViewSeen>
-            -> built: Tracked<(ViewSeen, Option<BankedInitial>)>
-        requires
-            capacity < u32::MAX,
-            record_ns.0 != record_ns.1, record_ns.0 != record_ns.2, record_ns.1 != record_ns.2,
-            epoch_ns.0 != epoch_ns.1,
-        ensures
-            built@.0@.contains(initial@), built@.1.is_some() == result.is_ok(),
-            result.is_ok() ==> {
-                let initial = built@.1.unwrap();
-                &&& result.unwrap().prepared(initial, built@.0@, record_ns, epoch_ns, link_ns, capacity, full)
-                &&& result.unwrap().head_input(initial.owners(), built@.0@, link_ns, full)
-                &&& result.unwrap().capacity() == capacity
-                &&& result.unwrap().debt_namespace() == debt_ns
-                &&& result.unwrap().slot_head_count() == head_count
-                &&& result.unwrap().owns_debt_registry()
-                &&& Self::storage_fits(capacity)
-            },
-    )]
-    pub(in crate::pool) fn new(capacity: u32, full: bool) -> Result<Self, StorageError> {
-        let (_, records, epochs) = match Self::checked_lengths(capacity) {
-            Ok(lengths) => lengths,
-            Err(error) => {
-                return {
-                    proof_decl! { let tracked refused = (initial, None::<BankedInitial>); }
-                    proof_with! { |= Tracked(refused) }
-                    Err(error)
-                };
-            }
-        };
-        proof_decl! { let tracked built; }
-        let lifo = {
-            proof_with! { Ghost(record_ns), Ghost(epoch_ns), Ghost(link_ns), Ghost(debt_ns), Ghost(head_count), Tracked(initial) => Tracked(built) }
-            Self::allocate(capacity, full, records, epochs)
-        };
-        proof_with! { |= Tracked(built) }
-        lifo
-    }
-
-    #[verus_spec(result =>
-        with Ghost(record_ns): Ghost<(int, int, int, int)>, Ghost(epoch_ns): Ghost<(int, int, int)>,
-            Ghost(link_ns): Ghost<int>, Ghost(debt_ns): Ghost<int>, Ghost(head_count): Ghost<nat>, Tracked(initial): Tracked<ViewSeen>
-            -> built: Tracked<(ViewSeen, Option<BankedInitial>)>
-        requires
-            capacity < u32::MAX, 2 * (capacity as int) + 1 < usize::MAX,
-            record_count == 2 * (capacity as int), epoch_count == 3 * (capacity as int),
-            epoch_count < FIRST_EPOCH && epoch_count <= u64::MAX,
-            record_ns.0 != record_ns.1, record_ns.0 != record_ns.2, record_ns.1 != record_ns.2,
-            epoch_ns.0 != epoch_ns.1,
-        ensures
-            built@.0@.contains(initial@), built@.1.is_some() == result.is_ok(),
-            result.is_ok() ==> {
-                let initial = built@.1.unwrap();
-                &&& result.unwrap().prepared(initial, built@.0@, record_ns, epoch_ns, link_ns, capacity, full)
-                &&& result.unwrap().head_input(initial.owners(), built@.0@, link_ns, full)
-                &&& result.unwrap().capacity() == capacity
-                &&& result.unwrap().debt_namespace() == debt_ns
-                &&& result.unwrap().slot_head_count() == head_count
-                &&& result.unwrap().owns_debt_registry()
-            },
-    )]
-    fn allocate(
-        capacity: u32,
-        full: bool,
-        record_count: usize,
-        epoch_count: usize,
-    ) -> Result<Self, StorageError> {
-        proof_decl! {
-            let tracked (Tracked(budget), Tracked(mut charges)) = epoch_charges::Instance::new(epoch_count as int);
-            let tracked (Tracked(catalog), Tracked(actors), Tracked(raw_rights), Tracked(parked), Tracked(heads), Tracked(raw_census)) =
-                SlotActorCatalog::new(capacity, head_count);
-            let tracked backing = BackingPred::initialize(budget.id(), super::trusted::startup::backing_namespace(record_ns, epoch_ns),
-                catalog.clone(), raw_census);
-            let tracked head_start = RosterStartup::new(heads, parked, catalog);
-            let tracked (Tracked(epoch_ids), Tracked(epoch_unstarted), _) = IdStart::Instance::new();
-            let tracked epoch_permit = epoch_unstarted.tracked_unwrap();
-            let ghost epoch_registry = epoch_ids.id();
-            let tracked recorded;
-        }
-        let record_allocation = {
-            proof_with! { Ghost(record_ns.0), Ghost(record_ns.1), Ghost(record_ns.2), Ghost(record_ns.3),
-            Tracked(initial), Ghost(epoch_count as int), Ghost(backing.constant().1), Ghost((catalog.id(), capacity)), Ghost(epoch_registry), Tracked(&mut charges) => Tracked(recorded) }
-            Record::allocate(record_count)
-        };
-        if record_allocation.is_err() {
-            return {
-                proof_decl! { let tracked failure = (recorded.0, None::<BankedInitial>); }
-                proof_with! { |= Tracked(failure) }
-                Err(StorageError)
-            };
-        }
-        let (records, free_records) = record_allocation.unwrap();
-        proof_decl! { let tracked epochs_ready; }
-        let epoch_allocation = {
-            proof_with! { Ghost(epoch_ns.0), Ghost(epoch_ns.1), Ghost(budget.id()), Ghost(epoch_ns.2), Ghost(backing.constant().1),
-            Tracked(recorded.0), Tracked(epoch_ids), Tracked(epoch_permit),
-            Ghost(super::trusted::startup::epoch_inventory_namespace(record_ns, epoch_ns)) => Tracked(epochs_ready) }
-            Epoch::allocate(epoch_count)
-        };
-        if epoch_allocation.is_err() {
-            return {
-                proof_decl! { let tracked failure = (epochs_ready.0, None::<BankedInitial>); }
-                proof_with! { |= Tracked(failure) }
-                Err(StorageError)
-            };
-        }
-        let (epochs, free_epochs) = epoch_allocation.unwrap();
-        let encoding = Encoding::new(capacity);
-        proof_decl! { let tracked assembled; }
-        let linked = {
-            proof_with! { Tracked(epochs_ready.0), Ghost(link_ns) => Tracked(assembled) }
-            NextLink::allocate(capacity, full)
-        };
-        if linked.is_none() {
-            return {
-                proof_decl! { let tracked failure = (assembled.1, None::<BankedInitial>); }
-                proof_with! { |= Tracked(failure) }
-                Err(StorageError)
-            };
-        }
-        let links = linked.unwrap();
-        proof_decl! {
-            let tracked debts = DebtCustody::initialize(free_records.start_id(), debt_ns);
-        }
-        let lifo = verus_exec_expr! { Self {
-            encoding,
-            free_records,
-            free_epochs,
-            records,
-            epochs,
-            links,
-            slot_actors: Tracked(catalog),
-            backing: Tracked(backing),
-            debt_custody: Tracked(debts),
-        } };
-        proof_decl! {
-            let tracked built = BankedInitial {
-                head_start, owners: assembled.0, actors: (actors, raw_rights), charges, record_start: recorded.1.tracked_unwrap(),
-                epoch_start: epochs_ready.1.tracked_unwrap(),
-            };
-            lifo.project_slot_head_count();
-            lifo.confirm_fresh_slot_actors(built.actors, capacity);
-            lifo.confirm_prepared(built, assembled.1@, record_ns, epoch_ns, link_ns, capacity, full);
-        }
-        proof_decl! { let tracked success = (assembled.1, Some(built)); }
-        proof_with! { |= Tracked(success) }
-        Ok(lifo)
-    }
-
-    #[verus_spec(head =>
-        with Ghost(link_ns): Ghost<int>, Ghost(head_ns): Ghost<(int, int, int)>,
-            Ghost(epoch_ns): Ghost<(int, int)>, Tracked(owners): Tracked<Map<nat, LinkOwner>>,
-            Tracked(initial): Tracked<ViewSeen>, Ghost(ordinal): Ghost<nat>, Tracked(rosters): Tracked<&mut RosterStartup>,
-            Tracked(actors): Tracked<Option<SlotActorPermits>>
-            -> built: Tracked<(Map<nat, LinkOwner>, ViewSeen, Ghost<InitialHeadActors>)>
-        requires self.head_input(owners, initial@, link_ns, full), epoch_ns.0 != epoch_ns.1,
-            self.slot_actor_capacity() == self.capacity(), old(rosters).catalog() == self.slot_actor_id(),
-            old(rosters).unbound(), old(rosters).pending().contains(ordinal), actors.is_some() == full,
-            full ==> self.fresh_slot_actors(actors.unwrap()),
-            self.backing_namespace() != epoch_ns.0, self.backing_namespace() != epoch_ns.1,
-        ensures
-            built@.1@.contains(initial@),
-            head.links() == self.link_directory(),
-            head.uses(self, link_ns),
-            self.initial_loose_links(built@.0, built@.1@, full),
-            if full {
-                built@.0.dom().is_empty()
-            } else {
-                built@.0 == owners && self.head_input(built@.0, built@.1@, link_ns, false)
-            },
-            head.started(self, built@.1@, owners, link_ns, head_ns, epoch_ns, full),
-            final(rosters).unbound(), final(rosters).catalog() == self.slot_actor_id(),
-            final(rosters).pending() == old(rosters).pending().remove(ordinal),
-            head.actor_ordinal() == ordinal,
-            built@.2@.bound(self.slot_actor_id(), ordinal, head.selector_identity().1,
-                if full { self.capacity() as nat } else { 0nat }),
-            built@.2@.members() == if full { Set::<nat>::range(0, self.capacity() as nat) } else { Set::<nat>::empty() },
-    )]
-    pub(in crate::pool) fn head(&self, full: bool) -> LifoHead {
-        let slot = if full && !self.links.is_empty() {
-            0
-        } else {
-            END
-        };
-        proof_decl! {
-            let ghost capacity = self.encoding.capacity();
-            let ghost directory = initial_directory(self.links@, owners.dom());
-            range_set_properties(0nat, self.links@.len());
-            assert(owners.dom() =~= Set::<nat>::range(0, self.links@.len()));
-            let tracked (chain, remaining) =
-                OwnedChain::from_initial_links(self.links@, owners, initial@, capacity, full, link_ns);
-            assert(top(chain.order) == slot);
-            let ghost unused = arbitrary::<InstanceId>();
-            let tracked epoch_ready;
-        }
-        let initial_epoch = {
-            proof_with! { Ghost(epoch_ns.0), Ghost(epoch_ns.1), Ghost(self.backing_budget()), Ghost(0int), Ghost(self.backing_id()), Ghost(true),
-            Ghost(unused), Ghost(FIRST_EPOCH), Ghost((directory, capacity)), Tracked(initial) => Tracked(epoch_ready) }
-            Epoch::new()
-        };
-        proof_decl! {
-            let tracked pending = epoch_ready.2.tracked_unwrap();
-            let ghost inline = EpochRegistration { identity: pending.epoch(), presence: initial_epoch.presence_id(), reset_at: initial_epoch.access_reset(EpochAccess::Permanent).cursor.last, cursor_point: initial_epoch.access_reset(EpochAccess::Permanent).cursor.point, inline_reset: Some(initial_epoch.access_reset(EpochAccess::Permanent)), pending: pending.instance(), domain: pending.domain() };
-            let tracked ready_view = epoch_ready.1;
-            let tracked fast_ready;
-            chain.preserve_view(directory, initial@, ready_view@);
-            let tracked catalog = self.slot_actor_catalog();
-            if actors.is_some() {
-                self.project_fresh_permits(actors.unwrap());
-            }
-        }
-        let fast = {
-            proof_with! { Ghost((self.free_records.start_id(), self.free_records.keys())), Ghost(capacity), Ghost(head_ns), Ghost(directory),
-            Ghost(inline), Ghost(self.backing_id()), Ghost(self.debt_id()), Ghost(self.free_epochs.keys()), Tracked(pending), Tracked(chain), Tracked(ready_view),
-            Ghost(ordinal), Tracked(catalog), Tracked(rosters), Tracked(actors) => Tracked(fast_ready) }
-            FastHead::new(slot)
-        };
-        proof! {
-            initial_epoch.forward_initial(ready_view@, fast_ready.0@);
-        }
-        proof_decl! {
-            if !full {
-                keep_initialized_links_in_view(self.links@, remaining, initial@, fast_ready.0@, capacity, false, link_ns);
-                assert forall|index: nat| #[trigger] remaining.dom().contains(index) implies
-                    owns_write(self.link_directory(), index, remaining[index], fast_ready.0@) by {
-                    let link = self.links@[index as int];
-                    assert(link.current_write_seen(remaining[index], fast_ready.0@));
-                    assert(self.link_directory()[index] == (link.loc(), link.history_id()));
-                }
-            }
-            let tracked built = (remaining, fast_ready.0, fast_ready.1);
-        }
-        proof_with! { |= Tracked(built) }
-        LifoHead {
-            fast,
-            initial_epoch,
-        }
-    }
-
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(stamp): Tracked<MarkObservation>,
             Ghost(link_ns): Ghost<int> -> ready: Tracked<CohortReady>
@@ -1414,338 +1131,6 @@ impl BankedLifo {
             writes.debt.0.get_timestamp_monotonic(retained, entered);
         }
         proof_with! { |= Tracked(published) }
-        ()
-    }
-
-    #[verus_spec(
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<RecordSupport>,
-            Ghost(amount): Ghost<u64>, Tracked(commit): Tracked<Option<&DebtCommitted>>,
-            Tracked(records): Tracked<&IdStart::ready>, Tracked(epochs): Tracked<&IdStart::ready>
-            -> result: Tracked<(RecordSupport, Ghost<DebtSettlement>)>
-        requires
-            self.debt_settlement_input(id, held, amount, commit, old(vs)@),
-            self.free_records.started(*records), self.free_epochs.started(*epochs),
-        ensures
-            final(vs)@.contains(old(vs)@),
-            id == FIRST_EPOCH ==> result@.0 == held,
-            result@.0.snapshot().is_some() == held.snapshot().is_some(),
-            result@.0.for_registry(self.backing_id()),
-            result@.0.member.is_some() == held.member.is_some(),
-            result@.0.member.is_some() ==> result@.0.member.unwrap().key() == held.member.unwrap().key(),
-            result@.0.snapshot().is_some() ==> {
-                let units = result@.0.snapshot().unwrap();
-                &&& units.acquired(self.records@[id as int].ref_count(), final(vs)@, amount)
-                &&& units.publication == held.snapshot().unwrap().publication && units.birth == held.snapshot().unwrap().birth
-                &&& held.snapshot().unwrap().ordinary() ==> units.ordinary()
-                &&& amount == 1 ==> units.raw_actor() == held.snapshot().unwrap().raw_actor()
-            },
-            result@.1@.subject == if held.snapshot().is_some() {
-                let units = held.snapshot().unwrap();
-                Some(((units.publication.instance_id(), units.birth), units.publication.value()))
-            } else { None },
-            result@.1@.checked.is_some() == (id != FIRST_EPOCH),
-            result@.1@.predecessor == if commit.is_some() {
-                commit.unwrap().value().install.previous_origin
-            } else { None },
-            result@.1@.exchanged.is_some() ==
-                (result@.1@.checked.is_some() && result@.1@.checked.unwrap().2 != NO_DEBT as u64),
-            result@.1@.checked.is_some() ==> {
-                let (point, event, value, sampled) = result@.1@.checked.unwrap();
-                let initial = held.snapshot().unwrap().publication.value().fields.debt;
-                &&& initial.last <= event.timestamp
-                &&& if initial.last == event.timestamp { value == initial.point.hist().value(initial.last) }
-                    else { value == NO_DEBT as u64 }
-                &&& point.loc() == self.records@[id as int].debt_loc() && event.order == Ordering::Relaxed
-                &&& load_relaxed(point, old(vs)@, sampled, value, event.timestamp, event.message_view)
-                &&& final(vs)@.contains(sampled)
-                &&& if result@.1@.exchanged.is_some() {
-                    let (before, after, paid, exchanged) = result@.1@.exchanged.unwrap();
-                    let proof = commit.unwrap().value();
-                    &&& paid.birth == held.snapshot().unwrap().birth && paid.record == proof.candidate.binding.key
-                    &&& paid.record == self.records@[id as int].key()
-                    &&& before.loc() == point.loc() && after.loc() == point.loc()
-                    &&& paid.event.success_order == Ordering::AcqRel
-                    &&& paid.event.failure_order.is_none() && paid.event.weak.is_none()
-                    &&& before.hist().is_max_timestamp(paid.event.load_timestamp)
-                    &&& after.hist().is_max_timestamp(paid.event.load_timestamp + 1)
-                    &&& update_success(before, after, sampled, exchanged, paid.value, NO_DEBT as u64,
-                        Ordering::AcqRel, paid.event)
-                    &&& final(vs)@.contains(exchanged)
-                    &&& result@.1@.birth_read.is_some() == (paid.value != NO_DEBT as u64)
-                    &&& if result@.1@.birth_read.is_some() {
-                        let (born_point, birth_event, birth, read_view) = result@.1@.birth_read.unwrap();
-                        let written = proof.candidate.fields.birth;
-                        &&& paid.value == proof.previous as u64 && paid.event.load_timestamp == initial.last
-                        &&& born_point == written.point && born_point.loc() == self.records@[id as int].birth_loc()
-                        &&& birth_event.order == Ordering::Relaxed && birth_event.timestamp == written.last
-                        &&& load_relaxed(born_point, exchanged, read_view, birth, birth_event.timestamp, birth_event.message_view)
-                        &&& proof.amount == birth as u64 + 1
-                        &&& final(vs)@.contains(read_view)
-                        &&& paid.value == FIRST_EPOCH as u64 ==> final(vs)@ == read_view
-                    } else {
-                        &&& paid.event.load_timestamp > initial.last
-                        &&& final(vs)@ == exchanged
-                    }
-                    &&& result@.1@.decremented.is_some() ==
-                        (paid.value != NO_DEBT as u64 && paid.value != FIRST_EPOCH as u64)
-                    &&& if result@.1@.decremented.is_some() {
-                        let (entered, decrement) = result@.1@.decremented.unwrap();
-                        let predecessor = self.records@[paid.value as int].ref_count();
-                        &&& result@.1@.birth_read.is_some()
-                        &&& entered == result@.1@.birth_read.unwrap().3
-                        &&& final(vs)@.contains(decrement.view)
-                        &&& decrement.witnessed(predecessor, proof.amount, entered)
-                        &&& Some(decrement.subject) == result@.1@.predecessor
-                        &&& result@.1@.returned.is_some() == (decrement.before == proof.amount)
-                        &&& result@.1@.returned.is_some() ==> {
-                            let (returned, returned_view) = result@.1@.returned.unwrap();
-                            &&& returned_view.contains(decrement.view)
-                            &&& self.free_records.released(paid.value as usize, returned, returned_view, final(vs)@)
-                        }
-                    } else { result@.1@.returned.is_none() }
-                } else {
-                    &&& final(vs)@ == sampled
-                    &&& result@.1@.birth_read.is_none()
-                    &&& result@.1@.decremented.is_none()
-                    &&& result@.1@.returned.is_none()
-                }
-            },
-            id == FIRST_EPOCH ==> {
-                &&& final(vs)@ == old(vs)@
-                &&& result@.1@.birth_read.is_none()
-                &&& result@.1@.decremented.is_none()
-                &&& result@.1@.returned.is_none()
-            },
-        no_unwind
-    )]
-    #[allow(
-        clippy::unused_unit,
-        reason = "the proof returns the original record lifetime on the unit result"
-    )]
-    pub(super) fn settle_debt(&self, id: usize) {
-        if id == FIRST_EPOCH {
-            return {
-                proof_decl! { let ghost receipt = DebtSettlement {
-                    subject: None, checked: None, exchanged: None, birth_read: None,
-                    predecessor: None, decremented: None, returned: None,
-                }; }
-                proof_with! { |= Tracked((held, Ghost(receipt))) }
-                ()
-            };
-        }
-        let record = &self.records[id];
-        proof_decl! {
-            let tracked original = held;
-            let ghost units = original.snapshot().unwrap();
-            let ghost subject = Some(((units.publication.instance_id(), units.birth), units.publication.value()));
-            let ghost predecessor = if commit.is_some() { commit.unwrap().value().install.previous_origin } else { None };
-            let tracked checked;
-        }
-        let before = {
-            proof_with! { Tracked(&mut *vs), Tracked(&original), Tracked(self.backing.borrow()), Ghost(amount) => Tracked(checked) }
-            record.debt()
-        };
-        proof_decl! { let ghost check = Some((checked.0@.0, checked.0@.1, before, vs@)); }
-        if before == NO_DEBT as u64 {
-            return {
-                proof_decl! { let ghost receipt = DebtSettlement {
-                    subject, checked: check, exchanged: None, birth_read: None, predecessor, decremented: None, returned: None,
-                }; }
-                proof_with! { |= Tracked((original, Ghost(receipt))) }
-                ()
-            };
-        }
-        proof_decl! {
-            let tracked receipt = commit.tracked_unwrap();
-            let tracked attempt = checked.1.tracked_unwrap();
-            let tracked paid;
-        }
-        let debt = {
-            proof_with! { Tracked(&mut *vs), Tracked(original), Tracked(self.backing.borrow()), Ghost(amount), Tracked(attempt),
-            Tracked(self.debt_custody.borrow()), Tracked(receipt) => Tracked(paid) }
-            record.take_debt()
-        } as usize;
-        proof_decl! {
-            let ghost exchanged_view = vs@;
-            let ghost exchange = Some((paid.0@.0, paid.0@.1, paid.1.value(), exchanged_view));
-            let ghost mut born = None;
-            let ghost mut decremented = None;
-            let ghost mut returned = None;
-        }
-        if debt != NO_DEBT {
-            proof_decl! { let ghost birth_read; }
-            let birth = {
-                proof_with! { Tracked(&mut *vs), Tracked(&paid.3), Tracked(self.backing.borrow()), Ghost(amount) => Ghost(birth_read) }
-                record.birth()
-            };
-            proof_decl! {
-                if paid.2.is_some() {
-                    let tracked predecessor = paid.2.tracked_borrow();
-                    let ghost key = predecessor.publication.value().binding.key;
-                    let ghost cell = self.records@[debt as int];
-                    assert(cell.key() == key);
-                    assert(paid.2.is_some() == (debt != FIRST_EPOCH));
-                    assert(receipt.value().amount == birth + 1);
-                    receipt.value().project_install();
-                    assert(predecessor.ordinary());
-                    predecessor.forward_for(key, exchanged_view, vs@, receipt.value().amount);
-                    self.project_record_at(debt);
-                    assert(predecessor.acquired(cell.ref_count(), vs@, receipt.value().amount));
-                }
-            }
-            proof_decl! { let ghost entered = vs@; let tracked released; }
-            proof! { born = Some((birth_read.0, birth_read.1, birth, entered)); }
-            proof_with! { Tracked(&mut *vs), Tracked(paid.2), Tracked(records), Tracked(epochs), Ghost(None), Tracked(None) => Tracked(released) }
-            self.release_record(debt, birth as u64 + 1);
-            proof! {
-                returned = released.0@.1;
-                if released.0@.0.is_some() {
-                    decremented = Some((entered, released.0@.0.unwrap()));
-                }
-            }
-        }
-        proof_decl! {
-            let tracked updated = paid.3;
-            let ghost receipt = DebtSettlement {
-                subject, checked: check, exchanged: exchange, birth_read: born, predecessor, decremented, returned,
-            };
-        }
-        proof_with! { |= Tracked((updated, Ghost(receipt))) }
-        ()
-    }
-
-    #[inline]
-    #[verus_spec(
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<Option<ReferenceUnits>>,
-            Tracked(records): Tracked<&IdStart::ready>, Tracked(epochs): Tracked<&IdStart::ready>, Ghost(actor): Ghost<Option<nat>>,
-            Tracked(unspent): Tracked<Option<EscrowRight>>
-            -> outcome: Tracked<(Ghost<(Option<RecordDecrement>, Option<(IdRelease, ThreadView)>)>,
-                Option<RawActorRight>, Option<bitmap_inventory::samples>, Ghost<Option<RawRetainer>>, Option<RejectedHandoff>, Ghost<Option<RejectedRetirement>>)>
-        requires
-            held.is_some() == (id != FIRST_EPOCH), actor.is_some() ==> held.is_some(),
-            self.free_records.started(*records), self.free_epochs.started(*epochs),
-            unspent.is_some() ==> {
-                &&& held.is_some() && actor.is_none()
-                &&& {
-                    let units = held.unwrap();
-                    &&& unspent.unwrap().instance_id() == units.publication.instance_id() && unspent.unwrap().key() == units.birth
-                    &&& units.publication.value().initial_references() == refs
-                }
-            },
-            held.is_some() ==> {
-                let units = held.unwrap();
-                &&& self.record_at(id)
-                &&& units.acquired(self.records@[id as int].ref_count(), old(vs)@, refs)
-                &&& carries_raw(units.token.multiset(), actor)
-                &&& self.epoch_at(units.publication.value().epoch.index(), units.publication.value().epoch)
-
-            },
-        ensures
-            final(vs)@.contains(old(vs)@),
-            outcome@.1.is_some() == actor.is_some(),
-            outcome@.1.is_some() ==> {
-                let permit = outcome@.1.unwrap();
-                permit.instance_id() == self.slot_actor_id()
-                    && permit.key() == actor.unwrap() && permit.value().is_none()
-            },
-            outcome@.0@.0.is_some() == held.is_some(),
-            outcome@.2.is_some() == outcome@.0@.1.is_some(),
-            outcome@.5@.is_some() == (outcome@.0@.0.is_some() && outcome@.0@.0.unwrap().retiring_actor().is_some()),
-            outcome@.5@.is_some() ==> {
-                let dec = outcome@.0@.0.unwrap();
-                let attribution = outcome@.5@.unwrap();
-                &&& dec.retiring_actor() == actor && actor.is_some() && outcome@.0@.1.is_some()
-                &&& attribution.instance_id() == self.backing_id()
-                &&& attribution.key() == dec.subject.0
-                &&& attribution.value() == (outcome@.0@.1.unwrap().0.occupation, actor.unwrap())
-            },
-            outcome@.3@.is_some() == (unspent.is_some() && outcome@.0@.0.unwrap().before > refs),
-            outcome@.4.is_some() == outcome@.3@.is_some(),
-            outcome@.3@.is_some() ==> {
-                let dec = outcome@.0@.0.unwrap();
-                let retained = outcome@.3@.unwrap();
-                &&& retained.witnessed(dec, (self.slot_actor_id(), self.capacity()), refs)
-                &&& covers_handoff(outcome@.4.unwrap(), self.backing_id(), dec, retained)
-            },
-            if outcome@.0@.0.is_some() {
-                let dec = outcome@.0@.0.unwrap();
-                &&& dec.witnessed(self.records@[id as int].ref_count(), refs, old(vs)@)
-                &&& {
-                    let units = held.unwrap();
-                    dec.subject == ((units.publication.instance_id(), units.birth), units.publication.value())
-                }
-                &&& outcome@.0@.1.is_some() == (dec.before == refs)
-                &&& if outcome@.0@.1.is_some() {
-                    let (returned, entered) = outcome@.0@.1.unwrap();
-                    &&& entered.contains(dec.view)
-                    &&& self.free_records.released_at_revision(id, returned, outcome@.2.unwrap(), entered, final(vs)@)
-                    &&& returned.occupation == held.unwrap().publication.value().binding.occupation
-                } else { final(vs)@ == dec.view }
-            } else { outcome@.0@.1.is_none() && final(vs)@ == old(vs)@ },
-        no_unwind
-    )]
-    #[allow(
-        clippy::unused_unit,
-        reason = "the proof attaches record release evidence to the unit return"
-    )]
-    pub(super) fn release_record(&self, id: usize, refs: u64) {
-        if id == FIRST_EPOCH {
-            return {
-                proof_with! { |= Tracked((Ghost((None, None)), None, None, Ghost(None), None, Ghost(None))) }
-                ()
-            };
-        }
-        let record = &self.records[id];
-        proof_decl! {
-            self.project_record_at(id);
-            let tracked have = held.tracked_unwrap();
-            let tracked catalog = if actor.is_some() { Some(self.slot_actor_catalog()) } else { None };
-            let ghost subject = ((have.publication.instance_id(), have.birth), have.publication.value());
-            let tracked released;
-        }
-        let before = {
-            proof_with! { Tracked(&mut *vs), Tracked(have), Tracked(self.backing.borrow()), Tracked(catalog), Ghost(actor), Tracked(unspent) => Tracked(released) }
-            record.count().release(refs)
-        };
-        debug_assert!(before >= refs);
-        proof_decl! {
-            let ghost (prior, after, event) = released.1@;
-            let ghost zero = if released.0.is_some() { Some(released.0.unwrap().0.receipt) } else { None };
-            let ghost decrement = RecordDecrement { subject, zero, before, prior, after, event, view: vs@ };
-        }
-        if before == refs {
-            proof_decl! { let tracked (zero, mut slot) = released.0.tracked_unwrap(); let ghost seen; }
-            let epoch = {
-                proof_with! { Tracked(&mut *vs), Tracked(EpochRead::Retired(&slot, &zero)), Ghost(refs) => Ghost(seen) }
-                record.epoch()
-            } as usize;
-            proof_decl! {
-                slot.forward_epoch(decrement.view, vs@);
-                let tracked lifetime = slot.take_epoch(&zero, vs@);
-                let tracked retired;
-                let tracked returned;
-            }
-            proof_with! { Tracked(&mut *vs), Tracked(lifetime), Tracked(epochs) => Tracked(retired) }
-            self.release_epoch(epoch);
-            proof_decl! {
-                let ghost entered = vs@;
-                slot.fields().forward(decrement.view, entered);
-                zero.forward(record.key().refs, decrement.view, entered);
-            }
-            proof_with! { Tracked(vs), Tracked(zero), Tracked(slot), Tracked(records), Tracked(retired), Tracked(self.backing.borrow()) => Tracked(returned) }
-            record.return_slot(&self.free_records, id);
-            proof_decl! {
-                let tracked ready_right = if returned.3.is_some() { returned.3 } else { released.2 };
-                let tracked result = (Ghost((Some(decrement), Some((returned.0@, entered)))), ready_right,
-                    Some(returned.1), released.3, released.4, returned.2);
-            }
-            return {
-                proof_with! { |= Tracked(result) }
-                ()
-            };
-        }
-        proof_decl! { let tracked result = (Ghost((Some(decrement), None)), released.2, None, released.3, released.4, Ghost(None)); }
-        proof_with! { |= Tracked(result) }
         ()
     }
 }
