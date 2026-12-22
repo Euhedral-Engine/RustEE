@@ -41,6 +41,7 @@ verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};
 
+#[cfg(verus_keep_ghost)]
 pub(in crate::pool::banked_lifo) type ClearResult = (
     RecordSupport, CohortRoots::adopted, ClearedRoot, Ghost<EpochReset>,
     DebtSettlementReceipt, Option<SlotActor>,
