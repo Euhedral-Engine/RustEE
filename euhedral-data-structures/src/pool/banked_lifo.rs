@@ -91,7 +91,7 @@ impl BankedLifo {
                 if self.claim_push(head, expected, self.encoding.pack(1, proposed)) {
                     return;
                 }
-                self.release_record(proposed, 2);
+                self.release_proposed_record(proposed, 1);
                 continue;
             }
             if !self.pin(head, expected, id) {
@@ -110,7 +110,7 @@ impl BankedLifo {
             if self.claim_push(head, expected, self.encoding.pack(available + 1, proposed)) {
                 return;
             }
-            self.release_record(proposed, u64::from(available) + 2);
+            self.release_proposed_record(proposed, available + 1);
             self.release_record(id, 1);
         }
     }
