@@ -137,6 +137,7 @@ impl BankedLifo {
         let following = available + 1;
         proof_decl! {
             head.project_cohort(self, link_ns);
+            head.project_inline_backing(self, link_ns);
             head.project_link(self, slot, link_ns);
             self.project_epoch_identity(origin.identity().index(), origin.identity());
             self.epoch_allocation_range(*ready);
@@ -202,7 +203,13 @@ impl BankedLifo {
         };
         proof_decl! {
             origin.forward(self.backing_id(), reserved, view@);
-            if epoch != FIRST_EPOCH {
+            if previous == FIRST_EPOCH {
+                assert(origin.identity().birth.is_none());
+            }
+            assert(epoch == origin.identity().index());
+            if epoch == FIRST_EPOCH {
+                self.permanent_epoch_at(origin.identity());
+            } else {
                 self.project_counted_epoch(epoch, origin.identity());
                 self.confirm_counted_epoch_at(*ready, origin.identity());
             }
