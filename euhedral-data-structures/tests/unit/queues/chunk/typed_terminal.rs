@@ -272,22 +272,25 @@ fn tagged_terminal_recovers_the_written_item_and_uninitialized_spare(value: u64)
 #[verus_verify]
 fn acquires_the_head_slot_in_the_original_bounded_allocation() {
     proof! { assert(1 < crate::queues::queue_utils::MAX_SIZE) by (compute); }
-    proof_decl! { let tracked role; let tracked role_seen; let tracked start; }
+    proof_decl! { let tracked role; let tracked role_seen; let tracked start; let tracked pending; }
     let mut core = {
-        proof_with! { => (_, _, Tracked(role), Tracked(role_seen), Tracked(start), _) }
+        proof_with! { => (_, _, Tracked(role), Tracked(role_seen), Tracked(start), Tracked(pending)) }
         Core::<u64, TaggedSlot<u64>>::bounded(1, false, true)
     };
     proof_decl! { let tracked attached; }
     {
-        proof_with! { Ghost(1), Ghost(3), Tracked(start) => Tracked(attached) }
+        proof_with! { Ghost(1), Ghost(3), Tracked(start), Tracked(&pending) => Tracked(attached) }
         core.attach_tagged_bounded_protocol();
     }
+    let owner = std::sync::Arc::new(core);
+    verus_exec_expr! { Core::register_arc(&owner, Tracked(pending)) };
+    let core = &*owner;
     let protocol = verus_exec_expr! { core.borrow_tagged_bounded_protocol() };
     proof_decl! {
         let tracked (reader, _, _, allocation, slot_view) = attached;
         let tracked role = role.tracked_unwrap();
         let tracked protocol = protocol.get();
-        let tracked invariant = protocol.borrow_slots(&core);
+        let tracked invariant = protocol.borrow_slots(core);
         let ghost binding = protocol.binding();
         let tracked mut seen = role_seen.join(allocation).join(slot_view);
         let ghost key = invariant.constant();
@@ -320,5 +323,124 @@ fn acquires_the_head_slot_in_the_original_bounded_allocation() {
         assert(acquired.order == Ordering::Acquire);
         assert(published matches Some(actual) ==> actual.word == FULL
             && actual.stamp == acquired.timestamp && seen@.contains(actual.message));
+    }
+}
+
+#[verus_verify]
+fn acquires_the_pointer_word_from_the_adopted_bounded_allocation<T: CompactPointer>() {
+    proof! { assert(1 < crate::queues::queue_utils::MAX_SIZE) by (compute); }
+    proof_decl! { let tracked role; let tracked role_seen; let tracked start; let tracked pending; }
+    let mut core = {
+        proof_with! { => (_, _, Tracked(role), Tracked(role_seen), Tracked(start), Tracked(pending)) }
+        Core::<T, PointerSlot<T>>::bounded(1, false, true)
+    };
+    proof_decl! { let tracked attached; }
+    {
+        proof_with! { Ghost(1), Ghost(3), Tracked(start), Tracked(&pending) => Tracked(attached) }
+        core.attach_compact_bounded_protocol();
+    }
+    let owner = std::sync::Arc::new(core);
+    verus_exec_expr! { Core::register_arc(&owner, Tracked(pending)) };
+    let core = &*owner;
+    let protocol = verus_exec_expr! { core.borrow_compact_bounded_protocol() };
+    proof_decl! {
+        let tracked (reader, _, _, allocation, slot_view) = attached;
+        let tracked role = role.tracked_unwrap();
+        let tracked protocol = protocol.get();
+        let tracked invariant = protocol.borrow_slots(core);
+        let ghost binding = protocol.binding();
+        let tracked mut seen = role_seen.join(allocation).join(slot_view);
+        let ghost key = invariant.constant();
+        reveal_with_fuel(vstd::arithmetic::power::pow, 4);
+        assert(vstd::arithmetic::power2::pow2(1) == 2) by (compute);
+        crate::queues::queue_utils::rounded_power_of_two(2, 1);
+        assert(key.window.cells.len() == 2);
+        assert(key.index(reader@.ticket) == 0) by (compute);
+        assert(core.slot_index(0) == 0) by (compute);
+    }
+    let slot = unsafe {
+        proof_with! { Ghost(binding), Tracked(&role), Tracked(&seen) }
+        core.bounded_head_slot(0)
+    };
+    proof_decl! {
+        assert(slot.bounded_word() == key.window.cells[0]);
+        slot.bounded_word_is_tag();
+        let ghost acquired;
+        let ghost published;
+    }
+    let observed = {
+        proof_with! {
+            Tracked(invariant), Tracked(&reader), Tracked(&mut seen) => (Ghost(acquired), Ghost(published))
+        }
+        slot.ptr
+            .observe_bounded::<compact::PublicationParts<T>, ()>()
+    };
+    proof! {
+        assert(observed.addr() != crate::queues::queue_utils::LINK_ADDRESS);
+        assert(acquired.order == Ordering::Acquire);
+        assert(published.is_none() ==> observed == ptr::null_mut::<u8>());
+        assert(published matches Some(actual) ==> actual.word == observed && observed.addr() != 0
+            && actual.stamp == acquired.timestamp && seen@.contains(actual.message));
+    }
+}
+
+#[verus_verify]
+fn publishes_acquires_and_takes_the_item_in_the_original_compact_slot<T: CompactPointer>(item: T) {
+    proof! { assert(1 < crate::queues::queue_utils::MAX_SIZE) by (compute); }
+    proof_decl! { let tracked consumer; let tracked consumer_seen; let tracked start; }
+    let core = {
+        proof_with! { => (_, _, Tracked(consumer), Tracked(consumer_seen), Tracked(start), _) }
+        Core::<T, PointerSlot<T>>::bounded(1, true, true)
+    };
+    proof_decl! {
+        let tracked role = consumer.tracked_unwrap();
+        let tracked (initial, _, _, _, _, allocation_seen) = core.into_bounded_start(1, start);
+        core.first_slot_custody(initial);
+        let tracked (binding, init) = initial;
+        let ghost slots = binding@.slot_values();
+        crate::queues::chunk::empty_slots::compact_initialization_matches(slots, init);
+        crate::queues::chunk::compact_allocation::initialized_cell_matches(slots, init, 0);
+        let tracked (mut cells, init_seen) = init;
+        let tracked (mut point, receipt) = cells.tracked_remove(0usize);
+        let ghost (initial_stamp, ready) = receipt@;
+        let tracked mut seen = consumer_seen.join(allocation_seen).join(init_seen);
+        point.get_timestamp_monotonic(seen@, ready);
+        assert(core.slot_index(0) == 0);
+        let tracked publication;
+    }
+    let slot = unsafe {
+        proof_with! { Ghost(binding@), Tracked(&role), Tracked(&seen) }
+        core.bounded_head_slot(0)
+    };
+    proof! { slot.bounded_word_is_tag(); }
+    {
+        proof_with! { Tracked(&mut point), Tracked(&mut seen), Ghost(initial_stamp) => Tracked(publication) }
+        slot.publish_payload(item);
+    }
+    proof_decl! {
+        let ghost full = publication.stamp();
+        let ghost raw = publication.raw();
+        let ghost read;
+        publication.recorded_message(slot, point);
+    }
+    let observed = {
+        proof_with! { Tracked(&point), Tracked(&mut seen), Tracked(None) => (_, Ghost(read)) }
+        slot.ptr.observe_link::<()>()
+    };
+    proof_decl! {
+        assert(read.order == Ordering::Acquire);
+        assert(read.timestamp == full && observed == raw);
+        assert(read.message_view == publication.required_view());
+        let tracked readable = publication.access(slot, point, seen);
+        let ghost cleared;
+    }
+    let recovered = {
+        proof_with! { Tracked(readable), Tracked(&mut point), Tracked(&mut seen) => Ghost(cleared) }
+        slot.take_payload()
+    };
+    proof! {
+        assert(recovered == item);
+        assert(cleared.order == Ordering::Relaxed);
+        assert(point.hist().get_value(cleared.timestamp) == Some(ptr::null_mut::<u8>()));
     }
 }

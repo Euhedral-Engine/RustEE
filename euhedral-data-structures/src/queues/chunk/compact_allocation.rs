@@ -58,6 +58,19 @@ pub(in crate::queues) closed spec fn initialized_compact<T: CompactPointer>(
 }
 
 
+pub(in crate::queues::chunk) proof fn initialized_cell_matches<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>, init: CompactInitialization, index: usize,
+)
+    requires initialized_compact(slots, init.0, init.1@), index < slots.len(),
+    ensures
+        init.0.contains_key(index),
+        init.0[index].0.loc() == slots[index as int].bounded_word(),
+        init.0[index].0.hist().is_singleton(init.0[index].1@.0,
+            (ptr::null_mut::<u8>(), init.0[index].1@.1)),
+        sees_latest(init.0[index].0, init.0[index].1@.1, init.0[index].1@.0),
+        init.1@.contains(init.0[index].1@.1),
+{}
+
 pub(in crate::queues) open spec fn compact_payload_word() -> spec_fn(*mut u8) -> bool {
     |word: *mut u8| word.addr() != 0 && word.addr() != LINK_ADDRESS
 }

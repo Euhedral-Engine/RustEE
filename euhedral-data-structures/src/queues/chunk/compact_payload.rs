@@ -3,6 +3,8 @@
 
 mod native;
 
+pub(in crate::queues) use super::boxed_storage::CompactBoundedState;
+
 use super::{CompactPointer, Ordering, PointerTag};
 use core::marker::PhantomData;
 use core::ptr;
