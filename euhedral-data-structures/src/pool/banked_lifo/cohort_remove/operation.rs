@@ -20,6 +20,8 @@ use super::super::trusted::debt_calls::DebtCommitted;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::epoch_refs::{EpochLifetime, RetainOrigin};
 #[cfg(verus_keep_ghost)]
+use super::super::trusted::inventory::Revision;
+#[cfg(verus_keep_ghost)]
 use super::super::trusted::pending::BackedPop;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::refs_model::{ReferenceUnits, carries_raw, carries_raw_single};
@@ -180,6 +182,12 @@ impl BankedLifo {
                 &&& self.free_records.completed(bound, scan.inspected, scan.sweep.unwrap())
                 &&& FreeIds::scanned_in(scan.inspected, receipt@.allocation_views.0, receipt@.allocation_views.1)
                 &&& scan.sweep.unwrap().witnessed(self.free_records.inventory_id(), bound as nat)
+                &&& receipt@.settlement.returned().is_some() ==> {
+                    let returned = receipt@.settlement.returned().unwrap();
+                    let occupation = receipt@.settlement.trace().returned.unwrap().0.occupation;
+                    &&& FreeIds::follows_floor(returned, scan.sweep.unwrap().first)
+                    &&& !scan.sweep.unwrap().first.has_occupation(occupation)
+                }
             },
             receipt@.comparison.is_some() ==> {
                 let cas = receipt@.comparison.unwrap();
@@ -365,10 +373,12 @@ impl BankedLifo {
             let tracked source = if counter.is_some() { Some((*counter.tracked_borrow(), &support)) } else { None };
             let ghost tip = observed.value().tip.1.unwrap();
             let ghost before_link = view@;
+            let tracked vacant = settlement.returned_sample();
+            let tracked floor = if vacant.is_some() { Some(vacant.tracked_borrow()) } else { None };
             let tracked prepared;
         }
         let proposal = {
-            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(&origin), Ghost(head), Ghost(link_ns), Ghost(tip), Ghost(id), Tracked(source), Tracked(paying_actor) => Tracked(prepared) }
+            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(&origin), Ghost(head), Ghost(link_ns), Ghost(tip), Ghost(id), Tracked(source), Tracked(paying_actor), Tracked(floor) => Tracked(prepared) }
             self.propose_removal(top, available, epoch)
         };
         proof_decl! {
@@ -386,6 +396,17 @@ impl BankedLifo {
             let tracked backed = (ticket, handle);
         }
         let Some(proposed) = proposal else {
+            proof! {
+                if vacant.is_some() {
+                    let occupation = settlement.trace().returned.unwrap().0.occupation;
+                    let first = allocation.sweep.unwrap().first;
+                    let returned = vacant.unwrap();
+                    assert(!Revision::of(returned).has_occupation(occupation));
+                    assert(occupation.inventory == returned.instance_id());
+                    assert(occupation.birth <= returned.key());
+                    assert(!first.has_occupation(occupation));
+                }
+            }
             return {
                 proof_decl! { let tracked result = CohortRemoval {
                     settlement,

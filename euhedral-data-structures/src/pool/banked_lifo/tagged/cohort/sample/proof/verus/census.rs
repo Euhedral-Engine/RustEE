@@ -5,7 +5,7 @@ use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::invariant::OpenInvariantCredit;
 use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
-use vstd::set_lib::range_set_properties;
+use vstd::set_lib::{lemma_len_subset, range_set_properties};
 use vstd::tokens::InstanceId;
 
 use crate::pool::banked_lifo::free_ids::FreeIds;
@@ -160,6 +160,34 @@ impl CohortCensus {
     pub(in crate::pool::banked_lifo) closed spec fn parked(self) -> Map<nat, nat> { self.actors.parked() }
 
     pub(in crate::pool::banked_lifo) closed spec fn available(self) -> Set<nat> { self.available }
+
+    pub(in crate::pool::banked_lifo) proof fn full_roster(self, capacity: u32)
+        requires
+            self.available() == members_of(self.parked(), self.head().1),
+            self.available().subset_of(Set::<nat>::range(0, capacity as nat)),
+            self.available().len() == capacity,
+        ensures
+            forall|actor: nat| actor < capacity ==>
+                #[trigger] self.parked().get(actor) == Some(self.head().1),
+    {
+        let actors = Set::<nat>::range(0, capacity as nat);
+        let available = self.available();
+        range_set_properties(0nat, capacity as nat);
+        if !(available =~= actors) {
+            let missing = choose|actor: nat| #[trigger] actors.contains(actor) && !available.contains(actor);
+            let larger = available.insert(missing);
+            assert(larger.subset_of(actors));
+            lemma_len_subset(larger, actors);
+            assert(larger.len() == available.len() + 1);
+        }
+        assert forall|actor: nat| actor < capacity implies
+            #[trigger] self.parked().get(actor) == Some(self.head().1) by {
+            assert(actors.contains(actor));
+            assert(available.contains(actor));
+            assert(members_of(self.parked(), self.head().1).contains(actor));
+            assert(self.parked().dom().contains(actor));
+        }
+    }
 
     pub(in crate::pool::banked_lifo) closed spec fn proposals(self) -> Map<(nat, nat), OccupationId> { self.proposals.positions() }
 
