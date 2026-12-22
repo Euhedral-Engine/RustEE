@@ -220,9 +220,10 @@ fn the_growing_core_samples_the_original_tail_and_epoch() {
         let tracked producer_seen;
         let tracked slots;
         let tracked first_owner;
+        let tracked initial_entry;
     }
     let core = {
-        proof_with! { => (Tracked(producer), Tracked(producer_seen), _, _, Tracked(slots), _, Tracked(words), Tracked(first_owner)) }
+        proof_with! { => (Tracked(producer), Tracked(producer_seen), _, _, Tracked(slots), _, Tracked(words), Tracked(first_owner), Tracked(initial_entry)) }
         Core::<u64>::new(4, 0, true, false)
     };
     proof_decl! {
@@ -238,6 +239,14 @@ fn the_growing_core_samples_the_original_tail_and_epoch() {
     proof! {
         assert(producer.is_some());
         assert(core.growing_first_chunk_matches(slots.0@, first_owner));
+        let tracked (marker, waiting) = initial_entry;
+        assert(marker.word().loc() == first_owner.entry_location());
+        assert(marker.activation() == tickets.active());
+        assert(marker.owner() == Some(head.word().loc()));
+        assert(marker.valid() && marker.initial_entered() && marker.entry().is_none());
+        assert(waiting.id() == core.entry_cache_id() && *waiting.value() == false);
+        ThreadView::contains_trans(seen@, before, marker.reset_seen());
+        assert(seen@.contains(marker.reset_seen()));
         assert(producer_seen@.contains(producer.unwrap().required_view()));
         assert(!exhausted);
         assert(tickets.positions().tail == 0 && tickets.positions().epoch == tickets.positions().window);
