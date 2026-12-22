@@ -3,6 +3,7 @@
 
 use super::QueueWord;
 use euhedral_weak_memory::thread_view::Objective;
+#[cfg(verus_keep_ghost)]
 use std::sync::atomic::Ordering;
 use vstd::open_atomic_invariant;
 use vstd::prelude::*;
