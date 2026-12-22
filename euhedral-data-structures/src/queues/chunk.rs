@@ -270,13 +270,6 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
         self.ring.pop(self.max, self.ring_mask)
     }
 
-    /// Keeps `chunk` for reuse if there is room, otherwise drops it. All of the chunk's slots must be `EMPTY` and
-    /// its `next` null. The freeing side only.
-    #[inline]
-    pub(crate) fn push(&self, chunk: Box<Chunk<T, S>>) {
-        self.ring.push(self.max, self.ring_mask, chunk);
-    }
-
     /// Idle chunks at rest, or a bounded estimate during concurrent reuse.
     pub(crate) fn len(&self) -> usize {
         self.ring.len(self.max)
