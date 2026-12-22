@@ -20,8 +20,6 @@ use crate::pool::trusted::history::{advance, contiguous, last_is_unique, last_of
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::IdStart;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::{RawActorRight, SlotActor};
-#[cfg(verus_keep_ghost)]
 use super::super::trusted::backings::BackingInvariant;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::epoch_anchors::EpochAnchorNumber;
@@ -42,6 +40,8 @@ use super::super::trusted::metadata::MetadataVacancy;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::{Inventory, create_open_invariant_credit};
 use super::super::trusted::{InventoryWord, MetadataKey, WordIds, ZeroStorage};
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::{RawActorRight, SlotActor};
 #[cfg(verus_keep_ghost)]
 use super::proof::verus::progress::{ObservedWord, WordConflict};
 #[cfg(verus_keep_ghost)]
