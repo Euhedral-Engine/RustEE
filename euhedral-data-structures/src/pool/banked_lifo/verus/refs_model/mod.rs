@@ -799,6 +799,20 @@ tokenized_state_machine! {
             }
         }
 
+        property! {
+            vacant_excludes_live(receipt: (nat, ThreadView, Option<(nat, MetadataBinding, nat)>), held: Multiset<RefUnit>) {
+                have zero >= Some(receipt);
+                have refs >= (held);
+                assert(held.len() == 0) by {
+                    assert(pre.state.count == 0);
+                    assert(pre.refs.len() == 0);
+                    lemma_multiset_empty_len(pre.refs);
+                    assert(held.subset_of(pre.refs));
+                    assert(held =~= Multiset::empty());
+                };
+            }
+        }
+
         #[inductive(start)]
         fn start_inductive(post: Self, first: nat, view: ThreadView, debt_source: InstanceId, slot_catalog: (InstanceId, u32), record: InstanceId) {}
 
@@ -877,6 +891,16 @@ pub tracked struct ZeroReferenceCount {
 }
 
 impl ZeroReferenceCount {
+    pub(in crate::pool::banked_lifo) proof fn excludes_live(
+        tracked &self, tracked count: &ReferenceCount, tracked units: &ReferenceUnits, view: ThreadView, amount: u64,
+    )
+        requires self.ready(count, view), units.acquired(count, view, amount),
+        ensures false,
+    {
+        let tracked model = count.proof_model();
+        model.vacant_excludes_live(self.receipt.value(), units.token.multiset(), &self.receipt, &units.token);
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn rejected_birth(self) -> Option<(InstanceId, nat)> {
         if self.receipt.value().2.is_some() {
             Some((self.receipt.instance_id(), self.receipt.value().2.unwrap().0))
