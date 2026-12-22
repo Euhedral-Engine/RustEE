@@ -182,6 +182,7 @@ proven = [
     "src/queues/core/assembly/arc_adoption.rs",
     "src/queues/core/assembly/bounded_loan.rs",
     "src/queues/core/assembly/bounded_protocol.rs",
+    "src/queues/core/assembly/bounded_retirement.rs",
     "src/queues/core/indexing.rs",
     "src/queues/core/initial_chunk.rs",
     "src/queues/core/storage.rs",
