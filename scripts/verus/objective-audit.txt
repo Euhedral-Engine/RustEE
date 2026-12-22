@@ -117,6 +117,7 @@ euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs RootDependen
 euhedral-data-structures/src/pool/size_class_pool/available_slots.rs PushAdmission objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots.rs SlotReturn objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/physical_word.rs CurrentWord objective
+euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/physical_word.rs SlotActors objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/physical_word.rs SlotCheckout objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/physical_word.rs SlotClaim objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/physical_word.rs SlotLease objective

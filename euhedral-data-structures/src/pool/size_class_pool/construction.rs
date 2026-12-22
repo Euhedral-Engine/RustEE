@@ -16,6 +16,8 @@ use crate::pool::banked_lifo::StorageError;
 use native::{HeadOwner, Issuer, Ready};
 #[cfg(verus_keep_ghost)]
 use vstd::modes::tracked_swap;
+#[cfg(verus_keep_ghost)]
+use vstd::set_lib::range_set_properties;
 
 mod native;
 
@@ -180,6 +182,11 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         &&& view.contains(startup.head_views[index as int])
     }
 
+    /// Identity of the bounded actors shared with the class heads and slot bitmap.
+    pub closed spec fn slot_actor_id(&self) -> vstd::tokens::InstanceId {
+        self.lifo.slot_actor_id()
+    }
+
     pub closed spec fn started(&self, max_entries: usize, base: int, view: ThreadView,
         startup: SizeClassPoolInitial) -> bool {
         let names = startup_namespaces(base);
@@ -190,6 +197,9 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         &&& self.lifo.owns_debt_registry()
         &&& self.lifo.debt_namespace() == names.debt
         &&& self.slots.link_directory() == self.lifo.link_directory()
+        &&& self.lifo.slot_actor_capacity() == max_entries
+        &&& self.slots.slot_actor_id() == self.slot_actor_id()
+        &&& !self.lifo.has_initial_slot_actors(startup.banked)
         &&& self.slots.well_formed(names.bitmap)
         &&& self.slots.credit_ns() == names.credit
         &&& startup.issuer.instance_id() == self.slots.identity()
@@ -206,6 +216,9 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             self.lifo.owns_debt_registry(),
             self.lifo.debt_namespace() == startup_debt_namespace(base),
             self.slots.link_directory() == self.lifo.link_directory(),
+            self.lifo.slot_actor_capacity() == max_entries,
+            self.slots.slot_actor_id() == self.slot_actor_id(),
+            !self.lifo.has_initial_slot_actors(startup.banked()),
             self.slots.well_formed(startup_bitmap_namespace(base)),
             startup.issuer().instance_id() == self.slots.identity(),
             startup.issuer().value() == 0,
@@ -362,8 +375,11 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         }
         let lifo = lifo.unwrap();
         proof_decl! {
-            let tracked (owners, ready) = lifo.split_initial(built.1.tracked_unwrap(), built.0@,
+            let tracked (owners, mut ready) = lifo.split_initial(built.1.tracked_unwrap(), built.0@,
                 names.records, names.epochs, names.links, capacity, false);
+            let tracked permits = lifo.take_slot_actors(&mut ready);
+            let tracked catalog = lifo.slot_actor_catalog();
+            range_set_properties(0nat, capacity as nat);
             let ghost shared_owners = owners;
             let ghost allocated_view = built.0@;
             assert(lifo.backing_namespace() == base + 6);
@@ -389,7 +405,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         }
         let slots = {
             proof_with! { Ghost(names.credit), Ghost(names.bitmap), Ghost(lifo.link_directory()),
-            Tracked(slot_start) => Tracked(initialized) }
+            Tracked(slot_start), Tracked(catalog), Tracked(permits) => Tracked(initialized) }
             ValueSlots::allocate(capacity)
         };
         proof! { ThreadView::contains_trans(initialized.0@, headed_view, initial_view); }

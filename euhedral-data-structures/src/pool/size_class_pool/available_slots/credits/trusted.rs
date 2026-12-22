@@ -64,7 +64,7 @@ pub(in crate::pool::size_class_pool::available_slots) mod Availability {
 pub(in crate::pool::size_class_pool) mod values;
 #[cfg(verus_keep_ghost)]
 pub(in crate::pool::size_class_pool) use crate::pool::banked_lifo::trusted::{
-    LinkDirectory, LinkOwner,
+    LinkDirectory, LinkOwner, RawActorRight, SlotActor, SlotActorCatalog,
 };
 #[cfg(verus_keep_ghost)]
 pub(super) use values::{SlotCustody, ValueOwner, slot_storage as SlotStorage};
@@ -72,6 +72,12 @@ pub(super) use values::{SlotCustody, ValueOwner, slot_storage as SlotStorage};
 pub(in crate::pool::size_class_pool) type LinkDirectory = ();
 #[cfg(not(verus_keep_ghost))]
 pub(in crate::pool::size_class_pool) type LinkOwner = ();
+#[cfg(not(verus_keep_ghost))]
+pub(super) type RawActorRight = ();
+#[cfg(not(verus_keep_ghost))]
+pub(super) type SlotActor = ();
+#[cfg(not(verus_keep_ghost))]
+pub(super) type SlotActorCatalog = ();
 #[cfg(not(verus_keep_ghost))]
 pub(super) type SlotCustody = ();
 #[cfg(not(verus_keep_ghost))]

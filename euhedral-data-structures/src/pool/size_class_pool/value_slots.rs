@@ -13,16 +13,18 @@ use super::available_slots::AvailableSlots;
 pub(super) use super::available_slots::values::PublishedValue;
 #[cfg(verus_keep_ghost)]
 use super::available_slots::values::{
-    SlotCustody, ValueOwner, initial_slots, locations, pending_links,
+    SlotCustody, ValueOwner, initial_slots, locations, pending_actors, pending_links,
 };
 #[cfg(verus_keep_ghost)]
 pub(super) use super::available_slots::{
-    CreditCall, CreditIssuer, LinkDirectory, LinkOwner, PushAdmission, SlotCheckout, SlotLease,
-    SlotReturn,
+    CreditCall, CreditIssuer, LinkDirectory, LinkOwner, PushAdmission, SlotActors, SlotCheckout,
+    SlotLease, SlotReturn,
 };
 use crate::pool::banked_lifo::StorageError;
 #[cfg(verus_keep_ghost)]
-use crate::pool::banked_lifo::trusted::owns_write;
+use crate::pool::banked_lifo::trusted::{
+    ActorPhase, SlotActorCatalog, SlotActorPermits, owns_write,
+};
 
 verus! {
 
@@ -56,6 +58,10 @@ impl ValueSlots {
         self.admission.link_directory()
     }
 
+    pub(super) closed spec fn slot_actor_id(&self) -> vstd::tokens::InstanceId {
+        self.admission.slot_actor_id()
+    }
+
     pub(super) open spec fn owns_link(&self, idx: u32, link: LinkOwner, view: ThreadView) -> bool {
         owns_write(self.link_directory(), idx as nat, link, view)
     }
@@ -65,6 +71,7 @@ impl ValueSlots {
         &&& checkout.lease.value_owner().seen(view)
         &&& view.contains(checkout.lease.released_view())
         &&& self.owns_link(idx, checkout.link, view)
+        &&& checkout.actors.matches(self.slot_actor_id(), ActorPhase::Reserved(idx))
     }
 
     pub(super) closed spec fn published(&self, idx: u32, value: PublishedValue) -> bool {
@@ -136,9 +143,12 @@ impl ValueSlots {
 impl ValueSlots {
     #[verus_spec(result =>
         with Ghost(credit_ns): Ghost<int>, Ghost(bitmap_ns): Ghost<int>,
-            Ghost(directory): Ghost<LinkDirectory>, Tracked(startup): Tracked<(Map<nat, LinkOwner>, ViewSeen)>
+            Ghost(directory): Ghost<LinkDirectory>, Tracked(startup): Tracked<(Map<nat, LinkOwner>, ViewSeen)>,
+            Tracked(catalog): Tracked<&SlotActorCatalog>, Tracked(permits): Tracked<SlotActorPermits>
             -> initialized: Tracked<(ViewSeen, Option<CreditIssuer>)>
-        requires capacity > 0, pending_links(directory, startup.0, 0, capacity as nat, startup.1@),
+        requires capacity > 0, catalog.capacity() == capacity,
+            pending_links(directory, startup.0, 0, capacity as nat, startup.1@),
+            pending_actors(permits, catalog.id(), 0, capacity as nat),
         ensures
             result.is_ok() == initialized@.1.is_some(),
             initialized@.0@.contains(startup.1@),
@@ -148,6 +158,7 @@ impl ValueSlots {
                 &&& slots.well_formed(bitmap_ns)
                 &&& slots.capacity() == capacity
                 &&& slots.link_directory() == directory
+                &&& slots.slot_actor_id() == catalog.id()
                 &&& slots.credit_ns() == credit_ns
                 &&& initialized@.1.unwrap().instance_id() == slots.identity()
                 &&& initialized@.1.unwrap().value() == 0
@@ -183,13 +194,16 @@ impl ValueSlots {
             let ghost original_links = startup.0;
             let tracked (mut remaining_links, mut view) = startup;
             let tracked mut owners = Map::tracked_empty();
+            let tracked mut permits = permits;
             proof { ThreadView::contains_refl(view@); }
             let mut idx = 0u32;
             while idx < capacity
                 invariant
                     idx <= capacity,
                     values@.len() == idx,
-                    initial_slots(values@, directory, owners, view@),
+                    initial_slots(values@, directory, catalog.id(), owners, view@),
+                    pending_actors(permits, catalog.id(), idx as nat, capacity as nat),
+                    pending_links(directory, original_links, 0, capacity as nat, first_view),
                     pending_links(directory, remaining_links, idx as nat, capacity as nat, first_view),
                     forall|i: nat| #[trigger] remaining_links.dom().contains(i) ==> remaining_links[i] == original_links[i],
                     forall|i: nat| i < idx ==> (#[trigger] owners[i]).link == original_links[i],
@@ -203,35 +217,51 @@ impl ValueSlots {
                     PAtomicWeakU64::new_incl(0, Tracked(view));
                 values.push(word);
                 proof {
-                    assert(remaining_links.dom().contains(idx as nat));
-                    let tracked link = remaining_links.tracked_remove(idx as nat);
+                    let index = idx as nat;
+                    assert(remaining_links.dom().contains(index));
+                    let tracked link = remaining_links.tracked_remove(index);
                     ThreadView::contains_trans(next_view@, prior_view, first_view);
                     link.point.get_timestamp_monotonic(next_view@, first_view);
-                    let tracked owner = SlotCustody { word: ValueOwner { point, at, value: 0 }, link };
-                    owners.tracked_insert(idx as nat, owner);
+                    assert(permits.0.dom().contains(index) && permits.1.dom().contains(index));
+                    assert(permits.0.map()[index] == ActorPhase::Outside(idx));
+                    assert(permits.1.map()[index].is_none());
+                    let tracked actor = permits.0.remove(index);
+                    let tracked raw = permits.1.remove(index);
+                    let tracked actors = SlotActors { actor, raw };
+                    assert(actors.matches(catalog.id(), ActorPhase::Outside(idx)));
+                    let tracked owner = SlotCustody {
+                        word: ValueOwner { point, at, value: 0 }, link, actors,
+                    };
+                    assert(owner.ready(values@[index as int].loc(), directory, catalog.id(), index, next_view@));
+                    let ghost installed = owner;
+                    owners.tracked_insert(index, owner);
                     view = next_view;
                     assert forall|i: nat| i < values@.len() implies {
                         let owner = #[trigger] owners[i];
-                        &&& owner.ready(values@[i as int].loc(), directory, i, view@)
+                        &&& owner.ready(values@[i as int].loc(), directory, catalog.id(), i, view@)
                         &&& owner.word.value == 0
+                        &&& owner.actors.actor.key() == i
                     } by {
-                        if i != idx {
+                        if i == index {
+                            assert(owners[i] == installed);
+                        } else {
                             assert(values@[i as int] == prior_values[i as int]);
                             assert(owners[i] == prior_owners[i]);
-                            owners[i].seen_after(values@[i as int].loc(), directory, i, prior_view, view@);
+                            owners[i].seen_after(values@[i as int].loc(), directory, catalog.id(), i, prior_view, view@);
                         }
                     }
                 }
                 idx += 1;
             }
             assert(remaining_links.dom().is_empty());
+            assert(permits.0.dom().is_empty() && permits.1.dom().is_empty());
             proof { initial = (owners, view); }
         }};
         proof_decl! { let tracked (owners, view) = initial; }
         proof_decl! { let tracked issued; }
         let admission = {
             proof_with! { Ghost(credit_ns), Ghost(bitmap_ns), Ghost(locations(values@)), Ghost(directory),
-            Tracked(owners), Tracked(view) => Tracked(issued) }
+            Tracked(owners), Tracked(catalog), Tracked(view) => Tracked(issued) }
             AvailableSlots::initialize(capacity, words)
         };
         proof_with! { |= Tracked((view, Some(issued))) }
@@ -282,16 +312,18 @@ impl ValueSlots {
     #[inline]
     #[allow(
         clippy::unused_unit,
-        reason = "the proof returns the publication and link owner"
+        reason = "the proof returns the publication and slot custody"
     )]
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(checkout): Tracked<SlotCheckout>
-            -> published: Tracked<(PublishedValue, LinkOwner)>
+            -> published: Tracked<(PublishedValue, LinkOwner, SlotActors)>
         requires self.checked_out(idx, checkout, old(vs)@),
         ensures
             self.published(idx, published@.0),
             published@.0.lease.value_owner().value == value,
             published@.1 == checkout.link,
+            published@.2 == checkout.actors,
+            published@.2.matches(self.slot_actor_id(), ActorPhase::Reserved(idx)),
             self.owns_link(idx, published@.1, final(vs)@),
             final(vs)@ == published@.0.view,
             final(vs)@.contains(old(vs)@),
@@ -300,7 +332,7 @@ impl ValueSlots {
     pub(super) fn write(&self, idx: u32, value: u64) {
         proof_decl! { let tracked published; }
         verus_exec_expr! {{
-            let tracked SlotCheckout { lease, link } = checkout;
+            let tracked SlotCheckout { lease, link, actors } = checkout;
             let ghost original = lease;
             let ghost prior = lease.value_owner();
             let ghost before = vs@;
@@ -314,7 +346,7 @@ impl ValueSlots {
                 assert(self.owns(idx, lease));
                 assert(vs@.contains(lease.released_view()));
                 link.point.get_timestamp_monotonic(vs@, before);
-                published = (PublishedValue { lease, view: vs@ }, link);
+                published = (PublishedValue { lease, view: vs@ }, link, actors);
             }
         }};
         proof_with! { |= Tracked(published) }
@@ -348,10 +380,11 @@ impl ValueSlots {
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Ghost(bitmap_ns): Ghost<int>,
             Tracked(lease): Tracked<SlotLease>, Tracked(link): Tracked<LinkOwner>,
-            Tracked(call): Tracked<CreditCall> -> returned: Tracked<SlotReturn>
+            Tracked(actors): Tracked<SlotActors>, Tracked(call): Tracked<CreditCall> -> returned: Tracked<SlotReturn>
         requires self.well_formed(bitmap_ns), self.owns(idx, lease),
             lease.value_owner().seen(old(vs)@), old(vs)@.contains(lease.released_view()),
             self.owns_link(idx, link, old(vs)@),
+            actors.matches(self.slot_actor_id(), ActorPhase::Returning(idx)),
             call.instance_id() == self.identity(), call.value() == Some(idx as nat),
         ensures
             returned@.receipt.instance_id() == self.identity(),
@@ -365,7 +398,7 @@ impl ValueSlots {
     )]
     pub(super) fn release(&self, idx: u32) {
         proof_decl! { let tracked returned; }
-        proof_with! { Tracked(vs), Ghost(bitmap_ns), Tracked(lease), Tracked(link), Tracked(call) => Tracked(returned) }
+        proof_with! { Tracked(vs), Ghost(bitmap_ns), Tracked(lease), Tracked(link), Tracked(actors), Tracked(call) => Tracked(returned) }
         self.admission.release(idx);
         proof_with! { |= Tracked(returned) }
         ()

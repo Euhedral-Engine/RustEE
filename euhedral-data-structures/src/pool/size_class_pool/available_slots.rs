@@ -2,7 +2,7 @@
 //! Exact admission and lock-free checkout of reusable slots.
 
 #[cfg(verus_keep_ghost)]
-use super::super::banked_lifo::trusted::owns_write;
+use super::super::banked_lifo::trusted::{ActorPhase, SlotActorCatalog, owns_write};
 use super::super::banked_lifo::{BankedLifo, StorageError};
 use bits::low_bits;
 #[cfg(verus_keep_ghost)]
@@ -15,7 +15,7 @@ pub(super) use credits::LinkOwner;
 use credits::physical_word::CurrentWord;
 use credits::physical_word::PhysicalWord;
 #[cfg(verus_keep_ghost)]
-pub(super) use credits::physical_word::SlotLease;
+pub(super) use credits::physical_word::{SlotActors, SlotLease};
 pub(super) use credits::physical_word::{SlotCheckout, SlotPublication};
 #[cfg(verus_keep_ghost)]
 pub(super) use credits::values;
@@ -36,6 +36,7 @@ use euhedral_weak_memory::thread_view::ViewSeen;
 use values::{SlotCustody, extract_slots, pending_slots};
 use vstd::cell::CellId;
 use vstd::prelude::*;
+use vstd::tokens::InstanceId;
 
 mod bits;
 mod credits;
@@ -55,6 +56,8 @@ pub(super) struct AvailableSlots {
     value_locations: Ghost<Seq<CellId>>,
     #[allow(dead_code, reason = "the link directory is used only in proofs")]
     link_directory: Ghost<LinkDirectory>,
+    #[allow(dead_code, reason = "the actor catalog identity is used only in proofs")]
+    slot_actor_id: Ghost<InstanceId>,
 }
 
 #[allow(dead_code, reason = "the return receipt is used only in proofs")]
@@ -131,6 +134,10 @@ impl AvailableSlots {
         self.link_directory@
     }
 
+    pub closed spec fn slot_actor_id(&self) -> InstanceId {
+        self.slot_actor_id@
+    }
+
     pub(super) open spec fn owns_checkout(&self, idx: u32, checkout: SlotCheckout, view: ThreadView) -> bool {
         let lease = checkout.lease;
         &&& idx < self.slots()
@@ -141,6 +148,7 @@ impl AvailableSlots {
         &&& lease.value_owner().seen(view)
         &&& view.contains(lease.released_view())
         &&& owns_write(self.link_directory(), idx as nat, checkout.link, view)
+        &&& checkout.actors.matches(self.slot_actor_id(), ActorPhase::Reserved(idx))
     }
 
     pub closed spec fn wf(&self, bitmap_ns: int) -> bool {
@@ -149,12 +157,12 @@ impl AvailableSlots {
         &&& self.value_locations().len() == self.slots()
         &&& self.words@.len() == (self.slots() + 63) / 64
         &&& forall|word: int| 0 <= word < self.words@.len()
-            ==> word_layout(#[trigger] self.words@[word], self.credits, word, bitmap_ns, self.value_locations(), self.link_directory())
+            ==> word_layout(#[trigger] self.words@[word], self.credits, word, bitmap_ns, self.value_locations(), self.link_directory(), self.slot_actor_id())
     }
 }
 
 spec fn word_layout(word: PhysicalWord, credits: Credits, index: int, ns: int, locations: Seq<CellId>,
-    directory: LinkDirectory,
+    directory: LinkDirectory, catalog: InstanceId,
 ) -> bool {
     &&& word.wf()
     &&& word.identity() == credits.identity()
@@ -163,6 +171,7 @@ spec fn word_layout(word: PhysicalWord, credits: Credits, index: int, ns: int, l
     &&& word.namespace() == ns
     &&& word.value_locations() == locations
     &&& word.link_directory() == directory
+    &&& word.slot_actor_id() == catalog
 }
 
 } // verus!
@@ -255,13 +264,14 @@ impl AvailableSlots {
     #[verus_spec(result =>
         with Ghost(credit_ns): Ghost<int>, Ghost(bitmap_ns): Ghost<int>,
             Ghost(locations): Ghost<Seq<CellId>>, Ghost(directory): Ghost<LinkDirectory>,
-            Tracked(owners): Tracked<Map<nat, SlotCustody>>,
+            Tracked(owners): Tracked<Map<nat, SlotCustody>>, Tracked(catalog): Tracked<&SlotActorCatalog>,
             Tracked(view): Tracked<ViewSeen> -> issuer: Tracked<CreditIssuer>
         requires capacity != 0, words@.len() == 0, locations.len() == capacity,
-            pending_slots(locations, directory, owners, 0, view@),
+            catalog.capacity() == capacity,
+            pending_slots(locations, directory, catalog.id(), owners, 0, view@),
         ensures result.wf(bitmap_ns), result.slots() == capacity as nat,
             result.value_locations() == locations,
-            result.link_directory() == directory,
+            result.link_directory() == directory, result.slot_actor_id() == catalog.id(),
             result.credit_ns() == credit_ns, issuer@.instance_id() == result.identity(),
             issuer@.value() == 0,
     )]
@@ -305,10 +315,11 @@ impl AvailableSlots {
                 word_count as nat == (capacity as nat + 63) / 64,
                 capacity > 0,
                 locations.len() == capacity,
-                pending_slots(locations, directory, owners, index as nat, view@),
+                catalog.capacity() == capacity,
+                pending_slots(locations, directory, catalog.id(), owners, index as nat, view@),
                 tail_bits == capacity % 64u32,
                 forall|old: int| 0 <= old < index
-                    ==> word_layout(#[trigger] words@[old], credits, old, bitmap_ns, locations, directory),
+                    ==> word_layout(#[trigger] words@[old], credits, old, bitmap_ns, locations, directory, catalog.id()),
                 forall|at: nat| index <= at < word_count
                     ==> #[trigger] tokens.dom().contains(at),
                 forall|at: nat| 0 <= at < word_count
@@ -337,17 +348,18 @@ impl AvailableSlots {
                     assert(!is_free(layout[index as nat], bit_of(idx)));
                 }
             }
-            let tracked free = extract_slots(locations, directory, &mut owners, index as nat, view@);
+            let tracked free = extract_slots(locations, directory, catalog.id(), &mut owners, index as nat, view@);
             let word = PhysicalWord::new(
                 value, Ghost(bitmap_ns), Tracked(instance.clone()), Tracked(word_token), Tracked(returns),
-                Ghost((locations, directory)), Tracked((free, view)),
+                Ghost((locations, directory)), Tracked((free, view, catalog.clone())),
             );
             words.push(word);
             index += 1;
         }
         }
         let slots = verus_exec_expr! {
-            Self { credits, words, value_locations: Ghost(locations), link_directory: Ghost(directory) }
+            Self { credits, words, value_locations: Ghost(locations), link_directory: Ghost(directory),
+                slot_actor_id: Ghost(catalog.id()) }
         };
         proof_with! { |= Tracked(issuer) }
         slots
@@ -356,7 +368,7 @@ impl AvailableSlots {
     #[verus_spec(
         with Tracked(vs): Tracked<&mut SlotView>, Ghost(bitmap_ns): Ghost<int>,
             Tracked(slot): Tracked<SlotLease>, Tracked(link): Tracked<LinkOwner>,
-            Tracked(call): Tracked<CreditCall>
+            Tracked(actors): Tracked<SlotActors>, Tracked(call): Tracked<CreditCall>
             -> returned: Tracked<SlotReturn>
         requires
             self.wf(bitmap_ns),
@@ -367,6 +379,7 @@ impl AvailableSlots {
             slot.value_owner().valid(self.value_locations()[idx as int]),
             slot.value_owner().seen(vs@),
             owns_write(self.link_directory(), idx as nat, link, vs@),
+            actors.matches(self.slot_actor_id(), ActorPhase::Returning(idx)),
             call.instance_id() == self.identity(),
             call.value() == Some(idx as nat),
         ensures
@@ -390,11 +403,11 @@ impl AvailableSlots {
             assert(idx >> 6 == idx / 64u32) by (bit_vector);
             assert(index as nat == word_of(idx as nat));
             assert(index < self.words@.len());
-            assert(word_layout(self.words@[index as int], self.credits, index as int, bitmap_ns, self.value_locations(), self.link_directory()));
+            assert(word_layout(self.words@[index as int], self.credits, index as int, bitmap_ns, self.value_locations(), self.link_directory(), self.slot_actor_id()));
         }
         let word = &self.words[index];
         let (_credit, _publication) = verus_exec_expr! {
-            word.publish_return(idx, Tracked(vs), Tracked(SlotCheckout { lease: slot, link }))
+            word.publish_return(idx, Tracked(vs), Tracked(SlotCheckout { lease: slot, link, actors }))
         };
         proof_decl! { let tracked credit = _credit.get(); }
         proof_decl! { let tracked receipt: CreditReceipt; }

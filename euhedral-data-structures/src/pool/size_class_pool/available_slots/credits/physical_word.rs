@@ -21,11 +21,11 @@ use super::model::{WordStamps, bit_of, covers, is_free, word_of};
 #[cfg(verus_keep_ghost)]
 use super::reads::ReadHistory;
 use super::trusted::{
-    Availability, LinkDirectory, LinkOwner, ReadLog, Seen, SlotCustody, SlotStorage, ValueOwner,
-    ViewSeen,
+    Availability, LinkDirectory, LinkOwner, RawActorRight, ReadLog, Seen, SlotActor,
+    SlotActorCatalog, SlotCustody, SlotStorage, ValueOwner, ViewSeen,
 };
 #[cfg(verus_keep_ghost)]
-use crate::pool::banked_lifo::trusted::owns_write;
+use crate::pool::banked_lifo::trusted::{ActorPhase, owns_write};
 #[cfg(verus_keep_ghost)]
 use crate::pool::trusted::history::{contiguous, last_is_unique, last_of};
 use euhedral_weak_memory::thread_view::ThreadView;
@@ -36,7 +36,7 @@ broadcast use group_view_history;
 
 type ReturnStamps = Availability::stamps;
 type WordState = (AtomicPointsTo<u64>, (Availability::words, (ReturnStamps, (ReadLog, SlotStorage::ready))));
-type Key = (CellId, InstanceId, nat, nat, InstanceId, Seq<CellId>, InstanceId, LinkDirectory);
+type Key = (CellId, InstanceId, nat, nat, InstanceId, Seq<CellId>, InstanceId, (LinkDirectory, InstanceId));
 
 #[allow(dead_code, reason = "sampling evidence is used only in proofs")]
 pub ghost struct CurrentWord {
@@ -68,10 +68,27 @@ pub tracked struct SlotLease {
     pub(in crate::pool::size_class_pool) tracked word: ValueOwner,
 }
 
+#[allow(dead_code, reason = "slot actors are used only in proofs")]
+pub tracked struct SlotActors {
+    pub tracked actor: SlotActor,
+    pub tracked raw: RawActorRight,
+}
+
+impl SlotActors {
+    pub open spec fn matches(self, catalog: InstanceId, phase: ActorPhase) -> bool {
+        &&& self.actor.instance_id() == catalog
+        &&& self.actor.value() == phase
+        &&& self.raw.instance_id() == catalog
+        &&& self.raw.key() == self.actor.key()
+        &&& self.raw.value().is_none()
+    }
+}
+
 #[allow(dead_code, reason = "slot checkout custody is used only in proofs")]
 pub tracked struct SlotCheckout {
     pub tracked lease: SlotLease,
     pub tracked link: LinkOwner,
+    pub tracked actors: SlotActors,
 }
 
 impl SlotLease {
@@ -138,6 +155,8 @@ pub(in crate::pool::size_class_pool) struct PhysicalWord {
     invariant: Tracked<WordInvariant>,
     #[allow(dead_code, reason = "slot custody is used only in proofs")]
     slot_storage: Tracked<SlotStorage::Instance>,
+    #[allow(dead_code, reason = "the actor catalog is read only in proofs")]
+    catalog: Tracked<SlotActorCatalog>,
 }
 
 struct WordPred;
@@ -166,7 +185,7 @@ spec fn free_owners(
     &&& forall|idx: nat| #[trigger] owners.dom().contains(idx)
         <==> idx < key.5.len() && word_of(idx) == key.2 && is_free(bits, bit_of(idx))
     &&& forall|idx: nat| #[trigger] owners.dom().contains(idx) ==> {
-        owners[idx].ready(key.5[idx as int], key.7, idx,
+        owners[idx].ready(key.5[idx as int], key.7.0, key.7.1, idx,
             history.thread_view(stamp_time(stamps, bit_of(idx), key.3)))
     }
 }
@@ -182,7 +201,7 @@ proof fn transfer_owner(
         known_returns(history, key.3, stamps),
         is_free(bits, bit_of(idx)) == returned.is_none(),
         after == if returned.is_some() { bits | (1u64 << bit_of(idx)) } else { bits & !(1u64 << bit_of(idx)) },
-        returned.is_some() ==> returned.unwrap().ready(key.5[idx as int], key.7, idx, view),
+        returned.is_some() ==> returned.unwrap().ready(key.5[idx as int], key.7.0, key.7.1, idx, view),
     ensures
         free_owners(
             key, after, history.insert(time, after, view),
@@ -209,7 +228,7 @@ proof fn transfer_owner(
         assert(new_owners.dom().contains(other) == if other == idx { returned.is_some() } else { owners.dom().contains(other) });
     }
     assert forall|other: nat| #[trigger] new_owners.dom().contains(other) implies {
-        new_owners[other].ready(key.5[other as int], key.7, other,
+        new_owners[other].ready(key.5[other as int], key.7.0, key.7.1, other,
             new_history.thread_view(stamp_time(new_stamps, bit_of(other), key.3)))
     } by {
         let bit = bit_of(other);
@@ -378,6 +397,8 @@ impl PhysicalWord {
         &&& self.invariant@.constant().1 == self.instance@.id()
         &&& self.invariant@.constant().6 == self.slot_storage@.id()
         &&& self.value_locations().len() == self.slots()
+        &&& self.slot_actor_id() == self.catalog@.id()
+        &&& self.catalog@.capacity() == self.slots()
     }
 
     pub closed spec fn namespace(&self) -> int {
@@ -397,7 +418,11 @@ impl PhysicalWord {
     }
 
     pub closed spec fn link_directory(&self) -> LinkDirectory {
-        self.invariant@.constant().7
+        self.invariant@.constant().7.0
+    }
+
+    pub closed spec fn slot_actor_id(&self) -> InstanceId {
+        self.invariant@.constant().7.1
     }
 
     pub closed spec fn slots(&self) -> nat {
@@ -423,7 +448,7 @@ impl PhysicalWord {
         Tracked(word_token): Tracked<Availability::words>,
         Tracked(word_stamps): Tracked<ReturnStamps>,
         Ghost(layout): Ghost<(Seq<CellId>, LinkDirectory)>,
-        Tracked(initial_custody): Tracked<(Map<nat, SlotCustody>, ViewSeen)>,
+        Tracked(initial_custody): Tracked<(Map<nat, SlotCustody>, ViewSeen, SlotActorCatalog)>,
     ) -> (result: Self)
         requires
             word_token.instance_id() == owner.id(),
@@ -432,9 +457,10 @@ impl PhysicalWord {
             word_stamps.key() == word_token.key(),
             word_stamps.value() == Map::empty(),
             layout.0.len() == owner.capacity(),
+            initial_custody.2.capacity() == owner.capacity(),
             forall|idx: nat| word_of(idx) == word_token.key() ==> #[trigger] is_free(initial, bit_of(idx)) == (idx < layout.0.len()),
             forall|idx: nat| #[trigger] initial_custody.0.dom().contains(idx) <==> idx < layout.0.len() && word_of(idx) == word_token.key(),
-            forall|idx: nat| #[trigger] initial_custody.0.dom().contains(idx) ==> initial_custody.0[idx].ready(layout.0[idx as int], layout.1, idx, initial_custody.1@),
+            forall|idx: nat| #[trigger] initial_custody.0.dom().contains(idx) ==> initial_custody.0[idx].ready(layout.0[idx as int], layout.1, initial_custody.2.id(), idx, initial_custody.1@),
         ensures
             result.wf(),
             result.namespace() == ns,
@@ -443,13 +469,14 @@ impl PhysicalWord {
             result.slots() == owner.capacity(),
             result.value_locations() == layout.0,
             result.link_directory() == layout.1,
+            result.slot_actor_id() == initial_custody.2.id(),
     {
-        let tracked (owners, initial_view) = initial_custody;
+        let tracked (owners, initial_view, catalog) = initial_custody;
         let (atomic, Tracked(permission), Tracked(view), Ghost(first)) =
             PAtomicWeakU64::new_incl(initial, Tracked(initial_view));
         let tracked (Tracked(read_history), Tracked(entries), _) = ReadHistory::Instance::new();
         let tracked (Tracked(slot_storage), Tracked(ready)) = SlotStorage::Instance::initialize(owners, owners);
-        let ghost key: Key = (atomic.loc(), owner.id(), word_token.key(), first, read_history.id(), layout.0, slot_storage.id(), layout.1);
+        let ghost key: Key = (atomic.loc(), owner.id(), word_token.key(), first, read_history.id(), layout.0, slot_storage.id(), (layout.1, catalog.id()));
         let ghost stamps = word_stamps.value();
         proof {
             assert forall|t: nat| #[trigger] permission.hist().contains_timestamp(t)
@@ -472,17 +499,17 @@ impl PhysicalWord {
                 ThreadView::contains_refl(permission.hist().thread_view(first));
             }
             assert forall|idx: nat| #[trigger] owners.dom().contains(idx) implies {
-                owners[idx].ready(layout.0[idx as int], layout.1, idx,
+                owners[idx].ready(layout.0[idx as int], layout.1, catalog.id(), idx,
                     permission.hist().thread_view(stamp_time(stamps, bit_of(idx), first)))
             } by {
                 assert(stamp_time(stamps, bit_of(idx), first) == first);
                 assert(permission.hist().thread_view(first) == view@);
-                owners[idx].seen_after(layout.0[idx as int], layout.1, idx, initial_view@, view@);
+                owners[idx].seen_after(layout.0[idx as int], layout.1, catalog.id(), idx, initial_view@, view@);
             }
             assert(free_owners(key, initial, permission.hist(), stamps, owners));
         }
         let tracked invariant = WordInvariant::new(key, (permission, (word_token, (word_stamps, ((read_history, entries), ready)))), ns);
-        Self { atomic, instance: Tracked(owner), invariant: Tracked(invariant), slot_storage: Tracked(slot_storage) }
+        Self { atomic, instance: Tracked(owner), invariant: Tracked(invariant), slot_storage: Tracked(slot_storage), catalog: Tracked(catalog) }
     }
 
     pub(in crate::pool::size_class_pool::available_slots) fn try_claim_with_tokens(
@@ -513,6 +540,8 @@ impl PhysicalWord {
                     &&& result.1@->Ok_0.lease.value_owner().seen(final(vs)@)
                     &&& owns_write(self.link_directory(), result.1@->Ok_0.lease.element(),
                         result.1@->Ok_0.link, final(vs)@)
+                    &&& result.1@->Ok_0.actors.matches(self.slot_actor_id(),
+                        ActorPhase::Reserved(result.1@->Ok_0.lease.element() as u32))
                     &&& result.2@ is None
                 },
                 Err(actual) => {
@@ -567,10 +596,13 @@ impl PhysicalWord {
                     assert(is_free(expected, bit_of(idx)));
                     assert(prior_owners.dom().contains(idx));
                     let tracked value = self.slot_storage.borrow().take(idx, &mut owners);
-                    value.seen_after(key.5[idx as int], key.7, idx, released_view, vs@);
+                    value.seen_after(key.5[idx as int], key.7.0, key.7.1, idx, released_view, vs@);
+                    let tracked SlotCustody { word, link, actors } = value;
+                    let tracked SlotActors { actor, raw } = actors;
+                    let tracked actor = self.catalog.borrow().reserve(actor.key(), idx as u32, actor);
                     outcome = Ok(SlotCheckout {
-                        lease: SlotLease { claim: SlotClaim { token: slot, released_at, released_view }, word: value.word },
-                        link: value.link,
+                        lease: SlotLease { claim: SlotClaim { token: slot, released_at, released_view }, word },
+                        link, actors: SlotActors { actor, raw },
                     });
                     let removed = bit as u64;
                     assert forall|b: u64| b < 64 && #[trigger] is_free(next, b)
@@ -687,6 +719,7 @@ impl PhysicalWord {
             returning.lease.value_owner().valid(self.value_locations()[idx as int]),
             returning.lease.value_owner().seen(vs@),
             owns_write(self.link_directory(), idx as nat, returning.link, vs@),
+            returning.actors.matches(self.slot_actor_id(), ActorPhase::Returning(idx)),
         ensures
             final(vs)@.contains(old(vs)@),
             out.0@.instance_id() == self.identity(),
@@ -697,7 +730,7 @@ impl PhysicalWord {
         opens_invariants [self.namespace()]
         no_unwind
     {
-        let tracked SlotCheckout { lease: slot, link } = returning;
+        let tracked SlotCheckout { lease: slot, link, actors } = returning;
         let ghost owner_view = vs@;
         let bit = (idx & 63) as u64;
         proof {
@@ -750,8 +783,10 @@ impl PhysicalWord {
                     _value, after, step.store_message_view, Some(bit));
                 extend_read_log(prior.hist(), pt.hist(), reads, |v: u64| v,
                     published, _value | mask, step.store_message_view);
-                let tracked custody = SlotCustody { word: slot.word, link };
-                custody.seen_after(key.5[idx as int], key.7, idx as nat, owner_view, step.store_message_view);
+                let tracked SlotActors { actor, raw } = actors;
+                let tracked actor = self.catalog.borrow().recycle(actor.key(), idx, actor, &raw);
+                let tracked custody = SlotCustody { word: slot.word, link, actors: SlotActors { actor, raw } };
+                custody.seen_after(key.5[idx as int], key.7.0, key.7.1, idx as nat, owner_view, step.store_message_view);
                 transfer_owner(key, prior.hist(), stamps, owners.value(), idx as nat, _value, after,
                     Some(custody), published, step.store_message_view);
                 assert(!owners.value().dom().contains(idx as nat));
