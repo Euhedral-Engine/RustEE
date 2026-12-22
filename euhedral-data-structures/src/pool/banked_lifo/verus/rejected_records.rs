@@ -11,7 +11,7 @@ use super::metadata::MetadataBinding;
 use super::refs_model::{
     CoverageUpdate, RawRetainer, RecordDecrement, RejectedBirth, RejectedCoverage, ref_model,
 };
-use super::slot_actors::RawActorRight;
+use super::slot_actors::{RawActorRight, RawLaneCensus, SlotActorCatalog};
 
 verus! {
 
@@ -130,7 +130,62 @@ pub(in crate::pool::banked_lifo) proof fn update_rejected_lanes(
     }
 }
 
+/// Match every live actor of this record against the authoritative catalog,
+/// using its actual raw rights while the count and backing invariants are open.
+pub(in crate::pool::banked_lifo) proof fn project_live_raw_lanes(
+    tracked catalog: &SlotActorCatalog, tracked lanes: &RawLaneCensus,
+    tracked model: &ref_model::Instance, tracked refs: &ref_model::state, actors: Set<nat>,
+)
+    requires
+        lanes.instance_id() == catalog.id(), model.slot_catalog().0 == catalog.id(),
+        refs.instance_id() == model.id(),
+        refs.value().publication.is_some(), refs.value().publication.unwrap().binding.key.refs.1 == model.id(),
+        actors.subset_of(refs.value().raw.dom()),
+    ensures
+        forall|actor: nat| #[trigger] actors.contains(actor)
+            ==> lanes.value().get(actor) == Some((model.id(), refs.value().region.first)),
+    decreases actors.len(),
+{
+    if !actors.is_empty() {
+        let actor = actors.choose();
+        model.observe_raw_pins(refs);
+        assert(refs.value().raw.dom().contains(actor));
+        let tracked right = model.guard_raw(actor, refs);
+        let origin = Some((model.id(), refs.value().region.first));
+        assert(*right == refs.value().raw[actor]);
+        assert(right.key() == actor && right.value() == origin);
+        catalog.observed_raw_lane(actor, origin, right, lanes);
+        let remaining = actors.remove(actor);
+        project_live_raw_lanes(catalog, lanes, model, refs, remaining);
+        assert forall|payer: nat| #[trigger] actors.contains(payer) implies lanes.value().get(payer) == origin by {
+            if payer != actor {
+                assert(remaining.contains(payer));
+            }
+        }
+    }
+}
+
 impl backings::Instance {
+    /// A shared row for a positive generation must have its authenticated
+    /// rejection in the same reference-count model.
+    pub(in crate::pool::banked_lifo) proof fn no_live_rejected_row(
+        tracked &self, tracked ledger: &backings::state,
+        tracked model: &ref_model::Instance, tracked refs: &ref_model::state,
+    )
+        requires
+            ledger.instance_id() == self.id(), refs.instance_id() == model.id(),
+            refs.value().count > 0, !refs.value().rejected,
+        ensures !ledger.value().rejected.dom().contains((model.id(), refs.value().region.first)),
+    {
+        let key = (model.id(), refs.value().region.first);
+        if ledger.value().rejected.dom().contains(key) {
+            let tracked rejected = self.borrow_rejection(key, ledger);
+            assert(rejected.instance_id() == model.id() && rejected.key() == refs.value().region.first);
+            model.observe_current_rejection(rejected.key(), rejected.value(), refs, rejected);
+            assert(false);
+        }
+    }
+
     pub(in crate::pool::banked_lifo) proof fn apply_coverage(
         tracked &self, tracked state: &mut backings::state, tracked row: RejectedRow,
         tracked update: CoverageUpdate, tracked retiring: Option<RawActorRight>,
