@@ -1433,6 +1433,36 @@ fn multi_consumer_operations_keep_the_lock_through_the_callback() {
             "queue consumer lock scope: Drop must release",
         ),
         (
+            "queue.rs",
+            "mod mpmc;",
+            "#[path = \"queue/elsewhere.rs\"] mod mpmc;",
+            "queue consumer lock scope: queue must mount its audited mpmc module",
+        ),
+        (
+            "queue.rs",
+            "mod mpmc;",
+            "#[path = \"queue/elsewhere.rs\"] pub(super) mod mpmc;",
+            "queue consumer lock scope: queue must mount its audited mpmc module",
+        ),
+        (
+            "queue.rs",
+            "mod mpmc;",
+            "#[cfg(any())] mod mpmc;",
+            "queue consumer lock scope: queue must mount its audited mpmc module",
+        ),
+        (
+            "queue/mpmc.rs",
+            "self.drain_while(consume, |_| false, limit)",
+            "self.drain_while(consume, |_| false, 0)",
+            "queue consumer lock scope: drain must execute",
+        ),
+        (
+            "queue/mpmc.rs",
+            "self.drain(consume, u64::MAX)",
+            "self.drain(consume, 0)",
+            "queue consumer lock scope: drain_all",
+        ),
+        (
             "queue/mpmc.rs",
             "self.core.with_consumer_lock(false, || {",
             "self.core.with_consumer_lock(true, || {",

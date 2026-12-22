@@ -1915,6 +1915,12 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             "queue consumer lock scope",
         ));
     }
+    if file == "queues/queue.rs" && !unconditional_private_module(tokens, "mod mpmc;") {
+        problems.push((
+            1,
+            "queue consumer lock scope: queue must mount its audited mpmc module".to_owned(),
+        ));
+    }
     if file == "queues/queue/mpmc.rs" {
         problems.extend(required_effects(
             tokens,
@@ -1927,6 +1933,8 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                     "peek_with",
                     "self.core.with_consumer_lock(None, || { unsafe { self.core.sc_peek() }.map(look) })",
                 ),
+                ("drain", "self.drain_while(consume, |_| false, limit)"),
+                ("drain_all", "self.drain(consume, u64::MAX)"),
                 (
                     "drain_while",
                     "let mut total = 0;
