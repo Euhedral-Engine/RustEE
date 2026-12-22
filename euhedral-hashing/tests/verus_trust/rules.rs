@@ -1139,7 +1139,10 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             &[
                 (
                     "encode",
-                    "(value.into_raw(), Tracked::assume_new(), Tracked::assume_new())",
+                    "let ghost original = value; let raw = value.into_raw();
+                    let tracked seen = Tracked::<ViewSeen>::assume_new().get();
+                    let tracked lease = CompactLease { raw, value: original, initialized: seen };
+                    (raw, Tracked(lease), Tracked(seen))",
                 ),
                 (
                     "borrow",
@@ -1563,7 +1566,7 @@ fn compact_payload_effects(tokens: &[Token]) -> Vec<(usize, String)> {
                 ()"),
             ("peek_payload", "proof! { readable.write.recorded_message(*point); }
                 let word = unsafe { self.ptr.borrow_word_for_peek() };
-                verus_exec_expr! { unsafe { native::borrow(word, Tracked(&readable.lease)) } }"),
+                verus_exec_expr! { unsafe { native::borrow(word, Tracked(&readable.lease), Tracked(view)) } }"),
             ("take_payload", "let raw = { self.ptr.load(Ordering::Relaxed) };
                 { self.ptr.store(ptr::null_mut(), Ordering::Relaxed); }
                 proof! {
@@ -1573,13 +1576,13 @@ fn compact_payload_effects(tokens: &[Token]) -> Vec<(usize, String)> {
                     before.get_timestamp_monotonic(loaded, start);
                     published_latest(before, *point, loaded, view@, ptr::null_mut(), readable.stamp(), cleared);
                 }
-                let value = verus_exec_expr! { unsafe { native::recover(raw, Tracked(readable.lease)) } };
+                let value = verus_exec_expr! { unsafe { native::recover(raw, Tracked(readable.lease), Tracked(&*view)) } };
                 value"),
             ("drop_payload_if_full", "let word = { self.ptr.word_for_drop() }; let raw = *word;
                 if raw.addr() != 0 && raw.addr() != LINK_ADDRESS {
                     *word = ptr::null_mut();
                     proof! { full.write.recorded_message(snapshot); }
-                    verus_exec_expr! { unsafe { native::discard::<T>(raw, Tracked(full.lease)) } };
+                    verus_exec_expr! { unsafe { native::discard::<T>(raw, Tracked(full.lease), Tracked(&view)) } };
                 }"),
         ],
         "compact pointer storage",

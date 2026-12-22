@@ -81,6 +81,34 @@ const _: fn() = || {
     def test_accepts_the_active_ambiguity_check_in_the_claim_source(self):
         self.assertTrue(self.check_is_active(self.declaration + self.check))
 
+    def test_queue_probes_must_be_active_in_the_pinned_files(self):
+        for location, key in objective_audit.QUEUE_PROBE_SOURCES.items():
+            with self.subTest(location=location), tempfile.TemporaryDirectory() as directory, patch.object(
+                objective_audit, "ROOT", pathlib.Path(directory)
+            ):
+                source = objective_audit.ROOT / key[0]
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_text(self.declaration)
+                pinned = objective_audit.ROOT / location
+                pinned.parent.mkdir(parents=True, exist_ok=True)
+                name = objective_audit.qualified_name(key)
+                rust_name = name.replace("euhedral_data_structures", "crate")
+                check = self.check.replace("crate::queue::Claim", rust_name).replace("let _ = <", "let _ =\n        <")
+                pinned.write_text("fn containing_item() {\n}\n" + check)
+                self.assertEqual(objective_audit.local_inherited_exclusions({key}), {name})
+
+                for mutation in [
+                    check.replace("verus_keep_ghost", "any()"),
+                    "#[cfg(any())]\n" + check,
+                    check.replace("fn check() {}", "fn check() { std::process::abort(); }"),
+                    check.replace(rust_name, "crate::wrong::Type"),
+                ]:
+                    pinned.write_text("fn containing_item() {\n}\n" + mutation)
+                    self.assertEqual(objective_audit.local_inherited_exclusions({key}), set())
+                pinned.write_text("fn containing_item() {\n}\n" + check)
+                pinned.rename(pinned.with_name("unrelated.rs"))
+                self.assertEqual(objective_audit.local_inherited_exclusions({key}), set())
+
     def test_rejects_disabled_ambiguity_checks(self):
         checks = {
             "replaced guard": self.check.replace("verus_keep_ghost", "any()"),
