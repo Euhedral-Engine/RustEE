@@ -480,7 +480,24 @@ tokenized_state_machine! {
         fn transfer_rejected_inductive(pre: Self, post: Self, key: RejectedKey, row: RejectedRecord, birth: RejectedBirth) {}
 
         #[inductive(update_rejected_raw)]
-        fn update_rejected_raw_inductive(pre: Self, post: Self, key: RejectedKey, before: RejectedRecord, after: RejectedRecord, update: CoverageUpdate) {}
+        fn update_rejected_raw_inductive(pre: Self, post: Self, key: RejectedKey, before: RejectedRecord, after: RejectedRecord, update: CoverageUpdate) {
+            assert(pre.state.rejected.get(key) == Some(before));
+            assert(post.state.rejected =~= post.rejected_rows);
+            assert(post.state.rejected_edits =~= post.rejected_updates);
+            assert forall|edit: (RejectedKey, nat)| #[trigger] post.state.rejected_edits.dom().contains(edit) implies {
+                &&& post.state.rejected_origins.dom().contains(edit.0)
+                &&& post.state.rejected.dom().contains(edit.0) ==> edit.1 <= post.state.rejected[edit.0].at
+            } by {
+                if edit == (key, after.at) {
+                    assert(pre.state.rejected_origins.dom().contains(key));
+                } else {
+                    assert(pre.state.rejected_edits.dom().contains(edit));
+                    if edit.0 == key {
+                        assert(edit.1 <= before.at);
+                    }
+                }
+            }
+        }
 
         #[inductive(release_rejected)]
         fn release_rejected_inductive(pre: Self, post: Self, key: RejectedKey, row: RejectedRecord, returned: bitmap_inventory::samples) {}
