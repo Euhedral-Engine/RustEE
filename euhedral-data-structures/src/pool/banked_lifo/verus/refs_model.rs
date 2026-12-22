@@ -171,7 +171,7 @@ pub ghost struct RecordPublication {
 }
 
 impl RecordPublication {
-    pub(in crate::pool::banked_lifo) open spec fn initial_references(self) -> nat {
+    pub open spec fn initial_references(self) -> nat {
         (self.fields.birth.point.hist().value(self.fields.birth.last) as nat + 1) as nat
     }
 

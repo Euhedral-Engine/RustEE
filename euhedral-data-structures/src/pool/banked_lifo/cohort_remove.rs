@@ -124,7 +124,7 @@ impl BankedLifo {
             receipt@.1.is_some() == receipt@.0@.1.is_some(),
             receipt@.2@.is_some() == receipt@.1.is_none(),
             receipt@.2@.is_some() ==> receipt@.2@.unwrap().witnessed(
-                receipt@.0@.0, (self.slot_actor_id(), self.capacity()), available as u64 + 1),
+                receipt@.0@.0, (self.slot_actor_id(), self.capacity()), (available + 1) as u64),
             if receipt@.0@.1.is_some() {
                 let (bit, returned) = receipt@.0@.1.unwrap();
                 &&& returned.contains(receipt@.0@.0.view)

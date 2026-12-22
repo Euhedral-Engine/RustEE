@@ -122,7 +122,7 @@ impl BankedLifo {
             receipt@.actor.is_some() != receipt@.candidate_loan.is_some(),
             receipt@.candidate_loan.is_some() == receipt@.retainer.is_some(),
             receipt@.retainer.is_some() ==> receipt@.retainer.unwrap().witnessed(
-                receipt@.release.unwrap().0, (self.slot_actor_id(), self.capacity()), available as u64 + 1),
+                receipt@.release.unwrap().0, (self.slot_actor_id(), self.capacity()), (available + 1) as u64),
             receipt@.retired_candidate.is_some() == (slot.is_none() && receipt@.comparison.is_some()
                 && receipt@.release.is_some() && receipt@.release.unwrap().1.is_some()),
             receipt@.retired_candidate.is_some() ==> {
