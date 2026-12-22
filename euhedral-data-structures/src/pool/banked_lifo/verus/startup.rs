@@ -146,28 +146,38 @@ impl BankedLifo {
         &&& self.backing_namespace() != ready.epoch_ns.1
     }
 
-    pub(in crate::pool) closed spec fn storage_ready(&self, ready: BankedReady) -> bool {
+    pub(in crate::pool) closed spec fn record_storage_started(&self, ready: BankedReady) -> bool {
         &&& self.record_allocation_shape()
         &&& self.free_records.started(ready.record_registration().0)
+        &&& record::directory(self.records@, self.free_records.keys(), ready.record_ns.0, ready.record_ns.1, ready.record_ns.2,
+            (self.backing_budget(), self.epochs@.len() as int), self.backing_id(),
+            (self.slot_actor_id(), self.capacity()), self.free_epochs.start_id())
+        &&& self.backing_namespace() != ready.record_ns.1
+    }
+
+    pub(in crate::pool) closed spec fn storage_ready(&self, ready: BankedReady) -> bool {
+        &&& self.record_storage_started(ready)
         &&& self.debt_custody@.constant().0 == self.free_records.start_id()
         &&& self.epoch_storage_started(ready)
         &&& ready.charges.set() == Set::<int>::range(self.records@.len() as int, self.epochs@.len() as int)
-        &&& record::directory(self.records@, self.free_records.keys(), ready.record_ns.0, ready.record_ns.1, ready.record_ns.2,
-            (ready.charges.instance_id(), self.epochs@.len() as int), self.backing_id(), (self.slot_actor_id(), self.capacity()), self.free_epochs.start_id())
-        &&& self.backing_namespace() != ready.record_ns.1
     }
 
     pub(in crate::pool::banked_lifo) proof fn record_allocation_range(&self, ready: BankedReady)
         requires self.storage_ready(ready),
         ensures self.record_allocation_shape(), self.free_records.started(ready.record_registration().0),
-            self.epoch_storage_started(ready),
+            self.epoch_storage_started(ready), self.record_storage_started(ready),
             self.free_records.wf(), self.free_records.capacity() == self.records@.len(),
+    {}
+
+    pub(in crate::pool::banked_lifo) proof fn project_record_storage(&self, ready: BankedReady)
+        requires self.record_storage_started(ready),
+        ensures self.record_allocation_shape(), self.free_records.started(ready.record_registration().0),
     {}
 
     pub(in crate::pool::banked_lifo) proof fn record_startup_namespaces(
         &self, ready: BankedReady, id: usize,
     )
-        requires self.storage_ready(ready), id < self.records@.len(),
+        requires self.record_storage_started(ready), id < self.records@.len(),
         ensures
             self.records@[id as int].namespace() == ready.record_registration().1.0,
             self.records@[id as int].ref_count().namespace() == ready.record_registration().1.1,
@@ -186,12 +196,30 @@ impl BankedLifo {
             self.records@.len() <= index < self.epochs@.len(),
         ensures
             self.epoch_storage_started(*final(ready)),
+            self.record_storage_started(*old(ready)) ==> self.record_storage_started(*final(ready)),
             final(ready).record_registration() == old(ready).record_registration(),
             final(ready).epoch_registration() == old(ready).epoch_registration(),
             final(ready).available_epoch_charges() == old(ready).available_epoch_charges().remove(index),
             charge.instance_id() == self.backing_budget(), charge.element() == index,
     {
         ready.charges.remove(index)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn restore_epoch_charge(
+        &self, tracked ready: &mut BankedReady, tracked charge: epoch_charges::slots,
+    )
+        requires
+            self.epoch_storage_started(*old(ready)), charge.instance_id() == self.backing_budget(),
+            self.records@.len() <= charge.element() < self.epochs@.len(),
+            !old(ready).available_epoch_charges().contains(charge.element()),
+        ensures
+            self.epoch_storage_started(*final(ready)),
+            self.record_storage_started(*old(ready)) ==> self.record_storage_started(*final(ready)),
+            final(ready).record_registration() == old(ready).record_registration(),
+            final(ready).epoch_registration() == old(ready).epoch_registration(),
+            final(ready).available_epoch_charges() == old(ready).available_epoch_charges().insert(charge.element()),
+    {
+        ready.charges.insert(charge);
     }
 
     pub(in crate::pool::banked_lifo) proof fn epoch_allocation_entry(
@@ -238,7 +266,10 @@ impl BankedLifo {
         ensures
             result.0 == initial.owners(), self.head_input(result.0, view, link_ns, full),
             !full ==> self.initial_loose_links(result.0, view, false),
-            self.storage_ready(result.1), self.epoch_storage_started(result.1), self.quota_layout(capacity),
+            self.storage_ready(result.1), self.epoch_storage_started(result.1), self.record_storage_started(result.1),
+            result.1.record_registration().1 == (record_ns.0, record_ns.1, record_ns.2),
+            result.1.epoch_registration().1 == (epoch_ns.0, epoch_ns.1),
+            self.quota_layout(capacity),
             self.has_initial_slot_actors(result.1),
             result.1.available_epoch_charges() == Set::<int>::range(2 * capacity as int, 3 * capacity as int),
             self.backing_namespace() == backing_namespace(record_ns, epoch_ns),
