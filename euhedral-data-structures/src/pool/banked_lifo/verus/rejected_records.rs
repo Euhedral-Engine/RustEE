@@ -118,7 +118,6 @@ pub(in crate::pool::banked_lifo) proof fn update_rejected_lanes(
             ==> after.1.get(payer) == Some(key),
     ensures rejected_lanes_match(after.0, after.1),
 {
-    broadcast use vstd::map::group_map_lemmas;
     assert forall|current: RejectedKey, payer: nat| after.0.dom().contains(current)
         && #[trigger] after.0[current].payers().contains(payer) implies after.1.get(payer) == Some(current) by {
         if current == key {
