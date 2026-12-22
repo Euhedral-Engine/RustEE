@@ -30,6 +30,10 @@ impl CohortActorEdit<'_> {
         if self.authority.is_some() { iset![self.authority.unwrap().namespace()] } else { iset![] }
     }
 
+    pub(in crate::pool::banked_lifo) open spec fn with_actor(self, actor: Option<SlotActor>) -> Self {
+        Self { authority: self.authority, actor, idle: self.idle }
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn accepts(
         self, action: CohortAction, catalog: InstanceId, capacity: u32, slot: u32, raw: Option<nat>,
         head_ns: int, backing_ns: int,

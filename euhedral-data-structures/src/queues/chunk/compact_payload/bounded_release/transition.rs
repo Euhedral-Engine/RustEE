@@ -9,11 +9,15 @@ use crate::queues::verus::bounded_physical::live::{
     LiveInterval, LiveParts, PhysicalWriter, WriterProgress, assemble, live_parts_valid,
     reader_matches_head, writer_matches,
 };
+use crate::queues::verus::bounded_physical::publications::{active_matches, record_released};
 use crate::queues::verus::bounded_physical::{
     PhysicalKey, finish_release, physical_parts_valid, physical_valid, rear::reserve_writable,
 };
 use crate::queues::verus::bounded_spsc::{RearReservation, Window};
 use crate::queues::verus::front_history::FrontMessage;
+use crate::queues::verus::publication_registry::{
+    EnqueuedPublication, Publication, PublicationInstance,
+};
 use crate::queues::verus::sp_credit::sees_latest;
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, PeekPublication, group_view_history};
 use euhedral_weak_memory::invariant::pointer_publication::{PeekWriteTransition, PointerWrite};
@@ -35,21 +39,24 @@ pub(in crate::queues::chunk) tracked struct CompactWrite<'a, T: CompactPointer> 
     pub(super) tracked writer: PhysicalWriter,
     pub(super) tracked role: RoleRight,
     pub(super) tracked owner: ViewAt<CompactLease<T>>,
+    pub(super) tracked registry: &'a PublicationInstance,
 }
 
 #[verifier::reject_recursive_types(T)]
-pub(in crate::queues::chunk) tracked struct PendingWrite<T> {
+pub(in crate::queues::chunk) tracked struct PendingWrite<'a, T> {
     tracked state: Live<T>,
     tracked rear: RearReservation,
     tracked writer: PhysicalWriter,
     tracked owner: ViewAt<CompactLease<T>>,
     tracked empty: Ghost<(nat, ThreadView)>,
+    tracked registry: &'a PublicationInstance,
 }
 
 impl<'a, T: CompactPointer> CompactWrite<'a, T> {
     pub(super) open spec fn ready_at(self, key: Key<T>, write: PointerWrite) -> bool {
         let index = key.index(self.writer@.end);
         &&& key.window.matches_core(self.core)
+        &&& key.registry == Some(self.registry.id())
         &&& self.writer.id() == key.writer
         &&& !self.writer@.reserved
         &&& self.role.matches(&self.core.role_fields().producer_flag())
@@ -71,9 +78,9 @@ impl<'a, T: CompactPointer> CompactWrite<'a, T> {
     }
 
     pub(super) open spec fn completion_at(
-        self, key: Key<T>, write: PointerWrite, publication: PeekPublication, result: (RoleRight, PhysicalWriter, Ghost<CompactCommit<T>>), after: ThreadView,
+        self, key: Key<T>, write: PointerWrite, publication: PeekPublication, result: (RoleRight, PhysicalWriter, Ghost<CompactCommit<T>>, EnqueuedPublication<PublicationParts<T>, *mut u8>), after: ThreadView,
     ) -> bool {
-        let (role, writer, receipt) = result;
+        let (role, writer, receipt, enqueued) = result;
         &&& role == self.role
         &&& writer.id() == self.writer.id()
         &&& writer@ == (WriterProgress { end: self.writer@.end + 1, seen: after, ..self.writer@ })
@@ -81,6 +88,11 @@ impl<'a, T: CompactPointer> CompactWrite<'a, T> {
         &&& receipt@.history().message.word == write.1
         &&& receipt@.history().message.word == publication.value()
         &&& receipt@.history().release == publication.receipt()
+        &&& Some(enqueued.registry()) == key.registry
+        &&& enqueued.record() == (Publication {
+            ticket: self.writer@.end, cell: write.0, message: receipt@.history().message,
+            payload: receipt@.payload,
+        })
         &&& after.contains(write.2)
     }
 
@@ -92,7 +104,7 @@ impl<'a, T: CompactPointer> CompactWrite<'a, T> {
 
     pub(super) proof fn project_completion(
         self, key: Key<T>, write: PointerWrite, publication: PeekPublication,
-        result: (RoleRight, PhysicalWriter, Ghost<CompactCommit<T>>), after: ThreadView,
+        result: (RoleRight, PhysicalWriter, Ghost<CompactCommit<T>>, EnqueuedPublication<PublicationParts<T>, *mut u8>), after: ThreadView,
     )
         requires self.completed(key, write, publication, result, after),
         ensures self.completion_at(key, write, publication, result, after),
@@ -100,17 +112,17 @@ impl<'a, T: CompactPointer> CompactWrite<'a, T> {
 }
 
 impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, LiveInterval> for CompactWrite<'a, T> {
-    type Pending = PendingWrite<T>;
-    type Completed = (RoleRight, PhysicalWriter, Ghost<CompactCommit<T>>);
+    type Pending = PendingWrite<'a, T>;
+    type Completed = (RoleRight, PhysicalWriter, Ghost<CompactCommit<T>>, EnqueuedPublication<PublicationParts<T>, *mut u8>);
 
     closed spec fn ready(self, key: Key<T>, write: PointerWrite) -> bool {
         self.ready_at(key, write)
     }
 
     closed spec fn holds_point(
-        self, key: Key<T>, write: PointerWrite, point: AtomicPointsTo<*mut u8>, pending: PendingWrite<T>,
+        self, key: Key<T>, write: PointerWrite, point: AtomicPointsTo<*mut u8>, pending: PendingWrite<'a, T>,
     ) -> bool {
-        let (parts, (authority, parked)) = pending.state;
+        let (parts, (authority, (parked, journal))) = pending.state;
         let window = Window::from_parts(parts.0);
         let index = key.index(self.writer@.end);
         &&& pending.writer == self.writer && pending.owner == self.owner
@@ -128,6 +140,9 @@ impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, LiveInterval> f
         &&& !parts.1.0.contains_key(index) && !parts.1.1.1.1.contains_key(index)
         &&& parts.1.1.1.0.id() == key.reader
         &&& reader_matches_head(window, parts.1.1.1.0@)
+        &&& pending.registry == self.registry
+        &&& key.registry == Some(pending.registry.id())
+        &&& active_matches(key, window, parts.1.1.0@, journal, self.registry.id())
         &&& physical_valid(key, window, parts.1.0.insert(index, (point, pending.empty)),
             parts.1.1.0@, parts.1.1.1.0@, parts.1.1.1.1)
         &&& parked.is_some() == parts.1.1.1.0@.parked
@@ -142,7 +157,7 @@ impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, LiveInterval> f
     }
 
     proof fn prepare(tracked self, key: Key<T>, write: PointerWrite, tracked state: Live<T>)
-        -> (tracked out: (AtomicPointsTo<*mut u8>, PendingWrite<T>))
+        -> (tracked out: (AtomicPointsTo<*mut u8>, PendingWrite<'a, T>))
     {
         live_parts_valid(key, state);
         physical_parts_valid(key, state.0);
@@ -150,7 +165,7 @@ impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, LiveInterval> f
         let ghost progress = self.writer@;
         assert(progress.pending_refresh.is_none());
         let ghost i = key.index(progress.end);
-        let tracked (parts, (authority, parked)) = state;
+        let tracked (parts, (authority, (parked, journal))) = state;
         let tracked (parts, rear) = reserve_writable(self.core, key, parts, progress.floor, write.2, self.role);
         physical_parts_valid(key, parts);
         let tracked (words, (mut cells, (publication, (consumer, mut vacant)))) = parts;
@@ -159,19 +174,19 @@ impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, LiveInterval> f
         assert(parts.1.0 == cells.insert(i, (point, empty)));
         assert(parts.1.1.1.1 == vacant.insert(i, ()));
         let tracked pending = PendingWrite {
-            state: ((words, (cells, (publication, (consumer, vacant)))), (authority, parked)),
-            rear, writer: self.writer, owner: self.owner, empty,
+            state: ((words, (cells, (publication, (consumer, vacant)))), (authority, (parked, journal))),
+            rear, writer: self.writer, owner: self.owner, empty, registry: self.registry,
         };
         (point, pending)
     }
 
     proof fn finish(
         request: Self, key: Key<T>, write: PointerWrite, prior: AtomicPointsTo<*mut u8>, after: ThreadView,
-        tracked point: AtomicPointsTo<*mut u8>, tracked publication: PeekPublication, tracked pending: PendingWrite<T>,
+        tracked point: AtomicPointsTo<*mut u8>, tracked publication: PeekPublication, tracked pending: PendingWrite<'a, T>,
     ) -> (tracked out: (Live<T>, Self::Completed))
     {
-        let tracked PendingWrite { state, rear, mut writer, owner, empty } = pending;
-        let tracked (parts, (mut authority, parked)) = state;
+        let tracked PendingWrite { state, rear, mut writer, owner, empty, registry } = pending;
+        let tracked (parts, (mut authority, (parked, journal))) = state;
         let tracked (words, (mut cells, (publications, (consumer, vacant)))) = parts;
         let ghost progress = writer@;
         let ghost i = key.index(progress.end);
@@ -192,15 +207,19 @@ impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, LiveInterval> f
         cells.tracked_insert(i, (point, empty));
         assert(cells[i] == (point, empty));
         assert(cells.insert(i, (prior, empty)) =~= prior_cells);
-        let tracked (next, role) = finish_release(key,
-            (words, (cells, (publications, (consumer, vacant)))), rear, recorded,
+        let tracked parts = (words, (cells, (publications, (consumer, vacant))));
+        let ghost prior_parts = parts;
+        let tracked (next, role) = finish_release(key, parts, rear, recorded,
             prior, write.1, store, write.2, after);
+        let ghost record = Publication { ticket: progress.end, cell: write.0, message, payload: receipt.payload };
+        let tracked (journal, enqueued) = record_released(key, prior_parts, next, journal, registry,
+            key.registry.unwrap(), record);
         physical_parts_valid(key, next);
         progress.tickets.tail_word().get_timestamp_monotonic(after, progress.seen);
         progress.tickets.epoch_word().get_timestamp_monotonic(after, progress.seen);
         authority.update(&mut writer, WriterProgress { end: progress.end + 1, seen: after, ..progress });
         assert(writer_matches(Window::from_parts(next.0), key.window.capacity, writer@));
-        (assemble(key, next, authority, parked), (role, writer, Ghost(receipt)))
+        (assemble(key, next, authority, parked, journal), (role, writer, Ghost(receipt), enqueued))
     }
 }
 

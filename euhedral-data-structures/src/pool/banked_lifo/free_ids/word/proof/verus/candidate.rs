@@ -114,13 +114,28 @@ impl CandidateLoan {
         }
     }
 
+    pub(in crate::pool::banked_lifo) closed spec fn installation_witness(
+        occupation: OccupationId, head: &TaggedHead, cas: CohortCas, entered: ThreadView, returned: ThreadView,
+    ) -> bool {
+        Self::installed_occupation(occupation, head, cas, entered, returned)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn project_installation(
+        occupation: OccupationId, head: &TaggedHead, cas: CohortCas, entered: ThreadView, returned: ThreadView,
+    )
+        requires Self::installation_witness(occupation, head, cas, entered, returned),
+        ensures Self::installed_occupation(occupation, head, cas, entered, returned),
+    {}
+
     pub(in crate::pool::banked_lifo) proof fn installed(
         tracked self, tracked inventory: &Inventory, tracked credit: OpenInvariantCredit, head: &TaggedHead, cas: CohortCas, entered: ThreadView, returned: ThreadView,
     ) -> (tracked actor: SlotActor)
         requires
             inventory.valid(), self.belongs_to(inventory.id(), inventory.proposal_registry()),
             Self::installed_occupation(self.occupation(), head, cas, entered, returned),
-        ensures actor == self.actor(),
+        ensures
+            actor == self.actor(),
+            Self::installation_witness(self.occupation(), head, cas, entered, returned),
         opens_invariants [inventory.namespace()]
     {
         inventory.install_proposal(credit, self.proposal, head, cas, entered, returned)

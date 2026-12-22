@@ -189,7 +189,7 @@ impl<T> BoundedOffer<T> for TaggedSlot<T> {
         }
         // SAFETY: Admission gave the original rear slot to this role.
         unsafe {
-            proof_with! { Tracked(protocol), Tracked(&mut actors.writer), Tracked(&mut *view), Tracked(role) => (Tracked(returned), Ghost(published)) }
+            proof_with! { Tracked(protocol), Tracked(&mut actors.writer), Tracked(&mut *view), Tracked(role) => (Tracked(returned), Ghost(published), _) }
             slot.publish_bounded_payload(core, value);
         }
         proof_decl! { let ghost before_tail = view@; let ghost tail; }
@@ -256,7 +256,7 @@ impl<T: CompactPointer> BoundedOffer<T> for PointerSlot<T> {
         }
         // SAFETY: Admission gave the original rear slot to this role.
         unsafe {
-            proof_with! { Tracked(protocol), Tracked(writer), Tracked(&mut *view), Tracked(role) => (Tracked(returned), Tracked(next_writer), Ghost(published)) }
+            proof_with! { Tracked(protocol), Tracked(writer), Tracked(&mut *view), Tracked(role) => (Tracked(returned), Tracked(next_writer), Ghost(published), _) }
             slot.publish_bounded_payload(core, value);
         }
         proof_decl! { let ghost before_tail = view@; let ghost tail; }

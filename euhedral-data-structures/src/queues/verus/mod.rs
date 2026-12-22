@@ -9,6 +9,7 @@ pub(super) mod chunk_reuse;
 pub(super) mod chunk_window;
 pub(super) mod front_history;
 pub(crate) mod ownership;
+pub(super) mod publication_registry;
 pub(super) mod queue_utils;
 pub(super) mod sp_credit;
 pub(super) mod ticket_period;

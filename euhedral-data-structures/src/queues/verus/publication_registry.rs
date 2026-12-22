@@ -1,0 +1,181 @@
+// verus: proven
+//! Authenticates the typed publication at each logical queue ticket.
+
+use super::front_history::FrontMessage;
+use euhedral_weak_memory::objective_tokens;
+use verus_state_machines_macros::tokenized_state_machine;
+use vstd::cell::CellId;
+use vstd::prelude::*;
+use vstd::resource::Loc;
+use vstd::resource::ghost_var::GhostVar;
+use vstd::resource::ghost_var::GhostVarAuth;
+use vstd::tokens::ElementToken;
+use vstd::tokens::InstanceId;
+use vstd::tokens::ValueToken;
+
+verus! {
+
+tokenized_state_machine! { publication_tickets {
+    fields {
+        #[sharding(variable)]
+        pub next: int,
+
+        #[sharding(persistent_set)]
+        pub issued: Set<(int, Ghost<Loc>)>,
+    }
+
+    init! {
+        initialize() {
+            init next = 0;
+            init issued = Set::empty();
+        }
+    }
+
+    transition! {
+        append(ticket: int, identity: Ghost<Loc>) {
+            require ticket == pre.next;
+            add issued (union)= set { (ticket, identity) };
+            update next = ticket + 1;
+        }
+    }
+
+    property! {
+        agrees(a: (int, Ghost<Loc>), b: (int, Ghost<Loc>)) {
+            have issued >= set { a };
+            have issued >= set { b };
+            assert a.0 == b.0 ==> a == b;
+        }
+    }
+
+    #[invariant]
+    pub fn issued_in_range(&self) -> bool {
+        &&& 0 <= self.next
+        &&& forall |entry: (int, Ghost<Loc>)| #[trigger] self.issued.contains(entry) ==>
+            0 <= entry.0 < self.next
+    }
+
+    #[invariant]
+    pub fn unique_ticket(&self) -> bool {
+        forall |a: (int, Ghost<Loc>), b: (int, Ghost<Loc>)|
+            #![trigger self.issued.contains(a), self.issued.contains(b)]
+            self.issued.contains(a) && self.issued.contains(b) && a.0 == b.0 ==> a == b
+    }
+
+    #[inductive(initialize)]
+    fn initialize_inductive(post: Self) {}
+
+    #[inductive(append)]
+    fn append_inductive(pre: Self, post: Self, ticket: int, identity: Ghost<Loc>) {}
+}}
+
+objective_tokens!(publication_tickets { next, issued });
+
+/// The identity and contents of one real slot publication.
+pub(in crate::queues) ghost struct Publication<R, V> {
+    pub ticket: int,
+    pub cell: CellId,
+    pub message: FrontMessage<V>,
+    pub payload: R,
+}
+
+pub(in crate::queues) type PublicationInstance = publication_tickets::Instance;
+pub(in crate::queues) type PublicationRegistry = publication_tickets::next;
+
+/// Authenticated in-flight storage. Only the shared queue owns this packet.
+pub(in crate::queues) type StoredPublication<R, V> = (
+    publication_tickets::issued, GhostVarAuth<Publication<R, V>>,
+);
+
+pub(in crate::queues) tracked struct EnqueuedPublication<R, V> {
+    instance: PublicationInstance,
+    ticket: publication_tickets::issued,
+    snapshot: GhostVar<Publication<R, V>>,
+}
+
+pub(in crate::queues) tracked struct ClaimedPublication<R, V> {
+    ticket: publication_tickets::issued,
+    snapshot: GhostVarAuth<Publication<R, V>>,
+}
+
+pub(in crate::queues) open spec fn registry_matches(
+    registry: PublicationRegistry, instance: InstanceId, next: int,
+) -> bool {
+    registry.instance_id() == instance && registry.value() == next
+}
+
+pub(in crate::queues) open spec fn stored_matches<R, V>(
+    stored: StoredPublication<R, V>, registry: InstanceId, record: Publication<R, V>,
+) -> bool {
+    &&& stored.0.instance_id() == registry
+    &&& stored.0.element().0 == record.ticket
+    &&& stored.0.element().1@ == stored.1.id()
+    &&& stored.1@ == record
+}
+
+impl<R, V> EnqueuedPublication<R, V> {
+    pub(in crate::queues) closed spec fn record(&self) -> Publication<R, V> { self.snapshot@ }
+    pub(in crate::queues) closed spec fn registry(&self) -> InstanceId { self.ticket.instance_id() }
+
+    #[verifier::type_invariant]
+    spec fn authentic(&self) -> bool {
+        self.instance.id() == self.ticket.instance_id()
+            && self.ticket.element().0 == self.snapshot@.ticket && self.ticket.element().1@ == self.snapshot.id()
+    }
+}
+
+impl<R, V> ClaimedPublication<R, V> {
+    pub(in crate::queues) closed spec fn record(&self) -> Publication<R, V> { self.snapshot@ }
+    pub(in crate::queues) closed spec fn registry(&self) -> InstanceId { self.ticket.instance_id() }
+
+    #[verifier::type_invariant]
+    spec fn authentic(&self) -> bool {
+        self.ticket.element().0 == self.snapshot@.ticket && self.ticket.element().1@ == self.snapshot.id()
+    }
+
+    pub(in crate::queues) proof fn agrees_with(tracked &self, tracked other: &EnqueuedPublication<R, V>)
+        requires
+            self.registry() == other.registry(),
+            self.record().ticket == other.record().ticket,
+        ensures self.record() == other.record(),
+    {
+        use_type_invariant(self);
+        use_type_invariant(other);
+        other.instance.agrees(self.ticket.element(), other.ticket.element(), &self.ticket, &other.ticket);
+        self.snapshot.agree(&other.snapshot);
+    }
+}
+
+pub(in crate::queues) proof fn empty_registry()
+    -> (tracked registry: (PublicationInstance, PublicationRegistry))
+    ensures registry_matches(registry.1, registry.0.id(), 0),
+{
+    let tracked (Tracked(instance), Tracked(next), _) = publication_tickets::Instance::initialize();
+    (instance, next)
+}
+
+pub(in crate::queues) proof fn record_publication<R, V>(
+    tracked instance: &PublicationInstance, tracked registry: &mut PublicationRegistry,
+    record: Publication<R, V>,
+) -> (tracked result: (StoredPublication<R, V>, EnqueuedPublication<R, V>))
+    requires registry_matches(*old(registry), instance.id(), record.ticket),
+    ensures
+        registry_matches(*final(registry), instance.id(), record.ticket + 1),
+        stored_matches(result.0, instance.id(), record),
+        result.1.record() == record, result.1.registry() == instance.id(),
+{
+    let tracked (auth, snapshot) = GhostVarAuth::new(record);
+    let tracked ticket = instance.append(record.ticket, Ghost(auth.id()), registry);
+    ((ticket, auth), EnqueuedPublication { instance: instance.clone(), ticket, snapshot })
+}
+
+pub(in crate::queues) proof fn claim_publication<R, V>(
+    tracked stored: StoredPublication<R, V>, registry: InstanceId, record: Publication<R, V>,
+) -> (tracked claim: ClaimedPublication<R, V>)
+    requires stored_matches(stored, registry, record),
+    ensures claim.registry() == registry, claim.record() == record,
+{
+    let tracked (ticket, snapshot) = stored;
+    ClaimedPublication { ticket, snapshot }
+}
+
+} // verus!

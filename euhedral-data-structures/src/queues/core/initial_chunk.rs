@@ -1,5 +1,5 @@
 // verus: proven
-//! Constructor custody for the stationary bounded chunk and its two cursors.
+//! Constructor custody for the first chunk and its two cursors.
 
 use crate::queues::chunk::raw_owner::ChunkLease;
 use crate::queues::chunk::{Chunk, SlotStorage};
@@ -14,7 +14,7 @@ use vstd::prelude::*;
 
 verus! {
 
-#[allow(dead_code, reason = "the bounded allocation and cursor rights exist only in proofs")]
+#[allow(dead_code, reason = "the allocation and cursor rights exist only in proofs")]
 pub(in crate::queues) tracked struct InitialChunk<T, S: SlotStorage<T>> {
     tracked allocation: ChunkLease<T, S>,
     tracked visible: ViewSeen,
@@ -51,6 +51,10 @@ impl<T, S: SlotStorage<T>> InitialChunk<T, S> {
         requires self.binds(head, tail, pointer, slots),
         ensures self.pointer() == pointer,
     {}
+
+    pub(in crate::queues) closed spec fn entry_location(&self) -> CellId {
+        self.allocation.chunk_value().entry_location()
+    }
 
     pub(super) closed spec fn seen(&self) -> ThreadView { self.visible@ }
 
@@ -122,6 +126,7 @@ impl<T, S: SlotStorage<T>> InitialChunk<T, S> {
             initial.binds(head.id(), tail.loc(), allocation.pointer(),
                 allocation.chunk_value().slot_values()),
             initial.seen() == visible@,
+            initial.entry_location() == allocation.chunk_value().entry_location(),
     {
         Self { allocation, visible, next, next_stamp, next_view, head, tail, tail_stamp, tail_view }
     }
