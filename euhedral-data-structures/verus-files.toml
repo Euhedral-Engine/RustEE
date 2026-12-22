@@ -84,6 +84,7 @@ proven = [
     "src/queues/sp_access/verus/multi_producer.rs",
     "src/queues/sp_access/verus/single_producer.rs",
     "src/queues/vec_prefix.rs",
+    "src/queues/verus/bounded_fifo.rs",
     "src/queues/verus/chunk_access.rs",
     "src/queues/verus/chunk_history.rs",
     "src/queues/verus/chunk_reuse.rs",
