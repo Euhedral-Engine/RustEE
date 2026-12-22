@@ -36,13 +36,13 @@ use super::super::trusted::{ActorPhase, BankedReady, CohortRoots, SlotActor};
 use super::super::word::{COHORT, UNINITIALIZED};
 use super::super::{BankedLifo, LifoHead};
 #[cfg(verus_keep_ghost)]
+use crate::pool::banked_lifo::trusted::create_open_invariant_credit;
+#[cfg(verus_keep_ghost)]
 use core::sync::atomic::Ordering::{AcqRel, Acquire};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{group_view_history, update_fail, update_success};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
-#[cfg(verus_keep_ghost)]
-use vstd::invariant::create_open_invariant_credit;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
