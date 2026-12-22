@@ -10,7 +10,7 @@ use super::consumer_claim::{Claim, QueueClaim};
 #[cfg(verus_keep_ghost)]
 use super::consumer_claim::claim_namespace;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::{StoreData, UpdateData};
+use euhedral_weak_memory::atomic_weak::{AtomicHistory, StoreData, UpdateData};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewAt};
 #[cfg(verus_keep_ghost)]
@@ -139,6 +139,21 @@ impl RoleFlags {
     }
 }
 
+/// A strong checkout that reads the latest free Release succeeds.
+pub(super) proof fn checkout_reading_free_release(
+    acquired: bool, observation: (UpdateData, AtomicHistory<bool>), release: StoreData,
+)
+    requires
+        observation.0.weak == Some(false),
+        observation.0.load_timestamp == release.timestamp,
+        observation.0.load_message_view == release.message_view,
+        observation.1.is_max_timestamp(release.timestamp),
+        release.order == Ordering::Release,
+        observation.1.get(release.timestamp) == Some((false, release.message_view)),
+        observation.1.get(observation.0.load_timestamp) == Some((!acquired, observation.0.load_message_view)),
+    ensures acquired,
+{}
+
 } // verus!
 
 #[verus_verify]
@@ -146,18 +161,20 @@ impl RoleFlag {
     #[inline]
     #[verus_spec(acquired =>
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(live): Tracked<Option<&RoleRight>>
-            -> acquired_role: (Tracked<Option<RoleRight>>, Ghost<UpdateData>)
+            -> acquired_role: (Tracked<Option<RoleRight>>, Ghost<(UpdateData, AtomicHistory<bool>)>)
         requires live matches Some(right) ==> right.matches(self),
         ensures
             acquired == acquired_role.0@.is_some(),
             live.is_some() ==> !acquired,
             acquired ==> acquired_role.0@.unwrap().matches(self),
-            acquired ==> acquired_role.0@.unwrap().stamp() == acquired_role.1@.load_timestamp + 1,
+            acquired ==> acquired_role.0@.unwrap().stamp() == acquired_role.1@.0.load_timestamp + 1,
             acquired ==> final(view)@.contains(acquired_role.0@.unwrap().required_view()),
-            acquired ==> final(view)@.contains(acquired_role.1@.load_message_view),
-            acquired_role.1@.success_order == Ordering::Acquire,
-            acquired_role.1@.failure_order == Some(Ordering::Relaxed),
-            acquired_role.1@.weak == Some(false),
+            acquired ==> final(view)@.contains(acquired_role.1@.0.load_message_view),
+            acquired_role.1@.0.success_order == Ordering::Acquire,
+            acquired_role.1@.0.failure_order == Some(Ordering::Relaxed),
+            acquired_role.1@.0.weak == Some(false),
+            acquired_role.1@.1.get(acquired_role.1@.0.load_timestamp)
+                == Some((!acquired, acquired_role.1@.0.load_message_view)),
             final(view)@.contains(old(view)@),
         opens_invariants [self.namespace()]
         no_unwind

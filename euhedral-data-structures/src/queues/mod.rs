@@ -32,3 +32,11 @@ pub use queue::{
     Consumer, MpmcQueue, MpscQueue, Multi, PointerMpmcQueue, PointerMpscQueue, PointerSpmcQueue,
     PointerSpscQueue, Producer, Queue, QueuedBatch, Role, Single, Sink, SpmcQueue, SpscQueue,
 };
+
+#[cfg(verus_keep_ghost)]
+#[path = "../../tests/unit/queues/core/actual_arc_role_control.rs"]
+mod actual_arc_role_control;
+
+#[cfg(verus_keep_ghost)]
+#[path = "../../tests/unit/queues/actual_role_ordered_view.rs"]
+mod actual_role_ordered_view;

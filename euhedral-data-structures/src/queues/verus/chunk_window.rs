@@ -51,6 +51,8 @@ pub(in crate::queues) type SideRight = GhostVar<Side>;
 
 pub(in crate::queues) type IdleRights<'a> = Option<(&'a SideRight, &'a SideRight)>;
 
+pub(in crate::queues) type PayloadPredicate<T> = spec_fn(T) -> bool;
+
 #[verifier::reject_recursive_types(T)]
 pub(in crate::queues) ghost struct RingKey<T> {
     pub(in crate::queues) head: CellId,
@@ -61,7 +63,7 @@ pub(in crate::queues) ghost struct RingKey<T> {
     pub(in crate::queues) max: usize,
     pub(in crate::queues) shift: nat,
     pub(in crate::queues) mask: usize,
-    pub(in crate::queues) accepts: spec_fn(T) -> bool,
+    pub(in crate::queues) accepts: PayloadPredicate<T>,
 }
 
 impl<T> RingKey<T> {

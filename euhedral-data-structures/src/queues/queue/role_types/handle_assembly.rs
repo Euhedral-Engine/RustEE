@@ -1,0 +1,339 @@
+// verus: proven
+//! Construction of public handles from their shared queue core.
+
+use super::{Consumer, Core, Multi, Producer, Queue, Role, Single, SlotStorage};
+#[cfg(verus_keep_ghost)]
+use super::{multi_permits_shared_ownership, single_requires_exclusive_ownership};
+#[cfg(verus_keep_ghost)]
+use crate::queues::role_access::RoleRight;
+use std::marker::PhantomData;
+use std::sync::Arc;
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+
+#[verus_verify]
+impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
+    #[inline]
+    #[verus_spec(queue => ensures *queue.arc() == core)]
+    pub(in crate::queues::queue) fn from_core(core: Core<T, S>) -> Self {
+        let queue = Self {
+            core: Arc::new(core),
+            roles: PhantomData,
+        };
+        proof! { queue.bind_arc(); }
+        queue
+    }
+
+    #[verus_spec(handles =>
+        with Tracked(producer): Tracked<Option<RoleRight>>, Tracked(producer_seen): Tracked<ViewSeen>,
+            Tracked(consumer): Tracked<Option<RoleRight>>, Tracked(consumer_seen): Tracked<ViewSeen>
+        requires
+            producer.is_some() == !P::MULTI,
+            consumer.is_some() == !C::MULTI,
+            producer matches Some(right) ==> {
+                &&& right.matches(&core.role_fields().producer_flag())
+                &&& producer_seen@.contains(right.required_view())
+            },
+            consumer matches Some(right) ==> {
+                &&& right.matches(&core.role_fields().consumer_flag())
+                &&& consumer_seen@.contains(right.required_view())
+            },
+        ensures
+            *handles.0.arc() == core,
+            handles.1.arc() == handles.0.arc(),
+            handles.2.arc() == handles.0.arc(),
+            handles.1.carried().is_some() == producer.is_some(),
+            handles.2.carried().is_some() == consumer.is_some(),
+            handles.1.carried() == producer,
+            producer.is_some() ==> handles.0.producer_here(&handles.1),
+            handles.2.carried() == consumer,
+            consumer.is_some() ==> handles.0.consumer_here(&handles.2),
+    )]
+    pub(in crate::queues::queue) fn from_core_with_handles(
+        core: Core<T, S>,
+    ) -> (Self, Producer<T, P, S>, Consumer<T, C, S>) {
+        let queue = Self::from_core(core);
+        let producer = {
+            proof_with! { Tracked(producer) }
+            queue.producer_handle()
+        };
+        let consumer = {
+            proof_with! { Tracked(consumer) }
+            queue.consumer_handle()
+        };
+        proof! {
+            queue.producer_binding_fact(&producer);
+            queue.consumer_binding_fact(&consumer);
+        }
+        (queue, producer, consumer)
+    }
+
+    #[inline(always)]
+    #[verus_spec(handle =>
+        with Tracked(custody): Tracked<Option<RoleRight>>
+        requires
+            custody.is_some() == !P::MULTI,
+            custody matches Some(right) ==> right.matches(&self.arc().role_fields().producer_flag()),
+        ensures handle.arc() == self.arc(), handle.carried() == custody,
+    )]
+    fn producer_handle(&self) -> Producer<T, P, S> {
+        let handle = verus_exec_expr! { Producer { core: Arc::clone(&self.core), role: PhantomData, custody: Tracked(custody) } };
+        proof! {
+            self.bind_arc();
+            handle.bind_arc();
+            handle.bind_custody();
+        }
+        handle
+    }
+
+    #[inline(always)]
+    #[verus_spec(handle =>
+        with Tracked(custody): Tracked<Option<RoleRight>>
+        requires
+            custody.is_some() == !C::MULTI,
+            custody matches Some(right) ==> right.matches(&self.arc().role_fields().consumer_flag()),
+        ensures handle.arc() == self.arc(), handle.carried() == custody,
+    )]
+    fn consumer_handle(&self) -> Consumer<T, C, S> {
+        let handle = verus_exec_expr! { Consumer { core: Arc::clone(&self.core), role: PhantomData, custody: Tracked(custody) } };
+        proof! {
+            self.bind_arc();
+            handle.bind_arc();
+            handle.bind_custody();
+        }
+        handle
+    }
+    #[inline]
+    #[verus_spec(result =>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(live): Tracked<Option<&RoleRight>>
+        requires
+            !P::MULTI,
+            live matches Some(right) ==> right.matches(&self.arc().role_fields().producer_flag()),
+        ensures
+            live.is_some() ==> result.is_none(),
+            result matches Some(handle) ==> {
+                &&& handle.arc() == self.arc()
+                &&& self.producer_here(&handle)
+                &&& handle.can_use(final(view)@)
+            },
+            final(view)@.contains(old(view)@),
+    )]
+    fn acquire_producer(&self) -> Option<Producer<T, P, S>> {
+        proof! { self.bind_arc(); }
+        let flag = self.core.role_flags().producer();
+        proof_decl! { let tracked right; let ghost _receipt; }
+        let acquired = {
+            proof_with! { Tracked(view), Tracked(live) => (Tracked(right), Ghost(_receipt)) }
+            flag.try_take()
+        };
+        if !acquired {
+            return None;
+        }
+        let handle = {
+            proof_with! { Tracked(right) }
+            self.producer_handle()
+        };
+        proof! {
+            self.producer_binding_fact(&handle);
+            handle.can_use_at(view@);
+        }
+        Some(handle)
+    }
+
+    #[inline]
+    #[verus_spec(result =>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(live): Tracked<Option<&RoleRight>>
+        requires
+            !C::MULTI,
+            live matches Some(right) ==> right.matches(&self.arc().role_fields().consumer_flag()),
+        ensures
+            live.is_some() ==> result.is_none(),
+            result matches Some(handle) ==> {
+                &&& handle.arc() == self.arc()
+                &&& self.consumer_here(&handle)
+                &&& handle.can_use(final(view)@)
+            },
+            final(view)@.contains(old(view)@),
+    )]
+    fn acquire_consumer(&self) -> Option<Consumer<T, C, S>> {
+        proof! { self.bind_arc(); }
+        let flag = self.core.role_flags().consumer();
+        proof_decl! { let tracked right; let ghost _receipt; }
+        let acquired = {
+            proof_with! { Tracked(view), Tracked(live) => (Tracked(right), Ghost(_receipt)) }
+            flag.try_take()
+        };
+        if !acquired {
+            return None;
+        }
+        let handle = {
+            proof_with! { Tracked(right) }
+            self.consumer_handle()
+        };
+        proof! {
+            self.consumer_binding_fact(&handle);
+            handle.can_use_at(view@);
+        }
+        Some(handle)
+    }
+
+    #[verus_spec(result =>
+        with Tracked(view): Tracked<&mut ViewSeen>
+        ensures
+            P::MULTI ==> result.is_some(),
+            result matches Some(handle) ==> {
+                &&& handle.arc() == self.arc()
+                &&& if P::MULTI { handle.carried().is_none() } else {
+                    self.producer_here(&handle) && handle.can_use(final(view)@)
+                }
+            },
+            final(view)@.contains(old(view)@),
+    )]
+    pub(in crate::queues) fn try_issue_producer(&self) -> Option<Producer<T, P, S>> {
+        if P::MULTI {
+            proof! { ThreadView::contains_refl(view@); }
+            let handle = {
+                proof_with! { Tracked(None) }
+                self.producer_handle()
+            };
+            Some(handle)
+        } else {
+            proof_with! { Tracked(view), Tracked(None) }
+            self.acquire_producer()
+        }
+    }
+
+    #[verus_spec(result =>
+        with Tracked(view): Tracked<&mut ViewSeen>
+        ensures
+            C::MULTI ==> result.is_some(),
+            result matches Some(handle) ==> {
+                &&& handle.arc() == self.arc()
+                &&& if C::MULTI { handle.carried().is_none() } else {
+                    self.consumer_here(&handle) && handle.can_use(final(view)@)
+                }
+            },
+            final(view)@.contains(old(view)@),
+    )]
+    pub(in crate::queues) fn try_issue_consumer(&self) -> Option<Consumer<T, C, S>> {
+        if C::MULTI {
+            proof! { ThreadView::contains_refl(view@); }
+            let handle = {
+                proof_with! { Tracked(None) }
+                self.consumer_handle()
+            };
+            Some(handle)
+        } else {
+            proof_with! { Tracked(view), Tracked(None) }
+            self.acquire_consumer()
+        }
+    }
+}
+
+#[verus_verify]
+impl<T, C: Role, S: SlotStorage<T>> Queue<T, Multi, C, S> {
+    /// Creates a producer handle.
+    pub fn producer(&self) -> Producer<T, Multi, S> {
+        proof! { multi_permits_shared_ownership(); }
+        proof_with! { Tracked(None) }
+        self.producer_handle()
+    }
+}
+
+#[verus_verify]
+impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Multi, S> {
+    /// Creates a consumer handle.
+    pub fn consumer(&self) -> Consumer<T, Multi, S> {
+        proof! { multi_permits_shared_ownership(); }
+        proof_with! { Tracked(None) }
+        self.consumer_handle()
+    }
+}
+
+#[verus_verify]
+impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
+    #[inline]
+    #[verus_spec(handle => ensures handle.arc() == self.arc(), handle.carried().is_none())]
+    pub(in crate::queues::queue) fn clone_handle(&self) -> Self {
+        let handle = verus_exec_expr! { Self { core: Arc::clone(&self.core), role: PhantomData, custody: Tracked(None) } };
+        proof! {
+            self.bind_arc();
+            handle.bind_arc();
+            handle.bind_custody();
+        }
+        handle
+    }
+}
+
+#[verus_verify]
+impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
+    #[inline]
+    #[verus_spec(handle => ensures handle.arc() == self.arc(), handle.carried().is_none())]
+    pub(in crate::queues::queue) fn clone_handle(&self) -> Self {
+        let handle = verus_exec_expr! { Self { core: Arc::clone(&self.core), role: PhantomData, custody: Tracked(None) } };
+        proof! {
+            self.bind_arc();
+            handle.bind_arc();
+            handle.bind_custody();
+        }
+        handle
+    }
+}
+
+#[verus_verify]
+impl<T, C: Role, S: SlotStorage<T>> Queue<T, Single, C, S> {
+    /// Takes the single producer if no live handle owns it.
+    #[verus_spec(result =>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(live): Tracked<Option<&Producer<T, Single, S>>>
+        requires live matches Some(handle) ==> self.producer_here(handle),
+        ensures
+            live.is_some() ==> result.is_none(),
+            result matches Some(handle) ==> self.producer_here(&handle) && handle.can_use(final(view)@),
+            final(view)@.contains(old(view)@),
+    )]
+    pub fn try_producer(&self) -> Option<Producer<T, Single, S>> {
+        proof_decl! {
+            let tracked witness = match live {
+                Some(handle) => {
+                    self.producer_binding_fact(handle);
+                    handle.bind_custody();
+                    Some(handle.custody.borrow().tracked_borrow())
+                },
+                None => None,
+            };
+        }
+        proof! { single_requires_exclusive_ownership(); }
+        proof_with! { Tracked(view), Tracked(witness) }
+        self.acquire_producer()
+    }
+}
+
+#[verus_verify]
+impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Single, S> {
+    /// Takes the single consumer if no live handle owns it.
+    #[verus_spec(result =>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(live): Tracked<Option<&Consumer<T, Single, S>>>
+        requires live matches Some(handle) ==> self.consumer_here(handle),
+        ensures
+            live.is_some() ==> result.is_none(),
+            result matches Some(handle) ==> self.consumer_here(&handle) && handle.can_use(final(view)@),
+            final(view)@.contains(old(view)@),
+    )]
+    pub fn try_consumer(&self) -> Option<Consumer<T, Single, S>> {
+        proof_decl! {
+            let tracked witness = match live {
+                Some(handle) => {
+                    self.consumer_binding_fact(handle);
+                    handle.bind_custody();
+                    Some(handle.custody.borrow().tracked_borrow())
+                },
+                None => None,
+            };
+        }
+        proof! { single_requires_exclusive_ownership(); }
+        proof_with! { Tracked(view), Tracked(witness) }
+        self.acquire_consumer()
+    }
+}

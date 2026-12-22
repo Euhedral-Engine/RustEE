@@ -491,7 +491,7 @@ fn each_groups_data_fits_inside_its_block_so_dead_space_separates_it_from_the_ne
     assert!(size_of::<ConsumerState<Chunk<u64>>>() <= 128);
     assert!(size_of::<ProducerState<Chunk<u64>>>() <= 128);
     assert!(size_of::<Config>() <= 128);
-    assert!(size_of::<Shared<u64>>() <= 128);
+    assert!(size_of::<assembly::Shared<u64>>() <= 128);
 }
 
 #[test]
