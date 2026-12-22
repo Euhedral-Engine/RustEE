@@ -19,7 +19,8 @@ verified `_VERUS_VERIFIED_<name>` function, everything `tokenized_state_machine!
 token methods, which Verus trusts by design), and the `const _` that `objective_tokens!` writes are accepted. It also
 fails when a proven file that defines functions has none in the log (Verus did not see it), and it fails closed: every
 crate with a proven file and every workspace member whose manifest sets `[package.metadata.verus] verify = true` must
-have a log that holds the crate's own functions.
+have a separate log with an Exec or Proof function body from one of the crate's proven files. Imported declarations
+and spec bodies do not establish the logging crate's identity.
 
 Usage: vir_trust.py <log dir>   (the directory that holds one directory per crate, named as the crate)
 """
@@ -486,9 +487,10 @@ def read_proven(root):
     return found, sourced
 
 
-def function_paths(items, crate):
-    """The paths (`a::b::f`) of the crate's own functions in the log, and the workspace files their spans are in."""
+def function_paths(items, crate, proven_paths):
+    """The crate function paths, their source files, and whether a proven file supplies an Exec or Proof body."""
     paths, files = set(), set()
+    has_body = False
     for item in items:
         function = spanned(item, "Function")
         if function is None:
@@ -496,8 +498,12 @@ def function_paths(items, crate):
         path = fun_path(field(function, ":name"))
         if path is not None and path.startswith(crate + "::"):
             paths.add(module_name(path))
-            files.add(item[1].strip('"').split(":", 1)[0])
-    return paths, files
+            file = item[1].strip('"').split(":", 1)[0]
+            files.add(file)
+            if not has_body and file in proven_paths and field(function, ":mode") in ("Exec", "Proof"):
+                body = field(function, ":body")
+                has_body = isinstance(body, list) and bool(body)
+    return paths, files, has_body
 
 
 def owner(files, module, sourced):
@@ -525,19 +531,25 @@ def accepted(file, module, pattern, item, functions):
 
 def check(logs, proven, crates=(), sourced=None):
     """The problems found in each crate's log (logs: crate -> log text or None) for the proven files (crate ->
-    [ProvenFile]); `crates`, more crates whose log must be there; `sourced`, crate -> the modules with a file of their
+    [ProvenFile]); `crates`, roots that must supply a proven body; `sourced`, crate -> the modules with a file of their
     own."""
     problems = []
+    seen = {}
     for crate in sorted(set(proven) | set(logs) | set(crates)):
         text = logs.get(crate)
         if not text:
             problems.append(f"{crate}: no VIR log, or an empty one: the check cannot see what Verus checked")
             continue
+        previous = seen.setdefault(text, crate)
+        if previous != crate:
+            problems.append(f"{crate}: VIR log has the same contents as {previous}")
         items = parse(text)
         by_item = {}
         crate_files = proven.get(crate, [])
         crate_uses(items, crate, by_item, audited_modules=(file.module for file in crate_files))
-        functions, files = function_paths(items, crate)
+        functions, files, has_body = function_paths(items, crate, {file.path for file in crate_files})
+        if crate in crates and not has_body:
+            problems.append(f"{crate}: no Exec or Proof function body from a proven file in its VIR log")
         if not functions:
             problems.append(f"{crate}: the VIR log holds none of the crate's functions")
             continue
@@ -571,10 +583,19 @@ def main(argv):
     crates = verified_members(ROOT)
     logged = {path.name for path in directory.iterdir() if path.is_dir()} if directory.is_dir() else set()
     logs = {}
-    for crate in set(proven) | logged | crates:
+    paths = {}
+    for crate in sorted(set(proven) | logged | crates):
         log = directory / crate / "crate.vir"
-        logs[crate] = log.read_text() if log.is_file() else None
-    problems = check(logs, proven, crates, sourced)
+        if not log.is_file():
+            logs[crate] = None
+            continue
+        stat = log.stat()
+        previous = paths.setdefault((stat.st_dev, stat.st_ino), crate)
+        if previous != crate:
+            print(f"FAIL {crate}: VIR path points to the same file as {previous}")
+            return 1
+        logs[crate] = log.read_text()
+    problems = check(logs, proven, crates | set(proven), sourced)
     for problem in problems:
         print(f"FAIL {problem}")
     if not problems:

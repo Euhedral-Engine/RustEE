@@ -13,18 +13,22 @@ use vstd::tokens::InstanceId;
 
 use super::super::encoding::{Encoding, FIRST_EPOCH};
 use super::super::references::ReferenceCount;
+use super::super::tagged::{TaggedHead, cohort_encoding};
 use super::super::word::{END, UNINITIALIZED};
 use super::super::{BankedLifo, LifoHead};
 use super::active_chain::{EpochRegistration, root_epoch};
-use super::backings::{BackingPred, BackingState, ChargeTicket, MemberHandle, RootHold};
+use super::backings::{
+    BackingInvariant, BackingPred, BackingState, ChargeTicket, MemberHandle, RootHold,
+};
 use super::chain::{LinkDirectory, publication_in};
 use super::debt_calls::{DebtCommitted, DebtCustody, DebtInstall, DebtInvariant, DebtOrigin};
 use super::epoch_word::EpochAdoption;
 use super::id_model::IdRelease;
+use super::inventory::WordObservation;
 use super::link_model::{LinkOwner, LinkPublication};
 use super::metadata::MetadataKey;
 use super::pending::BackedPop;
-use super::refs_history::RawRecordPin;
+use super::refs_history::{PinUpdate, RawRecordPin};
 use super::refs_model::{
     DebtDraft, EscrowRight, RecordDecrement, RecordPublication, ReferenceUnits, RootPublication,
 };
@@ -68,6 +72,7 @@ pub(in crate::pool::banked_lifo) tracked struct CohortRemoval {
     pub tracked raw_permit: Option<RawActorRight>,
     pub tracked comparison: Option<CohortCas>,
     pub ghost allocation: RecordAllocation,
+    pub tracked missed_words: Option<Map<nat, WordObservation>>,
     pub ghost allocation_views: (ThreadView, ThreadView),
     pub ghost proposed: Option<(PublicationKey, RecordPublication)>,
     pub ghost compared: Option<(ThreadView, ThreadView)>,
@@ -145,6 +150,59 @@ impl ClearedRoot {
     }
 }
 
+pub(in crate::pool::banked_lifo) tracked struct RootPinSource<'a> {
+    pub tracked head: &'a TaggedHead,
+    pub tracked initial: &'a CohortSample,
+    pub tracked backing: &'a BackingInvariant,
+    pub ghost pair: (u32, usize),
+}
+
+impl RootPinSource<'_> {
+    pub(in crate::pool::banked_lifo) open spec fn ready(self, count: &ReferenceCount, view: ThreadView) -> bool {
+        let encoding = cohort_encoding(self.head.capacity());
+        let prior = self.initial.stored.value();
+        &&& self.head.wf() && count.wf()
+        &&& self.head.namespace() != count.namespace()
+        &&& self.head.namespace() != self.backing.namespace()
+        &&& count.namespace() != self.backing.namespace()
+        &&& self.backing.constant().1 == self.head.backing_id()
+        &&& self.initial.stored.instance_id() == self.head.record_log_id()
+        &&& prior.publication.is_some() && prior.identity.is_some()
+        &&& prior.publication.unwrap().binding.key == count.key()
+        &&& prior.word != UNINITIALIZED && prior.word == encoding.word(self.pair.0, self.pair.1)
+        &&& encoding.valid(self.pair.0, self.pair.1) && encoding.record_id(self.pair.1)
+        &&& view.contains(prior.publication.unwrap().view)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn forward(&self, count: &ReferenceCount, before: ThreadView, after: ThreadView)
+        requires self.ready(count, before), after.contains(before),
+        ensures self.ready(count, after),
+    {}
+}
+
+pub(in crate::pool::banked_lifo) tracked struct RootZeroProgress {
+    pub tracked later: cohort_roots::messages,
+    pub ghost root: AtomicPointsTo<u64>,
+    pub ghost zero: PinUpdate,
+}
+
+impl RootZeroProgress {
+    pub(in crate::pool::banked_lifo) open spec fn conflicts(
+        self, sampled: CohortSample, count: &ReferenceCount, root_loc: vstd::cell::CellId,
+    ) -> bool {
+        &&& self.zero.sampled(count.loc(), 0)
+        &&& self.root.loc() == root_loc
+        &&& self.root.hist().is_max_timestamp(self.later.key())
+        &&& self.root.hist().get(self.later.key()) == Some((self.later.value().word, self.later.value().view))
+        &&& self.root.hist().get(sampled.stored.key()) == Some((sampled.stored.value().word, sampled.stored.value().view))
+        &&& self.later.instance_id() == sampled.stored.instance_id()
+        &&& self.later.key() > sampled.stored.key()
+        &&& (self.later.value().word != sampled.stored.value().word
+            || self.later.value().identity != sampled.stored.value().identity
+            || self.later.value().publication != sampled.stored.value().publication)
+    }
+}
+
 pub(in crate::pool::banked_lifo) tracked struct CohortPin<'a> {
     pub tracked pin: Option<RawRecordPin<'a>>,
     pub tracked sample: Option<CohortSample>,
@@ -152,6 +210,7 @@ pub(in crate::pool::banked_lifo) tracked struct CohortPin<'a> {
     pub tracked idle: Option<RawActorRight>,
     pub ghost raw: Option<RawRecordPin<'a>>,
     pub ghost released: Option<(RecordDecrement, Option<(IdRelease, ThreadView)>)>,
+    pub tracked zero: Option<RootZeroProgress>,
 }
 
 pub ghost struct CohortMessage {
@@ -1189,6 +1248,13 @@ tokenized_state_machine! {
                 have messages >= [at => first];
                 have messages >= [at => second];
                 assert(first == second);
+            }
+        }
+
+        property! {
+            recorded_message(at: nat, message: CohortMessage) {
+                have messages >= [at => message];
+                assert(pre.state.messages.get(at) == Some(message));
             }
         }
 

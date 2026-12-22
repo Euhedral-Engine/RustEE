@@ -9,7 +9,7 @@ use super::LifoHead;
 #[cfg(verus_keep_ghost)]
 use super::encoding::FIRST_EPOCH;
 #[cfg(verus_keep_ghost)]
-use super::free_ids::ceil_words;
+use super::free_ids::{FreeIds, ceil_words};
 use super::record::NO_DEBT;
 #[cfg(verus_keep_ghost)]
 use super::references::ReferenceCount;
@@ -25,6 +25,8 @@ use super::trusted::create_open_invariant_credit;
 use super::trusted::epoch_refs::RetainOrigin;
 #[cfg(verus_keep_ghost)]
 use super::trusted::id_model::IdRelease;
+#[cfg(verus_keep_ghost)]
+use super::trusted::inventory::WordObservation;
 #[cfg(verus_keep_ghost)]
 use super::trusted::link_model::SeenLink;
 #[cfg(verus_keep_ghost)]
@@ -159,7 +161,9 @@ impl BankedLifo {
             Tracked(origin): Tracked<&RetainOrigin>, Ghost(head): Ghost<&LifoHead>,
             Ghost(link_ns): Ghost<int>, Ghost(tip): Ghost<LinkPublication>, Ghost(previous): Ghost<usize>,
             Tracked(source): Tracked<Option<(&ReferenceCount, &RecordSupport)>>
-            -> receipt: Tracked<(SeenLink, Option<RootProposal>, Ghost<(u32, ThreadView, ThreadView, RecordAllocation, Option<FieldWrites>)>)>
+            -> receipt: Tracked<(SeenLink, Option<RootProposal>,
+                Ghost<(u32, ThreadView, ThreadView, RecordAllocation, Option<FieldWrites>)>,
+                Option<Map<nat, WordObservation>>)>
         requires
             head.uses(self, link_ns), self.record_allocation_shape(),
             self.epoch_storage_started(*ready), self.free_records.started(ready.record_registration().0),
@@ -185,6 +189,8 @@ impl BankedLifo {
             final(view)@.contains(old(view)@), origin.seen(self.backing_id(), final(view)@),
             id.is_some() == receipt@.1.is_some(),
             id.is_some() == receipt@.2@.4.is_some(),
+            receipt@.3.is_some() == id.is_none(),
+            id.is_none() ==> receipt@.3.unwrap() == receipt@.2@.3.inspected,
             {
                 let (next, sampled, allocated, reservation, writes) = receipt@.2@;
                 let bound = self.encoding.physical_bound(available) as usize;
@@ -221,6 +227,7 @@ impl BankedLifo {
                     &&& self.free_records.missed(bound, ceil_words(bound as nat), reservation.inspected)
                     &&& reservation.inspected.dom() == Set::<nat>::range(0, ceil_words(bound as nat))
                     &&& self.free_records.completed(bound, reservation.inspected, reservation.sweep.unwrap())
+                    &&& FreeIds::scanned_in(reservation.inspected, sampled, allocated)
                     &&& reservation.sweep.unwrap().witnessed(self.free_records.inventory_id(), bound as nat)
                     &&& final(view)@ == allocated
                 }
@@ -254,7 +261,11 @@ impl BankedLifo {
         }
         let Some(proposed) = id else {
             return {
-                proof_decl! { let tracked outcome = (seen, None::<RootProposal>, Ghost((next, sampled, allocated, reservation, None::<FieldWrites>))); }
+                proof_decl! { let tracked outcome = (
+                    seen, None::<RootProposal>,
+                    Ghost((next, sampled, allocated, reservation, None::<FieldWrites>)),
+                    Some(attempt.inspected),
+                ); }
                 proof_with! { |= Tracked(outcome) }
                 None
             };
@@ -283,7 +294,7 @@ impl BankedLifo {
         self.write_record(proposed, next, epoch, available, NO_DEBT);
         proof_decl! {
             let tracked outcome = (seen, Some((published.2, published.0, published.3)),
-                Ghost((next, sampled, allocated, reservation, Some(published.1@.0))));
+                Ghost((next, sampled, allocated, reservation, Some(published.1@.0))), None);
         }
         proof_with! { |= Tracked(outcome) }
         Some(proposed)

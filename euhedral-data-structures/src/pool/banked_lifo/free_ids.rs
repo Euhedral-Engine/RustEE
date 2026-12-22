@@ -239,6 +239,18 @@ impl FreeIds {
         }
     }
 
+    pub(super) open spec fn scanned_in(
+        checks: Map<nat, WordObservation>, invoked: ThreadView, returned: ThreadView,
+    ) -> bool {
+        &&& forall|word: nat| #[trigger] checks.dom().contains(word) ==> {
+            let sample = checks[word];
+            sample.entered.contains(invoked) && returned.contains(sample.returned)
+        }
+        &&& forall|earlier: nat, later: nat| earlier < later
+            && #[trigger] checks.dom().contains(earlier) && #[trigger] checks.dom().contains(later)
+            ==> checks[later].entered.contains(checks[earlier].returned)
+    }
+
     proof fn finish_sweep(&self, bound: usize, checks: Map<nat, WordObservation>) -> (outcome: SweepResult)
         requires self.wf(), bound <= self.capacity(), self.missed(bound, ceil_words(bound as nat), checks),
         ensures self.completed(bound, checks, outcome), outcome.witnessed(self.inventory_id(), bound as nat),
@@ -522,6 +534,7 @@ impl FreeIds {
         requires self.wf(), bound <= self.capacity(), self.started(*ready),
         ensures
             final(vs)@.contains(old(vs)@),
+            Self::scanned_in(scanned@.1, old(vs)@, final(vs)@),
             match out {
                 Some(id) => {
                     &&& id < bound
@@ -561,6 +574,7 @@ impl FreeIds {
                 words@ == self.words@.subrange(0, length as int), self.missed(bound, index as nat, inspected),
                 self.started(*ready),
                 initial == old(vs)@, vs@.contains(initial),
+                Self::scanned_in(inspected, initial, vs@),
             decreases length - index,
         ))]
         while index < length {
@@ -570,6 +584,7 @@ impl FreeIds {
                 assert(self.inventory@.locations()[index as int] == word.loc());
             }
             proof_decl! {
+                let ghost entered = vs@;
                 let tracked attempt;
                 let tracked previous = if index == 0 { None } else {
                     let last = (index - 1) as nat;
@@ -585,6 +600,13 @@ impl FreeIds {
                 Tracked(previous) => Tracked(attempt) }
                 Self::claim_word(word, mask)
             };
+            proof! {
+                assert forall|word: nat| #[trigger] inspected.dom().contains(word)
+                    implies vs@.contains(inspected[word].returned) by {
+                    assert(entered.contains(inspected[word].returned));
+                }
+                assert(Self::scanned_in(inspected, initial, vs@));
+            }
             if let Some(bit) = selected {
                 proof! { assert(index * 64 + bit < bound); }
                 let id = index * 64 + bit as usize;
@@ -611,6 +633,22 @@ impl FreeIds {
                 inspected.tracked_insert(index as nat, missed);
                 assert forall|i: nat| #[trigger] inspected.dom().contains(i) <==> i < index + 1 by {
                     assert(earlier.dom().contains(i) == (i < index));
+                }
+                assert forall|i: nat| #[trigger] inspected.dom().contains(i) implies
+                    inspected[i].entered.contains(initial) && vs@.contains(inspected[i].returned) by {
+                    if i != index {
+                        assert(earlier.dom().contains(i));
+                    }
+                }
+                assert forall|a: nat, b: nat| a < b && #[trigger] inspected.dom().contains(a)
+                    && #[trigger] inspected.dom().contains(b)
+                    implies inspected[b].entered.contains(inspected[a].returned) by {
+                    assert(earlier.dom().contains(a));
+                    if b == index {
+                        assert(entered.contains(earlier[a].returned));
+                    } else {
+                        assert(earlier.dom().contains(b));
+                    }
                 }
                 assert forall|i: nat| #[trigger] inspected.dom().contains(i) implies
                     self.masked_zero(bound, i, inspected[i]) by {
@@ -675,6 +713,7 @@ impl FreeIds {
                     &&& held@.0.is_none() && held@.2.is_none() && held@.3.is_none() && held@.1.is_some()
                     &&& observed.witnessed(inventory.id(), inventory.capacity(), inventory.locations(), word.word_index(), word.loc(), word.identity())
                     &&& observed.bits() & mask == 0
+                    &&& observed.entered.contains(old(vs)@) && observed.returned == final(vs)@
                     &&& prior.is_some() ==> {
                         let before = prior.unwrap();
                         &&& before.key() <= observed.snapshot.key()
