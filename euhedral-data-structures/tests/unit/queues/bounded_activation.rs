@@ -79,6 +79,12 @@ fn the_bounded_tagged_handles_share_the_installed_original_slots() {
                 assert(tickets.positions().window == 2 * actors.key@.capacity);
                 assert(tickets.positions().tail == 0 && tickets.positions().epoch == tickets.positions().window);
                 assert(actors.entry.current_for(tickets));
+                assert(actors.initial_head.valid());
+                assert(actors.initial_head.word().loc() == core.head_counter().loc());
+                assert(actors.initial_head.positions()[actors.initial_head.tip()] == 0);
+                assert(actors.entry.entered(actors.initial_head));
+                assert(actors.entry.start() == 0 && actors.entry.floor() == Some(origin));
+                assert(crate::queues::verus::bounded_reuse_view::covers_head_message(actors.initial_head, origin));
                 assert(actors.entry.owner() == core.head_counter().loc());
                 assert(actors.entry.marker() == tickets.positions().current);
                 assert(origin.head == core.head_counter().loc() && origin.position == 0);
@@ -126,6 +132,12 @@ fn the_bounded_compact_handles_share_the_installed_original_slots<T: CompactPoin
                 assert(tickets.positions().window == 2 * actors.key@.capacity);
                 assert(tickets.positions().tail == 0 && tickets.positions().epoch == tickets.positions().window);
                 assert(actors.entry.current_for(tickets));
+                assert(actors.initial_head.valid());
+                assert(actors.initial_head.word().loc() == core.head_counter().loc());
+                assert(actors.initial_head.positions()[actors.initial_head.tip()] == 0);
+                assert(actors.entry.entered(actors.initial_head));
+                assert(actors.entry.start() == 0 && actors.entry.floor() == Some(origin));
+                assert(crate::queues::verus::bounded_reuse_view::covers_head_message(actors.initial_head, origin));
                 assert(actors.entry.owner() == core.head_counter().loc());
                 assert(actors.entry.marker() == tickets.positions().current);
                 assert(origin.head == core.head_counter().loc() && origin.position == 0);

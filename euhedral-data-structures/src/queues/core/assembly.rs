@@ -190,6 +190,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             parts.1.positions().epoch == parts.1.positions().window,
             parts.1.visible(parts.4@),
             parts.3.current_for(parts.1), parts.3.entered(parts.2),
+            parts.3.start() == 0, parts.3.floor() == Some(parts.3.origin()),
             parts.3.origin().position == 0,
             crate::queues::verus::bounded_reuse_view::covers_head_message(parts.2, parts.3.origin()),
             parts.4@.contains(parts.3.origin().seen),

@@ -51,7 +51,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         &&& actors.writer@.end == 0 &&& !actors.writer@.reserved
         &&& actors.writer@.floor == actors.entry.origin()
         &&& actors.writer@.seen == actors.words_seen@
-        &&& initial_producer_state(actors.key@, actors.writer@.tickets, actors.entry, actors.words_seen@)
+        &&& initial_producer_state(actors.key@, actors.initial_head, actors.writer@.tickets, actors.entry, actors.words_seen@)
         &&& self.initial_allocation_view() == Some(actors.allocation_seen@)
     }
 
@@ -74,7 +74,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& actors.writer@.end == 0 &&& !actors.writer@.reserved
                 &&& actors.writer@.floor == actors.entry.origin()
                 &&& actors.writer@.seen == actors.words_seen@
-                &&& initial_producer_state(actors.key@, actors.writer@.tickets, actors.entry, actors.words_seen@)
+                &&& initial_producer_state(actors.key@, actors.initial_head, actors.writer@.tickets, actors.entry, actors.words_seen@)
                 &&& actors.entry == start.entry_cache()
                 &&& self.initial_allocation_view() == Some(actors.allocation_seen@)
             }),
@@ -89,7 +89,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         project_slot_progress(reader, slots_seen@, writer, window, entry.origin(), words_seen@);
         self.bind_original_slots(binding@.pointer(), values);
         (protocol, BoundedActors {
-            binding, key: Ghost(key), reader, writer, entry, words_seen, allocation_seen, slots_seen,
+            binding, key: Ghost(key), initial_head: window.head, reader, writer, entry, words_seen, allocation_seen, slots_seen,
         })
     }
 
