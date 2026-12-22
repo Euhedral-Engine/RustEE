@@ -112,7 +112,7 @@ pub(super) type FieldState = ();
 #[cfg(not(verus_keep_ghost))]
 pub(super) type MetadataKey = ();
 #[cfg(verus_keep_ghost)]
-#[path = "verus/refs_model.rs"]
+#[path = "verus/refs_model/mod.rs"]
 pub(super) mod refs_model;
 #[cfg(verus_keep_ghost)]
 pub(super) use refs_model::ref_model as RefModel;
@@ -127,7 +127,7 @@ pub(super) mod RefModel {
     pub type state = ();
 }
 #[cfg(verus_keep_ghost)]
-#[path = "verus/root_records.rs"]
+#[path = "verus/root_records/mod.rs"]
 pub(super) mod root_records;
 #[cfg(verus_keep_ghost)]
 pub(super) use root_records::cohort_roots as CohortRoots;
@@ -143,7 +143,7 @@ pub(super) mod CohortRoots {
 }
 
 #[cfg(verus_keep_ghost)]
-#[path = "verus/backings.rs"]
+#[path = "verus/backings/mod.rs"]
 pub(super) mod backings;
 #[cfg(verus_keep_ghost)]
 #[path = "verus/pending.rs"]
@@ -335,7 +335,7 @@ pub(super) use backings::BackingInvariant;
 pub(super) type BackingInvariant = ();
 
 #[cfg(verus_keep_ghost)]
-#[path = "free_ids/verus/inventory.rs"]
+#[path = "free_ids/verus/inventory/mod.rs"]
 pub(super) mod inventory;
 #[cfg(verus_keep_ghost)]
 pub(super) use inventory::{Inventory, bitmap_inventory::words as InventoryWord};
