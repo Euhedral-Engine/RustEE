@@ -2,8 +2,6 @@
 //! Physical cohort observations and live record revalidation.
 
 #[cfg(verus_keep_ghost)]
-use super::super::super::trusted::EpochRegistration;
-#[cfg(verus_keep_ghost)]
 use super::super::super::trusted::backings::{BackingInvariant, BackingPred};
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::create_open_invariant_credit;
@@ -14,6 +12,8 @@ use super::super::super::trusted::root_records::{
 };
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::tags::CohortReady;
+#[cfg(verus_keep_ghost)]
+use super::super::super::trusted::{CohortRoots, EpochRegistration};
 #[cfg(verus_keep_ghost)]
 use super::super::super::word::UNINITIALIZED;
 use super::super::TaggedHead;
@@ -65,11 +65,29 @@ impl TaggedHead {
             sample.event.load_timestamp + 1 < comparison.event.load_timestamp,
     {
         let tracked failed = comparison.failed.tracked_borrow();
+        self.later_conflicting_root(sample, failed, comparison.before, sampled, entered, returned);
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn later_conflicting_root(
+        tracked &self, tracked sample: &CohortSample, tracked read: &CohortRoots::messages,
+        point: AtomicPointsTo<u64>, sampled: ThreadView, entered: ThreadView, returned: ThreadView,
+    )
+        requires
+            self.wf(),
+            sample.after.loc() == self.cohort_loc(), point.loc() == self.cohort_loc(),
+            sample.stored.instance_id() == self.record_log_id(), read.instance_id() == self.record_log_id(),
+            sample.after.get_timestamp(sampled).is_some(),
+            sample.after.get_timestamp(sampled).unwrap() >= sample.stored.key(),
+            entered.contains(sampled),
+            load_timestamp_in_view(point, entered, returned, read.key()),
+            sample.stored.value().word != read.value().word,
+        ensures sample.stored.key() < read.key(),
+    {
         sample.after.get_timestamp_monotonic(entered, sampled);
-        sample.after.get_timestamp_loc(comparison.before, entered);
-        if sample.stored.key() == failed.key() {
+        sample.after.get_timestamp_loc(point, entered);
+        if sample.stored.key() == read.key() {
             self.record_roots.borrow().agree_message(
-                failed.key(), sample.stored.value(), failed.value(), &sample.stored, failed,
+                read.key(), sample.stored.value(), read.value(), &sample.stored, read,
             );
         }
     }
