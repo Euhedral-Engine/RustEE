@@ -20,8 +20,10 @@ use super::sp_access::{ChunkEntry, QueueWord};
 use super::vec_prefix::VecPrefixDrain;
 use crate::atomics::CachePadded;
 use crate::box_lease;
-use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+
+mod storage;
+use storage::{ConsumerState, ProducerState};
 
 const _: () = {
     assert!(size_of::<RoleFlag>() == size_of::<AtomicBool>());
@@ -33,20 +35,6 @@ const _: () = {
     assert!(size_of::<QueueWord>() == size_of::<AtomicI64>());
     assert!(align_of::<QueueWord>() == align_of::<AtomicI64>());
 };
-
-/// State only the consumer writes; producers read `head` to learn how much room there is.
-struct ConsumerState<T, S: SlotStorage<T> = TaggedSlot<T>> {
-    head: QueueWord,
-    head_chunk: UnsafeCell<*mut Chunk<T, S>>,
-}
-
-/// State only the producer (or, for multiple producers, the one resizing) writes.
-struct ProducerState<T, S: SlotStorage<T> = TaggedSlot<T>> {
-    epoch: QueueWord,
-    tail_chunk: AtomicPtr<Chunk<T, S>>,
-    /// Only the single producer accesses this between links and entry acquisitions.
-    waiting_for_entry: UnsafeCell<bool>,
-}
 
 /// Written only occasionally: the pool at chunk boundaries, the role flags when a handle is made, and
 /// the statistics. Kept off the hot lines so that traffic never invalidates them.
@@ -81,8 +69,8 @@ pub(crate) struct Shared<T, S: SlotStorage<T> = TaggedSlot<T>> {
 #[repr(C)]
 pub(crate) struct Core<T, S: SlotStorage<T> = TaggedSlot<T>> {
     tail: CachePadded<QueueWord>,
-    consumer: CachePadded<ConsumerState<T, S>>,
-    producer: CachePadded<ProducerState<T, S>>,
+    consumer: CachePadded<ConsumerState<Chunk<T, S>>>,
+    producer: CachePadded<ProducerState<Chunk<T, S>>>,
     config: CachePadded<Config>,
     pub(crate) shared: CachePadded<Shared<T, S>>,
     /// Whether a consumer currently holds this multi-consumer queue.
@@ -129,15 +117,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         let (tail, head, epoch) = QueueWord::new_tickets(&config);
         Self {
             tail: CachePadded::new(tail),
-            consumer: CachePadded::new(ConsumerState {
-                head,
-                head_chunk: UnsafeCell::new(first),
-            }),
-            producer: CachePadded::new(ProducerState {
-                epoch,
-                tail_chunk: AtomicPtr::new(first),
-                waiting_for_entry: UnsafeCell::new(false),
-            }),
+            consumer: CachePadded::new(ConsumerState::new(head, first)),
+            producer: CachePadded::new(ProducerState::new(epoch, first)),
             shared: CachePadded::new(Shared {
                 pool,
                 chunks_allocated: AtomicUsize::new(0),
@@ -275,7 +256,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         {
             return Err(item);
         }
-        let chunk = unsafe { &*self.producer.tail_chunk.load(Ordering::Relaxed) };
+        let chunk = unsafe { &*self.producer.read_chunk() };
         unsafe { self.slot_at(chunk, tail).publish(item) };
         self.tail.sp_publish_tail(sp_next_ticket(tail));
         Ok(())
@@ -303,7 +284,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             }
 
             let count = sp_batch_count(room, drain.remaining());
-            let chunk = unsafe { &*self.producer.tail_chunk.load(Ordering::Relaxed) };
+            let chunk = unsafe { &*self.producer.read_chunk() };
             let mut position = tail;
             // SAFETY: The batch count is bounded by the remaining input and producer credit.
             unsafe {
@@ -331,9 +312,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         }
 
         // SAFETY: this queue has one active producer, which owns this entry cache.
-        let waiting_for_entry = unsafe { &mut *self.producer.waiting_for_entry.get() };
+        let waiting_for_entry = unsafe { self.producer.waiting() };
         if *waiting_for_entry {
-            let chunk = self.producer.tail_chunk.load(Ordering::Relaxed);
+            let chunk = self.producer.read_chunk();
             // SAFETY: this producer cannot retire the tail chunk before linking its successor.
             // Entry orders the following head sample after this activation's boundary store.
             unsafe { &*chunk }
@@ -345,11 +326,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             return Some(epoch);
         }
 
-        let old = self.producer.tail_chunk.load(Ordering::Relaxed);
+        let old = self.producer.read_chunk();
         let next = self.allocate_chunk::<false>();
         ChunkEntry::wait_for_entry(waiting_for_entry);
         unsafe { self.link(old, next, tail) };
-        self.producer.tail_chunk.store(next, Ordering::Relaxed);
+        self.producer.write_chunk(next);
         Some(self.producer.epoch.grant_window(tail, self.config.window()))
     }
 
@@ -432,7 +413,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             }
             let epoch = self.producer.epoch.mp_observe();
             // Acquiring tail sees its chunk publication. Claim CAS checks that the sampled ticket still owns it.
-            let chunk = self.producer.tail_chunk.load(Ordering::Relaxed);
+            let chunk = self.producer.read_chunk();
 
             let mut limit = epoch;
             // Each published tail carries the epoch that authorized it.
@@ -488,7 +469,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     #[inline(never)]
     unsafe fn mp_resize(&self, old: *mut Chunk<T, S>, tail: i64) -> *mut Chunk<T, S> {
         let next = self.allocate_chunk::<true>();
-        self.producer.tail_chunk.store(next, Ordering::Relaxed);
+        self.producer.write_chunk(next);
         self.producer
             .epoch
             .mp_install_epoch(tail, self.config.window());
@@ -608,7 +589,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     #[inline]
     unsafe fn sc_slot(&self, head: i64) -> Option<&S> {
         loop {
-            let chunk_ptr = unsafe { *self.consumer.head_chunk.get() };
+            let chunk_ptr = unsafe { self.consumer.read_chunk() };
             let chunk = unsafe { &*chunk_ptr };
             let slot = unsafe { self.slot_at(chunk, head) };
             match slot.state() {
@@ -637,7 +618,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             chunk.next.clear();
             next
         };
-        unsafe { *self.consumer.head_chunk.get() = next };
+        // SAFETY: only this consumer can change the head chunk.
+        unsafe { self.consumer.write_chunk(next) };
         self.consumer.head.publish_boundary(head);
         // SAFETY: the sole consumer now holds the successor as its head chunk.
         unsafe { &*next }.consumer_entered.publish();
@@ -680,7 +662,8 @@ impl Drop for HeadCommit<'_> {
 impl<T, S: SlotStorage<T>> Drop for Core<T, S> {
     fn drop(&mut self) {
         // The chain starts at the head chunk. Each chunk contains its own destructor panics.
-        let mut chunk = *self.consumer.head_chunk.get_mut();
+        // SAFETY: this is the last queue owner and teardown holds exclusive access.
+        let mut chunk = unsafe { self.consumer.read_chunk() };
         while !chunk.is_null() {
             let boxed = unsafe { Box::from_raw(chunk) };
             chunk = boxed.next.load(Ordering::Relaxed);
