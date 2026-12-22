@@ -104,14 +104,14 @@ impl FreeIds {
     pub(super) closed spec fn start_id(&self) -> InstanceId { self.startup@.id() }
 
     pub(super) closed spec fn directory(&self) -> IdDirectory {
-        (self.capacity(), self.words@.map_values(|word: FreeWord| (word.loc(), word.identity())), self.keys())
+        (self.capacity(), self.words@.map_values(|word: FreeWord| (word.loc(), word.identity())), self.keys(), self.inventory_id())
     }
 
     pub(super) open spec fn started(&self, ready: IdStart::ready) -> bool {
         &&& ready.instance_id() == self.start_id()
         &&& ready.key() == ()
         &&& ready.value() == self.directory()
-        &&& ready.value().0 == self.capacity() && ready.value().2 == self.keys()
+        &&& ready.value().0 == self.capacity() && ready.value().2 == self.keys() && ready.value().3 == self.inventory_id()
     }
 
     pub(super) proof fn start(tracked &self, tracked permit: IdStart::unstarted) -> (tracked ready: IdStart::ready)
@@ -153,6 +153,8 @@ impl FreeIds {
         &&& self.word_at(index).is_some()
         &&& self.word_at(index).unwrap().1 == token.instance_id()
         &&& token.bit() == (index % 64) as u32
+        &&& token.occupation_id().inventory == self.inventory_id()
+        &&& token.occupation_id().index == index
     }
 
     pub(super) closed spec fn word_at(&self, index: usize) -> Option<(CellId, InstanceId)> {
@@ -169,6 +171,7 @@ impl FreeIds {
     ) -> bool {
         let cell = self.word_at(index);
         &&& cell.is_some()
+        &&& release.occupation.inventory == self.inventory_id() && release.occupation.index == index
         &&& release.witnessed(cell.unwrap().0, cell.unwrap().1, (index % 64) as u32, invoked, returned)
     }
 
@@ -540,6 +543,8 @@ impl FreeIds {
                     &&& id < bound
                     &&& scanned@.0.is_some()
                     &&& self.owns(id, scanned@.0.unwrap())
+                    &&& scanned@.0.unwrap().occupation_id().birth == scanned@.3.unwrap().key()
+                    &&& scanned@.3.unwrap().value().changed_birth == Some(scanned@.0.unwrap().occupation_id().birth)
                     &&& final(vs)@.contains(scanned@.0.unwrap().release_view)
                     &&& self.returns_zero(id as nat, scanned@.2, final(vs)@)
                     &&& scanned@.3.is_some() && scanned@.4@.is_none()
@@ -610,6 +615,7 @@ impl FreeIds {
             if let Some(bit) = selected {
                 proof! { assert(index * 64 + bit < bound); }
                 let id = index * 64 + bit as usize;
+                proof! { assert(word.word_index() == index); }
                 proof_decl! { let tracked lease = attempt.0; let tracked zero = attempt.2; }
                 proof! {
                     assert(word.keys() == word_keys(self.keys(), index as nat));
@@ -694,6 +700,10 @@ impl FreeIds {
                     &&& held@.0.is_some()
                     &&& held@.0.unwrap().instance_id() == word.identity()
                     &&& held@.0.unwrap().bit() == bit
+                    &&& held@.0.unwrap().occupation_id().inventory == inventory.id()
+                    &&& held@.0.unwrap().occupation_id().index == 64 * word.word_index() + bit
+                    &&& held@.0.unwrap().occupation_id().birth == held@.3.unwrap().key()
+                    &&& held@.3.unwrap().value().changed_birth == Some(held@.0.unwrap().occupation_id().birth)
                     &&& final(vs)@.contains(held@.0.unwrap().release_view)
                     &&& held@.2.is_some() == word.keys().dom().contains(bit)
                     &&& held@.2.is_some() ==> held@.2.unwrap().ready_at(word.keys()[bit], final(vs)@)
@@ -800,6 +810,8 @@ impl FreeIds {
             released@.1.key() == released@.1.value().revision,
             released@.1.value().change.is_some(),
             released@.1.value().change.unwrap().index() == index,
+            released@.0@.occupation == token.occupation_id(),
+            released@.1.value().changed_birth == Some(token.occupation_id().birth),
             released@.1.value().change.unwrap().available,
             released@.1.value().change.unwrap().event == released@.0@.event,
             released@.1.value().change.unwrap().before == released@.0@.before,

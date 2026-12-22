@@ -24,6 +24,7 @@ use crate::pool::banked_lifo::trusted::id_model::{IdLease, has_bit, toggle, togg
 euhedral_weak_memory::objective_tokens!(bitmap_inventory {
     Instance,
     words,
+    occupations,
     current,
     samples
 });
@@ -118,20 +119,33 @@ impl InventorySample {
 pub ghost struct InventorySnapshot {
     pub revision: nat,
     pub occupied: Set<nat>,
+    pub occupations: Map<nat, nat>,
+    pub changed_birth: Option<nat>,
     pub change: Option<InventoryChange>,
 }
 
 impl InventorySnapshot {
     pub open spec fn initial() -> Self {
-        Self { revision: 0, occupied: Set::empty(), change: None }
+        Self {
+            revision: 0, occupied: Set::empty(), occupations: Map::empty(),
+            changed_birth: None, change: None,
+        }
     }
 
     pub open spec fn valid(self) -> bool {
+        &&& self.occupations.dom() == self.occupied
+        &&& self.changed_birth.is_some() == self.change.is_some()
         &&& self.change.is_some() == (self.revision > 0)
         &&& self.change.is_some() ==> {
             let change = self.change.unwrap();
             &&& change.valid()
             &&& self.occupied.contains(change.index()) != change.available
+            &&& 0 < self.changed_birth.unwrap() <= self.revision
+            &&& if change.available {
+                self.changed_birth.unwrap() < self.revision
+            } else {
+                self.occupations[change.index()] == self.revision && self.changed_birth == Some(self.revision)
+            }
         }
     }
 
@@ -143,6 +157,12 @@ impl InventorySnapshot {
             } else {
                 self.occupied.insert(change.index())
             },
+            occupations: if change.available {
+                self.occupations.remove(change.index())
+            } else {
+                self.occupations.insert(change.index(), self.revision + 1)
+            },
+            changed_birth: Some(if change.available { self.occupations[change.index()] } else { self.revision + 1 }),
             change: Some(change),
         }
     }
@@ -159,6 +179,40 @@ pub open spec fn occupied_in_word(
         #[trigger] occupied.contains((64 * word + bit) as nat) == !has_bit(bits, bit)
 }
 
+proof fn preserve_inventory_bits(
+    before: InventorySnapshot, after: InventorySnapshot,
+    prior: Map<nat, WordValue>, words: Map<nat, WordValue>, capacity: nat, change: InventoryChange,
+)
+    requires
+        change.valid(), change.index() < capacity, after == before.updated(change),
+        prior.dom().contains(change.word), prior[change.word].1 == change.prior,
+        words.dom() == prior.dom(),
+        words[change.word].1 == change.next_bits(),
+        forall|word: nat| #[trigger] words.dom().contains(word) && word != change.word ==> words[word] == prior[word],
+        forall|word: nat| #[trigger] prior.dom().contains(word) ==>
+            occupied_in_word(before.occupied, capacity, word, prior[word].1),
+    ensures forall|word: nat| #[trigger] words.dom().contains(word) ==>
+        occupied_in_word(after.occupied, capacity, word, words[word].1),
+{
+    toggle_bit(change.prior, change.bit, change.available);
+    assert forall|word: nat| #[trigger] words.dom().contains(word) implies
+        occupied_in_word(after.occupied, capacity, word, words[word].1) by {
+        assert(prior.dom().contains(word));
+        assert forall|bit: u32| bit < 64 && 64 * word + bit < capacity implies
+            #[trigger] after.occupied.contains((64 * word + bit) as nat)
+                == !has_bit(words[word].1, bit) by {
+            let index = (64 * word + bit) as nat;
+            if index == change.index() {
+                assert(word == change.word && bit == change.bit) by (nonlinear_arith)
+                    requires index == change.index(), index == (64 * word + bit) as nat,
+                        bit < 64, change.bit < 64;
+            } else if word == change.word {
+                assert(bit != change.bit);
+            }
+        }
+    }
+}
+
 } // verus!
 
 tokenized_state_machine! {
@@ -168,6 +222,8 @@ tokenized_state_machine! {
             pub capacity: nat,
             #[sharding(map)]
             pub words: Map<nat, WordValue>,
+            #[sharding(map)]
+            pub occupations: Map<nat, nat>,
             #[sharding(variable)]
             pub current: InventorySnapshot,
             #[sharding(persistent_map)]
@@ -191,6 +247,13 @@ tokenized_state_machine! {
         }
 
         #[invariant]
+        pub fn occupations_match(&self) -> bool {
+            &&& self.occupations == self.current.occupations
+            &&& forall|id: nat| #[trigger] self.occupations.dom().contains(id)
+                ==> 0 < self.occupations[id] <= self.current.revision
+        }
+
+        #[invariant]
         pub fn occupied_range(&self) -> bool {
             forall|id: nat| #[trigger] self.current.occupied.contains(id) ==> id < self.capacity
         }
@@ -209,6 +272,7 @@ tokenized_state_machine! {
             initialize(capacity: nat) {
                 init capacity = capacity;
                 init words = initial_words(capacity);
+                init occupations = Map::empty();
                 init current = InventorySnapshot::initial();
                 init samples = Map::empty().insert(0, InventorySnapshot::initial());
             }
@@ -222,8 +286,24 @@ tokenized_state_machine! {
         }
 
         transition! {
-            mutate(change: InventoryChange) {
-                require(change.valid() && change.index() < pre.capacity);
+            reserve(change: InventoryChange) {
+                require(change.valid() && !change.available && change.index() < pre.capacity);
+                remove words -= [change.word => (Some(change.before.loc()), change.prior, change.event.load_timestamp)];
+                add words += [change.word => (Some(change.after.loc()), change.next_bits(), change.event.load_timestamp + 1)];
+                assert(!pre.current.occupied.contains(change.index())) by {
+                    prefix_mask_bits(pre.capacity, change.word, change.bit);
+                    assert(occupied_in_word(pre.current.occupied, pre.capacity, change.word, change.prior));
+                };
+                add occupations += [change.index() => pre.current.revision + 1];
+                update current = pre.current.updated(change);
+                add samples (union)= [pre.current.revision + 1 => pre.current.updated(change)];
+            }
+        }
+
+        transition! {
+            retire(change: InventoryChange, birth: nat) {
+                require(change.valid() && change.available && change.index() < pre.capacity);
+                remove occupations -= [change.index() => birth];
                 remove words -= [change.word => (Some(change.before.loc()), change.prior, change.event.load_timestamp)];
                 add words += [change.word => (Some(change.after.loc()), change.next_bits(), change.event.load_timestamp + 1)];
                 update current = pre.current.updated(change);
@@ -245,6 +325,13 @@ tokenized_state_machine! {
                 have words >= [word => bits];
                 assert(occupied_in_word(pre.current.occupied, pre.capacity, word, bits.1));
                 assert(pre.current.valid());
+            }
+        }
+
+        property! {
+            occupation_at(id: nat, birth: nat) {
+                have occupations >= [id => birth];
+                assert(pre.current.occupations.get(id) == Some(birth));
             }
         }
 
@@ -274,26 +361,19 @@ tokenized_state_machine! {
             assert(post.words.dom() =~= pre.words.dom());
         }
 
-        #[inductive(mutate)]
-        fn mutate_inductive(pre: Self, post: Self, change: InventoryChange) {
+        #[inductive(reserve)]
+        fn reserve_inductive(pre: Self, post: Self, change: InventoryChange) {
             assert(post.words.dom() =~= pre.words.dom());
-            toggle_bit(change.prior, change.bit, change.available);
-            assert forall|word: nat| #[trigger] post.words.dom().contains(word) implies
-                occupied_in_word(post.current.occupied, post.capacity, word, post.words[word].1) by {
-                assert(pre.words.dom().contains(word));
-                assert forall|bit: u32| bit < 64 && 64 * word + bit < post.capacity implies
-                    #[trigger] post.current.occupied.contains((64 * word + bit) as nat)
-                        == !has_bit(post.words[word].1, bit) by {
-                    let index = (64 * word + bit) as nat;
-                    if index == change.index() {
-                        assert(word == change.word && bit == change.bit) by (nonlinear_arith)
-                            requires index == change.index(), index == (64 * word + bit) as nat,
-                                bit < 64, change.bit < 64;
-                    } else if word == change.word {
-                        assert(bit != change.bit);
-                    }
-                }
-            }
+            assert(post.current.occupations.dom() =~= post.current.occupied);
+            preserve_inventory_bits(pre.current, post.current, pre.words, post.words, pre.capacity, change);
+        }
+
+        #[inductive(retire)]
+        fn retire_inductive(pre: Self, post: Self, change: InventoryChange, birth: nat) {
+            assert(post.words.dom() =~= pre.words.dom());
+            assert(post.current.occupations.dom() =~= post.current.occupied);
+            assert(0 < birth <= pre.current.revision);
+            preserve_inventory_bits(pre.current, post.current, pre.words, post.words, pre.capacity, change);
         }
 
         #[inductive(observe)]
@@ -439,7 +519,7 @@ impl Inventory {
                 &&& token.value() == (None, prefix_mask(capacity, word), 0nat)
             },
     {
-        let tracked (Tracked(machine), Tracked(words), Tracked(current), Tracked(samples)) =
+        let tracked (Tracked(machine), Tracked(words), Tracked(_vacant), Tracked(current), Tracked(samples)) =
             bitmap_inventory::Instance::initialize(capacity);
         let tracked mut samples = samples;
         (machine, current, samples.remove(0), words.into_map())
@@ -461,12 +541,12 @@ impl Inventory {
         Self { machine, invariant, genesis }
     }
 
-    pub proof fn apply(
+    pub proof fn reserve(
         tracked &self, tracked credit: OpenInvariantCredit, tracked word: bitmap_inventory::words,
         change: InventoryChange,
-    ) -> (tracked result: (bitmap_inventory::words, bitmap_inventory::samples))
+    ) -> (tracked result: (bitmap_inventory::words, bitmap_inventory::samples, bitmap_inventory::occupations))
         requires
-            self.valid(), change.valid(), change.registered(self.capacity(), self.locations()),
+            self.valid(), change.valid(), !change.available, change.registered(self.capacity(), self.locations()),
             word.instance_id() == self.id(), word.key() == change.word,
             word.value() == (Some(change.before.loc()), change.prior, change.event.load_timestamp),
         ensures
@@ -475,11 +555,46 @@ impl Inventory {
             result.1.instance_id() == self.id(), result.1.value().valid(),
             result.1.value().revision == result.1.key(),
             result.1.value().change == Some(change),
+            result.2.instance_id() == self.id() && result.2.key() == change.index(),
+            result.2.value() == result.1.key(),
+            result.1.value().occupations[change.index()] == result.2.value(),
         opens_invariants [self.namespace()]
     {
         let tracked result;
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => current => {
-            let tracked (Tracked(word), Tracked(observed)) = self.machine.mutate(change, word, &mut current);
+            let tracked (Tracked(word), Tracked(occupation), Tracked(observed)) =
+                self.machine.reserve(change, word, &mut current);
+            self.machine.word_agrees(word.key(), word.value(), &word, &current);
+            result = (word, observed, occupation);
+        });
+        result
+    }
+
+    pub proof fn retire(
+        tracked &self, tracked credit: OpenInvariantCredit, tracked word: bitmap_inventory::words,
+        change: InventoryChange, tracked occupation: bitmap_inventory::occupations,
+    ) -> (tracked result: (bitmap_inventory::words, bitmap_inventory::samples))
+        requires
+            self.valid(), change.valid(), change.available, change.registered(self.capacity(), self.locations()),
+            word.instance_id() == self.id(), word.key() == change.word,
+            occupation.instance_id() == self.id() && occupation.key() == change.index(),
+            word.value() == (Some(change.before.loc()), change.prior, change.event.load_timestamp),
+        ensures
+            result.0.instance_id() == self.id(), result.0.key() == change.word,
+            result.0.value() == (Some(change.after.loc()), change.next_bits(), change.event.load_timestamp + 1),
+            result.1.instance_id() == self.id(), result.1.value().valid(),
+            result.1.value().revision == result.1.key(),
+            result.1.value().change == Some(change),
+            result.1.value().changed_birth == Some(occupation.value()),
+            !result.1.value().occupied.contains(change.index()),
+        opens_invariants [self.namespace()]
+    {
+        let tracked result;
+        open_atomic_invariant_in_proof!(credit => self.invariant.inner() => current => {
+            self.machine.occupation_at(occupation.key(), occupation.value(), &occupation, &current);
+            let tracked (Tracked(word), Tracked(observed)) =
+                self.machine.retire(change, occupation.value(), word, occupation, &mut current);
+            self.machine.word_agrees(word.key(), word.value(), &word, &current);
             result = (word, observed);
         });
         result

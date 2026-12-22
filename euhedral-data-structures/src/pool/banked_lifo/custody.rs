@@ -1226,7 +1226,13 @@ impl BankedLifo {
             self.free_epochs.started(*ready),
         ensures
             final(vs)@.contains(old(vs)@), retired@.is_some() == (id != FIRST_EPOCH),
-            retired@.is_some() ==> retired@.unwrap().matches(lifetime.identity(), lifetime.charge().unwrap()),
+            retired@.is_some() ==> {
+                let receipt = retired@.unwrap();
+                &&& receipt.matches(lifetime.identity(), lifetime.charge().unwrap())
+                &&& receipt.origin() == lifetime.pin().unwrap().origin
+                &&& EpochRetirement::returned_occupation(receipt.origin(), receipt.returned_slot())
+                &&& receipt.witnessed(lifetime.identity().key.refs.0, &self.free_epochs, id, old(vs)@, final(vs)@)
+            },
             self.epoch_charge(id, if retired@.is_some() { Some(retired@.unwrap().charge()) } else { None }),
         no_unwind
     )]
@@ -1272,6 +1278,7 @@ impl BankedLifo {
             final(vs)@.contains(old(vs)@), origin.seen(self.backing_id(), final(vs)@),
             published@.2.instance_id() == self.records@[id as int].ref_count().id(),
             published@.2.value().binding.key == self.records@[id as int].key(),
+            published@.2.value().binding.occupation == bit.occupation_id(),
             published@.2.value().binding.matches(&self.free_records, id),
             published@.2.value().view == final(vs)@,
             published@.3.instance_id() == published@.2.instance_id(),
@@ -1779,6 +1786,7 @@ impl BankedLifo {
                     let (returned, entered) = outcome@.0@.1.unwrap();
                     &&& entered.contains(dec.view)
                     &&& self.free_records.released(id, returned, entered, final(vs)@)
+                    &&& returned.occupation == held.unwrap().publication.value().binding.occupation
                 } else { final(vs)@ == dec.view }
             } else { outcome@.0@.1.is_none() && final(vs)@ == old(vs)@ },
         no_unwind

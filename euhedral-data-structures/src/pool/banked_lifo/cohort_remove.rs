@@ -116,6 +116,7 @@ impl BankedLifo {
             if receipt@.1.is_some() {
                 let (bit, returned) = receipt@.1.unwrap();
                 &&& returned.contains(receipt@.0.view)
+                &&& bit.occupation == proposal.0.value().binding.occupation
                 &&& self.free_records.released(id, bit, returned, final(view)@)
             } else { final(view)@ == receipt@.0.view },
         no_unwind
@@ -208,6 +209,7 @@ impl BankedLifo {
                     &&& self.witnessed_record_claim(id.unwrap(), bound, reservation.claim.unwrap(), sampled, allocated)
                     &&& candidate.value().binding.key == record.key()
                     &&& candidate.value().binding.matches(&self.free_records, id.unwrap())
+                    &&& candidate.value().binding.occupation == reservation.claim.unwrap().bit.occupation_id()
                     &&& candidate.instance_id() == record.ref_count().id()
                     &&& candidate.instance_id() == candidate.value().binding.key.refs.1
                     &&& candidate.value().epoch == origin.identity() && candidate.value().epoch_reset == origin.reset()
@@ -344,6 +346,7 @@ impl BankedLifo {
                 &&& if receipt@.0@.1.is_some() {
                     let (bit, returned) = receipt@.0@.1.unwrap();
                     &&& returned.contains(dec.view)
+                    &&& bit.occupation == root.publication.value().binding.occupation
                     &&& self.free_records.released(id, bit, returned, final(view)@)
                 } else { final(view)@ == dec.view }
             } else { receipt@.0@.1.is_none() && final(view)@ == old(view)@ },

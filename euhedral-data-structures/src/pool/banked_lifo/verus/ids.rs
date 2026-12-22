@@ -12,6 +12,8 @@ use vstd::tokens::InstanceId;
 
 use crate::pool::trusted::history::contiguous;
 
+use super::inventory::bitmap_inventory;
+
 euhedral_weak_memory::objective_tokens!(word_ids {
     Instance,
     free,
@@ -67,7 +69,14 @@ pub(in crate::pool::banked_lifo) open spec fn valid_stamps(
     }
 }
 
+pub ghost struct OccupationId {
+    pub inventory: InstanceId,
+    pub index: nat,
+    pub birth: nat,
+}
+
 pub ghost struct IdRelease {
+    pub occupation: OccupationId,
     pub instance: InstanceId,
     pub bit: u32,
     pub before: AtomicPointsTo<u64>,
@@ -91,12 +100,19 @@ impl IdRelease {
 }
 
 pub tracked struct IdLease {
+    pub(in crate::pool::banked_lifo) tracked occupation: bitmap_inventory::occupations,
     pub(in crate::pool::banked_lifo) tracked token: word_ids::leased,
     pub(in crate::pool::banked_lifo) ghost released_at: nat,
     pub(in crate::pool::banked_lifo) ghost release_view: ThreadView,
 }
 
 impl IdLease {
+    pub(in crate::pool::banked_lifo) open spec fn occupation_id(self) -> OccupationId {
+        OccupationId {
+            inventory: self.occupation.instance_id(), index: self.occupation.key(), birth: self.occupation.value(),
+        }
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn instance_id(self) -> InstanceId {
         self.token.instance_id()
     }

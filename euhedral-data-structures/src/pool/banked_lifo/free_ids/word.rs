@@ -317,6 +317,10 @@ impl FreeWord {
                     &&& receipt@.0.is_some()
                     &&& lease.instance_id() == self.identity()
                     &&& lease.bit() == bit
+                    &&& lease.occupation_id().inventory == inventory.id()
+                    &&& lease.occupation_id().index == 64 * self.word_index() + bit
+                    &&& lease.occupation_id().birth == receipt@.3.unwrap().key()
+                    &&& receipt@.3.unwrap().value().changed_birth == Some(lease.occupation_id().birth)
                     &&& receipt@.3.unwrap().value().change.unwrap().acquired(lease, old(vs)@, final(vs)@)
                     &&& receipt@.2.is_some() == self.keys().dom().contains(bit)
                     &&& receipt@.2.is_some() ==> receipt@.2.unwrap().ready_at(self.keys()[bit], final(vs)@)
@@ -366,10 +370,10 @@ impl FreeWord {
                             word: self.word_index(), bit, available: false, prior: expected, before, after: point, event,
                             entered: caller, returned: vs@,
                         };
-                        let tracked (bitmap, observed) = inventory.apply(credit, bitmap, change);
+                        let tracked (bitmap, observed, occupation) = inventory.reserve(credit, bitmap, change);
                         revision = Some(observed);
                         advance_stamps(before, point, first, last, expected, next, prior_stamps, Some((bit, false)));
-                        let tracked acquired = IdLease { token, released_at: at, release_view: before.hist().thread_view(at) };
+                        let tracked acquired = IdLease { token, occupation, released_at: at, release_view: before.hist().thread_view(at) };
                         assert(first <= at <= event.load_timestamp);
                         assert(at > 0 && before.hist().contains_timestamp((at - 1) as nat) ==> at != first);
                         assert(change.acquired(acquired, caller, vs@));
@@ -426,6 +430,8 @@ impl FreeWord {
             Tracked(zero): Tracked<Option<MetadataVacancy>>, Tracked(inventory): Tracked<&Inventory>
             -> released: Tracked<(Ghost<IdRelease>, bitmap_inventory::samples)>
         requires self.wf(), self.matches_inventory(inventory), bit < 64, lease.instance_id() == self.identity(), lease.bit() == bit,
+            lease.occupation_id().inventory == inventory.id(),
+            lease.occupation_id().index == 64 * self.word_index() + bit,
             zero.is_some() == self.keys().dom().contains(bit),
             zero.is_some() ==> zero.unwrap().ready_at(self.keys()[bit], old(vs)@),
         ensures
@@ -435,6 +441,8 @@ impl FreeWord {
             zero.is_some() ==> zero.unwrap().ready_at(self.keys()[bit], released@.0@.event.store_message_view),
             released@.1.instance_id() == inventory.id() && released@.1.value().valid(),
             released@.1.key() == released@.1.value().revision,
+            released@.0@.occupation == lease.occupation_id(),
+            released@.1.value().changed_birth == Some(lease.occupation_id().birth),
             released@.1.value().change == Some(InventoryChange {
                 word: self.word_index(), bit, available: true, prior: before,
                 before: released@.0@.before, after: released@.0@.after, event: released@.0@.event,
@@ -467,7 +475,8 @@ impl FreeWord {
                         word: self.word_index(), bit, available: true, prior: word, before, after: point, event,
                         entered: caller, returned: vs@,
                     };
-                    let tracked (bitmap, observed) = inventory.apply(credit, bitmap, change);
+                    let ghost occupation = lease.occupation_id();
+                    let tracked (bitmap, observed) = inventory.retire(credit, bitmap, change, lease.occupation);
                     let prior_stamps = stamps.value();
                     self.ids.borrow().give_back(bit, last + 1, &mut free, lease.token, &mut stamps);
                     ThreadView::contains_strict_contains(event.store_message_view, event.load_message_view);
@@ -505,7 +514,7 @@ impl FreeWord {
                                 before.hist().thread_view(prior_stamps[other as int]));
                         }
                     }
-                    released = (Ghost(IdRelease { instance: self.identity(), bit, before, after: point, event, prior: word }), observed);
+                    released = (Ghost(IdRelease { occupation, instance: self.identity(), bit, before, after: point, event, prior: word }), observed);
                     state = (point, (free, (stamps, (ready, bitmap))));
                 }
             });

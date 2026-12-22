@@ -31,6 +31,8 @@ impl BankedLifo {
         &&& claim.key.budget == (self.backing_budget(), self.epochs@.len() as int)
         &&& !claim.key.is_epoch && claim.key.index == id && claim.key.registry == self.free_records.start_id()
         &&& self.free_records.owns(id, claim.bit)
+        &&& claim.bit.occupation_id().birth == snapshot.revision
+        &&& snapshot.changed_birth == Some(claim.bit.occupation_id().birth)
         &&& returned.contains(claim.bit.release_view)
         &&& claim.vacancy.ready_at(claim.key, returned)
         &&& claim.revision.instance_id() == self.free_records.inventory_id()

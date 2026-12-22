@@ -209,7 +209,7 @@ impl RecordLease {
     pub(in crate::pool::banked_lifo) closed spec fn writer_matches(self) -> bool { self.writer.id() == self.key.writer }
 
     pub closed spec fn binding(self) -> MetadataBinding {
-        MetadataBinding { key: self.key, instance: self.token.instance_id(), bit: self.token.bit() }
+        MetadataBinding { key: self.key, instance: self.token.instance_id(), bit: self.token.bit(), occupation: self.token.occupation_id() }
     }
 
     pub(in crate::pool::banked_lifo) open spec fn matches(self, ids: &FreeIds, id: usize) -> bool {
@@ -388,6 +388,7 @@ impl RecordLease {
             writer@.epoch.point.hist().value(writer@.epoch.last) == epoch.identity().index() as u64,
         ensures
             result.matches(ids, id), result.key() == ids.keys()[id as nat],
+            result.binding().occupation == lease.occupation_id(),
             result.fields() == writer@, result.writer_matches(), result.registered(), result.owns_epoch(view),
             result.epoch() == Some(epoch), result.epoch_identity() == epoch.identity(), result.epoch_charge() == epoch.charge(),
     {
@@ -433,6 +434,7 @@ impl RecordLease {
             !self.key().is_epoch, zero.ready_at(self.key().refs, view), self.can_return_epoch(retired),
         ensures
             ids.owns(id, result.0), result.1.ready_at(ids.keys()[id as nat], view),
+            result.0.occupation_id() == self.binding().occupation,
     {
         let tracked charge;
         if retired.is_some() {
