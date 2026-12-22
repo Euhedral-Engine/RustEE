@@ -11,8 +11,8 @@ use super::super::super::trusted::active_chain::{
 };
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::backings::{
-    BackingInvariant, BackingPred, BackingState, MemberHandle, MemberId, MemberKey, MemberMode,
-    RootHold, released_for,
+    BackingInvariant, BackingPred, BackingState, MemberId, MemberKey, MemberMode, RootHold,
+    released_for,
 };
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::chain::{ChainEdit, owns_write};
@@ -31,8 +31,8 @@ use super::super::super::trusted::refs_model::carries_raw;
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::root_records::{
     CohortAction, CohortCas, CohortMessage, CohortRecords, RootClosure, RootDependency,
-    RootProposal, candidate_key, commit_predecessor, debt_on_head, exact_debt, registered_epoch,
-    registered_publication,
+    RootProposal, candidate_key, commit_predecessor, debt_on_head, exact_debt, matches_admission,
+    registered_epoch, registered_publication,
 };
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::{CohortRoots, EpochRegistration};
@@ -63,19 +63,6 @@ use super::verus::project_unreserved;
 verus! {
 
 broadcast use group_view_history;
-
-pub(in crate::pool::banked_lifo) open spec fn matches_admission(handle: MemberHandle, prior: CohortMessage, view: ThreadView, amount: u64) -> bool {
-    if prior.publication.is_some() {
-        let published = prior.publication.unwrap();
-        let held = handle.value().record().unwrap();
-        &&& handle.value().record().is_some()
-        &&& held.acquired_for(published.binding.key, view, amount) && held.ordinary()
-        &&& held.publication.value() == published
-        &&& prior.identity == Some((held.publication.instance_id(), held.birth))
-    } else {
-        handle.value() == MemberMode::Direct(None)
-    }
-}
 
 proof fn apply_root_chain(
     key: Key, tracked roots: &CohortRoots::Instance, tracked ledger: &CohortRoots::state,

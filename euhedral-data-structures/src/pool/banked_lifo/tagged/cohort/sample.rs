@@ -6,8 +6,6 @@ use super::super::super::references::{ReferenceCount, reference_state};
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::backings::{BackingInvariant, BackingPred};
 #[cfg(verus_keep_ghost)]
-use super::super::super::trusted::cohort_census::CensusSource;
-#[cfg(verus_keep_ghost)]
 use super::super::super::trusted::create_open_invariant_credit;
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::refs_history::PinUpdate;
@@ -40,6 +38,13 @@ use vstd::open_atomic_invariant;
 #[cfg(verus_keep_ghost)]
 use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+mod proof;
+#[cfg(verus_keep_ghost)]
+use census::CensusSource;
+#[cfg(verus_keep_ghost)]
+pub(in crate::pool::banked_lifo) use proof::census;
 
 verus! {
 
@@ -285,7 +290,7 @@ impl TaggedHead {
                 exists|pair: (u32, usize)| encoding.valid(pair.0, pair.1)
                     && #[trigger] encoding.word(pair.0, pair.1) == word
                     && evidence@.census.unwrap().at(census.unwrap(), head, self.capacity(),
-                        pair.0, evidence@.stored.key())
+                        pair.0, evidence@.stored)
             },
             evidence@.message.instance_id() == self.record_log_id(),
             evidence@.message.key() == evidence@.event.load_timestamp,
@@ -390,7 +395,7 @@ impl TaggedHead {
                 exists|pair: (u32, usize)| encoding.valid(pair.0, pair.1)
                     && #[trigger] encoding.word(pair.0, pair.1) == word
                     && evidence@.census.unwrap().at(census.unwrap(), head, self.capacity(),
-                        pair.0, evidence@.stored.key())
+                        pair.0, evidence@.stored)
             },
             evidence@.message.instance_id() == self.record_log_id(),
             evidence@.message.key() == evidence@.event.load_timestamp,
@@ -492,7 +497,7 @@ impl TaggedHead {
                         let head = (self.actor_registration().0, self.actor_registration().1, self.history_id());
                         let tracked (storage, mut roster) = actors;
                         let tracked available = storage.take(roster.value().unwrap(), &mut roster);
-                        let tracked sampled = source.sample(&available, head, self.capacity(), pair.0, revision,
+                        let tracked sampled = source.sample(&available, head, self.capacity(), pair.0, &messages.1,
                             actor_credit, record_credit, epoch_credit);
                         storage.put(available, &mut roster, available);
                         actors = (storage, roster);
