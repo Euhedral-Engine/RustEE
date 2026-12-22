@@ -21,7 +21,8 @@ use crate::queues::verus::front_history::{front_history, record_retirement};
 use crate::queues::verus::sp_credit::{published_latest, sees_latest};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{
-    AtomicPointsTo, StoreData, group_view_history, store_insert_history,
+    AtomicPointsTo, LoadData, StoreData, group_view_history, load_relaxed, store_insert_history,
+    store_relaxed,
 };
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
@@ -285,18 +286,24 @@ impl<T: CompactPointer> PointerSlot<T> {
     #[inline(always)]
     #[verus_spec(value =>
         with Tracked(readable): Tracked<CompactRead<T>>, Tracked(point): Tracked<&mut AtomicPointsTo<*mut u8>>,
-            Tracked(view): Tracked<&mut ViewSeen> -> cleared: Ghost<StoreData>
+            Tracked(view): Tracked<&mut ViewSeen> -> retired: (Ghost<StoreData>, Ghost<LoadData>, Ghost<ThreadView>)
         requires readable.matches(self, *old(point)),
             sees_latest(*old(point), old(view)@, readable.stamp()),
             old(view)@.contains(readable.required_view()),
-        ensures value == readable.item(), cleared@.order == Ordering::Relaxed,
+        ensures value == readable.item(), retired.0@.order == Ordering::Relaxed,
             self.ptr.loc() == final(point).loc(),
-            sees_latest(*final(point), final(view)@, cleared@.timestamp),
-            readable.stamp() < cleared@.timestamp,
-            final(point).hist().value(cleared@.timestamp).addr() == 0,
-            front_history(*final(point), cleared@.timestamp, ptr::null_mut(), None),
+            sees_latest(*final(point), final(view)@, retired.0@.timestamp),
+            readable.stamp() < retired.0@.timestamp,
+            final(point).hist().value(retired.0@.timestamp).addr() == 0,
+            front_history(*final(point), retired.0@.timestamp, ptr::null_mut(), None),
             store_insert_history(*old(point), *final(point), ptr::null_mut(),
-                cleared@.timestamp, cleared@.message_view),
+                retired.0@.timestamp, retired.0@.message_view),
+            retired.1@.order == Ordering::Relaxed, retired.1@.timestamp == readable.stamp(),
+            retired.2@.contains(old(view)@), final(view)@.contains(retired.2@),
+            load_relaxed(*old(point), old(view)@, retired.2@, readable.raw(),
+                retired.1@.timestamp, retired.1@.message_view),
+            store_relaxed(*old(point), *final(point), retired.2@, final(view)@, ptr::null_mut(),
+                retired.0@.timestamp, retired.0@.message_view),
             final(view)@.contains(old(view)@),
         opens_invariants any
         no_unwind
@@ -322,7 +329,7 @@ impl<T: CompactPointer> PointerSlot<T> {
         }
         // SAFETY: The latest load returned the exact original pointer and its lease is consumed.
         let value = verus_exec_expr! { unsafe { native::recover(raw, Tracked(readable.lease), Tracked(&*view)) } };
-        proof_with! { |= Ghost(cleared) }
+        proof_with! { |= (Ghost(cleared), Ghost(read), Ghost(loaded)) }
         value
     }
 

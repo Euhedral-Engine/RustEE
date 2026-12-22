@@ -62,7 +62,7 @@ impl<T> Core<T, TaggedSlot<T>> {
             (state == super::EMPTY) == sample@.slot.publication.is_none(),
             state == sample@.slot.word,
             final(view)@.contains(old(view)@),
-        opens_invariants [self.tagged_bounded_protocol().namespace()]
+        opens_invariants any
     )]
     pub(in crate::queues) unsafe fn observe_tagged_bounded_front(&self) -> u8 {
         let _protocol = verus_exec_expr! { self.borrow_tagged_bounded_protocol() };
@@ -137,7 +137,7 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
             state == super::EMPTY ==> sample@.slot.word == core::ptr::null_mut::<u8>(),
             state == super::FULL ==> sample@.slot.word.addr() != 0 && sample@.slot.word.addr() != LINK_ADDRESS,
             final(view)@.contains(old(view)@),
-        opens_invariants [self.compact_bounded_protocol().namespace()]
+        opens_invariants any
     )]
     pub(in crate::queues) unsafe fn observe_compact_bounded_front(&self) -> u8 {
         let _protocol = verus_exec_expr! { self.borrow_compact_bounded_protocol() };

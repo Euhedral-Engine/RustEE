@@ -93,6 +93,77 @@ fn the_last_owner_drops_only_pending_items_on_its_own_thread() {
     );
 }
 
+#[test]
+fn the_last_concurrent_owner_drops_each_pending_item_once() {
+    struct CleanupHandoffItem<'a> {
+        id: usize,
+        dropped: &'a [AtomicUsize; 3],
+    }
+
+    impl Drop for CleanupHandoffItem<'_> {
+        fn drop(&mut self) {
+            self.dropped[self.id].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let dropped = [const { AtomicUsize::new(0) }; 3];
+    let counts = &dropped;
+    let (queue, mut producer, mut consumer) = SpscQueue::bounded_with_handles(5);
+    let consumed = thread::scope(|scope| {
+        let producer_thread = scope.spawn(move || {
+            for id in 0..counts.len() {
+                assert!(
+                    producer
+                        .offer(CleanupHandoffItem {
+                            id,
+                            dropped: counts
+                        })
+                        .is_ok()
+                );
+            }
+        });
+        let consumer_thread = scope.spawn(move || {
+            let limit = deadline();
+            loop {
+                if let Some(item) = consumer.poll() {
+                    return item;
+                }
+                assert!(
+                    Instant::now() < limit,
+                    "the consumer did not receive the first item"
+                );
+                thread::yield_now();
+            }
+        });
+        let queue_thread = scope.spawn(move || drop(queue));
+
+        // All owners are already running. Joining them only orders the final assertions.
+        producer_thread
+            .join()
+            .expect("the producer publishes three items");
+        let item = consumer_thread
+            .join()
+            .expect("the consumer takes the first item");
+        queue_thread.join().expect("the queue owner returns");
+        item
+    });
+
+    assert_eq!(consumed.id, 0);
+    assert_eq!(
+        dropped
+            .each_ref()
+            .map(|count| count.load(Ordering::Relaxed)),
+        [0, 1, 1]
+    );
+    drop(consumed);
+    assert_eq!(
+        dropped
+            .each_ref()
+            .map(|count| count.load(Ordering::Relaxed)),
+        [1, 1, 1]
+    );
+}
+
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(if cfg!(miri) { 600 } else { 10 })
 }

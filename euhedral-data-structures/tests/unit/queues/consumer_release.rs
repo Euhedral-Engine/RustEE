@@ -232,3 +232,49 @@ fn the_issued_compact_reader_acquires_its_actual_bounded_front<T: CompactPointer
         }
     }
 }
+
+#[verus_verify]
+#[verus_spec(
+    with Tracked(shared): Tracked<&crate::queues::verus::bounded_physical::PhysicalInvariant<R, E, V>>,
+        Tracked(reader): Tracked<&mut crate::queues::consumer_reader::PhysicalReader>,
+        Tracked(view): Tracked<&mut ViewSeen>
+    requires
+        shared.constant().window.matches_core(core),
+        old(reader).id() == shared.constant().reader,
+        !old(reader)@.parked, !old(reader)@.claimed,
+        old(reader)@.ticket == old(reader)@.published + 1,
+        old(view)@.contains(old(reader)@.seen),
+        crate::queues::verus::sp_credit::represents(next, 2 * old(reader)@.ticket),
+    opens_invariants [shared.namespace()]
+    no_unwind
+)]
+fn the_head_release_preserves_earlier_positions_for_the_receiver<
+    T,
+    S: crate::queues::SlotStorage<T>,
+    R: euhedral_weak_memory::thread_view::Objective,
+    E: euhedral_weak_memory::thread_view::Objective,
+    V,
+>(
+    core: &crate::queues::core::Core<T, S>,
+    next: i64,
+) {
+    let head = core.head_word();
+    proof_decl! {
+        let ghost previous_view = view@;
+        let ghost ticket = reader@.ticket;
+        let ghost commit;
+    }
+    // SAFETY: The matching reader has cleared the one pending ticket of this core.
+    unsafe {
+        proof_with! { Tracked(shared), Tracked(reader), Tracked(view) => Ghost(commit) }
+        head.sc_commit_bounded_head::<R, E, V>(next);
+    }
+    proof! {
+        let (prior, published, write) = commit;
+        assert(prior.valid() && published.valid());
+        assert(published.positions() == prior.positions().insert(write.timestamp, 2 * ticket));
+        assert(published.positions()[prior.tip()] == prior.positions()[prior.tip()]);
+        assert(crate::queues::verus::sp_credit::sees_latest(prior.word(), previous_view, prior.tip()));
+        assert(crate::queues::verus::sp_credit::sees_latest(published.word(), view@, published.tip()));
+    }
+}
