@@ -77,8 +77,7 @@ When a discarded proposal has a surviving speculative pin, the rejection
 consumes the publication's unused escrow right at the decrement. At that
 birth, the positive reference count stays bounded by the number of current
 raw holders. The decrement receipt identifies a holder from the exact
-post-decrement membership. It records a historical observation and does
-not grant custody of the holder's pin.
+post-decrement membership. It remains a historical observation as the current holders change.
 
 The shared backing proof associates a rejected record with its counter
 birth and exact bitmap occupation. A winning raw pin or nonfinal decrement updates the holders during the
