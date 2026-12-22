@@ -4,39 +4,24 @@
 use super::super::{BoundedConsume, Core, PhysicalReader, RoleRight, ViewSeen};
 use super::{BoundedRead, ConsumeOutcome};
 use crate::queues::chunk::TaggedSlot;
+use crate::queues::chunk::boxed_storage::bounded_poll_types::TaggedPollEvidence;
 use crate::queues::chunk::boxed_storage::{TaggedReadParts, TaggedVacancy};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::{BoundedPollRead, bounded_poll_completed, claims_publication};
+use super::{bounded_poll_completed, claims_publication, types::BoundedPollRead};
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::{EMPTY, FULL};
-#[cfg(verus_keep_ghost)]
-use crate::queues::sp_access::verus::HeadSample;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_spsc::BoundedKey;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::front_history::poll::PollReceipt;
-#[cfg(verus_keep_ghost)]
-use crate::queues::verus::publication_registry::ClaimedPublication;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 
 verus! {
 
 broadcast use group_thread_view_axioms;
-
-#[verifier::reject_recursive_types(T)]
-pub(in crate::queues) tracked struct TaggedPollEvidence<T> {
-    #[allow(dead_code, reason = "the receipt carries the exact erased poll outcome")]
-    ghost returned: Option<T>,
-    #[cfg(verus_keep_ghost)]
-    ghost sample: HeadSample,
-    #[cfg(verus_keep_ghost)]
-    ghost events: PollReceipt<TaggedReadParts<T>, u8, ()>,
-    #[cfg(verus_keep_ghost)]
-    tracked claim: Option<ClaimedPublication<TaggedReadParts<T>, u8>>,
-}
 
 impl<T> TaggedPollEvidence<T> {
     pub(in crate::queues) proof fn observes_full(&self, core: &Core<T, TaggedSlot<T>>, item: Option<T>)
@@ -69,7 +54,6 @@ impl<T> BoundedRead<T> for TaggedSlot<T> {
         let protocol = core.tagged_bounded_protocol();
         let events = evidence.events;
         let front = events.front;
-        &&& evidence.returned == item
         &&& item.is_none() == events.consumed.is_none()
         &&& claims_publication(protocol.shared_key().registry, events, evidence.claim)
         &&& item.is_some() ==> {
@@ -135,7 +119,7 @@ impl<T> BoundedConsume<T> for TaggedSlot<T> {
             assert(sample.at(core.head_counter().loc(), prior.ticket, before, front.before));
             assert(front.at(key.cells[front.index as int], prior.ticket, front.index,
                 Self::vacancy(), sample.after, front.after));
-            let tracked evidence = TaggedPollEvidence { returned: item, sample, events, claim: receipt };
+            let tracked evidence = TaggedPollEvidence { sample, events, claim: receipt };
             assert(Self::result_matches(core, item, evidence));
             assert(bounded_poll_completed(core, prior, reader@, item, evidence, before, view@));
         }

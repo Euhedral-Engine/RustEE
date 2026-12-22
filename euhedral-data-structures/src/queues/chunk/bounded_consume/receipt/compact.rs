@@ -4,37 +4,22 @@
 use super::super::{BoundedConsume, Core, PhysicalReader, RoleRight, ViewSeen};
 use super::{BoundedRead, ConsumeOutcome};
 use crate::queues::chunk::boxed_storage::CompactReadParts;
+use crate::queues::chunk::boxed_storage::bounded_poll_types::CompactPollEvidence;
 use crate::queues::chunk::{CompactPointer, PointerSlot};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::{BoundedPollRead, bounded_poll_completed, claims_publication};
-#[cfg(verus_keep_ghost)]
-use crate::queues::sp_access::verus::HeadSample;
+use super::{bounded_poll_completed, claims_publication, types::BoundedPollRead};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_spsc::BoundedKey;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::front_history::poll::{CompactReload, PollReceipt};
-#[cfg(verus_keep_ghost)]
-use crate::queues::verus::publication_registry::ClaimedPublication;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 
 verus! {
 
 broadcast use group_thread_view_axioms;
-
-#[verifier::reject_recursive_types(T)]
-pub(in crate::queues) tracked struct CompactPollEvidence<T> {
-    #[allow(dead_code, reason = "the receipt carries the exact erased poll outcome")]
-    ghost returned: Option<T>,
-    #[cfg(verus_keep_ghost)]
-    ghost sample: HeadSample,
-    #[cfg(verus_keep_ghost)]
-    ghost events: PollReceipt<CompactReadParts<T>, *mut u8, CompactReload>,
-    #[cfg(verus_keep_ghost)]
-    tracked claim: Option<ClaimedPublication<CompactReadParts<T>, *mut u8>>,
-}
 
 impl<T> CompactPollEvidence<T> {
     pub(in crate::queues) closed spec fn reload(self) -> Option<CompactReload> {
@@ -73,7 +58,6 @@ impl<T: CompactPointer> BoundedRead<T> for PointerSlot<T> {
         let protocol = core.compact_bounded_protocol();
         let events = evidence.events;
         let front = events.front;
-        &&& evidence.returned == item
         &&& item.is_none() == events.consumed.is_none()
         &&& claims_publication(protocol.shared_key().registry, events, evidence.claim)
         &&& item.is_some() ==> {
@@ -140,7 +124,7 @@ impl<T: CompactPointer> BoundedConsume<T> for PointerSlot<T> {
             assert(sample.at(core.head_counter().loc(), prior.ticket, before, front.before));
             assert(front.at(key.cells[front.index as int], prior.ticket, front.index,
                 Self::vacancy(), sample.after, front.after));
-            let tracked evidence = CompactPollEvidence { returned: item, sample, events, claim: receipt };
+            let tracked evidence = CompactPollEvidence { sample, events, claim: receipt };
             assert(Self::result_matches(core, item, evidence));
             assert(bounded_poll_completed(core, prior, reader@, item, evidence, before, view@));
         }

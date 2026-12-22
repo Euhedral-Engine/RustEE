@@ -8,7 +8,7 @@ use crate::queues::role_access::RoleRight;
 use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::prelude::*;
 
-mod receipt;
+pub(in crate::queues::chunk) mod receipt;
 
 pub(in crate::queues) use receipt::BoundedRead;
 use receipt::ConsumeOutcome;
