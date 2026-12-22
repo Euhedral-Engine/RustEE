@@ -32,25 +32,25 @@ impl BankedLifo {
     #[verus_spec(
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(stamp): Tracked<&MarkObservation>, Tracked(observed): Tracked<&CohortRoots::messages>,
-            Tracked(admitted): Tracked<BackedPop>, Tracked(rights): Tracked<SlotActors>,
+            Tracked(admission): Tracked<BackedPop>, Tracked(rights): Tracked<SlotActors>,
             Tracked(commit): Tracked<Option<&DebtCommitted>>, Ghost(link_ns): Ghost<int>
             -> outcome: Tracked<(BackedPop, SlotActors, CohortRoots::adopted, ClearedRoot, Ghost<EpochReset>,
                 DebtSettlementReceipt)>
         requires
             self.clear_input(head, expected, id, ready, stamp, observed,
-                RecordSupport { raw: None, member: Some(admitted.1) }, commit, Some(rights.0), 1, link_ns, old(view)@),
-            admitted.0.epoch() == observed.value().closure.unwrap().epoch.identity,
-            admitted.0.instance() == observed.value().closure.unwrap().epoch.pending,
-            admitted.1.key() == (MemberKey {
-                epoch: admitted.0.epoch(), pending: admitted.0.instance(), member: MemberId::Pop(admitted.0.id()),
+                RecordSupport { raw: None, member: Some(admission.1) }, commit, Some(rights.0), 1, link_ns, old(view)@),
+            admission.0.epoch() == observed.value().closure.unwrap().epoch.identity,
+            admission.0.instance() == observed.value().closure.unwrap().epoch.pending,
+            admission.1.key() == (MemberKey {
+                epoch: admission.0.epoch(), pending: admission.0.instance(), member: MemberId::Pop(admission.0.id()),
             }),
-            rights.0.value() == ActorPhase::Admitted(admitted.0.instance(), MemberId::Pop(admitted.0.id())),
+            rights.0.value() == ActorPhase::Admitted(admission.0.instance(), MemberId::Pop(admission.0.id())),
             rights.1.instance_id() == rights.0.instance_id() && rights.1.key() == rights.0.key()
                 && rights.1.value().is_none(),
         ensures
-            outcome@.0.0 == admitted.0,
+            outcome@.0.0 == admission.0,
             outcome@.1 == rights,
-            self.clear_output(head, expected, id, observed, RecordSupport { raw: None, member: Some(admitted.1) },
+            self.clear_output(head, expected, id, observed, RecordSupport { raw: None, member: Some(admission.1) },
                 commit, Some(rights.0), 1, old(view)@, final(view)@,
                 (RecordSupport { raw: None, member: Some(outcome@.0.1) },
                     outcome@.2, outcome@.3, outcome@.4, outcome@.5, Some(outcome@.1.0))),
@@ -62,7 +62,7 @@ impl BankedLifo {
     )]
     pub(super) fn clear_admitted_pop(&self, head: &LifoHead, expected: u64, id: usize) {
         proof_decl! {
-            let tracked (ticket, member) = admitted;
+            let tracked (ticket, member) = admission;
             let tracked (actor, idle) = rights;
             let tracked support = RecordSupport { raw: None, member: Some(member) };
             let tracked cleared;
