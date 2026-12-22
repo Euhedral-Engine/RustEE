@@ -53,7 +53,8 @@ impl BankedLifo {
             head.uses(self, link_ns), self.record_allocation_shape(), self.epoch_storage_started(*ready),
             self.free_records.started(ready.record_registration().0),
             0 < available < self.capacity(), self.encoding.valid(available, previous),
-            previous != self.encoding.empty_id(), slot < self.capacity(), *node == self.links@[slot as int],
+            previous != self.encoding.empty_id(), slot < self.capacity(), slot < self.links@.len(),
+            *node == self.links@[slot as int],
             floor.is_some() ==> self.encoding.physical_bound((available + 1) as u32) > 0
                 && floor.unwrap().instance_id() == self.free_records.inventory_id(),
             node.current_write_seen(*old(owner), old(view)@),
@@ -84,7 +85,7 @@ impl BankedLifo {
             self.epoch_at(origin.identity().index(), origin.identity()), origin.seen(self.backing_id(), old(view)@),
             origin.record_namespace().is_some() ==> {
                 let epoch = origin.identity().index();
-                &&& epoch != FIRST_EPOCH
+                &&& epoch != FIRST_EPOCH && epoch < self.epochs@.len()
                 &&& origin.record_namespace().unwrap() != self.backing_namespace()
                 &&& origin.record_namespace().unwrap() != self.epochs@[epoch as int].ref_count().namespace()
                 &&& origin.record_namespace().unwrap() != self.free_epochs.inventory_namespace()
@@ -201,6 +202,10 @@ impl BankedLifo {
         };
         proof_decl! {
             origin.forward(self.backing_id(), reserved, view@);
+            if epoch != FIRST_EPOCH {
+                self.project_counted_epoch(epoch, origin.identity());
+                self.confirm_counted_epoch_at(*ready, origin.identity());
+            }
             claim.vacancy.forward(claim.key, reserved, view@);
             owner.point.get_timestamp_monotonic(view@, before_link);
             let tracked published;
