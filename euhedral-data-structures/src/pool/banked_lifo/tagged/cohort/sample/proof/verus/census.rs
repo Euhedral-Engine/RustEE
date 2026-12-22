@@ -11,6 +11,9 @@ use crate::pool::banked_lifo::free_ids::FreeIds;
 use crate::pool::banked_lifo::tagged::cohort::verus::CensusAnchor;
 use crate::pool::banked_lifo::trusted::backings::{BackingInvariant, BackingPred};
 use crate::pool::banked_lifo::trusted::inventory::bitmap_inventory;
+use crate::pool::banked_lifo::trusted::rejected_records::{
+    RejectedKey, RejectedRecord, rejected_lanes_match,
+};
 use crate::pool::banked_lifo::trusted::slot_actor_roster::{
     HeadActorState, RosterInvariant, registered_roster,
 };
@@ -92,7 +95,7 @@ impl CensusSource<'_> {
                 BackingPred::opened(self.backing.constant(), &backing);
                 let tracked records = records.sample_current(record_credit);
                 let tracked epochs = epochs.sample_current(epoch_credit);
-                let tracked actors = RawLaneSnapshot::read(anchor, &held.0, &current.1, &backing.1.1.1);
+                let tracked actors = RawLaneSnapshot::read(anchor, &held.0, &backing, &current.1);
                 sampled = CohortCensus { records, epochs, head, root, actors, available: held.1.dom() };
             });
             assert(sampled.parked() == current.1.value());
@@ -121,7 +124,9 @@ impl CohortCensus {
 
     pub(in crate::pool::banked_lifo) closed spec fn available(self) -> Set<nat> { self.available }
 
-    pub(in crate::pool::banked_lifo) closed spec fn raw_lanes(self) -> Map<nat, (InstanceId, nat)> { self.actors.lanes() }
+    pub(in crate::pool::banked_lifo) closed spec fn raw_lanes(self) -> Map<nat, RejectedKey> { self.actors.lanes() }
+
+    pub(in crate::pool::banked_lifo) closed spec fn rejected(self) -> Map<RejectedKey, RejectedRecord> { self.actors.rejected() }
 
     pub(in crate::pool::banked_lifo) closed spec fn lanes_at(self, root: CohortRoots::messages, catalog: InstanceId) -> bool {
         self.actors.at(root, catalog)
@@ -151,6 +156,10 @@ impl CohortCensus {
         &&& self.available() == members_of(self.parked(), head.1)
         &&& self.available().len() == available
         &&& self.available().subset_of(Set::<nat>::range(0, capacity as nat))
+        &&& rejected_lanes_match(self.rejected(), self.raw_lanes())
+        &&& forall|key: RejectedKey| #[trigger] self.rejected().dom().contains(key)
+            ==> self.rejected()[key].valid(key) && self.rejected()[key].catalog == head.0
+                && self.rejected()[key].binding.key.budget.0 == source.backing.constant().0
         &&& self.raw_lanes().dom().disjoint(self.available())
         &&& self.raw_lanes().dom().subset_of(Set::<nat>::range(0, capacity as nat))
     }
