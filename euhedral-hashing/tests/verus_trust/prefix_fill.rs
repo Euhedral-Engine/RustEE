@@ -33,23 +33,21 @@ pub(super) fn prefix_fill_source_problems(
             "take_batch",
             "34b95004f0b71287a419b6f19fd4d90912647b02f61f79cd233e94ea4a42a31a",
         )],
-        "euhedral-data-structures/src/queues/queue.rs" => &[
-            (
-                unique_item_body(
-                    tokens,
-                    "impl<T, S: SlotStorage<T>> Producer<T, Single, S> {",
-                )
+        "euhedral-data-structures/src/queues/queue/spsc.rs" => &[(
+            unique_item_body(
+                tokens,
+                "impl<T, S: SlotStorage<T>> Producer<T, Single, S> {",
+            )
+            .unwrap_or(&[]),
+            "fill",
+            "cb6c4096c7c938d9d788d819951c90ce5b64178204be3cdce6f8b66782de5432",
+        )],
+        "euhedral-data-structures/src/queues/queue/mpmc.rs" => &[(
+            unique_item_body(tokens, "impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {")
                 .unwrap_or(&[]),
-                "fill",
-                "cb6c4096c7c938d9d788d819951c90ce5b64178204be3cdce6f8b66782de5432",
-            ),
-            (
-                unique_item_body(tokens, "impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {")
-                    .unwrap_or(&[]),
-                "fill",
-                "cdcddc5bce099e4738681a1c5ef0ef10c59ef1ab58c80b6fddc5d8ceb3617390",
-            ),
-        ],
+            "fill",
+            "cdcddc5bce099e4738681a1c5ef0ef10c59ef1ab58c80b6fddc5d8ceb3617390",
+        )],
         _ => return Vec::new(),
     };
     let lines: Vec<_> = source.lines().collect();
@@ -112,7 +110,13 @@ fn queue_fill_uses_the_reserved_prefix_and_publishes_each_item() {
             "take_batch",
         ),
         (
-            "queue.rs",
+            "queue/spsc.rs",
+            "unsafe { self.core.sp_fill(items) }",
+            "unsafe { self.core.mp_fill(items) }",
+            "fill",
+        ),
+        (
+            "queue/mpmc.rs",
             "unsafe { self.core.mp_fill(items) }",
             "unsafe { self.core.sp_fill(items) }",
             "fill",

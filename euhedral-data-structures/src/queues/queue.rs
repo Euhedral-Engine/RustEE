@@ -11,7 +11,9 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 pub(super) mod consumer_claims;
+mod mpmc;
 mod role_drop;
+mod spsc;
 
 pub(super) mod sealed {
     pub trait Sealed {}
@@ -55,20 +57,6 @@ impl<T> Sink<T> for VecDeque<T> {
     fn push(&mut self, item: T) -> Result<(), T> {
         self.push_back(item);
         Ok(())
-    }
-}
-
-impl<T, S: SlotStorage<T>> Sink<T> for Producer<T, Single, S> {
-    #[inline]
-    fn push(&mut self, item: T) -> Result<(), T> {
-        self.offer(item)
-    }
-}
-
-impl<T, S: SlotStorage<T>> Sink<T> for Producer<T, Multi, S> {
-    #[inline]
-    fn push(&mut self, item: T) -> Result<(), T> {
-        self.offer(item)
     }
 }
 
@@ -254,52 +242,6 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     }
 }
 
-impl<T, C: Role, S: SlotStorage<T>> Queue<T, Single, C, S> {
-    /// Takes the single producer if no live handle owns it.
-    pub fn try_producer(&self) -> Option<Producer<T, Single, S>> {
-        self.try_issue_producer()
-    }
-}
-
-impl<T, C: Role, S: SlotStorage<T>> Queue<T, Multi, C, S> {
-    /// Creates a producer handle.
-    pub fn producer(&self) -> Producer<T, Multi, S> {
-        self.producer_handle()
-    }
-}
-
-impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Single, S> {
-    /// Takes the single consumer if no live handle owns it.
-    pub fn try_consumer(&self) -> Option<Consumer<T, Single, S>> {
-        self.try_issue_consumer()
-    }
-}
-
-impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Multi, S> {
-    /// Creates a consumer handle.
-    pub fn consumer(&self) -> Consumer<T, Multi, S> {
-        self.consumer_handle()
-    }
-
-    /// Caps how many elements one consumer takes per lock hold. A `drain` above the cap releases the
-    /// lock between batches so other consumers can interleave.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `batch` is zero, or if a producer or consumer handle has already been created.
-    pub fn with_max_consume_batch(mut self, batch: u64) -> Self {
-        assert!(batch > 0, "max consume batch must be positive");
-        Arc::get_mut(&mut self.core)
-            .expect("configure the queue before creating its handles")
-            .set_max_consume_batch(batch);
-        self
-    }
-
-    pub fn max_consume_batch(&self) -> u64 {
-        self.core.max_consume_batch()
-    }
-}
-
 /// The producing side of a [`Queue`].
 pub struct Producer<T, P: Role, S: SlotStorage<T> = TaggedSlot<T>> {
     core: Arc<Core<T, S>>,
@@ -324,49 +266,6 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
     }
 }
 
-impl<T, S: SlotStorage<T>> Producer<T, Single, S> {
-    /// Appends `item`, or returns it if a bounded queue is full.
-    #[inline]
-    pub fn offer(&mut self, item: T) -> Result<(), T> {
-        // SAFETY: this is the only live single-producer handle, and `&mut self` excludes concurrent use.
-        unsafe { self.core.sp_offer(item) }
-    }
-
-    /// Moves items from the front of `items` into the queue and returns how many it took. Items it
-    /// could not take (a bounded queue filled up) stay in `items`, in order.
-    #[inline]
-    pub fn fill(&mut self, items: &mut Vec<T>) -> usize {
-        // SAFETY: as for `offer`.
-        unsafe { self.core.sp_fill(items) }
-    }
-}
-
-impl<T, S: SlotStorage<T>> Clone for Producer<T, Multi, S> {
-    fn clone(&self) -> Self {
-        Self {
-            core: Arc::clone(&self.core),
-            role: PhantomData,
-        }
-    }
-}
-
-impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
-    /// Appends `item`, or returns it if a bounded queue is full.
-    #[inline]
-    pub fn offer(&self, item: T) -> Result<(), T> {
-        // SAFETY: a queue with multiple producers never uses the single-producer methods.
-        unsafe { self.core.mp_offer(item) }
-    }
-
-    /// Moves items from the front of `items` into the queue and returns how many it took. Items it
-    /// could not take (a bounded queue filled up) stay in `items`, in order.
-    #[inline]
-    pub fn fill(&self, items: &mut Vec<T>) -> usize {
-        // SAFETY: as for `offer`.
-        unsafe { self.core.mp_fill(items) }
-    }
-}
-
 /// The consuming side of a [`Queue`].
 pub struct Consumer<T, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
     core: Arc<Core<T, S>>,
@@ -388,75 +287,6 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
     #[inline]
     pub fn capacity(&self) -> u64 {
         self.core.capacity()
-    }
-}
-
-impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
-    /// Removes and returns the first item if it has been published.
-    #[inline]
-    pub fn poll(&mut self) -> Option<T> {
-        // SAFETY: this is the only live single-consumer handle, and `&mut self` excludes concurrent use.
-        unsafe { self.core.sc_poll() }
-    }
-
-    /// Borrows the first item if it has been published. The borrow ends before the next poll or drain.
-    #[inline]
-    pub fn peek(&mut self) -> Option<&T> {
-        // SAFETY: as for `poll`; the returned borrow keeps `&mut self` alive, so nothing can consume it.
-        unsafe { self.core.sc_peek() }
-    }
-
-    /// Hands up to `limit` elements to `consume` in FIFO order and returns how many.
-    /// Stops at the first unavailable item.
-    #[inline]
-    pub fn drain(&mut self, mut consume: impl FnMut(T), limit: u64) -> u64 {
-        // SAFETY: as for `poll`.
-        unsafe { self.core.sc_drain(&mut consume, &mut |_| false, limit) }
-    }
-
-    /// [`drain`](Self::drain) without a limit.
-    #[inline]
-    pub fn drain_all(&mut self, consume: impl FnMut(T)) -> u64 {
-        self.drain(consume, u64::MAX)
-    }
-
-    /// Like [`drain`](Self::drain), but stops before the first element for which `stop` returns true,
-    /// leaving it queued.
-    #[inline]
-    pub fn drain_while(
-        &mut self,
-        mut consume: impl FnMut(T),
-        mut stop: impl FnMut(&T) -> bool,
-        limit: u64,
-    ) -> u64 {
-        // SAFETY: as for `poll`.
-        unsafe { self.core.sc_drain(&mut consume, &mut stop, limit) }
-    }
-
-    /// Removes items in FIFO order until a drain makes no progress.
-    /// An unpublished front item can leave later items queued.
-    pub fn clear(&mut self) {
-        while self.drain_all(drop) > 0 {}
-    }
-
-    /// Moves up to `limit` elements in FIFO order into `sink` and returns how many moved.
-    /// Stops at an unavailable front item or a sink refusal. A refused item stays at the front.
-    #[inline]
-    pub fn drain_to(&mut self, sink: &mut impl Sink<T>, limit: u64) -> u64 {
-        self.drain_to_inspect(sink, |_| {}, limit)
-    }
-
-    /// Like [`drain_to`](Self::drain_to), calling `inspect` on each element just before it is pushed.
-    /// An element the sink rejects has been inspected already and is inspected again on the next call.
-    #[inline]
-    pub fn drain_to_inspect(
-        &mut self,
-        sink: &mut impl Sink<T>,
-        mut inspect: impl FnMut(&T),
-        limit: u64,
-    ) -> u64 {
-        // SAFETY: as for `poll`.
-        unsafe { self.core.sc_transfer(sink, &mut inspect, limit) }
     }
 }
 
@@ -489,72 +319,5 @@ impl QueuedBatch {
             self.left = 0;
         }
         item
-    }
-}
-
-impl<T, S: SlotStorage<T>> Clone for Consumer<T, Multi, S> {
-    fn clone(&self) -> Self {
-        Self {
-            core: Arc::clone(&self.core),
-            role: PhantomData,
-        }
-    }
-}
-
-impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
-    /// Removes and returns the first item if it has been published.
-    /// Returns `None` if the front item is unavailable or another consumer is active.
-    #[inline]
-    pub fn poll(&self) -> Option<T> {
-        let _lock = self.core.try_lock_consumers()?;
-        // SAFETY: the lock makes this thread the only consumer until `_lock` drops.
-        unsafe { self.core.sc_poll() }
-    }
-
-    /// Runs `look` on the first item if it has been published, leaving it queued.
-    /// Returns `None` if the front item is unavailable or another consumer is active.
-    #[inline]
-    pub fn peek_with<R>(&self, look: impl FnOnce(&T) -> R) -> Option<R> {
-        let _lock = self.core.try_lock_consumers()?;
-        // SAFETY: as for `poll`; the borrow ends inside `look`, before the lock is released.
-        unsafe { self.core.sc_peek() }.map(look)
-    }
-
-    /// Hands up to `limit` elements to `consume` in FIFO order and returns how many.
-    /// Stops at the first unavailable item or when another consumer is active.
-    #[inline]
-    pub fn drain(&self, consume: impl FnMut(T), limit: u64) -> u64 {
-        self.drain_while(consume, |_| false, limit)
-    }
-
-    /// [`drain`](Self::drain) without a limit.
-    #[inline]
-    pub fn drain_all(&self, consume: impl FnMut(T)) -> u64 {
-        self.drain(consume, u64::MAX)
-    }
-
-    /// Like [`drain`](Self::drain), but stops before the first element for which `stop` returns true,
-    /// leaving it queued.
-    #[inline]
-    pub fn drain_while(
-        &self,
-        mut consume: impl FnMut(T),
-        mut stop: impl FnMut(&T) -> bool,
-        limit: u64,
-    ) -> u64 {
-        let mut total = 0;
-        while total < limit {
-            let Some(_lock) = self.core.try_lock_consumers() else {
-                break;
-            };
-            let batch = (limit - total).min(self.core.max_consume_batch());
-            // SAFETY: as for `poll`.
-            let drained = unsafe { self.core.sc_drain(&mut consume, &mut stop, batch) };
-            total += drained;
-            if drained < batch {
-                break;
-            }
-        }
-        total
     }
 }
