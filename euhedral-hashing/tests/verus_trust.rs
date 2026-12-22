@@ -2282,6 +2282,8 @@ fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
     const HANDLE_ASSEMBLY: &str =
         "euhedral-data-structures/src/queues/queue/role_types/handle_assembly.rs";
     const CHUNK: &str = "euhedral-data-structures/src/queues/chunk.rs";
+    const SCAN: &str = "euhedral-data-structures/src/queues/chunk/assembly/retirement.rs";
+    const LEAF: &str = "euhedral-data-structures/src/queues/chunk/retirement/slots.rs";
     const CORE: &str = "euhedral-data-structures/src/queues/core.rs";
     const RECOVERY: &str = "euhedral-data-structures/src/queues/chunk/raw_owner.rs";
     let (_, _, sources) = read_workspace();
@@ -2354,28 +2356,52 @@ fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
             "chunk slot scan belongs to Chunk::drop",
         ),
         (
-            CHUNK,
+            SCAN,
             "fn drop_slots(&mut self)",
             "async fn drop_slots(&mut self)",
             "chunk slot scan: drop_slots",
         ),
         (
-            CHUNK,
+            SCAN,
             "remaining = tail;",
             "proof_decl! { break; } remaining = tail;",
             "chunk slot scan: drop_slots",
         ),
         (
-            CHUNK,
+            SCAN,
             "remaining = tail;",
             "break;",
             "chunk slot scan: drop_slots",
         ),
         (
-            CHUNK,
-            "unsafe { slot.drop_if_full() };",
-            "unsafe { slot.drop_if_full() }; unsafe { slot.drop_if_full() };",
+            SCAN,
+            "remaining = tail;",
+            "remaining = tail; drop_again();",
             "chunk slot scan: drop_slots",
+        ),
+        (
+            LEAF,
+            "slot.drop_payload_if_full();",
+            "",
+            "chunk slot scan must invoke the native leaf",
+        ),
+        (
+            LEAF,
+            "slot.drop_payload_if_full();",
+            "slot.drop_payload_if_full(); slot.drop_payload_if_full();",
+            "chunk slot scan must invoke the native leaf",
+        ),
+        (
+            LEAF,
+            "slot.drop_payload_if_full();\n    verus_exec_expr! { Tracked(CompactTerminal",
+            "verus_exec_expr! { Tracked(CompactTerminal",
+            "chunk slot scan must invoke the native leaf",
+        ),
+        (
+            CORE,
+            "Self::retire_arc_adoption(self);",
+            "self.install_terminal(); Self::retire_arc_adoption(self);",
+            "chunk terminal packet installation is exclusive to checked cleanup",
         ),
         (
             CORE,

@@ -2,6 +2,7 @@
 //! Assembly of owned chunks and their recycler.
 
 mod indexing;
+mod retirement;
 
 use super::{ChunkEntry, ChunkNext, Ring, SlotStorage, TaggedSlot, ring_length};
 use std::marker::PhantomData;
@@ -17,7 +18,6 @@ use crate::queues::verus::chunk_reuse::capacity_fits;
 use crate::queues::verus::chunk_window::{PayloadPredicate, RingInvariant, SideRight};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
-#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(verus_keep_ghost)]
 use vstd::cell::CellId;
@@ -29,6 +29,8 @@ pub(crate) struct Chunk<T, S: SlotStorage<T> = TaggedSlot<T>> {
     pub(in crate::queues) next: ChunkNext<Chunk<T, S>>,
     /// False while a single-producer successor awaits consumer entry.
     pub(crate) consumer_entered: ChunkEntry,
+    #[allow(dead_code, reason = "the exclusive terminal packet is erased")]
+    terminal: Tracked<Option<(S::Terminal, ViewSeen)>>,
     _marker: PhantomData<T>,
 }
 
@@ -36,6 +38,16 @@ verus! {
 
 impl<T, S: SlotStorage<T>> Chunk<T, S> {
     pub(in crate::queues) closed spec fn slot_values(&self) -> Seq<S> { self.slots@ }
+
+    pub(in crate::queues) closed spec fn terminal_empty(&self) -> bool {
+        self.terminal@.is_none()
+    }
+
+    pub(in crate::queues::chunk) closed spec fn terminal_ready(&self) -> bool {
+        &&& self.slot_values().len() <= usize::MAX
+        &&& self.terminal@ matches Some((state, view)) && S::suffix(self.slot_values(), state, 0, view@)
+    }
+
 
     pub(in crate::queues) closed spec fn successor_location(&self) -> CellId { self.next.loc() }
 
@@ -113,6 +125,7 @@ impl<T, S: SlotStorage<T>> Chunk<T, S> {
         },
         ensures
             (*result).slot_values() == slots@,
+            result.terminal_empty(),
             (*result).successor_location() == initial.0@.loc(),
             initial.0@.hist().is_singleton(initial.2@, (ptr::null_mut::<Self>(), initial.1@@)),
             (*result).entry_location() == initial.3@.word().loc(),
@@ -151,6 +164,7 @@ impl<T, S: SlotStorage<T>> Chunk<T, S> {
             slots,
             next,
             consumer_entered,
+            terminal: verus_exec_expr! { Tracked(None) },
             _marker: PhantomData,
         })
     }

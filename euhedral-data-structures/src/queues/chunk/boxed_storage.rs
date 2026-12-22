@@ -14,6 +14,13 @@ pub(in crate::queues) use super::compact_payload::physical::CompactBoundedState;
 #[cfg(not(verus_keep_ghost))]
 pub(in crate::queues) type CompactBoundedState<T> = core::marker::PhantomData<fn() -> T>;
 
+#[cfg(verus_keep_ghost)]
+pub(super) use super::retirement::packet::{CompactTerminal, TaggedTerminal};
+#[cfg(not(verus_keep_ghost))]
+pub(super) type TaggedTerminal<T> = core::marker::PhantomData<fn() -> T>;
+#[cfg(not(verus_keep_ghost))]
+pub(super) type CompactTerminal<T> = core::marker::PhantomData<fn() -> T>;
+
 verus! {
 
 #[verifier::external_body]
