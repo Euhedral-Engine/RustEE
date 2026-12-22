@@ -105,8 +105,9 @@ right into bitmap custody at the successful comparison. The proposal
 loan names the inventory, the exact occupation birth, and the original
 actor. Remove recovers that actor through a successful installation,
 an authenticated handoff to a surviving raw holder, or the exact bitmap
-return. A cohort sample reads pending proposal positions with their
-record occupations. A rejected row contributes a separate raw payer
+return. The proposal sample seals the actual book identity and the captured
+rows together with the exact bitmap revision. The cohort census keeps
+that packet and projects only the live positions from its captured rows. A rejected row contributes a separate raw payer
 while its exact occupation remains live.
 
 The positive-row bound rules out a stable miss when the same snapshot
