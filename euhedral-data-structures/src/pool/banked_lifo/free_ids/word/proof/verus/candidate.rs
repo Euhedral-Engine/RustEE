@@ -3,11 +3,10 @@
 
 use crate::pool::banked_lifo::free_ids::FreeIds;
 use crate::pool::banked_lifo::tagged::TaggedHead;
-use crate::pool::banked_lifo::trusted::backings::MemberId;
+use crate::pool::banked_lifo::trusted::SlotActor;
 use crate::pool::banked_lifo::trusted::id_model::{IdLease, IdRelease, OccupationId};
 use crate::pool::banked_lifo::trusted::inventory::bitmap_inventory;
 use crate::pool::banked_lifo::trusted::root_records::CohortCas;
-use crate::pool::banked_lifo::trusted::{ActorPhase, SlotActor};
 use core::sync::atomic::Ordering::{AcqRel, Acquire};
 use euhedral_weak_memory::atomic_weak::update_success;
 use euhedral_weak_memory::thread_view::ThreadView;
@@ -47,7 +46,7 @@ impl CandidateLoan {
     }
 
     pub(in crate::pool::banked_lifo) open spec fn accepts(actor: SlotActor) -> bool {
-        matches!(actor.value(), ActorPhase::Reserved(_) | ActorPhase::Admitted(_, MemberId::Pop(_)))
+        actor.value().can_sponsor_record()
     }
 
     pub(in crate::pool::banked_lifo::free_ids) open spec fn sponsor_origin(actor: Option<SlotActor>) -> Option<(InstanceId, nat)> {
