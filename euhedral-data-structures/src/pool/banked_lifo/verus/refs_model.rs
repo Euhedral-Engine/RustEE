@@ -33,6 +33,9 @@ use super::lemma_multiset_empty_len;
 use super::metadata::{MetadataBinding, MetadataKey};
 use super::record_fields::{FieldStamp, FieldState, FieldWriter, VacantRecord};
 use super::refs_history::RefRegion;
+use super::rejected_records::RejectedRow;
+use super::id_model::OccupationId;
+use super::inventory::bitmap_inventory;
 use super::slot_actors::RawActorRight;
 
 euhedral_weak_memory::objective_tokens!(ref_model {
@@ -64,6 +67,7 @@ pub ghost struct RefState {
     pub raw_units: Map<nat, RefUnit>,
     pub escrowed: bool,
     pub rejected: bool,
+    pub zero_rejection: Option<(nat, MetadataBinding)>,
 }
 
 impl RefState {
@@ -443,7 +447,8 @@ impl RecordLease {
         requires self.matches(ids, id), self.writer_matches(), self.fields().seen(view),
             !self.key().is_epoch, zero.ready_at(self.key().refs, view), self.can_return_epoch(retired),
         ensures
-            ids.owns(id, result.0), result.1.ready_at(ids.keys()[id as nat], view),
+            ids.owns(id, result.0), result.1.returning_at(ids.keys()[id as nat], view),
+            result.1.zero == zero,
             result.0.occupation_id() == self.binding().occupation,
     {
         let tracked charge;
@@ -557,7 +562,7 @@ tokenized_state_machine! {
             #[sharding(variable)]
             pub state: RefState,
             #[sharding(option)]
-            pub zero: Option<(nat, ThreadView)>,
+            pub zero: Option<(nat, ThreadView, Option<(nat, MetadataBinding)>)>,
             #[sharding(multiset)]
             pub refs: Multiset<RefUnit>,
             #[sharding(storage_option)]
@@ -696,7 +701,7 @@ tokenized_state_machine! {
         #[invariant]
         pub fn zero_ownership(&self) -> bool {
             &&& self.zero.is_some() == (self.state.count == 0)
-            &&& self.zero.is_some() ==> self.zero.unwrap() == (self.state.region.first, self.state.start_view)
+            &&& self.zero.is_some() ==> self.zero.unwrap() == (self.state.region.first, self.state.start_view, self.state.zero_rejection)
         }
 
         init! {
@@ -705,11 +710,11 @@ tokenized_state_machine! {
                 init slot_catalog = slot_catalog;
                 init record = record;
                 init state = RefState { region: RefRegion { first, last: first }, count: 0, start_view: view, lease: None, publication: None, units: Multiset::empty(), taking_debt: None, attempts: Map::empty(),
-                    birth_count: 0, raw: Map::empty(), raw_units: Map::empty(), escrowed: false, rejected: false };
+                    birth_count: 0, raw: Map::empty(), raw_units: Map::empty(), escrowed: false, rejected: false, zero_rejection: None };
                 init escrow_rights = Map::empty();
                 init rejections = Map::empty();
                 init raw_rights = Map::empty();
-                init zero = Some((first, view));
+                init zero = Some((first, view, None));
                 init refs = Multiset::empty();
                 init stored_lease = None;
                 init publications = Map::empty();
@@ -721,7 +726,7 @@ tokenized_state_machine! {
         }
 
         transition! {
-            publish(previous: (nat, ThreadView), at: nat, count: nat, message: ThreadView, lease: RecordLease) {
+            publish(previous: (nat, ThreadView, Option<(nat, MetadataBinding)>), at: nat, count: nat, message: ThreadView, lease: RecordLease) {
                 require(0 < count <= pre.slot_catalog.1 + 1 && at > pre.state.region.first);
                 require(pre.state.raw.dom().is_empty());
                 remove zero -= Some(previous);
@@ -737,7 +742,7 @@ tokenized_state_machine! {
                 update state = RefState {
                     region: RefRegion { first: at, last: at }, count, start_view: message,
                     lease: Some(lease), publication: Some(made), units: introduced, taking_debt: None, attempts: pre.state.attempts,
-                    birth_count: count, raw: Map::empty(), raw_units: Map::empty(), escrowed: false, rejected: false,
+                    birth_count: count, raw: Map::empty(), raw_units: Map::empty(), escrowed: false, rejected: false, zero_rejection: None,
                 };
             }
         }
@@ -763,7 +768,7 @@ tokenized_state_machine! {
             observe_unspent_escrow(birth: nat) {
                 have escrow_rights >= [birth => ()];
                 require(pre.state.region.first == birth);
-                assert(!pre.state.escrowed);
+                assert(!pre.state.escrowed && !pre.state.rejected);
                 assert(pre.state.count <= pre.state.birth_count + pre.state.raw.dom().len());
             }
         }
@@ -877,21 +882,25 @@ tokenized_state_machine! {
                     Map::empty()
                 };
                 withdraw raw_rights -= (removed);
-                add zero += Some((region.first, message));
+                let zero_rejection = if pre.state.rejected {
+                    Some((pre.state.region.first, pre.state.publication.unwrap().binding))
+                } else { None };
+                add zero += Some((region.first, message, zero_rejection));
                 withdraw stored_lease -= Some(pre.state.lease.unwrap());
                 update state = RefState {
                     region, count: 0, start_view: message, lease: None, publication: None,
                     units: Multiset::empty(), taking_debt: None, attempts: pre.state.attempts,
                     birth_count: 0, raw: Map::empty(), raw_units: Map::empty(), escrowed: false, rejected: false,
+                    zero_rejection,
                 };
             }
         }
 
         property! {
-            zero_owner(receipt: (nat, ThreadView)) {
+            zero_owner(receipt: (nat, ThreadView, Option<(nat, MetadataBinding)>)) {
                 have zero >= Some(receipt);
                 assert(pre.state.count == 0);
-                assert(receipt == (pre.state.region.first, pre.state.start_view));
+                assert(receipt == (pre.state.region.first, pre.state.start_view, pre.state.zero_rejection));
             }
         }
 
@@ -1031,7 +1040,7 @@ tokenized_state_machine! {
 
         #[inductive(publish)]
         fn publish_inductive(
-            pre: Self, post: Self, previous: (nat, ThreadView), at: nat, count: nat, message: ThreadView, lease: RecordLease,
+            pre: Self, post: Self, previous: (nat, ThreadView, Option<(nat, MetadataBinding)>), at: nat, count: nat, message: ThreadView, lease: RecordLease,
         ) {
             units_weight(RefUnit { raw: None, birth: at, view: message }, count);
             assert(pre.refs.len() == 0);
@@ -1099,9 +1108,70 @@ verus! {
 pub tracked struct ZeroReferenceCount {
     pub(in crate::pool::banked_lifo) tracked receipt: ref_model::zero,
     pub(in crate::pool::banked_lifo) ghost point: AtomicPointsTo<u64>,
+    ghost retirement_returned: bool,
+    pub(in crate::pool::banked_lifo) tracked retiring: Option<RejectedRow>,
 }
 
 impl ZeroReferenceCount {
+    pub(in crate::pool::banked_lifo) closed spec fn bitmap_ready(self) -> bool {
+        self.retiring.is_none() && (self.receipt.value().2.is_none() || self.retirement_returned)
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn can_return(
+        self, occupation: OccupationId, registry: Option<InstanceId>,
+    ) -> bool {
+        if self.receipt.value().2.is_none() {
+            self.retiring.is_none()
+        } else {
+            let (birth, binding) = self.receipt.value().2.unwrap();
+            &&& binding.occupation == occupation
+            &&& self.retiring.is_some()
+            &&& registry == Some(self.retiring.unwrap().instance_id())
+            &&& self.retiring.unwrap().key() == (self.receipt.instance_id(), birth)
+            &&& self.retiring.unwrap().value().binding == binding
+            &&& self.retiring.unwrap().value().raw.is_none()
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn from_count(
+        tracked receipt: ref_model::zero, point: AtomicPointsTo<u64>, tracked retiring: Option<RejectedRow>,
+    ) -> (tracked zero: Self)
+        ensures
+            zero.receipt == receipt && zero.point == point && zero.retiring == retiring,
+            zero.bitmap_ready() == (receipt.value().2.is_none() && retiring.is_none()),
+    {
+        Self { receipt, point, retiring, retirement_returned: false }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn empty_retirement_ready(&self)
+        requires self.retiring.is_none(), self.receipt.value().2.is_none(),
+        ensures self.bitmap_ready(),
+    {}
+
+    pub(in crate::pool::banked_lifo) proof fn complete_bitmap_return(
+        tracked &mut self, occupation: OccupationId, tracked sample: &bitmap_inventory::samples,
+        tracked backing: &mut BackingState,
+    )
+        requires
+            old(self).can_return(occupation, Some(old(backing).0.id())),
+            BackingPred::well_formed(*old(backing), old(backing).0.id()),
+            sample.instance_id() == occupation.inventory, sample.value().valid(),
+            sample.value().changed_birth == Some(occupation.birth),
+            sample.value().change.is_some() && sample.value().change.unwrap().available,
+            sample.value().change.unwrap().index() == occupation.index,
+        ensures
+            final(self).bitmap_ready(), final(self).point == old(self).point,
+            final(self).receipt == old(self).receipt,
+            BackingPred::well_formed(*final(backing), old(backing).0.id()),
+            final(backing).0 == old(backing).0,
+    {
+        if self.retiring.is_some() {
+            let tracked row = self.retiring.tracked_take();
+            let tracked _birth = backing.0.release_rejected(row.key(), row.value(), &mut backing.1, row);
+            self.retirement_returned = true;
+        }
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn ready(self, cell: &ReferenceCount, view: ThreadView) -> bool {
         self.ready_at((cell.loc(), cell.id()), view)
     }
