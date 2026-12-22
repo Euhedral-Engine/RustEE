@@ -12,7 +12,7 @@ use vstd::prelude::*;
 
 verus! {
 
-pub(in crate::queues::chunk) ghost struct TaggedCommit<T> {
+pub(in crate::queues) ghost struct TaggedCommit<T> {
     pub message: FrontMessage<u8>,
     pub payload: PublicationParts<T>,
     pub before: AtomicPointsTo<u8>,
@@ -23,7 +23,7 @@ pub(in crate::queues::chunk) ghost struct TaggedCommit<T> {
 }
 
 impl<T> TaggedCommit<T> {
-    pub(in crate::queues::chunk) open spec fn appends(
+    pub(in crate::queues) open spec fn appends(
         self, slot: &TaggedSlot<T>, value: T, start: ThreadView, after: ThreadView,
     ) -> bool {
         &&& self.before.loc() == slot.bounded_word()

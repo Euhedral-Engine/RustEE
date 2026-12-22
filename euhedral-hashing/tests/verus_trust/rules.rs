@@ -1186,6 +1186,60 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         problems.push((1, "bounded tail must publish once with Release".to_owned()));
     }
 
+    if file == "queues/sp_access/native.rs" {
+        for (name, body) in [
+            (
+                "read_credit_head",
+                "($word:expr, $view:expr, $point:expr) => {
+                    verus_exec_expr! { ($word).0.load(Ordering::Acquire, Tracked($view), Tracked($point)) }
+                }; }",
+            ),
+            (
+                "write_credit_epoch",
+                "($word:expr, $value:expr, $view:expr, $point:expr) => {
+                    verus_exec_expr! { ($word).0.store($value, Ordering::Relaxed, Tracked($view), Tracked($point)) }
+                }; }",
+            ),
+        ] {
+            if !unconditional_credit_macro(tokens, name, body) {
+                problems.push((1, format!("queue credit: {name} must use its recorded atomic effect")));
+            }
+        }
+    }
+    let credit_accesses: &[(&str, &str, &str)] = match file {
+        "queues/sp_access/native.rs" => &[(
+            "store_relaxed",
+            "write_credit_epoch",
+            "write_credit_epoch!(self, value, view, point)",
+        )],
+        "queues/sp_access/native/single_producer.rs" => &[(
+            "refresh",
+            "read_credit_head",
+            "read_credit_head!(self, view, &head.point)",
+        )],
+        "queues/sp_access/native/bounded_refresh.rs" => &[
+            (
+                "acquire_bounded_credit_head",
+                "read_credit_head",
+                "read_credit_head!(self, view, &head.point)",
+            ),
+            (
+                "install_bounded_credit",
+                "write_credit_epoch",
+                "write_credit_epoch!(self, value, view, &mut window.tickets.epoch)",
+            ),
+        ],
+        _ => &[],
+    };
+    for (method, name, value) in credit_accesses {
+        if !one_credit_effect(tokens, method, name, value) {
+            problems.push((
+                1,
+                format!("queue credit: {method} must invoke {name} exactly once"),
+            ));
+        }
+    }
+
     let resize_epoch_access = match file {
         "queues/sp_access/native/resize.rs" => Some((
             "mp_install_epoch",
@@ -2089,6 +2143,50 @@ fn compact_payload_effects(tokens: &[Token]) -> Vec<(usize, String)> {
         ],
         "compact pointer storage",
     )
+}
+
+fn unconditional_credit_macro(tokens: &[Token], name: &str, body: &str) -> bool {
+    let head = format!("macro_rules! {name} {{");
+    let conditional_module = tokens.windows(4).any(|site| {
+        site[0].text == "#"
+            && site[1].text == "!"
+            && site[2].text == "["
+            && matches!(site[3].text.as_str(), "cfg" | "cfg_attr")
+    });
+    if conditional_module || !one_pool_item(tokens, &head, body) {
+        return false;
+    }
+    let mut at = 0;
+    while let Some(token) = tokens.get(at) {
+        if token.text == "macro_rules" && tokens.get(at + 2).is_some_and(|token| token.text == name)
+        {
+            return at == 0 || matches!(tokens[at - 1].text.as_str(), ";" | "}");
+        }
+        at = if matches!(token.text.as_str(), "{" | "[" | "(") {
+            close_of(tokens, at) + 1
+        } else {
+            at + 1
+        };
+    }
+    false
+}
+
+fn one_credit_effect(tokens: &[Token], method: &str, name: &str, effect: &str) -> bool {
+    let expected = super::tokens::tokens(effect);
+    method_body(tokens, method).is_some_and(|body| {
+        body.windows(2)
+            .filter(|pair| {
+                (matches!(pair[0].text.as_str(), "load" | "store") && pair[1].text == "(")
+                    || (pair[0].text == name && pair[1].text == "!")
+            })
+            .count()
+            == 1
+            && body.windows(expected.len()).any(|site| {
+                site.iter()
+                    .map(|token| &token.text)
+                    .eq(expected.iter().map(|token| &token.text))
+            })
+    })
 }
 
 fn one_word_effect(tokens: &[Token], method: &str, effect: &str) -> bool {

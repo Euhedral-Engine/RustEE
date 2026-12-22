@@ -35,6 +35,33 @@ pub(super) type TaggedTerminal<T> = core::marker::PhantomData<fn() -> T>;
 #[cfg(not(verus_keep_ghost))]
 pub(super) type CompactTerminal<T> = core::marker::PhantomData<fn() -> T>;
 
+// The checked producer's activation and receipt types have no native payload.
+#[cfg(verus_keep_ghost)]
+pub(super) mod bounded_offer_types {
+    pub(in crate::queues::chunk) use super::super::compact_payload::physical::{
+        CompactCommit, PublicationParts as CompactRecord,
+    };
+    pub(in crate::queues::chunk) use super::super::slot_link::TaggedCommit;
+    pub(in crate::queues::chunk) use super::super::tagged_payload::physical::{
+        PublicationParts as TaggedRecord, Vacancy as TaggedVacancy,
+    };
+    pub(in crate::queues::chunk) use crate::queues::core::assembly::activation::BoundedActors as BoundedOfferActors;
+    pub(in crate::queues::chunk) use crate::queues::core::assembly::bounded_admission::BoundedAdmission;
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(super) mod bounded_offer_types {
+    use core::marker::PhantomData;
+
+    pub(in crate::queues::chunk) type BoundedOfferActors<T, S> = PhantomData<fn() -> (T, S)>;
+    pub(in crate::queues::chunk) type BoundedAdmission = PhantomData<fn()>;
+    pub(in crate::queues::chunk) type CompactCommit<T> = PhantomData<fn() -> T>;
+    pub(in crate::queues::chunk) type TaggedCommit<T> = PhantomData<fn() -> T>;
+    pub(in crate::queues::chunk) type CompactRecord<T> = PhantomData<fn() -> T>;
+    pub(in crate::queues::chunk) type TaggedRecord<T> = PhantomData<fn() -> T>;
+    pub(in crate::queues::chunk) type TaggedVacancy<T> = PhantomData<fn() -> T>;
+}
+
 verus! {
 
 #[verifier::external_body]

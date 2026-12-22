@@ -1792,6 +1792,66 @@ fn the_bounded_tail_is_published_once_with_release() {
 }
 
 #[test]
+fn producer_credit_uses_the_same_head_acquire_and_relaxed_epoch_store() {
+    let (_, _, sources) = read_workspace();
+    for (file, changes) in [
+        (
+            "native.rs",
+            [
+                (
+                    "load(Ordering::Acquire, Tracked($view)",
+                    "load(Ordering::Relaxed, Tracked($view)",
+                ),
+                (
+                    "store($value, Ordering::Relaxed",
+                    "store($value, Ordering::Release",
+                ),
+            ],
+        ),
+        (
+            "native/bounded_refresh.rs",
+            [
+                (
+                    "read_credit_head!(self, view, &head.point)",
+                    "read_credit_word!(self, view, &head.point)",
+                ),
+                ("&mut window.tickets.epoch)", "&mut window.tickets.tail)"),
+            ],
+        ),
+    ] {
+        let path = format!("euhedral-data-structures/src/queues/sp_access/{file}");
+        let source = &sources
+            .iter()
+            .find(|source| source.path == path)
+            .unwrap()
+            .text;
+        assert!(cleanup_effect_problems(&path, &tokens(source)).is_empty());
+        for (original, changed) in changes {
+            assert_eq!(source.matches(original).count(), 1);
+            let mutant = source.replacen(original, changed, 1);
+            let problems = cleanup_effect_problems(&path, &tokens(&mutant));
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert!(problems[0].1.contains("queue credit"), "{problems:?}");
+        }
+    }
+
+    let path = "euhedral-data-structures/src/queues/sp_access/native.rs";
+    let source = &sources
+        .iter()
+        .find(|source| source.path == path)
+        .unwrap()
+        .text;
+    let disabled = source.replacen(
+        "macro_rules! read_credit_head",
+        "#[cfg(any())] macro_rules! read_credit_head",
+        1,
+    );
+    let problems = cleanup_effect_problems(path, &tokens(&disabled));
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].1.contains("read_credit_head"), "{problems:?}");
+}
+
+#[test]
 fn a_producer_can_acquire_the_head_view_from_a_resize_epoch() {
     let (_, _, sources) = read_workspace();
     for (file, access, weakened, operation) in [
