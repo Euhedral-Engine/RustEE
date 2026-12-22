@@ -49,7 +49,8 @@ pub(crate) struct Shared<T, S: SlotStorage<T> = TaggedSlot<T>> {
 ///
 /// An ordinary offer reads the tail and epoch. The epoch caches a safe limit, so the producer
 /// consults the head for reuse only when it needs to renew that limit. A fresh chunk can grant
-/// a new limit directly. The epoch changes less often than the tail.
+/// a new limit directly. One renewal can grant room for several offers, so the epoch typically
+/// changes less often than the tail.
 ///
 /// Placing the head between the frequently sampled tail and epoch is intended to help hardware
 /// prefetch it before a renewal needs it. Correctness is independent of cache residency.
