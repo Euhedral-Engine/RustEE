@@ -26,10 +26,11 @@ outside open invariants.
 
 [Construction](../../src/pool/free_index_stack.rs) keeps the linked stack
 head and bitmap on the same link directory. A full stack gives every
-initialized link owner to the head in ascending pop order and carries the
-actor permits in its startup receipt for head integration. An empty stack
-installs the link owner, actor, and idle raw-pin right at every eligible
-bitmap bit. The padded head
+initialized link owner to the head in ascending pop order. Its startup
+receipt carries the available actors and their idle raw-pin rights for
+that physical selector. The empty constructor binds an empty roster to
+its selector and installs each slot's link owner, actor, and idle raw-pin
+right at the eligible bitmap bit. The padded head
 contains the head produced by construction. The bitmap allocation checks
 that its word count fits the layout on the target. A constructor requests
 linked storage exactly when the capacity and bitmap layout checks pass,
