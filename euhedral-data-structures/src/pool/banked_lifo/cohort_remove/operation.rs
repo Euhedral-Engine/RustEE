@@ -121,8 +121,13 @@ impl BankedLifo {
             final(view)@.contains(old(view)@),
             receipt@.actor.is_some() != receipt@.candidate_loan.is_some(),
             receipt@.candidate_loan.is_some() == receipt@.retainer.is_some(),
-            receipt@.retainer.is_some() ==> receipt@.retainer.unwrap().witnessed(
-                receipt@.release.unwrap().0, (self.slot_actor_id(), self.capacity()), (available + 1) as u64),
+            receipt@.retainer.is_some() ==> {
+                let retainer = receipt@.retainer.unwrap();
+                let decrement = receipt@.release.unwrap().0;
+                let catalog = (self.slot_actor_id(), self.capacity());
+                &&& retainer.witnessed(decrement, catalog, (available + 1) as u64)
+                &&& retainer.present_after(decrement, catalog, (available + 1) as u64)
+            },
             receipt@.retired_candidate.is_some() == (slot.is_none() && receipt@.comparison.is_some()
                 && receipt@.release.is_some() && receipt@.release.unwrap().1.is_some()),
             receipt@.retired_candidate.is_some() ==> {
@@ -467,6 +472,11 @@ impl BankedLifo {
                 } else {
                     (None, Some(loan))
                 };
+                if released.2@.is_some() {
+                    let retainer = released.2@.unwrap();
+                    let decrement = released.0@.0;
+                    retainer.project(decrement, (self.slot_actor_id(), self.capacity()), (available + 1) as u64);
+                }
                 let tracked result = CohortRemoval {
                     actor: available_actor, candidate_loan: deferred, retired_candidate: released.1, retainer: released.2@, owner: None, retry: Some((retry, pinned)),
                     epoch_permit: None, raw_permit: None, comparison: Some(compared.0),

@@ -761,6 +761,18 @@ tokenized_state_machine! {
         }
 
         property! {
+            observe_raw_member(actor: nat) {
+                require(pre.state.raw.dom().contains(actor));
+                let unit = pre.state.raw_units[actor];
+                assert(pre.state.raw_units.dom().contains(actor));
+                assert(unit.raw == Some(actor));
+                assert(unit.birth == pre.state.region.first) by {
+                    assert(pre.refs.count(unit) == 1);
+                };
+            }
+        }
+
+        property! {
             guard_raw(actor: nat) {
                 require(pre.state.raw.dom().contains(actor));
                 guard raw_rights >= [actor => pre.state.raw[actor]];
@@ -1079,20 +1091,55 @@ pub(in crate::pool::banked_lifo) ghost struct RawRetainer {
     actor: nat,
     permit: RawActorRight,
     decrement: RecordDecrement,
+    region: RefRegion,
+    count: nat,
+    raw_units: Map<nat, RefUnit>,
 }
 
 impl RawRetainer {
+    pub(in crate::pool::banked_lifo) closed spec fn actor(self) -> nat { self.actor }
+
+    pub(in crate::pool::banked_lifo) closed spec fn region(self) -> RefRegion { self.region }
+
+    pub(in crate::pool::banked_lifo) closed spec fn count(self) -> nat { self.count }
+
+    pub(in crate::pool::banked_lifo) closed spec fn raw_units(self) -> Map<nat, RefUnit> { self.raw_units }
+
+    /// Membership at the observed decrement, which later decrements can change.
+    pub(in crate::pool::banked_lifo) open spec fn present_after(
+        self, decrement: RecordDecrement, catalog: (InstanceId, u32), amount: u64,
+    ) -> bool {
+        let region = self.region();
+        let units = self.raw_units();
+        let actor = self.actor();
+        &&& actor < catalog.1
+        &&& region.first == decrement.subject.0.1
+        &&& region.last == decrement.event.load_timestamp + 1
+        &&& 0 < self.count() == decrement.before - amount
+        &&& decrement.after.hist().is_max_timestamp(region.last)
+        &&& decrement.after.hist().value(region.last) == self.count()
+        &&& units.dom().contains(actor)
+        &&& units[actor].raw == Some(actor) && units[actor].birth == region.first
+    }
+
     pub(in crate::pool::banked_lifo) closed spec fn witnessed(
         self, decrement: RecordDecrement, catalog: (InstanceId, u32), amount: u64,
     ) -> bool {
         let origin = decrement.subject.1;
         &&& self.decrement == decrement
         &&& amount == origin.initial_references() < decrement.before
-        &&& self.actor < catalog.1
+        &&& self.present_after(decrement, catalog, amount)
         &&& self.permit.instance_id() == catalog.0
         &&& self.permit.key() == self.actor
         &&& self.permit.value() == Some((origin.binding.key.writer, decrement.subject.0.1))
     }
+
+    pub(in crate::pool::banked_lifo) proof fn project(
+        &self, decrement: RecordDecrement, catalog: (InstanceId, u32), amount: u64,
+    )
+        requires self.witnessed(decrement, catalog, amount),
+        ensures self.present_after(decrement, catalog, amount),
+    {}
 
     pub(in crate::pool::banked_lifo) proof fn capture(
         tracked model: &ref_model::Instance, tracked state: &ref_model::state, actor: nat,
@@ -1107,11 +1154,21 @@ impl RawRetainer {
             state.value().publication == Some(decrement.subject.1),
             decrement.subject.1.initial_references() == amount < decrement.before,
             state.value().count == decrement.before - amount,
+            decrement.after.hist().is_max_timestamp(state.value().region.last),
+            decrement.after.hist().value(state.value().region.last) == state.value().count,
             state.value().raw.dom().contains(actor),
-        ensures receipt.witnessed(decrement, model.slot_catalog(), amount),
+        ensures
+            receipt.witnessed(decrement, model.slot_catalog(), amount),
+            receipt.region() == state.value().region && receipt.count() == state.value().count,
+            receipt.raw_units() == state.value().raw_units && receipt.actor() == actor,
     {
         model.observe_raw_pins(state);
-        Self { actor, permit: state.value().raw[actor], decrement }
+        model.observe_raw_member(actor, state);
+        let observed = state.value();
+        Self {
+            actor, permit: observed.raw[actor], decrement,
+            region: observed.region, count: observed.count, raw_units: observed.raw_units,
+        }
     }
 }
 
