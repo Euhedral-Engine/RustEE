@@ -26,7 +26,7 @@ use super::chain::{LinkDirectory, publication_in};
 use super::debt_calls::{DebtCommitted, DebtCustody, DebtInstall, DebtInvariant, DebtOrigin};
 use super::epoch_word::EpochAdoption;
 use super::id_model::IdRelease;
-use super::inventory::WordObservation;
+use super::inventory::{WordObservation, bitmap_inventory};
 use super::link_model::{LinkOwner, LinkPublication};
 use super::metadata::MetadataKey;
 use super::pending::BackedPop;
@@ -70,6 +70,7 @@ pub(in crate::pool::banked_lifo) tracked struct CohortCas {
 pub(in crate::pool::banked_lifo) tracked struct CohortRemoval {
     pub tracked actor: Option<SlotActor>,
     pub tracked candidate_loan: Option<CandidateLoan>,
+    pub tracked retired_candidate: Option<bitmap_inventory::samples>,
     pub tracked owner: Option<LinkOwner>,
     pub tracked retry: Option<(BackedPop, Option<ReferenceUnits>)>,
     pub tracked epoch_permit: Option<ChargeTicket>,

@@ -2,6 +2,7 @@
 //! Exclusive slot actor while its proposed record remains uninstalled.
 
 use crate::pool::banked_lifo::free_ids::FreeIds;
+use crate::pool::banked_lifo::tagged::TaggedHead;
 use crate::pool::banked_lifo::trusted::backings::MemberId;
 use crate::pool::banked_lifo::trusted::id_model::{IdLease, IdRelease, OccupationId};
 use crate::pool::banked_lifo::trusted::inventory::bitmap_inventory;
@@ -47,13 +48,15 @@ impl CandidateLoan {
     }
 
     pub(in crate::pool::banked_lifo) proof fn installed(
-        tracked self, cas: CohortCas, entered: ThreadView, returned: ThreadView,
+        tracked self, head: &TaggedHead, cas: CohortCas, entered: ThreadView, returned: ThreadView,
     ) -> (tracked actor: SlotActor)
         requires
             cas.roots.is_some(),
             {
                 let (previous, next) = cas.roots.unwrap();
                 let event = cas.event;
+                &&& cas.before.loc() == head.cohort_loc() && cas.after.loc() == head.cohort_loc()
+                &&& previous.instance_id() == head.record_log_id() && next.instance_id() == head.record_log_id()
                 &&& next.value().publication.is_some()
                 &&& next.value().publication.unwrap().binding.occupation == self.occupation()
                 &&& previous.key() == event.load_timestamp && next.key() == previous.key() + 1
@@ -69,12 +72,14 @@ impl CandidateLoan {
     }
 
     pub(in crate::pool::banked_lifo) proof fn retired(
-        tracked self, ids: &FreeIds, returned: IdRelease, invoked: ThreadView, finished: ThreadView,
+        tracked self, ids: &FreeIds, returned: IdRelease, tracked revision: &bitmap_inventory::samples,
+        invoked: ThreadView, finished: ThreadView,
     ) -> (tracked actor: SlotActor)
         requires
             returned.occupation == self.occupation(),
-            ids.released(self.occupation().index as usize, returned, invoked, finished),
+            ids.released_at_revision(self.occupation().index as usize, returned, *revision, invoked, finished),
         ensures actor == self.actor(),
+            revision.value().changed_birth == Some(self.occupation().birth),
     {
         self.actor
     }
