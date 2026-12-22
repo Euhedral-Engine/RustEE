@@ -88,10 +88,9 @@ impl BankedLifo {
                 node.store(END);
                 self.write_record(proposed, slot, epoch, 1, NO_DEBT);
                 self.release_epoch(epoch);
-                if self.claim_push(head, expected, self.encoding.pack(1, proposed)) {
+                if self.settle_push(head, expected, 1, proposed) {
                     return;
                 }
-                self.release_proposed_record(proposed, 1);
                 continue;
             }
             if !self.pin(head, expected, id) {
@@ -107,10 +106,9 @@ impl BankedLifo {
                 self.release_record(id, 1);
                 continue;
             };
-            if self.claim_push(head, expected, self.encoding.pack(available + 1, proposed)) {
+            if self.settle_push(head, expected, available + 1, proposed) {
                 return;
             }
-            self.release_proposed_record(proposed, available + 1);
             self.release_record(id, 1);
         }
     }

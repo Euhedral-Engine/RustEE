@@ -28,14 +28,65 @@ use core::sync::atomic::Ordering::{AcqRel, Acquire};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{group_view_history, update_fail, update_success};
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::ViewSeen;
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::prelude::*;
 
 mod extension;
+mod settlement;
 
 verus! {
 
 broadcast use group_view_history;
+
+impl BankedLifo {
+    pub(in crate::pool::banked_lifo) open spec fn push_comparison_input(
+        &self, head: &LifoHead, expected: u64, next: u64, view: ThreadView, link_ns: int,
+        previous: (u32, usize), following: (u32, usize), proposal: RootProposal, edit: RootEdit,
+        pin: Option<(&ReferenceCount, ReferenceUnits)>, catalog: Option<&SlotActorCatalog>,
+        actors: CohortActorEdit<'_>, loan: CandidateLoan,
+    ) -> bool {
+        &&& head.uses(self, link_ns) && self.record_allocation_shape() && self.owns_debt_registry()
+        &&& self.backing_namespace() != head.fast.tagged.namespace()
+        &&& self.debt_namespace() != self.backing_namespace() && self.debt_namespace() != head.fast.tagged.namespace()
+        &&& expected != UNINITIALIZED && next != UNINITIALIZED
+        &&& actors.actor.is_none()
+        &&& self.free_records.inventory_namespace() != head.fast.tagged.namespace()
+        &&& self.free_records.inventory_namespace() != self.backing_namespace()
+        &&& loan.belongs_to(self.free_records.inventory_id(), self.free_records.proposal_registry())
+        &&& loan.occupation() == proposal.0.value().binding.occupation
+        &&& self.encoding.valid(previous.0, previous.1) && self.encoding.word(previous.0, previous.1) == expected
+        &&& self.encoding.valid(following.0, following.1) && self.encoding.word(following.0, following.1) == next
+        &&& CohortRecords::proposed_root(self.encoding, previous, following, self.free_records.start_id(),
+            CohortAction::Push, Some(proposal), view, self.backing_id())
+        &&& edit.offered(CohortAction::Push, head.fast.tagged.inline_registration(), previous, self.encoding,
+            head.fast.tagged.record_log_id(), self.free_records.start_id(), Some(proposal), view)
+        &&& edit.fresh.is_some() ==> edit.fresh.unwrap().covered(self.backing_id())
+        &&& registered_publication(proposal.0.value(), self.free_records.keys())
+        &&& registered_epoch(proposal.0.value(), self.free_epochs.keys(), head.fast.tagged.inline_registration())
+        &&& ({
+            let slot = proposal.0.value().fields.slot;
+            let raw = if pin.is_some() { pin.unwrap().1.raw_actor() } else { None };
+            actors.with_actor(Some(loan.actor())).accepts(CohortAction::Push, self.slot_actor_id(), self.capacity(),
+                slot.point.hist().value(slot.last), raw, head.fast.tagged.namespace(), self.backing_namespace())
+        })
+        &&& pin.is_some() == self.encoding.record_id(previous.1)
+        &&& catalog.is_some() == pin.is_some()
+        &&& pin.is_some() ==> {
+            let (count, units) = pin.unwrap();
+            let owner = catalog.unwrap();
+            &&& owner.id() == self.slot_actor_id()
+            &&& count.wf() && count.backing_id() == self.backing_id()
+            &&& count.namespace() != head.fast.tagged.namespace() && count.namespace() != self.backing_namespace()
+            &&& self.free_records.keys().get(previous.1 as nat) == Some(count.key())
+            &&& count.key().index == previous.1 && count.key().registry == self.free_records.start_id()
+            &&& units.acquired(count, view, 1)
+            &&& units.raw_actor().is_some() && carries_raw(units.token.multiset(), units.raw_actor())
+            &&& count.slot_catalog() == (owner.id(), owner.capacity())
+            &&& edit.observed.unwrap().value().identity == Some((units.publication.instance_id(), units.birth))
+            &&& edit.observed.unwrap().value().publication == Some(units.publication.value())
+        }
+    }
+}
 
 } // verus!
 
@@ -50,47 +101,8 @@ impl BankedLifo {
             Tracked(catalog): Tracked<Option<&SlotActorCatalog>>, Tracked(actors): Tracked<CohortActorEdit<'_>>, Tracked(loan): Tracked<CandidateLoan>
             -> receipt: Tracked<(CohortCas, Option<RootProposal>, Option<RootEdit>, Option<ReferenceUnits>,
                 Option<DebtCommitted>, CohortActorEffect, Option<CandidateLoan>)>
-        requires
-            head.uses(self, link_ns), self.record_allocation_shape(), self.owns_debt_registry(),
-            self.backing_namespace() != head.fast.tagged.namespace(),
-            self.debt_namespace() != self.backing_namespace(), self.debt_namespace() != head.fast.tagged.namespace(),
-            expected != UNINITIALIZED && next != UNINITIALIZED,
-            actors.actor.is_none(),
-            self.free_records.inventory_namespace() != head.fast.tagged.namespace(),
-            self.free_records.inventory_namespace() != self.backing_namespace(),
-            loan.belongs_to(self.free_records.inventory_id(), self.free_records.proposal_registry()),
-            loan.occupation() == proposal.0.value().binding.occupation,
-            self.encoding.valid(previous.0, previous.1) && self.encoding.word(previous.0, previous.1) == expected,
-            self.encoding.valid(following.0, following.1) && self.encoding.word(following.0, following.1) == next,
-            CohortRecords::proposed_root(self.encoding, previous, following, self.free_records.start_id(),
-                CohortAction::Push, Some(proposal), old(view)@, self.backing_id()),
-            edit.offered(CohortAction::Push, head.fast.tagged.inline_registration(), previous, self.encoding,
-                head.fast.tagged.record_log_id(), self.free_records.start_id(), Some(proposal), old(view)@),
-            edit.fresh.is_some() ==> edit.fresh.unwrap().covered(self.backing_id()),
-            registered_publication(proposal.0.value(), self.free_records.keys()),
-            registered_epoch(proposal.0.value(), self.free_epochs.keys(), head.fast.tagged.inline_registration()),
-            ({
-                let slot = proposal.0.value().fields.slot;
-                let raw = if pin.is_some() { pin.unwrap().1.raw_actor() } else { None };
-                actors.with_actor(Some(loan.actor())).accepts(CohortAction::Push, self.slot_actor_id(), self.capacity(),
-                    slot.point.hist().value(slot.last), raw, head.fast.tagged.namespace(), self.backing_namespace())
-            }),
-            pin.is_some() == self.encoding.record_id(previous.1),
-            catalog.is_some() == pin.is_some(),
-            pin.is_some() ==> {
-                let (count, units) = pin.unwrap();
-                let owner = catalog.unwrap();
-                &&& owner.id() == self.slot_actor_id()
-                &&& count.wf() && count.backing_id() == self.backing_id()
-                &&& count.namespace() != head.fast.tagged.namespace() && count.namespace() != self.backing_namespace()
-                &&& self.free_records.keys().get(previous.1 as nat) == Some(count.key())
-                &&& count.key().index == previous.1 && count.key().registry == self.free_records.start_id()
-                &&& units.acquired(count, old(view)@, 1)
-                &&& units.raw_actor().is_some() && carries_raw(units.token.multiset(), units.raw_actor())
-                &&& count.slot_catalog() == (owner.id(), owner.capacity())
-                &&& edit.observed.unwrap().value().identity == Some((units.publication.instance_id(), units.birth))
-                &&& edit.observed.unwrap().value().publication == Some(units.publication.value())
-            },
+        requires self.push_comparison_input(head, expected, next, old(view)@, link_ns,
+            previous, following, proposal, edit, pin, catalog, actors, loan),
         ensures
             final(view)@.contains(old(view)@),
             receipt@.6 == if pushed { None } else { Some(loan) },

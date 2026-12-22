@@ -1,0 +1,192 @@
+// verus: proven
+//! Settling a prepared push at the root comparison and its proposal release.
+
+#[cfg(verus_keep_ghost)]
+use super::super::free_ids::CandidateLoan;
+#[cfg(verus_keep_ghost)]
+use super::super::references::ReferenceCount;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::active_chain::RootEdit;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::cohort_actors::CohortActorEdit;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::create_open_invariant_credit;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::debt_calls::DebtCommitted;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::id_model::IdRelease;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::inventory::bitmap_inventory;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::refs_model::{RawRetainer, RecordDecrement, ReferenceUnits};
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::rejected_records::{RejectedHandoff, covers_handoff};
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::root_records::{CohortCas, RootProposal};
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::startup::BankedReady;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::{RawActorRight, SlotActor, SlotActorCatalog};
+use super::super::{BankedLifo, LifoHead};
+#[cfg(verus_keep_ghost)]
+use core::sync::atomic::Ordering::Acquire;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::{group_view_history, update_fail};
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+use vstd::prelude::*;
+
+verus! {
+
+broadcast use group_view_history;
+
+pub(in crate::pool::banked_lifo) tracked struct PushSettlement {
+    pub tracked comparison: CohortCas,
+    pub ghost compared: ThreadView,
+    pub tracked retry: Option<RootEdit>,
+    pub tracked raw: Option<ReferenceUnits>,
+    pub tracked idle: Option<RawActorRight>,
+    pub tracked actor: Option<SlotActor>,
+    pub tracked debt: Option<DebtCommitted>,
+    pub ghost release: Option<(RecordDecrement, Option<(IdRelease, ThreadView)>)>,
+    pub tracked revision: Option<bitmap_inventory::samples>,
+    pub ghost retainer: Option<RawRetainer>,
+    pub tracked handoff: Option<RejectedHandoff>,
+}
+
+} // verus!
+
+#[verus_verify]
+impl BankedLifo {
+    #[inline(always)]
+    #[verus_spec(pushed =>
+        with Tracked(view): Tracked<&mut ViewSeen>, Ghost(link_ns): Ghost<int>,
+            Ghost(previous): Ghost<(u32, usize)>,
+            Tracked(proposal): Tracked<RootProposal>, Tracked(edit): Tracked<RootEdit>,
+            Tracked(pin): Tracked<Option<(&ReferenceCount, ReferenceUnits)>>,
+            Tracked(catalog): Tracked<Option<&SlotActorCatalog>>,
+            Tracked(actors): Tracked<CohortActorEdit<'_>>, Tracked(loan): Tracked<CandidateLoan>,
+            Tracked(ready): Tracked<&BankedReady>
+        -> settled: Tracked<PushSettlement>
+        requires
+            self.push_comparison_input(head, expected, self.encoding.word(available, id), old(view)@,
+                link_ns, previous, (available, id), proposal, edit, pin, catalog, actors, loan),
+            self.epoch_storage_started(*ready), self.free_records.started(ready.record_registration().0),
+            self.record_at(id), id < self.records@.len(),
+            proposal.0.value().binding.key == self.records@[id as int].key(),
+            proposal.0.instance_id() == proposal.0.value().binding.key.refs.1,
+            proposal.0.value().initial_references() == available as nat + 1,
+            self.epoch_at(proposal.0.value().epoch.index(), proposal.0.value().epoch),
+        ensures
+            final(view)@.contains(settled@.compared) && settled@.compared.contains(old(view)@),
+            settled@.comparison.roots.is_some() == pushed,
+            settled@.comparison.failed.is_some() == !pushed,
+            settled@.release.is_some() == !pushed,
+            if pushed {
+                &&& final(view)@ == settled@.compared
+                &&& CandidateLoan::installation_witness(
+                    loan.occupation(), &head.fast.tagged, settled@.comparison, old(view)@, settled@.compared)
+                &&& settled@.comparison.roots.unwrap().1.value().publication == Some(proposal.0.value())
+                &&& settled@.retry.is_none() && settled@.raw.is_none()
+                &&& settled@.idle.is_none() && settled@.actor.is_none()
+                &&& settled@.revision.is_none() && settled@.retainer.is_none() && settled@.handoff.is_none()
+                &&& settled@.debt.is_some() == (previous.1 != self.encoding.empty_id())
+                &&& settled@.debt.is_some() ==> Some(settled@.debt.unwrap().value()) == settled@.comparison.roots.unwrap().1.value().debt
+            } else {
+                let cas = settled@.comparison;
+                let failed = cas.failed.unwrap();
+                let (dec, returned) = settled@.release.unwrap();
+                &&& failed.instance_id() == head.fast.tagged.record_log_id()
+                &&& failed.key() == cas.event.load_timestamp && failed.value().view == cas.event.load_message_view
+                &&& cas.before == cas.after && cas.before.loc() == head.fast.tagged.cohort_loc()
+                &&& failed.value().word != expected
+                &&& update_fail(cas.before, cas.after, old(view)@, settled@.compared, failed.value().word, Acquire, cas.event)
+                &&& settled@.retry == Some(edit) && settled@.idle == actors.idle && settled@.actor == Some(loan.actor())
+                &&& settled@.raw == if pin.is_some() { Some(pin.unwrap().1) } else { None }
+                &&& pin.is_some() ==> settled@.raw.unwrap().acquired(pin.unwrap().0, final(view)@, 1)
+                &&& settled@.debt.is_none()
+                &&& dec.subject == ((proposal.0.instance_id(), proposal.0.key()), proposal.0.value())
+                &&& dec.witnessed(self.records@[id as int].ref_count(), (available as u64 + 1) as u64, settled@.compared)
+                &&& final(view)@.contains(dec.view)
+                &&& returned.is_some() == settled@.revision.is_some()
+                &&& settled@.retainer.is_some() == returned.is_none()
+                &&& settled@.handoff.is_some() == returned.is_none()
+                &&& if returned.is_some() {
+                    let (bit, entered) = returned.unwrap();
+                    &&& bit.occupation == loan.occupation()
+                    &&& entered.contains(dec.view)
+                    &&& self.free_records.released_at_revision(id, bit, settled@.revision.unwrap(), entered, final(view)@)
+                } else {
+                    let retainer = settled@.retainer.unwrap();
+                    &&& final(view)@ == dec.view
+                    &&& retainer.witnessed(dec, (self.slot_actor_id(), self.capacity()), (available as u64 + 1) as u64)
+                    &&& covers_handoff(settled@.handoff.unwrap(), self.backing_id(), dec, retainer)
+                }
+            },
+        no_unwind
+    )]
+    pub(in crate::pool::banked_lifo) fn settle_push(
+        &self,
+        head: &LifoHead,
+        expected: u64,
+        available: u32,
+        id: usize,
+    ) -> bool {
+        proof! { head.project_cohort(self, link_ns); }
+        let next = self.encoding.pack(available, id);
+        proof_decl! {
+            let ghost entered = view@;
+            let ghost original = loan;
+            let ghost source = pin;
+            let tracked compared;
+            let tracked settlement = create_open_invariant_credit();
+        }
+        let pushed = {
+            proof_with! { Tracked(&mut *view), Ghost(link_ns), Ghost(previous), Ghost((available, id)),
+            Tracked(proposal), Tracked(edit), Tracked(pin), Tracked(catalog), Tracked(actors), Tracked(loan) => Tracked(compared) }
+            self.claim_push(head, expected, next)
+        };
+        proof_decl! { let ghost compared_view = view@; }
+        if pushed {
+            proof_decl! {
+                let tracked settled = PushSettlement {
+                    comparison: compared.0, compared: compared_view, retry: None, raw: None, idle: None, actor: None,
+                    debt: compared.4, release: None, revision: None, retainer: None, handoff: None,
+                };
+            }
+            proof_with! { |= Tracked(settled) }
+            true
+        } else {
+            proof_decl! {
+                let tracked candidate = compared.1.tracked_unwrap();
+                let tracked loan = compared.6.tracked_unwrap();
+                let tracked inventory = self.free_records.inventory();
+                let tracked released;
+                assert(loan == original);
+                candidate.1.forward(candidate.0.value(), candidate.0.key(), self.backing_id(), available, entered, view@);
+            }
+            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(candidate) => Tracked(released) }
+            self.release_proposed_record(id, available);
+            proof_decl! {
+                let tracked actor = if released.0@.1.is_some() {
+                    let (bit, view_before_return) = released.0@.1.unwrap();
+                    loan.retired(inventory, settlement, &self.free_records, id, bit,
+                        released.1.tracked_borrow(), view_before_return, view@)
+                } else {
+                    loan.transferred(inventory, settlement, released.3.tracked_borrow(),
+                        self.backing_id(), released.0@.0, released.2@.unwrap())
+                };
+                if source.is_some() {
+                    compared.3.unwrap().forward(source.unwrap().0, entered, view@, 1);
+                }
+                let tracked settled = PushSettlement {
+                    comparison: compared.0, compared: compared_view, retry: compared.2, raw: compared.3,
+                    idle: compared.5.idle, actor: Some(actor), debt: None, release: Some(released.0@),
+                    revision: released.1, retainer: released.2@, handoff: released.3,
+                };
+            }
+            proof_with! { |= Tracked(settled) }
+            false
+        }
+    }
+}
