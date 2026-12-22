@@ -28,6 +28,7 @@ use crate::pool::banked_lifo::trusted::{CohortRoots, MetadataKey, lemma_len_subs
 pub(in crate::pool::banked_lifo) use super::outstanding::{
     OutstandingLane, OutstandingPosition, OutstandingSponsor,
 };
+pub(in crate::pool::banked_lifo) use super::payment_history::PaymentHistory;
 use super::predecessors::PredecessorCensus;
 use super::raw_lanes::RawLaneSnapshot;
 pub(in crate::pool::banked_lifo) use super::survivors::{MemberPosition, MemberSurvivor};
@@ -42,6 +43,7 @@ pub(in crate::pool::banked_lifo) tracked struct CensusSource<'a> {
     pub tracked debts: &'a DebtInvariant,
     pub tracked sponsor: Option<OutstandingSponsor<'a>>,
     pub tracked survivor: Option<MemberSurvivor<'a>>,
+    pub tracked history: Option<PaymentHistory<'a>>,
 }
 
 pub(in crate::pool::banked_lifo) tracked struct CohortCensus {
@@ -86,6 +88,7 @@ impl CensusSource<'_> {
         &&& head_ns != record_ns && head_ns != epoch_ns && head_ns != roster_ns
         &&& self.sponsor.is_some() ==> self.sponsor.unwrap().registered(records, backing, catalog)
         &&& self.survivor.is_some() ==> self.survivor.unwrap().registered(records, backing, catalog)
+        &&& self.history.is_some() ==> self.history.unwrap().registered(debts, self.records.inventory_id())
         &&& self.debts.constant() == (records, debts)
         &&& self.debts.namespace() != head_ns
         &&& self.debts.namespace() != roster_ns && self.debts.namespace() != self.backing.namespace()
@@ -113,6 +116,7 @@ impl CensusSource<'_> {
                 self.records.start_id(), self.backing.constant().1, head.0),
             self.survivor.is_some() ==> self.survivor.unwrap().registered(
                 self.records.start_id(), self.backing.constant().1, head.0),
+            self.history.is_some() ==> self.history.unwrap().registered(self.debts.constant().1, self.records.inventory_id()),
             held.0.id() == head.0 && held.0.capacity() == capacity,
             registered_roster(held.0, head.1, head.2, held.1, held.2),
             held.1.dom().len() == available,
@@ -129,10 +133,20 @@ impl CensusSource<'_> {
             held.0.project_roster(head.1, head.2, held.1, &held.2, &current.1);
             open_atomic_invariant_in_proof!(backing_credit => self.backing.inner() => backing => {
                 BackingPred::opened(self.backing.constant(), &backing);
-                let tracked proposals = records.sample_proposals(record_credit, &held.0, &current.1);
+                let tracked (floor, history) = if self.history.is_some() {
+                    let tracked earlier = self.history.tracked_borrow();
+                    earlier.project_registry(self.debts.constant().1, self.records.inventory_id());
+                    (earlier.floor(), Some(earlier.evidence()))
+                } else { (None, None) };
+                let tracked proposals = records.sample_proposals(record_credit, &held.0, &current.1, floor);
                 let tracked epochs = epochs.sample_current(epoch_credit);
                 let tracked predecessors = PredecessorCensus::read(&anchor, proposals.borrow_records(), self.debts, debt,
-                    &held.0, &current.1, debt_credit);
+                    history, &held.0, &current.1, debt_credit);
+                if self.history.is_some() {
+                    let earlier = self.history.unwrap();
+                    predecessors.project(root, proposals.records(), self.debts.constant());
+                    earlier.observe(predecessors.ledger(), Revision::of(proposals.records()), self.debts.constant().0);
+                }
                 let outstanding = if self.sponsor.is_some() {
                     self.sponsor.tracked_borrow().project(predecessors, root.value(), &held.0, &current.1)
                 } else {
@@ -330,6 +344,8 @@ impl CohortCensus {
         &&& self.predecessors().payers_at(head.0, capacity, self.parked())
         &&& self.outstanding_at(source.sponsor, capacity)
         &&& self.member_remainder_at(source.survivor, capacity)
+        &&& source.history.is_some() ==> source.history.unwrap().seen(
+            self.predecessors().ledger(), Revision::of(self.records()))
         &&& self.records().instance_id() == source.records.inventory_id()
         &&& self.records().key() == self.records().value().revision && self.records().value().valid()
         &&& self.records().value().registered_claims(source.records.capacity() as nat, source.records.locations())

@@ -39,10 +39,12 @@ impl Inventory {
     pub(in crate::pool::banked_lifo) proof fn sample_proposals(
         tracked &self, tracked credit: OpenInvariantCredit,
         tracked catalog: &SlotActorCatalog, tracked parked: &ParkedActors,
+        tracked floor: Option<&bitmap_inventory::samples>,
     ) -> (tracked observed: ProposalSample)
         requires
             self.valid(), self.proposal_registry().is_some(),
             self.proposal_registry().unwrap().0 == catalog.id(), parked.instance_id() == catalog.id(),
+            floor.is_some() ==> floor.unwrap().instance_id() == self.id(),
         ensures
             observed.records().instance_id() == self.id(),
             observed.records().key() == observed.records().value().revision,
@@ -50,10 +52,15 @@ impl Inventory {
             observed.records().value().registered_claims(self.capacity(), self.locations()),
             observed.book() == self.proposal_registry().unwrap().2,
             observed.parked() == parked.value(), observed.projects(catalog.capacity()),
+            floor.is_some() ==> FreeIds::follows_floor(*floor.unwrap(), Revision::of(observed.records())),
         opens_invariants [self.namespace()]
     {
         let tracked observed;
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
+            if floor.is_some() {
+                let tracked prior = floor.tracked_unwrap();
+                self.machine.earlier_sample(prior.key(), prior.value(), &state.0, prior);
+            }
             let tracked sample = self.machine.sample_current(&state.0);
             let tracked proposals = state.1.1.tracked_borrow();
             observed = ProposalCustody::sampled_positions(proposals, catalog, parked, sample);
