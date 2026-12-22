@@ -27,9 +27,9 @@ use std::{ptr, sync::atomic::Ordering};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-mod verus;
+mod receipts;
 #[cfg(verus_keep_ghost)]
-use self::verus::{HandoffEvents, returned_predecessor, successor_entry_completed};
+use self::receipts::{HandoffEvents, returned_predecessor, successor_entry_completed};
 
 verus! {
 broadcast use group_thread_view_axioms;
