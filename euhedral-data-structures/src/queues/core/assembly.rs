@@ -105,6 +105,11 @@ pub(in crate::queues) type FirstChunkSlots<T, S> =
     (Ghost<FirstChunkBinding<T, S>>, <S as Sealed>::Initialization);
 
 impl<T, S: SlotStorage<T>> Core<T, S> {
+    #[verifier::type_invariant]
+    closed spec fn consumer_flag_owns_head(&self) -> bool {
+        self.role_fields().consumer_flag().reader_head() == Some(self.head_counter().loc())
+    }
+
     spec fn configuration(&self) -> Config { padded_inner(self.config) }
 
     pub(in crate::queues) closed spec fn without_bounded_protocol(&self) -> bool {
@@ -360,7 +365,6 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             config.bounded_mode() ==> core.retains_first_chunk(initial.4@.0@.pointer(), initial.4@.0@.slot_values()),
     )]
     fn build(config: Config, max_pooled_chunks: usize, held: (bool, bool)) -> Self {
-        let (roles, (_producer, _consumer)) = RoleFlags::new(held.0, held.1);
         proof_decl! {
             let tracked mut entry;
             let tracked entry_seen;
@@ -393,6 +397,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         let tickets = {
             proof_with! { Tracked(&mut entry), Tracked(entry_seen) => (Tracked(credits), Tracked(head), Tracked(entry_cache), Tracked(words_seen)) }
             QueueWord::new_tickets(&config)
+        };
+        // Bind the consumer flag to its head while the first chunk is still boxed.
+        let (roles, (_producer, _consumer)) = verus_exec_expr! {
+            RoleFlags::new(held.0, held.1, Ghost(tickets.1.loc()))
         };
         let claim = QueueClaim::new();
         let allocated = AtomicUsize::new(0);
@@ -436,6 +444,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             -> initial: (Tracked<PointsTo<bool>>, Tracked<FirstChunkSlots<T, S>>, Tracked<Unpublished>)
         requires
             lease.binds(first),
+            roles.consumer_flag().reader_head() == Some(tickets.1.loc()),
             first == lease.pointer(),
             first.addr() != 0,
             lease.chunk_value().slot_values().len() == config.ring_layout().slots(),
@@ -584,10 +593,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     )]
     #[verus_spec(roles =>
         ensures *roles == self.role_fields(),
+            roles.consumer_flag().reader_head() == Some(self.head_counter().loc()),
         opens_invariants none
         no_unwind
     )]
     pub(in crate::queues) fn role_flags(&self) -> &RoleFlags {
+        proof! { use_type_invariant(self); }
         &crate::atomics::padding::padded_get(&self.shared).roles
     }
 }

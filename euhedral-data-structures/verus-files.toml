@@ -73,6 +73,7 @@ proven = [
     "src/queues/chunk/tagged_payload/bounded_release.rs",
     "src/queues/chunk/tagged_payload/physical.rs",
     "src/queues/consumer_claim.rs",
+    "src/queues/consumer_reader.rs",
     "src/queues/core/assembly.rs",
     "src/queues/core/assembly/activation.rs",
     "src/queues/core/assembly/activation/handles.rs",
@@ -178,6 +179,7 @@ proven = [
     "tests/unit/queues/bounded_activation.rs",
     "tests/unit/queues/chunk/terminal_scan.rs",
     "tests/unit/queues/chunk/typed_terminal.rs",
+    "tests/unit/queues/consumer_release.rs",
     "tests/unit/queues/core/actual_arc_role_control.rs",
     "tests/unit/queues/core/raw_chunk_retirement.rs",
 ]
@@ -205,11 +207,11 @@ proven = [
 "src/queues/chunk/compact_payload/native.rs" = "1990d4c9373ac952fd6fd0268c1809976bcb4b33baa059b433b63cfa1976c321"
 "src/queues/chunk/raw_owner/native.rs" = "3384068594c0b2fc0758dfef67532df4dd165d41b297def53ac80eb75bc74e38"
 "src/queues/chunk/tagged_payload/drop.rs" = "988614314e4033c8d1a98546cb7d9706e04f9546c991b7143ae6aeab067b8f29"
-"src/queues/mod.rs" = "587bdf6c8c19ca69569eeee099bd63319f760349f80b904ea442455434b51c1d"
+"src/queues/mod.rs" = "72d83add88332e689b3ce4660b37b5764a2cf07fe98d8422978362b99c1f6f84"
 "src/queues/partitioned/trusted.rs" = "0f6b53e19eb922666f8c68d13efba62905f1bac8204de760c2fc27a4b2528fbc"
 "src/queues/plain_queue/std_glue.rs" = "1cd745af1c12473f302c933cfd294c238913f3520595cdeeb2885ad9699f044a"
 "src/queues/queue/consumer_claims/trusted.rs" = "4e3f9cb0f8506035565f843b1ca1d4fe4f71711dd44af5c4a4965d52d9065c77"
-"src/queues/queue/role_types/role_drop.rs" = "14ad3f512236a131335dea2d5ac032738de020b27fe9fae744d3a8694baf7201"
+"src/queues/queue/role_types/role_drop.rs" = "1f9ab47ccf1328584dab6e17b2a6256a5917f260dce4e7589b74eafc11d7cb72"
 "src/queues/vec_prefix/storage.rs" = "5546bac87be312e5c55355701fa9b4fb6a2c23ced8f54614301859a3d39a25c0"
 "src/sync/claim_cell.rs" = "700d306885487bac877be887be7d51632b73d165adef47e68ea6859f828cde47"
 "src/sync/completion_hook.rs" = "9349c1b4d0bff3a140bfd713c147d252ab066dfe9b1fc5dfd16dcdb5b3f227f9"

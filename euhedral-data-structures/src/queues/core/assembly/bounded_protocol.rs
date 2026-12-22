@@ -165,6 +165,7 @@ impl<T> Core<T, TaggedSlot<T>> {
     )]
     pub(in crate::queues) fn attach_tagged_bounded_protocol(&mut self) {
         proof_decl! {
+            use_type_invariant(&*self);
             let ghost prior = *self;
             let tracked (protocol, reader, entry, words, allocation, seen, writer) =
                 TaggedBoundedState::activate(&*self, capacity, namespace, start);
@@ -240,6 +241,7 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
     )]
     pub(in crate::queues) fn attach_compact_bounded_protocol(&mut self) {
         proof_decl! {
+            use_type_invariant(&*self);
             let ghost prior = *self;
             let tracked (protocol, reader, entry, words, allocation, seen, writer) =
                 CompactBoundedState::activate(&*self, capacity, namespace, start);
@@ -281,6 +283,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let ghost prior = *self;
             let tracked startup = if attach {
                 let tracked (protocol, actors) = self.build_bounded_protocol(capacity, bounded_slot_namespace(), start);
+                use_type_invariant(&*self);
                 *self.bounded_protocol.borrow_mut() = Some(protocol);
                 BoundedHandleStart::Attached(actors)
             } else {

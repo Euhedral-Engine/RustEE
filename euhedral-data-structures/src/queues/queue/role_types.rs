@@ -5,6 +5,7 @@ mod handle_assembly;
 mod role_drop;
 
 use super::{Core, SlotStorage, TaggedSlot};
+use crate::queues::consumer_reader::ReaderLease;
 use crate::queues::role_access::RoleRight;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ThreadView;
@@ -86,6 +87,8 @@ pub struct Consumer<T, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
     pub(super) role: PhantomData<C>,
     #[allow(dead_code, reason = "linear role ownership is erased from the native handle")]
     custody: Tracked<Option<RoleRight>>,
+    #[allow(dead_code, reason = "physical reader custody is erased from the native handle")]
+    reader: Tracked<Option<ReaderLease>>,
 }
 
 impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
@@ -166,16 +169,38 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
     pub(in crate::queues) closed spec fn carried(&self) -> Option<RoleRight> { self.custody@ }
 
     proof fn bind_custody(&self)
-        ensures self.carried() == self.custody@,
+        ensures self.carried() == self.custody@, self.carried_reader() == self.reader@,
     {}
 
+
+    pub(in crate::queues) closed spec fn carried_reader(&self) -> Option<ReaderLease> { self.reader@ }
+
+    pub closed spec fn can_release(&self, view: ThreadView) -> bool {
+        self.release_bound() && self.accessible_at(view)
+    }
+
+    pub(in crate::queues) proof fn can_release_at(&self, view: ThreadView)
+        ensures self.can_release(view) == (self.release_bound() && self.accessible_at(view)),
+    {}
+
+    pub(in crate::queues) open spec fn release_bound(&self) -> bool {
+        &&& self.carried() matches Some(right)
+        &&& right.matches(&self.arc().role_fields().consumer_flag())
+        &&& right.reader_id() == ReaderLease::reader_id(self.carried_reader())
+        &&& self.carried_reader() matches Some(reader) ==> {
+            &&& reader.matches(self.arc().role_fields().consumer_flag().id(), right.stamp())
+            &&& reader.head() == self.arc().head_counter().loc()
+            &&& reader.unclaimed()
+        }
+    }
 
     pub closed spec fn can_use(&self, view: ThreadView) -> bool {
         self.accessible_at(view)
     }
 
     pub(in crate::queues) open spec fn accessible_at(&self, view: ThreadView) -> bool {
-        self.carried() matches Some(right) && view.contains(right.required_view())
+        &&& self.carried() matches Some(right) && view.contains(right.required_view())
+        &&& self.carried_reader() matches Some(reader) ==> view.contains(reader.required_view())
     }
 
     pub(in crate::queues) proof fn can_use_at(&self, view: ThreadView)
