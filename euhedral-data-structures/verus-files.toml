@@ -137,6 +137,7 @@ proven = [
     "src/queues/verus/bounded_fifo.rs",
     "src/queues/verus/bounded_physical.rs",
     "src/queues/verus/bounded_physical/live.rs",
+    "src/queues/verus/bounded_physical/publications.rs",
     "src/queues/verus/bounded_physical/rear.rs",
     "src/queues/verus/bounded_physical/terminal.rs",
     "src/queues/verus/bounded_reuse_view.rs",

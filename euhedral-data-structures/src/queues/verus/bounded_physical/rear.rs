@@ -159,7 +159,7 @@ pub(in crate::queues) proof fn lend_rear_vacancy<T, S: SlotStorage<T>, R: Object
 {
     live_parts_valid(key, live);
     physical_parts_valid(key, live.0);
-    let tracked (parts, (mut authority, parked)) = live;
+    let tracked (parts, (mut authority, (parked, journal))) = live;
     authority.agree(writer);
     let ghost progress = writer@;
     let ghost index = key.index(progress.end);
@@ -171,7 +171,7 @@ pub(in crate::queues) proof fn lend_rear_vacancy<T, S: SlotStorage<T>, R: Object
     let tracked loan = vacant.tracked_remove(index);
     let tracked parts = pack_physical(key, window, cells, publication, reader, vacant);
     authority.update(writer, WriterProgress { reserved: true, ..progress });
-    (assemble(key, parts, authority, parked), reservation, loan, Ghost(required))
+    (assemble(key, parts, authority, parked, journal), reservation, loan, Ghost(required))
 }
 
 } // verus!

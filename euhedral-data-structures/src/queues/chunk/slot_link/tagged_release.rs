@@ -4,12 +4,18 @@
 use super::ByteTag;
 use crate::queues::chunk::{FULL, TaggedSlot};
 use crate::queues::core::Core;
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::bounded_physical::publications::record_released;
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::publication_registry::{EnqueuedPublication, Publication};
 use core::sync::atomic::Ordering;
 use vstd::open_atomic_invariant;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use crate::queues::chunk::tagged_payload::physical::{TaggedCell, records as tagged_records};
+use crate::queues::chunk::tagged_payload::physical::{
+    PublicationParts, TaggedCell, records as tagged_records,
+};
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::tagged_payload::{PublishedValue, TaggedBoundedState};
 #[cfg(verus_keep_ghost)]
@@ -89,7 +95,7 @@ impl ByteTag {
             Tracked(writer): Tracked<&mut PhysicalWriter>, Tracked(view): Tracked<&mut ViewSeen>,
             Tracked(rear): Tracked<RearReservation>, Tracked(staged): Tracked<TaggedCell<T>>
             -> completed: (Tracked<crate::queues::role_access::RoleRight>,
-                Ghost<TaggedCommit<T>>)
+                Ghost<TaggedCommit<T>>, Tracked<EnqueuedPublication<PublicationParts<T>, u8>>)
         requires
             protocol.matches_core(_core),
             old(writer).id() == protocol.writer_id(), old(writer)@.reserved,
@@ -112,6 +118,11 @@ impl ByteTag {
             }),
             final(view)@.contains(old(view)@),
             completed.0@ == rear.role(),
+            Some(completed.2@.registry()) == protocol.shared_key().registry,
+            completed.2@.record() == (Publication {
+                ticket: old(writer)@.end, cell: self.loc(), message: completed.1@.message,
+                payload: completed.1@.payload,
+            }),
             completed.1@.appends(_slot, staged.value().value(), old(view)@, final(view)@),
             tagged_records(protocol.slot_values(),
                 (old(writer)@.end % protocol.shared_key().window.cells.len() as int) as usize,
@@ -128,6 +139,8 @@ impl ByteTag {
             let tracked shared = protocol.borrow_slots(_core);
             let tracked returned;
             let ghost written;
+            let tracked enqueued;
+            let tracked registry = protocol.publication_instance();
         }
         verus_exec_expr! {{
             open_atomic_invariant!(shared.inner() => live => {
@@ -138,7 +151,7 @@ impl ByteTag {
                     _slot.bounded_word_is_tag();
                     live.1.0.agree(writer);
                 }
-                let tracked (parts, (mut authority, parked)) = live;
+                let tracked (parts, (mut authority, (parked, journal))) = live;
                 let ghost progress = writer@;
                 let ghost i = key.index(progress.end);
                 let ghost before = view@;
@@ -162,21 +175,28 @@ impl ByteTag {
                     let ghost prior_cells = cells.insert(i, (prior, empty));
                     cells.tracked_insert(i, (point, empty));
                     assert(cells.insert(i, (prior, empty)) =~= prior_cells);
-                    let tracked (next, role) = finish_release(key,
-                        (words, (cells, (publication, (consumer, vacant)))), rear, right,
+                    let tracked parts = (words, (cells, (publication, (consumer, vacant))));
+                    let ghost prior_parts = parts;
+                    let tracked (next, role) = finish_release(key, parts, rear, right,
                         prior, FULL, release, before, view@);
+                    let ghost record = Publication {
+                        ticket: progress.end, cell: self.loc(), message, payload: written.payload,
+                    };
+                    let tracked (journal, receipt) = record_released(key, prior_parts, next,
+                        journal, registry, key.registry.unwrap(), record);
+                    enqueued = receipt;
                     physical_parts_valid(key, next);
                     progress.tickets.tail_word().get_timestamp_monotonic(view@, progress.seen);
                     progress.tickets.epoch_word().get_timestamp_monotonic(view@, progress.seen);
                     authority.update(writer, WriterProgress {
                         end: progress.end + 1, reserved: false, seen: view@, ..progress
                     });
-                    live = assemble(key, next, authority, parked);
+                    live = assemble(key, next, authority, parked, journal);
                     returned = role;
                 }
             });
         }};
-        proof_with! { |= (Tracked(returned), Ghost(written)) }
+        proof_with! { |= (Tracked(returned), Ghost(written), Tracked(enqueued)) }
         ()
     }
 }

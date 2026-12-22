@@ -7,10 +7,12 @@ pub(in crate::queues::chunk) mod transition;
 use super::{CompactPointer, PointerSlot};
 use crate::queues::chunk::boxed_storage::compact_release_types::{Key, Live, Predicate, Request};
 use crate::queues::core::Core;
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::publication_registry::{EnqueuedPublication, Publication};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::physical::{CompactBoundedState, CompactCommit};
+use super::physical::{CompactBoundedState, CompactCommit, PublicationParts};
 #[cfg(verus_keep_ghost)]
 use crate::queues::role_access::RoleRight;
 #[cfg(verus_keep_ghost)]
@@ -45,7 +47,7 @@ impl<T: CompactPointer> PointerSlot<T> {
             Tracked(writer): Tracked<PhysicalWriter>, Tracked(view): Tracked<&mut ViewSeen>,
             Tracked(role): Tracked<RoleRight>
             -> finished: (Tracked<RoleRight>, Tracked<PhysicalWriter>,
-                Ghost<CompactCommit<T>>)
+                Ghost<CompactCommit<T>>, Tracked<EnqueuedPublication<PublicationParts<T>, *mut u8>>)
         requires
             protocol.matches_core(_core), !writer@.reserved, writer.id() == protocol.writer_id(),
             role.matches(&_core.role_fields().producer_flag()),
@@ -63,6 +65,11 @@ impl<T: CompactPointer> PointerSlot<T> {
             finished.1@@ == (WriterProgress { end: writer@.end + 1, seen: final(view)@, ..writer@ }),
             final(view)@.contains(old(view)@),
             finished.0@ == role,
+            Some(finished.3@.registry()) == protocol.shared_key().registry,
+            finished.3@.record() == (Publication {
+                ticket: writer@.end, cell: self.bounded_word(), message: finished.2@.history().message,
+                payload: finished.2@.payload,
+            }),
             finished.2@.appends(protocol.slot_values(),
                 (writer@.end % protocol.window_key().cells.len() as int) as usize,
                 value, old(view)@, final(view)@),
@@ -88,7 +95,8 @@ impl<T: CompactPointer> PointerSlot<T> {
             let ghost i = key.index(writer@.end);
             assert(self.bounded_word() == key.window.cells[i as int]);
             self.bounded_word_is_tag();
-            let tracked request = transition::CompactWrite { core: _core, slots, writer, role, owner };
+            let tracked registry = protocol.publication_instance();
+            let tracked request = transition::CompactWrite { core: _core, slots, writer, role, owner, registry };
             let ghost staged = (self.ptr.loc(), raw, view@);
             let ghost pending = request;
             pending.prove_ready(key, staged);
@@ -100,9 +108,9 @@ impl<T: CompactPointer> PointerSlot<T> {
         };
         proof_decl! {
             pending.project_completion(key, staged, _write@, _completed@, view@);
-            let tracked (returned, next_writer, Ghost(records)) = _completed.get();
+            let tracked (returned, next_writer, Ghost(records), enqueued) = _completed.get();
         }
-        proof_with! { |= (Tracked(returned), Tracked(next_writer), Ghost(records)) }
+        proof_with! { |= (Tracked(returned), Tracked(next_writer), Ghost(records), Tracked(enqueued)) }
         ()
     }
 }

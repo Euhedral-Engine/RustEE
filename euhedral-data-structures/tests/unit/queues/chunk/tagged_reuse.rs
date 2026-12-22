@@ -88,6 +88,7 @@ fn tagged_turn(core: &Core<u64, TaggedSlot<u64>>, tail: i64, item: u64) -> i64 {
         let ghost reader_seen = reader@.seen;
         let tracked returned;
         let ghost write;
+        let tracked enqueued;
         let ghost _tail_release;
         reveal_with_fuel(vstd::arithmetic::power::pow, 4);
         assert(vstd::arithmetic::power2::pow2(1) == 2) by (compute);
@@ -101,7 +102,7 @@ fn tagged_turn(core: &Core<u64, TaggedSlot<u64>>, tail: i64, item: u64) -> i64 {
     // SAFETY: Credit authorizes initialization of this exact vacant rear.
     unsafe {
         proof_with! { Tracked(protocol), Tracked(&mut *writer), Tracked(&mut *seen), Tracked(producer)
-        => (Tracked(returned), Ghost(write)) }
+        => (Tracked(returned), Ghost(write), Tracked(enqueued)) }
         rear.publish_bounded_payload(core, item);
     }
     proof! { assert(INCREMENT == 2) by (compute); }
@@ -124,11 +125,11 @@ fn tagged_turn(core: &Core<u64, TaggedSlot<u64>>, tail: i64, item: u64) -> i64 {
         => (Tracked(cursor), Ghost(head_read)) }
         core.bounded_front_slot::<PublicationParts<u64>, Vacancy<u64>, u8>()
     };
-    proof_decl! { let ghost poll; }
+    proof_decl! { let ghost poll; let tracked claimed; }
     // SAFETY: This is the exact front sampled with the original consumer right.
     let recovered = unsafe {
         proof_with! { Tracked(protocol), Tracked(consumer), Tracked(&mut *reader), Tracked(&mut *seen),
-        Tracked(cursor), Ghost(head_read) => Ghost(poll) }
+        Tracked(cursor), Ghost(head_read) => (Ghost(poll), Tracked(claimed)) }
         slot.poll_bounded_payload(core, head)
     };
     proof! {
@@ -139,8 +140,12 @@ fn tagged_turn(core: &Core<u64, TaggedSlot<u64>>, tail: i64, item: u64) -> i64 {
         read_after_publication(poll.front, EMPTY, write.before, write.after,
             write.seen_before, write.release, reader_seen);
         assert(recovered.is_some());
+        assert(claimed.is_some());
+        let tracked claimed = claimed.tracked_unwrap();
+        claimed.agrees_with(&enqueued);
+        assert(recovered.unwrap() == item);
         assert(poll.front.word == FULL);
-        assert(write.release.timestamp <= poll.front.read.timestamp);
+        assert(poll.front.read.timestamp == write.release.timestamp);
         assert(write.appends(&protocol.slot_values()[ticket % 2], item, before, write.release.message_view));
     }
     proof_decl! { let ghost completed = (write, poll.consumed.unwrap().clear); }

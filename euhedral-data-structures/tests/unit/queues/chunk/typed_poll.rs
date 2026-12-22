@@ -66,7 +66,7 @@ fn releases_the_original_compact_item_into_the_adopted_bounded_allocation<T: Com
     };
     // SAFETY: The producer owns this original vacant rear slot.
     unsafe {
-        proof_with! { Tracked(protocol), Tracked(writer), Tracked(&mut seen), Tracked(producer) => (Tracked(returned), Tracked(next_writer), Ghost(publication)) }
+        proof_with! { Tracked(protocol), Tracked(writer), Tracked(&mut seen), Tracked(producer) => (Tracked(returned), Tracked(next_writer), Ghost(publication), _) }
         slot.publish_bounded_payload(core, item);
     }
     proof! {
@@ -131,7 +131,7 @@ fn releases_the_original_compact_item_into_the_adopted_bounded_allocation<T: Com
     let recovered = unsafe {
         proof_with! {
             Tracked(protocol), Tracked(&consumer), Tracked(&mut reader), Tracked(&mut seen),
-            Tracked(cursor), Ghost(head_read) => Ghost(events)
+            Tracked(cursor), Ghost(head_read) => (Ghost(events), _)
         }
         front.poll_bounded_payload(core, head)
     };
@@ -234,7 +234,7 @@ fn releases_the_original_tagged_item_into_the_adopted_bounded_allocation(item: u
     proof_decl! { let ghost before = seen@; }
     // SAFETY: The producer owns this original vacant rear slot.
     unsafe {
-        proof_with! { Tracked(protocol), Tracked(&mut next_writer), Tracked(&mut seen), Tracked(producer) => (Tracked(returned), Ghost(publication)) }
+        proof_with! { Tracked(protocol), Tracked(&mut next_writer), Tracked(&mut seen), Tracked(producer) => (Tracked(returned), Ghost(publication), _) }
         slot.publish_bounded_payload(core, item);
     }
     proof! {
@@ -295,7 +295,7 @@ fn releases_the_original_tagged_item_into_the_adopted_bounded_allocation(item: u
     let recovered = unsafe {
         proof_with! {
             Tracked(protocol), Tracked(&consumer), Tracked(&mut reader), Tracked(&mut seen),
-            Tracked(cursor), Ghost(head_read) => Ghost(events)
+            Tracked(cursor), Ghost(head_read) => (Ghost(events), _)
         }
         front.poll_bounded_payload(core, head)
     };

@@ -170,7 +170,7 @@ impl QueueWord {
                     physical_parts_valid(key, state.0);
                     state.1.0.agree(writer);
                 }
-                let tracked (parts, (mut authority, parked)) = state;
+                let tracked (parts, (mut authority, (parked, journal))) = state;
                 let tracked (words, (cells, (Ghost(publication), (reader, vacant)))) = parts;
                 let tracked mut window = Window::unpack(words, key.window);
                 let ghost prior = window;
@@ -191,7 +191,7 @@ impl QueueWord {
                     authority.update(writer, WriterProgress {
                         tickets: window.tickets, seen: view@, ..progress
                     });
-                    state = assemble(key, parts, authority, parked);
+                    state = assemble(key, parts, authority, parked, journal);
                     published = write;
                 }
             });

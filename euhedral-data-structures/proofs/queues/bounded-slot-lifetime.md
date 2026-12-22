@@ -113,5 +113,9 @@ poll takes the selected slot's item, writes EMPTY, and releases the exact
 next head. The capacity-one [tagged](../../tests/unit/queues/chunk/tagged_reuse.rs)
 and [compact](../../tests/unit/queues/chunk/compact_reuse.rs) clients carry
 that head publication into credit renewal and reuse the original physical
-slot after its EMPTY write. Public dispatch and peek still need their caller
-proofs. Final cleanup needs reader handback and a view covering retained payloads.
+slot after its EMPTY write. An erased FIFO publication record binds each
+successful claim to the exact payload and Release stamp at its logical
+ticket. The compact client also proves that the acquired and reloaded
+pointer is that publication's pointer. Public dispatch and peek still need
+their caller proofs. Final cleanup needs reader handback and a view covering
+retained payloads.

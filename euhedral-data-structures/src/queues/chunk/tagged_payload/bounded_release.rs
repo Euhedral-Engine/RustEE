@@ -3,11 +3,13 @@
 
 use super::TaggedSlot;
 use crate::queues::core::Core;
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::publication_registry::{EnqueuedPublication, Publication};
 use vstd::open_atomic_invariant;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::physical::{TaggedBoundedState, records};
+use super::physical::{PublicationParts, TaggedBoundedState, records};
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::slot_link::TaggedCommit;
 #[cfg(verus_keep_ghost)]
@@ -46,7 +48,7 @@ impl<T> TaggedSlot<T> {
         with Tracked(protocol): Tracked<&TaggedBoundedState<T>>,
             Tracked(writer): Tracked<&mut PhysicalWriter>, Tracked(view): Tracked<&mut ViewSeen>,
             Tracked(role): Tracked<RoleRight>
-            -> finished: (Tracked<RoleRight>, Ghost<TaggedCommit<T>>)
+            -> finished: (Tracked<RoleRight>, Ghost<TaggedCommit<T>>, Tracked<EnqueuedPublication<PublicationParts<T>, u8>>)
         requires
             protocol.matches_core(core), old(writer).id() == protocol.writer_id(), !old(writer)@.reserved,
             role.matches(&core.role_fields().producer_flag()),
@@ -66,6 +68,11 @@ impl<T> TaggedSlot<T> {
             }),
             final(view)@.contains(old(view)@),
             finished.0@ == role,
+            Some(finished.2@.registry()) == protocol.shared_key().registry,
+            finished.2@.record() == (Publication {
+                ticket: old(writer)@.end, cell: self.bounded_word(), message: finished.1@.message,
+                payload: finished.1@.payload,
+            }),
             finished.1@.appends(self, value, old(view)@, final(view)@),
             records(protocol.slot_values(),
                 (old(writer)@.end % protocol.shared_key().window.cells.len() as int) as usize,
@@ -110,17 +117,18 @@ impl<T> TaggedSlot<T> {
             *view = initialized;
             let tracked returned;
             let ghost written;
+            let tracked enqueued;
             self.bounded_word_is_tag();
         }
         // SAFETY: The reservation owns this slot, and the original value cell is initialized.
         unsafe {
             proof_with! {
                 Tracked(protocol), Tracked(writer), Tracked(view), Tracked(rear), Tracked(staged)
-                    => (Tracked(returned), Ghost(written))
+                    => (Tracked(returned), Ghost(written), Tracked(enqueued))
             }
             self.state.release_bounded_tag(core, self);
         }
-        proof_with! { |= (Tracked(returned), Ghost(written)) }
+        proof_with! { |= (Tracked(returned), Ghost(written), Tracked(enqueued)) }
         ()
     }
 }

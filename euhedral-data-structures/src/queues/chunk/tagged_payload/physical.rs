@@ -14,6 +14,7 @@ use crate::queues::verus::bounded_physical::{
 };
 use crate::queues::verus::bounded_spsc::{BoundedKey, Window};
 use crate::queues::verus::front_history::FrontMessage;
+use crate::queues::verus::publication_registry::PublicationInstance;
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, ViewSeen};
 use vstd::cell::CellId;
@@ -26,6 +27,7 @@ verus! {
 pub tracked struct TaggedBoundedState<T> {
     ghost values: Seq<TaggedSlot<T>>,
     tracked slots: PhysicalInvariant<PublicationParts<T>, Vacancy<T>, u8>,
+    tracked registry: PublicationInstance,
 }
 
 
@@ -150,10 +152,19 @@ impl<T> TaggedBoundedState<T> {
     pub(in crate::queues) closed spec fn matches_physical_slots(&self) -> bool {
         let key = self.shared_key();
         &&& self.has_typed_custody()
+        &&& key.registry == Some(self.registry.id())
         &&& key.window.cells == physical_cells(self.slot_values(), |slot: TaggedSlot<T>| slot.bounded_word())
         &&& key.vacancy == crate::queues::queue_utils::EMPTY
         &&& key.payload == crate::queues::chunk::tagged_allocation::tagged_payload_word()
         &&& key.claim_history == (|point: AtomicPointsTo<u8>| crate::queues::consumer_reader::ClaimedHistory::Tag(Ghost(point)))
+    }
+
+    pub(in crate::queues::chunk) proof fn publication_instance(tracked &self)
+        -> (tracked registry: &PublicationInstance)
+        requires self.matches_physical_slots(),
+        ensures Some(registry.id()) == self.shared_key().registry,
+    {
+        &self.registry
     }
 
     pub(in crate::queues::chunk) proof fn borrow_slots<'a>(
@@ -201,13 +212,13 @@ impl<T> TaggedBoundedState<T> {
     {
         assert(key.cells =~= physical_cells(values, |slot: TaggedSlot<T>| slot.bounded_word()));
         let tracked concrete = window.initial_for::<PublicationParts<T>>(key, floor, seen@);
-        let tracked (slots, reader, initial, writer) = tagged_allocation::install_physical(
+        let tracked (slots, reader, initial, writer, registry) = tagged_allocation::install_physical(
             values, key, namespace, |i, data, point, message| records(values, i, data, point, message),
             init, concrete, floor, seen, allocation_seen);
         assert(slots.constant().records == (|i: usize, right: PublicationParts<T>,
             point: AtomicPointsTo<u8>, message: FrontMessage<u8>| records(values, i, right, point, message)));
         assert(slots.constant().vacant == (|i: usize, right: Vacancy<T>, view: ThreadView| tagged_vacancy(values, i, right, view)));
-        let tracked state = Self { values, slots };
+        let tracked state = Self { values, slots, registry };
         assert(state.has_typed_custody());
         (state, reader, initial, writer)
     }

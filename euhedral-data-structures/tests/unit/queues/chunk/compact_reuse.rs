@@ -89,6 +89,7 @@ fn compact_turn<T: CompactPointer>(core: &Core<T, PointerSlot<T>>, tail: i64, it
         let tracked returned;
         let tracked mut next_writer;
         let ghost write;
+        let tracked enqueued;
         let ghost _tail_release;
         reveal_with_fuel(vstd::arithmetic::power::pow, 4);
         assert(vstd::arithmetic::power2::pow2(1) == 2) by (compute);
@@ -102,7 +103,7 @@ fn compact_turn<T: CompactPointer>(core: &Core<T, PointerSlot<T>>, tail: i64, it
     // SAFETY: Credit authorizes initialization of this exact vacant rear.
     unsafe {
         proof_with! { Tracked(protocol), Tracked(writer), Tracked(&mut *seen), Tracked(producer)
-        => (Tracked(returned), Tracked(next_writer), Ghost(write)) }
+        => (Tracked(returned), Tracked(next_writer), Ghost(write), Tracked(enqueued)) }
         rear.publish_bounded_payload(core, item);
     }
     proof! { assert(INCREMENT == 2) by (compute); }
@@ -125,11 +126,11 @@ fn compact_turn<T: CompactPointer>(core: &Core<T, PointerSlot<T>>, tail: i64, it
         => (Tracked(cursor), Ghost(head_read)) }
         core.bounded_front_slot::<PublicationParts<T>, (), *mut u8>()
     };
-    proof_decl! { let ghost poll; }
+    proof_decl! { let ghost poll; let tracked claimed; }
     // SAFETY: This is the exact front sampled with the original consumer right.
     let recovered = unsafe {
         proof_with! { Tracked(protocol), Tracked(consumer), Tracked(&mut *reader), Tracked(&mut *seen),
-        Tracked(cursor), Ghost(head_read) => Ghost(poll) }
+        Tracked(cursor), Ghost(head_read) => (Ghost(poll), Tracked(claimed)) }
         slot.poll_bounded_payload(core, head)
     };
     proof! {
@@ -141,13 +142,22 @@ fn compact_turn<T: CompactPointer>(core: &Core<T, PointerSlot<T>>, tail: i64, it
         read_after_publication(poll.front, null_mut::<u8>(), history.before, history.after,
             history.seen_before, history.release, reader_seen);
         assert(recovered.is_some());
+        assert(claimed.is_some());
+        let tracked claimed = claimed.tracked_unwrap();
+        claimed.agrees_with(&enqueued);
         let hit = poll.consumed.unwrap();
+        assert(hit.publication == write.payload);
+        write.item_matches_record();
+        assert(write.item() == item);
+        assert(recovered.unwrap() == item);
         assert(hit.publication.1@.value() == poll.front.word);
         assert(hit.reload.word == poll.front.word);
         assert(hit.reload.read.timestamp == poll.front.read.timestamp);
         assert(recovered.unwrap() == packed_item(hit.publication));
         assert(poll.front.word.addr() != 0 && poll.front.word.addr() != LINK_ADDRESS);
-        assert(history.release.timestamp <= poll.front.read.timestamp);
+        assert(poll.front.read.timestamp == history.release.timestamp);
+        assert(poll.front.word == history.message.word);
+        assert(hit.reload.word == write.raw());
         assert(write.appends(protocol.slot_values(), (ticket % 2) as usize, item, before, history.release.message_view));
     }
     proof_decl! { let ghost completed = (write, poll.consumed.unwrap().clear); }
