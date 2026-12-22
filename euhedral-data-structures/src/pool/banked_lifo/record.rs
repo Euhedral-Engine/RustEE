@@ -1039,21 +1039,7 @@ impl Record {
                                     assert(false);
                                 }
                             }
-                            let stamp = FieldStamp { point: permissions.0, last: event.load_timestamp + 1 };
-                            assert(permissions.0.hist().contains_timestamp(stamp.last));
-                            assert forall|at: nat| #[trigger] permissions.0.hist().contains_timestamp(at)
-                                implies at <= stamp.last by {
-                                if at != stamp.last { assert(before.hist().contains_timestamp(at)); }
-                            }
-                            assert forall|at: nat| previous.first_debt <= at <= stamp.last
-                                implies #[trigger] permissions.0.hist().contains_timestamp(at) by {
-                                if at != stamp.last { assert(before.hist().contains_timestamp(at)); }
-                            }
-                            assert forall|at: nat| previous.first_debt < at <= stamp.last
-                                implies #[trigger] permissions.0.hist().value(at) == NO_DEBT as u64 by {
-                                if at != stamp.last { assert(before.hist().value(at) == NO_DEBT as u64); }
-                            }
-                            let updated = FieldState { debt: stamp, ..previous };
+                            let updated = previous.extend_debt_suffix(permissions.0, caller, vs@, word, event);
                             lease.update_writer(&mut authority, updated);
                             evidence = (before, permissions.0, event);
                             fields = (permissions, authority);
