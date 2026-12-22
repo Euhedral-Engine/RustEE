@@ -10,9 +10,11 @@ use super::encoding::FIRST_EPOCH;
 use super::free_ids::ceil_words;
 use super::record::NO_DEBT;
 #[cfg(verus_keep_ghost)]
+use super::references::ReferenceCount;
+#[cfg(verus_keep_ghost)]
 use super::trusted::LinkPublication;
 #[cfg(verus_keep_ghost)]
-use super::trusted::backings::BackingPred;
+use super::trusted::backings::{BackingPred, RecordSupport};
 #[cfg(verus_keep_ghost)]
 use super::trusted::chain::{ChainEdit, publication_in};
 #[cfg(verus_keep_ghost)]
@@ -153,7 +155,8 @@ impl BankedLifo {
     #[verus_spec(id =>
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(origin): Tracked<&RetainOrigin>, Ghost(head): Ghost<&LifoHead>,
-            Ghost(link_ns): Ghost<int>, Ghost(tip): Ghost<LinkPublication>
+            Ghost(link_ns): Ghost<int>, Ghost(tip): Ghost<LinkPublication>, Ghost(previous): Ghost<usize>,
+            Tracked(source): Tracked<Option<(&ReferenceCount, &RecordSupport)>>
             -> receipt: Tracked<(SeenLink, Option<RootProposal>, Ghost<(u32, ThreadView, ThreadView, RecordAllocation, Option<FieldWrites>)>)>
         requires
             head.uses(self, link_ns), self.record_allocation_shape(),
@@ -162,6 +165,15 @@ impl BankedLifo {
             top < self.capacity(), publication_in(self.link_directory(), top, Some(tip)), tip.seen(old(view)@),
             self.epoch_at(epoch, origin.identity()), origin.seen(self.backing_id(), old(view)@),
             epoch != FIRST_EPOCH ==> epoch < self.epochs@.len(),
+            source.is_some() == (previous != FIRST_EPOCH),
+            source.is_some() ==> {
+                let (count, support) = source.unwrap();
+                &&& self.record_at(previous) && previous < self.records@.len()
+                &&& count == self.records@[previous as int].ref_count()
+                &&& support.for_registry(self.backing_id()) && support.snapshot().is_some()
+                &&& support.snapshot().unwrap().acquired(count, old(view)@, 1)
+                &&& support.snapshot().unwrap().publication.value().binding.matches(&self.free_records, previous)
+            },
             origin.record_namespace().is_some() ==> {
                 &&& epoch != FIRST_EPOCH
                 &&& origin.record_namespace().unwrap() != self.backing_namespace()
@@ -183,6 +195,7 @@ impl BankedLifo {
                     let record = self.records@[id.unwrap() as int];
                     let (candidate, budget, draft) = receipt@.1.unwrap();
                     let fields = candidate.value().fields;
+                    &&& id.unwrap() != previous
                     &&& reservation.claim.is_some() && reservation.sweep.is_none()
                     &&& self.witnessed_record_claim(id.unwrap(), bound, reservation.claim.unwrap(), sampled, allocated)
                     &&& candidate.value().binding.key == record.key()
@@ -245,9 +258,19 @@ impl BankedLifo {
             };
         };
         proof_decl! {
-            let tracked claim = attempt.claim.tracked_unwrap();
+            let tracked mut claim = attempt.claim.tracked_unwrap();
             self.epoch_allocation_range(*ready);
             self.project_record_at(proposed);
+            let tracked backing = self.allocator_backing();
+            let tracked backing_credit = create_open_invariant_credit();
+            let tracked record_credit = create_open_invariant_credit();
+            if source.is_some() {
+                self.project_record_at(previous);
+                let tracked (count, support) = source.tracked_unwrap();
+                support.snapshot().unwrap().forward(count, entered, allocated, 1);
+                count.distinct_reservation(&self.free_records, proposed, &mut claim.bit,
+                    support, allocated, 1, backing, backing_credit, record_credit);
+            }
             if epoch != FIRST_EPOCH {
                 self.project_counted_epoch(epoch, origin.identity());
                 self.confirm_counted_epoch_at(*ready, origin.identity());
