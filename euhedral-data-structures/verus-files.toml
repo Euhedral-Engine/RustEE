@@ -61,6 +61,8 @@ proven = [
     "src/pool/banked_lifo/custody.rs",
     "src/pool/banked_lifo/custody/construction.rs",
     "src/pool/banked_lifo/custody/retirement.rs",
+    "src/pool/banked_lifo/custody/retirement/proof.rs",
+    "src/pool/banked_lifo/custody/retirement/proof/verus.rs",
     "src/pool/banked_lifo/custody/revalidation.rs",
     "src/pool/banked_lifo/encoding.rs",
     "src/pool/banked_lifo/epoch.rs",

@@ -12,7 +12,7 @@ use super::super::trusted::backings::RecordSupport;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::create_open_invariant_credit;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::debt_calls::{DebtCommitted, DebtCustody, DebtKey, DebtSettlement};
+use super::super::trusted::debt_calls::{DebtCommitted, DebtCustody, DebtSettlement};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::id_model::IdRelease;
 #[cfg(verus_keep_ghost)]
@@ -44,66 +44,14 @@ use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
 use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+mod proof;
+#[cfg(verus_keep_ghost)]
+pub(in crate::pool::banked_lifo) use proof::DebtPaymentDone;
+
 verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};
-
-/// The actual predecessor release completed, including the bitmap return when it was the last reference.
-pub(in crate::pool::banked_lifo) ghost struct DebtPaymentDone {
-    key: DebtKey,
-    units: ReferenceUnits,
-    entered: ThreadView,
-    decrement: RecordDecrement,
-    bitmap: Option<(IdRelease, ThreadView, bitmap_inventory::samples)>,
-}
-
-impl DebtPaymentDone {
-    pub closed spec fn key(self) -> DebtKey { self.key }
-
-    pub closed spec fn units(self) -> ReferenceUnits { self.units }
-
-    pub(in crate::pool::banked_lifo) closed spec fn bitmap_receipt(self) -> Option<bitmap_inventory::samples> {
-        if self.bitmap.is_some() { Some(self.bitmap.unwrap().2) } else { None }
-    }
-
-    pub(in crate::pool::banked_lifo) proof fn project_bitmap(
-        self, lifo: &BankedLifo, key: DebtKey, units: ReferenceUnits, entered: ThreadView, decrement: RecordDecrement,
-        returned: Option<(IdRelease, ThreadView)>, finished: ThreadView,
-    )
-        requires self.witnessed(lifo, key, units, entered, decrement, returned, finished),
-        ensures
-            self.bitmap_receipt().is_some() == returned.is_some(),
-            returned.is_some() ==> {
-                let (physical, observed) = returned.unwrap();
-                &&& physical.occupation == units.publication.value().binding.occupation
-                &&& lifo.free_records.released_at_revision(physical.occupation.index as usize, physical,
-                    self.bitmap_receipt().unwrap(), observed, finished)
-            },
-    {
-        if returned.is_some() {
-            let (physical, observed) = returned.unwrap();
-            assert(lifo.free_records.released_at_revision(units.publication.value().binding.key.index, physical,
-                self.bitmap_receipt().unwrap(), observed, finished));
-            assert(physical.occupation.index == units.publication.value().binding.key.index);
-        }
-    }
-
-    pub(in crate::pool::banked_lifo) closed spec fn witnessed(
-        self, lifo: &BankedLifo, key: DebtKey, units: ReferenceUnits,
-        entered: ThreadView, decrement: RecordDecrement, returned: Option<(IdRelease, ThreadView)>, finished: ThreadView,
-    ) -> bool {
-        let index = units.publication.value().binding.key.index;
-        &&& self.key == key && self.units == units && self.entered == entered && self.decrement == decrement
-        &&& returned.is_some() == self.bitmap.is_some()
-        &&& self.bitmap.is_some() ==> {
-            let (physical, observed, sample) = self.bitmap.unwrap();
-            &&& returned == Some((physical, observed))
-            &&& physical.occupation == units.publication.value().binding.occupation
-            &&& observed.contains(decrement.view)
-            &&& lifo.free_records.released_at_revision(index, physical, sample, observed, finished)
-        }
-    }
-}
 
 } // verus!
 
@@ -308,7 +256,8 @@ impl BankedLifo {
                     let ghost bitmap = if returned.is_some() {
                         Some((returned.unwrap().0, returned.unwrap().1, released.2.unwrap()))
                     } else { None };
-                    let ghost done = DebtPaymentDone { key: receipt.key(), units: owed.unwrap(), entered, decrement, bitmap };
+                    let ghost done = DebtPaymentDone::from_release(self, receipt.key(), owed.unwrap(), entered,
+                        decrement, returned, bitmap, vs@);
                     let tracked custody = self.debt_custody.borrow();
                     open_atomic_invariant_in_proof!(discharge_credit => custody.inner() => state => {
                         discharged = Some(DebtCustody::discharge(&mut state, paying, done));
