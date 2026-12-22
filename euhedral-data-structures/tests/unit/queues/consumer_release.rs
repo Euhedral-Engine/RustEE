@@ -92,9 +92,9 @@ fn a_bounded_constructor_releases_checkout_after_covering_the_initial_reader() {
         single_requires_exclusive_ownership();
         queue.bound_free_start_at_core(3, &startup);
         let ghost original = startup;
-        let tracked actors = startup.attached.tracked_unwrap();
+        let ghost actors = startup.attached.unwrap();
         let ghost expected = Some(actors.reader.id());
-        let tracked receiving = actors.slots_seen;
+        let tracked receiving = startup.checkout_seen;
         euhedral_weak_memory::thread_view::ThreadView::contains_refl(receiving@);
         assert(SpscQueue::<u64>::bounded_startup_covers(original, receiving@));
         assert(queue.consumer_checkout_ready(receiving@));

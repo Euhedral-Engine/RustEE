@@ -82,12 +82,12 @@ publication. It advances the advertised tail and leaves the FIFO's
 published end fixed. The tagged and compact clients each check both
 operations on the same adopted Core.
 
-The checked producer starts from the handle issued by the public
-constructor or a successful checkout of the same Core. Its affine writer
-right identifies the original slot protocol. The caller supplies a view
-covering the writer's latest progress and the allocation's initialization.
+The checked bounded offer uses the writer owned by the current producer
+handle. The public constructor or a successful checkout gives the handle
+that writer for the original slot protocol. The receiving view must
+cover the writer's progress and the allocation's initialization.
 The [producer clients](../../tests/unit/queues/bounded_activation.rs)
-carry that writer through successive tagged and compact offers.
+exercise successive tagged and compact offers with this custody.
 
 Each offer reads tail and epoch with Relaxed, in that order. When the
 epoch is exhausted, the head Acquire either confirms the existing floor
@@ -102,13 +102,15 @@ EMPTY write, and the exact tag or pointer write made by the slot Release.
 For a compact slot it retains the full pointer, including provenance, and
 the logical item. The following tail Release carries the publication view.
 
-The routine public offer shares the checked atomic primitives. Its
-dispatch still needs to carry the writer across calls and across producer
-release and checkout. The checkout proof starts from the original writer
-and an explicit receiving view.
+[Bounded producer ownership](bounded-producer-ownership.md) follows the
+writer through startup, the flag's Release, and successful Acquire.
+The public offer uses the Core path shared with growing queues.
+Connecting that path to the handle-owned proof is the remaining
+producer dispatch obligation.
 
 The checked front lookup carries the sampled head into poll. A successful
 poll takes the selected slot's item, writes EMPTY, and releases the exact
-next head. Public dispatch and producer reuse still need to carry that
-evidence. Peek needs to keep its shared slot borrow live until the reference
-ends. Final cleanup needs reader handback and a view covering retained payloads.
+next head. The [capacity-one tagged client](../../tests/unit/queues/chunk/tagged_reuse.rs)
+carries that head publication into credit renewal and reuses the original
+physical slot after its EMPTY write. Public dispatch, compact reuse, and peek still need their caller
+proofs. Final cleanup needs reader handback and a view covering retained payloads.

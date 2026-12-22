@@ -20,7 +20,7 @@ use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_
 mod receipt;
 #[cfg(verus_keep_ghost)]
 pub(in crate::queues) use receipt::{
-    BoundedAdmission, bounded_offer_ready, same_bounded_activation,
+    BoundedAdmission, bounded_offer_ready, bounded_writer_ready, same_bounded_activation,
 };
 
 verus! {
@@ -49,7 +49,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             Tracked(actors): Tracked<&mut BoundedActors<T, S>>, Tracked(role): Tracked<&RoleRight>,
             Tracked(view): Tracked<&mut ViewSeen> -> checked: Ghost<BoundedAdmission>
         requires
-            bounded_offer_ready(self, *old(actors), *role, old(view)@),
+            bounded_writer_ready(self, *old(actors), *role, old(view)@),
             shared.constant().window == old(actors).key@,
             shared.constant().writer == old(actors).writer.id(),
         ensures
@@ -89,7 +89,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let epoch = unsafe {
                 proof_with! {
                     Tracked(shared), Tracked(&mut actors.writer), Tracked(&mut actors.entry),
-                    Tracked(role), Tracked(&mut *view) => Ghost(refreshed)
+                    Tracked(role), Tracked(&mut *view), Tracked(None) => Ghost(refreshed)
                 }
                 self.refresh_bounded_offer::<R, E, V>(tail)
             };

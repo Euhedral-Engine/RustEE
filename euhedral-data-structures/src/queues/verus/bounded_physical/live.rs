@@ -7,7 +7,7 @@ use super::{
 };
 use crate::queues::sp_access::verus::{HeadFloor, ProducerTickets};
 use crate::queues::verus::bounded_reuse_view::covers_head_message;
-use crate::queues::verus::bounded_spsc::Window;
+use crate::queues::verus::bounded_spsc::{BoundedKey, Window};
 use crate::queues::verus::front_history::{FrontRead, classify_acquire};
 use crate::queues::verus::sp_credit::sees_latest;
 use core::sync::atomic::Ordering;
@@ -55,6 +55,14 @@ pub(in crate::queues) open spec fn writer_matches<R>(window: Window<R>, capacity
         &&& writer.floor.position < floor.position <= window.tickets.positions().tail
         &&& covers_head_message(window.head, floor)
     }
+}
+
+pub(in crate::queues) open spec fn writer_matches_key(writer: WriterProgress, key: BoundedKey) -> bool {
+    &&& writer.tickets.positions().head == key.head
+    &&& writer.tickets.tail_word().loc() == key.tail
+    &&& writer.tickets.epoch_word().loc() == key.epoch
+    &&& writer.tickets.positions().window == 2 * key.capacity
+    &&& writer.tickets.positions().epoch == writer.floor.position + writer.tickets.positions().window
 }
 
 /// The reader retains the exact advertised head and the view of its last publication.
@@ -136,6 +144,7 @@ pub(in crate::queues) proof fn receive_live<R: Objective, E: Objective, V>(
         final(reader)@.seen == old(reader)@.seen,
         out.2@.at(key.window.cells[key.index(old(reader)@.ticket) as int],
             old(reader)@.ticket, key.index(old(reader)@.ticket), key.vacancy, before, after),
+        out.2@.follows_vacancy_floor(old(reader)@.seen),
         out.2@.point == live.0.1.0[key.index(old(reader)@.ticket)].0,
         out.2@.word == observed, out.2@.read == read,
         observed == key.vacancy || (key.payload)(observed),
@@ -157,6 +166,7 @@ pub(in crate::queues) proof fn receive_live<R: Objective, E: Objective, V>(
     let cell = parts.1.0[index];
     let full = current(parts.1.1.0@, index);
     assert(cell_valid(key, index, cell, full, reader@.seen));
+    cell.0.get_timestamp_monotonic(reader@.seen, cell.1@.1);
     cell.0.get_timestamp_monotonic(before, cell.1@.1);
     classify_acquire(cell.0, before, after, cell.1@.0, key.vacancy, full, observed, read);
     let receipt = FrontRead {

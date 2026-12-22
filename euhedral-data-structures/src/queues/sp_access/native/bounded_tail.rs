@@ -11,7 +11,7 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::live::{
-    PhysicalWriter, WriterProgress, assemble, live_parts_valid,
+    PhysicalWriter, WriterProgress, assemble, live_parts_valid, writer_matches_key,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::{
@@ -61,6 +61,7 @@ impl QueueWord {
             }),
             final(view)@.contains(old(view)@),
             writer@.tickets.valid(), writer@.tickets.visible(final(view)@),
+            writer_matches_key(writer@, shared.constant().window),
         opens_invariants [shared.namespace()]
         no_unwind
     )]

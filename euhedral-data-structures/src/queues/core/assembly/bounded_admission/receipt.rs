@@ -19,6 +19,13 @@ pub(in crate::queues) open spec fn bounded_offer_ready<T, S: SlotStorage<T>>(
     core: &Core<T, S>, actors: BoundedActors<T, S>, role: RoleRight, seen: ThreadView,
 ) -> bool {
     &&& core.active_bounded_writer(actors)
+    &&& bounded_writer_ready(core, actors, role, seen)
+}
+
+pub(in crate::queues) open spec fn bounded_writer_ready<T, S: SlotStorage<T>>(
+    core: &Core<T, S>, actors: BoundedActors<T, S>, role: RoleRight, seen: ThreadView,
+) -> bool {
+    &&& core.bounded_writer_activation(actors)
     &&& role.matches(&core.role_fields().producer_flag())
     &&& seen.contains(role.required_view())
     &&& seen.contains(actors.writer@.seen)
