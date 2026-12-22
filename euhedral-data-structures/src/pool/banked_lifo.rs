@@ -198,14 +198,12 @@ impl BankedLifo {
     ) -> Option<u32> {
         self.settle_debt(id);
         let top = self.record_slot(head, id);
-        let next = self.root_successor(top);
-        let proposed = self.try_allocate_record(available)?;
-        self.write_record(proposed, next, epoch, available, NO_DEBT);
+        let proposed = self.propose_removal(top, available, epoch)?;
         if Self::replace(head, expected, self.encoding.pack(available, proposed)) {
-            self.release_record(id, u64::from(available) + 2);
+            self.release_removed_record(id, available);
             Some(top)
         } else {
-            self.release_record(proposed, u64::from(available) + 1);
+            self.release_proposed_record(proposed, available);
             None
         }
     }

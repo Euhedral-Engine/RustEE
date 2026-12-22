@@ -490,6 +490,8 @@ impl BankedLifo {
         ensures
             id < self.epochs@.len(), self.epochs@[id as int].wf(), !self.epochs@[id as int].permanent(),
             self.epochs@[id as int].key() == epoch.key,
+            epoch.birth.is_some(), epoch.index() == id,
+            self.free_epochs.keys().get(id as nat) == Some(epoch.key),
             self.epochs@[id as int].ref_count().key().3 == self.backing_id(),
             self.epochs@[id as int].ref_count().key().1 == self.backing_budget(),
             self.epochs@[id as int].ref_count().namespace() != self.backing_namespace(),
