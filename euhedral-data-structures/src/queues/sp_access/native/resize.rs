@@ -107,6 +107,7 @@ impl QueueWord {
                     &&& update_success(*old(tail), *final(tail), old(view)@, final(view)@,
                         current, current | RESIZING, Ordering::AcqRel, freeze.1@)
                     &&& claim.sample() == sample
+                    &&& claim.head() == words.head()
                     &&& claim.freeze() == freeze.1@
                     &&& claim.installed().is_none()
                     &&& claim.linked().is_none()
@@ -146,7 +147,7 @@ impl QueueWord {
                 exact_wrapping_credit(current, current, RESIZING, sample.logical_tail, sample.logical_tail);
                 assert(wrapping_add(current, RESIZING) == current | RESIZING);
                 progress.append(*old(tail), *tail, current | RESIZING, event, sample.logical_tail + RESIZING);
-                Some(ResizeClaim::begin(sample, event))
+                Some(ResizeClaim::begin(words, sample, event))
             } else {
                 tail.get_timestamp_monotonic(view@, old(view)@);
                 None
@@ -175,6 +176,7 @@ impl QueueWord {
             old(point).get_timestamp(old(view)@) matches Some(seen) && old(claim).sample().epoch_stamp <= seen,
         ensures
             final(claim).sample() == old(claim).sample(),
+            final(claim).head() == old(claim).head(),
             final(claim).freeze() == old(claim).freeze(),
             final(claim).linked().is_none(),
             final(claim).installed() == Some((write@, final(view)@)),

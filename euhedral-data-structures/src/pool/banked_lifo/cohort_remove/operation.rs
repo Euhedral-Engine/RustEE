@@ -119,6 +119,13 @@ impl BankedLifo {
                 }
             },
         ensures
+            {
+                let root = observed.value();
+                let subject = if root.publication.is_some() { Some((root.identity.unwrap(), root.publication.unwrap())) }
+                    else { None };
+                &&& receipt@.settlement.for_head(self, id, subject, commit, old(view)@, final(view)@)
+                &&& receipt@.allocation_views.0.contains(receipt@.settlement.finished())
+            },
             final(view)@.contains(old(view)@),
             receipt@.actor == Some(sponsor),
             receipt@.transferred_candidate.is_some() == receipt@.retainer.is_some(),
@@ -313,7 +320,7 @@ impl BankedLifo {
         proof_with! { Tracked(&mut *view), Tracked(held), Ghost(1u64), Tracked(commit), Tracked(records), Tracked(epochs) => Tracked(settled) }
         self.settle_debt(id);
         proof_decl! {
-            let tracked support = settled.0;
+            let tracked (support, settlement) = settled;
             if id == FIRST_EPOCH {
                 mark.element().1.preserve_links(entered, view@);
             } else {
@@ -379,6 +386,7 @@ impl BankedLifo {
         let Some(proposed) = proposal else {
             return {
                 proof_decl! { let tracked result = CohortRemoval {
+                    settlement,
                     actor: prepared.5, transferred_candidate: None, retired_candidate: None, retainer: None, owner: None, retry: Some((backed, pinned)), epoch_permit: None, raw_permit: None,
                     comparison: None, allocation, missed_words: prepared.3, allocation_views, proposed: None, compared: None, release: None,
                 }; }
@@ -454,6 +462,7 @@ impl BankedLifo {
                 let ghost owner = effect.owner.unwrap();
                 owner.point.get_timestamp_monotonic(view@, after_cas);
                 let tracked result = CohortRemoval {
+                    settlement,
                     actor: compared.10, transferred_candidate: None, retired_candidate: None, retainer: None, owner: effect.owner, retry: None, epoch_permit: permit, raw_permit: released.1,
                     comparison: Some(compared.0), allocation, missed_words: None, allocation_views, proposed: proposed_origin, compared: pair,
                     release: if released.0@.0.is_some() { Some((released.0@.0.unwrap(), released.0@.1)) } else { None },
@@ -488,6 +497,7 @@ impl BankedLifo {
                     retainer.project(decrement, (self.slot_actor_id(), self.capacity()), (available + 1) as u64);
                 }
                 let tracked result = CohortRemoval {
+                    settlement,
                     actor: Some(available_actor), transferred_candidate: released.3, retired_candidate: released.1, retainer: released.2@, owner: None, retry: Some((retry, pinned)),
                     epoch_permit: None, raw_permit: None, comparison: Some(compared.0),
                     allocation, missed_words: None, allocation_views, proposed: proposed_origin, compared: pair,

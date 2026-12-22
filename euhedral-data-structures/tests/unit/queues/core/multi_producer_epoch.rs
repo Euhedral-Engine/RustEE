@@ -167,7 +167,9 @@ fn a_delayed_renewal_preserves_the_installed_logical_epoch() {
     proof_decl! {
         assert(installed.order == Ordering::Release);
         assert(epoch.hist().get_value(installed.timestamp) == Some(4));
-        epochs.renewal_across_install_fits(old_epochs, old_epoch, epoch, &resize, sampled_epoch, seen@, 2);
+        resize.observed_head_bounds_renewal(head, None, observed_head, seen@);
+        let ghost logical_head = head.positions()[observed_head.observation().stamp];
+        epochs.renewal_across_install_fits(old_epochs, old_epoch, epoch, &resize, sampled_epoch, seen@, logical_head);
         assert(epochs.before_recurrence(sampled_epoch.observation().stamp));
         assert(0 <= 2int - 2int < TICKET_PERIOD);
         let ghost before_renewal = epoch;
