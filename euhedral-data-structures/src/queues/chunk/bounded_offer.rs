@@ -22,6 +22,7 @@ use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use std::sync::atomic::Ordering;
 #[cfg(verus_keep_ghost)]
 use vstd::arithmetic::div_mod::lemma_small_mod;
+#[cfg(verus_keep_ghost)]
 use vstd::cell::CellId;
 use vstd::prelude::*;
 
