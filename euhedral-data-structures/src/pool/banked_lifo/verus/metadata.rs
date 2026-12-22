@@ -26,6 +26,12 @@ use vstd::open_atomic_invariant_in_proof;
 
 verus! {
 
+pub(in crate::pool) open spec fn record_inventory_namespace(names: (int, int, int, int)) -> int {
+    let fields = if names.1 > names.0 { names.1 } else { names.0 };
+    let metadata = if names.2 > fields { names.2 } else { fields };
+    1 + if names.3 > metadata { names.3 } else { metadata }
+}
+
 pub ghost struct MetadataKey {
     pub refs: (CellId, InstanceId),
     pub writer: Loc,

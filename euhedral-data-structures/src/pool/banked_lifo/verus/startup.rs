@@ -4,16 +4,16 @@
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
-use super::super::BankedLifo;
 use super::super::encoding::FIRST_EPOCH;
 use super::super::link::initial_links;
 use super::super::trusted::epoch_charges::epoch_charges;
 use super::super::trusted::{ActorPhase, IdStart, LinkOwner, SlotActorCatalog, SlotActorPermits};
+use super::super::{BankedLifo, LifoHead};
 use super::super::{epoch, record};
 use super::epoch_refs::{EpochIdentity, EpochLease, EpochStartPublication};
 use super::id_model::IdLease;
 use super::inventory::{SweepResult, WordObservation, bitmap_inventory};
-use super::metadata::{MetadataKey, VacantEpoch};
+use super::metadata::{MetadataKey, VacantEpoch, record_inventory_namespace};
 use super::pending::PendingEpoch;
 use super::record_fields::VacantRecord;
 use super::slot_actors::{RosterInvariant, RosterStartup, fresh_permits};
@@ -34,6 +34,40 @@ pub(in crate::pool::banked_lifo) open spec fn epoch_inventory_namespace(
 ) -> int {
     let backing = backing_namespace(records, epochs);
     1 + if epochs.2 > backing { epochs.2 } else { backing }
+}
+
+impl BankedLifo {
+    pub(in crate::pool) closed spec fn record_inventory_namespace(&self) -> int {
+        self.free_records.inventory_namespace()
+    }
+}
+
+impl LifoHead {
+    pub(in crate::pool) open spec fn record_operations_ready(&self, lifo: &BankedLifo, ready: BankedReady) -> bool {
+        let head = self.cohort_namespace();
+        let counters = ready.record_registration().1.1;
+        let inventory = lifo.record_inventory_namespace();
+        let backing = lifo.backing_namespace();
+        let debt = lifo.debt_namespace();
+        &&& lifo.record_storage_started(ready)
+        &&& counters != head && counters != inventory
+        &&& inventory != head && inventory != backing
+        &&& backing != head && debt != backing && debt != head
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn project_record_operations(&self, lifo: &BankedLifo, ready: BankedReady)
+        requires self.record_operations_ready(lifo, ready),
+        ensures
+            lifo.record_storage_started(ready),
+            lifo.free_records.inventory_namespace() != self.fast.tagged.namespace(),
+            lifo.free_records.inventory_namespace() != lifo.backing_namespace(),
+            lifo.backing_namespace() != self.fast.tagged.namespace(),
+            lifo.debt_namespace() != self.fast.tagged.namespace(),
+            ready.record_registration().1.1 != self.fast.tagged.namespace(),
+            ready.record_registration().1.1 != lifo.free_records.inventory_namespace(),
+    {
+        self.project_cohort_namespace();
+    }
 }
 
 pub(in crate::pool) tracked struct BankedInitial {
@@ -129,6 +163,7 @@ impl BankedLifo {
             final(ready).epoch_registration() == old(ready).epoch_registration(),
             final(ready).available_epoch_charges() == old(ready).available_epoch_charges(),
             self.storage_ready(*old(ready)) ==> self.storage_ready(*final(ready)),
+            self.record_storage_started(*old(ready)) ==> self.record_storage_started(*final(ready)),
             self.epoch_storage_started(*old(ready)) ==> self.epoch_storage_started(*final(ready)),
             self.has_initial_slot_actors(*final(ready)) == self.has_initial_slot_actors(*old(ready)),
     {
@@ -193,6 +228,7 @@ impl BankedLifo {
             final(ready).epoch_registration() == old(ready).epoch_registration(),
             final(ready).available_epoch_charges() == old(ready).available_epoch_charges(),
             self.storage_ready(*old(ready)) ==> self.storage_ready(*final(ready)),
+            self.record_storage_started(*old(ready)) ==> self.record_storage_started(*final(ready)),
             self.epoch_storage_started(*old(ready)) ==> self.epoch_storage_started(*final(ready)),
     {
         ready.actors.tracked_take()
@@ -350,6 +386,7 @@ impl BankedLifo {
             self.has_initial_slot_actors(result.1), self.has_head_startup(result.1),
             result.1.available_epoch_charges() == Set::<int>::range(2 * capacity as int, 3 * capacity as int),
             self.backing_namespace() == backing_namespace(record_ns, epoch_ns),
+            self.record_inventory_namespace() == record_inventory_namespace(record_ns),
     {
         self.confirm_head_input(initial.owners(), view, link_ns, full);
         self.project_quota_layout(capacity);
@@ -404,6 +441,7 @@ impl BankedLifo {
             == (initial.charges.instance_id(), epoch_count)
         &&& self.free_epochs.inventory_namespace() == epoch_inventory_namespace(record_ns, epoch_ns)
         &&& self.free_records.namespace() == record_ns.3 && self.free_epochs.namespace() == epoch_ns.2
+        &&& self.free_records.inventory_namespace() == record_inventory_namespace(record_ns)
         &&& record::directory(self.records@, self.free_records.keys(), record_ns.0, record_ns.1, record_ns.2,
             (initial.charges.instance_id(), epoch_count), self.backing_id(), (self.slot_actor_id(), self.capacity()), self.free_epochs.start_id())
         &&& epoch::directory(self.epochs@, self.free_epochs.keys(), epoch_ns.0, epoch_ns.1,

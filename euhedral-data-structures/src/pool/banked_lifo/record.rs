@@ -46,7 +46,7 @@ use super::trusted::id_model::{IdLease, IdRelease};
 #[cfg(verus_keep_ghost)]
 use super::trusted::inventory::bitmap_inventory;
 #[cfg(verus_keep_ghost)]
-use super::trusted::metadata::MetadataVacancy;
+use super::trusted::metadata::{MetadataVacancy, record_inventory_namespace};
 #[cfg(verus_keep_ghost)]
 use super::trusted::record_fields::{
     EpochRead, FieldStamp, FieldWriter, FieldWrites, VacantRecord, newest_store,
@@ -301,11 +301,7 @@ impl Record {
                 &&& ids.anchor_budget().is_none()
                 &&& ids.proposal_registry().is_some()
                 &&& (ids.proposal_registry().unwrap().0, ids.proposal_registry().unwrap().1) == (catalog.0, backing)
-                &&& ids.inventory_namespace() == {
-                    let after_refs = if refs_ns > ns { refs_ns } else { ns };
-                    let after_debt = if debt_ns > after_refs { debt_ns } else { after_refs };
-                    1 + if bitmap_ns > after_debt { bitmap_ns } else { after_debt }
-                }
+                &&& ids.inventory_namespace() == record_inventory_namespace((ns, refs_ns, debt_ns, bitmap_ns))
                 &&& directory(records@, ids.keys(), ns, refs_ns, debt_ns, (old(charges).instance_id(), limit), backing, catalog, epoch_ids)
                 &&& final(charges).instance_id() == old(charges).instance_id()
                 &&& final(charges).set() == Set::<int>::range(count as int, limit)
@@ -401,9 +397,7 @@ impl Record {
             index += 1;
         }
         proof_decl! {
-            let ghost after_refs = if refs_ns > ns { refs_ns } else { ns };
-            let ghost after_debt = if debt_ns > after_refs { debt_ns } else { after_refs };
-            let ghost inventory_ns = 1 + if bitmap_ns > after_debt { bitmap_ns } else { after_debt };
+            let ghost inventory_ns = record_inventory_namespace((ns, refs_ns, debt_ns, bitmap_ns));
             let tracked installed;
         }
         let ids = {
