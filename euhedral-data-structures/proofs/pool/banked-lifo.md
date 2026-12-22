@@ -13,10 +13,11 @@ the slot out of circulation until publication.
 - [Metadata storage and availability](banked-lifo-storage.md)
 - [Cohort admission](cohort-admission.md) and [cohort removal](cohort-removal.md)
 
-Checked physical paths include tagged pop and detach, cohort admission,
-root removal and clear, suffix installation, and detached pop. A checked
-last-admission caller carries the selected epoch through detached removal
-and returns its direct charge. The outer pop loops, actor and metadata
+Release verification covers tagged pop and detach, cohort admission,
+root removal and clear, suffix installation, and detached pop. Isolated
+proof callers check repeated last-admission cleanup when the caller has
+an available direct charge, and check pin revalidation mismatches.
+The outer pop loops, actor and metadata
 inventory accounting, and public push, pop, and drain custody still need
 composition. The free-index and size-class bitmap proofs cover their
 own checkout and return boundaries.

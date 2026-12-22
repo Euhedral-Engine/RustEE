@@ -70,8 +70,10 @@ pending membership for the actual root. The last admission closes the
 root with a zero-length suffix. Closing for drain issues an entitlement
 for exactly the remaining unreserved suffix. These proofs operate
 at the root RMW. The first cursor CAS takes the rooted chain and its
-actual membership ledger. The last-admission caller checks the membership
-and exact predecessor through adoption and cleanup. The enclosing retry loops remain open.
+actual membership ledger. Release verification covers these operations.
+An isolated last-admission fixture checks the membership and exact
+predecessor through adoption and cleanup when an available direct charge
+is supplied. The enclosing retry loops remain open.
 
 A record's predecessor debt is committed at the successful root CAS.
 The commitment identifies the predecessor's exact publication birth and

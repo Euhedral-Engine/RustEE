@@ -63,10 +63,12 @@ cleanup and publishes the record charge with the same bitmap return.
 A claimant withdraws all of that custody together. Startup allocates a
 disjoint range of charges for direct epoch pins.
 
-A checked caller follows the tagged cohort mark through readiness, last
-admission, clear, and direct retention. It releases the original record
-reference before the detached pop. Counted cleanup restores the permit
-and releases the exact retained epoch. Repeated callers reuse the retired
-direct charge with the same directory registrations. The enclosing pop
-still needs to associate its available direct charge with the admitted
-actor. Drain callback and guard cleanup also remain to be composed.
+An isolated proof caller follows the tagged cohort mark through readiness,
+last admission, clear, and direct retention. It releases the original
+record reference before the detached pop. Counted cleanup restores the
+permit and releases the exact retained epoch. A two-call fixture starts
+with an available direct charge and verifies that both calls reuse it
+with the same directory registrations. Release verification covers the
+underlying operations. The enclosing pop still needs to associate the
+charge with the admitted actor. Drain callback and guard cleanup also
+remain to be composed.

@@ -60,8 +60,9 @@ The inline cohort retains its original selector tip and publication
 stamp after later root changes, so its slot read uses the immutable
 frozen selector.
 
-A mismatch on root revalidation proves that the second observed root
-message comes after the first sample's own store. The other failure path
-reports the physical zero counter RMW. Its connection to root interference
-still needs a proof across the count and root invariants.
+An isolated pin-revalidation fixture proves that a mismatch observes a
+root message after the first sample's own store. Release verification
+covers the underlying sample, pin, and cleanup operations. The other
+failure path reports the physical zero counter RMW. Its connection to
+root interference still needs a proof across the count and root invariants.
 [Root sampling and revalidation](../../src/pool/banked_lifo/tagged/cohort/sample.rs)
