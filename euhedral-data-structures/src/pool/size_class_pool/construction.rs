@@ -49,6 +49,8 @@ pub(super) open spec fn startup_bitmap_namespace(base: int) -> int { base + 14 }
 
 pub(super) open spec fn startup_debt_namespace(base: int) -> int { base + 15 }
 
+pub(super) open spec fn startup_actor_census_namespace(base: int) -> int { base + 17 }
+
 spec fn startup_namespaces(base: int) -> StartupNamespaces {
     StartupNamespaces {
         records: (base, base + 1, base + 2, base + 3),
@@ -59,7 +61,7 @@ spec fn startup_namespaces(base: int) -> StartupNamespaces {
         credit: base + 13,
         bitmap: startup_bitmap_namespace(base),
         debt: startup_debt_namespace(base),
-        actor_census: base + 17,
+        actor_census: startup_actor_census_namespace(base),
     }
 }
 
@@ -93,10 +95,14 @@ impl SizeClassPoolInitial {
         self.issuer
     }
 
-    pub(super) proof fn into_parts(tracked self) -> (tracked parts: (Ready, Issuer))
-        ensures parts == (self.banked(), self.issuer()),
+    pub(super) closed spec fn actor_census(self) -> RosterInvariant {
+        self.actor_census
+    }
+
+    pub(super) proof fn into_parts(tracked self) -> (tracked parts: (Ready, Issuer, RosterInvariant))
+        ensures parts == (self.banked(), self.issuer(), self.actor_census()),
     {
-        (self.banked, self.issuer)
+        (self.banked, self.issuer, self.actor_census)
     }
 }
 
@@ -325,6 +331,8 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             self.slots.well_formed(startup_bitmap_namespace(base)),
             startup.issuer().instance_id() == self.slots.identity(),
             startup.issuer().value() == 0,
+            startup.actor_census().constant() == (self.slot_actor_id(), max_entries as u32),
+            startup.actor_census().namespace() == startup_actor_census_namespace(base),
     {
     }
 
