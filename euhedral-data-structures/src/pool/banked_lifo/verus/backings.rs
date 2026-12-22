@@ -523,7 +523,7 @@ tokenized_state_machine! {
         property! {
             current_rejected(key: RejectedKey, row: RejectedRecord) {
                 have rejected_rows >= [key => row];
-                assert(pre.state.rejected.get(key) == Some(row) && row.catalog == pre.catalog);
+                assert(pre.state.rejected.get(key) == Some(row) && row.catalog == pre.catalog && row.valid(key));
             }
         }
 

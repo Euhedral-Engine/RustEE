@@ -1325,10 +1325,11 @@ impl ZeroReferenceCount {
             let tracked inventory_return = sample.clone();
             let tracked (Tracked(pin), Tracked(returned)) = backing.0.release_rejected(row.key(), row.value(), inventory_return,
                 &mut backing.1.0, row, inventory_return);
-            let key = row.value().binding.key;
-            let birth = row.value().birth;
-            backing.1.1.0.observed_raw_lane(pin.key(), Some((key.refs.1, birth)), &pin, &backing.1.1.1);
-            let tracked idle = backing.1.1.0.finish_raw_pin(pin.key(), key.refs.1, birth, pin, &mut backing.1.1.1);
+            let origin = row.key();
+            let actor = pin.key();
+            backing.1.1.0.observed_raw_lane(actor, Some(origin), &pin, &backing.1.1.1);
+            assert(census.1.get(actor) == Some(origin));
+            let tracked idle = backing.1.1.0.finish_raw_pin(actor, origin.0, origin.1, pin, &mut backing.1.1.1);
             let next = BackingPred::rejected_census(*backing);
             assert(next.0.remove(row.key()) =~= census.0.remove(row.key()));
             assert(next.1.remove(idle.key()) =~= census.1.remove(idle.key()));
