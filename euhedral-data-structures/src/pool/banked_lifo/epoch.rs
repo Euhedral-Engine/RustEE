@@ -175,6 +175,10 @@ impl Epoch {
         }
     }
 
+    pub(super) proof fn project_counted_reset(&self, tracked lease: &EpochLease)
+        ensures self.access_reset(EpochAccess::Counted(lease)) == lease.origin.value().reset,
+    {}
+
     pub(super) proof fn project_record_access(&self, access: EpochAccess, view: ThreadView)
         requires self.can_access(access, view),
         ensures

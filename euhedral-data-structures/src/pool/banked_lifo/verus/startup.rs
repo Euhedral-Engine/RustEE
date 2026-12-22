@@ -160,8 +160,23 @@ impl BankedLifo {
     pub(in crate::pool::banked_lifo) proof fn record_allocation_range(&self, ready: BankedReady)
         requires self.storage_ready(ready),
         ensures self.record_allocation_shape(), self.free_records.started(ready.record_registration().0),
+            self.epoch_storage_started(ready),
             self.free_records.wf(), self.free_records.capacity() == self.records@.len(),
     {}
+
+    pub(in crate::pool::banked_lifo) proof fn record_startup_namespaces(
+        &self, ready: BankedReady, id: usize,
+    )
+        requires self.storage_ready(ready), id < self.records@.len(),
+        ensures
+            self.records@[id as int].namespace() == ready.record_registration().1.0,
+            self.records@[id as int].ref_count().namespace() == ready.record_registration().1.1,
+            self.records@[id as int].debt_namespace() == ready.record_registration().1.2,
+    {
+        record::directory_entry(self.records@, self.free_records.keys(), ready.record_registration().1,
+            (self.backing_budget(), self.epochs@.len() as int), self.backing_id(),
+            (self.slot_actor_id(), self.capacity()), self.free_epochs.start_id(), id);
+    }
 
     pub(in crate::pool::banked_lifo) proof fn take_epoch_charge(
         &self, tracked ready: &mut BankedReady, index: int,
@@ -198,6 +213,8 @@ impl BankedLifo {
             self.epochs@[id as int].ref_count().key().1 == self.backing_budget(),
             self.epochs@[id as int].ref_count().key().2 == self.epochs@.len(),
             self.epochs@[id as int].ref_count().key().3 == self.backing_id(),
+            self.epochs@[id as int].namespace() == ready.epoch_registration().1.0,
+            self.epochs@[id as int].ref_count().namespace() == ready.epoch_registration().1.1,
             self.epochs@[id as int].namespace() != self.backing_namespace(),
             self.epochs@[id as int].ref_count().namespace() != self.backing_namespace(),
     {

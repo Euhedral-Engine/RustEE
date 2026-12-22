@@ -169,6 +169,7 @@ impl LifoHead {
     pub(super) proof fn project_links(&self, lifo: &BankedLifo, link_ns: int)
         requires self.uses(lifo, link_ns),
         ensures
+            self.fast.wf(), self.fast.uses_links(lifo.links@, link_ns),
             lifo.links@.len() == lifo.capacity() < END,
             describes_links(lifo.link_directory(), lifo.links@),
             forall|index: int| 0 <= index < lifo.links@.len() ==> {
@@ -558,6 +559,24 @@ impl BankedLifo {
             epoch.key.budget == (self.backing_budget(), self.epochs@.len() as int),
     {
         self.epoch_allocation_entry(ready, epoch.index());
+    }
+
+    pub(super) proof fn confirm_direct_pop_charge(
+        &self, ready: BankedReady, id: usize, epoch: EpochIdentity, charge: Option<epoch_charges::slots>,
+    )
+        requires
+            self.epoch_storage_started(ready), self.epoch_at(id, epoch),
+            charge.is_some() == (id != FIRST_EPOCH),
+            charge.is_some() ==> {
+                let right = charge.unwrap();
+                &&& right.instance_id() == self.backing_budget()
+                &&& self.records@.len() <= right.element() < self.epochs@.len()
+            },
+        ensures self.epoch_charge(id, charge),
+    {
+        if id != FIRST_EPOCH {
+            self.epoch_allocation_entry(ready, id);
+        }
     }
 
     pub(super) closed spec fn epoch_charge(&self, id: usize, charge: Option<epoch_charges::slots>) -> bool {
