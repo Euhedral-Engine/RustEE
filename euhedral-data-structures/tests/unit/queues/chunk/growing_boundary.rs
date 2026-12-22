@@ -18,6 +18,7 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
     use crate::queues::chunk::raw_owner::{DetachedChunk, borrow_raw, recover_raw};
     use crate::queues::chunk::tagged_allocation::project_initial_tag;
     use crate::queues::chunk::{Chunk, ring::Ring};
+    use crate::queues::core::ConsumerState;
     use crate::queues::core_config::Config;
     use crate::queues::queue_utils::{INCREMENT, LINK, rounded_power_of_two};
     use crate::queues::sp_access::QueueWord;
@@ -50,7 +51,7 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
         ThreadView::contains_refl(first_entry_seen@);
         assert(config.credit_window() == 2);
     }
-    let (tail_word, head_word, _) = {
+    let (tail_word, initial_head, _) = {
         proof_with! { Tracked(&mut first_entry), Tracked(first_entry_seen) => (Tracked(tickets), Tracked(head_right), _, Tracked(credit_seen)) }
         QueueWord::new_tickets(&config)
     };
@@ -62,7 +63,12 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
         proof_with! { => Tracked(owner) }
         old_owner.into_raw_parts()
     };
-    let (head, _head_point) = vstd::cell::pcell::PCell::new(old_pointer);
+    proof_decl! { let tracked mut head_point; }
+    let consumer = {
+        proof_with! { => Tracked(head_point) }
+        ConsumerState::new(initial_head, old_pointer)
+    };
+    let head_word = consumer.head_word_ref();
     let (tail, _tail_point, _tail_initial_view, _tail_stamp) = PAtomicWeakPtr::new(old_pointer);
     proof_decl! {
         assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
@@ -241,8 +247,10 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
         }
         successor
     };
-    proof_decl! { let tracked mut head_point = _head_point.get(); }
-    verus_exec_expr! { head.write(Tracked(&mut head_point), followed) };
+    unsafe {
+        proof_with! { Tracked(&mut head_point) }
+        consumer.write_chunk(followed);
+    }
     proof_decl! { let tracked boundary; let ghost boundary_write; }
     {
         proof_with! { Tracked(&mut head_right), Tracked(&mut seen), Tracked(&mut cursor), Tracked(&successor_entry) => (Tracked(boundary), Ghost(boundary_write)) }

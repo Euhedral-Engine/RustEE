@@ -19,7 +19,7 @@ pub(super) use vstd::cell::pcell::PointsTo;
 
 verus! {
 
-pub(super) struct ConsumerState<C> {
+pub(in crate::queues) struct ConsumerState<C> {
     pub(super) head: QueueWord,
     head_chunk: PCell<*mut C>,
 }
@@ -31,9 +31,9 @@ pub(super) struct ProducerState<C> {
 }
 
 impl<C> ConsumerState<C> {
-    pub(super) closed spec fn head_word(&self) -> QueueWord { self.head }
+    pub(in crate::queues) closed spec fn head_word(&self) -> QueueWord { self.head }
 
-    pub(super) closed spec fn head_chunk_id(&self) -> CellId { self.head_chunk.id() }
+    pub(in crate::queues) closed spec fn head_chunk_id(&self) -> CellId { self.head_chunk.id() }
 }
 
 impl<C> ProducerState<C> {
@@ -54,7 +54,7 @@ impl<C> ConsumerState<C> {
         opens_invariants none
         no_unwind
     )]
-    pub(super) fn head_word_ref(&self) -> &QueueWord {
+    pub(in crate::queues) fn head_word_ref(&self) -> &QueueWord {
         &self.head
     }
 
@@ -68,7 +68,7 @@ impl<C> ConsumerState<C> {
         opens_invariants none
         no_unwind
     )]
-    pub(super) fn new(head: QueueWord, first: *mut C) -> Self {
+    pub(in crate::queues) fn new(head: QueueWord, first: *mut C) -> Self {
         let (head_chunk, _pointer) = PCell::new(first);
         proof_with! { |= _pointer }
         Self { head, head_chunk }
@@ -100,7 +100,7 @@ impl<C> ConsumerState<C> {
         opens_invariants none
         no_unwind
     )]
-    pub(super) unsafe fn write_chunk(&self, pointer: *mut C) {
+    pub(in crate::queues) unsafe fn write_chunk(&self, pointer: *mut C) {
         verus_exec_expr! { self.head_chunk.write(Tracked(permission), pointer) }
     }
 }

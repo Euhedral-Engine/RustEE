@@ -27,7 +27,8 @@ mod indexing;
 pub(super) mod initial_chunk;
 mod storage;
 pub(crate) use assembly::Core;
-use storage::{ConsumerState, ProducerState};
+pub(super) use storage::ConsumerState;
+use storage::ProducerState;
 
 const _: () = {
     assert!(size_of::<RoleFlag>() == size_of::<AtomicBool>());
