@@ -138,6 +138,7 @@ impl LifoHead {
             identity: EpochIdentity { key: self.initial_epoch.key(), birth: None },
             presence: self.initial_epoch.presence_id(),
             reset_at: self.initial_epoch.access_reset(EpochAccess::Permanent).cursor.last,
+            cursor_point: self.initial_epoch.access_reset(EpochAccess::Permanent).cursor.point,
             inline_reset: Some(self.initial_epoch.access_reset(EpochAccess::Permanent)),
             pending: self.initial_epoch.access_pending_id(EpochAccess::Permanent).unwrap(),
             domain: (lifo.link_directory(), lifo.capacity()),
@@ -201,6 +202,7 @@ impl LifoHead {
                 identity: EpochIdentity { key: self.initial_epoch.key(), birth: None },
                 presence: self.initial_epoch.presence_id(),
                 reset_at: self.initial_epoch.access_reset(EpochAccess::Permanent).cursor.last,
+                cursor_point: self.initial_epoch.access_reset(EpochAccess::Permanent).cursor.point,
                 inline_reset: Some(self.initial_epoch.access_reset(EpochAccess::Permanent)),
                 pending: self.initial_epoch.access_pending_id(EpochAccess::Permanent).unwrap(),
                 domain: (lifo.link_directory(), lifo.capacity()),
@@ -852,7 +854,7 @@ impl BankedLifo {
         };
         proof_decl! {
             let tracked pending = epoch_ready.2.tracked_unwrap();
-            let ghost inline = EpochRegistration { identity: pending.epoch(), presence: initial_epoch.presence_id(), reset_at: initial_epoch.access_reset(EpochAccess::Permanent).cursor.last, inline_reset: Some(initial_epoch.access_reset(EpochAccess::Permanent)), pending: pending.instance(), domain: pending.domain() };
+            let ghost inline = EpochRegistration { identity: pending.epoch(), presence: initial_epoch.presence_id(), reset_at: initial_epoch.access_reset(EpochAccess::Permanent).cursor.last, cursor_point: initial_epoch.access_reset(EpochAccess::Permanent).cursor.point, inline_reset: Some(initial_epoch.access_reset(EpochAccess::Permanent)), pending: pending.instance(), domain: pending.domain() };
             let tracked ready_view = epoch_ready.1;
             let tracked fast_ready;
             chain.preserve_view(directory, initial@, ready_view@);

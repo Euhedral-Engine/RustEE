@@ -1,6 +1,7 @@
 // verus: proven
 //! Link ownership and pending membership while an epoch is rooted.
 
+use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use euhedral_weak_memory::thread_view::ThreadView;
 use verus_state_machines_macros::tokenized_state_machine;
 use vstd::prelude::*;
@@ -30,6 +31,7 @@ verus! {
 pub ghost struct EpochRegistration {
     pub presence: InstanceId,
     pub reset_at: nat,
+    pub cursor_point: AtomicPointsTo<u64>,
     pub inline_reset: Option<EpochReset>,
     pub identity: EpochIdentity,
     pub pending: InstanceId,
@@ -42,6 +44,7 @@ impl EpochRegistration {
             identity: record.epoch,
             presence: record.epoch_reset.presence,
             reset_at: record.epoch_reset.cursor.last,
+            cursor_point: record.epoch_reset.cursor.point,
             inline_reset: if record.epoch.birth.is_none() { Some(record.epoch_reset) } else { None },
             pending: record.epoch_reset.pending.unwrap(),
             domain: record.epoch_reset.domain.unwrap(),
@@ -52,6 +55,18 @@ impl EpochRegistration {
         &&& record.epoch_reset.pending.is_some()
         &&& record.epoch_reset.domain.is_some()
         &&& record.epoch_reset.birth == record.epoch.birth
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn cursor_visible(self, view: ThreadView) -> bool {
+        &&& self.cursor_point.get_timestamp(view).is_some()
+        &&& self.cursor_point.get_timestamp(view).unwrap() > self.reset_at
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn forward_cursor(self, seen: ThreadView, after: ThreadView)
+        requires self.cursor_visible(seen), after.contains(seen),
+        ensures self.cursor_visible(after),
+    {
+        self.cursor_point.get_timestamp_monotonic(after, seen);
     }
 
     pub(in crate::pool::banked_lifo) open spec fn registered(self, pending: PendingEpoch) -> bool {
@@ -260,6 +275,7 @@ impl RootEdit {
         &&& action == CohortAction::Clear ==> {
             &&& self.adopted.unwrap().instance_id() == log
             &&& self.adopted.unwrap().key() == old_epoch
+            &&& old_epoch.cursor_visible(view)
         }
     }
 }

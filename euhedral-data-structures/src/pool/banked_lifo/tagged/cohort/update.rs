@@ -475,6 +475,12 @@ impl TaggedHead {
                     &&& update_success(evidence@.0.before, evidence@.0.after, old(vs)@, final(vs)@,
                         expected, new, Ordering::AcqRel, evidence@.0.event)
                     &&& cohort_encoding(self.capacity()).valid_word(word)
+                    &&& action == CohortAction::Clear ==> {
+                        let (prior, following) = evidence@.0.roots.unwrap();
+                        let departing = root_epoch(self.inline_registration(), prior.value().publication);
+                        &&& edit.adopted.unwrap().key() == departing
+                        &&& departing.cursor_visible(following.value().view)
+                    }
                 },
                 Err(actual) => actual != expected && evidence@.0.before == evidence@.0.after
                     && (actual == UNINITIALIZED || cohort_encoding(self.capacity()).valid_word(actual))
@@ -564,6 +570,10 @@ impl TaggedHead {
                             let tracked adopted = edit.adopted.tracked_borrow();
                             self.record_roots.borrow().observed_adoption(adopted.key(), adopted.value(), &records, adopted);
                             assert(records.value().adoptions.dom().contains(epoch));
+                            let seen = root_epoch(key.9, edit.observed.unwrap().value().publication);
+                            assert(seen == epoch);
+                            epoch.forward_cursor(caller, step.store_message_view);
+
                         }
                         let retained = previous.1 == next.1;
                         let tracked member_unit = if retained {

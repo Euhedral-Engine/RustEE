@@ -122,6 +122,8 @@ impl ClearedRoot {
             &&& prior.value().publication == observed.publication
             &&& prior.value().view == self.cas.event.load_message_view
             &&& following.value().view == self.cas.event.store_message_view
+            &&& root_epoch(head.fast.tagged.inline_registration(), prior.value().publication)
+                .cursor_visible(following.value().view)
             &&& following.value().word == successor
             &&& following.value().identity.is_none() && following.value().publication.is_none()
             &&& self.released.is_some() == (id != FIRST_EPOCH)
