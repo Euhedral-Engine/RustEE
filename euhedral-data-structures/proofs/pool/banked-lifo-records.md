@@ -93,6 +93,10 @@ birth, occupation, and actor. That receipt authorizes publishing the
 vacancy for reuse. The original rejection authority stays in the backing
 after retirement. The rejecting decrement publishes a
 persistent receipt for the same occupation and count stamp. The caller
-uses it to recover the proposing actor. The allocator's same-revision
-census still needs to combine these rows with the ordinary live roles.
+uses it to recover the proposing actor. The actor catalog records one raw lane for each occupied raw right. Pin,
+decrement, escrow, and final bitmap return update that census while the
+physical transition is checked. A cohort sample binds the raw and parked
+actor maps to its fresh root revision while sampling both inventories.
+The allocation bound still needs a checked assignment of both rejected
+records and ordinary live roles to these actors at the sampled revision.
 [Shared rejected record coverage](../../src/pool/banked_lifo/verus/rejected_records.rs)

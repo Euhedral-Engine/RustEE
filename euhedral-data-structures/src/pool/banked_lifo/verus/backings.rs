@@ -852,9 +852,13 @@ tokenized_state_machine! {
 verus! {
 
 impl BackingPred {
+    pub open spec fn catalog_matches(state: BackingState) -> bool {
+        state.1.1.0.id() == state.0.catalog() && state.1.1.1.instance_id() == state.0.catalog()
+    }
+
     pub open spec fn well_formed(state: BackingState, registry: InstanceId) -> bool {
         &&& state.0.id() == registry && state.1.0.instance_id() == registry
-        &&& state.1.1.0.id() == state.0.catalog() && state.1.1.1.instance_id() == state.0.catalog()
+        &&& Self::catalog_matches(state)
         &&& state.1.0.value().editing.is_none()
         &&& forall|member: MemberKey| #[trigger] state.1.0.value().members.dom().contains(member) ==> {
             let support = state.1.0.value().members[member];
@@ -1076,7 +1080,10 @@ impl BackingPred {
         ensures
             final(state).0 == old(state).0,
             final(state).1.0.instance_id() == member.instance_id(),
+            final(state).1.1 == old(state).1.1,
+            Self::catalog_matches(*final(state)),
             final(state).1.0.value() == (BackingLedger { editing: Some(member.key()), ..old(state).1.0.value() }),
+            final(state).1.0.value().members.dom().contains(member.key()),
             support == old(state).1.0.value().members[member.key()], support.matches(member.key()),
             support.record == member.value().record(), support.charge.is_some() == member.key().epoch.birth.is_some(),
             support.direct.is_none(),
@@ -1092,7 +1099,9 @@ impl BackingPred {
     ) -> (tracked member: MemberHandle)
         requires
             old(state).1.0.instance_id() == old(state).0.id(),
+            Self::catalog_matches(*old(state)),
             old(state).1.0.value().editing == Some(key),
+            old(state).1.0.value().members.dom().contains(key),
             support.matches(key), support.record.is_some(),
             {
                 let previous = old(state).1.0.value().members[key];

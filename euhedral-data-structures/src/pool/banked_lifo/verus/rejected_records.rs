@@ -135,6 +135,7 @@ impl backings::Instance {
             birth.value().binding.key.refs.1 == model.id(), !birth.value().binding.key.is_epoch,
             birth.value().binding.key.index == birth.value().binding.occupation.index,
             birth.value().binding.key.budget.0 == self.budget(),
+            birth.value().catalog == self.catalog(),
         ensures
             final(current).instance_id() == self.id(), outcome.0.instance_id() == self.id(),
             outcome.0.key() == (birth.instance_id(), birth.key()),
