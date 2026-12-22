@@ -26,9 +26,11 @@ use crate::queues::role_access::RoleRight;
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::EntryCache;
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::bounded_physical::live::PhysicalWriter;
+use crate::queues::verus::bounded_physical::live::{PhysicalWriter, writer_matches_key};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::{PhysicalReader, ReaderProgress};
+#[cfg(verus_keep_ghost)]
+use crate::queues::{WriterLease, WriterState};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(verus_keep_ghost)]
@@ -46,7 +48,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         self.bounded_protocol@.unwrap()
     }
 
-    pub(in crate::queues) open spec fn active_bounded_writer(&self, actors: BoundedActors<T, S>) -> bool {
+    pub(in crate::queues) open spec fn bounded_writer_activation(&self, actors: BoundedActors<T, S>) -> bool {
         let writer = actors.writer@;
         let tickets = writer.tickets;
         let positions = tickets.positions();
@@ -64,12 +66,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         &&& actors.entry.current_for(tickets)
         &&& writer.seen.contains(writer.floor.seen)
         &&& tickets.valid() &&& tickets.visible(writer.seen)
-        &&& positions.head == actors.key@.head
-        &&& tickets.tail_word().loc() == actors.key@.tail
-        &&& tickets.epoch_word().loc() == actors.key@.epoch
         &&& positions.bounded
-        &&& positions.window == 2 * actors.key@.capacity
-        &&& positions.epoch == writer.floor.position + positions.window
+    }
+
+    pub(in crate::queues) open spec fn active_bounded_writer(&self, actors: BoundedActors<T, S>) -> bool {
+        &&& self.bounded_writer_activation(actors)
+        &&& writer_matches_key(actors.writer@, actors.key@)
     }
 
     pub(in crate::queues) open spec fn starts_with_bounded_actors(&self, capacity: u64, actors: BoundedActors<T, S>) -> bool {
@@ -164,6 +166,39 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         Tracked(enrollment)
     }
 
+    pub(in crate::queues) closed spec fn writer_enrolled(&self, writer: Loc) -> bool {
+        self.bounded_writer_enrollment@ matches Some(receipt)
+            && receipt.id() == self.role_fields().producer_flag().enrollment_id()
+            && receipt@ == Some(writer)
+    }
+
+    pub(super) proof fn bind_writer_enrollment(&self, writer: Loc)
+        requires
+            self.bounded_writer_enrollment@ matches Some(receipt)
+                && receipt.id() == self.role_fields().producer_flag().enrollment_id()
+                && receipt@ == Some(writer),
+        ensures self.writer_enrolled(writer),
+    {}
+
+    #[inline(always)]
+    pub(in crate::queues) fn writer_enrollment(&self) -> (enrollment: Tracked<Option<&ReaderEnrollment>>)
+        ensures
+            enrollment@ matches Some(receipt) ==> receipt.id() == self.role_fields().producer_flag().enrollment_id(),
+            forall |id: Loc| #[trigger] self.writer_enrolled(id)
+                ==> (enrollment@ matches Some(receipt) && receipt@ == Some(id)),
+        opens_invariants none
+        no_unwind
+    {
+        let tracked enrollment = if self.bounded_writer_enrollment@.is_some()
+            && self.bounded_writer_enrollment@.unwrap().id() == self.role_fields().producer_flag().enrollment_id()
+        {
+            Some(self.bounded_writer_enrollment.borrow().tracked_borrow())
+        } else {
+            None
+        };
+        Tracked(enrollment)
+    }
+
     pub(in crate::queues) open spec fn reader_matches_start(
         &self, startup: BoundedHandleStart<T, S>, lease: Option<ReaderLease>,
     ) -> bool {
@@ -187,9 +222,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         if attach {
             &&& startup.attached.is_some() &&& startup.detached.is_none()
             &&& self.starts_with_bounded_actors(capacity, startup.attached.unwrap())
+            &&& startup.checkout_seen == startup.attached.unwrap().slots_seen
+            &&& startup.words_seen == startup.attached.unwrap().words_seen
+            &&& startup.allocation_seen == startup.attached.unwrap().allocation_seen
         } else {
             &&& startup.attached.is_none() &&& startup.detached.is_some()
             &&& self.without_bounded_protocol() &&& self.starts_bounded(capacity, startup.detached.unwrap())
+            &&& startup.checkout_seen@ == euhedral_weak_memory::thread_view::ThreadView::empty()
         }
     }
 }
@@ -355,14 +394,15 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     #[verus_spec(
         with Ghost(capacity): Ghost<u64>, Ghost(attach): Ghost<bool>,
             Tracked(start): Tracked<BoundedStart<T, S>>, Tracked(pending): Tracked<&Unpublished>,
-            Tracked(consumer): Tracked<Option<RoleRight>>
-            -> prepared: Tracked<(BoundedHandleStart<T, S>, Option<RoleRight>, Option<ReaderLease>)>
+            Tracked(consumer): Tracked<Option<RoleRight>>, Tracked(producer): Tracked<Option<RoleRight>>
+            -> prepared: Tracked<(BoundedHandleStart<T, S>, Option<RoleRight>, Option<ReaderLease>, Option<RoleRight>, Option<WriterLease>)>
         requires
-            old(self).without_bounded_protocol(), old(self).without_reader_enrollment(),
+            old(self).without_bounded_protocol(), old(self).without_reader_enrollment(), old(self).without_writer_enrollment(),
             old(self).accepts_adoption(*pending), old(self).starts_bounded(capacity, start), 0 < capacity <= usize::MAX,
-            old(self).role_fields().consumer_flag().ready(),
-            attach ==> consumer.is_some(),
+            old(self).role_fields().consumer_flag().ready(), old(self).role_fields().producer_flag().ready(),
+            attach ==> consumer.is_some() && producer.is_some() && old(self).role_fields().producer_flag().writer_head() == Some(old(self).head_counter().loc()),
             consumer matches Some(right) ==> right.matches(&old(self).role_fields().consumer_flag()) && right.reader_id().is_none(),
+            producer matches Some(right) ==> right.matches(&old(self).role_fields().producer_flag()) && right.writer_id().is_none(),
         ensures
             final(self).starts_with_handles(capacity, attach, prepared@.0),
             final(self).reader_matches_start(prepared@.0, prepared@.2),
@@ -373,12 +413,28 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& right.reader_id() == ReaderLease::reader_id(prepared@.2)
                 &&& prepared@.2 matches Some(lease) ==> lease.matches(final(self).role_fields().consumer_flag().id(), right.stamp())
             },
+            prepared@.3.is_some() == producer.is_some(),
+            producer matches Some(prior) ==> prepared@.3 matches Some(right) && {
+                &&& right.matches(&final(self).role_fields().producer_flag())
+                &&& right.stamp() == prior.stamp() &&& right.required_view() == prior.required_view()
+                &&& right.writer_id() == WriterLease::writer_id(prepared@.4)
+            },
+            prepared@.4.is_some() == attach,
+            attach ==> {
+                let actors = prepared@.0.attached.unwrap();
+                let lease = prepared@.4.unwrap();
+                &&& final(self).writer_enrolled(actors.writer.id())
+                &&& lease.matches(final(self).role_fields().producer_flag().id(), prepared@.3.unwrap().stamp())
+                &&& final(self).role_fields().producer_flag().writer_head() == Some(lease.progress().head())
+                &&& lease.progress().writer() == actors.writer &&& lease.progress().entry() == actors.entry
+                &&& lease.progress().required_view() == prepared@.0.producer_startup@
+            },
             final(self).role_fields() == old(self).role_fields(),
             final(self).ring_layout() == old(self).ring_layout(),
             final(self).bounded_capacity() == old(self).bounded_capacity(),
             final(self).entry_cache_id() == old(self).entry_cache_id(),
             final(self).accepts_adoption(*pending), final(self).has_adoption_phase(),
-        opens_invariants [old(self).role_fields().consumer_flag().namespace()]
+        opens_invariants [old(self).role_fields().consumer_flag().namespace(), old(self).role_fields().producer_flag().namespace()]
         no_unwind
     )]
     pub(in crate::queues) fn prepare_bounded_handles(&mut self) {
@@ -389,29 +445,59 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let tracked startup;
             let tracked request;
             let tracked detached;
+            let tracked writer_request;
+            let tracked detached_producer;
             if attach {
                 let tracked (typed, actors, reader) = self.build_bounded_protocol(capacity, bounded_slot_namespace(), start);
                 let tracked right = consumer.tracked_unwrap();
                 let ghost flag = prior.role_fields().consumer_flag();
                 let tracked lease = ReaderLease::bind(prior.head_counter().loc(), flag.id(), right.stamp(), reader);
                 protocol = Some(typed);
-                startup = BoundedHandleStart { attached: Some(actors), detached: None };
+                let ghost initial = actors;
+                let tracked writing = producer.tracked_unwrap();
+                let ghost producer_flag = prior.role_fields().producer_flag();
+                let tracked state = WriterState::new(actors.writer, actors.entry, actors.slots_seen@);
+                let tracked writer = WriterLease::bind(producer_flag.id(), writing.stamp(), state);
+                let tracked producer_startup = actors.words_seen.join(actors.slots_seen);
+                startup = BoundedHandleStart {
+                    attached: Some(initial), checkout_seen: actors.slots_seen, words_seen: actors.words_seen,
+                    allocation_seen: actors.allocation_seen, producer_startup, detached: None,
+                };
                 request = Some((right, lease));
+                writer_request = Some((writing, writer));
                 detached = None;
+                detached_producer = None;
             } else {
                 protocol = None;
-                startup = BoundedHandleStart { attached: None, detached: Some(start) };
+                startup = BoundedHandleStart {
+                    attached: None, checkout_seen: ViewSeen::new(), words_seen: ViewSeen::new(), allocation_seen: ViewSeen::new(),
+                    producer_startup: ViewSeen::new(), detached: Some(start),
+                };
                 request = None;
+                writer_request = None;
                 detached = consumer;
+                detached_producer = producer;
             }
             let tracked enrollment;
+            let tracked writer_enrollment;
         }
         {
             let flag = self.role_flags().consumer();
             proof_with! { Tracked(request) => Tracked(enrollment) }
             flag.enroll_initial_held_reader();
         }
+        {
+            let flag = self.role_flags().producer();
+            proof_with! { Tracked(writer_request) => Tracked(writer_enrollment) }
+            flag.enroll_initial_held_writer();
+        }
         proof_decl! {
+            let tracked (producer, writer, writer_receipt) = if writer_enrollment.is_some() {
+                let tracked (right, lease, receipt) = writer_enrollment.tracked_unwrap();
+                (Some(right), Some(lease), Some(receipt))
+            } else {
+                (detached_producer, None, None)
+            };
             let tracked (right, reader, receipt) = if enrollment.is_some() {
                 let tracked (right, lease, receipt) = enrollment.tracked_unwrap();
                 (Some(right), Some(lease), Some(receipt))
@@ -421,10 +507,15 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             use_type_invariant(&*self);
             *self.bounded_reader_enrollment.borrow_mut() = receipt;
             use_type_invariant(&*self);
+            *self.bounded_writer_enrollment.borrow_mut() = writer_receipt;
+            use_type_invariant(&*self);
             *self.bounded_protocol.borrow_mut() = protocol;
+            if attach {
+                self.bind_writer_enrollment(startup.attached.unwrap().writer.id());
+            }
             self.retain_pending_adoption(&prior, pending);
         }
-        proof_with! { |= Tracked((startup, right, reader)) }
+        proof_with! { |= Tracked((startup, right, reader, producer, writer)) }
         ()
     }
 }

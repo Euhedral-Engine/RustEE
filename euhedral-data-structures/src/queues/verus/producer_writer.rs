@@ -86,6 +86,11 @@ impl WriterLease {
         Self { flag, stamp, progress: state }
     }
 
+    pub(in crate::queues) proof fn valid_progress(&self, flag: Loc, stamp: nat)
+        requires self.matches(flag, stamp),
+        ensures self.progress().valid(),
+    {}
+
     pub(in crate::queues) proof fn into_progress(
         tracked self, flag: Loc, stamp: nat,
     ) -> (tracked progress: WriterState)

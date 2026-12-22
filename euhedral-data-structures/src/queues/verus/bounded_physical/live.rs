@@ -7,7 +7,7 @@ use super::{
 };
 use crate::queues::sp_access::verus::{HeadFloor, ProducerTickets};
 use crate::queues::verus::bounded_reuse_view::covers_head_message;
-use crate::queues::verus::bounded_spsc::Window;
+use crate::queues::verus::bounded_spsc::{BoundedKey, Window};
 use crate::queues::verus::front_history::{FrontRead, classify_acquire};
 use crate::queues::verus::sp_credit::sees_latest;
 use core::sync::atomic::Ordering;
@@ -55,6 +55,14 @@ pub(in crate::queues) open spec fn writer_matches<R>(window: Window<R>, capacity
         &&& writer.floor.position < floor.position <= window.tickets.positions().tail
         &&& covers_head_message(window.head, floor)
     }
+}
+
+pub(in crate::queues) open spec fn writer_matches_key(writer: WriterProgress, key: BoundedKey) -> bool {
+    &&& writer.tickets.positions().head == key.head
+    &&& writer.tickets.tail_word().loc() == key.tail
+    &&& writer.tickets.epoch_word().loc() == key.epoch
+    &&& writer.tickets.positions().window == 2 * key.capacity
+    &&& writer.tickets.positions().epoch == writer.floor.position + writer.tickets.positions().window
 }
 
 /// The reader retains the exact advertised head and the view of its last publication.

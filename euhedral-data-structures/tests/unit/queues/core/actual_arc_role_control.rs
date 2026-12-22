@@ -54,12 +54,12 @@ fn a_reissued_consumer_right_authenticates_its_enrolled_reader() {
     }
     proof_decl! { let ghost release; }
     {
-        proof_with! { Tracked(right), Tracked(&mut view), Tracked(Some(lease)) => Ghost(release) }
+        proof_with! { Tracked(right), Tracked(&mut view), Tracked(Some(lease)), Tracked(None) => Ghost(release) }
         flag.release()
     }
-    proof_decl! { let tracked checked_out; let ghost observed; let tracked received; }
+    proof_decl! { let tracked checked_out; let ghost observed; let tracked received; let tracked _writer; }
     let acquired = {
-        proof_with! { Tracked(&mut view), Tracked(None), Tracked(None) => (Tracked(checked_out), Ghost(observed), Tracked(received)) }
+        proof_with! { Tracked(&mut view), Tracked(None), Tracked(None) => (Tracked(checked_out), Ghost(observed), Tracked(received), Tracked(_writer)) }
         flag.try_take()
     };
     if acquired {
@@ -78,7 +78,7 @@ fn a_reissued_consumer_right_authenticates_its_enrolled_reader() {
                 assert(!received.unwrap().matches(flag.id(), release.timestamp));
             }
         }
-        proof_with! { Tracked(checked_out), Tracked(&mut view), Tracked(received) => Ghost(_released) }
+        proof_with! { Tracked(checked_out), Tracked(&mut view), Tracked(received), Tracked(None) => Ghost(_released) }
         flag.release();
     }
 }
@@ -129,20 +129,21 @@ fn an_acquired_producer_role_receives_the_enrolled_writer_view() {
         QueueClaim::initialize(true, Ghost(None), Ghost(Some(state.head())), Ghost(false))
     };
     proof_decl! {
-        let tracked mut role = initial.get().tracked_unwrap();
+        let tracked role = initial.get().tracked_unwrap();
         let tracked mut releasing = initial_view.get().join(receiving);
         ThreadView::join_contains(initial_view@@, receiving@);
         ThreadView::contains_trans(releasing@, initial_view@@, role@.2);
         ThreadView::contains_trans(releasing@, receiving@, state.required_view());
         let tracked lease = WriterLease::bind(flag.id(), role@.0, state);
     }
-    let _enrollment = verus_exec_expr! { flag.enroll_writer(Tracked(&mut role), Tracked(&lease)) };
+    let _enrollment =
+        verus_exec_expr! { flag.enroll_initial_held_writer(Tracked(Some((role, lease)))) };
+    proof_decl! { let tracked (role, lease, enrollment) = _enrollment.get().tracked_unwrap(); }
     let _released = verus_exec_expr! {
         flag.release(Tracked(role), Tracked(&mut releasing), Tracked(None), Tracked(Some(lease)))
     };
     proof_decl! {
         let tracked mut acquired_view = ViewSeen::new();
-        let tracked enrollment = _enrollment.get();
     }
     let (acquired, _right, observed, _reader, received) = verus_exec_expr! {
         flag.try_acquire(Tracked(&mut acquired_view), Tracked(None), Tracked(Some(&enrollment)))

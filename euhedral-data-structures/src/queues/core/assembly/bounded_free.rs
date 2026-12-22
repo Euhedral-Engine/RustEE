@@ -1,9 +1,14 @@
 // verus: proven
-//! Attachment of the original reader to an initially free bounded consumer flag.
+//! Attachment of the original actors to initially free bounded role flags.
 
 use super::Core;
 use crate::queues::chunk::SlotStorage;
 use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+use crate::queues::WriterState;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, ViewSeen};
 
 #[cfg(verus_keep_ghost)]
 use super::activation::{BoundedHandleStart, BoundedStart, bounded_slot_namespace};
@@ -18,13 +23,21 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     ) -> bool {
         &&& self.starts_with_handles(capacity, attach, startup)
         &&& self.role_fields().consumer_flag().ready()
+        &&& self.role_fields().producer_flag().ready()
         &&& if attach {
             let actors = startup.attached.unwrap();
             &&& self.reader_enrolled(actors.reader.id())
+            &&& self.writer_enrolled(actors.writer.id())
+            &&& self.role_fields().producer_flag().writer_head() == Some(actors.key@.head)
             &&& self.role_fields().consumer_flag().initial_reader_view() == Some(actors.slots_seen@)
+            &&& self.role_fields().producer_flag().initial_reader_view() == Some(startup.producer_startup@)
+            &&& startup.producer_startup@.contains(actors.slots_seen@)
+            &&& startup.producer_startup@.contains(actors.words_seen@)
         } else {
             &&& self.without_reader_enrollment()
+            &&& self.without_writer_enrollment()
             &&& self.role_fields().consumer_flag().initial_reader_view().is_none()
+            &&& self.role_fields().producer_flag().initial_reader_view().is_none()
         }
     }
 }
@@ -43,14 +56,19 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             Tracked(start): Tracked<BoundedStart<T, S>>, Tracked(pending): Tracked<&Unpublished>
             -> prepared: Tracked<BoundedHandleStart<T, S>>
         requires
-            old(self).without_bounded_protocol(), old(self).without_reader_enrollment(),
+            old(self).without_bounded_protocol(), old(self).without_reader_enrollment(), old(self).without_writer_enrollment(),
             old(self).accepts_adoption(*pending), old(self).starts_bounded(capacity, start),
             0 < capacity <= usize::MAX,
             old(self).role_fields().consumer_flag().needs_initial_reader() == attach,
+            old(self).role_fields().producer_flag().needs_initial_writer() == attach,
+            attach ==> old(self).role_fields().producer_flag().writer_head() == Some(old(self).head_counter().loc()),
             !attach ==> old(self).role_fields().consumer_flag().ready()
-                && old(self).role_fields().consumer_flag().initial_reader_view().is_none(),
+                && old(self).role_fields().consumer_flag().initial_reader_view().is_none()
+                && old(self).role_fields().producer_flag().ready()
+                && old(self).role_fields().producer_flag().initial_reader_view().is_none(),
         ensures
             final(self).starts_with_free_reader(capacity, attach, prepared@),
+
             final(self).ring_layout() == old(self).ring_layout(),
             final(self).bounded_capacity() == old(self).bounded_capacity(),
             final(self).accepts_adoption(*pending), final(self).has_adoption_phase(),
@@ -62,18 +80,38 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             use_type_invariant(&*self);
             let ghost prior = *self;
             let ghost head = self.head_counter().loc();
-            let tracked (protocol, prepared, reader) = if attach {
+            let tracked (protocol, prepared, reader, writer) = if attach {
                 let tracked (protocol, actors, reader) =
                     self.build_bounded_protocol(capacity, bounded_slot_namespace(), start);
-                (Some(protocol), BoundedHandleStart { attached: Some(actors), detached: None }, Some(reader))
+                let ghost initial = actors;
+                let tracked state = WriterState::new(actors.writer, actors.entry, actors.slots_seen@);
+                let tracked observed = actors.words_seen.join(actors.slots_seen);
+                let tracked (parked, producer_startup) = ViewAt::new_incl(state, observed);
+                ThreadView::join_contains(actors.words_seen@, actors.slots_seen@);
+                ThreadView::contains_trans(producer_startup@, observed@, actors.words_seen@);
+                ThreadView::contains_trans(producer_startup@, observed@, actors.slots_seen@);
+                let tracked prepared = BoundedHandleStart {
+                    attached: Some(initial), checkout_seen: actors.slots_seen, words_seen: actors.words_seen,
+                    allocation_seen: actors.allocation_seen, producer_startup, detached: None,
+                };
+                (Some(protocol), prepared, Some(reader), Some(parked))
             } else {
-                (None, BoundedHandleStart { attached: None, detached: Some(start) }, None)
+                let tracked prepared = BoundedHandleStart {
+                    attached: None, checkout_seen: ViewSeen::new(), words_seen: ViewSeen::new(), allocation_seen: ViewSeen::new(),
+                    producer_startup: ViewSeen::new(), detached: Some(start),
+                };
+                (None, prepared, None, None)
             };
         }
         let _receipt = verus_exec_expr! {
             self.shared.0.roles.prepare_free_reader(Ghost(head), Tracked(reader))
         };
+        let _writer_receipt = verus_exec_expr! {
+            self.shared.0.roles.prepare_free_writer(Tracked(writer))
+        };
         proof! {
+            use_type_invariant(&*self);
+            *self.bounded_writer_enrollment.borrow_mut() = _writer_receipt.get();
             use_type_invariant(&*self);
             *self.bounded_protocol.borrow_mut() = protocol;
             *self.bounded_reader_enrollment.borrow_mut() = _receipt.get();
@@ -84,6 +122,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             if attach {
                 let ghost actors = prepared.attached.unwrap();
                 self.bind_reader_enrollment(actors.reader.id());
+                self.bind_writer_enrollment(actors.writer.id());
                 assert(self.role_fields().consumer_flag().initial_reader_view() == Some(actors.slots_seen@));
             } else {
                 assert(self.without_reader_enrollment());

@@ -189,6 +189,15 @@ impl QueueClaim {
 
     pub(super) open spec fn writer_role(&self) -> bool { self.writer_head().is_some() }
 
+    #[inline(always)]
+    pub(super) fn roles_disjoint(&self)
+        ensures self.reader_role() ==> !self.writer_role(),
+        opens_invariants none
+        no_unwind
+    {
+        proof { use_type_invariant(self); }
+    }
+
     pub(super) closed spec fn enrollment_id(&self) -> Loc { self.key@.3 }
 
     pub(super) closed spec fn ready(&self) -> bool { self.invariant@.is_some() }
@@ -314,7 +323,6 @@ impl QueueClaim {
 
     /// Installs the writer without changing the initially free native flag.
     #[inline(always)]
-    #[allow(dead_code, reason = "bounded startup supplies the erased writer owner")]
     pub(super) fn prepare_free_writer(
         &mut self, Tracked(initial): Tracked<Option<ViewAt<WriterState>>>,
     ) -> (receipt: Tracked<Option<ReaderEnrollment>>)
@@ -645,36 +653,45 @@ impl QueueClaim {
 
     /// Enrolls the original writer before the held producer can release it.
     #[inline(always)]
-    #[allow(dead_code, reason = "bounded startup enrolls the erased writer")]
-    pub(super) fn enroll_writer(
-        &self, Tracked(token): Tracked<&mut Claim>, Tracked(lease): Tracked<&WriterLease>,
-    ) -> (receipt: Tracked<ReaderEnrollment>)
+    pub(super) fn enroll_initial_held_writer(
+        &self, Tracked(initial): Tracked<Option<(Claim, WriterLease)>>,
+    ) -> (out: Tracked<Option<(Claim, WriterLease, ReaderEnrollment)>>)
         requires
-            self.ready(), self.writer_role(), old(token).id() == self.id(), old(token)@.1, old(token)@.3.is_none(),
-            lease.matches(self.id(), old(token)@.0), self.writer_head() == Some(lease.progress().head()),
+            self.ready(), initial matches Some((token, lease)) ==> {
+                &&& self.writer_role() &&& token.id() == self.id() &&& token@.1 &&& token@.3.is_none()
+                &&& lease.matches(self.id(), token@.0) &&& self.writer_head() == Some(lease.progress().head())
+            },
         ensures
-            final(token).id() == old(token).id(),
-            final(token)@ == (old(token)@.0, true, old(token)@.2, Some(lease.progress().writer().id())),
-            receipt@.id() == self.enrollment_id(), receipt@@ == Some(lease.progress().writer().id()),
+            out@.is_some() == initial.is_some(),
+            initial matches Some((original, previous)) ==> out@ matches Some((token, lease, receipt)) && {
+                &&& token.id() == original.id() &&& lease == previous
+                &&& token@ == (original@.0, true, original@.2, Some(lease.progress().writer().id()))
+                &&& receipt.id() == self.enrollment_id() &&& receipt@ == Some(lease.progress().writer().id())
+            },
         opens_invariants [self.namespace()]
         no_unwind
     {
         proof { use_type_invariant(self); }
-        let tracked receipt;
+        let tracked enrolled;
         open_atomic_invariant!(self.invariant.borrow().tracked_borrow().inner() => state => {
             proof {
-                let tracked (points, ((mut authority, available), (reader, ((mut enrolled, pending), writer)))) = state;
-                authority.agree(token);
-                let tracked mut initialized = pending.tracked_unwrap();
-                let ghost (stamp, held, seen, _) = authority@;
-                let ghost id = Some(lease.progress().writer().id());
-                authority.update(token, (stamp, held, seen, id));
-                enrolled.update(&mut initialized, id);
-                state = (points, ((authority, available), (reader, ((enrolled, None), writer))));
-                receipt = initialized;
+                enrolled = if initial.is_some() {
+                    let tracked (mut token, lease) = initial.tracked_unwrap();
+                    let tracked (points, ((mut authority, available), (reader, ((mut enrollment, pending), writer)))) = state;
+                    authority.agree(&token);
+                    let tracked mut receipt = pending.tracked_unwrap();
+                    let ghost (stamp, held, seen, _) = authority@;
+                    let ghost id = Some(lease.progress().writer().id());
+                    authority.update(&mut token, (stamp, held, seen, id));
+                    enrollment.update(&mut receipt, id);
+                    state = (points, ((authority, available), (reader, ((enrollment, None), writer))));
+                    Some((token, lease, receipt))
+                } else {
+                    None
+                };
             }
         });
-        Tracked(receipt)
+        Tracked(enrolled)
     }
 
     #[inline(always)]
