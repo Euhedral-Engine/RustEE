@@ -51,7 +51,7 @@ impl CensusSource<'_> {
         &&& head_ns != record_ns && head_ns != epoch_ns && head_ns != roster_ns
     }
 
-    pub(super) proof fn sample(
+    pub(in crate::pool::banked_lifo::tagged::cohort::sample) proof fn sample(
         tracked &self, tracked held: &HeadActorState, head: (InstanceId, nat, InstanceId),
         capacity: u32, available: u32, tracked root: &CohortRoots::messages,
         tracked actor_credit: OpenInvariantCredit, tracked record_credit: OpenInvariantCredit,
