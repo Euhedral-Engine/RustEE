@@ -88,6 +88,12 @@ the front slot for an item. [Idle queue size](../../../../euhedral-data-structur
    covers representation, shared access, and conversions. Eight `PointerSlot`s fit into a single
    64-byte cache line on 64-bit targets, and publishing is a single `Release` store.
 
+   The [compact slot proof](../../../../euhedral-data-structures/src/queues/chunk/compact_payload.rs)
+   binds the publication to an affine lease for the actual pointer, including its provenance.
+   Repeated peeks borrow that lease. Taking or exclusively disposing of a full slot consumes
+   it, and the consuming side needs the view that covers publication. The queue's role and
+   cursor handoff supplies the slot authority and that view.
+
 ### `PartitionedQueue` and `PlainQueue`
 
 - **[`PartitionedQueue`](../../../../euhedral-data-structures/src/queues/partitioned.rs):** Bundles `N` independent `Queue`s, each on its own allocation and `CachePadded` lines. `offer_to(idx)` targets an explicit partition, `offer_seeded(seed)` deterministically hashes `seed` to the same partition (preserving FIFO order per seed), and `offer` picks a thread-random partition. Consumers scan partitions in index order; there is no cross-partition ordering.

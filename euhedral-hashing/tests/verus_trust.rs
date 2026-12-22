@@ -74,7 +74,7 @@ fn compact_pointer_contract_is_recorded(source: &str) -> bool {
     let start = before.len() - docs.len();
     let end = before.len() + DECLARATION.len() + end + 2;
     docs.lines().all(|line| line.starts_with("///"))
-        && sha256(source[start..end].as_bytes()) == COMPACT_POINTER_CONTRACT_SHA256
+        && sha256(&source.as_bytes()[start..end]) == COMPACT_POINTER_CONTRACT_SHA256
 }
 
 /// What the check finds: the problems, and the file list each crate with labelled files should have.
@@ -123,8 +123,14 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
                 "callback ownership: audited source differs from its pin".to_owned(),
             ));
         }
-        if source.path == COMPACT_POINTER_SOURCE && !compact_pointer_contract_is_recorded(&source.text) {
-            lines.push((1, "compact pointer conversions: the public safety contract differs from its pin".to_owned()));
+        if source.path == COMPACT_POINTER_SOURCE
+            && !compact_pointer_contract_is_recorded(&source.text)
+        {
+            lines.push((
+                1,
+                "compact pointer conversions: the public safety contract differs from its pin"
+                    .to_owned(),
+            ));
         }
         if source.path == CALLBACK_INVOCATIONS {
             lines.extend(callback_invocation_problems(tokens));
@@ -1117,10 +1123,34 @@ fn compact_slots_borrow_only_their_existing_words() {
             "checked slot tag dispatch: publish_link",
         ),
         (
-            "euhedral-data-structures/src/queues/chunk.rs",
-            "ptr::from_ref(word).cast::<T>()",
-            "ptr::null::<T>()",
-            "compact pointer storage: peek",
+            "euhedral-data-structures/src/queues/chunk/compact_payload/native.rs",
+            "core::ptr::from_ref(word).cast::<T>()",
+            "core::ptr::null::<T>()",
+            "compact pointer native boundary: borrow",
+        ),
+        (
+            "euhedral-data-structures/src/queues/chunk/compact_payload/native.rs",
+            "run_quietly(|| drop(unsafe { T::from_raw(raw) }));",
+            "run_quietly(|| {});",
+            "compact pointer native boundary: discard",
+        ),
+        (
+            "euhedral-data-structures/src/queues/chunk/compact_payload.rs",
+            "PointerTag::new(ptr::null_mut())",
+            "PointerTag::new(ptr::without_provenance_mut(2))",
+            "compact pointer storage: initialize_payload",
+        ),
+        (
+            "euhedral-data-structures/src/queues/chunk/compact_payload.rs",
+            "self.ptr.store(ptr::null_mut(), Ordering::Relaxed);",
+            "self.ptr.store(ptr::null_mut(), Ordering::Release);",
+            "compact pointer storage: take_payload",
+        ),
+        (
+            "euhedral-data-structures/src/queues/chunk/compact_payload.rs",
+            "raw.addr() != 0 && raw.addr() != LINK_ADDRESS {",
+            "raw.addr() != 0 {",
+            "compact pointer storage: drop_payload_if_full",
         ),
         (
             "euhedral-core/src/frames/mod.rs",
@@ -1491,25 +1521,52 @@ fn a_file_list_changes_with_a_trusted_file_or_a_label() {
 #[test]
 fn compact_conversion_audit_requires_the_item_visible_in_place_and_at_recovery() {
     let (_, _, sources) = read_workspace();
-    let declaration = &sources.iter().find(|source| source.path == COMPACT_POINTER_SOURCE).unwrap().text;
+    let declaration = &sources
+        .iter()
+        .find(|source| source.path == COMPACT_POINTER_SOURCE)
+        .unwrap()
+        .text;
     assert!(compact_pointer_contract_is_recorded(declaration));
     for weakening in [
-        declaration.replace("Each conversion preserves the logical item", "Each conversion preserves the pointer"),
+        declaration.replace(
+            "Each conversion preserves the logical item",
+            "Each conversion preserves the pointer",
+        ),
         declaration.replace("before `from_raw` runs", "after `from_raw` runs"),
-        declaration.replace("any changes made through permitted shared access", "the state before shared access"),
+        declaration.replace(
+            "any changes made through permitted shared access",
+            "the state before shared access",
+        ),
     ] {
         assert_ne!(weakening, *declaration);
         assert!(!compact_pointer_contract_is_recorded(&weakening));
     }
 
     let path = "euhedral-data-structures/tests/unit/queues/chunk.rs";
-    let implementation = &sources.iter().find(|source| source.path == path).unwrap().text;
-    let changed = implementation.replace(
-        "let this = std::mem::ManuallyDrop::new(self);",
-        "let this = std::mem::ManuallyDrop::new(self); unsafe { this.ptr.as_ref() }.id.set(0);",
-    );
-    assert_ne!(changed, *implementation);
-    assert!(cleanup_effect_problems(path, &tokens(&changed))
+    let implementation = &sources
         .iter()
-        .any(|(_, problem)| problem.contains("compact pointer conversions: into_raw")));
+        .find(|source| source.path == path)
+        .unwrap()
+        .text;
+    for (method, original, changed) in [
+        (
+            "into_raw",
+            "let this = std::mem::ManuallyDrop::new(self);",
+            "let this = std::mem::ManuallyDrop::new(self); unsafe { this.ptr.as_ref() }.id.set(0);",
+        ),
+        (
+            "from_raw",
+            "ptr: unsafe { ptr::NonNull::new_unchecked(ptr.cast::<AlignedInner>()) },",
+            "ptr: unsafe { (*ptr.cast::<AlignedInner>()).id.set(0); ptr::NonNull::new_unchecked(ptr.cast::<AlignedInner>()) },",
+        ),
+    ] {
+        assert_eq!(implementation.matches(original).count(), 1);
+        let mutant = implementation.replace(original, changed);
+        assert!(
+            cleanup_effect_problems(path, &tokens(&mutant))
+                .iter()
+                .any(|(_, problem)| problem
+                    .contains(&format!("compact pointer conversions: {method}")))
+        );
+    }
 }

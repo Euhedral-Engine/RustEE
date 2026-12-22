@@ -1,0 +1,277 @@
+// verus: proven
+//! Exact pointer-word publication, access, and retirement for compact slots.
+
+mod native;
+
+use super::{CompactPointer, Ordering, PointerTag};
+use core::marker::PhantomData;
+use core::ptr;
+use euhedral_weak_memory::atomic_weak::PeekPublication;
+use euhedral_weak_memory::thread_view::ViewAt;
+use native::CompactLease;
+use vstd::prelude::*;
+
+use crate::queues::queue_utils::LINK_ADDRESS;
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::sp_credit::{published_latest, sees_latest};
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::{
+    AtomicPointsTo, StoreData, group_view_history, store_insert_history,
+};
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+
+verus! {
+
+broadcast use group_view_history;
+
+/// Single-word ring-buffer slot for [`CompactPointer`] types.
+///
+/// Packs slot state and value into one `AtomicPtr<u8>`:
+/// - `null` = `EMPTY`
+/// - `ptr::without_provenance_mut(1)` = `LINK`
+/// - any non-null, 2-byte-aligned pointer = `FULL`
+///
+/// Publishing is a single release store, and eight slots fit in a 64-byte cache line on 64-bit
+/// targets.
+#[repr(transparent)]
+pub struct PointerSlot<T: CompactPointer> {
+    pub(super) ptr: PointerTag,
+    pub(super) marker: PhantomData<T>,
+}
+
+#[allow(dead_code, reason = "publication custody erases from native Rust")]
+#[verifier::reject_recursive_types(T)]
+pub(super) tracked struct CompactPublication<T> {
+    tracked lease: ViewAt<CompactLease<T>>,
+    tracked write: PeekPublication,
+}
+
+#[allow(dead_code, reason = "the readable right erases from native Rust")]
+#[verifier::reject_recursive_types(T)]
+pub(super) tracked struct CompactRead<T> {
+    tracked lease: CompactLease<T>,
+    tracked write: PeekPublication,
+}
+
+impl<T: CompactPointer> CompactPublication<T> {
+    pub(super) closed spec fn matches(
+        &self, slot: &PointerSlot<T>, point: AtomicPointsTo<*mut u8>,
+    ) -> bool {
+        &&& slot.ptr.loc() == point.loc()
+        &&& self.write.recorded_by(point)
+        &&& self.write.value() == self.lease.value().pointer()
+        &&& self.write.message_view().contains(self.lease.thread_view())
+        &&& self.write.value().addr() != 0
+        &&& self.write.value().addr() != LINK_ADDRESS
+    }
+
+    pub(super) closed spec fn item(&self) -> T { self.lease.value().value() }
+    pub(super) closed spec fn raw(&self) -> *mut u8 { self.write.value() }
+    pub(super) closed spec fn stamp(&self) -> nat { self.write.timestamp() }
+    pub(super) closed spec fn required_view(&self) -> ThreadView { self.write.message_view() }
+
+    pub(super) proof fn recorded_message(
+        tracked &self, slot: &PointerSlot<T>, point: AtomicPointsTo<*mut u8>,
+    )
+        requires self.matches(slot, point),
+        ensures point.hist().get(self.stamp()) == Some((self.raw(), self.required_view())),
+    {
+        self.write.recorded_message(point);
+    }
+
+    pub(super) proof fn access(
+        tracked self, slot: &PointerSlot<T>, point: AtomicPointsTo<*mut u8>, tracked seen: ViewSeen,
+    ) -> (tracked readable: CompactRead<T>)
+        requires self.matches(slot, point), seen@.contains(self.required_view()),
+        ensures readable.matches(slot, point), readable.item() == self.item(),
+            readable.raw() == self.raw(), readable.stamp() == self.stamp(),
+            readable.required_view() == self.required_view(),
+    {
+        CompactRead { lease: self.lease.into_inner(seen), write: self.write }
+    }
+}
+
+impl<T: CompactPointer> CompactRead<T> {
+    pub(super) closed spec fn matches(
+        &self, slot: &PointerSlot<T>, point: AtomicPointsTo<*mut u8>,
+    ) -> bool {
+        &&& slot.ptr.loc() == point.loc()
+        &&& self.write.recorded_by(point)
+        &&& self.write.value() == self.lease.pointer()
+        &&& self.write.value().addr() != 0
+        &&& self.write.value().addr() != LINK_ADDRESS
+    }
+
+    pub(super) closed spec fn item(&self) -> T { self.lease.value() }
+    pub(super) closed spec fn raw(&self) -> *mut u8 { self.write.value() }
+    pub(super) closed spec fn stamp(&self) -> nat { self.write.timestamp() }
+    pub(super) closed spec fn required_view(&self) -> ThreadView { self.write.message_view() }
+}
+
+} // verus!
+
+#[verus_verify]
+impl<T: CompactPointer> PointerSlot<T> {
+    #[inline(always)]
+    #[verus_spec(result =>
+        with -> init: (Tracked<AtomicPointsTo<*mut u8>>, Tracked<ViewSeen>, Ghost<nat>)
+        ensures
+            result.ptr.loc() == init.0@.loc(),
+            init.0@.hist().is_singleton(init.2@, (ptr::null_mut(), init.1@@)),
+            sees_latest(init.0@, init.1@@, init.2@),
+    )]
+    pub(super) fn initialize_payload() -> Self {
+        proof_decl! { let tracked point; let tracked view; let ghost stamp; }
+        let ptr = {
+            proof_with! { => (Tracked(point), Tracked(view), Ghost(stamp)) }
+            PointerTag::new(ptr::null_mut())
+        };
+        proof_with! { |= (Tracked(point), Tracked(view), Ghost(stamp)) }
+        Self {
+            ptr,
+            marker: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    #[verus_spec(
+        with Tracked(point): Tracked<&mut AtomicPointsTo<*mut u8>>, Tracked(view): Tracked<&mut ViewSeen>,
+            Ghost(empty): Ghost<nat> -> published: Tracked<CompactPublication<T>>
+        requires self.ptr.loc() == old(point).loc(), sees_latest(*old(point), old(view)@, empty),
+            old(point).hist().value(empty).addr() == 0,
+        ensures self.ptr.loc() == final(point).loc(),
+            published@.matches(self, *final(point)), published@.item() == value,
+            published@.raw().addr() != 0, published@.raw().addr() != LINK_ADDRESS,
+            store_insert_history(*old(point), *final(point), published@.raw(),
+                published@.stamp(), published@.required_view()),
+            sees_latest(*final(point), final(view)@, published@.stamp()),
+            final(view)@.contains(published@.required_view()),
+            final(view)@.contains(old(view)@),
+        opens_invariants any
+        no_unwind
+    )]
+    pub(super) fn publish_payload(&self, value: T) {
+        let (raw, _lease, _seen) = native::encode(value);
+        debug_assert!(
+            raw.addr() != 0 && raw.addr() != LINK_ADDRESS && (raw.addr() & 1) == 0,
+            "CompactPointer::into_raw must return a non-null, 2-byte-aligned pointer"
+        );
+        proof_decl! {
+            let ghost before = *point;
+            let ghost start = view@;
+            let tracked (owner, ready) = ViewAt::new_incl(_lease.get(), view.join(_seen.get()));
+            *view = ready;
+            let tracked write;
+        }
+        {
+            proof_with! { Tracked(point), Tracked(view) => Tracked(write) }
+            self.ptr.publish_value(raw);
+        }
+        proof! {
+            before.get_timestamp_monotonic(owner.thread_view(), start);
+            let ghost recorded = StoreData { timestamp: write.timestamp(), message_view: write.message_view(),
+                order: Ordering::Release };
+            published_latest(before, *point, owner.thread_view(), view@, raw, empty, recorded);
+            let raw_address = raw.addr();
+            assert(raw_address != LINK_ADDRESS) by (bit_vector)
+                requires raw_address & 1usize == 0, LINK_ADDRESS == 1;
+            assert(write.recorded_by(*point));
+            assert(write.value() == owner.value().pointer());
+            assert(write.message_view().contains(owner.thread_view()));
+        }
+        proof_decl! { let tracked published = CompactPublication { lease: owner, write }; }
+        proof_with! { |= Tracked(published) }
+        ()
+    }
+
+    #[inline(always)]
+    #[verus_spec(value =>
+        with Tracked(readable): Tracked<&'a CompactRead<T>>,
+            Tracked(point): Tracked<&'a AtomicPointsTo<*mut u8>>, Tracked(view): Tracked<&'a ViewSeen>
+        requires readable.matches(self, *point),
+            sees_latest(*point, view@, readable.stamp()),
+            view@.contains(readable.required_view()),
+        ensures *value == readable.item(),
+        opens_invariants none
+        no_unwind
+    )]
+    pub(super) fn peek_payload<'a>(&'a self) -> &'a T {
+        proof! { readable.write.recorded_message(*point); }
+        let word = unsafe {
+            proof_with! { Tracked(point), Tracked(view), Tracked(&readable.write) }
+            self.ptr.borrow_word_for_peek()
+        };
+        // SAFETY: The current pointer word and readable lease describe the same shared value.
+        verus_exec_expr! { unsafe { native::borrow(word, Tracked(&readable.lease)) } }
+    }
+
+    #[inline(always)]
+    #[verus_spec(value =>
+        with Tracked(readable): Tracked<CompactRead<T>>, Tracked(point): Tracked<&mut AtomicPointsTo<*mut u8>>,
+            Tracked(view): Tracked<&mut ViewSeen> -> cleared: Ghost<StoreData>
+        requires readable.matches(self, *old(point)),
+            sees_latest(*old(point), old(view)@, readable.stamp()),
+            old(view)@.contains(readable.required_view()),
+        ensures value == readable.item(), cleared@.order == Ordering::Relaxed,
+            self.ptr.loc() == final(point).loc(),
+            sees_latest(*final(point), final(view)@, cleared@.timestamp),
+            final(point).hist().value(cleared@.timestamp).addr() == 0,
+            store_insert_history(*old(point), *final(point), ptr::null_mut(),
+                cleared@.timestamp, cleared@.message_view),
+            final(view)@.contains(old(view)@),
+        opens_invariants any
+        no_unwind
+    )]
+    pub(super) fn take_payload(&self) -> T {
+        proof_decl! { let ghost before = *point; let ghost start = view@; let ghost read; }
+        let raw = {
+            proof_with! { Tracked(&*point), Tracked(view) => Ghost(read) }
+            self.ptr.load(Ordering::Relaxed)
+        };
+        proof_decl! { let ghost loaded = view@; let ghost cleared; }
+        {
+            proof_with! { Tracked(point), Tracked(view) => Ghost(cleared) }
+            self.ptr.store(ptr::null_mut(), Ordering::Relaxed);
+        }
+        proof! {
+            readable.write.recorded_message(before);
+            assert(read.timestamp == readable.stamp());
+            assert(raw == readable.raw());
+            before.get_timestamp_monotonic(loaded, start);
+            published_latest(before, *point, loaded, view@, ptr::null_mut(), readable.stamp(), cleared);
+        }
+        // SAFETY: The latest load returned the exact original pointer and its lease is consumed.
+        let value = verus_exec_expr! { unsafe { native::recover(raw, Tracked(readable.lease)) } };
+        proof_with! { |= Ghost(cleared) }
+        value
+    }
+
+    #[inline(always)]
+    #[verus_spec(
+        with Tracked(point): Tracked<AtomicPointsTo<*mut u8>>, Tracked(readable): Tracked<Option<CompactRead<T>>>,
+            Tracked(view): Tracked<ViewSeen>, Ghost(tip): Ghost<nat>
+        requires old(self).ptr.loc() == point.loc(), point.hist().is_max_timestamp(tip),
+            readable.is_some() == (point.hist().value(tip).addr() != 0
+                && point.hist().value(tip).addr() != LINK_ADDRESS),
+            readable matches Some(full) ==> full.matches(old(self), point)
+                && full.stamp() == tip && view@.contains(full.required_view()),
+        opens_invariants any
+        no_unwind
+    )]
+    pub(super) fn drop_payload_if_full(&mut self) {
+        proof_decl! { let ghost snapshot = point; }
+        let word = {
+            proof_with! { Tracked(point), Ghost(tip) }
+            self.ptr.word_for_drop()
+        };
+        let raw = *word;
+        if raw.addr() != 0 && raw.addr() != LINK_ADDRESS {
+            *word = ptr::null_mut();
+            proof_decl! { let tracked full = readable.tracked_unwrap(); }
+            proof! { full.write.recorded_message(snapshot); }
+            // SAFETY: The exclusive latest FULL word supplies the matching still-owned lease.
+            verus_exec_expr! { unsafe { native::discard::<T>(raw, Tracked(full.lease)) } };
+        }
+    }
+}

@@ -216,6 +216,42 @@ fn pointer_slot_is_8_bytes_and_handles_empty_link_full_transitions_and_drop() {
 }
 
 #[test]
+fn a_compact_slot_drops_the_repeatedly_peeked_owner_once_after_a_panic() {
+    let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut slot = PointerSlot::<AlignedItem>::new_empty();
+    let item = AlignedItem::with_drop(42, Arc::clone(&drops), true);
+    let owned = item.ptr;
+    unsafe { slot.publish(item) };
+    assert_eq!(slot.state(), FULL);
+
+    let first = unsafe { slot.peek() };
+    assert_eq!(first.ptr, owned);
+    first.update_id(43);
+
+    let second = unsafe { slot.peek() };
+    assert_eq!(second.ptr, owned);
+    assert_eq!(second.id(), 43);
+    assert_eq!(drops.load(Ordering::Acquire), 0);
+
+    unsafe { slot.drop_if_full() };
+    assert_eq!(slot.state(), EMPTY);
+    assert_eq!(drops.load(Ordering::Acquire), 1);
+    unsafe { slot.drop_if_full() };
+    assert_eq!(drops.load(Ordering::Acquire), 1);
+
+    let next = AlignedItem::new(44, Arc::clone(&drops));
+    let next_owned = next.ptr;
+    unsafe { slot.publish(next) };
+    assert_eq!(slot.state(), FULL);
+    let taken = unsafe { slot.take() };
+    assert_eq!(taken.ptr, next_owned);
+    assert_eq!(taken.id(), 44);
+    assert_eq!(slot.state(), EMPTY);
+    drop(taken);
+    assert_eq!(drops.load(Ordering::Acquire), 2);
+}
+
+#[test]
 fn pointer_queues_preserve_order_across_chunks_and_drop_remaining() {
     use crate::queues::{PartitionedPointerMpscQueue, PointerMpscQueue};
     use std::sync::atomic::AtomicUsize;

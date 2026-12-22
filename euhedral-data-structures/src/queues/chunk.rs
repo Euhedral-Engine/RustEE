@@ -10,6 +10,7 @@ use access::{Cell, Cursor};
 #[cfg(loom)]
 use loom_access::{Cell, Cursor};
 
+mod compact_payload;
 mod reuse;
 mod ring;
 mod slot_link;
@@ -27,6 +28,7 @@ use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 
 use super::sp_access::ChunkEntry;
 
+pub use compact_payload::PointerSlot;
 use reuse::ring_length;
 use ring::Ring;
 use slot_link::{ByteTag, PointerTag};
@@ -220,30 +222,12 @@ impl<T> SlotStorage<T> for TaggedSlot<T> {
     }
 }
 
-/// Single-word ring-buffer slot for [`CompactPointer`] types.
-///
-/// Packs slot state and value into one `AtomicPtr<u8>`:
-/// - `null` = `EMPTY`
-/// - `ptr::without_provenance_mut(1)` = `LINK`
-/// - any non-null, 2-byte-aligned pointer = `FULL`
-///
-/// Publishing is a single release store, and eight slots fit in a 64-byte cache line on 64-bit
-/// targets.
-#[repr(transparent)]
-pub struct PointerSlot<T: CompactPointer> {
-    ptr: PointerTag,
-    _marker: PhantomData<T>,
-}
-
 impl<T: CompactPointer> sealed::Sealed for PointerSlot<T> {}
 
 impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {
     #[inline]
     fn new_empty() -> Self {
-        Self {
-            ptr: PointerTag::new(ptr::null_mut()),
-            _marker: PhantomData,
-        }
+        Self::initialize_payload()
     }
 
     #[inline]
@@ -253,12 +237,7 @@ impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {
 
     #[inline]
     unsafe fn publish(&self, value: T) {
-        let raw = value.into_raw();
-        debug_assert!(
-            !raw.is_null() && raw != LINK_PTR && (raw.addr() & 1) == 0,
-            "CompactPointer::into_raw must return a non-null, 2-byte-aligned pointer"
-        );
-        self.ptr.publish_value(raw);
+        self.publish_payload(value);
     }
 
     #[inline]
@@ -268,22 +247,12 @@ impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {
 
     #[inline]
     unsafe fn peek(&self) -> &T {
-        // SAFETY: The caller acquired the `FULL` publication. The sole consumer keeps the slot
-        // borrowed until the reference ends, and the producer acquires a later `head` before reuse.
-        let word = unsafe { self.ptr.borrow_word_for_peek() };
-        // SAFETY: `CompactPointer` guarantees a valid in-place borrow with no writes to the word
-        // and preserves the pointer's ownership and provenance for subsequent recovery.
-        unsafe { &*ptr::from_ref(word).cast::<T>() }
+        self.peek_payload()
     }
 
     #[inline]
     unsafe fn take(&self) -> T {
-        let raw = self.ptr.load(Ordering::Relaxed);
-        // Producers reuse the slot only after they acquire a head that the consumer has release-stored
-        // after this, so a relaxed store is enough.
-        self.ptr.store(ptr::null_mut(), Ordering::Relaxed);
-        // SAFETY: The slot owns the original `T::into_raw` pointer, and all shared borrows ended.
-        unsafe { T::from_raw(raw) }
+        self.take_payload()
     }
 
     #[inline]
@@ -293,14 +262,7 @@ impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {
 
     #[inline]
     unsafe fn drop_if_full(&mut self) {
-        let word = self.ptr.word_for_drop();
-        let raw = *word;
-        if !raw.is_null() && raw != LINK_PTR {
-            *word = ptr::null_mut();
-            // SAFETY: `raw` is neither null (`EMPTY`) nor `LINK_PTR` (`LINK`), so it came from
-            // `T::into_raw` and is owned by this slot.
-            run_quietly(|| drop(unsafe { T::from_raw(raw) }));
-        }
+        self.drop_payload_if_full();
     }
 }
 
