@@ -884,6 +884,7 @@ impl ReferenceCount {
                     &&& row.instance_id() == self.backing_id()
                     &&& row.value().catalog == self.slot_catalog().0
                     &&& row.key() == (self.id(), held.birth)
+                    &&& row.value().birth == held.birth
                     &&& row.value().raw.is_none() && row.value().binding == lease.binding()
                     &&& actor.is_some() && row.value().retiring_actor == actor
                     &&& zero.receipt.value().2 == Some((held.birth, lease.binding(), actor.unwrap()))
