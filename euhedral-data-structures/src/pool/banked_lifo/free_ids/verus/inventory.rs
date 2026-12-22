@@ -32,6 +32,7 @@ euhedral_weak_memory::objective_tokens!(bitmap_inventory {
     Instance,
     words,
     occupations,
+    census,
     current,
     samples
 });
@@ -231,6 +232,8 @@ tokenized_state_machine! {
             pub words: Map<nat, WordValue>,
             #[sharding(map)]
             pub occupations: Map<nat, nat>,
+            #[sharding(map)]
+            pub census: Map<nat, nat>,
             #[sharding(variable)]
             pub current: InventorySnapshot,
             #[sharding(persistent_map)]
@@ -256,6 +259,7 @@ tokenized_state_machine! {
         #[invariant]
         pub fn occupations_match(&self) -> bool {
             &&& self.occupations == self.current.occupations
+            &&& self.census == self.occupations
             &&& forall|id: nat| #[trigger] self.occupations.dom().contains(id)
                 ==> 0 < self.occupations[id] <= self.current.revision
         }
@@ -280,6 +284,7 @@ tokenized_state_machine! {
                 init capacity = capacity;
                 init words = initial_words(capacity);
                 init occupations = Map::empty();
+                init census = Map::empty();
                 init current = InventorySnapshot::initial();
                 init samples = Map::empty().insert(0, InventorySnapshot::initial());
             }
@@ -302,6 +307,7 @@ tokenized_state_machine! {
                     assert(occupied_in_word(pre.current.occupied, pre.capacity, change.word, change.prior));
                 };
                 add occupations += [change.index() => pre.current.revision + 1];
+                add census += [change.index() => pre.current.revision + 1];
                 update current = pre.current.updated(change);
                 add samples (union)= [pre.current.revision + 1 => pre.current.updated(change)];
             }
@@ -311,6 +317,7 @@ tokenized_state_machine! {
             retire(change: InventoryChange, birth: nat) {
                 require(change.valid() && change.available && change.index() < pre.capacity);
                 remove occupations -= [change.index() => birth];
+                remove census -= [change.index() => birth];
                 remove words -= [change.word => (Some(change.before.loc()), change.prior, change.event.load_timestamp)];
                 add words += [change.word => (Some(change.after.loc()), change.next_bits(), change.event.load_timestamp + 1)];
                 update current = pre.current.updated(change);
@@ -345,6 +352,13 @@ tokenized_state_machine! {
         property! {
             occupation_at(id: nat, birth: nat) {
                 have occupations >= [id => birth];
+                assert(pre.current.occupations.get(id) == Some(birth));
+            }
+        }
+
+        property! {
+            census_at(id: nat, birth: nat) {
+                have census >= [id => birth];
                 assert(pre.current.occupations.get(id) == Some(birth));
             }
         }
@@ -619,7 +633,7 @@ impl Inventory {
                 &&& token.value() == (None, prefix_mask(capacity, word), 0nat)
             },
     {
-        let tracked (Tracked(machine), Tracked(words), Tracked(_vacant), Tracked(current), Tracked(samples)) =
+        let tracked (Tracked(machine), Tracked(words), _, _, Tracked(current), Tracked(samples)) =
             bitmap_inventory::Instance::initialize(capacity);
         let tracked mut samples = samples;
         (machine, current, samples.remove(0), words.into_map())
@@ -683,7 +697,9 @@ impl Inventory {
     pub proof fn reserve(
         tracked &self, tracked credit: OpenInvariantCredit, tracked word: bitmap_inventory::words,
         change: InventoryChange,
-    ) -> (tracked result: (bitmap_inventory::words, bitmap_inventory::samples, bitmap_inventory::occupations))
+    ) -> (tracked result: (
+        bitmap_inventory::words, bitmap_inventory::samples, bitmap_inventory::occupations, bitmap_inventory::census,
+    ))
         requires
             self.valid(), self.anchor_budget().is_none(), change.valid(), !change.available, change.registered(self.capacity(), self.locations()),
             word.instance_id() == self.id(), word.key() == change.word,
@@ -697,26 +713,29 @@ impl Inventory {
             result.2.instance_id() == self.id() && result.2.key() == change.index(),
             result.2.value() == result.1.key(),
             result.1.value().occupations[change.index()] == result.2.value(),
+            result.3.instance_id() == self.id() && result.3.key() == result.2.key(),
+            result.3.value() == result.2.value(),
         opens_invariants [self.namespace()]
     {
         let tracked result;
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
-            let tracked (Tracked(word), Tracked(occupation), Tracked(observed)) =
+            let tracked (Tracked(word), Tracked(occupation), Tracked(census), Tracked(observed)) =
                 self.machine.reserve(change, word, &mut state.0);
             self.machine.word_agrees(word.key(), word.value(), &word, &state.0);
-            result = (word, observed, occupation);
+            result = (word, observed, occupation, census);
         });
         result
     }
 
     pub proof fn retire(
         tracked &self, tracked credit: OpenInvariantCredit, tracked word: bitmap_inventory::words,
-        change: InventoryChange, tracked occupation: bitmap_inventory::occupations,
+        change: InventoryChange, tracked occupation: bitmap_inventory::occupations, tracked census: bitmap_inventory::census,
     ) -> (tracked result: (bitmap_inventory::words, bitmap_inventory::samples))
         requires
             self.valid(), self.anchor_budget().is_none(), change.valid(), change.available, change.registered(self.capacity(), self.locations()),
             word.instance_id() == self.id(), word.key() == change.word,
             occupation.instance_id() == self.id() && occupation.key() == change.index(),
+            census.instance_id() == self.id() && census.key() == occupation.key() && census.value() == occupation.value(),
             word.value() == (Some(change.before.loc()), change.prior, change.event.load_timestamp),
         ensures
             result.0.instance_id() == self.id(), result.0.key() == change.word,
@@ -730,9 +749,9 @@ impl Inventory {
     {
         let tracked result;
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
-            self.machine.occupation_at(occupation.key(), occupation.value(), &occupation, &state.0);
+            self.machine.census_at(census.key(), census.value(), &census, &state.0);
             let tracked (Tracked(word), Tracked(observed)) =
-                self.machine.retire(change, occupation.value(), word, occupation, &mut state.0);
+                self.machine.retire(change, occupation.value(), word, occupation, census, &mut state.0);
             self.machine.word_agrees(word.key(), word.value(), &word, &state.0);
             result = (word, observed);
         });
@@ -743,7 +762,7 @@ impl Inventory {
         tracked &self, tracked credit: OpenInvariantCredit, tracked word: bitmap_inventory::words,
         change: InventoryChange, tracked charge: epoch_charges::slots,
     ) -> (tracked claimed: (
-        bitmap_inventory::words, bitmap_inventory::samples, bitmap_inventory::occupations, EpochAnchorLease,
+        bitmap_inventory::words, bitmap_inventory::samples, bitmap_inventory::occupations, bitmap_inventory::census, EpochAnchorLease,
         EpochAnchorNumber,
     ))
         requires
@@ -760,10 +779,12 @@ impl Inventory {
             claimed.2.instance_id() == self.id() && claimed.2.key() == change.index(),
             claimed.2.value() == claimed.1.key(),
             claimed.1.value().occupations[change.index()] == claimed.2.value(),
-            claimed.3.instance_id() == self.anchor_budget().unwrap().2
-                && claimed.3.key() == claimed.2.key() && claimed.3.value() == claimed.2.value(),
-            claimed.4.instance_id() == claimed.3.instance_id() && claimed.4.key() == claimed.3.key(),
-            claimed.4.value() == charge.element(),
+            claimed.3.instance_id() == self.id() && claimed.3.key() == claimed.2.key()
+                && claimed.3.value() == claimed.2.value(),
+            claimed.4.instance_id() == self.anchor_budget().unwrap().2
+                && claimed.4.key() == claimed.2.key() && claimed.4.value() == claimed.2.value(),
+            claimed.5.instance_id() == claimed.4.instance_id() && claimed.5.key() == claimed.4.key(),
+            claimed.5.value() == charge.element(),
         opens_invariants [self.namespace()]
     {
         let tracked result;
@@ -771,21 +792,22 @@ impl Inventory {
             self.machine.word_agrees(word.key(), word.value(), &word, &state.0);
             let tracked prior = self.machine.sample_current(&state.0);
             assert(!prior.value().occupied.contains(change.index()));
-            let tracked (Tracked(word), Tracked(bit), Tracked(observed)) =
+            let tracked (Tracked(word), Tracked(bit), Tracked(census), Tracked(observed)) =
                 self.machine.reserve(change, word, &mut state.0);
             self.machine.word_agrees(word.key(), word.value(), &word, &state.0);
             let occupation = OccupationId { inventory: self.id(), index: bit.key(), birth: bit.value() };
             let tracked mut anchors = state.1.tracked_take();
             let tracked (lease, number) = epoch_anchors::claim(&mut anchors, &prior, &observed, occupation, charge);
             state.1 = Some(anchors);
-            result = (word, observed, bit, lease, number);
+            result = (word, observed, bit, census, lease, number);
         });
         result
     }
 
     pub proof fn retire_epoch(
         tracked &self, tracked credit: OpenInvariantCredit, tracked word: bitmap_inventory::words,
-        change: InventoryChange, tracked occupation: bitmap_inventory::occupations, tracked lease: EpochAnchorLease,
+        change: InventoryChange, tracked occupation: bitmap_inventory::occupations, tracked census: bitmap_inventory::census,
+        tracked lease: EpochAnchorLease,
         tracked number: EpochAnchorNumber,
     ) -> (tracked result: (bitmap_inventory::words, bitmap_inventory::samples, epoch_charges::slots))
         requires
@@ -793,6 +815,7 @@ impl Inventory {
             self.anchor_budget().is_some(),
             word.instance_id() == self.id() && word.key() == change.word,
             occupation.instance_id() == self.id() && occupation.key() == change.index(),
+            census.instance_id() == self.id() && census.key() == occupation.key() && census.value() == occupation.value(),
             lease.instance_id() == self.anchor_budget().unwrap().2
                 && lease.key() == occupation.key() && lease.value() == occupation.value(),
             number.instance_id() == lease.instance_id() && number.key() == lease.key(),
@@ -810,11 +833,11 @@ impl Inventory {
     {
         let tracked result;
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
-            self.machine.occupation_at(occupation.key(), occupation.value(), &occupation, &state.0);
+            self.machine.census_at(census.key(), census.value(), &census, &state.0);
             let tracked prior = self.machine.sample_current(&state.0);
             let id = OccupationId { inventory: self.id(), index: occupation.key(), birth: occupation.value() };
             let tracked (Tracked(word), Tracked(observed)) =
-                self.machine.retire(change, occupation.value(), word, occupation, &mut state.0);
+                self.machine.retire(change, occupation.value(), word, occupation, census, &mut state.0);
             self.machine.word_agrees(word.key(), word.value(), &word, &state.0);
             let tracked mut anchors = state.1.tracked_take();
             let tracked charge = epoch_anchors::retire(&mut anchors, &prior, &observed, id, lease, number);

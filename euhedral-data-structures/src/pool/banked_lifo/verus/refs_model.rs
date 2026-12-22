@@ -228,8 +228,12 @@ impl RecordLease {
         }
     }
 
+    pub(in crate::pool::banked_lifo) closed spec fn census_matches(self) -> bool {
+        self.token.census_matches()
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn matches(self, ids: &FreeIds, id: usize) -> bool {
-        self.binding().matches(ids, id)
+        self.binding().matches(ids, id) && self.census_matches()
     }
 
     pub(in crate::pool::banked_lifo) proof fn distinct_reservation(
@@ -368,7 +372,7 @@ impl RecordLease {
     }
 
     pub(in crate::pool::banked_lifo) closed spec fn registered(self) -> bool {
-        self.binding().registered_by(self.registry)
+        self.binding().registered_by(self.registry) && self.token.census_matches()
     }
 
     pub(in crate::pool::banked_lifo) proof fn registration(tracked &self) -> (tracked ready: &IdStart::ready)

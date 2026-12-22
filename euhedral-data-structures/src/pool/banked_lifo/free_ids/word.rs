@@ -389,7 +389,7 @@ impl FreeWord {
                     let (before, after, event) = receipt@.1@;
                     &&& observed == expected
                     &&& receipt@.0.is_some() && receipt@.4.is_none()
-                    &&& inventory.owns_number(lease, receipt@.5)
+                    &&& inventory.owns_number(lease, receipt@.5) && lease.census_matches()
                     &&& charge.is_some() ==> receipt@.5.unwrap().value() == charge.unwrap().element()
                     &&& lease.instance_id() == self.identity()
                     &&& lease.bit() == bit
@@ -463,19 +463,19 @@ impl FreeWord {
                             word: self.word_index(), bit, available: false, prior: expected, before, after: point, event,
                             entered: caller, returned: vs@,
                         };
-                        let tracked (bitmap, observed, occupation, anchor, number) = if charge.is_some() {
-                            let tracked (bitmap, observed, occupation, anchor, number) =
+                        let tracked (bitmap, observed, occupation, census, anchor, number) = if charge.is_some() {
+                            let tracked (bitmap, observed, occupation, census, anchor, number) =
                                 inventory.reserve_epoch(credit, bitmap, change, charge.tracked_unwrap());
-                            (bitmap, observed, occupation, Some(anchor), Some(number))
+                            (bitmap, observed, occupation, census, Some(anchor), Some(number))
                         } else {
-                            let tracked (bitmap, observed, occupation) = inventory.reserve(credit, bitmap, change);
-                            (bitmap, observed, occupation, None, None)
+                            let tracked (bitmap, observed, occupation, census) = inventory.reserve(credit, bitmap, change);
+                            (bitmap, observed, occupation, census, None, None)
                         };
                         revision = Some(observed);
                         retained_charge = None;
                         anchor_number = number;
                         advance_stamps(before, point, first, last, expected, next, prior_stamps, Some((bit, false)));
-                        let tracked acquired = IdLease { token, occupation, anchor, released_at: at, release_view: before.hist().thread_view(at) };
+                        let tracked acquired = IdLease { token, occupation, census, anchor, released_at: at, release_view: before.hist().thread_view(at) };
                         assert(first <= at <= event.load_timestamp);
                         assert(at > 0 && before.hist().contains_timestamp((at - 1) as nat) ==> at != first);
                         assert(change.acquired(acquired, caller, vs@));
@@ -534,7 +534,7 @@ impl FreeWord {
             Tracked(zero): Tracked<Option<MetadataVacancy>>, Tracked(inventory): Tracked<&Inventory>,
             Tracked(number): Tracked<Option<EpochAnchorNumber>>, Tracked(backing): Tracked<Option<&BackingInvariant>>
             -> released: Tracked<(Ghost<IdRelease>, bitmap_inventory::samples, Option<epoch_charges::slots>, Ghost<Option<MetadataVacancy>>)>
-        requires self.wf(), self.matches_inventory(inventory), inventory.owns_number(lease, number),
+        requires self.wf(), self.matches_inventory(inventory), inventory.owns_number(lease, number), lease.census_matches(),
             bit < 64, lease.instance_id() == self.identity(), lease.bit() == bit,
             lease.occupation_id().inventory == inventory.id(),
             lease.occupation_id().index == 64 * self.word_index() + bit,
@@ -597,11 +597,11 @@ impl FreeWord {
                     let ghost occupation = lease.occupation_id();
                     let tracked (bitmap, observed, charge) = if lease.anchor.is_some() {
                         let tracked (bitmap, observed, charge) = inventory.retire_epoch(
-                            credit, bitmap, change, lease.occupation, lease.anchor.tracked_unwrap(),
+                            credit, bitmap, change, lease.occupation, lease.census, lease.anchor.tracked_unwrap(),
                             number.tracked_unwrap());
                         (bitmap, observed, Some(charge))
                     } else {
-                        let tracked (bitmap, observed) = inventory.retire(credit, bitmap, change, lease.occupation);
+                        let tracked (bitmap, observed) = inventory.retire(credit, bitmap, change, lease.occupation, lease.census);
                         (bitmap, observed, None)
                     };
                     let prior_stamps = stamps.value();

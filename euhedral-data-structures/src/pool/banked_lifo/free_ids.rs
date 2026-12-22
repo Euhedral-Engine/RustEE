@@ -244,6 +244,7 @@ impl FreeIds {
         &&& token.occupation_id().inventory == self.inventory_id()
         &&& token.occupation_id().index == index
         &&& self.owns_anchor(token)
+        &&& token.census_matches()
     }
 
     pub(super) closed spec fn word_at(&self, index: usize) -> Option<(CellId, InstanceId)> {
@@ -857,6 +858,7 @@ impl FreeIds {
                     &&& held@.0.is_some()
                     &&& held@.0.unwrap().instance_id() == word.identity()
                     &&& held@.0.unwrap().bit() == bit
+                    &&& held@.0.unwrap().census_matches()
                     &&& held@.0.unwrap().occupation_id().inventory == inventory.id()
                     &&& held@.0.unwrap().occupation_id().index == 64 * word.word_index() + bit
                     &&& inventory.owns_number(held@.0.unwrap(), held@.5) &&& held@.4.is_none()
