@@ -32,7 +32,7 @@ impl<T, S: SlotStorage<T>> Producer<T, Single, S> {
     #[verus_spec(result =>
         with Ghost(prior): Ghost<BoundedActors<T, S>>, Tracked(start): Tracked<&BoundedHandleStart<T, S>>,
             Tracked(view): Tracked<&mut ViewSeen>
-            -> progress: (Ghost<BoundedActors<T, S>>, Ghost<(BoundedAdmission, Option<BoundedWrite<<S as BoundedPublication<T>>::Publication>>)>, Ghost<ThreadView>)
+            -> progress: (Ghost<BoundedActors<T, S>>, Ghost<(BoundedAdmission, Option<BoundedWrite<<S as BoundedPublication<T>>::Publication>>)>, Ghost<ThreadView>, Tracked<Option<S::EnqueueEvidence>>)
         requires
             old(self).release_bound(), old(self).accessible_at(old(view)@),
             old(self).carried_writer() matches Some(lease)
@@ -47,7 +47,7 @@ impl<T, S: SlotStorage<T>> Producer<T, Single, S> {
                 && lease.progress().writer() == progress.0@.writer && lease.progress().entry() == progress.0@.entry
                 && lease.progress().startup() == old(self).carried_writer().unwrap().progress().startup(),
             bounded_offer_finished(&*final(self).arc(), prior, progress.0@, item, result,
-                progress.1@.0, progress.1@.1, old(view)@, progress.2@),
+                progress.1@.0, progress.1@.1, progress.3@, old(view)@, progress.2@),
             final(view)@.contains(progress.2@), final(view)@.contains(old(view)@),
         opens_invariants any
     )]
@@ -77,7 +77,7 @@ impl<T, S: SlotStorage<T>> Producer<T, Single, S> {
             let ghost before = view@;
         }
         // SAFETY: The actual handle holds the matching producer role and original activation.
-        let (result, _actors, _role, _receipt) = verus_exec_expr! {
+        let (result, _actors, _role, _receipt, _enqueue) = verus_exec_expr! {
             unsafe { S::install_bounded(&*self.core, item, Tracked(actors), Tracked(role), Tracked(view)) }
         };
         proof_decl! {
@@ -103,7 +103,7 @@ impl<T, S: SlotStorage<T>> Producer<T, Single, S> {
             *self.custody.borrow_mut() = Some(role);
             self.bind_custody();
         }
-        proof_with! { |= (Ghost(after), Ghost(receipt), Ghost(published_view)) }
+        proof_with! { |= (Ghost(after), Ghost(receipt), Ghost(published_view), _enqueue) }
         result
     }
 }

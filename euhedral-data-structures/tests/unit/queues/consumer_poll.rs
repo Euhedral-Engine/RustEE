@@ -1,6 +1,9 @@
 // verus: proven
 //! Checked polling and role return on the current bounded consumer handle.
 
+mod compact_fifo;
+mod tagged_fifo;
+
 use crate::queues::chunk::bounded_consume::{BoundedConsume, BoundedRead};
 #[cfg(verus_keep_ghost)]
 use crate::queues::queue::role_types::single_requires_exclusive_ownership;

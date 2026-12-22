@@ -4,12 +4,17 @@
 use super::super::{BoundedConsume, Core, PhysicalReader, RoleRight, ViewSeen};
 use super::{BoundedRead, ConsumeOutcome};
 use crate::queues::chunk::TaggedSlot;
-use crate::queues::chunk::boxed_storage::bounded_poll_types::TaggedPollEvidence;
+use crate::queues::chunk::boxed_storage::bounded_poll_types::{
+    TaggedEnqueueEvidence, TaggedPollEvidence,
+};
 use crate::queues::chunk::boxed_storage::{TaggedReadParts, TaggedVacancy};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::{bounded_poll_completed, claims_publication, poll_observation, types::BoundedPollRead};
+use super::{
+    ObservedItem, bounded_poll_completed, claims_publication, poll_observation,
+    types::BoundedPollRead,
+};
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::{EMPTY, FULL};
 #[cfg(verus_keep_ghost)]
@@ -17,7 +22,11 @@ use crate::queues::verus::bounded_spsc::BoundedKey;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::front_history::poll::PollReceipt;
 #[cfg(verus_keep_ghost)]
+use crate::queues::verus::publication_registry::{EnqueuedPublication, Publication};
+#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::InstanceId;
 
 verus! {
 
@@ -31,9 +40,33 @@ pub(in crate::queues) proof fn tagged_poll_observes_full<T>(
     ensures TaggedSlot::<T>::observation(evidence).slot.word == FULL,
 {}
 
+closed spec fn describe_publication<T>(
+    record: Publication<TaggedReadParts<T>, u8>, registry: InstanceId,
+) -> ObservedItem<T, u8> {
+    ObservedItem {
+        registry, ticket: record.ticket, cell: record.cell, message: record.message,
+        item: record.payload.0.value().value(),
+    }
+}
+
+pub(in crate::queues::chunk) proof fn retain_tagged_enqueue<T>(
+    core: &Core<T, TaggedSlot<T>>, tracked witness: EnqueuedPublication<TaggedReadParts<T>, u8>,
+) -> (tracked kept: TaggedEnqueueEvidence<T>)
+    requires Some(witness.registry()) == core.tagged_bounded_protocol().shared_key().registry,
+    ensures
+        Some(witness.registry()) == TaggedSlot::<T>::registry(core),
+        TaggedSlot::<T>::enqueued(kept) == (ObservedItem {
+            registry: witness.registry(), ticket: witness.record().ticket, cell: witness.record().cell,
+            message: witness.record().message, item: witness.record().payload.0.value().value(),
+        }),
+{
+    TaggedEnqueueEvidence { witness }
+}
+
 impl<T> BoundedRead<T> for TaggedSlot<T> {
     type Word = u8;
     type Evidence = TaggedPollEvidence<T>;
+    type EnqueueEvidence = TaggedEnqueueEvidence<T>;
 
     open spec fn matches_reader(core: &Core<T, Self>, reader: PhysicalReader) -> bool {
         &&& !core.without_bounded_protocol()
@@ -47,6 +80,28 @@ impl<T> BoundedRead<T> for TaggedSlot<T> {
 
     closed spec fn observation(evidence: Self::Evidence) -> BoundedPollRead<u8> {
         poll_observation(evidence.events, evidence.sample)
+    }
+
+    closed spec fn registry(core: &Core<T, Self>) -> Option<InstanceId> {
+        core.tagged_bounded_protocol().shared_key().registry
+    }
+
+    closed spec fn enqueued(evidence: Self::EnqueueEvidence) -> ObservedItem<T, u8> {
+        let witness = evidence.witness;
+        describe_publication(witness.record(), witness.registry())
+    }
+
+    closed spec fn claimed(evidence: Self::Evidence) -> Option<ObservedItem<T, u8>> {
+        if let Some(witness) = evidence.claim {
+            Some(describe_publication(witness.record(), witness.registry()))
+        } else {
+            None
+        }
+    }
+
+    proof fn agree_with_enqueue(tracked poll: &Self::Evidence, tracked enqueue: &Self::EnqueueEvidence) {
+        let tracked claimed = poll.claim.tracked_borrow();
+        claimed.agrees_with(&enqueue.witness);
     }
 
     open spec fn vacancy() -> u8 { EMPTY }

@@ -238,7 +238,7 @@ fn the_bounded_tagged_offers_keep_the_original_writer(
     }
     // SAFETY: The constructor issued this producer and its exact first bounded window.
     let result = unsafe {
-        proof_with! { Ghost(actors), Tracked(&start), Tracked(&mut producer_seen) => (Ghost(next), Ghost(write), Ghost(_published_view)) }
+        proof_with! { Ghost(actors), Tracked(&start), Tracked(&mut producer_seen) => (Ghost(next), Ghost(write), Ghost(_published_view), _) }
         producer.offer_bounded_checked(item)
     };
     proof! {
@@ -269,7 +269,7 @@ fn the_bounded_tagged_offers_keep_the_original_writer(
     }
     // SAFETY: The same role and writer own the next slot.
     let second_result = unsafe {
-        proof_with! { Ghost(next), Tracked(&start), Tracked(&mut producer_seen) => (Ghost(second), Ghost(second_receipt), Ghost(_published_view)) }
+        proof_with! { Ghost(next), Tracked(&start), Tracked(&mut producer_seen) => (Ghost(second), Ghost(second_receipt), Ghost(_published_view), _) }
         producer.offer_bounded_checked(second_item)
     };
     proof! {
@@ -286,11 +286,11 @@ fn the_bounded_tagged_offers_keep_the_original_writer(
     proof_decl! {
         let ghost exhausted = second;
         let ghost third;
-        let ghost third_receipt; let ghost _published_view;
+        let ghost third_receipt; let ghost _published_view; let tracked third_enqueue;
     }
     // SAFETY: The same producer checks for renewed credit before touching another slot.
     let third_result = unsafe {
-        proof_with! { Ghost(second), Tracked(&start), Tracked(&mut producer_seen) => (Ghost(third), Ghost(third_receipt), Ghost(_published_view)) }
+        proof_with! { Ghost(second), Tracked(&start), Tracked(&mut producer_seen) => (Ghost(third), Ghost(third_receipt), Ghost(_published_view), Tracked(third_enqueue)) }
         producer.offer_bounded_checked(refused_or_renewed)
     };
     proof! {
@@ -302,7 +302,7 @@ fn the_bounded_tagged_offers_keep_the_original_writer(
             assert(third.writer@ == exhausted.writer@);
             assert(third.entry == exhausted.entry);
             assert(credit.renewal.unwrap().1.epoch_write.is_none());
-            assert(write.is_none());
+            assert(write.is_none() && third_enqueue.is_none());
         } else {
             assert(credit.renewal.unwrap().1.epoch_write.is_some());
             assert(write.unwrap().publication.payload.0.value().value() == refused_or_renewed);
@@ -340,7 +340,7 @@ fn the_bounded_compact_offers_use_the_original_slots<T: CompactPointer>(item: T,
     }
     // SAFETY: The constructor issued this producer and its exact first bounded window.
     let result = unsafe {
-        proof_with! { Ghost(actors), Tracked(&start), Tracked(&mut producer_seen) => (Ghost(next), Ghost(write), Ghost(_published_view)) }
+        proof_with! { Ghost(actors), Tracked(&start), Tracked(&mut producer_seen) => (Ghost(next), Ghost(write), Ghost(_published_view), _) }
         producer.offer_bounded_checked(item)
     };
     proof! {
@@ -373,7 +373,7 @@ fn the_bounded_compact_offers_use_the_original_slots<T: CompactPointer>(item: T,
     }
     // SAFETY: The original role and writer own the next rear slot.
     let result = unsafe {
-        proof_with! { Ghost(next), Tracked(&start), Tracked(&mut producer_seen) => (Ghost(second), Ghost(second_receipt), Ghost(_published_view)) }
+        proof_with! { Ghost(next), Tracked(&start), Tracked(&mut producer_seen) => (Ghost(second), Ghost(second_receipt), Ghost(_published_view), _) }
         producer.offer_bounded_checked(second_item)
     };
     proof! {
@@ -442,7 +442,7 @@ fn the_initially_free_producer_offers_with_its_original_bounded_writer<
         }
         // SAFETY: The real Acquire gives the producer its original stationary writer.
         let result = unsafe {
-            proof_with! { Ghost(prior), Tracked(&start), Tracked(&mut view) => (Ghost(returned), Ghost(receipt), Ghost(_published_view)) }
+            proof_with! { Ghost(prior), Tracked(&start), Tracked(&mut view) => (Ghost(returned), Ghost(receipt), Ghost(_published_view), _) }
             producer.offer_bounded_checked(item)
         };
         proof! {

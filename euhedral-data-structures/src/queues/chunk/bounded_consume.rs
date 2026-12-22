@@ -13,7 +13,12 @@ pub(in crate::queues::chunk) mod receipt;
 pub(in crate::queues) use receipt::BoundedRead;
 use receipt::ConsumeOutcome;
 #[cfg(verus_keep_ghost)]
-pub(in crate::queues) use receipt::bounded_poll_completed;
+pub(in crate::queues) use receipt::{
+    ObservedItem, bounded_poll_completed, compact_poll_reload, compact_reload_matches,
+    tagged_poll_observes_full,
+};
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues::chunk) use receipt::{retain_compact_enqueue, retain_tagged_enqueue};
 
 verus! {
 

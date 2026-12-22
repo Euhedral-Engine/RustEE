@@ -4,18 +4,27 @@
 use super::super::{BoundedConsume, Core, PhysicalReader, RoleRight, ViewSeen};
 use super::{BoundedRead, ConsumeOutcome};
 use crate::queues::chunk::boxed_storage::CompactReadParts;
-use crate::queues::chunk::boxed_storage::bounded_poll_types::CompactPollEvidence;
+use crate::queues::chunk::boxed_storage::bounded_poll_types::{
+    CompactEnqueueEvidence, CompactPollEvidence,
+};
 use crate::queues::chunk::{CompactPointer, PointerSlot};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::{bounded_poll_completed, claims_publication, poll_observation, types::BoundedPollRead};
+use super::{
+    ObservedItem, bounded_poll_completed, claims_publication, poll_observation,
+    types::BoundedPollRead,
+};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_spsc::BoundedKey;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::front_history::poll::{CompactReload, PollReceipt};
 #[cfg(verus_keep_ghost)]
+use crate::queues::verus::publication_registry::{EnqueuedPublication, Publication};
+#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::InstanceId;
 
 verus! {
 
@@ -31,12 +40,38 @@ pub(in crate::queues) proof fn compact_reload_matches<T: CompactPointer>(
 )
     requires item.is_some(), PointerSlot::<T>::result_matches(core, item, evidence),
     ensures compact_poll_reload(evidence) matches Some(reload)
-        && reload.rereads(PointerSlot::<T>::observation(evidence).slot),
+        && reload.rereads(PointerSlot::<T>::observation(evidence).slot)
+            && PointerSlot::<T>::observation(evidence).consumed.unwrap().0.before == reload.after
+            && reload.word.addr() != 0 && reload.word.addr() != crate::queues::queue_utils::LINK_ADDRESS,
 {}
+
+closed spec fn describe_publication<T: CompactPointer>(
+    record: Publication<CompactReadParts<T>, *mut u8>, registry: InstanceId,
+) -> ObservedItem<T, *mut u8> {
+    ObservedItem {
+        registry, ticket: record.ticket, cell: record.cell, message: record.message,
+        item: crate::queues::chunk::compact_payload::physical::packed_item(record.payload),
+    }
+}
+
+pub(in crate::queues::chunk) proof fn retain_compact_enqueue<T: CompactPointer>(
+    core: &Core<T, PointerSlot<T>>, tracked witness: EnqueuedPublication<CompactReadParts<T>, *mut u8>,
+) -> (tracked kept: CompactEnqueueEvidence<T>)
+    requires Some(witness.registry()) == core.compact_bounded_protocol().shared_key().registry,
+    ensures
+        Some(witness.registry()) == PointerSlot::<T>::registry(core),
+        PointerSlot::<T>::enqueued(kept) == (ObservedItem {
+            registry: witness.registry(), ticket: witness.record().ticket, cell: witness.record().cell,
+            message: witness.record().message, item: crate::queues::chunk::compact_payload::physical::packed_item(witness.record().payload),
+        }),
+{
+    CompactEnqueueEvidence { witness }
+}
 
 impl<T: CompactPointer> BoundedRead<T> for PointerSlot<T> {
     type Word = *mut u8;
     type Evidence = CompactPollEvidence<T>;
+    type EnqueueEvidence = CompactEnqueueEvidence<T>;
 
     open spec fn matches_reader(core: &Core<T, Self>, reader: PhysicalReader) -> bool {
         &&& !core.without_bounded_protocol()
@@ -50,6 +85,28 @@ impl<T: CompactPointer> BoundedRead<T> for PointerSlot<T> {
 
     closed spec fn observation(evidence: Self::Evidence) -> BoundedPollRead<*mut u8> {
         poll_observation(evidence.events, evidence.sample)
+    }
+
+    closed spec fn registry(core: &Core<T, Self>) -> Option<InstanceId> {
+        core.compact_bounded_protocol().shared_key().registry
+    }
+
+    closed spec fn enqueued(evidence: Self::EnqueueEvidence) -> ObservedItem<T, *mut u8> {
+        let witness = evidence.witness;
+        describe_publication(witness.record(), witness.registry())
+    }
+
+    closed spec fn claimed(evidence: Self::Evidence) -> Option<ObservedItem<T, *mut u8>> {
+        if let Some(witness) = evidence.claim {
+            Some(describe_publication(witness.record(), witness.registry()))
+        } else {
+            None
+        }
+    }
+
+    proof fn agree_with_enqueue(tracked poll: &Self::Evidence, tracked enqueue: &Self::EnqueueEvidence) {
+        let tracked claimed = poll.claim.tracked_borrow();
+        claimed.agrees_with(&enqueue.witness);
     }
 
     open spec fn vacancy() -> *mut u8 { core::ptr::null_mut() }

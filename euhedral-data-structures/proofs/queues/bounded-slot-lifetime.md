@@ -123,7 +123,11 @@ slot after its EMPTY write. The publication registry starts at ticket zero.
 Each typed Release issues exactly the next FIFO ticket and advances the
 registry and the window end together by one. Each successful claim removes
 the original record for its front ticket, carrying its exact payload and
-Release stamp. The compact client also proves that the acquired and reloaded
-pointer is that publication's pointer. Public dispatch and peek still need
-their caller proofs. Final cleanup needs reader handback and a view covering
-retained payloads.
+Release stamp. Ordered [tagged](../../tests/unit/queues/consumer_poll/tagged_fifo.rs)
+and [compact](../../tests/unit/queues/consumer_poll/compact_fifo.rs) handle
+clients prove that the first offer succeeds and the ensuing poll returns that
+item. They compare the original enqueue with the claimed ticket, then return
+the reader under the reached view. The compact client also proves the exact
+acquired and reloaded pointer and carries that read into the EMPTY write.
+Public dispatch and peek still need their caller proofs. Final cleanup needs
+reader handback and a view covering retained payloads.

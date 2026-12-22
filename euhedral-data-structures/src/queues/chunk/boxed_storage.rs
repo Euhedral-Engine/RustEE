@@ -39,7 +39,7 @@ pub(super) type CompactTerminal<T> = core::marker::PhantomData<fn() -> T>;
 #[cfg(verus_keep_ghost)]
 pub(super) mod bounded_poll_types {
     pub(in crate::queues::chunk) use super::super::bounded_consume::receipt::types::{
-        CompactPollEvidence, TaggedPollEvidence,
+        CompactEnqueueEvidence, CompactPollEvidence, TaggedEnqueueEvidence, TaggedPollEvidence,
     };
 }
 
@@ -47,7 +47,9 @@ pub(super) mod bounded_poll_types {
 pub(super) mod bounded_poll_types {
     use core::marker::PhantomData;
 
+    pub(in crate::queues::chunk) type CompactEnqueueEvidence<T> = PhantomData<fn() -> T>;
     pub(in crate::queues::chunk) type CompactPollEvidence<T> = PhantomData<fn() -> T>;
+    pub(in crate::queues::chunk) type TaggedEnqueueEvidence<T> = PhantomData<fn() -> T>;
     pub(in crate::queues::chunk) type TaggedPollEvidence<T> = PhantomData<fn() -> T>;
 }
 
