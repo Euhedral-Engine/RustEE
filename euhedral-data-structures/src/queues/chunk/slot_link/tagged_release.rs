@@ -2,6 +2,8 @@
 //! The same-slot FULL Release after initializing a bounded tagged value.
 
 use super::ByteTag;
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::EMPTY;
 use crate::queues::chunk::{FULL, TaggedSlot};
 use crate::queues::core::Core;
 use core::sync::atomic::Ordering;
@@ -25,16 +27,52 @@ use crate::queues::verus::bounded_physical::{
 use crate::queues::verus::bounded_spsc::RearReservation;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::front_history::FrontMessage;
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::sp_credit::{published_latest, sees_latest};
 use euhedral_weak_memory::atomic_weak::StoreData;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, group_view_history};
+use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, group_view_history, store_release};
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
 use vstd::cell::CellId;
 
 verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};
+
+pub(in crate::queues::chunk) ghost struct TaggedCommit<T> {
+    pub message: FrontMessage<u8>,
+    pub payload: TaggedParts<T>,
+    pub before: AtomicPointsTo<u8>,
+    pub after: AtomicPointsTo<u8>,
+    pub empty: nat,
+    pub seen_before: ThreadView,
+    pub release: StoreData,
+}
+
+impl<T> TaggedCommit<T> {
+    pub(in crate::queues::chunk) open spec fn appends(
+        self, slot: &TaggedSlot<T>, value: T, start: ThreadView, after: ThreadView,
+    ) -> bool {
+        &&& self.before.loc() == slot.bounded_word()
+        &&& self.after.loc() == slot.bounded_word()
+        &&& self.before.hist().get_value(self.empty) == Some(EMPTY)
+        &&& sees_latest(self.before, self.seen_before, self.empty)
+        &&& self.empty < self.release.timestamp
+        &&& self.release.order == Ordering::Release
+        &&& self.message == (FrontMessage {
+            word: FULL, stamp: self.release.timestamp, message: self.release.message_view,
+        })
+        &&& self.payload.1@ == (self.release, slot.bounded_word())
+        &&& self.payload.0.value().is_init()
+        &&& self.payload.0.value().value() == value
+        &&& self.seen_before.contains(start)
+        &&& self.seen_before.contains(self.payload.0.thread_view())
+        &&& sees_latest(self.after, after, self.release.timestamp)
+        &&& store_release(self.before, self.after, self.seen_before, after,
+            FULL, self.release.timestamp, self.release.message_view)
+    }
+}
 
 #[allow(dead_code, reason = "the exact tagged Release receipt erases from native Rust")]
 pub(in crate::queues::chunk) tracked struct TaggedRelease {
@@ -77,7 +115,7 @@ impl ByteTag {
             Tracked(writer): Tracked<&mut PhysicalWriter>, Tracked(view): Tracked<&mut ViewSeen>,
             Tracked(rear): Tracked<RearReservation>, Tracked(staged): Tracked<TaggedCell<T>>
             -> completed: (Tracked<crate::queues::role_access::RoleRight>,
-                Ghost<(FrontMessage<u8>, TaggedParts<T>, AtomicPointsTo<u8>)>)
+                Ghost<TaggedCommit<T>>)
         requires
             protocol.matches_core(_core),
             old(writer).id() == protocol.writer_id(), old(writer)@.reserved,
@@ -100,12 +138,10 @@ impl ByteTag {
             }),
             final(view)@.contains(old(view)@),
             completed.0@ == rear.role(),
-            completed.1@.0.word == FULL,
-            completed.1@.1.0.value().value() == staged.value().value(),
-            final(view)@.contains(completed.1@.0.message),
+            completed.1@.appends(_slot, staged.value().value(), old(view)@, final(view)@),
             tagged_records(protocol.binding().slot_values(),
                 (old(writer)@.end % protocol.shared_key().window.cells.len() as int) as usize,
-                completed.1@.1, completed.1@.2, completed.1@.0),
+                completed.1@.payload, completed.1@.after, completed.1@.message),
         opens_invariants [protocol.namespace()]
         no_unwind
     )]
@@ -143,7 +179,12 @@ impl ByteTag {
                     let ghost message = FrontMessage { stamp: release.timestamp, word: FULL, message: release.message_view };
                     let ghost slots = protocol.binding().slot_values();
                     let tracked right = published.pack_recorded(slots, i, point);
-                    written = (message, right, point);
+                    published_latest(prior, point, before, view@, FULL, empty@.0, release);
+                    written = TaggedCommit {
+                        message, payload: right, before: prior, after: point, empty: empty@.0,
+                        seen_before: before, release,
+                    };
+                    assert(written.appends(_slot, staged.value().value(), old(view)@, view@));
                     let ghost prior_cells = cells.insert(i, (prior, empty));
                     cells.tracked_insert(i, (point, empty));
                     assert(cells.insert(i, (prior, empty)) =~= prior_cells);

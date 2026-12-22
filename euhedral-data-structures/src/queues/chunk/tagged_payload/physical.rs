@@ -88,7 +88,10 @@ impl<T> PublishedValue<T> {
         requires index < slots.len(), self.matches(&slots[index as int], point),
         ensures
             parts == self.physical_parts(),
+            parts.0.value().is_init(),
             parts.0.value().value() == self.item(),
+            parts.0.thread_view() == self.staged_view(),
+            parts.1@ == (self.receipt(), point.loc()),
             self.receipt().order == Ordering::Release,
             records(slots, index, parts, point, FrontMessage {
                 stamp: self.receipt().timestamp, word: FULL, message: self.required_view(),

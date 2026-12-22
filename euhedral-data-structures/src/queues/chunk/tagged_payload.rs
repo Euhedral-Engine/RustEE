@@ -142,6 +142,7 @@ impl<T> PublishedValue<T> {
         ensures
             published.matches(slot, point), published.item() == value.value().value(),
             published.receipt() == written.receipt(),
+            published.staged_view() == value.thread_view(),
     {
         written.recorded_message(point);
         PublishedValue { value, release: written.receipt(), tag: point.loc() }
@@ -156,6 +157,11 @@ impl<T> PublishedValue<T> {
         &&& tag.hist().get(self.release.timestamp) == Some((FULL, self.release.message_view))
         &&& self.release.message_view.contains(self.value.thread_view())
     }
+
+    pub(super) proof fn recorded_tag(&self, slot: &TaggedSlot<T>, tag: AtomicPointsTo<u8>)
+        requires self.matches(slot, tag),
+        ensures tag.hist().get(self.receipt().timestamp) == Some((FULL, self.receipt().message_view)),
+    {}
 
     pub(super) closed spec fn item(&self) -> T { self.value.value().value() }
     pub(super) closed spec fn staged_view(&self) -> ThreadView { self.value.thread_view() }

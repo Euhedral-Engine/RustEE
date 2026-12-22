@@ -619,6 +619,7 @@ fn releases_the_original_tagged_item_into_the_adopted_bounded_allocation(item: u
         proof_with! { Ghost(binding), Tracked(&producer), Tracked(&mut seen) }
         core.bounded_tail_slot(0)
     };
+    proof_decl! { let ghost before = seen@; }
     {
         proof_with! { Tracked(protocol), Tracked(&mut next_writer), Tracked(&mut seen), Tracked(producer) => (Tracked(returned), Ghost(publication)) }
         slot.publish_bounded_payload(core, item);
@@ -627,9 +628,18 @@ fn releases_the_original_tagged_item_into_the_adopted_bounded_allocation(item: u
         assert(next_writer@.end == 1);
         assert(next_writer@.tickets.positions().tail == 0);
         assert(returned.matches(&core.role_fields().producer_flag()));
-        assert(publication.1.0.value().value() == original);
-        assert(publication.0.word == FULL);
-        assert(seen@.contains(publication.0.message));
+        assert(publication.payload.0.value().value() == original);
+        assert(publication.message.word == FULL);
+        assert(publication.before.loc() == key.window.cells[0]);
+        assert(publication.after.loc() == key.window.cells[0]);
+        assert(publication.before.hist().get_value(publication.empty) == Some(EMPTY));
+        assert(publication.empty < publication.release.timestamp);
+        assert(publication.release.order == Ordering::Release);
+        assert(publication.after.hist() == publication.before.hist().insert(
+            publication.release.timestamp, FULL, publication.release.message_view));
+        assert(publication.release.message_view == seen@);
+        assert(!publication.before.hist().contains_timestamp(publication.release.timestamp));
+        assert(publication.seen_before.contains(before));
     }
     let next = {
         proof_with! { Ghost(0) }
@@ -650,7 +660,7 @@ fn releases_the_original_tagged_item_into_the_adopted_bounded_allocation(item: u
         assert(commit.order == Ordering::Release);
         assert(next_writer@.tickets.tail_word().loc() == core.tail_counter().loc());
         assert(next_writer@.tickets.positions().tail == 2);
-        assert(seen@.contains(publication.0.message));
+        assert(seen@.contains(publication.message.message));
     }
     let front = unsafe {
         proof_with! { Ghost(binding), Tracked(&consumer), Tracked(&seen) }
@@ -680,3 +690,23 @@ fn releases_the_original_tagged_item_into_the_adopted_bounded_allocation(item: u
         core.return_tagged_bounded_reader();
     }
 }
+
+verus! {
+
+proof fn a_tagged_release_cannot_reuse_an_earlier_receipt_for_the_same_item<T>(
+    slot: &TaggedSlot<T>, item: T,
+    current: crate::queues::chunk::slot_link::TaggedCommit<T>,
+    tracked historical: PublishedValue<T>, start: ThreadView, after: ThreadView,
+)
+    requires
+        current.appends(slot, item, start, after),
+        historical.matches(slot, current.before), historical.item() == item,
+    ensures current.release.timestamp != historical.receipt().timestamp,
+{
+    let ghost older = historical.receipt();
+    historical.recorded_tag(slot, current.before);
+    assert(current.before.hist().contains_timestamp(older.timestamp));
+    assert(!current.before.hist().contains_timestamp(current.release.timestamp));
+}
+
+} // verus!

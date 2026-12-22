@@ -7,10 +7,9 @@ use vstd::open_atomic_invariant;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::{
-    FULL,
-    physical::{PublicationParts, TaggedBoundedState, records},
-};
+use super::physical::{TaggedBoundedState, records};
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::slot_link::TaggedCommit;
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::tagged_allocation::take_tagged_vacancy;
 #[cfg(verus_keep_ghost)]
@@ -21,10 +20,6 @@ use crate::queues::verus::bounded_physical::PhysicalReader;
 use crate::queues::verus::bounded_physical::live::{PhysicalWriter, WriterProgress, park_reader};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::rear::lend_rear_vacancy;
-#[cfg(verus_keep_ghost)]
-use crate::queues::verus::front_history::FrontMessage;
-#[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ViewAt, ViewSeen, group_thread_view_axioms};
 
@@ -44,7 +39,7 @@ impl<T> TaggedSlot<T> {
         with Tracked(protocol): Tracked<&TaggedBoundedState<T>>,
             Tracked(writer): Tracked<&mut PhysicalWriter>, Tracked(view): Tracked<&mut ViewSeen>,
             Tracked(role): Tracked<RoleRight>
-            -> finished: (Tracked<RoleRight>, Ghost<(FrontMessage<u8>, PublicationParts<T>, AtomicPointsTo<u8>)>)
+            -> finished: (Tracked<RoleRight>, Ghost<TaggedCommit<T>>)
         requires
             protocol.matches_core(core), old(writer).id() == protocol.writer_id(), !old(writer)@.reserved,
             role.matches(&core.role_fields().producer_flag()),
@@ -64,12 +59,10 @@ impl<T> TaggedSlot<T> {
             }),
             final(view)@.contains(old(view)@),
             finished.0@ == role,
-            finished.1@.0.word == FULL,
-            finished.1@.1.0.value().value() == value,
-            final(view)@.contains(finished.1@.0.message),
+            finished.1@.appends(self, value, old(view)@, final(view)@),
             records(protocol.binding().slot_values(),
                 (old(writer)@.end % protocol.shared_key().window.cells.len() as int) as usize,
-                finished.1@.1, finished.1@.2, finished.1@.0),
+                finished.1@.payload, finished.1@.after, finished.1@.message),
         opens_invariants [protocol.namespace()]
         no_unwind
     )]

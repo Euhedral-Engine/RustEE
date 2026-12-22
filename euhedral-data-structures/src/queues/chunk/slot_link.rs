@@ -7,6 +7,8 @@ use vstd::prelude::*;
 mod tagged_release;
 
 #[cfg(verus_keep_ghost)]
+pub(super) use tagged_release::TaggedCommit;
+#[cfg(verus_keep_ghost)]
 pub(super) use tagged_release::TaggedRelease;
 
 use super::successor::native;
