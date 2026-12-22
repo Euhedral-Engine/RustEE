@@ -52,6 +52,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     )]
     pub(in crate::queues::core) unsafe fn reclaim_bounded_first(&mut self) -> Box<Chunk<T, S>> {
         proof_decl! {
+            use_type_invariant(&*self);
             let ghost head = self.head_chunk_id();
             let ghost tail = self.tail_chunk_loc();
             let tracked initial = self.bounded_chunk.borrow_mut().tracked_take();
