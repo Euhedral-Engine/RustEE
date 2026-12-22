@@ -62,7 +62,7 @@ impl<T> Sealed for TaggedSlot<T> {
 
 impl<T: CompactPointer> Sealed for PointerSlot<T> {
     type Initialization = compact_allocation::CompactInitialization;
-    type BoundedProtocol = ();
+    type BoundedProtocol = super::compact_payload::CompactBoundedState<T>;
 
     closed spec fn slots_initialized(slots: Seq<Self>, initialization: Self::Initialization) -> bool {
         compact_allocation::initialized_compact(slots, initialization.0, initialization.1@)

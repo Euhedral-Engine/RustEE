@@ -114,10 +114,19 @@ impl<T> TaggedBoundedState<T> {
         self.slots.constant()
     }
 
+    pub(in crate::queues) closed spec fn has_typed_custody(&self) -> bool {
+        let data = self.binding().slot_values();
+        let key = self.shared_key();
+        &&& key.records == (|i: usize, right: PublicationParts<T>, point: AtomicPointsTo<u8>, message: FrontMessage<u8>|
+            records(data, i, right, point, message))
+        &&& key.vacant == (|i: usize, right: Vacancy<T>, seen: ThreadView| tagged_vacancy(data, i, right, seen))
+    }
+
     pub(in crate::queues) open spec fn matches_core(&self, core: &Core<T, TaggedSlot<T>>) -> bool {
         let binding = self.binding();
         let key = self.shared_key();
         &&& core.retains_first_chunk(binding.pointer(), binding.slot_values())
+        &&& self.has_typed_custody()
         &&& key.window.matches_core(core)
         &&& key.window.cells == physical_cells(binding.slot_values(), |slot: TaggedSlot<T>| slot.bounded_word())
         &&& key.vacancy == crate::queues::queue_utils::EMPTY
@@ -137,6 +146,10 @@ impl<T> TaggedBoundedState<T> {
             shared.constant().payload == crate::queues::chunk::tagged_allocation::tagged_payload_word(),
             shared.constant().reader == self.reader_id(),
             shared.constant().initial == self.initial_view(),
+            shared.constant().records == (|i: usize, right: PublicationParts<T>, point: AtomicPointsTo<u8>, message: FrontMessage<u8>|
+                records(self.binding().slot_values(), i, right, point, message)),
+            shared.constant().vacant == (|i: usize, right: Vacancy<T>, seen: ThreadView|
+                tagged_vacancy(self.binding().slot_values(), i, right, seen)),
     {
         &self.slots
     }
@@ -151,11 +164,20 @@ impl<T> TaggedBoundedState<T> {
             out.0.initial_view() == out.5@,
             out.1@ == (ReaderProgress { ticket: 0, claimed: false, seen: out.5@ }),
             core.initial_allocation_view() == Some(out.4@),
+            out.2 == start.entry_cache(),
     {
         let tracked (binding, slots, reader, entry, words, allocation, seen) =
             activate_tagged::<T, PublicationParts<T>>(core, capacity, namespace,
                 |slots, i, data, point, message| records::<T>(slots, i, data, point, message), start);
-        (Self { binding: binding@, slots }, reader, entry, words, allocation, seen)
+        let ghost values = binding@.slot_values();
+        assert(slots.constant().records == (|index: usize, right: PublicationParts<T>,
+            point: AtomicPointsTo<u8>, message: FrontMessage<u8>|
+            records(values, index, right, point, message)));
+        assert(slots.constant().vacant == (|i: usize, right: Vacancy<T>, view: ThreadView|
+            tagged_vacancy(values, i, right, view)));
+        let tracked state = Self { binding: binding@, slots };
+        assert(state.has_typed_custody());
+        (state, reader, entry, words, allocation, seen)
     }
 }
 

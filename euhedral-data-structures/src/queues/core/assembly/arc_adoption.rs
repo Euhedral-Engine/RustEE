@@ -87,6 +87,14 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         ensures self.accepts_adoption(*pending), self.has_adoption_phase(),
     {}
 
+    pub(super) proof fn retain_pending_adoption(&self, prior: &Self, tracked pending: &Unpublished)
+        requires
+            prior.accepts_adoption(*pending),
+            self.adoption@ == prior.adoption@,
+            self.head_chunk_id() == prior.head_chunk_id(),
+        ensures self.accepts_adoption(*pending), self.has_adoption_phase(),
+    {}
+
     pub(in crate::queues) closed spec fn has_adoption_phase(&self) -> bool {
         &&& self.adoption@.is_some()
         &&& self.adoption@.unwrap().head() == self.head_chunk_id()

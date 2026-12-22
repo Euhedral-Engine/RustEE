@@ -161,7 +161,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             parts.1.visible(parts.4@),
             parts.3.current_for(parts.1), parts.3.entered(parts.2),
             parts.3.origin().position == 0,
+            parts.3 == start.entry_cache(),
     {
+        start.entry_is_original();
         let tracked BoundedStart { slots, words, allocation_seen } = start;
         let tracked InitialQueueWords { producer, head, entry, seen } = words;
         (slots, producer, head, entry, seen, allocation_seen)

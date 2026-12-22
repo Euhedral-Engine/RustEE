@@ -51,4 +51,13 @@ pub tracked struct BoundedStart<T, S: SlotStorage<T>> {
     pub(super) tracked allocation_seen: ViewSeen,
 }
 
+impl<T, S: SlotStorage<T>> BoundedStart<T, S> {
+    pub(in crate::queues) closed spec fn entry_cache(&self) -> EntryCache { self.words.entry }
+
+    pub(super) proof fn entry_is_original(&self)
+        ensures self.entry_cache() == self.words.entry,
+    {}
+}
+
+
 } // verus!
