@@ -994,8 +994,8 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             "fn drop(&mut self) {
                 let mut chunk = unsafe { self.consumer.read_chunk() };
                 while !chunk.is_null() {
-                    let boxed = unsafe { Box::from_raw(chunk) };
-                    chunk = boxed.next.load(Ordering::Relaxed);
+                    let (_boxed, next) = unsafe { super::chunk::raw_owner::reclaim_chunk(chunk) };
+                    chunk = next;
                 }
             } }",
         )],
@@ -1334,6 +1334,30 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 ),
             ],
             "chunk successor dispatch",
+        ));
+    }
+    if file == "queues/chunk/raw_owner.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[(
+                "reclaim_chunk",
+                "let boxed = verus_exec_expr! { unsafe { recover_raw(pointer, Tracked(custody), Tracked(*view)) } };
+                 let successor = { boxed.successor().load(Ordering::Relaxed) };
+                 (boxed, successor)",
+            )],
+            "queue final allocation recovery",
+        ));
+    }
+    if file == "queues/queue/role_types/handle_assembly.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[(
+                "from_core",
+                "let queue = Self { core: Arc::new(core), roles: PhantomData, };
+                 proof! { queue.bind_arc(); }
+                 queue",
+            )],
+            "queue owning Arc construction",
         ));
     }
     if file == "queues/chunk/raw_owner/native.rs" {
