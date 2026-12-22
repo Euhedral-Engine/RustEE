@@ -1,7 +1,7 @@
 // verus: proven
 //! Parked-roster exclusions from the affine actors held by checked-out payments.
 
-use super::debt_calls::{DebtCustody, DebtKey, DebtState};
+use super::{DebtCustody, DebtKey, DebtState};
 use crate::pool::banked_lifo::trusted::slot_actors::{ParkedActors, SlotActorCatalog};
 use vstd::prelude::*;
 

@@ -65,7 +65,18 @@ that sample contains its exact inventory, index, and birth. A checked-out
 payment remains live after its last decrement until the bitmap return.
 [Predecessor census](../../src/pool/banked_lifo/tagged/cohort/sample/proof/verus/predecessors.rs)
 
-The census records obligations. Assigning those obligations to payers
-requires tracking the actual actor rights. That accounting and its use
-in the outer pop retry proof remain open.
+When Remove takes a counted predecessor, debt custody holds its actual
+admitted actor until discharge. The census projects that actor's proposal
+position only while the payment is checked out, the actor belongs to the
+sampled roster's catalog, and the predecessor's exact bitmap occupation
+remains live. The stored actor right establishes that the actor is outside
+the parked roster. Discharge returns the actor before Remove reserves a
+proposal.
+[Payment position](../../src/pool/banked_lifo/verus/quota.rs)
+
+Outstanding obligations still need a payer from the root's actual
+ownership. Clear still needs to carry the caller's admission or drain
+authority into settlement. After a nonfinal discharge, surviving record
+references supply their own accounting. Complete quota coverage and
+the outer pop retry proof remain open.
 [Snapshot records and reference counts](banked-lifo-records.md)

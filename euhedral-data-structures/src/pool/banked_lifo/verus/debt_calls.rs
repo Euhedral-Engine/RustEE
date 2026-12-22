@@ -27,6 +27,8 @@ use super::record_fields::FieldState;
 use super::refs_model::{DebtDraft, RecordDecrement, RecordPublication, ReferenceUnits, ref_model};
 use super::slot_actors::SlotActor;
 
+mod debt_payers;
+
 euhedral_weak_memory::objective_tokens!(debt_calls {
     Instance,
     next,

@@ -253,9 +253,6 @@ pub(super) mod EpochRefs {
 #[path = "verus/debt_calls.rs"]
 pub(super) mod debt_calls;
 #[cfg(verus_keep_ghost)]
-#[path = "verus/debt_payers.rs"]
-mod debt_payers;
-#[cfg(verus_keep_ghost)]
 pub(super) use debt_calls::DebtInvariant;
 #[cfg(not(verus_keep_ghost))]
 pub(super) type DebtInvariant = ();

@@ -7,9 +7,9 @@ use crate::pool::banked_lifo::trusted::debt_calls::{
 use crate::pool::banked_lifo::trusted::refs_model::{RecordDecrement, ReferenceUnits, ref_model};
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::prelude::*;
-use vstd::tokens::{InstanceId, UniqueKeyValueToken};
+use vstd::tokens::InstanceId;
 
-use crate::pool::banked_lifo::trusted::SlotActor;
+use crate::pool::banked_lifo::trusted::{SlotActor, UniqueKeyValueToken};
 
 verus! {
 
