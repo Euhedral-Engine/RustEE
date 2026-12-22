@@ -3,7 +3,9 @@
 
 use verus_state_machines_macros::tokenized_state_machine;
 use vstd::prelude::*;
-use vstd::tokens::{InstanceId, UniqueKeyValueToken};
+use vstd::tokens::InstanceId;
+
+use super::UniqueKeyValueToken;
 
 use super::backings::MemberId;
 
@@ -321,7 +323,7 @@ impl slot_actors::Instance {
         pair
     }
 
-    pub(in crate::pool::banked_lifo) proof fn admit_actor(
+    pub(in crate::pool::banked_lifo) proof fn grant_actor(
         tracked &self, head: InstanceId, pending: InstanceId, member: MemberId,
         tracked parked: &mut HeadActors,
     ) -> (tracked result: (SlotActor, RawActorRight))
@@ -338,8 +340,8 @@ impl slot_actors::Instance {
             result.1.key() == result.0.key(), result.1.value().is_none(),
     {
         let tracked (actor, idle) = self.take_available(head, parked);
-        let tracked admitted = self.grant_pop(actor.key(), head, pending, member, actor);
-        (admitted, idle)
+        let tracked granted = self.grant_pop(actor.key(), head, pending, member, actor);
+        (granted, idle)
     }
 
     pub(in crate::pool::banked_lifo) proof fn return_available_actor(
@@ -364,7 +366,7 @@ impl slot_actors::Instance {
         (returning, idle)
     }
 
-    pub(in crate::pool::banked_lifo) proof fn admit_drain(
+    pub(in crate::pool::banked_lifo) proof fn grant_drain(
         tracked &self, head: InstanceId, pending: InstanceId, tracked mut parked: HeadActors,
     ) -> (tracked drained: HeadActors)
         requires available_actors(*self, head, parked),
@@ -378,9 +380,9 @@ impl slot_actors::Instance {
             return Map::tracked_empty();
         }
         let ghost initial = parked;
-        let tracked pair = self.admit_actor(head, pending, MemberId::Drain, &mut parked);
+        let tracked pair = self.grant_actor(head, pending, MemberId::Drain, &mut parked);
         let id = pair.0.key();
-        let tracked mut drained = self.admit_drain(head, pending, parked);
+        let tracked mut drained = self.grant_drain(head, pending, parked);
         assert(!drained.dom().contains(id));
         drained.tracked_insert(id, pair);
         assert(drained.dom() =~= initial.dom());
