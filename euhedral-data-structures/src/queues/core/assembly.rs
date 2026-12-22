@@ -224,10 +224,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             proof_with! { Ghost(|_: Chunk<T, S>| true), Ghost(1) => Tracked(_recycler) }
             ChunkPool::new(max_pooled_chunks)
         };
-        let (first, _lease, _seen) = box_lease::into_raw(first);
         proof_decl! {
             euhedral_weak_memory::thread_view::ThreadView::contains_refl(entry_seen@);
-            euhedral_weak_memory::thread_view::ThreadView::contains_refl(_seen@@);
             let tracked _credits;
             let tracked _head;
             let tracked _entry_cache;
@@ -243,9 +241,15 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             proof_with! { Tracked(&mut entry), Tracked(entry_seen) => (Tracked(_credits), Tracked(_head), Tracked(_entry_cache), Tracked(_words_seen)) }
             QueueWord::new_tickets(&config)
         };
+        let claim = QueueClaim::new();
+        let allocated = AtomicUsize::new(0);
+        let (first, _lease, _seen) = box_lease::into_raw(first);
+        proof_decl! {
+            euhedral_weak_memory::thread_view::ThreadView::contains_refl(_seen@@);
+        }
         let core = unsafe {
             proof_with! { _lease, _seen, Tracked(slot_custody) => (Tracked(_head_location), Tracked(_tail_location), Tracked(_tail_seen), Ghost(_tail_stamp), Tracked(_waiting), Tracked(first_slots)) }
-            Self::assemble(config, pool, first, tickets, roles)
+            Self::assemble(config, pool, first, tickets, roles, (claim, allocated))
         };
         proof_decl! {
             let tracked producer = _producer.0.get();
@@ -292,6 +296,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             initial.5@.0@.pointer() == first,
             initial.5@.0@.slot_values() == lease.value().slot_values(),
             initial.5@.1 == slot_custody,
+        opens_invariants none
+        no_unwind
     )]
     pub(in crate::queues) unsafe fn assemble(
         config: Config,
@@ -299,6 +305,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         first: *mut Chunk<T, S>,
         tickets: (QueueWord, QueueWord, QueueWord),
         roles: RoleFlags,
+        (claim, allocated): (QueueClaim, AtomicUsize),
     ) -> Self {
         let (tail, head, epoch) = tickets;
         proof_decl! {
@@ -333,11 +340,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             producer: CachePadded::new(producer),
             shared: CachePadded::new(Shared {
                 pool,
-                chunks_allocated: AtomicUsize::new(0),
+                chunks_allocated: allocated,
                 roles,
             }),
             config: CachePadded::new(config),
-            mc_lock: CachePadded::new(QueueClaim::new()),
+            mc_lock: CachePadded::new(claim),
         }
     }
 

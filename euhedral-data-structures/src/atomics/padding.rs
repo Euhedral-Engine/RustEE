@@ -1,21 +1,31 @@
+// verus: proven
 use std::ops::{Deref, DerefMut};
+use vstd::prelude::*;
 
 mod get;
 pub(crate) use get::padded_get;
 
 /// Aligns and pads `T` to 128 bytes so neighbouring values never share a cache line (or the adjacent
 /// line the hardware prefetcher pairs with it).
-#[derive(Debug, Default)]
 #[repr(align(128))]
+#[verus_verify]
 pub struct CachePadded<T>(pub T);
 
+#[verus_verify]
 impl<T> CachePadded<T> {
     /// Wraps `value` in a 128-byte aligned cache-line pad.
     #[inline]
+    #[verus_spec(padded =>
+        ensures padded.0 == value,
+        opens_invariants none
+        no_unwind
+    )]
     pub const fn new(value: T) -> Self {
         Self(value)
     }
 }
+
+verus! {
 
 impl<T> Deref for CachePadded<T> {
     type Target = T;
@@ -32,3 +42,11 @@ impl<T> DerefMut for CachePadded<T> {
         &mut self.0
     }
 }
+
+impl<T: Default> Default for CachePadded<T> {
+    fn default() -> Self {
+        Self(T::default())
+    }
+}
+
+} // verus!
