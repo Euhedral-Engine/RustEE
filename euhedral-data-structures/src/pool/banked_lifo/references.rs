@@ -418,6 +418,7 @@ impl ReferenceCount {
         model.observe_unspent_escrow(held.birth, ledger, &right);
         assert(rejected.is_none());
         backing.0.no_live_rejected_row(&backing.1.0, model, ledger);
+        BackingPred::project_rejected_census(*backing);
         let census = BackingPred::rejected_census(*backing);
         let key = (self.id(), held.birth);
         let tracked (Tracked(ordinary), Tracked(charged)) = model.escrow(unit, actor, ledger, pinned, right);
@@ -435,7 +436,10 @@ impl ReferenceCount {
         }
         catalog.observed_raw_lane(actor, Some(key), &charged, &backing.1.1.1);
         let tracked ready = catalog.finish_raw_pin(actor, self.id(), held.birth, charged, &mut backing.1.1.1);
-        update_rejected_lanes(census, BackingPred::rejected_census(*backing), key, Some(actor));
+        let next = BackingPred::rejected_census(*backing);
+        assert(next.1.remove(actor) =~= census.1.remove(actor));
+        update_rejected_lanes(census, next, key, Some(actor));
+        BackingPred::seal_rejected_census(*backing);
         (held, ready)
     }
 
@@ -797,6 +801,7 @@ impl ReferenceCount {
                             raw.unique(duplicate);
                             assert(false);
                         }
+                        BackingPred::project_rejected_census(registered);
                         let census = BackingPred::rejected_census(registered);
                         let key = (self.id(), region.first);
                         assert(state.value().count > 0);
@@ -815,7 +820,11 @@ impl ReferenceCount {
                             let actors = state.value().raw_units.dom();
                             project_live_raw_lanes(catalog, &registered.1.1.1, model, &state, actors);
                         }
-                        update_rejected_lanes(census, BackingPred::rejected_census(registered), key, Some(id));
+                        let next_census = BackingPred::rejected_census(registered);
+                        assert(next_census.0.remove(key) =~= census.0.remove(key));
+                        assert(next_census.1.remove(id) =~= census.1.remove(id));
+                        update_rejected_lanes(census, next_census, key, Some(id));
+                        BackingPred::seal_rejected_census(registered);
                         model.bounded_count(&state);
                         preserve_history_bound(before, point, event.load_timestamp + 1, next, event.store_message_view,
                             pin_limit(self.slot_catalog().1));
@@ -984,6 +993,7 @@ impl ReferenceCount {
                             pin_limit(self.slot_catalog().1));
                         self.log.borrow().append(event.load_timestamp + 1, next, event.store_message_view, &mut writes);
                         let old_model = state.value();
+                        BackingPred::project_rejected_census(registered);
                         let census = BackingPred::rejected_census(registered);
                         let key = (self.id(), held.birth);
                         self.model.borrow().coverage_not_future(&state);
@@ -1101,7 +1111,14 @@ impl ReferenceCount {
                             project_live_raw_lanes(&registered.1.1.0, &registered.1.1.1, self.model.borrow(), &state, actors);
                         }
                         let cleared = if returned.is_some() { actor } else { None };
-                        update_rejected_lanes(census, BackingPred::rejected_census(registered), key, cleared);
+                        let next_census = BackingPred::rejected_census(registered);
+                        assert(next_census.0.remove(key) =~= census.0.remove(key));
+                        if cleared.is_some() {
+                            let id = cleared.unwrap();
+                            assert(next_census.1.remove(id) =~= census.1.remove(id));
+                        }
+                        update_rejected_lanes(census, next_census, key, cleared);
+                        BackingPred::seal_rejected_census(registered);
                         evidence = (before, point, event);
                         contents = (point, (state, (writes, rejected)));
                     }

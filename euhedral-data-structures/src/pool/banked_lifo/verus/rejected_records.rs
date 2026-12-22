@@ -96,7 +96,7 @@ pub open spec fn rejected_lanes_match(
     rows: Map<RejectedKey, RejectedRecord>, lanes: Map<nat, RejectedKey>,
 ) -> bool {
     forall|key: RejectedKey, actor: nat|
-        #[trigger] rows[key].payers().contains(actor) && rows.dom().contains(key)
+        rows.dom().contains(key) && #[trigger] rows[key].payers().contains(actor)
             ==> lanes.get(actor) == Some(key)
 }
 
@@ -114,18 +114,33 @@ pub(in crate::pool::banked_lifo) proof fn update_rejected_lanes(
         } else {
             after.1 == before.1
         },
-        forall|payer: nat| #[trigger] after.0[key].payers().contains(payer) && after.0.dom().contains(key)
+        forall|payer: nat| after.0.dom().contains(key) && #[trigger] after.0[key].payers().contains(payer)
             ==> after.1.get(payer) == Some(key),
     ensures rejected_lanes_match(after.0, after.1),
 {
-    assert forall|current: RejectedKey, payer: nat| #[trigger] after.0[current].payers().contains(payer)
-        && after.0.dom().contains(current) implies after.1.get(payer) == Some(current) by {
-        if current != key {
+    broadcast use vstd::map::group_map_lemmas;
+    assert forall|current: RejectedKey, payer: nat| after.0.dom().contains(current)
+        && #[trigger] after.0[current].payers().contains(payer) implies after.1.get(payer) == Some(current) by {
+        if current == key {
+            assert(after.0[key].payers().contains(payer));
+        } else {
+            assert(after.0.remove(key).dom().contains(current));
+            assert(before.0.remove(key).dom().contains(current));
             assert(before.0.dom().contains(current));
-            assert(before.0[current] == after.0[current]);
+            assert(before.0[current] == before.0.remove(key)[current]);
+            assert(after.0[current] == after.0.remove(key)[current]);
             assert(before.0[current].payers().contains(payer));
             assert(before.1.get(payer) == Some(current));
-            assert(actor != Some(payer));
+            if actor.is_some() {
+                let changed = actor.unwrap();
+                assert(payer != changed);
+                assert(before.1.dom().contains(payer));
+                assert(before.1.remove(changed).dom().contains(payer));
+                assert(after.1.remove(changed).dom().contains(payer));
+                assert(after.1.dom().contains(payer));
+                assert(after.1[payer] == after.1.remove(changed)[payer]);
+                assert(before.1[payer] == before.1.remove(changed)[payer]);
+            }
         }
     }
 }
@@ -179,6 +194,7 @@ impl backings::Instance {
     {
         let key = (model.id(), refs.value().region.first);
         if ledger.value().rejected.dom().contains(key) {
+            self.live_rejection_has_origin(key, ledger);
             let tracked rejected = self.borrow_rejection(key, ledger);
             assert(rejected.instance_id() == model.id() && rejected.key() == refs.value().region.first);
             model.observe_current_rejection(rejected.key(), rejected.value(), refs, rejected);

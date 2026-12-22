@@ -1316,6 +1316,7 @@ impl ZeroReferenceCount {
             final(backing).0 == old(backing).0,
     {
         if self.retiring.is_some() {
+            BackingPred::project_rejected_census(*backing);
             let census = BackingPred::rejected_census(*backing);
             let tracked row = self.retiring.tracked_take();
             backing.0.current_rejected(row.key(), row.value(), &backing.1.0, &row);
@@ -1328,9 +1329,11 @@ impl ZeroReferenceCount {
             let birth = row.value().birth;
             backing.1.1.0.observed_raw_lane(pin.key(), Some((key.refs.1, birth)), &pin, &backing.1.1.1);
             let tracked idle = backing.1.1.0.finish_raw_pin(pin.key(), key.refs.1, birth, pin, &mut backing.1.1.1);
-            super::rejected_records::update_rejected_lanes(
-                census, BackingPred::rejected_census(*backing), row.key(), Some(idle.key()),
-            );
+            let next = BackingPred::rejected_census(*backing);
+            assert(next.0.remove(row.key()) =~= census.0.remove(row.key()));
+            assert(next.1.remove(idle.key()) =~= census.1.remove(idle.key()));
+            super::rejected_records::update_rejected_lanes(census, next, row.key(), Some(idle.key()));
+            BackingPred::seal_rejected_census(*backing);
             self.retirement_returned = Some(returned);
             Some(idle)
         } else { None }
@@ -1434,6 +1437,7 @@ impl RawRetainer {
             state.instance_id() == model.id(),
             decrement.subject.0.0 == model.id(),
             decrement.subject.1.binding.key.writer == model.record(),
+            decrement.subject.1.binding.key.refs.1 == model.id(),
             state.value().region.first == decrement.subject.0.1,
             state.value().region.last == decrement.event.load_timestamp + 1,
             state.value().publication == Some(decrement.subject.1),

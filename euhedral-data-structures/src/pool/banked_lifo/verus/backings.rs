@@ -505,6 +505,13 @@ tokenized_state_machine! {
         }
 
         property! {
+            live_rejection_has_origin(key: RejectedKey) {
+                require(pre.state.rejected.dom().contains(key));
+                assert(pre.state.rejected_origins.dom().contains(key));
+            }
+        }
+
+        property! {
             borrow_rejection(key: RejectedKey) {
                 require(pre.state.rejected_origins.dom().contains(key));
                 let birth = pre.state.rejected_origins[key];
@@ -862,10 +869,20 @@ impl BackingPred {
         (state.1.0.value().rejected, state.1.1.1.value())
     }
 
-    pub open spec fn accounts_rejected(state: BackingState) -> bool {
+    pub closed spec fn accounts_rejected(state: BackingState) -> bool {
         let census = Self::rejected_census(state);
         rejected_lanes_match(census.0, census.1)
     }
+
+    pub(in crate::pool::banked_lifo) proof fn project_rejected_census(state: BackingState)
+        requires Self::accounts_rejected(state),
+        ensures rejected_lanes_match(Self::rejected_census(state).0, Self::rejected_census(state).1),
+    {}
+
+    pub(in crate::pool::banked_lifo) proof fn seal_rejected_census(state: BackingState)
+        requires rejected_lanes_match(Self::rejected_census(state).0, Self::rejected_census(state).1),
+        ensures Self::accounts_rejected(state),
+    {}
 
     pub open spec fn well_formed(state: BackingState, registry: InstanceId) -> bool {
         &&& state.0.id() == registry && state.1.0.instance_id() == registry
