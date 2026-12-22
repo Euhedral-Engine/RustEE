@@ -21,6 +21,7 @@ use super::backings::{
     BackingInvariant, BackingPred, BackingState, ChargeTicket, MemberHandle, RootHold,
 };
 use super::chain::{LinkDirectory, publication_in};
+use super::cohort_census::CohortCensus;
 use super::debt_calls::{DebtCommitted, DebtCustody, DebtInstall, DebtInvariant, DebtOrigin};
 use super::epoch_word::EpochAdoption;
 use super::id_model::IdRelease;
@@ -83,6 +84,7 @@ pub(in crate::pool::banked_lifo) tracked struct CohortSample {
     pub tracked message: cohort_roots::messages,
     pub tracked stored: cohort_roots::messages,
     pub tracked debt: Option<DebtCommitted>,
+    pub tracked census: Option<CohortCensus>,
     pub ghost before: AtomicPointsTo<u64>,
     pub ghost after: AtomicPointsTo<u64>,
     pub ghost event: UpdateData,

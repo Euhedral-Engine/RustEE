@@ -388,3 +388,7 @@ pub(super) mod tagged_actors;
 #[cfg(verus_keep_ghost)]
 #[path = "verus/cohort_actors.rs"]
 pub(super) mod cohort_actors;
+
+#[cfg(verus_keep_ghost)]
+#[path = "verus/cohort_census.rs"]
+pub(super) mod cohort_census;

@@ -99,6 +99,15 @@ impl FreeIds {
 
     pub(super) closed spec fn inventory_namespace(&self) -> int { self.inventory@.namespace() }
 
+    pub(super) proof fn inventory(tracked &self) -> (tracked inventory: &Inventory)
+        requires self.wf(),
+        ensures
+            inventory.valid(), inventory.id() == self.inventory_id(),
+            inventory.namespace() == self.inventory_namespace(),
+    {
+        self.inventory.borrow()
+    }
+
     pub(super) closed spec fn keys(&self) -> Map<nat, MetadataKey> { self.keys@ }
 
     pub(super) closed spec fn start_id(&self) -> InstanceId { self.startup@.id() }
