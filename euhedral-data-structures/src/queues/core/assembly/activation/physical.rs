@@ -10,6 +10,8 @@ use crate::queues::chunk::{
 };
 use crate::queues::queue_utils::EMPTY;
 use crate::queues::sp_access::verus::EntryCache;
+use crate::queues::verus::bounded_physical::live::PhysicalWriter;
+use crate::queues::verus::bounded_reuse_view::covers_head_message;
 use crate::queues::verus::bounded_physical::{PhysicalInvariant, PhysicalReader, ReaderProgress};
 use crate::queues::verus::bounded_spsc::{BoundedKey, Window};
 use crate::queues::verus::front_history::FrontMessage;
@@ -24,7 +26,7 @@ verus! {
 
 pub(in crate::queues) type PhysicalStart<T, S, R, E, V> = (
     Ghost<FirstChunkBinding<T, S>>, PhysicalInvariant<R, E, V>, PhysicalReader,
-    EntryCache, ViewSeen, ViewSeen, ViewSeen,
+    EntryCache, ViewSeen, ViewSeen, ViewSeen, PhysicalWriter,
 );
 
 pub(in crate::queues) open spec fn physical_cells<S>(
@@ -51,6 +53,9 @@ proof fn initial_window<T, S: SlotStorage<T>, R: Objective>(
         out.2.rights == Map::empty(), out.2.retired == Map::empty(),
         out.2.tickets.visible(out.4@),
         out.3.current_for(out.2.tickets), out.3.entered(out.2.head),
+        covers_head_message(out.2.head, out.3.origin()),
+        out.2.tickets.positions().epoch == out.3.origin().position + 2 * capacity,
+        out.4@.contains(out.3.origin().seen),
         out.3 == start.entry_cache(),
         core.initial_allocation_view() == Some(out.5@),
 {
@@ -87,7 +92,12 @@ pub(in crate::queues) proof fn activate_compact<T: CompactPointer, R: Objective>
         out.1.constant().records == (|i: usize, data: R, point: AtomicPointsTo<*mut u8>, message: FrontMessage<*mut u8>|
             records(out.0@.slot_values(), i, data, point, message)),
         out.1.namespace() == namespace,
-        out.2@ == (ReaderProgress { ticket: 0, claimed: false, seen: out.6@ }),
+        out.1.constant().writer == out.7.id(),
+        out.7@.end == 0, out.7@.seen == out.4@, out.7@.floor == out.3.origin(),
+        out.7@.tickets.valid(), out.7@.tickets.visible(out.4@),
+        out.7@.tickets.positions().tail == 0,
+        out.7@.tickets.positions().epoch == 2 * capacity,
+        out.2@ == (ReaderProgress { ticket: 0, claimed: false, parked: false, seen: out.6@ }),
         core.initial_allocation_view() == Some(out.5@),
         out.3 == start.entry_cache(),
 {
@@ -95,11 +105,11 @@ pub(in crate::queues) proof fn activate_compact<T: CompactPointer, R: Objective>
         initial_window::<T, PointerSlot<T>, R>(core, capacity, |slot: PointerSlot<T>| slot.bounded_word(), start);
     let ghost slots = binding@.slot_values();
     empty_slots::compact_initialization_matches(slots, initialized);
-    let tracked (physical, reader, slots_seen) =
+    let tracked (physical, reader, slots_seen, writer) =
         compact_allocation::install_physical(slots, key@, namespace,
             |i, data, point, message| records(slots, i, data, point, message),
-            initialized, window);
-    (binding, physical, reader, entry, words_seen, allocation_seen, slots_seen)
+            initialized, window, entry.origin(), words_seen@);
+    (binding, physical, reader, entry, words_seen, allocation_seen, slots_seen, writer)
 }
 
 pub(in crate::queues) proof fn activate_tagged<T, R: Objective>(
@@ -121,7 +131,12 @@ pub(in crate::queues) proof fn activate_tagged<T, R: Objective>(
         out.1.constant().vacant == (|i: usize, value: ViewAt<PointsTo<T>>, seen: ThreadView|
             tagged_allocation::tagged_vacancy(out.0@.slot_values(), i, value, seen)),
         out.1.namespace() == namespace,
-        out.2@ == (ReaderProgress { ticket: 0, claimed: false, seen: out.6@ }),
+        out.1.constant().writer == out.7.id(),
+        out.7@.end == 0, out.7@.seen == out.4@, out.7@.floor == out.3.origin(),
+        out.7@.tickets.valid(), out.7@.tickets.visible(out.4@),
+        out.7@.tickets.positions().tail == 0,
+        out.7@.tickets.positions().epoch == 2 * capacity,
+        out.2@ == (ReaderProgress { ticket: 0, claimed: false, parked: false, seen: out.6@ }),
         core.initial_allocation_view() == Some(out.5@),
         out.3 == start.entry_cache(),
 {
@@ -129,11 +144,11 @@ pub(in crate::queues) proof fn activate_tagged<T, R: Objective>(
         initial_window::<T, TaggedSlot<T>, R>(core, capacity, |slot: TaggedSlot<T>| slot.bounded_word(), start);
     let ghost slots = binding@.slot_values();
     empty_slots::tagged_initialization_matches(slots, initialized);
-    let tracked (physical, reader, slots_seen) =
+    let tracked (physical, reader, slots_seen, writer) =
         tagged_allocation::install_physical(slots, key@, namespace,
             |i, data, point, message| records(slots, i, data, point, message),
-            initialized, window);
-    (binding, physical, reader, entry, words_seen, allocation_seen, slots_seen)
+            initialized, window, entry.origin(), words_seen@);
+    (binding, physical, reader, entry, words_seen, allocation_seen, slots_seen, writer)
 }
 
 } // verus!

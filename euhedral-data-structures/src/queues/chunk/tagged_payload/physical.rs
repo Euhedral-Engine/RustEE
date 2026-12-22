@@ -8,6 +8,7 @@ use crate::queues::core::assembly::FirstChunkBinding;
 use crate::queues::core::assembly::activation::BoundedStart;
 use crate::queues::core::assembly::activation::physical::{activate_tagged, physical_cells};
 use crate::queues::sp_access::verus::EntryCache;
+use crate::queues::verus::bounded_physical::live::PhysicalWriter;
 use crate::queues::verus::bounded_physical::{
     PhysicalInvariant, PhysicalKey, PhysicalReader, ReaderProgress,
 };
@@ -106,6 +107,10 @@ impl<T> TaggedBoundedState<T> {
         self.slots.constant().reader
     }
 
+    pub(in crate::queues) closed spec fn writer_id(&self) -> vstd::resource::Loc {
+        self.slots.constant().writer
+    }
+
     pub(in crate::queues) closed spec fn initial_view(&self) -> ThreadView {
         self.slots.constant().initial
     }
@@ -145,6 +150,7 @@ impl<T> TaggedBoundedState<T> {
             shared.constant().vacancy == crate::queues::queue_utils::EMPTY,
             shared.constant().payload == crate::queues::chunk::tagged_allocation::tagged_payload_word(),
             shared.constant().reader == self.reader_id(),
+            shared.constant().writer == self.writer_id(),
             shared.constant().initial == self.initial_view(),
             shared.constant().records == (|i: usize, right: PublicationParts<T>, point: AtomicPointsTo<u8>, message: FrontMessage<u8>|
                 records(self.binding().slot_values(), i, right, point, message)),
@@ -157,16 +163,21 @@ impl<T> TaggedBoundedState<T> {
     pub(in crate::queues) proof fn activate(
         core: &Core<T, TaggedSlot<T>>, capacity: u64, namespace: int,
         tracked start: BoundedStart<T, TaggedSlot<T>>,
-    ) -> (tracked out: (Self, PhysicalReader, EntryCache, ViewSeen, ViewSeen, ViewSeen))
+    ) -> (tracked out: (Self, PhysicalReader, EntryCache, ViewSeen, ViewSeen, ViewSeen, PhysicalWriter))
         requires core.starts_bounded(capacity, start), 0 < capacity <= usize::MAX,
         ensures
             out.0.matches_core(core), out.0.reader_id() == out.1.id(),
             out.0.initial_view() == out.5@,
-            out.1@ == (ReaderProgress { ticket: 0, claimed: false, seen: out.5@ }),
+            out.0.writer_id() == out.6.id(),
+            out.6@.end == 0, out.6@.seen == out.3@, out.6@.floor == out.2.origin(),
+            out.6@.tickets.valid(), out.6@.tickets.visible(out.3@),
+            out.6@.tickets.positions().tail == 0,
+            out.6@.tickets.positions().epoch == 2 * capacity,
+            out.1@ == (ReaderProgress { ticket: 0, claimed: false, parked: false, seen: out.5@ }),
             core.initial_allocation_view() == Some(out.4@),
             out.2 == start.entry_cache(),
     {
-        let tracked (binding, slots, reader, entry, words, allocation, seen) =
+        let tracked (binding, slots, reader, entry, words, allocation, seen, writer) =
             activate_tagged::<T, PublicationParts<T>>(core, capacity, namespace,
                 |slots, i, data, point, message| records::<T>(slots, i, data, point, message), start);
         let ghost values = binding@.slot_values();
@@ -177,7 +188,7 @@ impl<T> TaggedBoundedState<T> {
             tagged_vacancy(values, i, right, view)));
         let tracked state = Self { binding: binding@, slots };
         assert(state.has_typed_custody());
-        (state, reader, entry, words, allocation, seen)
+        (state, reader, entry, words, allocation, seen, writer)
     }
 }
 

@@ -842,6 +842,16 @@ fn slot_word_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
                     "compact peek publication must store once with Release".to_owned(),
                 ));
             }
+            if !one_word_effect(
+                tokens,
+                "store_for_peek_in",
+                "self.store(value, Ordering::Release, Tracked(view), Tracked(&mut point))",
+            ) {
+                problems.push((
+                    1,
+                    "bounded compact peek publication must store once with Release".to_owned(),
+                ));
+            }
         }
         TAGS => {
             for (tag, publish, observe) in [
@@ -869,6 +879,11 @@ fn slot_word_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
             }
             let pointer =
                 unique_item_body(tokens, "#[verus_verify] impl PointerTag {").unwrap_or(&[]);
+            problems.extend(required_effects(
+                tokens,
+                &[("release_for_peek_in", "self.atomic.store_for_peek_in::<K, S, P, R>(value, Tracked(view), Tracked(invariant), Tracked(request))")],
+                "bounded compact slot publication",
+            ));
             problems.extend(required_effects(
                 pointer,
                 &[
@@ -1772,8 +1787,10 @@ fn compact_payload_effects(tokens: &[Token]) -> Vec<(usize, String)> {
         tokens,
         &[
             ("initialize_payload", "let ptr = { PointerTag::new(ptr::null_mut()) }; Self { ptr, marker: PhantomData, }"),
-            ("publish_payload", "let (raw, _lease, _seen) = native::encode(value);
+            ("stage_payload", "let (raw, _lease, _seen) = native::encode(value);
                 debug_assert!(raw.addr() != 0 && raw.addr() != LINK_ADDRESS && (raw.addr() & 1) == 0,);
+                raw"),
+            ("publish_payload", "let raw = { Self::stage_payload(value) };
                 { self.ptr.publish_value(raw); }
                 proof! {
                     before.get_timestamp_monotonic(owner.thread_view(), start);

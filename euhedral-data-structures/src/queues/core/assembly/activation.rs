@@ -5,6 +5,7 @@ pub(in crate::queues) mod physical;
 
 use super::{Config, FirstChunkSlots, QueueWord};
 use crate::queues::chunk::SlotStorage;
+use crate::queues::verus::bounded_reuse_view::covers_head_message;
 use crate::queues::sp_access::verus::{EntryCache, HeadRight, ProducerTickets};
 use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::prelude::*;
@@ -38,6 +39,8 @@ impl InitialQueueWords {
         &&& self.entry.current_for(self.producer)
         &&& self.entry.entered(self.head)
         &&& self.entry.origin().position == 0
+        &&& covers_head_message(self.head, self.entry.origin())
+        &&& self.seen@.contains(self.entry.origin().seen)
     }
 }
 

@@ -45,3 +45,31 @@ pub(super) fn box_recycler_cells<T>(cells: Vec<Cell<T>>) -> (boxed: Box<[Cell<T>
 #[cfg(verus_keep_ghost)]
 #[path = "../../../tests/unit/queues/chunk/typed_terminal.rs"]
 mod typed_terminal;
+
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues::chunk) mod compact_release_types {
+    pub(in crate::queues::chunk) use super::super::compact_payload::bounded_release::transition::{
+        CompactWrite as Request, Key, Live,
+    };
+    pub(in crate::queues::chunk) use crate::queues::verus::bounded_physical::live::LiveInterval as Predicate;
+}
+
+// Type-only parameters of the verified one-store wrapper have no native payload.
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues::chunk) mod compact_release_types {
+    use core::marker::PhantomData;
+    use euhedral_weak_memory::invariant::pointer_publication::PeekWriteTransition;
+    use vstd::invariant::InvariantPredicate;
+    use vstd::prelude::Ghost;
+
+    pub(in crate::queues::chunk) type Key<T> = Ghost<T>;
+    pub(in crate::queues::chunk) type Live<T> = Ghost<T>;
+    pub(in crate::queues::chunk) struct Predicate;
+    pub(in crate::queues::chunk) struct Request<'a, T>(PhantomData<&'a fn() -> T>);
+
+    impl<T> InvariantPredicate<Key<T>, Live<T>> for Predicate {}
+    impl<T> PeekWriteTransition<Key<T>, Live<T>, Predicate> for Request<'_, T> {
+        type Pending = ();
+        type Completed = ();
+    }
+}
