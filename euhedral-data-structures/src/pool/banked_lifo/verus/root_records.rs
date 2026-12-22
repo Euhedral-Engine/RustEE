@@ -13,6 +13,7 @@ use vstd::tokens::InstanceId;
 
 use super::super::encoding::{Encoding, FIRST_EPOCH};
 use super::super::references::ReferenceCount;
+use super::super::tagged::census::CohortCensus;
 use super::super::tagged::{TaggedHead, cohort_encoding};
 use super::super::word::{END, UNINITIALIZED};
 use super::super::{BankedLifo, LifoHead};
@@ -21,7 +22,6 @@ use super::backings::{
     BackingInvariant, BackingPred, BackingState, ChargeTicket, MemberHandle, RootHold,
 };
 use super::chain::{LinkDirectory, publication_in};
-use super::cohort_census::CohortCensus;
 use super::debt_calls::{DebtCommitted, DebtCustody, DebtInstall, DebtInvariant, DebtOrigin};
 use super::epoch_word::EpochAdoption;
 use super::id_model::IdRelease;

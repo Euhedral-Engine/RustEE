@@ -145,8 +145,8 @@ euhedral-data-structures/src/pool/banked_lifo/verus/tagged_actors.rs TaggedActor
 euhedral-data-structures/src/pool/banked_lifo/verus/tagged_actors.rs TaggedActorEffect objective
 euhedral-data-structures/src/pool/banked_lifo/verus/cohort_actors.rs CohortActorEdit objective
 euhedral-data-structures/src/pool/banked_lifo/verus/cohort_actors.rs CohortActorEffect objective
-euhedral-data-structures/src/pool/banked_lifo/verus/cohort_census.rs CensusSource objective
-euhedral-data-structures/src/pool/banked_lifo/verus/cohort_census.rs CohortCensus objective
+euhedral-data-structures/src/pool/banked_lifo/tagged/cohort/sample/verus/census.rs CensusSource objective
+euhedral-data-structures/src/pool/banked_lifo/tagged/cohort/sample/verus/census.rs CohortCensus objective
 euhedral-data-structures/src/pool/banked_lifo/verus/startup.rs BankedInitial objective
 euhedral-data-structures/src/pool/banked_lifo/verus/startup.rs BankedReady objective
 euhedral-data-structures/src/pool/banked_lifo/verus/tags.rs AvailabilityObservation objective
