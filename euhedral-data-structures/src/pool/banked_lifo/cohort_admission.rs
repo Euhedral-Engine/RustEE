@@ -11,7 +11,7 @@ use super::trusted::backings::{MemberId, MemberKey, MemberMode};
 use super::trusted::pending::BackedPop;
 #[cfg(verus_keep_ghost)]
 use super::trusted::root_records::{
-    CohortAction, CohortCas, exact_debt, registered_epoch, registered_publication,
+    CohortAction, CohortCas, debt_on_head, exact_debt, registered_epoch, registered_publication,
 };
 #[cfg(verus_keep_ghost)]
 use super::word::UNINITIALIZED;
@@ -74,7 +74,11 @@ impl BankedLifo {
                     &&& following.value().publication == publication && following.value().identity == identity
                     &&& following.value().closure_describes(self.encoding, head.fast.tagged.inline_registration(), after)
                     &&& following.value().closure.is_some() ==> following.value().closure.unwrap().cut == 0
+                    &&& observed.value().describes_debt(head.fast.tagged.cohort_loc())
                     &&& exact_debt(cas.prior_debt, observed.value(), self.debt_id())
+                    &&& cas.prior_debt.is_some() ==> debt_on_head(
+                        cas.prior_debt.unwrap().value(), self.encoding, self.free_records.keys(),
+                        self.backing_id(), self.free_epochs.keys(), head.fast.tagged.inline_registration())
                     &&& ticket.epoch() == epoch.identity && ticket.domain() == epoch.domain && ticket.instance() == epoch.pending
                     &&& member.instance_id() == self.backing_id()
                     &&& member.key() == (MemberKey { epoch: epoch.identity, pending: epoch.pending, member: MemberId::Pop(ticket.id()) })
@@ -95,6 +99,7 @@ impl BankedLifo {
                 } else {
                     let actual = cas.before.hist().value(cas.event.load_timestamp);
                     &&& cas.before == cas.after && actual != expected
+                    &&& cas.prior_debt.is_none()
                     &&& update_fail(cas.before, cas.after, before, finished, actual, Acquire, cas.event)
                 }
             },
