@@ -3,11 +3,13 @@
 
 mod bounded_consume;
 mod bounded_offer;
+mod bounded_peek;
 mod handle_assembly;
 mod role_drop;
 
 use super::{Core, SlotStorage, TaggedSlot};
 use crate::queues::WriterLease;
+use crate::queues::chunk::ReceiverFront;
 use crate::queues::consumer_reader::ReaderLease;
 use crate::queues::role_access::RoleRight;
 #[cfg(verus_keep_ghost)]
@@ -103,6 +105,8 @@ pub struct Consumer<T, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
     custody: Tracked<Option<RoleRight>>,
     #[allow(dead_code, reason = "physical reader custody is erased from the native handle")]
     reader: Tracked<Option<ReaderLease>>,
+    #[allow(dead_code, reason = "compact front ownership is erased from the native handle")]
+    front: Tracked<Option<ReceiverFront<S>>>,
 }
 
 impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
@@ -269,11 +273,13 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
     pub(in crate::queues) closed spec fn carried(&self) -> Option<RoleRight> { self.custody@ }
 
     proof fn bind_custody(&self)
-        ensures self.carried() == self.custody@, self.carried_reader() == self.reader@,
+        ensures self.carried() == self.custody@, self.carried_reader() == self.reader@, self.held_front() == self.front@,
     {}
 
 
     pub(in crate::queues) closed spec fn carried_reader(&self) -> Option<ReaderLease> { self.reader@ }
+
+    pub(in crate::queues) closed spec fn held_front(&self) -> Option<ReceiverFront<S>> { self.front@ }
 
     pub closed spec fn carries_enrolled_reader(&self) -> bool {
         self.matches_reader_enrollment()
@@ -298,6 +304,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
     {}
 
     pub(in crate::queues) open spec fn release_bound(&self) -> bool {
+        &&& self.held_front().is_none()
         &&& self.arc().role_fields().consumer_flag().ready()
         &&& self.carried() matches Some(right)
         &&& right.matches(&self.arc().role_fields().consumer_flag())

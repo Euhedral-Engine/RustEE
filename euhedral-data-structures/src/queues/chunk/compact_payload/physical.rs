@@ -222,6 +222,10 @@ impl<T: CompactPointer> CompactBoundedState<T> {
         &&& key.vacant == (|_i: usize, _right: (), _seen: ThreadView| true)
     }
 
+    pub(in crate::queues) closed spec fn registry_id(&self) -> vstd::tokens::InstanceId {
+        self.registry.id()
+    }
+
     pub(in crate::queues) closed spec fn window_key(&self) -> BoundedKey {
         self.shared_key().window
     }
@@ -269,6 +273,7 @@ impl<T: CompactPointer> CompactBoundedState<T> {
             shared.constant().payload == crate::queues::chunk::compact_allocation::compact_payload_word(),
             shared.constant().claim_history == (|point: AtomicPointsTo<*mut u8>| crate::queues::consumer_reader::ClaimedHistory::Pointer(Ghost(point))),
             shared.constant().reader == self.reader_id(),
+            shared.constant().registry == Some(self.registry_id()),
             shared.constant().writer == self.writer_id(),
             shared.constant().initial == self.initial_view(),
             shared.constant().records == (|i: usize, right: PublicationParts<T>, point: AtomicPointsTo<*mut u8>, message: FrontMessage<*mut u8>|

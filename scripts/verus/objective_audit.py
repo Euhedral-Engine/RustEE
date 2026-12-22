@@ -32,6 +32,10 @@ SKIP_DIRS = {"target", "probes", ".git", "node_modules"}
 
 # Keep these Rustc-only probes in the already-pinned queue files.
 QUEUE_PROBE_SOURCES = {
+    "euhedral-data-structures/src/queues/chunk/boxed_storage.rs": (
+        "euhedral-data-structures/src/queues/chunk/compact_payload/held_front.rs",
+        "HeldCompactFront",
+    ),
     "euhedral-data-structures/src/queues/chunk/raw_owner/native.rs": (
         "euhedral-data-structures/src/queues/chunk/raw_owner.rs",
         "ChunkLease",

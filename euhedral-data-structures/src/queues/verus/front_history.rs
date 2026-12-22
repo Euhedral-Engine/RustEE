@@ -4,6 +4,7 @@
 pub(in crate::queues) mod poll;
 
 use crate::queues::sp_access::verus::HeadSample;
+use crate::queues::verus::bounded_spsc::BoundedKey;
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::{
     AtomicPointsTo, LoadData, StoreData, group_view_history, load_acquire, store_insert_history,
@@ -25,6 +26,20 @@ pub(in crate::queues) ghost struct FrontMessage<V> {
 pub(in crate::queues) ghost struct BoundedFrontRead<V> {
     pub head: HeadSample,
     pub slot: FrontRead<V>,
+}
+
+impl<V> BoundedFrontRead<V> {
+    pub(in crate::queues) open spec fn at(
+        self, key: BoundedKey, ticket: int, vacancy: V, floor: ThreadView,
+        before: ThreadView, after: ThreadView,
+    ) -> bool {
+        let index = self.slot.index;
+        &&& self.head.at(key.head, ticket, before, self.slot.before)
+        &&& index < key.cells.len()
+        &&& index as int == ticket % key.cells.len() as int
+        &&& self.slot.at(key.cells[index as int], ticket, index, vacancy, self.head.after, after)
+        &&& self.slot.follows_vacancy_floor(floor)
+    }
 }
 
 /// A single Acquire, tied to its selected physical cell and logical ticket.
