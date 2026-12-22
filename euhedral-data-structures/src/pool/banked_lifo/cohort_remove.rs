@@ -253,7 +253,7 @@ impl BankedLifo {
             let tracked attempt;
         }
         let id = {
-            proof_with! { Tracked(&mut *view), Tracked(records) => Tracked(attempt) }
+            proof_with! { Tracked(&mut *view), Tracked(records), Tracked(None) => Tracked(attempt) }
             self.try_allocate_record(available)
         };
         proof_decl! {

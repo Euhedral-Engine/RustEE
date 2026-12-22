@@ -99,6 +99,22 @@ impl FreeIds {
 
     pub(super) closed spec fn inventory_namespace(&self) -> int { self.inventory@.namespace() }
 
+    pub(super) open spec fn follows_floor(earlier: bitmap_inventory::samples, observed: Revision) -> bool {
+        &&& earlier.instance_id() == observed.inventory
+        &&& earlier.key() <= observed.snapshot.revision
+        &&& earlier.key() == observed.snapshot.revision ==> earlier.value() == observed.snapshot
+    }
+
+
+    pub(super) proof fn inventory(tracked &self) -> (tracked inventory: &Inventory)
+        requires self.wf(),
+        ensures
+            inventory.valid(), inventory.id() == self.inventory_id(),
+            inventory.namespace() == self.inventory_namespace(),
+    {
+        self.inventory.borrow()
+    }
+
     pub(super) closed spec fn keys(&self) -> Map<nat, MetadataKey> { self.keys@ }
 
     pub(super) closed spec fn start_id(&self) -> InstanceId { self.startup@.id() }
@@ -531,10 +547,12 @@ impl FreeIds {
     }
 
     #[verus_spec(out =>
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&IdStart::ready>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&IdStart::ready>,
+            Tracked(floor): Tracked<Option<&bitmap_inventory::samples>>
             -> scanned: Tracked<(Option<IdLease>, Map<nat, WordObservation>, Option<MetadataVacancy>,
                 Option<bitmap_inventory::samples>, Ghost<Option<SweepResult>>)>
         requires self.wf(), bound <= self.capacity(), self.started(*ready),
+            floor.is_some() ==> bound > 0 && floor.unwrap().instance_id() == self.inventory_id(),
         ensures
             final(vs)@.contains(old(vs)@),
             Self::scanned_in(scanned@.1, old(vs)@, final(vs)@),
@@ -565,6 +583,7 @@ impl FreeIds {
                     &&& scanned@.4@.is_some()
                     &&& self.completed(bound, scanned@.1, scanned@.4@.unwrap())
                     &&& scanned@.4@.unwrap().witnessed(self.inventory_id(), bound as nat)
+                    &&& floor.is_some() ==> Self::follows_floor(*floor.unwrap(), scanned@.4@.unwrap().first)
                 },
             },
     )]
@@ -580,6 +599,8 @@ impl FreeIds {
                 self.started(*ready),
                 initial == old(vs)@, vs@.contains(initial),
                 Self::scanned_in(inspected, initial, vs@),
+                floor.is_some() ==> bound > 0 && floor.unwrap().instance_id() == self.inventory_id(),
+                floor.is_some() && index > 0 ==> Self::follows_floor(*floor.unwrap(), inspected[0].observed()),
             decreases length - index,
         ))]
         while index < length {
@@ -591,7 +612,7 @@ impl FreeIds {
             proof_decl! {
                 let ghost entered = vs@;
                 let tracked attempt;
-                let tracked previous = if index == 0 { None } else {
+                let tracked previous = if index == 0 { floor } else {
                     let last = (index - 1) as nat;
                     assert(inspected.dom().contains(last));
                     assert(self.masked_zero(bound, last, inspected[last]));
@@ -637,6 +658,13 @@ impl FreeIds {
                 let tracked missed = attempt.1.tracked_unwrap();
                 let ghost earlier = inspected;
                 inspected.tracked_insert(index as nat, missed);
+                if floor.is_some() {
+                    if index == 0 {
+                        assert(Self::follows_floor(*floor.unwrap(), missed.observed()));
+                    } else {
+                        assert(inspected[0] == earlier[0]);
+                    }
+                }
                 assert forall|i: nat| #[trigger] inspected.dom().contains(i) <==> i < index + 1 by {
                     assert(earlier.dom().contains(i) == (i < index));
                 }
