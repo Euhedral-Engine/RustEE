@@ -1,6 +1,8 @@
 // verus: proven
 //! Logical epoch history, installs, and renewal in timestamp gaps.
 
+mod preserve;
+
 use euhedral_weak_memory::atomic_weak::{
     AtomicPointsTo, StoreData, UpdateData, group_view_history, store_insert_history,
     store_timestamp_in_view,
@@ -111,6 +113,7 @@ impl MpEpochHistory {
                 let write = claim.installed().unwrap().0;
                 &&& prior.tip() < write.timestamp
                 &&& self.installed() == write.timestamp && self.tip() == write.timestamp
+                &&& after.hist().contains_timestamp(write.timestamp)
                 &&& store_insert_history(before, after, after.hist().value(write.timestamp),
                     write.timestamp, write.message_view)
                 &&& self.positions() == prior.positions().insert(
@@ -119,6 +122,7 @@ impl MpEpochHistory {
         ensures
             receipt.recorded(after, seen),
             self.renewal_fits(after, seen, receipt.observation().ticket, head + claim.sample().window),
+            head + claim.sample().window <= self.positions()[self.tip()],
     {
         let installed = claim.installed().unwrap().0.timestamp;
         let floor = before.get_timestamp(seen).unwrap();
@@ -176,6 +180,7 @@ impl MpEpochHistory {
             represents(value, position),
         ensures
             final(self).valid(after),
+            old(self).positions().contains_key(event.load_timestamp),
             old(self).positions()[event.load_timestamp] == old(self).positions()[receipt.observation().stamp],
             final(self).installed() == old(self).installed(),
             final(self).tip() == if old(self).tip() < event.load_timestamp + 1 {

@@ -271,6 +271,7 @@ proven = [
     "src/queues/sp_access/verus/entry.rs",
     "src/queues/sp_access/verus/history.rs",
     "src/queues/sp_access/verus/history/epoch.rs",
+    "src/queues/sp_access/verus/history/epoch/preserve.rs",
     "src/queues/sp_access/verus/history/tail.rs",
     "src/queues/sp_access/verus/mod.rs",
     "src/queues/sp_access/verus/multi_producer.rs",
@@ -357,6 +358,7 @@ proven = [
     "tests/unit/queues/consumer_release.rs",
     "tests/unit/queues/core/actual_arc_role_control.rs",
     "tests/unit/queues/core/multi_producer_epoch.rs",
+    "tests/unit/queues/core/multi_producer_epoch/induction.rs",
     "tests/unit/queues/core/raw_chunk_retirement.rs",
 ]
 
