@@ -247,6 +247,44 @@ fn the_inspector_sees_each_element_before_it_moves() {
 }
 
 #[test]
+fn another_consumer_can_poll_after_a_callback_panics() {
+    let (queue, producer, consumer) = MpmcQueue::new_with_handles(2);
+    let peer = queue.consumer();
+    producer.offer(7).unwrap();
+    producer.offer(8).unwrap();
+
+    let peek = catch_unwind(AssertUnwindSafe(|| {
+        consumer.peek_with(|item| {
+            assert_eq!(*item, 7);
+            assert_eq!(peer.poll(), None);
+            panic!("peek callback failed");
+        });
+    }));
+    assert_eq!(
+        peek.unwrap_err().downcast_ref::<&str>(),
+        Some(&"peek callback failed")
+    );
+    assert_eq!(peer.peek_with(|item| *item), Some(7));
+
+    let drain = catch_unwind(AssertUnwindSafe(|| {
+        consumer.drain(
+            |item| {
+                assert_eq!(item, 7);
+                assert_eq!(peer.poll(), None);
+                panic!("drain callback failed");
+            },
+            1,
+        );
+    }));
+    assert_eq!(
+        drain.unwrap_err().downcast_ref::<&str>(),
+        Some(&"drain callback failed")
+    );
+    assert_eq!(peer.poll(), Some(8));
+    assert_eq!(peer.poll(), None);
+}
+
+#[test]
 fn a_sink_that_panics_leaves_the_source_consistent() {
     struct Exploding(u64);
     impl Sink<u64> for Exploding {
