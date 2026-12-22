@@ -1345,6 +1345,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
              pub(super) mod compact_allocation;
              pub(super) mod compact_payload;
              pub(super) mod empty_slots;
+             mod link_clear;
              pub(super) mod raw_owner;
              mod retirement;
              mod reuse;
@@ -1371,7 +1372,6 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         problems.extend(required_effects(
             pool,
             &[
-                ("push", "self.ring.push(self.max, self.ring_mask, chunk);"),
                 ("pop", "self.ring.pop(self.max, self.ring_mask)"),
                 ("len", "self.ring.len(self.max)"),
             ],
@@ -1396,6 +1396,16 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             ));
         }
 
+        let compact_link = super::tokens::tokens(
+            "const LINK_PTR: *mut u8 = ptr::without_provenance_mut(LINK_ADDRESS);",
+        );
+        if unconditional_item_start(tokens, &compact_link).is_none() {
+            problems.push((
+                1,
+                "compact LINK must retain its original sentinel".to_owned(),
+            ));
+        }
+
         if !one_pool_item(
             tokens,
             "impl<T, S: SlotStorage<T>> Chunk<T, S> {",
@@ -1413,13 +1423,13 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 "impl<T> SlotStorage<T> for TaggedSlot<T> {",
                 "self.state.observe_link::<Chunk<T, Self>>()",
                 "self.state.publish_link::<Chunk<T, Self>>();",
-                "self.state.store(EMPTY, Ordering::Relaxed);",
+                "self.state.clear_link();",
             ),
             (
                 "impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {",
                 "compact_slot_state(self.ptr.observe_link::<Chunk<T, Self>>().addr())",
                 "self.ptr.publish_link::<Chunk<T, Self>>(LINK_PTR);",
-                "self.ptr.store(ptr::null_mut(), Ordering::Relaxed);",
+                "self.ptr.clear_link();",
             ),
         ] {
             let implementation = unique_item_body(tokens, head).unwrap_or(&[]);
@@ -1626,7 +1636,159 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             "tagged payload cleanup",
         ));
     }
+    if file == "queues/chunk/assembly.rs" && !unconditional_private_module(tokens, "mod recycling;")
+    {
+        problems.push((
+            1,
+            "chunk reuse must use its audited return module".to_owned(),
+        ));
+    }
+    if file == "queues/chunk/assembly/recycling.rs" {
+        let implementation = unique_item_body(
+            tokens,
+            "#[verus_verify] impl<T, S: SlotStorage<T>> ChunkPool<T, S> {",
+        )
+        .unwrap_or(&[]);
+        let mut declarations = implementation
+            .windows(3)
+            .filter(|site| site[1].text == "fn" && site[2].text == "return_retired");
+        if declarations
+            .next()
+            .is_none_or(|site| site[0].text != "unsafe")
+            || declarations.next().is_some()
+        {
+            problems.push((1, "chunk reuse: return_retired must be unsafe".to_owned()));
+        }
+        problems.extend(required_effects(
+            implementation,
+            &[
+                ("push", "{ self.ring.push(self.max, self.ring_mask, chunk); } ()"),
+                ("return_retired",
+                 "let chunk = verus_exec_expr! { unsafe { recover_raw(pointer, Tracked(custody), Tracked(*view)) } };
+                  { self.push(chunk); } ()"),
+            ],
+            "chunk reuse return",
+        ));
+    }
+    if file == "queues/chunk/link_clear.rs" {
+        for (implementation, adapter, head, leaf) in [
+            (
+                "#[verus_verify] impl<T> LinkClearance for TaggedSlot<T> {",
+                "{ self.state.clear_link(); } verus_exec_expr! { Ghost(write) }",
+                "#[verus_verify] impl ByteTag {",
+                "{ self.store(EMPTY, Ordering::Relaxed); }",
+            ),
+            (
+                "#[verus_verify] impl<T: CompactPointer> LinkClearance for PointerSlot<T> {",
+                "{ self.ptr.clear_link(); } verus_exec_expr! { Ghost(write) }",
+                "#[verus_verify] impl PointerTag {",
+                "{ self.store(ptr::null_mut(), Ordering::Relaxed); }",
+            ),
+        ] {
+            problems.extend(required_effects(
+                unique_item_body(tokens, implementation).unwrap_or(&[]),
+                &[("clear_followed_link", adapter)],
+                "typed chunk LINK clearance",
+            ));
+            problems.extend(required_effects(
+                unique_item_body(tokens, head).unwrap_or(&[]),
+                &[("clear_link", leaf)],
+                "native chunk LINK clearance",
+            ));
+        }
+    }
+    if file == "queues/core/assembly.rs"
+        && !unconditional_private_module(tokens, "mod growing_handoff;")
+    {
+        problems.push((
+            1,
+            "queue core must use its audited growing handoff module".to_owned(),
+        ));
+    }
+    if file == "queues/core/assembly/growing_handoff.rs" {
+        let implementation = unique_item_body(
+            tokens,
+            "#[verus_verify] impl<T, S: SlotStorage<T>> Core<T, S> {",
+        )
+        .unwrap_or(&[]);
+        let mut declarations = implementation
+            .windows(3)
+            .filter(|site| site[1].text == "fn" && site[2].text == "sc_advance_chunk");
+        if declarations
+            .next()
+            .is_none_or(|site| site[0].text != "unsafe")
+            || declarations.next().is_some()
+        {
+            problems.push((
+                1,
+                "chunk successor dispatch: sc_advance_chunk must be unsafe".to_owned(),
+            ));
+        }
+        problems.extend(required_effects(
+            implementation,
+            &[(
+                "sc_advance_chunk",
+                "let next = {
+                    let chunk = verus_exec_expr! {
+                        unsafe { borrow_raw(chunk_ptr, Tracked(&predecessor), Tracked(&*view)) }
+                    };
+                    let next = { chunk.successor().follow() };
+                    let slot = unsafe { self.slot_at(chunk, head) };
+                    let _clear = verus_exec_expr! { unsafe {
+                        slot.clear_followed_link(Tracked(tag), Tracked(view), Ghost(followed.link_receipt()))
+                    } };
+                    { chunk.successor().clear(); }
+                    next
+                 };
+                 unsafe { padded_get(&self.consumer).advance_chunk_boundary(next, head); }
+                 unsafe { padded_get(&self.consumer).publish_successor_entry(next); }
+                 unsafe { padded_get(&self.shared).pool.return_retired(chunk_ptr); }
+                 ()",
+            )],
+            "chunk successor dispatch",
+        ));
+    }
+    if file == "queues/core/storage/boundary.rs" {
+        let implementation = unique_item_body(
+            tokens,
+            "#[verus_verify] impl<T, S: SlotStorage<T>> ConsumerState<Chunk<T, S>> {",
+        )
+        .unwrap_or(&[]);
+        for name in ["advance_chunk_boundary", "publish_successor_entry"] {
+            let mut declarations = implementation
+                .windows(3)
+                .filter(|site| site[1].text == "fn" && site[2].text == name);
+            if declarations
+                .next()
+                .is_none_or(|site| site[0].text != "unsafe")
+                || declarations.next().is_some()
+            {
+                problems.push((1, format!("consumer boundary: {name} must be unsafe")));
+            }
+        }
+        problems.extend(required_effects(
+            implementation,
+            &[
+                (
+                    "advance_chunk_boundary",
+                    "unsafe { self.write_chunk(next); } { self.head.publish_boundary(head); } ()",
+                ),
+                (
+                    "publish_successor_entry",
+                    "let chunk = verus_exec_expr! { unsafe { borrow_raw(next, Tracked(lease), Tracked(&*view)) } };
+                     { chunk.entry_marker().publish(); } ()",
+                ),
+            ],
+            "consumer boundary",
+        ));
+    }
     if file == "queues/core/storage.rs" {
+        if !unconditional_private_module(tokens, "mod boundary;") {
+            problems.push((
+                1,
+                "consumer boundary must use its audited source module".to_owned(),
+            ));
+        }
         let consumer =
             unique_item_body(tokens, "#[verus_verify] impl<C> ConsumerState<C> {").unwrap_or(&[]);
         let producer =
@@ -1698,6 +1860,18 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         ));
     }
     if file == "queues/core.rs" {
+        if !unconditional_private_module(tokens, "pub(super) mod assembly;") {
+            problems.push((
+                1,
+                "queue core must use its audited assembly module".to_owned(),
+            ));
+        }
+        if !unconditional_private_module(tokens, "mod storage;") {
+            problems.push((
+                1,
+                "queue core must use its audited storage module".to_owned(),
+            ));
+        }
         problems.extend(required_effects(
             tokens,
             &[
@@ -1727,19 +1901,6 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                             _ => return None,
                         }
                     }",
-                ),
-                (
-                    "sc_advance_chunk",
-                    "let next = {
-                        let chunk = unsafe { &*chunk_ptr };
-                        let next = chunk.next.follow();
-                        unsafe { self.slot_at(chunk, head).clear_link() };
-                        chunk.next.clear(); next
-                    };
-                    unsafe { self.consumer.write_chunk(next) };
-                    self.consumer.head.publish_boundary(head);
-                    unsafe { &*next }.consumer_entered.publish();
-                    unsafe { self.release_chunk(chunk_ptr) };",
                 ),
                 (
                     "sp_make_room",
@@ -1810,6 +1971,69 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                  });",
             )],
             "queue owning Arc adoption",
+        ));
+    }
+    if file == "queues/core.rs" {
+        if !unconditional_module_item(
+            tokens,
+            "impl Drop for ConsumerLock<'_> {",
+            "#[inline] fn drop(&mut self) { self.release(); } }",
+        ) {
+            problems.push((
+                1,
+                "queue consumer lock scope: Drop must release the held lock".to_owned(),
+            ));
+        }
+        problems.extend(required_effects(
+            tokens,
+            &[
+                ("try_lock_consumers", "self.mc_lock.try_lock()"),
+                (
+                    "with_consumer_lock",
+                    "let Some(_lock) = self.try_lock_consumers() else {
+                         return unavailable;
+                     }; use_lock()",
+                ),
+            ],
+            "queue consumer lock scope",
+        ));
+    }
+    if file == "queues/queue.rs" && !unconditional_private_module(tokens, "mod mpmc;") {
+        problems.push((
+            1,
+            "queue consumer lock scope: queue must mount its audited mpmc module".to_owned(),
+        ));
+    }
+    if file == "queues/queue/mpmc.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[
+                (
+                    "poll",
+                    "self.core.with_consumer_lock(None, || { unsafe { self.core.sc_poll() } })",
+                ),
+                (
+                    "peek_with",
+                    "self.core.with_consumer_lock(None, || { unsafe { self.core.sc_peek() }.map(look) })",
+                ),
+                ("drain", "self.drain_while(consume, |_| false, limit)"),
+                ("drain_all", "self.drain(consume, u64::MAX)"),
+                (
+                    "drain_while",
+                    "let mut total = 0;
+                     while total < limit {
+                         let completed = self.core.with_consumer_lock(false, || {
+                             let batch = (limit - total).min(self.core.max_consume_batch());
+                             let drained = unsafe { self.core.sc_drain(&mut consume, &mut stop, batch) };
+                             total += drained;
+                             drained >= batch
+                         });
+                         if !completed { break; }
+                     }
+                     total",
+                ),
+            ],
+            "queue consumer lock scope",
         ));
     }
     let owner_route = match file {
@@ -2338,11 +2562,24 @@ fn item_body_matches(tokens: &[Token], open: usize, expected: &str) -> bool {
         })
 }
 
+fn unconditional_private_module(tokens: &[Token], declaration: &str) -> bool {
+    let head = super::tokens::tokens(declaration);
+    unconditional_item_start(tokens, &head).is_some_and(|start| {
+        // A visibility prefix before `mod` must not hide an attribute on the declaration.
+        tokens[..start]
+            .last()
+            .is_none_or(|before| matches!(before.text.as_str(), ";" | "}"))
+    })
+}
+
 fn unconditional_module_item(tokens: &[Token], head: &str, body: &str) -> bool {
     let head = super::tokens::tokens(head);
-    let Some(start) = unique_item_start(tokens, &head) else {
-        return false;
-    };
+    unconditional_item_start(tokens, &head)
+        .is_some_and(|start| item_body_matches(tokens, start + head.len() - 1, body))
+}
+
+fn unconditional_item_start(tokens: &[Token], head: &[Token]) -> Option<usize> {
+    let start = unique_item_start(tokens, head)?;
     let mut at = 0;
     let mut attributed = false;
     while at < start {
@@ -2358,7 +2595,7 @@ fn unconditional_module_item(tokens: &[Token], head: &str, body: &str) -> bool {
                 .get(3)
                 .is_some_and(|name| matches!(name.text.as_str(), "cfg" | "cfg_attr"))
             {
-                return false;
+                return None;
             }
             at = close_of(tokens, at + 2) + 1;
         } else if matches(&["#", "["]) {
@@ -2373,7 +2610,7 @@ fn unconditional_module_item(tokens: &[Token], head: &str, body: &str) -> bool {
             };
         }
     }
-    at == start && !attributed && item_body_matches(tokens, start + head.len() - 1, body)
+    (at == start && !attributed).then_some(start)
 }
 
 pub(super) fn unique_item_body<'a>(tokens: &'a [Token], head: &str) -> Option<&'a [Token]> {

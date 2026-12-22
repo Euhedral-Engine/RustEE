@@ -10,6 +10,7 @@ mod bounded_loan;
 mod bounded_protocol;
 mod bounded_refresh;
 mod bounded_retirement;
+mod growing_handoff;
 mod producer_credit;
 mod producer_slot;
 use super::initial_chunk::InitialChunk;
@@ -37,6 +38,8 @@ use std::ptr;
 use std::sync::atomic::AtomicUsize;
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) use super::storage::PointsTo as HeadChunkPointsTo;
 #[cfg(verus_keep_ghost)]
 use super::storage::PointsTo;
 #[cfg(verus_keep_ghost)]

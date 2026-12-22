@@ -2,6 +2,7 @@
 //! Assembly of owned chunks and their recycler.
 
 mod indexing;
+mod recycling;
 mod retirement;
 
 use super::{ChunkEntry, ChunkNext, Ring, SlotStorage, TaggedSlot, ring_length};
@@ -70,7 +71,7 @@ impl<T, S: SlotStorage<T>> Chunk<T, S> {
         opens_invariants none
         no_unwind
     )]
-    pub(super) fn successor(&self) -> &ChunkNext<Self> {
+    pub(in crate::queues) fn successor(&self) -> &ChunkNext<Self> {
         &self.next
     }
 
@@ -231,6 +232,7 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
             initialized@.0.constant().tail_owner == initialized@.2.id(),
             initialized@.1@.position == 0,
             initialized@.2@.position == 0,
+            initialized@.2@.peer_position == 0,
             !initialized@.1@.pending,
             !initialized@.2@.pending,
             initialized@.1@.view == initialized@.3@,

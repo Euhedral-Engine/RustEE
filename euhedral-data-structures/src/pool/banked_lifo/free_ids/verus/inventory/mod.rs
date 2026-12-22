@@ -41,6 +41,7 @@ euhedral_weak_memory::objective_tokens!(bitmap_inventory {
 use super::SlotActor;
 use super::proposal_custody::{ProposalCustody, ProposalState, SponsoredProposal};
 
+mod history;
 mod proposal_operations;
 
 verus! {
@@ -338,6 +339,12 @@ tokenized_state_machine! {
         }
 
         #[invariant]
+        pub fn live_occupation_history(&self) -> bool {
+            forall|revision: nat| #[trigger] self.samples.dom().contains(revision) ==>
+                self.current.carries_older_occupations(self.samples[revision])
+        }
+
+        #[invariant]
         pub fn sponsored_claims_match(&self) -> bool {
             forall|birth: nat| #[trigger] self.proposal_claims.dom().contains(birth) ==> {
                 let (index, catalog, actor) = self.proposal_claims[birth];
@@ -444,6 +451,7 @@ tokenized_state_machine! {
                 have samples >= [revision => previous];
                 assert(revision <= pre.current.revision);
                 assert(revision == pre.current.revision ==> previous == pre.current);
+                assert(pre.current.carries_older_occupations(previous));
             }
         }
 
@@ -468,6 +476,13 @@ tokenized_state_machine! {
         #[inductive(reserve)]
         fn reserve_inductive(pre: Self, post: Self, change: InventoryChange) {
             pre.current.advance_claims(change);
+            assert forall|revision: nat| #[trigger] post.samples.dom().contains(revision) implies
+                post.current.carries_older_occupations(post.samples[revision]) by {
+                if revision != post.current.revision {
+                    assert(pre.samples.dom().contains(revision));
+                    pre.current.advance_occupation_history(change, pre.samples[revision]);
+                }
+            }
             assert(post.words.dom() =~= pre.words.dom());
             assert(post.current.occupations.dom() =~= post.current.occupied);
             preserve_inventory_bits(pre.current, post.current, pre.words, post.words, pre.capacity, change);
@@ -476,6 +491,13 @@ tokenized_state_machine! {
         #[inductive(retire)]
         fn retire_inductive(pre: Self, post: Self, change: InventoryChange, birth: nat) {
             pre.current.advance_claims(change);
+            assert forall|revision: nat| #[trigger] post.samples.dom().contains(revision) implies
+                post.current.carries_older_occupations(post.samples[revision]) by {
+                if revision != post.current.revision {
+                    assert(pre.samples.dom().contains(revision));
+                    pre.current.advance_occupation_history(change, pre.samples[revision]);
+                }
+            }
             assert(post.words.dom() =~= pre.words.dom());
             assert(post.current.occupations.dom() =~= post.current.occupied);
             assert(0 < birth <= pre.current.revision);
@@ -1103,6 +1125,7 @@ impl Inventory {
                 let previous = prior.unwrap();
                 &&& previous.key() <= result.1.key()
                 &&& previous.key() == result.1.key() ==> previous.value() == result.1.value()
+                &&& result.1.value().carries_older_occupations(previous.value())
             },
         opens_invariants [self.namespace()]
     {

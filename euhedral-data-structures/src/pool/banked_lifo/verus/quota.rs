@@ -8,6 +8,7 @@ use super::super::BankedLifo;
 use super::super::free_ids::{FreeIds, ceil_words};
 use super::super::tagged::census::{CensusSource, CohortCensus};
 use super::CohortRoots;
+use super::debt_calls::DebtKey;
 use super::epoch_charges::epoch_charges;
 use super::id_model::OccupationId;
 use super::inventory::{Revision, SweepResult, WordObservation, bitmap_inventory};
@@ -167,6 +168,28 @@ pub(in crate::pool::banked_lifo) proof fn rejected_positions(
         assert(positions[payer] == row.binding.occupation);
     }
     positions
+}
+
+/// The paying helper's proposal position is occupied until it finishes settling the predecessor.
+pub(in crate::pool::banked_lifo) proof fn live_payment_position(
+    tracked census: &CohortCensus, source: CensusSource<'_>, head: (InstanceId, nat, InstanceId),
+    capacity: u32, available: u32, root: CohortRoots::messages, key: DebtKey,
+)
+    requires
+        census.at(source, head, capacity, available, root),
+        census.predecessors().payment_position(key).is_some(),
+    ensures
+        record_positions(Set::<nat>::range(0, capacity as nat).difference(census.available()))
+            .contains(census.predecessors().payment_position(key).unwrap().0),
+        Revision::of(census.records()).has_occupation(census.predecessors().payment_position(key).unwrap().1),
+{
+    let predecessors = census.predecessors();
+    predecessors.project(root, census.records(), source.debts.constant());
+    predecessors.project_payment_position(key, head.0, capacity, census.parked());
+    let position = predecessors.payment_position(key).unwrap().0;
+    let allowed = Set::<nat>::range(0, capacity as nat).difference(census.available());
+    assert(allowed.contains(position.0));
+    record_position_present(allowed, position);
 }
 
 pub(in crate::pool::banked_lifo) open spec fn covers_occupations(

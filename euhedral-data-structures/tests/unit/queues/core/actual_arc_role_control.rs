@@ -262,3 +262,5 @@ fn the_growing_core_samples_the_original_tail_and_epoch() {
         assert(tickets.visible(seen@));
     }
 }
+
+mod multi_producer_epoch;

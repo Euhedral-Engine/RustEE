@@ -255,7 +255,7 @@ impl slot_actors::Instance {
             roster_matches(*self, head, *final(parked), *final(census)),
             registered_roster(*self, head, selector, *final(parked), result.2),
             final(census).value() == old(census).value().remove(result.0.key()),
-            old(parked).dom().contains(result.0.key()),
+            old(parked).dom().contains(result.0.key()), result.0.key() < self.capacity(),
             *final(parked) == old(parked).remove(result.0.key()),
             final(parked).dom().len() + 1 == old(parked).dom().len(),
             result.0.instance_id() == self.id(),
@@ -264,8 +264,11 @@ impl slot_actors::Instance {
             result.1.instance_id() == self.id(),
             result.1.key() == result.0.key(), result.1.value().is_none(),
     {
+        let ghost prior = *parked;
         let ghost members = parked.dom();
         let tracked (actor, idle) = self.take_available(head, parked);
+        assert(prior.dom().contains(actor.key()));
+        assert(actor.key() < self.capacity());
         let tracked (Tracked(granted), Tracked(next)) = self.grant_pop(actor.key(), head, selector, members, pending, member, actor, census, ticket);
         self.project_roster(head, selector, *parked, &next, census);
         (granted, idle, next)

@@ -20,6 +20,8 @@ use super::super::trusted::debt_calls::DebtCommitted;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::epoch_refs::{EpochLifetime, RetainOrigin};
 #[cfg(verus_keep_ghost)]
+use super::super::trusted::inventory::Revision;
+#[cfg(verus_keep_ghost)]
 use super::super::trusted::pending::BackedPop;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::refs_model::{ReferenceUnits, carries_raw, carries_raw_single};
@@ -119,6 +121,15 @@ impl BankedLifo {
                 }
             },
         ensures
+            {
+                let root = observed.value();
+                let subject = if root.publication.is_some() { Some((root.identity.unwrap(), root.publication.unwrap())) }
+                    else { None };
+                &&& receipt@.settlement.for_head(self, id, subject, commit, old(view)@, final(view)@)
+                &&& receipt@.allocation_views.0.contains(receipt@.settlement.finished())
+                &&& receipt@.settlement.discharged().is_some()
+                    ==> receipt@.settlement.discharged().unwrap().value().actor() == Some(sponsor)
+            },
             final(view)@.contains(old(view)@),
             receipt@.actor == Some(sponsor),
             receipt@.transferred_candidate.is_some() == receipt@.retainer.is_some(),
@@ -171,6 +182,12 @@ impl BankedLifo {
                 &&& self.free_records.completed(bound, scan.inspected, scan.sweep.unwrap())
                 &&& FreeIds::scanned_in(scan.inspected, receipt@.allocation_views.0, receipt@.allocation_views.1)
                 &&& scan.sweep.unwrap().witnessed(self.free_records.inventory_id(), bound as nat)
+                &&& receipt@.settlement.returned().is_some() ==> {
+                    let returned = receipt@.settlement.returned().unwrap();
+                    let occupation = receipt@.settlement.trace().returned.unwrap().0.occupation;
+                    &&& FreeIds::follows_floor(returned, scan.sweep.unwrap().first)
+                    &&& !scan.sweep.unwrap().first.has_occupation(occupation)
+                }
             },
             receipt@.comparison.is_some() ==> {
                 let cas = receipt@.comparison.unwrap();
@@ -310,10 +327,10 @@ impl BankedLifo {
             };
             let tracked settled;
         }
-        proof_with! { Tracked(&mut *view), Tracked(held), Ghost(1u64), Tracked(commit), Tracked(records), Tracked(epochs) => Tracked(settled) }
+        proof_with! { Tracked(&mut *view), Tracked(held), Ghost(1u64), Tracked(commit), Tracked(records), Tracked(epochs), Tracked(sponsor) => Tracked(settled) }
         self.settle_debt(id);
         proof_decl! {
-            let tracked support = settled.0;
+            let tracked (support, settlement, paying_actor) = settled;
             if id == FIRST_EPOCH {
                 mark.element().1.preserve_links(entered, view@);
             } else {
@@ -356,10 +373,12 @@ impl BankedLifo {
             let tracked source = if counter.is_some() { Some((*counter.tracked_borrow(), &support)) } else { None };
             let ghost tip = observed.value().tip.1.unwrap();
             let ghost before_link = view@;
+            let tracked vacant = settlement.returned_sample();
+            let tracked floor = if vacant.is_some() { Some(vacant.tracked_borrow()) } else { None };
             let tracked prepared;
         }
         let proposal = {
-            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(&origin), Ghost(head), Ghost(link_ns), Ghost(tip), Ghost(id), Tracked(source), Tracked(sponsor) => Tracked(prepared) }
+            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(&origin), Ghost(head), Ghost(link_ns), Ghost(tip), Ghost(id), Tracked(source), Tracked(paying_actor), Tracked(floor) => Tracked(prepared) }
             self.propose_removal(top, available, epoch)
         };
         proof_decl! {
@@ -377,8 +396,20 @@ impl BankedLifo {
             let tracked backed = (ticket, handle);
         }
         let Some(proposed) = proposal else {
+            proof! {
+                if vacant.is_some() {
+                    let occupation = settlement.trace().returned.unwrap().0.occupation;
+                    let first = allocation.sweep.unwrap().first;
+                    let returned = vacant.unwrap();
+                    assert(!Revision::of(returned).has_occupation(occupation));
+                    assert(occupation.inventory == returned.instance_id());
+                    assert(occupation.birth <= returned.key());
+                    assert(!first.has_occupation(occupation));
+                }
+            }
             return {
                 proof_decl! { let tracked result = CohortRemoval {
+                    settlement,
                     actor: prepared.5, transferred_candidate: None, retired_candidate: None, retainer: None, owner: None, retry: Some((backed, pinned)), epoch_permit: None, raw_permit: None,
                     comparison: None, allocation, missed_words: prepared.3, allocation_views, proposed: None, compared: None, release: None,
                 }; }
@@ -454,6 +485,7 @@ impl BankedLifo {
                 let ghost owner = effect.owner.unwrap();
                 owner.point.get_timestamp_monotonic(view@, after_cas);
                 let tracked result = CohortRemoval {
+                    settlement,
                     actor: compared.10, transferred_candidate: None, retired_candidate: None, retainer: None, owner: effect.owner, retry: None, epoch_permit: permit, raw_permit: released.1,
                     comparison: Some(compared.0), allocation, missed_words: None, allocation_views, proposed: proposed_origin, compared: pair,
                     release: if released.0@.0.is_some() { Some((released.0@.0.unwrap(), released.0@.1)) } else { None },
@@ -488,6 +520,7 @@ impl BankedLifo {
                     retainer.project(decrement, (self.slot_actor_id(), self.capacity()), (available + 1) as u64);
                 }
                 let tracked result = CohortRemoval {
+                    settlement,
                     actor: Some(available_actor), transferred_candidate: released.3, retired_candidate: released.1, retainer: released.2@, owner: None, retry: Some((retry, pinned)),
                     epoch_permit: None, raw_permit: None, comparison: Some(compared.0),
                     allocation, missed_words: None, allocation_views, proposed: proposed_origin, compared: pair,

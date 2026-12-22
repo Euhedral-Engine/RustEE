@@ -15,6 +15,7 @@ mod boxed_storage;
 pub(super) mod compact_allocation;
 pub(super) mod compact_payload;
 pub(super) mod empty_slots;
+mod link_clear;
 pub(super) mod raw_owner;
 mod retirement;
 mod reuse;
@@ -196,7 +197,7 @@ impl<T> SlotStorage<T> for TaggedSlot<T> {
 
     #[inline]
     unsafe fn clear_link(&self) {
-        self.state.store(EMPTY, Ordering::Relaxed);
+        self.state.clear_link();
     }
 
     #[inline]
@@ -238,7 +239,7 @@ impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {
 
     #[inline]
     unsafe fn clear_link(&self) {
-        self.ptr.store(ptr::null_mut(), Ordering::Relaxed);
+        self.ptr.clear_link();
     }
 
     #[inline]
@@ -269,13 +270,6 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
     #[inline]
     pub(crate) fn pop(&self) -> Option<Box<Chunk<T, S>>> {
         self.ring.pop(self.max, self.ring_mask)
-    }
-
-    /// Keeps `chunk` for reuse if there is room, otherwise drops it. All of the chunk's slots must be `EMPTY` and
-    /// its `next` null. The freeing side only.
-    #[inline]
-    pub(crate) fn push(&self, chunk: Box<Chunk<T, S>>) {
-        self.ring.push(self.max, self.ring_mask, chunk);
     }
 
     /// Idle chunks at rest, or a bounded estimate during concurrent reuse.

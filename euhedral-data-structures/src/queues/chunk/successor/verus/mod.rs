@@ -125,6 +125,7 @@ impl<T, S: SlotStorage<T>> StagedSuccessor<T, S> {
 pub(in crate::queues) tracked struct SuccessorRead<T> {
     write: Ghost<SuccessorWrite<T>>,
     read: Ghost<LoadData>,
+    link_read: Ghost<LoadData>,
     before: Ghost<ThreadView>,
     after: Ghost<ThreadView>,
 }
@@ -134,7 +135,17 @@ impl<T> SuccessorRead<T> {
 
     pub(in crate::queues) closed spec fn receipt(&self) -> LoadData { self.read@ }
 
+    pub(in crate::queues) closed spec fn link_receipt(&self) -> LoadData { self.link_read@ }
+
     pub(in crate::queues) closed spec fn before(&self) -> ThreadView { self.before@ }
+
+    pub(in crate::queues) open spec fn followed_link<A>(&self, publication: &LinkPublication<T, A>) -> bool {
+        &&& self.write() == publication.successor()
+        &&& self.link_receipt().order == Ordering::Acquire
+        &&& self.link_receipt().timestamp == publication.receipt().timestamp
+        &&& self.link_receipt().message_view == publication.receipt().message_view
+        &&& self.after().contains(publication.receipt().message_view)
+    }
 
     pub(in crate::queues) closed spec fn after(&self) -> ThreadView { self.after@ }
 
@@ -147,16 +158,22 @@ impl<T> SuccessorRead<T> {
     }
     pub(super) proof fn confirm(
         write: SuccessorWrite<T>, point: AtomicPointsTo<*mut T>, read: LoadData,
-        before: ThreadView, after: ThreadView,
+        tracked link: LinkHandoff<T>, before: ThreadView, after: ThreadView,
     ) -> (tracked followed: Self)
         requires
             write.cell.matches(point), read.order == Ordering::Acquire, read.timestamp == write.cell.stamp(),
+            link.covers(write, before),
             load_acquire(point, before, after, write.cell.lease.pointer(), read.timestamp, read.message_view),
         ensures
             followed.write() == write, followed.receipt() == read, followed.matches(point),
             followed.before() == before, followed.after() == after,
+            followed.link_receipt() == link.receipt(),
+            followed.link_receipt().order == Ordering::Acquire,
+            after.contains(followed.link_receipt().message_view),
     {
-        Self { write: Ghost(write), read: Ghost(read), before: Ghost(before), after: Ghost(after) }
+        link.visible(write, before);
+        ThreadView::contains_trans(after, before, link.receipt().message_view);
+        Self { write: Ghost(write), read: Ghost(read), link_read: Ghost(link.receipt()), before: Ghost(before), after: Ghost(after) }
     }
 
     pub(super) proof fn visible(&self, point: AtomicPointsTo<*mut T>, view: ThreadView)
@@ -221,6 +238,16 @@ impl<T, A> LinkPublication<T, A> {
         &&& self.release@.order == Ordering::Release
         &&& self.release@.message_view.contains(self.successor@.cell.stored_at())
     }
+
+    pub(in crate::queues) proof fn expose_record(&self, point: AtomicPointsTo<A>)
+        requires self.recorded_by(point),
+        ensures
+            point.loc() == self.successor().slot,
+            point.hist().get(self.receipt().timestamp) == Some((self.marker(), self.receipt().message_view)),
+            self.receipt().order == Ordering::Release,
+            self.receipt().message_view.contains(self.successor().cell.stored_at()),
+    {}
+
 }
 
 pub(in crate::queues) tracked struct LinkHandoff<T> {
@@ -236,11 +263,25 @@ impl<T> LinkHandoff<T> {
         &&& self.successor@ == successor
         &&& self.acquire@.order == Ordering::Acquire
         &&& self.seen@.contains(successor.cell.stored_at())
+        &&& self.seen@.contains(self.acquire@.message_view)
         &&& view.contains(self.seen@)
     }
+
+    pub(in crate::queues) open spec fn acquired_from<A>(
+        &self, publication: &LinkPublication<T, A>, view: ThreadView,
+    ) -> bool {
+        &&& self.covers(publication.successor(), view)
+        &&& self.receipt().timestamp == publication.receipt().timestamp
+        &&& self.receipt().message_view == publication.receipt().message_view
+        &&& view.contains(publication.receipt().message_view)
+    }
+
     pub(super) proof fn visible(&self, successor: SuccessorWrite<T>, view: ThreadView)
         requires self.covers(successor, view),
-        ensures view.contains(successor.cell.stored_at()),
+        ensures
+            view.contains(successor.cell.stored_at()),
+            self.receipt().order == Ordering::Acquire,
+            view.contains(self.receipt().message_view),
     {}
 
 }
@@ -290,7 +331,7 @@ pub(super) proof fn acquired_link<T, A>(
         handoff matches Some(found) ==> {
             &&& value == publication.marker()
             &&& found.receipt() == read
-            &&& found.covers(publication.successor(), after)
+            &&& found.acquired_from(publication, after)
         },
 {
     if read.timestamp == publication.receipt().timestamp {

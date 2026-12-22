@@ -117,6 +117,7 @@ impl<'a> RootDependency<'a> {
         tracked count: &'a ReferenceCount, tracked units: &'a ReferenceUnits, amount: u64,
     ) -> (tracked dependency: Self)
         ensures dependency.count == count, dependency.snapshot() == Some(*units),
+            dependency.raw == Some(units), dependency.member.is_none(),
             dependency.amount == amount, forall|id: InstanceId| #[trigger] dependency.for_backing(id),
     {
         Self { count, raw: Some(units), member: None, amount }
@@ -126,6 +127,7 @@ impl<'a> RootDependency<'a> {
         tracked count: &'a ReferenceCount, tracked member: &'a MemberHandle, amount: u64,
     ) -> (tracked dependency: Self)
         ensures dependency.count == count, dependency.snapshot() == member.value().record(),
+            dependency.raw.is_none(), dependency.member == Some(member),
             dependency.amount == amount, dependency.for_backing(member.instance_id()),
     {
         Self { count, raw: None, member: Some(member), amount }

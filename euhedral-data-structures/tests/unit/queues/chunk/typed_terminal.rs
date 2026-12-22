@@ -456,6 +456,7 @@ mod canonical_parking_handoff;
 mod compact_reuse;
 mod front_loan;
 mod growing_boundary;
+mod multi_producer_head;
 mod parked_compact_front;
 mod payload_clearance;
 mod publication_registry;

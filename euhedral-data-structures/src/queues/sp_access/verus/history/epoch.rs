@@ -1,6 +1,8 @@
 // verus: proven
 //! Logical epoch history, installs, and renewal in timestamp gaps.
 
+mod preserve;
+
 use euhedral_weak_memory::atomic_weak::{
     AtomicPointsTo, StoreData, UpdateData, group_view_history, store_insert_history,
     store_timestamp_in_view,
@@ -9,6 +11,7 @@ use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::cell::CellId;
 use vstd::prelude::*;
 
+use super::super::multi_producer::ResizeClaim;
 use super::TicketEvidence;
 use crate::queues::verus::sp_credit::{TICKET_PERIOD, represents};
 use crate::queues::verus::ticket_period::same_position_before_recurrence;
@@ -91,6 +94,59 @@ impl MpEpochHistory {
         };
     }
 
+    /// Carries a renewal observation across one actual resize install.
+    ///
+    /// The former suffix is consecutive from the preceding install, so a delayed
+    /// CAS can insert before the new install only after the former tip. The
+    /// observed head bounds that renewal by the resize's frozen tail.
+    pub(in crate::queues) proof fn renewal_across_install_fits(
+        &self, prior: Self, before: AtomicPointsTo<i64>, after: AtomicPointsTo<i64>,
+        claim: &ResizeClaim, receipt: TicketEvidence, seen: ThreadView, head: int,
+    )
+        requires
+            prior.valid(before), self.valid(after),
+            prior.sees_install(before, seen), receipt.recorded(before, seen),
+            claim.installed().is_some(),
+            claim.sample().epoch == before.loc(),
+            head <= claim.sample().logical_tail,
+            {
+                let write = claim.installed().unwrap().0;
+                &&& prior.tip() < write.timestamp
+                &&& self.installed() == write.timestamp && self.tip() == write.timestamp
+                &&& after.hist().contains_timestamp(write.timestamp)
+                &&& store_insert_history(before, after, after.hist().value(write.timestamp),
+                    write.timestamp, write.message_view)
+                &&& self.positions() == prior.positions().insert(
+                    write.timestamp, claim.sample().logical_tail + claim.sample().window)
+            },
+        ensures
+            receipt.recorded(after, seen),
+            self.renewal_fits(after, seen, receipt.observation().ticket, head + claim.sample().window),
+            head + claim.sample().window <= self.positions()[self.tip()],
+    {
+        let installed = claim.installed().unwrap().0.timestamp;
+        let floor = before.get_timestamp(seen).unwrap();
+        before.get_timestamp_loc(after, seen);
+        assert(before.hist().contains_timestamp(receipt.observation().stamp));
+        assert(receipt.recorded(after, seen));
+        assert forall |read: nat, later: nat| #![trigger after.hist().get_value(read), self.positions()[later]]
+            after.hist().get_value(read) == Some(receipt.observation().ticket)
+            && floor <= read
+            && !after.hist().contains_timestamp(read + 1)
+            && read < later && self.positions().contains_key(later)
+            implies head + claim.sample().window <= self.positions()[later] by {
+            assert(after.hist().contains_timestamp(later));
+            assert(later <= installed);
+            if later != installed {
+                assert(before.hist().contains_timestamp(later));
+                assert(later <= prior.tip());
+                assert(prior.installed() <= read + 1 <= prior.tip());
+                assert(before.hist().contains_timestamp(read + 1));
+                assert(after.hist().contains_timestamp(read + 1));
+            }
+        };
+    }
+
     pub(in crate::queues::sp_access::verus) proof fn singleton(point: AtomicPointsTo<i64>, stamp: nat, position: int) -> (tracked history: Self)
         requires
             point.hist().is_singleton(stamp, (point.hist().value(stamp), point.hist().thread_view(stamp))),
@@ -124,6 +180,7 @@ impl MpEpochHistory {
             represents(value, position),
         ensures
             final(self).valid(after),
+            old(self).positions().contains_key(event.load_timestamp),
             old(self).positions()[event.load_timestamp] == old(self).positions()[receipt.observation().stamp],
             final(self).installed() == old(self).installed(),
             final(self).tip() == if old(self).tip() < event.load_timestamp + 1 {

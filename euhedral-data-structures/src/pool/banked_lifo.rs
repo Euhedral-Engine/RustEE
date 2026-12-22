@@ -22,6 +22,8 @@ mod custody;
 pub(super) use custody::{BankedLifo, LifoHead};
 mod cohort_admission;
 mod cohort_clear;
+mod cohort_clear_admitted;
+mod cohort_clear_pinned;
 mod cohort_detached;
 mod cohort_push;
 mod cohort_remove;
@@ -97,11 +99,10 @@ impl BankedLifo {
                 continue;
             }
             if available == 0 {
-                self.clear(head, expected, id);
-                self.release_record(id, 1);
+                self.clear_pinned(head, expected, id);
                 continue;
             }
-            self.settle_debt(id);
+            self.settle_extension_debt(id);
             let Some(proposed) = self.propose_extension(head, node, slot, available, id) else {
                 self.release_record(id, 1);
                 continue;
@@ -137,7 +138,7 @@ impl BankedLifo {
             }
             let epoch_id = self.record_epoch(id);
             if available == 1 {
-                self.clear(head, admitted, id);
+                self.clear_admitted_pop(head, admitted, id);
             } else if let Some(top) =
                 self.remove_pinned(head, admitted, available - 1, id, epoch_id)
             {
@@ -161,8 +162,7 @@ impl BankedLifo {
                 break;
             }
             if available == 0 {
-                self.clear(head, expected, id);
-                self.release_record(id, 1);
+                self.clear_pinned(head, expected, id);
                 break;
             }
             if let Some(top) = self.remove_pinned(head, expected, available, id, epoch_id) {
@@ -197,7 +197,7 @@ impl BankedLifo {
             if !self.claim_drain(head, expected, closed) {
                 continue;
             }
-            self.clear(head, closed, id);
+            self.clear_admitted_drain(head, closed, id);
             let epoch = self.epoch(head, self.record_epoch(id));
             let current = epoch.fetch_or_cursor(u64::from(available) << 32, AcqRel);
             let first = self.install_suffix(epoch, cursor(current as u32, available));
