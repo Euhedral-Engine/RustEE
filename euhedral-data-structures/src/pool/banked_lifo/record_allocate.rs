@@ -3,11 +3,15 @@
 
 use super::BankedLifo;
 #[cfg(verus_keep_ghost)]
+mod proof;
+#[cfg(verus_keep_ghost)]
 use super::free_ids::FreeIds;
 #[cfg(verus_keep_ghost)]
 use super::free_ids::{ceil_words, prefix_mask, prefix_mask_bits};
 #[cfg(verus_keep_ghost)]
 use super::trusted::IdStart;
+#[cfg(verus_keep_ghost)]
+use super::trusted::SlotActor;
 #[cfg(verus_keep_ghost)]
 use super::trusted::id_model::has_bit;
 #[cfg(verus_keep_ghost)]
@@ -16,6 +20,8 @@ use super::trusted::inventory::bitmap_inventory;
 use super::trusted::startup::{RecordAllocation, RecordClaim};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+#[cfg(verus_keep_ghost)]
+pub(super) use proof::CandidateLoan;
 use vstd::prelude::*;
 
 verus! {
@@ -59,10 +65,11 @@ impl BankedLifo {
     #[inline]
     #[verus_spec(id =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&IdStart::ready>,
-            Tracked(floor): Tracked<Option<&bitmap_inventory::samples>>
-            -> attempt: Tracked<RecordAllocation>
+            Tracked(floor): Tracked<Option<&bitmap_inventory::samples>>, Tracked(actor): Tracked<SlotActor>
+            -> attempt: Tracked<(RecordAllocation, Option<CandidateLoan>, Option<SlotActor>)>
         requires self.record_allocation_shape(), self.free_records.started(*ready),
             available <= self.encoding.capacity(),
+            actor.instance_id() == self.slot_actor_id(), CandidateLoan::accepts(actor),
             floor.is_some() ==> self.encoding.physical_bound(available) > 0
                 && floor.unwrap().instance_id() == self.free_records.inventory_id(),
         ensures
@@ -71,17 +78,22 @@ impl BankedLifo {
                 let bound = self.encoding.physical_bound(available) as usize;
                 match id {
                     Some(id) => {
-                        &&& attempt@.claim.is_some() && attempt@.sweep.is_none()
-                        &&& self.witnessed_record_claim(id, bound, attempt@.claim.unwrap(), old(vs)@, final(vs)@)
+                        &&& attempt@.0.claim.is_some() && attempt@.0.sweep.is_none()
+                        &&& attempt@.1.is_some() && attempt@.2.is_none()
+                        &&& attempt@.1.unwrap().actor() == actor
+                        &&& attempt@.1.unwrap().occupation() == attempt@.0.claim.unwrap().bit.occupation_id()
+                        &&& attempt@.1.unwrap().claim() == attempt@.0.claim.unwrap().revision
+                        &&& self.witnessed_record_claim(id, bound, attempt@.0.claim.unwrap(), old(vs)@, final(vs)@)
                     },
                     None => {
-                        &&& attempt@.claim.is_none() && attempt@.sweep.is_some()
-                        &&& self.free_records.missed(bound, ceil_words(bound as nat), attempt@.inspected)
-                        &&& attempt@.inspected.dom() == Set::<nat>::range(0, ceil_words(bound as nat))
-                        &&& self.free_records.completed(bound, attempt@.inspected, attempt@.sweep.unwrap())
-                        &&& FreeIds::scanned_in(attempt@.inspected, old(vs)@, final(vs)@)
-                        &&& attempt@.sweep.unwrap().witnessed(self.free_records.inventory_id(), bound as nat)
-                        &&& floor.is_some() ==> FreeIds::follows_floor(*floor.unwrap(), attempt@.sweep.unwrap().first)
+                        &&& attempt@.0.claim.is_none() && attempt@.0.sweep.is_some()
+                        &&& attempt@.1.is_none() && attempt@.2 == Some(actor)
+                        &&& self.free_records.missed(bound, ceil_words(bound as nat), attempt@.0.inspected)
+                        &&& attempt@.0.inspected.dom() == Set::<nat>::range(0, ceil_words(bound as nat))
+                        &&& self.free_records.completed(bound, attempt@.0.inspected, attempt@.0.sweep.unwrap())
+                        &&& FreeIds::scanned_in(attempt@.0.inspected, old(vs)@, final(vs)@)
+                        &&& attempt@.0.sweep.unwrap().witnessed(self.free_records.inventory_id(), bound as nat)
+                        &&& floor.is_some() ==> FreeIds::follows_floor(*floor.unwrap(), attempt@.0.sweep.unwrap().first)
                     },
                 }
             },
@@ -105,12 +117,14 @@ impl BankedLifo {
                 assert(change.word < ceil_words(bound as nat)) by (nonlinear_arith)
                     requires 64 * change.word + change.bit < bound, bound <= 64 * ceil_words(bound as nat);
                 prefix_mask_bits(bound as nat, change.word, change.bit);
-                RecordAllocation {
+                let tracked loan = CandidateLoan::reserve(actor, bit, revision.clone());
+                let tracked allocation = RecordAllocation {
                     claim: Some(RecordClaim { key, bit, vacancy, revision }), inspected: scan.1, sweep: None,
-                }
+                };
+                (allocation, Some(loan), None)
             } else {
                 self.free_records.missed_domain(bound, ceil_words(bound as nat), scan.1);
-                RecordAllocation { claim: None, inspected: scan.1, sweep: scan.4@ }
+                (RecordAllocation { claim: None, inspected: scan.1, sweep: scan.4@ }, None, Some(actor))
             };
         }
         proof_with! { |= Tracked(attempt) }
