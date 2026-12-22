@@ -120,6 +120,7 @@ impl BankedLifo {
                 &&& link.publication() == observed.value().tip.1.unwrap()
                 &&& owns_write(self.link_directory(), slot.unwrap() as nat, link, final(view)@)
             },
+            slot.is_some() ==> receipt@.comparison.is_some(),
             receipt@.comparison.is_some() == receipt@.compared.is_some(),
             receipt@.comparison.is_some() == receipt@.proposed.is_some(),
             receipt@.comparison.is_some() == receipt@.allocation.claim.is_some(),
