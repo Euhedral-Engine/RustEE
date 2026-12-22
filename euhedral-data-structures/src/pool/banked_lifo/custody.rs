@@ -807,6 +807,7 @@ impl BankedLifo {
             final(rosters).pending() == old(rosters).pending().remove(ordinal),
             built@.2.bound(self.slot_actor_id(), ordinal, head.selector_identity().1,
                 if full { self.capacity() as nat } else { 0nat }),
+            built@.2.members() == if full { Set::<nat>::range(0, self.capacity() as nat) } else { Set::<nat>::empty() },
     )]
     pub(in crate::pool) fn head(&self, full: bool) -> LifoHead {
         let slot = if full && !self.links.is_empty() {

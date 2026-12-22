@@ -192,8 +192,9 @@ impl FreeIndexStack {
         &&& startup.keeps_initial_slot_actors() == full
         &&& startup.initial_actors.bound(self.slot_actor_id(), 0, startup.identity.1,
             if full { self.slots() as nat } else { 0nat })
+        &&& startup.initial_actors.members() == if full { Set::<nat>::range(0, self.slots() as nat) } else { Set::<nat>::empty() }
         &&& startup.head_rosters.catalog() == self.slot_actor_id()
-        &&& startup.head_rosters.pending().is_empty()
+        &&& startup.head_rosters.unbound() && startup.head_rosters.pending().is_empty()
         &&& forall|idx: nat| #[trigger] startup.bitmap_owners.dom().contains(idx) <==> !full && idx < self.slots()
         &&& forall|idx: nat| #[trigger] startup.bitmap_owners.dom().contains(idx) ==> {
             &&& startup.bitmap_owners[idx].0 == startup.owners[idx]
@@ -208,7 +209,11 @@ impl FreeIndexStack {
         &self, namespace: int, startup: FreeIndexStackInitial, view: ThreadView,
     )
         requires self.actor_startup(namespace, true, startup, view),
-        ensures startup.initial_actors.bound(self.slot_actor_id(), 0, startup.identity().1, self.slots() as nat),
+        ensures
+            startup.initial_actors.bound(self.slot_actor_id(), 0, startup.identity().1, self.slots() as nat),
+            startup.initial_actors.members() == Set::<nat>::range(0, self.slots() as nat),
+            startup.head_rosters.unbound() && startup.head_rosters.pending().is_empty(),
+            startup.head_rosters.catalog() == self.slot_actor_id(),
     {
         startup.project_receipt();
     }

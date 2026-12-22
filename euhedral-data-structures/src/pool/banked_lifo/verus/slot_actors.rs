@@ -341,25 +341,43 @@ pub(in crate::pool::banked_lifo) open spec fn fresh_permits(catalog: SlotActorCa
 }
 
 pub(in crate::pool) tracked struct InitialHeadActors {
+    ghost catalog: SlotActorCatalog,
     tracked actors: HeadActors,
     tracked ticket: HeadRoster,
 }
 
 impl InitialHeadActors {
     pub(in crate::pool) closed spec fn bound(self, catalog: InstanceId, ordinal: nat, selector: InstanceId, size: nat) -> bool {
-        &&& self.ticket.instance_id() == catalog && self.ticket.key() == ordinal
-        &&& self.ticket.value() == HeadRosterValue::bound(selector, self.actors.dom())
+        &&& self.catalog.id() == catalog
+        &&& registered_roster(self.catalog, ordinal, selector, self.actors, self.ticket)
         &&& self.actors.dom().len() == size
     }
+
+    pub(in crate::pool) closed spec fn members(self) -> Set<nat> { self.actors.dom() }
+
+    pub(in crate::pool) closed spec fn available_actor(self, id: nat) -> (SlotActor, RawActorRight) { self.actors[id] }
+
+    pub(in crate::pool) proof fn project_available(
+        tracked &self, catalog: InstanceId, ordinal: nat, selector: InstanceId, size: nat, actor: nat,
+    )
+        requires self.bound(catalog, ordinal, selector, size), self.members().contains(actor),
+        ensures
+            self.available_actor(actor).0.instance_id() == catalog,
+            self.available_actor(actor).0.key() == actor,
+            self.available_actor(actor).0.value() == ActorPhase::Available(ordinal),
+            self.available_actor(actor).1.instance_id() == catalog,
+            self.available_actor(actor).1.key() == actor,
+            self.available_actor(actor).1.value().is_none(),
+    {}
 
     pub(in crate::pool::banked_lifo) proof fn new(
         catalog: SlotActorCatalog, ordinal: nat, selector: InstanceId,
         tracked actors: HeadActors, tracked ticket: HeadRoster,
     ) -> (tracked initial: Self)
         requires registered_roster(catalog, ordinal, selector, actors, ticket),
-        ensures initial.bound(catalog.id(), ordinal, selector, actors.dom().len()),
+        ensures initial.bound(catalog.id(), ordinal, selector, actors.dom().len()), initial.members() == actors.dom(),
     {
-        Self { actors, ticket }
+        Self { catalog, actors, ticket }
     }
 }
 

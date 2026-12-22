@@ -129,6 +129,7 @@ impl<'a> HeadBuilder<'a> {
             &&& padded_inner(entry.0).uses(self.lifo, names.links)
             &&& padded_inner(entry.0).started(self.lifo, entry.1, self.progress@.owners, names.links, names.heads, names.inline_epoch, false)
             &&& self.view@@.contains(entry.1)
+            &&& self.progress@.initial_actors[i as nat].members().is_empty()
             &&& self.progress@.initial_actors[i as nat].bound(self.lifo.slot_actor_id(), i as nat,
                 padded_inner(entry.0).selector_identity().1, 0)
         }
@@ -205,6 +206,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             names.links, names.heads, names.inline_epoch, false)
         &&& view.contains(startup.head_views[index as int])
         &&& startup.initial_actors[index].bound(self.lifo.slot_actor_id(), index, head.selector_identity().1, 0)
+        &&& startup.initial_actors[index].members().is_empty()
     }
 
     /// Identity of the physical head for this class.
@@ -292,7 +294,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         &&& startup.credit_calls() == 0
         &&& startup.head_views.len() == CLASSES
         &&& startup.initial_actors.dom() == Set::<nat>::range(0, CLASSES as nat)
-        &&& startup.head_rosters.pending().is_empty()
+        &&& startup.head_rosters.unbound() && startup.head_rosters.pending().is_empty()
         &&& startup.head_rosters.catalog() == self.lifo.slot_actor_id()
         &&& forall|i: nat| i < CLASSES ==> #[trigger] self.class_starts_empty(i, base, view, startup)
     }
