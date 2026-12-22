@@ -124,6 +124,7 @@ proven = [
     "src/pool/banked_lifo/verus/chain.rs",
     "src/pool/banked_lifo/verus/cohort_actors.rs",
     "src/pool/banked_lifo/verus/debt_calls.rs",
+    "src/pool/banked_lifo/verus/debt_payers.rs",
     "src/pool/banked_lifo/verus/encoding.rs",
     "src/pool/banked_lifo/verus/epoch_anchors.rs",
     "src/pool/banked_lifo/verus/epoch_charges.rs",
