@@ -50,15 +50,9 @@ pub(in crate::queues) closed spec fn initialized_tagged<T>(
 }
 
 
-#[cfg(verus_keep_ghost)]
-type TaggedCells<T> = Map<usize, (PointsTo<T>, AtomicPointsTo<u8>, Ghost<(nat, ThreadView)>)>;
-
-#[cfg(verus_keep_ghost)]
-pub(in crate::queues) type TaggedVacancies<T> = Map<usize, PointsTo<T>>;
-
 /// Separates the real atomic histories from the uninitialized value permissions.
-proof fn split_tagged<T>(tracked original: TaggedCells<T>, len: usize)
-    -> (tracked out: (TaggedVacancies<T>, Cells<u8>))
+proof fn split_tagged<T>(tracked original: Map<usize, (PointsTo<T>, AtomicPointsTo<u8>, Ghost<(nat, ThreadView)>)>, len: usize)
+    -> (tracked out: (Map<usize, PointsTo<T>>, Cells<u8>))
     requires forall |i: usize| #[trigger] original.contains_key(i) <==> i < len,
     ensures
         forall |i: usize| #[trigger] out.0.contains_key(i) <==> i < len,
@@ -112,7 +106,7 @@ impl<T> TaggedSlot<T> {
 pub(in crate::queues) proof fn install_physical<T, R: Objective>(
     slots: Seq<TaggedSlot<T>>, key: BoundedKey, namespace: int,
     tracked init: TaggedInitialization<T>, tracked window: Window<R>,
-) -> (tracked out: (PhysicalInvariant<R, u8>, PhysicalReader, ViewSeen, TaggedVacancies<T>))
+) -> (tracked out: (PhysicalInvariant<R, u8>, PhysicalReader, ViewSeen, Map<usize, PointsTo<T>>))
     requires
         initialized_tagged(slots, init.0, init.1@),
         slots.len() == key.cells.len(), slots.len() <= usize::MAX,
