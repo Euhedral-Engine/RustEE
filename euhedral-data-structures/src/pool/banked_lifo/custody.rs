@@ -80,6 +80,8 @@ use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
 
 mod construction;
 mod retirement;
+#[cfg(verus_keep_ghost)]
+pub(super) use retirement::DebtPaymentDone;
 mod revalidation;
 
 verus! {

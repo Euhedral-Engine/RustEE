@@ -35,7 +35,7 @@ use super::trusted::backings::{BackingInvariant, BackingPred, RecordSupport};
 use super::trusted::create_open_invariant_credit;
 #[cfg(verus_keep_ghost)]
 use super::trusted::debt_calls::{
-    DebtCheck, DebtCommitted, DebtCustody, DebtInvariant, DebtResult,
+    DebtCheck, DebtCommitted, DebtCustody, DebtInvariant, DebtPayment, DebtResult,
 };
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_charges::epoch_charges;
@@ -886,7 +886,7 @@ impl Record {
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(access): Tracked<RecordSupport>, Tracked(backing): Tracked<&BackingInvariant>,
             Ghost(amount): Ghost<u64>, Tracked(attempt): Tracked<DebtCalls::issued>,
             Tracked(custody): Tracked<&DebtInvariant>, Tracked(commit): Tracked<&DebtCommitted>
-            -> exchanged: Tracked<(Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>, RefModel::exchanges, Option<ReferenceUnits>, RecordSupport)>
+            -> exchanged: Tracked<(Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>, RefModel::exchanges, Option<ReferenceUnits>, RecordSupport, Option<DebtPayment>)>
         requires
             self.wf(), access.snapshot().is_some(), access.for_registry(backing.constant().1),
             self.ref_count().backing_id() == backing.constant().1,
@@ -926,6 +926,12 @@ impl Record {
             previous == NO_DEBT as u64 ==>
                 exchanged@.0@.2.load_timestamp > access.snapshot().unwrap().publication.value().fields.debt.last,
             exchanged@.2 == if previous == NO_DEBT as u64 { None } else { commit.value().units },
+            exchanged@.4.is_some() == exchanged@.2.is_some(),
+            exchanged@.4.is_some() ==> {
+                let payment = exchanged@.4.unwrap();
+                &&& payment.instance_id() == custody.constant().1
+                &&& payment.key() == commit.key() && payment.value() == exchanged@.2.unwrap()
+            },
             exchanged@.2.is_some() ==> {
                 let units = exchanged@.2.unwrap();
                 let key = units.publication.value().binding.key;
@@ -947,7 +953,13 @@ impl Record {
         no_unwind
     )]
     pub(super) fn take_debt(&self) -> u64 {
-        proof_decl! { let ghost evidence; let tracked paid; let tracked predecessor; let tracked restored; }
+        proof_decl! {
+            let ghost evidence;
+            let tracked paid;
+            let tracked predecessor;
+            let tracked restored;
+            let tracked payment;
+        }
         let value = verus_exec_expr! {{
             let value;
             let tracked invariant = self.refs.proof_invariant();
@@ -1058,7 +1070,8 @@ impl Record {
                         let tracked (Tracked(replacement), Tracked(receipt)) =
                             model.finish_debt(lease, unit, vs@, result, &mut ledger, removed, lease);
                         if value != NO_DEBT as u64 {
-                            let tracked units = DebtCustody::withdraw(&mut debts, commit, receipt.clone());
+                            let tracked (units, checkout) = DebtCustody::withdraw(&mut debts, commit, receipt.clone());
+                            payment = checkout;
                             if units.is_some() {
                                 let tracked held = units.tracked_borrow();
                                 let key = held.publication.value().binding.key;
@@ -1067,6 +1080,7 @@ impl Record {
                             predecessor = units;
                         } else {
                             predecessor = None;
+                            payment = None;
                         }
                         paid = receipt;
                         held.token.insert(replacement);
@@ -1096,7 +1110,7 @@ impl Record {
             });
             value
         }};
-        proof_with! { |= Tracked((Ghost(evidence), paid, predecessor, restored)) }
+        proof_with! { |= Tracked((Ghost(evidence), paid, predecessor, restored, payment)) }
         value
     }
 }

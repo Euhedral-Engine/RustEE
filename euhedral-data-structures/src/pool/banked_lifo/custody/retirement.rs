@@ -10,7 +10,9 @@ use super::super::trusted::RawActorRight;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::backings::RecordSupport;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::debt_calls::{DebtCommitted, DebtSettlement};
+use super::super::trusted::create_open_invariant_credit;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::debt_calls::{DebtCommitted, DebtCustody, DebtKey, DebtSettlement};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::id_model::IdRelease;
 #[cfg(verus_keep_ghost)]
@@ -38,11 +40,70 @@ use euhedral_weak_memory::atomic_weak::{load_relaxed, update_success};
 use euhedral_weak_memory::thread_view::ThreadView;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
+#[cfg(verus_keep_ghost)]
+use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 
 verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};
+
+/// The actual predecessor release completed, including the bitmap return when it was the last reference.
+pub(in crate::pool::banked_lifo) ghost struct DebtPaymentDone {
+    key: DebtKey,
+    units: ReferenceUnits,
+    entered: ThreadView,
+    decrement: RecordDecrement,
+    bitmap: Option<(IdRelease, ThreadView, bitmap_inventory::samples)>,
+}
+
+impl DebtPaymentDone {
+    pub closed spec fn key(self) -> DebtKey { self.key }
+
+    pub closed spec fn units(self) -> ReferenceUnits { self.units }
+
+    pub(in crate::pool::banked_lifo) closed spec fn bitmap_receipt(self) -> Option<bitmap_inventory::samples> {
+        if self.bitmap.is_some() { Some(self.bitmap.unwrap().2) } else { None }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn project_bitmap(
+        self, lifo: &BankedLifo, key: DebtKey, units: ReferenceUnits, entered: ThreadView, decrement: RecordDecrement,
+        returned: Option<(IdRelease, ThreadView)>, finished: ThreadView,
+    )
+        requires self.witnessed(lifo, key, units, entered, decrement, returned, finished),
+        ensures
+            self.bitmap_receipt().is_some() == returned.is_some(),
+            returned.is_some() ==> {
+                let (physical, observed) = returned.unwrap();
+                &&& physical.occupation == units.publication.value().binding.occupation
+                &&& lifo.free_records.released_at_revision(physical.occupation.index as usize, physical,
+                    self.bitmap_receipt().unwrap(), observed, finished)
+            },
+    {
+        if returned.is_some() {
+            let (physical, observed) = returned.unwrap();
+            assert(lifo.free_records.released_at_revision(units.publication.value().binding.key.index, physical,
+                self.bitmap_receipt().unwrap(), observed, finished));
+            assert(physical.occupation.index == units.publication.value().binding.key.index);
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) closed spec fn witnessed(
+        self, lifo: &BankedLifo, key: DebtKey, units: ReferenceUnits,
+        entered: ThreadView, decrement: RecordDecrement, returned: Option<(IdRelease, ThreadView)>, finished: ThreadView,
+    ) -> bool {
+        let index = units.publication.value().binding.key.index;
+        &&& self.key == key && self.units == units && self.entered == entered && self.decrement == decrement
+        &&& returned.is_some() == self.bitmap.is_some()
+        &&& self.bitmap.is_some() ==> {
+            let (physical, observed, sample) = self.bitmap.unwrap();
+            &&& returned == Some((physical, observed))
+            &&& physical.occupation == units.publication.value().binding.occupation
+            &&& observed.contains(decrement.view)
+            &&& lifo.free_records.released_at_revision(index, physical, sample, observed, finished)
+        }
+    }
+}
 
 } // verus!
 
@@ -58,6 +119,14 @@ impl BankedLifo {
             self.free_records.started(*records), self.free_epochs.started(*epochs),
         ensures
             final(vs)@.contains(old(vs)@),
+            result@.1@.discharged.is_some() == result@.1@.decremented.is_some(),
+            result@.1@.discharged.is_some() ==> {
+                let paid = result@.1@.discharged.unwrap();
+                let (entered, decrement) = result@.1@.decremented.unwrap();
+                &&& paid.instance_id() == self.debt_id() && paid.key() == commit.unwrap().key()
+                &&& paid.value().witnessed(self, paid.key(), commit.unwrap().value().units.unwrap(), entered,
+                    decrement, result@.1@.returned, final(vs)@)
+            },
             id == FIRST_EPOCH ==> result@.0 == held,
             result@.0.snapshot().is_some() == held.snapshot().is_some(),
             result@.0.for_registry(self.backing_id()),
@@ -158,7 +227,7 @@ impl BankedLifo {
             return {
                 proof_decl! { let ghost receipt = DebtSettlement {
                     subject: None, checked: None, exchanged: None, birth_read: None,
-                    predecessor: None, decremented: None, returned: None,
+                    predecessor: None, decremented: None, returned: None, discharged: None,
                 }; }
                 proof_with! { |= Tracked((held, Ghost(receipt))) }
                 ()
@@ -180,7 +249,7 @@ impl BankedLifo {
         if before == NO_DEBT as u64 {
             return {
                 proof_decl! { let ghost receipt = DebtSettlement {
-                    subject, checked: check, exchanged: None, birth_read: None, predecessor, decremented: None, returned: None,
+                    subject, checked: check, exchanged: None, birth_read: None, predecessor, decremented: None, returned: None, discharged: None,
                 }; }
                 proof_with! { |= Tracked((original, Ghost(receipt))) }
                 ()
@@ -203,6 +272,7 @@ impl BankedLifo {
             let ghost mut decremented = None;
             let ghost mut returned = None;
         }
+        proof_decl! { let tracked mut discharged = None; }
         if debt != NO_DEBT {
             proof_decl! { let ghost birth_read; }
             let birth = {
@@ -224,21 +294,33 @@ impl BankedLifo {
                     assert(predecessor.acquired(cell.ref_count(), vs@, receipt.value().amount));
                 }
             }
-            proof_decl! { let ghost entered = vs@; let tracked released; }
+            proof_decl! { let ghost entered = vs@; let tracked released; let ghost owed = paid.2; }
             proof! { born = Some((birth_read.0, birth_read.1, birth, entered)); }
             proof_with! { Tracked(&mut *vs), Tracked(paid.2), Tracked(records), Tracked(epochs), Ghost(None), Tracked(None) => Tracked(released) }
             self.release_record(debt, birth as u64 + 1);
+            proof_decl! { let tracked discharge_credit = create_open_invariant_credit(); }
             proof! {
                 returned = released.0@.1;
                 if released.0@.0.is_some() {
-                    decremented = Some((entered, released.0@.0.unwrap()));
+                    let decrement = released.0@.0.unwrap();
+                    decremented = Some((entered, decrement));
+                    let tracked paying = paid.4.tracked_unwrap();
+                    let ghost bitmap = if returned.is_some() {
+                        Some((returned.unwrap().0, returned.unwrap().1, released.2.unwrap()))
+                    } else { None };
+                    let ghost done = DebtPaymentDone { key: receipt.key(), units: owed.unwrap(), entered, decrement, bitmap };
+                    let tracked custody = self.debt_custody.borrow();
+                    open_atomic_invariant_in_proof!(discharge_credit => custody.inner() => state => {
+                        discharged = Some(DebtCustody::discharge(&mut state, paying, done));
+                    });
+                    assert(done.witnessed(self, receipt.key(), owed.unwrap(), entered, decrement, returned, vs@));
                 }
             }
         }
         proof_decl! {
             let tracked updated = paid.3;
             let ghost receipt = DebtSettlement {
-                subject, checked: check, exchanged: exchange, birth_read: born, predecessor, decremented, returned,
+                subject, checked: check, exchanged: exchange, birth_read: born, predecessor, decremented, returned, discharged,
             };
         }
         proof_with! { |= Tracked((updated, Ghost(receipt))) }
