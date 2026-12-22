@@ -18,17 +18,17 @@ use value_slots::ValueSlots;
 mod available_slots;
 mod construction;
 mod operations;
+#[cfg(verus_keep_ghost)]
+mod proof;
 mod return_slot;
 mod value_slots;
-#[cfg(verus_keep_ghost)]
-mod verus;
 
 #[cfg(verus_keep_ghost)]
 pub use available_slots::{CreditCall, CreditRequest};
 #[cfg(verus_keep_ghost)]
 pub use construction::{SizeClassPoolInitial, class_link_namespace};
 #[cfg(verus_keep_ghost)]
-pub use verus::return_rights::ReturnRights;
+pub use proof::ReturnRights;
 
 verus! {
 

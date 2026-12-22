@@ -117,7 +117,7 @@ The caller uses the startup issuer to preissue a batch of independent
 return rights. The batch holds one right for each call ID between its
 cursor and its end. An empty path can return the whole batch unchanged.
 A single-slot caller can use its existing return call as a one-entry batch.
-[Return rights](../../src/pool/size_class_pool/verus/return_rights.rs)
+[Return rights](../../src/pool/size_class_pool/proof/verus/mod.rs)
 
 The checked slot return takes the next right along with the slot's
 published value, link owner, returning actor, and idle raw-pin right.
