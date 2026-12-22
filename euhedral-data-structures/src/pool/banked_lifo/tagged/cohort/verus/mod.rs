@@ -345,6 +345,7 @@ pub(in crate::pool::banked_lifo::tagged) proof fn advance_cohort(
             &&& observed.0.value().decoded_closure(cohort_encoding(key.2), key.9)
         },
         next != UNINITIALIZED ==> {
+            &&& observed.1.value().decoded(cohort_encoding(key.2), key.10.0)
             &&& observed.1.value().decoded_tip(cohort_encoding(key.2), key.9.domain)
             &&& observed.1.value().decoded_closure(cohort_encoding(key.2), key.9)
         },
@@ -399,6 +400,7 @@ pub(in crate::pool::banked_lifo::tagged) proof fn advance_cohort(
     let tracked previous = roots.read_message(last, &held.1);
     let unlogged = held.1.value();
     if next != UNINITIALIZED {
+        unlogged.describe_word(cohort_encoding(key.2), key.10.0, next, step.store_message_view);
         describe_chain_tip(key, held.0.0.value().unwrap(), unlogged, next, step.store_message_view);
     } else {
         unlogged.before_initialization(cohort_encoding(key.2), key.10.0, step.store_message_view);
