@@ -44,9 +44,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             let tracked _producer_seen;
             let tracked _consumer;
             let tracked _consumer_seen;
+            let tracked _first_slots;
         }
         let core = {
-            proof_with! { => (Tracked(_producer), Tracked(_producer_seen), Tracked(_consumer), Tracked(_consumer_seen)) }
+            proof_with! { => (Tracked(_producer), Tracked(_producer_seen), Tracked(_consumer), Tracked(_consumer_seen), Tracked(_first_slots)) }
             Core::new(chunk_size, max_pooled_chunks, false, false)
         };
         Self::from_core(core)
@@ -65,9 +66,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             let tracked _producer_seen;
             let tracked _consumer;
             let tracked _consumer_seen;
+            let tracked _first_slots;
         }
         let core = {
-            proof_with! { => (Tracked(_producer), Tracked(_producer_seen), Tracked(_consumer), Tracked(_consumer_seen)) }
+            proof_with! { => (Tracked(_producer), Tracked(_producer_seen), Tracked(_consumer), Tracked(_consumer_seen), Tracked(_first_slots)) }
             Core::bounded(capacity, false, false)
         };
         Self::from_core(core)
@@ -120,9 +122,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             let tracked producer_seen;
             let tracked consumer;
             let tracked consumer_seen;
+            let tracked _first_slots;
         }
         let core = {
-            proof_with! { => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen)) }
+            proof_with! { => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(_first_slots)) }
             Core::new(chunk_size, max_pooled_chunks, !P::MULTI, !C::MULTI)
         };
         let out = {
@@ -156,9 +159,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             let tracked producer_seen;
             let tracked consumer;
             let tracked consumer_seen;
+            let tracked _first_slots;
         }
         let core = {
-            proof_with! { => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen)) }
+            proof_with! { => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(_first_slots)) }
             Core::bounded(capacity, !P::MULTI, !C::MULTI)
         };
         let out = {

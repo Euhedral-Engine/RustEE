@@ -11,16 +11,19 @@ use super::EMPTY;
 use crate::collections::vec_support::allocated_capacity;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::sees_latest;
+use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, group_view_history};
+use euhedral_weak_memory::atomic_weak::group_view_history;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
-#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::group_thread_view_axioms;
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::cell::pcell_maybe_uninit::PointsTo;
 
 verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};
+
+pub(in crate::queues) type TaggedInitialization<T> = (Map<usize, (PointsTo<T>, AtomicPointsTo<u8>, Ghost<(nat, ThreadView)>)>, ViewSeen);
 
 pub(in crate::queues) closed spec fn initialized_tagged<T>(
     slots: Seq<TaggedSlot<T>>, init: Map<usize, (PointsTo<T>, AtomicPointsTo<u8>, Ghost<(nat, ThreadView)>)>, view: ThreadView,
@@ -103,16 +106,17 @@ fn allocate_tagged<T>(len: usize) -> Vec<TaggedSlot<T>> {
 }
 
 #[verus_verify]
-#[verus_spec(slots =>
-    with -> initial: Tracked<(Map<usize, (PointsTo<T>, AtomicPointsTo<u8>, Ghost<(nat, ThreadView)>)>, ViewSeen)>
-    ensures slots@.len() == len, initialized_tagged(slots@, initial@.0, initial@.1@),
+#[verus_spec(out =>
+    ensures out.0@.len() == len, initialized_tagged(out.0@, out.1@.0, out.1@.1@),
 )]
-pub(in crate::queues) fn boxed_tagged<T>(len: usize) -> Box<[TaggedSlot<T>]> {
+pub(in crate::queues) fn boxed_tagged<T>(
+    len: usize,
+) -> (Box<[TaggedSlot<T>]>, Tracked<TaggedInitialization<T>>) {
     proof_decl! { let tracked initial; }
     let slots = {
         proof_with! { => Tracked(initial) }
         allocate_tagged(len)
     };
-    proof_with! { |= Tracked(initial) }
-    box_tagged_slots(slots)
+    let boxed = box_tagged_slots(slots);
+    (boxed, verus_exec_expr! { Tracked(initial) })
 }

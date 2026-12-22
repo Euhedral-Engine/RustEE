@@ -22,7 +22,7 @@ use crate::atomics::CachePadded;
 use crate::box_lease;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
-mod assembly;
+pub(super) mod assembly;
 mod indexing;
 mod storage;
 pub(crate) use assembly::Core;
