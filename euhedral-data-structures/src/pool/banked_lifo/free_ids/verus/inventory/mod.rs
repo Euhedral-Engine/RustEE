@@ -859,13 +859,25 @@ impl Inventory {
         let tracked result;
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
             state.0.value().advance_directory(change, self.capacity(), self.locations());
+            let before = state.0.value();
+            self.machine.word_agrees(word.key(), word.value(), &word, &state.0);
+            prefix_mask_bits(self.capacity(), change.word, change.bit);
+            assert(!before.occupied.contains(change.index()));
             let tracked (Tracked(word), Tracked(occupation), Tracked(census), Tracked(observed), Tracked(mut claims)) =
                 self.machine.reserve(change, word, &mut state.0);
             self.machine.word_agrees(word.key(), word.value(), &word, &state.0);
             let tracked authority = claims.remove(observed.key());
             let origin = OccupationId { inventory: self.id(), index: occupation.key(), birth: occupation.value() };
             let tracked mut book = state.1.1.tracked_take();
+            let roles = ProposalCustody::installed(book);
             let tracked proposal = ProposalCustody::lodge(&mut book, origin, actor, authority);
+            assert(!roles.dom().contains(change.index())) by {
+                if roles.dom().contains(change.index()) {
+                    assert(before.occupations.get(change.index()) == Some(roles[change.index()].occupation.birth));
+                    assert(before.occupations.dom().contains(change.index()));
+                }
+            }
+            assert(ProposalCustody::installed_live(book, state.0.value()));
             state.1.1 = Some(book);
             result = (word, observed, occupation, census, proposal);
         });

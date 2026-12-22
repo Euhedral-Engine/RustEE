@@ -319,21 +319,27 @@ proof fn project_compared_root(key: Key, message: CohortMessage, pair: (u32, usi
 /// Settles the bitmap loan inside the comparison that installs the candidate.
 proof fn settle_candidate_actor<'a>(
     tracked loan: Option<(&Inventory, CandidateLoan, &ReferenceCount)>, tracked mut edit: CohortActorEdit<'a>,
-    tracked support: Option<(&ReferenceUnits, Ghost<u64>)>, tracked census_credit: OpenInvariantCredit,
+    tracked roots: &CohortRoots::Instance, tracked records: &CohortRoots::state,
+    tracked backing: &BackingState, tracked census_credit: OpenInvariantCredit,
     tracked count_credit: OpenInvariantCredit, head: &TaggedHead, cas: CohortCas,
-    entered: ThreadView, returned: ThreadView, action: CohortAction,
+    entered: ThreadView, returned: ThreadView, action: CohortAction, available: u32,
 ) -> (tracked settled: (CohortActorEdit<'a>, Option<SlotActor>))
     requires
         edit.actor.is_none(),
         loan.is_some() == matches!(action, CohortAction::Push | CohortAction::Remove),
-        support.is_some() == loan.is_some(),
         loan.is_some() ==> {
             let (inventory, candidate, count) = loan.unwrap();
-            let (live, amount) = support.unwrap();
+            let record = records.value();
+            let published = record.publication().unwrap();
+            let committed = cas.event.store_message_view;
             &&& inventory.valid() && candidate.belongs_to(inventory.id(), inventory.proposal_registry())
             &&& count.wf() && count.namespace() != inventory.namespace()
-            &&& live.acquired(count, returned, amount@)
-            &&& live.publication.value().binding.occupation == candidate.occupation()
+            &&& count.key() == published.binding.key && count.backing_id() == record.backing
+            &&& records.instance_id() == roots.id() && record.root.is_some()
+            &&& record.publication().is_some() && record.budget.is_some()
+            &&& record.budget.unwrap().describes(published, record.root.unwrap().1, record.backing, available, committed)
+            &&& BackingPred::well_formed(*backing, record.backing) && returned.contains(committed)
+            &&& published.binding.occupation == candidate.occupation()
             &&& CandidateLoan::installed_occupation(candidate.occupation(), head, cas, entered, returned)
         },
     ensures
@@ -344,7 +350,13 @@ proof fn settle_candidate_actor<'a>(
 {
     if loan.is_some() {
         let tracked (inventory, candidate, count) = loan.tracked_unwrap();
-        let tracked (live, Ghost(amount)) = support.tracked_unwrap();
+        let row = records.value();
+        let published = row.publication().unwrap();
+        let birth = row.root.unwrap().1;
+        let committed = cas.event.store_message_view;
+        let tracked budget = roots.live_budget(row.budget.unwrap(), records);
+        let tracked (live, Ghost(amount)) = budget.live(backing, published, birth, row.backing, available, committed);
+        live.forward_for(count.key(), committed, returned, amount);
         let tracked invariant = count.proof_invariant();
         let tracked actor;
         open_atomic_invariant_in_proof!(count_credit => invariant.inner() => state => {
@@ -837,18 +849,9 @@ impl TaggedHead {
                             encoding.same_word(previous, next);
                             assert(false);
                         }
-                        let tracked support = if proposal_loan.is_some() {
-                            let current = held.1.value();
-                            current.forward_budget(encoding, new, step.store_message_view, vs@);
-                            let tracked budget = self.record_roots.borrow().live_budget(current.budget.unwrap(), &held.1);
-                            Some(budget.live(&registered, current.publication().unwrap(), current.root.unwrap().1,
-                                self.backing_id(), next.0, vs@))
-                        } else {
-                            None
-                        };
                         let tracked (actor_edit, installed) = settle_candidate_actor(
-                            proposal_loan, actor_edit, support, proposal_credit, candidate_count_credit,
-                            self, comparison, caller, vs@, action,
+                            proposal_loan, actor_edit, self.record_roots.borrow(), &held.1, &registered,
+                            proposal_credit, candidate_count_credit, self, comparison, caller, vs@, action, next.0,
                         );
                         let tracked (actors, actor_effect) = move_cohort_actors(
                             action, key.16, key.4, encoding, previous, next, tip.0, raw_actor,

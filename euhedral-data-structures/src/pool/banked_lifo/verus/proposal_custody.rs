@@ -135,7 +135,8 @@ tokenized_state_machine! {
                 let sponsor = pre.live[id].1;
                 assert(sponsor.0.key() == id && sponsor.0.instance_id() == pre.catalog);
                 assert(sponsor.0.value().can_sponsor_record());
-                assert(sponsor.1.key() == pre.live[id].0.birth && sponsor.1.instance_id() == pre.inventory);
+                assert(pre.live[id].0.inventory == pre.inventory);
+                assert(sponsor.1.key() == pre.live[id].0.birth && sponsor.1.instance_id() == pre.live[id].0.inventory);
                 assert(sponsor.1.value() == (pre.live[id].0.index, pre.catalog, id));
                 guard sponsors >= [id => sponsor];
             }
@@ -451,6 +452,7 @@ impl ProposalCustody {
             Self::id(*final(state)) == Self::id(*old(state)),
             Self::active(*final(state)) == Self::active(*old(state)).remove(proposal.actor().key()),
             sponsor.0 == proposal.actor(),
+            sponsor.1.instance_id() == Self::registry(*old(state)).0,
             sponsor.1.instance_id() == proposal.occupation().inventory,
             sponsor.1.key() == proposal.occupation().birth,
             sponsor.1.value() == (proposal.occupation().index, proposal.actor().instance_id(), proposal.actor().key()),
@@ -460,6 +462,7 @@ impl ProposalCustody {
         let owner = proposal.ticket.value();
         state.0.current_ticket(id, owner, &state.1.0, &proposal.ticket);
         let tracked guarded = state.0.sponsor_at(id, &state.1.0);
+        assert(guarded.1.instance_id() == proposal.occupation().inventory);
         assert(guarded.1.value() == (proposal.occupation().index, proposal.actor().instance_id(), id));
         let tracked sponsor = state.0.collect(id, owner, &mut state.1.0, proposal.ticket);
         sponsor
@@ -491,7 +494,12 @@ impl ProposalCustody {
         let tracked (actor, mut right) = Self::collect(state, proposal);
         let index = occupation.index;
         if state.1.1.value().dom().contains(index) {
+            let installed = Self::installed(*state)[index];
+            assert(installed.names(Self::registry(*state).0, index));
+            assert(snapshot.occupations.get(index) == Some(installed.occupation.birth));
+            assert(installed.occupation == occupation);
             let tracked prior = state.0.installed_at(index, &state.1.1);
+            assert(prior.instance_id() == right.instance_id() && prior.key() == right.key());
             right.unique(prior);
             assert(false);
         }
