@@ -146,6 +146,7 @@ impl CohortCensus {
         &&& self.head() == head && self.root() == root && self.lanes_at(root, head.0)
         &&& self.records().instance_id() == source.records.inventory_id()
         &&& self.records().key() == self.records().value().revision && self.records().value().valid()
+        &&& self.records().value().registered_claims(source.records.capacity() as nat, source.records.locations())
         &&& self.epochs().instance_id() == source.epochs.inventory_id()
         &&& self.epochs().key() == self.epochs().value().revision && self.epochs().value().valid()
         &&& self.available() == members_of(self.parked(), head.1)
