@@ -150,6 +150,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         if exhausted && unsafe { self.sp_make_room(tail) }.is_none() {
             return Err(item);
         }
+        // SAFETY: Admission grants this ticket in the current tail chunk. Growth has
+        // advanced the cursor before returning, and the sole producer keeps that chunk
+        // live until it links another successor.
         unsafe { self.producer_tail_slot(tail).publish(item) };
         self.tail.sp_publish_tail(sp_next_ticket(tail));
         Ok(())
