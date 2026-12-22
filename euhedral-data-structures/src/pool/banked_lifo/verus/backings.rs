@@ -181,7 +181,7 @@ pub ghost struct BackingLedger {
     pub rejected: Map<RejectedKey, RejectedRecord>,
     pub rejected_origins: Map<RejectedKey, RejectedBirth>,
     pub rejected_edits: Map<(RejectedKey, nat), CoverageUpdate>,
-    pub retired_rejections: Map<RejectedKey, bitmap_inventory::samples>,
+    pub retired_rejections: Map<RejectedKey, (bitmap_inventory::samples, nat)>,
 }
 
 impl BackingLedger {
@@ -316,7 +316,7 @@ tokenized_state_machine! {
             #[sharding(storage_map)]
             pub rejected_returns: Map<RejectedKey, bitmap_inventory::samples>,
             #[sharding(persistent_map)]
-            pub rejected_retirements: Map<RejectedKey, OccupationId>,
+            pub rejected_retirements: Map<RejectedKey, (OccupationId, nat)>,
         }
 
         #[invariant]
@@ -395,7 +395,7 @@ tokenized_state_machine! {
             &&& forall|key: RejectedKey| #[trigger] self.rejected_handoffs.dom().contains(key) ==>
                 self.rejected_handoffs[key] == self.state.rejected_origins[key].value()
             &&& self.state.rejected_edits == self.rejected_updates
-            &&& self.state.retired_rejections == self.rejected_returns
+            &&& self.state.retired_rejections.dom() == self.rejected_returns.dom()
             &&& self.rejected_retirements.dom() == self.state.retired_rejections.dom()
             &&& forall|key: RejectedKey| #[trigger] self.state.rejected.dom().contains(key) ==> {
                 let row = self.state.rejected[key];
@@ -415,7 +415,9 @@ tokenized_state_machine! {
             }
             &&& forall|key: RejectedKey| #[trigger] self.state.retired_rejections.dom().contains(key) ==> {
                 &&& self.state.rejected_origins.dom().contains(key)
-                &&& self.rejected_retirements[key] == self.state.rejected_origins[key].value().binding.occupation
+                &&& self.state.retired_rejections[key].0 == self.rejected_returns[key]
+                &&& self.rejected_retirements[key] == (self.state.rejected_origins[key].value().binding.occupation,
+                    self.state.retired_rejections[key].1)
             }
         }
 
@@ -453,13 +455,14 @@ tokenized_state_machine! {
 
         transition! {
             release_rejected(key: RejectedKey, row: RejectedRecord, returned: bitmap_inventory::samples) {
-                require(row.raw.is_none() && row.returned_by(returned));
+                require(row.raw.is_none() && row.retiring_actor.is_some() && row.returned_by(returned));
                 remove rejected_rows -= [key => row];
                 deposit rejected_returns += [key => returned];
-                add rejected_retirements (union)= [key => row.binding.occupation];
+                let actor = row.retiring_actor.unwrap();
+                add rejected_retirements (union)= [key => (row.binding.occupation, actor)];
                 update state = BackingLedger {
                     rejected: pre.state.rejected.remove(key),
-                    retired_rejections: pre.state.retired_rejections.insert(key, returned),
+                    retired_rejections: pre.state.retired_rejections.insert(key, (returned, actor)),
                     ..pre.state
                 };
             }
