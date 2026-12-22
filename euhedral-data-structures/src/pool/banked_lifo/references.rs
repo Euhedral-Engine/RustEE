@@ -420,7 +420,7 @@ impl ReferenceCount {
             assert(ledger.value().units.count(kept) > 0);
             assert(debt.seen(kept.view));
         }
-        let tracked ready = catalog.finish_raw_pin(actor, self.key().writer, held.birth, charged, lanes);
+        let tracked ready = catalog.finish_raw_pin(actor, self.id(), held.birth, charged, lanes);
         (held, ready)
     }
 
@@ -782,7 +782,7 @@ impl ReferenceCount {
                             raw.unique(duplicate);
                             assert(false);
                         }
-                        let tracked charged = catalog.start_raw_pin(id, actor.value(), self.key().writer, region.first,
+                        let tracked charged = catalog.start_raw_pin(id, actor.value(), self.id(), region.first,
                             actor, raw, &mut registered.2.1);
                         let tracked (Tracked(unit), Tracked(publication)) = model.take(region, charged, &mut state, charged);
                         if rejected.is_some() {
@@ -1037,7 +1037,7 @@ impl ReferenceCount {
                             let tracked right = charged.tracked_unwrap();
                             assert(right == old_model.raw[actor.unwrap()]);
                             let tracked catalog = raw.tracked_unwrap();
-                            Some(catalog.finish_raw_pin(actor.unwrap(), self.key().writer, held.birth, right, &mut registered.2.1))
+                            Some(catalog.finish_raw_pin(actor.unwrap(), self.id(), held.birth, right, &mut registered.2.1))
                         } else {
                             None
                         };

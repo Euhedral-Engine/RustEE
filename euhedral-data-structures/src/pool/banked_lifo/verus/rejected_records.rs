@@ -69,7 +69,7 @@ impl RejectedRecord {
     }
 
     pub open spec fn holds_final_right(self, right: RawActorRight) -> bool {
-        self.owns_actor_right(right) && right.value() == Some((self.binding.key.writer, self.birth))
+        self.owns_actor_right(right) && right.value() == Some((self.binding.key.refs.1, self.birth))
     }
 
     pub open spec fn returned_by(self, returned: bitmap_inventory::samples) -> bool {

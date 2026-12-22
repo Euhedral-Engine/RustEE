@@ -73,13 +73,14 @@ pub ghost struct RefState {
 }
 
 impl RefState {
-    pub open spec fn raw_pins(self, catalog: InstanceId, record: InstanceId) -> bool {
+    pub open spec fn raw_pins(self, catalog: InstanceId) -> bool {
         &&& self.raw_units.dom() == self.raw.dom()
         &&& forall|actor: nat| #[trigger] self.raw.dom().contains(actor) ==> {
             let right = self.raw[actor];
             let unit = self.raw_units[actor];
             &&& right.instance_id() == catalog && right.key() == actor
-            &&& right.value() == Some((record, self.region.first))
+            &&& self.publication.is_some()
+            &&& right.value() == Some((self.publication.unwrap().binding.key.refs.1, self.region.first))
             &&& unit.raw == Some(actor) && self.units.count(unit) == 1
         }
         &&& forall|unit: RefUnit| #[trigger] self.units.count(unit) > 0 && unit.raw.is_some() ==>
@@ -732,7 +733,7 @@ tokenized_state_machine! {
 
         #[invariant]
         pub fn raw_pin_rights(&self) -> bool {
-            self.raw_rights == self.state.raw && self.state.raw_pins(self.slot_catalog.0, self.record)
+            self.raw_rights == self.state.raw && self.state.raw_pins(self.slot_catalog.0)
         }
 
         #[invariant]
@@ -877,7 +878,7 @@ tokenized_state_machine! {
 
         property! {
             observe_raw_pins() {
-                assert(pre.state.raw_pins(pre.slot_catalog.0, pre.record));
+                assert(pre.state.raw_pins(pre.slot_catalog.0));
                 assert(pre.state.raw.dom().subset_of(Set::<nat>::range(0, pre.slot_catalog.1 as nat)));
             }
         }
@@ -920,7 +921,8 @@ tokenized_state_machine! {
                 let actor = right.key();
                 require(pre.state.count != 0 && region.first == pre.state.region.first && region.last >= pre.state.region.last);
                 require(right.instance_id() == pre.slot_catalog.0 && actor < pre.slot_catalog.1);
-                require(right.value() == Some((pre.record, region.first)));
+                require(pre.state.publication.is_some());
+                require(right.value() == Some((pre.state.publication.unwrap().binding.key.refs.1, region.first)));
                 require(!pre.state.raw.dom().contains(actor));
                 let unit = RefUnit { raw: Some(actor), birth: region.first, view: pre.state.start_view };
                 add refs += { unit };
@@ -1309,8 +1311,8 @@ impl ZeroReferenceCount {
                 &mut backing.1, row, inventory_return);
             let key = row.value().binding.key;
             let birth = row.value().birth;
-            backing.2.0.observed_raw_lane(pin.key(), Some((key.writer, birth)), &pin, &backing.2.1);
-            let tracked idle = backing.2.0.finish_raw_pin(pin.key(), key.writer, birth, pin, &mut backing.2.1);
+            backing.2.0.observed_raw_lane(pin.key(), Some((key.refs.1, birth)), &pin, &backing.2.1);
+            let tracked idle = backing.2.0.finish_raw_pin(pin.key(), key.refs.1, birth, pin, &mut backing.2.1);
             self.retirement_returned = Some(returned);
             Some(idle)
         } else { None }
@@ -1396,7 +1398,7 @@ impl RawRetainer {
         &&& self.present_after(decrement, catalog, amount)
         &&& self.permit.instance_id() == catalog.0
         &&& self.permit.key() == self.actor
-        &&& self.permit.value() == Some((origin.binding.key.writer, decrement.subject.0.1))
+        &&& self.permit.value() == Some(decrement.subject.0)
     }
 
     pub(in crate::pool::banked_lifo) proof fn project(
