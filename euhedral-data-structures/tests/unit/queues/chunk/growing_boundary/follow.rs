@@ -1,6 +1,7 @@
 // verus: proven
 //! Consumer traversal and vacancy receipts for the ordered growth fixture.
 
+use crate::queues::chunk::link_clear::{LinkClearance, expose_tagged_link_words};
 use crate::queues::chunk::raw_owner::ChunkLease;
 use crate::queues::chunk::successor::verus::{LinkPublication, StagedSuccessor, SuccessorRead};
 use crate::queues::chunk::{Chunk, EMPTY, TaggedSlot};
@@ -61,6 +62,7 @@ broadcast use group_view_history;
 pub(super) fn follow_and_clear(chunk: &Chunk<u64>, slot: &TaggedSlot<u64>) -> *mut Chunk<u64> {
     proof_decl! {
         let ghost before_link_read = seen@;
+        let ghost prior_tag = *tag;
         let tracked observed;
         let ghost link_read;
     }
@@ -72,6 +74,8 @@ pub(super) fn follow_and_clear(chunk: &Chunk<u64>, slot: &TaggedSlot<u64>) -> *m
         assert(load_acquire(*tag, before_link_read, seen@, word, link_read.timestamp, link_read.message_view));
         assert(link_read.timestamp == publication.receipt().timestamp);
         assert(word == LINK);
+        publication.expose_record(*tag);
+        expose_tagged_link_words(slot, word);
         let tracked acquired = observed.tracked_unwrap();
         let tracked reset_right;
         let tracked owner;
@@ -85,12 +89,16 @@ pub(super) fn follow_and_clear(chunk: &Chunk<u64>, slot: &TaggedSlot<u64>) -> *m
     proof_decl! {
         let ghost followed = reset_right;
         let ghost followed_view = seen@;
+        tag.get_timestamp_monotonic(seen@, before_link_read);
     }
-    {
-        proof_with! { Tracked(tag), Tracked(seen) => Ghost(cleared) }
-        slot.state.store(EMPTY, Ordering::Relaxed);
+    let _clear = verus_exec_expr! { unsafe {
+        slot.clear_followed_link(Tracked(tag), Tracked(seen), Ghost(reset_right.link_receipt()))
+    } };
+    proof_decl! {
+        cleared = _clear@;
+        assert(store_relaxed(prior_tag, *tag, followed_view, seen@, EMPTY, cleared.timestamp, cleared.message_view));
+        let ghost after_clear = seen@;
     }
-    proof_decl! { let ghost after_clear = seen@; }
     {
         proof_with! { Tracked(next), Tracked(seen), Tracked(reset_right) => Ghost(reset) }
         chunk.successor().clear();
