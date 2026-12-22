@@ -31,7 +31,7 @@ use super::super::trusted::root_records::{
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::tags::MarkObservation;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::{BankedReady, CohortRoots};
+use super::super::trusted::{ActorPhase, BankedReady, CohortRoots, SlotActor};
 #[cfg(verus_keep_ghost)]
 use super::super::word::{COHORT, UNINITIALIZED};
 use super::super::{BankedLifo, LifoHead};
@@ -59,7 +59,7 @@ impl BankedLifo {
             Tracked(mark): Tracked<&MarkObservation>, Tracked(observed): Tracked<&CohortRoots::messages>,
             Tracked(member): Tracked<BackedPop>, Tracked(raw): Tracked<Option<ReferenceUnits>>,
             Tracked(counter): Tracked<Option<&ReferenceCount>>, Tracked(commit): Tracked<Option<&DebtCommitted>>,
-            Ghost(actor): Ghost<Option<nat>>, Ghost(link_ns): Ghost<int>
+            Ghost(actor): Ghost<Option<nat>>, Tracked(sponsor): Tracked<SlotActor>, Ghost(link_ns): Ghost<int>
             -> receipt: Tracked<CohortRemoval>
         requires
             head.uses(self, link_ns), self.record_allocation_shape(), self.owns_debt_registry(),
@@ -75,6 +75,9 @@ impl BankedLifo {
             self.backing_namespace() != head.fast.tagged.namespace(),
             self.debt_namespace() != self.backing_namespace(), self.debt_namespace() != head.fast.tagged.namespace(),
             counter.is_some() == (id != FIRST_EPOCH),
+            sponsor.instance_id() == self.slot_actor_id(),
+            sponsor.value() == ActorPhase::Admitted(member.0.instance(), MemberId::Pop(member.0.id())),
+            actor.is_some() ==> actor.unwrap() == sponsor.key(),
             raw.is_some() == actor.is_some(), raw.is_some() ==> counter.is_some(),
             id == FIRST_EPOCH ==> epoch == FIRST_EPOCH,
             {
@@ -116,6 +119,17 @@ impl BankedLifo {
             },
         ensures
             final(view)@.contains(old(view)@),
+            receipt@.actor.is_some() != receipt@.candidate_loan.is_some(),
+            receipt@.candidate_loan.is_some() ==> {
+                let loan = receipt@.candidate_loan.unwrap();
+                &&& slot.is_none()
+                &&& receipt@.proposed.is_some()
+                &&& receipt@.release.is_some() && receipt@.release.unwrap().1.is_none()
+                &&& loan.actor() == sponsor
+                &&& loan.occupation() == receipt@.proposed.unwrap().1.binding.occupation
+                &&& loan.claim() == receipt@.allocation.claim.unwrap().revision
+            },
+            receipt@.actor.is_some() ==> receipt@.actor.unwrap() == sponsor,
             slot.is_some() == receipt@.owner.is_some(), slot.is_none() == receipt@.retry.is_some(),
             slot.is_some() ==> slot.unwrap() == observed.value().tip.0,
             slot.is_some() ==> {
@@ -325,7 +339,7 @@ impl BankedLifo {
             let tracked prepared;
         }
         let proposal = {
-            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(&origin), Ghost(head), Ghost(link_ns), Ghost(tip), Ghost(id), Tracked(source) => Tracked(prepared) }
+            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(&origin), Ghost(head), Ghost(link_ns), Ghost(tip), Ghost(id), Tracked(source), Tracked(sponsor) => Tracked(prepared) }
             self.propose_removal(top, available, epoch)
         };
         proof_decl! {
@@ -345,7 +359,7 @@ impl BankedLifo {
         let Some(proposed) = proposal else {
             return {
                 proof_decl! { let tracked result = CohortRemoval {
-                    owner: None, retry: Some((backed, pinned)), epoch_permit: None, raw_permit: None,
+                    actor: prepared.5, candidate_loan: None, owner: None, retry: Some((backed, pinned)), epoch_permit: None, raw_permit: None,
                     comparison: None, allocation, missed_words: prepared.3, allocation_views, proposed: None, compared: None, release: None,
                 }; }
                 proof_with! { |= Tracked(result) }
@@ -354,6 +368,7 @@ impl BankedLifo {
         };
         proof_decl! {
             let tracked candidate = prepared.1.tracked_unwrap();
+            let tracked loan = prepared.4.tracked_unwrap();
             self.project_record_at(proposed);
             let ghost published = candidate.0.value();
             if epoch != FIRST_EPOCH {
@@ -408,7 +423,7 @@ impl BankedLifo {
                 let ghost owner = effect.owner.unwrap();
                 owner.point.get_timestamp_monotonic(view@, after_cas);
                 let tracked result = CohortRemoval {
-                    owner: effect.owner, retry: None, epoch_permit: permit, raw_permit: released.1,
+                    actor: Some(loan.installed(compared.0, before_cas, after_cas)), candidate_loan: None, owner: effect.owner, retry: None, epoch_permit: permit, raw_permit: released.1,
                     comparison: Some(compared.0), allocation, missed_words: None, allocation_views, proposed: proposed_origin, compared: pair,
                     release: if released.0@.0.is_some() { Some((released.0@.0.unwrap(), released.0@.1)) } else { None },
                 };
@@ -426,8 +441,14 @@ impl BankedLifo {
                 } else if id != FIRST_EPOCH {
                     retry.1.value().record().unwrap().forward(counter.unwrap(), before_cas, view@, 1);
                 }
+                let tracked (available_actor, deferred) = if released.1.is_some() {
+                    let (bit, entered) = released.1.unwrap();
+                    (Some(loan.retired(&self.free_records, bit, entered, view@)), None)
+                } else {
+                    (None, Some(loan))
+                };
                 let tracked result = CohortRemoval {
-                    owner: None, retry: Some((retry, pinned)),
+                    actor: available_actor, candidate_loan: deferred, owner: None, retry: Some((retry, pinned)),
                     epoch_permit: None, raw_permit: None, comparison: Some(compared.0),
                     allocation, missed_words: None, allocation_views, proposed: proposed_origin, compared: pair,
                     release: Some(released),

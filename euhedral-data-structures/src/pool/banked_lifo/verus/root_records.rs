@@ -1,7 +1,7 @@
 // verus: proven
 //! Publication rights for records installed as the cohort root.
 
-use super::{RawActorRight, UniqueKeyValueToken};
+use super::{RawActorRight, SlotActor, UniqueKeyValueToken};
 use core::sync::atomic::Ordering::{AcqRel, Acquire};
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, UpdateData, update_fail, update_success};
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
@@ -12,6 +12,7 @@ use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
 use super::super::encoding::{Encoding, FIRST_EPOCH};
+use super::super::record_allocate::CandidateLoan;
 use super::super::references::ReferenceCount;
 use super::super::tagged::census::CohortCensus;
 use super::super::tagged::{EpochDeparture, TaggedHead, cohort_encoding};
@@ -67,6 +68,8 @@ pub(in crate::pool::banked_lifo) tracked struct CohortCas {
 }
 
 pub(in crate::pool::banked_lifo) tracked struct CohortRemoval {
+    pub tracked actor: Option<SlotActor>,
+    pub tracked candidate_loan: Option<CandidateLoan>,
     pub tracked owner: Option<LinkOwner>,
     pub tracked retry: Option<(BackedPop, Option<ReferenceUnits>)>,
     pub tracked epoch_permit: Option<ChargeTicket>,

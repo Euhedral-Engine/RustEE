@@ -1,0 +1,83 @@
+// verus: proven
+//! Exclusive slot actor while its proposed record remains uninstalled.
+
+use crate::pool::banked_lifo::free_ids::FreeIds;
+use crate::pool::banked_lifo::trusted::backings::MemberId;
+use crate::pool::banked_lifo::trusted::id_model::{IdLease, IdRelease, OccupationId};
+use crate::pool::banked_lifo::trusted::inventory::bitmap_inventory;
+use crate::pool::banked_lifo::trusted::root_records::CohortCas;
+use crate::pool::banked_lifo::trusted::{ActorPhase, SlotActor};
+use core::sync::atomic::Ordering::{AcqRel, Acquire};
+use euhedral_weak_memory::atomic_weak::update_success;
+use euhedral_weak_memory::thread_view::ThreadView;
+use vstd::prelude::*;
+
+verus! {
+
+pub(in crate::pool::banked_lifo) tracked struct CandidateLoan {
+    tracked actor: SlotActor,
+    tracked claim: bitmap_inventory::samples,
+    ghost occupation: OccupationId,
+}
+
+impl CandidateLoan {
+    pub(in crate::pool::banked_lifo) closed spec fn actor(self) -> SlotActor { self.actor }
+
+    pub(in crate::pool::banked_lifo) closed spec fn occupation(self) -> OccupationId { self.occupation }
+
+    pub(in crate::pool::banked_lifo) closed spec fn claim(self) -> bitmap_inventory::samples { self.claim }
+
+    pub(in crate::pool::banked_lifo) open spec fn accepts(actor: SlotActor) -> bool {
+        matches!(actor.value(), ActorPhase::Reserved(_) | ActorPhase::Admitted(_, MemberId::Pop(_)))
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn reserve(
+        tracked actor: SlotActor, bit: IdLease, tracked sampled: bitmap_inventory::samples,
+    ) -> (tracked loan: Self)
+        requires
+            Self::accepts(actor),
+            sampled.instance_id() == bit.occupation_id().inventory,
+            sampled.key() == bit.occupation_id().birth,
+            sampled.value().valid(), sampled.value().occupations.get(bit.occupation_id().index) == Some(sampled.key()),
+        ensures
+            loan.actor() == actor && loan.claim() == sampled,
+            loan.occupation() == bit.occupation_id(),
+    {
+        Self { actor, occupation: bit.occupation_id(), claim: sampled }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn installed(
+        tracked self, cas: CohortCas, entered: ThreadView, returned: ThreadView,
+    ) -> (tracked actor: SlotActor)
+        requires
+            cas.roots.is_some(),
+            {
+                let (previous, next) = cas.roots.unwrap();
+                let event = cas.event;
+                &&& next.value().publication.is_some()
+                &&& next.value().publication.unwrap().binding.occupation == self.occupation()
+                &&& previous.key() == event.load_timestamp && next.key() == previous.key() + 1
+                &&& previous.value().word != next.value().word
+                &&& previous.value().view == event.load_message_view && next.value().view == event.store_message_view
+                &&& event.success_order == AcqRel && event.failure_order == Some(Acquire) && event.weak == Some(false)
+                &&& update_success(cas.before, cas.after, entered, returned,
+                    previous.value().word, next.value().word, AcqRel, event)
+            },
+        ensures actor == self.actor(),
+    {
+        self.actor
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn retired(
+        tracked self, ids: &FreeIds, returned: IdRelease, invoked: ThreadView, finished: ThreadView,
+    ) -> (tracked actor: SlotActor)
+        requires
+            returned.occupation == self.occupation(),
+            ids.released(self.occupation().index as usize, returned, invoked, finished),
+        ensures actor == self.actor(),
+    {
+        self.actor
+    }
+}
+
+} // verus!

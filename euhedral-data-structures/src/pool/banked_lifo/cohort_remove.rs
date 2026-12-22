@@ -12,9 +12,13 @@ use super::encoding::FIRST_EPOCH;
 use super::free_ids::{FreeIds, ceil_words};
 use super::record::NO_DEBT;
 #[cfg(verus_keep_ghost)]
+use super::record_allocate::CandidateLoan;
+#[cfg(verus_keep_ghost)]
 use super::references::ReferenceCount;
 #[cfg(verus_keep_ghost)]
 use super::trusted::LinkPublication;
+#[cfg(verus_keep_ghost)]
+use super::trusted::SlotActor;
 #[cfg(verus_keep_ghost)]
 use super::trusted::backings::{BackingPred, RecordSupport};
 #[cfg(verus_keep_ghost)]
@@ -161,14 +165,15 @@ impl BankedLifo {
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(origin): Tracked<&RetainOrigin>, Ghost(head): Ghost<&LifoHead>,
             Ghost(link_ns): Ghost<int>, Ghost(tip): Ghost<LinkPublication>, Ghost(previous): Ghost<usize>,
-            Tracked(source): Tracked<Option<(&ReferenceCount, &RecordSupport)>>
+            Tracked(source): Tracked<Option<(&ReferenceCount, &RecordSupport)>>, Tracked(actor): Tracked<SlotActor>
             -> receipt: Tracked<(SeenLink, Option<RootProposal>,
                 Ghost<(u32, ThreadView, ThreadView, RecordAllocation, Option<FieldWrites>)>,
-                Option<Map<nat, WordObservation>>)>
+                Option<Map<nat, WordObservation>>, Option<CandidateLoan>, Option<SlotActor>)>
         requires
             head.uses(self, link_ns), self.record_allocation_shape(),
             self.epoch_storage_started(*ready), self.free_records.started(ready.record_registration().0),
             available <= self.encoding.capacity(),
+            actor.instance_id() == self.slot_actor_id(), CandidateLoan::accepts(actor),
             top < self.capacity(), publication_in(self.link_directory(), top, Some(tip)), tip.seen(old(view)@),
             self.epoch_at(epoch, origin.identity()), origin.seen(self.backing_id(), old(view)@),
             epoch != FIRST_EPOCH ==> epoch < self.epochs@.len(),
@@ -192,6 +197,8 @@ impl BankedLifo {
             id.is_some() == receipt@.1.is_some(),
             id.is_some() == receipt@.2@.4.is_some(),
             receipt@.3.is_some() == id.is_none(),
+            receipt@.4.is_some() == id.is_some(),
+            receipt@.5 == if id.is_none() { Some(actor) } else { None },
             id.is_none() ==> receipt@.3.unwrap() == receipt@.2@.3.inspected,
             {
                 let (next, sampled, allocated, reservation, writes) = receipt@.2@;
@@ -205,6 +212,9 @@ impl BankedLifo {
                     let record = self.records@[id.unwrap() as int];
                     let (candidate, budget, draft) = receipt@.1.unwrap();
                     let fields = candidate.value().fields;
+                    &&& receipt@.4.unwrap().actor() == actor
+                    &&& receipt@.4.unwrap().occupation() == reservation.claim.unwrap().bit.occupation_id()
+                    &&& receipt@.4.unwrap().claim() == reservation.claim.unwrap().revision
                     &&& id.unwrap() != previous
                     &&& reservation.claim.is_some() && reservation.sweep.is_none()
                     &&& self.witnessed_record_claim(id.unwrap(), bound, reservation.claim.unwrap(), sampled, allocated)
@@ -254,12 +264,12 @@ impl BankedLifo {
             let tracked attempt;
         }
         let id = {
-            proof_with! { Tracked(&mut *view), Tracked(records), Tracked(None) => Tracked(attempt) }
+            proof_with! { Tracked(&mut *view), Tracked(records), Tracked(None), Tracked(actor) => Tracked(attempt) }
             self.try_allocate_record(available)
         };
         proof_decl! {
             let ghost allocated = view@;
-            let ghost reservation = attempt;
+            let ghost reservation = attempt.0;
             origin.forward(self.backing_id(), entered, allocated);
         }
         let Some(proposed) = id else {
@@ -267,14 +277,14 @@ impl BankedLifo {
                 proof_decl! { let tracked outcome = (
                     seen, None::<RootProposal>,
                     Ghost((next, sampled, allocated, reservation, None::<FieldWrites>)),
-                    Some(attempt.inspected),
+                    Some(attempt.0.inspected), None, attempt.2,
                 ); }
                 proof_with! { |= Tracked(outcome) }
                 None
             };
         };
         proof_decl! {
-            let tracked mut claim = attempt.claim.tracked_unwrap();
+            let tracked mut claim = attempt.0.claim.tracked_unwrap();
             self.epoch_allocation_range(*ready);
             self.project_record_at(proposed);
             let tracked backing = self.allocator_backing();
@@ -298,7 +308,7 @@ impl BankedLifo {
         self.write_record(proposed, next, epoch, available, NO_DEBT);
         proof_decl! {
             let tracked outcome = (seen, Some((published.2, published.0, published.3)),
-                Ghost((next, sampled, allocated, reservation, Some(published.1@.0))), None);
+                Ghost((next, sampled, allocated, reservation, Some(published.1@.0))), None, attempt.1, None);
         }
         proof_with! { |= Tracked(outcome) }
         Some(proposed)
