@@ -94,6 +94,7 @@ impl BankedLifo {
             final(view)@.contains(receipt@.3@) && receipt@.3@.contains(old(view)@),
             node.current_write_seen(*final(owner), final(view)@),
             origin.seen(self.backing_id(), final(view)@),
+            count.is_some() ==> source.raw.unwrap().acquired(count.unwrap(), final(view)@, 1),
             id.is_some() == receipt@.1.is_some(),
             receipt@.2 == if id.is_none() { Some(actor) } else { None },
             if id.is_some() {
@@ -111,6 +112,8 @@ impl BankedLifo {
                 &&& final(owner).write.value().at > old(owner).write.value().at
                 &&& proposal.0.value().binding.key == self.records@[index as int].key()
                 &&& proposal.0.value().binding.matches(&self.free_records, index)
+                &&& proposal.0.value().view == final(view)@
+                &&& proposal.0.value().fields.slot.point.hist().get_value(proposal.0.value().fields.slot.last) == Some(slot as u64)
                 &&& proposal.0.value().epoch == origin.identity() && proposal.0.value().epoch_reset == origin.reset()
                 &&& CohortRecords::proposed_root(self.encoding, (available, previous), ((available + 1) as u32, index),
                     self.free_records.start_id(), CohortAction::Push, Some(proposal), final(view)@, self.backing_id())
@@ -137,6 +140,7 @@ impl BankedLifo {
         let following = available + 1;
         proof_decl! {
             head.project_cohort(self, link_ns);
+            head.project_inline_backing(self, link_ns);
             head.project_link(self, slot, link_ns);
             self.project_epoch_identity(origin.identity().index(), origin.identity());
             self.epoch_allocation_range(*ready);
@@ -154,6 +158,9 @@ impl BankedLifo {
             let ghost allocation = attempt.0;
             origin.forward(self.backing_id(), entered, reserved);
             owner.point.get_timestamp_monotonic(reserved, entered);
+            if previous != FIRST_EPOCH {
+                source.raw.unwrap().forward(count.unwrap(), entered, reserved, 1);
+            }
         }
         let Some(proposed) = proposed else {
             proof_decl! { let tracked rejected = (Ghost(allocation), None::<(CandidateLoan, RootProposal)>, attempt.2, Ghost(reserved)); }
@@ -202,7 +209,13 @@ impl BankedLifo {
         };
         proof_decl! {
             origin.forward(self.backing_id(), reserved, view@);
-            if epoch != FIRST_EPOCH {
+            if previous == FIRST_EPOCH {
+                assert(origin.identity().birth.is_none());
+            }
+            assert(epoch == origin.identity().index());
+            if epoch == FIRST_EPOCH {
+                self.permanent_epoch_at(origin.identity());
+            } else {
                 self.project_counted_epoch(epoch, origin.identity());
                 self.confirm_counted_epoch_at(*ready, origin.identity());
             }
@@ -218,6 +231,9 @@ impl BankedLifo {
         proof_decl! {
             let tracked proposal = (published.2, published.0, published.3);
             owner.point.get_timestamp_monotonic(view@, wrote);
+            if previous != FIRST_EPOCH {
+                source.raw.unwrap().forward(count.unwrap(), reserved, view@, 1);
+            }
             let tracked receipt = (Ghost(allocation), Some((loan, proposal)), None::<SlotActor>, Ghost(reserved));
         }
         proof_with! { |= Tracked(receipt) }
