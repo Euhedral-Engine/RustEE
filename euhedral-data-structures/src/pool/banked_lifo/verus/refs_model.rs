@@ -21,6 +21,7 @@ use super::super::free_ids::FreeIds;
 use super::super::record::NO_DEBT;
 use super::super::references::ReferenceCount;
 use super::IdStart;
+use super::UniqueElementToken;
 use super::backings::ChargeTicket;
 use super::debt_calls::{DebtCheckout, DebtResult, debt_calls};
 use super::epoch_charges::epoch_charges;
@@ -194,6 +195,18 @@ impl RecordLease {
 
     pub(in crate::pool::banked_lifo) open spec fn matches(self, ids: &FreeIds, id: usize) -> bool {
         self.binding().matches(ids, id)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn distinct_reservation(
+        tracked &self, ids: &FreeIds, live: usize, proposed: usize, tracked claim: &mut IdLease,
+    )
+        requires self.matches(ids, live), ids.owns(proposed, *old(claim)),
+        ensures live != proposed, *final(claim) == *old(claim),
+    {
+        if live == proposed {
+            claim.token.unique(&self.token.token);
+            assert(false);
+        }
     }
 
     pub closed spec fn epoch(self) -> Option<EpochLifetime> { self.epoch }

@@ -23,7 +23,11 @@ use vstd::resource::Loc;
 use vstd::tokens::InstanceId;
 
 #[cfg(verus_keep_ghost)]
-use super::trusted::backings::{BackingInvariant, BackingPred, ChargeRole, RootKey};
+use super::free_ids::FreeIds;
+#[cfg(verus_keep_ghost)]
+use super::trusted::backings::{BackingInvariant, BackingPred, ChargeRole, RecordSupport, RootKey};
+#[cfg(verus_keep_ghost)]
+use super::trusted::id_model::IdLease;
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_history::{
     CountObservation, apply_ref_update, history_bounded, initial_ref_region,
@@ -227,6 +231,32 @@ impl ReferenceCount {
         lease.forward_epoch(publication.view, view);
         lease
     }
+    pub(super) proof fn distinct_reservation(
+        tracked &self, ids: &FreeIds, proposed: usize, tracked claim: &mut IdLease,
+        tracked held: &RecordSupport, view: ThreadView, amount: u64,
+        tracked backing: &BackingInvariant, tracked backing_credit: OpenInvariantCredit,
+        tracked record_credit: OpenInvariantCredit,
+    )
+        requires
+            self.wf(), backing.constant().1 == self.backing_id(), backing.namespace() != self.namespace(),
+            held.for_registry(self.backing_id()), held.snapshot().is_some(),
+            held.snapshot().unwrap().acquired(self, view, amount),
+            held.snapshot().unwrap().publication.value().binding.matches(ids, self.key().index),
+            ids.owns(proposed, *old(claim)),
+        ensures proposed != self.key().index, *final(claim) == *old(claim),
+        opens_invariants [backing.namespace(), self.namespace()]
+    {
+        let tracked invariant = self.proof_invariant();
+        open_atomic_invariant_in_proof!(backing_credit => backing.inner() => registered => {
+            BackingPred::opened(backing.constant(), &registered);
+            let tracked units = held.borrow_record(&registered);
+            open_atomic_invariant_in_proof!(record_credit => invariant.inner() => state => {
+                let tracked lease = self.live_record(&state, units, view, amount);
+                lease.distinct_reservation(ids, self.key().index, proposed, claim);
+            });
+        });
+    }
+
     pub(super) proof fn agree_live(
         tracked &self, tracked first: &ReferenceUnits, tracked second: &ReferenceUnits,
         tracked credit: OpenInvariantCredit, view: ThreadView, first_count: u64, second_count: u64,
