@@ -67,7 +67,8 @@ euhedral-data-structures/src/queues/sp_access/verus/single_producer.rs CreditRen
 euhedral-data-structures/src/queues/sp_access/verus/single_producer.rs ProducerPositions objective
 euhedral-data-structures/src/queues/sp_access/verus/single_producer.rs ProducerTickets objective
 euhedral-data-structures/src/queues/verus/bounded_physical.rs PhysicalKey objective
-euhedral-data-structures/src/queues/verus/bounded_physical.rs ReaderProgress objective
+euhedral-data-structures/src/queues/consumer_reader.rs ReaderProgress objective
+euhedral-data-structures/src/queues/consumer_reader.rs ReaderLease objective
 euhedral-data-structures/src/queues/verus/bounded_physical/live.rs WriterProgress objective
 euhedral-data-structures/src/queues/verus/bounded_reuse_view.rs SlotRetirement objective
 euhedral-data-structures/src/queues/verus/bounded_spsc.rs BoundedKey objective
