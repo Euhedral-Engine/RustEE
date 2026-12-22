@@ -11,7 +11,8 @@ pub(in crate::queues) use handles::{
 
 use super::{Config, Core, FirstChunkSlots, QueueWord};
 use crate::queues::chunk::SlotStorage;
-use crate::queues::sp_access::verus::{EntryCache, HeadRight, ProducerTickets};
+use crate::queues::core::storage::PointsTo;
+use crate::queues::sp_access::verus::{EntryCache, EntryRight, HeadRight, ProducerTickets};
 use crate::queues::verus::bounded_reuse_view::covers_head_message;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::prelude::*;
@@ -30,6 +31,10 @@ impl InitialQueueWords {
     pub(in crate::queues) closed spec fn snapshot(self) -> (ProducerTickets, HeadRight, EntryCache, ThreadView) {
         (self.producer, self.head, self.entry, self.seen@)
     }
+
+    pub(super) proof fn expose_snapshot(&self)
+        ensures self.snapshot() == (self.producer, self.head, self.entry, self.seen@),
+    {}
 
     pub(super) open spec fn matches(
         &self, config: Config, tail: QueueWord, head: QueueWord, epoch: QueueWord,
@@ -55,6 +60,21 @@ impl InitialQueueWords {
         &&& covers_head_message(self.head, self.entry.origin())
         &&& self.seen@.contains(self.entry.origin().seen)
     }
+}
+
+pub(in crate::queues) open spec fn initial_entry_matches<T, S: SlotStorage<T>>(
+    core: Core<T, S>, words: InitialQueueWords, entry: (EntryRight, PointsTo<bool>),
+) -> bool {
+    let (right, waiting) = entry;
+    &&& waiting.id() == core.entry_cache_id()
+    &&& *waiting.value() == false
+    &&& right.valid()
+    &&& right.owner() == Some(core.head_counter().loc())
+    &&& right.initial_entered()
+    &&& right.entry().is_none()
+    &&& right.start() == 0
+    &&& right.activation() == words.snapshot().0.active()
+    &&& words.snapshot().3.contains(right.reset_seen())
 }
 
 impl<T, S: SlotStorage<T>> Core<T, S> {
