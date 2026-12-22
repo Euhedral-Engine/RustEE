@@ -31,7 +31,7 @@ which functions Verus verified.
 - [Slot payload ownership](queues/slot-payload-ownership.md)
 - [Bounded slot lifetime and publication](queues/bounded-slot-lifetime.md)
 - [Single-role queue handles](queues/single-role-handles.md)
-- [Bounded writer custody](queues/bounded-writer-custody.md)
+- [Bounded producer ownership](queues/bounded-producer-ownership.md)
 - [Single-producer queue credit](queues/single-producer-credit.md)
 - [Multi-producer reservation and resize](queues/multi-producer-resize.md)
 - [Vector prefix fill](queues/vector-prefix-fill.md)

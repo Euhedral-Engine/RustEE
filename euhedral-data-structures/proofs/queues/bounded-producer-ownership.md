@@ -1,4 +1,4 @@
-# Bounded writer custody
+# Bounded producer ownership
 
 A bounded SPSC queue installs one writer and its producer entry cache for
 the original slot array. Enrollment ties the writer to the producer flag
