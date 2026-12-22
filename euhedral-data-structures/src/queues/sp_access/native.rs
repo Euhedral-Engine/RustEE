@@ -1,6 +1,7 @@
 // verus: proven
 //! Queue atomic layouts, initialization, and shared access primitives.
 
+mod bounded_tail;
 mod consumer;
 mod entry;
 mod multi_producer;

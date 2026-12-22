@@ -131,19 +131,13 @@ impl QueueWord {
         reason = "Verus returns the tail write receipt with unit"
     )]
     pub(in crate::queues) fn sp_publish_tail(&self, value: i64) {
-        proof_decl! { let ghost before = tickets.tail; let ghost seen = view@; }
+        proof_decl! { let ghost before = *tickets; let ghost seen = view@; }
         let _write = verus_exec_expr! {
             self.0.store(value, Ordering::Release, Tracked(view), Tracked(&mut tickets.tail))
         };
         proof! {
-            published_latest(before, tickets.tail, seen, view@, value, tickets.positions.tail_stamp, _write@);
-            tickets.epoch.get_timestamp_monotonic(view@, seen);
             assert(INCREMENT == 2) by (compute);
-            tickets.positions = ProducerPositions {
-                tail: tickets.positions.tail + count as int * INCREMENT as int,
-                tail_stamp: _write@.timestamp,
-                ..tickets.positions
-            };
+            tickets.record_tail(before, seen, view@, value, count as nat, _write@);
         }
         proof_with! { |= _write }
         ()
