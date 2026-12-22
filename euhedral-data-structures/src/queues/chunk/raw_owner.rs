@@ -10,8 +10,11 @@ mod native;
 use super::{Chunk, SlotStorage, TaggedSlot};
 use crate::box_lease::{self, BoxLease};
 #[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, LoadData, load_relaxed};
+#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ThreadView;
 use euhedral_weak_memory::thread_view::ViewSeen;
+use std::sync::atomic::Ordering;
 use vstd::prelude::*;
 use vstd::raw_ptr::PointsTo;
 use vstd::raw_ptr::ptr_ref;
@@ -149,7 +152,6 @@ verus! {
 /// accesses must have ended, and initialization and earlier access must happen
 /// before recovery.
 #[inline(always)]
-#[allow(dead_code, reason = "published teardown still requires final ownership evidence")]
 pub(in crate::queues) unsafe fn recover_raw<T, S: SlotStorage<T>>(
     pointer: *mut Chunk<T, S>, Tracked(custody): Tracked<ChunkLease<T, S>>,
     Tracked(view): Tracked<ViewSeen>,
@@ -164,6 +166,45 @@ pub(in crate::queues) unsafe fn recover_raw<T, S: SlotStorage<T>>(
 }
 
 } // verus!
+
+/// Recovers one retired allocation and reads its recorded successor.
+///
+/// # Safety
+///
+/// The caller must hold the exact live allocation and exclusive ownership of
+/// its destruction. All shared borrows and earlier accesses must have ended
+/// and be ordered before this call.
+#[inline(always)]
+#[verus_verify]
+#[verus_spec(result =>
+    with Tracked(custody): Tracked<ChunkLease<T, S>>,
+        Tracked(next): Tracked<&AtomicPointsTo<*mut Chunk<T, S>>>,
+        Tracked(view): Tracked<&mut ViewSeen> -> read: Ghost<LoadData>
+    requires
+        custody.binds(pointer),
+        old(view)@.contains(custody.initialized_at()),
+        next.loc() == custody.chunk_value().successor_location(),
+    ensures
+        *result.0 == custody.chunk_value(),
+        read@.order == Ordering::Relaxed,
+        load_relaxed(*next, old(view)@, final(view)@, result.1, read@.timestamp, read@.message_view),
+    opens_invariants none
+    no_unwind
+)]
+pub(in crate::queues) unsafe fn reclaim_chunk<T, S: SlotStorage<T>>(
+    pointer: *mut Chunk<T, S>,
+) -> (Box<Chunk<T, S>>, *mut Chunk<T, S>) {
+    // SAFETY: The caller transfers the still-owned allocation for this exact pointer.
+    let boxed =
+        verus_exec_expr! { unsafe { recover_raw(pointer, Tracked(custody), Tracked(*view)) } };
+    proof_decl! { let ghost read; }
+    let successor = {
+        proof_with! { Tracked(next), Tracked(view) => Ghost(read) }
+        boxed.successor().load(Ordering::Relaxed)
+    };
+    proof_with! { |= Ghost(read) }
+    (boxed, successor)
+}
 
 #[cfg(test)]
 #[path = "../../../tests/unit/queues/chunk/raw_owner.rs"]
