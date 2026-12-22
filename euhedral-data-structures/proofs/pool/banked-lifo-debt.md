@@ -74,9 +74,16 @@ the parked roster. Discharge returns the actor before Remove reserves a
 proposal.
 [Payment position](../../src/pool/banked_lifo/verus/quota.rs)
 
+The last admitted pop supplies its own actor and keeps its idle right
+while Clear settles the predecessor. A drain lends one actor from the
+nonempty roster issued by its successful close comparison. After
+settlement, Clear returns the actor to the pop or to its original drain
+roster, along with the caller's live membership. Push and retry still
+need to compose their sponsorship at the outer Clear calls.
+[Clear after admission](../../src/pool/banked_lifo/cohort_clear_admitted.rs)
+
 Outstanding obligations still need a payer from the root's actual
-ownership. Clear still needs to carry the caller's admission or drain
-authority into settlement. After a nonfinal discharge, surviving record
-references supply their own accounting. Complete quota coverage and
-the outer pop retry proof remain open.
+ownership. After a nonfinal discharge, surviving record references
+supply their own accounting. Complete quota coverage and the outer pop
+retry proof remain open.
 [Snapshot records and reference counts](banked-lifo-records.md)
