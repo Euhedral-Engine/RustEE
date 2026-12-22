@@ -1,6 +1,7 @@
 // verus: proven
 //! Exact pointer-word publication, access, and retirement for compact slots.
 
+mod bounded_poll;
 pub(super) mod bounded_release;
 mod native;
 

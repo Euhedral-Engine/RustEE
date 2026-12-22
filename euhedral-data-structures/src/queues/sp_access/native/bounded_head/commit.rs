@@ -55,7 +55,7 @@ impl QueueWord {
         requires
             self.loc() == shared.constant().window.head,
             old(reader).id() == shared.constant().reader,
-            !old(reader)@.parked, !old(reader)@.claimed,
+            !old(reader)@.parked, !old(reader)@.claimed(),
             old(reader)@.ticket == old(reader)@.published + 1,
             old(view)@.contains(old(reader)@.seen),
             represents(value, 2 * old(reader)@.ticket),

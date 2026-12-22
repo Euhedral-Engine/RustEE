@@ -58,7 +58,7 @@ pub(in crate::queues) proof fn prepare_terminal<R: Objective, E: Objective, V>(
     requires
         PhysicalInterval::inv(key, parts),
         Window::from_parts(parts.0).reservation().is_none(),
-        reader.id() == key.reader, !reader@.claimed,
+        reader.id() == key.reader, !reader@.claimed(),
         seen.contains(key.initial), seen.contains(reader@.seen),
         forall |i: usize| #[trigger] parts.1.1.0@.contains_key(i)
             ==> seen.contains(parts.1.1.0@[i].1.message),

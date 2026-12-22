@@ -128,7 +128,7 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
             !self.without_bounded_protocol(),
             self.compact_bounded_protocol().matches_core(self),
             reader.id() == self.compact_bounded_protocol().reader_id(),
-            !reader@.claimed, !reader@.parked,
+            !reader@.claimed(), !reader@.parked,
         opens_invariants [self.compact_bounded_protocol().namespace()]
         no_unwind
     )]

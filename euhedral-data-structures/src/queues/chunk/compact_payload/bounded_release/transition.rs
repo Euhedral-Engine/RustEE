@@ -133,7 +133,7 @@ impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, LiveInterval> f
             parts.1.1.0@, parts.1.1.1.0@, parts.1.1.1.1)
         &&& parked.is_some() == parts.1.1.1.0@.parked
         &&& (parked matches Some(reader) ==> reader.id() == key.reader
-            && reader@ == parts.1.1.1.0@ && !reader@.claimed)
+            && reader@ == parts.1.1.1.0@ && !reader@.claimed())
     }
 
     closed spec fn completed(

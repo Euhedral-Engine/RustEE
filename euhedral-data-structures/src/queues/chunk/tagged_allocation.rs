@@ -9,7 +9,7 @@ use crate::queues::sp_access::verus::HeadFloor;
 use crate::queues::verus::bounded_physical::live::{PhysicalWriter, WriterProgress};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::{
-    Cells, PhysicalInvariant, PhysicalReader, ReaderProgress, install,
+    Cells, ClaimedWord, PhysicalInvariant, PhysicalReader, ReaderProgress, install,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_reuse_view::covers_head_message;
@@ -182,6 +182,7 @@ pub(in crate::queues) proof fn install_physical<T, R: Objective>(
     ensures
         out.0.constant().window == key, out.0.constant().vacancy == EMPTY,
         out.0.constant().payload == tagged_payload_word(),
+        out.0.constant().claim_word == (|word: u8| ClaimedWord::Tag(word)),
         out.0.constant().records == records,
         out.0.constant().reader == out.1.id(), out.0.constant().initial == out.2@,
         out.0.namespace() == namespace,
@@ -189,7 +190,7 @@ pub(in crate::queues) proof fn install_physical<T, R: Objective>(
         out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: producer_seen@, floor }),
         out.0.constant().vacant == (|i: usize, value: ViewAt<PointsTo<T>>, seen: ThreadView|
             tagged_vacancy(slots, i, value, seen)),
-        out.1@ == (ReaderProgress { ticket: 0, published: 0, claimed: false, parked: false, seen: out.2@ }),
+        out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, parked: false, seen: out.2@ }),
         out.2@.contains(init.1@),
         out.2@.contains(producer_seen@), out.2@.contains(allocation_seen@),
 {
@@ -215,7 +216,7 @@ pub(in crate::queues) proof fn install_physical<T, R: Objective>(
         assert(values[i].value() == original[i].0);
         assert(original.contains_key(i));
     };
-    let tracked (invariant, reader, writer) = install(key, EMPTY, tagged_payload_word(), initialized@,
+    let tracked (invariant, reader, writer) = install(key, EMPTY, tagged_payload_word(), |word: u8| ClaimedWord::Tag(word), initialized@,
         namespace, records, |i, value, seen| tagged_vacancy(slots, i, value, seen),
         values, window, histories, floor, producer_seen@);
     (invariant, reader, initialized, writer)

@@ -13,14 +13,32 @@ verus! {
 pub(in crate::queues) ghost struct ReaderProgress {
     pub ticket: int,
     pub published: int,
-    pub claimed: bool,
+    pub claim: Option<FrontClaim>,
     pub parked: bool,
     pub seen: ThreadView,
 }
 
+/// The exact word observed by the sole consumer before it empties the slot.
+#[allow(dead_code, reason = "the exact claim word and timestamp erase from native Rust")]
+pub(in crate::queues) ghost struct FrontClaim {
+    pub slot: CellId,
+    pub stamp: nat,
+    pub word: ClaimedWord,
+}
+
+#[allow(dead_code, reason = "the exact claim word and timestamp erase from native Rust")]
+pub(in crate::queues) ghost enum ClaimedWord {
+    Tag(u8),
+    Pointer(Ghost<*mut u8>),
+}
+
 impl ReaderProgress {
+    pub(in crate::queues) open spec fn claimed(self) -> bool {
+        self.claim.is_some()
+    }
+
     pub(in crate::queues) open spec fn at_published_head(self) -> bool {
-        !self.claimed && self.ticket == self.published
+        !self.claimed() && self.ticket == self.published
     }
 }
 

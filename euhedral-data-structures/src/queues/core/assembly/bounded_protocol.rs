@@ -54,7 +54,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         &&& actors.key@.matches_core(self) &&& actors.key@.capacity == capacity
         &&& S::bounded_slots_match(self.bounded_state(), actors.binding@.slot_values(), actors.key@,
             bounded_slot_namespace(), actors.reader.id(), actors.writer.id(), actors.slots_seen@)
-        &&& actors.reader@ == (ReaderProgress { ticket: 0, published: 0, claimed: false, parked: false, seen: actors.slots_seen@ })
+        &&& actors.reader@ == (ReaderProgress { ticket: 0, published: 0, claim: None, parked: false, seen: actors.slots_seen@ })
         &&& actors.writer@.end == 0 &&& !actors.writer@.reserved
         &&& actors.writer@.floor == actors.entry.origin()
         &&& actors.writer@.seen == actors.words_seen@
@@ -80,7 +80,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& actors.key@.matches_core(self) &&& actors.key@.capacity == capacity
                 &&& S::bounded_slots_match(protocol, actors.binding@.slot_values(), actors.key@,
                     namespace, actors.reader.id(), actors.writer.id(), actors.slots_seen@)
-                &&& actors.reader@ == (ReaderProgress { ticket: 0, published: 0, claimed: false, parked: false, seen: actors.slots_seen@ })
+                &&& actors.reader@ == (ReaderProgress { ticket: 0, published: 0, claim: None, parked: false, seen: actors.slots_seen@ })
                 &&& actors.writer@.end == 0 &&& !actors.writer@.reserved
                 &&& actors.writer@.floor == actors.entry.origin()
                 &&& actors.writer@.seen == actors.words_seen@
@@ -223,7 +223,7 @@ impl<T> Core<T, TaggedSlot<T>> {
             aux@.5@.tickets.valid(), aux@.5@.tickets.visible(aux@.2@),
             aux@.5@.tickets.positions().tail == 0,
             aux@.5@.tickets.positions().epoch == 2 * capacity,
-            aux@.0@ == (ReaderProgress { ticket: 0, published: 0, claimed: false, parked: false, seen: aux@.4@ }),
+            aux@.0@ == (ReaderProgress { ticket: 0, published: 0, claim: None, parked: false, seen: aux@.4@ }),
             final(self).initial_allocation_view() == Some(aux@.3@),
             final(self).role_fields() == old(self).role_fields(),
             final(self).ring_layout() == old(self).ring_layout(),
@@ -299,7 +299,7 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
             aux@.5@.tickets.valid(), aux@.5@.tickets.visible(aux@.2@),
             aux@.5@.tickets.positions().tail == 0,
             aux@.5@.tickets.positions().epoch == 2 * capacity,
-            aux@.0@ == (ReaderProgress { ticket: 0, published: 0, claimed: false, parked: false, seen: aux@.4@ }),
+            aux@.0@ == (ReaderProgress { ticket: 0, published: 0, claim: None, parked: false, seen: aux@.4@ }),
             final(self).initial_allocation_view() == Some(aux@.3@),
             final(self).role_fields() == old(self).role_fields(),
             final(self).ring_layout() == old(self).ring_layout(),

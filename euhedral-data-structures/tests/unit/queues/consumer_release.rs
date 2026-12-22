@@ -241,7 +241,7 @@ fn the_issued_compact_reader_acquires_its_actual_bounded_front<T: CompactPointer
     requires
         shared.constant().window.matches_core(core),
         old(reader).id() == shared.constant().reader,
-        !old(reader)@.parked, !old(reader)@.claimed,
+        !old(reader)@.parked, !old(reader)@.claimed(),
         old(reader)@.ticket == old(reader)@.published + 1,
         old(view)@.contains(old(reader)@.seen),
         crate::queues::verus::sp_credit::represents(next, 2 * old(reader)@.ticket),
