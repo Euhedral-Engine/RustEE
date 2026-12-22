@@ -22,7 +22,7 @@ use super::super::record::NO_DEBT;
 use super::super::references::ReferenceCount;
 use super::IdStart;
 use super::UniqueElementToken;
-use super::backings::ChargeTicket;
+use super::backings::{BackingPred, BackingState, ChargeTicket};
 use super::debt_calls::{DebtCheckout, DebtResult, debt_calls};
 use super::epoch_charges::epoch_charges;
 use super::epoch_refs::{EpochIdentity, EpochLifetime};
@@ -46,7 +46,8 @@ euhedral_weak_memory::objective_tokens!(ref_model {
     root_candidates,
     debt_drafts,
     escrow_rights,
-    rejections
+    rejections,
+    coverage_updates
 });
 
 verus! {
@@ -68,6 +69,7 @@ pub ghost struct RefState {
     pub escrowed: bool,
     pub rejected: bool,
     pub zero_rejection: Option<(nat, MetadataBinding)>,
+    pub coverage_updated: Option<nat>,
 }
 
 impl RefState {
@@ -576,7 +578,9 @@ tokenized_state_machine! {
             #[sharding(map)]
             pub escrow_rights: Map<nat, ()>,
             #[sharding(map)]
-            pub rejections: Map<nat, MetadataBinding>,
+            pub rejections: Map<nat, RejectedCoverage>,
+            #[sharding(map)]
+            pub coverage_updates: Map<nat, RejectedCoverage>,
             #[sharding(storage_map)]
             pub raw_rights: Map<nat, RawActorRight>,
             #[sharding(storage_map)]
@@ -699,6 +703,15 @@ tokenized_state_machine! {
         }
 
         #[invariant]
+        pub fn coverage_update_order(&self) -> bool {
+            &&& self.state.zero_rejection.is_some() ==> self.state.count == 0
+            &&& forall|at: nat| #[trigger] self.coverage_updates.dom().contains(at) ==>
+                at < self.state.region.first || self.state.coverage_updated.is_some()
+                    && at <= self.state.coverage_updated.unwrap()
+            &&& self.state.coverage_updated.is_some() ==> self.state.coverage_updated.unwrap() <= self.state.region.last
+        }
+
+        #[invariant]
         pub fn zero_ownership(&self) -> bool {
             &&& self.zero.is_some() == (self.state.count == 0)
             &&& self.zero.is_some() ==> self.zero.unwrap() == (self.state.region.first, self.state.start_view, self.state.zero_rejection)
@@ -710,9 +723,11 @@ tokenized_state_machine! {
                 init slot_catalog = slot_catalog;
                 init record = record;
                 init state = RefState { region: RefRegion { first, last: first }, count: 0, start_view: view, lease: None, publication: None, units: Multiset::empty(), taking_debt: None, attempts: Map::empty(),
-                    birth_count: 0, raw: Map::empty(), raw_units: Map::empty(), escrowed: false, rejected: false, zero_rejection: None };
+                    birth_count: 0, raw: Map::empty(), raw_units: Map::empty(), escrowed: false, rejected: false,
+                    zero_rejection: None, coverage_updated: None };
                 init escrow_rights = Map::empty();
                 init rejections = Map::empty();
+                init coverage_updates = Map::empty();
                 init raw_rights = Map::empty();
                 init zero = Some((first, view, None));
                 init refs = Multiset::empty();
@@ -727,7 +742,7 @@ tokenized_state_machine! {
 
         transition! {
             publish(previous: (nat, ThreadView, Option<(nat, MetadataBinding)>), at: nat, count: nat, message: ThreadView, lease: RecordLease) {
-                require(0 < count <= pre.slot_catalog.1 + 1 && at > pre.state.region.first);
+                require(0 < count <= pre.slot_catalog.1 + 1 && at > pre.state.region.last);
                 require(pre.state.raw.dom().is_empty());
                 remove zero -= Some(previous);
                 let introduced = units(RefUnit { raw: None, birth: at, view: message }, count);
@@ -742,14 +757,15 @@ tokenized_state_machine! {
                 update state = RefState {
                     region: RefRegion { first: at, last: at }, count, start_view: message,
                     lease: Some(lease), publication: Some(made), units: introduced, taking_debt: None, attempts: pre.state.attempts,
-                    birth_count: count, raw: Map::empty(), raw_units: Map::empty(), escrowed: false, rejected: false, zero_rejection: None,
+                    birth_count: count, raw: Map::empty(), raw_units: Map::empty(), escrowed: false, rejected: false,
+                    zero_rejection: None, coverage_updated: None,
                 };
             }
         }
 
         transition! {
             sample(region: RefRegion) {
-                require(region.first == pre.state.region.first);
+                require(region.first == pre.state.region.first && region.last >= pre.state.region.last);
                 update state = RefState { region, ..pre.state };
             }
         }
@@ -778,13 +794,35 @@ tokenized_state_machine! {
                 require(pre.state.region.first == birth);
                 require(0 < pre.state.count <= pre.state.raw.dom().len());
                 remove escrow_rights -= [birth => ()];
-                add rejections += [birth => pre.state.publication.unwrap().binding];
-                update state = RefState { rejected: true, ..pre.state };
+                let row = RejectedCoverage { birth, binding: pre.state.publication.unwrap().binding,
+                    at: pre.state.region.last, raw: Some(pre.state.raw_units.dom()) };
+                add rejections += [birth => row];
+                update state = RefState { rejected: true, coverage_updated: Some(row.at), ..pre.state };
             }
         }
 
         #[inductive(reject)]
         fn reject_inductive(pre: Self, post: Self, birth: nat) {}
+
+        transition! {
+            register_coverage_update() {
+                require(pre.state.rejected || pre.state.zero_rejection.is_some());
+                let at = pre.state.region.last;
+                require(pre.state.coverage_updated.is_none() || pre.state.coverage_updated.unwrap() < at);
+                let row = if pre.state.rejected {
+                    RejectedCoverage { birth: pre.state.region.first, binding: pre.state.publication.unwrap().binding,
+                        at, raw: Some(pre.state.raw_units.dom()) }
+                } else {
+                    let (birth, binding) = pre.state.zero_rejection.unwrap();
+                    RejectedCoverage { birth, binding, at, raw: None }
+                };
+                add coverage_updates += [at => row];
+                update state = RefState { coverage_updated: Some(at), ..pre.state };
+            }
+        }
+
+        #[inductive(register_coverage_update)]
+        fn register_coverage_update_inductive(pre: Self, post: Self) {}
 
         property! {
             observe_raw_pins() {
@@ -822,7 +860,7 @@ tokenized_state_machine! {
         transition! {
             take(region: RefRegion, right: RawActorRight) {
                 let actor = right.key();
-                require(pre.state.count != 0 && region.first == pre.state.region.first);
+                require(pre.state.count != 0 && region.first == pre.state.region.first && region.last >= pre.state.region.last);
                 require(right.instance_id() == pre.slot_catalog.0 && actor < pre.slot_catalog.1);
                 require(right.value() == Some((pre.record, region.first)));
                 require(!pre.state.raw.dom().contains(actor));
@@ -851,7 +889,7 @@ tokenized_state_machine! {
 
         transition! {
             release_some(held: Multiset<RefUnit>, region: RefRegion, actor: Option<nat>) {
-                require(0 < held.len() < pre.state.count && region.first == pre.state.region.first);
+                require(0 < held.len() < pre.state.count && region.first == pre.state.region.first && region.last >= pre.state.region.last);
                 require(carries_raw(held, actor));
                 remove refs -= (held);
                 require(actor.is_some() ==> pre.state.raw.dom().contains(actor.unwrap()));
@@ -872,7 +910,7 @@ tokenized_state_machine! {
 
         transition! {
             release_last(held: Multiset<RefUnit>, region: RefRegion, message: ThreadView, actor: Option<nat>) {
-                require(0 < held.len() == pre.state.count && region.first > pre.state.region.first && pre.state.lease.is_some());
+                require(0 < held.len() == pre.state.count && region.first > pre.state.region.last && pre.state.lease.is_some());
                 require(carries_raw(held, actor));
                 remove refs -= (held);
                 require(actor.is_some() ==> pre.state.raw.dom().contains(actor.unwrap()));
@@ -891,7 +929,7 @@ tokenized_state_machine! {
                     region, count: 0, start_view: message, lease: None, publication: None,
                     units: Multiset::empty(), taking_debt: None, attempts: pre.state.attempts,
                     birth_count: 0, raw: Map::empty(), raw_units: Map::empty(), escrowed: false, rejected: false,
-                    zero_rejection,
+                    zero_rejection, coverage_updated: None,
                 };
             }
         }
@@ -1196,6 +1234,14 @@ pub(in crate::pool::banked_lifo) type RootPublication = ref_model::root_candidat
 pub(in crate::pool::banked_lifo) type DebtDraft = ref_model::debt_drafts;
 pub(in crate::pool::banked_lifo) type EscrowRight = ref_model::escrow_rights;
 pub type RejectedBirth = ref_model::rejections;
+pub type CoverageUpdate = ref_model::coverage_updates;
+
+pub ghost struct RejectedCoverage {
+    pub birth: nat,
+    pub binding: MetadataBinding,
+    pub at: nat,
+    pub raw: Option<Set<nat>>,
+}
 
 /// A raw actor's reference remaining at the rejected candidate's decrement.
 pub(in crate::pool::banked_lifo) ghost struct RawRetainer {
