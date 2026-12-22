@@ -18,7 +18,7 @@ use super::super::word::{END, UNINITIALIZED};
 use super::super::{BankedLifo, LifoHead};
 use super::active_chain::{EpochRegistration, root_epoch};
 use super::backings::{
-    BackingInvariant, BackingPred, BackingState, ChargeTicket, MemberHandle, RootHold,
+    BackingInvariant, BackingPred, BackingState, ChargeTicket, MemberHandle, MemberMode, RootHold,
 };
 use super::chain::{LinkDirectory, publication_in};
 use super::cohort_census::CohortCensus;
@@ -409,6 +409,19 @@ impl CohortAction {
             Self::Clear => previous.0 == 0 && previous.1 != encoding.empty_id()
                 && next == (0, encoding.empty_id()),
         }
+    }
+}
+
+pub(in crate::pool::banked_lifo) open spec fn matches_admission(handle: MemberHandle, prior: CohortMessage, view: ThreadView, amount: u64) -> bool {
+    if prior.publication.is_some() {
+        let published = prior.publication.unwrap();
+        let held = handle.value().record().unwrap();
+        &&& handle.value().record().is_some()
+        &&& held.acquired_for(published.binding.key, view, amount) && held.ordinary()
+        &&& held.publication.value() == published
+        &&& prior.identity == Some((held.publication.instance_id(), held.birth))
+    } else {
+        handle.value() == MemberMode::Direct(None)
     }
 }
 

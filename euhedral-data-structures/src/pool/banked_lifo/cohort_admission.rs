@@ -1,5 +1,5 @@
 // verus: proven
-//! Admission at the physical cohort root comparison.
+//! Pop admission and drain closure at the physical cohort root.
 
 #[cfg(verus_keep_ghost)]
 use super::encoding::FIRST_EPOCH;
@@ -8,10 +8,11 @@ use super::trusted::active_chain::{EpochRegistration, RootEdit, root_epoch};
 #[cfg(verus_keep_ghost)]
 use super::trusted::backings::{MemberId, MemberKey, MemberMode};
 #[cfg(verus_keep_ghost)]
-use super::trusted::pending::BackedPop;
+use super::trusted::pending::{BackedDrain, BackedPop};
 #[cfg(verus_keep_ghost)]
 use super::trusted::root_records::{
-    CohortAction, CohortCas, debt_on_head, exact_debt, registered_epoch, registered_publication,
+    CohortAction, CohortCas, debt_on_head, exact_debt, matches_admission, registered_epoch,
+    registered_publication,
 };
 #[cfg(verus_keep_ghost)]
 use super::word::UNINITIALIZED;
@@ -29,7 +30,7 @@ use super::trusted::ActorPhase;
 #[cfg(verus_keep_ghost)]
 use super::trusted::cohort_actors::CohortActorEdit;
 #[cfg(verus_keep_ghost)]
-use super::trusted::slot_actors::RosterInvariant;
+use super::trusted::slot_actors::{HeadActors, RosterInvariant, actors_accounted};
 #[cfg(verus_keep_ghost)]
 use super::trusted::tagged_actors::SlotActors;
 
@@ -153,6 +154,111 @@ impl BankedLifo {
             }
             let tracked member = if changed.4.is_some() { changed.4.tracked_unwrap().pop } else { None };
             let tracked observed = (changed.0, member, changed.8.member);
+        }
+        proof_with! { |= Tracked(observed) }
+        result.is_ok()
+    }
+
+    #[inline]
+    #[verus_spec(closed =>
+        with Tracked(view): Tracked<&mut ViewSeen>, Ghost(link_ns): Ghost<int>, Ghost(prior): Ghost<(u32, usize)>,
+            Tracked(authority): Tracked<&RosterInvariant> -> receipt: Tracked<(CohortCas, Option<BackedDrain>, Option<HeadActors>)>
+        requires
+            head.uses(self, link_ns), self.record_allocation_shape(), self.owns_debt_registry(),
+            head.fast.uses_roster(*authority), authority.namespace() != self.backing_namespace(),
+            prior.0 > 0, self.encoding.valid(prior.0, prior.1),
+            expected == self.encoding.word(prior.0, prior.1), next == self.encoding.word(0, prior.1),
+            expected != UNINITIALIZED, next != UNINITIALIZED,
+            self.backing_namespace() != head.fast.tagged.namespace(),
+            self.debt_namespace() != self.backing_namespace(), self.debt_namespace() != head.fast.tagged.namespace(),
+        ensures
+            final(view)@.contains(old(view)@), closed == receipt@.1.is_some(), closed == receipt@.2.is_some(),
+            ({
+                let cas = receipt@.0;
+                let tagged = &head.fast.tagged;
+                let log = tagged.record_log_id();
+                let entered = old(view)@;
+                let finished = final(view)@;
+                let at = cas.event.load_timestamp;
+                &&& cas.before.loc() == tagged.cohort_loc() && cas.after.loc() == cas.before.loc()
+                &&& cas.event.success_order == AcqRel && cas.event.failure_order == Some(Acquire) && cas.event.weak == Some(false)
+                &&& cas.roots.is_some() == closed && cas.failed.is_some() == !closed
+                &&& if closed {
+                    let (previous, following) = cas.roots.unwrap();
+                    let epoch = root_epoch(tagged.inline_registration(), previous.value().publication);
+                    let (entitlement, held) = receipt@.1.unwrap();
+                    &&& update_success(cas.before, cas.after, entered, finished, expected, next, AcqRel, cas.event)
+                    &&& cas.before.hist().is_max_timestamp(at) && cas.after.hist().is_max_timestamp(at + 1)
+                    &&& previous.instance_id() == log && following.instance_id() == log
+                    &&& previous.key() == at && following.key() == at + 1
+                    &&& previous.value().view == cas.event.load_message_view && following.value().view == cas.event.store_message_view
+                    &&& finished.contains(previous.value().view) && finished.contains(following.value().view)
+                    &&& previous.value().describes(self.encoding, self.free_records.start_id(), prior)
+                    &&& following.value().describes(self.encoding, self.free_records.start_id(), (0u32, prior.1))
+                    &&& previous.value().tip_describes(self.encoding, (self.link_directory(), self.capacity()), prior)
+                    &&& following.value().tip == previous.value().tip
+                    &&& following.value().publication == previous.value().publication
+                    &&& following.value().identity == previous.value().identity
+                    &&& following.value().closure_describes(self.encoding, tagged.inline_registration(), (0u32, prior.1))
+                    &&& following.value().closure.unwrap().cut == prior.0
+                    &&& entitlement.epoch() == epoch.identity
+                    &&& entitlement.domain() == epoch.domain && entitlement.instance() == epoch.pending
+                    &&& entitlement.cut() == prior.0
+                    &&& held.instance_id() == self.backing_id()
+                    &&& held.key() == (MemberKey { epoch: epoch.identity, pending: epoch.pending, member: MemberId::Drain })
+                    &&& matches_admission(held, previous.value(), finished, prior.0 as u64)
+                    &&& receipt@.2.unwrap().dom().len() == prior.0
+                    &&& actors_accounted(self.slot_actor_id(), self.capacity(),
+                        ActorPhase::Admitted(epoch.pending, MemberId::Drain), receipt@.2.unwrap())
+                    &&& previous.value().describes_debt(tagged.cohort_loc())
+                    &&& exact_debt(cas.prior_debt, previous.value(), self.debt_id())
+                    &&& cas.prior_debt.is_some() ==> debt_on_head(
+                        cas.prior_debt.unwrap().value(), self.encoding, self.free_records.keys(),
+                        self.backing_id(), self.free_epochs.keys(), tagged.inline_registration())
+                    &&& previous.value().publication.is_some() ==> {
+                        let record = previous.value().publication.unwrap();
+                        &&& registered_publication(record, self.free_records.keys())
+                        &&& registered_epoch(record, self.free_epochs.keys(), tagged.inline_registration())
+                        &&& EpochRegistration::described_by(record) && record.backed_by(self.backing_id())
+                    }
+                } else {
+                    let actual = cas.before.hist().value(at);
+                    let failed = cas.failed.unwrap();
+                    &&& cas.before == cas.after && actual != expected
+                    &&& cas.prior_debt.is_none()
+                    &&& failed.instance_id() == log && failed.key() == at
+                    &&& failed.value().word == actual && failed.value().view == cas.event.load_message_view
+                    &&& update_fail(cas.before, cas.after, entered, finished, actual, Acquire, cas.event)
+                }
+            }),
+        no_unwind
+    )]
+    pub(super) fn claim_drain(&self, head: &LifoHead, expected: u64, next: u64) -> bool {
+        proof_decl! {
+            head.project_cohort(self, link_ns);
+            head.project_inline_backing(self, link_ns);
+            let ghost following = (0u32, prior.1);
+            assert(self.encoding.valid(following.0, following.1));
+            let tracked edit = RootEdit { owner: None, fresh: None, ticket: None,
+                observed: None, link: None, adopted: None, read_view: view@ };
+            let tracked backing = self.allocator_backing();
+            let tracked debts = self.allocator_debts();
+            let tracked actor_edit = CohortActorEdit { authority: Some(authority), actor: None, idle: None };
+            let tracked changed;
+        }
+        let result = {
+            proof_with! { Tracked(view), Tracked(None), Tracked(None), Tracked(None), Ghost(prior), Ghost(following),
+            Ghost(CohortAction::Drain), Tracked(edit), Tracked(backing), Tracked(debts),
+            Tracked(None), Tracked(None), Tracked(actor_edit) => Tracked(changed) }
+            head.fast.tagged.compare_cohort(expected, next)
+        };
+        proof_decl! {
+            if result.is_ok() {
+                changed.8.project_transition(CohortAction::Drain, self.slot_actor_id(), self.capacity(),
+                    changed.4.unwrap(), prior.0 as nat);
+            }
+            let tracked drain = if changed.4.is_some() { changed.4.tracked_unwrap().drain } else { None };
+            let tracked observed = (changed.0, drain, changed.8.drain);
         }
         proof_with! { |= Tracked(observed) }
         result.is_ok()
