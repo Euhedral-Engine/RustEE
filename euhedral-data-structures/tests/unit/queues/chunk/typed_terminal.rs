@@ -450,6 +450,7 @@ fn publishes_acquires_and_takes_the_item_in_the_original_compact_slot<T: Compact
     }
 }
 
+mod compact_reuse;
 mod payload_clearance;
 mod terminal_scan;
 

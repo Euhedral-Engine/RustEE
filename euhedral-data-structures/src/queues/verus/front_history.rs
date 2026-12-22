@@ -7,6 +7,7 @@ use crate::queues::sp_access::verus::HeadSample;
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::{
     AtomicPointsTo, LoadData, StoreData, group_view_history, load_acquire, store_insert_history,
+    store_timestamp_in_view,
 };
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::prelude::*;
@@ -67,6 +68,30 @@ impl<V> FrontRead<V> {
             &&& after.contains(full.message)
         }
     }
+}
+
+/// A receiving view that covers the publication cannot read an older vacancy.
+pub(in crate::queues) proof fn read_after_publication<V>(
+    event: FrontRead<V>, vacancy: V, published_before: AtomicPointsTo<V>,
+    published_after: AtomicPointsTo<V>, publishing_view: ThreadView, release: StoreData,
+    reader_seen: ThreadView,
+)
+    requires
+        event.at(published_after.loc(), event.ticket, event.index, vacancy, event.before, event.after),
+        event.follows_vacancy_floor(reader_seen),
+        published_before.loc() == published_after.loc(),
+        publishing_view.contains(reader_seen), event.before.contains(release.message_view),
+        store_timestamp_in_view(published_before, published_after, publishing_view,
+            release.message_view, release.message_view, release.timestamp),
+    ensures
+        event.publication.is_some(),
+        release.timestamp <= event.read.timestamp,
+{
+    event.point.get_timestamp_loc(published_before, reader_seen);
+    published_before.get_timestamp_monotonic(publishing_view, reader_seen);
+    event.point.get_timestamp_loc(published_after, release.message_view);
+    event.point.get_timestamp_monotonic(event.before, release.message_view);
+    assert(event.empty < release.timestamp <= event.read.timestamp);
 }
 
 pub(in crate::queues) open spec fn front_history<V>(

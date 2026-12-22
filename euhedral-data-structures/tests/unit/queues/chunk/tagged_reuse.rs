@@ -12,8 +12,8 @@ use crate::queues::role_access::RoleRight;
 use crate::queues::sp_access::verus::ProducerPositions;
 use crate::queues::verus::bounded_physical::PhysicalReader;
 use crate::queues::verus::bounded_physical::live::PhysicalWriter;
-use crate::queues::verus::front_history::FrontRead;
 use crate::queues::verus::front_history::poll::SlotClear;
+use crate::queues::verus::front_history::read_after_publication;
 use crate::queues::verus::sp_credit::represents;
 use euhedral_weak_memory::atomic_weak::group_view_history;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
@@ -22,27 +22,6 @@ use vstd::prelude::*;
 
 verus! {
 broadcast use {group_view_history, group_thread_view_axioms};
-
-proof fn cannot_read_the_preceding_vacancy(
-    event: FrontRead<u8>, publish: TaggedCommit<u64>, reader_seen: ThreadView,
-)
-    requires
-        event.at(publish.after.loc(), event.ticket, event.index, EMPTY, event.before, event.after),
-        event.follows_vacancy_floor(reader_seen),
-        publish.before.loc() == publish.after.loc(),
-        publish.seen_before.contains(reader_seen), event.before.contains(publish.release.message_view),
-        euhedral_weak_memory::atomic_weak::store_timestamp_in_view(publish.before, publish.after,
-            publish.seen_before, publish.release.message_view, publish.release.message_view, publish.release.timestamp),
-    ensures
-        event.publication.is_some(),
-        publish.release.timestamp <= event.read.timestamp,
-{
-    event.point.get_timestamp_loc(publish.before, reader_seen);
-    publish.before.get_timestamp_monotonic(publish.seen_before, reader_seen);
-    event.point.get_timestamp_loc(publish.after, publish.release.message_view);
-    event.point.get_timestamp_monotonic(event.before, publish.release.message_view);
-    assert(event.empty < publish.release.timestamp <= event.read.timestamp);
-}
 }
 
 #[verus_verify]
@@ -157,7 +136,8 @@ fn tagged_turn(core: &Core<u64, TaggedSlot<u64>>, tail: i64, item: u64) -> i64 {
         slot.bounded_word_is_tag();
         assert(poll.front.point.loc() == write.after.loc());
         ThreadView::contains_trans(write.seen_before, before, reader_seen);
-        cannot_read_the_preceding_vacancy(poll.front, write, reader_seen);
+        read_after_publication(poll.front, EMPTY, write.before, write.after,
+            write.seen_before, write.release, reader_seen);
         assert(recovered.is_some());
         assert(poll.front.word == FULL);
         assert(write.release.timestamp <= poll.front.read.timestamp);
