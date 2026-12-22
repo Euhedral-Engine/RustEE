@@ -1010,6 +1010,35 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         ));
     }
 
+    if file == "queues/chunk/slot_link/tagged_release.rs"
+        && !one_word_effect(
+            tokens,
+            "release_bounded_tag",
+            "self.atomic.store(FULL, Ordering::Release, Tracked(view), Tracked(&mut point))",
+        )
+    {
+        problems.push((
+            1,
+            "bounded tagged slot must publish FULL once with Release".to_owned(),
+        ));
+    }
+    if file == "queues/chunk/tagged_payload/bounded_release.rs"
+        && !method_body(tokens, "publish_bounded_payload").is_some_and(|body| {
+            let put = super::tokens::tokens("self.value.put(value);");
+            let publish = super::tokens::tokens("self.state.release_bounded_tag(core, self);");
+            let site = |expected: &[Token]| body.windows(expected.len()).enumerate()
+                .filter(|(_, window)| window.iter().map(|token| &token.text)
+                    .eq(expected.iter().map(|token| &token.text)))
+                .map(|(index, _)| index).collect::<Vec<_>>();
+            matches!((site(&put).as_slice(), site(&publish).as_slice()), ([put], [publish]) if put < publish)
+                && body.windows(2).filter(|pair|
+                    matches!(pair[0].text.as_str(), "put" | "release_bounded_tag") && pair[1].text == "("
+                ).count() == 2
+        })
+    {
+        problems.push((1, "bounded tagged payload must initialize the original value cell before publication".to_owned()));
+    }
+
     if file == "queues/sp_access/native/bounded_tail.rs"
         && !one_word_effect(
             tokens,

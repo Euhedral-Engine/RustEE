@@ -571,3 +571,112 @@ fn releases_the_original_compact_item_into_the_adopted_bounded_allocation<T: Com
         core.return_compact_bounded_reader();
     }
 }
+
+#[verus_verify]
+fn releases_the_original_tagged_item_into_the_adopted_bounded_allocation(item: u64) {
+    proof! { assert(1 < crate::queues::queue_utils::MAX_SIZE) by (compute); }
+    proof_decl! {
+        let tracked producer;
+        let tracked producer_seen;
+        let tracked consumer;
+        let tracked consumer_seen;
+        let tracked start;
+        let tracked pending;
+        let ghost original = item;
+    }
+    let mut core = {
+        proof_with! { => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending)) }
+        Core::<u64, TaggedSlot<u64>>::bounded(1, true, true)
+    };
+    proof_decl! { let tracked attached; }
+    {
+        proof_with! { Ghost(1), Ghost(3), Tracked(start), Tracked(&pending) => Tracked(attached) }
+        core.attach_tagged_bounded_protocol();
+    }
+    let owner = std::sync::Arc::new(core);
+    verus_exec_expr! { Core::register_arc(&owner, Tracked(pending)) };
+    let core = &*owner;
+    let protocol = verus_exec_expr! { core.borrow_tagged_bounded_protocol() };
+    proof_decl! {
+        let tracked (reader, _, words, allocation, slot_view, mut next_writer) = attached;
+        let tracked producer = producer.tracked_unwrap();
+        let tracked consumer = consumer.tracked_unwrap();
+        let tracked protocol = protocol.get();
+        let tracked invariant = protocol.borrow_slots(core);
+        let ghost binding = protocol.binding();
+        let tracked mut seen = producer_seen.join(consumer_seen).join(words).join(allocation).join(slot_view);
+        let ghost key = invariant.constant();
+        reveal_with_fuel(vstd::arithmetic::power::pow, 4);
+        assert(vstd::arithmetic::power2::pow2(1) == 2) by (compute);
+        crate::queues::queue_utils::rounded_power_of_two(2, 1);
+        assert(key.window.cells.len() == 2);
+        assert(key.index(next_writer@.end) == 0) by (compute);
+        assert(core.slot_index(0) == 0) by (compute);
+        let tracked returned;
+        let ghost publication;
+    }
+    let slot = unsafe {
+        proof_with! { Ghost(binding), Tracked(&producer), Tracked(&mut seen) }
+        core.bounded_tail_slot(0)
+    };
+    {
+        proof_with! { Tracked(protocol), Tracked(&mut next_writer), Tracked(&mut seen), Tracked(producer) => (Tracked(returned), Ghost(publication)) }
+        slot.publish_bounded_payload(core, item);
+    }
+    proof! {
+        assert(next_writer@.end == 1);
+        assert(next_writer@.tickets.positions().tail == 0);
+        assert(returned.matches(&core.role_fields().producer_flag()));
+        assert(publication.1.0.value().value() == original);
+        assert(publication.0.word == FULL);
+        assert(seen@.contains(publication.0.message));
+    }
+    let next = {
+        proof_with! { Ghost(0) }
+        crate::queues::queue_utils::sp_next_ticket(0)
+    };
+    proof_decl! {
+        assert(crate::queues::queue_utils::INCREMENT == 2) by (compute);
+        assert(crate::queues::verus::sp_credit::represents(next, 2));
+        let ghost commit;
+    }
+    {
+        proof_with! {
+            Tracked(invariant), Tracked(&mut next_writer), Tracked(&mut seen), Tracked(&returned) => Ghost(commit)
+        }
+        core.commit_bounded_tail::<tagged::PublicationParts<u64>, tagged::Vacancy<u64>, u8>(next);
+    }
+    proof! {
+        assert(commit.order == Ordering::Release);
+        assert(next_writer@.tickets.tail_word().loc() == core.tail_counter().loc());
+        assert(next_writer@.tickets.positions().tail == 2);
+        assert(seen@.contains(publication.0.message));
+    }
+    let front = unsafe {
+        proof_with! { Ghost(binding), Tracked(&consumer), Tracked(&seen) }
+        core.bounded_head_slot(0)
+    };
+    proof_decl! {
+        assert(front.bounded_word() == key.window.cells[0]);
+        front.bounded_word_is_tag();
+        let ghost acquired;
+        let ghost published;
+    }
+    let observed = {
+        proof_with! {
+            Tracked(invariant), Tracked(&reader), Tracked(&mut seen) => (Ghost(acquired), Ghost(published))
+        }
+        front
+            .state
+            .observe_bounded::<tagged::PublicationParts<u64>, tagged::Vacancy<u64>>()
+    };
+    proof! {
+        assert(observed == EMPTY || observed == FULL);
+        assert(acquired.order == Ordering::Acquire);
+        assert(published matches Some(full) ==> full.word == observed && seen@.contains(full.message));
+    }
+    {
+        proof_with! { Tracked(reader) }
+        core.return_tagged_bounded_reader();
+    }
+}

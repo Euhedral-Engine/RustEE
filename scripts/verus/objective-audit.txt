@@ -77,6 +77,7 @@ euhedral-data-structures/src/queues/verus/bounded_spsc.rs ReservedTicket objecti
 euhedral-data-structures/src/queues/verus/bounded_spsc.rs Window objective
 euhedral-data-structures/src/queues/verus/chunk_access.rs CellLease objective
 euhedral-data-structures/src/queues/chunk/compact_payload.rs CompactPublication objective
+euhedral-data-structures/src/queues/chunk/slot_link/tagged_release.rs TaggedRelease objective
 euhedral-data-structures/src/queues/chunk/compact_payload/bounded_release/transition.rs CompactWrite objective
 euhedral-data-structures/src/queues/chunk/compact_payload/bounded_release/transition.rs PendingWrite objective
 euhedral-data-structures/src/queues/chunk/compact_payload.rs CompactRead contains-negative

@@ -1271,6 +1271,38 @@ fn sealed_link_evidence_uses_release_and_acquire_for_both_tags() {
 }
 
 #[test]
+fn a_bounded_tagged_slot_initializes_before_releasing_full() {
+    let (_, _, sources) = read_workspace();
+    for (file, original, replacement, expected) in [
+        (
+            "slot_link/tagged_release.rs",
+            "self.atomic.store(FULL, Ordering::Release",
+            "self.atomic.store(FULL, Ordering::Relaxed",
+            "bounded tagged slot must publish FULL once with Release",
+        ),
+        (
+            "tagged_payload/bounded_release.rs",
+            "self.value.put(value);",
+            "panic!();",
+            "bounded tagged payload must initialize the original value cell before publication",
+        ),
+    ] {
+        let path = format!("euhedral-data-structures/src/queues/chunk/{file}");
+        let source = &sources
+            .iter()
+            .find(|source| source.path == path)
+            .unwrap()
+            .text;
+        assert!(cleanup_effect_problems(&path, &tokens(source)).is_empty());
+        assert_eq!(source.matches(original).count(), 1);
+        let mutant = source.replacen(original, replacement, 1);
+        let problems = cleanup_effect_problems(&path, &tokens(&mutant));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].1, expected);
+    }
+}
+
+#[test]
 fn the_bounded_tail_is_published_once_with_release() {
     let (_, _, sources) = read_workspace();
     let path = "euhedral-data-structures/src/queues/sp_access/native/bounded_tail.rs";

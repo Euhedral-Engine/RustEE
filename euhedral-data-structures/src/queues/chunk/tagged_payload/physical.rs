@@ -30,7 +30,8 @@ pub tracked struct TaggedBoundedState<T> {
 
 
 pub(in crate::queues::chunk) type PublicationParts<T> = (ViewAt<PointsTo<T>>, Ghost<(StoreData, CellId)>);
-pub(in crate::queues::chunk) type Vacancy<T> = ViewAt<PointsTo<T>>;
+pub(in crate::queues::chunk) type TaggedCell<T> = ViewAt<PointsTo<T>>;
+pub(in crate::queues::chunk) type Vacancy<T> = TaggedCell<T>;
 
 pub(in crate::queues::chunk) closed spec fn records<T>(
     slots: Seq<TaggedSlot<T>>, index: usize, parts: PublicationParts<T>, point: AtomicPointsTo<u8>, message: FrontMessage<u8>,
@@ -115,6 +116,8 @@ impl<T> TaggedBoundedState<T> {
         self.slots.constant().initial
     }
 
+    pub(in crate::queues) closed spec fn namespace(&self) -> int { self.slots.namespace() }
+
     pub(in crate::queues) closed spec fn shared_key(&self) -> PhysicalKey<PublicationParts<T>, Vacancy<T>, u8> {
         self.slots.constant()
     }
@@ -144,6 +147,8 @@ impl<T> TaggedBoundedState<T> {
         requires self.matches_core(core),
         ensures
             core.retains_first_chunk(self.binding().pointer(), self.binding().slot_values()),
+            shared.constant() == self.shared_key(),
+            shared.namespace() == self.namespace(),
             shared.constant().window.matches_core(core),
             shared.constant().window.cells == physical_cells(self.binding().slot_values(),
                 |slot: TaggedSlot<T>| slot.bounded_word()),
@@ -169,7 +174,7 @@ impl<T> TaggedBoundedState<T> {
             out.0.matches_core(core), out.0.reader_id() == out.1.id(),
             out.0.initial_view() == out.5@,
             out.0.writer_id() == out.6.id(),
-            out.6@.end == 0, out.6@.seen == out.3@, out.6@.floor == out.2.origin(),
+            out.6@.end == 0, !out.6@.reserved, out.6@.seen == out.3@, out.6@.floor == out.2.origin(),
             out.6@.tickets.valid(), out.6@.tickets.visible(out.3@),
             out.6@.tickets.positions().tail == 0,
             out.6@.tickets.positions().epoch == 2 * capacity,

@@ -145,8 +145,12 @@ pub(in crate::queues) open spec fn physical_valid<R: Objective, E: Objective, V>
         &&& cell_valid(key, i, cell, current(publication, i), reader.seen)
         &&& vacancy_origin(key, window, i, cell)
     }
-    &&& forall |i: usize| #[trigger] vacant.contains_key(i)
-        <==> i < key.window.cells.len() && !publication.contains_key(i)
+    &&& forall |i: usize| {
+        let empty = i < key.window.cells.len() && !publication.contains_key(i);
+        let rear = window.reservation().is_some() && i == key.index(window.end());
+        &&& #[trigger] vacant.contains_key(i) ==> empty
+        &&& empty && !rear ==> vacant.contains_key(i)
+    }
     &&& forall |i: usize| vacant.contains_key(i) ==>
         (key.vacant)(i, #[trigger] vacant[i], if window.retired.contains_key(i as int) { cells[i].1@.1 } else { key.initial })
     &&& forall |i: usize| #[trigger] publication.contains_key(i) ==>
@@ -231,13 +235,13 @@ pub(in crate::queues) proof fn install<R: Objective, E: Objective, V>(
         out.0.constant() == (PhysicalKey { window: key, vacancy, payload, records, vacant, initial: initialized, reader: out.1.id(), writer: out.2.id() }),
         out.0.namespace() == namespace,
         out.1@ == (ReaderProgress { ticket: 0, claimed: false, parked: false, seen: initialized }),
-        out.2@ == (WriterProgress { tickets: window.tickets, end: 0, seen: producer_seen, floor }),
+        out.2@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: producer_seen, floor }),
 {
     let tracked (reader, owner) = GhostVarAuth::new(ReaderProgress {
         ticket: 0, claimed: false, parked: false, seen: initialized,
     });
     let tracked (writer, writer_owner) = GhostVarAuth::new(WriterProgress {
-        tickets: window.tickets, end: window.end(), seen: producer_seen, floor,
+        tickets: window.tickets, end: window.end(), reserved: false, seen: producer_seen, floor,
     });
     let ghost physical = PhysicalKey {
         window: key, vacancy, payload, records, vacant, initial: initialized,
@@ -464,7 +468,6 @@ pub(in crate::queues) proof fn finish_release<R: Objective, E: Objective, V>(
     key: PhysicalKey<R, E, V>, tracked parts: PhysicalParts<R, E, V>,
     tracked reserved: RearReservation, tracked right: R,
     prior: AtomicPointsTo<V>, word: V, release: StoreData, start: ThreadView, after: ThreadView,
-    prior_vacancy: E,
 ) -> (tracked out: (PhysicalParts<R, E, V>, RoleRight))
     requires
         parts.1.1.1.0.id() == key.reader,
@@ -475,7 +478,7 @@ pub(in crate::queues) proof fn finish_release<R: Objective, E: Objective, V>(
             parts.1.0.insert(key.index(Window::from_parts(parts.0).end()),
                 (prior, parts.1.0[key.index(Window::from_parts(parts.0).end())].1)),
             parts.1.1.0@, parts.1.1.1.0@,
-            parts.1.1.1.1.insert(key.index(Window::from_parts(parts.0).end()), prior_vacancy)),
+            parts.1.1.1.1),
         !parts.1.1.1.1.contains_key(key.index(Window::from_parts(parts.0).end())),
         release.order == Ordering::Release,
         (key.payload)(word), word != key.vacancy,
@@ -507,8 +510,7 @@ pub(in crate::queues) proof fn finish_release<R: Objective, E: Objective, V>(
     let ghost index = key.index(ticket);
     let ghost (point, empty) = cells[index];
     let ghost old_cells = cells.insert(index, (prior, empty));
-    let ghost old_vacancies = vacant.insert(index, prior_vacancy);
-    assert(physical_valid(key, snapshot, old_cells, publication, reader@, old_vacancies));
+    assert(physical_valid(key, snapshot, old_cells, publication, reader@, vacant));
     assert(index < key.window.cells.len());
     assert forall |i: usize| #[trigger] cells.contains_key(i) <==> i < key.window.cells.len() by {
         assert(old_cells.contains_key(i) == cells.contains_key(i));
@@ -539,8 +541,7 @@ pub(in crate::queues) proof fn finish_release<R: Objective, E: Objective, V>(
     assert forall |i: usize| #[trigger] vacant.contains_key(i)
         <==> i < key.window.cells.len() && !updated.contains_key(i) by {
         if i != index {
-            assert(old_vacancies.contains_key(i) == vacant.contains_key(i));
-            assert(old_vacancies.contains_key(i) <==> i < key.window.cells.len() && !publication.contains_key(i));
+            assert(vacant.contains_key(i) <==> i < key.window.cells.len() && !publication.contains_key(i));
         }
     };
     assert forall |i: usize| i < key.window.cells.len() implies {
@@ -587,7 +588,7 @@ pub(in crate::queues) proof fn finish_release<R: Objective, E: Objective, V>(
     }
     assert forall |i: usize| #[trigger] vacant.contains_key(i) implies
         (key.vacant)(i, vacant[i], if window.retired.contains_key(i as int) { cells[i].1@.1 } else { key.initial }) by {
-        assert(i != index && old_vacancies[i] == vacant[i] && old_cells[i] == cells[i]);
+        assert(i != index && old_cells[i] == cells[i]);
         assert(snapshot.retired.contains_key(i as int) == window.retired.contains_key(i as int));
     };
     (pack_physical(key, window, cells, updated, reader, vacant), role)
@@ -619,7 +620,8 @@ pub(in crate::queues) proof fn producer_sees_vacancy<R: Objective, E: Objective,
         }),
     ensures ({
         let cell = parts.1.0[key.index(Window::from_parts(parts.0).end())];
-        sees_latest(cell.0, seen, cell.1@.0)
+        &&& sees_latest(cell.0, seen, cell.1@.0)
+        &&& seen.contains(cell.1@.1)
     }),
 {
     physical_parts_valid(key, parts);
@@ -634,6 +636,7 @@ pub(in crate::queues) proof fn producer_sees_vacancy<R: Objective, E: Objective,
         let origin = floor.unwrap();
         assert(window.valid_retirement(key.window, i as int));
         acquire_covers_clear(window.head, origin, point, cleared, seen);
+        assert(cleared.seen == receipt@.1);
     } else {
         assert(seen.contains(receipt@.1));
         point.get_timestamp_monotonic(seen, receipt@.1);

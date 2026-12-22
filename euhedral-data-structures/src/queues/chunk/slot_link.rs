@@ -4,6 +4,11 @@ use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::{PAtomicWeakPtr, PAtomicWeakU8};
 use vstd::prelude::*;
 
+mod tagged_release;
+
+#[cfg(verus_keep_ghost)]
+pub(super) use tagged_release::TaggedRelease;
+
 use super::successor::native;
 #[cfg(verus_keep_ghost)]
 use super::{LINK, LINK_ADDRESS};

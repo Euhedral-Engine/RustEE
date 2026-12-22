@@ -184,7 +184,7 @@ pub(in crate::queues) proof fn install_physical<T, R: Objective>(
         out.0.constant().reader == out.1.id(), out.0.constant().initial == out.2@,
         out.0.namespace() == namespace,
         out.0.constant().writer == out.3.id(),
-        out.3@ == (WriterProgress { tickets: window.tickets, end: 0, seen: producer_seen, floor }),
+        out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: producer_seen, floor }),
         out.0.constant().vacant == (|i: usize, value: ViewAt<PointsTo<T>>, seen: ThreadView|
             tagged_vacancy(slots, i, value, seen)),
         out.1@ == (ReaderProgress { ticket: 0, claimed: false, parked: false, seen: out.2@ }),

@@ -26,6 +26,14 @@ slot. Its receipt identifies the physical history entry and the
 original item placed in the FIFO. A consumer Acquire can observe that
 publication or an earlier EMPTY allowed by its view. A reader can
 return its progress permission after finishing any front claim.
+
+For tagged items, reserving the rear lends the producer only the original
+uninitialized value cell. The tag and its EMPTY history stay available
+to the consumer during the value write. The producer's FULL Release
+then installs ownership of the initialized item in the FIFO. Teardown
+requires the reservation to have finished so all slot permissions are
+back in the invariant.
+
 See [rear admission](../../src/queues/verus/bounded_physical/rear.rs)
 and [compact publication](../../src/queues/chunk/compact_payload/bounded_release.rs).
 
@@ -34,7 +42,7 @@ and [compact publication](../../src/queues/chunk/compact_payload/bounded_release
 The [bounded slot proof clients](../../tests/unit/queues/chunk/typed_terminal.rs)
 construct a real Core, attach the original slot permissions, and
 register the owning Arc. They exercise the original slot loans, tagged
-and compact Acquire, and compact publication and reader handback.
+and compact Acquire, publication, tail commit, and reader handback.
 
 The bounded tail commit uses the queue's existing Release after the slot
 publication. It advances the advertised tail and leaves the FIFO's
@@ -42,6 +50,5 @@ published end fixed. The compact client checks both operations on the
 same adopted Core.
 
 Public offer and poll still need to carry these permissions through role
-handoff, cursor sampling and renewal, and the consumer's take and clear. The tagged producer still needs to join its value-cell write to
-the shared Release. Final cleanup needs a completed reader handback and
+handoff, cursor sampling and renewal, and the consumer's take and clear. Final cleanup needs a completed reader handback and
 a receiving view that covers the retained payloads.
