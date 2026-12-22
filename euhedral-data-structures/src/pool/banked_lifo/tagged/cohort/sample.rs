@@ -9,7 +9,7 @@ use super::super::super::trusted::backings::{BackingInvariant, BackingPred};
 use super::super::super::trusted::create_open_invariant_credit;
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::root_records::{
-    CohortSample, RootDependency, debt_on_head, exact_debt, registered_epoch,
+    CohortCas, CohortSample, RootDependency, debt_on_head, exact_debt, registered_epoch,
     registered_publication,
 };
 #[cfg(verus_keep_ghost)]
@@ -40,6 +40,40 @@ verus! {
 broadcast use group_view_history;
 
 impl TaggedHead {
+    /// A failed comparison observed a different head after the sample's own store.
+    pub(in crate::pool::banked_lifo) proof fn retry_observed_progress(
+        tracked &self, tracked sample: &CohortSample, tracked comparison: &CohortCas,
+        sampled: ThreadView, entered: ThreadView, returned: ThreadView,
+    )
+        requires
+            self.wf(),
+            sample.after.loc() == self.cohort_loc(), comparison.before.loc() == self.cohort_loc(),
+            sample.stored.instance_id() == self.record_log_id(),
+            sample.stored.key() == sample.event.load_timestamp + 1,
+            sample.after.get_timestamp(sampled).is_some(),
+            sample.after.get_timestamp(sampled).unwrap() >= sample.stored.key(),
+            entered.contains(sampled), comparison.failed.is_some(),
+            {
+                let failed = comparison.failed.unwrap();
+                &&& failed.instance_id() == self.record_log_id()
+                &&& failed.key() == comparison.event.load_timestamp
+                &&& failed.value().word != sample.stored.value().word
+                &&& update_fail(comparison.before, comparison.after, entered, returned,
+                    failed.value().word, Ordering::Acquire, comparison.event)
+            },
+        ensures
+            sample.event.load_timestamp + 1 < comparison.event.load_timestamp,
+    {
+        let tracked failed = comparison.failed.tracked_borrow();
+        sample.after.get_timestamp_monotonic(entered, sampled);
+        sample.after.get_timestamp_loc(comparison.before, entered);
+        if sample.stored.key() == failed.key() {
+            self.record_roots.borrow().agree_message(
+                failed.key(), sample.stored.value(), failed.value(), &sample.stored, failed,
+            );
+        }
+    }
+
     proof fn confirm_sample_pin(
         tracked &self, point: AtomicPointsTo<u64>, tracked state: &CohortHeld,
         word: u64, step: UpdateData, expected: (u32, usize), entered: ThreadView, viewed: ThreadView,
@@ -159,6 +193,12 @@ impl TaggedHead {
             },
             evidence@.message.instance_id() == self.record_log_id(),
             evidence@.message.key() == evidence@.event.load_timestamp,
+            evidence@.stored.instance_id() == self.record_log_id(),
+            evidence@.stored.key() == evidence@.event.load_timestamp + 1,
+            evidence@.stored.value().word == word,
+            evidence@.stored.value().view == evidence@.event.store_message_view,
+            evidence@.after.get_timestamp(final(vs)@).is_some(),
+            evidence@.after.get_timestamp(final(vs)@).unwrap() >= evidence@.stored.key(),
             evidence@.message.value().view == evidence@.event.load_message_view,
             evidence@.message.value().word == word,
             evidence@.message.value().decoded(cohort_encoding(self.capacity()), self.record_registry()),
@@ -232,6 +272,12 @@ impl TaggedHead {
             },
             evidence@.message.instance_id() == self.record_log_id(),
             evidence@.message.key() == evidence@.event.load_timestamp,
+            evidence@.stored.instance_id() == self.record_log_id(),
+            evidence@.stored.key() == evidence@.event.load_timestamp + 1,
+            evidence@.stored.value().word == word,
+            evidence@.stored.value().view == evidence@.event.store_message_view,
+            evidence@.after.get_timestamp(final(vs)@).is_some(),
+            evidence@.after.get_timestamp(final(vs)@).unwrap() >= evidence@.stored.key(),
             evidence@.message.value().view == evidence@.event.load_message_view,
             evidence@.message.value().word == word,
             evidence@.message.value().decoded(cohort_encoding(self.capacity()), self.record_registry()),
@@ -291,7 +337,9 @@ impl TaggedHead {
                         assert(messages.0.value().publication == held.1.value().publication());
                         assert(messages.0.value().identity == held.1.value().root);
                     }
-                    evidence = CohortSample { message: messages.0, debt, before, after: point, event: step };
+                    evidence = CohortSample {
+                        message: messages.0, stored: messages.1, debt, before, after: point, event: step,
+                    };
                     contents = (tagged, (point, held));
                 }
             });

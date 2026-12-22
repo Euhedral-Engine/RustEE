@@ -40,7 +40,7 @@ use super::super::TaggedHead;
 #[cfg(verus_keep_ghost)]
 use super::super::{Key, cohort_encoding};
 #[cfg(verus_keep_ghost)]
-use super::verus::{advance_cohort, chain_at_pair, recover_chain};
+use super::verus::{advance_cohort, chain_at_pair, observed_message, recover_chain};
 #[cfg(verus_keep_ghost)]
 use crate::pool::trusted::history::{advance, last_of};
 use core::sync::atomic::Ordering;
@@ -339,6 +339,15 @@ impl TaggedHead {
                     && permit.value().is_none()
             },
             evidence@.0.roots.is_some() == result.is_ok(),
+            evidence@.0.failed.is_some() == result.is_err(),
+            evidence@.0.failed.is_some() ==> {
+                let failed = evidence@.0.failed.unwrap();
+                let event = evidence@.0.event;
+                &&& failed.instance_id() == self.record_log_id()
+                &&& failed.key() == event.load_timestamp
+                &&& failed.value().view == event.load_message_view
+                &&& failed.value().word == evidence@.0.before.hist().value(event.load_timestamp)
+            },
             result.is_ok() ==> {
                 let (prior, following) = evidence@.0.roots.unwrap();
                 let roots = (prior.value().publication, following.value().publication);
@@ -674,10 +683,12 @@ impl TaggedHead {
                         assert(roots.1.value().describes(encoding, registry, next));
                         assert(roots.1.value().publication == held.1.value().publication());
                         let tracked prior_debt = self.record_roots.borrow().read_debt(&held.1, &roots.0);
-                        evidence = (CohortCas { before, after: point, event: step, roots: Some(roots), prior_debt }, None, retired, None, Some(effect), None, committed, ready_actor);
+                        evidence = (CohortCas { before, after: point, event: step, roots: Some(roots), failed: None, prior_debt }, None, retired, None, Some(effect), None, committed, ready_actor);
                         contents = (tagged, (point, held));
                     } else {
-                        evidence = (CohortCas { before, after: point, event: step, roots: None, prior_debt: None }, proposal, None, Some(edit), None, if push_pin.is_some() { Some(push_pin.tracked_unwrap().1) } else { None }, None, None);
+                        assert(observed_message(records.value(), before, step.load_timestamp));
+                        let tracked failure = self.record_roots.borrow().read_message(step.load_timestamp, &records);
+                        evidence = (CohortCas { before, after: point, event: step, roots: None, failed: Some(failure), prior_debt: None }, proposal, None, Some(edit), None, if push_pin.is_some() { Some(push_pin.tracked_unwrap().1) } else { None }, None, None);
                         contents = (tagged, (point, ((chain, started), records)));
                     }
                 }

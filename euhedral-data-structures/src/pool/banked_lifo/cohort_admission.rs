@@ -53,6 +53,7 @@ impl BankedLifo {
                 &&& cas.before.loc() == head.fast.tagged.cohort_loc() && cas.after.loc() == cas.before.loc()
                 &&& cas.event.success_order == AcqRel && cas.event.failure_order == Some(Acquire) && cas.event.weak == Some(false)
                 &&& cas.roots.is_some() == claimed
+                &&& cas.failed.is_some() == !claimed
                 &&& if claimed {
                     let (observed, following) = cas.roots.unwrap();
                     let (ticket, member) = receipt@.1.unwrap();
@@ -98,8 +99,12 @@ impl BankedLifo {
                     }
                 } else {
                     let actual = cas.before.hist().value(cas.event.load_timestamp);
+                    let failed = cas.failed.unwrap();
                     &&& cas.before == cas.after && actual != expected
                     &&& cas.prior_debt.is_none()
+                    &&& failed.instance_id() == head.fast.tagged.record_log_id()
+                    &&& failed.key() == cas.event.load_timestamp && failed.value().word == actual
+                    &&& failed.value().view == cas.event.load_message_view
                     &&& update_fail(cas.before, cas.after, before, finished, actual, Acquire, cas.event)
                 }
             },
