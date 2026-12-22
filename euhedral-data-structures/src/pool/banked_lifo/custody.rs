@@ -135,7 +135,7 @@ impl LifoHead {
             identity: EpochIdentity { key: self.initial_epoch.key(), birth: None },
             presence: self.initial_epoch.presence_id(),
             reset_at: self.initial_epoch.access_reset(EpochAccess::Permanent).cursor.last,
-                inline_reset: Some(self.initial_epoch.access_reset(EpochAccess::Permanent)),
+            inline_reset: Some(self.initial_epoch.access_reset(EpochAccess::Permanent)),
             pending: self.initial_epoch.access_pending_id(EpochAccess::Permanent).unwrap(),
             domain: (lifo.link_directory(), lifo.capacity()),
         }
@@ -155,6 +155,17 @@ impl LifoHead {
     {
     }
 
+    pub(super) proof fn project_link(&self, lifo: &BankedLifo, slot: u32, link_ns: int)
+        requires self.uses(lifo, link_ns), slot < lifo.capacity(),
+        ensures
+            slot < lifo.links@.len(), lifo.links@[slot as int].wf(),
+            lifo.links@[slot as int].capacity() == lifo.capacity(),
+            lifo.link_directory().dom().contains(slot as nat),
+            lifo.link_directory()[slot as nat] == (lifo.links@[slot as int].loc(), lifo.links@[slot as int].history_id()),
+    {
+        assert(self.fast.uses_links(lifo.links@, link_ns));
+    }
+
     pub(super) proof fn project_inline_backing(&self, lifo: &BankedLifo, link_ns: int)
         requires self.uses(lifo, link_ns),
         ensures
@@ -166,7 +177,7 @@ impl LifoHead {
                 identity: EpochIdentity { key: self.initial_epoch.key(), birth: None },
                 presence: self.initial_epoch.presence_id(),
                 reset_at: self.initial_epoch.access_reset(EpochAccess::Permanent).cursor.last,
-            inline_reset: Some(self.initial_epoch.access_reset(EpochAccess::Permanent)),
+                inline_reset: Some(self.initial_epoch.access_reset(EpochAccess::Permanent)),
                 pending: self.initial_epoch.access_pending_id(EpochAccess::Permanent).unwrap(),
                 domain: (lifo.link_directory(), lifo.capacity()),
             }),

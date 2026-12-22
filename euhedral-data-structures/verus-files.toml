@@ -43,6 +43,7 @@ proven = [
     "src/collections/verus/u32_slot_map.rs",
     "src/pool/banked_lifo/banks.rs",
     "src/pool/banked_lifo/cohort_clear.rs",
+    "src/pool/banked_lifo/cohort_remove.rs",
     "src/pool/banked_lifo/custody.rs",
     "src/pool/banked_lifo/encoding.rs",
     "src/pool/banked_lifo/epoch.rs",

@@ -21,6 +21,7 @@ mod banks;
 mod custody;
 pub(super) use custody::{BankedLifo, LifoHead};
 mod cohort_clear;
+mod cohort_remove;
 mod encoding;
 mod epoch;
 mod epoch_allocate;
@@ -197,7 +198,7 @@ impl BankedLifo {
     ) -> Option<u32> {
         self.settle_debt(id);
         let top = self.record_slot(head, id);
-        let next = self.links[top as usize].load();
+        let next = self.root_successor(top);
         let proposed = self.try_allocate_record(available)?;
         self.write_record(proposed, next, epoch, available, NO_DEBT);
         if Self::replace(head, expected, self.encoding.pack(available, proposed)) {
