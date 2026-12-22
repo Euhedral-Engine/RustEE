@@ -5,6 +5,8 @@ use super::{EMPTY, TaggedSlot};
 use crate::queues::chunk::boxed_storage::{TaggedReadParts, TaggedVacancy};
 use crate::queues::core::Core;
 use crate::queues::sp_access::QueueWord;
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::publication_registry::ClaimedPublication;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
@@ -42,7 +44,8 @@ impl<T> TaggedSlot<T> {
         with Tracked(protocol): Tracked<&TaggedBoundedState<T>>, Tracked(role): Tracked<&RoleRight>,
             Tracked(reader): Tracked<&mut PhysicalReader>, Tracked(view): Tracked<&mut ViewSeen>,
             Tracked(cursor): Tracked<HeadCursor>, Ghost(sample): Ghost<HeadSample>
-            -> events: Ghost<PollReceipt<TaggedReadParts<T>, u8, ()>>
+            -> evidence: (Ghost<PollReceipt<TaggedReadParts<T>, u8, ()>>,
+                Tracked<Option<ClaimedPublication<TaggedReadParts<T>, u8>>>)
         requires
             protocol.matches_core(core), role.matches(&core.role_fields().consumer_flag()),
             old(view)@.contains(role.required_view()), old(view)@.contains(old(reader)@.seen),
@@ -61,31 +64,39 @@ impl<T> TaggedSlot<T> {
             }),
         ensures
             final(reader).id() == old(reader).id(), final(view)@.contains(old(view)@),
-            events@.front.at(self.state.loc(), old(reader)@.ticket,
+            evidence.0@.front.at(self.state.loc(), old(reader)@.ticket,
                 (old(reader)@.ticket % protocol.window_key().cells.len() as int) as usize,
-                EMPTY, old(view)@, events@.front.after),
-            events@.front.follows_vacancy_floor(old(reader)@.seen),
-            result.is_none() == events@.front.publication.is_none(),
-            result.is_none() == events@.consumed.is_none(),
-            result.is_none() ==> final(reader)@ == old(reader)@ && events@.front.after == final(view)@,
+                EMPTY, old(view)@, evidence.0@.front.after),
+            evidence.0@.front.follows_vacancy_floor(old(reader)@.seen),
+            result.is_none() == evidence.0@.front.publication.is_none(),
+            result.is_none() == evidence.0@.consumed.is_none(),
+            result.is_none() == evidence.1@.is_none(),
+            evidence.1@ matches Some(claim) ==> {
+                &&& Some(claim.registry()) == protocol.shared_key().registry
+                &&& claim.record().ticket == evidence.0@.front.ticket
+                &&& claim.record().cell == evidence.0@.front.point.loc()
+                &&& claim.record().message == evidence.0@.front.publication.unwrap()
+                &&& claim.record().payload == evidence.0@.consumed.unwrap().publication
+            },
+            result.is_none() ==> final(reader)@ == old(reader)@ && evidence.0@.front.after == final(view)@,
             result.is_some() ==> {
-                let hit = events@.consumed.unwrap();
-                &&& events@.front.word == FULL
-                &&& super::physical::records(protocol.slot_values(), events@.front.index, hit.publication,
-                    events@.front.point, events@.front.publication.unwrap())
+                let hit = evidence.0@.consumed.unwrap();
+                &&& evidence.0@.front.word == FULL
+                &&& super::physical::records(protocol.slot_values(), evidence.0@.front.index, hit.publication,
+                    evidence.0@.front.point, evidence.0@.front.publication.unwrap())
                 &&& result.unwrap() == hit.publication.0.value().value()
                 &&& hit.publication.0.value().id() == self.value.id()
-                &&& hit.publication.1@.1 == events@.front.point.loc()
-                &&& hit.publication.1@.0.timestamp == events@.front.read.timestamp
-                &&& hit.publication.1@.0.message_view == events@.front.read.message_view
+                &&& hit.publication.1@.1 == evidence.0@.front.point.loc()
+                &&& hit.publication.1@.0.timestamp == evidence.0@.front.read.timestamp
+                &&& hit.publication.1@.0.message_view == evidence.0@.front.read.message_view
                 &&& final(reader)@ == (ReaderProgress {
                     ticket: old(reader)@.ticket + 1, published: old(reader)@.published + 1,
                     seen: final(view)@, ..old(reader)@
                 })
             },
-            result.is_some() ==> events@.consumed.unwrap().clear.empties(events@.front, EMPTY),
-            result.is_some() ==> events@.consumed.unwrap().head.advances(
-                sample, events@.consumed.unwrap().clear.after, final(view)@),
+            result.is_some() ==> evidence.0@.consumed.unwrap().clear.empties(evidence.0@.front, EMPTY),
+            result.is_some() ==> evidence.0@.consumed.unwrap().head.advances(
+                sample, evidence.0@.consumed.unwrap().clear.after, final(view)@),
         opens_invariants [protocol.namespace()]
         no_unwind
     )]
@@ -100,10 +111,11 @@ impl<T> TaggedSlot<T> {
             assert(self.bounded_word() == shared.constant().window.cells[index as int]);
             self.bounded_word_is_tag();
             let tracked owned;
+            let tracked claimed;
             let ghost acquire;
         }
         let observed = {
-            proof_with! { Tracked(shared), Tracked(reader), Tracked(view) => (Tracked(owned), Ghost(acquire)) }
+            proof_with! { Tracked(shared), Tracked(reader), Tracked(view) => (Tracked(owned), Ghost(acquire), Tracked(claimed)) }
             self.state
                 .claim_bounded::<TaggedReadParts<T>, TaggedVacancy<T>>()
         };
@@ -169,7 +181,7 @@ impl<T> TaggedSlot<T> {
             }
             Some(item)
         };
-        proof_with! { |= Ghost(receipts) }
+        proof_with! { |= (Ghost(receipts), Tracked(claimed)) }
         result
     }
 }

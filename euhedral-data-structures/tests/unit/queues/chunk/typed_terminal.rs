@@ -102,6 +102,7 @@ proof fn prepare_pair<R: Objective, E: Objective, V>(
     let ghost physical = PhysicalKey {
         window: key, vacancy, payload, claim_history: |_point: AtomicPointsTo<V>| arbitrary::<crate::queues::consumer_reader::ClaimedHistory>(),
         records, vacant, initial: seen, reader: reader.id(), writer: reader.id(),
+        registry: None,
     };
     assert(physical.index(0) == 0) by (compute);
     let tracked mut cells = Map::tracked_empty();
@@ -452,6 +453,7 @@ fn publishes_acquires_and_takes_the_item_in_the_original_compact_slot<T: Compact
 
 mod compact_reuse;
 mod payload_clearance;
+mod publication_registry;
 mod terminal_scan;
 
 mod tagged_reuse;

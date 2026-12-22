@@ -2,6 +2,7 @@
 //! Physical slot histories and the consumer's separate visibility floor.
 
 pub(in crate::queues) mod live;
+pub(in crate::queues) mod publications;
 pub(in crate::queues) mod rear;
 pub(in crate::queues) mod terminal;
 
@@ -9,6 +10,7 @@ use self::live::{LiveInterval, LiveParts, PhysicalWriter, WriterProgress};
 use super::bounded_reuse_view::{acquire_covers_clear, covers_head_message};
 use super::bounded_spsc::{BoundedKey, RearReservation, Window, WindowParts};
 use super::front_history::{FrontMessage, classify_acquire, front_history, record_publication};
+use super::publication_registry::{PublicationInstance, empty_registry};
 use super::sp_credit::{published_latest, sees_latest};
 pub(in crate::queues) use crate::queues::consumer_reader::{
     ClaimedHistory, FrontClaim, PhysicalReader, ReaderProgress,
@@ -28,6 +30,7 @@ use vstd::invariant::InvariantPredicate;
 use vstd::prelude::*;
 use vstd::resource::Loc;
 use vstd::resource::ghost_var::GhostVarAuth;
+use vstd::tokens::InstanceId;
 
 verus! {
 
@@ -51,6 +54,7 @@ pub(in crate::queues) ghost struct PhysicalKey<R, E, V> {
     pub initial: ThreadView,
     pub reader: Loc,
     pub writer: Loc,
+    pub registry: Option<InstanceId>,
 }
 
 impl<R, E, V> PhysicalKey<R, E, V> {
@@ -211,7 +215,7 @@ pub(in crate::queues) proof fn install<R: Objective, E: Objective, V>(
     records: spec_fn(usize, R, AtomicPointsTo<V>, FrontMessage<V>) -> bool,
     vacant: spec_fn(usize, E, ThreadView) -> bool, tracked vacancies: Map<usize, E>,
     tracked window: Window<R>, tracked cells: Cells<V>, floor: HeadFloor, producer_seen: ThreadView,
-) -> (tracked out: (PhysicalInvariant<R, E, V>, PhysicalReader, PhysicalWriter))
+) -> (tracked out: (PhysicalInvariant<R, E, V>, PhysicalReader, PhysicalWriter, PublicationInstance))
     requires
         window.valid(key), window.first() == 0, window.end() == 0,
         covers_head_message(window.head, floor), producer_seen.contains(floor.seen),
@@ -234,7 +238,7 @@ pub(in crate::queues) proof fn install<R: Objective, E: Objective, V>(
             &&& initialized.contains(ready@.1)
         },
     ensures
-        out.0.constant() == (PhysicalKey { window: key, vacancy, payload, claim_history, records, vacant, initial: initialized, reader: out.1.id(), writer: out.2.id() }),
+        out.0.constant() == (PhysicalKey { window: key, vacancy, payload, claim_history, records, vacant, initial: initialized, reader: out.1.id(), writer: out.2.id(), registry: Some(out.3.id()) }),
         out.0.namespace() == namespace,
         out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, parked: false, seen: initialized }),
         out.2@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: producer_seen, floor, pending_refresh: None }),
@@ -245,9 +249,11 @@ pub(in crate::queues) proof fn install<R: Objective, E: Objective, V>(
     let tracked (writer, writer_owner) = GhostVarAuth::new(WriterProgress {
         tickets: window.tickets, end: window.end(), reserved: false, seen: producer_seen, floor, pending_refresh: None,
     });
+    let tracked (publication_instance, publication_registry) = empty_registry();
+    let tracked journal = (publication_registry, Map::tracked_empty());
     let ghost physical = PhysicalKey {
         window: key, vacancy, payload, claim_history, records, vacant, initial: initialized,
-        reader: owner.id(), writer: writer_owner.id(),
+        reader: owner.id(), writer: writer_owner.id(), registry: Some(publication_instance.id()),
     };
     let ghost publication = Map::<usize, (int, FrontMessage<V>)>::empty();
     assert forall |i: usize| i < key.cells.len() implies {
@@ -266,8 +272,8 @@ pub(in crate::queues) proof fn install<R: Objective, E: Objective, V>(
         };
     };
     let tracked state = pack_physical(physical, window, cells, publication, reader, vacancies);
-    let tracked live = live::assemble(physical, state, writer, None);
-    (ObjectiveInvariant::new(physical, live, namespace), owner, writer_owner)
+    let tracked live = live::assemble(physical, state, writer, None, journal);
+    (ObjectiveInvariant::new(physical, live, namespace), owner, writer_owner, publication_instance)
 }
 
 
@@ -397,6 +403,9 @@ pub(in crate::queues) proof fn finish_clear<R: Objective, E: Objective, V>(
             let next = Window::from_parts(new_parts.0);
             &&& next.head == prior.head && next.tickets == prior.tickets
             &&& next.end() == prior.end() && next.reservation() == prior.reservation()
+            &&& next.rights == prior.rights
+            &&& forall |ticket: int| #[trigger] next.rights.contains_key(ticket) ==>
+                new_parts.1.1.0@[key.index(ticket)] == parts.1.1.0@[key.index(ticket)]
         }),
 {
     let tracked (window_parts, (mut cells, (Ghost(publication), (mut reader, mut vacant)))) = parts;
@@ -445,7 +454,9 @@ pub(in crate::queues) proof fn finish_clear<R: Objective, E: Objective, V>(
         assert(i != index && cells[i] == previous_cells[i]);
     };
     assert forall |t: int| #[trigger] window.rights.contains_key(t) implies {
-        remaining.contains_key(key.index(t)) && remaining[key.index(t)].0 == t
+        &&& remaining.contains_key(key.index(t))
+        &&& remaining[key.index(t)].0 == t
+        &&& remaining[key.index(t)] == publication[key.index(t)]
     } by {
         assert(snapshot.rights.contains_key(t));
         assert(publication[key.index(t)].0 == t);
@@ -528,7 +539,14 @@ pub(in crate::queues) proof fn finish_release<R: Objective, E: Objective, V>(
             &&& after.retired == before.retired && after.claim == before.claim
             &&& after.reservation().is_none()
         }),
-        Window::from_parts(out.0.0).rights[Window::from_parts(parts.0).end()] == (right, Ghost(release.timestamp)),
+        ({
+            let prior = Window::from_parts(parts.0);
+            let next = Window::from_parts(out.0.0);
+            &&& !prior.rights.contains_key(prior.end())
+            &&& next.rights == prior.rights.insert(prior.end(), (right, Ghost(release.timestamp)))
+            &&& forall |ticket: int| #[trigger] prior.rights.contains_key(ticket) ==>
+                key.index(ticket) != key.index(prior.end())
+        }),
         out.0.1.1.0@ == parts.1.1.0@.insert(key.index(Window::from_parts(parts.0).end()),
             (Window::from_parts(parts.0).end(),
              FrontMessage { stamp: release.timestamp, word, message: release.message_view })),
@@ -564,6 +582,10 @@ pub(in crate::queues) proof fn finish_release<R: Objective, E: Objective, V>(
             assert(prior.hist().contains_timestamp(stamp));
             assert(point.hist().get(stamp) == prior.hist().get(stamp));
         }
+    };
+    assert forall |earlier: int| #[trigger] snapshot.rights.contains_key(earlier) implies
+        key.index(earlier) != index by {
+        distinct_slots(key, earlier, ticket);
     };
     let tracked role = window.release_slot(key.window, right, &cells.tracked_borrow(index).0,
         prior, word, release, reserved);

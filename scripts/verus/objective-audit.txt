@@ -300,6 +300,9 @@ euhedral-data-structures/src/queues/verus/ownership.rs Removal objective
 euhedral-data-structures/src/queues/verus/ownership.rs Reservation objective
 euhedral-data-structures/src/queues/verus/ownership.rs Slot objective
 euhedral-data-structures/src/queues/verus/ownership.rs Window objective
+euhedral-data-structures/src/queues/verus/publication_registry.rs ClaimedPublication objective
+euhedral-data-structures/src/queues/verus/publication_registry.rs EnqueuedPublication objective
+euhedral-data-structures/src/queues/verus/publication_registry.rs Publication objective
 euhedral-data-structures/src/queues/verus/producer_writer.rs WriterLease objective
 euhedral-data-structures/src/queues/verus/producer_writer.rs WriterState objective
 euhedral-data-structures/src/sync/lifecycle.rs GrantedAccess objective
