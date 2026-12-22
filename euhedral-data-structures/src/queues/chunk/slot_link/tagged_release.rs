@@ -2,8 +2,6 @@
 //! The same-slot FULL Release after initializing a bounded tagged value.
 
 use super::ByteTag;
-#[cfg(verus_keep_ghost)]
-use crate::queues::chunk::EMPTY;
 use crate::queues::chunk::{FULL, TaggedSlot};
 use crate::queues::core::Core;
 use core::sync::atomic::Ordering;
@@ -11,9 +9,7 @@ use vstd::open_atomic_invariant;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use crate::queues::chunk::tagged_payload::physical::{
-    PublicationParts as TaggedParts, TaggedCell, records as tagged_records,
-};
+use crate::queues::chunk::tagged_payload::physical::{TaggedCell, records as tagged_records};
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::tagged_payload::{PublishedValue, TaggedBoundedState};
 #[cfg(verus_keep_ghost)]
@@ -28,51 +24,22 @@ use crate::queues::verus::bounded_spsc::RearReservation;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::front_history::FrontMessage;
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::sp_credit::{published_latest, sees_latest};
+use crate::queues::verus::sp_credit::published_latest;
 use euhedral_weak_memory::atomic_weak::StoreData;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, group_view_history, store_release};
+use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, group_view_history};
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
+use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
 use vstd::cell::CellId;
+
+#[cfg(verus_keep_ghost)]
+mod receipt;
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues::chunk) use receipt::TaggedCommit;
 
 verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};
-
-pub(in crate::queues::chunk) ghost struct TaggedCommit<T> {
-    pub message: FrontMessage<u8>,
-    pub payload: TaggedParts<T>,
-    pub before: AtomicPointsTo<u8>,
-    pub after: AtomicPointsTo<u8>,
-    pub empty: nat,
-    pub seen_before: ThreadView,
-    pub release: StoreData,
-}
-
-impl<T> TaggedCommit<T> {
-    pub(in crate::queues::chunk) open spec fn appends(
-        self, slot: &TaggedSlot<T>, value: T, start: ThreadView, after: ThreadView,
-    ) -> bool {
-        &&& self.before.loc() == slot.bounded_word()
-        &&& self.after.loc() == slot.bounded_word()
-        &&& self.before.hist().get_value(self.empty) == Some(EMPTY)
-        &&& sees_latest(self.before, self.seen_before, self.empty)
-        &&& self.empty < self.release.timestamp
-        &&& self.release.order == Ordering::Release
-        &&& self.message == (FrontMessage {
-            word: FULL, stamp: self.release.timestamp, message: self.release.message_view,
-        })
-        &&& self.payload.1@ == (self.release, slot.bounded_word())
-        &&& self.payload.0.value().is_init()
-        &&& self.payload.0.value().value() == value
-        &&& self.seen_before.contains(start)
-        &&& self.seen_before.contains(self.payload.0.thread_view())
-        &&& sees_latest(self.after, after, self.release.timestamp)
-        &&& store_release(self.before, self.after, self.seen_before, after,
-            FULL, self.release.timestamp, self.release.message_view)
-    }
-}
 
 #[allow(dead_code, reason = "the exact tagged Release receipt erases from native Rust")]
 pub(in crate::queues::chunk) tracked struct TaggedRelease {

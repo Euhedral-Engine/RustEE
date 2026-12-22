@@ -64,6 +64,7 @@ proven = [
     "src/queues/chunk/ring.rs",
     "src/queues/chunk/slot_link.rs",
     "src/queues/chunk/slot_link/tagged_release.rs",
+    "src/queues/chunk/slot_link/tagged_release/receipt.rs",
     "src/queues/chunk/successor.rs",
     "src/queues/chunk/successor/native.rs",
     "src/queues/chunk/successor/verus/mod.rs",
