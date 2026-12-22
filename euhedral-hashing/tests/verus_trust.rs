@@ -2274,6 +2274,55 @@ fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
             "queue owning Arc construction",
         ),
         (
+            HANDLE_ASSEMBLY,
+            "verus_exec_expr! { Core::register_arc(&queue.core, Tracked(pending)) };",
+            "",
+            "queue owning Arc construction",
+        ),
+        (
+            "euhedral-data-structures/src/queues/core/assembly/arc_adoption.rs",
+            "phase.0.update(&mut adopted, true);",
+            "",
+            "queue owning Arc adoption",
+        ),
+        (
+            "euhedral-data-structures/src/queues/queue/mpmc.rs",
+            ".set_max_consume_batch(batch);",
+            ".replace_core(batch);",
+            "queue owning Arc configuration",
+        ),
+        (
+            "euhedral-data-structures/src/queues/queue/mpmc.rs",
+            "use std::sync::Arc;",
+            "use std::sync::Arc; fn extra(owner: &mut Arc<Core>) { Arc::get_mut(owner); }",
+            "queue owning Arc must retain its Core",
+        ),
+        (
+            "euhedral-data-structures/src/queues/queue.rs",
+            "mod spsc;",
+            "mod spsc; fn detach(owner: Arc<Core>) { Arc::try_unwrap(owner); }",
+            "queue owning Arc must retain its Core",
+        ),
+        (
+            "euhedral-data-structures/src/queues/queue/mpmc.rs",
+            "use std::sync::Arc;",
+            "use std::sync::Arc; fn retire(owner: Arc<Core>) { Arc::<_>::try_unwrap(owner); }",
+            "queue owning Arc must retain its Core",
+        ),
+        (
+            "euhedral-data-structures/src/queues/queue/mpmc.rs",
+            "use std::sync::Arc;",
+            "use std::sync::Arc; use std::sync::Arc as Owner;
+             fn retire(owner: Owner<Core>) { Owner::into_inner(owner); }",
+            "queue owning Arc must retain its Core",
+        ),
+        (
+            "euhedral-data-structures/src/queues/queue/mpmc.rs",
+            "use std::sync::Arc;",
+            "use std::sync::Arc; fn retire(owner: Arc<Core>) { <Arc<_>>::into_inner(owner); }",
+            "queue owning Arc must retain its Core",
+        ),
+        (
             CORE,
             "chunk = next;",
             "std::mem::forget(_boxed); chunk = next;",

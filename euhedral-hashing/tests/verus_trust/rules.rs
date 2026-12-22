@@ -1451,10 +1451,80 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 "from_core",
                 "let queue = Self { core: Arc::new(core), roles: PhantomData, };
                  proof! { queue.bind_arc(); }
+                 verus_exec_expr! { Core::register_arc(&queue.core, Tracked(pending)) };
                  queue",
             )],
             "queue owning Arc construction",
         ));
+    }
+    if file == "queues/core/assembly/arc_adoption.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[(
+                "register_arc",
+                "open_atomic_invariant!(_owner.adoption.borrow().invariant.inner() => phase => {
+                     proof {
+                         let tracked Unpublished { permit: mut adopted } = pending;
+                         phase.0.agree(&adopted);
+                         assert(phase.1.is_none());
+                         phase.0.update(&mut adopted, true);
+                         phase.1 = Some(adopted);
+                     }
+                 });",
+            )],
+            "queue owning Arc adoption",
+        ));
+    }
+    let owner_route = match file {
+        "queues/core.rs" => Some((
+            "set_max_consume_batch",
+            "self.config.set_max_consume_batch(batch);",
+        )),
+        "queues/queue/mpmc.rs" => Some((
+            "with_max_consume_batch",
+            "assert!(batch > 0, );
+             Arc::get_mut(&mut self.core)
+                 .expect()
+                 .set_max_consume_batch(batch);
+             self",
+        )),
+        _ => None,
+    };
+    if let Some((method, effects)) = owner_route {
+        problems.extend(required_effects(
+            tokens,
+            &[(method, effects)],
+            "queue owning Arc configuration",
+        ));
+    }
+    if file == "queues/queue.rs" || file.starts_with("queues/queue/") {
+        let mut configuration_access = false;
+        let owning_arc_escape = tokens.iter().find(|token| match token.text.as_str() {
+            "get_mut" if file == "queues/queue/mpmc.rs" => {
+                std::mem::replace(&mut configuration_access, true)
+            }
+            "into_inner"
+            | "try_unwrap"
+            | "unwrap_or_clone"
+            | "into_raw"
+            | "into_raw_with_allocator"
+            | "from_raw"
+            | "from_raw_in"
+            | "increment_strong_count"
+            | "increment_strong_count_in"
+            | "decrement_strong_count"
+            | "decrement_strong_count_in"
+            | "make_mut"
+            | "get_mut"
+            | "get_mut_unchecked" => true,
+            _ => false,
+        });
+        if let Some(token) = owning_arc_escape {
+            problems.push((
+                token.line,
+                "queue owning Arc must retain its Core through final destruction".to_owned(),
+            ));
+        }
     }
     if file == "queues/chunk/raw_owner/native.rs" {
         problems.extend(required_effects(
