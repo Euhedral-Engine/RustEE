@@ -74,6 +74,7 @@ proven = [
     "src/pool/banked_lifo/free_ids/proof/verus/mod.rs",
     "src/pool/banked_lifo/free_ids/proof/verus/progress.rs",
     "src/pool/banked_lifo/free_ids/verus/inventory.rs",
+    "src/pool/banked_lifo/free_ids/verus/inventory/proposal_operations.rs",
     "src/pool/banked_lifo/free_ids/word.rs",
     "src/pool/banked_lifo/free_ids/word/proof.rs",
     "src/pool/banked_lifo/free_ids/word/proof/verus/candidate.rs",
