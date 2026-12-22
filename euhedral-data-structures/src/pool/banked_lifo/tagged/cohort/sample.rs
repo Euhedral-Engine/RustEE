@@ -116,7 +116,7 @@ impl TaggedHead {
         let tracked invariant = self.invariant.borrow();
         let tracked roots = self.record_roots.borrow();
         open_atomic_invariant_in_proof!(root_credit => invariant.inner() => contents => {
-            let tracked (_, (point, (_, records))) = &contents;
+            let tracked ((_, (point, (_, records))), _) = &contents;
             let key = invariant.constant();
             let last = last_of(*point, key.8);
             let word = point.hist().value(last);
@@ -224,7 +224,7 @@ impl TaggedHead {
         let word = verus_exec_expr! {{
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked (_, (point, ((_, started), _))) = &contents;
+                let tracked ((_, (point, ((_, started), _))), _) = &contents;
                 let (word, Ghost(event)) = self.cohort.load(Ordering::Acquire, Tracked(vs), Tracked(point));
                 result = word;
                 proof {
@@ -415,7 +415,7 @@ impl TaggedHead {
             let tracked pin_credit = create_open_invariant_credit();
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked (tagged, (mut point, mut held)) = contents;
+                let tracked ((tagged, (mut point, mut held)), actors) = contents;
                 let ghost before = point;
                 let ghost entered = vs@;
                 let (word, Ghost(step)) = self.cohort.fetch_or(0, order, Tracked(vs), Tracked(&mut point));
@@ -451,7 +451,7 @@ impl TaggedHead {
                     evidence = CohortSample {
                         message: messages.0, stored: messages.1, debt, before, after: point, event: step,
                     };
-                    contents = (tagged, (point, held));
+                    contents = ((tagged, (point, held)), actors);
                 }
             });
             result

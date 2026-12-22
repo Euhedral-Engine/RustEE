@@ -22,7 +22,7 @@ verus! {
 #[inline]
 pub(super) fn heads<'a, const N: usize>(builder: &mut HeadBuilder<'a>)
     -> ((heads, steps): ([CachePadded<LifoHead>; N], Ghost<Seq<HeadBuilder<'a>>>))
-    requires old(builder).wf(), old(builder).progress@.trace.len() == 0,
+    requires old(builder).wf(), old(builder).progress@.trace.len() == 0, old(builder).lifo.slot_head_count() == N,
     ensures
         HeadBuilder::records_steps(heads, steps@),
         steps@[0] == *old(builder),

@@ -19,6 +19,8 @@ use super::{CreditCall, CreditRequest};
 #[cfg(verus_keep_ghost)]
 use crate::atomics::verus::padding::padded_inner;
 use crate::pool::banked_lifo::StorageError;
+#[cfg(verus_keep_ghost)]
+use crate::pool::banked_lifo::trusted::{InitialHeadActors, RosterStartup};
 use native::{HeadOwner, Issuer, Ready};
 #[cfg(verus_keep_ghost)]
 use vstd::modes::tracked_swap;
@@ -63,6 +65,8 @@ spec fn startup_namespaces(base: int) -> StartupNamespaces {
 
 #[allow(dead_code, reason = "only proofs carry construction custody")]
 pub tracked struct SizeClassPoolInitial {
+    ghost initial_actors: Map<nat, InitialHeadActors>,
+    tracked head_rosters: RosterStartup,
     ghost initial_owners: Map<nat, HeadOwner>,
     tracked banked: Ready,
     tracked issuer: Issuer,
@@ -91,6 +95,8 @@ impl SizeClassPoolInitial {
 
 #[allow(dead_code, reason = "only proofs track the head assembly")]
 tracked struct HeadProgress {
+    ghost initial_actors: Map<nat, InitialHeadActors>,
+    tracked head_rosters: RosterStartup,
     tracked owners: Map<nat, HeadOwner>,
     ghost trace: Seq<(CachePadded<LifoHead>, ThreadView)>,
 }
@@ -108,6 +114,12 @@ impl<'a> HeadBuilder<'a> {
         let names = self.names@;
         &&& self.lifo.head_input(self.progress@.owners, self.view@@, names.links, false)
         &&& self.lifo.initial_loose_links(self.progress@.owners, self.view@@, false)
+        &&& self.lifo.slot_actor_capacity() == self.lifo.capacity()
+        &&& self.progress@.head_rosters.unbound()
+        &&& self.progress@.head_rosters.catalog() == self.lifo.slot_actor_id()
+        &&& self.progress@.trace.len() <= self.lifo.slot_head_count()
+        &&& self.progress@.head_rosters.pending() == Set::<nat>::range(self.progress@.trace.len(), self.lifo.slot_head_count())
+        &&& self.progress@.initial_actors.dom() == Set::<nat>::range(0, self.progress@.trace.len())
         &&& names.inline_epoch.0 != names.inline_epoch.1
         &&& self.lifo.backing_namespace() != names.inline_epoch.0
         &&& self.lifo.backing_namespace() != names.inline_epoch.1
@@ -117,6 +129,8 @@ impl<'a> HeadBuilder<'a> {
             &&& padded_inner(entry.0).uses(self.lifo, names.links)
             &&& padded_inner(entry.0).started(self.lifo, entry.1, self.progress@.owners, names.links, names.heads, names.inline_epoch, false)
             &&& self.view@@.contains(entry.1)
+            &&& self.progress@.initial_actors[i as nat].bound(self.lifo.slot_actor_id(), i as nat,
+                padded_inner(entry.0).selector_identity().1, 0)
         }
     }
 
@@ -190,6 +204,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         &&& head.started(&self.lifo, startup.head_views[index as int], startup.initial_owners,
             names.links, names.heads, names.inline_epoch, false)
         &&& view.contains(startup.head_views[index as int])
+        &&& startup.initial_actors[index].bound(self.lifo.slot_actor_id(), index, head.selector_identity().1, 0)
     }
 
     /// Identity of the physical head for this class.
@@ -276,6 +291,9 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         &&& self.can_issue_credit(base, startup)
         &&& startup.credit_calls() == 0
         &&& startup.head_views.len() == CLASSES
+        &&& startup.initial_actors.dom() == Set::<nat>::range(0, CLASSES as nat)
+        &&& startup.head_rosters.pending().is_empty()
+        &&& startup.head_rosters.catalog() == self.lifo.slot_actor_id()
         &&& forall|i: nat| i < CLASSES ==> #[trigger] self.class_starts_empty(i, base, view, startup)
     }
 
@@ -309,7 +327,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
 #[verus_verify]
 impl HeadBuilder<'_> {
     #[verus_spec(result =>
-        requires old(self).wf(),
+        requires old(self).wf(), old(self).progress@.trace.len() < old(self).lifo.slot_head_count(),
         ensures final(self).step_from(*old(self), result),
     )]
     #[inline(always)]
@@ -317,6 +335,7 @@ impl HeadBuilder<'_> {
         proof_decl! {
             let ghost saved = *self;
             let ghost names = self.names@;
+            let ghost ordinal = saved.progress@.trace.len();
             let tracked mut owners = Map::tracked_empty();
             let tracked mut view = ViewSeen::new();
             tracked_swap(&mut self.progress.borrow_mut().owners, &mut owners);
@@ -325,7 +344,8 @@ impl HeadBuilder<'_> {
         }
         let head = {
             proof_with! { Ghost(names.links), Ghost(names.heads), Ghost(names.inline_epoch),
-            Tracked(owners), Tracked(view) => Tracked(built) }
+            Tracked(owners), Tracked(view), Ghost(ordinal), Tracked(&mut self.progress.borrow_mut().head_rosters),
+            Tracked(None) => Tracked(built) }
             self.lifo.head(false)
         };
         let padded = CachePadded::new(head);
@@ -346,7 +366,9 @@ impl HeadBuilder<'_> {
                     ThreadView::contains_trans(built.1@, saved.view@@, trace[i].1);
                 }
             }
-            *self.progress.borrow_mut() = HeadProgress { owners: built.0, trace };
+            self.progress.borrow_mut().initial_actors = self.progress@.initial_actors.insert(ordinal, built.2@);
+            self.progress.borrow_mut().owners = built.0;
+            self.progress.borrow_mut().trace = trace;
             *self.view.borrow_mut() = built.1;
         }
         padded
@@ -438,7 +460,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             let tracked built;
         }
         let lifo = {
-            proof_with! { Ghost(names.records), Ghost(names.epochs), Ghost(names.links), Ghost(names.debt),
+            proof_with! { Ghost(names.records), Ghost(names.epochs), Ghost(names.links), Ghost(names.debt), Ghost(CLASSES as nat),
             Tracked(initial) => Tracked(built) }
             BankedLifo::new(capacity, false)
         };
@@ -454,6 +476,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             let tracked (owners, mut ready) = lifo.split_initial(built.1.tracked_unwrap(), built.0@,
                 names.records, names.epochs, names.links, capacity, false);
             let tracked permits = lifo.take_slot_actors(&mut ready);
+            let tracked head_rosters = lifo.take_head_startup(&mut ready);
             let tracked catalog = lifo.slot_actor_catalog();
             range_set_properties(0nat, capacity as nat);
             let ghost shared_owners = owners;
@@ -461,7 +484,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             assert(lifo.backing_namespace() == base + 6);
         }
         let mut builder = verus_exec_expr! {
-            HeadBuilder { lifo: &lifo, progress: Tracked(HeadProgress { owners, trace: Seq::empty() }),
+            HeadBuilder { lifo: &lifo, progress: Tracked(HeadProgress { owners, trace: Seq::empty(), initial_actors: Map::empty(), head_rosters }),
                 view: Tracked(built.0), names: Ghost(names) }
         };
         proof_decl! { let ghost before_heads = builder; }
@@ -472,7 +495,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             HeadBuilder::compose_steps(heads, steps, CLASSES as nat);
             assert(builder.progress@.owners == shared_owners);
             let ghost trace = builder.progress@.trace;
-            let tracked owners = builder.progress.get().owners;
+            let tracked HeadProgress { owners, initial_actors, head_rosters, trace: _ } = builder.progress.get();
             let tracked headed = builder.view.get();
             ThreadView::contains_trans(headed@, allocated_view, initial_view);
             let ghost headed_view = headed@;
@@ -499,7 +522,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         };
         proof_decl! {
             let tracked startup = SizeClassPoolInitial {
-                initial_owners: shared_owners, banked: ready, issuer: initialized.1.tracked_unwrap(),
+                initial_owners: shared_owners, banked: ready, issuer: initialized.1.tracked_unwrap(), initial_actors, head_rosters,
                 head_views: trace.map_values(|entry: (CachePadded<LifoHead>, ThreadView)| entry.1),
             };
             assert forall|i: nat| i < CLASSES implies #[trigger] pool.class_starts_empty(i, base, initialized.0@, startup) by {

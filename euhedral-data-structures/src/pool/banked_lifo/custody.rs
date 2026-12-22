@@ -593,6 +593,10 @@ impl BankedLifo {
 } // verus!
 
 #[cfg(verus_keep_ghost)]
+use super::trusted::slot_actors::{InitialHeadActors, RosterStartup};
+#[cfg(verus_keep_ghost)]
+use super::trusted::SlotActorPermits;
+#[cfg(verus_keep_ghost)]
 use super::trusted::startup::{BankedInitial, BankedReady};
 
 #[verus_verify]
@@ -631,7 +635,7 @@ impl BankedLifo {
 
     #[verus_spec(result =>
         with Ghost(record_ns): Ghost<(int, int, int, int)>, Ghost(epoch_ns): Ghost<(int, int, int)>,
-            Ghost(link_ns): Ghost<int>, Ghost(debt_ns): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
+            Ghost(link_ns): Ghost<int>, Ghost(debt_ns): Ghost<int>, Ghost(head_count): Ghost<nat>, Tracked(initial): Tracked<ViewSeen>
             -> built: Tracked<(ViewSeen, Option<BankedInitial>)>
         requires
             capacity < u32::MAX,
@@ -645,6 +649,7 @@ impl BankedLifo {
                 &&& result.unwrap().head_input(initial.owners(), built@.0@, link_ns, full)
                 &&& result.unwrap().capacity() == capacity
                 &&& result.unwrap().debt_namespace() == debt_ns
+                &&& result.unwrap().slot_head_count() == head_count
                 &&& result.unwrap().owns_debt_registry()
                 &&& Self::storage_fits(capacity)
             },
@@ -662,7 +667,7 @@ impl BankedLifo {
         };
         proof_decl! { let tracked built; }
         let lifo = {
-            proof_with! { Ghost(record_ns), Ghost(epoch_ns), Ghost(link_ns), Ghost(debt_ns), Tracked(initial) => Tracked(built) }
+            proof_with! { Ghost(record_ns), Ghost(epoch_ns), Ghost(link_ns), Ghost(debt_ns), Ghost(head_count), Tracked(initial) => Tracked(built) }
             Self::allocate(capacity, full, records, epochs)
         };
         proof_with! { |= Tracked(built) }
@@ -671,7 +676,7 @@ impl BankedLifo {
 
     #[verus_spec(result =>
         with Ghost(record_ns): Ghost<(int, int, int, int)>, Ghost(epoch_ns): Ghost<(int, int, int)>,
-            Ghost(link_ns): Ghost<int>, Ghost(debt_ns): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
+            Ghost(link_ns): Ghost<int>, Ghost(debt_ns): Ghost<int>, Ghost(head_count): Ghost<nat>, Tracked(initial): Tracked<ViewSeen>
             -> built: Tracked<(ViewSeen, Option<BankedInitial>)>
         requires
             capacity < u32::MAX, 2 * (capacity as int) + 1 < usize::MAX,
@@ -687,6 +692,7 @@ impl BankedLifo {
                 &&& result.unwrap().head_input(initial.owners(), built@.0@, link_ns, full)
                 &&& result.unwrap().capacity() == capacity
                 &&& result.unwrap().debt_namespace() == debt_ns
+                &&& result.unwrap().slot_head_count() == head_count
                 &&& result.unwrap().owns_debt_registry()
             },
     )]
@@ -699,7 +705,8 @@ impl BankedLifo {
         proof_decl! {
             let tracked (Tracked(budget), Tracked(mut charges)) = epoch_charges::Instance::new(epoch_count as int);
             let tracked backing = BackingPred::initialize(budget.id(), super::trusted::startup::backing_namespace(record_ns, epoch_ns));
-            let tracked (Tracked(catalog), Tracked(actors), Tracked(raw_rights), Tracked(_parked), Tracked(_heads)) = SlotActorCatalog::new(capacity, 1);
+            let tracked (Tracked(catalog), Tracked(actors), Tracked(raw_rights), Tracked(parked), Tracked(heads)) = SlotActorCatalog::new(capacity, head_count);
+            let tracked head_start = RosterStartup::new(heads, parked, catalog);
             let tracked (Tracked(epoch_ids), Tracked(epoch_unstarted), _) = IdStart::Instance::new();
             let tracked epoch_permit = epoch_unstarted.tracked_unwrap();
             let ghost epoch_registry = epoch_ids.id();
@@ -762,9 +769,10 @@ impl BankedLifo {
         } };
         proof_decl! {
             let tracked built = BankedInitial {
-                owners: assembled.0, actors: (actors, raw_rights), charges, record_start: recorded.1.tracked_unwrap(),
+                head_start, owners: assembled.0, actors: (actors, raw_rights), charges, record_start: recorded.1.tracked_unwrap(),
                 epoch_start: epochs_ready.1.tracked_unwrap(),
             };
+            lifo.project_slot_head_count();
             lifo.confirm_fresh_slot_actors(built.actors, capacity);
             lifo.confirm_prepared(built, assembled.1@, record_ns, epoch_ns, link_ns, capacity, full);
         }
@@ -776,9 +784,13 @@ impl BankedLifo {
     #[verus_spec(head =>
         with Ghost(link_ns): Ghost<int>, Ghost(head_ns): Ghost<(int, int, int)>,
             Ghost(epoch_ns): Ghost<(int, int)>, Tracked(owners): Tracked<Map<nat, LinkOwner>>,
-            Tracked(initial): Tracked<ViewSeen>
-            -> built: Tracked<(Map<nat, LinkOwner>, ViewSeen)>
+            Tracked(initial): Tracked<ViewSeen>, Ghost(ordinal): Ghost<nat>, Tracked(rosters): Tracked<&mut RosterStartup>,
+            Tracked(actors): Tracked<Option<SlotActorPermits>>
+            -> built: Tracked<(Map<nat, LinkOwner>, ViewSeen, Ghost<InitialHeadActors>)>
         requires self.head_input(owners, initial@, link_ns, full), epoch_ns.0 != epoch_ns.1,
+            self.slot_actor_capacity() == self.capacity(), old(rosters).catalog() == self.slot_actor_id(),
+            old(rosters).unbound(), old(rosters).pending().contains(ordinal), actors.is_some() == full,
+            full ==> self.fresh_slot_actors(actors.unwrap()),
             self.backing_namespace() != epoch_ns.0, self.backing_namespace() != epoch_ns.1,
         ensures
             built@.1@.contains(initial@),
@@ -791,6 +803,10 @@ impl BankedLifo {
                 built@.0 == owners && self.head_input(built@.0, built@.1@, link_ns, false)
             },
             head.started(self, built@.1@, owners, link_ns, head_ns, epoch_ns, full),
+            final(rosters).unbound(), final(rosters).catalog() == self.slot_actor_id(),
+            final(rosters).pending() == old(rosters).pending().remove(ordinal),
+            built@.2@.bound(self.slot_actor_id(), ordinal, head.selector_identity().1,
+                if full { self.capacity() as nat } else { 0nat }),
     )]
     pub(in crate::pool) fn head(&self, full: bool) -> LifoHead {
         let slot = if full && !self.links.is_empty() {
@@ -820,26 +836,31 @@ impl BankedLifo {
             let tracked ready_view = epoch_ready.1;
             let tracked fast_ready;
             chain.preserve_view(directory, initial@, ready_view@);
+            let tracked catalog = self.slot_actor_catalog();
+            if actors.is_some() {
+                self.project_fresh_permits(actors.unwrap());
+            }
         }
         let fast = {
             proof_with! { Ghost((self.free_records.start_id(), self.free_records.keys())), Ghost(capacity), Ghost(head_ns), Ghost(directory),
-            Ghost(inline), Ghost(self.backing_id()), Ghost(self.debt_id()), Ghost(self.free_epochs.keys()), Tracked(pending), Tracked(chain), Tracked(ready_view) => Tracked(fast_ready) }
+            Ghost(inline), Ghost(self.backing_id()), Ghost(self.debt_id()), Ghost(self.free_epochs.keys()), Tracked(pending), Tracked(chain), Tracked(ready_view),
+            Ghost(ordinal), Tracked(catalog), Tracked(rosters), Tracked(actors) => Tracked(fast_ready) }
             FastHead::new(slot)
         };
         proof! {
-            initial_epoch.forward_initial(ready_view@, fast_ready@);
+            initial_epoch.forward_initial(ready_view@, fast_ready.0@);
         }
         proof_decl! {
             if !full {
-                keep_initialized_links_in_view(self.links@, remaining, initial@, fast_ready@, capacity, false, link_ns);
+                keep_initialized_links_in_view(self.links@, remaining, initial@, fast_ready.0@, capacity, false, link_ns);
                 assert forall|index: nat| #[trigger] remaining.dom().contains(index) implies
-                    owns_write(self.link_directory(), index, remaining[index], fast_ready@) by {
+                    owns_write(self.link_directory(), index, remaining[index], fast_ready.0@) by {
                     let link = self.links@[index as int];
-                    assert(link.current_write_seen(remaining[index], fast_ready@));
+                    assert(link.current_write_seen(remaining[index], fast_ready.0@));
                     assert(self.link_directory()[index] == (link.loc(), link.history_id()));
                 }
             }
-            let tracked built = (remaining, fast_ready);
+            let tracked built = (remaining, fast_ready.0, fast_ready.1);
         }
         proof_with! { |= Tracked(built) }
         LifoHead {

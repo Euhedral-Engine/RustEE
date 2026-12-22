@@ -40,12 +40,15 @@ mod selector;
 #[cfg(verus_keep_ghost)]
 use cohort::verus::{cohort_record_history, cohort_valid, observed_message};
 
+#[cfg(verus_keep_ghost)]
+use super::trusted::slot_actors::{InitialHeadActors, head_actor_storage, registered_roster};
+
 verus! {
 
 broadcast use group_view_history;
 
 type BankIds = (InstanceId, InstanceId);
-type Key = (CellId, nat, u32, BankIds, InstanceId, LinkDirectory, InstanceId, CellId, nat, EpochRegistration, (InstanceId, Map<nat, MetadataKey>), InstanceId, InstanceId, InstanceId, InstanceId, Map<nat, MetadataKey>);
+type Key = (CellId, nat, u32, BankIds, InstanceId, LinkDirectory, InstanceId, CellId, nat, EpochRegistration, (InstanceId, Map<nat, MetadataKey>), InstanceId, InstanceId, InstanceId, InstanceId, Map<nat, MetadataKey>, (InstanceId, nat, InstanceId));
 type BankModels = (GateModel::Instance, GateModel::Instance);
 type BankHistory = (Option<Published>, Option<Published>);
 type Recent = (BankHistory, BankHistory);
@@ -53,7 +56,8 @@ type Design = (Option<Activation>, Recent);
 type TaggedState = (AtomicPointsTo<u64>, ((Design, StampLog::ledger), ChainStorage::state));
 type CohortHeld = ((RootChainStorage::state, StampLog::cohort_started), CohortRoots::state);
 type CohortState = (AtomicPointsTo<u64>, CohortHeld);
-type Contents = (TaggedState, CohortState);
+type HeldActors = (head_actor_storage::Instance, head_actor_storage::state);
+type Contents = ((TaggedState, CohortState), HeldActors);
 type Inv = ObjectiveInvariant<Key, Contents, TagPred>;
 
 pub(super) open spec fn cohort_encoding(capacity: u32) -> Encoding {
@@ -120,7 +124,8 @@ struct TagPred;
 
 impl InvariantPredicate<Key, Contents> for TagPred {
     closed spec fn inv(key: Key, contents: Contents) -> bool {
-        let ((pt, (((permit, recent), ledger), stored)), cohort) = contents;
+        let (((pt, (((permit, recent), ledger), stored)), cohort), held_actors) = contents;
+        let actors = held_actors.1.value().unwrap();
         let history = pt.hist();
         let last = last_of(pt, key.1);
         &&& pt.loc() == key.0
@@ -128,6 +133,12 @@ impl InvariantPredicate<Key, Contents> for TagPred {
         &&& ledger.instance_id() == key.4
         &&& stored.instance_id() == key.6
         &&& cohort_valid(key, cohort)
+        &&& held_actors.0.id() == key.16.2 && held_actors.1.instance_id() == key.16.2
+        &&& held_actors.1.value().is_some()
+        &&& actors.0.id() == key.16.0 && actors.0.capacity() == key.2
+        &&& registered_roster(actors.0, key.16.1, key.4, actors.1, actors.2)
+        &&& actors.1.dom().len() == if stored.value().is_some() { stored.value().unwrap().order.len() }
+            else { cohort.1.0.0.value().unwrap().unreserved() }
         &&& stored.value().is_some() == cohort.1.0.1.value().is_none()
         &&& cohort.1.0.1.value().is_some() ==> tag(history.value(last)) == COHORT
         &&& tag(history.value(last)) == COHORT ==> {
@@ -273,6 +284,11 @@ impl TaggedHead {
         self.cohort.loc()
     }
 
+    pub(super) closed spec fn actor_registration(&self) -> (InstanceId, nat) {
+        let key = self.invariant@.constant().16;
+        (key.0, key.1)
+    }
+
     pub(super) closed spec fn loc(&self) -> CellId {
         self.atomic.loc()
     }
@@ -352,9 +368,11 @@ impl TaggedHead {
     #[verus_spec(head =>
         with Ghost(registry): Ghost<(InstanceId, Map<nat, MetadataKey>)>, Ghost(ns): Ghost<int>, Ghost(capacity): Ghost<u32>,
             Ghost(inline): Ghost<EpochRegistration>, Ghost(backing): Ghost<InstanceId>, Ghost(debt): Ghost<InstanceId>, Ghost(epochs): Ghost<Map<nat, MetadataKey>>, Tracked(pending): Tracked<PendingEpoch>, Tracked(init): Tracked<HeadInit>,
-            Tracked(models): Tracked<BankModels>, Tracked(activation): Tracked<Activation>
+            Tracked(models): Tracked<BankModels>, Tracked(activation): Tracked<Activation>,
+            Ghost(actor_catalog): Ghost<InstanceId>, Ghost(ordinal): Ghost<nat>, Tracked(actors): Tracked<InitialHeadActors>
         requires
             init.matches(atomic, capacity),
+            actors.bound(actor_catalog, ordinal, init.identity(), init.chain.order.len()), actors.capacity() == capacity,
             forall|slot: nat| #[trigger] init.directory.dom().contains(slot) ==> slot < capacity,
             inline.registered(pending), pristine(pending), inline.identity.birth.is_none(), pending.covered(backing),
             inline.domain == (init.directory, capacity),
@@ -371,6 +389,7 @@ impl TaggedHead {
             head.loc() == atomic.0.loc(),
             head.directory() == init.directory,
             head.initial_chain() == init.chain, head.inline_registration() == inline,
+            head.actor_registration() == (actor_catalog, ordinal),
     )]
     pub(super) fn finish(atomic: (PAtomicWeakU64, PAtomicWeakU64)) -> Self {
         verus_exec_expr! {{
@@ -419,10 +438,12 @@ impl TaggedHead {
                 }
                 assert(cohort_record_history(cohort_point, records.value(), cohort_first));
             }
+            let tracked roster = actors.into_state(actor_catalog, ordinal, stamp_log.id(), chain.order.len());
+            let tracked (Tracked(actor_custody), Tracked(held_actors)) = head_actor_storage::Instance::initialize(roster, Some(roster));
             let tracked invariant = Inv::new(
-                (atomic.loc(), time, capacity, banks, stamp_log.id(), directory, chain_storage.id(), cohort.loc(), cohort_first, inline, registry, record_roots.id(), rooted_chain.id(), backing, debt, epochs),
-                ((pt, (((Some(active), ((Some(published), None), (None, None))), ledger), stored)),
-                    (cohort_point, ((cohort_held, cohort_started), records))),
+                (atomic.loc(), time, capacity, banks, stamp_log.id(), directory, chain_storage.id(), cohort.loc(), cohort_first, inline, registry, record_roots.id(), rooted_chain.id(), backing, debt, epochs, (actor_catalog, ordinal, actor_custody.id())),
+                (((pt, (((Some(active), ((Some(published), None), (None, None))), ledger), stored)),
+                    (cohort_point, ((cohort_held, cohort_started), records))), (actor_custody, held_actors)),
                 ns,
             );
             Self {

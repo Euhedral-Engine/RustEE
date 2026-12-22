@@ -127,7 +127,7 @@ impl TaggedHead {
         let result = verus_exec_expr! {{
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked ((tagged, ((design, ledger), mut stored)), (mut point, ((mut held, mut started), mut records))) = contents;
+                let tracked (((tagged, ((design, ledger), mut stored)), (mut point, ((mut held, mut started), mut records))), actors) = contents;
                 let ghost before = point;
                 let ghost caller = vs@;
                 let (replaced, Ghost(step)) = self.cohort.compare_exchange(
@@ -204,7 +204,7 @@ impl TaggedHead {
                         assert(observed != UNINITIALIZED);
                         ready = self.stamp_log.borrow().observe_cohort(started.value().unwrap(), &started);
                     }
-                    contents = ((tagged, ((design, ledger), stored)), (point, ((held, started), records)));
+                    contents = (((tagged, ((design, ledger), stored)), (point, ((held, started), records))), actors);
                 }
             });
             result
@@ -238,7 +238,7 @@ impl TaggedHead {
         let observed = verus_exec_expr! {{
             let observed;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked ((tagged, ((design, ledger), mut stored)), (mut point, mut held)) = contents;
+                let tracked (((tagged, ((design, ledger), mut stored)), (mut point, mut held)), actors) = contents;
                 let ghost before = point;
                 let (word, Ghost(step)) = self.cohort.fetch_or(0, Ordering::AcqRel, Tracked(vs), Tracked(&mut point));
                 observed = word;
@@ -255,7 +255,7 @@ impl TaggedHead {
                         assert(false);
                     }
                     ready = self.stamp_log.borrow().observe_cohort(held.0.1.value().unwrap(), &held.0.1);
-                    contents = ((tagged, ((design, ledger), stored)), (point, held));
+                    contents = (((tagged, ((design, ledger), stored)), (point, held)), actors);
                 }
             });
             observed

@@ -10,6 +10,7 @@ use super::super::link::initial_links;
 use super::super::trusted::epoch_charges::epoch_charges;
 use super::super::trusted::{ActorPhase, IdStart, LinkOwner, SlotActorCatalog, SlotActorPermits};
 use super::super::{epoch, record};
+use super::slot_actors::{RosterStartup, fresh_permits};
 use super::epoch_refs::{EpochIdentity, EpochLease, EpochStartPublication};
 use super::id_model::IdLease;
 use super::inventory::{SweepResult, WordObservation, bitmap_inventory};
@@ -28,6 +29,7 @@ pub(in crate::pool) open spec fn backing_namespace(
 }
 
 pub(in crate::pool) tracked struct BankedInitial {
+    pub(in crate::pool::banked_lifo) tracked head_start: RosterStartup,
     pub(in crate::pool::banked_lifo) tracked actors: SlotActorPermits,
     pub(in crate::pool::banked_lifo) tracked owners: Map<nat, LinkOwner>,
     pub(in crate::pool::banked_lifo) tracked charges: epoch_charges::slots_set,
@@ -36,6 +38,7 @@ pub(in crate::pool) tracked struct BankedInitial {
 }
 
 pub(in crate::pool) tracked struct BankedReady {
+    tracked head_start: Option<RosterStartup>,
     tracked actors: Option<SlotActorPermits>,
     pub(in crate::pool::banked_lifo) tracked records: IdStart::ready,
     pub(in crate::pool::banked_lifo) tracked epochs: IdStart::ready,
@@ -83,6 +86,38 @@ impl BankedLifo {
         self.slot_actors@.capacity()
     }
 
+    pub(in crate::pool) closed spec fn slot_head_count(&self) -> nat {
+        self.slot_actors@.head_count()
+    }
+
+    pub(in crate::pool) closed spec fn has_head_startup(&self, ready: BankedReady) -> bool {
+        ready.head_start.is_some() && self.fresh_head_start(ready.head_start.unwrap())
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn fresh_head_start(&self, startup: RosterStartup) -> bool {
+        &&& startup.catalog() == self.slot_actor_id()
+        &&& startup.unbound()
+        &&& startup.pending() == Set::<nat>::range(0, self.slot_head_count())
+        &&& startup.parked().is_empty()
+    }
+
+    pub(in crate::pool) proof fn take_head_startup(&self, tracked ready: &mut BankedReady)
+        -> (tracked startup: RosterStartup)
+        requires self.has_head_startup(*old(ready)),
+        ensures
+            startup.catalog() == self.slot_actor_id(), startup.unbound(),
+            startup.pending() == Set::<nat>::range(0, self.slot_head_count()),
+            !self.has_head_startup(*final(ready)),
+            final(ready).record_registration() == old(ready).record_registration(),
+            final(ready).epoch_registration() == old(ready).epoch_registration(),
+            final(ready).available_epoch_charges() == old(ready).available_epoch_charges(),
+            self.storage_ready(*old(ready)) ==> self.storage_ready(*final(ready)),
+            self.epoch_storage_started(*old(ready)) ==> self.epoch_storage_started(*final(ready)),
+            self.has_initial_slot_actors(*final(ready)) == self.has_initial_slot_actors(*old(ready)),
+    {
+        ready.head_start.tracked_take()
+    }
+
     pub(in crate::pool) open spec fn fresh_slot_actors(&self, permits: SlotActorPermits) -> bool {
         let domain = Set::<nat>::range(0, self.capacity() as nat);
         &&& self.slot_actor_capacity() == self.capacity()
@@ -110,6 +145,15 @@ impl BankedLifo {
         ensures self.fresh_slot_actors(permits),
     {}
 
+    pub(in crate::pool::banked_lifo) proof fn project_fresh_permits(&self, permits: SlotActorPermits)
+        requires self.fresh_slot_actors(permits),
+        ensures fresh_permits(self.slot_actors@, permits),
+    {}
+
+    pub(in crate::pool::banked_lifo) proof fn project_slot_head_count(&self)
+        ensures self.slot_head_count() == self.slot_actors@.head_count(),
+    {}
+
     pub(in crate::pool) closed spec fn has_initial_slot_actors(&self, ready: BankedReady) -> bool {
         ready.actors.is_some() && self.fresh_slot_actors(ready.actors.unwrap())
     }
@@ -127,6 +171,7 @@ impl BankedLifo {
         ensures
             self.fresh_slot_actors(permits),
             !self.has_initial_slot_actors(*final(ready)),
+            self.has_head_startup(*old(ready)) ==> self.has_head_startup(*final(ready)),
             final(ready).record_registration() == old(ready).record_registration(),
             final(ready).epoch_registration() == old(ready).epoch_registration(),
             final(ready).available_epoch_charges() == old(ready).available_epoch_charges(),
@@ -270,7 +315,7 @@ impl BankedLifo {
             result.1.record_registration().1 == (record_ns.0, record_ns.1, record_ns.2),
             result.1.epoch_registration().1 == (epoch_ns.0, epoch_ns.1),
             self.quota_layout(capacity),
-            self.has_initial_slot_actors(result.1),
+            self.has_initial_slot_actors(result.1), self.has_head_startup(result.1),
             result.1.available_epoch_charges() == Set::<int>::range(2 * capacity as int, 3 * capacity as int),
             self.backing_namespace() == backing_namespace(record_ns, epoch_ns),
     {
@@ -279,7 +324,7 @@ impl BankedLifo {
         self.confirm_record_allocation_shape((record_ns.0, record_ns.1, record_ns.2));
         let tracked records = self.free_records.start(initial.record_start);
         let tracked epochs = self.free_epochs.start(initial.epoch_start);
-        (initial.owners, BankedReady { actors: Some(initial.actors), records, epochs, charges: initial.charges, epoch_ns: (epoch_ns.0, epoch_ns.1),
+        (initial.owners, BankedReady { actors: Some(initial.actors), head_start: Some(initial.head_start), records, epochs, charges: initial.charges, epoch_ns: (epoch_ns.0, epoch_ns.1),
             record_ns: (record_ns.0, record_ns.1, record_ns.2) })
     }
 
@@ -316,6 +361,7 @@ impl BankedLifo {
         &&& self.links@.len() == capacity
         &&& initial_links(self.links@, initial.owners, view, capacity, full, link_ns)
         &&& self.fresh_slot_actors(initial.actors)
+        &&& self.fresh_head_start(initial.head_start)
         &&& self.free_records.wf() && self.free_records.capacity() == record_count
         &&& self.debt_custody@.constant().0 == self.free_records.start_id()
         &&& self.free_epochs.wf() && self.free_epochs.capacity() == epoch_count

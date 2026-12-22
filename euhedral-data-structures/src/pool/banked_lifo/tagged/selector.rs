@@ -6,6 +6,10 @@ use super::super::trusted::chain::{ChainEdit, ChainEditResult, OwnedChain, publi
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::gate_model::publish_bank;
 #[cfg(verus_keep_ghost)]
+use super::super::trusted::create_open_invariant_credit;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::tagged_actors::{TaggedActorEdit, TaggedActorEffect, apply_tagged_actors};
+#[cfg(verus_keep_ghost)]
 use super::super::trusted::tags::{
     self, DependentRead, FrozenObservation, Generations, HeadMark, LatestSample, MarkObservation,
     ReadGuard, TaggedMutation,
@@ -27,6 +31,8 @@ use euhedral_weak_memory::atomic_weak::*;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::open_atomic_invariant;
+#[cfg(verus_keep_ghost)]
+use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 
 verus! {
@@ -143,7 +149,7 @@ impl TaggedHead {
         let word = verus_exec_expr! {{
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked ((point, (((_, _), ledger), _)), (_, ((_, _), records))) = &contents;
+                let tracked (((point, (((_, _), ledger), _)), (_, ((_, _), records))), _) = &contents;
                 let ghost entered = vs@;
                 let (word, Ghost(event)) = self.atomic.load(Ordering::Acquire, Tracked(vs), Tracked(point));
                 result = word;
@@ -213,7 +219,7 @@ impl TaggedHead {
         let word = verus_exec_expr! {{
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked ((pt, (((_, recent), ledger), _)), _) = &contents;
+                let tracked (((pt, (((_, recent), ledger), _)), _), _) = &contents;
                 let ghost before = vs@;
                 let (word, Ghost(event)) = self.atomic.load(
                     Ordering::Acquire, Tracked(vs), Tracked(pt),
@@ -260,7 +266,7 @@ impl TaggedHead {
         let word = verus_exec_expr! {{
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked ((mut pt, ((design, mut ledger), stored)), cohort) = contents;
+                let tracked (((mut pt, ((design, mut ledger), stored)), cohort), actors) = contents;
                 let ghost before = pt;
                 let (word, Ghost(step)) = self.atomic.fetch_or(
                     0, Ordering::Acquire, Tracked(vs), Tracked(&mut pt),
@@ -286,7 +292,7 @@ impl TaggedHead {
                     let tracked stamp = self.stamp_log.borrow().observe(last + 1, mark, &ledger);
                     mark.preserve_links(step.store_message_view, vs@);
                     observation = LatestSample { stamp, before, after: pt, update: step };
-                    contents = ((pt, ((design, ledger), stored)), cohort);
+                    contents = (((pt, ((design, ledger), stored)), cohort), actors);
                 }
             });
             result
@@ -298,12 +304,14 @@ impl TaggedHead {
     #[inline]
     #[verus_spec(result =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(input): Tracked<Option<Activation>>,
-            Tracked(dependency): Tracked<Option<DependentRead<'_>>>, Tracked(edit): Tracked<ChainEdit>
-            -> receipt: Tracked<(Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData, HeadMark)>, Option<Activation>, Option<FrozenObservation>, ChainEditResult, Option<TaggedMutation>)>
+            Tracked(dependency): Tracked<Option<DependentRead<'_>>>, Tracked(edit): Tracked<ChainEdit>,
+            Tracked(actor_edit): Tracked<TaggedActorEdit<'_>>
+            -> receipt: Tracked<(Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData, HeadMark)>, Option<Activation>, Option<FrozenObservation>, ChainEditResult, Option<TaggedMutation>, TaggedActorEffect)>
         requires
             self.wf(),
             in_range(new, self.capacity()),
             valid_step(self.banks(), expected, new, input),
+            actor_edit.accepts(edit, self.actor_registration().0, self.capacity(), self.namespace(), new as u32),
             dependency.is_some() ==> self.valid_dependency(expected, dependency.unwrap()),
             edit.valid(self.directory(), old(vs)@, expected as u32, new as u32,
                 if dependency.is_some() { dependency.unwrap().observation.element().1.successor } else { None }),
@@ -330,6 +338,9 @@ impl TaggedHead {
                         _ => true,
                     })
                     &&& edited.describes(edit, true, expected as u32, self.directory(), observation@.2.store_message_view)
+                    &&& receipt@.5.describes(edit, self.actor_registration().0, self.capacity(), self.actor_registration().1,
+                        self.history_id(), observation@.2.load_timestamp + 1, expected as u32,
+                        if edited.chain.is_some() { edited.chain.unwrap().order.len() } else { 0nat })
                     &&& loaded == expected
                     &&& observation@.3.word == expected
                     &&& dependency.is_some() ==> observation@.3 == dependency.unwrap().observation.element().1
@@ -350,6 +361,7 @@ impl TaggedHead {
                 },
                 Err(actual) => {
                     &&& edited.describes(edit, false, expected as u32, self.directory(), final(vs)@)
+                    &&& receipt@.5.single == actor_edit.incoming && receipt@.5.batch.is_none()
                     &&& actual != expected
                     &&& in_range(actual, self.capacity())
                     &&& update_fail(observation@.0, observation@.1, old(vs)@, final(vs)@, actual, Ordering::Acquire, observation@.2)
@@ -357,7 +369,7 @@ impl TaggedHead {
                 },
             }
         }),
-        opens_invariants [self.namespace()]
+        opens_invariants iset![self.namespace()].union(actor_edit.namespaces())
         no_unwind
     )]
     pub(in crate::pool::banked_lifo) fn replace(
@@ -374,11 +386,13 @@ impl TaggedHead {
             let tracked frozen;
             let tracked edited;
             let tracked mutation;
+            let tracked actor_effect;
         }
         let result = verus_exec_expr! {{
+            let tracked credit = create_open_invariant_credit();
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked ((mut pt, (((mut permit, mut recent), mut ledger), mut stored)), cohort) = contents;
+                let tracked (((mut pt, (((mut permit, mut recent), mut ledger), mut stored)), cohort), mut actors) = contents;
                 let ghost before = pt;
                 let ghost caller = vs@;
                 let (out, Ghost(step)) = self.atomic.compare_exchange(
@@ -428,9 +442,27 @@ impl TaggedHead {
                         shape.preserve_view(self.directory(), step.load_message_view, step.store_message_view);
                         let tracked owners = self.chain_storage.borrow().take(shape, &mut stored);
                         let tracked chain = OwnedChain { order: shape.order, owners };
+                        let ghost original_edit = edit;
                         let tracked (applied, effect) = chain.apply(
                             edit, self.directory(), caller, step.store_message_view, new as u32,
                         );
+                        if matches!(original_edit, ChainEdit::Preserve) {
+                            actor_effect = TaggedActorEffect::lost(actor_edit);
+                        } else {
+                            let tracked authority = actor_edit.authority.tracked_unwrap();
+                            let tracked (storage, mut roster) = actors;
+                            let tracked held = storage.take(roster.value().unwrap(), &mut roster);
+                            let tracked applied_actors;
+                            open_atomic_invariant_in_proof!(credit => authority.inner() => ledger => {
+                                applied_actors = apply_tagged_actors(original_edit, self.actor_registration().1,
+                                    self.history_id(), last + 1, expected as u32, new as u32, held, &mut ledger,
+                                    actor_edit.incoming);
+                            });
+                            let tracked (next_actors, effect) = applied_actors;
+                            storage.put(next_actors, &mut roster, next_actors);
+                            actors = (storage, roster);
+                            actor_effect = effect;
+                        }
                         let successor = applied.top_publication();
                         applied.publish_top(self.directory(), step.store_message_view);
                         self.chain_storage.borrow().put(applied, &mut stored, applied.owners);
@@ -469,16 +501,17 @@ impl TaggedHead {
                         frozen = None;
                         edited = ChainEditResult::lost(edit);
                         mutation = None;
+                        actor_effect = TaggedActorEffect::lost(actor_edit);
                     }
                     prior = before;
                     post = pt;
                     event = step;
-                    contents = ((pt, (((permit, recent), ledger), stored)), cohort);
+                    contents = (((pt, (((permit, recent), ledger), stored)), cohort), actors);
                 }
             });
             result
         }};
-        proof_with! { |= Tracked((Ghost((prior, post, event, previous_mark)), returned, frozen, edited, mutation)) }
+        proof_with! { |= Tracked((Ghost((prior, post, event, previous_mark)), returned, frozen, edited, mutation, actor_effect)) }
         result
     }
 }

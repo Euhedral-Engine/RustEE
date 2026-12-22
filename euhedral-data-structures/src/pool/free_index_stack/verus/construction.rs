@@ -7,14 +7,16 @@ use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
 use crate::pool::banked_lifo::trusted::BankedReady;
-use crate::pool::banked_lifo::trusted::{LinkOwner, SlotActorPermits};
+use crate::pool::banked_lifo::trusted::{InitialHeadActors, LinkOwner, RosterStartup};
 use crate::pool::trusted::free_index_bitmap::SlotCustody;
 
 verus! {
 
 pub tracked struct FreeIndexStackInitial {
     pub(in crate::pool) tracked lifo: BankedReady,
-    pub(in crate::pool) tracked full_actors: Option<SlotActorPermits>,
+    pub(in crate::pool) ghost initial_actors: InitialHeadActors,
+    pub(in crate::pool) ghost full: bool,
+    pub(in crate::pool) tracked head_rosters: RosterStartup,
     pub(in crate::pool) ghost bitmap_owners: Map<nat, SlotCustody>,
     pub(in crate::pool) ghost owners: Map<nat, LinkOwner>,
     pub(in crate::pool) ghost allocated: ThreadView,
@@ -28,16 +30,13 @@ impl FreeIndexStackInitial {
         self.identity
     }
 
-    /// Full startup hands the actor permits to the future head integration.
-    pub closed spec fn keeps_initial_slot_actors(&self) -> bool {
-        self.full_actors.is_some()
-    }
+    /// The initial actor custody belongs to a full head.
+    pub closed spec fn keeps_initial_slot_actors(&self) -> bool { self.full }
 
     pub(in crate::pool) proof fn project_receipt(&self)
-        ensures self.identity() == self.identity,
-            self.keeps_initial_slot_actors() == self.full_actors.is_some(),
-    {
-    }
+        ensures self.identity() == self.identity, self.keeps_initial_slot_actors() == self.full,
+    {}
+
 }
 
 pub(in crate::pool) ghost struct StackNamespaces {

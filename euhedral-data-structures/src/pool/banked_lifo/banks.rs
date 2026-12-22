@@ -18,6 +18,12 @@ use super::trusted::chain::{ChainEdit, ChainEditResult, OwnedChain, owns_write, 
 #[cfg(verus_keep_ghost)]
 use super::trusted::link_model::{LinkOwner, SeenLink, TaggedPop};
 #[cfg(verus_keep_ghost)]
+use super::trusted::slot_actors::{HeadActors, RosterInvariant, actors_accounted};
+#[cfg(verus_keep_ghost)]
+use super::trusted::tagged_actors::{SlotActors, TaggedActorEdit, TaggedActorEffect, reserved, returning};
+#[cfg(verus_keep_ghost)]
+use super::trusted::ActorPhase;
+#[cfg(verus_keep_ghost)]
 use super::trusted::tags::{DependentRead, LatestSample, MarkObservation, TaggedMutation};
 use super::word::{CLOSED, COHORT, END, FROZEN, MAX_READERS, low_index};
 
@@ -185,16 +191,17 @@ impl FastHead {
     }
 
     #[verus_spec(out =>
-        with Tracked(vs): Tracked<&mut ViewSeen>, Ghost(links_ns): Ghost<int>
-            -> outcome: Tracked<(Option<TaggedPop>, Option<LatestSample>, Option<MarkObservation>)>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Ghost(links_ns): Ghost<int>, Tracked(authority): Tracked<&RosterInvariant>
+            -> outcome: Tracked<(Option<TaggedPop>, Option<LatestSample>, Option<MarkObservation>, Option<SlotActors>)>
         requires
-            self.wf(),
+            self.wf(), self.uses_roster(*authority),
             self.uses_links(links@, links_ns),
         ensures
             final(vs)@.contains(old(vs)@),
             match out {
                 Ok(Some(slot)) => {
                     &&& outcome@.0.is_some()
+                    &&& outcome@.3.is_some() && returning(self.tagged.actor_registration().0, slot, outcome@.3.unwrap())
                     &&& outcome@.1.is_none()
                     &&& outcome@.2.is_none()
                     &&& slot < self.capacity()
@@ -223,7 +230,7 @@ impl FastHead {
                 Ok(None) => {
                     let empty = outcome@.1.unwrap();
                     let word = empty.stamp.element().1.word;
-                    &&& outcome@.0.is_none()
+                    &&& outcome@.0.is_none() && outcome@.3.is_none()
                     &&& outcome@.1.is_some()
                     &&& outcome@.2.is_none()
                     &&& word as u32 == END
@@ -231,7 +238,7 @@ impl FastHead {
                     &&& empty.during(self.tagged.loc(), self.tagged.history_id(), word, old(vs)@, final(vs)@)
                 },
                 Err(cohort) => {
-                    &&& outcome@.0.is_none()
+                    &&& outcome@.0.is_none() && outcome@.3.is_none()
                     &&& outcome@.1.is_none()
                     &&& outcome@.2.is_some()
                     &&& in_range(cohort, self.capacity())
@@ -239,7 +246,7 @@ impl FastHead {
                     &&& self.tagged.observes(cohort, outcome@.2.unwrap(), final(vs)@)
                 },
             },
-        opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace(), links_ns]
+        opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace(), links_ns, authority.namespace()]
         no_unwind
     )]
     #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
@@ -250,7 +257,7 @@ impl FastHead {
                 self.wf(),
                 initial == old(vs)@,
                 vs@.contains(initial),
-                self.uses_links(links@, links_ns),
+                self.uses_links(links@, links_ns), self.uses_roster(*authority),
         ))]
         loop {
             proof_decl! { let tracked admission; }
@@ -262,7 +269,7 @@ impl FastHead {
                 Ok(current) => current,
                 Err(cohort) => {
                     return {
-                        proof_with! { |= Tracked((None, None, Some(admission))) }
+                        proof_with! { |= Tracked((None, None, Some(admission), None)) }
                         Err(cohort)
                     };
                 }
@@ -291,7 +298,7 @@ impl FastHead {
                             initial, before, after, vs@);
                     }
                     return {
-                        proof_with! { |= Tracked((None, Some(sample), None)) }
+                        proof_with! { |= Tracked((None, Some(sample), None, None)) }
                         Ok(None)
                     };
                 }
@@ -317,7 +324,7 @@ impl FastHead {
             }
             proof_decl! { let ghost before_change = vs@; }
             let changed = {
-                proof_with! { Tracked(&mut *vs), Tracked(stamp), Tracked(copied), Ghost(read_view) => Tracked(changed_at) }
+                proof_with! { Tracked(&mut *vs), Tracked(stamp), Tracked(copied), Ghost(read_view), Tracked(authority) => Tracked(changed_at) }
                 self.replace_guarded(&reader, word, next)
             };
             proof_decl! { let ghost after_change = vs@; }
@@ -331,9 +338,10 @@ impl FastHead {
                     mutation.extend(self.tagged.loc(), self.tagged.history_id(), before_change, after_change, initial, vs@);
                     owner.publication().preserve(mutation.event.store_message_view, vs@);
                     let tracked replaced = Some(TaggedPop { slot, mutation, seen: observed, effect });
+                    let tracked granted = changed_at.2.single;
                 }
                 return {
-                    proof_with! { |= Tracked((replaced, None, None)) }
+                    proof_with! { |= Tracked((replaced, None, None, granted)) }
                     Ok(Some(slot))
                 };
             }
@@ -342,10 +350,10 @@ impl FastHead {
 
     #[verus_spec(changed =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(stamp): Tracked<MarkObservation>,
-            Tracked(seen): Tracked<SeenLink>, Ghost(read_view): Ghost<ThreadView>
-            -> result: Tracked<(Option<TaggedMutation>, ChainEditResult)>
+            Tracked(seen): Tracked<SeenLink>, Ghost(read_view): Ghost<ThreadView>, Tracked(authority): Tracked<&RosterInvariant>
+            -> result: Tracked<(Option<TaggedMutation>, ChainEditResult, TaggedActorEffect)>
         requires
-            self.wf(), self.ready_for_pop(_reader, expected, stamp),
+            self.wf(), self.uses_roster(*authority), self.ready_for_pop(_reader, expected, stamp),
             slot == END || slot < self.capacity(),
             ChainEdit::Pop(seen, read_view).valid(self.tagged.directory(), old(vs)@, expected as u32, slot,
                 stamp.element().1.successor),
@@ -358,9 +366,11 @@ impl FastHead {
                 &&& mutation.previous.element().1 == stamp.element().1
                 &&& mutation.published.element().1.word as u32 == slot
             },
+            result@.2.single.is_some() == changed, result@.2.batch.is_none(),
+            changed ==> returning(self.tagged.actor_registration().0, expected as u32, result@.2.single.unwrap()),
             result@.1.describes(ChainEdit::Pop(seen, read_view), changed, expected as u32,
                 self.tagged.directory(), if changed { result@.0.unwrap().event.store_message_view } else { final(vs)@ }),
-        opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace()]
+        opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace(), authority.namespace()]
         no_unwind
     )]
     pub(super) fn replace_guarded(
@@ -372,6 +382,7 @@ impl FastHead {
         proof_decl! {
             let tracked dependency = DependentRead { lease: _reader.lease(), observation: stamp };
             let tracked edit = ChainEdit::Pop(seen, read_view);
+            let tracked actor_edit = TaggedActorEdit { authority: Some(authority), incoming: None };
             let tracked result;
         }
         proof! {
@@ -380,7 +391,7 @@ impl FastHead {
             assert(bank_of(self.tagged.banks(), expected) == dependency.lease.instance_id());
         }
         let changed = {
-            proof_with! { Tracked(vs), Tracked(Some(dependency)), Tracked(edit) => Tracked(result) }
+            proof_with! { Tracked(vs), Tracked(Some(dependency)), Tracked(edit), Tracked(actor_edit) => Tracked(result) }
             self.advance(expected, slot)
         };
         proof_with! { |= Tracked(result) }
@@ -445,10 +456,12 @@ impl FastHead {
     }
 
     #[verus_spec(out =>
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(input_owner): Tracked<LinkOwner>
-            -> returned: Tracked<(Option<LinkOwner>, Option<MarkObservation>, Option<TaggedMutation>)>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(input_owner): Tracked<LinkOwner>, Tracked(authority): Tracked<&RosterInvariant>,
+            Tracked(input_actors): Tracked<SlotActors>
+            -> returned: Tracked<(Option<LinkOwner>, Option<MarkObservation>, Option<TaggedMutation>, Option<SlotActors>)>
         requires
-            self.wf(),
+            self.wf(), self.uses_roster(*authority),
+            reserved(self.tagged.actor_registration().0, slot, input_actors),
             slot < self.capacity(),
             self.uses_link(node, slot),
             node.current_write_seen(input_owner, old(vs)@),
@@ -457,6 +470,7 @@ impl FastHead {
             out.is_err() == returned@.0.is_some(),
             out.is_err() == returned@.1.is_some(),
             out.is_ok() == returned@.2.is_some(),
+            returned@.3 == if out.is_err() { Some(input_actors) } else { None },
             match out {
                 Ok(()) => {
                     let mutation = returned@.2.unwrap();
@@ -476,7 +490,7 @@ impl FastHead {
                     &&& node.current_write_seen(returned@.0.unwrap(), final(vs)@)
                 },
             },
-        opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace(), node.namespace()]
+        opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace(), node.namespace(), authority.namespace()]
         no_unwind
     )]
     #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
@@ -485,10 +499,11 @@ impl FastHead {
             let ghost initial = vs@;
             let ghost initial_write = input_owner.write.value().at;
             let tracked mut owner = input_owner;
+            let tracked mut actors = input_actors;
         }
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
-                self.wf(),
+                self.wf(), self.uses_roster(*authority), actors == input_actors,
                 initial == old(vs)@,
                 vs@.contains(initial),
                 slot < self.capacity(),
@@ -510,7 +525,7 @@ impl FastHead {
                 Err(cohort) => {
                     proof_decl! { let tracked remaining = Some(owner); }
                     return {
-                        proof_with! { |= Tracked((remaining, Some(receipt), None)) }
+                        proof_with! { |= Tracked((remaining, Some(receipt), None, Some(actors))) }
                         Err(cohort)
                     };
                 }
@@ -523,10 +538,11 @@ impl FastHead {
                 let ghost last_write_view = vs@;
                 let ghost written = owner.publication();
                 let tracked edit = ChainEdit::Push(owner);
+                let tracked actor_edit = TaggedActorEdit { authority: Some(authority), incoming: Some(actors) };
                 let tracked edited;
             }
             let placed = {
-                proof_with! { Tracked(&mut *vs), Tracked(None), Tracked(edit) => Tracked(edited) }
+                proof_with! { Tracked(&mut *vs), Tracked(None), Tracked(edit), Tracked(actor_edit) => Tracked(edited) }
                 self.advance(word, slot)
             };
             if placed {
@@ -542,20 +558,21 @@ impl FastHead {
                     assert(mutation.during(self.tagged.loc(), self.tagged.history_id(), old(vs)@, vs@));
                 }
                 return {
-                    proof_with! { |= Tracked((None, None, Some(mutation))) }
+                    proof_with! { |= Tracked((None, None, Some(mutation), None)) }
                     Ok(())
                 };
             }
             proof! {
                 owner = edited.1.owner.tracked_unwrap();
+                actors = edited.2.single.tracked_unwrap();
                 owner.publication().preserve(last_write_view, vs@);
             }
         }
     }
 
     #[verus_spec(out =>
-        with Tracked(vs): Tracked<&mut ViewSeen> -> outcome: Tracked<(Option<OwnedChain>, Option<LatestSample>, Option<MarkObservation>, Option<TaggedMutation>)>
-        requires self.wf(),
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(authority): Tracked<&RosterInvariant> -> outcome: Tracked<(Option<OwnedChain>, Option<LatestSample>, Option<MarkObservation>, Option<TaggedMutation>, Option<HeadActors>)>
+        requires self.wf(), self.uses_roster(*authority),
         ensures
             final(vs)@.contains(old(vs)@),
             match out {
@@ -565,11 +582,16 @@ impl FastHead {
                     &&& outcome@.1.is_some() == (slot == END)
                     &&& outcome@.2.is_none()
                     &&& outcome@.3.is_some() == (slot != END)
+                    &&& outcome@.4.is_some() == (slot != END)
                     &&& outcome@.0.is_some() ==> {
                         let chain = outcome@.0.unwrap();
                         let mutation = outcome@.3.unwrap();
                         &&& chain.valid(self.tagged.directory(), final(vs)@)
                         &&& top(chain.order) == slot
+                        &&& outcome@.4.unwrap().dom().len() == chain.order.len()
+                        &&& actors_accounted(self.tagged.actor_registration().0, self.capacity(),
+                            ActorPhase::Detached(self.tagged.actor_registration().1, self.tagged.history_id(), mutation.event.load_timestamp + 1),
+                            outcome@.4.unwrap())
                         &&& mutation.during(self.tagged.loc(), self.tagged.history_id(), old(vs)@, final(vs)@)
                         &&& mutation.previous.element().1.word as u32 == slot
                         &&& mutation.published.element().1.word as u32 == END
@@ -586,20 +608,20 @@ impl FastHead {
                     &&& outcome@.0.is_none()
                     &&& outcome@.1.is_none()
                     &&& outcome@.2.is_some()
-                    &&& outcome@.3.is_none()
+                    &&& outcome@.3.is_none() && outcome@.4.is_none()
                     &&& tag(word) == COHORT
                     &&& in_range(word, self.capacity())
                     &&& self.tagged.observes(word, outcome@.2.unwrap(), final(vs)@)
                 },
             },
-        opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace()]
+        opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace(), authority.namespace()]
         no_unwind
     )]
     #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
     pub(super) fn detach_tagged(&self) -> Result<u32, u64> {
         proof_decl! { let ghost initial = vs@; }
         #[cfg_attr(verus_keep_ghost, verus_spec(
-            invariant self.wf(), initial == old(vs)@, vs@.contains(initial),
+            invariant self.wf(), self.uses_roster(*authority), initial == old(vs)@, vs@.contains(initial),
         ))]
         loop {
             proof_decl! { let tracked receipt; }
@@ -611,7 +633,7 @@ impl FastHead {
                 Ok(word) => word,
                 Err(cohort) => {
                     return {
-                        proof_with! { |= Tracked((None, None, Some(receipt), None)) }
+                        proof_with! { |= Tracked((None, None, Some(receipt), None, None)) }
                         Err(cohort)
                     };
                 }
@@ -632,21 +654,26 @@ impl FastHead {
                             initial, before, vs@, vs@);
                     }
                     return {
-                        proof_with! { |= Tracked((None, Some(sample), None, None)) }
+                        proof_with! { |= Tracked((None, Some(sample), None, None, None)) }
                         Ok(END)
                     };
                 }
                 continue;
             }
-            proof_decl! { let tracked edited; let ghost prior = vs@; }
+            proof_decl! {
+                let tracked edited;
+                let ghost prior = vs@;
+                let tracked actor_edit = TaggedActorEdit { authority: Some(authority), incoming: None };
+            }
             let detached = {
-                proof_with! { Tracked(&mut *vs), Tracked(None), Tracked(ChainEdit::Detach) => Tracked(edited) }
+                proof_with! { Tracked(&mut *vs), Tracked(None), Tracked(ChainEdit::Detach), Tracked(actor_edit) => Tracked(edited) }
                 self.advance(word, END)
             };
             if detached {
                 proof_decl! {
                     let tracked chain = edited.1.chain.tracked_unwrap();
                     let tracked removed = Some(chain);
+                    let tracked detached_actors = edited.2.batch;
                     let tracked mutation = edited.0.tracked_unwrap();
                 }
                 proof! {
@@ -654,7 +681,7 @@ impl FastHead {
                     removed.unwrap().preserve_view(self.tagged.directory(), mutation.event.store_message_view, vs@);
                 }
                 return {
-                    proof_with! { |= Tracked((removed, None, None, Some(mutation))) }
+                    proof_with! { |= Tracked((removed, None, None, Some(mutation), detached_actors)) }
                     Ok(slot)
                 };
             }

@@ -5,6 +5,8 @@
 use super::trusted::metadata::MetadataKey;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
+use vstd::set_lib::range_set_properties;
+#[cfg(verus_keep_ghost)]
 use vstd::tokens::InstanceId;
 
 #[cfg(verus_keep_ghost)]
@@ -30,6 +32,13 @@ use super::word::{COHORT, FROZEN, advance_tag, cursor};
 use super::trusted::active_chain::{EpochRegistration, pristine};
 #[cfg(verus_keep_ghost)]
 use super::trusted::pending::PendingEpoch;
+#[cfg(verus_keep_ghost)]
+use super::trusted::slot_actors::{InitialHeadActors, RosterInvariant, RosterStartup, fresh_permits};
+#[cfg(verus_keep_ghost)]
+use super::trusted::{SlotActorCatalog, SlotActorPermits};
+#[cfg(verus_keep_ghost)]
+use super::trusted::tagged_actors::{TaggedActorEdit, TaggedActorEffect};
+
 
 verus! {
 
@@ -41,6 +50,11 @@ pub(super) struct FastHead {
 }
 
 impl FastHead {
+    pub(super) open spec fn uses_roster(&self, authority: RosterInvariant) -> bool {
+        authority.constant() == (self.tagged.actor_registration().0, self.capacity())
+            && authority.namespace() != self.tagged.namespace()
+    }
+
     pub(super) open spec fn wf(&self) -> bool {
         &&& self.tagged.wf()
         &&& self.banks[0].wf()
@@ -81,8 +95,10 @@ impl FastHead {
     #[verus_spec(head =>
         with Ghost(registry): Ghost<(InstanceId, Map<nat, MetadataKey>)>, Ghost(capacity): Ghost<u32>, Ghost(ns): Ghost<(int, int, int)>,
             Ghost(directory): Ghost<LinkDirectory>, Ghost(inline): Ghost<EpochRegistration>, Ghost(backing): Ghost<InstanceId>, Ghost(debt): Ghost<InstanceId>, Ghost(epochs): Ghost<Map<nat, MetadataKey>>,
-            Tracked(pending): Tracked<PendingEpoch>, Tracked(chain): Tracked<OwnedChain>, Tracked(initial_view): Tracked<ViewSeen>
-            -> initialized: Tracked<ViewSeen>
+            Tracked(pending): Tracked<PendingEpoch>, Tracked(chain): Tracked<OwnedChain>, Tracked(initial_view): Tracked<ViewSeen>,
+            Ghost(ordinal): Ghost<nat>, Tracked(catalog): Tracked<&SlotActorCatalog>,
+            Tracked(rosters): Tracked<&mut RosterStartup>, Tracked(actors): Tracked<Option<SlotActorPermits>>
+            -> initialized: Tracked<(ViewSeen, Ghost<InitialHeadActors>)>
         requires
             slot < capacity || slot == END,
             cohort_encoding(capacity).wf(),
@@ -91,6 +107,9 @@ impl FastHead {
             inline.registered(pending), pristine(pending), inline.identity.birth.is_none(), pending.covered(backing),
             inline.domain == (directory, capacity),
             top(chain.order) == slot,
+            catalog.capacity() == capacity, old(rosters).catalog() == catalog.id(), old(rosters).unbound(),
+            old(rosters).pending().contains(ordinal), actors.is_some() ==> fresh_permits(*catalog, actors.unwrap()),
+            chain.order.len() == if actors.is_some() { capacity as nat } else { 0nat },
         ensures
             head.wf(), head.tagged.record_registry() == registry.0, head.tagged.registered_records() == registry.1,
             head.capacity() == capacity, head.tagged.backing_id() == backing, head.tagged.debt_id() == debt,
@@ -98,7 +117,11 @@ impl FastHead {
             head.namespaces() === seq![ns.0, ns.1, ns.2],
             head.tagged.directory() == directory, head.tagged.inline_registration() == inline,
             head.tagged.initial_chain() == chain,
-            initialized@@.contains(initial_view@),
+            initialized@.0@.contains(initial_view@),
+            final(rosters).unbound(), final(rosters).catalog() == catalog.id(),
+            final(rosters).pending() == old(rosters).pending().remove(ordinal),
+            initialized@.1@.bound(catalog.id(), ordinal, head.tagged.history_id(), chain.order.len()),
+            head.tagged.actor_registration() == (catalog.id(), ordinal),
     )]
     pub(super) fn new(slot: u32) -> Self {
         proof_decl! { let tracked started; }
@@ -109,6 +132,10 @@ impl FastHead {
         proof_decl! {
             let tracked (head_init, initialized) = started;
             let ghost identity = (atomic.0.loc(), head_init.identity());
+            let tracked roster = rosters.install(catalog, ordinal, identity.1, actors);
+            range_set_properties(0nat, capacity as nat);
+            let tracked initial_actors = InitialHeadActors::new(catalog, ordinal, identity.1, roster.0, roster.1);
+            let ghost initial_roster = initial_actors;
             let tracked initial;
             let tracked unused;
         }
@@ -125,10 +152,10 @@ impl FastHead {
             let tracked models = (zero.model(), one.model());
         }
         let tagged = {
-            proof_with! { Ghost(registry), Ghost(ns.0), Ghost(capacity), Ghost(inline), Ghost(backing), Ghost(debt), Ghost(epochs), Tracked(pending), Tracked(head_init), Tracked(models), Tracked(activation) }
+            proof_with! { Ghost(registry), Ghost(ns.0), Ghost(capacity), Ghost(inline), Ghost(backing), Ghost(debt), Ghost(epochs), Tracked(pending), Tracked(head_init), Tracked(models), Tracked(activation), Ghost(catalog.id()), Ghost(ordinal), Tracked(initial_actors) }
             TaggedHead::finish(atomic)
         };
-        proof_with! { |= Tracked(initialized) }
+        proof_with! { |= Tracked((initialized, Ghost(initial_roster))) }
         Self {
             tagged,
             banks: [zero, one],
@@ -230,7 +257,7 @@ impl FastHead {
         }
         proof_decl! { let tracked receipt; }
         let result = {
-            proof_with! { Tracked(&mut *vs), Tracked(permit), Tracked(None), Tracked(ChainEdit::Preserve) => Tracked(receipt) }
+            proof_with! { Tracked(&mut *vs), Tracked(permit), Tracked(None), Tracked(ChainEdit::Preserve), Tracked(TaggedActorEdit::unchanged()) => Tracked(receipt) }
             self.tagged.replace(frozen, proposed)
         };
         let Err(_) = result else { return true };
@@ -257,7 +284,7 @@ impl FastHead {
             let tracked _receipt;
         }
         let _ = {
-            proof_with! { Tracked(vs), Tracked(permit), Tracked(None), Tracked(ChainEdit::Preserve) => Tracked(_receipt) }
+            proof_with! { Tracked(vs), Tracked(permit), Tracked(None), Tracked(ChainEdit::Preserve), Tracked(TaggedActorEdit::unchanged()) => Tracked(_receipt) }
             self.tagged.replace(expected, proposed)
         };
     }
@@ -265,9 +292,11 @@ impl FastHead {
     #[inline]
     #[verus_spec(changed =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(dependency): Tracked<Option<DependentRead<'_>>>,
-            Tracked(edit): Tracked<ChainEdit> -> replaced: Tracked<(Option<TaggedMutation>, ChainEditResult)>
+            Tracked(edit): Tracked<ChainEdit>, Tracked(actor_edit): Tracked<TaggedActorEdit<'_>>
+            -> replaced: Tracked<(Option<TaggedMutation>, ChainEditResult, TaggedActorEffect)>
         requires
             self.wf(), tag(expected) < FROZEN, slot == END || slot < self.capacity(),
+            actor_edit.accepts(edit, self.tagged.actor_registration().0, self.capacity(), self.tagged.namespace(), slot),
             dependency.is_some() ==> self.tagged.valid_dependency(expected, dependency.unwrap()),
             edit.valid(self.tagged.directory(), old(vs)@, expected as u32, slot,
                 if dependency.is_some() { dependency.unwrap().observation.element().1.successor } else { None }),
@@ -276,8 +305,12 @@ impl FastHead {
             changed == replaced@.0.is_some(),
             replaced@.1.describes(edit, changed, expected as u32, self.tagged.directory(),
                 if changed { replaced@.0.unwrap().event.store_message_view } else { final(vs)@ }),
+            !changed ==> replaced@.2.single == actor_edit.incoming && replaced@.2.batch.is_none(),
             changed ==> {
                 let mutation = replaced@.0.unwrap();
+                &&& replaced@.2.describes(edit, self.tagged.actor_registration().0, self.capacity(),
+                    self.tagged.actor_registration().1, self.tagged.history_id(), mutation.event.load_timestamp + 1,
+                    expected as u32, if replaced@.1.chain.is_some() { replaced@.1.chain.unwrap().order.len() } else { 0nat })
                 &&& mutation.during(self.tagged.loc(), self.tagged.history_id(), old(vs)@, final(vs)@)
                 &&& mutation.previous.element().1.word == expected
                 &&& mutation.published.element().1.word as u32 == slot
@@ -287,7 +320,7 @@ impl FastHead {
                     _ => true,
                 })
             },
-        opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace()]
+        opens_invariants iset![self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace()].union(actor_edit.namespaces())
         no_unwind
     )]
     pub(super) fn advance(&self, expected: u64, slot: u32) -> bool {
@@ -297,11 +330,11 @@ impl FastHead {
         proof_decl! { let tracked permit: Option<Activation> = None; let ghost caller = vs@; }
         proof_decl! { let tracked receipt; }
         let result = {
-            proof_with! { Tracked(&mut *vs), Tracked(permit), Tracked(dependency), Tracked(edit) => Tracked(receipt) }
+            proof_with! { Tracked(&mut *vs), Tracked(permit), Tracked(dependency), Tracked(edit), Tracked(actor_edit) => Tracked(receipt) }
             self.tagged.replace(expected, proposed)
         };
         let Ok(_) = result else {
-            proof_decl! { let tracked finished = (None, receipt.3); }
+            proof_decl! { let tracked finished = (None, receipt.3, receipt.5); }
             return {
                 proof_with! { |= Tracked(finished) }
                 false
@@ -325,7 +358,7 @@ impl FastHead {
             gate.close()
         }
         proof! { mutation.extend(self.tagged.loc(), self.tagged.history_id(), caller, changed_view, caller, vs@); }
-        proof_decl! { let tracked finished = (Some(mutation), receipt.3); }
+        proof_decl! { let tracked finished = (Some(mutation), receipt.3, receipt.5); }
         proof_with! { |= Tracked(finished) }
         true
     }

@@ -262,7 +262,7 @@ impl TaggedHead {
                 let ghost caller = vs@;
                 let tracked writer = epoch.live_writer(&count_state, access, caller, backing_credit, record_credit);
                 open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                    let tracked (tagged, (root, held)) = contents;
+                    let tracked ((tagged, (root, held)), actors) = contents;
                     open_atomic_invariant!(fields_invariant.inner() => fields => {
                         let ghost before = fields.0.0;
                         proof { FieldsPred::expose_fields(fields_invariant.constant(), fields); }
@@ -291,7 +291,7 @@ impl TaggedHead {
                                 event, caller, vs@,
                             );
                             fields = field_state;
-                            contents = (tagged, (root, updated));
+                            contents = ((tagged, (root, updated)), actors);
                             if exchanged.is_ok() {
                                 assert(event.load_timestamp == reset.cursor.last);
                                 assert(event.load_timestamp + 1 == adopted.value());

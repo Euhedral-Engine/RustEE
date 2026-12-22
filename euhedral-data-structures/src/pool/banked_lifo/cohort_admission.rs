@@ -24,6 +24,15 @@ use euhedral_weak_memory::atomic_weak::{group_view_history, update_fail, update_
 use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use super::trusted::cohort_actors::CohortActorEdit;
+#[cfg(verus_keep_ghost)]
+use super::trusted::slot_actors::RosterInvariant;
+#[cfg(verus_keep_ghost)]
+use super::trusted::tagged_actors::SlotActors;
+#[cfg(verus_keep_ghost)]
+use super::trusted::ActorPhase;
+
 verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};
@@ -34,17 +43,18 @@ broadcast use {group_view_history, group_thread_view_axioms};
 impl BankedLifo {
     #[inline]
     #[verus_spec(claimed =>
-        with Tracked(view): Tracked<&mut ViewSeen>, Ghost(link_ns): Ghost<int>, Ghost(prior): Ghost<(u32, usize)>
-            -> receipt: Tracked<(CohortCas, Option<BackedPop>)>
+        with Tracked(view): Tracked<&mut ViewSeen>, Ghost(link_ns): Ghost<int>, Ghost(prior): Ghost<(u32, usize)>,
+            Tracked(authority): Tracked<&RosterInvariant> -> receipt: Tracked<(CohortCas, Option<BackedPop>, Option<SlotActors>)>
         requires
             head.uses(self, link_ns), self.record_allocation_shape(), self.owns_debt_registry(),
+            head.fast.uses_roster(*authority), authority.namespace() != self.backing_namespace(),
             prior.0 > 0, self.encoding.valid(prior.0, prior.1),
             expected == self.encoding.word(prior.0, prior.1), next == self.encoding.word((prior.0 - 1) as u32, prior.1),
             expected != UNINITIALIZED, next != UNINITIALIZED,
             self.backing_namespace() != head.fast.tagged.namespace(),
             self.debt_namespace() != self.backing_namespace(), self.debt_namespace() != head.fast.tagged.namespace(),
         ensures
-            final(view)@.contains(old(view)@), claimed == receipt@.1.is_some(),
+            final(view)@.contains(old(view)@), claimed == receipt@.1.is_some(), claimed == receipt@.2.is_some(),
             {
                 let cas = receipt@.0;
                 let after = ((prior.0 - 1) as u32, prior.1);
@@ -81,6 +91,13 @@ impl BankedLifo {
                         cas.prior_debt.unwrap().value(), self.encoding, self.free_records.keys(),
                         self.backing_id(), self.free_epochs.keys(), head.fast.tagged.inline_registration())
                     &&& ticket.epoch() == epoch.identity && ticket.domain() == epoch.domain && ticket.instance() == epoch.pending
+                    &&& {
+                        let (actor, idle) = receipt@.2.unwrap();
+                        let catalog = head.fast.tagged.actor_registration().0;
+                        &&& actor.instance_id() == catalog
+                        &&& actor.value() == ActorPhase::Admitted(ticket.instance(), MemberId::Pop(ticket.id()))
+                        &&& idle.instance_id() == catalog && idle.key() == actor.key() && idle.value().is_none()
+                    }
                     &&& member.instance_id() == self.backing_id()
                     &&& member.key() == (MemberKey { epoch: epoch.identity, pending: epoch.pending, member: MemberId::Pop(ticket.id()) })
                     &&& if publication.is_some() {
@@ -120,17 +137,18 @@ impl BankedLifo {
                 observed: None, link: None, adopted: None, read_view: view@ };
             let tracked backing = self.allocator_backing();
             let tracked debts = self.allocator_debts();
+            let tracked actor_edit = CohortActorEdit { authority: Some(authority), actor: None, idle: None };
             let tracked changed;
         }
         let result = {
             proof_with! { Tracked(view), Tracked(None), Tracked(None), Tracked(None), Ghost(prior), Ghost(following),
             Ghost(CohortAction::Admit), Tracked(edit), Tracked(backing), Tracked(debts),
-            Tracked(None), Tracked(None) => Tracked(changed) }
+            Tracked(None), Tracked(None), Tracked(actor_edit) => Tracked(changed) }
             head.fast.tagged.compare_cohort(expected, next)
         };
         proof_decl! {
             let tracked member = if changed.4.is_some() { changed.4.tracked_unwrap().pop } else { None };
-            let tracked observed = (changed.0, member);
+            let tracked observed = (changed.0, member, changed.8.member);
         }
         proof_with! { |= Tracked(observed) }
         result.is_ok()

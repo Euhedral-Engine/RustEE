@@ -109,6 +109,20 @@ pub(in crate::pool::banked_lifo::tagged) open spec fn chain_at_pair(
     }
 }
 
+pub(in crate::pool::banked_lifo::tagged) proof fn project_unreserved(
+    key: Key, chain: RootChain, records: CohortRecords, pair: (u32, usize), view: ThreadView,
+)
+    requires cohort_encoding(key.2).valid(pair.0, pair.1), chain_at_pair(key, chain, records, pair, view),
+    ensures chain.unreserved() == pair.0,
+{
+    let encoding = cohort_encoding(key.2);
+    if pair.1 == encoding.empty_id() {
+        assert(pair.0 == 0);
+    } else {
+        chain.project_unreserved(root_epoch(key.9, records.publication()), pair.0, view);
+    }
+}
+
 pub(in crate::pool::banked_lifo::tagged) proof fn recover_chain(
     key: Key, chain: RootChain, records: CohortRecords, word: u64, pair: (u32, usize), view: ThreadView,
 )

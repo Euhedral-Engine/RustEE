@@ -8,7 +8,7 @@ use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
 use super::backings::MemberId;
-use super::{ActorPermitMap, UniqueKeyValueToken};
+use super::{ActorPermitMap, HeadPermitMap, SlotActorPermits, UniqueKeyValueToken};
 
 euhedral_weak_memory::objective_tokens!(slot_actors {
     Instance,
@@ -25,6 +25,7 @@ pub ghost enum ActorPhase {
     Reserved(u32),
     Available(nat),
     Admitted(InstanceId, MemberId),
+    Detached(nat, InstanceId, nat),
     Returning(u32),
 }
 
@@ -55,7 +56,7 @@ impl ActorPhase {
     pub open spec fn in_range(self, capacity: u32) -> bool {
         match self {
             Self::Outside(slot) | Self::Reserved(slot) | Self::Returning(slot) => slot < capacity,
-            Self::Available(_) | Self::Admitted(_, _) => true,
+            Self::Available(_) | Self::Admitted(_, _) | Self::Detached(_, _, _) => true,
         }
     }
 }
@@ -169,12 +170,17 @@ tokenized_state_machine! {
         }
 
         transition! {
-            grant_batch(head: nat, selector: InstanceId, pending: InstanceId, ids: Set<nat>) {
+            grant_batch(head: nat, selector: InstanceId, ids: Set<nat>, phase: ActorPhase) {
+                require(match phase {
+                    ActorPhase::Admitted(_, MemberId::Drain) => true,
+                    ActorPhase::Detached(detached, history, _) => detached == head && history == selector,
+                    _ => false,
+                });
                 remove heads -= [head => HeadRosterValue::bound(selector, ids)];
                 add heads += [head => HeadRosterValue::bound(selector, Set::empty())];
                 remove actors -= (Map::new(ids, |_id: nat| ActorPhase::Available(head)));
                 update parked = pre.parked.remove_keys(ids);
-                add actors += (Map::new(ids, |_id: nat| ActorPhase::Admitted(pending, MemberId::Drain)));
+                add actors += (Map::new(ids, |_id: nat| phase));
             }
         }
 
@@ -193,6 +199,15 @@ tokenized_state_machine! {
             checkout(actor: nat, pending: InstanceId, member: MemberId, slot: u32) {
                 require(slot < pre.capacity);
                 remove actors -= [actor => ActorPhase::Admitted(pending, member)];
+                add actors += [actor => ActorPhase::Returning(slot)];
+            }
+        }
+
+        transition! {
+            take_detached(actor: nat, head: nat, selector: InstanceId, revision: nat, slot: u32) {
+                require(slot < pre.capacity);
+                have raw_rights >= [actor => None];
+                remove actors -= [actor => ActorPhase::Detached(head, selector, revision)];
                 add actors += [actor => ActorPhase::Returning(slot)];
             }
         }
@@ -287,12 +302,12 @@ tokenized_state_machine! {
         }
 
         #[inductive(grant_batch)]
-        fn grant_batch_inductive(pre: Self, post: Self, head: nat, selector: InstanceId, pending: InstanceId, ids: Set<nat>) {
+        fn grant_batch_inductive(pre: Self, post: Self, head: nat, selector: InstanceId, ids: Set<nat>, phase: ActorPhase) {
             assert(post.actors.dom() =~= pre.actors.dom());
             assert(post.heads.dom() =~= pre.heads.dom());
             assert forall|id: nat| #[trigger] post.actors.dom().contains(id) implies {
                 if ids.contains(id) {
-                    post.actors[id] == ActorPhase::Admitted(pending, MemberId::Drain)
+                    post.actors[id] == phase
                         && post.parked.get(id).is_none()
                 } else {
                     post.actors[id] == pre.actors[id] && post.parked.get(id) == pre.parked.get(id)
@@ -314,6 +329,11 @@ tokenized_state_machine! {
             assert(post.actors.dom() =~= pre.actors.dom());
         }
 
+        #[inductive(take_detached)]
+        fn take_detached_inductive(pre: Self, post: Self, actor: nat, head: nat, selector: InstanceId, revision: nat, slot: u32) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+        }
+
         #[inductive(recycle)]
         fn recycle_inductive(pre: Self, post: Self, actor: nat, slot: u32) {
             assert(post.actors.dom() =~= pre.actors.dom());
@@ -331,6 +351,131 @@ pub(in crate::pool::banked_lifo) type HeadActors = Map<nat, (SlotActor, RawActor
 
 pub(in crate::pool::banked_lifo) type ParkedActors = slot_actors::parked;
 pub(in crate::pool::banked_lifo) type HeadRoster = slot_actors::heads;
+
+pub(in crate::pool::banked_lifo) open spec fn fresh_permits(catalog: SlotActorCatalog, permits: SlotActorPermits) -> bool {
+    let domain = Set::<nat>::range(0, catalog.capacity() as nat);
+    &&& permits.0.instance_id() == catalog.id() && permits.1.instance_id() == catalog.id()
+    &&& permits.0.dom() == domain && permits.1.dom() == domain
+    &&& forall|id: nat| #[trigger] permits.0.dom().contains(id) ==> permits.0.map()[id] == ActorPhase::Outside(id as u32)
+    &&& forall|id: nat| #[trigger] permits.1.dom().contains(id) ==> permits.1.map()[id].is_none()
+}
+
+pub(in crate::pool::banked_lifo) type HeadActorState = (SlotActorCatalog, HeadActors, HeadRoster);
+
+pub(in crate::pool) tracked struct InitialHeadActors {
+    tracked state: HeadActorState,
+}
+
+impl InitialHeadActors {
+    pub(in crate::pool::banked_lifo) closed spec fn capacity(self) -> u32 { self.state.0.capacity() }
+
+    pub(in crate::pool) closed spec fn bound(self, catalog: InstanceId, ordinal: nat, selector: InstanceId, size: nat) -> bool {
+        &&& self.state.0.id() == catalog
+        &&& registered_roster(self.state.0, ordinal, selector, self.state.1, self.state.2)
+        &&& self.state.1.dom().len() == size
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn new(
+        tracked catalog: &SlotActorCatalog, ordinal: nat, selector: InstanceId,
+        tracked actors: HeadActors, tracked ticket: HeadRoster,
+    ) -> (tracked initial: Self)
+        requires registered_roster(*catalog, ordinal, selector, actors, ticket),
+        ensures initial.bound(catalog.id(), ordinal, selector, actors.dom().len()), initial.capacity() == catalog.capacity(),
+    {
+        Self { state: (catalog.clone(), actors, ticket) }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn into_state(tracked self, catalog: InstanceId, ordinal: nat, selector: InstanceId, size: nat)
+        -> (tracked state: HeadActorState)
+        requires self.bound(catalog, ordinal, selector, size),
+        ensures
+            state.0.id() == catalog, state.0.capacity() == self.capacity(),
+            registered_roster(state.0, ordinal, selector, state.1, state.2),
+            state.1.dom().len() == size,
+    {
+        self.state
+    }
+}
+
+pub(in crate::pool) tracked struct RosterStartup {
+    tracked heads: HeadPermitMap,
+    tracked census: ParkedActors,
+}
+
+impl RosterStartup {
+    pub(in crate::pool) closed spec fn catalog(self) -> InstanceId { self.heads.instance_id() }
+
+    pub(in crate::pool) closed spec fn pending(self) -> Set<nat> { self.heads.dom() }
+
+    pub(in crate::pool::banked_lifo) closed spec fn parked(self) -> Map<nat, nat> { self.census.value() }
+
+    pub(in crate::pool) closed spec fn unbound(self) -> bool {
+        &&& self.census.instance_id() == self.catalog()
+        &&& forall|ordinal: nat| #[trigger] self.pending().contains(ordinal) ==>
+            self.heads.map()[ordinal] == HeadRosterValue::unbound()
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn new(
+        tracked heads: HeadPermitMap, tracked census: ParkedActors, catalog: SlotActorCatalog,
+    ) -> (tracked startup: Self)
+        requires
+            heads.instance_id() == catalog.id(), census.instance_id() == catalog.id(),
+            heads.map() == Map::new(Set::<nat>::range(0, catalog.head_count()), |_ordinal: nat| HeadRosterValue::unbound()),
+            census.value() == Map::<nat, nat>::empty(),
+        ensures
+            startup.unbound(), startup.catalog() == catalog.id(),
+            startup.pending() == Set::<nat>::range(0, catalog.head_count()),
+            startup.parked().is_empty(),
+    {
+        Self { heads, census }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn bind(
+        tracked &mut self, tracked catalog: &SlotActorCatalog, ordinal: nat, selector: InstanceId,
+    ) -> (tracked right: HeadRoster)
+        requires old(self).unbound(), old(self).catalog() == catalog.id(), old(self).pending().contains(ordinal),
+        ensures
+            final(self).unbound(), final(self).catalog() == old(self).catalog(),
+            final(self).pending() == old(self).pending().remove(ordinal), final(self).parked() == old(self).parked(),
+            right.instance_id() == catalog.id() && right.key() == ordinal,
+            right.value() == HeadRosterValue::bound(selector, Set::empty()),
+    {
+        let tracked right = self.heads.remove(ordinal);
+        catalog.bind_head(ordinal, selector, right)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn install(
+        tracked &mut self, tracked catalog: &SlotActorCatalog, ordinal: nat, selector: InstanceId,
+        tracked permits: Option<SlotActorPermits>,
+    ) -> (tracked parked: (HeadActors, HeadRoster))
+        requires
+            old(self).unbound(), old(self).catalog() == catalog.id(), old(self).pending().contains(ordinal),
+            permits.is_some() ==> fresh_permits(*catalog, permits.unwrap()),
+        ensures
+            final(self).unbound(), final(self).catalog() == catalog.id(),
+            final(self).pending() == old(self).pending().remove(ordinal),
+            registered_roster(*catalog, ordinal, selector, parked.0, parked.1),
+            parked.0.dom() == if permits.is_some() { Set::<nat>::range(0, catalog.capacity() as nat) }
+                else { Set::<nat>::empty() },
+    {
+        let tracked ticket = self.bind(catalog, ordinal, selector);
+        if permits.is_some() {
+            let tracked (actors, rights) = permits.tracked_unwrap();
+            catalog.park_initial_actors(ordinal, selector, actors.into_map(), rights.into_map(), ticket, &mut self.census)
+        } else {
+            (Map::tracked_empty(), ticket)
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn finalize(
+        tracked self, tracked catalog: SlotActorCatalog, namespace: int,
+    ) -> (tracked roster: RosterInvariant)
+        requires self.unbound(), self.catalog() == catalog.id(), self.pending().is_empty(),
+        ensures roster.constant() == (catalog.id(), catalog.capacity()), roster.namespace() == namespace,
+    {
+        RosterPred::initialize(catalog, self.census, namespace)
+    }
+}
 
 pub(in crate::pool::banked_lifo) type RosterState = (SlotActorCatalog, ParkedActors);
 pub(in crate::pool::banked_lifo) type RosterInvariant = ObjectiveInvariant<(InstanceId, u32), RosterState, RosterPred>;
@@ -432,11 +577,17 @@ pub(in crate::pool::banked_lifo) open spec fn roster_matches(
 pub(in crate::pool::banked_lifo) open spec fn actors_held_in(
     catalog: SlotActorCatalog, phase: ActorPhase, actors: HeadActors,
 ) -> bool {
+    actors_accounted(catalog.id(), catalog.capacity(), phase, actors)
+}
+
+pub(in crate::pool::banked_lifo) open spec fn actors_accounted(
+    catalog: InstanceId, capacity: u32, phase: ActorPhase, actors: HeadActors,
+) -> bool {
     forall|id: nat| #[trigger] actors.dom().contains(id) ==> {
         let (actor, raw) = actors[id];
-        &&& id < catalog.capacity()
-        &&& actor.key() == id && actor.instance_id() == catalog.id() && actor.value() == phase
-        &&& raw.key() == id && raw.instance_id() == catalog.id() && raw.value().is_none()
+        &&& id < capacity
+        &&& actor.key() == id && actor.instance_id() == catalog && actor.value() == phase
+        &&& raw.key() == id && raw.instance_id() == catalog && raw.value().is_none()
     }
 }
 
@@ -679,6 +830,28 @@ impl slot_actors::Instance {
             final(census).value() == old(census).value().remove_keys(parked.dom()),
             forall|id: nat| #[trigger] parked.dom().contains(id) ==> drained.0[id].1 == parked[id].1,
     {
+        self.withdraw_batch(head, selector, ActorPhase::Admitted(pending, MemberId::Drain), parked, ticket, census)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn withdraw_batch(
+        tracked &self, head: nat, selector: InstanceId, phase: ActorPhase, tracked parked: HeadActors, tracked ticket: HeadRoster, tracked census: &mut ParkedActors,
+    ) -> (tracked drained: (HeadActors, HeadRoster))
+        requires
+            registered_roster(*self, head, selector, parked, ticket), old(census).instance_id() == self.id(),
+            match phase {
+                ActorPhase::Admitted(_, MemberId::Drain) => true,
+                ActorPhase::Detached(ordinal, history, _) => ordinal == head && history == selector,
+                _ => false,
+            },
+        ensures
+            actors_held_in(*self, phase, drained.0),
+            drained.0.dom() == parked.dom(),
+            drained.1.instance_id() == self.id() && drained.1.key() == head,
+            drained.1.value() == HeadRosterValue::bound(selector, Set::empty()),
+            final(census).instance_id() == self.id(),
+            final(census).value() == old(census).value().remove_keys(parked.dom()),
+            forall|id: nat| #[trigger] parked.dom().contains(id) ==> drained.0[id].1 == parked[id].1,
+    {
         let ids = parked.dom();
         let tracked (actors, rights) = split_roster(parked);
         assert forall|id: nat| #[trigger] actors.dom().contains(id) implies {
@@ -687,7 +860,7 @@ impl slot_actors::Instance {
         } by { assert(parked.dom().contains(id)); }
         let tracked actors = ActorPermitMap::from_map(self.id(), actors);
         assert(actors.map() =~= Map::new(ids, |_id: nat| ActorPhase::Available(head)));
-        let tracked (Tracked(granted), Tracked(next)) = self.grant_batch(head, selector, pending, ids, actors, census, ticket);
+        let tracked (Tracked(granted), Tracked(next)) = self.grant_batch(head, selector, ids, phase, actors, census, ticket);
         let tracked drained = combine_roster(granted.into_map(), rights);
         (drained, next)
     }
@@ -705,3 +878,59 @@ impl slot_actors::Instance {
 }
 
 } // verus!
+
+mod head_custody {
+    use super::HeadActorState;
+    use verus_state_machines_macros::tokenized_state_machine;
+    use vstd::prelude::*;
+
+    euhedral_weak_memory::objective_tokens!(head_actor_storage { Instance, state });
+
+    tokenized_state_machine! {
+        head_actor_storage {
+            fields {
+                #[sharding(variable)]
+                pub state: Option<HeadActorState>,
+                #[sharding(storage_option)]
+                pub held: Option<HeadActorState>,
+            }
+
+            #[invariant]
+            pub fn exact_roster(&self) -> bool { self.held == self.state }
+
+            init! {
+                initialize(roster: HeadActorState) {
+                    init state = Some(roster);
+                    init held = Some(roster);
+                }
+            }
+
+            transition! {
+                take(roster: HeadActorState) {
+                    require(pre.state == Some(roster));
+                    withdraw held -= Some(roster);
+                    update state = None;
+                }
+            }
+
+            transition! {
+                put(roster: HeadActorState) {
+                    require(pre.state.is_none());
+                    deposit held += Some(roster);
+                    update state = Some(roster);
+                }
+            }
+
+            #[inductive(initialize)]
+            fn initialize_inductive(post: Self, roster: HeadActorState) {}
+
+            #[inductive(take)]
+            fn take_inductive(pre: Self, post: Self, roster: HeadActorState) {}
+
+            #[inductive(put)]
+            fn put_inductive(pre: Self, post: Self, roster: HeadActorState) {}
+        }
+    }
+}
+
+pub(in crate::pool::banked_lifo) use head_custody::head_actor_storage;
