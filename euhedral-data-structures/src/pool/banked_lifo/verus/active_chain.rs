@@ -73,6 +73,22 @@ impl RootChain {
         self.dormant.is_none() && self.active.is_none() && self.detached.is_none()
     }
 
+    pub(in crate::pool::banked_lifo) open spec fn unreserved(self) -> nat {
+        if self.active.is_some() && self.active.unwrap().pending.cut().is_none() {
+            let active = self.active.unwrap();
+            (active.chain.order.len() - active.pending.pending()) as nat
+        } else {
+            0
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn project_unreserved(
+        self, registration: EpochRegistration, available: u32, view: ThreadView,
+    )
+        requires self.ready(registration, available, view),
+        ensures self.unreserved() == available,
+    {}
+
     pub(in crate::pool::banked_lifo) open spec fn tip(self) -> CohortTip {
         if self.active.is_some() {
             let active = self.active.unwrap();

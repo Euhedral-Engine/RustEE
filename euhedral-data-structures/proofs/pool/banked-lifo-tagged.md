@@ -97,6 +97,15 @@ A failed push attempt returns the write authority for retry, and a
 transition to cohort passes it to the cohort path. Tagged detach transfers
 the full chain on the winning CAS.
 
+The tagged invariant holds one available slot actor per linked entry.
+Each actor carries its own idle raw-pin right. The winning push parks
+the reserved actor at the selected head. The winning pop gives an actor
+the returning phase for the exact slot it removes. Detach hands out the
+entire actor roster with the detached chain. Its receipt records the
+head ordinal, selector history, and successful update's revision. A
+failed comparison leaves the head roster intact and returns any incoming
+actor and right. Rollovers and samples preserve the roster.
+
 The link constructor collects one write authority per allocated slot and a
 view covering its initial write.
 

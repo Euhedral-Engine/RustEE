@@ -32,6 +32,9 @@ use euhedral_weak_memory::atomic_weak::group_view_history;
 use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use super::trusted::cohort_actors::CohortActorEdit;
+
 verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};
@@ -129,7 +132,7 @@ impl BankedLifo {
         let exchanged = {
             proof_with! { Tracked(&mut *vs), Tracked(None), Tracked(dependency), Tracked(None), Ghost((0u32, id)),
             Ghost((0u32, empty)), Ghost(CohortAction::Clear), Tracked(edit), Tracked(backing),
-            Tracked(debts), Tracked(None), Tracked(None) => Tracked(receipt) }
+            Tracked(debts), Tracked(None), Tracked(None), Tracked(CohortActorEdit::unchanged()) => Tracked(receipt) }
             head.fast.tagged.compare_cohort(expected, next)
         };
         proof_decl! { let ghost compared = vs@; let ghost mut released = None; }
