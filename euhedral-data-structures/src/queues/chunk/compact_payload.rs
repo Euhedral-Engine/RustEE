@@ -13,6 +13,8 @@ use vstd::prelude::*;
 
 use crate::queues::queue_utils::LINK_ADDRESS;
 #[cfg(verus_keep_ghost)]
+use crate::queues::verus::front_history::{front_history, record_retirement};
+#[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::{published_latest, sees_latest};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{
@@ -251,7 +253,9 @@ impl<T: CompactPointer> PointerSlot<T> {
         ensures value == readable.item(), cleared@.order == Ordering::Relaxed,
             self.ptr.loc() == final(point).loc(),
             sees_latest(*final(point), final(view)@, cleared@.timestamp),
+            readable.stamp() < cleared@.timestamp,
             final(point).hist().value(cleared@.timestamp).addr() == 0,
+            front_history(*final(point), cleared@.timestamp, ptr::null_mut(), None),
             store_insert_history(*old(point), *final(point), ptr::null_mut(),
                 cleared@.timestamp, cleared@.message_view),
             final(view)@.contains(old(view)@),
@@ -275,6 +279,7 @@ impl<T: CompactPointer> PointerSlot<T> {
             assert(raw == readable.raw());
             before.get_timestamp_monotonic(loaded, start);
             published_latest(before, *point, loaded, view@, ptr::null_mut(), readable.stamp(), cleared);
+            record_retirement(before, *point, readable.stamp(), ptr::null_mut(), cleared);
         }
         // SAFETY: The latest load returned the exact original pointer and its lease is consumed.
         let value = verus_exec_expr! { unsafe { native::recover(raw, Tracked(readable.lease), Tracked(&*view)) } };
