@@ -19,6 +19,10 @@ use crate::queues::chunk::sealed::{
 };
 use crate::queues::chunk::tagged_payload::TaggedBoundedState;
 #[cfg(verus_keep_ghost)]
+use crate::queues::consumer_reader::ReaderLease;
+#[cfg(verus_keep_ghost)]
+use crate::queues::role_access::RoleRight;
+#[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::EntryCache;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::live::PhysicalWriter;
@@ -26,6 +30,8 @@ use crate::queues::verus::bounded_physical::live::PhysicalWriter;
 use crate::queues::verus::bounded_physical::{PhysicalReader, ReaderProgress};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ViewSeen;
+#[cfg(verus_keep_ghost)]
+use vstd::resource::Loc;
 
 use crate::queues::chunk::compact_payload::CompactBoundedState;
 use crate::queues::chunk::{CompactPointer, PointerSlot};
@@ -57,11 +63,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 
     pub(in crate::queues) proof fn build_bounded_protocol(
         &self, capacity: u64, namespace: int, tracked start: BoundedStart<T, S>,
-    ) -> (tracked result: (S::BoundedProtocol, BoundedActors<T, S>))
+    ) -> (tracked result: (S::BoundedProtocol, BoundedActors<T, S>, PhysicalReader))
         requires self.starts_bounded(capacity, start), 0 < capacity <= usize::MAX,
         ensures
             ({
-                let (protocol, actors) = result;
+                let (protocol, actors, reader) = result;
+                &&& actors.reader == reader
                 &&& actors.binding@ == start.binding()
                 &&& self.retains_first_chunk(actors.binding@.pointer(), actors.binding@.slot_values())
                 &&& self.retains_slot_values(actors.binding@.slot_values())
@@ -90,7 +97,28 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         self.bind_original_slots(binding@.pointer(), values);
         (protocol, BoundedActors {
             binding, key: Ghost(key), initial_head: window.head, reader, writer, entry, words_seen, allocation_seen, slots_seen,
-        })
+        }, reader)
+    }
+
+    pub(in crate::queues) closed spec fn reader_enrolled(&self, reader: Loc) -> bool {
+        self.bounded_reader_enrollment@ matches Some(receipt)
+            && receipt.id() == self.role_fields().consumer_flag().enrollment_id()
+            && receipt@ == Some(reader)
+    }
+
+    pub(in crate::queues) open spec fn reader_matches_start(
+        &self, startup: BoundedHandleStart<T, S>, lease: Option<ReaderLease>,
+    ) -> bool {
+        match startup {
+            BoundedHandleStart::Attached(actors) => lease matches Some(lease) && {
+                &&& lease.head() == self.head_counter().loc()
+                &&& lease.physical() == actors.reader
+                &&& lease.unclaimed()
+                &&& lease.required_view() == actors.slots_seen@
+                &&& self.reader_enrolled(actors.reader.id())
+            },
+            BoundedHandleStart::Detached(_) => lease.is_none() && self.without_reader_enrollment(),
+        }
     }
 
     pub(in crate::queues) open spec fn starts_with_handles(
@@ -263,35 +291,74 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     )]
     #[verus_spec(
         with Ghost(capacity): Ghost<u64>, Ghost(attach): Ghost<bool>,
-            Tracked(start): Tracked<BoundedStart<T, S>>, Tracked(pending): Tracked<&Unpublished>
-            -> startup: Tracked<BoundedHandleStart<T, S>>
+            Tracked(start): Tracked<BoundedStart<T, S>>, Tracked(pending): Tracked<&Unpublished>,
+            Tracked(consumer): Tracked<Option<RoleRight>>
+            -> prepared: Tracked<(BoundedHandleStart<T, S>, Option<RoleRight>, Option<ReaderLease>)>
         requires
-            old(self).without_bounded_protocol(), old(self).accepts_adoption(*pending),
-            old(self).starts_bounded(capacity, start), 0 < capacity <= usize::MAX,
+            old(self).without_bounded_protocol(), old(self).without_reader_enrollment(),
+            old(self).accepts_adoption(*pending), old(self).starts_bounded(capacity, start), 0 < capacity <= usize::MAX,
+            attach ==> consumer.is_some(),
+            consumer matches Some(right) ==> right.matches(&old(self).role_fields().consumer_flag()) && right.reader_id().is_none(),
         ensures
-            final(self).starts_with_handles(capacity, attach, startup@),
+            final(self).starts_with_handles(capacity, attach, prepared@.0),
+            final(self).reader_matches_start(prepared@.0, prepared@.2),
+            prepared@.1.is_some() == consumer.is_some(),
+            consumer matches Some(prior) ==> prepared@.1 matches Some(right) && {
+                &&& right.matches(&final(self).role_fields().consumer_flag())
+                &&& right.stamp() == prior.stamp() &&& right.required_view() == prior.required_view()
+                &&& right.reader_id() == ReaderLease::reader_id(prepared@.2)
+                &&& prepared@.2 matches Some(lease) ==> lease.matches(final(self).role_fields().consumer_flag().id(), right.stamp())
+            },
             final(self).role_fields() == old(self).role_fields(),
             final(self).ring_layout() == old(self).ring_layout(),
             final(self).bounded_capacity() == old(self).bounded_capacity(),
             final(self).entry_cache_id() == old(self).entry_cache_id(),
             final(self).accepts_adoption(*pending), final(self).has_adoption_phase(),
-        opens_invariants none
+        opens_invariants [old(self).role_fields().consumer_flag().namespace()]
         no_unwind
     )]
     pub(in crate::queues) fn prepare_bounded_handles(&mut self) {
         proof_decl! {
             let ghost prior = *self;
-            let tracked startup = if attach {
-                let tracked (protocol, actors) = self.build_bounded_protocol(capacity, bounded_slot_namespace(), start);
-                use_type_invariant(&*self);
-                *self.bounded_protocol.borrow_mut() = Some(protocol);
-                BoundedHandleStart::Attached(actors)
+            use_type_invariant(&*self);
+            let tracked protocol;
+            let tracked startup;
+            let tracked request;
+            let tracked detached;
+            if attach {
+                let tracked (typed, actors, reader) = self.build_bounded_protocol(capacity, bounded_slot_namespace(), start);
+                let tracked right = consumer.tracked_unwrap();
+                let ghost flag = prior.role_fields().consumer_flag();
+                let tracked lease = ReaderLease::bind(prior.head_counter().loc(), flag.id(), right.stamp(), reader);
+                protocol = Some(typed);
+                startup = BoundedHandleStart::Attached(actors);
+                request = Some((right, lease));
+                detached = None;
             } else {
-                BoundedHandleStart::Detached(start)
+                protocol = None;
+                startup = BoundedHandleStart::Detached(start);
+                request = None;
+                detached = consumer;
+            }
+            let tracked enrollment;
+        }
+        {
+            let flag = self.role_flags().consumer();
+            proof_with! { Tracked(request) => Tracked(enrollment) }
+            flag.enroll_initial_held_reader();
+        }
+        proof_decl! {
+            let tracked (right, reader, receipt) = match enrollment {
+                Some((right, lease, receipt)) => (Some(right), Some(lease), Some(receipt)),
+                None => (detached, None, None),
             };
+            use_type_invariant(&*self);
+            *self.bounded_reader_enrollment.borrow_mut() = receipt;
+            use_type_invariant(&*self);
+            *self.bounded_protocol.borrow_mut() = protocol;
             self.retain_pending_adoption(&prior, pending);
         }
-        proof_with! { |= Tracked(startup) }
+        proof_with! { |= Tracked((startup, right, reader)) }
         ()
     }
 }

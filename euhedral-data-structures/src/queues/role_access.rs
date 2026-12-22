@@ -258,6 +258,47 @@ impl RoleFlag {
 
     #[inline(always)]
     #[allow(
+        clippy::unused_unit,
+        reason = "enrollment only moves erased reader authority"
+    )]
+    #[verus_spec(
+        with Tracked(initial): Tracked<Option<(RoleRight, ReaderLease)>>
+            -> enrolled: Tracked<Option<(RoleRight, ReaderLease, ReaderEnrollment)>>
+        requires initial matches Some((right, lease)) ==> {
+            &&& self.reader_role() &&& right.matches(self) &&& right.reader_id().is_none()
+            &&& lease.matches(self.id(), right.stamp()) &&& lease.unclaimed() &&& self.reader_head() == Some(lease.head())
+        },
+        ensures
+            enrolled@.is_some() == initial.is_some(),
+            initial matches Some((original, previous)) ==> enrolled@ matches Some((right, lease, receipt)) && {
+                &&& right.matches(self) &&& right.stamp() == original.stamp()
+                &&& right.required_view() == original.required_view() &&& lease == previous
+                &&& right.reader_id() == Some(lease.physical().id())
+                &&& receipt.id() == self.enrollment_id() &&& receipt@ == Some(lease.physical().id())
+            },
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    pub(super) fn enroll_initial_held_reader(&self) {
+        proof_decl! {
+            let tracked request = match initial {
+                Some((right, lease)) => Some((right.claim, lease)),
+                None => None,
+            };
+        }
+        let _enrolled = verus_exec_expr! { self.0.enroll_initial_held_reader(Tracked(request)) };
+        proof_decl! {
+            let tracked enrolled = match _enrolled.get() {
+                Some((claim, lease, receipt)) => Some((RoleRight { cell: self.loc(), claim }, lease, receipt)),
+                None => None,
+            };
+        }
+        proof_with! { |= Tracked(enrolled) }
+        ()
+    }
+
+    #[inline(always)]
+    #[allow(
         dead_code,
         reason = "checked consumer issuance clients authenticate the enrollment"
     )]

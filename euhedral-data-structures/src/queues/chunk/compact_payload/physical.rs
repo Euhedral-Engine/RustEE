@@ -225,10 +225,10 @@ impl<T: CompactPointer> CompactBoundedState<T> {
             core.initial_allocation_view() == Some(out.4@),
             out.2 == start.entry_cache(),
     {
-        let tracked (protocol, actors) = core.build_bounded_protocol(capacity, namespace, start);
+        let tracked (protocol, actors, reader) = core.build_bounded_protocol(capacity, namespace, start);
         crate::queues::chunk::empty_slots::compact_bounded_slots_match(protocol, actors.binding@.slot_values(), actors.key@,
             namespace, actors.reader.id(), actors.writer.id(), actors.slots_seen@);
-        (protocol, actors.reader, actors.entry, actors.words_seen, actors.allocation_seen, actors.slots_seen, actors.writer)
+        (protocol, reader, actors.entry, actors.words_seen, actors.allocation_seen, actors.slots_seen, actors.writer)
     }
 }
 

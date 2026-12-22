@@ -36,7 +36,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     #[verus_spec(handles =>
         with Tracked(producer): Tracked<Option<RoleRight>>, Tracked(producer_seen): Tracked<ViewSeen>,
             Tracked(consumer): Tracked<Option<RoleRight>>, Tracked(consumer_seen): Tracked<ViewSeen>,
-            Tracked(pending): Tracked<Unpublished>
+            Tracked(pending): Tracked<Unpublished>, Tracked(reader): Tracked<Option<ReaderLease>>
         requires
             core.accepts_adoption(pending),
             producer.is_some() == !P::MULTI,
@@ -48,7 +48,13 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             consumer matches Some(right) ==> {
                 &&& right.matches(&core.role_fields().consumer_flag())
                 &&& consumer_seen@.contains(right.required_view())
-                &&& right.reader_id().is_none()
+                &&& right.reader_id() == ReaderLease::reader_id(reader)
+            },
+            reader matches Some(lease) ==> consumer matches Some(right) && {
+                &&& lease.matches(core.role_fields().consumer_flag().id(), right.stamp())
+                &&& lease.head() == core.head_counter().loc() &&& lease.unclaimed()
+                &&& consumer_seen@.contains(lease.required_view())
+                &&& core.reader_enrolled(lease.physical().id())
             },
         ensures
             *handles.0.arc() == core,
@@ -59,7 +65,9 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             handles.1.carried() == producer,
             producer.is_some() ==> handles.0.producer_here(&handles.1),
             handles.2.carried() == consumer,
-            handles.2.carried_reader().is_none(),
+            handles.2.carried_reader() == reader,
+            consumer.is_some() ==> handles.2.release_bound(),
+            consumer.is_some() ==> handles.2.can_use(consumer_seen@) && handles.2.can_release(consumer_seen@),
             consumer.is_some() ==> handles.0.consumer_here(&handles.2),
     )]
     pub(in crate::queues::queue) fn from_core_with_handles(
@@ -74,12 +82,14 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             queue.producer_handle()
         };
         let consumer = {
-            proof_with! { Tracked(consumer), Tracked(None) }
+            proof_with! { Tracked(consumer), Tracked(reader) }
             queue.consumer_handle()
         };
         proof! {
             queue.producer_binding_fact(&producer);
             queue.consumer_binding_fact(&consumer);
+            consumer.can_use_at(consumer_seen@);
+            consumer.can_release_at(consumer_seen@);
         }
         (queue, producer, consumer)
     }

@@ -45,7 +45,7 @@ pub tracked struct BoundedActors<T, S: SlotStorage<T>> {
     pub(in crate::queues) binding: Ghost<FirstChunkBinding<T, S>>,
     pub(in crate::queues) key: Ghost<BoundedKey>,
     pub(in crate::queues) ghost initial_head: HeadRight,
-    pub(in crate::queues) tracked reader: PhysicalReader,
+    pub(in crate::queues) ghost reader: PhysicalReader,
     pub(in crate::queues) tracked writer: PhysicalWriter,
     pub(in crate::queues) tracked entry: EntryCache,
     pub(in crate::queues) tracked words_seen: ViewSeen,

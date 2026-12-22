@@ -11,7 +11,7 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::chunk_reuse::capacity_fits;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::ViewSeen;
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 
 verus! {
 
@@ -31,9 +31,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     }
 
     pub closed spec fn starts_bounded_with_handles(
-        &self, capacity: u64, startup: BoundedHandleStart<T, S>,
+        &self, capacity: u64, startup: BoundedHandleStart<T, S>, consumer: &Consumer<T, C, S>,
     ) -> bool {
-        self.arc().starts_with_handles(capacity, !P::MULTI && !C::MULTI, startup)
+        &&& self.arc().starts_with_handles(capacity, !P::MULTI && !C::MULTI, startup)
+        &&& self.arc().reader_matches_start(startup, consumer.carried_reader())
     }
 
     pub(in crate::queues) proof fn bound_handle_start_at_core(
@@ -41,11 +42,12 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         producer: &Producer<T, P, S>, consumer: &Consumer<T, C, S>,
     )
         requires
-            self.starts_bounded_with_handles(capacity, *startup),
+            self.starts_bounded_with_handles(capacity, *startup, consumer),
             !P::MULTI ==> self.producer_here(producer),
             !C::MULTI ==> self.consumer_here(consumer),
         ensures
             self.arc().starts_with_handles(capacity, !P::MULTI && !C::MULTI, *startup),
+            self.arc().reader_matches_start(*startup, consumer.carried_reader()),
             !P::MULTI ==> producer.arc() == self.arc(),
             !C::MULTI ==> consumer.arc() == self.arc(),
     {
@@ -191,7 +193,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             Core::new(chunk_size, max_pooled_chunks, !P::MULTI, !C::MULTI)
         };
         let out = {
-            proof_with! { Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(pending) }
+            proof_with! { Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(pending), Tracked(None) }
             Self::from_core_with_handles(core)
         };
         proof! {
@@ -215,9 +217,9 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             out.0.requested_bounded_capacity() == Some(capacity as u64),
             out.0.configured_ring_slots() == rounded_slots((capacity as u64 + 1) as u64),
             out.0.configured_ring_slots() > capacity,
-            out.0.starts_bounded_with_handles(capacity as u64, seen.2@),
+            out.0.starts_bounded_with_handles(capacity as u64, seen.2@, &out.2),
             !P::MULTI ==> out.0.producer_here(&out.1) && out.1.can_use(seen.0@@),
-            !C::MULTI ==> out.0.consumer_here(&out.2) && out.2.can_use(seen.1@@),
+            !C::MULTI ==> out.0.consumer_here(&out.2) && out.2.can_use(seen.1@@) && out.2.can_release(seen.1@@),
     )]
     pub fn bounded_with_handles(capacity: usize) -> (Self, Producer<T, P, S>, Consumer<T, C, S>) {
         proof_decl! {
@@ -235,19 +237,34 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         proof_decl! {
             let ghost attach = !P::MULTI && !C::MULTI;
             let ghost requested = capacity as u64;
-            let tracked startup;
+            let tracked prepared;
         }
         {
-            proof_with! { Ghost(requested), Ghost(attach), Tracked(start), Tracked(&pending) => Tracked(startup) }
+            proof_with! { Ghost(requested), Ghost(attach), Tracked(start), Tracked(&pending), Tracked(consumer) => Tracked(prepared) }
             core.prepare_bounded_handles();
         }
+        proof_decl! {
+            let tracked (startup, consumer, reader) = prepared;
+            let tracked consumer_seen = match &startup {
+                BoundedHandleStart::Attached(actors) => {
+                    let tracked joined = consumer_seen.join(actors.slots_seen);
+                    ThreadView::join_contains(consumer_seen@, actors.slots_seen@);
+                    if let Some(right) = &consumer {
+                        ThreadView::contains_trans(joined@, consumer_seen@, right.required_view());
+                    }
+                    joined
+                }
+                BoundedHandleStart::Detached(_) => consumer_seen,
+            };
+        }
         let out = {
-            proof_with! { Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(pending) }
+            proof_with! { Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(pending), Tracked(reader) }
             Self::from_core_with_handles(core)
         };
         proof! {
             out.1.can_use_at(producer_seen@);
             out.2.can_use_at(consumer_seen@);
+            out.2.can_release_at(consumer_seen@);
         }
         proof_with! { |= (Tracked(producer_seen), Tracked(consumer_seen), Tracked(startup)) }
         out
