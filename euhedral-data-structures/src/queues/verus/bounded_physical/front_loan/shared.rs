@@ -9,11 +9,13 @@ use crate::queues::verus::bounded_physical::{
 use crate::queues::verus::bounded_spsc::Window;
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use euhedral_weak_memory::thread_view::Objective;
-use vstd::invariant::{InvariantPredicate, OpenInvariantCredit};
+use vstd::invariant::InvariantPredicate;
+use vstd::invariant::OpenInvariantCredit;
 use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 use vstd::resource::Loc;
-use vstd::resource::ghost_var::{GhostVar, GhostVarAuth};
+use vstd::resource::ghost_var::GhostVar;
+use vstd::resource::ghost_var::GhostVarAuth;
 
 verus! {
 
