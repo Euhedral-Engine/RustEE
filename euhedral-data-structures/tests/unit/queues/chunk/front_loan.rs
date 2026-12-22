@@ -9,7 +9,9 @@ use crate::queues::verus::bounded_physical::front_loan::{restore, withdraw};
 use crate::queues::verus::bounded_physical::live::{
     LiveInterval, LiveParts, finish_clear_live, live_parts_valid, receive_live,
 };
-use crate::queues::verus::bounded_physical::{PhysicalKey, PhysicalReader, physical_parts_valid};
+use crate::queues::verus::bounded_physical::{
+    ClaimedHistory, PhysicalKey, PhysicalReader, physical_parts_valid,
+};
 use crate::queues::verus::front_history::{FrontMessage, FrontRead};
 use crate::queues::verus::publication_registry::{ClaimedPublication, EnqueuedPublication};
 use crate::queues::verus::sp_credit::sees_latest;
@@ -43,6 +45,7 @@ spec fn front_ready<T: CompactPointer>(
         message: FrontMessage<*mut u8>| records(slots, i, payload, point, message)
     &&& key.vacancy == core::ptr::null_mut::<u8>()
     &&& key.payload == compact_payload_word()
+    &&& key.claim_history == |point: AtomicPointsTo<*mut u8>| ClaimedHistory::Pointer(Ghost(point))
     &&& key.vacant == |_: usize, _: (), _: euhedral_weak_memory::thread_view::ThreadView| true
     &&& key.registry == Some(enqueue.registry()) && enqueue.record().ticket == reader@.ticket
 }
@@ -72,7 +75,11 @@ spec fn front_ready<T: CompactPointer>(
             &&& sees_latest(retained.2@.point, final(view)@, held.1.stamp())
             &&& final(view)@.contains(held.1.required_view())
             &&& final(reader)@.ticket == old(reader)@.ticket + 1
-            &&& final(reader)@.claim matches Some(front) && front.stamp == held.1.stamp()
+            &&& final(reader)@.claim matches Some(front) && {
+                &&& front.slot == retained.2@.point.loc()
+                &&& front.stamp == held.1.stamp()
+                &&& front.history == ClaimedHistory::Pointer(Ghost(retained.2@.point))
+            }
             &&& final(reader).id() == old(reader).id()
             &&& final(reader)@.seen == old(reader)@.seen
             &&& retained.0@.0.1.0 == live.0.1.0
@@ -193,6 +200,8 @@ fn the_ordered_front_can_be_peeked_twice_and_taken<T: CompactPointer>(slot: &Poi
         let tracked (claim, readable) = held.tracked_unwrap();
         let ghost original = live_after_peek;
         let tracked (rest, loan) = withdraw(key, live_after_peek, reader);
+        assert(loan.cell().0 == prior_point);
+        assert(reader@.claim.unwrap().history == ClaimedHistory::Pointer(Ghost(loan.cell().0)));
     }
     {
         proof_decl! { let tracked point = loan.borrow_point(); }
