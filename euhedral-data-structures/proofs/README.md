@@ -40,6 +40,7 @@ which functions Verus verified.
 - [Bounded producer ownership](queues/bounded-producer-ownership.md)
 - [Single-producer queue credit](queues/single-producer-credit.md)
 - [Multi-producer reservation and resize](queues/multi-producer-resize.md)
+- [Counter limits for multi-producer queues](queues/counter-limits.md)
 - [Vector prefix fill](queues/vector-prefix-fill.md)
 - [PlainQueue](queues/plain-queue.md)
 - [Concurrent consumers](queues/concurrent-consumers.md)

@@ -41,7 +41,7 @@ retire items before the producer commits the tail.
 The idle cutoff for a 1024-slot ring needs at least `ceil((P - W) / W)`
 live chunks. Their separately allocated slot arrays total about 9.23 EB
 at one byte per slot. Ordinary 64-bit user address spaces cannot hold that
-backlog. [Multi-producer storage example](multi-producer-resize.md#storage-and-head-visibility)
+backlog. [Multi-producer storage example](counter-limits.md#storage-and-head-visibility)
 
 The two-byte limit also follows for any supported unbounded ring. If a ring
 has `C` payload positions, it has `C + 1` slots and `W = 2 * C`. For
