@@ -1,0 +1,74 @@
+// verus: proven
+//! Constructor custody for the stationary bounded chunk and its two cursors.
+
+use crate::queues::chunk::raw_owner::ChunkLease;
+use crate::queues::chunk::{Chunk, SlotStorage};
+use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+#[cfg(verus_keep_ghost)]
+use std::ptr;
+#[cfg(verus_keep_ghost)]
+use vstd::cell::CellId;
+use vstd::cell::pcell::PointsTo;
+use vstd::prelude::*;
+
+verus! {
+
+#[allow(dead_code, reason = "the bounded allocation and cursor rights exist only in proofs")]
+pub(in crate::queues) tracked struct InitialChunk<T, S: SlotStorage<T>> {
+    tracked allocation: ChunkLease<T, S>,
+    tracked visible: ViewSeen,
+    tracked next: AtomicPointsTo<*mut Chunk<T, S>>,
+    ghost next_stamp: nat,
+    ghost next_view: ThreadView,
+    tracked head: PointsTo<*mut Chunk<T, S>>,
+    tracked tail: AtomicPointsTo<*mut Chunk<T, S>>,
+    ghost tail_stamp: nat,
+    ghost tail_view: ThreadView,
+}
+
+impl<T, S: SlotStorage<T>> InitialChunk<T, S> {
+    pub(super) closed spec fn binds(
+        &self, head: CellId, tail: CellId, pointer: *mut Chunk<T, S>, slots: Seq<S>,
+    ) -> bool {
+        &&& self.allocation.binds(pointer)
+        &&& self.visible@.contains(self.allocation.initialized_at())
+        &&& self.next.loc() == self.allocation.chunk_value().successor_location()
+        &&& self.next.hist().is_singleton(self.next_stamp, (ptr::null_mut::<Chunk<T, S>>(), self.next_view))
+        &&& self.allocation.chunk_value().slot_values() == slots
+        &&& self.head.id() == head
+        &&& *self.head.value() == pointer
+        &&& self.tail.loc() == tail
+        &&& self.tail.hist().is_singleton(self.tail_stamp, (pointer, self.tail_view))
+        &&& self.tail.get_timestamp(self.tail_view) == Some(self.tail_stamp)
+    }
+
+    pub(super) closed spec fn seen(&self) -> ThreadView { self.visible@ }
+
+    pub(super) proof fn new(
+        tracked allocation: ChunkLease<T, S>,
+        tracked visible: ViewSeen,
+        tracked next: AtomicPointsTo<*mut Chunk<T, S>>,
+        next_stamp: nat, next_view: ThreadView,
+        tracked head: PointsTo<*mut Chunk<T, S>>,
+        tracked tail: AtomicPointsTo<*mut Chunk<T, S>>,
+        tail_stamp: nat, tail_view: ThreadView,
+    ) -> (tracked initial: Self)
+        requires
+            allocation.binds(allocation.pointer()),
+            visible@.contains(allocation.initialized_at()),
+            next.loc() == allocation.chunk_value().successor_location(),
+            next.hist().is_singleton(next_stamp, (ptr::null_mut::<Chunk<T, S>>(), next_view)),
+            *head.value() == allocation.pointer(),
+            tail.hist().is_singleton(tail_stamp, (allocation.pointer(), tail_view)),
+            tail.get_timestamp(tail_view) == Some(tail_stamp),
+        ensures
+            initial.binds(head.id(), tail.loc(), allocation.pointer(),
+                allocation.chunk_value().slot_values()),
+            initial.seen() == visible@,
+    {
+        Self { allocation, visible, next, next_stamp, next_view, head, tail, tail_stamp, tail_view }
+    }
+}
+
+} // verus!

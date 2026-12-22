@@ -28,11 +28,6 @@ pub use partitioned::{
     PartitionedSpscQueue,
 };
 pub use plain_queue::PlainQueue;
-pub use queue::{
-    Consumer, MpmcQueue, MpscQueue, Multi, PointerMpmcQueue, PointerMpscQueue, PointerSpmcQueue,
-    PointerSpscQueue, Producer, Queue, QueuedBatch, Role, Single, Sink, SpmcQueue, SpscQueue,
-};
-
 #[cfg(verus_keep_ghost)]
 #[path = "../../tests/unit/queues/core/actual_arc_role_control.rs"]
 mod actual_arc_role_control;
@@ -40,3 +35,38 @@ mod actual_arc_role_control;
 #[cfg(verus_keep_ghost)]
 #[path = "../../tests/unit/queues/actual_role_ordered_view.rs"]
 mod actual_role_ordered_view;
+
+#[cfg(verus_keep_ghost)]
+#[path = "../../tests/unit/queues/bounded_activation.rs"]
+mod bounded_activation;
+
+#[cfg(verus_keep_ghost)]
+#[path = "../../tests/unit/queues/core/raw_chunk_retirement.rs"]
+mod raw_chunk_retirement;
+
+pub use queue::{
+    Consumer, MpmcQueue, MpscQueue, Multi, PointerMpmcQueue, PointerMpscQueue, PointerSpmcQueue,
+    PointerSpscQueue, Producer, Queue, QueuedBatch, Role, Single, Sink, SpmcQueue, SpscQueue,
+};
+
+#[cfg(verus_keep_ghost)]
+const _: fn() = || {
+    use euhedral_weak_memory::thread_view::Objective;
+
+    trait AmbiguousIfObjective<Marker> {
+        fn check() {}
+    }
+
+    impl<T> AmbiguousIfObjective<()> for T {}
+    impl<T: Objective> AmbiguousIfObjective<u8> for T {}
+
+    let _ = <crate::queues::core::assembly::activation::BoundedStart<
+        u64,
+        crate::queues::chunk::TaggedSlot<u64>,
+    > as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::core::assembly::activation::InitialQueueWords as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::core::initial_chunk::InitialChunk<
+        u64,
+        crate::queues::chunk::TaggedSlot<u64>,
+    > as AmbiguousIfObjective<_>>::check;
+};

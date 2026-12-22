@@ -281,7 +281,17 @@ pub(super) fn proven_problems(
                     name.as_str(),
                     "vstd::cell::pcell::PCell" | "vstd::cell::pcell::PointsTo"
                 );
+            let bounded_head_permission = path
+                == "euhedral-data-structures/src/queues/core/initial_chunk.rs"
+                && name == "vstd::cell::pcell::PointsTo";
+            let queue_raw_owner = path == "euhedral-data-structures/src/queues/chunk/raw_owner.rs"
+                && matches!(
+                    name.as_str(),
+                    "vstd::raw_ptr::PointsTo" | "vstd::raw_ptr::ptr_ref"
+                );
             if !ALLOWED_VSTD.contains(&name.as_str())
+                && !queue_raw_owner
+                && !bounded_head_permission
                 && !is_tagged_cell
                 && !tagged_initial_permission
                 && !cursor_cell
@@ -1027,6 +1037,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
              mod compact_allocation;
              mod compact_payload;
              pub(super) mod empty_slots;
+             pub(super) mod raw_owner;
              mod reuse;
              mod ring;
              mod slot_link;
@@ -1323,6 +1334,16 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 ),
             ],
             "chunk successor dispatch",
+        ));
+    }
+    if file == "queues/chunk/raw_owner/native.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[(
+                "expose",
+                "(Box::into_raw(owned), Tracked::assume_new(), Tracked::assume_new(), Tracked::assume_new())",
+            )],
+            "queue raw chunk ownership",
         ));
     }
     if file == "queues/chunk/boxed_storage.rs" {

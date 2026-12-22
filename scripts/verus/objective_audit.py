@@ -32,6 +32,10 @@ SKIP_DIRS = {"target", "probes", ".git", "node_modules"}
 
 # Keep these Rustc-only probes in the already-pinned queue files.
 QUEUE_PROBE_SOURCES = {
+    "euhedral-data-structures/src/queues/chunk/raw_owner/native.rs": (
+        "euhedral-data-structures/src/queues/chunk/raw_owner.rs",
+        "ChunkLease",
+    ),
     "euhedral-data-structures/src/queues/chunk/compact_payload/native.rs": (
         "euhedral-data-structures/src/queues/chunk/compact_payload.rs",
         "CompactRead",
@@ -40,6 +44,15 @@ QUEUE_PROBE_SOURCES = {
         "euhedral-data-structures/src/queues/chunk/tagged_payload.rs",
         "ReadableValue",
     ),
+}
+
+CORE_STORAGE_PROBE = "euhedral-data-structures/src/queues/mod.rs"
+CORE_STORAGE_TYPES = {
+    "euhedral_data_structures::queues::core::assembly::activation::BoundedStart":
+        "<u64,crate::queues::chunk::TaggedSlot<u64>>",
+    "euhedral_data_structures::queues::core::assembly::activation::InitialQueueWords": "",
+    "euhedral_data_structures::queues::core::initial_chunk::InitialChunk":
+        "<u64,crate::queues::chunk::TaggedSlot<u64>>",
 }
 
 # The whole compile check consists of the ambiguity trait and its type probes.
@@ -153,6 +166,11 @@ def local_inherited_exclusions(found):
         if key in found and (ROOT / file).is_file():
             paths.setdefault(file, set()).add(qualified_name(key))
 
+    if (ROOT / CORE_STORAGE_PROBE).is_file() and set(CORE_STORAGE_TYPES) <= {
+        qualified_name(key) for key in found
+    }:
+        paths[CORE_STORAGE_PROBE] = set(CORE_STORAGE_TYPES)
+
     checked = set()
     for file, defined in paths.items():
         source = (ROOT / file).read_text()
@@ -172,6 +190,13 @@ def local_inherited_exclusions(found):
             )
             if file in QUEUE_PROBE_SOURCES:
                 if any(re.sub(r"\s+", "", witness) != "<u64>" for _, witness in probes):
+                    continue
+            elif file == CORE_STORAGE_PROBE:
+                actual = {
+                    crate + "::" + name.removeprefix("crate::"): re.sub(r",(?=>)", "", re.sub(r"\s+", "", witness))
+                    for name, witness in probes
+                }
+                if actual != CORE_STORAGE_TYPES or len(probes) != len(actual):
                     continue
             elif len(probes) != 1:
                 continue

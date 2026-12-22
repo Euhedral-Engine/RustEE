@@ -111,6 +111,40 @@ const _: fn() = || {
                 pinned.rename(pinned.with_name("unrelated.rs"))
                 self.assertEqual(objective_audit.local_inherited_exclusions({key}), set())
 
+    def test_bounded_storage_evidence_requires_the_exact_active_mount_and_types(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            objective_audit, "ROOT", pathlib.Path(directory)
+        ):
+            root = objective_audit.ROOT
+            check = root / objective_audit.CORE_STORAGE_PROBE
+            check.parent.mkdir(parents=True)
+            expected = objective_audit.CORE_STORAGE_TYPES
+            probes = "\n".join(
+                f"    let _ = <{name.replace('euhedral_data_structures', 'crate')}{witness}"
+                " as AmbiguousIfObjective<_>>::check;"
+                for name, witness in expected.items()
+            )
+            marker = next(line for line in self.check.splitlines() if "let _" in line)
+            candidate = "mod existing {\n}\n" + self.check.replace(marker, probes)
+            check.write_text(candidate)
+            found = {
+                ("euhedral-data-structures/src/queues/core/assembly/activation.rs", "BoundedStart"),
+                ("euhedral-data-structures/src/queues/core/assembly/activation.rs", "InitialQueueWords"),
+                ("euhedral-data-structures/src/queues/core/initial_chunk.rs", "InitialChunk"),
+            }
+            for file, _ in found:
+                declared = root / file
+                declared.parent.mkdir(parents=True, exist_ok=True)
+                declared.touch()
+            self.assertEqual(objective_audit.local_inherited_exclusions(found), set(expected))
+
+            check.write_text(candidate.replace("verus_keep_ghost", "any()"))
+            self.assertEqual(objective_audit.local_inherited_exclusions(found), set())
+            check.write_text('const FAKE: &str = r#"' + candidate + '"#;')
+            self.assertEqual(objective_audit.local_inherited_exclusions(found), set())
+            check.write_text(candidate.replace("InitialQueueWords", "AnotherType"))
+            self.assertEqual(objective_audit.local_inherited_exclusions(found), set())
+
     def test_rejects_disabled_ambiguity_checks(self):
         checks = {
             "replaced guard": self.check.replace("verus_keep_ghost", "any()"),

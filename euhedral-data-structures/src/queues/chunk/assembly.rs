@@ -53,9 +53,14 @@ impl<T> Chunk<T, TaggedSlot<T>> {
 #[verus_verify]
 impl<T, S: SlotStorage<T>> Chunk<T, S> {
     #[verus_spec(result =>
-        with -> entered: (Tracked<EntryRight>, Tracked<ViewSeen>, Tracked<S::Initialization>)
+        with -> entered: (
+            Tracked<EntryRight>, Tracked<ViewSeen>, Tracked<S::Initialization>,
+            Tracked<AtomicPointsTo<*mut Self>>, Tracked<ViewSeen>, Ghost<nat>,
+        )
         ensures
             (*result).slot_values().len() == len,
+            (*result).successor_location() == entered.3@.loc(),
+            entered.3@.hist().is_singleton(entered.5@, (ptr::null_mut::<Self>(), entered.4@@)),
             S::slots_initialized((*result).slot_values(), entered.2@),
             (*result).entry_location() == entered.0@.word().loc(),
             entered.0@.valid(),
@@ -68,9 +73,9 @@ impl<T, S: SlotStorage<T>> Chunk<T, S> {
     pub(in crate::queues) fn new(len: usize) -> Box<Self> {
         proof_decl! {
             let tracked mut tickets = None;
-            let tracked _next_points;
-            let tracked _next_view;
-            let ghost _next_stamp;
+            let tracked next_points;
+            let tracked next_view;
+            let ghost next_stamp;
             let tracked entry;
             let tracked seen;
             let tracked initialization;
@@ -80,10 +85,10 @@ impl<T, S: SlotStorage<T>> Chunk<T, S> {
             super::empty_slots::boxed_empty::<S>(len)
         };
         let first = {
-            proof_with! { Tracked(&mut tickets), Ghost(0) => (Tracked(_next_points), Tracked(_next_view), Ghost(_next_stamp), Tracked(entry), Tracked(seen)) }
+            proof_with! { Tracked(&mut tickets), Ghost(0) => (Tracked(next_points), Tracked(next_view), Ghost(next_stamp), Tracked(entry), Tracked(seen)) }
             Self::assemble(slots, true)
         };
-        proof_with! { |= (Tracked(entry), Tracked(seen), Tracked(initialization)) }
+        proof_with! { |= (Tracked(entry), Tracked(seen), Tracked(initialization), Tracked(next_points), Tracked(next_view), Ghost(next_stamp)) }
         first
     }
 

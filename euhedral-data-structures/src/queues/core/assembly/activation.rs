@@ -1,0 +1,51 @@
+// verus: proven
+//! Bounded activation receives the original queue-word and slot permissions.
+
+use super::{Config, FirstChunkSlots, QueueWord};
+use crate::queues::chunk::SlotStorage;
+use crate::queues::sp_access::verus::{EntryCache, HeadRight, ProducerTickets};
+use euhedral_weak_memory::thread_view::ViewSeen;
+use vstd::prelude::*;
+
+verus! {
+
+#[allow(dead_code, reason = "the queue-word permissions are erased from the native constructor")]
+pub(in crate::queues) tracked struct InitialQueueWords {
+    pub(super) tracked producer: ProducerTickets,
+    pub(super) tracked head: HeadRight,
+    pub(super) tracked entry: EntryCache,
+    pub(super) tracked seen: ViewSeen,
+}
+
+impl InitialQueueWords {
+    pub(super) open spec fn matches(
+        &self, config: Config, tail: QueueWord, head: QueueWord, epoch: QueueWord,
+    ) -> bool {
+        &&& self.producer.valid()
+        &&& self.head.valid()
+        &&& self.head.word().loc() == head.loc()
+        &&& self.head.positions()[self.head.tip()] == 0
+        &&& self.producer.tail_word().loc() == tail.loc()
+        &&& self.producer.epoch_word().loc() == epoch.loc()
+        &&& self.producer.positions().head == head.loc()
+        &&& self.producer.positions().bounded == config.bounded_mode()
+        &&& self.producer.positions().window == config.credit_window()
+        &&& self.producer.positions().tail == 0
+        &&& self.producer.positions().epoch == config.credit_window() as int
+        &&& self.producer.visible(self.seen@)
+        &&& self.entry.current_for(self.producer)
+        &&& self.entry.entered(self.head)
+    }
+}
+
+/// The original activation permissions for one bounded queue.
+#[allow(dead_code, reason = "bounded activation is erased from the native constructor")]
+#[verifier::reject_recursive_types(T)]
+#[verifier::reject_recursive_types(S)]
+pub tracked struct BoundedStart<T, S: SlotStorage<T>> {
+    pub(super) tracked slots: FirstChunkSlots<T, S>,
+    pub(super) tracked words: InitialQueueWords,
+    pub(super) tracked allocation_seen: ViewSeen,
+}
+
+} // verus!

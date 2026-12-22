@@ -1,13 +1,26 @@
 // verus: proven
 //! Physical assembly and projection of the shared queue core.
 
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) mod activation;
+use super::initial_chunk::InitialChunk;
 use super::{
     CachePadded, Chunk, ChunkPool, Config, ConsumerState, ProducerState, QueueClaim, QueueWord,
     RoleFlags, SlotStorage, TaggedSlot,
 };
-use crate::box_lease;
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::raw_owner::ChunkLease;
+use crate::queues::chunk::raw_owner::DetachedChunk;
 use crate::queues::chunk::sealed::Sealed;
-use crate::queues::queue_utils::MAX_SIZE;
+#[cfg(verus_keep_ghost)]
+use crate::queues::queue_utils::rounded_slots;
+use crate::queues::queue_utils::{MAX_SIZE, RingLayout};
+#[cfg(verus_keep_ghost)]
+use activation::{BoundedStart, InitialQueueWords};
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
+#[cfg(verus_keep_ghost)]
+use std::ptr;
 use std::sync::atomic::AtomicUsize;
 use vstd::prelude::*;
 
@@ -16,15 +29,13 @@ use super::storage::PointsTo;
 #[cfg(verus_keep_ghost)]
 use crate::atomics::verus::padding::padded_inner;
 #[cfg(verus_keep_ghost)]
-use crate::box_lease::BoxLease;
-#[cfg(verus_keep_ghost)]
 use crate::queues::role_access::{RoleRight, initialized_for};
+#[cfg(verus_keep_ghost)]
+use crate::queues::sp_access::verus::{EntryCache, HeadRight, ProducerTickets};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::chunk_reuse::{capacity_fits, capacity_limit};
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
-#[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::ViewSeen;
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::cell::CellId;
 
 /// Written only occasionally: the pool at chunk boundaries, the role flags when a handle is made, and
@@ -56,6 +67,8 @@ pub(crate) struct Core<T, S: SlotStorage<T> = TaggedSlot<T>> {
     pub(crate) shared: CachePadded<Shared<T, S>>,
     /// Whether a consumer currently holds this multi-consumer queue.
     pub(super) mc_lock: CachePadded<QueueClaim>,
+    #[allow(dead_code, reason = "the initial allocation right is erased")]
+    bounded_chunk: Tracked<Option<InitialChunk<T, S>>>,
 }
 
 verus! {
@@ -81,6 +94,73 @@ pub(in crate::queues) type FirstChunkSlots<T, S> =
     (Ghost<FirstChunkBinding<T, S>>, <S as Sealed>::Initialization);
 
 impl<T, S: SlotStorage<T>> Core<T, S> {
+    spec fn configuration(&self) -> Config { padded_inner(self.config) }
+
+    pub(in crate::queues) closed spec fn retains_first_chunk(
+        &self, pointer: *mut Chunk<T, S>, slots: Seq<S>,
+    ) -> bool {
+        &&& padded_inner(self.config).bounded_mode()
+        &&& self.bounded_chunk@.is_some()
+        &&& self.bounded_chunk@.unwrap().binds(self.head_chunk_id(), self.tail_chunk_loc(), pointer, slots)
+    }
+
+    pub(in crate::queues) closed spec fn starts_bounded(
+        &self, capacity: u64, start: BoundedStart<T, S>,
+    ) -> bool {
+        &&& self.bounded_capacity() == Some(capacity)
+        &&& self.ring_layout().slots() == rounded_slots((capacity + 1) as u64)
+        &&& self.ring_layout().slots() > capacity
+        &&& self.configuration().bounded_mode()
+        &&& self.configuration().credit_window() as int == 2 * capacity as int
+        &&& self.owns_first_chunk_slots(start.slots)
+        &&& self.retains_first_chunk(start.slots.0@.pointer(), start.slots.0@.slot_values())
+        &&& self.bounded_chunk@.unwrap().seen() == start.allocation_seen@
+        &&& start.words.matches(self.configuration(), self.tail_counter(), self.head_counter(),
+            self.epoch_counter())
+    }
+
+    pub(in crate::queues) closed spec fn initial_allocation_view(&self) -> Option<ThreadView> {
+        if self.bounded_chunk@ is Some { Some(self.bounded_chunk@.unwrap().seen()) } else { None }
+    }
+
+    pub(in crate::queues) proof fn into_bounded_start(
+        &self, capacity: u64, tracked start: BoundedStart<T, S>,
+    ) -> (tracked parts: (FirstChunkSlots<T, S>, ProducerTickets, HeadRight, EntryCache, ViewSeen, ViewSeen))
+        requires self.starts_bounded(capacity, start),
+        ensures
+            self.owns_first_chunk_slots(parts.0),
+            self.retains_first_chunk(parts.0.0@.pointer(), parts.0.0@.slot_values()),
+            self.initial_allocation_view() == Some(parts.5@),
+            self.bounded_capacity() == Some(capacity),
+            self.ring_layout().slots() == rounded_slots((capacity + 1) as u64),
+            self.ring_layout().slots() > capacity,
+            parts.1.valid(), parts.2.valid(),
+            parts.2.word().loc() == self.head_counter().loc(),
+            parts.2.positions()[parts.2.tip()] == 0,
+            parts.1.tail_word().loc() == self.tail_counter().loc(),
+            parts.1.epoch_word().loc() == self.epoch_counter().loc(),
+            parts.1.positions().head == self.head_counter().loc(),
+            parts.1.positions().bounded,
+            parts.1.positions().window as int == 2 * capacity as int,
+            parts.1.positions().tail == 0,
+            parts.1.positions().epoch == parts.1.positions().window,
+            parts.1.visible(parts.4@),
+            parts.3.current_for(parts.1), parts.3.entered(parts.2),
+    {
+        let tracked BoundedStart { slots, words, allocation_seen } = start;
+        let tracked InitialQueueWords { producer, head, entry, seen } = words;
+        (slots, producer, head, entry, seen, allocation_seen)
+    }
+
+    pub(in crate::queues) closed spec fn ring_layout(&self) -> RingLayout {
+        padded_inner(self.config).ring_layout()
+    }
+
+    pub(in crate::queues) closed spec fn bounded_capacity(&self) -> Option<u64> {
+        let config = padded_inner(self.config);
+        if config.bounded_mode() { Some(config.configured_capacity()) } else { None }
+    }
+
     pub(in crate::queues) closed spec fn ring_slots(&self) -> usize {
         padded_inner(self.config).ring_layout().slots()
     }
@@ -154,10 +234,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let tracked consumer;
             let tracked consumer_seen;
             let tracked first_slots;
+            let tracked _words;
+            let tracked _allocation_seen;
         }
         let config = Config::new(chunk_size);
         let core = {
-            proof_with! { => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(first_slots)) }
+            proof_with! { => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(first_slots), Tracked(_words), Tracked(_allocation_seen)) }
             Self::build(config, max_pooled_chunks, (producer_held, consumer_held))
         };
         proof_with! { |= (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(first_slots)) }
@@ -166,12 +248,15 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 
     /// A queue that never exceeds the requested capacity.
     #[verus_spec(core =>
-        with -> roles: (Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<FirstChunkSlots<T, S>>)
+        with -> roles: (Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<BoundedStart<T, S>>)
         requires 1 <= capacity < MAX_SIZE,
         ensures
             initialized_for(&core.role_fields().producer_flag(), (roles.0, roles.1), producer_held),
             initialized_for(&core.role_fields().consumer_flag(), (roles.2, roles.3), consumer_held),
-            core.owns_first_chunk_slots(roles.4@),
+            core.bounded_capacity() == Some(capacity as u64),
+            core.ring_layout().slots() == rounded_slots((capacity as u64 + 1) as u64),
+            core.ring_layout().slots() > capacity,
+            core.starts_bounded(capacity as u64, roles.4@),
     )]
     pub(in crate::queues) fn bounded(
         capacity: usize,
@@ -190,23 +275,34 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let tracked consumer;
             let tracked consumer_seen;
             let tracked first_slots;
+            let tracked words;
+            let tracked allocation_seen;
         }
         let config = Config::bounded(capacity);
         let core = {
-            proof_with! { => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(first_slots)) }
+            proof_with! { => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(first_slots), Tracked(words), Tracked(allocation_seen)) }
             Self::build(config, 0, (producer_held, consumer_held))
         };
-        proof_with! { |= (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(first_slots)) }
+        proof_decl! {
+            let tracked start = BoundedStart { slots: first_slots, words, allocation_seen };
+        }
+        proof_with! { |= (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start)) }
         core
     }
 
     #[verus_spec(core =>
-        with -> initial: (Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<FirstChunkSlots<T, S>>)
+        with -> initial: (Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<FirstChunkSlots<T, S>>, Tracked<InitialQueueWords>, Tracked<ViewSeen>)
         requires config.valid_credit_window(), capacity_fits(max_pooled_chunks),
         ensures
             initialized_for(&core.role_fields().producer_flag(), (initial.0, initial.1), held.0),
             initialized_for(&core.role_fields().consumer_flag(), (initial.2, initial.3), held.1),
             core.owns_first_chunk_slots(initial.4@),
+            core.configuration() == config,
+            core.ring_layout() == config.ring_layout(),
+            core.bounded_capacity() == if config.bounded_mode() { Some(config.configured_capacity()) } else { None },
+            initial.5@.matches(config, core.tail_counter(), core.head_counter(), core.epoch_counter()),
+            config.bounded_mode() ==> core.bounded_chunk@.unwrap().seen() == initial.6@@,
+            config.bounded_mode() ==> core.retains_first_chunk(initial.4@.0@.pointer(), initial.4@.0@.slot_values()),
     )]
     fn build(config: Config, max_pooled_chunks: usize, held: (bool, bool)) -> Self {
         let (roles, (_producer, _consumer)) = RoleFlags::new(held.0, held.1);
@@ -214,10 +310,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let tracked mut entry;
             let tracked entry_seen;
             let tracked slot_custody;
+            let tracked next;
+            let tracked next_ready;
+            let ghost next_stamp;
             let tracked _recycler;
         }
         let first = {
-            proof_with! { => (Tracked(entry), Tracked(entry_seen), Tracked(slot_custody)) }
+            proof_with! { => (Tracked(entry), Tracked(entry_seen), Tracked(slot_custody), Tracked(next), Tracked(next_ready), Ghost(next_stamp)) }
             Chunk::new(config.ring().len())
         };
         let pool = {
@@ -226,38 +325,44 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         };
         proof_decl! {
             euhedral_weak_memory::thread_view::ThreadView::contains_refl(entry_seen@);
-            let tracked _credits;
-            let tracked _head;
-            let tracked _entry_cache;
-            let tracked _words_seen;
-            let tracked _head_location;
-            let tracked _tail_location;
-            let tracked _tail_seen;
-            let ghost _tail_stamp;
+            let tracked credits;
+            let tracked head;
+            let tracked entry_cache;
+            let tracked words_seen;
             let tracked _waiting;
             let tracked first_slots;
+            let tracked ready;
+            let tracked lease;
         }
         let tickets = {
-            proof_with! { Tracked(&mut entry), Tracked(entry_seen) => (Tracked(_credits), Tracked(_head), Tracked(_entry_cache), Tracked(_words_seen)) }
+            proof_with! { Tracked(&mut entry), Tracked(entry_seen) => (Tracked(credits), Tracked(head), Tracked(entry_cache), Tracked(words_seen)) }
             QueueWord::new_tickets(&config)
         };
         let claim = QueueClaim::new();
         let allocated = AtomicUsize::new(0);
-        let (first, _lease, _seen) = box_lease::into_raw(first);
+        let owner = {
+            proof_with! { => Tracked(ready) }
+            DetachedChunk::from_box(first)
+        };
+        let first = {
+            proof_with! { => Tracked(lease) }
+            owner.into_raw_parts()
+        };
         proof_decl! {
-            euhedral_weak_memory::thread_view::ThreadView::contains_refl(_seen@@);
+            euhedral_weak_memory::thread_view::ThreadView::contains_refl(ready@);
         }
         let core = unsafe {
-            proof_with! { _lease, _seen, Tracked(slot_custody) => (Tracked(_head_location), Tracked(_tail_location), Tracked(_tail_seen), Ghost(_tail_stamp), Tracked(_waiting), Tracked(first_slots)) }
+            proof_with! { Tracked(lease), Tracked(ready), Tracked(slot_custody), Tracked(next), Tracked(next_ready), Ghost(next_stamp) => (Tracked(_waiting), Tracked(first_slots)) }
             Self::assemble(config, pool, first, tickets, roles, (claim, allocated))
         };
         proof_decl! {
+            let tracked initial_words = InitialQueueWords { producer: credits, head, entry: entry_cache, seen: words_seen };
             let tracked producer = _producer.0.get();
             let tracked producer_seen = _producer.1.get();
             let tracked consumer = _consumer.0.get();
             let tracked consumer_seen = _consumer.1.get();
         }
-        proof_with! { |= (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(first_slots)) }
+        proof_with! { |= (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(first_slots), Tracked(initial_words), Tracked(ready)) }
         core
     }
 
@@ -267,39 +372,39 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// must relinquish exclusive destruction rights to the Core. The allocation must contain the
     /// full slot count from the queue configuration.
     #[verus_spec(core =>
-        with Tracked(lease): Tracked<BoxLease<Chunk<T, S>>>, Tracked(ready): Tracked<ViewSeen>,
-            Tracked(slot_custody): Tracked<S::Initialization>
-            -> initial: (
-            Tracked<PointsTo<*mut Chunk<T, S>>>,
-            Tracked<AtomicPointsTo<*mut Chunk<T, S>>>, Tracked<ViewSeen>, Ghost<nat>,
-            Tracked<PointsTo<bool>>, Tracked<FirstChunkSlots<T, S>>,
-        )
+        with Tracked(lease): Tracked<ChunkLease<T, S>>, Tracked(ready): Tracked<ViewSeen>,
+            Tracked(slot_custody): Tracked<S::Initialization>, Tracked(next): Tracked<AtomicPointsTo<*mut Chunk<T, S>>>,
+            Tracked(next_ready): Tracked<ViewSeen>, Ghost(next_stamp): Ghost<nat>
+            -> initial: (Tracked<PointsTo<bool>>, Tracked<FirstChunkSlots<T, S>>)
         requires
+            lease.binds(first),
             first == lease.pointer(),
             first.addr() != 0,
-            lease.value().slot_values().len() == config.ring_layout().slots(),
-            S::slots_initialized(lease.value().slot_values(), slot_custody),
+            lease.chunk_value().slot_values().len() == config.ring_layout().slots(),
+            S::slots_initialized(lease.chunk_value().slot_values(), slot_custody),
             ready@.contains(lease.initialized_at()),
+            next.loc() == lease.chunk_value().successor_location(),
+            next.hist().is_singleton(next_stamp, (ptr::null_mut::<Chunk<T, S>>(), next_ready@)),
         ensures
             core.role_fields() == roles,
+            core.configuration() == config,
+            core.ring_layout() == config.ring_layout(),
+            core.bounded_capacity() == if config.bounded_mode() { Some(config.configured_capacity()) } else { None },
             core.tail_counter() == tickets.0,
             core.head_counter() == tickets.1,
             core.epoch_counter() == tickets.2,
-            initial.0@.id() == core.head_chunk_id(),
-            *initial.0@.value() == first,
-            initial.1@.loc() == core.tail_chunk_loc(),
-            initial.1@.hist().is_singleton(initial.3@, (first, initial.2@@)),
-            initial.1@.get_timestamp(initial.2@@) == Some(initial.3@),
-            initial.4@.id() == core.entry_cache_id(),
-            *initial.4@.value() == false,
-            core.owns_first_chunk_slots(initial.5@),
-            initial.5@.0@.pointer() == first,
-            initial.5@.0@.slot_values() == lease.value().slot_values(),
-            initial.5@.1 == slot_custody,
+            initial.0@.id() == core.entry_cache_id(),
+            *initial.0@.value() == false,
+            core.owns_first_chunk_slots(initial.1@),
+            initial.1@.0@.pointer() == first,
+            initial.1@.0@.slot_values() == lease.chunk_value().slot_values(),
+            initial.1@.1 == slot_custody,
+            config.bounded_mode() ==> core.bounded_chunk@.unwrap().seen() == ready@,
+            config.bounded_mode() ==> core.retains_first_chunk(first, initial.1@.0@.slot_values()),
         opens_invariants none
         no_unwind
     )]
-    pub(in crate::queues) unsafe fn assemble(
+    unsafe fn assemble(
         config: Config,
         pool: ChunkPool<T, S>,
         first: *mut Chunk<T, S>,
@@ -328,12 +433,17 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 Ghost(FirstChunkBinding {
                     head_cell: head_initial.id(),
                     chunk: first,
-                    slots: lease.value().slot_values(),
+                    slots: lease.chunk_value().slot_values(),
                 }),
                 slot_custody,
             );
+            let tracked bounded_chunk = if config.bounded_mode() {
+                Some(InitialChunk::new(lease, ready, next, next_stamp, next_ready@, head_initial, tail_initial, tail_stamp, tail_view@))
+            } else {
+                None
+            };
         }
-        proof_with! { |= (Tracked(head_initial), Tracked(tail_initial), Tracked(tail_view), Ghost(tail_stamp), Tracked(waiting), Tracked(first_slots)) }
+        proof_with! { |= (Tracked(waiting), Tracked(first_slots)) }
         Self {
             tail: CachePadded::new(tail),
             consumer: CachePadded::new(consumer),
@@ -345,7 +455,18 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             }),
             config: CachePadded::new(config),
             mc_lock: CachePadded::new(claim),
+            bounded_chunk: verus_exec_expr! { Tracked(bounded_chunk) },
         }
+    }
+
+    #[inline(always)]
+    #[verus_spec(ring =>
+        ensures *ring == self.ring_layout(),
+        opens_invariants none
+        no_unwind
+    )]
+    pub(super) fn ring_config(&self) -> &RingLayout {
+        crate::atomics::padding::padded_get(&self.config).ring()
     }
 
     #[inline(always)]
