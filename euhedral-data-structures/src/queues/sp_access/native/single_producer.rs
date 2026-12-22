@@ -2,6 +2,8 @@
 //! Native single-producer reads, commits, and credit renewal.
 
 use std::sync::atomic::Ordering;
+#[cfg(verus_keep_ghost)]
+use vstd::arithmetic::div_mod::lemma_add_mod_noop;
 use vstd::prelude::*;
 
 use super::QueueWord;
@@ -189,7 +191,10 @@ impl QueueWord {
     pub(in crate::queues) fn grant_window(&self, tail: i64, window: i64) -> i64 {
         let granted = tail.wrapping_add(window);
         proof_decl! {
-            exact_wrapping_credit(tail, tail, window, cache.start, cache.start);
+            let ghost positions = tickets.positions;
+            assert(represents(tail, positions.tail));
+            assert(cache.start == positions.tail);
+            exact_wrapping_credit(tail, tail, window, positions.tail, positions.tail);
             let ghost write;
             let ghost before = tickets.epoch;
             let ghost seen = view@;
@@ -201,13 +206,19 @@ impl QueueWord {
         proof! {
             published_latest(before, tickets.epoch, seen, view@, granted, tickets.positions.epoch_stamp, write);
             tickets.tail.get_timestamp_monotonic(view@, seen);
+            assert((positions.tail + window) % 2 == 0) by {
+                lemma_add_mod_noop(positions.tail, window as int, 2);
+            }
             tickets.positions = ProducerPositions {
-                epoch: tickets.positions.tail + window,
-                current: tickets.positions.pending,
+                epoch: positions.tail + window,
+                current: positions.pending,
                 pending: None,
                 epoch_stamp: write.timestamp,
-                ..tickets.positions
+                ..positions
             };
+            assert(tickets.valid());
+            assert(tickets.visible(view@));
+            assert(cache.current_for(*tickets));
         }
         proof_with! { |= Ghost(write) }
         granted
