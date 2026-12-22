@@ -26,7 +26,7 @@ use crate::queues::chunk::raw_owner::ChunkLease;
 use crate::queues::sp_access::verus::EntryRight;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::chunk_access::{
-    CellLease, EntryMarker, SuccessorWrite, successor_activation, successor_store_is_latest,
+    CellLease, SuccessorWrite, successor_activation, successor_store_is_latest,
 };
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{
@@ -255,7 +255,7 @@ impl<T, S: SlotStorage<T>> ChunkNext<Chunk<T, S>> {
     #[verus_spec(
         with Tracked(point): Tracked<&mut AtomicPointsTo<*mut Chunk<T, S>>>, Tracked(view): Tracked<&mut ViewSeen>,
             Tracked(lease): Tracked<ChunkLease<T, S>>, Tracked(ready): Tracked<ViewSeen>,
-            Tracked(entry): Tracked<Option<&EntryRight>>, Ghost(marker): Ghost<EntryMarker<Chunk<T, S>>>,
+            Tracked(entry): Tracked<Option<&EntryRight>>,
             Ghost(slot): Ghost<CellId>, Ghost(empty): Ghost<nat>
             -> staged: (Tracked<StagedSuccessor<T, S>>, Tracked<StagedLink<Chunk<T, S>>>, Ghost<StoreData>)
         requires
@@ -267,7 +267,7 @@ impl<T, S: SlotStorage<T>> ChunkNext<Chunk<T, S>> {
             ready@ == lease.initialized_at(),
             entry matches Some(right) ==> {
                 &&& right.valid()
-                &&& marker(lease.chunk_value()) == right.activation().0
+                &&& lease.chunk_value().entry_location() == right.activation().0
                 &&& old(view)@.contains(right.reset_seen())
             },
         ensures

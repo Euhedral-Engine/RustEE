@@ -90,13 +90,13 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
         ThreadView::contains_refl(owned_seen@);
         let ghost last_clear;
         let ghost prior_slot_seen;
+        let tracked filled;
     }
     {
         let chunk = verus_exec_expr! { unsafe { borrow_raw(old_pointer, Tracked(&owner), Tracked(&seen)) } };
         let slot = verus_exec_expr! { unsafe { chunk.slot_by_index(0) } };
         proof_decl! {
             last_tag.get_timestamp_monotonic(seen@, slot_view@);
-            let tracked filled;
         }
         {
             proof_with! { Tracked(last_value), Tracked(&mut last_tag), Tracked(&mut seen), Ghost(last_start.0) => Tracked(filled) }
@@ -112,6 +112,15 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
             proof_with! { Tracked(&mut tickets), Tracked(&mut seen), Ghost(stamps), Ghost(1) => _ }
             tail_word.sp_publish_tail(2);
         }
+    }
+    proof_decl! { let tracked mut cursor; }
+    let first_head = {
+        proof_with! { Tracked(&head_right), Tracked(&mut seen), Ghost(1) => (Tracked(cursor), _) }
+        head_word.sc_load_head()
+    };
+    {
+        let chunk = verus_exec_expr! { unsafe { borrow_raw(old_pointer, Tracked(&owner), Tracked(&seen)) } };
+        let slot = verus_exec_expr! { unsafe { chunk.slot_by_index(0) } };
         proof_decl! {
             let ghost acquired;
             let ghost before_read = seen@;
@@ -132,11 +141,6 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
         };
         proof! { assert(item == 37); }
     }
-    proof_decl! { let tracked mut cursor; }
-    let first_head = {
-        proof_with! { Tracked(&head_right), Tracked(&mut seen), Ghost(1) => (Tracked(cursor), _) }
-        head_word.sc_load_head()
-    };
     let boundary_ticket = {
         proof_with! { Tracked(&mut cursor) }
         QueueWord::sc_advance::<false>(first_head)
@@ -181,7 +185,7 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
             tag.get_timestamp_monotonic(seen@, slot_view@);
         }
         {
-            proof_with! { Tracked(&mut next), Tracked(&mut seen), Tracked(new_lease), Tracked(new_view), Tracked(Some(&successor_entry)), Ghost(|chunk: Chunk<u64>| chunk.entry_location()), Ghost(slot.state.loc()), Ghost(null_stamp) => (Tracked(staged), Tracked(staged_link), _) }
+            proof_with! { Tracked(&mut next), Tracked(&mut seen), Tracked(new_lease), Tracked(new_view), Tracked(Some(&successor_entry)), Ghost(slot.state.loc()), Ghost(null_stamp) => (Tracked(staged), Tracked(staged_link), _) }
             chunk.successor().stage(new_pointer);
         }
         proof_decl! { let ghost before_link = seen@; }
@@ -199,6 +203,11 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
         let ghost cleared;
         let ghost reset;
     }
+    proof_decl! { let tracked mut cursor; }
+    let head_ticket = {
+        proof_with! { Tracked(&head_right), Tracked(&mut seen), Ghost(1) => (Tracked(cursor), _) }
+        head_word.sc_load_head()
+    };
     let followed = {
         let chunk = verus_exec_expr! { unsafe { borrow_raw(old_pointer, Tracked(&owner), Tracked(&seen)) } };
         let slot = verus_exec_expr! { unsafe { chunk.slot_by_index(1) } };
@@ -234,11 +243,7 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
     };
     proof_decl! { let tracked mut head_point = _head_point.get(); }
     verus_exec_expr! { head.write(Tracked(&mut head_point), followed) };
-    proof_decl! { let tracked mut cursor; let tracked boundary; let ghost boundary_write; }
-    let head_ticket = {
-        proof_with! { Tracked(&head_right), Tracked(&mut seen), Ghost(1) => (Tracked(cursor), _) }
-        head_word.sc_load_head()
-    };
+    proof_decl! { let tracked boundary; let ghost boundary_write; }
     {
         proof_with! { Tracked(&mut head_right), Tracked(&mut seen), Tracked(&mut cursor), Tracked(&successor_entry) => (Tracked(boundary), Ghost(boundary_write)) }
         head_word.publish_boundary(head_ticket);
