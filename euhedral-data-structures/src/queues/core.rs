@@ -286,6 +286,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// # Safety
     ///
     /// As for [`sp_offer`](Self::sp_offer).
+    #[inline]
     pub(crate) unsafe fn sp_fill(&self, items: &mut Vec<T>) -> usize {
         if items.is_empty() {
             return 0;
@@ -386,6 +387,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// # Safety
     ///
     /// As for [`mp_offer`](Self::mp_offer).
+    #[inline]
     pub(crate) unsafe fn mp_fill(&self, items: &mut Vec<T>) -> usize {
         if items.is_empty() {
             return 0;
