@@ -33,5 +33,6 @@ exercise startup with a joined view, checkout with the resulting view,
 and unattached startup. The [bounded offer clients](../../tests/unit/queues/bounded_activation.rs)
 exercise the original writer through tagged and compact publication.
 The [flag clients](../../tests/unit/queues/core/actual_arc_role_control.rs)
-check the exact Release and Acquire handoff. Verification of the public
-offer still needs to compose the Core path shared with growing queues.
+check writer identity, view coverage, and a fresh stamp on successful
+checkout. Verification of the public offer still needs to compose the
+Core path shared with growing queues.
