@@ -95,6 +95,7 @@ impl BankedLifo {
                     &&& {
                         let (actor, idle) = receipt@.2.unwrap();
                         let catalog = self.slot_actor_id();
+                        &&& actor.key() < self.capacity()
                         &&& actor.instance_id() == catalog
                         &&& actor.value() == ActorPhase::Admitted(ticket.instance(), MemberId::Pop(ticket.id()))
                         &&& idle.instance_id() == catalog && idle.key() == actor.key() && idle.value().is_none()

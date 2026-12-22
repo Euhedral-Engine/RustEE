@@ -114,10 +114,19 @@ A full cohort can have unpaid debt with every actor parked. The debt is
 still visible without a payer position.
 [Outstanding sponsor](../../src/pool/banked_lifo/tagged/cohort/sample/proof/verus/outstanding.rs)
 
-Allocation accounting starts after admission and predecessor settlement.
-The proof still needs to carry the unpaid predecessor through admission
-and relate discharge to the next allocation sample. Surviving references
-after a nonfinal discharge need their own accounting. Position
-exclusivity, total quota coverage, and the public pop retry, inline,
-and epoch-mismatch paths remain open.
+At full availability the head's roster contains every slot actor. The
+successful pop admission grants an actor from that roster. A sampled
+root's debt follows the matching publication through admission and into
+settlement. When Remove pays the final references, the first bitmap
+sample of a bounded miss follows the exact return receipt. That birth
+cannot be present at the later sample, even if the same index has been
+reserved again.
+[Bitmap occupation history](../../src/pool/banked_lifo/free_ids/verus/inventory/history.rs)
+
+A nonfinal decrement leaves references to the predecessor. The later
+sample still needs an account from the surviving owners. An actor
+returned to the Remove caller is distinct from actors in payment custody
+while the caller holds it. Global position exclusivity, total quota
+coverage, and the public pop retry, inline, and epoch-mismatch paths
+remain open.
 [Snapshot records and reference counts](banked-lifo-records.md)

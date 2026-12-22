@@ -181,6 +181,7 @@ impl FreeIds {
         &&& earlier.instance_id() == observed.inventory
         &&& earlier.key() <= observed.snapshot.revision
         &&& earlier.key() == observed.snapshot.revision ==> earlier.value() == observed.snapshot
+        &&& observed.snapshot.carries_older_occupations(earlier.value())
     }
 
 
@@ -936,11 +937,7 @@ impl FreeIds {
                     &&& charge.is_some() ==> observed.charges.unwrap().describes(
                         observed.observed(), observed.physical(), charge.unwrap(), inventory.anchor_budget().unwrap().1)
                     &&& observed.entered.contains(old(vs)@) && observed.returned == final(vs)@
-                    &&& prior.is_some() ==> {
-                        let before = prior.unwrap();
-                        &&& before.key() <= observed.snapshot.key()
-                        &&& before.key() == observed.snapshot.key() ==> before.value() == observed.snapshot.value()
-                    }
+                    &&& prior.is_some() ==> Self::follows_floor(*prior.unwrap(), observed.observed())
                 },
             },
     )]

@@ -97,6 +97,7 @@ impl CohortActorEffect {
         &&& self.member.is_some() ==> {
             let pop = root.pop.unwrap().0;
             let (actor, idle) = self.member.unwrap();
+            &&& actor.key() < capacity
             &&& actor.instance_id() == catalog && actor.value() == ActorPhase::Admitted(pop.instance(), MemberId::Pop(pop.id()))
             &&& idle.instance_id() == catalog && idle.key() == actor.key() && idle.value().is_none()
         }

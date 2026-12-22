@@ -180,7 +180,8 @@ impl BankedLifo {
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(origin): Tracked<&RetainOrigin>, Ghost(head): Ghost<&LifoHead>,
             Ghost(link_ns): Ghost<int>, Ghost(tip): Ghost<LinkPublication>, Ghost(previous): Ghost<usize>,
-            Tracked(source): Tracked<Option<(&ReferenceCount, &RecordSupport)>>, Tracked(actor): Tracked<SlotActor>
+            Tracked(source): Tracked<Option<(&ReferenceCount, &RecordSupport)>>, Tracked(actor): Tracked<SlotActor>,
+            Tracked(floor): Tracked<Option<&bitmap_inventory::samples>>
             -> receipt: Tracked<(SeenLink, Option<RootProposal>,
                 Ghost<(u32, ThreadView, ThreadView, RecordAllocation, Option<FieldWrites>)>,
                 Option<Map<nat, WordObservation>>, Option<CandidateLoan>, Option<SlotActor>, Option<&'a ReferenceCount>)>
@@ -188,6 +189,8 @@ impl BankedLifo {
             head.uses(self, link_ns), self.record_allocation_shape(),
             self.epoch_storage_started(*ready), self.free_records.started(ready.record_registration().0),
             available <= self.encoding.capacity(),
+            floor.is_some() ==> self.encoding.physical_bound(available) > 0
+                && floor.unwrap().instance_id() == self.free_records.inventory_id(),
             actor.instance_id() == self.slot_actor_id(), CandidateLoan::accepts(actor),
             top < self.capacity(), publication_in(self.link_directory(), top, Some(tip)), tip.seen(old(view)@),
             self.epoch_at(epoch, origin.identity()), origin.seen(self.backing_id(), old(view)@),
@@ -259,6 +262,7 @@ impl BankedLifo {
                     &&& self.free_records.completed(bound, reservation.inspected, reservation.sweep.unwrap())
                     &&& FreeIds::scanned_in(reservation.inspected, sampled, allocated)
                     &&& reservation.sweep.unwrap().witnessed(self.free_records.inventory_id(), bound as nat)
+                    &&& floor.is_some() ==> FreeIds::follows_floor(*floor.unwrap(), reservation.sweep.unwrap().first)
                     &&& final(view)@ == allocated
                 }
             },
@@ -290,7 +294,7 @@ impl BankedLifo {
             let tracked attempt;
         }
         let id = {
-            proof_with! { Tracked(&mut *view), Tracked(records), Tracked(None), Tracked(actor) => Tracked(attempt) }
+            proof_with! { Tracked(&mut *view), Tracked(records), Tracked(floor), Tracked(actor) => Tracked(attempt) }
             self.try_allocate_record(available)
         };
         proof_decl! {
