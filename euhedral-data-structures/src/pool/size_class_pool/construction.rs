@@ -19,9 +19,7 @@ use super::{CreditCall, CreditRequest};
 #[cfg(verus_keep_ghost)]
 use crate::atomics::verus::padding::padded_inner;
 use crate::pool::banked_lifo::StorageError;
-#[cfg(verus_keep_ghost)]
-use crate::pool::banked_lifo::trusted::{InitialHeadActors, RosterStartup};
-use native::{HeadOwner, Issuer, Ready};
+use native::{HeadOwner, InitialHeadActors, Issuer, Ready, RosterStartup};
 #[cfg(verus_keep_ghost)]
 use vstd::modes::tracked_swap;
 #[cfg(verus_keep_ghost)]
