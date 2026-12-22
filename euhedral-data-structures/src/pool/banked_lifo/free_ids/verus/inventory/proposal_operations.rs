@@ -23,6 +23,19 @@ use super::{Inventory, Revision, bitmap_inventory};
 verus! {
 
 impl Inventory {
+    /// Match a held record generation against the inventory at its current revision.
+    pub(in crate::pool::banked_lifo) proof fn match_live_occupation(
+        tracked &self, tracked current: &bitmap_inventory::current,
+        tracked live: &bitmap_inventory::census,
+    )
+        requires
+            current.instance_id() == self.id(),
+            live.instance_id() == self.id(),
+        ensures current.value().occupations.get(live.key()) == Some(live.value()),
+    {
+        self.machine.census_at(live.key(), live.value(), live, current);
+    }
+
     pub(in crate::pool::banked_lifo) proof fn sample_proposals(
         tracked &self, tracked credit: OpenInvariantCredit,
         tracked catalog: &SlotActorCatalog, tracked parked: &ParkedActors,
