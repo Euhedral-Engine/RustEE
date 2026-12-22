@@ -41,7 +41,6 @@ euhedral_weak_memory::objective_tokens!(bitmap_inventory {
 use super::SlotActor;
 use super::proposal_custody::{ProposalCustody, ProposalState, SponsoredProposal};
 
-#[path = "inventory/proposal_operations.rs"]
 mod proposal_operations;
 
 verus! {

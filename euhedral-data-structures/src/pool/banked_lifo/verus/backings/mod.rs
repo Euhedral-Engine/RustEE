@@ -30,7 +30,6 @@ euhedral_weak_memory::objective_tokens!(backings {
     rejected_handoffs
 });
 
-#[path = "backings/operations.rs"]
 mod operations;
 
 verus! {

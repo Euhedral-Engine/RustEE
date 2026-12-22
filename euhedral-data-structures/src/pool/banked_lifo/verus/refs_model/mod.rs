@@ -38,7 +38,6 @@ euhedral_weak_memory::objective_tokens!(ref_model {
     coverage_updates
 });
 
-#[path = "refs_model/publication.rs"]
 mod publication;
 pub(in crate::pool::banked_lifo) use publication::record_epoch_charge;
 pub use publication::{RecordDecrement, RecordLease, RecordPublication};
