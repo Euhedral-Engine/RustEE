@@ -1911,9 +1911,7 @@ fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
         (
             CHUNK,
             "remaining = tail;",
-            "macro_rules! proof_decl { ($($tt:tt)*) => { $($tt)* }; }
-             proof_decl! { break; }
-             remaining = tail;",
+            "proof_decl! { break; } remaining = tail;",
             "chunk slot scan: drop_slots",
         ),
         (
