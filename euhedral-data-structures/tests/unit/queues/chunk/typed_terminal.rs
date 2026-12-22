@@ -497,7 +497,8 @@ fn releases_the_original_compact_item_into_the_adopted_bounded_allocation<T: Com
         proof_with! { Ghost(binding), Tracked(&producer), Tracked(&mut seen) }
         core.bounded_tail_slot(0)
     };
-    {
+    // SAFETY: The producer owns this original vacant rear slot.
+    unsafe {
         proof_with! { Tracked(protocol), Tracked(writer), Tracked(&mut seen), Tracked(producer) => (Tracked(returned), Tracked(next_writer), Ghost(publication)) }
         slot.publish_bounded_payload(core, item);
     }
@@ -520,7 +521,8 @@ fn releases_the_original_compact_item_into_the_adopted_bounded_allocation<T: Com
         let ghost before_commit = seen@;
         let ghost commit;
     }
-    {
+    // SAFETY: The producer owns the tail and has published exactly this slot.
+    unsafe {
         proof_with! {
             Tracked(invariant), Tracked(&mut next_writer), Tracked(&mut seen), Tracked(&returned) => Ghost(commit)
         }
@@ -620,7 +622,8 @@ fn releases_the_original_tagged_item_into_the_adopted_bounded_allocation(item: u
         core.bounded_tail_slot(0)
     };
     proof_decl! { let ghost before = seen@; }
-    {
+    // SAFETY: The producer owns this original vacant rear slot.
+    unsafe {
         proof_with! { Tracked(protocol), Tracked(&mut next_writer), Tracked(&mut seen), Tracked(producer) => (Tracked(returned), Ghost(publication)) }
         slot.publish_bounded_payload(core, item);
     }
@@ -650,7 +653,8 @@ fn releases_the_original_tagged_item_into_the_adopted_bounded_allocation(item: u
         assert(crate::queues::verus::sp_credit::represents(next, 2));
         let ghost commit;
     }
-    {
+    // SAFETY: The producer owns the tail and has published exactly this slot.
+    unsafe {
         proof_with! {
             Tracked(invariant), Tracked(&mut next_writer), Tracked(&mut seen), Tracked(&returned) => Ghost(commit)
         }

@@ -1303,6 +1303,42 @@ fn a_bounded_tagged_slot_initializes_before_releasing_full() {
 }
 
 #[test]
+fn bounded_publication_requires_the_native_callers_slot_and_tail_ownership() {
+    let (_, _, sources) = read_workspace();
+    for (file, method) in [
+        (
+            "chunk/compact_payload/bounded_release.rs",
+            "publish_bounded_payload",
+        ),
+        (
+            "chunk/tagged_payload/bounded_release.rs",
+            "publish_bounded_payload",
+        ),
+        ("chunk/slot_link/tagged_release.rs", "release_bounded_tag"),
+        ("core/assembly/bounded_loan.rs", "commit_bounded_tail"),
+        (
+            "sp_access/native/bounded_tail.rs",
+            "sp_publish_bounded_tail",
+        ),
+    ] {
+        let path = format!("euhedral-data-structures/src/queues/{file}");
+        let source = sources.iter().find(|source| source.path == path).unwrap();
+        let header = format!("unsafe fn {method}");
+        assert!(cleanup_effect_problems(&path, &tokens(&source.text)).is_empty());
+        assert_eq!(source.text.matches(&header).count(), 1, "{file}");
+        let mutant = source.text.replace(&header, &format!("fn {method}"));
+        let problems = cleanup_effect_problems(&path, &tokens(&mutant));
+        assert!(
+            problems
+                .iter()
+                .any(|(_, problem)| problem
+                    == &format!("bounded publication: {method} must be unsafe")),
+            "{file}: {problems:?}",
+        );
+    }
+}
+
+#[test]
 fn the_bounded_tail_is_published_once_with_release() {
     let (_, _, sources) = read_workspace();
     let path = "euhedral-data-structures/src/queues/sp_access/native/bounded_tail.rs";

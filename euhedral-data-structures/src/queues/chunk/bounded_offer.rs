@@ -141,12 +141,14 @@ impl<T> BoundedOffer<T> for TaggedSlot<T> {
             assert(0int % protocol.shared_key().window.cells.len() as int == 0);
             assert(key.cells[0] == slot.bounded_word());
         }
-        {
+        // SAFETY: The producer owns the reserved rear in the original allocation.
+        unsafe {
             proof_with! { Tracked(protocol), Tracked(&mut actors.writer), Tracked(&mut *view), Tracked(role) => (Tracked(returned), Ghost(published)) }
             slot.publish_bounded_payload(core, value);
         }
         proof_decl! { let ghost before_tail = view@; let ghost tail; }
-        {
+        // SAFETY: The producer owns the tail and has published this slot under current credit.
+        unsafe {
             proof_with! { Tracked(shared), Tracked(&mut actors.writer), Tracked(&mut *view), Tracked(&returned) => Ghost(tail) }
             core.commit_bounded_tail::<TaggedRecord<T>, TaggedVacancy<T>, u8>(next);
         }
@@ -208,7 +210,8 @@ impl<T: CompactPointer> BoundedOffer<T> for PointerSlot<T> {
             assert(0int % protocol.window_key().cells.len() as int == 0);
             assert(window.cells[0] == slot.bounded_word());
         }
-        {
+        // SAFETY: The producer owns the reserved rear in the original allocation.
+        unsafe {
             proof_with! { Tracked(protocol), Tracked(writer), Tracked(&mut *view), Tracked(role) => (Tracked(returned), Tracked(next_writer), Ghost(published)) }
             slot.publish_bounded_payload(core, value);
         }
@@ -218,7 +221,8 @@ impl<T: CompactPointer> BoundedOffer<T> for PointerSlot<T> {
             let ghost before_tail = view@;
             let ghost tail;
         }
-        {
+        // SAFETY: The producer owns the tail and has published this slot under current credit.
+        unsafe {
             proof_with! { Tracked(shared), Tracked(&mut next_writer), Tracked(&mut *view), Tracked(&returned) => Ghost(tail) }
             core.commit_bounded_tail::<CompactRecord<T>, (), *mut u8>(next);
         }

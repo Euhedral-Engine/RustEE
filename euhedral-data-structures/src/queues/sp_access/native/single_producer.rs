@@ -3,7 +3,7 @@
 
 use std::sync::atomic::Ordering;
 #[cfg(verus_keep_ghost)]
-use vstd::arithmetic::div_mod::lemma_add_mod_noop;
+use vstd::arithmetic::div_mod::lemma_add_mod_noop_right;
 use vstd::prelude::*;
 
 use super::QueueWord;
@@ -207,7 +207,7 @@ impl QueueWord {
             published_latest(before, tickets.epoch, seen, view@, granted, tickets.positions.epoch_stamp, write);
             tickets.tail.get_timestamp_monotonic(view@, seen);
             assert((positions.tail + window) % 2 == 0) by {
-                lemma_add_mod_noop(positions.tail, window as int, 2);
+                lemma_add_mod_noop_right(positions.tail, window as int, 2);
             }
             tickets.positions = ProducerPositions {
                 epoch: positions.tail + window,

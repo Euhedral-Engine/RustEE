@@ -106,6 +106,13 @@ impl QueueWord {
         value
     }
 
+    /// Publishes the bounded queue's tail.
+    ///
+    /// # Safety
+    ///
+    /// `self` must be the tail word of the bounded queue whose producer role
+    /// the caller owns. `value` must advance it by one ticket after the
+    /// corresponding slot has been published under current credit.
     #[inline(always)]
     #[allow(
         dead_code,
@@ -147,7 +154,7 @@ impl QueueWord {
         opens_invariants [shared.namespace()]
         no_unwind
     )]
-    pub(in crate::queues) fn sp_publish_bounded_tail<R: Objective, E: Objective, V>(
+    pub(in crate::queues) unsafe fn sp_publish_bounded_tail<R: Objective, E: Objective, V>(
         &self,
         value: i64,
     ) {
