@@ -1,0 +1,180 @@
+// verus: proven
+//! A bounded poll from the selected slot through its original head Release.
+
+use super::{CompactPointer, PointerSlot, native};
+use crate::queues::chunk::boxed_storage::CompactReadParts;
+use crate::queues::core::Core;
+use crate::queues::sp_access::QueueWord;
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+use super::{CompactBoundedState, CompactPublication};
+#[cfg(verus_keep_ghost)]
+use crate::queues::queue_utils::LINK_ADDRESS;
+#[cfg(verus_keep_ghost)]
+use crate::queues::role_access::RoleRight;
+#[cfg(verus_keep_ghost)]
+use crate::queues::sp_access::verus::{HeadCursor, HeadSample};
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::bounded_physical::{PhysicalReader, ReaderProgress};
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::front_history::poll::{
+    CompactReload, HeadRelease, PollHit, PollReceipt, SlotClear,
+};
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
+
+verus! {
+broadcast use group_thread_view_axioms;
+}
+
+#[verus_verify]
+impl<T: CompactPointer> PointerSlot<T> {
+    /// Polls the exact bounded slot selected by the caller's head observation.
+    ///
+    /// # Safety
+    ///
+    /// The caller must hold this Core's sole consumer role and a live reference
+    /// to its original bounded slot at the supplied head. Every previous peek
+    /// borrow must have ended.
+    #[inline(always)]
+    #[allow(
+        dead_code,
+        reason = "checked callers supply the exact same-Core slot loan"
+    )]
+    #[verus_spec(result =>
+        with Tracked(protocol): Tracked<&CompactBoundedState<T>>, Tracked(role): Tracked<&RoleRight>,
+            Tracked(reader): Tracked<&mut PhysicalReader>, Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(cursor): Tracked<HeadCursor>, Ghost(sample): Ghost<HeadSample>
+            -> events: Ghost<PollReceipt<CompactReadParts<T>, *mut u8, CompactReload>>
+        requires
+            protocol.matches_core(core), role.matches(&core.role_fields().consumer_flag()),
+            old(view)@.contains(role.required_view()), old(view)@.contains(old(reader)@.seen),
+            old(view)@.contains(sample.after), old(reader).id() == protocol.reader_id(),
+            old(reader)@.at_published_head(), !old(reader)@.parked,
+            sample.at(core.head_counter().loc(), old(reader)@.published, sample.before, sample.after),
+            head == sample.word, cursor.at(head), cursor.position().first == 2 * old(reader)@.published,
+            cursor.position().word == core.head_counter().loc(),
+            cursor.position().published_stamp == sample.read.timestamp,
+            cursor.position().completed == 0, cursor.position().limit == 1, !cursor.position().pending,
+            ({
+                let key = protocol.window_key();
+                let index = old(reader)@.ticket % key.cells.len() as int;
+                &&& 0 <= index < protocol.slot_values().len()
+                &&& *self == protocol.slot_values()[index]
+            }),
+        ensures
+            final(reader).id() == old(reader).id(), final(view)@.contains(old(view)@),
+            events@.front.at(self.ptr.loc(), old(reader)@.ticket,
+                (old(reader)@.ticket % protocol.window_key().cells.len() as int) as usize,
+                core::ptr::null_mut::<u8>(), old(view)@, events@.front.after),
+            result.is_none() == events@.front.publication.is_none(),
+            result.is_none() == events@.consumed.is_none(),
+            result.is_none() ==> final(reader)@ == old(reader)@ && events@.front.after == final(view)@,
+            result.is_some() ==> {
+                let hit = events@.consumed.unwrap();
+                &&& events@.front.word.addr() != 0 && events@.front.word.addr() != LINK_ADDRESS
+                &&& super::physical::records(protocol.slot_values(), events@.front.index, hit.publication,
+                    events@.front.point, events@.front.publication.unwrap())
+                &&& result.unwrap() == super::physical::packed_item(hit.publication)
+                &&& hit.publication.1@.value() == events@.front.word
+                &&& hit.publication.1@.timestamp() == events@.front.read.timestamp
+                &&& hit.publication.1@.message_view() == events@.front.read.message_view
+                &&& hit.reload.rereads(events@.front)
+                &&& hit.clear.before == hit.reload.after
+                &&& final(reader)@ == (ReaderProgress {
+                    ticket: old(reader)@.ticket + 1, published: old(reader)@.published + 1,
+                    seen: final(view)@, ..old(reader)@
+                })
+            },
+            result.is_some() ==> events@.consumed.unwrap().clear.empties(events@.front, core::ptr::null_mut::<u8>()),
+            result.is_some() ==> events@.consumed.unwrap().head.advances(
+                sample, events@.consumed.unwrap().clear.after, final(view)@),
+        opens_invariants any
+        no_unwind
+    )]
+    pub(in crate::queues::chunk) unsafe fn poll_bounded_payload(
+        &self,
+        core: &Core<T, Self>,
+        head: i64,
+    ) -> Option<T> {
+        proof_decl! {
+            let tracked shared = protocol.borrow_slots(core);
+            let ghost index = shared.constant().index(reader@.ticket);
+            assert(self.bounded_word() == shared.constant().window.cells[index as int]);
+            self.bounded_word_is_tag();
+            let tracked owned;
+            let ghost acquire;
+        }
+        let observed = {
+            proof_with! { Tracked(shared), Tracked(reader), Tracked(view) => (Tracked(owned), Ghost(acquire)) }
+            self.ptr.claim_bounded::<CompactReadParts<T>, ()>()
+        };
+        proof_decl! { let ghost receipts; }
+        let result = if observed.addr() == 0 {
+            proof! { receipts = PollReceipt { front: acquire, consumed: None }; }
+            None
+        } else {
+            proof_decl! {
+                assert(owned.is_some());
+                let tracked packed = owned.tracked_unwrap();
+                let ghost publication = packed;
+                let tracked published = CompactPublication::unpack_recorded(
+                    protocol.slot_values(), index, packed, acquire.point, acquire.publication.unwrap());
+                let tracked readable = published.access(self, acquire.point, *view);
+            }
+            proof_decl! { let ghost reload_start = view@; let ghost reload_point; let ghost reload; }
+            let raw = {
+                proof_with! { Tracked(shared), Tracked(&*reader), Tracked(view), Ghost(acquire) => (Ghost(reload_point), Ghost(reload)) }
+                self.ptr.reload_claimed::<CompactReadParts<T>, ()>()
+            };
+            proof_decl! {
+                assert(reload_point.loc() == acquire.point.loc());
+                assert(reload.timestamp == acquire.read.timestamp);
+                let ghost clear_start = view@;
+                let ghost compact_reload = CompactReload {
+                    point: reload_point, word: raw, before: reload_start, after: clear_start, read: reload,
+                };
+                let ghost clear;
+            }
+            // SAFETY: The exclusive front owner now holds the original pointer loaded from this cell.
+            unsafe {
+                proof_with! { Tracked(shared), Tracked(reader), Tracked(view), Ghost(acquire) => Ghost(clear) }
+                self.ptr.clear_claimed::<CompactReadParts<T>>();
+            }
+            // SAFETY: The matching lease is consumed after clearing the original pointer word.
+            let item = verus_exec_expr! { unsafe { native::recover(raw, Tracked(readable.lease), Tracked(&*view)) } };
+            proof_decl! { let tracked mut cursor = cursor; let ghost cleared_seen = view@; }
+            let next = {
+                proof_with! { Tracked(&mut cursor) }
+                QueueWord::sc_advance::<false>(head)
+            };
+            proof_decl! { let ghost commit; }
+            // SAFETY: This same reader emptied the original front before advancing the head.
+            unsafe {
+                proof_with! { Tracked(shared), Tracked(reader), Tracked(view) => Ghost(commit) }
+                core.head_word()
+                    .sc_commit_bounded_head::<CompactReadParts<T>, (), *mut u8>(next);
+            }
+            proof! {
+                receipts = PollReceipt {
+                    front: acquire,
+                    consumed: Some(PollHit {
+                        publication,
+                        reload: compact_reload,
+                        clear: SlotClear {
+                            prior: clear.0, emptied: clear.1, before: clear_start, after: cleared_seen, write: clear.2,
+                        },
+                        head: HeadRelease {
+                            prior: commit.0, published: commit.1, word: next,
+                            before: cleared_seen, after: view@, write: commit.2,
+                        },
+                    }),
+                };
+            }
+            Some(item)
+        };
+        proof_with! { |= Ghost(receipts) }
+        result
+    }
+}

@@ -76,6 +76,9 @@ impl<T> PublishedValue<T> {
         ensures
             published.physical_parts() == parts,
             published.matches(&slots[index as int], point),
+            parts.0.value().id() == slots[index as int].value.id(),
+            parts.1@.1 == point.loc(),
+            parts.1@.0.timestamp == message.stamp, parts.1@.0.message_view == message.message,
             published.receipt().timestamp == message.stamp,
             published.required_view() == message.message,
             published.item() == parts.0.value().value(),
@@ -150,6 +153,7 @@ impl<T> TaggedBoundedState<T> {
         &&& key.window.cells == physical_cells(self.slot_values(), |slot: TaggedSlot<T>| slot.bounded_word())
         &&& key.vacancy == crate::queues::queue_utils::EMPTY
         &&& key.payload == crate::queues::chunk::tagged_allocation::tagged_payload_word()
+        &&& key.claim_history == (|point: AtomicPointsTo<u8>| crate::queues::consumer_reader::ClaimedHistory::Tag(Ghost(point)))
     }
 
     pub(in crate::queues::chunk) proof fn borrow_slots<'a>(
@@ -166,6 +170,7 @@ impl<T> TaggedBoundedState<T> {
                 |slot: TaggedSlot<T>| slot.bounded_word()),
             shared.constant().vacancy == crate::queues::queue_utils::EMPTY,
             shared.constant().payload == crate::queues::chunk::tagged_allocation::tagged_payload_word(),
+            shared.constant().claim_history == (|point: AtomicPointsTo<u8>| crate::queues::consumer_reader::ClaimedHistory::Tag(Ghost(point))),
             shared.constant().reader == self.reader_id(),
             shared.constant().writer == self.writer_id(),
             shared.constant().initial == self.initial_view(),
@@ -191,7 +196,7 @@ impl<T> TaggedBoundedState<T> {
             out.0.reader_id() == out.1.id(), out.0.writer_id() == out.3.id(),
             out.0.initial_view() == out.2@, out.0.matches_physical_slots(),
             out.2@.contains(seen@), out.2@.contains(allocation_seen@),
-            out.1@ == (ReaderProgress { ticket: 0, published: 0, claimed: false, parked: false, seen: out.2@ }),
+            out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, parked: false, seen: out.2@ }),
             out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: seen@, floor, pending_refresh: None }),
     {
         assert(key.cells =~= physical_cells(values, |slot: TaggedSlot<T>| slot.bounded_word()));
@@ -220,7 +225,7 @@ impl<T> TaggedBoundedState<T> {
             out.6@.tickets.valid(), out.6@.tickets.visible(out.3@),
             out.6@.tickets.positions().tail == 0,
             out.6@.tickets.positions().epoch == 2 * capacity,
-            out.1@ == (ReaderProgress { ticket: 0, published: 0, claimed: false, parked: false, seen: out.5@ }),
+            out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, parked: false, seen: out.5@ }),
             core.initial_allocation_view() == Some(out.4@),
             out.2 == start.entry_cache(),
     {

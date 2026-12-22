@@ -115,7 +115,7 @@ pub(in crate::queues::chunk) proof fn prepare_complete<R: Objective, E: Objectiv
     tracked reader: PhysicalReader, seen: ThreadView,
 ) -> (tracked state: TerminalParts<R,E,V>)
     requires
-        PhysicalInterval::inv(key, parts), reader.id() == key.reader, !reader@.claimed,
+        PhysicalInterval::inv(key, parts), reader.id() == key.reader, !reader@.claimed(),
         Window::from_parts(parts.0).reservation().is_none(),
         seen.contains(key.initial), seen.contains(reader@.seen),
         forall |i: usize| #[trigger] parts.1.1.0@.contains_key(i)

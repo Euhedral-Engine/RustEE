@@ -1,6 +1,7 @@
 // verus: proven
 //! Affine custody of the bounded single consumer's physical reader.
 
+use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::cell::CellId;
 use vstd::prelude::*;
@@ -13,14 +14,32 @@ verus! {
 pub(in crate::queues) ghost struct ReaderProgress {
     pub ticket: int,
     pub published: int,
-    pub claimed: bool,
+    pub claim: Option<FrontClaim>,
     pub parked: bool,
     pub seen: ThreadView,
 }
 
+/// The exact history observed by the sole consumer before it empties the slot.
+#[allow(dead_code, reason = "the claim history and timestamp erase from native Rust")]
+pub(in crate::queues) ghost struct FrontClaim {
+    pub slot: CellId,
+    pub stamp: nat,
+    pub history: ClaimedHistory,
+}
+
+#[allow(dead_code, reason = "the claim history and timestamp erase from native Rust")]
+pub(in crate::queues) ghost enum ClaimedHistory {
+    Tag(Ghost<AtomicPointsTo<u8>>),
+    Pointer(Ghost<AtomicPointsTo<*mut u8>>),
+}
+
 impl ReaderProgress {
+    pub(in crate::queues) open spec fn claimed(self) -> bool {
+        self.claim.is_some()
+    }
+
     pub(in crate::queues) open spec fn at_published_head(self) -> bool {
-        !self.claimed && self.ticket == self.published
+        !self.claimed() && self.ticket == self.published
     }
 }
 
