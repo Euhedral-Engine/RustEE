@@ -74,6 +74,17 @@ The bounded sweep carries the corresponding bitmap revision into its first
 word confirmation. Equal revisions identify the same occupied IDs and the
 same occupation birth for each ID.
 
+A word scan retries after a failed strong comparison or a confirmation
+that sees a different masked value. The scan authenticates the actual
+load in either operation against the word's immutable history. Each
+retry identifies a strictly later value-changing write in that history.
+A confirmation's same-value store cannot supply that evidence. A
+Relaxed load can start in a historical prefix, so this write can
+predate the scan. After the last conflicting write at a location, each
+remaining retry spends a separate timestamp from the finite prefix
+that ends at that write. Every word scan completes when left to run
+without conflicting writers.
+
 A sweep that stays at one revision proves that every ID in the requested
 prefix was occupied at that revision. A sweep that spans revisions
 identifies the earlier and later observations and the physical bit
