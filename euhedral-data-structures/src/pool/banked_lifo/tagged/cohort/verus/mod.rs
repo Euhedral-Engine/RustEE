@@ -35,24 +35,47 @@ pub(in crate::pool::banked_lifo::tagged) open spec fn observed_message(
     &&& records.messages[at].describes_debt(point.loc())
 }
 
-pub(in crate::pool::banked_lifo::tagged) open spec fn cohort_record_history(point: AtomicPointsTo<u64>, records: CohortRecords, last: nat) -> bool {
+pub(super) mod departure;
+
+use departure::{departure_history, follows_root};
+
+pub(in crate::pool::banked_lifo::tagged) open spec fn cohort_record_history(
+    point: AtomicPointsTo<u64>, records: CohortRecords, last: nat, inline: EpochRegistration,
+) -> bool {
     &&& records.messages.dom() == point.hist().dom()
+    &&& departure_history(records.messages, inline)
     &&& forall|at: nat| #[trigger] point.hist().contains_timestamp(at) ==> observed_message(records, point, at)
     &&& records.messages[last] == records.snapshot(point.hist().value(last), point.hist().thread_view(last))
 }
 
 pub(in crate::pool::banked_lifo::tagged) proof fn append_cohort_record(
     before: AtomicPointsTo<u64>, after: AtomicPointsTo<u64>, previous: CohortRecords,
-    current: CohortRecords, last: nat, next: u64, step: UpdateData,
+    current: CohortRecords, last: nat, next: u64, step: UpdateData, inline: EpochRegistration,
 )
     requires
-        cohort_record_history(before, previous, last),
+        cohort_record_history(before, previous, last, inline),
+        before.hist().is_max_timestamp(last),
+        follows_root(previous.messages[last], current.snapshot(next, step.store_message_view), inline),
         store_insert_history(before, after, next, last + 1, step.store_message_view),
         current.messages == previous.messages.insert(last + 1, current.snapshot(next, step.store_message_view)),
         current.snapshot(next, step.store_message_view).describes_debt(after.loc()),
-    ensures cohort_record_history(after, current, last + 1),
+    ensures cohort_record_history(after, current, last + 1, inline),
 {
     assert(current.messages.dom() =~= after.hist().dom());
+    assert forall|at: nat| at > 0 && #[trigger] current.messages.dom().contains(at)
+        && current.messages.dom().contains((at - 1) as nat) implies
+        follows_root(current.messages[(at - 1) as nat], current.messages[at], inline) by {
+        if at == last + 1 {
+            assert((at - 1) as nat == last);
+        } else {
+            assert(previous.messages.dom().contains(at));
+            assert(before.hist().contains_timestamp(at));
+            assert(at <= last);
+            assert((at - 1) as nat != last + 1);
+            assert(previous.messages.dom().contains((at - 1) as nat));
+        }
+    }
+
     assert forall|at: nat| #[trigger] after.hist().contains_timestamp(at) implies
         observed_message(current, after, at) by {
         if at != last + 1 {
@@ -220,7 +243,7 @@ pub(in crate::pool::banked_lifo::tagged) open spec fn cohort_valid(key: Key, sta
     &&& history.value(last) == UNINITIALIZED ==> records.value().inline_tip.is_none() && records.value().adoptions.dom().is_empty()
     &&& records.value().registered(key.10.1)
     &&& held.dormant.is_some() ==> held.dormant.unwrap().covered(key.13)
-    &&& cohort_record_history(point, records.value(), last)
+    &&& cohort_record_history(point, records.value(), last, key.9)
     &&& records.value().budget_matches(cohort_encoding(key.2), history.value(last), history.thread_view(last))
     &&& started.value().is_some() == (history.value(last) != UNINITIALIZED)
     &&& forall|at: nat| #[trigger] history.contains_timestamp(at) && history.value(at) != UNINITIALIZED
@@ -287,6 +310,8 @@ pub(in crate::pool::banked_lifo::tagged) proof fn advance_cohort(
         old(held).0.0.value().unwrap().dormant.is_some() ==>
             old(held).0.0.value().unwrap().dormant.unwrap().covered(key.13),
         old(held).1.value().messages == preceding.1.value().messages,
+        follows_root(preceding.1.value().snapshot(current, step.load_message_view),
+            old(held).1.value().snapshot(next, step.store_message_view), key.9),
         old(held).1 == preceding.1 || old(held).1.value().seen(step.store_message_view),
         old(held).1 == preceding.1 && current == next
             || old(held).1.value().budget_matches(cohort_encoding(key.2), next, step.store_message_view),
@@ -369,7 +394,7 @@ pub(in crate::pool::banked_lifo::tagged) proof fn advance_cohort(
     }
     let tracked updated = roots.write_message(last + 1, next, step.store_message_view, &mut held.1);
     held.1.value().preserve_after_message(unlogged, cohort_encoding(key.2), key.10.0, next, step.store_message_view);
-    append_cohort_record(before, *after, prior, held.1.value(), last, next, step);
+    append_cohort_record(before, *after, prior, held.1.value(), last, next, step, key.9);
     assert(previous.value().publication == prior.publication());
     assert(updated.value().publication == unlogged.publication());
     (previous, updated)
