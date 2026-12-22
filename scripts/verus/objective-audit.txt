@@ -29,6 +29,8 @@ euhedral-data-structures/src/queues/chunk/retirement/packet.rs CompactTerminal o
 euhedral-data-structures/src/queues/chunk/retirement/packet.rs TaggedTerminal objective
 euhedral-data-structures/src/queues/core/assembly/activation.rs BoundedStart contains-negative
 euhedral-data-structures/src/queues/core/assembly/activation.rs InitialQueueWords contains-negative
+euhedral-data-structures/src/queues/core/assembly/activation/handles.rs BoundedActors contains-negative
+euhedral-data-structures/src/queues/core/assembly/activation/handles.rs BoundedHandleStart contains-negative
 euhedral-data-structures/src/queues/core/assembly/arc_adoption.rs ArcAdoption objective
 euhedral-data-structures/src/queues/core/assembly/arc_adoption.rs Unpublished objective
 euhedral-data-structures/src/queues/core/assembly.rs FirstChunkBinding objective

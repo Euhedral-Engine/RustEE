@@ -1,9 +1,13 @@
 // verus: proven
 //! Both public constructors deliver the original bounded activation permissions.
 
-use super::chunk::{compact_payload, tagged_payload};
+use super::chunk::compact_payload;
+use super::queue::role_types::{
+    multi_permits_shared_ownership, single_requires_exclusive_ownership,
+};
 use super::queue_utils::MAX_SIZE;
-use super::{CompactPointer, PointerSlot, Queue, Single};
+use super::{CompactPointer, Multi, PointerSlot, Queue, Single};
+use crate::queues::core::assembly::activation::BoundedHandleStart;
 use vstd::prelude::*;
 
 #[verus_verify]
@@ -24,27 +28,6 @@ fn the_bounded_constructor_delivers_the_slot_and_cursor_permissions() {
 }
 
 #[verus_verify]
-fn the_handles_constructor_delivers_the_slot_and_cursor_permissions() {
-    proof! { assert(5 < MAX_SIZE) by (compute); }
-    proof_decl! {
-        let tracked _producer_seen;
-        let tracked _consumer_seen;
-        let tracked start;
-    }
-    let (queue, _producer, _consumer) = {
-        proof_with! { => (Tracked(_producer_seen), Tracked(_consumer_seen), Tracked(start)) }
-        Queue::<u64, Single, Single>::bounded_with_handles(5)
-    };
-    proof! {
-        assert(queue.requested_bounded_capacity() == Some(5));
-        queue.bound_start_at_core(5, &start);
-        let tracked (_, producer, head, _, _, _) = queue.arc().into_bounded_start(5, start);
-        assert(producer.positions().head == head.word().loc());
-        assert(producer.positions().window == 10);
-    }
-}
-
-#[verus_verify]
 fn the_compact_constructor_activates_the_original_slot_histories<T: CompactPointer>() {
     proof! { assert(3 < MAX_SIZE) by (compute); }
     proof_decl! { let tracked start; }
@@ -59,19 +42,96 @@ fn the_compact_constructor_activates_the_original_slot_histories<T: CompactPoint
 }
 
 #[verus_verify]
-fn the_tagged_handles_constructor_activates_the_original_slots_and_value_cells() {
+fn the_bounded_tagged_handles_share_the_installed_original_slots() {
     proof! { assert(5 < MAX_SIZE) by (compute); }
-    proof_decl! {
-        let tracked _producer_seen;
-        let tracked _consumer_seen;
-        let tracked start;
-    }
-    let (queue, _producer, _consumer) = {
-        proof_with! { => (Tracked(_producer_seen), Tracked(_consumer_seen), Tracked(start)) }
+    proof_decl! { let tracked producer_seen; let tracked consumer_seen; let tracked start; }
+    let (queue, producer, consumer) = {
+        proof_with! { => (Tracked(producer_seen), Tracked(consumer_seen), Tracked(start)) }
         Queue::<u64, Single, Single>::bounded_with_handles(5)
     };
     proof! {
-        queue.bound_start_at_core(5, &start);
-        tagged_payload::physical::check_initial_activation(&queue.arc(), 5, start);
+        assert(queue.requested_bounded_capacity() == Some(5));
+        single_requires_exclusive_ownership();
+        assert(queue.producer_here(&producer) && producer.can_use(producer_seen@));
+        assert(queue.consumer_here(&consumer) && consumer.can_use(consumer_seen@));
+        queue.bound_handle_start_at_core(5, &start, &producer, &consumer);
+        assert(queue.arc() == producer.arc() && queue.arc() == consumer.arc());
+        match start {
+            BoundedHandleStart::Attached(actors) => {
+                let ghost core = &*queue.arc();
+                let ghost protocol = core.tagged_bounded_protocol();
+                crate::queues::chunk::empty_slots::tagged_bounded_slots_match(protocol, actors.binding@.slot_values(), actors.key@,
+                    crate::queues::core::assembly::activation::bounded_slot_namespace(), actors.reader.id(), actors.writer.id(), actors.slots_seen@);
+                core.bind_original_slots(actors.binding@.pointer(), actors.binding@.slot_values());
+                assert(protocol.matches_core(core));
+                assert(actors.key@.head_chunk == core.head_chunk_id());
+                assert(actors.key@.head == core.head_counter().loc());
+                assert(protocol.reader_id() == actors.reader.id() && protocol.writer_id() == actors.writer.id());
+                assert(protocol.initial_view() == actors.slots_seen@);
+                assert(!actors.reader@.parked && !actors.reader@.claimed && actors.reader@.ticket == 0);
+                assert(actors.writer@.tickets.positions().epoch == 10);
+            }
+            BoundedHandleStart::Detached(_) => { assert(false); }
+        }
+    }
+}
+
+#[verus_verify]
+fn the_bounded_compact_handles_share_the_installed_original_slots<T: CompactPointer>() {
+    proof! { assert(3 < MAX_SIZE) by (compute); }
+    proof_decl! { let tracked producer_seen; let tracked consumer_seen; let tracked start; }
+    let (queue, producer, consumer) = {
+        proof_with! { => (Tracked(producer_seen), Tracked(consumer_seen), Tracked(start)) }
+        Queue::<T, Single, Single, PointerSlot<T>>::bounded_with_handles(3)
+    };
+    proof! {
+        single_requires_exclusive_ownership();
+        assert(queue.producer_here(&producer) && producer.can_use(producer_seen@));
+        assert(queue.consumer_here(&consumer) && consumer.can_use(consumer_seen@));
+        queue.bound_handle_start_at_core(3, &start, &producer, &consumer);
+        assert(queue.arc() == producer.arc() && queue.arc() == consumer.arc());
+        match start {
+            BoundedHandleStart::Attached(actors) => {
+                let ghost core = &*queue.arc();
+                let ghost protocol = core.compact_bounded_protocol();
+                crate::queues::chunk::empty_slots::compact_bounded_slots_match(protocol, actors.binding@.slot_values(), actors.key@,
+                    crate::queues::core::assembly::activation::bounded_slot_namespace(), actors.reader.id(), actors.writer.id(), actors.slots_seen@);
+                core.bind_original_slots(actors.binding@.pointer(), actors.binding@.slot_values());
+                assert(protocol.matches_core(core));
+                assert(actors.key@.head_chunk == core.head_chunk_id());
+                assert(actors.key@.head == core.head_counter().loc());
+                assert(protocol.reader_id() == actors.reader.id() && protocol.writer_id() == actors.writer.id());
+                assert(protocol.initial_view() == actors.slots_seen@);
+                assert(!actors.reader@.parked && !actors.reader@.claimed && actors.reader@.ticket == 0);
+                assert(actors.writer@.tickets.positions().tail == 0);
+            }
+            BoundedHandleStart::Detached(_) => { assert(false); }
+        }
+    }
+}
+
+#[verus_verify]
+fn the_multi_producer_constructor_keeps_its_detached_start() {
+    proof! { assert(3 < MAX_SIZE) by (compute); }
+    proof_decl! { let tracked _producer_seen; let tracked consumer_seen; let tracked start; }
+    let (queue, producer, consumer) = {
+        proof_with! { => (Tracked(_producer_seen), Tracked(consumer_seen), Tracked(start)) }
+        Queue::<u64, Multi, Single>::bounded_with_handles(3)
+    };
+    proof! {
+        single_requires_exclusive_ownership();
+        multi_permits_shared_ownership();
+        assert(queue.consumer_here(&consumer) && consumer.can_use(consumer_seen@));
+        queue.bound_handle_start_at_core(3, &start, &producer, &consumer);
+        assert(queue.arc() == consumer.arc());
+        match start {
+            BoundedHandleStart::Detached(detached) => {
+                assert(queue.arc().without_bounded_protocol());
+                let tracked (_, producer, head, _, _, _) = queue.arc().into_bounded_start(3, detached);
+                assert(producer.positions().head == head.word().loc());
+                assert(producer.positions().window == 6);
+            }
+            BoundedHandleStart::Attached(_) => { assert(false); }
+        }
     }
 }

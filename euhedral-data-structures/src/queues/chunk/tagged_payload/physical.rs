@@ -2,16 +2,17 @@
 //! Objective custody of the physical tagged slot publication.
 
 use super::{FULL, Ordering, PublishedValue, StoreData, TaggedSlot};
-use crate::queues::chunk::tagged_allocation::tagged_vacancy;
+use crate::queues::chunk::tagged_allocation::{self, TaggedInitialization, tagged_vacancy};
 use crate::queues::core::Core;
-use crate::queues::core::assembly::FirstChunkBinding;
 use crate::queues::core::assembly::activation::BoundedStart;
-use crate::queues::core::assembly::activation::physical::{activate_tagged, physical_cells};
+use crate::queues::core::assembly::activation::physical::physical_cells;
 use crate::queues::sp_access::verus::EntryCache;
-use crate::queues::verus::bounded_physical::live::PhysicalWriter;
+use crate::queues::sp_access::verus::HeadFloor;
+use crate::queues::verus::bounded_physical::live::{PhysicalWriter, WriterProgress};
 use crate::queues::verus::bounded_physical::{
     PhysicalInvariant, PhysicalKey, PhysicalReader, ReaderProgress,
 };
+use crate::queues::verus::bounded_spsc::{BoundedKey, Window};
 use crate::queues::verus::front_history::FrontMessage;
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, ViewSeen};
@@ -23,7 +24,7 @@ verus! {
 
 #[verifier::reject_recursive_types(T)]
 pub tracked struct TaggedBoundedState<T> {
-    ghost binding: FirstChunkBinding<T, TaggedSlot<T>>,
+    ghost values: Seq<TaggedSlot<T>>,
     tracked slots: PhysicalInvariant<PublicationParts<T>, Vacancy<T>, u8>,
 }
 
@@ -103,8 +104,8 @@ impl<T> PublishedValue<T> {
 
 
 impl<T> TaggedBoundedState<T> {
-    pub(in crate::queues) closed spec fn binding(&self) -> FirstChunkBinding<T, TaggedSlot<T>> {
-        self.binding
+    pub(in crate::queues) closed spec fn slot_values(&self) -> Seq<TaggedSlot<T>> {
+        self.values
     }
 
     pub(in crate::queues) closed spec fn reader_id(&self) -> vstd::resource::Loc {
@@ -126,20 +127,27 @@ impl<T> TaggedBoundedState<T> {
     }
 
     pub(in crate::queues) closed spec fn has_typed_custody(&self) -> bool {
-        let data = self.binding().slot_values();
+        let data = self.slot_values();
         let key = self.shared_key();
         &&& key.records == (|i: usize, right: PublicationParts<T>, point: AtomicPointsTo<u8>, message: FrontMessage<u8>|
             records(data, i, right, point, message))
         &&& key.vacant == (|i: usize, right: Vacancy<T>, seen: ThreadView| tagged_vacancy(data, i, right, seen))
     }
 
+    pub(in crate::queues) closed spec fn window_key(&self) -> BoundedKey {
+        self.shared_key().window
+    }
+
     pub(in crate::queues) open spec fn matches_core(&self, core: &Core<T, TaggedSlot<T>>) -> bool {
-        let binding = self.binding();
+        &&& core.retains_slot_values(self.slot_values())
+        &&& self.matches_physical_slots()
+        &&& self.window_key().matches_core(core)
+    }
+
+    pub(in crate::queues) closed spec fn matches_physical_slots(&self) -> bool {
         let key = self.shared_key();
-        &&& core.retains_first_chunk(binding.pointer(), binding.slot_values())
         &&& self.has_typed_custody()
-        &&& key.window.matches_core(core)
-        &&& key.window.cells == physical_cells(binding.slot_values(), |slot: TaggedSlot<T>| slot.bounded_word())
+        &&& key.window.cells == physical_cells(self.slot_values(), |slot: TaggedSlot<T>| slot.bounded_word())
         &&& key.vacancy == crate::queues::queue_utils::EMPTY
         &&& key.payload == crate::queues::chunk::tagged_allocation::tagged_payload_word()
     }
@@ -149,11 +157,11 @@ impl<T> TaggedBoundedState<T> {
     ) -> (tracked shared: &'a PhysicalInvariant<PublicationParts<T>, Vacancy<T>, u8>)
         requires self.matches_core(core),
         ensures
-            core.retains_first_chunk(self.binding().pointer(), self.binding().slot_values()),
+            core.retains_slot_values(self.slot_values()),
             shared.constant() == self.shared_key(),
             shared.namespace() == self.namespace(),
             shared.constant().window.matches_core(core),
-            shared.constant().window.cells == physical_cells(self.binding().slot_values(),
+            shared.constant().window.cells == physical_cells(self.slot_values(),
                 |slot: TaggedSlot<T>| slot.bounded_word()),
             shared.constant().vacancy == crate::queues::queue_utils::EMPTY,
             shared.constant().payload == crate::queues::chunk::tagged_allocation::tagged_payload_word(),
@@ -161,11 +169,40 @@ impl<T> TaggedBoundedState<T> {
             shared.constant().writer == self.writer_id(),
             shared.constant().initial == self.initial_view(),
             shared.constant().records == (|i: usize, right: PublicationParts<T>, point: AtomicPointsTo<u8>, message: FrontMessage<u8>|
-                records(self.binding().slot_values(), i, right, point, message)),
+                records(self.slot_values(), i, right, point, message)),
             shared.constant().vacant == (|i: usize, right: Vacancy<T>, seen: ThreadView|
-                tagged_vacancy(self.binding().slot_values(), i, right, seen)),
+                tagged_vacancy(self.slot_values(), i, right, seen)),
     {
         &self.slots
+    }
+
+    pub(in crate::queues::chunk) proof fn start_slots(
+        values: Seq<TaggedSlot<T>>, key: BoundedKey, namespace: int, floor: HeadFloor, seen: ThreadView,
+        tracked init: TaggedInitialization<T>, tracked window: Window<()>,
+    ) -> (tracked out: (Self, PhysicalReader, ViewSeen, PhysicalWriter))
+        requires
+            tagged_allocation::initialized_tagged(values, init.0, init.1@),
+            values.len() == key.cells.len(), values.len() <= usize::MAX,
+            forall |i: usize| i < values.len() ==> #[trigger] values[i as int].bounded_word() == key.cells[i as int],
+            window.is_initial(key, floor, seen),
+        ensures
+            out.0.slot_values() == values, out.0.window_key() == key, out.0.namespace() == namespace,
+            out.0.reader_id() == out.1.id(), out.0.writer_id() == out.3.id(),
+            out.0.initial_view() == out.2@, out.0.matches_physical_slots(),
+            out.1@ == (ReaderProgress { ticket: 0, claimed: false, parked: false, seen: out.2@ }),
+            out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen, floor }),
+    {
+        assert(key.cells =~= physical_cells(values, |slot: TaggedSlot<T>| slot.bounded_word()));
+        let tracked concrete = window.initial_for::<PublicationParts<T>>(key, floor, seen);
+        let tracked (slots, reader, initial, writer) = tagged_allocation::install_physical(
+            values, key, namespace, |i, data, point, message| records(values, i, data, point, message),
+            init, concrete, floor, seen);
+        assert(slots.constant().records == (|i: usize, right: PublicationParts<T>,
+            point: AtomicPointsTo<u8>, message: FrontMessage<u8>| records(values, i, right, point, message)));
+        assert(slots.constant().vacant == (|i: usize, right: Vacancy<T>, view: ThreadView| tagged_vacancy(values, i, right, view)));
+        let tracked state = Self { values, slots };
+        assert(state.has_typed_custody());
+        (state, reader, initial, writer)
     }
 
     pub(in crate::queues) proof fn activate(
@@ -185,18 +222,10 @@ impl<T> TaggedBoundedState<T> {
             core.initial_allocation_view() == Some(out.4@),
             out.2 == start.entry_cache(),
     {
-        let tracked (binding, slots, reader, entry, words, allocation, seen, writer) =
-            activate_tagged::<T, PublicationParts<T>>(core, capacity, namespace,
-                |slots, i, data, point, message| records::<T>(slots, i, data, point, message), start);
-        let ghost values = binding@.slot_values();
-        assert(slots.constant().records == (|index: usize, right: PublicationParts<T>,
-            point: AtomicPointsTo<u8>, message: FrontMessage<u8>|
-            records(values, index, right, point, message)));
-        assert(slots.constant().vacant == (|i: usize, right: Vacancy<T>, view: ThreadView|
-            tagged_vacancy(values, i, right, view)));
-        let tracked state = Self { binding: binding@, slots };
-        assert(state.has_typed_custody());
-        (state, reader, entry, words, allocation, seen, writer)
+        let tracked (protocol, actors) = core.build_bounded_protocol(capacity, namespace, start);
+        crate::queues::chunk::empty_slots::tagged_bounded_slots_match(protocol, actors.binding@.slot_values(), actors.key@,
+            namespace, actors.reader.id(), actors.writer.id(), actors.slots_seen@);
+        (protocol, actors.reader, actors.entry, actors.words_seen, actors.allocation_seen, actors.slots_seen, actors.writer)
     }
 }
 
@@ -205,15 +234,9 @@ pub(in crate::queues) proof fn check_initial_activation<T>(
 )
     requires core.starts_bounded(capacity, start), 0 < capacity <= usize::MAX,
 {
-    let tracked packet = activate_tagged::<T, PublicationParts<T>>(core, capacity, 0,
-        |slots, i, data, point, message| records::<T>(slots, i, data, point, message), start);
-    assert(core.retains_first_chunk(packet.0@.pointer(), packet.0@.slot_values()));
-    assert(packet.1.constant().window.matches_core(core));
-    assert(packet.1.constant().records == (|i: usize, data: PublicationParts<T>,
-        point: AtomicPointsTo<u8>, message: FrontMessage<u8>|
-        records(packet.0@.slot_values(), i, data, point, message)));
-    assert(packet.1.constant().vacant == (|i: usize, value: ViewAt<PointsTo<T>>, seen: ThreadView|
-        tagged_vacancy(packet.0@.slot_values(), i, value, seen)));
+    let tracked (state, ..) = TaggedBoundedState::activate(core, capacity, 0, start);
+    assert(state.matches_core(core));
+    assert(state.has_typed_custody());
 }
 
 } // verus!

@@ -65,6 +65,14 @@ const _: fn() = || {
         crate::queues::chunk::TaggedSlot<u64>,
     > as AmbiguousIfObjective<_>>::check;
     let _ = <crate::queues::core::assembly::activation::InitialQueueWords as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::core::assembly::activation::handles::BoundedActors<
+        u64,
+        crate::queues::chunk::TaggedSlot<u64>,
+    > as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::core::assembly::activation::handles::BoundedHandleStart<
+        u64,
+        crate::queues::chunk::TaggedSlot<u64>,
+    > as AmbiguousIfObjective<_>>::check;
     let _ = <crate::queues::core::initial_chunk::InitialChunk<
         u64,
         crate::queues::chunk::TaggedSlot<u64>,

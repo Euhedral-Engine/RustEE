@@ -52,8 +52,8 @@ impl<T: CompactPointer> PointerSlot<T> {
             ({
                 let key = protocol.window_key();
                 let i = writer@.end % key.cells.len() as int;
-                &&& 0 <= i < protocol.binding().slot_values().len()
-                &&& *self == protocol.binding().slot_values()[i]
+                &&& 0 <= i < protocol.slot_values().len()
+                &&& *self == protocol.slot_values()[i]
             }),
         ensures
             finished.1@.id() == writer.id(),
@@ -63,7 +63,7 @@ impl<T: CompactPointer> PointerSlot<T> {
             packed_item(finished.2@.1) == value,
             finished.2@.0.word.addr() != 0,
             final(view)@.contains(finished.2@.0.message),
-            records(protocol.binding().slot_values(),
+            records(protocol.slot_values(),
                 (writer@.end % protocol.window_key().cells.len() as int) as usize,
                 finished.2@.1, finished.2@.2, finished.2@.0),
         opens_invariants any
@@ -83,7 +83,7 @@ impl<T: CompactPointer> PointerSlot<T> {
             Self::stage_payload(value)
         };
         proof_decl! {
-            let ghost slots = protocol.binding().slot_values();
+            let ghost slots = protocol.slot_values();
             let ghost key = shared.constant();
             let ghost i = key.index(writer@.end);
             assert(self.bounded_word() == key.window.cells[i as int]);

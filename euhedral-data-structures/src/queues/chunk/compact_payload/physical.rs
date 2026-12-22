@@ -4,16 +4,17 @@
 use super::{
     CompactLease, CompactPointer, CompactPublication, LINK_ADDRESS, Ordering, PointerSlot,
 };
+use crate::queues::chunk::compact_allocation::{self, CompactInitialization};
 use crate::queues::core::Core;
-use crate::queues::core::assembly::FirstChunkBinding;
 use crate::queues::core::assembly::activation::BoundedStart;
-use crate::queues::core::assembly::activation::physical::{activate_compact, physical_cells};
+use crate::queues::core::assembly::activation::physical::physical_cells;
 use crate::queues::sp_access::verus::EntryCache;
-use crate::queues::verus::bounded_physical::live::PhysicalWriter;
+use crate::queues::sp_access::verus::HeadFloor;
+use crate::queues::verus::bounded_physical::live::{PhysicalWriter, WriterProgress};
 use crate::queues::verus::bounded_physical::{
     PhysicalInvariant, PhysicalKey, PhysicalReader, ReaderProgress,
 };
-use crate::queues::verus::bounded_spsc::BoundedKey;
+use crate::queues::verus::bounded_spsc::{BoundedKey, Window};
 use crate::queues::verus::front_history::FrontMessage;
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use euhedral_weak_memory::atomic_weak::PeekPublication;
@@ -25,7 +26,7 @@ verus! {
 
 #[verifier::reject_recursive_types(T)]
 pub tracked struct CompactBoundedState<T: CompactPointer> {
-    ghost binding: FirstChunkBinding<T, PointerSlot<T>>,
+    ghost values: Seq<PointerSlot<T>>,
     tracked slots: PhysicalInvariant<PublicationParts<T>, (), *mut u8>,
 }
 
@@ -105,8 +106,8 @@ impl<T: CompactPointer> CompactPublication<T> {
 
 
 impl<T: CompactPointer> CompactBoundedState<T> {
-    pub(in crate::queues) closed spec fn binding(&self) -> FirstChunkBinding<T, PointerSlot<T>> {
-        self.binding
+    pub(in crate::queues) closed spec fn slot_values(&self) -> Seq<PointerSlot<T>> {
+        self.values
     }
 
     pub(in crate::queues) closed spec fn reader_id(&self) -> vstd::resource::Loc {
@@ -130,7 +131,7 @@ impl<T: CompactPointer> CompactBoundedState<T> {
     }
 
     pub(in crate::queues) closed spec fn has_typed_custody(&self) -> bool {
-        let data = self.binding().slot_values();
+        let data = self.slot_values();
         let key = self.shared_key();
         &&& key.records == (|i: usize, right: PublicationParts<T>, point: AtomicPointsTo<*mut u8>, message: FrontMessage<*mut u8>|
             records(data, i, right, point, message))
@@ -142,17 +143,15 @@ impl<T: CompactPointer> CompactBoundedState<T> {
     }
 
     pub(in crate::queues) closed spec fn matches_physical_slots(&self) -> bool {
-        let binding = self.binding();
         let key = self.shared_key();
         &&& self.has_typed_custody()
-        &&& key.window.cells == physical_cells(binding.slot_values(), |slot: PointerSlot<T>| slot.bounded_word())
+        &&& key.window.cells == physical_cells(self.slot_values(), |slot: PointerSlot<T>| slot.bounded_word())
         &&& key.vacancy == ptr::null_mut::<u8>()
         &&& key.payload == crate::queues::chunk::compact_allocation::compact_payload_word()
     }
 
     pub(in crate::queues) open spec fn matches_core(&self, core: &Core<T, PointerSlot<T>>) -> bool {
-        let binding = self.binding();
-        &&& core.retains_first_chunk(binding.pointer(), binding.slot_values())
+        &&& core.retains_slot_values(self.slot_values())
         &&& self.matches_physical_slots()
         &&& self.window_key().matches_core(core)
     }
@@ -162,11 +161,11 @@ impl<T: CompactPointer> CompactBoundedState<T> {
     ) -> (tracked shared: &'a PhysicalInvariant<PublicationParts<T>, (), *mut u8>)
         requires self.matches_core(core),
         ensures
-            core.retains_first_chunk(self.binding().pointer(), self.binding().slot_values()),
+            core.retains_slot_values(self.slot_values()),
             shared.constant().window == self.window_key(),
             shared.constant().window.matches_core(core),
             shared.namespace() == self.namespace(),
-            shared.constant().window.cells == physical_cells(self.binding().slot_values(),
+            shared.constant().window.cells == physical_cells(self.slot_values(),
                 |slot: PointerSlot<T>| slot.bounded_word()),
             shared.constant().vacancy == ptr::null_mut::<u8>(),
             shared.constant().payload == crate::queues::chunk::compact_allocation::compact_payload_word(),
@@ -174,10 +173,39 @@ impl<T: CompactPointer> CompactBoundedState<T> {
             shared.constant().writer == self.writer_id(),
             shared.constant().initial == self.initial_view(),
             shared.constant().records == (|i: usize, right: PublicationParts<T>, point: AtomicPointsTo<*mut u8>, message: FrontMessage<*mut u8>|
-                records(self.binding().slot_values(), i, right, point, message)),
+                records(self.slot_values(), i, right, point, message)),
             shared.constant().vacant == (|_i: usize, _right: (), _seen: ThreadView| true),
     {
         &self.slots
+    }
+
+    pub(in crate::queues::chunk) proof fn start_slots(
+        values: Seq<PointerSlot<T>>, key: BoundedKey, namespace: int, floor: HeadFloor, seen: ThreadView,
+        tracked init: CompactInitialization, tracked window: Window<()>,
+    ) -> (tracked out: (Self, PhysicalReader, ViewSeen, PhysicalWriter))
+        requires
+            compact_allocation::initialized_compact(values, init.0, init.1@),
+            values.len() == key.cells.len(), values.len() <= usize::MAX,
+            forall |i: usize| i < values.len() ==> #[trigger] values[i as int].bounded_word() == key.cells[i as int],
+            window.is_initial(key, floor, seen),
+        ensures
+            out.0.slot_values() == values, out.0.window_key() == key, out.0.namespace() == namespace,
+            out.0.reader_id() == out.1.id(), out.0.writer_id() == out.3.id(),
+            out.0.initial_view() == out.2@, out.0.matches_physical_slots(),
+            out.1@ == (ReaderProgress { ticket: 0, claimed: false, parked: false, seen: out.2@ }),
+            out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen, floor }),
+    {
+        assert(key.cells =~= physical_cells(values, |slot: PointerSlot<T>| slot.bounded_word()));
+        let tracked concrete = window.initial_for::<PublicationParts<T>>(key, floor, seen);
+        let tracked (slots, reader, initial, writer) = compact_allocation::install_physical(
+            values, key, namespace, |i, data, point, message| records(values, i, data, point, message),
+            init, concrete, floor, seen);
+        assert(slots.constant().records == (|i: usize, right: PublicationParts<T>,
+            point: AtomicPointsTo<*mut u8>, message: FrontMessage<*mut u8>| records(values, i, right, point, message)));
+        assert(slots.constant().vacant == (|_i: usize, _right: (), _view: ThreadView| true));
+        let tracked state = Self { values, slots };
+        assert(state.has_typed_custody());
+        (state, reader, initial, writer)
     }
 
     pub(in crate::queues) proof fn activate(
@@ -197,17 +225,10 @@ impl<T: CompactPointer> CompactBoundedState<T> {
             core.initial_allocation_view() == Some(out.4@),
             out.2 == start.entry_cache(),
     {
-        let tracked (binding, slots, reader, entry, words, allocation, seen, writer) =
-            activate_compact::<T, PublicationParts<T>>(core, capacity, namespace,
-                |slots, i, data, point, message| records::<T>(slots, i, data, point, message), start);
-        let ghost values = binding@.slot_values();
-        assert(slots.constant().records == (|index: usize, right: PublicationParts<T>,
-            point: AtomicPointsTo<*mut u8>, message: FrontMessage<*mut u8>|
-            records(values, index, right, point, message)));
-        assert(slots.constant().vacant == (|_i: usize, _right: (), _view: ThreadView| true));
-        let tracked state = Self { binding: binding@, slots };
-        assert(state.has_typed_custody());
-        (state, reader, entry, words, allocation, seen, writer)
+        let tracked (protocol, actors) = core.build_bounded_protocol(capacity, namespace, start);
+        crate::queues::chunk::empty_slots::compact_bounded_slots_match(protocol, actors.binding@.slot_values(), actors.key@,
+            namespace, actors.reader.id(), actors.writer.id(), actors.slots_seen@);
+        (protocol, actors.reader, actors.entry, actors.words_seen, actors.allocation_seen, actors.slots_seen, actors.writer)
     }
 }
 
@@ -216,13 +237,9 @@ pub(in crate::queues) proof fn check_initial_activation<T: CompactPointer>(
 )
     requires core.starts_bounded(capacity, start), 0 < capacity <= usize::MAX,
 {
-    let tracked packet = activate_compact::<T, PublicationParts<T>>(core, capacity, 0,
-        |slots, i, data, point, message| records::<T>(slots, i, data, point, message), start);
-    assert(core.retains_first_chunk(packet.0@.pointer(), packet.0@.slot_values()));
-    assert(packet.1.constant().window.matches_core(core));
-    assert(packet.1.constant().records == (|i: usize, data: PublicationParts<T>,
-        point: AtomicPointsTo<*mut u8>, message: FrontMessage<*mut u8>|
-        records(packet.0@.slot_values(), i, data, point, message)));
+    let tracked (state, ..) = CompactBoundedState::activate(core, capacity, 0, start);
+    assert(state.matches_core(core));
+    assert(state.has_typed_custody());
 }
 
 } // verus!

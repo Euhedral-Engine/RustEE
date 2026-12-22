@@ -1,7 +1,11 @@
 // verus: proven
 //! Bounded activation receives the original queue-word and slot permissions.
 
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) mod handles;
 pub(in crate::queues) mod physical;
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) use handles::{BoundedActors, BoundedHandleStart, bounded_slot_namespace};
 
 use super::{Config, FirstChunkSlots, QueueWord};
 use crate::queues::chunk::SlotStorage;
@@ -55,10 +59,14 @@ pub tracked struct BoundedStart<T, S: SlotStorage<T>> {
 }
 
 impl<T, S: SlotStorage<T>> BoundedStart<T, S> {
+    pub(in crate::queues) closed spec fn binding(&self) -> super::FirstChunkBinding<T, S> {
+        self.slots.0@
+    }
+
     pub(in crate::queues) closed spec fn entry_cache(&self) -> EntryCache { self.words.entry }
 
     pub(super) proof fn entry_is_original(&self)
-        ensures self.entry_cache() == self.words.entry,
+        ensures self.entry_cache() == self.words.entry, self.binding() == self.slots.0@,
     {}
 }
 
