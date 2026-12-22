@@ -47,6 +47,15 @@ impl<R: Objective> Window<R> {
         }
     }
 
+    /// Unpacks the contents of the standalone bounded window invariant.
+    pub(in crate::queues) proof fn unpack_invariant(tracked parts: WindowParts<R>, key: BoundedKey)
+        -> (tracked window: Self)
+        requires BoundedInterval::inv(key, parts),
+        ensures window.valid(key), window == Self::from_parts(parts),
+    {
+        Self::unpack(parts, key)
+    }
+
     pub(in crate::queues) proof fn pack(tracked self, key: BoundedKey)
         -> (tracked parts: WindowParts<R>)
         requires self.valid(key),
