@@ -1,23 +1,17 @@
 // verus: proven
 //! The cold consumer transition between two live chunk allocations.
 
+#[cfg(verus_keep_ghost)]
+use super::HeadChunkPointsTo;
 use super::{Chunk, Core, SlotStorage};
-#[cfg(verus_keep_ghost)]
-use super::{ChunkPool, HeadChunkPointsTo};
 use crate::atomics::padding::padded_get;
-#[cfg(verus_keep_ghost)]
-use crate::atomics::verus::padding::padded_inner;
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::raw_owner::ChunkLease;
 use crate::queues::chunk::raw_owner::borrow_raw;
 #[cfg(verus_keep_ghost)]
-use crate::queues::chunk::successor::verus::{
-    LinkHandoff, LinkPublication, StagedSuccessor, SuccessorRead,
-};
+use crate::queues::chunk::successor::verus::{LinkHandoff, LinkPublication, StagedSuccessor};
 #[cfg(verus_keep_ghost)]
-use crate::queues::sp_access::verus::{
-    BoundaryHead, EntryPublication, EntryRight, HeadCursor, HeadRight,
-};
+use crate::queues::sp_access::verus::{EntryRight, HeadCursor, HeadRight};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::chunk_access::CellLease;
 #[cfg(verus_keep_ghost)]
@@ -25,32 +19,20 @@ use crate::queues::verus::chunk_window::{RingInvariant, SideRight};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::sees_latest;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, StoreData, store_relaxed, store_release};
+use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, store_relaxed, store_release};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
 #[cfg(verus_keep_ghost)]
 use std::{ptr, sync::atomic::Ordering};
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+mod verus;
+#[cfg(verus_keep_ghost)]
+use self::verus::{HandoffEvents, returned_predecessor, successor_entry_completed};
+
 verus! {
 broadcast use group_thread_view_axioms;
-
-pub(in crate::queues::core) ghost struct HandoffEvents<C> {
-    pub followed: SuccessorRead<C>,
-    pub tag_clear: StoreData,
-    pub before_reset: ThreadView,
-    pub reset: StoreData,
-    pub after_reset: ThreadView,
-    pub boundary: BoundaryHead,
-    pub head: StoreData,
-    pub entry: EntryPublication,
-}
-
-impl<T, S: SlotStorage<T>> Core<T, S> {
-    pub(in crate::queues) closed spec fn growing_recycler(&self) -> ChunkPool<T, S> {
-        padded_inner(self.shared).pool
-    }
-}
 }
 
 #[verus_verify]
@@ -82,31 +64,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             Tracked(ring): Tracked<&RingInvariant<Chunk<T, S>>>, Tracked(return_side): Tracked<&mut SideRight>
             -> handoff: (Tracked<ChunkLease<T, S>>, Ghost<HandoffEvents<Chunk<T, S>>>,
                 Ghost<Option<(int, CellLease<Chunk<T, S>>)>>)
-        requires
-            predecessor.binds(chunk_ptr), self.backed_by(&predecessor.chunk_value()),
-            old(pointer).id() == self.head_chunk_id(), *old(pointer).value() == chunk_ptr,
-            old(view)@.contains(predecessor.initialized_at()),
-            staged.matches(*old(next_word)),
-            old(next_word).loc() == predecessor.chunk_value().successor_location(),
-            staged.write() == publication.successor(),
-            link.acquired_from(publication, old(view)@),
-            publication.recorded_by(*old(tag)), S::is_link(publication.marker()),
-            0 <= self.slot_index(head) < predecessor.chunk_value().slot_values().len(),
-            old(tag).loc() == predecessor.chunk_value().slot_values()[self.slot_index(head)].link_location(),
-            sees_latest(*old(tag), old(view)@, link.receipt().timestamp),
-            old(entry).valid(), old(entry).entry().is_none(),
-            old(entry).activation().0 == staged.custody().chunk_value().entry_location(),
-            staged.write().activation matches Some(activation) ==> activation == old(entry).activation(),
-            old(entry).owner().is_some() ==> old(entry).owner() == Some(self.head_counter().loc()),
-            old(entry).start() == old(cursor).position().logical(),
-            old(view)@.contains(old(entry).reset_seen()),
-            self.head_counter().loc() == old(right).word().loc(),
-            old(cursor).current_for(*old(right)), old(cursor).at(head), !old(cursor).position().pending,
-            sees_latest(old(right).word(), old(view)@, old(right).tip()),
-            self.growing_recycler().ring_matches(*ring),
-            (ring.constant().accepts)(predecessor.chunk_value()),
-            old(return_side).id() == ring.constant().tail_owner, !old(return_side)@.pending,
-            old(view)@.contains(old(return_side)@.view),
+        requires self.growing_handoff_ready(chunk_ptr, head, predecessor, *old(tag), *old(next_word),
+            staged, link, *publication, *old(pointer), *old(right), *old(cursor),
+            *old(entry), old(view)@, *ring, *old(return_side)),
         ensures
             handoff.0@ == staged.custody(), handoff.0@.binds(*final(pointer).value()),
             final(pointer).id() == self.head_chunk_id(),
@@ -119,15 +79,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             handoff.1@.boundary.activation() == old(entry).activation(),
             store_release(old(right).word(), final(right).word(), handoff.1@.after_reset,
                 handoff.1@.boundary.floor().seen, head, handoff.1@.head.timestamp, handoff.1@.head.message_view),
-            final(entry).valid(), final(entry).activation() == old(entry).activation(),
-            final(entry).owner() == old(entry).owner(), final(entry).start() == old(entry).start(),
-            old(entry).initial_entered() ==> *final(entry) == *old(entry) && handoff.1@.entry.write.is_none(),
-            !old(entry).initial_entered() ==> {
-                &&& final(entry).entry().is_some()
-                &&& final(entry).entry().unwrap().floor.matches(*final(right))
-                &&& final(entry).entry().unwrap().floor.stamp == handoff.1@.head.timestamp
-                &&& handoff.1@.entry.write matches Some(release) && release.order == Ordering::Release
-            },
+            successor_entry_completed(*old(entry), *final(entry), handoff.1@.boundary,
+                handoff.1@.entry, handoff.1@.after_entry, final(view)@),
+            handoff.1@.followed.before() == old(view)@,
             handoff.1@.followed.matches(*old(next_word)), handoff.1@.followed.followed_link(publication),
             handoff.1@.followed.write().cell.lease == handoff.0@.allocation_identity(),
             store_relaxed(*old(tag), *final(tag), handoff.1@.followed.after(), handoff.1@.before_reset,
@@ -141,25 +95,19 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             handoff.1@.reset.order == Ordering::Relaxed, final(next_word).loc() == old(next_word).loc(),
             final(next_word).hist().get_value(handoff.1@.reset.timestamp) == Some(ptr::null_mut::<Chunk<T, S>>()),
             sees_latest(*final(next_word), final(view)@, handoff.1@.reset.timestamp),
-            final(return_side).id() == old(return_side).id(), !final(return_side)@.pending,
-            handoff.2@.is_some() <==> final(return_side)@.position == old(return_side)@.position + 1,
-            old(return_side)@.peer_position <= final(return_side)@.peer_position,
-            final(view)@.contains(final(return_side)@.view),
+            returned_predecessor(*ring, self.growing_recycler().max_spec(), predecessor.chunk_value(),
+                *old(return_side), *final(return_side), handoff.2@, final(view)@),
             final(view)@.contains(handoff.0@.initialized_at()), final(view)@.contains(old(view)@),
-            handoff.2@ matches Some((ticket, lease)) ==> {
-                &&& ticket == old(return_side)@.position
-                &&& lease.lease.value() == predecessor.chunk_value()
-                &&& ring.constant().index(ticket) < ring.constant().cells.len()
-                &&& lease.loc() == ring.constant().cells[ring.constant().index(ticket) as int]
-            },
+
         opens_invariants any
     )]
-    pub(in crate::queues::core) unsafe fn sc_advance_chunk(
+    pub(in crate::queues) unsafe fn sc_advance_chunk(
         &self,
         chunk_ptr: *mut Chunk<T, S>,
         head: i64,
     ) {
         proof_decl! {
+            self.expose_growing_recycler();
             let ghost prior_next = *next_word;
             let ghost before = view@;
             let ghost activation = staged.write().activation;
@@ -245,7 +193,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         }
         proof_with! { |= (Tracked(successor), Ghost(HandoffEvents {
             followed: follow_receipt, tag_clear, before_reset, reset, after_reset,
-            boundary: boundary_receipt, head: head_write, entry: entry_write,
+            boundary: boundary_receipt, head: head_write, entry: entry_write, after_entry: before_return,
         }), Ghost(transfer)) }
         ()
     }
