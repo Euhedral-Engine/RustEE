@@ -85,25 +85,30 @@ impl CandidateLoan {
         Self { actor, occupation: bit.occupation_id(), claim: sampled, authority }
     }
 
+    pub(in crate::pool::banked_lifo) open spec fn installed_occupation(
+        occupation: OccupationId, head: &TaggedHead, cas: CohortCas, entered: ThreadView, returned: ThreadView,
+    ) -> bool {
+        &&& cas.roots.is_some()
+        &&& {
+            let (previous, next) = cas.roots.unwrap();
+            let event = cas.event;
+            &&& cas.before.loc() == head.cohort_loc() && cas.after.loc() == head.cohort_loc()
+            &&& previous.instance_id() == head.record_log_id() && next.instance_id() == head.record_log_id()
+            &&& next.value().publication.is_some()
+            &&& next.value().publication.unwrap().binding.occupation == occupation
+            &&& previous.key() == event.load_timestamp && next.key() == previous.key() + 1
+            &&& previous.value().word != next.value().word
+            &&& previous.value().view == event.load_message_view && next.value().view == event.store_message_view
+            &&& event.success_order == AcqRel && event.failure_order == Some(Acquire) && event.weak == Some(false)
+            &&& update_success(cas.before, cas.after, entered, returned,
+                previous.value().word, next.value().word, AcqRel, event)
+        }
+    }
+
     pub(in crate::pool::banked_lifo) proof fn installed(
         tracked self, head: &TaggedHead, cas: CohortCas, entered: ThreadView, returned: ThreadView,
     ) -> (tracked actor: SlotActor)
-        requires
-            cas.roots.is_some(),
-            {
-                let (previous, next) = cas.roots.unwrap();
-                let event = cas.event;
-                &&& cas.before.loc() == head.cohort_loc() && cas.after.loc() == head.cohort_loc()
-                &&& previous.instance_id() == head.record_log_id() && next.instance_id() == head.record_log_id()
-                &&& next.value().publication.is_some()
-                &&& next.value().publication.unwrap().binding.occupation == self.occupation()
-                &&& previous.key() == event.load_timestamp && next.key() == previous.key() + 1
-                &&& previous.value().word != next.value().word
-                &&& previous.value().view == event.load_message_view && next.value().view == event.store_message_view
-                &&& event.success_order == AcqRel && event.failure_order == Some(Acquire) && event.weak == Some(false)
-                &&& update_success(cas.before, cas.after, entered, returned,
-                    previous.value().word, next.value().word, AcqRel, event)
-            },
+        requires Self::installed_occupation(self.occupation(), head, cas, entered, returned),
         ensures actor == self.actor(),
     {
         self.actor
