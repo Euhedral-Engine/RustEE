@@ -10,13 +10,13 @@ use super::super::link::initial_links;
 use super::super::trusted::epoch_charges::epoch_charges;
 use super::super::trusted::{ActorPhase, IdStart, LinkOwner, SlotActorCatalog, SlotActorPermits};
 use super::super::{epoch, record};
-use super::slot_actors::{RosterStartup, fresh_permits};
 use super::epoch_refs::{EpochIdentity, EpochLease, EpochStartPublication};
 use super::id_model::IdLease;
 use super::inventory::{SweepResult, WordObservation, bitmap_inventory};
 use super::metadata::{MetadataKey, VacantEpoch};
 use super::pending::PendingEpoch;
 use super::record_fields::VacantRecord;
+use super::slot_actors::{RosterStartup, fresh_permits};
 use euhedral_weak_memory::thread_view::ThreadView;
 
 verus! {

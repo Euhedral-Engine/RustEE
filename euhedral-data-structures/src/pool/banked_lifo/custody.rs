@@ -593,9 +593,9 @@ impl BankedLifo {
 } // verus!
 
 #[cfg(verus_keep_ghost)]
-use super::trusted::slot_actors::{InitialHeadActors, RosterStartup};
-#[cfg(verus_keep_ghost)]
 use super::trusted::SlotActorPermits;
+#[cfg(verus_keep_ghost)]
+use super::trusted::slot_actors::{InitialHeadActors, RosterStartup};
 #[cfg(verus_keep_ghost)]
 use super::trusted::startup::{BankedInitial, BankedReady};
 

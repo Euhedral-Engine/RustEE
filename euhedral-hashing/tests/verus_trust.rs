@@ -61,12 +61,12 @@ const SIZE_CLASS_ARRAY_SOURCES: [(&str, Label, &str); 2] = [
     (
         SIZE_CLASS_CONSTRUCTION,
         Label::Proven,
-        "2af7efe30679abb82f5630147278ca04aaab3576b264a26505663cb8eca2b9e3",
+        "81a87445f28f57dc59953474d234fe5ce7e32fba039641f085a722183fce3a49",
     ),
     (
         SIZE_CLASS_ARRAY_ADAPTER,
         Label::Trusted,
-        "5a41429394799ac379694b710a819fd9df3e4156c6eca23590188ad6c51fad3c",
+        "f742ee40b0e85ae94d359d5b0a53bdbf945fc36d2068577de79377d4db7d6ce5",
     ),
 ];
 

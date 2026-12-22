@@ -37,7 +37,6 @@ use super::trusted::slot_actors::{InitialHeadActors, RosterStartup, fresh_permit
 #[cfg(verus_keep_ghost)]
 use super::trusted::{SlotActorCatalog, SlotActorPermits};
 
-
 verus! {
 
 broadcast use group_thread_view_axioms;
