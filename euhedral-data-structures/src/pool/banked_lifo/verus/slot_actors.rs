@@ -249,9 +249,15 @@ tokenized_state_machine! {
         }
 
         property! {
-            observed_raw_lane(actor: nat, record: InstanceId, birth: nat) {
-                have raw_rights >= [actor => Some((record, birth))];
-                assert(pre.raw_lanes.get(actor) == Some((record, birth)));
+            observed_raw_lane(actor: nat, origin: Option<(InstanceId, nat)>) {
+                have raw_rights >= [actor => origin];
+                assert(pre.raw_lanes.get(actor) == origin);
+            }
+        }
+
+        property! {
+            raw_lane_range() {
+                assert(pre.raw_lanes.dom().subset_of(Set::<nat>::range(0, pre.capacity as nat)));
             }
         }
 

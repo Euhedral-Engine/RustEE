@@ -8,6 +8,7 @@ use vstd::set_lib::range_set_properties;
 use vstd::tokens::InstanceId;
 
 use crate::pool::banked_lifo::free_ids::FreeIds;
+use crate::pool::banked_lifo::trusted::backings::{BackingInvariant, BackingPred};
 use crate::pool::banked_lifo::trusted::inventory::bitmap_inventory;
 use crate::pool::banked_lifo::trusted::slot_actor_roster::{
     HeadActorState, RosterInvariant, registered_roster,
@@ -21,6 +22,7 @@ pub(in crate::pool::banked_lifo) tracked struct CensusSource<'a> {
     pub tracked records: &'a FreeIds,
     pub tracked epochs: &'a FreeIds,
     pub tracked roster: &'a RosterInvariant,
+    pub tracked backing: &'a BackingInvariant,
 }
 
 pub(in crate::pool::banked_lifo) tracked struct CohortCensus {
@@ -30,16 +32,18 @@ pub(in crate::pool::banked_lifo) tracked struct CohortCensus {
     ghost root: CohortRoots::messages,
     ghost parked: Map<nat, nat>,
     ghost available: Set<nat>,
+    ghost raw_lanes: Map<nat, (InstanceId, nat)>,
 }
 
 impl CensusSource<'_> {
     pub(in crate::pool::banked_lifo) open spec fn namespaces(self) -> ISet<int> {
-        iset![self.records.inventory_namespace(), self.epochs.inventory_namespace(), self.roster.namespace()]
+        iset![self.records.inventory_namespace(), self.epochs.inventory_namespace(), self.roster.namespace(),
+            self.backing.namespace()]
     }
 
     pub(in crate::pool::banked_lifo) open spec fn registered(
         self, records: InstanceId, epoch_keys: Map<nat, MetadataKey>,
-        catalog: InstanceId, capacity: u32, head_ns: int,
+        catalog: InstanceId, capacity: u32, head_ns: int, backing: InstanceId,
     ) -> bool {
         let record_ns = self.records.inventory_namespace();
         let epoch_ns = self.epochs.inventory_namespace();
@@ -47,6 +51,9 @@ impl CensusSource<'_> {
         &&& self.records.wf() && self.records.start_id() == records
         &&& self.epochs.wf() && self.epochs.keys() == epoch_keys
         &&& self.roster.constant() == (catalog, capacity)
+        &&& self.backing.constant().1 == backing && self.backing.constant().2 == catalog
+        &&& self.backing.namespace() != record_ns && self.backing.namespace() != epoch_ns
+        &&& self.backing.namespace() != roster_ns && self.backing.namespace() != head_ns
         &&& record_ns != epoch_ns && record_ns != roster_ns && epoch_ns != roster_ns
         &&& head_ns != record_ns && head_ns != epoch_ns && head_ns != roster_ns
     }
@@ -55,11 +62,15 @@ impl CensusSource<'_> {
         tracked &self, tracked held: &HeadActorState, head: (InstanceId, nat, InstanceId),
         capacity: u32, available: u32, tracked root: &CohortRoots::messages,
         tracked actor_credit: OpenInvariantCredit, tracked record_credit: OpenInvariantCredit,
-        tracked epoch_credit: OpenInvariantCredit,
+        tracked epoch_credit: OpenInvariantCredit, tracked backing_credit: OpenInvariantCredit,
     ) -> (tracked census: CohortCensus)
         requires
             self.records.wf(), self.epochs.wf(),
             self.roster.constant() == (head.0, capacity),
+            self.backing.constant().2 == head.0,
+            self.backing.namespace() != self.records.inventory_namespace(),
+            self.backing.namespace() != self.epochs.inventory_namespace(),
+            self.backing.namespace() != self.roster.namespace(),
             self.records.inventory_namespace() != self.epochs.inventory_namespace(),
             self.roster.namespace() != self.records.inventory_namespace(),
             self.roster.namespace() != self.epochs.inventory_namespace(),
@@ -74,11 +85,20 @@ impl CensusSource<'_> {
         let tracked sampled;
         open_atomic_invariant_in_proof!(actor_credit => self.roster.inner() => current => {
             held.0.project_roster(head.1, head.2, held.1, &held.2, &current.1);
-            let tracked records = records.sample_current(record_credit);
-            let tracked epochs = epochs.sample_current(epoch_credit);
-            sampled = CohortCensus {
-                records, epochs, head, root: *root, parked: current.1.value(), available: held.1.dom(),
-            };
+            open_atomic_invariant_in_proof!(backing_credit => self.backing.inner() => backing => {
+                BackingPred::opened(self.backing.constant(), &backing);
+                let tracked records = records.sample_current(record_credit);
+                let tracked epochs = epochs.sample_current(epoch_credit);
+                held.0.raw_lane_range(&backing.2.1);
+                let raw_lanes = backing.2.1.value();
+                assert forall|actor: nat| #[trigger] held.1.dom().contains(actor) implies !raw_lanes.dom().contains(actor) by {
+                    let tracked member = held.1.tracked_borrow(actor);
+                    held.0.observed_raw_lane(actor, None, &member.1, &backing.2.1);
+                }
+                sampled = CohortCensus {
+                    records, epochs, head, root: *root, parked: current.1.value(), available: held.1.dom(), raw_lanes,
+                };
+            });
             assert(sampled.parked == current.1.value());
             assert(sampled.available == held.1.dom());
         });
@@ -105,6 +125,8 @@ impl CohortCensus {
 
     pub(in crate::pool::banked_lifo) closed spec fn available(self) -> Set<nat> { self.available }
 
+    pub(in crate::pool::banked_lifo) closed spec fn raw_lanes(self) -> Map<nat, (InstanceId, nat)> { self.raw_lanes }
+
     pub(in crate::pool::banked_lifo) proof fn record_snapshot(tracked &self) -> (tracked snapshot: &bitmap_inventory::samples)
         ensures *snapshot == self.records(),
     {
@@ -129,6 +151,8 @@ impl CohortCensus {
         &&& self.available() == members_of(self.parked(), head.1)
         &&& self.available().len() == available
         &&& self.available().subset_of(Set::<nat>::range(0, capacity as nat))
+        &&& self.raw_lanes().dom().disjoint(self.available())
+        &&& self.raw_lanes().dom().subset_of(Set::<nat>::range(0, capacity as nat))
     }
 }
 

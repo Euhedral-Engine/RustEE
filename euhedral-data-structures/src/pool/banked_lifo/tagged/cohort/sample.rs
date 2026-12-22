@@ -262,7 +262,7 @@ impl TaggedHead {
             census.is_some() ==> {
                 &&& recheck.is_none()
                 &&& census.unwrap().registered(self.record_registry(), self.registered_epochs(),
-                    self.actor_registration().0, self.capacity(), self.namespace())
+                    self.actor_registration().0, self.capacity(), self.namespace(), self.backing_id())
             },
             recheck.is_some() ==> {
                 let (backing, pin) = recheck.unwrap();
@@ -372,7 +372,7 @@ impl TaggedHead {
             census.is_some() ==> {
                 &&& recheck.is_none()
                 &&& census.unwrap().registered(self.record_registry(), self.registered_epochs(),
-                    self.actor_registration().0, self.capacity(), self.namespace())
+                    self.actor_registration().0, self.capacity(), self.namespace(), self.backing_id())
             },
             order == Ordering::Acquire || order == Ordering::AcqRel,
             recheck.is_some() ==> {
@@ -527,7 +527,7 @@ impl TaggedHead {
                         let tracked (storage, mut roster) = actors;
                         let tracked available = storage.take(roster.value().unwrap(), &mut roster);
                         let tracked sampled = source.sample(&available, head, self.capacity(), pair.0, &messages.1,
-                            actor_credit, record_credit, epoch_credit);
+                            actor_credit, record_credit, epoch_credit, backing_credit);
                         storage.put(available, &mut roster, available);
                         actors = (storage, roster);
                         Some(sampled)

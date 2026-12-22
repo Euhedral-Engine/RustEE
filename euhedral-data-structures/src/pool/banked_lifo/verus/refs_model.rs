@@ -1309,7 +1309,7 @@ impl ZeroReferenceCount {
                 &mut backing.1, row, inventory_return);
             let key = row.value().binding.key;
             let birth = row.value().birth;
-            backing.2.0.observed_raw_lane(pin.key(), key.writer, birth, &pin, &backing.2.1);
+            backing.2.0.observed_raw_lane(pin.key(), Some((key.writer, birth)), &pin, &backing.2.1);
             let tracked idle = backing.2.0.finish_raw_pin(pin.key(), key.writer, birth, pin, &mut backing.2.1);
             self.retirement_returned = Some(returned);
             Some(idle)
