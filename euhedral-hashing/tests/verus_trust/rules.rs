@@ -273,9 +273,12 @@ pub(super) fn proven_problems(
                     "vstd::cell::pcell_maybe_uninit::PCell"
                         | "vstd::cell::pcell_maybe_uninit::PointsTo"
                 );
-            let tagged_initial_permission = path
-                == "euhedral-data-structures/src/queues/chunk/tagged_allocation.rs"
-                && name == "vstd::cell::pcell_maybe_uninit::PointsTo";
+            let tagged_slot_permission = matches!(
+                path,
+                "euhedral-data-structures/src/queues/chunk/tagged_allocation.rs"
+                    | "euhedral-data-structures/src/queues/chunk/tagged_payload/physical.rs"
+                    | "euhedral-data-structures/src/queues/core/assembly/activation/physical.rs"
+            ) && name == "vstd::cell::pcell_maybe_uninit::PointsTo";
             let cursor_cell = path == "euhedral-data-structures/src/queues/core/storage.rs"
                 && matches!(
                     name.as_str(),
@@ -293,7 +296,7 @@ pub(super) fn proven_problems(
                 && !queue_raw_owner
                 && !bounded_head_permission
                 && !is_tagged_cell
-                && !tagged_initial_permission
+                && !tagged_slot_permission
                 && !cursor_cell
             {
                 add(
@@ -1049,8 +1052,8 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
              use loom_access::{Cell, Cursor};
              mod assembly;
              mod boxed_storage;
-             mod compact_allocation;
-             mod compact_payload;
+             pub(super) mod compact_allocation;
+             pub(super) mod compact_payload;
              pub(super) mod empty_slots;
              pub(super) mod raw_owner;
              mod reuse;
@@ -1058,7 +1061,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
              mod slot_link;
              pub(super) mod successor;
              pub(super) mod tagged_allocation;
-             mod tagged_payload;",
+             pub(super) mod tagged_payload;",
         );
         if !tokens.get(..dispatch.len()).is_some_and(|prefix| {
             prefix

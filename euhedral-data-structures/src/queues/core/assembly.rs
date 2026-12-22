@@ -152,6 +152,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             parts.1.positions().epoch == parts.1.positions().window,
             parts.1.visible(parts.4@),
             parts.3.current_for(parts.1), parts.3.entered(parts.2),
+            parts.3.origin().position == 0,
     {
         let tracked BoundedStart { slots, words, allocation_seen } = start;
         let tracked InitialQueueWords { producer, head, entry, seen } = words;
@@ -182,7 +183,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         requires self.owns_first_chunk_slots(slots),
         ensures
             slots.0@.pointer().addr() != 0,
-            slots.0@.slot_values().len() == self.ring_slots(),
+            slots.0@.slot_values().len() == self.ring_layout().slots(),
             S::slots_initialized(slots.0@.slot_values(), slots.1),
     {}
 

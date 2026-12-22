@@ -38,6 +38,14 @@ impl PeekPublication {
         &&& point.hist().get(self.timestamp()) == Some((self.value(), self.message_view()))
     }
 
+    /// Only the release metadata is copyable. Payload custody is held separately.
+    pub proof fn from_metadata(metadata: Ghost<Self>) -> (tracked receipt: Self)
+        ensures receipt == metadata@,
+    {
+        let ghost recorded = metadata@;
+        PeekPublication { location: recorded.location, value: recorded.value, release: recorded.release }
+    }
+
     pub proof fn recorded_message(tracked &self, point: AtomicPointsTo<*mut u8>)
         requires self.recorded_by(point)
         ensures

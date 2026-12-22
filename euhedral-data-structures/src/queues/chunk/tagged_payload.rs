@@ -111,14 +111,18 @@ use euhedral_weak_memory::thread_view::ViewAt;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::cell::pcell_maybe_uninit::PointsTo;
 
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) mod physical;
+
 verus! {
 
 #[allow(dead_code, reason = "the publication is erased from native Rust")]
-pub(super) tracked struct PublishedValue<T> {
+pub(in crate::queues) tracked struct PublishedValue<T> {
     tracked value: ViewAt<PointsTo<T>>,
     ghost release: StoreData,
     ghost tag: vstd::cell::CellId,
 }
+
 
 impl<T> PublishedValue<T> {
     pub(super) closed spec fn matches(&self, slot: &TaggedSlot<T>, tag: AtomicPointsTo<u8>) -> bool {

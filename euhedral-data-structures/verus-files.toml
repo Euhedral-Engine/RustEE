@@ -51,6 +51,7 @@ proven = [
     "src/queues/chunk/assembly/indexing.rs",
     "src/queues/chunk/compact_allocation.rs",
     "src/queues/chunk/compact_payload.rs",
+    "src/queues/chunk/compact_payload/physical.rs",
     "src/queues/chunk/empty_slots.rs",
     "src/queues/chunk/raw_owner.rs",
     "src/queues/chunk/reuse.rs",
@@ -61,9 +62,11 @@ proven = [
     "src/queues/chunk/successor/verus/mod.rs",
     "src/queues/chunk/tagged_allocation.rs",
     "src/queues/chunk/tagged_payload.rs",
+    "src/queues/chunk/tagged_payload/physical.rs",
     "src/queues/consumer_claim.rs",
     "src/queues/core/assembly.rs",
     "src/queues/core/assembly/activation.rs",
+    "src/queues/core/assembly/activation/physical.rs",
     "src/queues/core/assembly/arc_adoption.rs",
     "src/queues/core/indexing.rs",
     "src/queues/core/initial_chunk.rs",
@@ -104,6 +107,7 @@ proven = [
     "src/queues/vec_prefix.rs",
     "src/queues/verus/bounded_fifo.rs",
     "src/queues/verus/bounded_physical.rs",
+    "src/queues/verus/bounded_physical/terminal.rs",
     "src/queues/verus/bounded_reuse_view.rs",
     "src/queues/verus/bounded_spsc.rs",
     "src/queues/verus/bounded_spsc/cursors.rs",
@@ -156,6 +160,7 @@ proven = [
     "src/sync/waiters/wait.rs",
     "tests/unit/queues/actual_role_ordered_view.rs",
     "tests/unit/queues/bounded_activation.rs",
+    "tests/unit/queues/chunk/typed_terminal.rs",
     "tests/unit/queues/core/actual_arc_role_control.rs",
     "tests/unit/queues/core/raw_chunk_retirement.rs",
 ]
@@ -179,7 +184,7 @@ proven = [
 "src/pool/queue_boundary.rs" = "9fd60207d186cc7f97a22d57c0b764348023a4a3a76cd729dc86376175417163"
 "src/pool/recycler/native.rs" = "1af736b763b2fe22cb5a5c79edbb73bed609147eefa7f4553dee1f97af82b98d"
 "src/pool/return_drop/native.rs" = "81e19cc2416152ce83a751fae2485bb4643f149252e553fe80446c75470b63ba"
-"src/queues/chunk/boxed_storage.rs" = "d665a102c73c6421f6c82f69790a6d8e8301d10a9d4d82d0bf8a6693e41ae275"
+"src/queues/chunk/boxed_storage.rs" = "6007be515562be55ff766a5edca5bb97dcd0f867816e846dfc81af4eeebf7e58"
 "src/queues/chunk/compact_payload/native.rs" = "1990d4c9373ac952fd6fd0268c1809976bcb4b33baa059b433b63cfa1976c321"
 "src/queues/chunk/raw_owner/native.rs" = "3384068594c0b2fc0758dfef67532df4dd165d41b297def53ac80eb75bc74e38"
 "src/queues/chunk/tagged_payload/drop.rs" = "988614314e4033c8d1a98546cb7d9706e04f9546c991b7143ae6aeab067b8f29"
