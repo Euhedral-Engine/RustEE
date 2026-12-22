@@ -154,6 +154,17 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         ensures self.producer_checkout_ready(view) == self.producer_checkout_covered(view),
     {}
 
+    pub(super) proof fn retain_producer_checkout_view(&self, before: ThreadView, after: ThreadView)
+        requires self.producer_checkout_ready(before), after.contains(before),
+        ensures self.producer_checkout_ready(after),
+    {
+        self.producer_checkout_at(before);
+        self.producer_checkout_at(after);
+        if let Some(startup) = self.arc().role_fields().producer_flag().initial_reader_view() {
+            ThreadView::contains_trans(after, before, startup);
+        }
+    }
+
     pub closed spec fn consumer_checkout_ready(&self, view: ThreadView) -> bool {
         self.consumer_checkout_covered(view)
     }

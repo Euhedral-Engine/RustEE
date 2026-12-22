@@ -376,9 +376,11 @@ impl<T, C: Role, S: SlotStorage<T>> Queue<T, Single, C, S> {
             result matches Some(handle) ==> self.producer_here(&handle)
                 && handle.can_release(final(view)@) && handle.can_use(final(view)@) && handle.carries_enrolled_writer(),
             final(view)@.contains(old(view)@),
+            self.producer_checkout_ready(final(view)@),
     )]
     pub fn try_producer(&self) -> Option<Producer<T, Single, S>> {
         proof_decl! {
+            let ghost before = view@;
             let tracked witness = match live {
                 Some(handle) => {
                     self.producer_binding_fact(handle);
@@ -389,8 +391,12 @@ impl<T, C: Role, S: SlotStorage<T>> Queue<T, Single, C, S> {
             };
         }
         proof! { single_requires_exclusive_ownership(); }
-        proof_with! { Tracked(view), Tracked(witness) }
-        self.acquire_producer()
+        let received = {
+            proof_with! { Tracked(view), Tracked(witness) }
+            self.acquire_producer()
+        };
+        proof! { self.retain_producer_checkout_view(before, view@); }
+        received
     }
 }
 

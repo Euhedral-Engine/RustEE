@@ -51,7 +51,11 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         &self, capacity: u64, tracked startup: &BoundedHandleStart<T, S>,
     ) -> (tracked seen: ViewSeen)
         requires self.starts_bounded_free(capacity, *startup),
-        ensures self.producer_checkout_ready(seen@), seen@ == Self::bounded_producer_startup_view(*startup),
+        ensures
+            self.producer_checkout_ready(seen@),
+            seen@ == Self::bounded_producer_startup_view(*startup),
+            forall |view: ThreadView| view.contains(seen@)
+                ==> #[trigger] self.producer_checkout_ready(view),
     {
         self.bind_arc();
         self.bound_free_start_at_core(capacity, startup);
@@ -219,6 +223,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             queue.starts_bounded_free(capacity as u64, start@),
             P::MULTI || C::MULTI
                 ==> (forall |view: ThreadView| #[trigger] queue.consumer_checkout_ready(view)),
+            P::MULTI || C::MULTI
+                ==> (forall |view: ThreadView| #[trigger] queue.producer_checkout_ready(view)),
             forall |view: ThreadView| #[trigger] queue.consumer_checkout_ready(view)
                 <==> Self::bounded_startup_covers(start@, view),
             forall |view: ThreadView| #[trigger] queue.producer_checkout_ready(view)
