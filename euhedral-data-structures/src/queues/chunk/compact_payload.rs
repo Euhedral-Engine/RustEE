@@ -8,7 +8,7 @@ use core::marker::PhantomData;
 use core::ptr;
 use euhedral_weak_memory::atomic_weak::PeekPublication;
 use euhedral_weak_memory::thread_view::ViewAt;
-use native::CompactLease;
+pub(super) use native::CompactLease;
 use vstd::prelude::*;
 
 use crate::queues::queue_utils::LINK_ADDRESS;
@@ -54,23 +54,21 @@ pub(super) tracked struct CompactRead<T> {
     tracked write: PeekPublication,
 }
 
-pub(super) type CompactTransfer<T> = ViewAt<CompactLease<T>>;
-
 impl<T: CompactPointer> CompactPublication<T> {
     pub(super) closed spec fn matches_parts(
-        &self, lease: CompactTransfer<T>, write: PeekPublication,
+        &self, lease: ViewAt<CompactLease<T>>, write: PeekPublication,
     ) -> bool {
         self.lease == lease && self.write == write
     }
 
-    pub(super) proof fn into_parts(tracked self) -> (tracked parts: (CompactTransfer<T>, PeekPublication))
+    pub(super) proof fn into_parts(tracked self) -> (tracked parts: (ViewAt<CompactLease<T>>, PeekPublication))
         ensures self.matches_parts(parts.0, parts.1),
     {
         (self.lease, self.write)
     }
 
     pub(super) proof fn from_parts(
-        original: Self, tracked parts: (CompactTransfer<T>, PeekPublication),
+        original: Self, tracked parts: (ViewAt<CompactLease<T>>, PeekPublication),
     ) -> (tracked published: Self)
         requires original.matches_parts(parts.0, parts.1),
         ensures published == original,
@@ -164,6 +162,10 @@ impl<T: CompactPointer> PointerSlot<T> {
     }
 
     #[inline(always)]
+    #[allow(
+        clippy::unused_unit,
+        reason = "the proof returns the compact publication"
+    )]
     #[verus_spec(
         with Tracked(point): Tracked<&mut AtomicPointsTo<*mut u8>>, Tracked(view): Tracked<&mut ViewSeen>,
             Ghost(empty): Ghost<nat> -> published: Tracked<CompactPublication<T>>
@@ -215,6 +217,10 @@ impl<T: CompactPointer> PointerSlot<T> {
     }
 
     #[inline(always)]
+    #[allow(
+        clippy::needless_lifetimes,
+        reason = "the proof ties the readable lease and view to the shared borrow"
+    )]
     #[verus_spec(value =>
         with Tracked(readable): Tracked<&'a CompactRead<T>>,
             Tracked(point): Tracked<&'a AtomicPointsTo<*mut u8>>, Tracked(view): Tracked<&'a ViewSeen>

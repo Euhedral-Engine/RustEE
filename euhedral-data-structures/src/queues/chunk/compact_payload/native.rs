@@ -17,6 +17,7 @@ pub unsafe trait ExCompactPointer: Sized {
     type ExternalTraitSpecificationFor: CompactPointer;
 }
 
+#[allow(dead_code, reason = "the tracked lease fields are read only by the proof")]
 #[verifier::reject_recursive_types(T)]
 pub(in crate::queues::chunk) tracked struct CompactLease<T> {
     ghost raw: *mut u8,

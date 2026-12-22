@@ -80,6 +80,10 @@ impl<T> TaggedPayload<T> {
     }
 
     #[inline(always)]
+    #[allow(
+        clippy::needless_lifetimes,
+        reason = "the proof ties the cell permission to the shared borrow"
+    )]
     #[verus_spec(result =>
         with Tracked(permission): Tracked<&'a vstd::cell::pcell_maybe_uninit::PointsTo<T>>
         requires self.id() == permission.id(), permission.is_init(),
@@ -193,6 +197,10 @@ impl<T> TaggedSlot<T> {
     }
 
     #[inline(always)]
+    #[allow(
+        clippy::unused_unit,
+        reason = "the proof returns the tagged publication"
+    )]
     #[verus_spec(
         with Tracked(permission): Tracked<PointsTo<T>>, Tracked(tag): Tracked<&mut AtomicPointsTo<u8>>,
             Tracked(view): Tracked<&mut ViewSeen>, Ghost(empty_stamp): Ghost<nat> -> published: Tracked<PublishedValue<T>>
@@ -241,6 +249,10 @@ impl<T> TaggedSlot<T> {
     }
 
     #[inline(always)]
+    #[allow(
+        clippy::needless_lifetimes,
+        reason = "the proof ties the readable permission and view to the shared borrow"
+    )]
     #[verus_spec(result =>
         with Tracked(readable): Tracked<&'a ReadableValue<T>>, Tracked(tag): Tracked<&AtomicPointsTo<u8>>,
             Tracked(view): Tracked<&'a ViewSeen>
