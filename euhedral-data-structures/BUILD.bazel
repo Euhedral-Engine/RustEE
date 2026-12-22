@@ -56,6 +56,7 @@ rust_library(
             "tests/unit/pool/recycler.rs",
             "tests/unit/pool/size_class_pool.rs",
             "tests/unit/pool/size_class_pool/available_slots.rs",
+            "tests/unit/queue_checkout.rs",
             "tests/unit/queues/actual_role_ordered_view.rs",
             "tests/unit/queues/bounded_activation.rs",
             "tests/unit/queues/chunk.rs",
