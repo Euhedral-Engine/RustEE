@@ -175,7 +175,6 @@ pub(in crate::pool::banked_lifo) proof fn rejected_positions(
     positions
 }
 
-/// The paying helper's proposal position is occupied until it finishes settling the predecessor.
 /// A rejected record and a surviving raw reference use the same canonical second position.
 pub(in crate::pool::banked_lifo) proof fn rejected_charge_matches_raw_remainder(
     tracked census: &CohortCensus, source: CensusSource<'_>, head: (InstanceId, nat, InstanceId),
@@ -196,6 +195,7 @@ pub(in crate::pool::banked_lifo) proof fn rejected_charge_matches_raw_remainder(
     assert(charges[position] == census.raw_remainder_position(debt, actor).unwrap().1);
 }
 
+/// The paying helper's proposal position is occupied until it finishes settling the predecessor.
 pub(in crate::pool::banked_lifo) proof fn live_payment_position(
     tracked census: &CohortCensus, source: CensusSource<'_>, head: (InstanceId, nat, InstanceId),
     capacity: u32, available: u32, root: CohortRoots::messages, key: DebtKey,
