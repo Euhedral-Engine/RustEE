@@ -6,9 +6,13 @@ use vstd::set_lib::range_set_properties;
 
 use super::super::BankedLifo;
 use super::super::free_ids::{FreeIds, ceil_words};
+use super::super::tagged::census::{CensusSource, CohortCensus};
+use super::CohortRoots;
 use super::epoch_charges::epoch_charges;
 use super::id_model::OccupationId;
 use super::inventory::{Revision, SweepResult, WordObservation, bitmap_inventory};
+use super::rejected_records::RejectedKey;
+use vstd::tokens::InstanceId;
 
 verus! {
 
@@ -84,6 +88,63 @@ pub(in crate::pool::banked_lifo) open spec fn record_accounts(
     } else {
         accounts.dom() == occupied
     }
+}
+
+/// A rejected row is billable at this revision while its exact bitmap occupation is live.
+pub(in crate::pool::banked_lifo) open spec fn sampled_rejection(census: CohortCensus, key: RejectedKey) -> bool {
+    census.rejected().dom().contains(key)
+        && Revision::of(census.records()).has_occupation(census.rejected()[key].binding.occupation)
+}
+
+pub(in crate::pool::banked_lifo) proof fn rejected_positions(
+    tracked census: &CohortCensus, source: CensusSource<'_>, head: (InstanceId, nat, InstanceId),
+    capacity: u32, available: u32, root: CohortRoots::messages,
+) -> (positions: Map<(nat, nat), OccupationId>)
+    requires census.at(source, head, capacity, available, root),
+    ensures
+        positions.dom().subset_of(record_positions(Set::<nat>::range(0, capacity as nat).difference(census.available()))),
+        forall|payer: (nat, nat)| #[trigger] positions.dom().contains(payer)
+            ==> payer.1 == 1 && Revision::of(census.records()).has_occupation(positions[payer]),
+        forall|key: RejectedKey| #[trigger] sampled_rejection(*census, key) ==>
+            exists|payer: (nat, nat)| #[trigger] positions.dom().contains(payer)
+                && positions[payer] == census.rejected()[key].binding.occupation,
+{
+    let lanes = census.raw_lanes();
+    let billable = lanes.dom().filter(|actor: nat| sampled_rejection(*census, lanes[actor]));
+    let second = |actor: nat| (actor, 1nat);
+    let positions = Map::new(billable.map(second), |payer: (nat, nat)| {
+        census.rejected()[lanes[payer.0]].binding.occupation
+    });
+    let allowed = Set::<nat>::range(0, capacity as nat).difference(census.available());
+    assert forall|payer: (nat, nat)| #[trigger] positions.dom().contains(payer) implies {
+        &&& record_positions(allowed).contains(payer)
+        &&& payer.1 == 1
+        &&& Revision::of(census.records()).has_occupation(positions[payer])
+    } by {
+        billable.lemma_map_contains(second, payer);
+        let actor = choose|actor: nat| billable.contains(actor) && #[trigger] second(actor) == payer;
+        assert(payer == (actor, 1nat));
+        assert(lanes.dom().contains(actor));
+        assert(allowed.contains(actor));
+        record_position_present(allowed, payer);
+        assert(sampled_rejection(*census, lanes[actor]));
+        assert(positions[payer] == census.rejected()[lanes[actor]].binding.occupation);
+    }
+    assert forall|key: RejectedKey| #[trigger] sampled_rejection(*census, key) implies
+        exists|payer: (nat, nat)| #[trigger] positions.dom().contains(payer)
+            && positions[payer] == census.rejected()[key].binding.occupation by {
+        let row = census.rejected()[key];
+        assert(row.valid(key));
+        let actor = row.payers().choose();
+        assert(row.payers().contains(actor));
+        assert(lanes.get(actor) == Some(key));
+        assert(billable.contains(actor));
+        let payer = second(actor);
+        billable.lemma_map_contains(second, payer);
+        assert(positions.dom().contains(payer));
+        assert(positions[payer] == row.binding.occupation);
+    }
+    positions
 }
 
 /// Choose one payer for each billed occupation at this sampled revision.
