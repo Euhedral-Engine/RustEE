@@ -355,6 +355,7 @@ pub(in crate::pool::banked_lifo::tagged) proof fn advance_cohort(
         },
         observed.0.value().publication.is_some() ==> registered_publication(observed.0.value().publication.unwrap(), key.10.1),
         observed.1.value() == old(held).1.value().snapshot(next, step.store_message_view),
+        *old(held) == preceding && current == next ==> observed.0.value().debt == observed.1.value().debt,
         observed.0.value().publication.is_some() ==>
             registered_epoch(observed.0.value().publication.unwrap(), key.15, key.9)
             && EpochRegistration::described_by(observed.0.value().publication.unwrap()),

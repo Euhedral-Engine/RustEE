@@ -10,18 +10,21 @@ use vstd::tokens::InstanceId;
 use crate::pool::banked_lifo::free_ids::FreeIds;
 use crate::pool::banked_lifo::tagged::cohort::verus::CensusAnchor;
 use crate::pool::banked_lifo::trusted::backings::{BackingInvariant, BackingPred};
+use crate::pool::banked_lifo::trusted::debt_calls::{DebtCommitted, DebtInvariant};
 use crate::pool::banked_lifo::trusted::id_model::OccupationId;
 use crate::pool::banked_lifo::trusted::inventory::{Revision, bitmap_inventory};
 use crate::pool::banked_lifo::trusted::proposal_custody::{InstalledOccupation, ProposalSample};
 use crate::pool::banked_lifo::trusted::rejected_records::{
     RejectedKey, RejectedRecord, rejected_lanes_match,
 };
+use crate::pool::banked_lifo::trusted::root_records::exact_debt;
 use crate::pool::banked_lifo::trusted::slot_actor_roster::{
     HeadActorState, RosterInvariant, registered_roster,
 };
 use crate::pool::banked_lifo::trusted::slot_actors::members_of;
 use crate::pool::banked_lifo::trusted::{CohortRoots, MetadataKey};
 
+use super::predecessors::PredecessorCensus;
 use super::raw_lanes::RawLaneSnapshot;
 
 verus! {
@@ -31,6 +34,7 @@ pub(in crate::pool::banked_lifo) tracked struct CensusSource<'a> {
     pub tracked epochs: &'a FreeIds,
     pub tracked roster: &'a RosterInvariant,
     pub tracked backing: &'a BackingInvariant,
+    pub tracked debts: &'a DebtInvariant,
 }
 
 pub(in crate::pool::banked_lifo) tracked struct CohortCensus {
@@ -40,17 +44,18 @@ pub(in crate::pool::banked_lifo) tracked struct CohortCensus {
     tracked actors: RawLaneSnapshot,
     ghost available: Set<nat>,
     tracked proposals: ProposalSample,
+    tracked predecessors: PredecessorCensus,
 }
 
 impl CensusSource<'_> {
     pub(in crate::pool::banked_lifo) open spec fn namespaces(self) -> ISet<int> {
         iset![self.records.inventory_namespace(), self.epochs.inventory_namespace(), self.roster.namespace(),
-            self.backing.namespace()]
+            self.backing.namespace(), self.debts.namespace()]
     }
 
     pub(in crate::pool::banked_lifo) open spec fn registered(
         self, records: InstanceId, epoch_keys: Map<nat, MetadataKey>,
-        catalog: InstanceId, capacity: u32, head_ns: int, backing: InstanceId,
+        catalog: InstanceId, capacity: u32, head_ns: int, backing: InstanceId, debts: InstanceId,
     ) -> bool {
         let record_ns = self.records.inventory_namespace();
         let epoch_ns = self.epochs.inventory_namespace();
@@ -65,11 +70,15 @@ impl CensusSource<'_> {
         &&& self.backing.namespace() != roster_ns && self.backing.namespace() != head_ns
         &&& record_ns != epoch_ns && record_ns != roster_ns && epoch_ns != roster_ns
         &&& head_ns != record_ns && head_ns != epoch_ns && head_ns != roster_ns
+        &&& self.debts.constant() == (records, debts)
+        &&& self.debts.namespace() != head_ns
+        &&& self.debts.namespace() != roster_ns && self.debts.namespace() != self.backing.namespace()
     }
 
     pub(in crate::pool::banked_lifo::tagged::cohort::sample) proof fn sample(
         tracked &self, tracked held: &HeadActorState, head: (InstanceId, nat, InstanceId),
         capacity: u32, available: u32, tracked anchor: CensusAnchor,
+        tracked debt: Option<&DebtCommitted>, tracked debt_credit: OpenInvariantCredit,
         tracked actor_credit: OpenInvariantCredit, tracked record_credit: OpenInvariantCredit,
         tracked epoch_credit: OpenInvariantCredit, tracked backing_credit: OpenInvariantCredit,
     ) -> (tracked census: CohortCensus)
@@ -87,6 +96,8 @@ impl CensusSource<'_> {
             held.0.id() == head.0 && held.0.capacity() == capacity,
             registered_roster(held.0, head.1, head.2, held.1, held.2),
             held.1.dom().len() == available,
+            self.debts.namespace() != self.roster.namespace() && self.debts.namespace() != self.backing.namespace(),
+            exact_debt(if debt.is_some() { Some(*debt.unwrap()) } else { None }, anchor.root().value(), self.debts.constant().1),
         ensures census.at(*self, head, capacity, available, anchor.root()),
         opens_invariants self.namespaces()
     {
@@ -100,8 +111,9 @@ impl CensusSource<'_> {
                 BackingPred::opened(self.backing.constant(), &backing);
                 let tracked proposals = records.sample_proposals(record_credit, &held.0, &current.1);
                 let tracked epochs = epochs.sample_current(epoch_credit);
+                let tracked predecessors = PredecessorCensus::read(&anchor, proposals.borrow_records(), self.debts, debt, debt_credit);
                 let tracked actors = RawLaneSnapshot::read(anchor, &held.0, &backing, &current.1);
-                sampled = CohortCensus { epochs, head, root, actors, available: held.1.dom(), proposals };
+                sampled = CohortCensus { epochs, head, root, actors, available: held.1.dom(), proposals, predecessors };
             });
             assert(sampled.parked() == current.1.value());
             assert(sampled.available == held.1.dom());
@@ -143,6 +155,8 @@ impl CohortCensus {
     pub(in crate::pool::banked_lifo) closed spec fn pending_proposals(self) -> Map<nat, OccupationId> {
         self.proposals.pending()
     }
+
+    pub(in crate::pool::banked_lifo) closed spec fn predecessors(self) -> PredecessorCensus { self.predecessors }
 
     pub(in crate::pool::banked_lifo) closed spec fn proposal_origin(self) -> ProposalSample { self.proposals }
 
@@ -203,6 +217,7 @@ impl CohortCensus {
         available: u32, root: CohortRoots::messages,
     ) -> bool {
         &&& self.head() == head && self.root() == root && self.lanes_at(root, head.0)
+        &&& self.predecessors().at(root, self.records(), source.debts.constant())
         &&& self.records().instance_id() == source.records.inventory_id()
         &&& self.records().key() == self.records().value().revision && self.records().value().valid()
         &&& self.records().value().registered_claims(source.records.capacity() as nat, source.records.locations())
