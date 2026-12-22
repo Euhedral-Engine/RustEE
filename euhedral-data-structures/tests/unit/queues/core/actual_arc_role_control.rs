@@ -156,6 +156,12 @@ fn an_acquired_producer_role_receives_the_enrolled_writer_view() {
             assert(acquired_view@.contains(writer.progress().required_view()));
             assert(writer.matches(flag.id(), observed@.0.load_timestamp + 1));
             assert(!writer.matches(flag.id(), observed@.0.load_timestamp));
+
+            let tracked lease = received.get().tracked_unwrap();
+            let tracked progress = lease.into_progress(flag.id(), observed@.0.load_timestamp + 1);
+            assert(progress.valid());
+            assert(progress.writer().id() == previous.writer().id());
+            assert(acquired_view@.contains(progress.required_view()));
         }
     }
 }

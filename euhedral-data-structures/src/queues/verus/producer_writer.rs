@@ -86,8 +86,11 @@ impl WriterLease {
         Self { flag, stamp, progress: state }
     }
 
-    pub(in crate::queues) proof fn into_progress(tracked self) -> (tracked progress: WriterState)
-        ensures progress == self.progress(),
+    pub(in crate::queues) proof fn into_progress(
+        tracked self, flag: Loc, stamp: nat,
+    ) -> (tracked progress: WriterState)
+        requires self.matches(flag, stamp),
+        ensures progress == self.progress(), progress.valid(),
     {
         self.progress
     }
@@ -102,7 +105,7 @@ impl WriterLease {
             out.1@.contains(view@),
             out.0.thread_view().contains(self.progress().required_view()),
     {
-        let tracked (parked, seen) = ViewAt::new_incl(self.into_progress(), view);
+        let tracked (parked, seen) = ViewAt::new_incl(self.into_progress(flag, stamp), view);
         ThreadView::contains_trans(seen@, view@, self.progress().required_view());
         (parked, seen)
     }
