@@ -69,10 +69,14 @@ impl Inventory {
 
     pub(in crate::pool::banked_lifo) proof fn install_proposal(
         tracked &self, tracked credit: OpenInvariantCredit, tracked proposal: SponsoredProposal,
+        tracked live: &bitmap_inventory::census,
         head: &TaggedHead, cas: CohortCas, entered: ThreadView, returned: ThreadView,
     ) -> (tracked actor: SlotActor)
         requires
             self.valid(), self.owns_proposal(proposal),
+            (live.instance_id(), live.key(), live.value()) == (
+                proposal.occupation().inventory, proposal.occupation().index, proposal.occupation().birth,
+            ),
             CandidateLoan::installed_occupation(proposal.occupation(), head, cas, entered, returned),
         ensures actor == proposal.actor(),
         opens_invariants [self.namespace()]
@@ -80,6 +84,7 @@ impl Inventory {
         let tracked actor;
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
             let tracked mut book = state.1.1.tracked_take();
+            self.match_live_occupation(&state.0, live);
             actor = ProposalCustody::install(&mut book, proposal, head, cas, entered, returned, state.0.value());
             state.1.1 = Some(book);
         });

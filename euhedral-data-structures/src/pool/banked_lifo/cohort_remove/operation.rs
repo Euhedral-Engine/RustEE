@@ -75,6 +75,13 @@ impl BankedLifo {
             tag(mark.element().1.word) == COHORT,
             head.fast.tagged.observes(mark.element().1.word, *mark, old(view)@),
             self.backing_namespace() != head.fast.tagged.namespace(),
+            self.free_records.inventory_namespace() != head.fast.tagged.namespace(),
+            self.free_records.inventory_namespace() != self.backing_namespace(),
+            forall|index: int| 0 <= index < self.records@.len() ==> {
+                let count = #[trigger] self.records@[index].ref_count();
+                count.namespace() != head.fast.tagged.namespace()
+                    && count.namespace() != self.free_records.inventory_namespace()
+            },
             self.debt_namespace() != self.backing_namespace(), self.debt_namespace() != head.fast.tagged.namespace(),
             counter.is_some() == (id != FIRST_EPOCH),
             sponsor.instance_id() == self.slot_actor_id(),
@@ -387,6 +394,7 @@ impl BankedLifo {
         proof_decl! {
             let tracked candidate = prepared.1.tracked_unwrap();
             let tracked loan = prepared.4.tracked_unwrap();
+            let tracked candidate_count = prepared.6.tracked_unwrap();
             let tracked inventory = self.free_records.inventory();
             let tracked settlement_credit = create_open_invariant_credit();
             self.project_record_at(proposed);
@@ -430,7 +438,7 @@ impl BankedLifo {
             proof_with! { Tracked(&mut *view), Tracked(Some(candidate)), Tracked(dependency), Tracked(member_counter),
             Ghost((available, id)), Ghost((available, proposed)), Ghost(CohortAction::Remove),
             Tracked(edit), Tracked(backing), Tracked(debts), Tracked(None), Tracked(None), Tracked(CohortActorEdit::unchanged()),
-            Tracked(Some((inventory, loan))) => Tracked(compared) }
+            Tracked(Some((inventory, loan, candidate_count))) => Tracked(compared) }
             head.fast.tagged.compare_cohort(expected, replacement)
         };
         proof_decl! { let ghost after_cas = view@; let ghost pair = Some((before_cas, after_cas)); }

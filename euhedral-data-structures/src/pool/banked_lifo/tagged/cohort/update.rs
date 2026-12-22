@@ -60,6 +60,8 @@ use euhedral_weak_memory::atomic_weak::*;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 #[cfg(verus_keep_ghost)]
 use vstd::invariant::OpenInvariantCredit;
+#[cfg(verus_keep_ghost)]
+use vstd::open_atomic_invariant_in_proof;
 use vstd::open_atomic_invariant;
 use vstd::prelude::*;
 
@@ -316,27 +318,40 @@ proof fn project_compared_root(key: Key, message: CohortMessage, pair: (u32, usi
 
 /// Settles the bitmap loan inside the comparison that installs the candidate.
 proof fn settle_candidate_actor<'a>(
-    tracked loan: Option<(&Inventory, CandidateLoan)>, tracked mut edit: CohortActorEdit<'a>,
-    tracked credit: OpenInvariantCredit, head: &TaggedHead, cas: CohortCas,
+    tracked loan: Option<(&Inventory, CandidateLoan, &ReferenceCount)>, tracked mut edit: CohortActorEdit<'a>,
+    tracked support: Option<(&ReferenceUnits, Ghost<u64>)>, tracked census_credit: OpenInvariantCredit,
+    tracked count_credit: OpenInvariantCredit, head: &TaggedHead, cas: CohortCas,
     entered: ThreadView, returned: ThreadView, action: CohortAction,
 ) -> (tracked settled: (CohortActorEdit<'a>, Option<SlotActor>))
     requires
         edit.actor.is_none(),
         loan.is_some() == matches!(action, CohortAction::Push | CohortAction::Remove),
+        support.is_some() == loan.is_some(),
         loan.is_some() ==> {
-            let (inventory, candidate) = loan.unwrap();
+            let (inventory, candidate, count) = loan.unwrap();
+            let (live, amount) = support.unwrap();
             &&& inventory.valid() && candidate.belongs_to(inventory.id(), inventory.proposal_registry())
+            &&& count.wf() && count.namespace() != inventory.namespace()
+            &&& live.acquired(count, returned, amount@)
+            &&& live.publication.value().binding.occupation == candidate.occupation()
             &&& CandidateLoan::installed_occupation(candidate.occupation(), head, cas, entered, returned)
         },
     ensures
         settled.0 == edit.with_actor(if action == CohortAction::Push { Some(loan.unwrap().1.actor()) } else { None }),
         settled.1 == if action == CohortAction::Remove { Some(loan.unwrap().1.actor()) } else { None },
         loan.is_some() ==> CandidateLoan::installation_witness(loan.unwrap().1.occupation(), head, cas, entered, returned),
-    opens_invariants if loan.is_some() { iset![loan.unwrap().0.namespace()] } else { iset![] }
+    opens_invariants if loan.is_some() { iset![loan.unwrap().0.namespace(), loan.unwrap().2.namespace()] } else { iset![] }
 {
     if loan.is_some() {
-        let tracked (inventory, candidate) = loan.tracked_unwrap();
-        let tracked actor = candidate.installed(inventory, credit, head, cas, entered, returned);
+        let tracked (inventory, candidate, count) = loan.tracked_unwrap();
+        let tracked (live, Ghost(amount)) = support.tracked_unwrap();
+        let tracked invariant = count.proof_invariant();
+        let tracked actor;
+        open_atomic_invariant_in_proof!(count_credit => invariant.inner() => state => {
+            let tracked lease = count.live_record(&state, live, returned, amount);
+            let tracked occupation = lease.borrow_census();
+            actor = candidate.installed(inventory, census_credit, occupation, head, cas, entered, returned);
+        });
         if action == CohortAction::Push {
             edit.actor = Some(actor);
         } else {
@@ -360,7 +375,7 @@ impl TaggedHead {
             Tracked(debts): Tracked<&DebtInvariant>,
             Tracked(push_pin): Tracked<Option<(&ReferenceCount, ReferenceUnits)>>,
             Tracked(catalog): Tracked<Option<&SlotActorCatalog>>, Tracked(actor_edit): Tracked<CohortActorEdit<'_>>,
-            Tracked(proposal_loan): Tracked<Option<(&Inventory, CandidateLoan)>>
+            Tracked(proposal_loan): Tracked<Option<(&Inventory, CandidateLoan, &ReferenceCount)>>
             -> evidence: Tracked<(CohortCas, Option<RootProposal>, Option<ReferenceUnits>, Option<RootEdit>,
                 Option<RootEffect>, Option<ReferenceUnits>, Option<DebtCommitted>, Ghost<Option<RawActorRight>>, CohortActorEffect, Option<CandidateLoan>, Option<SlotActor>)>
         requires
@@ -371,11 +386,15 @@ impl TaggedHead {
             actor_edit.actor.is_none(),
             proposal_loan.is_some() == matches!(action, CohortAction::Push | CohortAction::Remove),
             proposal_loan.is_some() ==> {
-                let (inventory, candidate) = proposal_loan.unwrap();
+                let (inventory, candidate, count) = proposal_loan.unwrap();
                 &&& inventory.valid() && candidate.belongs_to(inventory.id(), inventory.proposal_registry())
                 &&& proposal.is_some()
                 &&& candidate.occupation() == proposal.unwrap().0.value().binding.occupation
+                &&& count.wf() && count.key() == proposal.unwrap().0.value().binding.key
+                &&& count.backing_id() == self.backing_id()
                 &&& inventory.namespace() != self.namespace() && inventory.namespace() != backing.namespace()
+                &&& count.namespace() != inventory.namespace() && count.namespace() != self.namespace()
+                &&& count.namespace() != backing.namespace()
             },
             actor_edit.with_actor(if action == CohortAction::Push { Some(proposal_loan.unwrap().1.actor()) } else { None }).accepts(action, self.actor_registration().0, self.capacity(),
                 if proposal.is_some() {
@@ -624,7 +643,7 @@ impl TaggedHead {
             if dependency.is_some() { dependency.unwrap().count.namespace() }
                 else if member_counter.is_some() { member_counter.unwrap().namespace() }
                 else if push_pin.is_some() { push_pin.unwrap().0.namespace() } else { self.namespace() }].union(actor_edit.namespaces())
-                .union(if proposal_loan.is_some() { iset![proposal_loan.unwrap().0.namespace()] } else { iset![] })
+                .union(if proposal_loan.is_some() { iset![proposal_loan.unwrap().0.namespace(), proposal_loan.unwrap().2.namespace()] } else { iset![] })
         no_unwind
     )]
     pub(in crate::pool::banked_lifo) fn compare_cohort(
@@ -639,6 +658,7 @@ impl TaggedHead {
             let tracked escrow_credit = create_open_invariant_credit();
             let tracked actor_credit = create_open_invariant_credit();
             let tracked proposal_credit = create_open_invariant_credit();
+            let tracked candidate_count_credit = create_open_invariant_credit();
             let result;
             open_atomic_invariant!(backing.inner() => registered => {
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
@@ -817,8 +837,18 @@ impl TaggedHead {
                             encoding.same_word(previous, next);
                             assert(false);
                         }
+                        let tracked support = if proposal_loan.is_some() {
+                            let current = held.1.value();
+                            current.forward_budget(encoding, new, step.store_message_view, vs@);
+                            let tracked budget = self.record_roots.borrow().live_budget(current.budget.unwrap(), &held.1);
+                            Some(budget.live(&registered, current.publication().unwrap(), current.root.unwrap().1,
+                                self.backing_id(), next.0, vs@))
+                        } else {
+                            None
+                        };
                         let tracked (actor_edit, installed) = settle_candidate_actor(
-                            proposal_loan, actor_edit, proposal_credit, self, comparison, caller, vs@, action,
+                            proposal_loan, actor_edit, support, proposal_credit, candidate_count_credit,
+                            self, comparison, caller, vs@, action,
                         );
                         let tracked (actors, actor_effect) = move_cohort_actors(
                             action, key.16, key.4, encoding, previous, next, tip.0, raw_actor,

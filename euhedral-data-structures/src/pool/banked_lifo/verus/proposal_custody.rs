@@ -472,14 +472,13 @@ impl ProposalCustody {
             Self::wf(*old(state)), Self::owns(*old(state), proposal),
             CandidateLoan::installed_occupation(proposal.occupation(), head, cas, entered, returned),
             Self::installed_live(*old(state), snapshot),
+            snapshot.occupations.get(proposal.occupation().index) == Some(proposal.occupation().birth),
         ensures
             Self::installed_live(*final(state), snapshot),
             Self::installed(*final(state)) ==
-                if snapshot.occupations.get(proposal.occupation().index) == Some(proposal.occupation().birth) {
                 Self::installed(*old(state)).insert(proposal.occupation().index, InstalledOccupation {
                     occupation: proposal.occupation(), publication: cas.roots.unwrap().1,
-                })
-            } else { Self::installed(*old(state)) },
+                }),
             Self::wf(*final(state)), Self::registry(*final(state)) == Self::registry(*old(state)),
             Self::id(*final(state)) == Self::id(*old(state)),
             Self::active(*final(state)) == Self::active(*old(state)).remove(proposal.actor().key()),
@@ -487,16 +486,14 @@ impl ProposalCustody {
     {
         let ghost occupation = proposal.occupation();
         let tracked (actor, mut right) = Self::collect(state, proposal);
-        if snapshot.occupations.get(occupation.index) == Some(occupation.birth) {
-            let index = occupation.index;
-            if state.1.1.value().dom().contains(index) {
-                let tracked prior = state.0.installed_at(index, &state.1.1);
-                right.unique(prior);
-                assert(false);
-            }
-            let root = InstalledOccupation { occupation, publication: cas.roots.unwrap().1 };
-            state.0.install_root(root, right, &mut state.1.1, right);
+        let index = occupation.index;
+        if state.1.1.value().dom().contains(index) {
+            let tracked prior = state.0.installed_at(index, &state.1.1);
+            right.unique(prior);
+            assert(false);
         }
+        let root = InstalledOccupation { occupation, publication: cas.roots.unwrap().1 };
+        state.0.install_root(root, right, &mut state.1.1, right);
         actor
     }
 
