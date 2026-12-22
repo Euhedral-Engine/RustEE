@@ -831,6 +831,7 @@ impl FreeIds {
                     &&& conflict.point.loc() == word.loc()
                     &&& conflict.changed()
                     &&& initial + retries <= conflict.at
+                    &&& conflict.bounds_prefix(initial, retries)
                 }
             },
             match out {
@@ -906,6 +907,7 @@ impl FreeIds {
                     &&& last.unwrap().point.loc() == word.loc()
                     &&& last.unwrap().changed()
                     &&& first + retries <= last.unwrap().at <= previous.at()
+                    &&& last.unwrap().bounds_prefix(first, retries)
                 },
                 prior.is_some() ==> prior.unwrap().instance_id() == inventory.id(),
         ))]
@@ -937,6 +939,7 @@ impl FreeIds {
                     assert(previous.bits() & mask == 0 && seen.5.bits() & mask != 0);
                     let conflict = word.read_progress(&previous, &seen.5, entered);
                     retries = retries + 1;
+                    conflict.bound_prefix(first, retries);
                     last = Some(conflict);
                     previous = seen.5;
                 }
@@ -973,6 +976,7 @@ impl FreeIds {
                         pending_charge = claim.4;
                         let conflict = word.read_progress(&previous, &claim.6, entered);
                         retries = retries + 1;
+                        conflict.bound_prefix(first, retries);
                         last = Some(conflict);
                         previous = claim.6;
                     }

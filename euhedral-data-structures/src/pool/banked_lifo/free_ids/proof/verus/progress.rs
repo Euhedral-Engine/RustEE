@@ -71,6 +71,23 @@ impl WordConflict {
         &&& h.value(previous) != h.value(self.at)
     }
 
+    pub(in crate::pool::banked_lifo) open spec fn bounds_prefix(
+        self, initial: nat, retries: nat,
+    ) -> bool {
+        forall|cutoff: nat| #[trigger] unchanged_after(self.point.hist(), cutoff) ==>
+            initial + retries <= cutoff
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn bound_prefix(self, initial: nat, retries: nat)
+        requires self.changed(), initial + retries <= self.at,
+        ensures self.bounds_prefix(initial, retries),
+    {
+        assert forall|cutoff: nat| #[trigger] unchanged_after(self.point.hist(), cutoff)
+            implies initial + retries <= cutoff by {
+            self.within_unchanging_suffix(initial, retries, cutoff);
+        }
+    }
+
     pub(in crate::pool::banked_lifo) proof fn within_unchanging_suffix(
         self, initial: nat, retries: nat, cutoff: nat,
     )
