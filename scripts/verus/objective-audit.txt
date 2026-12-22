@@ -77,6 +77,7 @@ euhedral-data-structures/src/queues/verus/chunk_window.rs RingKey objective
 euhedral-data-structures/src/queues/verus/chunk_window.rs SampleFrom objective
 euhedral-data-structures/src/queues/verus/chunk_window.rs Side objective
 euhedral-data-structures/src/queues/verus/chunk_window.rs Window objective
+euhedral-data-structures/src/queues/verus/front_history.rs FrontMessage objective
 euhedral-data-structures/src/queues/verus/ownership.rs LedgerEvent objective
 euhedral-data-structures/src/queues/verus/ownership.rs Occurrence objective
 euhedral-data-structures/src/queues/verus/ownership.rs OwnsOccurrence objective
