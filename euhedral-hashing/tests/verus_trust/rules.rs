@@ -1203,6 +1203,7 @@ const TAGGED_RETRIES: &[&str] = &[
     "push_tagged",
 ];
 
+const DETACHED_POP: &str = "euhedral-data-structures/src/pool/banked_lifo/cohort_detached/pop.rs";
 const RECORD_PIN: &str = "euhedral-data-structures/src/pool/banked_lifo/pin.rs";
 const METADATA_BITMAP: &str = "euhedral-data-structures/src/pool/banked_lifo/free_ids.rs";
 
@@ -1270,6 +1271,9 @@ fn allows_pool_loop_invariant(path: &str, tokens: &[Token], start: usize) -> boo
         return false;
     }
     let spec_end = close_of(tokens, start + prefix.len() - 2);
+    if path == DETACHED_POP {
+        return allows_detached_pop_loop(tokens, start, start + prefix.len(), spec_end);
+    }
     let suffix = tokens.get(spec_end..).unwrap_or_default();
     let suffix: Vec<_> = suffix
         .iter()
@@ -1326,6 +1330,95 @@ fn allows_pool_loop_invariant(path: &str, tokens: &[Token], start: usize) -> boo
         method_body(tokens, method)
             .is_some_and(|body| body.iter().any(|token| std::ptr::eq(token, &tokens[start])))
     })
+}
+
+fn allows_detached_pop_loop(
+    tokens: &[Token],
+    start: usize,
+    invariant: usize,
+    spec_end: usize,
+) -> bool {
+    let Some(declaration) = tokens
+        .windows(2)
+        .position(|tokens| tokens[0].text == "fn" && tokens[1].text == "pop_detached")
+    else {
+        return false;
+    };
+    if !implementation_item(tokens, declaration, &["impl", "BankedLifo", "{"]) {
+        return false;
+    }
+    let Some(method) = method_body(tokens, "pop_detached") else {
+        return false;
+    };
+    let Some(before_attribute) = start.checked_sub(1).and_then(|at| tokens.get(at)) else {
+        return false;
+    };
+    if before_attribute.text == "]"
+        || !method
+            .iter()
+            .any(|token| std::ptr::eq(token, &tokens[start]))
+        || method
+            .iter()
+            .filter(|token| token.text == "cfg_attr")
+            .count()
+            != 1
+    {
+        return false;
+    }
+    let clauses: Vec<_> = tokens[invariant..spec_end]
+        .iter()
+        .map(|token| token.text.as_str())
+        .collect();
+    let decreases = ["decreases", "observed", ".", "rank", "(", ")", ","];
+    let Some(invariant) = clauses.strip_suffix(&decreases) else {
+        return false;
+    };
+    if invariant.is_empty() || invariant.contains(&"decreases") || invariant.contains(&"ensures") {
+        return false;
+    }
+    let Some(end) = tokens.get(spec_end..spec_end + 5) else {
+        return false;
+    };
+    if !end
+        .iter()
+        .map(|token| token.text.as_str())
+        .eq([")", ")", "]", "loop", "{"])
+    {
+        return false;
+    }
+    let open = spec_end + 4;
+    let close = close_of(tokens, open);
+    let Some(mut source) = tokens.get(open + 1..close) else {
+        return false;
+    };
+    let mut native = Vec::new();
+    while let Some(token) = source.first() {
+        let count = if matches!(token.text.as_str(), "proof" | "proof_decl" | "proof_with")
+            && source.get(1).is_some_and(|token| token.text == "!")
+            && source.get(2).is_some_and(|token| token.text == "{")
+        {
+            close_of(source, 2) + 1
+        } else {
+            native.push(token.text.as_str());
+            1
+        };
+        source = &source[count..];
+    }
+    let expected = super::tokens::tokens(
+        "let slot = current as u32;
+         let cut = (current >> 32) as u32;
+         if cut != 0 { self.install_suffix(epoch, current); }
+         let next = { self.links[slot as usize].load() };
+         let next_word = cursor(next, cut);
+         let result = { epoch.compare_cursor(current, next_word) };
+         match result {
+             Ok(_) => { return { slot }; }
+             Err(actual) => { current = actual; }
+         }",
+    );
+    native
+        .into_iter()
+        .eq(expected.iter().map(|token| token.text.as_str()))
 }
 
 /// A public wake has one checked acquisition and one consuming transition.

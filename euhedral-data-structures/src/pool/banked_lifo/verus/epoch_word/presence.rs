@@ -16,7 +16,8 @@ use vstd::tokens::InstanceId;
 euhedral_weak_memory::objective_tokens!(epoch_presence {
     Instance,
     current,
-    published
+    published,
+    cursor_reads
 });
 
 verus! {
@@ -24,6 +25,7 @@ pub ghost struct EpochPresence {
     pub generation: nat,
     pub present: bool,
     pub active: Option<EpochSegments>,
+    pub progress: Map<nat, (u64, nat)>,
 }
 }
 
@@ -36,6 +38,8 @@ tokenized_state_machine! {
             pub segments: Map<nat, EpochSegments>,
             #[sharding(persistent_set)]
             pub published: Set<nat>,
+            #[sharding(persistent_set)]
+            pub cursor_reads: Set<(nat, nat, (u64, nat))>,
         }
 
         #[invariant]
@@ -44,15 +48,21 @@ tokenized_state_machine! {
             &&& self.published.contains(at) == self.current.present
             &&& self.current.active.is_some() ==> self.current.present
             &&& self.segments.get(at) == self.current.active
+            &&& self.current.active.is_some() ==> self.current.active.unwrap().progress == self.current.progress
+            &&& forall|read: (nat, nat, (u64, nat))| #[trigger] self.cursor_reads.contains(read) ==> {
+                &&& read.0 <= at
+                &&& read.0 == at ==> self.current.present && self.current.progress.get(read.1) == Some(read.2)
+            }
             &&& forall|earlier: nat| #[trigger] self.published.contains(earlier) ==> earlier <= at
             &&& forall|earlier: nat| #[trigger] self.segments.dom().contains(earlier) ==> earlier <= at
         }
 
         init! {
             initialize(generation: nat) {
-                init current = EpochPresence { generation, present: false, active: None };
+                init current = EpochPresence { generation, present: false, active: None, progress: Map::empty() };
                 init segments = Map::empty();
                 init published = Set::empty();
+                init cursor_reads = Set::empty();
             }
         }
 
@@ -60,7 +70,7 @@ tokenized_state_machine! {
             reset(generation: nat) {
                 require(pre.current.generation < generation);
                 require(!pre.current.present);
-                update current = EpochPresence { generation, present: false, active: None };
+                update current = EpochPresence { generation, present: false, active: None, progress: Map::empty() };
             }
         }
 
@@ -70,7 +80,7 @@ tokenized_state_machine! {
                 require(pre.current.active == Some(state));
                 require(state.empty_for_retirement());
                 withdraw segments -= [pre.current.generation => state];
-                update current = EpochPresence { generation, present: false, active: None };
+                update current = EpochPresence { generation, present: false, active: None, progress: Map::empty() };
             }
         }
 
@@ -80,13 +90,14 @@ tokenized_state_machine! {
                 let at = pre.current.generation;
                 add published (union)= set {at};
                 deposit segments += [at => state];
-                update current = EpochPresence { generation: at, present: true, active: Some(state) };
+                update current = EpochPresence { generation: at, present: true, active: Some(state), progress: state.progress };
             }
         }
 
         transition! {
             take(state: EpochSegments) {
                 require(pre.current.active == Some(state));
+                assert(pre.current.progress == state.progress);
                 withdraw segments -= [pre.current.generation => state];
                 update current = EpochPresence { active: None, ..pre.current };
             }
@@ -95,8 +106,31 @@ tokenized_state_machine! {
         transition! {
             put(state: EpochSegments) {
                 require(pre.current.present && pre.current.active.is_none());
+                require(pre.current.progress.submap_of(state.progress));
                 deposit segments += [pre.current.generation => state];
-                update current = EpochPresence { active: Some(state), ..pre.current };
+                update current = EpochPresence { active: Some(state), progress: state.progress, ..pre.current };
+            }
+        }
+
+        transition! {
+            read_cursor(timestamp: nat, message: (u64, nat)) {
+                require(pre.current.present && pre.current.progress.get(timestamp) == Some(message));
+                add cursor_reads (union)= set { (pre.current.generation, timestamp, message) };
+            }
+        }
+
+        property! {
+            exposes_progress(state: EpochSegments) {
+                require(pre.current.active == Some(state));
+                assert(pre.current.progress == state.progress);
+            }
+        }
+
+        property! {
+            agrees_cursor(generation: nat, timestamp: nat, message: (u64, nat)) {
+                have cursor_reads >= set { (generation, timestamp, message) };
+                assert(generation == pre.current.generation ==>
+                    pre.current.progress.get(timestamp) == Some(message));
             }
         }
 
@@ -128,6 +162,9 @@ tokenized_state_machine! {
 
         #[inductive(take)]
         fn take_inductive(pre: Self, post: Self, state: EpochSegments) {}
+
+        #[inductive(read_cursor)]
+        fn read_cursor_inductive(pre: Self, post: Self, timestamp: nat, message: (u64, nat)) {}
 
         #[inductive(put)]
         fn put_inductive(pre: Self, post: Self, state: EpochSegments) {}

@@ -56,6 +56,7 @@ impl Epoch {
             update_success(observed@.0@.0, observed@.0@.1, old(vs)@, final(vs)@,
                 result, result | mask, order, observed@.0@.2),
             observed@.1.ready(self, *access, final(vs)@), observed@.1.word == result | mask,
+            observed@.1.point == observed@.0@.1, observed@.1.at() == observed@.0@.2.load_timestamp + 1,
             self.cursor_published(*access, final(vs)@),
             (observed@.1.binding.value().directory, observed@.1.binding.value().limit) == user.domain(),
         opens_invariants iset![self.namespace(), self.ref_count().namespace()].union(access.namespaces())
@@ -143,6 +144,9 @@ impl Epoch {
                 &&& before.loc() == self.cursor_loc() && after.loc() == self.cursor_loc()
                 &&& event.success_order == Ordering::AcqRel && event.failure_order == Some(Ordering::Acquire)
                 &&& event.weak == Some(false)
+                &&& observed.at() <= event.load_timestamp
+                &&& before.hist().contains_timestamp(observed.at())
+                &&& before.hist().value(observed.at()) == expected
                 &&& match result {
                     Ok(value) => {
                         &&& value == expected
@@ -163,6 +167,10 @@ impl Epoch {
                         &&& effect@.0 == Some(pop) && effect@.1.is_none() && effect@.2.is_some() && effect@.4.is_none()
                         &&& effect@.2.unwrap().ready(self, *access, final(vs)@)
                         &&& effect@.2.unwrap().word == actual
+                        &&& effect@.2.unwrap().at() == event.load_timestamp
+                        &&& effect@.2.unwrap().point == after
+                        &&& observed.at() < effect@.2.unwrap().at()
+                        &&& effect@.2.unwrap().rank() < observed.rank()
                         &&& effect@.2.unwrap().binding.value() == observed.binding.value()
                     },
                 }
@@ -207,6 +215,15 @@ impl Epoch {
                             assert(before.hist().contains_timestamp(event.load_timestamp));
                             assert(old.published <= event.load_timestamp);
                             old.read_cursor(before, words.1, reset, event.load_timestamp);
+                            observed.point.get_timestamp_monotonic(caller, read_view);
+                            observed.point.get_timestamp_loc(before, caller);
+                            assert(observed.at() <= event.load_timestamp);
+                            events.exposes_progress(old, &ledger);
+                            events.agrees_cursor(reset.cursor.last, observed.at(), (expected, observed.rank()),
+                                &ledger, &observed.read);
+                            old.progress_at(before, words.1, reset, observed.at());
+                            assert(before.hist().contains_timestamp(observed.at()));
+                            assert(before.hist().value(observed.at()) == expected);
                             if result.is_ok() {
                                 advance_epoch_word(before, words.0, region, next, event);
                                 let tracked state = events.take(ledger.value().active.unwrap(), &mut ledger);
@@ -222,6 +239,9 @@ impl Epoch {
                                 let tracked state = events.borrow_state(ledger.value().active.unwrap(), &ledger);
                                 state.pending.observe_pop(&pop.0);
                                 state.pending.agree_binding(&observed.binding);
+                                old.progress_across(before, words.1, reset, observed.at(), event.load_timestamp);
+                                assert(observed.at() < event.load_timestamp);
+                                assert(old.rank_at(event.load_timestamp) < observed.rank());
                                 fields = (words, (authority, (events, (ledger, present))));
                                 let tracked read = FieldsPred::observe_cursor(
                                     field_inv.constant(), &fields, self, access, event.load_timestamp, vs@,

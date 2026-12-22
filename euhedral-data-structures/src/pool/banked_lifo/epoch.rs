@@ -302,7 +302,7 @@ impl Epoch {
                     pending = Some(initialized);
                 }
             }
-            let tracked (Tracked(events), Tracked(live), _) = epoch_presence::Instance::initialize(cursor_at, Map::tracked_empty());
+            let tracked (Tracked(events), Tracked(live), _, _) = epoch_presence::Instance::initialize(cursor_at, Map::tracked_empty());
             let ghost reset = EpochReset {
                 presence: events.id(),
                 cursor: FieldStamp { point: cursor_point, last: cursor_at },

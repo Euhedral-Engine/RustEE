@@ -61,15 +61,30 @@ pub(in crate::pool::banked_lifo) tracked struct CursorObservation {
     pub(in crate::pool::banked_lifo) tracked seal: Option<PendingSeal>,
     pub(in crate::pool::banked_lifo) tracked suffix: Option<PendingSuffix>,
     pub(in crate::pool::banked_lifo) ghost word: u64,
+    pub(in crate::pool::banked_lifo) ghost point: AtomicPointsTo<u64>,
+    pub(in crate::pool::banked_lifo) tracked read: epoch_presence::cursor_reads,
 }
 
 impl CursorObservation {
+    pub(in crate::pool::banked_lifo) open spec fn at(self) -> nat { self.read.element().1 }
+
+    pub(in crate::pool::banked_lifo) open spec fn rank(self) -> nat { self.read.element().2.1 }
+
     pub(in crate::pool::banked_lifo) open spec fn ready(self, epoch: &Epoch, access: EpochAccess, view: ThreadView) -> bool {
         let reset = epoch.access_reset(access);
         let data = self.binding.value();
         let cut = (self.word >> 32) as u32;
         &&& self.present.instance_id() == epoch.presence_id()
         &&& self.present.element() == reset.cursor.last
+        &&& self.read.instance_id() == epoch.presence_id()
+        &&& self.read.element().0 == reset.cursor.last
+        &&& self.read.element().2.0 == self.word
+        &&& reset.cursor.last < self.at()
+        &&& self.point.loc() == epoch.cursor_loc()
+        &&& self.point.hist().contains_timestamp(self.at())
+        &&& self.point.hist().value(self.at()) == self.word
+        &&& self.point.get_timestamp(view).is_some()
+        &&& self.at() <= self.point.get_timestamp(view).unwrap()
         &&& self.binding.instance_id() == reset.pending.unwrap() && reset.pending.is_some()
         &&& data.identity == epoch.access_identity(access)
         &&& reset.domain == Some((data.directory, data.limit))
@@ -117,9 +132,56 @@ pub tracked struct EpochSegments {
     pub tracked notices: EpochNotices,
     pub ghost published: nat,
     pub ghost seal: Option<(nat, u32)>,
+    pub ghost progress: Map<nat, (u64, nat)>,
 }
 
 impl EpochSegments {
+    spec fn remaining(pending: nat, sealed: bool) -> nat {
+        2 * pending + if sealed { 0nat } else { 1nat }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn rank_at(self, at: nat) -> nat {
+        self.progress[at].1
+    }
+
+    spec fn valid_progress(self, cursor: AtomicPointsTo<u64>) -> bool {
+        let last = epoch_last(cursor);
+        &&& self.progress.dom() == Set::<nat>::range(self.published, (last + 1) as nat)
+        &&& self.rank_at(last) == Self::remaining(self.pending.pending(), self.seal.is_some())
+        &&& forall|at: nat| self.published <= at <= last ==> {
+            let entry = #[trigger] self.progress[at];
+            entry.0 == cursor.hist().value(at)
+        }
+        &&& forall|earlier: nat, later: nat| self.published <= earlier <= later <= last ==> {
+            let older = #[trigger] self.progress[earlier];
+            let newer = #[trigger] self.progress[later];
+            &&& older.1 >= newer.1
+            &&& older.0 != newer.0 ==> older.1 > newer.1
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn progress_at(
+        self, cursor: AtomicPointsTo<u64>, suffix: AtomicPointsTo<u32>, reset: EpochReset, at: nat,
+    )
+        requires self.valid(cursor, suffix, reset), self.published <= at <= epoch_last(cursor),
+        ensures self.progress.get(at) == Some((cursor.hist().value(at), self.rank_at(at))),
+    {
+        reveal(EpochSegments::valid);
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn progress_across(
+        self, cursor: AtomicPointsTo<u64>, suffix: AtomicPointsTo<u32>, reset: EpochReset, prior: nat, at: nat,
+    )
+        requires self.valid(cursor, suffix, reset), self.published <= prior <= at <= epoch_last(cursor),
+        ensures
+            self.rank_at(prior) >= self.rank_at(at),
+            cursor.hist().value(prior) != cursor.hist().value(at) ==> self.rank_at(prior) > self.rank_at(at),
+    {
+        reveal(EpochSegments::valid);
+        self.progress_at(cursor, suffix, reset, prior);
+        self.progress_at(cursor, suffix, reset, at);
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn accounts_for(
         binding: EpochBinding, links: EpochLinks, pending: PendingEpoch,
     ) -> bool {
@@ -154,6 +216,7 @@ impl EpochSegments {
         &&& self.published == reset.cursor.last + 1 && self.published <= cursor_last
         &&& reset.suffix.last <= suffix_last
         &&& self.cursor_word(cursor.hist().value(cursor_last))
+        &&& self.valid_progress(cursor)
         &&& self.seal.is_some() ==> {
             let (at, slot) = self.seal.unwrap();
             &&& self.published < at <= cursor_last
@@ -281,7 +344,10 @@ impl EpochSegments {
         let tracked bound = pending.bind(binding.data());
         let tracked notices = EpochNotices { binding: bound, seal: None, suffix: None };
         let tracked links = EpochLinks { whole: Some(chain), prefix: None, suffix: None, witness: None };
-        Self { binding, links, pending, notices, published: at, seal: None }
+        let rank = Self::remaining(pending.pending(), false);
+        let progress = Map::empty().insert(at, (next, rank));
+        assert(progress.dom() =~= Set::<nat>::range(at, (epoch_last(after) + 1) as nat));
+        Self { binding, links, pending, notices, published: at, seal: None, progress }
     }
 
     #[verifier::rlimit(12)]
@@ -307,6 +373,7 @@ impl EpochSegments {
             result.published <= event.load_timestamp + 1,
             event.store_message_view.contains(result.binding.origin),
             ((word | mask) as u32) < result.binding.limit,
+            self.progress.submap_of(result.progress),
     {
         self.facts(before, suffix, reset);
         self.read_cursor(before, suffix, reset, event.load_timestamp);
@@ -340,6 +407,12 @@ impl EpochSegments {
         assert((word | mask) as u32 == word as u32) by (bit_vector)
             requires mask == 0 || mask == (cut as u64) << 32,;
         assert(((word | mask) >> 32) as u32 == if seal || previously_sealed { cut } else { 0 }) by (bit_vector)
+            requires
+                (word >> 32) as u32 == if previously_sealed { cut } else { 0 },
+                mask == 0 || mask == (cut as u64) << 32,
+                seal == (mask != 0 && !previously_sealed),
+            ;
+        assert(!seal ==> (word | mask) == word) by (bit_vector)
             requires
                 (word >> 32) as u32 == if previously_sealed { cut } else { 0 },
                 mask == 0 || mask == (cut as u64) << 32,
@@ -381,6 +454,7 @@ impl EpochSegments {
             BackingPred::well_formed(*final(backing), registry), final(backing).0 == old(backing).0,
             result.0.pending.covered(registry), released_for(result.2, handle),
             result.0.valid(after, suffix, reset), result.0.binding == self.binding,
+            self.progress.submap_of(result.0.progress),
             result.1.write.value().at == successor.load.timestamp,
             result.1.write.value().successor == successor.receipt.element().1,
             result.1.write.value().successor == next as u32,
@@ -427,6 +501,7 @@ impl EpochSegments {
             result.1.covered(registry), released_for(result.4, handle),
             result.0.valid(self.binding), result.0.installed() == self.links.installed(),
             self.links.pending(self.binding.cut) > 0,
+            result.1.pending() + 1 == self.pending.pending(),
             result.0.front() == successor.receipt.element().1,
             result.0.front() < self.binding.limit || result.0.front() == END,
             self.seal.is_some() ==> self.links.installed().is_some(),
@@ -475,6 +550,9 @@ impl EpochSegments {
             Self::accounts_for(old.binding, links, pending),
             next as u32 == links.front(),
             old.links.pending(old.binding.cut) == 0 ==> links.pending(old.binding.cut) == 0,
+            pending.pending() <= old.pending.pending(),
+            !seal && next != before.hist().value(event.load_timestamp) ==>
+                pending.pending() < old.pending.pending(),
             notices.valid(old.binding, pending,
                 if seal { Some((event.load_timestamp + 1, links.front())) } else { old.seal },
                 links.installed()),
@@ -491,14 +569,44 @@ impl EpochSegments {
             result.valid(after, suffix, reset),
             result.binding == old.binding, result.published == old.published,
             result.links == links, result.pending == pending,
+            old.progress.submap_of(result.progress),
             result.seal == if seal { Some((event.load_timestamp + 1, links.front())) } else { old.seal },
     {
         reveal(EpochSegments::valid);
         let at = event.load_timestamp + 1;
         links.front_bound(old.binding);
+        let last = event.load_timestamp;
+        let sealed = if seal { Some((at, links.front())) } else { old.seal };
+        let rank = Self::remaining(pending.pending(), sealed.is_some());
+        let progress = old.progress.insert(at, (next, rank));
+        assert(progress.dom() =~= Set::<nat>::range(old.published, (at + 1) as nat));
+        assert(old.progress.submap_of(progress));
+        assert(old.progress[last].0 == before.hist().value(last));
+        assert(old.rank_at(last) >= rank);
+        assert(old.progress[last].0 != next ==> old.rank_at(last) > rank);
+        assert forall|earlier: nat, later: nat| old.published <= earlier <= later <= at implies {
+            let older = #[trigger] progress[earlier];
+            let newer = #[trigger] progress[later];
+            &&& older.1 >= newer.1
+            &&& older.0 != newer.0 ==> older.1 > newer.1
+        } by {
+            if later < at {
+                assert(old.progress[earlier].1 >= old.progress[later].1);
+            } else if earlier < at {
+                assert(old.progress[earlier].1 >= old.progress[last].1);
+                assert(old.progress[earlier].0 != old.progress[last].0 ==>
+                    old.progress[earlier].1 > old.progress[last].1);
+            }
+        }
+        assert forall|time: nat| old.published <= time <= at implies
+            (#[trigger] progress[time]).0 == after.hist().value(time) by {
+            if time != at {
+                assert(after.hist().value(time) == before.hist().value(time));
+            }
+        }
         let tracked result = Self {
             binding: old.binding, links, pending, notices, published: old.published,
-            seal: if seal { Some((at, links.front())) } else { old.seal },
+            seal: sealed, progress,
         };
         assert forall|time: nat| old.published <= time <= at implies {
             let word = #[trigger] after.hist().value(time);
@@ -539,6 +647,7 @@ impl EpochSegments {
             store_insert_history(before, after, next, event.load_timestamp + 1, event.store_message_view),
         ensures
             result.valid(cursor, after, reset), result.binding == self.binding,
+            result.progress == self.progress,
             result.pending.same_membership(self.pending),
             result.links.installed().is_some(), result.links.installed().unwrap().slot == next,
             result.links.installed().unwrap().timestamp == event.load_timestamp + 1,
@@ -578,6 +687,7 @@ impl EpochSegments {
         ensures
             result.valid(cursor, after, reset),
             result.binding == old.binding, result.published == old.published, result.seal == old.seal,
+            result.progress == old.progress,
             result.links == links, result.pending == pending,
     {
         reveal(EpochSegments::valid);
@@ -604,7 +714,7 @@ impl EpochSegments {
         }
         assert forall|time: nat| reset.suffix.last <= time <= at && links.installed().is_none() implies
             #[trigger] after.hist().value(time) == INIT by {}
-        Self { binding: old.binding, links, pending, notices, published: old.published, seal: old.seal }
+        Self { binding: old.binding, links, pending, notices, published: old.published, seal: old.seal, progress: old.progress }
     }
 
     proof fn preserve_custody_change(
@@ -612,7 +722,7 @@ impl EpochSegments {
     )
         requires
             old.valid(cursor, suffix, reset), self.binding == old.binding,
-            self.published == old.published, self.seal == old.seal,
+            self.published == old.published, self.seal == old.seal, self.progress == old.progress,
             self.links.front() == old.links.front(),
             self.links.pending(self.binding.cut) == old.links.pending(old.binding.cut),
             self.links.installed() == old.links.installed(),
@@ -643,6 +753,7 @@ impl EpochSegments {
             out.0.pending.covered(registry), out.4.is_some() == out.2.is_some(),
             out.4.is_some() ==> released_for(out.4.unwrap(), drain.unwrap().1),
             out.0.valid(cursor, suffix, reset), out.0.binding == self.binding,
+            out.0.progress == self.progress,
             out.0.links.installed() == self.links.installed(),
             out.1.is_some() == self.links.installed().is_some(),
             out.1.is_some() ==> {
@@ -670,10 +781,10 @@ impl EpochSegments {
         }
         let tracked (ticket, handle) = drain.tracked_unwrap();
         let old = self;
-        let tracked EpochSegments { binding, links, pending, notices, published, seal } = self;
+        let tracked EpochSegments { binding, links, pending, notices, published, seal, progress } = self;
         let tracked (remaining, pending, chain, released) =
             Self::take_suffix_chain(binding, links, pending, ticket, view, backing, registry, handle);
-        let tracked rest = Self { binding, links: remaining, pending, notices, published, seal };
+        let tracked rest = Self { binding, links: remaining, pending, notices, published, seal, progress };
         rest.preserve_custody_change(old, cursor, suffix, reset);
         (rest, Some(witness), Some(chain), None, Some(released))
     }
