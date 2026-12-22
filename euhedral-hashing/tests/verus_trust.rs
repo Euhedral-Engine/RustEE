@@ -1825,3 +1825,44 @@ fn queue_raw_chunk_ownership_uses_one_box_conversion_and_a_shared_borrow() {
     assert!(!check_path(OTHER, "ptr_ref").is_empty());
     assert!(!check_path(OTHER, "PointsTo").is_empty());
 }
+
+#[test]
+fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
+    const HANDLE_ASSEMBLY: &str =
+        "euhedral-data-structures/src/queues/queue/role_types/handle_assembly.rs";
+    const CORE: &str = "euhedral-data-structures/src/queues/core.rs";
+    const RECOVERY: &str = "euhedral-data-structures/src/queues/chunk/raw_owner.rs";
+    let (_, _, sources) = read_workspace();
+    for (path, before, after, diagnostic) in [
+        (
+            HANDLE_ASSEMBLY,
+            "core: Arc::new(core)",
+            "core: another_owner(core)",
+            "queue owning Arc construction",
+        ),
+        (
+            CORE,
+            "chunk = next;",
+            "std::mem::forget(_boxed); chunk = next;",
+            "cleanup effects",
+        ),
+        (
+            RECOVERY,
+            "boxed.successor().load(Ordering::Relaxed)",
+            "boxed.successor().load(Ordering::Acquire)",
+            "queue final allocation recovery",
+        ),
+    ] {
+        let source = sources.iter().find(|source| source.path == path).unwrap();
+        let check = |text: &str| cleanup_effect_problems(path, &tokens(text));
+        assert!(check(&source.text).is_empty(), "{path}");
+        let altered = source.text.replacen(before, after, 1);
+        assert_ne!(source.text, altered, "{path}");
+        assert!(
+            check(&altered)
+                .iter()
+                .any(|(_, issue)| issue.contains(diagnostic)),
+            "{path}: {diagnostic}"
+        );
+    }
+}

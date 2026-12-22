@@ -32,6 +32,67 @@ impl Drop for Tracked {
     }
 }
 
+/// Records the thread that runs each pending item destructor.
+struct CleanupItem {
+    id: usize,
+    dropped: Arc<Mutex<Vec<(usize, thread::ThreadId)>>>,
+}
+
+impl Drop for CleanupItem {
+    fn drop(&mut self) {
+        self.dropped
+            .lock()
+            .unwrap()
+            .push((self.id, thread::current().id()));
+    }
+}
+
+#[test]
+fn the_last_owner_drops_only_pending_items_on_its_own_thread() {
+    let dropped = Arc::new(Mutex::new(Vec::new()));
+    let (queue, mut producer, mut consumer) = SpscQueue::<CleanupItem>::bounded_with_handles(5);
+    let producer_record = Arc::clone(&dropped);
+    thread::spawn(move || {
+        for id in 0..3 {
+            assert!(
+                producer
+                    .offer(CleanupItem {
+                        id,
+                        dropped: Arc::clone(&producer_record)
+                    })
+                    .is_ok()
+            );
+        }
+    })
+    .join()
+    .expect("the producer publishes before returning its handle");
+    assert!(dropped.lock().unwrap().is_empty());
+
+    let consumer_thread = thread::spawn(move || {
+        let item = consumer.poll().expect("the first item was published");
+        assert_eq!(item.id, 0);
+        drop(item);
+        thread::current().id()
+    })
+    .join()
+    .expect("the consumer takes one item before returning its handle");
+    assert_eq!(*dropped.lock().unwrap(), [(0, consumer_thread)]);
+
+    let final_thread = thread::spawn(move || {
+        drop(queue);
+        thread::current().id()
+    })
+    .join()
+    .expect("the final queue owner runs cleanup");
+    assert_ne!(consumer_thread, final_thread);
+    let mut observed = dropped.lock().unwrap().clone();
+    observed.sort_unstable_by_key(|entry| entry.0);
+    assert_eq!(
+        observed,
+        [(0, consumer_thread), (1, final_thread), (2, final_thread)]
+    );
+}
+
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(if cfg!(miri) { 600 } else { 10 })
 }
