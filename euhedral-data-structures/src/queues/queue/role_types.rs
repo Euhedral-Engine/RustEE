@@ -45,9 +45,18 @@ pub(in crate::queues) proof fn single_requires_exclusive_ownership()
     ensures !Single::MULTI,
 {}
 
+impl Multi {
+    /// Instantiates the shared-role constant in a checked caller.
+    pub proof fn permits_shared_ownership()
+        ensures Multi::MULTI,
+    {}
+}
+
 pub(in crate::queues) proof fn multi_permits_shared_ownership()
     ensures Multi::MULTI,
-{}
+{
+    Multi::permits_shared_ownership();
+}
 
 /// An unbounded or bounded FIFO queue, generic over its producer and consumer roles and slot
 /// storage.
@@ -96,7 +105,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     pub(in crate::queues) closed spec fn arc(&self) -> Arc<Core<T, S>> { self.core }
 
     pub(super) proof fn bind_arc(&self)
-        ensures self.arc() == self.core,
+        ensures
+            self.arc() == self.core,
+            forall |view: ThreadView| #[trigger] self.consumer_checkout_ready(view)
+                <==> self.consumer_checkout_covered(view),
     {}
 
 
@@ -113,6 +125,19 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         &&& handle.carried() matches Some(right)
         &&& right.matches(&self.arc().role_fields().producer_flag())
     }
+
+    pub closed spec fn consumer_checkout_ready(&self, view: ThreadView) -> bool {
+        self.consumer_checkout_covered(view)
+    }
+
+    pub(super) open spec fn consumer_checkout_covered(&self, view: ThreadView) -> bool {
+        &&& self.arc().role_fields().consumer_flag().ready()
+        &&& self.arc().role_fields().consumer_flag().covers_startup(view)
+    }
+
+    pub(super) proof fn consumer_checkout_at(&self, view: ThreadView)
+        ensures self.consumer_checkout_ready(view) == self.consumer_checkout_covered(view),
+    {}
 
     pub closed spec fn consumer_here(&self, handle: &Consumer<T, C, S>) -> bool {
         self.consumer_binding(handle)
@@ -176,6 +201,19 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
 
     pub(in crate::queues) closed spec fn carried_reader(&self) -> Option<ReaderLease> { self.reader@ }
 
+    pub closed spec fn carries_enrolled_reader(&self) -> bool {
+        self.matches_reader_enrollment()
+    }
+
+    pub(in crate::queues) open spec fn matches_reader_enrollment(&self) -> bool {
+        forall |id: vstd::resource::Loc| #[trigger] self.arc().reader_enrolled(id)
+            ==> ReaderLease::reader_id(self.carried_reader()) == Some(id)
+    }
+
+    pub(in crate::queues) proof fn bind_reader_enrollment(&self)
+        ensures self.carries_enrolled_reader() == self.matches_reader_enrollment(),
+    {}
+
     pub closed spec fn can_release(&self, view: ThreadView) -> bool {
         self.release_bound() && self.accessible_at(view)
     }
@@ -185,6 +223,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
     {}
 
     pub(in crate::queues) open spec fn release_bound(&self) -> bool {
+        &&& self.arc().role_fields().consumer_flag().ready()
         &&& self.carried() matches Some(right)
         &&& right.matches(&self.arc().role_fields().consumer_flag())
         &&& right.reader_id() == ReaderLease::reader_id(self.carried_reader())

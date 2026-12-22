@@ -33,6 +33,10 @@ pub mod pool;
 pub mod queues;
 pub mod sync;
 
+#[cfg(verus_keep_ghost)]
+#[path = "../tests/unit/queue_checkout.rs"]
+mod queue_checkout;
+
 /// Compiles and runs the examples in the crate README as doctests.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]

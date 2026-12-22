@@ -60,11 +60,20 @@ of the earlier free write cannot authorize the reissued handle. The
 uses the flag's enrollment receipt to authenticate that identity after
 checkout.
 
-The public bounded constructor still needs to enroll its initialized reader
-before sharing the Core. Bounded construction without an initial handle needs
-to park that reader in the initially free flag. Exclusive cleanup still needs
-to withdraw the parked reader from the adopted allocation and establish
-visibility of the exact terminal slot records.
+The bounded SPSC constructors seal the flag before sharing the Core. With
+initial handles, the consumer receives the original reader alongside its
+held role. Without initial handles, the constructor parks the original reader
+in the initially free flag and retains the matching enrollment receipt in
+the Core. Checked checkout for this startup path requires a receiver view covering the
+initialized slots, because the original false flag write may precede that
+view. The constructor's startup packet supplies this view through the
+checked `bounded_checkout_view` projection. Later releases publish the view
+covering the returned reader's current progress. Bounded queues with a
+multi role accept any initial consumer view on their unattached startup
+path.
+
+Exclusive cleanup still needs to withdraw the parked reader from the adopted
+allocation and establish visibility of its terminal slot records.
 
 ## Handle composition
 

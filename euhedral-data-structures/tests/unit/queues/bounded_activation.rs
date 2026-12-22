@@ -1,16 +1,16 @@
 // verus: proven
 //! Both public constructors deliver the original bounded activation permissions.
 
-use super::chunk::compact_payload;
 use super::queue::role_types::{
     multi_permits_shared_ownership, single_requires_exclusive_ownership,
 };
 use super::queue_utils::MAX_SIZE;
 use super::{CompactPointer, Multi, PointerSlot, Queue, Single};
+use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::prelude::*;
 
 #[verus_verify]
-fn the_bounded_constructor_delivers_the_slot_and_cursor_permissions() {
+fn the_bounded_constructor_installs_the_original_tagged_reader() {
     proof! { assert(3 < MAX_SIZE) by (compute); }
     proof_decl! { let tracked start; }
     let queue = {
@@ -18,16 +18,31 @@ fn the_bounded_constructor_delivers_the_slot_and_cursor_permissions() {
         Queue::<u64, Single, Single>::bounded(3)
     };
     proof! {
+        single_requires_exclusive_ownership();
+        queue.bound_free_start_at_core(3, &start);
         assert(queue.requested_bounded_capacity() == Some(3));
-        queue.bound_start_at_core(3, &start);
-        let tracked (_, producer, head, _, _, _) = queue.arc().into_bounded_start(3, start);
-        assert(producer.positions().head == head.word().loc());
-        assert(producer.positions().tail == 0);
+        let ghost original = start;
+        let tracked actors = start.attached.tracked_unwrap();
+        let ghost core = &*queue.arc();
+        let ghost protocol = core.tagged_bounded_protocol();
+        crate::queues::chunk::empty_slots::tagged_bounded_slots_match(
+            protocol, actors.binding@.slot_values(), actors.key@,
+            crate::queues::core::assembly::activation::bounded_slot_namespace(),
+            actors.reader.id(), actors.writer.id(), actors.slots_seen@,
+        );
+        core.bind_original_slots(actors.binding@.pointer(), actors.binding@.slot_values());
+        assert(protocol.matches_core(core));
+        assert(actors.writer@.tickets.positions().head == core.head_counter().loc());
+        assert(actors.writer@.tickets.positions().tail == 0);
+        assert(core.reader_enrolled(actors.reader.id()));
+        ThreadView::contains_refl(actors.slots_seen@);
+        assert(Queue::<u64, Single, Single>::bounded_startup_covers(original, actors.slots_seen@));
+        assert(queue.consumer_checkout_ready(actors.slots_seen@));
     }
 }
 
 #[verus_verify]
-fn the_compact_constructor_activates_the_original_slot_histories<T: CompactPointer>() {
+fn the_bounded_constructor_installs_the_original_compact_reader<T: CompactPointer>() {
     proof! { assert(3 < MAX_SIZE) by (compute); }
     proof_decl! { let tracked start; }
     let queue = {
@@ -35,8 +50,24 @@ fn the_compact_constructor_activates_the_original_slot_histories<T: CompactPoint
         Queue::<T, Single, Single, PointerSlot<T>>::bounded(3)
     };
     proof! {
-        queue.bound_start_at_core(3, &start);
-        compact_payload::physical::check_initial_activation(&queue.arc(), 3, start);
+        single_requires_exclusive_ownership();
+        queue.bound_free_start_at_core(3, &start);
+        let ghost original = start;
+        let tracked actors = start.attached.tracked_unwrap();
+        let ghost core = &*queue.arc();
+        let ghost protocol = core.compact_bounded_protocol();
+        crate::queues::chunk::empty_slots::compact_bounded_slots_match(
+            protocol, actors.binding@.slot_values(), actors.key@,
+            crate::queues::core::assembly::activation::bounded_slot_namespace(),
+            actors.reader.id(), actors.writer.id(), actors.slots_seen@,
+        );
+        core.bind_original_slots(actors.binding@.pointer(), actors.binding@.slot_values());
+        assert(protocol.matches_core(core));
+        assert(protocol.reader_id() == actors.reader.id());
+        assert(core.reader_enrolled(actors.reader.id()));
+        ThreadView::contains_refl(actors.slots_seen@);
+        assert(Queue::<T, Single, Single, PointerSlot<T>>::bounded_startup_covers(original, actors.slots_seen@));
+        assert(queue.consumer_checkout_ready(actors.slots_seen@));
     }
 }
 

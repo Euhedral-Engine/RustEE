@@ -7,7 +7,8 @@ use vstd::prelude::*;
 
 use super::consumer_claim::{Claim, QueueClaim};
 #[cfg(verus_keep_ghost)]
-use super::consumer_reader::{ReaderEnrollment, ReaderLease};
+use super::consumer_reader::ReaderLease;
+use super::consumer_reader::{PhysicalReader, ReaderEnrollment};
 
 #[cfg(verus_keep_ghost)]
 use super::consumer_claim::claim_namespace;
@@ -33,7 +34,7 @@ pub(super) tracked struct RoleRight {
 
 impl RoleRight {
     pub(super) closed spec fn matches(&self, flag: &RoleFlag) -> bool {
-        self.cell == flag.loc() && self.claim.id() == flag.id() && self.claim@.1
+        self.cell == flag.loc() && self.claim.id() == flag.id() && self.claim@.1 && flag.ready()
     }
 
     pub(super) closed spec fn required_view(&self) -> ThreadView {
@@ -86,13 +87,27 @@ impl RoleFlag {
 
     pub(super) closed spec fn enrollment_id(&self) -> Loc { self.0.enrollment_id() }
 
+    pub(super) closed spec fn ready(&self) -> bool { self.0.ready() }
+
+    pub(super) closed spec fn needs_initial_reader(&self) -> bool { self.0.needs_initial_reader() }
+
+    pub(super) closed spec fn initial_reader_view(&self) -> Option<ThreadView> { self.0.initial_reader_view() }
+
+    pub(super) open spec fn covers_startup(&self, view: ThreadView) -> bool {
+        self.initial_reader_view() matches Some(initial) ==> view.contains(initial)
+    }
+
     #[inline(always)]
-    fn new(held: bool, Ghost(reader_head): Ghost<Option<CellId>>) -> ((flag, initialized): (Self, InitialRole))
+    fn new(held: bool, Ghost(reader_head): Ghost<Option<CellId>>, Ghost(defer_free): Ghost<bool>)
+        -> ((flag, initialized): (Self, InitialRole))
+        requires defer_free ==> !held && reader_head.is_some(),
         ensures
             flag.namespace() == claim_namespace(), flag.reader_head() == reader_head,
+            flag.ready() == !defer_free, flag.needs_initial_reader() == defer_free,
+            flag.initial_reader_view().is_none(),
             initialized_for(&flag, initialized, held),
     {
-        let (claim, Tracked(initial), seen) = QueueClaim::initialize(held, Ghost(reader_head));
+        let (claim, Tracked(initial), seen) = QueueClaim::initialize(held, Ghost(reader_head), Ghost(defer_free));
         let tracked right = if held {
             Some(RoleRight { cell: claim.loc(), claim: initial.tracked_unwrap() })
         } else {
@@ -117,7 +132,10 @@ pub(super) struct RoleFlags {
 impl RoleFlags {
     #[verifier::type_invariant]
     closed spec fn role_modes(&self) -> bool {
-        !self.producer.reader_role() && self.consumer.reader_role()
+        &&& !self.producer.reader_role()
+        &&& self.producer.ready()
+        &&& self.producer.initial_reader_view().is_none()
+        &&& self.consumer.reader_role()
     }
 
     pub(super) closed spec fn producer_flag(&self) -> RoleFlag { self.producer }
@@ -126,7 +144,7 @@ impl RoleFlags {
 
     #[inline]
     pub(super) fn producer(&self) -> (flag: &RoleFlag)
-        ensures *flag == self.producer_flag(), !flag.reader_role(),
+        ensures *flag == self.producer_flag(), !flag.reader_role(), flag.ready(), flag.initial_reader_view().is_none(),
         opens_invariants none
         no_unwind
     {
@@ -144,19 +162,56 @@ impl RoleFlags {
         &self.consumer
     }
 
-    pub(super) fn new(producer_held: bool, consumer_held: bool, Ghost(head): Ghost<CellId>)
+    #[inline(always)]
+    pub(super) fn with_reader_start(
+        producer_held: bool, consumer_held: bool, Ghost(head): Ghost<CellId>, Ghost(defer_free): Ghost<bool>,
+    )
         -> ((flags, initial): (Self, (InitialRole, InitialRole)))
+        requires defer_free ==> !consumer_held,
         ensures
             flags.producer_flag().namespace() == claim_namespace(),
             flags.consumer_flag().namespace() == claim_namespace(),
             flags.consumer_flag().reader_head() == Some(head),
+            flags.consumer_flag().ready() == !defer_free,
+            flags.consumer_flag().needs_initial_reader() == defer_free,
+            flags.consumer_flag().initial_reader_view().is_none(),
             initialized_for(&flags.producer_flag(), initial.0, producer_held),
             initialized_for(&flags.consumer_flag(), initial.1, consumer_held),
     {
-        let (producer, producer_initial) = RoleFlag::new(producer_held, Ghost(None));
-        let (consumer, consumer_initial) = RoleFlag::new(consumer_held, Ghost(Some(head)));
+        let (producer, producer_initial) = RoleFlag::new(producer_held, Ghost(None), Ghost(false));
+        let (consumer, consumer_initial) = RoleFlag::new(consumer_held, Ghost(Some(head)), Ghost(defer_free));
         (Self { producer, consumer }, (producer_initial, consumer_initial))
     }
+
+    #[inline(always)]
+    pub(super) fn prepare_free_reader(
+        &mut self, Ghost(head): Ghost<CellId>, Tracked(initial): Tracked<Option<PhysicalReader>>,
+    ) -> (receipt: Tracked<Option<ReaderEnrollment>>)
+        requires
+            initial.is_some() == old(self).consumer_flag().needs_initial_reader(),
+            initial matches Some(reader) ==> old(self).consumer_flag().reader_head() == Some(head)
+                && !reader@.parked && !reader@.claimed,
+            initial.is_none() ==> old(self).consumer_flag().ready(),
+        ensures
+            final(self).producer_flag() == old(self).producer_flag(),
+            final(self).consumer_flag().ready(), !final(self).consumer_flag().needs_initial_reader(),
+            final(self).consumer_flag().reader_head() == old(self).consumer_flag().reader_head(),
+            final(self).consumer_flag().id() == old(self).consumer_flag().id(),
+            final(self).consumer_flag().enrollment_id() == old(self).consumer_flag().enrollment_id(),
+            initial.is_none() ==> *final(self) == *old(self),
+            receipt@.is_some() == initial.is_some(),
+            initial matches Some(reader) ==> {
+                &&& final(self).consumer_flag().initial_reader_view() == Some(reader@.seen)
+                &&& receipt@.unwrap().id() == final(self).consumer_flag().enrollment_id()
+                &&& receipt@.unwrap()@ == Some(reader.id())
+            },
+        opens_invariants none
+        no_unwind
+    {
+        proof { use_type_invariant(&*self); }
+        self.consumer.0.prepare_free_reader(Ghost(head), Tracked(initial))
+    }
+
 }
 
 /// A strong checkout that reads the latest free Release succeeds.
@@ -180,14 +235,18 @@ pub(super) proof fn checkout_reading_free_release(
 impl RoleFlag {
     #[inline]
     #[verus_spec(acquired =>
-        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(live): Tracked<Option<&RoleRight>>
-            -> acquired_role: (Tracked<Option<RoleRight>>, Ghost<(UpdateData, AtomicHistory<bool>)>, Tracked<Option<ReaderLease>>)
-        requires live matches Some(right) ==> right.matches(self),
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(live): Tracked<Option<&RoleRight>>,
+            Tracked(receipt): Tracked<Option<&ReaderEnrollment>> -> acquired_role: (Tracked<Option<RoleRight>>, Ghost<(UpdateData, AtomicHistory<bool>)>, Tracked<Option<ReaderLease>>)
+        requires
+            self.ready(), self.covers_startup(old(view)@),
+            live matches Some(right) ==> right.matches(self),
+            receipt matches Some(enrollment) ==> enrollment.id() == self.enrollment_id(),
         ensures
             acquired == acquired_role.0@.is_some(),
             live.is_some() ==> !acquired,
             acquired ==> acquired_role.0@.unwrap().matches(self),
             acquired ==> acquired_role.0@.unwrap().reader_id() == ReaderLease::reader_id(acquired_role.2@),
+            acquired && receipt.is_some() ==> ReaderLease::reader_id(acquired_role.2@) == receipt.unwrap()@,
             acquired ==> acquired_role.0@.unwrap().stamp() == acquired_role.1@.0.load_timestamp + 1,
             acquired ==> final(view)@.contains(acquired_role.0@.unwrap().required_view()),
             acquired ==> final(view)@.contains(acquired_role.1@.0.load_message_view),
@@ -216,7 +275,7 @@ impl RoleFlag {
             };
         }
         let (acquired, _claim, _receipt, _reader) = verus_exec_expr! {
-            self.0.try_acquire(Tracked(view), Tracked(held))
+            self.0.try_acquire(Tracked(view), Tracked(held), Tracked(receipt))
         };
         proof_decl! {
             let tracked right = if acquired {
@@ -239,7 +298,7 @@ impl RoleFlag {
         with Tracked(right): Tracked<&mut RoleRight>, Tracked(lease): Tracked<&ReaderLease>
             -> registered: Tracked<ReaderEnrollment>
         requires
-            self.reader_role(), old(right).matches(self), old(right).reader_id().is_none(),
+            self.ready(), self.reader_role(), old(right).matches(self), old(right).reader_id().is_none(),
             lease.matches(self.id(), old(right).stamp()), lease.unclaimed(), self.reader_head() == Some(lease.head()),
         ensures
             final(right).matches(self), final(right).stamp() == old(right).stamp(),
@@ -264,7 +323,7 @@ impl RoleFlag {
     #[verus_spec(
         with Tracked(initial): Tracked<Option<(RoleRight, ReaderLease)>>
             -> enrolled: Tracked<Option<(RoleRight, ReaderLease, ReaderEnrollment)>>
-        requires initial matches Some((right, lease)) ==> {
+        requires self.ready(), initial matches Some((right, lease)) ==> {
             &&& self.reader_role() &&& right.matches(self) &&& right.reader_id().is_none()
             &&& lease.matches(self.id(), right.stamp()) &&& lease.unclaimed() &&& self.reader_head() == Some(lease.head())
         },
@@ -309,7 +368,7 @@ impl RoleFlag {
     )]
     #[verus_spec(
         with Tracked(right): Tracked<&RoleRight>, Tracked(receipt): Tracked<&ReaderEnrollment>
-        requires right.matches(self), receipt.id() == self.enrollment_id(),
+        requires self.ready(), right.matches(self), receipt.id() == self.enrollment_id(),
         ensures right.reader_id() == receipt@,
         opens_invariants [self.namespace()]
         no_unwind
@@ -327,7 +386,7 @@ impl RoleFlag {
         with Tracked(right): Tracked<RoleRight>, Tracked(view): Tracked<&mut ViewSeen>,
             Tracked(reader): Tracked<Option<ReaderLease>> -> released: Ghost<StoreData>
         requires
-            right.matches(self), old(view)@.contains(right.required_view()),
+            self.ready(), right.matches(self), old(view)@.contains(right.required_view()),
             self.reader_role() ==> ReaderLease::reader_id(reader) == right.reader_id(),
             reader matches Some(lease) ==> self.reader_role() && lease.matches(self.id(), right.stamp())
                 && lease.unclaimed() && self.reader_head() == Some(lease.head())
