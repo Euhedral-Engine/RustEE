@@ -2,16 +2,16 @@
 //! Physical slot histories and the consumer's separate visibility floor.
 
 pub(in crate::queues) mod front_loan;
+pub(in crate::queues) mod initialization;
 pub(in crate::queues) mod live;
 pub(in crate::queues) mod publications;
 pub(in crate::queues) mod rear;
 pub(in crate::queues) mod terminal;
 
-use self::live::{LiveInterval, LiveParts, PhysicalWriter, WriterProgress};
+use self::live::{LiveInterval, LiveParts};
 use super::bounded_reuse_view::{acquire_covers_clear, covers_head_message};
 use super::bounded_spsc::{BoundedKey, RearReservation, Window, WindowParts};
 use super::front_history::{FrontMessage, classify_acquire, front_history, record_publication};
-use super::publication_registry::{PublicationInstance, empty_registry};
 use super::sp_credit::{published_latest, sees_latest};
 pub(in crate::queues) use crate::queues::consumer_reader::{
     ClaimedHistory, FrontClaim, PhysicalReader, ReaderProgress,
@@ -210,75 +210,6 @@ pub(in crate::queues) proof fn pack_physical<R: Objective, E: Objective, V>(
 {
     (window.pack(key.window), (cells, (Ghost(publication), (reader, vacant))))
 }
-
-/// Takes the original initialized histories before either role can use the window.
-pub(in crate::queues) proof fn install<R: Objective, E: Objective, V>(
-    key: BoundedKey, vacancy: V, payload: spec_fn(V) -> bool, claim_history: spec_fn(AtomicPointsTo<V>) -> ClaimedHistory,
-    initialized: ThreadView, namespace: int,
-    records: spec_fn(usize, R, AtomicPointsTo<V>, FrontMessage<V>) -> bool,
-    vacant: spec_fn(usize, E, ThreadView) -> bool, tracked vacancies: Map<usize, E>,
-    tracked window: Window<R>, tracked cells: Cells<V>, floor: HeadFloor, producer_seen: ThreadView,
-) -> (tracked out: (PhysicalInvariant<R, E, V>, PhysicalReader, PhysicalWriter, PublicationInstance))
-    requires
-        window.valid(key), window.first() == 0, window.end() == 0,
-        covers_head_message(window.head, floor), producer_seen.contains(floor.seen),
-        window.tickets.visible(producer_seen),
-        window.tickets.positions().epoch == floor.position + 2 * key.capacity,
-        window.claim.is_none(), window.reservation().is_none(),
-        window.head_ticket() == 0, window.tail_ticket() == 0,
-        sees_latest(window.head.word(), initialized, window.head.tip()),
-        window.released == 0, window.cleared == 0,
-        window.rights == Map::empty(), window.retired == Map::empty(),
-        key.cells.len() <= usize::MAX,
-        forall |i: usize| #[trigger] cells.contains_key(i) <==> i < key.cells.len(),
-        forall |i: usize| #[trigger] vacancies.contains_key(i) <==> i < key.cells.len(),
-        forall |i: usize| i < key.cells.len() ==> vacant(i, #[trigger] vacancies[i], initialized),
-        forall |i: usize| i < key.cells.len() ==> {
-            let (point, ready) = #[trigger] cells[i];
-            &&& point.loc() == key.cells[i as int]
-            &&& point.hist().is_singleton(ready@.0, (vacancy, ready@.1))
-            &&& point.get_timestamp(ready@.1) matches Some(seen) && ready@.0 <= seen
-            &&& initialized.contains(ready@.1)
-        },
-    ensures
-        out.0.constant() == (PhysicalKey { window: key, vacancy, payload, claim_history, records, vacant, initial: initialized, reader: out.1.id(), writer: out.2.id(), registry: Some(out.3.id()) }),
-        out.0.namespace() == namespace,
-        out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, parked: false, seen: initialized }),
-        out.2@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: producer_seen, floor, pending_refresh: None }),
-{
-    let tracked (reader, owner) = GhostVarAuth::new(ReaderProgress {
-        ticket: 0, published: 0, claim: None, parked: false, seen: initialized,
-    });
-    let tracked (writer, writer_owner) = GhostVarAuth::new(WriterProgress {
-        tickets: window.tickets, end: window.end(), reserved: false, seen: producer_seen, floor, pending_refresh: None,
-    });
-    let tracked (publication_instance, publication_registry) = empty_registry();
-    let tracked journal = (publication_registry, Map::tracked_empty());
-    let ghost physical = PhysicalKey {
-        window: key, vacancy, payload, claim_history, records, vacant, initial: initialized,
-        reader: owner.id(), writer: writer_owner.id(), registry: Some(publication_instance.id()),
-    };
-    let ghost publication = Map::<usize, (int, FrontMessage<V>)>::empty();
-    assert forall |i: usize| i < key.cells.len() implies {
-        let cell = #[trigger] cells[i];
-        &&& cell_valid(physical, i, cell, None, initialized)
-        &&& vacancy_origin(physical, window, i, cell)
-    } by {
-        let p = cells[i].0;
-        let initial = cells[i].1@.0;
-        assert(p.hist().get_value(initial) == Some(vacancy));
-        assert forall |stamp: nat| #[trigger] p.hist().contains_timestamp(stamp) implies {
-            let word = p.hist().value(stamp);
-            word == vacancy || payload(word)
-        } by {
-            assert(stamp == initial);
-        };
-    };
-    let tracked state = pack_physical(physical, window, cells, publication, reader, vacancies);
-    let tracked live = live::assemble(physical, state, writer, None, journal);
-    (ObjectiveInvariant::new(physical, live, namespace), owner, writer_owner, publication_instance)
-}
-
 
 /// Consumes the FIFO right only when the physical Acquire observed its publication.
 pub(in crate::queues) proof fn receive<R: Objective, E: Objective, V>(

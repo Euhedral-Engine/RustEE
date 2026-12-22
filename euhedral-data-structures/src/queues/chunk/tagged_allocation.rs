@@ -6,10 +6,12 @@ use crate::collections::vec_support::{vec_push_reserved, vec_with_capacity};
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::HeadFloor;
 #[cfg(verus_keep_ghost)]
+use crate::queues::verus::bounded_physical::initialization::prepare;
+#[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::live::{PhysicalWriter, WriterProgress};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::{
-    Cells, ClaimedHistory, PhysicalInvariant, PhysicalReader, ReaderProgress, install,
+    Cells, ClaimedHistory, PhysicalInvariant, PhysicalReader, ReaderProgress,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_reuse_view::covers_head_message;
@@ -235,10 +237,10 @@ pub(in crate::queues) proof fn install_physical<T, R: Objective>(
         assert(values[i].value() == original[i].0);
         assert(original.contains_key(i));
     };
-    let tracked (invariant, reader, writer, registry) = install(key, EMPTY, tagged_payload_word(), |point: AtomicPointsTo<u8>| ClaimedHistory::Tag(Ghost(point)), initialized@,
-        namespace, records, |i, value, seen| tagged_vacancy(slots, i, value, seen),
+    let tracked (prepared, reader, writer, registry) = prepare(key, EMPTY, tagged_payload_word(), |point: AtomicPointsTo<u8>| ClaimedHistory::Tag(Ghost(point)), initialized@,
+        records, |i, value, seen| tagged_vacancy(slots, i, value, seen),
         values, window, histories, floor, producer_seen@);
-    (invariant, reader, initialized, writer, registry)
+    (prepared.install(namespace), reader, initialized, writer, registry)
 }
 
 } // verus!

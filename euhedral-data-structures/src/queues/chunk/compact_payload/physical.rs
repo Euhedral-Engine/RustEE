@@ -346,13 +346,14 @@ impl<T: CompactPointer> CompactBoundedState<T> {
     {
         assert(key.cells =~= physical_cells(values, |slot: PointerSlot<T>| slot.bounded_word()));
         let tracked concrete = window.initial_for::<PublicationParts<T>>(key, floor, seen@);
-        let tracked (slots, reader, initial, writer, registry) = compact_allocation::install_physical(
-            values, key, namespace, |i, data, point, message| records(values, i, data, point, message),
+        let tracked (prepared, reader, initial, writer, registry) = compact_allocation::prepare_physical(
+            values, key, |i, data, point, message| records(values, i, data, point, message),
             init, concrete, floor, seen, allocation_seen);
-        assert(slots.constant().records == (|i: usize, right: PublicationParts<T>,
+        assert(prepared.key().records == (|i: usize, right: PublicationParts<T>,
             point: AtomicPointsTo<*mut u8>, message: FrontMessage<*mut u8>| records(values, i, right, point, message)));
-        assert(slots.constant().vacant == (|_i: usize, _right: (), _view: ThreadView| true));
-        let tracked (parking, parking_start) = initialize(slots.constant(), values);
+        assert(prepared.key().vacant == (|_i: usize, _right: (), _view: ThreadView| true));
+        let tracked (parking, parking_start) = initialize(prepared.key(), values);
+        let tracked slots = prepared.install(namespace);
         let tracked state = Self { values, slots, registry, parking, parking_start: Some(parking_start) };
         assert(state.has_typed_custody());
         (state, reader, initial, writer)

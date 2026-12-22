@@ -8,11 +8,11 @@ use crate::queues::queue_utils::LINK_ADDRESS;
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::HeadFloor;
 #[cfg(verus_keep_ghost)]
+use crate::queues::verus::bounded_physical::initialization::{InitializedWindow, prepare};
+#[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::live::{PhysicalWriter, WriterProgress};
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::bounded_physical::{
-    ClaimedHistory, PhysicalInvariant, PhysicalReader, ReaderProgress, install,
-};
+use crate::queues::verus::bounded_physical::{ClaimedHistory, PhysicalReader, ReaderProgress};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_reuse_view::covers_head_message;
 #[cfg(verus_keep_ghost)]
@@ -97,13 +97,13 @@ proof fn compact_vacancies(len: usize) -> (tracked rights: Map<usize, ()>)
     }
 }
 
-/// Installs the actual pointer-word permissions returned by compact allocation.
-pub(in crate::queues) proof fn install_physical<T: CompactPointer, R: Objective>(
-    slots: Seq<PointerSlot<T>>, key: BoundedKey, namespace: int,
+/// Packages the actual pointer-word permissions returned by compact allocation.
+pub(in crate::queues) proof fn prepare_physical<T: CompactPointer, R: Objective>(
+    slots: Seq<PointerSlot<T>>, key: BoundedKey,
     records: spec_fn(usize, R, AtomicPointsTo<*mut u8>, crate::queues::verus::front_history::FrontMessage<*mut u8>) -> bool,
     tracked init: CompactInitialization, tracked window: Window<R>, floor: HeadFloor, tracked producer_seen: ViewSeen,
     tracked allocation_seen: ViewSeen,
-) -> (tracked out: (PhysicalInvariant<R, (), *mut u8>, PhysicalReader, ViewSeen, PhysicalWriter, PublicationInstance))
+) -> (tracked out: (InitializedWindow<R, (), *mut u8>, PhysicalReader, ViewSeen, PhysicalWriter, PublicationInstance))
     requires
         initialized_compact(slots, init.0, init.1@),
         slots.len() == key.cells.len(), slots.len() <= usize::MAX,
@@ -118,16 +118,16 @@ pub(in crate::queues) proof fn install_physical<T: CompactPointer, R: Objective>
         window.released == 0, window.cleared == 0,
         window.rights == Map::empty(), window.retired == Map::empty(),
     ensures
-        out.0.constant().window == key,
-        out.0.constant().vacancy == ptr::null_mut::<u8>(),
-        out.0.constant().payload == compact_payload_word(),
-        out.0.constant().claim_history == (|point: AtomicPointsTo<*mut u8>| ClaimedHistory::Pointer(Ghost(point))),
-        out.0.constant().records == records,
-        out.0.constant().vacant == (|_index: usize, _vacant: (), _seen: ThreadView| true),
-        out.0.constant().reader == out.1.id(), out.0.constant().initial == out.2@,
-        out.0.namespace() == namespace,
-        out.0.constant().writer == out.3.id(),
-        out.0.constant().registry == Some(out.4.id()),
+        out.0.ready(),
+        out.0.key().window == key,
+        out.0.key().vacancy == ptr::null_mut::<u8>(),
+        out.0.key().payload == compact_payload_word(),
+        out.0.key().claim_history == (|point: AtomicPointsTo<*mut u8>| ClaimedHistory::Pointer(Ghost(point))),
+        out.0.key().records == records,
+        out.0.key().vacant == (|_index: usize, _vacant: (), _seen: ThreadView| true),
+        out.0.key().reader == out.1.id(), out.0.key().initial == out.2@,
+        out.0.key().writer == out.3.id(),
+        out.0.key().registry == Some(out.4.id()),
         out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: producer_seen@, floor, pending_refresh: None }),
         out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, parked: false, seen: out.2@ }),
         out.2@.contains(init.1@),
@@ -146,9 +146,9 @@ pub(in crate::queues) proof fn install_physical<T: CompactPointer, R: Objective>
         assert(slots[i as int].bounded_word() == key.cells[i as int]);
     };
     let tracked vacancies = compact_vacancies(slots.len() as usize);
-    let tracked (invariant, reader, writer, registry) =
-        install(key, ptr::null_mut::<u8>(), compact_payload_word(), |point: AtomicPointsTo<*mut u8>| ClaimedHistory::Pointer(Ghost(point)), initialized@, namespace, records, |_, _, _| true, vacancies, window, cells, floor, producer_seen@);
-    (invariant, reader, initialized, writer, registry)
+    let tracked (prepared, reader, writer, registry) =
+        prepare(key, ptr::null_mut::<u8>(), compact_payload_word(), |point: AtomicPointsTo<*mut u8>| ClaimedHistory::Pointer(Ghost(point)), initialized@, records, |_, _, _| true, vacancies, window, cells, floor, producer_seen@);
+    (prepared, reader, initialized, writer, registry)
 }
 
 } // verus!
