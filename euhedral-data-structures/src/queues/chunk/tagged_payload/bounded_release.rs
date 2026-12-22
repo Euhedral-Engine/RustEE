@@ -29,6 +29,13 @@ broadcast use group_thread_view_axioms;
 
 #[verus_verify]
 impl<T> TaggedSlot<T> {
+    /// Publishes the reserved rear item.
+    ///
+    /// # Safety
+    ///
+    /// The caller must own the producer role and the vacant rear slot of this
+    /// fixed allocation. `self` must be that slot, with an uninitialized value
+    /// cell that stays exclusively owned until the FULL Release.
     #[inline(always)]
     #[allow(
         dead_code,
@@ -66,7 +73,11 @@ impl<T> TaggedSlot<T> {
         opens_invariants [protocol.namespace()]
         no_unwind
     )]
-    pub(in crate::queues::chunk) fn publish_bounded_payload(&self, core: &Core<T, Self>, value: T) {
+    pub(in crate::queues::chunk) unsafe fn publish_bounded_payload(
+        &self,
+        core: &Core<T, Self>,
+        value: T,
+    ) {
         proof_decl! {
             let tracked shared = protocol.borrow_slots(core);
             let tracked rear;
@@ -101,7 +112,8 @@ impl<T> TaggedSlot<T> {
             let ghost written;
             self.bounded_word_is_tag();
         }
-        {
+        // SAFETY: The reservation owns this slot, and the original value cell is initialized.
+        unsafe {
             proof_with! {
                 Tracked(protocol), Tracked(writer), Tracked(view), Tracked(rear), Tracked(staged)
                     => (Tracked(returned), Ghost(written))

@@ -31,6 +31,13 @@ broadcast use group_thread_view_axioms;
 
 #[verus_verify]
 impl<T: CompactPointer> PointerSlot<T> {
+    /// Publishes the reserved rear item.
+    ///
+    /// # Safety
+    ///
+    /// The caller must own the producer role and the vacant rear slot of this
+    /// fixed allocation. `self` must be that slot, and its pointer word must
+    /// remain exclusively writable by this producer until publication.
     #[inline(always)]
     #[allow(
         dead_code,
@@ -69,7 +76,7 @@ impl<T: CompactPointer> PointerSlot<T> {
         opens_invariants any
         no_unwind
     )]
-    pub(in crate::queues::chunk) fn publish_bounded_payload(
+    pub(in crate::queues::chunk) unsafe fn publish_bounded_payload(
         &self,
         _core: &Core<T, Self>,
         value: T,
