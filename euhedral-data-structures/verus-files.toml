@@ -297,6 +297,7 @@ proven = [
     "src/queues/verus/bounded_physical.rs",
     "src/queues/verus/bounded_physical/front_loan.rs",
     "src/queues/verus/bounded_physical/front_loan/shared.rs",
+    "src/queues/verus/bounded_physical/initialization.rs",
     "src/queues/verus/bounded_physical/live.rs",
     "src/queues/verus/bounded_physical/publications.rs",
     "src/queues/verus/bounded_physical/rear.rs",
