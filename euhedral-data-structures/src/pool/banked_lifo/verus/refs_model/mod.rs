@@ -14,7 +14,7 @@ use super::metadata::{MetadataBinding, MetadataKey};
 use super::record_fields::FieldStamp;
 use super::refs_history::RefRegion;
 use super::rejected_records::{RejectedRetirement, RejectedRow};
-use super::slot_actors::RawActorRight;
+use super::slot_actors::{RawActorRight, RawLane};
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, group_view_history, store_insert_history};
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
@@ -72,7 +72,7 @@ impl RefState {
             let unit = self.raw_units[actor];
             &&& right.instance_id() == catalog && right.key() == actor
             &&& self.publication.is_some()
-            &&& right.value() == Some((self.publication.unwrap().binding.key.refs.1, self.region.first))
+            &&& right.value() == Some(RawLane::of(self.publication.unwrap().binding, self.region.first))
             &&& unit.raw == Some(actor) && self.units.count(unit) == 1
         }
         &&& forall|unit: RefUnit| #[trigger] self.units.count(unit) > 0 && unit.raw.is_some() ==>
@@ -585,7 +585,7 @@ tokenized_state_machine! {
                 require(pre.state.count != 0 && region.first == pre.state.region.first && region.last >= pre.state.region.last);
                 require(right.instance_id() == pre.slot_catalog.0 && actor < pre.slot_catalog.1);
                 require(pre.state.publication.is_some());
-                require(right.value() == Some((pre.state.publication.unwrap().binding.key.refs.1, region.first)));
+                require(right.value() == Some(RawLane::of(pre.state.publication.unwrap().binding, region.first)));
                 require(!pre.state.raw.dom().contains(actor));
                 let unit = RefUnit { raw: Some(actor), birth: region.first, view: pre.state.start_view };
                 add refs += { unit };
@@ -998,11 +998,11 @@ impl ZeroReferenceCount {
             let tracked inventory_return = sample.clone();
             let tracked (Tracked(pin), Tracked(returned)) = backing.0.release_rejected(row.key(), row.value(), inventory_return,
                 &mut backing.1.0, row, inventory_return);
-            let origin = row.key();
+            let lane = row.value().lane();
             let actor = pin.key();
-            backing.1.1.0.observed_raw_lane(actor, Some(origin), &pin, &backing.1.1.1);
-            assert(census.1.get(actor) == Some(origin));
-            let tracked idle = backing.1.1.0.finish_raw_pin(actor, origin.0, origin.1, pin, &mut backing.1.1.1);
+            backing.1.1.0.observed_raw_lane(actor, Some(lane), &pin, &backing.1.1.1);
+            assert(census.1.get(actor) == Some(lane));
+            let tracked idle = backing.1.1.0.finish_raw_pin(actor, lane, pin, &mut backing.1.1.1);
             let next = BackingPred::rejected_census(*backing);
             assert(next.0.remove(row.key()) =~= census.0.remove(row.key()));
             assert(next.1.remove(idle.key()) =~= census.1.remove(idle.key()));
@@ -1093,7 +1093,7 @@ impl RawRetainer {
         &&& self.present_after(decrement, catalog, amount)
         &&& self.permit.instance_id() == catalog.0
         &&& self.permit.key() == self.actor
-        &&& self.permit.value() == Some(decrement.subject.0)
+        &&& self.permit.value() == Some(RawLane::of(origin.binding, decrement.subject.0.1))
     }
 
     pub(in crate::pool::banked_lifo) proof fn project(

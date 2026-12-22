@@ -135,10 +135,15 @@ old index even after reuse.
 A nonfinal decrement can leave a raw pin or an earlier admitted member
 holding the predecessor. The later cohort sample matches the recorded
 payment to the exact live bitmap occupation. It can charge a raw
-position when the sampled lane still names the same record incarnation.
+position when the sampled lane names the same publication and bitmap
+occupation. The raw pin records the occupation when acquired. Its lane
+remains charged until the reference is released or converted to ordinary
+ownership. A final rejected release keeps the lane charged until the
+bitmap return. Rejected records and surviving raw pins draw their charge
+from that same lane, so one second position identifies one occupation.
 A caller can also lend a live counted membership, its admitted actor,
-and the actor's idle raw right. That right excludes a raw pin in the
-same second position at this sample.
+and the actor's idle raw right. This excludes both raw-backed charges in
+that member's second position at the sample.
 [Surviving references](../../src/pool/banked_lifo/tagged/cohort/sample/proof/verus/survivors.rs)
 
 An actor returned to the Remove caller is distinct from actors in
