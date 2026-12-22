@@ -630,6 +630,11 @@ impl FreeIds {
         ensures
             final(vs)@.contains(old(vs)@),
             Self::scanned_in(scanned@.1, old(vs)@, final(vs)@),
+            charge.is_some() && scanned@.1.dom().contains(0nat) ==> {
+                let first = scanned@.1[0nat];
+                &&& first.charges.is_some()
+                &&& first.charges.unwrap().describes(first.observed(), first.physical(), charge.unwrap(), self.anchor_budget().unwrap().1)
+            },
             match out {
                 Some(id) => {
                     &&& id < bound
@@ -681,6 +686,11 @@ impl FreeIds {
                 self.started(*ready), self.accepts_charge(charge), pending_charge == charge,
                 initial == old(vs)@, vs@.contains(initial),
                 Self::scanned_in(inspected, initial, vs@),
+                charge.is_some() && index > 0 ==> {
+                    let first = inspected[0nat];
+                    &&& first.charges.is_some()
+                    &&& first.charges.unwrap().describes(first.observed(), first.physical(), charge.unwrap(), self.anchor_budget().unwrap().1)
+                },
                 floor.is_some() ==> bound > 0 && floor.unwrap().instance_id() == self.inventory_id(),
                 floor.is_some() && index > 0 ==> Self::follows_floor(*floor.unwrap(), inspected[0].observed()),
             decreases length - index,
@@ -840,6 +850,9 @@ impl FreeIds {
                     &&& held@.4 == charge && held@.5.is_none()
                     &&& observed.witnessed(inventory.id(), inventory.capacity(), inventory.locations(), word.word_index(), word.loc(), word.identity())
                     &&& observed.bits() & mask == 0
+                    &&& observed.charges.is_some() == charge.is_some()
+                    &&& charge.is_some() ==> observed.charges.unwrap().describes(
+                        observed.observed(), observed.physical(), charge.unwrap(), inventory.anchor_budget().unwrap().1)
                     &&& observed.entered.contains(old(vs)@) && observed.returned == final(vs)@
                     &&& prior.is_some() ==> {
                         let before = prior.unwrap();
@@ -871,15 +884,16 @@ impl FreeIds {
             if options == 0 {
                 proof_decl! { let tracked seen; let ghost entered = vs@; }
                 current = {
-                    proof_with! { Tracked(&mut *vs), Tracked(inventory), Tracked(prior) => Tracked(seen) }
+                    proof_with! { Tracked(&mut *vs), Tracked(inventory), Tracked(prior), Tracked(pending_charge) => Tracked(seen) }
                     word.sample()
                 };
+                proof! { pending_charge = seen.4; }
                 if current & mask == 0 {
                     return {
                         proof_decl! {
                             let ghost atomic = seen.1@;
                             let tracked missed = WordObservation {
-                                word_sample: seen.0, snapshot: seen.2, entered, returned: vs@,
+                                word_sample: seen.0, snapshot: seen.2, charges: seen.3@, entered, returned: vs@,
                                 before: atomic.0, after: atomic.1, event: atomic.2,
                             };
                             let tracked held = (None, Some(missed), None, None, pending_charge, None);
