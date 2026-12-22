@@ -3,40 +3,40 @@
 
 use super::BankedLifo;
 #[cfg(verus_keep_ghost)]
+use super::LifoHead;
+#[cfg(verus_keep_ghost)]
 use super::encoding::FIRST_EPOCH;
 use super::record::NO_DEBT;
 #[cfg(verus_keep_ghost)]
-use super::LifoHead;
-#[cfg(verus_keep_ghost)]
 use super::trusted::LinkPublication;
+#[cfg(verus_keep_ghost)]
+use super::trusted::backings::BackingPred;
 #[cfg(verus_keep_ghost)]
 use super::trusted::chain::{ChainEdit, publication_in};
 #[cfg(verus_keep_ghost)]
+use super::trusted::create_open_invariant_credit;
+#[cfg(verus_keep_ghost)]
+use super::trusted::epoch_refs::RetainOrigin;
+#[cfg(verus_keep_ghost)]
+use super::trusted::id_model::IdRelease;
+#[cfg(verus_keep_ghost)]
 use super::trusted::link_model::SeenLink;
+#[cfg(verus_keep_ghost)]
+use super::trusted::record_fields::FieldWrites;
+#[cfg(verus_keep_ghost)]
+use super::trusted::refs_model::{RecordDecrement, ReferenceUnits, carries_raw, carries_raw_join};
+#[cfg(verus_keep_ghost)]
+use super::trusted::root_records::RootProposal;
+#[cfg(verus_keep_ghost)]
+use super::trusted::startup::RecordAllocation;
+#[cfg(verus_keep_ghost)]
+use super::trusted::{BankedReady, RawActorRight};
 #[cfg(verus_keep_ghost)]
 use core::sync::atomic::Ordering::Relaxed;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{group_view_history, load_relaxed};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
-#[cfg(verus_keep_ghost)]
-use super::trusted::{BankedReady, RawActorRight};
-#[cfg(verus_keep_ghost)]
-use super::trusted::epoch_refs::RetainOrigin;
-#[cfg(verus_keep_ghost)]
-use super::trusted::record_fields::FieldWrites;
-#[cfg(verus_keep_ghost)]
-use super::trusted::startup::RecordAllocation;
-#[cfg(verus_keep_ghost)]
-use super::trusted::backings::BackingPred;
-#[cfg(verus_keep_ghost)]
-use super::trusted::create_open_invariant_credit;
-#[cfg(verus_keep_ghost)]
-use super::trusted::id_model::IdRelease;
-#[cfg(verus_keep_ghost)]
-use super::trusted::refs_model::{RecordDecrement, ReferenceUnits, carries_raw, carries_raw_join};
-#[cfg(verus_keep_ghost)]
-use super::trusted::root_records::RootProposal;
 #[cfg(verus_keep_ghost)]
 use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
