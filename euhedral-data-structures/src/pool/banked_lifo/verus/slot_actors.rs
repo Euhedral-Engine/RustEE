@@ -375,12 +375,29 @@ impl InitialHeadActors {
         &&& self.state.1.dom().len() == size
     }
 
+    pub(in crate::pool) closed spec fn members(self) -> Set<nat> { self.state.1.dom() }
+
+    pub(in crate::pool) closed spec fn available_actor(self, id: nat) -> (SlotActor, RawActorRight) { self.state.1[id] }
+
+    pub(in crate::pool) proof fn project_available(
+        tracked &self, catalog: InstanceId, ordinal: nat, selector: InstanceId, size: nat, actor: nat,
+    )
+        requires self.bound(catalog, ordinal, selector, size), self.members().contains(actor),
+        ensures
+            self.available_actor(actor).0.instance_id() == catalog,
+            self.available_actor(actor).0.key() == actor,
+            self.available_actor(actor).0.value() == ActorPhase::Available(ordinal),
+            self.available_actor(actor).1.instance_id() == catalog,
+            self.available_actor(actor).1.key() == actor,
+            self.available_actor(actor).1.value().is_none(),
+    {}
+
     pub(in crate::pool::banked_lifo) proof fn new(
         tracked catalog: &SlotActorCatalog, ordinal: nat, selector: InstanceId,
         tracked actors: HeadActors, tracked ticket: HeadRoster,
     ) -> (tracked initial: Self)
         requires registered_roster(*catalog, ordinal, selector, actors, ticket),
-        ensures initial.bound(catalog.id(), ordinal, selector, actors.dom().len()), initial.capacity() == catalog.capacity(),
+        ensures initial.bound(catalog.id(), ordinal, selector, actors.dom().len()), initial.capacity() == catalog.capacity(), initial.members() == actors.dom(),
     {
         Self { state: (catalog.clone(), actors, ticket) }
     }
@@ -394,6 +411,7 @@ impl InitialHeadActors {
             state.1.dom().len() == size,
     {
         self.state
+        requires self.bound(catalog, ordinal, selector, size), self.members().contains(actor),
     }
 }
 

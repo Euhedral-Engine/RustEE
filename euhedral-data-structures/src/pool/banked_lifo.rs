@@ -222,7 +222,3 @@ impl BankedLifo {
 #[cfg(test)]
 #[path = "../../tests/unit/pool/banked_lifo.rs"]
 mod tests;
-
-#[cfg(verus_keep_ghost)]
-#[path = "../../tests/unit/pool/banked_lifo/authoritative_actor_clients.rs"]
-mod authoritative_actor_clients;

@@ -192,8 +192,9 @@ impl FreeIndexStack {
         &&& startup.keeps_initial_slot_actors() == full
         &&& startup.initial_actors.bound(self.slot_actor_id(), 0, startup.identity.1,
             if full { self.slots() as nat } else { 0nat })
+        &&& startup.initial_actors.members() == if full { Set::<nat>::range(0, self.slots() as nat) } else { Set::<nat>::empty() }
         &&& startup.head_rosters.catalog() == self.slot_actor_id()
-        &&& startup.head_rosters.pending().is_empty()
+        &&& startup.head_rosters.unbound() && startup.head_rosters.pending().is_empty()
         &&& forall|idx: nat| #[trigger] startup.bitmap_owners.dom().contains(idx) <==> !full && idx < self.slots()
         &&& forall|idx: nat| #[trigger] startup.bitmap_owners.dom().contains(idx) ==> {
             &&& startup.bitmap_owners[idx].0 == startup.owners[idx]
@@ -208,7 +209,11 @@ impl FreeIndexStack {
         &self, namespace: int, startup: FreeIndexStackInitial, view: ThreadView,
     )
         requires self.actor_startup(namespace, true, startup, view),
-        ensures startup.initial_actors.bound(self.slot_actor_id(), 0, startup.identity().1, self.slots() as nat),
+        ensures
+            startup.initial_actors.bound(self.slot_actor_id(), 0, startup.identity().1, self.slots() as nat),
+            startup.initial_actors.members() == Set::<nat>::range(0, self.slots() as nat),
+            startup.head_rosters.unbound() && startup.head_rosters.pending().is_empty(),
+            startup.head_rosters.catalog() == self.slot_actor_id(),
     {
         startup.project_receipt();
     }
@@ -451,6 +456,10 @@ impl FreeIndexStack {
         let head = CachePadded::new(head);
         proof_decl! {
             let ghost head_view = headed.1@;
+            range_set_properties(0nat, 1nat);
+            assert(rosters.pending() =~= Set::<nat>::empty());
+            assert(headed.2@.bound(catalog, 0, padded_inner(head).selector_identity().1,
+                if full { capacity as nat } else { 0nat }));
             if !full {
                 range_set_properties(0nat, capacity as nat);
                 assert(headed.0.dom() =~= Set::<nat>::range(0, capacity as nat));
@@ -482,6 +491,13 @@ impl FreeIndexStack {
                 initial_actors: headed.2@, full, head_rosters: rosters, bitmap_owners: installed,
             };
             startup.project_receipt();
+            let ghost stack = Self { head, lifo, in_use };
+            assert(startup.head_rosters.catalog() == lifo.slot_actor_id());
+            assert(startup.head_rosters.pending().is_empty());
+            assert(startup.initial_actors.bound(lifo.slot_actor_id(), 0, startup.identity.1,
+                if full { capacity as nat } else { 0nat }));
+            assert(stack.actor_startup(namespace, full, startup, initialized@));
+            assert(stack.initialized(capacity, full, namespace, initialized@, startup));
             let tracked publication = (initialized, Some(startup), Ghost(storage_requested));
         }
         proof_with! { |= Tracked(publication) }

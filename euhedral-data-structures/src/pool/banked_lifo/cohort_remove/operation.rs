@@ -156,6 +156,7 @@ impl BankedLifo {
                 &&& candidate != id && self.encoding.valid(available, candidate) && self.encoding.record_id(candidate)
                 &&& proposed.1.binding.key == claim.key
                 &&& proposed.1.binding.matches(&self.free_records, candidate)
+                &&& proposed.1.binding.occupation == claim.bit.occupation_id()
                 &&& proposed.0.0 == claim.key.refs.1
                 &&& proposed.0.0 == self.records@[candidate as int].ref_count().id()
                 &&& proposed.1.epoch == selected.identity
@@ -216,6 +217,7 @@ impl BankedLifo {
                 &&& if vacancy.is_some() {
                     let (bit, returned) = vacancy.unwrap();
                     &&& returned.contains(decrement.view)
+                    &&& bit.occupation == decrement.subject.1.binding.occupation
                     &&& self.free_records.released(index, bit, returned, final(view)@)
                 } else { final(view)@ == decrement.view }
             },

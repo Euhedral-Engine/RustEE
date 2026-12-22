@@ -17,6 +17,7 @@ use super::inventory::{SweepResult, WordObservation, bitmap_inventory};
 use super::metadata::{MetadataKey, VacantEpoch};
 use super::pending::PendingEpoch;
 use super::record_fields::VacantRecord;
+use super::slot_actors::{RosterStartup, fresh_permits};
 use euhedral_weak_memory::thread_view::ThreadView;
 
 verus! {
@@ -426,6 +427,8 @@ impl BankedLifo {
         &&& started.vacancy.ready_at(key, started.claimed)
         &&& started.revision.instance_id() == self.free_epochs.inventory_id()
         &&& revision.valid() && started.revision.key() == revision.revision
+        &&& started.bit.occupation_id().birth == revision.revision
+        &&& revision.changed_birth == Some(started.bit.occupation_id().birth)
         &&& revision.occupied.contains(id as nat) && revision.change.is_some()
         &&& revision.change.unwrap().index() == id
         &&& revision.change.unwrap().before.loc() == self.free_epochs.word_at(id).unwrap().0
@@ -438,6 +441,7 @@ impl BankedLifo {
         &&& lease.origin.value().binding.unwrap().registered_by(ready.epoch_registration().0)
         &&& lease.origin.value().binding.unwrap().instance == started.bit.instance_id()
         &&& lease.origin.value().binding.unwrap().bit == started.bit.bit()
+        &&& lease.origin.value().binding.unwrap().occupation == started.bit.occupation_id()
         &&& lease.origin.value().reset.cursor.last > started.vacancy.writer@.cursor.last
         &&& lease.origin.value().reset.suffix.last > started.vacancy.writer@.suffix.last
         &&& started.publication.witnessed(key, started.vacancy.zero.zero.value(), started.claimed, returned)

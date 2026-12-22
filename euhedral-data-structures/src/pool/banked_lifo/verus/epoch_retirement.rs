@@ -42,10 +42,24 @@ impl EpochRetirement {
         self.charge
     }
 
+    pub(in crate::pool::banked_lifo) closed spec fn returned_slot(self) -> Option<(IdRelease, ThreadView)> {
+        self.returned
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn returned_occupation(
+        origin: EpochRefs::publications, returned: Option<(IdRelease, ThreadView)>,
+    ) -> bool {
+        returned.is_some() ==> {
+            &&& origin.value().binding.is_some()
+            &&& returned.unwrap().0.occupation == origin.value().binding.unwrap().occupation
+        }
+    }
+
     pub(in crate::pool::banked_lifo) closed spec fn witnessed(
         self, loc: CellId, ids: &FreeIds, id: usize, entered: ThreadView, finished: ThreadView,
     ) -> bool {
-        valid(loc, ids, id, entered, finished, self.before, self.update, self.returned)
+        &&& valid(loc, ids, id, entered, finished, self.before, self.update, self.returned)
+        &&& Self::returned_occupation(self.origin, self.returned)
     }
 
     pub(in crate::pool::banked_lifo) proof fn new(
@@ -59,8 +73,10 @@ impl EpochRetirement {
             epoch.wf(), epoch.owns_fields(*authority), epoch.ref_count().accepts(charge),
             origin.value().key == epoch.key(),
             valid(epoch.key().refs.0, ids, id, entered, finished, before, update, returned),
+            Self::returned_occupation(origin, returned),
         ensures
-            result.charge() == charge, result.origin() == origin,
+            result.charge() == charge, result.origin() == origin, result.returned_slot() == returned,
+            Self::returned_occupation(result.origin(), result.returned_slot()),
             result.witnessed(epoch.key().refs.0, ids, id, entered, finished),
     {
         Self { charge, origin, before, update, returned }

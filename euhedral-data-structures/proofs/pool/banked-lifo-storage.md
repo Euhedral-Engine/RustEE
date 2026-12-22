@@ -37,11 +37,13 @@ full word vector up front and checks the mask of each initial word.
 Record and epoch bits share that allocator. Their registered keys
 identify which zero receipt and field writer each bit holds. An epoch
 claim takes its exact vacancy, resets the cursor and suffix, and
-publishes the bit lease and writer in the epoch count. The last
-decrement returns those resources with the zero receipt. Releasing
-an epoch pin returns its charge and identifies the actual decrement.
-If the count drops to zero, the release also requires the actual
-bitmap publication to the same bit before returning the charge.
+publishes the bit lease and writer in the epoch count. The occupation's
+birth is the revision that claimed the bit. Epoch allocation links that
+birth to the counted publication. The last decrement returns the
+resources with the zero receipt. Releasing a pin returns its charge and
+identifies the actual decrement. If the count drops to zero, the return
+also identifies the same occupation in the bitmap publication before the
+charge becomes available again.
 A bitmap acquisition returns a unique ID lease below the requested
 bound or a latest masked-zero receipt for each word in the prefix.
 Each receipt ties the Relaxed RMW to the allocator's shared revision

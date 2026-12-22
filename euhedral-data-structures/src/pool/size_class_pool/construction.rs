@@ -74,6 +74,12 @@ pub tracked struct SizeClassPoolInitial {
 }
 
 impl SizeClassPoolInitial {
+    pub(in crate::pool) closed spec fn roster_start(self) -> RosterStartup { self.head_rosters }
+
+    pub(in crate::pool) closed spec fn initial_actor_roster(self, index: nat) -> InitialHeadActors {
+        self.initial_actors[index]
+    }
+
     pub closed spec fn credit_calls(self) -> nat {
         self.issuer.value()
     }
@@ -129,6 +135,7 @@ impl<'a> HeadBuilder<'a> {
             &&& padded_inner(entry.0).uses(self.lifo, names.links)
             &&& padded_inner(entry.0).started(self.lifo, entry.1, self.progress@.owners, names.links, names.heads, names.inline_epoch, false)
             &&& self.view@@.contains(entry.1)
+            &&& self.progress@.initial_actors[i as nat].members().is_empty()
             &&& self.progress@.initial_actors[i as nat].bound(self.lifo.slot_actor_id(), i as nat,
                 padded_inner(entry.0).selector_identity().1, 0)
         }
@@ -205,6 +212,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             names.links, names.heads, names.inline_epoch, false)
         &&& view.contains(startup.head_views[index as int])
         &&& startup.initial_actors[index].bound(self.lifo.slot_actor_id(), index, head.selector_identity().1, 0)
+        &&& startup.initial_actors[index].members().is_empty()
     }
 
     /// Identity of the physical head for this class.
@@ -292,7 +300,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         &&& startup.credit_calls() == 0
         &&& startup.head_views.len() == CLASSES
         &&& startup.initial_actors.dom() == Set::<nat>::range(0, CLASSES as nat)
-        &&& startup.head_rosters.pending().is_empty()
+        &&& startup.head_rosters.unbound() && startup.head_rosters.pending().is_empty()
         &&& startup.head_rosters.catalog() == self.lifo.slot_actor_id()
         &&& forall|i: nat| i < CLASSES ==> #[trigger] self.class_starts_empty(i, base, view, startup)
     }
@@ -312,6 +320,19 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             startup.issuer().instance_id() == self.slots.identity(),
             startup.issuer().value() == 0,
     {
+    }
+
+    pub(in crate::pool) proof fn project_class_actor_startup(
+        &self, max_entries: usize, base: int, view: ThreadView, startup: SizeClassPoolInitial, index: nat,
+    )
+        requires self.started(max_entries, base, view, startup), index < CLASSES,
+        ensures
+            startup.roster_start().unbound() && startup.roster_start().pending().is_empty(),
+            startup.roster_start().catalog() == self.slot_actor_id(),
+            startup.initial_actor_roster(index).members().is_empty(),
+            startup.initial_actor_roster(index).bound(self.slot_actor_id(), index, self.class_head_identity(index).1, 0),
+    {
+        assert(self.class_starts_empty(index, base, view, startup));
     }
 
     pub proof fn started_class(&self, max_entries: usize, base: int, view: ThreadView,
@@ -370,6 +391,24 @@ impl HeadBuilder<'_> {
             self.progress.borrow_mut().owners = built.0;
             self.progress.borrow_mut().trace = trace;
             *self.view.borrow_mut() = built.1;
+            let count = self.lifo.slot_head_count();
+            range_set_properties(ordinal, count);
+            range_set_properties(ordinal + 1, count);
+            range_set_properties(0nat, ordinal);
+            range_set_properties(0nat, ordinal + 1);
+            assert(self.progress@.head_rosters.pending() =~= Set::<nat>::range(ordinal + 1, count));
+            assert(self.progress@.initial_actors.dom() =~= Set::<nat>::range(0, ordinal + 1));
+            assert forall|i: int| 0 <= i < trace.len() implies
+                self.progress@.initial_actors[i as nat].bound(self.lifo.slot_actor_id(), i as nat,
+                    padded_inner(#[trigger] trace[i].0).selector_identity().1, 0) by {
+                if i == ordinal {
+                    assert(self.progress@.initial_actors[i as nat] == built.2@);
+                } else {
+                    assert(trace[i] == saved.progress@.trace[i]);
+                    assert(self.progress@.initial_actors[i as nat] == saved.progress@.initial_actors[i as nat]);
+                }
+            }
+            assert(self.wf());
         }
         padded
     }
@@ -481,19 +520,27 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             range_set_properties(0nat, capacity as nat);
             let ghost shared_owners = owners;
             let ghost allocated_view = built.0@;
+            range_set_properties(0nat, 0nat);
+            assert(Set::<nat>::range(0, 0) =~= Set::<nat>::empty());
+            assert(lifo.slot_actor_capacity() == lifo.capacity());
             assert(lifo.backing_namespace() == base + 6);
         }
         let mut builder = verus_exec_expr! {
             HeadBuilder { lifo: &lifo, progress: Tracked(HeadProgress { owners, trace: Seq::empty(), initial_actors: Map::empty(), head_rosters }),
                 view: Tracked(built.0), names: Ghost(names) }
         };
-        proof_decl! { let ghost before_heads = builder; }
+        proof_decl! {
+            let ghost before_heads = builder;
+            assert(builder.wf());
+        }
         let (heads, _steps) = native::heads::<CLASSES>(&mut builder);
         proof_decl! {
             let ghost steps = _steps@;
             assert(steps[0] == before_heads);
             HeadBuilder::compose_steps(heads, steps, CLASSES as nat);
             assert(builder.progress@.owners == shared_owners);
+            range_set_properties(CLASSES as nat, CLASSES as nat);
+            assert(builder.progress@.head_rosters.pending() =~= Set::<nat>::empty());
             let ghost trace = builder.progress@.trace;
             let tracked HeadProgress { owners, initial_actors, head_rosters, trace: _ } = builder.progress.get();
             let tracked headed = builder.view.get();
@@ -527,12 +574,18 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             };
             assert forall|i: nat| i < CLASSES implies #[trigger] pool.class_starts_empty(i, base, initialized.0@, startup) by {
                 assert(heads@[i as int] == trace[i as int].0);
+                assert(startup.initial_actors[i].bound(lifo.slot_actor_id(), i, pool.class_head_identity(i).1, 0));
                 ThreadView::contains_trans(initialized.0@, headed_view, trace[i as int].1);
             }
             assert forall|i: nat| i < CLASSES implies #[trigger] pool.class_head_ready(i, base) by {
                 assert(heads@[i as int] == trace[i as int].0);
                 assert(padded_inner(trace[i as int].0).uses(&lifo, names.links));
             }
+            assert(startup.initial_actors.dom() == Set::<nat>::range(0, CLASSES as nat));
+            assert(startup.head_rosters.pending().is_empty());
+            assert(startup.head_rosters.catalog() == lifo.slot_actor_id());
+            assert(pool.heads_ready(base));
+            assert(pool.started(max_entries, base, initialized.0@, startup));
             let tracked construction = (initialized.0, Some(startup), Ghost(true));
         }
         proof_with! { |= Tracked(construction) }

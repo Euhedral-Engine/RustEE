@@ -807,6 +807,7 @@ impl BankedLifo {
             final(rosters).pending() == old(rosters).pending().remove(ordinal),
             built@.2@.bound(self.slot_actor_id(), ordinal, head.selector_identity().1,
                 if full { self.capacity() as nat } else { 0nat }),
+            built@.2@.members() == if full { Set::<nat>::range(0, self.capacity() as nat) } else { Set::<nat>::empty() },
     )]
     pub(in crate::pool) fn head(&self, full: bool) -> LifoHead {
         let slot = if full && !self.links.is_empty() {
@@ -1247,7 +1248,13 @@ impl BankedLifo {
             self.free_epochs.started(*ready),
         ensures
             final(vs)@.contains(old(vs)@), retired@.is_some() == (id != FIRST_EPOCH),
-            retired@.is_some() ==> retired@.unwrap().matches(lifetime.identity(), lifetime.charge().unwrap()),
+            retired@.is_some() ==> {
+                let receipt = retired@.unwrap();
+                &&& receipt.matches(lifetime.identity(), lifetime.charge().unwrap())
+                &&& receipt.origin() == lifetime.pin().unwrap().origin
+                &&& EpochRetirement::returned_occupation(receipt.origin(), receipt.returned_slot())
+                &&& receipt.witnessed(lifetime.identity().key.refs.0, &self.free_epochs, id, old(vs)@, final(vs)@)
+            },
             self.epoch_charge(id, if retired@.is_some() { Some(retired@.unwrap().charge()) } else { None }),
         no_unwind
     )]

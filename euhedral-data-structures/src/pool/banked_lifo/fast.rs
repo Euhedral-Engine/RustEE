@@ -122,6 +122,7 @@ impl FastHead {
             final(rosters).pending() == old(rosters).pending().remove(ordinal),
             initialized@.1@.bound(catalog.id(), ordinal, head.tagged.history_id(), chain.order.len()),
             head.tagged.actor_registration() == (catalog.id(), ordinal),
+            initialized@.1@.members() == if actors.is_some() { Set::<nat>::range(0, capacity as nat) } else { Set::<nat>::empty() },
     )]
     pub(super) fn new(slot: u32) -> Self {
         proof_decl! { let tracked started; }
