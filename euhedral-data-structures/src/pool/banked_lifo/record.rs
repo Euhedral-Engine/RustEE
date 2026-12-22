@@ -429,6 +429,7 @@ impl Record {
         requires
             self.wf(), available <= self.ref_count().slot_catalog().1,
             ids.wf(), ids.started(*ready), vacant.fields_ready(self.key(), old(vs)@), vacant.charge.is_none(),
+            vacant.zero.bitmap_ready(),
             ids.owns(id, bit), ids.keys().dom().contains(id as nat), ids.keys()[id as nat] == self.key(),
             lifetime.seen(old(vs)@), lifetime.identity().index() == epoch,
             lifetime.identity().birth.is_some() ==> lifetime.identity().key.registry == self.ref_count().epoch_ids(),
@@ -572,7 +573,7 @@ impl Record {
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(zero): Tracked<ZeroReferenceCount>,
             Tracked(lease): Tracked<RecordLease>, Tracked(ready): Tracked<&IdStart::ready>,
-            Tracked(retired): Tracked<Option<EpochRetirement>>
+            Tracked(retired): Tracked<Option<EpochRetirement>>, Tracked(backing): Tracked<&BackingInvariant>
             -> returned: Tracked<(Ghost<IdRelease>, bitmap_inventory::samples)>
         requires
             self.wf(), ids.wf(), ids.started(*ready), ids.anchor_budget().is_none(),
@@ -580,7 +581,8 @@ impl Record {
             ids.keys().dom().contains(id as nat), ids.keys()[id as nat] == self.key(),
             lease.registered(), lease.key() == self.key(), lease.writer_matches(),
             zero.ready(self.ref_count(), old(vs)@), lease.fields().seen(old(vs)@),
-            lease.can_return_epoch(retired),
+            lease.can_return_epoch(retired), backing.namespace() != ids.namespace(),
+            zero.can_return(lease.binding().occupation, Some(backing.constant().1)),
         ensures
             final(vs)@.contains(old(vs)@),
             ids.released_at_revision(id, returned@.0@, returned@.1, old(vs)@, final(vs)@),
@@ -601,7 +603,7 @@ impl Record {
         proof_decl! {
             let tracked vacancy = MetadataVacancy::for_record(vacant);
         }
-        proof_with! { Tracked(vs), Tracked(bit), Tracked(Some(vacancy)), Tracked(None) => Tracked(released) }
+        proof_with! { Tracked(vs), Tracked(bit), Tracked(Some(vacancy)), Tracked(None), Tracked(Some(backing)) => Tracked(released) }
         ids.release(id);
         proof_decl! { let tracked returned = (released.0, released.1); }
         proof_with! { |= Tracked(returned) }
@@ -967,7 +969,7 @@ impl Record {
                 }
                 open_atomic_invariant!(custody.inner() => debts => {
                     open_atomic_invariant!(invariant.inner() => reference => {
-                    let tracked (counter, (mut ledger, writes)) = reference;
+                    let tracked (counter, (mut ledger, (writes, rejected))) = reference;
                     let ghost caller = vs@;
                     let ghost publication = held.publication.value();
                     let ghost original_units = held.token.multiset();
@@ -975,7 +977,7 @@ impl Record {
                     proof {
                         DebtCustody::confirm(&debts, commit);
                         commit.value().facts(commit.key(), self.key().registry);
-                        self.refs.take_state_facts((counter, (ledger, writes)));
+                        self.refs.take_state_facts((counter, (ledger, (writes, rejected))));
                         assert(original_units.count(unit) > 0);
                         model.live_refs(original_units, held.birth, &ledger, &held.token);
                         model.current_publication(held.birth, publication, &ledger, &held.publication);
@@ -1097,8 +1099,8 @@ impl Record {
                                 assert(original_units.count(item) > 0);
                             }
                         }
-                        self.refs.put_state_facts((counter, (ledger, writes)));
-                        reference = (counter, (ledger, writes));
+                        self.refs.put_state_facts((counter, (ledger, (writes, rejected))));
+                        reference = (counter, (ledger, (writes, rejected)));
                     }
                     });
                 });
