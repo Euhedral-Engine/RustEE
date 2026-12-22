@@ -207,7 +207,7 @@ impl<T> TaggedBoundedState<T> {
             out.0.reader_id() == out.1.id(), out.0.writer_id() == out.3.id(),
             out.0.initial_view() == out.2@, out.0.matches_physical_slots(),
             out.2@.contains(seen@), out.2@.contains(allocation_seen@),
-            out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, parked: false, seen: out.2@ }),
+            out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: out.2@ }),
             out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: seen@, floor, pending_refresh: None }),
     {
         assert(key.cells =~= physical_cells(values, |slot: TaggedSlot<T>| slot.bounded_word()));
@@ -241,7 +241,7 @@ impl<T> TaggedBoundedState<T> {
             out.2.current_for(out.6@.tickets),
             out.6@.tickets.epoch_word().loc() == core.epoch_counter().loc(),
 
-            out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, parked: false, seen: out.5@ }),
+            out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: out.5@ }),
             core.initial_allocation_view() == Some(out.4@),
             out.2 == start.entry_cache(),
     {

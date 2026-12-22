@@ -174,17 +174,71 @@ pub(in crate::queues) open spec fn physical_valid<R: Objective, E: Objective, V>
     }
 }
 
+pub(in crate::queues) type LoanedCell<V> = Option<(usize, CellHistory<V>)>;
+
+/// Only the tracked map owns the slot histories that operations can borrow.
+pub(in crate::queues) open spec fn all_cells<V>(owned: Cells<V>, loan: LoanedCell<V>) -> Cells<V> {
+    match loan {
+        Some((index, cell)) => owned.insert(index, cell),
+        None => owned,
+    }
+}
+
+pub(in crate::queues) proof fn frame_insert<V>(
+    owned: Cells<V>, loan: LoanedCell<V>, index: usize, cell: CellHistory<V>,
+)
+    requires loan matches Some((front, _)) ==> front != index,
+    ensures all_cells(owned.insert(index, cell), loan) == all_cells(owned, loan).insert(index, cell),
+{
+    assert(all_cells(owned.insert(index, cell), loan) =~= all_cells(owned, loan).insert(index, cell));
+}
+
+/// A rear store changes its own row without changing the borrowed front snapshot.
+pub(in crate::queues) proof fn frame_replace<V>(
+    owned: Cells<V>, loan: LoanedCell<V>, index: usize, before: CellHistory<V>, after: CellHistory<V>,
+)
+    requires loan matches Some((front, _)) ==> front != index,
+    ensures
+        all_cells(owned.insert(index, before), loan) == all_cells(owned, loan).insert(index, before),
+        all_cells(owned.insert(index, after), loan).insert(index, before)
+            == all_cells(owned.insert(index, before), loan),
+{
+    frame_insert(owned, loan, index, before);
+    frame_insert(owned, loan, index, after);
+    let complete = all_cells(owned, loan);
+    assert(complete.insert(index, after).insert(index, before) =~= complete.insert(index, before));
+}
+
+pub(in crate::queues) open spec fn loan_floor<V>(loan: LoanedCell<V>) -> Option<(nat, ThreadView)> {
+    match loan {
+        Some((_, cell)) => Some(cell.1@),
+        None => None,
+    }
+}
+
+pub(in crate::queues) open spec fn loan_matches<R, E, V>(
+    key: PhysicalKey<R, E, V>, window: Window<R>, owned: Cells<V>, loan: LoanedCell<V>,
+) -> bool {
+    loan matches Some((index, _)) ==> {
+        &&& window.claim.is_some()
+        &&& index == key.index(window.first() - 1)
+        &&& !owned.contains_key(index)
+    }
+}
+
 pub(in crate::queues) type PhysicalParts<R, E, V> = (
-    WindowParts<R>, (Cells<V>, (Ghost<Publications<V>>, (GhostVarAuth<ReaderProgress>, Map<usize, E>))),
+    WindowParts<R>, (Cells<V>, (Ghost<Publications<V>>, ((GhostVarAuth<ReaderProgress>, Ghost<LoanedCell<V>>), Map<usize, E>))),
 );
 
 pub(in crate::queues) struct PhysicalInterval;
 
 impl<R: Objective, E: Objective, V> InvariantPredicate<PhysicalKey<R, E, V>, PhysicalParts<R, E, V>> for PhysicalInterval {
     closed spec fn inv(key: PhysicalKey<R, E, V>, parts: PhysicalParts<R, E, V>) -> bool {
-        let (window, (cells, (publication, (reader, vacant)))) = parts;
+        let (window, (cells, (publication, ((reader, loan), vacant)))) = parts;
         &&& reader.id() == key.reader
-        &&& physical_valid(key, Window::from_parts(window), cells, publication@, reader@, vacant)
+        &&& reader@.loan_floor == loan_floor(loan@)
+        &&& loan_matches(key, Window::from_parts(window), cells, loan@)
+        &&& physical_valid(key, Window::from_parts(window), all_cells(cells, loan@), publication@, reader@, vacant)
     }
 }
 
@@ -195,20 +249,24 @@ pub(in crate::queues) proof fn physical_parts_valid<R: Objective, E: Objective, 
     key: PhysicalKey<R, E, V>, parts: PhysicalParts<R, E, V>,
 )
     requires PhysicalInterval::inv(key, parts),
-    ensures parts.1.1.1.0.id() == key.reader,
-        physical_valid(key, Window::from_parts(parts.0), parts.1.0, parts.1.1.0@, parts.1.1.1.0@, parts.1.1.1.1),
+    ensures parts.1.1.1.0.0.id() == key.reader, parts.1.1.1.0.0@.loan_floor == loan_floor(parts.1.1.1.0.1@),
+        loan_matches(key, Window::from_parts(parts.0), parts.1.0, parts.1.1.1.0.1@),
+        physical_valid(key, Window::from_parts(parts.0), all_cells(parts.1.0, parts.1.1.1.0.1@),
+            parts.1.1.0@, parts.1.1.1.0.0@, parts.1.1.1.1),
 {}
 
 pub(in crate::queues) proof fn pack_physical<R: Objective, E: Objective, V>(
     key: PhysicalKey<R, E, V>, tracked window: Window<R>, tracked cells: Cells<V>,
     publication: Publications<V>, tracked reader: GhostVarAuth<ReaderProgress>, tracked vacant: Map<usize, E>,
+    loan: LoanedCell<V>,
 ) -> (tracked parts: PhysicalParts<R, E, V>)
-    requires reader.id() == key.reader, physical_valid(key, window, cells, publication, reader@, vacant),
+    requires reader.id() == key.reader, reader@.loan_floor == loan_floor(loan), loan_matches(key, window, cells, loan),
+        physical_valid(key, window, all_cells(cells, loan), publication, reader@, vacant),
     ensures PhysicalInterval::inv(key, parts),
         Window::from_parts(parts.0) == window, parts.1.0 == cells,
-        parts.1.1.0@ == publication, parts.1.1.1 == (reader, vacant),
+        parts.1.1.0@ == publication, parts.1.1.1 == ((reader, Ghost(loan)), vacant),
 {
-    (window.pack(key.window), (cells, (Ghost(publication), (reader, vacant))))
+    (window.pack(key.window), (cells, (Ghost(publication), ((reader, Ghost(loan)), vacant))))
 }
 
 /// Consumes the FIFO right only when the physical Acquire observed its publication.
@@ -226,7 +284,7 @@ pub(in crate::queues) proof fn receive<R: Objective, E: Objective, V>(
     ensures
         PhysicalInterval::inv(key, out.0),
         final(owner).id() == old(owner).id(),
-        final(owner)@.seen == old(owner)@.seen,
+        final(owner)@.seen == old(owner)@.seen, final(owner)@.loan_floor == old(owner)@.loan_floor,
         final(owner)@.published == old(owner)@.published,
         observed == key.vacancy || (key.payload)(observed),
         out.0.1.0 == parts.1.0, out.0.1.1.0@ == parts.1.1.0@,
@@ -256,7 +314,7 @@ pub(in crate::queues) proof fn receive<R: Objective, E: Objective, V>(
         },
 {
     physical_parts_valid(key, parts);
-    parts.1.1.1.0.agree(owner);
+    parts.1.1.1.0.0.agree(owner);
     let ghost ticket = owner@.ticket;
     let ghost index = key.index(ticket);
     let ghost (point, empty) = parts.1.0[index];
@@ -270,7 +328,7 @@ pub(in crate::queues) proof fn receive<R: Objective, E: Objective, V>(
         // Preserve the complete invariant state on an EMPTY observation.
         (parts, None)
     } else {
-        let tracked (window_parts, (cells, (_, (mut reader, vacant)))) = parts;
+        let tracked (window_parts, (cells, (_, ((mut reader, Ghost(loan)), vacant)))) = parts;
         let tracked mut window = Window::unpack(window_parts, key.window);
         let ghost snapshot = window;
         assert(publication.contains_key(index));
@@ -298,7 +356,7 @@ pub(in crate::queues) proof fn receive<R: Objective, E: Objective, V>(
         } by {
             assert(snapshot.rights.contains_key(t));
         };
-        let tracked packed = pack_physical(key, window, cells, publication, reader, vacant);
+        let tracked packed = pack_physical(key, window, cells, publication, reader, vacant, loan);
         (packed, Some(right))
     }
 }
@@ -314,14 +372,15 @@ pub(in crate::queues) proof fn advance_claim_view<R: Objective, E: Objective, V>
         old(reader)@.claimed(), seen@.contains(old(reader)@.seen),
     ensures
         PhysicalInterval::inv(key, next),
-        next.0 == parts.0, next.1.0 == parts.1.0,
+        next.0 == parts.0, next.1.0 == parts.1.0, next.1.1.1.0.1 == parts.1.1.1.0.1,
         next.1.1.0 == parts.1.1.0, next.1.1.1.1 == parts.1.1.1.1,
-        next.1.1.1.0@ == final(reader)@,
+        next.1.1.1.0.0@ == final(reader)@,
         final(reader).id() == old(reader).id(),
         final(reader)@ == (ReaderProgress { seen: seen@, ..old(reader)@ }),
 {
     physical_parts_valid(key, parts);
-    let tracked (positions, (cells, (publication, (mut authority, vacant)))) = parts;
+    let tracked (positions, (owned, (publication, ((mut authority, loan), vacant)))) = parts;
+    let ghost cells = all_cells(owned, loan@);
     authority.agree(reader);
     let ghost prior = reader@;
     authority.update(reader, ReaderProgress { seen: seen@, ..prior });
@@ -335,7 +394,7 @@ pub(in crate::queues) proof fn advance_claim_view<R: Objective, E: Objective, V>
         assert(cell_valid(key, i, cells[i], current(publication@, i), prior.seen));
         ThreadView::contains_trans(seen@, prior.seen, cells[i].1@.1);
     }
-    (positions, (cells, (publication, (authority, vacant))))
+    (positions, (owned, (publication, ((authority, loan), vacant))))
 }
 
 /// Installs the exact EMPTY written after the single claimed ticket.
@@ -345,13 +404,13 @@ pub(in crate::queues) proof fn finish_clear<R: Objective, E: Objective, V>(
     tracked emptied: E,
 ) -> (tracked new_parts: PhysicalParts<R, E, V>)
     requires
-        old(owner).id() == key.reader, old(owner)@.claimed(),
-        parts.1.1.1.0.id() == key.reader,
+        old(owner).id() == key.reader, old(owner)@.claimed(), !old(owner)@.loaned(),
+        parts.1.1.1.0.1@.is_none(), parts.1.1.1.0.0.id() == key.reader, parts.1.1.1.0.0@.loan_floor == loan_floor(parts.1.1.1.0.1@),
         parts.1.0.contains_key(key.index(old(owner)@.ticket - 1)),
         physical_valid(key, Window::from_parts(parts.0),
             parts.1.0.insert(key.index(old(owner)@.ticket - 1),
                 (prior, parts.1.0[key.index(old(owner)@.ticket - 1)].1)),
-            parts.1.1.0@, parts.1.1.1.0@, parts.1.1.1.1),
+            parts.1.1.0@, parts.1.1.1.0.0@, parts.1.1.1.1),
         (key.vacant)(key.index(old(owner)@.ticket - 1), emptied, after),
         start.contains(old(owner)@.seen),
         clear.order == Ordering::Relaxed,
@@ -376,7 +435,7 @@ pub(in crate::queues) proof fn finish_clear<R: Objective, E: Objective, V>(
                 new_parts.1.1.0@[key.index(ticket)] == parts.1.1.0@[key.index(ticket)]
         }),
 {
-    let tracked (window_parts, (mut cells, (Ghost(publication), (mut reader, mut vacant)))) = parts;
+    let tracked (window_parts, (mut cells, (Ghost(publication), ((mut reader, _), mut vacant)))) = parts;
     let tracked mut window = Window::unpack(window_parts, key.window);
     reader.agree(owner);
     let ghost snapshot = window;
@@ -444,11 +503,11 @@ pub(in crate::queues) proof fn finish_clear<R: Objective, E: Objective, V>(
             assert(cells[i] == previous_cells[i]);
         }
     };
-    pack_physical(key, window, cells, remaining, reader, vacant)
+    pack_physical(key, window, cells, remaining, reader, vacant, None)
 }
 
 
-proof fn distinct_slots<R, E, V>(key: PhysicalKey<R, E, V>, earlier: int, later: int)
+pub(in crate::queues) proof fn distinct_slots<R, E, V>(key: PhysicalKey<R, E, V>, earlier: int, later: int)
     requires
         0 < later - earlier < key.window.cells.len(),
         key.window.cells.len() <= usize::MAX,
@@ -472,14 +531,15 @@ pub(in crate::queues) proof fn finish_release<R: Objective, E: Objective, V>(
     prior: AtomicPointsTo<V>, word: V, release: StoreData, start: ThreadView, after: ThreadView,
 ) -> (tracked out: (PhysicalParts<R, E, V>, RoleRight))
     requires
-        parts.1.1.1.0.id() == key.reader,
+        parts.1.1.1.0.0.id() == key.reader, parts.1.1.1.0.0@.loan_floor == loan_floor(parts.1.1.1.0.1@),
         parts.1.0.contains_key(key.index(Window::from_parts(parts.0).end())),
+        loan_matches(key, Window::from_parts(parts.0), parts.1.0, parts.1.1.1.0.1@),
         Window::from_parts(parts.0).reservation() == Some(Window::from_parts(parts.0).end()),
         reserved.matches(key.window, Window::from_parts(parts.0).end()),
         physical_valid(key, Window::from_parts(parts.0),
-            parts.1.0.insert(key.index(Window::from_parts(parts.0).end()),
+            all_cells(parts.1.0, parts.1.1.1.0.1@).insert(key.index(Window::from_parts(parts.0).end()),
                 (prior, parts.1.0[key.index(Window::from_parts(parts.0).end())].1)),
-            parts.1.1.0@, parts.1.1.1.0@,
+            parts.1.1.0@, parts.1.1.1.0.0@,
             parts.1.1.1.1),
         !parts.1.1.1.1.contains_key(key.index(Window::from_parts(parts.0).end())),
         release.order == Ordering::Release,
@@ -491,7 +551,7 @@ pub(in crate::queues) proof fn finish_release<R: Objective, E: Objective, V>(
             word, release.timestamp, release.message_view),
     ensures
         PhysicalInterval::inv(key, out.0), out.1 == reserved.role(),
-        out.0.1.0 == parts.1.0, out.0.1.1.1 == parts.1.1.1,
+        out.0.1.0 == parts.1.0, out.0.1.1.1 == parts.1.1.1, out.0.1.1.1.0.1 == parts.1.1.1.0.1,
         ({
             let index = key.index(Window::from_parts(parts.0).end());
             let empty = parts.1.0[index].1@.0;
@@ -519,7 +579,8 @@ pub(in crate::queues) proof fn finish_release<R: Objective, E: Objective, V>(
             (Window::from_parts(parts.0).end(),
              FrontMessage { stamp: release.timestamp, word, message: release.message_view })),
 {
-    let tracked (window_parts, (cells, (Ghost(publication), (reader, vacant)))) = parts;
+    let tracked (window_parts, (owned, (Ghost(publication), ((reader, Ghost(loan)), vacant)))) = parts;
+    let ghost cells = all_cells(owned, loan);
     let tracked mut window = Window::unpack(window_parts, key.window);
     let ghost snapshot = window;
     let ghost ticket = window.end();
@@ -555,7 +616,8 @@ pub(in crate::queues) proof fn finish_release<R: Objective, E: Objective, V>(
         key.index(earlier) != index by {
         distinct_slots(key, earlier, ticket);
     };
-    let tracked role = window.release_slot(key.window, right, &cells.tracked_borrow(index).0,
+    assert(cells[index] == owned[index]);
+    let tracked role = window.release_slot(key.window, right, &owned.tracked_borrow(index).0,
         prior, word, release, reserved);
     let ghost updated = publication.insert(index, (ticket, full));
     assert forall |i: usize| #[trigger] vacant.contains_key(i)
@@ -611,7 +673,7 @@ pub(in crate::queues) proof fn finish_release<R: Objective, E: Objective, V>(
         assert(i != index && old_cells[i] == cells[i]);
         assert(snapshot.retired.contains_key(i as int) == window.retired.contains_key(i as int));
     };
-    (pack_physical(key, window, cells, updated, reader, vacant), role)
+    (pack_physical(key, window, owned, updated, reader, vacant, loan), role)
 }
 
 
@@ -647,9 +709,14 @@ pub(in crate::queues) proof fn producer_sees_vacancy<R: Objective, E: Objective,
     physical_parts_valid(key, parts);
     let window = Window::from_parts(parts.0);
     let i = key.index(window.end());
+    if let Some((front, _)) = parts.1.1.1.0.1@ {
+        distinct_slots(key, window.first() - 1, window.end());
+        assert(front != i);
+    }
     let (point, receipt) = parts.1.0[i];
+    assert(all_cells(parts.1.0, parts.1.1.1.0.1@)[i] == parts.1.0[i]);
     assert(i < key.window.cells.len());
-    assert(cell_valid(key, i, parts.1.0[i], None, parts.1.1.1.0@.seen));
+    assert(cell_valid(key, i, parts.1.0[i], None, parts.1.1.1.0.0@.seen));
     assert(vacancy_origin(key, window, i, parts.1.0[i]));
     if window.retired.contains_key(i as int) {
         let cleared = window.retired[i as int]@;
