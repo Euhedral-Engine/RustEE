@@ -35,6 +35,15 @@ sink and counts the slot on normal acceptance. The cursor proof checks
 that a rollback of the tentative advance restores the ticket and preserves
 the completed count.
 
+A slot Acquire determines whether the current item is available. Peek and
+poll can return empty, and a drain can stop, at a reservation the producer
+has yet to publish. None of these operations pass that slot to a later
+item in the same queue. A single producer can publish its slots before
+committing the tail. A multi-producer claim advances the tail before the
+producer publishes the slots. Size is exact at rest and an estimate
+during operations. A sampled size can set a visit's budget, while each
+poll determines whether that visit can take another item.
+
 The checked head Release requires a current cursor with no tentative
 advance. At a chunk boundary, both producer modes publish the successor's
 logical start with a head Release, then read the successor's entry marker

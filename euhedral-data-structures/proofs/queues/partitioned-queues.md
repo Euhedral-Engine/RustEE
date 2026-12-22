@@ -40,15 +40,29 @@ preconditions before invoking a concurrent drain. Calls without a predicate
 select the underlying drain operation with no stop. They use the
 [concurrent queue dependency](../../src/queues/partitioned/trusted.rs).
 
+Each drain visit consumes only the available FIFO prefix of that partition.
+An unpublished front item, a matching stop item, or a busy multi-consumer
+role can end the visit and leave budget for later partitions.
+
 A [targeted drain](../../src/queues/partitioned/targeted.rs) records the actual
 consumer, requested budget, and callback arguments sent to that consumer.
 Poll records each attempt and returns the first successful result. A poll
 request is created only for an in-range partition and consumed by its poll. Checked
 poll, peek, clear, and targeted drain calls refuse an absent partition before
-dispatch. A queue-wide single-consumer peek checks in order and reads again
+dispatch. A poll or peek can miss a partition whose front slot is still
+unpublished. A multi-consumer attempt can also miss a busy partition.
+A queue-wide single-consumer peek checks in order and reads again
 from the first partition that reported a value. A multi-consumer peek passes
-the supplied callback forward unchanged across misses. Whole-queue size and
-emptiness reports combine the observations from the partitions visited.
+the supplied callback forward unchanged across misses. Queue-wide drains,
+polls and peeks can move to another partition after a miss while preserving
+FIFO in each partition.
+
+Queue-wide size is a saturating sum of sampled partition sizes. At rest it
+counts items up to that limit. During concurrent activity, the samples can
+come from different times, and a nonzero sample can include an unpublished
+reservation. The emptiness report checks whether each size estimate is zero.
+The proof records those observations. Readiness decisions in poll, peek and
+drain come from the selected consumer's actual operation.
 
 Single-consumer clear records a clear of every configured partition in order.
 Multi-consumer clear [claims the partitions in order](../../src/queues/queue/consumer_claims.rs).

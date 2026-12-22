@@ -187,7 +187,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         &self.mc_lock
     }
 
-    /// Reserved positions, which can include slots a producer has claimed but not yet published.
+    /// The element count at rest, or a counter-based estimate while items are added or removed.
     #[inline]
     pub(crate) fn size_long(&self) -> u64 {
         // Head first, so a later tail sample includes prior reservations.
@@ -499,7 +499,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 
     // ----- Single consumer -----
 
-    /// Removes and returns the oldest published element.
+    /// Removes and returns the first item if its slot is published.
     ///
     /// # Safety
     ///
@@ -516,7 +516,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         Some(item)
     }
 
-    /// The oldest published element, left in place.
+    /// Borrows the first item if its slot is published.
     ///
     /// # Safety
     ///
@@ -528,7 +528,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         Some(unsafe { slot.peek() })
     }
 
-    /// Hands up to `limit` elements to `consume`, stopping before the first one `stop` accepts.
+    /// Hands up to `limit` elements to `consume`, stopping at an unavailable slot or before the
+    /// first item `stop` accepts.
     ///
     /// The head is published at chunk boundaries and on return or unwind. If the consume callback
     /// panics, the element it was given is consumed and the rest stay queued.
@@ -563,7 +564,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         total
     }
 
-    /// Moves up to `limit` elements into `sink`, stopping at the first one it rejects.
+    /// Moves up to `limit` elements into `sink`, stopping at an unavailable slot or a refusal.
     ///
     /// # Safety
     ///

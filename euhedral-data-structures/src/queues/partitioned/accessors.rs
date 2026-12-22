@@ -434,7 +434,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
 
 #[verus_verify]
 impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
-    /// Removes every published element of every partition.
+    /// Drains the available FIFO prefix of each partition.
     #[verus_spec(
         with Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>
         -> observed: Ghost<Seq<Consumer<T, Single, S>>>
@@ -453,7 +453,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
         unit
     }
 
-    /// The oldest published element of one partition, left in place.
+    /// Borrows the partition's first item if it has been published.
     #[verus_spec(value =>
         with Tracked(history): Tracked<&mut SingleHistory<T, S>>
         -> observation: Ghost<ReadObservation<Consumer<T, Single, S>, T>>
@@ -474,7 +474,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
         value
     }
 
-    /// The oldest published element of the first partition that has one, left in place.
+    /// Borrows the published front item of the first partition that exposes one during the scan.
     #[verus_spec(value =>
         with Tracked(history): Tracked<&mut SingleHistory<T, S>>
         -> observation: Ghost<ScanObservation<Consumer<T, Single, S>, T>>
@@ -500,7 +500,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
 
 #[verus_verify]
 impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
-    /// Runs `look` on the oldest published element of one partition.
+    /// Runs `look` on the partition's front item if it can claim the consumer and the item is available.
     #[verus_spec(value =>
         with Tracked(history): Tracked<&mut MultiHistory<T, S>>
         -> observation: Ghost<CallbackObservation<Consumer<T, Multi, S>, F, R>>
@@ -528,7 +528,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
         value
     }
 
-    /// Runs `look` on the oldest published element of the first partition that has one.
+    /// Scans partitions and runs `look` on the first available front item it can claim.
     #[verus_spec(value =>
         with Tracked(history): Tracked<&mut MultiHistory<T, S>>
         -> observation: Ghost<(Seq<Lookup<Consumer<T, Multi, S>>>, F)>
@@ -549,7 +549,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
         value
     }
 
-    /// Clears every partition, or returns false without draining if any consumer is active.
+    /// Drains the available FIFO prefix of each partition or returns false if a claim is refused.
     #[verus_spec(result =>
         with Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>
         -> observed: Ghost<ClearObservation<Consumer<T, Multi, S>>>
@@ -606,7 +606,7 @@ macro_rules! partition_clear {
 
         #[verus_verify]
         impl<T, S: SlotStorage<T>> PartitionedConsumer<T, $role, S> {
-            /// Clears the named partition, returning false if the index is absent or the claim is refused.
+            /// Drains the partition's available FIFO prefix, or returns false if absent or busy.
             #[verus_spec(cleared =>
                 with Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, $role, S>, T>>
                 -> observation: Ghost<Option<Consumer<T, $role, S>>>

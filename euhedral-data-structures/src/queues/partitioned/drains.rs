@@ -189,7 +189,7 @@ macro_rules! partition_drains {
     ($role:ty, $recv:ty, $initial:ident, $after:ident $(, $borrow:tt)?) => {
         #[verus_verify]
         impl<T, S: SlotStorage<T>> PartitionedConsumer<T, $role, S> {
-            /// Like [`Self::drain`], stopping before the first matching element of each partition.
+            /// Like [`Self::drain`], also stopping each partition's visit before its first matching item.
             #[verus_spec(count =>
                 with Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, $role, S>, T>>
                 -> trace: Tracked<PartitionReceipt<Consumer<T, $role, S>, (C, Option<F>)>>
@@ -220,6 +220,8 @@ macro_rules! partition_drains {
             }
 
             /// Hands up to `limit` elements to `consume`, partition by partition, and returns how many.
+            /// Each visit drains only the available FIFO prefix. A short visit leaves budget for
+            /// later partitions.
             #[verus_spec(count =>
                 with Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, $role, S>, T>>
                 -> trace: Tracked<PartitionReceipt<Consumer<T, $role, S>, C>>

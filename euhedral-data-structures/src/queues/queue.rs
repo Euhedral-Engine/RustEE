@@ -454,22 +454,22 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
     }
 }
 
-/// The elements a single consumer may take in one visit: the count queued when the batch was made. An element
-/// offered while the visit runs waits for the next batch, so a stream of offers cannot hold the visit back.
+/// A single consumer's sampled item budget for one visit.
+/// The visit stops when the budget is spent or its next item is unavailable.
 /// Plain state: the holder of the consumer owns it.
 pub struct QueuedBatch {
     left: u64,
 }
 
 impl QueuedBatch {
-    /// A batch of what `consumer` holds now.
+    /// Samples the consumer's size estimate as the budget for this visit.
     pub fn of<T, S: SlotStorage<T>>(consumer: &Consumer<T, Single, S>) -> Self {
         Self {
             left: consumer.size_long(),
         }
     }
 
-    /// The next element of the batch, or `None` once it is spent or the queue is empty.
+    /// Takes the next item within the budget. An unavailable front item spends the rest of the batch.
     pub fn next<T, S: SlotStorage<T>>(
         &mut self,
         consumer: &mut Consumer<T, Single, S>,
