@@ -17,7 +17,7 @@ use super::trusted::debt_calls::DebtCommitted;
 use super::trusted::epoch_word::{EpochAccess, EpochReset};
 #[cfg(verus_keep_ghost)]
 use super::trusted::root_records::{
-    ClearedRoot, CohortAction, CohortMessage, CohortRecords, RootDependency, registered_epoch,
+    ClearedRoot, CohortAction, CohortRecords, RootDependency, registered_epoch,
 };
 #[cfg(verus_keep_ghost)]
 use super::trusted::tags::MarkObservation;
@@ -29,7 +29,7 @@ use super::{BankedLifo, LifoHead};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::group_view_history;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
+use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
 use vstd::prelude::*;
 
 verus! {

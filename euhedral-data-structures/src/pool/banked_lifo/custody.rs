@@ -135,7 +135,7 @@ impl LifoHead {
             identity: EpochIdentity { key: self.initial_epoch.key(), birth: None },
             presence: self.initial_epoch.presence_id(),
             reset_at: self.initial_epoch.access_reset(EpochAccess::Permanent).cursor.last,
-            inline_reset: Some(self.initial_epoch.access_reset(EpochAccess::Permanent)),
+                inline_reset: Some(self.initial_epoch.access_reset(EpochAccess::Permanent)),
             pending: self.initial_epoch.access_pending_id(EpochAccess::Permanent).unwrap(),
             domain: (lifo.link_directory(), lifo.capacity()),
         }
