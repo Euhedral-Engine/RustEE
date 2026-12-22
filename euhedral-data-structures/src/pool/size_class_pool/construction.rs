@@ -19,9 +19,7 @@ use super::{CreditCall, CreditRequest};
 #[cfg(verus_keep_ghost)]
 use crate::atomics::verus::padding::padded_inner;
 use crate::pool::banked_lifo::StorageError;
-#[cfg(verus_keep_ghost)]
-use crate::pool::banked_lifo::trusted::{InitialHeadActors, RosterInvariant, RosterStartup};
-use native::{HeadOwner, Issuer, Ready};
+use native::{HeadOwner, InitialHeadActors, Issuer, Ready, RosterInvariant, RosterStartup};
 #[cfg(verus_keep_ghost)]
 use vstd::modes::tracked_swap;
 #[cfg(verus_keep_ghost)]
@@ -578,7 +576,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         };
         proof_decl! {
             let ghost started_rosters = head_rosters;
-            let tracked actor_census = lifo.activate_actor_census(head_rosters, names.actor_census);
+            let tracked actor_census = pool.lifo.activate_actor_census(head_rosters, names.actor_census);
             let tracked startup = SizeClassPoolInitial {
                 initial_owners: shared_owners, banked: ready, issuer: initialized.1.tracked_unwrap(), initial_actors, head_rosters: started_rosters, actor_census,
                 head_views: trace.map_values(|entry: (CachePadded<LifoHead>, ThreadView)| entry.1),

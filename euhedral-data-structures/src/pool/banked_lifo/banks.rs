@@ -506,6 +506,7 @@ impl FastHead {
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
                 self.wf(), self.uses_roster(*authority), actors == input_actors,
+                reserved(self.tagged.actor_registration().0, slot, actors),
                 initial == old(vs)@,
                 vs@.contains(initial),
                 slot < self.capacity(),

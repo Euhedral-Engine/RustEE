@@ -333,6 +333,18 @@ pub(super) type InventoryWord = ();
 pub(super) mod quota;
 
 #[cfg(verus_keep_ghost)]
+#[path = "verus/slot_actor_startup.rs"]
+pub(super) mod slot_actor_startup;
+
+#[cfg(verus_keep_ghost)]
+#[path = "verus/slot_actor_roster.rs"]
+pub(super) mod slot_actor_roster;
+
+#[cfg(verus_keep_ghost)]
+#[path = "verus/slot_actor_custody.rs"]
+pub(super) mod slot_actor_custody;
+
+#[cfg(verus_keep_ghost)]
 #[path = "verus/slot_actors.rs"]
 pub(super) mod slot_actors;
 

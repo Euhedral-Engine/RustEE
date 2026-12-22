@@ -150,6 +150,7 @@ impl LifoHead {
             self.fast.tagged.wf(), lifo.encoding == cohort_encoding(self.fast.tagged.capacity()),
             lifo.encoding.wf(), self.fast.tagged.directory() == lifo.link_directory(),
             lifo.capacity() == self.fast.tagged.capacity(),
+            self.fast.tagged.actor_registration().0 == lifo.slot_actor_id(),
             self.fast.tagged.record_registry() == lifo.free_records.start_id(),
             self.fast.tagged.registered_records() == lifo.free_records.keys(),
             self.fast.tagged.registered_epochs() == lifo.free_epochs.keys(),

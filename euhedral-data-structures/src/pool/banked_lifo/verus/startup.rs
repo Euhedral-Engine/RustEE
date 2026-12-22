@@ -17,7 +17,6 @@ use super::metadata::{MetadataKey, VacantEpoch};
 use super::pending::PendingEpoch;
 use super::record_fields::VacantRecord;
 use super::slot_actors::{RosterInvariant, RosterStartup, fresh_permits};
-use super::slot_actors::{RosterInvariant, RosterStartup, fresh_permits};
 use euhedral_weak_memory::thread_view::ThreadView;
 
 verus! {

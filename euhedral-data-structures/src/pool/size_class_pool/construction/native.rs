@@ -8,7 +8,15 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 pub(super) use super::super::value_slots::CreditIssuer as Issuer;
 #[cfg(verus_keep_ghost)]
-pub(super) use crate::pool::banked_lifo::trusted::{BankedReady as Ready, LinkOwner as HeadOwner};
+pub(super) use crate::pool::banked_lifo::trusted::{
+    BankedReady as Ready, InitialHeadActors, LinkOwner as HeadOwner, RosterInvariant, RosterStartup,
+};
+#[cfg(not(verus_keep_ghost))]
+pub(super) type InitialHeadActors = ();
+#[cfg(not(verus_keep_ghost))]
+pub(super) type RosterStartup = ();
+#[cfg(not(verus_keep_ghost))]
+pub(super) type RosterInvariant = ();
 #[cfg(not(verus_keep_ghost))]
 pub(super) type Ready = ();
 #[cfg(not(verus_keep_ghost))]
