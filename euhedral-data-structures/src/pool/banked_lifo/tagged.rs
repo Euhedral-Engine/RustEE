@@ -35,6 +35,8 @@ use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
 mod cohort;
+#[cfg(verus_keep_ghost)]
+pub(super) use cohort::census;
 mod selector;
 
 #[cfg(verus_keep_ghost)]

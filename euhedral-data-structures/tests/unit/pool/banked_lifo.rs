@@ -101,7 +101,7 @@ fn released_drain_slots_can_be_reused_while_admitted_pops_keep_the_prefix() {
     stage(&head, cursor(0, COHORT));
     lifo.prepare_cohort(&head, head.fast.tagged.load());
     for available in [4, 3] {
-        assert!(BankedLifo::replace(
+        assert!(lifo.claim_pop(
             &head,
             lifo.encoding.pack(available, FIRST_EPOCH),
             lifo.encoding.pack(available - 1, FIRST_EPOCH),
@@ -142,11 +142,7 @@ fn canceling_a_proposal_leaves_the_predecessor_owned_by_the_stack() {
     assert_eq!(candidate_refs.try_pin(3), Ok(3));
 
     lifo.push(&head, 2);
-    assert!(!BankedLifo::replace(
-        &head,
-        expected,
-        lifo.encoding.pack(2, candidate)
-    ));
+    assert!(!lifo.claim_push(&head, expected, lifo.encoding.pack(2, candidate)));
     lifo.release_record(candidate, 3);
     lifo.release_record(predecessor, 1);
 
