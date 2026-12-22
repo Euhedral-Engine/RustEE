@@ -15,6 +15,7 @@ mod boxed_storage;
 mod compact_allocation;
 mod compact_payload;
 pub(super) mod empty_slots;
+pub(super) mod raw_owner;
 mod reuse;
 mod ring;
 mod slot_link;

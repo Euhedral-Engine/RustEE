@@ -2,13 +2,8 @@
 //! Physical slot selection from the queue's ring layout.
 
 use super::{Chunk, Core, SlotStorage};
-use crate::atomics::padding::padded_get;
 use vstd::prelude::*;
 
-#[cfg(verus_keep_ghost)]
-use crate::atomics::verus::padding::padded_inner;
-#[cfg(verus_keep_ghost)]
-use crate::queues::queue_utils::RingLayout;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::{TICKET_PERIOD, represents};
 #[cfg(verus_keep_ghost)]
@@ -27,21 +22,12 @@ use vstd::arithmetic::power2::pow2;
 verus! {
 
 impl<T, S: SlotStorage<T>> Core<T, S> {
-    pub(in crate::queues) closed spec fn ring_layout(&self) -> RingLayout {
-        padded_inner(self.config).ring_layout()
-    }
-
     pub(in crate::queues) open spec fn slot_index(&self, position: i64) -> int {
         (position as int / 2) % self.ring_layout().slots() as int
     }
 
     pub(in crate::queues) open spec fn backed_by(&self, chunk: &Chunk<T, S>) -> bool {
         chunk.slot_values().len() == self.ring_layout().slots()
-    }
-
-    pub(in crate::queues) closed spec fn bounded_capacity(&self) -> Option<u64> {
-        let config = padded_inner(self.config);
-        if config.bounded_mode() { Some(config.configured_capacity()) } else { None }
     }
 
     /// The real signed counter word selects the logical FIFO ticket's slot even at rollover.
@@ -84,7 +70,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         ensures index < self.ring_layout().slots(), index as int == self.slot_index(position),
     )]
     pub(super) fn index(&self, position: i64) -> usize {
-        padded_get(&self.config).ring().index(position)
+        self.ring_config().index(position)
     }
 
     /// # Safety

@@ -1796,3 +1796,32 @@ fn queue_boxed_storage_transfers_owned_elements_in_order() {
         );
     }
 }
+
+#[test]
+fn queue_raw_chunk_ownership_uses_one_box_conversion_and_a_shared_borrow() {
+    const BORROW: &str = "euhedral-data-structures/src/queues/chunk/raw_owner.rs";
+    const NATIVE: &str = "euhedral-data-structures/src/queues/chunk/raw_owner/native.rs";
+    const OTHER: &str = "euhedral-data-structures/src/queues/chunk/assembly.rs";
+    let (_, _, sources) = read_workspace();
+    let source = sources.iter().find(|source| source.path == NATIVE).unwrap();
+    let check = |text: &str| cleanup_effect_problems(NATIVE, &tokens(text));
+    assert!(check(&source.text).is_empty());
+    let duplicate = source
+        .text
+        .replace("Box::into_raw(owned)", "Box::into_raw(Box::new(*owned))");
+    assert_ne!(source.text, duplicate);
+    assert!(
+        check(&duplicate)
+            .iter()
+            .any(|(_, issue)| issue.contains("queue raw chunk ownership"))
+    );
+
+    let check_path = |path, name| {
+        let code = format!("use vstd::raw_ptr::{name};");
+        proven_problems(path, &tokens(&code), false, true, None)
+    };
+    assert!(check_path(BORROW, "ptr_ref").is_empty());
+    assert!(!check_path(BORROW, "ptr_mut_ref").is_empty());
+    assert!(!check_path(OTHER, "ptr_ref").is_empty());
+    assert!(!check_path(OTHER, "PointsTo").is_empty());
+}
