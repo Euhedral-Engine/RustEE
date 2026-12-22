@@ -145,6 +145,7 @@ pub(in crate::queues) proof fn withdraw_current<R: Objective, E: Objective, V>(
         final(reader).id() == old(reader).id(),
         final(reader)@ == (super::ReaderProgress { loan_floor: Some(loan.cell().1@), ..old(reader)@ }),
         loan.matches(*final(reader)),
+        loan.cell().0.loc() == old(reader)@.claim.unwrap().slot,
         old(reader)@.claim.unwrap().history == (shared.constant().claim_history)(loan.cell().0),
         loan.cell().0.hist().is_max_timestamp(loan.message().stamp),
         loan.cell().0.hist().get(loan.message().stamp) == Some((loan.message().word, loan.message().message)),

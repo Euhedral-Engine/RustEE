@@ -101,17 +101,17 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             role.matches(&self.role_fields().consumer_flag()),
             old(view)@.contains(role.required_view()), old(view)@.contains(reader@.seen),
             reader.id() == shared.constant().reader,
-            reader@.at_published_head(), !reader@.parked,
+            !reader@.parked,
         ensures
             final(view)@.contains(old(view)@),
-            shared.constant().index(reader@.ticket) < binding.slot_values().len(),
-            *result.0 == binding.slot_values()[shared.constant().index(reader@.ticket) as int],
+            shared.constant().index(reader@.published) < binding.slot_values().len(),
+            *result.0 == binding.slot_values()[shared.constant().index(reader@.published) as int],
             result.1 == sample.1@.word, sample.0@.at(result.1),
             sample.0@.position().word == self.head_counter().loc(),
             sample.0@.position().published_stamp == sample.1@.read.timestamp,
             sample.0@.position().completed == 0, sample.0@.position().limit == 1, !sample.0@.position().pending,
-            sample.0@.position().first == 2 * reader@.ticket,
-            sample.1@.at(self.head_counter().loc(), reader@.ticket, old(view)@, final(view)@),
+            sample.0@.position().first == 2 * reader@.published,
+            sample.1@.at(self.head_counter().loc(), reader@.published, old(view)@, final(view)@),
         opens_invariants any
     )]
     pub(in crate::queues) unsafe fn bounded_front_slot<R: Objective, E: Objective, V>(
@@ -123,7 +123,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             self.head_word().sc_sample_bounded_head::<R, E, V>()
         };
         self.ring_config().slots_are_power_of_two();
-        proof! { self.index_matches_ticket(position, reader@.ticket); }
+        proof! { self.index_matches_ticket(position, reader@.published); }
         // SAFETY: The caller holds the sole reader, and the loan uses the stationary head chunk.
         let slot = unsafe {
             proof_with! { Ghost(binding), Tracked(role), Tracked(&*view) }

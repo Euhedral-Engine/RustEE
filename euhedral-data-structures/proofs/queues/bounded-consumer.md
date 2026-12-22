@@ -73,11 +73,14 @@ rear slot.
 [compact publication](../../src/queues/chunk/compact_payload/bounded_release/transition.rs).
 
 The [checked Arc client](../../tests/unit/queues/chunk/shared_front.rs)
-starts with a claimed front and the reader enrolled in the same Core.
-It borrows the original slot's word from that Core's invariant and
-checks that the native reference points to the item from the original
-enqueue. Its last use of the reference precedes restoration of the
-word permission.
+starts with an enrolled reader and visibility of a publication at the
+advertised head. It loads that head and claims the original slot with
+Acquire. The registry ties the claim to the enqueue at that ticket.
+While holding the word loan, it reads the advertised head again and
+acquires the same physical cell, pointer, timestamp, and message view.
+The native borrow returns a reference to the enqueued item. The client
+finishes using the reference and restores the word before returning.
+[Advertised head read](../../src/queues/core/assembly/bounded_loan.rs).
 
 ## Public calls and cleanup
 
