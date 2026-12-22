@@ -6,6 +6,8 @@ use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
 use super::backings::MemberId;
+use super::id_model::OccupationId;
+use super::metadata::MetadataBinding;
 
 euhedral_weak_memory::objective_tokens!(slot_actors {
     Instance,
@@ -25,6 +27,18 @@ pub ghost enum ActorPhase {
     Admitted(InstanceId, MemberId),
     Detached(nat, InstanceId, nat),
     Returning(u32),
+}
+
+/// The record publication and bitmap occupation held by a raw actor right.
+pub ghost struct RawLane {
+    pub origin: (InstanceId, nat),
+    pub occupation: OccupationId,
+}
+
+impl RawLane {
+    pub open spec fn of(binding: MetadataBinding, birth: nat) -> Self {
+        Self { origin: (binding.key.refs.1, birth), occupation: binding.occupation }
+    }
 }
 
 pub ghost struct HeadRosterValue {
@@ -77,7 +91,7 @@ tokenized_state_machine! {
             #[sharding(map)]
             pub actors: Map<nat, ActorPhase>,
             #[sharding(map)]
-            pub raw_rights: Map<nat, Option<(InstanceId, nat)>>,
+            pub raw_rights: Map<nat, Option<RawLane>>,
             #[sharding(variable)]
             pub parked: Map<nat, nat>,
             #[sharding(constant)]
@@ -85,7 +99,7 @@ tokenized_state_machine! {
             #[sharding(map)]
             pub heads: Map<nat, HeadRosterValue>,
             #[sharding(variable)]
-            pub raw_lanes: Map<nat, (InstanceId, nat)>,
+            pub raw_lanes: Map<nat, RawLane>,
         }
 
         #[invariant]
@@ -239,27 +253,27 @@ tokenized_state_machine! {
         }
 
         transition! {
-            start_raw_pin(actor: nat, phase: ActorPhase, record: InstanceId, birth: nat) {
+            start_raw_pin(actor: nat, phase: ActorPhase, lane: RawLane) {
                 have actors >= [actor => phase];
                 require(phase.can_pin());
                 remove raw_rights -= [actor => None];
-                add raw_rights += [actor => Some((record, birth))];
-                update raw_lanes = pre.raw_lanes.insert(actor, (record, birth));
+                add raw_rights += [actor => Some(lane)];
+                update raw_lanes = pre.raw_lanes.insert(actor, lane);
             }
         }
 
         transition! {
-            finish_raw_pin(actor: nat, record: InstanceId, birth: nat) {
-                remove raw_rights -= [actor => Some((record, birth))];
+            finish_raw_pin(actor: nat, lane: RawLane) {
+                remove raw_rights -= [actor => Some(lane)];
                 add raw_rights += [actor => None];
                 update raw_lanes = pre.raw_lanes.remove(actor);
             }
         }
 
         property! {
-            observed_raw_lane(actor: nat, origin: Option<(InstanceId, nat)>) {
-                have raw_rights >= [actor => origin];
-                assert(pre.raw_lanes.get(actor) == origin);
+            observed_raw_lane(actor: nat, lane: Option<RawLane>) {
+                have raw_rights >= [actor => lane];
+                assert(pre.raw_lanes.get(actor) == lane);
             }
         }
 
@@ -288,12 +302,12 @@ tokenized_state_machine! {
         }
 
         #[inductive(start_raw_pin)]
-        fn start_raw_pin_inductive(pre: Self, post: Self, actor: nat, phase: ActorPhase, record: InstanceId, birth: nat) {
+        fn start_raw_pin_inductive(pre: Self, post: Self, actor: nat, phase: ActorPhase, lane: RawLane) {
             assert(post.raw_rights.dom() =~= pre.raw_rights.dom());
         }
 
         #[inductive(finish_raw_pin)]
-        fn finish_raw_pin_inductive(pre: Self, post: Self, actor: nat, record: InstanceId, birth: nat) {
+        fn finish_raw_pin_inductive(pre: Self, post: Self, actor: nat, lane: RawLane) {
             assert(post.raw_rights.dom() =~= pre.raw_rights.dom());
         }
 

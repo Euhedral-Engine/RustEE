@@ -18,11 +18,11 @@ use crate::pool::banked_lifo::trusted::proposal_custody::{InstalledOccupation, P
 use crate::pool::banked_lifo::trusted::rejected_records::{
     RejectedKey, RejectedRecord, rejected_lanes_match,
 };
-use crate::pool::banked_lifo::trusted::root_records::{PublicationKey, exact_debt};
+use crate::pool::banked_lifo::trusted::root_records::exact_debt;
 use crate::pool::banked_lifo::trusted::slot_actor_roster::{
     HeadActorState, RosterInvariant, registered_roster,
 };
-use crate::pool::banked_lifo::trusted::slot_actors::members_of;
+use crate::pool::banked_lifo::trusted::slot_actors::{RawLane, members_of};
 use crate::pool::banked_lifo::trusted::{CohortRoots, MetadataKey, lemma_len_subset};
 
 pub(in crate::pool::banked_lifo) use super::outstanding::{
@@ -216,9 +216,7 @@ impl CohortCensus {
 
     pub(in crate::pool::banked_lifo) closed spec fn proposals(self) -> Map<(nat, nat), OccupationId> { self.proposals.positions() }
 
-    pub(in crate::pool::banked_lifo) closed spec fn live_raw_lanes(self) -> Map<nat, PublicationKey> { self.actors.live() }
-
-    pub(in crate::pool::banked_lifo) closed spec fn raw_lanes(self) -> Map<nat, RejectedKey> { self.actors.lanes() }
+    pub(in crate::pool::banked_lifo) closed spec fn raw_lanes(self) -> Map<nat, RawLane> { self.actors.lanes() }
 
     pub(in crate::pool::banked_lifo) closed spec fn rejected(self) -> Map<RejectedKey, RejectedRecord> { self.actors.rejected() }
 
@@ -257,7 +255,7 @@ impl CohortCensus {
         &&& position.is_some() ==> {
             let actor = position.unwrap().actor;
             &&& actor < capacity && !self.parked().dom().contains(actor)
-            &&& !self.live_raw_lanes().dom().contains(actor)
+            &&& !self.raw_lanes().dom().contains(actor)
         }
     }
 
@@ -362,10 +360,9 @@ impl CohortCensus {
         &&& forall|key: RejectedKey| #[trigger] self.rejected().dom().contains(key)
             ==> self.rejected()[key].valid(key) && self.rejected()[key].catalog == head.0
                 && self.rejected()[key].binding.key.budget.0 == source.backing.constant().0
-        &&& self.live_raw_lanes().dom().disjoint(self.parked().dom())
-        &&& self.live_raw_lanes().dom().subset_of(Set::<nat>::range(0, capacity as nat))
-        &&& self.raw_lanes().dom().disjoint(self.available())
+        &&& self.raw_lanes().dom().disjoint(self.parked().dom())
         &&& self.raw_lanes().dom().subset_of(Set::<nat>::range(0, capacity as nat))
+        &&& self.raw_lanes().dom().disjoint(self.available())
     }
 }
 
