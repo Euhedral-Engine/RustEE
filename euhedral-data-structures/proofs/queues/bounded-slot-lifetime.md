@@ -104,9 +104,12 @@ the logical item. The following tail Release carries the publication view.
 
 [Bounded producer ownership](bounded-producer-ownership.md) follows the
 writer through startup, the flag's Release, and successful Acquire.
-The public offer uses the Core path shared with growing queues.
-Connecting that path to the handle-owned proof is the remaining
-producer dispatch obligation.
+The public offer and the checked bounded path share the same
+[producer slot selection](../../src/queues/core/assembly/producer_slot.rs)
+after admission. The leaf proves that the Relaxed cursor sample identifies
+the live allocation and selects its slot. The public Core caller still
+needs to establish that custody and carry the producer rights through
+admission, publication, and tail commit.
 
 The checked front lookup carries the sampled head into poll. A successful
 poll takes the selected slot's item, writes EMPTY, and releases the exact

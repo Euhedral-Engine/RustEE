@@ -217,6 +217,7 @@ proven = [
     "src/queues/core/assembly/bounded_refresh.rs",
     "src/queues/core/assembly/bounded_retirement.rs",
     "src/queues/core/assembly/producer_credit.rs",
+    "src/queues/core/assembly/producer_slot.rs",
     "src/queues/core/indexing.rs",
     "src/queues/core/initial_chunk.rs",
     "src/queues/core/storage.rs",
