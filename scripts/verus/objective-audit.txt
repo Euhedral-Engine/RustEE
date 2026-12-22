@@ -11,6 +11,7 @@ euhedral-data-structures/src/cleanup/native.rs VecDropRange objective
 euhedral-data-structures/src/collections/intrusive_list.rs LinkProjection objective
 euhedral-data-structures/src/collections/vec_support.rs WholeVecDrain objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochStartPublication objective
+euhedral-data-structures/src/pool/banked_lifo/verus/proposal_custody.rs InstalledOccupation objective
 euhedral-data-structures/src/pool/banked_lifo/verus/proposal_custody.rs ProposalSample objective
 euhedral-data-structures/src/pool/banked_lifo/cohort_push/settlement/proof/verus.rs PushSettlement objective
 euhedral-data-structures/src/pool/banked_lifo/verus/proposal_custody.rs SponsoredProposal objective

@@ -183,7 +183,7 @@ impl BankedLifo {
             Tracked(source): Tracked<Option<(&ReferenceCount, &RecordSupport)>>, Tracked(actor): Tracked<SlotActor>
             -> receipt: Tracked<(SeenLink, Option<RootProposal>,
                 Ghost<(u32, ThreadView, ThreadView, RecordAllocation, Option<FieldWrites>)>,
-                Option<Map<nat, WordObservation>>, Option<CandidateLoan>, Option<SlotActor>)>
+                Option<Map<nat, WordObservation>>, Option<CandidateLoan>, Option<SlotActor>, Option<&'a ReferenceCount>)>
         requires
             head.uses(self, link_ns), self.record_allocation_shape(),
             self.epoch_storage_started(*ready), self.free_records.started(ready.record_registration().0),
@@ -213,6 +213,7 @@ impl BankedLifo {
             id.is_some() == receipt@.2@.4.is_some(),
             receipt@.3.is_some() == id.is_none(),
             receipt@.4.is_some() == id.is_some(),
+            receipt@.6.is_some() == id.is_some(),
             receipt@.5 == if id.is_none() { Some(actor) } else { None },
             id.is_none() ==> receipt@.3.unwrap() == receipt@.2@.3.inspected,
             {
@@ -236,6 +237,7 @@ impl BankedLifo {
                     &&& candidate.value().initial_references() == available as nat + 1
                     &&& candidate.value().binding.matches(&self.free_records, id.unwrap())
                     &&& candidate.value().binding.occupation == reservation.claim.unwrap().bit.occupation_id()
+                    &&& receipt@.6 == Some(record.ref_count())
                     &&& candidate.instance_id() == record.ref_count().id()
                     &&& candidate.instance_id() == candidate.value().binding.key.refs.1
                     &&& candidate.value().epoch == origin.identity() && candidate.value().epoch_reset == origin.reset()
@@ -261,7 +263,16 @@ impl BankedLifo {
                 }
             },
     )]
-    pub(super) fn propose_removal(&self, top: u32, available: u32, epoch: usize) -> Option<usize> {
+    #[allow(
+        clippy::needless_lifetimes,
+        reason = "the proof result borrows the proposed counter"
+    )]
+    pub(super) fn propose_removal<'a>(
+        &'a self,
+        top: u32,
+        available: u32,
+        epoch: usize,
+    ) -> Option<usize> {
         proof_decl! {
             head.project_cohort(self, link_ns);
             self.project_epoch_identity(epoch, origin.identity());
@@ -292,7 +303,7 @@ impl BankedLifo {
                 proof_decl! { let tracked outcome = (
                     seen, None::<RootProposal>,
                     Ghost((next, sampled, allocated, reservation, None::<FieldWrites>)),
-                    Some(attempt.0.inspected), None, attempt.2,
+                    Some(attempt.0.inspected), None, attempt.2, None::<&'a ReferenceCount>,
                 ); }
                 proof_with! { |= Tracked(outcome) }
                 None
@@ -323,7 +334,7 @@ impl BankedLifo {
         self.write_record(proposed, next, epoch, available, NO_DEBT);
         proof_decl! {
             let tracked outcome = (seen, Some((published.2, published.0, published.3)),
-                Ghost((next, sampled, allocated, reservation, Some(published.1@.0))), None, attempt.1, None);
+                Ghost((next, sampled, allocated, reservation, Some(published.1@.0))), None, attempt.1, None, Some(published.4));
         }
         proof_with! { |= Tracked(outcome) }
         Some(proposed)
