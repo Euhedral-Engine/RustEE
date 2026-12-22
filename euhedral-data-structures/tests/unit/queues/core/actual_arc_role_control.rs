@@ -44,7 +44,7 @@ fn a_reissued_consumer_right_authenticates_its_enrolled_reader() {
         ThreadView::contains_trans(view@, initial_view@, right.required_view());
         ThreadView::contains_trans(view@, seen@, reader@.seen);
         let ghost reader_id = reader.id();
-        let tracked lease = ReaderLease::bind(head, flag.id(), right.stamp(), reader);
+        let tracked lease = ReaderLease::bind(head, flag.id(), right.stamp(), None, reader);
         let tracked enrollment;
     }
     {
@@ -69,7 +69,7 @@ fn a_reissued_consumer_right_authenticates_its_enrolled_reader() {
         }
         proof! {
             assert(ReaderLease::reader_id(received) == Some(reader_id));
-            assert(received.unwrap().at_published_head());
+            assert(received.unwrap().ready_to_return());
             assert(received.unwrap().head() == head);
             assert(view@.contains(received.unwrap().required_view()));
             assert(!received.unwrap().matches(flag.id(), observed.0.load_timestamp));
@@ -96,7 +96,7 @@ fn a_fresh_free_flag_hands_its_reader_to_a_covered_receiver() {
         super::consumer_claim::QueueClaim::initialize(false, Ghost(Some(head)), Ghost(None), Ghost(true))
     };
     let enrollment = verus_exec_expr! {
-        flag.prepare_free_reader(Ghost(head), Tracked(Some(reader)))
+        flag.prepare_free_reader(Ghost(head), Ghost(None), Tracked(Some(reader)))
     };
     proof_decl! { let tracked enrollment = enrollment.get().tracked_unwrap(); }
     let (acquired, _role, _, _lease, _writer) = verus_exec_expr! {
