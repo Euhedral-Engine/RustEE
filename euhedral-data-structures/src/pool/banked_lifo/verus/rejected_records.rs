@@ -8,7 +8,9 @@ use super::UniqueKeyValueToken;
 use super::backings::{BackingLedger, backings};
 use super::inventory::bitmap_inventory;
 use super::metadata::MetadataBinding;
-use super::refs_model::{CoverageUpdate, RejectedBirth, RejectedCoverage, ref_model};
+use super::refs_model::{
+    CoverageUpdate, RawRetainer, RecordDecrement, RejectedBirth, RejectedCoverage, ref_model,
+};
 
 verus! {
 
@@ -24,6 +26,19 @@ pub ghost struct RejectedRecord {
 
 pub type RejectedKey = (InstanceId, nat);
 pub type RejectedRow = backings::rejected_rows;
+pub type RejectedHandoff = backings::rejected_handoffs;
+
+pub(in crate::pool::banked_lifo) open spec fn covers_handoff(
+    handoff: RejectedHandoff, registry: InstanceId, decrement: RecordDecrement, retained: RawRetainer,
+) -> bool {
+    let recorded = handoff.value();
+    &&& handoff.instance_id() == registry
+    &&& handoff.key() == decrement.subject.0
+    &&& recorded.binding == decrement.subject.1.binding && recorded.birth == decrement.subject.0.1
+    &&& recorded.at == decrement.event.load_timestamp + 1
+    &&& recorded.raw == Some(retained.raw_units().dom())
+    &&& !recorded.raw.unwrap().is_empty()
+}
 pub type RejectedRetirement = backings::rejected_retirements;
 
 impl RejectedRecord {
@@ -84,7 +99,7 @@ impl backings::Instance {
         tracked &self, tracked current: &mut backings::state,
         tracked mut birth: RejectedBirth,
         tracked model: &ref_model::Instance, tracked refs: &ref_model::state,
-    ) -> (tracked row: RejectedRow)
+    ) -> (tracked outcome: (RejectedRow, RejectedHandoff))
         requires
             old(current).instance_id() == self.id(),
             model.id() == birth.instance_id() && refs.instance_id() == model.id(),
@@ -96,12 +111,14 @@ impl backings::Instance {
             birth.value().binding.key.index == birth.value().binding.occupation.index,
             birth.value().binding.key.budget.0 == self.budget(),
         ensures
-            final(current).instance_id() == self.id(), row.instance_id() == self.id(),
-            row.key() == (birth.instance_id(), birth.key()),
-            row.value().describes(birth.value()), row.value().raw == Some(refs.value().raw.dom()),
+            final(current).instance_id() == self.id(), outcome.0.instance_id() == self.id(),
+            outcome.0.key() == (birth.instance_id(), birth.key()),
+            outcome.0.value().describes(birth.value()), outcome.0.value().raw == Some(refs.value().raw.dom()),
+            outcome.1.instance_id() == self.id() && outcome.1.key() == outcome.0.key(),
+            outcome.1.value() == birth.value(),
             final(current).value() == (BackingLedger {
-                rejected: old(current).value().rejected.insert(row.key(), row.value()),
-                rejected_origins: old(current).value().rejected_origins.insert(row.key(), birth),
+                rejected: old(current).value().rejected.insert(outcome.0.key(), outcome.0.value()),
+                rejected_origins: old(current).value().rejected_origins.insert(outcome.0.key(), birth),
                 ..old(current).value()
             }),
     {
@@ -114,7 +131,8 @@ impl backings::Instance {
         model.observe_rejected_raw(refs);
         let update = birth.value();
         let record = RejectedRecord::from_update(update);
-        self.transfer_rejected(key, record, birth, current, birth)
+        let tracked (Tracked(row), Tracked(handoff)) = self.transfer_rejected(key, record, birth, current, birth);
+        (row, handoff)
     }
 }
 

@@ -77,8 +77,7 @@ When a discarded proposal has a surviving speculative pin, the rejection
 consumes the publication's unused escrow right at the decrement. At that
 birth, the positive reference count stays bounded by the number of current
 raw holders. The decrement receipt identifies a holder from the exact
-post-decrement membership. It records a historical observation and does
-not grant custody of the holder's pin.
+post-decrement membership. It remains a historical observation as the current holders change.
 
 The shared backing proof associates a rejected record with its counter
 birth and exact bitmap occupation. A winning raw pin or nonfinal decrement updates the holders during the
@@ -86,7 +85,8 @@ physical count RMW. The final decrement leaves a retiring row and passes
 its exclusive token with the zero-count receipt. The bitmap's Release RMW
 consumes that row for the same occupation. Its backing receipt authorizes
 publishing the vacancy for reuse. The original rejection authority stays
-in the backing after retirement. The enclosing proof still needs to return
-the proposer to its caller and join the row to the allocator's
-same-revision census.
+in the backing after retirement. The rejecting decrement publishes a
+persistent receipt for the same occupation and count stamp. The caller
+uses it to recover the proposing actor. The allocator's same-revision
+census still needs to combine these rows with the ordinary live roles.
 [Shared rejected record coverage](../../src/pool/banked_lifo/verus/rejected_records.rs)
