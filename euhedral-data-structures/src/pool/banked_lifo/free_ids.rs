@@ -1025,6 +1025,12 @@ impl FreeIds {
             released@.1.value().change.is_some(),
             released@.1.value().change.unwrap().index() == index,
             released@.0@.occupation == token.occupation_id(),
+            zero.is_some() ==> {
+                let actor = zero.unwrap().retiring_actor();
+                &&& released@.3@.unwrap().returned_rejection().is_some() == actor.is_some()
+                &&& actor.is_some() ==> released@.3@.unwrap().returned_rejection().unwrap().value()
+                    == (released@.0@.occupation, actor.unwrap())
+            },
             released@.1.value().changed_birth == Some(token.occupation_id().birth),
             released@.1.value().change.unwrap().available,
             released@.1.value().change.unwrap().event == released@.0@.event,

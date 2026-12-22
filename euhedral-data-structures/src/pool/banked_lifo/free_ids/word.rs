@@ -553,6 +553,12 @@ impl FreeWord {
             inventory.accepts_charge(released@.2),
             number.is_some() ==> released@.2.unwrap().element() == number.unwrap().value(),
             released@.0@.occupation == lease.occupation_id(),
+            zero.is_some() ==> {
+                let actor = zero.unwrap().retiring_actor();
+                &&& released@.3@.unwrap().returned_rejection().is_some() == actor.is_some()
+                &&& actor.is_some() ==> released@.3@.unwrap().returned_rejection().unwrap().value()
+                    == (released@.0@.occupation, actor.unwrap())
+            },
             released@.1.value().changed_birth == Some(lease.occupation_id().birth),
             released@.1.value().change == Some(InventoryChange {
                 word: self.word_index(), bit, available: true, prior: before,

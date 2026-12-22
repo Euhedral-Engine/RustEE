@@ -19,6 +19,7 @@ pub ghost struct RejectedRecord {
     // An absent raw map means the last decrement has occurred and the bitmap
     // still owns the occupation until its release.
     pub raw: Option<Set<nat>>,
+    pub retiring_actor: Option<nat>,
 }
 
 pub type RejectedKey = (InstanceId, nat);
@@ -27,13 +28,15 @@ pub type RejectedRetirement = backings::rejected_retirements;
 
 impl RejectedRecord {
     pub open spec fn from_update(update: RejectedCoverage) -> Self {
-        Self { binding: update.binding, birth: update.birth, at: update.at, raw: update.raw }
+        Self { binding: update.binding, birth: update.birth, at: update.at, raw: update.raw,
+            retiring_actor: update.retiring_actor }
     }
 
     pub open spec fn valid(self, key: RejectedKey) -> bool {
         &&& self.binding.key.refs.1 == key.0 && self.birth == key.1
         &&& !self.binding.key.is_epoch
         &&& self.binding.key.index == self.binding.occupation.index
+        &&& self.raw.is_some() != self.retiring_actor.is_some()
         &&& self.raw.is_some() ==> {
             !self.raw.unwrap().is_empty()
         }
@@ -41,7 +44,7 @@ impl RejectedRecord {
 
     pub open spec fn describes(self, update: RejectedCoverage) -> bool {
         &&& self.binding == update.binding && self.birth == update.birth
-        &&& self.at == update.at && self.raw == update.raw
+        &&& self.at == update.at && self.raw == update.raw && self.retiring_actor == update.retiring_actor
     }
 
     pub open spec fn returned_by(self, returned: bitmap_inventory::samples) -> bool {
@@ -88,7 +91,7 @@ impl backings::Instance {
             refs.value().rejected && refs.value().region.first == birth.key(),
             refs.value().publication.is_some() && refs.value().publication.unwrap().binding == birth.value().binding,
             birth.value().birth == birth.key(), birth.value().at == refs.value().region.last,
-            birth.value().raw == Some(refs.value().raw_units.dom()),
+            birth.value().raw == Some(refs.value().raw_units.dom()), birth.value().retiring_actor.is_none(),
             birth.value().binding.key.refs.1 == model.id(), !birth.value().binding.key.is_epoch,
             birth.value().binding.key.index == birth.value().binding.occupation.index,
             birth.value().binding.key.budget.0 == self.budget(),
@@ -110,7 +113,7 @@ impl backings::Instance {
         }
         model.observe_rejected_raw(refs);
         let update = birth.value();
-        let record = RejectedRecord { binding: update.binding, birth: update.birth, at: update.at, raw: update.raw };
+        let record = RejectedRecord::from_update(update);
         self.transfer_rejected(key, record, birth, current, birth)
     }
 }

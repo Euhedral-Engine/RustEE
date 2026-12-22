@@ -840,7 +840,7 @@ impl ReferenceCount {
             &&& receipt@.3@.is_some() == (unspent.is_some() && before > amount)
             &&& receipt@.3@.is_some() ==> {
                 let subject = ((held.publication.instance_id(), held.birth), held.publication.value());
-                receipt@.3@.unwrap().witnessed(RecordDecrement { subject, before, prior, after, event, view: final(vs)@ },
+                receipt@.3@.unwrap().witnessed(RecordDecrement { subject, retiring_actor: None, before, prior, after, event, view: final(vs)@ },
                     self.slot_catalog(), amount)
             }
             &&& receipt@.0.is_some() == (before == amount)
@@ -856,7 +856,8 @@ impl ReferenceCount {
                     &&& row.instance_id() == self.backing_id()
                     &&& row.key() == (self.id(), held.birth)
                     &&& row.value().raw.is_none() && row.value().binding == lease.binding()
-                    &&& zero.receipt.value().2 == Some((held.birth, lease.binding()))
+                    &&& actor.is_some() && row.value().retiring_actor == actor
+                    &&& zero.receipt.value().2 == Some((held.birth, lease.binding(), actor.unwrap()))
                 }
                 &&& lease.binding() == held.publication.value().binding
                 &&& zero.can_return(lease.binding().occupation, Some(self.backing_id()))
@@ -940,6 +941,14 @@ impl ReferenceCount {
                             assert(held_units.add(left) =~= old_model.units);
                             assert(left.len() == 0);
                             super::trusted::lemma_multiset_empty_len(left);
+                            if old_model.rejected {
+                                self.model.borrow().observe_rejected_raw(&state);
+                                let actor_key = old_model.raw.dom().choose();
+                                let pin = old_model.raw_units[actor_key];
+                                assert(held_units =~= old_model.units);
+                                assert(held_units.count(pin) == 1);
+                                assert(actor == Some(actor_key));
+                            }
                             assert(debt.seen(event.store_message_view));
                             let published_view = state.value().start_view;
                             let tracked (Tracked(receipt), Tracked(mut lease), Tracked(right)) = self.model.borrow().release_last(
@@ -992,7 +1001,7 @@ impl ReferenceCount {
                             assert(state.value().raw == old_model.raw);
                             let raw_actor = state.value().raw.dom().choose();
                             let subject = ((held.publication.instance_id(), held.birth), held.publication.value());
-                            let decrement = RecordDecrement { subject, before: word, prior: before, after: point,
+                            let decrement = RecordDecrement { subject, retiring_actor: None, before: word, prior: before, after: point,
                                 event, view: vs@ };
                             retained = Some(RawRetainer::capture(self.model.borrow(), &state, raw_actor, decrement, amount));
                         } else {
