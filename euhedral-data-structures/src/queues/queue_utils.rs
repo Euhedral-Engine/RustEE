@@ -22,6 +22,8 @@ use super::verus::sp_credit::{
     credit_epoch, exact_ticket_distance, exact_wrapping_credit, represents,
 };
 #[cfg(verus_keep_ghost)]
+use super::verus::ticket_period::unsigned_ticket_distance;
+#[cfg(verus_keep_ghost)]
 use vstd::bits::lemma_u64_shr_is_div;
 #[cfg(verus_keep_ghost)]
 use vstd::wrapping::i64_specs::wrapping_add;
@@ -320,6 +322,16 @@ pub(super) fn sp_room(epoch: i64, tail: i64) -> i64 {
 )]
 pub(super) fn mp_room(limit: i64, tail: i64) -> i64 {
     limit.wrapping_sub(tail)
+}
+
+#[inline(always)]
+#[verus_spec(used =>
+    ensures used == unsigned_ticket_distance(tail, head),
+    opens_invariants none
+    no_unwind
+)]
+pub(super) fn mp_used(tail: i64, head: i64) -> u64 {
+    tail.wrapping_sub(head) as u64
 }
 
 #[inline(always)]

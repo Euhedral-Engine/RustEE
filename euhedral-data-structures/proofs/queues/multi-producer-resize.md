@@ -35,6 +35,38 @@ The epoch CAS returns the actual read event and the successful write event.
 A matching read within the bound denotes the sampled logical epoch, even
 if its write stamp differs.
 
+## Observed head distance
+
+For an epoch renewal that succeeds, let `E` be the logical position of
+the epoch write read by the CAS, and `H` the logical position of the actual
+head write the producer observed. The unsigned check needs
+`0 <= E - H < 2^64` counter units. By the epoch recurrence bound, `E`
+equals the sampled logical epoch. The producer's earlier tail sample can
+have the same bits in another cycle. Subtracting the observed head from
+those bits yields `E - H` under this condition. If the result is below the
+window, the CAS grants `H + window`, strictly above `E`. If the physical
+history permits only a failed CAS, there is no new grant and the head
+distance condition is unnecessary.
+
+Unbounded queues have no configured item cap. With no consumer progress,
+each resize can advance the logical epoch by a whole chunk window.
+For a ring of 1024 slots the window is 2046 counter units. Let `P = 2^64`.
+After `k` resizes with `k * 2046 = P - 16` and a final fill, both tail and
+epoch are logically `P + 2030` while head is still zero. The unsigned check
+evaluates to 2030 and permits another eight item positions in the already
+full chunk. The retained slot arrays alone occupy about 10 EB with one-byte
+tags for zero-sized items or 74 EB with eight-byte slots, before objects
+and chunk metadata.
+
+Live storage can bound the gap from the actual consumer position. The
+producer uses an observed head write, which can predate retirements.
+A successful reuse-ring pop acquires a view of a chunk retirement
+published after consumer head advancement. A resize that allocates a
+fresh chunk can skip that handoff, including when reuse is disabled. A
+proof from allocation or reuse would need both a bound on storage ahead
+of a published head and a chain importing that publication into the
+producer's view.
+
 The queue-level proof still needs to establish these properties.
 
 - **Coherence across words.** The observed epoch and head must justify credit
@@ -46,9 +78,8 @@ The queue-level proof still needs to establish these properties.
 - **Chunk and slot custody.** Tie the sampled generation and reserved
   positions to the live chunk and its slots.
 
-The condition has no runtime enforcement. A stale expected value can
-match a different write after the bits recur, and safe-API behavior in
-that case remains unresolved.
+The counter conditions have no runtime enforcement. Safe-API behavior
+outside them remains unresolved.
 
 ## Ordinary reservation
 

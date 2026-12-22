@@ -13,7 +13,7 @@ use super::core_config::Config;
 use super::queue::Sink;
 use super::queue_utils::{
     INCREMENT, MAX_SIZE, RESIZING, SHIFT, mp_fill_count, mp_fill_wanted, mp_min_count, mp_room,
-    sp_batch_count, sp_credit_exhausted, sp_next_ticket, sp_room,
+    mp_used, sp_batch_count, sp_credit_exhausted, sp_next_ticket, sp_room,
 };
 use super::role_access::{RoleFlag, RoleFlags};
 use super::sp_access::{ChunkEntry, QueueWord};
@@ -436,7 +436,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             // Each published tail carries the epoch that authorized it.
             if epoch == tail {
                 let head = self.consumer.head.mp_observe();
-                let used = tail.wrapping_sub(head) as u64;
+                let used = mp_used(tail, head);
                 if used >= self.config.window() as u64 {
                     if self.config.is_bounded() {
                         if used > self.config.window() as u64 {
