@@ -1739,6 +1739,29 @@ fn the_bounded_head_is_sampled_once_with_relaxed() {
 }
 
 #[test]
+fn the_bounded_head_is_published_once_with_release() {
+    let (_, _, sources) = read_workspace();
+    let path = "euhedral-data-structures/src/queues/sp_access/native/bounded_head/commit.rs";
+    let source = &sources
+        .iter()
+        .find(|source| source.path == path)
+        .unwrap()
+        .text;
+    let release =
+        "(self.0).store(value, Ordering::Release, Tracked(view), Tracked(&mut window.head.point))";
+    assert!(cleanup_effect_problems(path, &tokens(source)).is_empty());
+    assert_eq!(source.matches(release).count(), 1);
+    for mutant in [
+        source.replacen(release, &release.replace("Release", "Relaxed"), 1),
+        source.replacen(release, &format!("{release}; {release}"), 1),
+    ] {
+        let problems = cleanup_effect_problems(path, &tokens(&mutant));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].1, "bounded head must publish once with Release");
+    }
+}
+
+#[test]
 fn the_bounded_tail_is_published_once_with_release() {
     let (_, _, sources) = read_workspace();
     let path = "euhedral-data-structures/src/queues/sp_access/native/bounded_tail.rs";

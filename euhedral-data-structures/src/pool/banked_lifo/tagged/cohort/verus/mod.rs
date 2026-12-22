@@ -286,11 +286,21 @@ pub(in crate::pool::banked_lifo::tagged) proof fn sampled_availability(
     pair
 }
 
+pub(in crate::pool::banked_lifo::tagged) tracked struct CensusAnchor {
+    ghost root: CohortRoots::messages,
+}
+
+impl CensusAnchor {
+    pub(in crate::pool::banked_lifo::tagged) closed spec fn root(self) -> CohortRoots::messages {
+        self.root
+    }
+}
+
 pub(in crate::pool::banked_lifo::tagged) proof fn advance_cohort(
     tracked roots: &CohortRoots::Instance, key: Key, before: AtomicPointsTo<u64>,
     after: &AtomicPointsTo<u64>, tracked held: &mut CohortHeld,
     preceding: CohortHeld, current: u64, next: u64, step: UpdateData,
-) -> (tracked observed: (CohortRoots::messages, CohortRoots::messages))
+) -> (tracked observed: (CohortRoots::messages, CohortRoots::messages, CensusAnchor))
     requires
         cohort_valid(key, (before, preceding)),
         old(held).0.1 == preceding.0.1,
@@ -327,6 +337,7 @@ pub(in crate::pool::banked_lifo::tagged) proof fn advance_cohort(
         final(held).0 == old(held).0,
         observed.0.instance_id() == roots.id() && observed.0.key() == step.load_timestamp,
         observed.1.instance_id() == roots.id() && observed.1.key() == step.load_timestamp + 1,
+        observed.2.root() == observed.1,
         observed.0.value() == preceding.1.value().snapshot(current, step.load_message_view),
         current != UNINITIALIZED ==> {
             &&& observed.0.value().decoded(cohort_encoding(key.2), key.10.0)
@@ -397,7 +408,7 @@ pub(in crate::pool::banked_lifo::tagged) proof fn advance_cohort(
     append_cohort_record(before, *after, prior, held.1.value(), last, next, step, key.9);
     assert(previous.value().publication == prior.publication());
     assert(updated.value().publication == unlogged.publication());
-    (previous, updated)
+    (previous, updated, CensusAnchor { root: updated })
 }
 
 } // verus!

@@ -241,48 +241,10 @@ impl QueueWord {
         proof_decl! { let ghost publication; }
         verus_exec_expr! {{
             let ghost prior = *right;
+            let ghost before = view@;
             let Ghost(write) = self.0.store(value, Ordering::Release, Tracked(view), Tracked(&mut right.point));
             proof {
-                assert(prior.tip@ < write.timestamp);
-                right.logical = Ghost(prior.logical@.insert(write.timestamp, position));
-                right.tip = Ghost(write.timestamp);
-                assert forall|stamp: nat| #[trigger] right.point.hist().contains_timestamp(stamp)
-                    implies stamp <= write.timestamp by {
-                    if stamp != write.timestamp {
-                        assert(prior.point.hist().contains_timestamp(stamp));
-                    }
-                }
-                assert(right.logical@.dom() =~= right.point.hist().dom());
-                assert forall|stamp: nat| #[trigger] right.logical@.contains_key(stamp) implies {
-                    &&& represents(right.point.hist().value(stamp), right.logical@[stamp])
-                    &&& right.logical@[stamp] % 2 == 0
-                } by {
-                    if stamp != write.timestamp {
-                        assert(prior.logical@.contains_key(stamp));
-                    }
-                }
-                assert forall|older: nat, newer: nat|
-                    #![trigger right.logical@[older], right.logical@[newer]]
-                    older <= newer && right.logical@.contains_key(older)
-                    && right.logical@.contains_key(newer) implies
-                        right.logical@[older] <= right.logical@[newer] by {
-                    if older != write.timestamp {
-                        if newer == write.timestamp {
-                            assert(prior.logical@.contains_key(older));
-                            assert(prior.point.hist().contains_timestamp(older));
-                            assert(older <= prior.tip@);
-                            assert(prior.logical@[older] <= prior.logical@[prior.tip@]);
-                        } else {
-                            assert(prior.logical@.contains_key(older));
-                            assert(prior.logical@.contains_key(newer));
-                            assert(prior.logical@[older] <= prior.logical@[newer]);
-                        }
-                    } else {
-                        assert(right.point.hist().contains_timestamp(newer));
-                        assert(newer <= write.timestamp);
-                        assert(newer == write.timestamp);
-                    }
-                }
+                right.record_head_release(prior, value, position, before, view@, write);
                 let floor = HeadFloor { head: self.loc(), stamp: write.timestamp, position, seen: view@ };
                 publication = (floor, write);
             }

@@ -3,13 +3,13 @@
 
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::{
-    AtomicPointsTo, LoadData, group_view_history, load_relaxed,
+    AtomicPointsTo, LoadData, StoreData, group_view_history, load_relaxed, store_release,
 };
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::cell::CellId;
 use vstd::prelude::*;
 
-use crate::queues::verus::sp_credit::represents;
+use crate::queues::verus::sp_credit::{published_latest, represents, sees_latest};
 
 verus! {
 
@@ -54,6 +54,69 @@ impl HeadRight {
         ensures *point == self.word(),
     {
         &self.point
+    }
+
+    pub(in crate::queues::sp_access) proof fn record_head_release(
+        tracked &mut self, prior: Self, value: i64, position: int,
+        before: ThreadView, after: ThreadView, write: StoreData,
+    )
+        requires
+            prior.valid(),
+            prior.positions()[prior.tip()] <= position,
+            represents(value, position), position % 2 == 0,
+            sees_latest(prior.word(), before, prior.tip()),
+            write.order == Ordering::Release,
+            store_release(prior.word(), old(self).word(), before, after,
+                value, write.timestamp, write.message_view),
+        ensures
+            final(self).valid(),
+            final(self).word() == old(self).word(),
+            final(self).positions() == prior.positions().insert(write.timestamp, position),
+            final(self).tip() == write.timestamp,
+            prior.tip() < write.timestamp,
+            sees_latest(final(self).word(), after, write.timestamp),
+    {
+        published_latest(prior.point, self.point, before, after, value, prior.tip(), write);
+        assert(prior.tip@ < write.timestamp);
+        self.logical = Ghost(prior.logical@.insert(write.timestamp, position));
+        self.tip = Ghost(write.timestamp);
+        assert forall|stamp: nat| #[trigger] self.point.hist().contains_timestamp(stamp)
+            implies stamp <= write.timestamp by {
+            if stamp != write.timestamp {
+                assert(prior.point.hist().contains_timestamp(stamp));
+            }
+        }
+        assert(self.logical@.dom() =~= self.point.hist().dom());
+        assert forall|stamp: nat| #[trigger] self.logical@.contains_key(stamp) implies {
+            &&& represents(self.point.hist().value(stamp), self.logical@[stamp])
+            &&& self.logical@[stamp] % 2 == 0
+        } by {
+            if stamp != write.timestamp {
+                assert(prior.logical@.contains_key(stamp));
+            }
+        }
+        assert forall|older: nat, newer: nat|
+            #![trigger self.logical@[older], self.logical@[newer]]
+            older <= newer && self.logical@.contains_key(older)
+            && self.logical@.contains_key(newer) implies
+                self.logical@[older] <= self.logical@[newer] by {
+            if older != write.timestamp {
+                if newer == write.timestamp {
+                    assert(prior.logical@.contains_key(older));
+                    assert(prior.point.hist().contains_timestamp(older));
+                    assert(older <= prior.tip@);
+                    assert(prior.logical@[older] <= prior.logical@[prior.tip@]);
+                } else {
+                    assert(prior.logical@.contains_key(older));
+                    assert(prior.logical@.contains_key(newer));
+                    assert(prior.logical@[older] <= prior.logical@[newer]);
+                }
+            } else {
+                assert(self.point.hist().contains_timestamp(newer));
+                assert(newer <= write.timestamp);
+                assert(newer == write.timestamp);
+            }
+        }
     }
 
     pub(in crate::queues) closed spec fn positions(self) -> Map<nat, int> {

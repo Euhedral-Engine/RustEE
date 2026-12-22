@@ -1166,6 +1166,16 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         problems.push((1, "bounded head must sample once with Relaxed".to_owned()));
     }
 
+    if file == "queues/sp_access/native/bounded_head/commit.rs"
+        && !one_word_effect(
+            tokens,
+            "sc_commit_bounded_head",
+            "(self.0).store(value, Ordering::Release, Tracked(view), Tracked(&mut window.head.point))",
+        )
+    {
+        problems.push((1, "bounded head must publish once with Release".to_owned()));
+    }
+
     if file == "queues/sp_access/native/bounded_tail.rs"
         && !one_word_effect(
             tokens,
