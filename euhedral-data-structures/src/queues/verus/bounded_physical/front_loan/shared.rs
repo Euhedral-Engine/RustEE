@@ -2,13 +2,15 @@
 //! Shared custody while the consumer holds the claimed slot's word.
 
 use super::{FrontWordLoan, restore, with_front, withdraw};
-use crate::queues::verus::bounded_physical::live::{LiveInterval, LiveParts, live_parts_valid};
+use crate::queues::verus::bounded_physical::live::{
+    LiveInterval, LiveParts, live_parts_valid, retain_front_view,
+};
 use crate::queues::verus::bounded_physical::{
     CellHistory, PhysicalInvariant, PhysicalKey, PhysicalReader, physical_parts_valid,
 };
 use crate::queues::verus::bounded_spsc::Window;
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
-use euhedral_weak_memory::thread_view::Objective;
+use euhedral_weak_memory::thread_view::{Objective, ViewSeen};
 use vstd::invariant::InvariantPredicate;
 use vstd::invariant::OpenInvariantCredit;
 use vstd::open_atomic_invariant_in_proof;
@@ -129,6 +131,29 @@ pub(in crate::queues) proof fn return_front<R: Objective, E: Objective, V>(
         let tracked live = restore(key, rest, reader, loan);
         authority.update(custody, None);
         state = (live, authority);
+    });
+}
+
+
+pub(in crate::queues) proof fn retain_received_view<R: Objective, E: Objective, V>(
+    tracked shared: &SharedFront<R, E, V>, tracked credit: OpenInvariantCredit,
+    tracked reader: &mut PhysicalReader, tracked custody: &FrontCustody<V>, tracked seen: &ViewSeen,
+)
+    requires
+        custody.id() == shared.constant().1, custody@.is_none(),
+        old(reader).id() == shared.constant().0.reader, old(reader)@.claimed(),
+        seen@.contains(old(reader)@.seen),
+    ensures
+        final(reader).id() == old(reader).id(),
+        final(reader)@ == (crate::queues::consumer_reader::ReaderProgress { seen: seen@, ..old(reader)@ }),
+    opens_invariants [shared.namespace()]
+{
+    let key = shared.constant().0;
+    open_atomic_invariant_in_proof!(credit => shared.inner() => state => {
+        let tracked (live, authority) = state;
+        authority.agree(custody);
+        let tracked next = retain_front_view(key, live, reader, seen);
+        state = (next, authority);
     });
 }
 
