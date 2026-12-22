@@ -138,7 +138,11 @@ impl BankedLifo {
             Tracked(debts), Tracked(None), Tracked(None), Tracked(CohortActorEdit::unchanged()), Tracked(None) => Tracked(receipt) }
             head.fast.tagged.compare_cohort(expected, next)
         };
-        proof_decl! { let ghost compared = vs@; let ghost mut released = None; }
+        proof_decl! {
+            let ghost compared = vs@;
+            let ghost mut released = None;
+            let tracked mut vacancy_sample = None;
+        }
         if exchanged.is_ok() {
             proof_decl! {
                 let tracked units = receipt.2;
@@ -158,10 +162,11 @@ impl BankedLifo {
             proof! {
                 if returned.0@.0.is_some() {
                     released = Some((returned.0@.0.unwrap(), returned.0@.1));
+                    vacancy_sample = returned.2;
                 }
             }
         }
-        proof_decl! { let tracked output = ClearedRoot { cas: receipt.0, entered, compared, released }; }
+        proof_decl! { let tracked output = ClearedRoot { cas: receipt.0, vacancy_sample, entered, compared, released }; }
         proof_with! { |= Tracked(output) }
         ()
     }
