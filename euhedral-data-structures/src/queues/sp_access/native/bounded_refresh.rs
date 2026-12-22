@@ -17,7 +17,7 @@ use crate::queues::verus::bounded_physical::live::{
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::{
-    PhysicalInvariant, pack_physical, physical_parts_valid,
+    PhysicalInvariant, PhysicalReader, pack_physical, physical_parts_valid,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_reuse_view::{after_head_acquire, covers_head_message};
@@ -39,7 +39,8 @@ broadcast use {group_view_history, group_thread_view_axioms, head_fields, ticket
 #[verus_verify]
 impl QueueWord {
     /// Acquires the head that authorizes a renewal, keeping the message in the
-    /// shared interval until the producer commits the new epoch.
+    /// shared interval until the producer commits the new epoch. A matching
+    /// reader whose publication view is covered identifies the latest head.
     #[inline(always)]
     #[allow(
         dead_code,
@@ -48,7 +49,8 @@ impl QueueWord {
     )]
     #[verus_spec(value =>
         with Tracked(shared): Tracked<&PhysicalInvariant<R, E, V>>,
-            Tracked(writer): Tracked<&mut PhysicalWriter>, Tracked(view): Tracked<&mut ViewSeen>
+            Tracked(writer): Tracked<&mut PhysicalWriter>, Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(reader_hint): Tracked<Option<&PhysicalReader>>
             -> observed: Ghost<(HeadRight, HeadFloor, LoadData)>
         requires
             self.loc() == shared.constant().window.head,
@@ -57,6 +59,8 @@ impl QueueWord {
             old(writer)@.end == old(writer)@.tickets.positions().tail / 2,
             old(writer)@.tickets.positions().epoch == old(writer)@.tickets.positions().tail,
             old(view)@.contains(old(writer)@.seen),
+            reader_hint matches Some(reader) ==> reader.id() == shared.constant().reader
+                && old(view)@.contains(reader@.seen),
         ensures
             final(writer).id() == old(writer).id(),
             final(writer)@ == (WriterProgress {
@@ -74,6 +78,8 @@ impl QueueWord {
             observed@.1.seen == final(view)@,
             load_acquire(observed@.0.word(), old(view)@, final(view)@, value,
                 observed@.2.timestamp, observed@.2.message_view),
+            reader_hint matches Some(reader) ==> observed@.2.timestamp == observed@.0.tip()
+                && observed@.1.position == 2 * reader@.published,
             final(view)@.contains(old(view)@),
         opens_invariants [shared.namespace()]
         no_unwind
@@ -92,7 +98,7 @@ impl QueueWord {
                     live.1.0.agree(writer);
                 }
                 let tracked (parts, (mut authority, parked)) = live;
-                let tracked (words, (cells, (Ghost(publication), (reader, vacant)))) = parts;
+                let tracked (words, (cells, (Ghost(publication), (reader_authority, vacant)))) = parts;
                 let tracked window = Window::unpack(words, key.window);
                 let tracked head = &window.head;
                 let ghost prior = writer@;
@@ -101,6 +107,15 @@ impl QueueWord {
                     assert(window.released == 0);
                     assert(window.head_ticket() <= window.tail_ticket());
                     head.point.get_timestamp_monotonic(before, prior.floor.seen);
+                    if reader_hint.is_some() {
+                        let tracked reader = reader_hint.tracked_unwrap();
+                        reader_authority.agree(reader);
+                        head.point.get_timestamp_monotonic(before, reader@.seen);
+                        assert(head.point.get_timestamp(before) matches Some(stamp) && head.tip() <= stamp);
+                        assert(head.positions().contains_key(head.tip()));
+                        assert(head.positions()[head.tip()] % 2 == 0);
+                        assert(head.positions()[head.tip()] == 2 * reader@.published);
+                    }
                 }
                 let (actual, Ghost(read)) = read_credit_head!(self, view, &head.point);
                 value = actual;
@@ -112,7 +127,7 @@ impl QueueWord {
                         head: self.loc(), stamp: read.timestamp, position: head.positions()[read.timestamp], seen: view@,
                     };
                     after_head_acquire(*head, floor, before, actual, read);
-                    let tracked next = pack_physical(key, window, cells, publication, reader, vacant);
+                    let tracked next = pack_physical(key, window, cells, publication, reader_authority, vacant);
                     if floor.position > prior.floor.position {
                         authority.update(writer, WriterProgress {
                             pending_refresh: Some(floor), ..prior

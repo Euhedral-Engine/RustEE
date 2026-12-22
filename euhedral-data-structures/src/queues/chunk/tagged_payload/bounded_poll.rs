@@ -64,6 +64,7 @@ impl<T> TaggedSlot<T> {
             events@.front.at(self.state.loc(), old(reader)@.ticket,
                 (old(reader)@.ticket % protocol.window_key().cells.len() as int) as usize,
                 EMPTY, old(view)@, events@.front.after),
+            events@.front.follows_vacancy_floor(old(reader)@.seen),
             result.is_none() == events@.front.publication.is_none(),
             result.is_none() == events@.consumed.is_none(),
             result.is_none() ==> final(reader)@ == old(reader)@ && events@.front.after == final(view)@,

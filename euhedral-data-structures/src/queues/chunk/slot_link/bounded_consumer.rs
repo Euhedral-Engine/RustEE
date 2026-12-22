@@ -58,6 +58,7 @@ impl ByteTag {
         ensures
             out.1@.at(self.loc(), old(reader)@.ticket, shared.constant().index(old(reader)@.ticket),
                 shared.constant().vacancy, old(view)@, final(view)@),
+            out.1@.follows_vacancy_floor(old(reader)@.seen),
             out.1@.word == result, out.0@.is_none() == out.1@.publication.is_none(),
             result == shared.constant().vacancy || (shared.constant().payload)(result),
             final(reader).id() == old(reader).id(),
@@ -125,6 +126,7 @@ impl PointerTag {
         ensures
             out.1@.at(self.loc(), old(reader)@.ticket, shared.constant().index(old(reader)@.ticket),
                 shared.constant().vacancy, old(view)@, final(view)@),
+            out.1@.follows_vacancy_floor(old(reader)@.seen),
             out.1@.word == result, out.0@.is_none() == out.1@.publication.is_none(),
             result == shared.constant().vacancy || (shared.constant().payload)(result),
             final(reader).id() == old(reader).id(),

@@ -41,6 +41,11 @@ pub(in crate::queues) ghost struct FrontRead<V> {
 }
 
 impl<V> FrontRead<V> {
+    /// The previous vacancy is already covered by the reader's progress.
+    pub(in crate::queues) open spec fn follows_vacancy_floor(self, reader_seen: ThreadView) -> bool {
+        self.point.get_timestamp(reader_seen) matches Some(stamp) && self.empty <= stamp
+    }
+
     pub(in crate::queues) open spec fn at(
         self, cell: vstd::cell::CellId, ticket: int, index: usize,
         vacancy: V, before: ThreadView, after: ThreadView,

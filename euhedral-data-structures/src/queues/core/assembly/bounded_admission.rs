@@ -89,7 +89,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let epoch = unsafe {
                 proof_with! {
                     Tracked(shared), Tracked(&mut actors.writer), Tracked(&mut actors.entry),
-                    Tracked(role), Tracked(&mut *view) => Ghost(refreshed)
+                    Tracked(role), Tracked(&mut *view), Tracked(None) => Ghost(refreshed)
                 }
                 self.refresh_bounded_offer::<R, E, V>(tail)
             };

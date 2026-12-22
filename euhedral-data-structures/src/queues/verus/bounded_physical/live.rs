@@ -136,6 +136,7 @@ pub(in crate::queues) proof fn receive_live<R: Objective, E: Objective, V>(
         final(reader)@.seen == old(reader)@.seen,
         out.2@.at(key.window.cells[key.index(old(reader)@.ticket) as int],
             old(reader)@.ticket, key.index(old(reader)@.ticket), key.vacancy, before, after),
+        out.2@.follows_vacancy_floor(old(reader)@.seen),
         out.2@.point == live.0.1.0[key.index(old(reader)@.ticket)].0,
         out.2@.word == observed, out.2@.read == read,
         observed == key.vacancy || (key.payload)(observed),
@@ -157,6 +158,7 @@ pub(in crate::queues) proof fn receive_live<R: Objective, E: Objective, V>(
     let cell = parts.1.0[index];
     let full = current(parts.1.1.0@, index);
     assert(cell_valid(key, index, cell, full, reader@.seen));
+    cell.0.get_timestamp_monotonic(reader@.seen, cell.1@.1);
     cell.0.get_timestamp_monotonic(before, cell.1@.1);
     classify_acquire(cell.0, before, after, cell.1@.0, key.vacancy, full, observed, read);
     let receipt = FrontRead {

@@ -109,6 +109,7 @@ and an explicit receiving view.
 
 The checked front lookup carries the sampled head into poll. A successful
 poll takes the selected slot's item, writes EMPTY, and releases the exact
-next head. Public dispatch and producer reuse still need to carry that
-evidence. Peek needs to keep its shared slot borrow live until the reference
-ends. Final cleanup needs reader handback and a view covering retained payloads.
+next head. The [capacity-one tagged client](../../tests/unit/queues/chunk/tagged_reuse.rs)
+carries that head publication into credit renewal and reuses the original
+physical slot after its EMPTY write. Public dispatch, compact reuse, and peek still need their caller
+proofs. Final cleanup needs reader handback and a view covering retained payloads.
