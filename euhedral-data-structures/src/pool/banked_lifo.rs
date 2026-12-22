@@ -20,6 +20,7 @@ use word::{COHORT, FROZEN, UNINITIALIZED};
 mod banks;
 mod custody;
 pub(super) use custody::{BankedLifo, LifoHead};
+mod cohort_admission;
 mod cohort_clear;
 mod cohort_detached;
 mod cohort_remove;
@@ -141,7 +142,7 @@ impl BankedLifo {
             // Blind admission takes one root reference. A repeated head word is harmless
             // here: no dependent field has been read and the reference is from the current root.
             let admitted = self.encoding.pack(available - 1, id);
-            if !Self::replace(head, expected, admitted) {
+            if !self.claim_pop(head, expected, admitted) {
                 continue;
             }
             let epoch_id = self.record_epoch(id);
