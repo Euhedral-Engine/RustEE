@@ -83,14 +83,15 @@ The shared backing proof associates a rejected record with its counter
 birth and exact bitmap occupation. A winning raw pin or nonfinal decrement
 updates the holders during the physical count RMW. The final decrement
 carries the count machine's exact zero receipt, which identifies any
-rejected birth and the raw actor whose release reached zero. The exclusive
-retiring row and the actor's still-occupied raw right stay in the
-retirement protocol through epoch cleanup. The bitmap's Release RMW
-consumes the row and withdraws that exact right. The enclosing record
-release then returns it to the actor in the idle state. Its attribution identifies the
-backing registry, counter birth, occupation, and actor. The backing
-receipt authorizes publishing the vacancy for reuse. The original rejection authority stays
-in the backing after retirement. The rejecting decrement publishes a
+rejected birth and the raw actor whose release reached zero. The zero
+receipt carries the retiring row token through epoch cleanup. The shared
+backing registry keeps the actor's raw right occupied during cleanup.
+The bitmap's Release RMW consumes the row token and withdraws that right.
+The enclosing record release then returns the right to the actor in the
+idle state. The bitmap receipt identifies the backing registry, counter
+birth, occupation, and actor. That receipt authorizes publishing the
+vacancy for reuse. The original rejection authority stays in the backing
+after retirement. The rejecting decrement publishes a
 persistent receipt for the same occupation and count stamp. The caller
 uses it to recover the proposing actor. The allocator's same-revision
 census still needs to combine these rows with the ordinary live roles.
