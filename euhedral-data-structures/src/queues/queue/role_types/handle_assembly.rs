@@ -111,6 +111,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             custody matches Some(right) ==> right.reader_id() == ReaderLease::reader_id(reader),
             reader matches Some(lease) ==> custody matches Some(right) && {
                 &&& lease.matches(self.arc().role_fields().consumer_flag().id(), right.stamp())
+                &&& lease.head() == self.arc().head_counter().loc()
                 &&& lease.unclaimed()
             },
         ensures handle.arc() == self.arc(), handle.carried() == custody, handle.carried_reader() == reader,
@@ -172,6 +173,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             result matches Some(handle) ==> {
                 &&& handle.arc() == self.arc()
                 &&& self.consumer_here(&handle)
+                &&& handle.can_release(final(view)@)
                 &&& handle.can_use(final(view)@)
             },
             final(view)@.contains(old(view)@),
@@ -194,6 +196,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         proof! {
             self.consumer_binding_fact(&handle);
             handle.can_use_at(view@);
+            handle.can_release_at(view@);
         }
         Some(handle)
     }
@@ -231,7 +234,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             result matches Some(handle) ==> {
                 &&& handle.arc() == self.arc()
                 &&& if C::MULTI { handle.carried().is_none() && handle.carried_reader().is_none() } else {
-                    self.consumer_here(&handle) && handle.can_use(final(view)@)
+                    self.consumer_here(&handle) && handle.can_release(final(view)@) && handle.can_use(final(view)@)
                 }
             },
             final(view)@.contains(old(view)@),
@@ -337,7 +340,11 @@ impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Single, S> {
         requires live matches Some(handle) ==> self.consumer_here(handle),
         ensures
             live.is_some() ==> result.is_none(),
-            result matches Some(handle) ==> self.consumer_here(&handle) && handle.can_use(final(view)@),
+            result matches Some(handle) ==> {
+                &&& self.consumer_here(&handle)
+                &&& handle.can_release(final(view)@)
+                &&& handle.can_use(final(view)@)
+            },
             final(view)@.contains(old(view)@),
     )]
     pub fn try_consumer(&self) -> Option<Consumer<T, Single, S>> {

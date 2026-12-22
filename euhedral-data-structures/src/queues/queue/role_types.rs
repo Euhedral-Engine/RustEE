@@ -175,6 +175,25 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
 
     pub(in crate::queues) closed spec fn carried_reader(&self) -> Option<ReaderLease> { self.reader@ }
 
+    pub closed spec fn can_release(&self, view: ThreadView) -> bool {
+        self.release_bound() && self.accessible_at(view)
+    }
+
+    pub(in crate::queues) proof fn can_release_at(&self, view: ThreadView)
+        ensures self.can_release(view) == (self.release_bound() && self.accessible_at(view)),
+    {}
+
+    pub(in crate::queues) open spec fn release_bound(&self) -> bool {
+        &&& self.carried() matches Some(right)
+        &&& right.matches(&self.arc().role_fields().consumer_flag())
+        &&& right.reader_id() == ReaderLease::reader_id(self.carried_reader())
+        &&& self.carried_reader() matches Some(reader) ==> {
+            &&& reader.matches(self.arc().role_fields().consumer_flag().id(), right.stamp())
+            &&& reader.head() == self.arc().head_counter().loc()
+            &&& reader.unclaimed()
+        }
+    }
+
     pub closed spec fn can_use(&self, view: ThreadView) -> bool {
         self.accessible_at(view)
     }

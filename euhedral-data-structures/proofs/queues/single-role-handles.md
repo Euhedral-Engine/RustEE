@@ -52,7 +52,7 @@ after an ordered thread handoff, and reacquisition after unwind.
 
 An enrolled bounded consumer role carries its affine physical reader in the
 handle while held and in the same flag invariant while free. Enrollment binds
-one reader identity to that flag. The matching Release returns the reader
+one reader identity to that flag and the shared Core's exact head counter. The matching Release returns the reader
 under a view covering its progress. The successful Acquire moves it back into
 the reissued handle under the acquired view and the new claim stamp. The stamp
 of the earlier free write cannot authorize the reissued handle. The

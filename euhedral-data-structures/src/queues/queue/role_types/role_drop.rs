@@ -3,6 +3,10 @@
 
 mod release;
 
+#[cfg(verus_keep_ghost)]
+#[path = "../../../../tests/unit/queues/consumer_release.rs"]
+mod release_test;
+
 use super::{Consumer, Producer, Role, SlotStorage};
 
 impl<T, P: Role, S: SlotStorage<T>> Drop for Producer<T, P, S> {

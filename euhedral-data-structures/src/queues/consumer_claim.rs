@@ -30,7 +30,7 @@ type State = (
     AtomicPointsTo<bool>,
     ((GhostVarAuth<Latest>, Option<Claim>), (Option<ParkedReader>, Enrollment)),
 );
-type ClaimKey = (CellId, Loc, bool, Loc);
+type ClaimKey = (CellId, Loc, Option<CellId>, Loc);
 
 struct ClaimPredicate;
 
@@ -51,9 +51,10 @@ impl InvariantPredicate<ClaimKey, State> for ClaimPredicate {
         &&& enrolled.id() == key.3 && enrolled@ == reader_id
         &&& pending.is_some() == reader_id.is_none()
         &&& pending matches Some(token) ==> token.id() == key.3 && token@.is_none()
-        &&& !key.2 ==> reader_id.is_none()
+        &&& key.2.is_none() ==> reader_id.is_none()
         &&& reader.is_some() == (!locked && reader_id.is_some())
-        &&& reader matches Some((_, returned)) ==> {
+        &&& reader matches Some((head, returned)) ==> {
+            &&& key.2 == Some(head@)
             &&& reader_id == Some(returned.id())
             &&& !returned@.claimed && !returned@.parked
             &&& view.contains(returned@.seen)
@@ -149,22 +150,24 @@ impl QueueClaim {
         self.invariant@.namespace()
     }
 
-    pub(super) closed spec fn reader_role(&self) -> bool { self.invariant@.constant().2 }
+    pub(super) closed spec fn reader_head(&self) -> Option<CellId> { self.invariant@.constant().2 }
+
+    pub(super) open spec fn reader_role(&self) -> bool { self.reader_head().is_some() }
 
     pub(super) closed spec fn enrollment_id(&self) -> Loc { self.invariant@.constant().3 }
 
     pub(super) fn new() -> (claim: Self)
         ensures claim.namespace() == claim_namespace(), !claim.reader_role(),
     {
-        let (claim, _, _) = Self::initialize(false, Ghost(false));
+        let (claim, _, _) = Self::initialize(false, Ghost(None));
         claim
     }
 
     #[inline(always)]
-    pub(super) fn initialize(held: bool, Ghost(reader_role): Ghost<bool>)
+    pub(super) fn initialize(held: bool, Ghost(reader_head): Ghost<Option<CellId>>)
         -> ((claim, initial, view): (Self, Tracked<Option<Claim>>, Tracked<ViewSeen>))
         ensures
-            claim.namespace() == claim_namespace(), claim.reader_role() == reader_role,
+            claim.namespace() == claim_namespace(), claim.reader_head() == reader_head,
             held == initial@.is_some(),
             held ==> initial@.unwrap().id() == claim.id(),
             held ==> initial@.unwrap()@.1 && initial@.unwrap()@.3.is_none(),
@@ -180,7 +183,7 @@ impl QueueClaim {
         }
         let tracked (enrolled, pending) = GhostVarAuth::new(None);
         let tracked invariant = ObjectiveInvariant::<ClaimKey, State, ClaimPredicate>::new(
-            (native.loc(), authority.id(), reader_role, enrolled.id()),
+            (native.loc(), authority.id(), reader_head, enrolled.id()),
             (points, ((authority, available), (None, (enrolled, Some(pending))))),
             claim_namespace(),
         );
@@ -258,6 +261,7 @@ impl QueueClaim {
                 &&& reader.matches(self.id(), out.2@.0.load_timestamp + 1)
                 &&& !reader.matches(self.id(), out.2@.0.load_timestamp)
                 &&& reader.unclaimed()
+                &&& self.reader_head() == Some(reader.head())
                 &&& final(view)@.contains(reader.required_view())
             },
             final(view)@.contains(old(view)@),
@@ -335,7 +339,7 @@ impl QueueClaim {
     ) -> (receipt: Tracked<ReaderEnrollment>)
         requires
             self.reader_role(), old(token).id() == self.id(), old(token)@.1, old(token)@.3.is_none(),
-            lease.matches(self.id(), old(token)@.0), lease.unclaimed(),
+            lease.matches(self.id(), old(token)@.0), lease.unclaimed(), self.reader_head() == Some(lease.head()),
         ensures
             final(token).id() == old(token).id(),
             final(token)@ == (old(token)@.0, true, old(token)@.2, Some(lease.physical().id())),
@@ -389,7 +393,8 @@ impl QueueClaim {
             token.id() == self.id(), token@.1, old(view)@.contains(token@.2),
             self.reader_role() ==> ReaderLease::reader_id(reader) == token@.3,
             reader matches Some(lease) ==> self.reader_role() && lease.matches(self.id(), token@.0)
-                && lease.unclaimed() && old(view)@.contains(lease.required_view()),
+                && lease.unclaimed() && self.reader_head() == Some(lease.head())
+                && old(view)@.contains(lease.required_view()),
         ensures
             released@.order == Ordering::Release,
             released@.timestamp > token@.0,

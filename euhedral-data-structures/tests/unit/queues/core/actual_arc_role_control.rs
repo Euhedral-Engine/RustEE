@@ -34,7 +34,7 @@ fn public_constructor_gives_both_exact_initial_roles() {
     requires !reader@.parked, !reader@.claimed, seen@.contains(reader@.seen),
 )]
 fn a_reissued_consumer_right_authenticates_its_enrolled_reader() {
-    let (roles, initial) = verus_exec_expr! { RoleFlags::new(false, true) };
+    let (roles, initial) = verus_exec_expr! { RoleFlags::new(false, true, Ghost(head)) };
     let flag = verus_exec_expr! { roles.consumer() };
     proof_decl! {
         let tracked mut right = initial.1.0.get().tracked_unwrap();
@@ -70,6 +70,7 @@ fn a_reissued_consumer_right_authenticates_its_enrolled_reader() {
         proof! {
             assert(ReaderLease::reader_id(received) == Some(reader_id));
             assert(received.unwrap().unclaimed());
+            assert(received.unwrap().head() == head);
             assert(view@.contains(received.unwrap().required_view()));
             assert(!received.unwrap().matches(flag.id(), observed.0.load_timestamp));
             if observed.0.load_timestamp == release.timestamp {

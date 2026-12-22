@@ -80,17 +80,19 @@ impl RoleFlag {
 
     pub(super) closed spec fn namespace(&self) -> int { self.0.namespace() }
 
-    pub(super) closed spec fn reader_role(&self) -> bool { self.0.reader_role() }
+    pub(super) closed spec fn reader_head(&self) -> Option<CellId> { self.0.reader_head() }
+
+    pub(super) open spec fn reader_role(&self) -> bool { self.reader_head().is_some() }
 
     pub(super) closed spec fn enrollment_id(&self) -> Loc { self.0.enrollment_id() }
 
     #[inline(always)]
-    fn new(held: bool, Ghost(reader_role): Ghost<bool>) -> ((flag, initialized): (Self, InitialRole))
+    fn new(held: bool, Ghost(reader_head): Ghost<Option<CellId>>) -> ((flag, initialized): (Self, InitialRole))
         ensures
-            flag.namespace() == claim_namespace(), flag.reader_role() == reader_role,
+            flag.namespace() == claim_namespace(), flag.reader_head() == reader_head,
             initialized_for(&flag, initialized, held),
     {
-        let (claim, Tracked(initial), seen) = QueueClaim::initialize(held, Ghost(reader_role));
+        let (claim, Tracked(initial), seen) = QueueClaim::initialize(held, Ghost(reader_head));
         let tracked right = if held {
             Some(RoleRight { cell: claim.loc(), claim: initial.tracked_unwrap() })
         } else {
@@ -142,16 +144,17 @@ impl RoleFlags {
         &self.consumer
     }
 
-    pub(super) fn new(producer_held: bool, consumer_held: bool)
+    pub(super) fn new(producer_held: bool, consumer_held: bool, Ghost(head): Ghost<CellId>)
         -> ((flags, initial): (Self, (InitialRole, InitialRole)))
         ensures
             flags.producer_flag().namespace() == claim_namespace(),
             flags.consumer_flag().namespace() == claim_namespace(),
+            flags.consumer_flag().reader_head() == Some(head),
             initialized_for(&flags.producer_flag(), initial.0, producer_held),
             initialized_for(&flags.consumer_flag(), initial.1, consumer_held),
     {
-        let (producer, producer_initial) = RoleFlag::new(producer_held, Ghost(false));
-        let (consumer, consumer_initial) = RoleFlag::new(consumer_held, Ghost(true));
+        let (producer, producer_initial) = RoleFlag::new(producer_held, Ghost(None));
+        let (consumer, consumer_initial) = RoleFlag::new(consumer_held, Ghost(Some(head)));
         (Self { producer, consumer }, (producer_initial, consumer_initial))
     }
 }
@@ -193,6 +196,7 @@ impl RoleFlag {
                 &&& reader.matches(self.id(), acquired_role.1@.0.load_timestamp + 1)
                 &&& !reader.matches(self.id(), acquired_role.1@.0.load_timestamp)
                 &&& reader.unclaimed()
+                &&& self.reader_head() == Some(reader.head())
                 &&& final(view)@.contains(reader.required_view())
             },
             acquired_role.1@.0.success_order == Ordering::Acquire,
@@ -236,7 +240,7 @@ impl RoleFlag {
             -> registered: Tracked<ReaderEnrollment>
         requires
             self.reader_role(), old(right).matches(self), old(right).reader_id().is_none(),
-            lease.matches(self.id(), old(right).stamp()), lease.unclaimed(),
+            lease.matches(self.id(), old(right).stamp()), lease.unclaimed(), self.reader_head() == Some(lease.head()),
         ensures
             final(right).matches(self), final(right).stamp() == old(right).stamp(),
             final(right).required_view() == old(right).required_view(),
@@ -280,7 +284,8 @@ impl RoleFlag {
             right.matches(self), old(view)@.contains(right.required_view()),
             self.reader_role() ==> ReaderLease::reader_id(reader) == right.reader_id(),
             reader matches Some(lease) ==> self.reader_role() && lease.matches(self.id(), right.stamp())
-                && lease.unclaimed() && old(view)@.contains(lease.required_view()),
+                && lease.unclaimed() && self.reader_head() == Some(lease.head())
+                && old(view)@.contains(lease.required_view()),
         ensures
             released@.order == Ordering::Release,
             released@.timestamp > right.stamp(),
