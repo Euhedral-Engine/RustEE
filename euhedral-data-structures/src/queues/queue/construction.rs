@@ -3,7 +3,9 @@
 
 use super::{Consumer, Core, Producer, Queue, Role, SlotStorage};
 #[cfg(verus_keep_ghost)]
-use crate::queues::queue_utils::MAX_SIZE;
+use crate::queues::core::assembly::activation::BoundedStart;
+#[cfg(verus_keep_ghost)]
+use crate::queues::queue_utils::{MAX_SIZE, rounded_slots};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
@@ -15,6 +17,26 @@ verus! {
 
 impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     pub closed spec fn supported_pool_limit(max: usize) -> bool { capacity_fits(max) }
+
+    pub closed spec fn requested_bounded_capacity(&self) -> Option<u64> {
+        self.arc().bounded_capacity()
+    }
+
+    pub closed spec fn configured_ring_slots(&self) -> usize {
+        self.arc().ring_layout().slots()
+    }
+
+    pub closed spec fn starts_bounded(&self, capacity: u64, start: BoundedStart<T, S>) -> bool {
+        self.arc().starts_bounded(capacity, start)
+    }
+
+    pub(in crate::queues) proof fn bound_start_at_core(
+        &self, capacity: u64, start: &BoundedStart<T, S>,
+    )
+        requires self.starts_bounded(capacity, *start),
+        ensures self.arc().starts_bounded(capacity, *start),
+    {}
+
 }
 
 } // verus!
@@ -59,20 +81,30 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     ///
     /// Panics unless `1 <= capacity < MAX_SIZE` (`1 << 30`), or if the chunk's slot allocation
     /// exceeds `isize::MAX` bytes.
-    #[verus_spec(requires 1 <= capacity < MAX_SIZE)]
+    #[verus_spec(queue =>
+        with -> start: Tracked<BoundedStart<T, S>>
+        requires 1 <= capacity < MAX_SIZE,
+        ensures
+            queue.requested_bounded_capacity() == Some(capacity as u64),
+            queue.configured_ring_slots() == rounded_slots((capacity as u64 + 1) as u64),
+            queue.configured_ring_slots() > capacity,
+            queue.starts_bounded(capacity as u64, start@),
+    )]
     pub fn bounded(capacity: usize) -> Self {
         proof_decl! {
             let tracked _producer;
             let tracked _producer_seen;
             let tracked _consumer;
             let tracked _consumer_seen;
-            let tracked _first_slots;
+            let tracked start;
         }
         let core = {
-            proof_with! { => (Tracked(_producer), Tracked(_producer_seen), Tracked(_consumer), Tracked(_consumer_seen), Tracked(_first_slots)) }
+            proof_with! { => (Tracked(_producer), Tracked(_producer_seen), Tracked(_consumer), Tracked(_consumer_seen), Tracked(start)) }
             Core::bounded(capacity, false, false)
         };
-        Self::from_core(core)
+        let queue = Self::from_core(core);
+        proof_with! { |= Tracked(start) }
+        queue
     }
 
     /// Creates an unbounded queue and its initial producer and consumer.
@@ -147,9 +179,13 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     /// Panics unless `1 <= capacity < MAX_SIZE` (`1 << 30`), or if the chunk's slot allocation
     /// exceeds `isize::MAX` bytes.
     #[verus_spec(out =>
-        with -> seen: (Tracked<ViewSeen>, Tracked<ViewSeen>)
+        with -> seen: (Tracked<ViewSeen>, Tracked<ViewSeen>, Tracked<BoundedStart<T, S>>)
         requires 1 <= capacity < MAX_SIZE,
         ensures
+            out.0.requested_bounded_capacity() == Some(capacity as u64),
+            out.0.configured_ring_slots() == rounded_slots((capacity as u64 + 1) as u64),
+            out.0.configured_ring_slots() > capacity,
+            out.0.starts_bounded(capacity as u64, seen.2@),
             !P::MULTI ==> out.0.producer_here(&out.1) && out.1.can_use(seen.0@@),
             !C::MULTI ==> out.0.consumer_here(&out.2) && out.2.can_use(seen.1@@),
     )]
@@ -159,10 +195,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             let tracked producer_seen;
             let tracked consumer;
             let tracked consumer_seen;
-            let tracked _first_slots;
+            let tracked start;
         }
         let core = {
-            proof_with! { => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(_first_slots)) }
+            proof_with! { => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start)) }
             Core::bounded(capacity, !P::MULTI, !C::MULTI)
         };
         let out = {
@@ -173,7 +209,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             out.1.can_use_at(producer_seen@);
             out.2.can_use_at(consumer_seen@);
         }
-        proof_with! { |= (Tracked(producer_seen), Tracked(consumer_seen)) }
+        proof_with! { |= (Tracked(producer_seen), Tracked(consumer_seen), Tracked(start)) }
         out
     }
 }

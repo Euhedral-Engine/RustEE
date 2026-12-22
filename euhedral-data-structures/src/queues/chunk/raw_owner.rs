@@ -1,0 +1,170 @@
+// verus: proven
+//! Owns a detached chunk until it returns to boxed storage.
+
+#[allow(
+    clippy::type_complexity,
+    reason = "the audited conversion names each concrete allocation and view permission"
+)]
+mod native;
+
+use super::{Chunk, SlotStorage, TaggedSlot};
+use crate::box_lease::{self, BoxLease};
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::ThreadView;
+use euhedral_weak_memory::thread_view::ViewSeen;
+use vstd::prelude::*;
+use vstd::raw_ptr::PointsTo;
+use vstd::raw_ptr::ptr_ref;
+
+verus! {
+
+#[allow(dead_code, reason = "the allocation permissions exist only in proofs")]
+pub(in crate::queues) tracked struct ChunkLease<T, S: SlotStorage<T> = TaggedSlot<T>> {
+    tracked lease: BoxLease<Chunk<T, S>>,
+    tracked points: PointsTo<Chunk<T, S>>,
+}
+
+impl<T, S: SlotStorage<T>> ChunkLease<T, S> {
+    pub(in crate::queues) closed spec fn binds(&self, pointer: *mut Chunk<T, S>) -> bool {
+        &&& pointer.addr() != 0
+        &&& self.lease.pointer() == pointer
+        &&& self.points.ptr() == pointer
+        &&& self.points.is_init()
+        &&& self.points.value() == self.lease.value()
+    }
+
+    pub(in crate::queues) closed spec fn pointer(&self) -> *mut Chunk<T, S> {
+        self.lease.pointer()
+    }
+
+    pub(in crate::queues) closed spec fn chunk_value(&self) -> Chunk<T, S> { self.lease.value() }
+
+    pub(in crate::queues) closed spec fn initialized_at(&self) -> ThreadView { self.lease.initialized_at() }
+}
+
+#[verifier::reject_recursive_types(T)]
+#[verifier::reject_recursive_types(S)]
+pub(in crate::queues) struct DetachedChunk<T, S: SlotStorage<T> = TaggedSlot<T>> {
+    pointer: *mut Chunk<T, S>,
+    #[allow(dead_code, reason = "the native owner stores its raw pointer and erases the custody")]
+    custody: Tracked<ChunkLease<T, S>>,
+}
+
+impl<T, S: SlotStorage<T>> DetachedChunk<T, S> {
+    #[verifier::type_invariant]
+    closed spec fn valid(&self) -> bool { self.custody@.binds(self.pointer) }
+
+    pub(in crate::queues) closed spec fn chunk_value(&self) -> Chunk<T, S> { self.custody@.chunk_value() }
+
+    pub(in crate::queues) closed spec fn initialized_at(&self) -> ThreadView { self.custody@.initialized_at() }
+}
+
+} // verus!
+
+#[verus_verify]
+impl<T, S: SlotStorage<T>> DetachedChunk<T, S> {
+    #[inline]
+    #[verus_spec(owner =>
+        with -> ready: Tracked<ViewSeen>
+        ensures owner.chunk_value() == *owned, owner.initialized_at() == ready@@,
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::queues) fn from_box(owned: Box<Chunk<T, S>>) -> Self {
+        let (pointer, _lease, _points, _ready) = native::expose(owned);
+        proof_decl! {
+            let tracked custody = ChunkLease { lease: _lease.get(), points: _points.get() };
+        }
+        let custody = verus_exec_expr! { Tracked(custody) };
+        proof_with! { |= _ready }
+        Self { pointer, custody }
+    }
+
+    #[inline(always)]
+    #[verus_spec(pointer =>
+        with -> custody: Tracked<ChunkLease<T, S>>
+        ensures
+            pointer.addr() != 0,
+            custody@.pointer() == pointer,
+            custody@.binds(pointer),
+            custody@.chunk_value() == self.chunk_value(),
+            custody@.initialized_at() == self.initialized_at(),
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::queues) fn into_raw_parts(self) -> *mut Chunk<T, S> {
+        proof! { use_type_invariant(&self); }
+        let Self {
+            pointer,
+            custody: _custody,
+        } = self;
+        proof_with! { |= _custody }
+        pointer
+    }
+
+    #[inline(always)]
+    #[verus_spec(chunk =>
+        with Tracked(view): Tracked<&ViewSeen>
+        requires view@.contains(self.initialized_at()),
+        ensures *chunk == self.chunk_value(),
+        opens_invariants none
+        no_unwind
+    )]
+    #[allow(
+        dead_code,
+        reason = "the detached owner is exercised by the recovery controls"
+    )]
+    pub(super) fn borrow(&self) -> &Chunk<T, S> {
+        proof! { use_type_invariant(self); }
+        verus_exec_expr! { ptr_ref(self.pointer, Tracked(&self.custody.borrow().points)) }
+    }
+
+    #[inline]
+    #[verus_spec(owned =>
+        with Tracked(view): Tracked<ViewSeen>
+        requires view@.contains(self.initialized_at()),
+        ensures *owned == self.chunk_value(),
+        opens_invariants none
+        no_unwind
+    )]
+    #[allow(
+        dead_code,
+        reason = "the detached owner is exercised by the recovery controls"
+    )]
+    pub(super) fn recover(self) -> Box<Chunk<T, S>> {
+        proof! { use_type_invariant(&self); }
+        // SAFETY: Consuming the native owner ends shared borrows and transfers the exact allocation.
+        verus_exec_expr! { unsafe { recover_raw(self.pointer, self.custody, Tracked(view)) } }
+    }
+}
+
+verus! {
+
+/// Restores the uniquely owned box after all readers have finished.
+///
+/// # Safety
+///
+/// The pointer must still own the exact initialized allocation from the matching
+/// conversion, with its original provenance. All references and concurrent
+/// accesses must have ended, and initialization and earlier access must happen
+/// before recovery.
+#[inline(always)]
+#[allow(dead_code, reason = "published teardown still requires final ownership evidence")]
+pub(in crate::queues) unsafe fn recover_raw<T, S: SlotStorage<T>>(
+    pointer: *mut Chunk<T, S>, Tracked(custody): Tracked<ChunkLease<T, S>>,
+    Tracked(view): Tracked<ViewSeen>,
+) -> (owned: Box<Chunk<T, S>>)
+    requires custody.binds(pointer), view@.contains(custody.initialized_at()),
+    ensures *owned == custody.chunk_value(),
+    opens_invariants none
+    no_unwind
+{
+    let tracked ChunkLease { lease, points: _ } = custody;
+    unsafe { box_lease::into_box(pointer, Tracked(lease), Tracked(view)) }
+}
+
+} // verus!
+
+#[cfg(test)]
+#[path = "../../../tests/unit/queues/chunk/raw_owner.rs"]
+mod tests;
