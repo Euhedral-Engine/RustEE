@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 pub(super) mod assembly;
 mod indexing;
+pub(super) mod initial_chunk;
 mod storage;
 pub(crate) use assembly::Core;
 use storage::{ConsumerState, ProducerState};
