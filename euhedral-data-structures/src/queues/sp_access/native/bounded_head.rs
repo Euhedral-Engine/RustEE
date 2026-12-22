@@ -1,6 +1,8 @@
 // verus: proven
 //! Relaxed sampling of the bounded consumer's actual advertised head.
 
+mod commit;
+
 use super::QueueWord;
 use euhedral_weak_memory::thread_view::Objective;
 use std::sync::atomic::Ordering;
