@@ -131,6 +131,7 @@ pub ghost struct InventorySnapshot {
     pub revision: nat,
     pub occupied: Set<nat>,
     pub occupations: Map<nat, nat>,
+    pub claims: Map<nat, InventoryChange>,
     pub changed_birth: Option<nat>,
     pub change: Option<InventoryChange>,
 }
@@ -138,13 +139,14 @@ pub ghost struct InventorySnapshot {
 impl InventorySnapshot {
     pub open spec fn initial() -> Self {
         Self {
-            revision: 0, occupied: Set::empty(), occupations: Map::empty(),
+            revision: 0, occupied: Set::empty(), occupations: Map::empty(), claims: Map::empty(),
             changed_birth: None, change: None,
         }
     }
 
     pub open spec fn valid(self) -> bool {
         &&& self.occupations.dom() == self.occupied
+        &&& self.claims_match()
         &&& self.changed_birth.is_some() == self.change.is_some()
         &&& self.change.is_some() == (self.revision > 0)
         &&& self.change.is_some() ==> {
@@ -155,7 +157,52 @@ impl InventorySnapshot {
             &&& if change.available {
                 self.changed_birth.unwrap() < self.revision
             } else {
-                self.occupations[change.index()] == self.revision && self.changed_birth == Some(self.revision)
+                &&& self.occupations[change.index()] == self.revision && self.changed_birth == Some(self.revision)
+                &&& self.claims.get(change.index()) == Some(change)
+            }
+        }
+    }
+
+    pub closed spec fn claims_match(self) -> bool {
+        &&& self.claims.dom() == self.occupied
+        &&& forall|index: nat| #[trigger] self.claims.dom().contains(index) ==> {
+            let claim = self.claims[index];
+            &&& claim.valid() && !claim.available && claim.index() == index
+        }
+    }
+
+    pub closed spec fn registered_claims(self, capacity: nat, locations: Seq<CellId>) -> bool {
+        forall|index: nat| #[trigger] self.claims.dom().contains(index)
+            ==> self.claims[index].registered(capacity, locations)
+    }
+
+    proof fn advance_claims(self, change: InventoryChange)
+        requires self.claims_match(), change.valid(),
+        ensures self.updated(change).claims_match(),
+    {
+        let after = self.updated(change);
+        assert(after.claims.dom() =~= after.occupied);
+        assert forall|index: nat| #[trigger] after.claims.dom().contains(index) implies {
+            let claim = after.claims[index];
+            &&& claim.valid() && !claim.available && claim.index() == index
+        } by {
+            if index != change.index() {
+                assert(self.claims.dom().contains(index));
+                assert(after.claims[index] == self.claims[index]);
+            }
+        }
+    }
+
+    proof fn advance_directory(self, change: InventoryChange, capacity: nat, locations: Seq<CellId>)
+        requires self.registered_claims(capacity, locations), change.registered(capacity, locations),
+        ensures self.updated(change).registered_claims(capacity, locations),
+    {
+        let after = self.updated(change);
+        assert forall|index: nat| #[trigger] after.claims.dom().contains(index)
+            implies after.claims[index].registered(capacity, locations) by {
+            if index != change.index() {
+                assert(self.claims.dom().contains(index));
+                assert(after.claims[index] == self.claims[index]);
             }
         }
     }
@@ -173,6 +220,7 @@ impl InventorySnapshot {
             } else {
                 self.occupations.insert(change.index(), self.revision + 1)
             },
+            claims: if change.available { self.claims.remove(change.index()) } else { self.claims.insert(change.index(), change) },
             changed_birth: Some(if change.available { self.occupations[change.index()] } else { self.revision + 1 }),
             change: Some(change),
         }
@@ -414,6 +462,7 @@ tokenized_state_machine! {
 
         #[inductive(reserve)]
         fn reserve_inductive(pre: Self, post: Self, change: InventoryChange) {
+            pre.current.advance_claims(change);
             assert(post.words.dom() =~= pre.words.dom());
             assert(post.current.occupations.dom() =~= post.current.occupied);
             preserve_inventory_bits(pre.current, post.current, pre.words, post.words, pre.capacity, change);
@@ -421,6 +470,7 @@ tokenized_state_machine! {
 
         #[inductive(retire)]
         fn retire_inductive(pre: Self, post: Self, change: InventoryChange, birth: nat) {
+            pre.current.advance_claims(change);
             assert(post.words.dom() =~= pre.words.dom());
             assert(post.current.occupations.dom() =~= post.current.occupied);
             assert(0 < birth <= pre.current.revision);
@@ -450,6 +500,7 @@ impl InvariantPredicate<InventoryKey, InventoryState> for InventoryPred {
         let current = state.0;
         let anchors = state.1;
         &&& current.instance_id() == key.0
+        &&& current.value().registered_claims(key.1, key.2)
         &&& current.value().change.is_some() ==>
             current.value().change.unwrap().registered(key.1, key.2)
         &&& anchors.is_some() == key.3.is_some()
@@ -472,6 +523,27 @@ pub ghost struct Revision {
 impl Revision {
     pub open spec fn of(token: bitmap_inventory::samples) -> Self {
         Self { inventory: token.instance_id(), snapshot: token.value() }
+    }
+
+    pub open spec fn has_occupation(self, occupation: OccupationId) -> bool {
+        self.inventory == occupation.inventory
+            && self.snapshot.occupations.get(occupation.index) == Some(occupation.birth)
+    }
+
+    pub proof fn occupation_claim(
+        tracked sample: &bitmap_inventory::samples, occupation: OccupationId, capacity: nat, locations: Seq<CellId>,
+    ) -> (claim: InventoryChange)
+        requires
+            Self::of(*sample).has_occupation(occupation),
+            sample.value().valid(), sample.value().registered_claims(capacity, locations),
+        ensures
+            sample.value().claims.get(occupation.index) == Some(claim), claim.index() == occupation.index,
+            claim.valid() && !claim.available && claim.registered(capacity, locations),
+    {
+        let snapshot = sample.value();
+        assert(snapshot.occupied.contains(occupation.index));
+        assert(snapshot.claims.dom().contains(occupation.index));
+        snapshot.claims[occupation.index]
     }
 }
 
@@ -634,7 +706,9 @@ impl Inventory {
 
     pub proof fn initial_witness(&self)
         requires self.valid(),
-        ensures Revision::of(self.initial()) == (Revision { inventory: self.id(), snapshot: InventorySnapshot::initial() }),
+        ensures
+            Revision::of(self.initial()) == (Revision { inventory: self.id(), snapshot: InventorySnapshot::initial() }),
+            self.initial().value().valid(), self.initial().value().registered_claims(self.capacity(), self.locations()),
     {
     }
 
@@ -706,6 +780,7 @@ impl Inventory {
             sample.instance_id() == self.id(),
             sample.key() == sample.value().revision,
             sample.value().valid(),
+            sample.value().registered_claims(self.capacity(), self.locations()),
         opens_invariants [self.namespace()]
     {
         let tracked sample;
@@ -746,6 +821,7 @@ impl Inventory {
     {
         let tracked result;
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
+            state.0.value().advance_directory(change, self.capacity(), self.locations());
             let tracked (Tracked(word), Tracked(occupation), Tracked(census), Tracked(observed), Tracked(mut claims)) =
                 self.machine.reserve(change, word, &mut state.0);
             self.machine.word_agrees(word.key(), word.value(), &word, &state.0);
@@ -777,6 +853,7 @@ impl Inventory {
     {
         let tracked result;
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
+            state.0.value().advance_directory(change, self.capacity(), self.locations());
             self.machine.census_at(census.key(), census.value(), &census, &state.0);
             let tracked (Tracked(word), Tracked(observed)) =
                 self.machine.retire(change, occupation.value(), word, occupation, census, &mut state.0);
@@ -817,6 +894,7 @@ impl Inventory {
     {
         let tracked result;
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
+            state.0.value().advance_directory(change, self.capacity(), self.locations());
             self.machine.word_agrees(word.key(), word.value(), &word, &state.0);
             let tracked prior = self.machine.sample_current(&state.0);
             assert(!prior.value().occupied.contains(change.index()));
@@ -861,6 +939,7 @@ impl Inventory {
     {
         let tracked result;
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
+            state.0.value().advance_directory(change, self.capacity(), self.locations());
             self.machine.census_at(census.key(), census.value(), &census, &state.0);
             let tracked prior = self.machine.sample_current(&state.0);
             let id = OccupationId { inventory: self.id(), index: occupation.key(), birth: occupation.value() };

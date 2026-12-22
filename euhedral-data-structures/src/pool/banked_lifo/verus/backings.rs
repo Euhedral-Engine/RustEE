@@ -505,6 +505,15 @@ tokenized_state_machine! {
         }
 
         property! {
+            live_rejection_rows() {
+                assert(forall|key: RejectedKey| #[trigger] pre.state.rejected.dom().contains(key)
+                    ==> pre.state.rejected[key].valid(key)
+                        && pre.state.rejected[key].binding.key.budget.0 == pre.budget
+                        && pre.state.rejected[key].catalog == pre.catalog);
+            }
+        }
+
+        property! {
             live_rejection_has_origin(key: RejectedKey) {
                 require(pre.state.rejected.dom().contains(key));
                 assert(pre.state.rejected_origins.dom().contains(key));

@@ -184,6 +184,7 @@ impl FreeIds {
         requires self.wf(),
         ensures
             inventory.valid(), inventory.id() == self.inventory_id(),
+            inventory.capacity() == self.capacity(), inventory.locations() == self.locations(),
             inventory.namespace() == self.inventory_namespace(), inventory.anchor_budget() == self.anchor_budget(),
     {
         self.inventory.borrow()
