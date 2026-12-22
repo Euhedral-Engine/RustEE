@@ -20,6 +20,8 @@ use crate::pool::trusted::history::{advance, contiguous, last_is_unique, last_of
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::IdStart;
 #[cfg(verus_keep_ghost)]
+use super::super::trusted::SlotActor;
+#[cfg(verus_keep_ghost)]
 use super::super::trusted::backings::BackingInvariant;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::epoch_anchors::EpochAnchorNumber;
@@ -44,6 +46,11 @@ use super::super::trusted::{InventoryWord, MetadataKey, WordIds, ZeroStorage};
 use super::proof::verus::progress::{ObservedWord, WordConflict};
 #[cfg(verus_keep_ghost)]
 use super::{ceil_words, prefix_mask, prefix_mask_bits};
+#[cfg(verus_keep_ghost)]
+pub(in crate::pool::banked_lifo) use proof::CandidateLoan;
+
+#[cfg(verus_keep_ghost)]
+mod proof;
 
 verus! {
 
@@ -362,13 +369,15 @@ impl FreeWord {
     #[verus_spec(out =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&IdStart::ready>,
             Tracked(inventory): Tracked<&Inventory>, Tracked(charge): Tracked<Option<epoch_charges::slots>>,
-            Tracked(previous_read): Tracked<&ObservedWord>
+            Tracked(previous_read): Tracked<&ObservedWord>, Tracked(sponsor): Tracked<Option<SlotActor>>
             -> receipt: Tracked<(
                 Option<IdLease>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>,
                 Option<MetadataVacancy>, Option<bitmap_inventory::samples>, Option<epoch_charges::slots>,
-                Option<EpochAnchorNumber>, ObservedWord,
+                Option<EpochAnchorNumber>, ObservedWord, Option<CandidateLoan>, Option<SlotActor>,
             )>
         requires self.wf(), self.matches_inventory(inventory), inventory.accepts_charge(charge),
+            sponsor.is_some() == charge.is_none(),
+            sponsor.is_some() ==> CandidateLoan::accepts(sponsor.unwrap()),
             bit < 64, has_bit(expected, bit), ready.instance_id() == self.start_id(),
             previous_read.witnessed(self.identity(), self.loc()),
         ensures
@@ -389,6 +398,8 @@ impl FreeWord {
                     let (before, after, event) = receipt@.1@;
                     &&& observed == expected
                     &&& receipt@.0.is_some() && receipt@.4.is_none()
+                    &&& receipt@.7.is_some() == sponsor.is_some() && receipt@.8.is_none()
+                    &&& sponsor.is_some() ==> receipt@.7.unwrap().issued(sponsor.unwrap(), lease, receipt@.3.unwrap())
                     &&& inventory.owns_number(lease, receipt@.5)
                     &&& charge.is_some() ==> receipt@.5.unwrap().value() == charge.unwrap().element()
                     &&& lease.instance_id() == self.identity()
@@ -407,10 +418,11 @@ impl FreeWord {
                     &&& receipt@.3.unwrap().key() == receipt@.3.unwrap().value().revision
                     &&& receipt@.3.unwrap().value().change == Some(InventoryChange {
                         word: self.word_index(), bit, available: false, prior: expected, before, after, event,
+                        record_sponsor: CandidateLoan::sponsor_origin(sponsor),
                         entered: old(vs)@, returned: final(vs)@,
                     })
                 },
-                Err(actual) => receipt@.0.is_none() && receipt@.2.is_none() && receipt@.3.is_none()
+                Err(actual) => receipt@.7.is_none() && receipt@.8 == sponsor && receipt@.0.is_none() && receipt@.2.is_none() && receipt@.3.is_none()
                     && receipt@.5.is_none() && actual != expected && receipt@.4 == charge
                     && receipt@.6.view == final(vs)@
                     && load_timestamp_in_view(receipt@.6.point, old(vs)@, receipt@.6.view, receipt@.6.at())
@@ -429,6 +441,8 @@ impl FreeWord {
             let tracked retained_charge;
             let tracked anchor_number;
             let tracked loaded;
+            let tracked loan;
+            let tracked returned_sponsor;
         }
         let result = verus_exec_expr! {{
             let tracked credit = create_open_invariant_credit();
@@ -461,6 +475,7 @@ impl FreeWord {
                         prefix_mask_bits(self.inventory_capacity(), self.word_index(), bit);
                         let change = InventoryChange {
                             word: self.word_index(), bit, available: false, prior: expected, before, after: point, event,
+                            record_sponsor: CandidateLoan::sponsor_origin(sponsor),
                             entered: caller, returned: vs@,
                         };
                         let tracked (bitmap, observed, occupation, anchor, number) = if charge.is_some() {
@@ -471,7 +486,6 @@ impl FreeWord {
                             let tracked (bitmap, observed, occupation) = inventory.reserve(credit, bitmap, change);
                             (bitmap, observed, occupation, None, None)
                         };
-                        revision = Some(observed);
                         retained_charge = None;
                         anchor_number = number;
                         advance_stamps(before, point, first, last, expected, next, prior_stamps, Some((bit, false)));
@@ -479,6 +493,11 @@ impl FreeWord {
                         assert(first <= at <= event.load_timestamp);
                         assert(at > 0 && before.hist().contains_timestamp((at - 1) as nat) ==> at != first);
                         assert(change.acquired(acquired, caller, vs@));
+                        loan = if sponsor.is_some() {
+                            Some(CandidateLoan::reserve(sponsor.tracked_unwrap(), acquired, observed.clone()))
+                        } else { None };
+                        returned_sponsor = None;
+                        revision = Some(observed);
                         lease = Some(acquired);
                         let keys = self.keys();
                         let ghost old_zeroes = ready.value();
@@ -516,6 +535,8 @@ impl FreeWord {
                         returned = None;
                         revision = None;
                         retained_charge = charge;
+                        loan = None;
+                        returned_sponsor = sponsor;
                         anchor_number = None;
                         state = (point, (free, (stamps, (ready, (bitmap, writes)))));
                     }
@@ -524,7 +545,7 @@ impl FreeWord {
             });
             result
         }};
-        proof_with! { |= Tracked((lease, Ghost(evidence), returned, revision, retained_charge, anchor_number, loaded)) }
+        proof_with! { |= Tracked((lease, Ghost(evidence), returned, revision, retained_charge, anchor_number, loaded, loan, returned_sponsor)) }
         result
     }
 
@@ -567,7 +588,7 @@ impl FreeWord {
             },
             released@.1.value().changed_birth == Some(lease.occupation_id().birth),
             released@.1.value().change == Some(InventoryChange {
-                word: self.word_index(), bit, available: true, prior: before,
+                word: self.word_index(), bit, available: true, prior: before, record_sponsor: None,
                 before: released@.0@.before, after: released@.0@.after, event: released@.0@.event,
                 entered: old(vs)@, returned: final(vs)@,
             }),
@@ -598,6 +619,7 @@ impl FreeWord {
                     prefix_mask_bits(self.inventory_capacity(), self.word_index(), bit);
                     let change = InventoryChange {
                         word: self.word_index(), bit, available: true, prior: word, before, after: point, event,
+                        record_sponsor: None,
                         entered: caller, returned: vs@,
                     };
                     let ghost occupation = lease.occupation_id();

@@ -2,8 +2,6 @@
 //! Reusable metadata IDs with a bounded prefix search.
 
 #[cfg(verus_keep_ghost)]
-use super::trusted::axiom_u64_trailing_zeros;
-#[cfg(verus_keep_ghost)]
 use super::trusted::backings::BackingInvariant;
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_anchors::EpochAnchorNumber;
@@ -22,12 +20,16 @@ use super::trusted::inventory::{
 use super::trusted::metadata::MetadataVacancy;
 use super::trusted::{IdStart, Inventory};
 #[cfg(verus_keep_ghost)]
+use super::trusted::{SlotActor, axiom_u64_trailing_zeros};
+#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
 #[cfg(verus_keep_ghost)]
 use vstd::cell::CellId;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::set_lib::range_set_properties;
+#[cfg(verus_keep_ghost)]
+pub(in crate::pool::banked_lifo) use word::CandidateLoan;
 
 #[cfg(verus_keep_ghost)]
 mod proof;
@@ -642,11 +644,14 @@ impl FreeIds {
 
     #[verus_spec(out =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&IdStart::ready>,
-            Tracked(floor): Tracked<Option<&bitmap_inventory::samples>>, Tracked(charge): Tracked<Option<epoch_charges::slots>>
+            Tracked(floor): Tracked<Option<&bitmap_inventory::samples>>, Tracked(charge): Tracked<Option<epoch_charges::slots>>,
+            Tracked(sponsor): Tracked<Option<SlotActor>>
             -> scanned: Tracked<(Option<IdLease>, Map<nat, WordObservation>, Option<MetadataVacancy>,
                 Option<bitmap_inventory::samples>, Ghost<Option<SweepResult>>, Option<epoch_charges::slots>,
-                Option<EpochAnchorNumber>)>
+                Option<EpochAnchorNumber>, Option<CandidateLoan>, Option<SlotActor>)>
         requires self.wf(), bound <= self.capacity(), self.started(*ready), self.accepts_charge(charge),
+            sponsor.is_some() == charge.is_none(),
+            sponsor.is_some() ==> CandidateLoan::accepts(sponsor.unwrap()),
             floor.is_some() ==> bound > 0 && floor.unwrap().instance_id() == self.inventory_id(),
         ensures
             final(vs)@.contains(old(vs)@),
@@ -663,6 +668,8 @@ impl FreeIds {
                     &&& self.owns(id, scanned@.0.unwrap())
                     &&& self.owns_number(scanned@.0.unwrap(), scanned@.6) &&& scanned@.5.is_none()
                     &&& scanned@.6.is_some() == charge.is_some()
+                    &&& scanned@.7.is_some() == sponsor.is_some() && scanned@.8.is_none()
+                    &&& sponsor.is_some() ==> scanned@.7.unwrap().issued(sponsor.unwrap(), scanned@.0.unwrap(), scanned@.3.unwrap())
                     &&& charge.is_some() ==> scanned@.6.unwrap().value() == charge.unwrap().element()
                     &&& scanned@.0.unwrap().occupation_id().birth == scanned@.3.unwrap().key()
                     &&& scanned@.3.unwrap().value().changed_birth == Some(scanned@.0.unwrap().occupation_id().birth)
@@ -683,6 +690,7 @@ impl FreeIds {
                 None => {
                     &&& scanned@.0.is_none() && scanned@.2.is_none() && scanned@.3.is_none()
                     &&& scanned@.5 == charge && scanned@.6.is_none()
+                    &&& scanned@.7.is_none() && scanned@.8 == sponsor
                     &&& self.missed(bound, ceil_words(bound as nat), scanned@.1)
                     &&& scanned@.4@.is_some()
                     &&& self.completed(bound, scanned@.1, scanned@.4@.unwrap())
@@ -697,6 +705,7 @@ impl FreeIds {
         proof_decl! {
             let tracked mut inspected = Map::tracked_empty();
             let tracked mut pending_charge = charge;
+            let tracked mut pending_sponsor = sponsor;
             let ghost initial = vs@;
         }
         let mut index = 0;
@@ -705,6 +714,8 @@ impl FreeIds {
                 length <= self.words@.len(), index <= length,
                 words@ == self.words@.subrange(0, length as int), self.missed(bound, index as nat, inspected),
                 self.started(*ready), self.accepts_charge(charge), pending_charge == charge,
+                pending_sponsor == sponsor, sponsor.is_some() == charge.is_none(),
+                sponsor.is_some() ==> CandidateLoan::accepts(sponsor.unwrap()),
                 initial == old(vs)@, vs@.contains(initial),
                 Self::scanned_in(inspected, initial, vs@),
                 charge.is_some() && index > 0 ==> {
@@ -736,7 +747,7 @@ impl FreeIds {
             }
             let selected = {
                 proof_with! { Tracked(&mut *vs), Tracked(ready), Tracked(self.inventory.borrow()),
-                Tracked(previous), Tracked(pending_charge) => Tracked(attempt) }
+                Tracked(previous), Tracked(pending_charge), Tracked(pending_sponsor) => Tracked(attempt) }
                 Self::claim_word(word, mask)
             };
             proof! {
@@ -762,13 +773,14 @@ impl FreeIds {
                     }
                 }
                 return {
-                    proof_decl! { let tracked scanned = (lease, inspected, zero, attempt.3, Ghost(None), attempt.4, attempt.5); }
+                    proof_decl! { let tracked scanned = (lease, inspected, zero, attempt.3, Ghost(None), attempt.4, attempt.5, attempt.7, attempt.8); }
                     proof_with! { |= Tracked(scanned) }
                     Some(id)
                 };
             }
             proof! {
                 pending_charge = attempt.4;
+                pending_sponsor = attempt.8;
                 let tracked missed = attempt.1.tracked_unwrap();
                 let ghost earlier = inspected;
                 inspected.tracked_insert(index as nat, missed);
@@ -820,7 +832,7 @@ impl FreeIds {
         }
         proof_decl! {
             let ghost outcome = self.finish_sweep(bound, inspected);
-            let tracked scanned = (None, inspected, None, None, Ghost(Some(outcome)), pending_charge, None);
+            let tracked scanned = (None, inspected, None, None, Ghost(Some(outcome)), pending_charge, None, None, pending_sponsor);
         }
         proof_with! { |= Tracked(scanned) }
         None
@@ -830,11 +842,13 @@ impl FreeIds {
     #[verus_spec(out =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&IdStart::ready>,
             Tracked(inventory): Tracked<&Inventory>, Tracked(prior): Tracked<Option<&bitmap_inventory::samples>>,
-            Tracked(charge): Tracked<Option<epoch_charges::slots>>
+            Tracked(charge): Tracked<Option<epoch_charges::slots>>, Tracked(sponsor): Tracked<Option<SlotActor>>
             -> held: Tracked<(Option<IdLease>, Option<WordObservation>, Option<MetadataVacancy>,
                 Option<bitmap_inventory::samples>, Option<epoch_charges::slots>, Option<EpochAnchorNumber>,
-                Ghost<(nat, nat, Option<WordConflict>)>)>
+                Ghost<(nat, nat, Option<WordConflict>)>, Option<CandidateLoan>, Option<SlotActor>)>
         requires word.wf(), word.matches_inventory(inventory), inventory.accepts_charge(charge),
+            sponsor.is_some() == charge.is_none(),
+            sponsor.is_some() ==> CandidateLoan::accepts(sponsor.unwrap()),
             ready.instance_id() == word.start_id(),
             prior.is_some() ==> prior.unwrap().instance_id() == inventory.id(),
         ensures
@@ -860,6 +874,8 @@ impl FreeIds {
                     &&& held@.0.unwrap().occupation_id().inventory == inventory.id()
                     &&& held@.0.unwrap().occupation_id().index == 64 * word.word_index() + bit
                     &&& inventory.owns_number(held@.0.unwrap(), held@.5) &&& held@.4.is_none()
+                    &&& held@.7.is_some() == sponsor.is_some() && held@.8.is_none()
+                    &&& sponsor.is_some() ==> held@.7.unwrap().issued(sponsor.unwrap(), held@.0.unwrap(), held@.3.unwrap())
                     &&& charge.is_some() ==> held@.5.unwrap().value() == charge.unwrap().element()
                     &&& held@.0.unwrap().occupation_id().birth == held@.3.unwrap().key()
                     &&& held@.3.unwrap().value().changed_birth == Some(held@.0.unwrap().occupation_id().birth)
@@ -881,6 +897,7 @@ impl FreeIds {
                     let observed = held@.1.unwrap();
                     &&& held@.0.is_none() && held@.2.is_none() && held@.3.is_none() && held@.1.is_some()
                     &&& held@.4 == charge && held@.5.is_none()
+                    &&& held@.7.is_none() && held@.8 == sponsor
                     &&& observed.witnessed(inventory.id(), inventory.capacity(), inventory.locations(), word.word_index(), word.loc(), word.identity())
                     &&& observed.bits() & mask == 0
                     &&& observed.charges.is_some() == charge.is_some()
@@ -901,6 +918,7 @@ impl FreeIds {
             let ghost initial = vs@;
             let tracked read;
             let tracked mut pending_charge = charge;
+            let tracked mut pending_sponsor = sponsor;
         }
         let mut current = {
             proof_with! { Tracked(&mut *vs) => Tracked(read) }
@@ -916,6 +934,8 @@ impl FreeIds {
             invariant word.wf(), word.matches_inventory(inventory), initial == old(vs)@, vs@.contains(initial),
                 ready.instance_id() == word.start_id(),
                 inventory.accepts_charge(charge), pending_charge == charge,
+                pending_sponsor == sponsor, sponsor.is_some() == charge.is_none(),
+                sponsor.is_some() ==> CandidateLoan::accepts(sponsor.unwrap()),
                 previous.witnessed(word.identity(), word.loc()), previous.bits() == current,
                 first <= previous.at(), vs@.contains(previous.view),
                 last.is_some() == (retries > 0),
@@ -945,7 +965,7 @@ impl FreeIds {
                                 before: atomic.0, after: atomic.1, event: atomic.2,
                             };
                             let tracked held = (None, Some(missed), None, None, pending_charge, None,
-                                Ghost((first, retries, last)));
+                                Ghost((first, retries, last)), None, pending_sponsor);
                         }
                         proof_with! { |= Tracked(held) }
                         None
@@ -971,7 +991,7 @@ impl FreeIds {
             proof_decl! { let ghost entered = vs@; }
             let attempt = {
                 proof_with! { Tracked(&mut *vs), Tracked(ready), Tracked(inventory),
-                Tracked(pending_charge), Tracked(&previous) => Tracked(claim) }
+                Tracked(pending_charge), Tracked(&previous), Tracked(pending_sponsor) => Tracked(claim) }
                 word.claim(current, bit)
             };
             match attempt {
@@ -982,7 +1002,7 @@ impl FreeIds {
                             let change = claim.3.unwrap().value().change.unwrap();
                             assert(change.acquired(lease.unwrap(), entered, vs@));
                         }
-                        proof_decl! { let tracked held = (lease, None, zero, claim.3, claim.4, claim.5, Ghost((first, retries, last))); }
+                        proof_decl! { let tracked held = (lease, None, zero, claim.3, claim.4, claim.5, Ghost((first, retries, last)), claim.7, claim.8); }
                         proof_with! { |= Tracked(held) }
                         Some(bit)
                     };
@@ -990,6 +1010,7 @@ impl FreeIds {
                 Err(actual) => {
                     proof! {
                         pending_charge = claim.4;
+                        pending_sponsor = claim.8;
                         let conflict = word.read_progress(&previous, &claim.6, entered);
                         retries = retries + 1;
                         conflict.bound_prefix(first, retries);

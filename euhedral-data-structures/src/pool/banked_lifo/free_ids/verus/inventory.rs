@@ -46,6 +46,7 @@ pub ghost struct InventoryChange {
     pub word: nat,
     pub bit: u32,
     pub available: bool,
+    pub record_sponsor: Option<(InstanceId, nat)>,
     pub prior: u64,
     pub before: AtomicPointsTo<u64>,
     pub after: AtomicPointsTo<u64>,
@@ -91,6 +92,7 @@ impl InventoryChange {
         let order = if self.available { Ordering::Release } else { Ordering::AcqRel };
         &&& self.bit < 64
         &&& has_bit(self.prior, self.bit) != self.available
+        &&& self.available ==> self.record_sponsor.is_none()
         &&& self.before.loc() == self.after.loc()
         &&& self.event.success_order == order
         &&& self.event.failure_order == if self.available { None } else { Some(Ordering::Relaxed) }
@@ -686,6 +688,7 @@ impl Inventory {
     ) -> (tracked result: (bitmap_inventory::words, bitmap_inventory::samples, bitmap_inventory::occupations))
         requires
             self.valid(), self.anchor_budget().is_none(), change.valid(), !change.available, change.registered(self.capacity(), self.locations()),
+            change.record_sponsor.is_some(),
             word.instance_id() == self.id(), word.key() == change.word,
             word.value() == (Some(change.before.loc()), change.prior, change.event.load_timestamp),
         ensures
@@ -748,7 +751,7 @@ impl Inventory {
     ))
         requires
             self.valid(), change.valid(), !change.available, change.registered(self.capacity(), self.locations()),
-            self.anchor_budget().is_some(),
+            self.anchor_budget().is_some(), change.record_sponsor.is_none(),
             accepts_anchor(charge, self.anchor_budget().unwrap().0, self.anchor_budget().unwrap().1),
             word.instance_id() == self.id(), word.key() == change.word,
             word.value() == (Some(change.before.loc()), change.prior, change.event.load_timestamp),

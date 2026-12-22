@@ -60,9 +60,13 @@ Each receipt ties the Relaxed RMW to the allocator's shared revision
 and exact occupied IDs. The word's inventory position follows its atomic
 timestamp, so an earlier receipt cannot account for a later transition.
 Successful AcqRel claims and Release returns advance the common revision
-at their bit transitions and return authenticated revision receipts.
-A successful claim acquires the view published when its bit most
-recently became free. Physical word operations open the bitmap word and
+at their bit transitions and return authenticated revision receipts. A
+successful record claim records the proposer in that revision and puts
+its actual slot actor in the candidate loan. Failed word comparisons and
+missed sweeps return the same actor. The claim identifies the original
+proposer for that occupation. Later role changes still need a shared
+accounting proof. A successful claim acquires the view published when
+its bit most recently became free. Physical word operations open the bitmap word and
 shared inventory invariants. A record retirement also opens the backing
 invariant to release the exact retiring occupation at the bitmap RMW.
 Callers invoke the enclosing scan and return outside open invariants because the standard library specifications
