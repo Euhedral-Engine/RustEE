@@ -159,10 +159,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
                 &&& self.arc().role_fields().consumer_flag().initial_reader_view().is_none() && lease.parking_id().is_some()
                     ==> lease.parking_receipt().is_some()
             },
-        ensures handle.arc() == self.arc(), handle.carried() == custody, handle.carried_reader() == reader,
+        ensures handle.arc() == self.arc(), handle.carried() == custody, handle.carried_reader() == reader, handle.held_front().is_none(),
     )]
     fn consumer_handle(&self) -> Consumer<T, C, S> {
-        let handle = verus_exec_expr! { Consumer { core: Arc::clone(&self.core), role: PhantomData, custody: Tracked(custody), reader: Tracked(reader) } };
+        let handle = verus_exec_expr! { Consumer { core: Arc::clone(&self.core), role: PhantomData, custody: Tracked(custody), reader: Tracked(reader), front: Tracked(None) } };
         proof! {
             self.bind_arc();
             handle.bind_arc();
@@ -361,7 +361,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     #[inline]
     #[verus_spec(handle => ensures handle.arc() == self.arc(), handle.carried().is_none(), handle.carried_reader().is_none())]
     pub(in crate::queues::queue) fn clone_handle(&self) -> Self {
-        let handle = verus_exec_expr! { Self { core: Arc::clone(&self.core), role: PhantomData, custody: Tracked(None), reader: Tracked(None) } };
+        let handle = verus_exec_expr! { Self { core: Arc::clone(&self.core), role: PhantomData, custody: Tracked(None), reader: Tracked(None), front: Tracked(None) } };
         proof! {
             self.bind_arc();
             handle.bind_arc();

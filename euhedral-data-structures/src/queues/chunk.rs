@@ -33,6 +33,7 @@ use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 use super::sp_access::ChunkEntry;
 
 pub(crate) use assembly::{Chunk, ChunkPool};
+pub(super) use boxed_storage::ReceiverFront;
 pub use compact_payload::PointerSlot;
 use reuse::ring_length;
 use ring::Ring;

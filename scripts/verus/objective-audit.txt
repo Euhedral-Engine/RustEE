@@ -160,6 +160,7 @@ euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/verus/
 euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/verus/values.rs ValueOwner objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs ActorPhase objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs HeadRosterValue objective
+euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs RawLane objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actor_startup.rs InitialHeadActors objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actor_startup.rs RosterStartup objective
 euhedral-data-structures/src/pool/banked_lifo/verus/tagged_actors.rs TaggedActorEdit objective
@@ -291,6 +292,7 @@ euhedral-data-structures/src/queues/chunk/compact_payload/parking_receipt.rs Par
 euhedral-data-structures/src/queues/chunk/compact_payload/physical.rs CompactBoundedState objective
 euhedral-data-structures/src/queues/chunk/compact_payload/physical.rs CompactCommit objective
 euhedral-data-structures/src/queues/chunk/compact_payload/physical.rs CompactHistory objective
+euhedral-data-structures/src/queues/chunk/compact_payload/held_front.rs HeldCompactFront contains-negative
 euhedral-data-structures/src/queues/chunk/compact_payload/native.rs CompactLease contains-negative
 euhedral-data-structures/src/queues/chunk/tagged_payload.rs PublishedValue objective
 euhedral-data-structures/src/queues/chunk/tagged_payload.rs ReadableValue contains-negative

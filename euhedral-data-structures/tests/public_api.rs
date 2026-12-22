@@ -359,3 +359,58 @@ fn owned_drops_its_value_once_after_a_callback_unwinds() {
     drop(cell);
     assert_eq!(drops.load(Ordering::Relaxed), 1);
 }
+
+mod consumer_auto_traits {
+    use euhedral_data_structures::queues::{
+        CompactPointer, Consumer, PartitionedConsumer, PartitionedPointerSpscQueue,
+        PartitionedSpscQueue, PointerSlot, PointerSpscQueue, Single, SlotStorage, SpscQueue,
+        TaggedSlot,
+    };
+
+    fn send<T: Send>() {}
+    fn sync<T: Sync>() {}
+    fn unpin<T: Unpin>() {}
+
+    fn generic_thread_traits<T: Send, S: SlotStorage<T>>() {
+        send::<Consumer<T, Single, S>>();
+        sync::<Consumer<T, Single, S>>();
+        send::<PartitionedConsumer<T, Single, S>>();
+        sync::<PartitionedConsumer<T, Single, S>>();
+    }
+
+    fn generic_unpin<T, S: SlotStorage<T>>() {
+        unpin::<Consumer<T, Single, S>>();
+        unpin::<PartitionedConsumer<T, Single, S>>();
+    }
+
+    fn tagged_aliases<T: Send>() {
+        send::<SpscQueue<T>>();
+        sync::<SpscQueue<T>>();
+        unpin::<SpscQueue<T>>();
+        send::<PartitionedSpscQueue<T>>();
+        sync::<PartitionedSpscQueue<T>>();
+        unpin::<PartitionedSpscQueue<T>>();
+    }
+
+    #[allow(
+        dead_code,
+        reason = "the generic promise covers every Send compact payload"
+    )]
+    fn compact_aliases<T: CompactPointer + Send>() {
+        generic_thread_traits::<T, PointerSlot<T>>();
+        generic_unpin::<T, PointerSlot<T>>();
+        send::<PointerSpscQueue<T>>();
+        sync::<PointerSpscQueue<T>>();
+        unpin::<PointerSpscQueue<T>>();
+        send::<PartitionedPointerSpscQueue<T>>();
+        sync::<PartitionedPointerSpscQueue<T>>();
+        unpin::<PartitionedPointerSpscQueue<T>>();
+    }
+
+    #[test]
+    fn consumer_auto_traits_do_not_require_bounds_on_erased_custody() {
+        generic_thread_traits::<u64, TaggedSlot<u64>>();
+        generic_unpin::<u64, TaggedSlot<u64>>();
+        tagged_aliases::<u64>();
+    }
+}

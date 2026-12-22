@@ -151,7 +151,8 @@ impl ReaderLease {
         -> (tracked out: (Ghost<CellId>, PhysicalReader, Option<ParkingReceipt>))
         requires self.matches(flag, stamp), self.at_published_head(), self.ready_to_return(),
         ensures
-            out.0@ == self.head(), self.stamp() == stamp, out.1 == self.physical(), !out.1@.parked,
+            out.0@ == self.head(), self.flag() == flag, self.stamp() == stamp,
+            out.1 == self.physical(), !out.1@.parked,
             out.1@.at_published_head(), out.1@.seen == self.required_view(),
             out.2 == self.parking_receipt(),
             out.2 matches Some(idle) ==> idle.mark().is_none() && Some(idle.id()) == self.parking_id(),
@@ -167,6 +168,20 @@ impl ReaderLease {
             lease.physical() == self.physical(), lease.stamp() == self.stamp(),
             lease.flag() == self.flag(), lease.head() == self.head(), lease.parking_id() == self.parking_id(),
             lease.parking_receipt() == idle, lease.at_published_head(), lease.ready_to_return(),
+            lease.matches(self.flag(), self.stamp()) == self.matches(self.flag(), self.stamp()),
+            lease.required_view() == self.required_view(),
+    {
+        Self { head: self.head, flag: self.flag, stamp: self.stamp, parking_id: self.parking_id, reader: self.reader, parking: idle }
+    }
+
+    pub(in crate::queues) proof fn with_held_idle(tracked self, tracked idle: Option<ParkingReceipt>) -> (tracked lease: Self)
+        requires
+            self.parking_receipt().is_none(), self.physical()@.loaned(),
+            idle matches Some(receipt) ==> receipt.mark().is_none() && Some(receipt.id()) == self.parking_id(),
+        ensures
+            lease.physical() == self.physical(), lease.stamp() == self.stamp(),
+            lease.flag() == self.flag(), lease.head() == self.head(), lease.parking_id() == self.parking_id(),
+            lease.parking_receipt() == idle,
             lease.matches(self.flag(), self.stamp()) == self.matches(self.flag(), self.stamp()),
             lease.required_view() == self.required_view(),
     {

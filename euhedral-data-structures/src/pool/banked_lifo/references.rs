@@ -48,6 +48,8 @@ use super::trusted::refs_model::{
 use super::trusted::rejected_records::{project_live_raw_lanes, update_rejected_lanes};
 #[cfg(verus_keep_ghost)]
 use super::trusted::root_records::{RootBudget, RootPinSource, RootZeroProgress};
+#[cfg(verus_keep_ghost)]
+use super::trusted::slot_actors::RawLane;
 use super::trusted::{CountLog, CountWrites, MetadataKey, RefModel, RejectedRow};
 #[cfg(verus_keep_ghost)]
 use super::trusted::{RawActorRight, SlotActor, SlotActorCatalog, UniqueKeyValueToken};
@@ -405,6 +407,7 @@ impl ReferenceCount {
         let actor = unit.raw.unwrap();
         assert(held.token.multiset().count(unit) > 0);
         model.live_refs(held.token.multiset(), held.birth, ledger, &held.token);
+        model.current_publication(held.birth, held.publication.value(), ledger, &held.publication);
         model.observe_raw_pins(ledger);
         assert(old.raw.dom().contains(actor));
         assert(old.count > 0);
@@ -433,8 +436,9 @@ impl ReferenceCount {
             assert(ledger.value().units.count(kept) > 0);
             assert(debt.seen(kept.view));
         }
-        catalog.observed_raw_lane(actor, Some(key), &charged, &backing.1.1.1);
-        let tracked ready = catalog.finish_raw_pin(actor, self.id(), held.birth, charged, &mut backing.1.1.1);
+        let lane = RawLane::of(held.publication.value().binding, held.birth);
+        catalog.observed_raw_lane(actor, Some(lane), &charged, &backing.1.1.1);
+        let tracked ready = catalog.finish_raw_pin(actor, lane, charged, &mut backing.1.1.1);
         let next = BackingPred::rejected_census(*backing);
         assert(next.1.remove(actor) =~= census.1.remove(actor));
         update_rejected_lanes(census, next, key, Some(actor));
@@ -808,7 +812,8 @@ impl ReferenceCount {
                             registered.0.no_live_rejected_row(&registered.1.0, model, &state);
                         }
                         catalog.observed_raw_lane(id, None, &raw, &registered.1.1.1);
-                        let tracked charged = catalog.start_raw_pin(id, actor.value(), self.id(), region.first,
+                        let lane = RawLane::of(state.value().publication.unwrap().binding, region.first);
+                        let tracked charged = catalog.start_raw_pin(id, actor.value(), lane,
                             actor, raw, &mut registered.1.1.1);
                         let tracked (Tracked(unit), Tracked(publication)) = model.take(region, charged, &mut state, charged);
                         if rejected.is_some() {

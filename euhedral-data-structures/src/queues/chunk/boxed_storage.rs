@@ -14,6 +14,19 @@ pub(in crate::queues) use super::compact_payload::physical::CompactBoundedState;
 #[cfg(not(verus_keep_ghost))]
 pub(in crate::queues) type CompactBoundedState<T> = core::marker::PhantomData<fn() -> T>;
 
+// Native handle auto-traits depend on its Arc and role. The loan type exists only in Verus.
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) type ReceiverFront<S> =
+    <<S as super::sealed::Sealed>::BoundedProtocol as super::sealed::FrontStorage<S>>::Loan;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type ReceiverFront<S> = core::marker::PhantomData<fn() -> S>;
+
+// The compact receiver's front loan exists only in the proof.
+#[cfg(verus_keep_ghost)]
+pub(super) use super::compact_payload::HeldCompactFront as CompactFrontLoan;
+#[cfg(not(verus_keep_ghost))]
+pub(super) type CompactFrontLoan<T> = core::marker::PhantomData<fn() -> T>;
+
 // The bounded read uses these types only to name its erased invariant parameters.
 #[cfg(verus_keep_ghost)]
 pub(super) use super::compact_payload::physical::PublicationParts as CompactReadParts;
@@ -139,3 +152,17 @@ pub(in crate::queues::chunk) mod compact_release_types {
         type Completed = ();
     }
 }
+
+#[cfg(verus_keep_ghost)]
+const _: fn() = || {
+    use euhedral_weak_memory::thread_view::Objective;
+
+    trait AmbiguousIfObjective<Marker> {
+        fn check() {}
+    }
+
+    impl<T> AmbiguousIfObjective<()> for T {}
+    impl<T: Objective> AmbiguousIfObjective<u8> for T {}
+
+    let _ = <crate::queues::chunk::compact_payload::held_front::HeldCompactFront<u64> as AmbiguousIfObjective<_>>::check;
+};
