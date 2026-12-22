@@ -119,7 +119,7 @@ impl ByteTag {
         requires
             self.loc() == old(point).loc(), self.loc() == staged.write().slot,
             staged.write().cell.matches(*successor),
-        staged.source().is_some() ==> staged.write().activation == staged.source().unwrap().2.positions().pending,
+            staged.source().is_some() ==> staged.write().activation == staged.source().unwrap().2.positions().pending,
             old(view)@.contains(staged.write().cell.stored_at()),
             sees_latest(*old(point), old(view)@, vacant),
             old(view)@.contains(old(point).hist().thread_view(vacant)),
@@ -133,7 +133,7 @@ impl ByteTag {
             published.0@.recorded_by(*final(point)), final(view)@.contains(old(view)@),
             store_release(*old(point), *final(point), old(view)@, final(view)@, LINK,
                 published.0@.receipt().timestamp, published.0@.receipt().message_view),
-        ReleasedSuccessor::issued(staged, published.0@.receipt(), published.1@),
+            ReleasedSuccessor::issued(staged, published.0@.receipt(), published.1@),
         opens_invariants none
         no_unwind
     )]
@@ -390,7 +390,7 @@ impl PointerTag {
             self.loc() == old(point).loc(), self.loc() == staged.write().slot,
             marker.addr() == LINK_ADDRESS,
             staged.write().cell.matches(*successor),
-        staged.source().is_some() ==> staged.write().activation == staged.source().unwrap().2.positions().pending,
+            staged.source().is_some() ==> staged.write().activation == staged.source().unwrap().2.positions().pending,
             old(view)@.contains(staged.write().cell.stored_at()),
             sees_latest(*old(point), old(view)@, vacant),
             old(view)@.contains(old(point).hist().thread_view(vacant)),
@@ -404,7 +404,7 @@ impl PointerTag {
             published.0@.recorded_by(*final(point)), final(view)@.contains(old(view)@),
             store_release(*old(point), *final(point), old(view)@, final(view)@, marker,
                 published.0@.receipt().timestamp, published.0@.receipt().message_view),
-        ReleasedSuccessor::issued(staged, published.0@.receipt(), published.1@),
+            ReleasedSuccessor::issued(staged, published.0@.receipt(), published.1@),
         opens_invariants none
         no_unwind
     )]
