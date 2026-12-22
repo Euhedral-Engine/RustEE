@@ -209,7 +209,10 @@ impl RecordLease {
     pub(in crate::pool::banked_lifo) closed spec fn writer_matches(self) -> bool { self.writer.id() == self.key.writer }
 
     pub closed spec fn binding(self) -> MetadataBinding {
-        MetadataBinding { key: self.key, instance: self.token.instance_id(), bit: self.token.bit(), occupation: self.token.occupation_id() }
+        MetadataBinding {
+            key: self.key, instance: self.token.instance_id(), bit: self.token.bit(),
+            occupation: self.token.occupation_id(), anchor: self.token.anchor_id(),
+        }
     }
 
     pub(in crate::pool::banked_lifo) open spec fn matches(self, ids: &FreeIds, id: usize) -> bool {
@@ -394,6 +397,7 @@ impl RecordLease {
     {
         ids.registered_key(id);
         ids.registered_word(id, ready);
+        ids.anchor_agrees(lease);
         Self { key: ids.keys()[id as nat], token: lease, writer, registry: ready,
             epoch: Some(epoch), epoch_identity: epoch.identity(), epoch_charge: epoch.charge(), inline_charge }
     }
@@ -443,6 +447,7 @@ impl RecordLease {
         } else {
             charge = self.inline_charge.tracked_unwrap();
         }
+        ids.anchor_agrees(self.token);
         (self.token, VacantRecord { zero, writer: self.writer, charge: Some(charge) })
     }
 }
