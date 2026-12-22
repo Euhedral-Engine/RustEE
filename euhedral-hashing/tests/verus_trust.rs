@@ -1157,6 +1157,58 @@ fn the_tls_effect_audit_requires_one_advance_and_its_receipt() {
 }
 
 #[test]
+fn detached_pop_checks_only_its_ranked_native_loop() {
+    let path = "euhedral-data-structures/src/pool/banked_lifo/cohort_detached/pop.rs";
+    let check_retry = |path: &str, body: &str| {
+        proven_problems(path, &tokens(body), false, false, None)
+            .into_iter()
+            .map(|(_, problem)| problem)
+            .collect::<Vec<_>>()
+    };
+    let body = "impl BankedLifo {
+        fn pop_detached() {
+            proof_decl! { let tracked observed; }
+            #[cfg_attr(verus_keep_ghost, verus_spec(invariant observed.ready(), decreases observed.rank(),))]
+            loop {
+                let slot = current as u32;
+                let cut = (current >> 32) as u32;
+                if cut != 0 { self.install_suffix(epoch, current); } else {}
+                let next = { self.links[slot as usize].load() };
+                let next_word = cursor(next, cut);
+                let result = { epoch.compare_cursor(current, next_word) };
+                match result {
+                    Ok(_) => { return { slot }; }
+                    Err(actual) => { current = actual; }
+                }
+            }
+        }
+    }";
+    assert!(check_retry(path, body).is_empty());
+    assert!(names(&check_retry("src/other.rs", body), "build switch"));
+    for (from, to) in [
+        ("pop_detached()", "remove()"),
+        (
+            "cfg_attr(verus_keep_ghost,",
+            "cfg_attr(any(verus_keep_ghost),",
+        ),
+        ("#[cfg_attr", "#[inline] #[cfg_attr"),
+        ("rank(),))]", "rank(),), inline)]"),
+        ("observed.rank()", "0"),
+        ("invariant observed.ready(),", "invariant"),
+        ("else {}", "else { return slot; }"),
+        (
+            "let result = { epoch.compare_cursor(current, next_word) };",
+            "let result = Ok(0);",
+        ),
+    ] {
+        assert!(
+            names(&check_retry(path, &body.replace(from, to)), "build switch"),
+            "{to}"
+        );
+    }
+}
+
+#[test]
 fn a_proven_file_switches_only_to_code_verus_checks() {
     assert!(names(
         &proven_file("#[cfg(not(verus_keep_ghost))]\nfn f() {}\n"),
