@@ -13,6 +13,8 @@ use crate::queues::chunk::tagged_payload::TaggedBoundedState;
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::EntryCache;
 #[cfg(verus_keep_ghost)]
+use crate::queues::verus::bounded_physical::live::PhysicalWriter;
+#[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::{PhysicalReader, ReaderProgress};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ViewSeen;
@@ -57,7 +59,7 @@ impl<T> Core<T, TaggedSlot<T>> {
     #[verus_spec(
         with Ghost(capacity): Ghost<u64>, Ghost(namespace): Ghost<int>,
             Tracked(start): Tracked<BoundedStart<T, TaggedSlot<T>>>, Tracked(pending): Tracked<&Unpublished>
-            -> aux: Tracked<(PhysicalReader, EntryCache, ViewSeen, ViewSeen, ViewSeen)>
+            -> aux: Tracked<(PhysicalReader, EntryCache, ViewSeen, ViewSeen, ViewSeen, PhysicalWriter)>
         requires
             old(self).without_bounded_protocol(), old(self).accepts_adoption(*pending),
             old(self).starts_bounded(capacity, start), 0 < capacity <= usize::MAX,
@@ -66,7 +68,12 @@ impl<T> Core<T, TaggedSlot<T>> {
             final(self).tagged_bounded_protocol().matches_core(final(self)),
             final(self).tagged_bounded_protocol().reader_id() == aux@.0.id(),
             final(self).tagged_bounded_protocol().initial_view() == aux@.4@,
-            aux@.0@ == (ReaderProgress { ticket: 0, claimed: false, seen: aux@.4@ }),
+            final(self).tagged_bounded_protocol().writer_id() == aux@.5.id(),
+            aux@.5@.end == 0, aux@.5@.seen == aux@.2@, aux@.5@.floor == aux@.1.origin(),
+            aux@.5@.tickets.valid(), aux@.5@.tickets.visible(aux@.2@),
+            aux@.5@.tickets.positions().tail == 0,
+            aux@.5@.tickets.positions().epoch == 2 * capacity,
+            aux@.0@ == (ReaderProgress { ticket: 0, claimed: false, parked: false, seen: aux@.4@ }),
             final(self).initial_allocation_view() == Some(aux@.3@),
             final(self).role_fields() == old(self).role_fields(),
             final(self).ring_layout() == old(self).ring_layout(),
@@ -80,12 +87,12 @@ impl<T> Core<T, TaggedSlot<T>> {
     pub(in crate::queues) fn attach_tagged_bounded_protocol(&mut self) {
         proof_decl! {
             let ghost prior = *self;
-            let tracked (protocol, reader, entry, words, allocation, seen) =
+            let tracked (protocol, reader, entry, words, allocation, seen, writer) =
                 TaggedBoundedState::activate(&*self, capacity, namespace, start);
             *self.bounded_protocol.borrow_mut() = Some(protocol);
             self.retain_pending_adoption(&prior, pending);
         }
-        proof_with! { |= Tracked((reader, entry, words, allocation, seen)) }
+        proof_with! { |= Tracked((reader, entry, words, allocation, seen, writer)) }
         ()
     }
 }
@@ -127,7 +134,7 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
     #[verus_spec(
         with Ghost(capacity): Ghost<u64>, Ghost(namespace): Ghost<int>,
             Tracked(start): Tracked<BoundedStart<T, PointerSlot<T>>>, Tracked(pending): Tracked<&Unpublished>
-            -> aux: Tracked<(PhysicalReader, EntryCache, ViewSeen, ViewSeen, ViewSeen)>
+            -> aux: Tracked<(PhysicalReader, EntryCache, ViewSeen, ViewSeen, ViewSeen, PhysicalWriter)>
         requires
             old(self).without_bounded_protocol(), old(self).accepts_adoption(*pending),
             old(self).starts_bounded(capacity, start), 0 < capacity <= usize::MAX,
@@ -136,7 +143,12 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
             final(self).compact_bounded_protocol().matches_core(final(self)),
             final(self).compact_bounded_protocol().reader_id() == aux@.0.id(),
             final(self).compact_bounded_protocol().initial_view() == aux@.4@,
-            aux@.0@ == (ReaderProgress { ticket: 0, claimed: false, seen: aux@.4@ }),
+            final(self).compact_bounded_protocol().writer_id() == aux@.5.id(),
+            aux@.5@.end == 0, aux@.5@.seen == aux@.2@, aux@.5@.floor == aux@.1.origin(),
+            aux@.5@.tickets.valid(), aux@.5@.tickets.visible(aux@.2@),
+            aux@.5@.tickets.positions().tail == 0,
+            aux@.5@.tickets.positions().epoch == 2 * capacity,
+            aux@.0@ == (ReaderProgress { ticket: 0, claimed: false, parked: false, seen: aux@.4@ }),
             final(self).initial_allocation_view() == Some(aux@.3@),
             final(self).role_fields() == old(self).role_fields(),
             final(self).ring_layout() == old(self).ring_layout(),
@@ -150,12 +162,12 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
     pub(in crate::queues) fn attach_compact_bounded_protocol(&mut self) {
         proof_decl! {
             let ghost prior = *self;
-            let tracked (protocol, reader, entry, words, allocation, seen) =
+            let tracked (protocol, reader, entry, words, allocation, seen, writer) =
                 CompactBoundedState::activate(&*self, capacity, namespace, start);
             *self.bounded_protocol.borrow_mut() = Some(protocol);
             self.retain_pending_adoption(&prior, pending);
         }
-        proof_with! { |= Tracked((reader, entry, words, allocation, seen)) }
+        proof_with! { |= Tracked((reader, entry, words, allocation, seen, writer)) }
         ()
     }
 }

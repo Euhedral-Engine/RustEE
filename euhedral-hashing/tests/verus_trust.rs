@@ -1483,6 +1483,12 @@ fn compact_slots_borrow_only_their_existing_words() {
             "compact peek publication must store once with Release",
         ),
         (
+            "euhedral-weak-memory/src/atomic_weak/pointer/peek.rs",
+            "self.store(value, Ordering::Release, Tracked(view), Tracked(&mut point))",
+            "self.store(value, Ordering::Relaxed, Tracked(view), Tracked(&mut point))",
+            "bounded compact peek publication must store once with Release",
+        ),
+        (
             "euhedral-weak-memory/src/atomic_weak.rs",
             "self.ato.get_mut()",
             "panic!()",
@@ -1499,6 +1505,18 @@ fn compact_slots_borrow_only_their_existing_words() {
             "native::publish_pointer_link::<T>(&self.atomic, marker);",
             "native::publish_pointer_link::<T>(&self.atomic, core::ptr::null_mut());",
             "checked slot tag dispatch: publish_link",
+        ),
+        (
+            "euhedral-data-structures/src/queues/chunk/slot_link.rs",
+            "\n        self.atomic.store_for_peek_in::<K, S, P, R>(value, Tracked(view), Tracked(invariant), Tracked(request))\n",
+            "\n        panic!()\n",
+            "bounded compact slot publication: release_for_peek_in",
+        ),
+        (
+            "euhedral-data-structures/src/queues/chunk/compact_payload.rs",
+            "let (raw, _lease, _seen) = native::encode(value);",
+            "let (raw, _lease, _seen) = panic!();",
+            "compact pointer storage: stage_payload",
         ),
         (
             "euhedral-data-structures/src/queues/chunk/compact_payload/native.rs",
