@@ -2,11 +2,13 @@
 //! Physical tagged selector observations and guarded mutations.
 
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::chain::{ChainEdit, ChainEditResult, OwnedChain, publication_in};
+use super::super::trusted::chain::{ChainEdit, ChainEditResult, OwnedChain, publication_in, top};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::create_open_invariant_credit;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::gate_model::publish_bank;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::slot_actors::registered_roster;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::tagged_actors::{
     TaggedActorEdit, TaggedActorEffect, apply_tagged_actors,
@@ -17,7 +19,7 @@ use super::super::trusted::tags::{
     ReadGuard, TaggedMutation,
 };
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::{Activation, CohortRoots, StampLog};
+use super::super::trusted::{Activation, ChainStorage, CohortRoots, HeldActors, StampLog};
 #[cfg(verus_keep_ghost)]
 use super::super::word::{COHORT, FROZEN};
 use super::TaggedHead;
@@ -32,6 +34,8 @@ use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::*;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+#[cfg(verus_keep_ghost)]
+use vstd::invariant::OpenInvariantCredit;
 use vstd::open_atomic_invariant;
 #[cfg(verus_keep_ghost)]
 use vstd::open_atomic_invariant_in_proof;
@@ -122,6 +126,87 @@ impl TaggedHead {
         let tracked model = if bank == 0 { &self.models.borrow().0 } else { &self.models.borrow().1 };
         model.reader_incarnation(dependency.lease.element(), permit.value().0, dependency.lease, permit);
         tags::reuse_same_stamp(ledger.value(), before.hist(), last, known, time, last);
+    }
+
+
+    proof fn apply_replacement(
+        tracked &self, expected: u64, new: u64, revision: nat, caller: ThreadView,
+        loaded: ThreadView, published: ThreadView, tracked edit: ChainEdit,
+        tracked actor_edit: TaggedActorEdit<'_>, tracked stored: ChainStorage::state,
+        tracked actors: HeldActors, tracked credit: OpenInvariantCredit,
+    ) -> (tracked changed: (ChainStorage::state, HeldActors, ChainEditResult, TaggedActorEffect))
+        requires
+            self.wf(), in_range(expected, self.capacity()),
+            published.contains(caller), published.contains(loaded),
+            stored.instance_id() == self.chain_storage@.id(), stored.value().is_some(),
+            stored.value().unwrap().valid(self.directory(), loaded),
+            top(stored.value().unwrap().order) == expected as u32,
+            edit.valid(self.directory(), caller, expected as u32, new as u32,
+                stored.value().unwrap().top_publication()),
+            actor_edit.accepts(edit, self.actor_registration().0, self.capacity(), self.namespace(), new as u32),
+            actors.1.instance_id() == actors.0.id(),
+            actors.1.value().is_some(),
+            {
+                let roster = actors.1.value().unwrap();
+                &&& roster.0.id() == self.actor_registration().0 && roster.0.capacity() == self.capacity()
+                &&& registered_roster(roster.0, self.actor_registration().1, self.history_id(), roster.1, roster.2)
+                &&& roster.1.dom().len() == stored.value().unwrap().order.len()
+            },
+        ensures
+            changed.0.instance_id() == stored.instance_id(), changed.0.value().is_some(),
+            changed.1.0 == actors.0 && changed.1.1.instance_id() == actors.1.instance_id(),
+            changed.1.1.value().is_some(),
+            {
+                let chain = changed.0.value().unwrap();
+                let roster = changed.1.1.value().unwrap();
+                let successor = chain.top_publication();
+                &&& chain.valid(self.directory(), published) && top(chain.order) == new as u32
+                &&& publication_in(self.directory(), new as u32, successor)
+                &&& successor.is_some() ==> successor.unwrap().seen(published)
+                &&& matches!(edit, ChainEdit::Push(_)) ==> successor == match edit {
+                    ChainEdit::Push(owner) => Some(owner.publication()),
+                    _ => None,
+                }
+                &&& roster.0.id() == self.actor_registration().0 && roster.0.capacity() == self.capacity()
+                &&& registered_roster(roster.0, self.actor_registration().1, self.history_id(), roster.1, roster.2)
+                &&& roster.1.dom().len() == chain.order.len()
+            },
+            changed.2.describes(edit, true, expected as u32, self.directory(), published),
+            changed.3.describes(edit, self.actor_registration().0, self.capacity(),
+                self.actor_registration().1, self.history_id(), revision, expected as u32,
+                if changed.2.chain.is_some() { changed.2.chain.unwrap().order.len() } else { 0nat }),
+        opens_invariants actor_edit.namespaces()
+    {
+        let tracked mut stored = stored;
+        let tracked mut actors = actors;
+        let shape = stored.value().unwrap();
+        shape.preserve_view(self.directory(), loaded, published);
+        let tracked owners = self.chain_storage.borrow().take(shape, &mut stored);
+        let tracked chain = OwnedChain { order: shape.order, owners };
+        let original_edit = edit;
+        let tracked (applied, effect) = chain.apply(edit, self.directory(), caller, published, new as u32);
+        let tracked actor_effect;
+        if matches!(original_edit, ChainEdit::Preserve) {
+            actor_effect = TaggedActorEffect::lost(actor_edit);
+        } else {
+            let tracked authority = actor_edit.authority.tracked_unwrap();
+            let tracked (storage, mut roster) = actors;
+            let tracked held = storage.take(roster.value().unwrap(), &mut roster);
+            let tracked applied_actors;
+            open_atomic_invariant_in_proof!(credit => authority.inner() => ledger => {
+                applied_actors = apply_tagged_actors(original_edit, self.actor_registration().1,
+                    self.history_id(), revision, expected as u32, new as u32, held, &mut ledger,
+                    actor_edit.incoming);
+            });
+            let tracked (next_actors, changed) = applied_actors;
+            storage.put(next_actors, &mut roster, next_actors);
+            actors = (storage, roster);
+            actor_effect = changed;
+        }
+        assert(actors.1.value().unwrap().1.dom().len() == applied.order.len());
+        applied.publish_top(self.directory(), published);
+        self.chain_storage.borrow().put(applied, &mut stored, applied.owners);
+        (stored, actors, effect, actor_effect)
     }
 }
 
@@ -440,39 +525,14 @@ impl TaggedHead {
                             returned = None;
                         }
                         ThreadView::contains_strict_contains(step.store_message_view, step.load_message_view);
-                        let shape = stored.value().unwrap();
-                        shape.preserve_view(self.directory(), step.load_message_view, step.store_message_view);
-                        let tracked owners = self.chain_storage.borrow().take(shape, &mut stored);
-                        let tracked chain = OwnedChain { order: shape.order, owners };
-                        let ghost original_edit = edit;
-                        let tracked (applied, effect) = chain.apply(
-                            edit, self.directory(), caller, step.store_message_view, new as u32,
-                        );
-                        if matches!(original_edit, ChainEdit::Preserve) {
-                            actor_effect = TaggedActorEffect::lost(actor_edit);
-                        } else {
-                            let tracked authority = actor_edit.authority.tracked_unwrap();
-                            let tracked (storage, mut roster) = actors;
-                            let tracked held = storage.take(roster.value().unwrap(), &mut roster);
-                            let tracked applied_actors;
-                            open_atomic_invariant_in_proof!(credit => authority.inner() => ledger => {
-                                applied_actors = apply_tagged_actors(original_edit, self.actor_registration().1,
-                                    self.history_id(), last + 1, expected as u32, new as u32, held, &mut ledger,
-                                    actor_edit.incoming);
-                            });
-                            let tracked (next_actors, effect) = applied_actors;
-                            storage.put(next_actors, &mut roster, next_actors);
-                            actors = (storage, roster);
-                            actor_effect = effect;
-                        }
-                        assert(actors.1.value().unwrap().1.dom().len() == applied.order.len());
-                        assert(actor_effect.describes(original_edit, self.actor_registration().0, self.capacity(),
-                            self.actor_registration().1, self.history_id(), step.load_timestamp + 1, expected as u32,
-                            if effect.chain.is_some() { effect.chain.unwrap().order.len() } else { 0nat }));
-                        let successor = applied.top_publication();
-                        applied.publish_top(self.directory(), step.store_message_view);
-                        self.chain_storage.borrow().put(applied, &mut stored, applied.owners);
-                        edited = effect;
+                        let tracked (next_chain, next_actors, chain_effect, roster_effect) =
+                            self.apply_replacement(expected, new, last + 1, caller, step.load_message_view,
+                                step.store_message_view, edit, actor_edit, stored, actors, credit);
+                        let successor = next_chain.value().unwrap().top_publication();
+                        stored = next_chain;
+                        actors = next_actors;
+                        edited = chain_effect;
+                        actor_effect = roster_effect;
                         let mark = HeadMark {
                             word: new,
                             generation: if tag(new) < FROZEN { Some(permit.unwrap().value().0) } else { None },
