@@ -586,6 +586,7 @@ impl Epoch {
             ids.wf(), ids.started(*ready), ids.keys().dom().contains(id as nat),
             ids.keys()[id as nat] == self.key(), self.key().index == id, self.key().registry == ids.start_id(),
         ensures final(vs)@.contains(old(vs)@), ids.released(id, released@, old(vs)@, final(vs)@),
+            released@.occupation == slot.binding().occupation,
         no_unwind
     )]
     #[allow(

@@ -1272,6 +1272,7 @@ impl BankedLifo {
             final(vs)@.contains(old(vs)@), origin.seen(self.backing_id(), final(vs)@),
             published@.2.instance_id() == self.records@[id as int].ref_count().id(),
             published@.2.value().binding.key == self.records@[id as int].key(),
+            published@.2.value().binding.occupation == bit.occupation_id(),
             published@.2.value().binding.matches(&self.free_records, id),
             published@.2.value().view == final(vs)@,
             published@.3.instance_id() == published@.2.instance_id(),
@@ -1779,6 +1780,7 @@ impl BankedLifo {
                     let (returned, entered) = outcome@.0@.1.unwrap();
                     &&& entered.contains(dec.view)
                     &&& self.free_records.released(id, returned, entered, final(vs)@)
+                    &&& returned.occupation == held.unwrap().publication.value().binding.occupation
                 } else { final(vs)@ == dec.view }
             } else { outcome@.0@.1.is_none() && final(vs)@ == old(vs)@ },
         no_unwind
