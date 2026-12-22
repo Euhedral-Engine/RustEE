@@ -73,6 +73,9 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     /// # Panics
     ///
     /// Panics if the chunk's slot allocation exceeds `isize::MAX` bytes.
+    #[verus_spec(queue =>
+        ensures forall |view: ThreadView| #[trigger] queue.consumer_checkout_ready(view),
+    )]
     pub fn new(chunk_size: usize) -> Self {
         proof! { crate::queues::verus::chunk_reuse::capacity_limit(); }
         Self::with_pool(chunk_size, 0)
