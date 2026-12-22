@@ -122,15 +122,26 @@ class MountedProofClients(unittest.TestCase):
                     ":body (Block)", ":attrs (FunctionAttrs :is_external_body true) :body None"
                 )
                 twin = record.replace("::client)", "::_VERUS_VERIFIED_extra)")
+                opposite = "Proof" if mode == "Exec" else "Exec"
+                mixed_twin = twin.replace(f":mode {mode}", f":mode {opposite}")
+                mixed_stub = stub.replace(f":mode {mode}", f":mode {opposite}")
+                spec_twin = twin.replace(f":mode {mode}", ":mode Spec")
                 log = "".join(records) + stub
                 with self.subTest(client=file.path, mode=mode):
                     self.assertEqual(vir_trust.check({"c": log + twin}, proven, {"c"}, sourced), [])
                 for invalid in (
                     "",
+                    mixed_twin,
+                    twin + mixed_twin,
+                    mixed_twin + twin,
+                    mixed_stub + twin,
+                    mixed_stub + mixed_twin,
+                    twin + spec_twin,
+                    twin + twin.replace(":body (Block)", ":body None"),
                     twin.replace(":body (Block)", ":body None"),
                     twin.replace(":body (Block)", ":body ()"),
-                    twin.replace(f":mode {mode}", ":mode Spec"),
-                    twin.replace(f":mode {mode}", ":mode Spec").replace("queues/core/", "unknown/").replace(
+                    spec_twin,
+                    spec_twin.replace("queues/core/", "unknown/").replace(
                         f":owning_module {file.module}", ":owning_module c::other"
                     ),
                     twin.replace("queues/core/", "unknown/"),
