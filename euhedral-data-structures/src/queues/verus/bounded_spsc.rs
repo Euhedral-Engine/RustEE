@@ -106,6 +106,7 @@ impl<R> Window<R> {
         &&& 0 <= index < key.cells.len()
         &&& retirement.loc == key.cells[index]
         &&& retirement.ticket % key.cells.len() as int == index
+        &&& retirement.ticket < self.head_ticket() + self.cleared
         &&& head_carries(self.head, retirement)
     }
 
