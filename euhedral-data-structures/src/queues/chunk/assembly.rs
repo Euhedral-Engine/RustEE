@@ -1,6 +1,8 @@
 // verus: proven
 //! Assembly of owned chunks and their recycler.
 
+mod indexing;
+
 use super::{ChunkEntry, ChunkNext, Ring, SlotStorage, TaggedSlot, ring_length};
 use std::marker::PhantomData;
 #[cfg(verus_keep_ghost)]
