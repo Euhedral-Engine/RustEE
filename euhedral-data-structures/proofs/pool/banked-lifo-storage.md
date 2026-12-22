@@ -25,6 +25,16 @@ the tagged head. An empty head returns every original link owner
 for its caller's slot or index accounting. Its permanent epoch
 has its own verified cursor and suffix initialization.
 
+Each constructor assigns the logical head ordinal to its actual selector
+history. A full head installs all initial actor and idle-right pairs in
+the head roster. An empty head starts with an empty roster. Once every
+selector is registered, the shared census owns the parked-actor map.
+At each winning head operation the census and that head's roster change
+together. This fixes which actors a head excludes from a quota argument.
+Deriving the quota also needs the record occupations at the sampled
+allocator revision, with each live occupation assigned to an exact
+actor or structural role.
+
 An emptiness query records the latest tagged observation from the actual
 head. If the head has entered the fallback, the query acquires its cohort
 readiness and checks the decoded availability from a fresh cohort RMW.

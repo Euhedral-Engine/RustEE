@@ -465,6 +465,10 @@ impl TaggedHead {
                             actors = (storage, roster);
                             actor_effect = effect;
                         }
+                        assert(actors.1.value().unwrap().1.dom().len() == applied.order.len());
+                        assert(actor_effect.describes(original_edit, self.actor_registration().0, self.capacity(),
+                            self.actor_registration().1, self.history_id(), step.load_timestamp + 1, expected as u32,
+                            if effect.chain.is_some() { effect.chain.unwrap().order.len() } else { 0nat }));
                         let successor = applied.top_publication();
                         applied.publish_top(self.directory(), step.store_message_view);
                         self.chain_storage.borrow().put(applied, &mut stored, applied.owners);

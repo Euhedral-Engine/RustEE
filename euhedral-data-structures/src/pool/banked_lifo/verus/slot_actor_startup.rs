@@ -39,7 +39,7 @@ impl InitialHeadActors {
     pub(in crate::pool) closed spec fn available_actor(self, id: nat) -> (SlotActor, RawActorRight) { self.state.1[id] }
 
     pub(in crate::pool) proof fn project_available(
-        tracked &self, catalog: InstanceId, ordinal: nat, selector: InstanceId, size: nat, actor: nat,
+        &self, catalog: InstanceId, ordinal: nat, selector: InstanceId, size: nat, actor: nat,
     )
         requires self.bound(catalog, ordinal, selector, size), self.members().contains(actor),
         ensures

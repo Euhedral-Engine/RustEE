@@ -5,9 +5,9 @@ use vstd::invariant::OpenInvariantCredit;
 use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 
+use super::super::encoding::Encoding;
 use super::active_chain::RootEffect;
 use super::backings::MemberId;
-use super::super::encoding::Encoding;
 use super::root_records::CohortAction;
 use super::slot_actors::{
     HeadActorState, HeadActors, RosterInvariant, RosterState, actors_accounted, head_actor_storage,

@@ -687,6 +687,9 @@ impl TaggedHead {
                             self.namespace(), backing.namespace(), effect, actors, actor_edit, ready_actor, actor_credit,
                         );
 
+                        assert(actors.1.value().unwrap().1.dom().len() == next.0);
+                        assert(actor_effect.describes(action, key.16.0, self.capacity(), effect, previous.0 as nat));
+
                         if retired.is_some() {
                             let units = retired.unwrap();
                             let amount = previous.0 as u64 + 1;

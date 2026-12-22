@@ -69,7 +69,15 @@ comparison returns the proposed inputs intact. Blind admission issues a
 pending membership for the actual root. The last admission closes the
 root with a zero-length suffix. Closing for drain issues an entitlement
 for exactly the remaining unreserved suffix. These proofs operate
-at the root RMW. The first cursor CAS takes the rooted chain and its
+at the root RMW. The head roster has one actor per unreserved entry.
+The first cohort CAS preserves that roster as it takes the frozen chain.
+A winning push parks its actor and idle right in the roster. Admission
+grants one actor for the new membership ticket. Drain grants the
+remaining roster for its exact suffix entitlement. Clear and removal
+preserve the unreserved roster. A failed CAS preserves the roster and
+hands back the proposed actor and any raw pin.
+
+The first cursor CAS takes the rooted chain and its
 actual membership ledger. Release verification covers these operations.
 An isolated last-admission fixture checks the membership and exact
 predecessor through adoption and cleanup when an available direct charge
