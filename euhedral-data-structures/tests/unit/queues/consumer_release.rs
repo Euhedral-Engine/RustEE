@@ -142,6 +142,9 @@ fn the_issued_tagged_reader_acquires_its_actual_bounded_front() {
             assert(core.retains_slot_values(protocol.slot_values()));
             let tracked role = handle.custody.borrow().tracked_borrow();
             let tracked lease = handle.reader.borrow().tracked_borrow();
+            crate::queues::chunk::empty_slots::tagged_parking_id(protocol);
+            assert(lease.parking_id().is_none());
+            assert(lease.at_published_head());
             let tracked reader = lease.borrow_physical(core.role_fields().consumer_flag().id(), role.stamp());
             assert(queue.consumer_checkout_ready(startup_view));
             assert(startup_view.contains(actors.slots_seen@));
@@ -171,27 +174,18 @@ fn the_issued_tagged_reader_acquires_its_actual_bounded_front() {
 }
 
 #[verus_verify]
-fn the_issued_compact_reader_acquires_its_actual_bounded_front<T: CompactPointer>() {
+fn the_initial_compact_reader_acquires_its_actual_bounded_front<T: CompactPointer>() {
     proof! { assert(3 < MAX_SIZE) by (compute); }
-    proof_decl! { let tracked startup; }
-    let queue = {
-        proof_with! { => Tracked(startup) }
-        PointerSpscQueue::<T>::bounded(3)
+    proof_decl! { let tracked startup; let tracked _producer_view; let tracked mut view; }
+    let (queue, _producer, handle) = {
+        proof_with! { => (Tracked(_producer_view), Tracked(view), Tracked(startup)) }
+        PointerSpscQueue::<T>::bounded_with_handles(3)
     };
-    proof_decl! {
-        let tracked mut view = queue.bounded_checkout_view(3, &startup);
-        let ghost startup_view = view@;
-    }
-    let acquired = {
-        proof_with! { Tracked(&mut view), Tracked(None) }
-        queue.try_consumer()
-    };
-    if acquired.is_some() {
-        let handle = acquired.unwrap();
+    {
         proof_decl! {
             single_requires_exclusive_ownership();
             queue.consumer_binding_fact(&handle);
-            queue.bound_free_start_at_core(3, &startup);
+            queue.bound_handle_start_at_core(3, &startup, &_producer, &handle);
             handle.bind_arc();
             handle.bind_custody();
             handle.bind_reader_enrollment();
@@ -208,9 +202,7 @@ fn the_issued_compact_reader_acquires_its_actual_bounded_front<T: CompactPointer
             let tracked role = handle.custody.borrow().tracked_borrow();
             let tracked lease = handle.reader.borrow().tracked_borrow();
             let tracked reader = lease.borrow_physical(core.role_fields().consumer_flag().id(), role.stamp());
-            assert(queue.consumer_checkout_ready(startup_view));
-            assert(startup_view.contains(actors.slots_seen@));
-            ThreadView::contains_trans(view@, startup_view, actors.slots_seen@);
+            assert(view@.contains(actors.slots_seen@));
             ThreadView::contains_trans(view@, actors.slots_seen@, actors.allocation_seen@);
             let ghost before_read = view@;
             let ghost sample;

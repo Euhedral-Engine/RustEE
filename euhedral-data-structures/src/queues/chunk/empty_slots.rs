@@ -92,6 +92,10 @@ pub(in crate::queues) mod sealed {
 
         spec fn physical_cell(slot: Self) -> CellId;
 
+        spec fn parking_start_available(protocol: Self::BoundedProtocol) -> bool;
+
+        spec fn parking_id(protocol: Self::BoundedProtocol) -> Option<Loc>;
+
         #[allow(private_interfaces, reason = "the sealed proof contract uses only queue-local permissions")]
         spec fn bounded_slots_match(
             protocol: Self::BoundedProtocol, slots: Seq<Self>, key: BoundedKey,
@@ -108,6 +112,7 @@ pub(in crate::queues) mod sealed {
                 can_start_slots(key, floor, seen@, physical_cells(slots, |slot: Self| Self::physical_cell(slot)), window),
             ensures
                 Self::bounded_slots_match(out.0, slots, key, namespace, out.1.id(), out.3.id(), out.2@),
+                Self::parking_start_available(out.0),
                 initial_slot_progress(out.1, out.2@, out.3, window, floor, seen@),
                 out.2@.contains(seen@), out.2@.contains(allocation_seen@);
 
@@ -151,6 +156,10 @@ impl<T> Sealed for TaggedSlot<T> {
     type BoundedProtocol = super::tagged_payload::TaggedBoundedState<T>;
 
     closed spec fn physical_cell(slot: Self) -> CellId { slot.bounded_word() }
+
+    closed spec fn parking_start_available(protocol: Self::BoundedProtocol) -> bool { true }
+
+    closed spec fn parking_id(_protocol: Self::BoundedProtocol) -> Option<Loc> { None }
 
     #[allow(private_interfaces, reason = "the sealed proof contract uses only queue-local permissions")]
     closed spec fn bounded_slots_match(
@@ -205,6 +214,14 @@ impl<T: CompactPointer> Sealed for PointerSlot<T> {
     type BoundedProtocol = super::compact_payload::CompactBoundedState<T>;
 
     closed spec fn physical_cell(slot: Self) -> CellId { slot.bounded_word() }
+
+    closed spec fn parking_start_available(protocol: Self::BoundedProtocol) -> bool {
+        protocol.has_parking_start()
+    }
+
+    closed spec fn parking_id(protocol: Self::BoundedProtocol) -> Option<Loc> {
+        Some(protocol.parking_identity())
+    }
 
     #[allow(private_interfaces, reason = "the sealed proof contract uses only queue-local permissions")]
     closed spec fn bounded_slots_match(
@@ -274,6 +291,27 @@ pub(in crate::queues) proof fn compact_bounded_slots_match<T: CompactPointer>(
         protocol.slot_values() == slots, protocol.window_key() == key, protocol.namespace() == namespace,
         protocol.reader_id() == reader, protocol.writer_id() == writer, protocol.initial_view() == initial,
         protocol.matches_physical_slots(),
+{}
+
+pub(in crate::queues) proof fn bind_compact_bounded_slots<T: CompactPointer>(
+    protocol: <PointerSlot<T> as Sealed>::BoundedProtocol, slots: Seq<PointerSlot<T>>, key: BoundedKey,
+    namespace: int, reader: Loc, writer: Loc, initial: ThreadView,
+)
+    requires
+        protocol.slot_values() == slots, protocol.window_key() == key, protocol.namespace() == namespace,
+        protocol.reader_id() == reader, protocol.writer_id() == writer, protocol.initial_view() == initial,
+        protocol.matches_physical_slots(),
+    ensures PointerSlot::<T>::bounded_slots_match(protocol, slots, key, namespace, reader, writer, initial),
+{}
+
+pub(in crate::queues) proof fn tagged_parking_id<T>(protocol: <TaggedSlot<T> as Sealed>::BoundedProtocol)
+    ensures TaggedSlot::<T>::parking_id(protocol).is_none(),
+{}
+
+pub(in crate::queues) proof fn compact_parking_id<T: CompactPointer>(
+    protocol: <PointerSlot<T> as Sealed>::BoundedProtocol,
+)
+    ensures PointerSlot::<T>::parking_id(protocol) == Some(protocol.parking_identity()),
 {}
 
 pub(in crate::queues::chunk) proof fn tagged_physical_cell_matches<T>(slot: TaggedSlot<T>)

@@ -27,6 +27,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         &&& if attach {
             let actors = startup.attached.unwrap();
             &&& self.reader_enrolled(actors.reader.id())
+            &&& self.reader_parking_id() == S::parking_id(self.bounded_state())
             &&& self.writer_enrolled(actors.writer.id())
             &&& self.role_fields().producer_flag().writer_head() == Some(actors.key@.head)
             &&& self.role_fields().consumer_flag().initial_reader_view() == Some(actors.slots_seen@)
@@ -102,9 +103,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 };
                 (None, prepared, None, None)
             };
+            let ghost parking_id = if protocol.is_some() { S::parking_id(protocol.unwrap()) } else { None };
         }
         let _receipt = verus_exec_expr! {
-            self.shared.0.roles.prepare_free_reader(Ghost(head), Tracked(reader))
+            self.shared.0.roles.prepare_free_reader(Ghost(head), Ghost(parking_id), Tracked(reader))
         };
         let _writer_receipt = verus_exec_expr! {
             self.shared.0.roles.prepare_free_writer(Tracked(writer))
@@ -121,7 +123,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             assert(self.role_fields().consumer_flag().ready());
             if attach {
                 let ghost actors = prepared.attached.unwrap();
-                self.bind_reader_enrollment(actors.reader.id());
+                self.bind_reader_enrollment(actors.reader.id(), parking_id);
                 self.bind_writer_enrollment(actors.writer.id());
                 assert(self.role_fields().consumer_flag().initial_reader_view() == Some(actors.slots_seen@));
             } else {

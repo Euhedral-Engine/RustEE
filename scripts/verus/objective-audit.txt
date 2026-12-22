@@ -251,6 +251,7 @@ euhedral-data-structures/src/queues/verus/bounded_physical.rs PhysicalKey object
 euhedral-data-structures/src/queues/consumer_reader.rs ClaimedHistory objective
 euhedral-data-structures/src/queues/consumer_reader.rs FrontClaim objective
 euhedral-data-structures/src/queues/consumer_reader.rs ReaderProgress objective
+euhedral-data-structures/src/queues/consumer_reader.rs ReaderEnrollment objective
 euhedral-data-structures/src/queues/consumer_reader.rs ReaderLease objective
 euhedral-data-structures/src/queues/verus/bounded_physical/front_loan.rs FrontWordLoan objective
 euhedral-data-structures/src/queues/verus/bounded_physical/live.rs WriterProgress objective
@@ -268,6 +269,8 @@ euhedral-data-structures/src/queues/chunk/compact_payload/bounded_release/transi
 euhedral-data-structures/src/queues/chunk/compact_payload/bounded_release/transition.rs PendingWrite objective
 euhedral-data-structures/src/queues/chunk/compact_payload.rs CompactRead contains-negative
 euhedral-data-structures/src/queues/chunk/compact_payload/parked_front.rs ParkedCompactFront objective
+euhedral-data-structures/src/queues/chunk/compact_payload/parking_receipt.rs ParkingMark objective
+euhedral-data-structures/src/queues/chunk/compact_payload/parking_receipt.rs ParkingReceipt objective
 euhedral-data-structures/src/queues/chunk/compact_payload/physical.rs CompactBoundedState objective
 euhedral-data-structures/src/queues/chunk/compact_payload/physical.rs CompactCommit objective
 euhedral-data-structures/src/queues/chunk/compact_payload/physical.rs CompactHistory objective

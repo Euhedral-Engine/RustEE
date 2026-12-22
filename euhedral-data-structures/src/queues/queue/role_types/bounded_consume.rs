@@ -30,7 +30,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
         requires
             old(self).release_bound(), old(self).accessible_at(old(view)@),
             old(self).carried_reader() matches Some(lease)
-                && S::matches_reader(&*old(self).arc(), lease.physical()),
+                && lease.at_published_head() && S::matches_reader(&*old(self).arc(), lease.physical()),
             old(self).arc().initial_allocation_view() matches Some(initial) && old(view)@.contains(initial),
         ensures
             final(self).arc() == old(self).arc(), final(self).carried() == old(self).carried(),
@@ -60,6 +60,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             let ghost flag = self.arc().role_fields().consumer_flag();
             let ghost before = view@;
             let ghost prior = lease.physical()@;
+            let ghost parking_id = lease.parking_id();
             let tracked (Ghost(head), mut reader) = lease.park(flag.id(), role.stamp());
         }
         // SAFETY: This handle owns the reader of the original bounded allocation.
@@ -73,7 +74,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             } else {
                 ThreadView::contains_refl(view@);
             }
-            let tracked lease = ReaderLease::bind(head, flag.id(), role.stamp(), reader);
+            let tracked lease = ReaderLease::bind(head, flag.id(), role.stamp(), parking_id, reader);
             *self.reader.borrow_mut() = Some(lease);
             self.bind_custody();
         }

@@ -1,6 +1,8 @@
 // verus: proven
 //! Objective custody of the physical compact slot publication.
 
+use super::parked_front::canonical::{CompactParking, initialize, parking_namespace};
+use super::parking_receipt::ParkingReceipt;
 use super::{
     CompactLease, CompactPointer, CompactPublication, LINK_ADDRESS, Ordering, PointerSlot,
 };
@@ -23,6 +25,7 @@ use euhedral_weak_memory::atomic_weak::{PeekPublication, StoreData, store_releas
 use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, ViewSeen};
 use std::ptr;
 use vstd::prelude::*;
+use vstd::resource::Loc;
 
 verus! {
 
@@ -31,6 +34,8 @@ pub tracked struct CompactBoundedState<T: CompactPointer> {
     ghost values: Seq<PointerSlot<T>>,
     tracked slots: PhysicalInvariant<PublicationParts<T>, (), *mut u8>,
     tracked registry: PublicationInstance,
+    tracked parking: CompactParking<T>,
+    tracked parking_start: Option<ParkingReceipt>,
 }
 
 
@@ -223,6 +228,9 @@ impl<T: CompactPointer> CompactBoundedState<T> {
         &&& self.has_typed_custody()
         &&& key.registry == Some(self.registry.id())
         &&& key.window.cells == physical_cells(self.slot_values(), |slot: PointerSlot<T>| slot.bounded_word())
+        &&& self.parking.constant().0 == key && self.parking.constant().2@ == self.slot_values()
+        &&& self.parking.namespace() == parking_namespace()
+        &&& self.parking_start matches Some(start) ==> start.id() == self.parking_identity() && start.mark().is_none()
         &&& key.vacancy == ptr::null_mut::<u8>()
         &&& key.payload == crate::queues::chunk::compact_allocation::compact_payload_word()
         &&& key.claim_history == (|point: AtomicPointsTo<*mut u8>| crate::queues::consumer_reader::ClaimedHistory::Pointer(Ghost(point)))
@@ -267,6 +275,43 @@ impl<T: CompactPointer> CompactBoundedState<T> {
         &self.slots
     }
 
+    pub(in crate::queues) closed spec fn parking_identity(&self) -> Loc {
+        self.parking.constant().1
+    }
+
+    pub(in crate::queues::chunk) proof fn borrow_parking<'a>(
+        tracked &'a self, core: &Core<T, PointerSlot<T>>,
+    ) -> (tracked parking: &'a CompactParking<T>)
+        requires
+            !core.without_bounded_protocol(), *self == core.compact_bounded_protocol(),
+            self.matches_core(core),
+        ensures
+            parking.constant() == (self.shared_key(), self.parking_identity(), Ghost(self.slot_values())),
+            parking.namespace() == parking_namespace(),
+    {
+        &self.parking
+    }
+
+    pub(in crate::queues) closed spec fn has_parking_start(&self) -> bool {
+        self.parking_start.is_some()
+    }
+
+    pub(in crate::queues) proof fn take_parking_start(tracked &mut self)
+        -> (tracked ready: ParkingReceipt)
+        requires old(self).has_parking_start(), old(self).matches_physical_slots(),
+        ensures
+            ready.id() == final(self).parking_identity(), ready.mark().is_none(),
+            !final(self).has_parking_start(), final(self).matches_physical_slots(),
+            final(self).slot_values() == old(self).slot_values(),
+            final(self).window_key() == old(self).window_key(),
+            final(self).reader_id() == old(self).reader_id(),
+            final(self).writer_id() == old(self).writer_id(),
+            final(self).initial_view() == old(self).initial_view(),
+            final(self).namespace() == old(self).namespace(),
+    {
+        self.parking_start.tracked_take()
+    }
+
     pub(in crate::queues::chunk) proof fn start_slots(
         values: Seq<PointerSlot<T>>, key: BoundedKey, namespace: int, floor: HeadFloor, tracked seen: ViewSeen,
         tracked allocation_seen: ViewSeen, tracked init: CompactInitialization, tracked window: Window<()>,
@@ -280,7 +325,7 @@ impl<T: CompactPointer> CompactBoundedState<T> {
             out.0.slot_values() == values, out.0.window_key() == key, out.0.namespace() == namespace,
             out.0.reader_id() == out.1.id(), out.0.writer_id() == out.3.id(),
             out.0.initial_view() == out.2@, out.0.matches_physical_slots(),
-            out.2@.contains(seen@), out.2@.contains(allocation_seen@),
+            out.0.has_parking_start(), out.2@.contains(seen@), out.2@.contains(allocation_seen@),
             out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, parked: false, seen: out.2@ }),
             out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: seen@, floor, pending_refresh: None }),
     {
@@ -292,7 +337,8 @@ impl<T: CompactPointer> CompactBoundedState<T> {
         assert(slots.constant().records == (|i: usize, right: PublicationParts<T>,
             point: AtomicPointsTo<*mut u8>, message: FrontMessage<*mut u8>| records(values, i, right, point, message)));
         assert(slots.constant().vacant == (|_i: usize, _right: (), _view: ThreadView| true));
-        let tracked state = Self { values, slots, registry };
+        let tracked (parking, parking_start) = initialize(slots.constant(), values);
+        let tracked state = Self { values, slots, registry, parking, parking_start: Some(parking_start) };
         assert(state.has_typed_custody());
         (state, reader, initial, writer)
     }
