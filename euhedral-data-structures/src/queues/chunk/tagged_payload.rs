@@ -114,6 +114,8 @@ use vstd::cell::pcell_maybe_uninit::PointsTo;
 #[cfg(verus_keep_ghost)]
 pub(in crate::queues) mod physical;
 
+pub(in crate::queues) use super::boxed_storage::TaggedBoundedState;
+
 verus! {
 
 #[allow(dead_code, reason = "the publication is erased from native Rust")]

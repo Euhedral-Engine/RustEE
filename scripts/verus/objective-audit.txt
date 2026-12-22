@@ -233,6 +233,7 @@ euhedral-data-structures/src/queues/chunk/compact_payload.rs CompactRead contain
 euhedral-data-structures/src/queues/chunk/compact_payload/native.rs CompactLease contains-negative
 euhedral-data-structures/src/queues/chunk/tagged_payload.rs PublishedValue objective
 euhedral-data-structures/src/queues/chunk/tagged_payload.rs ReadableValue contains-negative
+euhedral-data-structures/src/queues/chunk/tagged_payload/physical.rs TaggedBoundedState objective
 euhedral-data-structures/src/queues/chunk/successor/verus/mod.rs LinkHandoff objective
 euhedral-data-structures/src/queues/chunk/successor/verus/mod.rs LinkPublication objective
 euhedral-data-structures/src/queues/chunk/successor/verus/mod.rs StagedSuccessor objective

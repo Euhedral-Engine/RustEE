@@ -1,0 +1,81 @@
+// verus: proven
+//! Persistent typed slot custody attached to the bounded Core before sharing.
+
+use super::Core;
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+use super::activation::BoundedStart;
+use crate::queues::chunk::TaggedSlot;
+use crate::queues::chunk::tagged_payload::TaggedBoundedState;
+#[cfg(verus_keep_ghost)]
+use crate::queues::sp_access::verus::EntryCache;
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::bounded_physical::{PhysicalReader, ReaderProgress};
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::ViewSeen;
+
+verus! {
+
+impl<T> Core<T, TaggedSlot<T>> {
+    pub(in crate::queues) closed spec fn tagged_bounded_protocol(&self) -> TaggedBoundedState<T>
+        recommends !self.without_bounded_protocol(),
+    {
+        self.bounded_protocol@.unwrap()
+    }
+
+    #[inline(always)]
+    #[allow(dead_code, reason = "bounded proof callers borrow the erased shared invariant")]
+    pub(in crate::queues) fn borrow_tagged_bounded_protocol(&self)
+        -> (protocol: Tracked<&TaggedBoundedState<T>>)
+        requires !self.without_bounded_protocol(),
+        ensures *protocol@ == self.tagged_bounded_protocol(),
+        opens_invariants none
+        no_unwind
+    {
+        Tracked(self.bounded_protocol.borrow().tracked_borrow())
+    }
+
+}
+
+} // verus!
+
+#[verus_verify]
+impl<T> Core<T, TaggedSlot<T>> {
+    /// Installs the typed permissions before sharing this Core.
+    #[inline(always)]
+    #[allow(
+        clippy::unused_unit,
+        dead_code,
+        reason = "the explicit activation is used by verifier clients"
+    )]
+    #[verus_spec(
+        with Ghost(capacity): Ghost<u64>, Ghost(namespace): Ghost<int>,
+            Tracked(start): Tracked<BoundedStart<T, TaggedSlot<T>>>
+            -> aux: Tracked<(PhysicalReader, EntryCache, ViewSeen, ViewSeen, ViewSeen)>
+        requires
+            old(self).without_bounded_protocol(),
+            old(self).starts_bounded(capacity, start), 0 < capacity <= usize::MAX,
+        ensures
+            !final(self).without_bounded_protocol(),
+            final(self).tagged_bounded_protocol().matches_core(final(self)),
+            final(self).tagged_bounded_protocol().reader_id() == aux@.0.id(),
+            final(self).tagged_bounded_protocol().initial_view() == aux@.4@,
+            aux@.0@ == (ReaderProgress { ticket: 0, claimed: false, seen: aux@.4@ }),
+            final(self).initial_allocation_view() == Some(aux@.3@),
+            final(self).role_fields() == old(self).role_fields(),
+            final(self).ring_layout() == old(self).ring_layout(),
+            final(self).bounded_capacity() == old(self).bounded_capacity(),
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::queues) fn attach_tagged_bounded_protocol(&mut self) {
+        proof_decl! {
+            let tracked (protocol, reader, entry, words, allocation, seen) =
+                TaggedBoundedState::activate(&*self, capacity, namespace, start);
+            *self.bounded_protocol.borrow_mut() = Some(protocol);
+        }
+        proof_with! { |= Tracked((reader, entry, words, allocation, seen)) }
+        ()
+    }
+}
