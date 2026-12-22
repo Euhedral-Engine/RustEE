@@ -34,7 +34,8 @@ euhedral_weak_memory::objective_tokens!(bitmap_inventory {
     occupations,
     census,
     current,
-    samples
+    samples,
+    proposal_claims
 });
 
 verus! {
@@ -240,6 +241,8 @@ tokenized_state_machine! {
             pub current: InventorySnapshot,
             #[sharding(persistent_map)]
             pub samples: Map<nat, InventorySnapshot>,
+            #[sharding(map)]
+            pub proposal_claims: Map<nat, (nat, InstanceId, nat)>,
         }
 
         #[invariant]
@@ -281,6 +284,18 @@ tokenized_state_machine! {
             }
         }
 
+        #[invariant]
+        pub fn sponsored_claims_match(&self) -> bool {
+            forall|birth: nat| #[trigger] self.proposal_claims.dom().contains(birth) ==> {
+                let (index, catalog, actor) = self.proposal_claims[birth];
+                &&& self.samples.dom().contains(birth)
+                &&& self.samples[birth].change.is_some()
+                &&& !self.samples[birth].change.unwrap().available
+                &&& self.samples[birth].change.unwrap().index() == index
+                &&& self.samples[birth].change.unwrap().record_sponsor == Some((catalog, actor))
+            }
+        }
+
         init! {
             initialize(capacity: nat) {
                 init capacity = capacity;
@@ -289,6 +304,7 @@ tokenized_state_machine! {
                 init census = Map::empty();
                 init current = InventorySnapshot::initial();
                 init samples = Map::empty().insert(0, InventorySnapshot::initial());
+                init proposal_claims = Map::empty();
             }
         }
 
@@ -310,6 +326,11 @@ tokenized_state_machine! {
                 };
                 add occupations += [change.index() => pre.current.revision + 1];
                 add census += [change.index() => pre.current.revision + 1];
+                let claims = if change.record_sponsor.is_some() {
+                    let (catalog, actor) = change.record_sponsor.unwrap();
+                    Map::empty().insert(pre.current.revision + 1, (change.index(), catalog, actor))
+                } else { Map::empty() };
+                add proposal_claims += (claims);
                 update current = pre.current.updated(change);
                 add samples (union)= [pre.current.revision + 1 => pre.current.updated(change)];
             }
@@ -635,7 +656,7 @@ impl Inventory {
                 &&& token.value() == (None, prefix_mask(capacity, word), 0nat)
             },
     {
-        let tracked (Tracked(machine), Tracked(words), _, _, Tracked(current), Tracked(samples)) =
+        let tracked (Tracked(machine), Tracked(words), _, _, Tracked(current), Tracked(samples), _) =
             bitmap_inventory::Instance::initialize(capacity);
         let tracked mut samples = samples;
         (machine, current, samples.remove(0), words.into_map())
@@ -701,6 +722,7 @@ impl Inventory {
         change: InventoryChange,
     ) -> (tracked result: (
         bitmap_inventory::words, bitmap_inventory::samples, bitmap_inventory::occupations, bitmap_inventory::census,
+        bitmap_inventory::proposal_claims,
     ))
         requires
             self.valid(), self.anchor_budget().is_none(), change.valid(), !change.available, change.registered(self.capacity(), self.locations()),
@@ -718,14 +740,17 @@ impl Inventory {
             result.1.value().occupations[change.index()] == result.2.value(),
             result.3.instance_id() == self.id() && result.3.key() == result.2.key(),
             result.3.value() == result.2.value(),
+            result.4.instance_id() == self.id() && result.4.key() == result.2.value(),
+            result.4.value() == (change.index(), change.record_sponsor.unwrap().0, change.record_sponsor.unwrap().1),
         opens_invariants [self.namespace()]
     {
         let tracked result;
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
-            let tracked (Tracked(word), Tracked(occupation), Tracked(census), Tracked(observed)) =
+            let tracked (Tracked(word), Tracked(occupation), Tracked(census), Tracked(observed), Tracked(mut claims)) =
                 self.machine.reserve(change, word, &mut state.0);
             self.machine.word_agrees(word.key(), word.value(), &word, &state.0);
-            result = (word, observed, occupation, census);
+            let tracked authority = claims.remove(observed.key());
+            result = (word, observed, occupation, census, authority);
         });
         result
     }
@@ -795,7 +820,7 @@ impl Inventory {
             self.machine.word_agrees(word.key(), word.value(), &word, &state.0);
             let tracked prior = self.machine.sample_current(&state.0);
             assert(!prior.value().occupied.contains(change.index()));
-            let tracked (Tracked(word), Tracked(bit), Tracked(census), Tracked(observed)) =
+            let tracked (Tracked(word), Tracked(bit), Tracked(census), Tracked(observed), _) =
                 self.machine.reserve(change, word, &mut state.0);
             self.machine.word_agrees(word.key(), word.value(), &word, &state.0);
             let occupation = OccupationId { inventory: self.id(), index: bit.key(), birth: bit.value() };

@@ -478,13 +478,13 @@ impl FreeWord {
                             record_sponsor: CandidateLoan::sponsor_origin(sponsor),
                             entered: caller, returned: vs@,
                         };
-                        let tracked (bitmap, observed, occupation, census, anchor, number) = if charge.is_some() {
+                        let tracked (bitmap, observed, occupation, census, anchor, number, proposal) = if charge.is_some() {
                             let tracked (bitmap, observed, occupation, census, anchor, number) =
                                 inventory.reserve_epoch(credit, bitmap, change, charge.tracked_unwrap());
-                            (bitmap, observed, occupation, census, Some(anchor), Some(number))
+                            (bitmap, observed, occupation, census, Some(anchor), Some(number), None)
                         } else {
-                            let tracked (bitmap, observed, occupation, census) = inventory.reserve(credit, bitmap, change);
-                            (bitmap, observed, occupation, census, None, None)
+                            let tracked (bitmap, observed, occupation, census, proposal) = inventory.reserve(credit, bitmap, change);
+                            (bitmap, observed, occupation, census, None, None, Some(proposal))
                         };
                         retained_charge = None;
                         anchor_number = number;
@@ -494,7 +494,7 @@ impl FreeWord {
                         assert(at > 0 && before.hist().contains_timestamp((at - 1) as nat) ==> at != first);
                         assert(change.acquired(acquired, caller, vs@));
                         loan = if sponsor.is_some() {
-                            Some(CandidateLoan::reserve(sponsor.tracked_unwrap(), acquired, observed.clone()))
+                            Some(CandidateLoan::reserve(sponsor.tracked_unwrap(), acquired, observed.clone(), proposal.tracked_unwrap()))
                         } else { None };
                         returned_sponsor = None;
                         revision = Some(observed);

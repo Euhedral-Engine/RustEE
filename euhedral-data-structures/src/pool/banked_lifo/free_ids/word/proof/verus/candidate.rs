@@ -22,6 +22,7 @@ verus! {
 pub(in crate::pool::banked_lifo) tracked struct CandidateLoan {
     tracked actor: SlotActor,
     tracked claim: bitmap_inventory::samples,
+    tracked authority: bitmap_inventory::proposal_claims,
     ghost occupation: OccupationId,
 }
 
@@ -31,6 +32,12 @@ impl CandidateLoan {
     pub(in crate::pool::banked_lifo) closed spec fn occupation(self) -> OccupationId { self.occupation }
 
     pub(in crate::pool::banked_lifo) closed spec fn claim(self) -> bitmap_inventory::samples { self.claim }
+
+    pub(in crate::pool::banked_lifo) closed spec fn has_claim_right(self) -> bool {
+        &&& self.authority.instance_id() == self.occupation.inventory
+        &&& self.authority.key() == self.occupation.birth
+        &&& self.authority.value() == (self.occupation.index, self.actor.instance_id(), self.actor.key())
+    }
 
     pub(in crate::pool::banked_lifo) open spec fn accepts(actor: SlotActor) -> bool {
         matches!(actor.value(), ActorPhase::Reserved(_) | ActorPhase::Admitted(_, MemberId::Pop(_)))
@@ -48,12 +55,14 @@ impl CandidateLoan {
     ) -> bool {
         &&& self.actor() == actor && self.claim() == revision
         &&& self.occupation() == bit.occupation_id()
+        &&& self.has_claim_right()
         &&& revision.value().change.is_some()
         &&& revision.value().change.unwrap().record_sponsor == Some((actor.instance_id(), actor.key()))
     }
 
     pub(in crate::pool::banked_lifo::free_ids::word) proof fn reserve(
         tracked actor: SlotActor, bit: IdLease, tracked sampled: bitmap_inventory::samples,
+        tracked authority: bitmap_inventory::proposal_claims,
     ) -> (tracked loan: Self)
         requires
             Self::accepts(actor),
@@ -62,9 +71,11 @@ impl CandidateLoan {
             sampled.value().valid(), sampled.value().occupations.get(bit.occupation_id().index) == Some(sampled.key()),
             sampled.value().change.is_some(),
             sampled.value().change.unwrap().record_sponsor == Some((actor.instance_id(), actor.key())),
+            authority.instance_id() == bit.occupation_id().inventory && authority.key() == bit.occupation_id().birth,
+            authority.value() == (bit.occupation_id().index, actor.instance_id(), actor.key()),
         ensures loan.issued(actor, bit, sampled),
     {
-        Self { actor, occupation: bit.occupation_id(), claim: sampled }
+        Self { actor, occupation: bit.occupation_id(), claim: sampled, authority }
     }
 
     pub(in crate::pool::banked_lifo) proof fn installed(
