@@ -17,7 +17,10 @@ use vstd::prelude::*;
 use vstd::set_lib::range_set_properties;
 use vstd::tokens::InstanceId;
 
-use crate::pool::banked_lifo::free_ids::{ceil_words, prefix_mask, prefix_mask_bits};
+use crate::pool::banked_lifo::free_ids::{
+    CandidateLoan, FreeIds, ceil_words, prefix_mask, prefix_mask_bits,
+};
+use crate::pool::banked_lifo::tagged::TaggedHead;
 use crate::pool::banked_lifo::trusted::WordIds;
 use crate::pool::banked_lifo::trusted::epoch_anchors::{
     self, EpochAnchor, EpochAnchorLease, EpochAnchorNumber, EpochAnchors, accepts_anchor,
@@ -25,7 +28,7 @@ use crate::pool::banked_lifo::trusted::epoch_anchors::{
 };
 use crate::pool::banked_lifo::trusted::epoch_charges::epoch_charges;
 use crate::pool::banked_lifo::trusted::id_model::{
-    IdLease, OccupationId, has_bit, registered_anchor, toggle, toggle_bit,
+    IdLease, IdRelease, OccupationId, has_bit, registered_anchor, toggle, toggle_bit,
 };
 
 euhedral_weak_memory::objective_tokens!(bitmap_inventory {
@@ -38,7 +41,11 @@ euhedral_weak_memory::objective_tokens!(bitmap_inventory {
     proposal_claims
 });
 
-use super::proposal_custody::{ProposalCustody, ProposalState};
+use super::SlotActor;
+use super::proposal_custody::{ProposalCustody, ProposalState, SponsoredProposal};
+use super::refs_model::{RawRetainer, RecordDecrement};
+use super::rejected_records::{RejectedHandoff, covers_handoff};
+use super::root_records::CohortCas;
 use super::slot_actors::{ParkedActors, SlotActorCatalog};
 
 verus! {
@@ -714,6 +721,7 @@ impl Inventory {
 
     pub closed spec fn valid(&self) -> bool {
         &&& self.invariant.constant() == (self.id(), self.capacity(), self.locations(), self.anchor_budget(), self.proposal_registry())
+        &&& self.anchor_budget().is_some() != self.proposal_registry().is_some()
         &&& self.genesis.instance_id() == self.id()
         &&& self.genesis.key() == 0 && self.genesis.value() == InventorySnapshot::initial()
     }
@@ -824,7 +832,7 @@ impl Inventory {
     pub(in crate::pool::banked_lifo) proof fn sample_proposals(
         tracked &self, tracked credit: OpenInvariantCredit,
         tracked catalog: &SlotActorCatalog, tracked parked: &ParkedActors,
-    ) -> (tracked observed: (bitmap_inventory::samples, Ghost<Map<(nat, nat), OccupationId>>))
+    ) -> (tracked observed: (bitmap_inventory::samples, Ghost<(Map<(nat, nat), OccupationId>, Map<nat, OccupationId>)>))
         requires
             self.valid(), self.proposal_registry().is_some(),
             self.proposal_registry().unwrap().0 == catalog.id(), parked.instance_id() == catalog.id(),
@@ -833,10 +841,14 @@ impl Inventory {
             observed.0.key() == observed.0.value().revision,
             observed.0.value().valid(),
             observed.0.value().registered_claims(self.capacity(), self.locations()),
-            forall|position: (nat, nat)| #[trigger] observed.1@.dom().contains(position) ==> {
-                &&& position.1 == 0 && position.0 < catalog.capacity()
-                &&& !parked.value().dom().contains(position.0)
-                &&& Revision::of(observed.0).has_occupation(observed.1@[position])
+            forall|position: (nat, nat)| #[trigger] observed.1@.0.dom().contains(position) <==> {
+                &&& position.1 == 0 && observed.1@.1.dom().contains(position.0)
+                &&& Revision::of(observed.0).has_occupation(observed.1@.1[position.0])
+            },
+            forall|position: (nat, nat)| #[trigger] observed.1@.0.dom().contains(position) ==> {
+                &&& position.0 < catalog.capacity() && !parked.value().dom().contains(position.0)
+                &&& observed.1@.0[position] == observed.1@.1[position.0]
+                &&& Revision::of(observed.0).has_occupation(observed.1@.0[position])
             },
         opens_invariants [self.namespace()]
     {
@@ -850,16 +862,17 @@ impl Inventory {
         observed
     }
 
-    pub proof fn reserve(
+    pub(in crate::pool::banked_lifo) proof fn reserve(
         tracked &self, tracked credit: OpenInvariantCredit, tracked word: bitmap_inventory::words,
-        change: InventoryChange,
+        change: InventoryChange, tracked actor: SlotActor,
     ) -> (tracked result: (
         bitmap_inventory::words, bitmap_inventory::samples, bitmap_inventory::occupations, bitmap_inventory::census,
-        bitmap_inventory::proposal_claims,
+        SponsoredProposal,
     ))
         requires
             self.valid(), self.anchor_budget().is_none(), change.valid(), !change.available, change.registered(self.capacity(), self.locations()),
-            change.record_sponsor.is_some(),
+            self.proposal_registry().is_some(), self.proposal_registry().unwrap().0 == actor.instance_id(),
+            change.record_sponsor == Some((actor.instance_id(), actor.key())), actor.value().can_sponsor_record(),
             word.instance_id() == self.id(), word.key() == change.word,
             word.value() == (Some(change.before.loc()), change.prior, change.event.load_timestamp),
         ensures
@@ -873,8 +886,11 @@ impl Inventory {
             result.1.value().occupations[change.index()] == result.2.value(),
             result.3.instance_id() == self.id() && result.3.key() == result.2.key(),
             result.3.value() == result.2.value(),
-            result.4.instance_id() == self.id() && result.4.key() == result.2.value(),
-            result.4.value() == (change.index(), change.record_sponsor.unwrap().0, change.record_sponsor.unwrap().1),
+            result.4.custody() == self.proposal_registry().unwrap().2,
+            result.4.occupation() == (OccupationId { inventory: self.id(), index: result.2.key(), birth: result.2.value() }),
+            result.4.actor() == actor,
+            result.4.claim_right().instance_id() == self.id() && result.4.claim_right().key() == result.2.value(),
+            result.4.claim_right().value() == (change.index(), actor.instance_id(), actor.key()),
         opens_invariants [self.namespace()]
     {
         let tracked result;
@@ -884,9 +900,77 @@ impl Inventory {
                 self.machine.reserve(change, word, &mut state.0);
             self.machine.word_agrees(word.key(), word.value(), &word, &state.0);
             let tracked authority = claims.remove(observed.key());
-            result = (word, observed, occupation, census, authority);
+            let origin = OccupationId { inventory: self.id(), index: occupation.key(), birth: occupation.value() };
+            let tracked mut book = state.1.1.tracked_take();
+            let tracked proposal = ProposalCustody::lodge(&mut book, origin, actor, authority);
+            state.1.1 = Some(book);
+            result = (word, observed, occupation, census, proposal);
         });
         result
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn owns_proposal(&self, claim: SponsoredProposal) -> bool {
+        &&& self.proposal_registry().is_some()
+        &&& claim.custody() == self.proposal_registry().unwrap().2
+        &&& claim.occupation().inventory == self.id()
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn install_proposal(
+        tracked &self, tracked credit: OpenInvariantCredit, tracked proposal: SponsoredProposal,
+        head: &TaggedHead, cas: CohortCas, entered: ThreadView, returned: ThreadView,
+    ) -> (tracked actor: SlotActor)
+        requires
+            self.valid(), self.owns_proposal(proposal),
+            CandidateLoan::installed_occupation(proposal.occupation(), head, cas, entered, returned),
+        ensures actor == proposal.actor(),
+        opens_invariants [self.namespace()]
+    {
+        let tracked actor;
+        open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
+            let tracked mut book = state.1.1.tracked_take();
+            actor = ProposalCustody::install(&mut book, proposal, head, cas, entered, returned);
+            state.1.1 = Some(book);
+        });
+        actor
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn transfer_proposal(
+        tracked &self, tracked credit: OpenInvariantCredit, tracked proposal: SponsoredProposal,
+        tracked handoff: &RejectedHandoff, decrement: RecordDecrement, retainer: RawRetainer,
+    ) -> (tracked actor: SlotActor)
+        requires
+            self.valid(), self.owns_proposal(proposal),
+            covers_handoff(*handoff, self.proposal_registry().unwrap().1, decrement, retainer),
+            decrement.subject.1.binding.occupation == proposal.occupation(),
+        ensures actor == proposal.actor(),
+        opens_invariants [self.namespace()]
+    {
+        let tracked actor;
+        open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
+            let tracked mut book = state.1.1.tracked_take();
+            actor = ProposalCustody::transfer_rejected(&mut book, proposal, handoff, decrement, retainer);
+            state.1.1 = Some(book);
+        });
+        actor
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn retire_proposal(
+        tracked &self, tracked credit: OpenInvariantCredit, tracked proposal: SponsoredProposal, ids: &FreeIds, id: usize,
+        returned: IdRelease, tracked revision: &bitmap_inventory::samples, entered: ThreadView, finished: ThreadView,
+    ) -> (tracked actor: SlotActor)
+        requires
+            self.valid(), self.owns_proposal(proposal), returned.occupation == proposal.occupation(),
+            proposal.occupation().index == id, ids.released_at_revision(id, returned, *revision, entered, finished),
+        ensures actor == proposal.actor(),
+        opens_invariants [self.namespace()]
+    {
+        let tracked actor;
+        open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
+            let tracked mut book = state.1.1.tracked_take();
+            actor = ProposalCustody::retire(&mut book, proposal, ids, id, returned, revision, entered, finished);
+            state.1.1 = Some(book);
+        });
+        actor
     }
 
     pub proof fn retire(

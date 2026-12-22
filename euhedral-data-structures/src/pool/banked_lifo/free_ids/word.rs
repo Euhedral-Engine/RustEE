@@ -377,7 +377,10 @@ impl FreeWord {
             )>
         requires self.wf(), self.matches_inventory(inventory), inventory.accepts_charge(charge),
             sponsor.is_some() == charge.is_none(),
-            sponsor.is_some() ==> CandidateLoan::accepts(sponsor.unwrap()),
+            sponsor.is_some() ==> {
+                &&& CandidateLoan::accepts(sponsor.unwrap()) && inventory.proposal_registry().is_some()
+                &&& inventory.proposal_registry().unwrap().0 == sponsor.unwrap().instance_id()
+            },
             bit < 64, has_bit(expected, bit), ready.instance_id() == self.start_id(),
             previous_read.witnessed(self.identity(), self.loc()),
         ensures
@@ -399,7 +402,10 @@ impl FreeWord {
                     &&& observed == expected
                     &&& receipt@.0.is_some() && receipt@.4.is_none()
                     &&& receipt@.7.is_some() == sponsor.is_some() && receipt@.8.is_none()
-                    &&& sponsor.is_some() ==> receipt@.7.unwrap().issued(sponsor.unwrap(), lease, receipt@.3.unwrap())
+                    &&& sponsor.is_some() ==> {
+                        &&& receipt@.7.unwrap().issued(sponsor.unwrap(), lease, receipt@.3.unwrap())
+                        &&& receipt@.7.unwrap().belongs_to(inventory.id(), inventory.proposal_registry())
+                    }
                     &&& inventory.owns_number(lease, receipt@.5) && lease.census_matches()
                     &&& charge.is_some() ==> receipt@.5.unwrap().value() == charge.unwrap().element()
                     &&& lease.instance_id() == self.identity()
@@ -478,12 +484,13 @@ impl FreeWord {
                             record_sponsor: CandidateLoan::sponsor_origin(sponsor),
                             entered: caller, returned: vs@,
                         };
+                        let ghost sponsor_actor = sponsor;
                         let tracked (bitmap, observed, occupation, census, anchor, number, proposal) = if charge.is_some() {
                             let tracked (bitmap, observed, occupation, census, anchor, number) =
                                 inventory.reserve_epoch(credit, bitmap, change, charge.tracked_unwrap());
                             (bitmap, observed, occupation, census, Some(anchor), Some(number), None)
                         } else {
-                            let tracked (bitmap, observed, occupation, census, proposal) = inventory.reserve(credit, bitmap, change);
+                            let tracked (bitmap, observed, occupation, census, proposal) = inventory.reserve(credit, bitmap, change, sponsor.tracked_unwrap());
                             (bitmap, observed, occupation, census, None, None, Some(proposal))
                         };
                         retained_charge = None;
@@ -493,8 +500,8 @@ impl FreeWord {
                         assert(first <= at <= event.load_timestamp);
                         assert(at > 0 && before.hist().contains_timestamp((at - 1) as nat) ==> at != first);
                         assert(change.acquired(acquired, caller, vs@));
-                        loan = if sponsor.is_some() {
-                            Some(CandidateLoan::reserve(sponsor.tracked_unwrap(), acquired, observed.clone(), proposal.tracked_unwrap()))
+                        loan = if sponsor_actor.is_some() {
+                            Some(CandidateLoan::reserve(sponsor_actor.unwrap(), acquired, observed.clone(), proposal.tracked_unwrap()))
                         } else { None };
                         returned_sponsor = None;
                         revision = Some(observed);

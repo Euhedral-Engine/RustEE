@@ -144,9 +144,14 @@ pub struct ProposalCustody;
 
 pub(in crate::pool::banked_lifo) tracked struct SponsoredProposal {
     tracked ticket: record_proposals::tickets,
+    ghost authority: bitmap_inventory::proposal_claims,
 }
 
 impl SponsoredProposal {
+    pub(in crate::pool::banked_lifo) closed spec fn custody(self) -> InstanceId { self.ticket.instance_id() }
+
+    pub(in crate::pool::banked_lifo) closed spec fn claim_right(self) -> bitmap_inventory::proposal_claims { self.authority }
+
     pub(in crate::pool::banked_lifo) closed spec fn occupation(self) -> OccupationId { self.ticket.value().0 }
 
     pub(in crate::pool::banked_lifo) closed spec fn actor(self) -> SlotActor { self.ticket.value().1 }
@@ -165,8 +170,8 @@ impl ProposalCustody {
 
     pub closed spec fn wf(state: ProposalState) -> bool { state.1.instance_id() == state.0.id() }
 
-    pub(in crate::pool::banked_lifo) closed spec fn owns(state: ProposalState, proposal: SponsoredProposal) -> bool {
-        proposal.ticket.instance_id() == state.0.id()
+    pub(in crate::pool::banked_lifo) open spec fn owns(state: ProposalState, proposal: SponsoredProposal) -> bool {
+        proposal.custody() == Self::id(state)
     }
 
     pub(in crate::pool::banked_lifo) proof fn observe(tracked state: &ProposalState, tracked proposal: &SponsoredProposal)
@@ -198,8 +203,10 @@ impl ProposalCustody {
             authority.value() == (occupation.index, actor.instance_id(), actor.key()),
         ensures
             Self::wf(*final(state)), Self::registry(*final(state)) == Self::registry(*old(state)),
+            Self::id(*final(state)) == Self::id(*old(state)),
             Self::active(*final(state)) == Self::active(*old(state)).insert(actor.key(), (occupation, (actor, authority))),
             Self::owns(*final(state), proposal), proposal.occupation() == occupation, proposal.actor() == actor,
+            proposal.claim_right() == authority,
     {
         let id = actor.key();
         if state.1.value().dom().contains(id) {
@@ -215,7 +222,7 @@ impl ProposalCustody {
         }
         let tracked sponsor = (actor, authority);
         let tracked ticket = state.0.lodge(occupation, sponsor, &mut state.1, sponsor);
-        SponsoredProposal { ticket }
+        SponsoredProposal { ticket, authority: sponsor.1 }
     }
 
     proof fn sponsor_scope(
@@ -244,19 +251,20 @@ impl ProposalCustody {
     pub(in crate::pool::banked_lifo) proof fn sampled_positions(
         tracked state: &ProposalState, tracked catalog: &SlotActorCatalog, tracked parked: &ParkedActors,
         tracked sample: &bitmap_inventory::samples,
-    ) -> (positions: Map<(nat, nat), OccupationId>)
+    ) -> (sampled: (Map<(nat, nat), OccupationId>, Map<nat, OccupationId>))
         requires
             Self::wf(*state), Self::registry(*state).1 == catalog.id(), parked.instance_id() == catalog.id(),
             sample.instance_id() == Self::registry(*state).0,
         ensures
-            forall|position: (nat, nat)| #[trigger] positions.dom().contains(position) <==>
-                position.1 == 0 && Self::active(*state).dom().contains(position.0)
-                    && Revision::of(*sample).has_occupation(Self::active(*state)[position.0].0),
-            forall|position: (nat, nat)| #[trigger] positions.dom().contains(position) ==> {
+            sampled.1 == Self::active(*state).map_values(|row: (OccupationId, (SlotActor, bitmap_inventory::proposal_claims))| row.0),
+            forall|position: (nat, nat)| #[trigger] sampled.0.dom().contains(position) <==>
+                position.1 == 0 && sampled.1.dom().contains(position.0)
+                    && Revision::of(*sample).has_occupation(sampled.1[position.0]),
+            forall|position: (nat, nat)| #[trigger] sampled.0.dom().contains(position) ==> {
                 &&& position.0 < catalog.capacity()
                 &&& !parked.value().dom().contains(position.0)
-                &&& positions[position] == Self::active(*state)[position.0].0
-                &&& Revision::of(*sample).has_occupation(positions[position])
+                &&& sampled.0[position] == sampled.1[position.0]
+                &&& Revision::of(*sample).has_occupation(sampled.0[position])
             },
     {
         let active = Self::active(*state);
@@ -277,13 +285,16 @@ impl ProposalCustody {
                 assert(first(position.0) == position);
             }
         }
-        positions
+        let occupations = active.map_values(|row: (OccupationId, (SlotActor, bitmap_inventory::proposal_claims))| row.0);
+        assert(occupations.dom() == active.dom());
+        (positions, occupations)
     }
 
     proof fn collect(tracked state: &mut ProposalState, tracked proposal: SponsoredProposal) -> (tracked actor: SlotActor)
         requires Self::wf(*old(state)), Self::owns(*old(state), proposal),
         ensures
             Self::wf(*final(state)), Self::registry(*final(state)) == Self::registry(*old(state)),
+            Self::id(*final(state)) == Self::id(*old(state)),
             Self::active(*final(state)) == Self::active(*old(state)).remove(proposal.actor().key()),
             actor == proposal.actor(),
     {
@@ -303,6 +314,7 @@ impl ProposalCustody {
             CandidateLoan::installed_occupation(proposal.occupation(), head, cas, entered, returned),
         ensures
             Self::wf(*final(state)), Self::registry(*final(state)) == Self::registry(*old(state)),
+            Self::id(*final(state)) == Self::id(*old(state)),
             Self::active(*final(state)) == Self::active(*old(state)).remove(proposal.actor().key()),
             actor == proposal.actor(),
     {
@@ -319,6 +331,7 @@ impl ProposalCustody {
             decrement.subject.1.binding.occupation == proposal.occupation(),
         ensures
             Self::wf(*final(state)), Self::registry(*final(state)) == Self::registry(*old(state)),
+            Self::id(*final(state)) == Self::id(*old(state)),
             Self::active(*final(state)) == Self::active(*old(state)).remove(proposal.actor().key()),
             actor == proposal.actor(),
     {
@@ -326,15 +339,16 @@ impl ProposalCustody {
     }
 
     pub(in crate::pool::banked_lifo) proof fn retire(
-        tracked state: &mut ProposalState, tracked proposal: SponsoredProposal, ids: &FreeIds,
+        tracked state: &mut ProposalState, tracked proposal: SponsoredProposal, ids: &FreeIds, id: usize,
         release: IdRelease, tracked revision: &bitmap_inventory::samples, entered: ThreadView, returned: ThreadView,
     ) -> (tracked actor: SlotActor)
         requires
             Self::wf(*old(state)), Self::owns(*old(state), proposal),
-            release.occupation == proposal.occupation(),
-            ids.released_at_revision(proposal.occupation().index as usize, release, *revision, entered, returned),
+            release.occupation == proposal.occupation(), proposal.occupation().index == id,
+            ids.released_at_revision(id, release, *revision, entered, returned),
         ensures
             Self::wf(*final(state)), Self::registry(*final(state)) == Self::registry(*old(state)),
+            Self::id(*final(state)) == Self::id(*old(state)),
             Self::active(*final(state)) == Self::active(*old(state)).remove(proposal.actor().key()),
             actor == proposal.actor(),
     {

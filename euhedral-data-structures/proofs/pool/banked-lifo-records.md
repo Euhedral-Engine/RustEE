@@ -100,12 +100,17 @@ bitmap return update that census within their physical transitions.
 A cohort sample binds the rejected rows, raw lanes, and parked actors
 to the same root revision as both bitmap inventories. The bitmap
 snapshot keeps the original physical claim while each occupation is
-live. A sponsored record claim issues a linear right at the successful
-bitmap comparison. That right identifies the inventory, occupation
-birth, and exact sponsoring actor. The proposal loan carries it through
-field initialization. A rejected row contributes a payer when its exact
-occupation appears in the sampled inventory. The positive-row bound rules out a stable miss
-when the same snapshot accounts for every occupied record outside the
-structural root. The ordinary role assignments and the enclosing retry
-proofs are still open.
+live. A sponsored record claim puts the slot actor and its single-use claim
+right into bitmap custody at the successful comparison. The proposal
+loan names the inventory, the exact occupation birth, and the original
+actor. Remove recovers that actor through a successful installation,
+an authenticated handoff to a surviving raw holder, or the exact bitmap
+return. A cohort sample reads pending proposal positions with their
+record occupations. A rejected row contributes a separate raw payer
+while its exact occupation remains live.
+
+The positive-row bound rules out a stable miss when the same snapshot
+accounts for every occupied record outside the structural root. Push
+settlement, structural and predecessor roles, ordinary retirement, and
+the enclosing retry proofs still need composition.
 [Shared rejected record coverage](../../src/pool/banked_lifo/verus/rejected_records.rs)

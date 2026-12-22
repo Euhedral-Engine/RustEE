@@ -396,6 +396,7 @@ impl BankedLifo {
         &&& self.fresh_head_start(initial.head_start)
         &&& self.free_records.wf() && self.free_records.capacity() == record_count
         &&& self.free_records.anchor_budget().is_none()
+        &&& self.record_proposals_registered()
         &&& self.debt_custody@.constant().0 == self.free_records.start_id()
         &&& self.free_epochs.wf() && self.free_epochs.capacity() == epoch_count
         &&& self.free_epochs.anchor_budget().is_some()

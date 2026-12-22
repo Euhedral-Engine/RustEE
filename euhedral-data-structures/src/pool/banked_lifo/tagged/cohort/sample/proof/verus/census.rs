@@ -39,7 +39,7 @@ pub(in crate::pool::banked_lifo) tracked struct CohortCensus {
     ghost root: CohortRoots::messages,
     tracked actors: RawLaneSnapshot,
     ghost available: Set<nat>,
-    ghost proposals: Map<(nat, nat), OccupationId>,
+    ghost proposals: (Map<(nat, nat), OccupationId>, Map<nat, OccupationId>),
 }
 
 impl CensusSource<'_> {
@@ -105,6 +105,7 @@ impl CensusSource<'_> {
             });
             assert(sampled.parked() == current.1.value());
             assert(sampled.available == held.1.dom());
+            assert(sampled.proposal_positions_match(capacity));
         });
         range_set_properties(0nat, capacity as nat);
         assert forall|actor: nat| #[trigger] sampled.available.contains(actor)
@@ -129,7 +130,7 @@ impl CohortCensus {
 
     pub(in crate::pool::banked_lifo) closed spec fn available(self) -> Set<nat> { self.available }
 
-    pub(in crate::pool::banked_lifo) closed spec fn proposals(self) -> Map<(nat, nat), OccupationId> { self.proposals }
+    pub(in crate::pool::banked_lifo) closed spec fn proposals(self) -> Map<(nat, nat), OccupationId> { self.proposals.0 }
 
     pub(in crate::pool::banked_lifo) closed spec fn raw_lanes(self) -> Map<nat, RejectedKey> { self.actors.lanes() }
 
@@ -138,6 +139,39 @@ impl CohortCensus {
     pub(in crate::pool::banked_lifo) closed spec fn lanes_at(self, root: CohortRoots::messages, catalog: InstanceId) -> bool {
         self.actors.at(root, catalog)
     }
+
+
+    pub(in crate::pool::banked_lifo) closed spec fn pending_proposals(self) -> Map<nat, OccupationId> {
+        self.proposals.1
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn proposal_position_domain(self, position: (nat, nat)) -> bool {
+        &&& position.1 == 0
+        &&& self.pending_proposals().dom().contains(position.0)
+        &&& Revision::of(self.records()).has_occupation(self.pending_proposals()[position.0])
+    }
+
+    pub(in crate::pool::banked_lifo) closed spec fn proposal_positions_match(self, capacity: u32) -> bool {
+        &&& forall|position: (nat, nat)| #[trigger] self.proposals().dom().contains(position)
+            <==> self.proposal_position_domain(position)
+        &&& forall|position: (nat, nat)| #[trigger] self.proposals().dom().contains(position) ==> {
+            &&& position.0 < capacity && !self.parked().dom().contains(position.0)
+            &&& self.proposals()[position] == self.pending_proposals()[position.0]
+            &&& Revision::of(self.records()).has_occupation(self.proposals()[position])
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn project_proposals(self, capacity: u32)
+        requires self.proposal_positions_match(capacity),
+        ensures
+            forall|position: (nat, nat)| #[trigger] self.proposals().dom().contains(position)
+                <==> self.proposal_position_domain(position),
+            forall|position: (nat, nat)| #[trigger] self.proposals().dom().contains(position) ==> {
+                &&& position.0 < capacity && !self.parked().dom().contains(position.0)
+                &&& self.proposals()[position] == self.pending_proposals()[position.0]
+                &&& Revision::of(self.records()).has_occupation(self.proposals()[position])
+            },
+    {}
 
     pub(in crate::pool::banked_lifo) proof fn record_snapshot(tracked &self) -> (tracked snapshot: &bitmap_inventory::samples)
         ensures *snapshot == self.records(),
@@ -165,10 +199,7 @@ impl CohortCensus {
         &&& self.available() == members_of(self.parked(), head.1)
         &&& self.available().len() == available
         &&& self.available().subset_of(Set::<nat>::range(0, capacity as nat))
-        &&& forall|position: (nat, nat)| #[trigger] self.proposals().dom().contains(position) ==> {
-            &&& position.1 == 0 && position.0 < capacity && !self.parked().dom().contains(position.0)
-            &&& Revision::of(self.records()).has_occupation(self.proposals()[position])
-        }
+        &&& self.proposal_positions_match(capacity)
         &&& rejected_lanes_match(self.rejected(), self.raw_lanes())
         &&& forall|key: RejectedKey| #[trigger] self.rejected().dom().contains(key)
             ==> self.rejected()[key].valid(key) && self.rejected()[key].catalog == head.0

@@ -462,8 +462,14 @@ impl BankedLifo {
         &&& self.records@[id as int].key().registry == self.free_records.start_id()
     }
 
+    pub(super) open spec fn record_proposals_registered(&self) -> bool {
+        &&& self.free_records.proposal_registry().is_some()
+        &&& (self.free_records.proposal_registry().unwrap().0, self.free_records.proposal_registry().unwrap().1)
+            == (self.slot_actor_id(), self.backing_id())
+    }
+
     pub(super) open spec fn record_allocation_shape(&self) -> bool {
-        &&& self.encoding.wf()
+        &&& self.encoding.wf() && self.record_proposals_registered()
         &&& self.backing_catalog() == self.slot_actor_id()
         &&& self.records@.len() == 2 * (self.encoding.capacity() as int)
         &&& self.free_records.wf() && self.free_records.anchor_budget().is_none()
@@ -473,7 +479,7 @@ impl BankedLifo {
 
     pub(super) proof fn confirm_record_allocation_shape(&self, ns: (int, int, int))
         requires
-            self.encoding.wf(), self.records@.len() == 2 * (self.encoding.capacity() as int),
+            self.encoding.wf(), self.record_proposals_registered(), self.records@.len() == 2 * (self.encoding.capacity() as int),
             self.free_records.wf(), self.free_records.anchor_budget().is_none(),
             self.free_records.capacity() == self.records@.len(),
             self.backing_namespace() != ns.1, self.slot_actor_capacity() == self.capacity(),

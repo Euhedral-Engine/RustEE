@@ -299,6 +299,8 @@ impl Record {
                 &&& records@.len() == count
                 &&& ids.wf() && ids.capacity() == count && ids.namespace() == bitmap_ns
                 &&& ids.anchor_budget().is_none()
+                &&& ids.proposal_registry().is_some()
+                &&& (ids.proposal_registry().unwrap().0, ids.proposal_registry().unwrap().1) == (catalog.0, backing)
                 &&& ids.inventory_namespace() == {
                     let after_refs = if refs_ns > ns { refs_ns } else { ns };
                     let after_debt = if debt_ns > after_refs { debt_ns } else { after_refs };

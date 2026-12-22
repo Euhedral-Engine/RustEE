@@ -667,7 +667,10 @@ impl FreeIds {
                 Option<EpochAnchorNumber>, Option<CandidateLoan>, Option<SlotActor>)>
         requires self.wf(), bound <= self.capacity(), self.started(*ready), self.accepts_charge(charge),
             sponsor.is_some() == charge.is_none(),
-            sponsor.is_some() ==> CandidateLoan::accepts(sponsor.unwrap()),
+            sponsor.is_some() ==> {
+                    &&& CandidateLoan::accepts(sponsor.unwrap()) && self.proposal_registry().is_some()
+                    &&& self.proposal_registry().unwrap().0 == sponsor.unwrap().instance_id()
+                },
             floor.is_some() ==> bound > 0 && floor.unwrap().instance_id() == self.inventory_id(),
         ensures
             final(vs)@.contains(old(vs)@),
@@ -685,7 +688,10 @@ impl FreeIds {
                     &&& self.owns_number(scanned@.0.unwrap(), scanned@.6) &&& scanned@.5.is_none()
                     &&& scanned@.6.is_some() == charge.is_some()
                     &&& scanned@.7.is_some() == sponsor.is_some() && scanned@.8.is_none()
-                    &&& sponsor.is_some() ==> scanned@.7.unwrap().issued(sponsor.unwrap(), scanned@.0.unwrap(), scanned@.3.unwrap())
+                    &&& sponsor.is_some() ==> {
+                        &&& scanned@.7.unwrap().issued(sponsor.unwrap(), scanned@.0.unwrap(), scanned@.3.unwrap())
+                        &&& scanned@.7.unwrap().belongs_to(self.inventory_id(), self.proposal_registry())
+                    }
                     &&& charge.is_some() ==> scanned@.6.unwrap().value() == charge.unwrap().element()
                     &&& scanned@.0.unwrap().occupation_id().birth == scanned@.3.unwrap().key()
                     &&& scanned@.3.unwrap().value().changed_birth == Some(scanned@.0.unwrap().occupation_id().birth)
@@ -731,7 +737,10 @@ impl FreeIds {
                 words@ == self.words@.subrange(0, length as int), self.missed(bound, index as nat, inspected),
                 self.started(*ready), self.accepts_charge(charge), pending_charge == charge,
                 pending_sponsor == sponsor, sponsor.is_some() == charge.is_none(),
-                sponsor.is_some() ==> CandidateLoan::accepts(sponsor.unwrap()),
+                sponsor.is_some() ==> {
+                    &&& CandidateLoan::accepts(sponsor.unwrap()) && self.proposal_registry().is_some()
+                    &&& self.proposal_registry().unwrap().0 == sponsor.unwrap().instance_id()
+                },
                 initial == old(vs)@, vs@.contains(initial),
                 Self::scanned_in(inspected, initial, vs@),
                 charge.is_some() && index > 0 ==> {
@@ -864,7 +873,10 @@ impl FreeIds {
                 Ghost<(nat, nat, Option<WordConflict>)>, Option<CandidateLoan>, Option<SlotActor>)>
         requires word.wf(), word.matches_inventory(inventory), inventory.accepts_charge(charge),
             sponsor.is_some() == charge.is_none(),
-            sponsor.is_some() ==> CandidateLoan::accepts(sponsor.unwrap()),
+            sponsor.is_some() ==> {
+                    &&& CandidateLoan::accepts(sponsor.unwrap()) && inventory.proposal_registry().is_some()
+                    &&& inventory.proposal_registry().unwrap().0 == sponsor.unwrap().instance_id()
+                },
             ready.instance_id() == word.start_id(),
             prior.is_some() ==> prior.unwrap().instance_id() == inventory.id(),
         ensures
@@ -892,7 +904,10 @@ impl FreeIds {
                     &&& held@.0.unwrap().occupation_id().index == 64 * word.word_index() + bit
                     &&& inventory.owns_number(held@.0.unwrap(), held@.5) &&& held@.4.is_none()
                     &&& held@.7.is_some() == sponsor.is_some() && held@.8.is_none()
-                    &&& sponsor.is_some() ==> held@.7.unwrap().issued(sponsor.unwrap(), held@.0.unwrap(), held@.3.unwrap())
+                    &&& sponsor.is_some() ==> {
+                        &&& held@.7.unwrap().issued(sponsor.unwrap(), held@.0.unwrap(), held@.3.unwrap())
+                        &&& held@.7.unwrap().belongs_to(inventory.id(), inventory.proposal_registry())
+                    }
                     &&& charge.is_some() ==> held@.5.unwrap().value() == charge.unwrap().element()
                     &&& held@.0.unwrap().occupation_id().birth == held@.3.unwrap().key()
                     &&& held@.3.unwrap().value().changed_birth == Some(held@.0.unwrap().occupation_id().birth)
@@ -952,7 +967,10 @@ impl FreeIds {
                 ready.instance_id() == word.start_id(),
                 inventory.accepts_charge(charge), pending_charge == charge,
                 pending_sponsor == sponsor, sponsor.is_some() == charge.is_none(),
-                sponsor.is_some() ==> CandidateLoan::accepts(sponsor.unwrap()),
+                sponsor.is_some() ==> {
+                    &&& CandidateLoan::accepts(sponsor.unwrap()) && inventory.proposal_registry().is_some()
+                    &&& inventory.proposal_registry().unwrap().0 == sponsor.unwrap().instance_id()
+                },
                 previous.witnessed(word.identity(), word.loc()), previous.bits() == current,
                 first <= previous.at(), vs@.contains(previous.view),
                 last.is_some() == (retries > 0),
