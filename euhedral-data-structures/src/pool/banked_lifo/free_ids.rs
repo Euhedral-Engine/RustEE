@@ -8,7 +8,7 @@ use super::trusted::epoch_anchors::EpochAnchorNumber;
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_charges::epoch_charges;
 #[cfg(verus_keep_ghost)]
-use super::trusted::id_model::{IdLease, IdRelease, has_bit};
+use super::trusted::id_model::{IdLease, IdRelease, has_bit, registered_anchor};
 #[cfg(verus_keep_ghost)]
 use super::trusted::id_start::IdDirectory;
 #[cfg(verus_keep_ghost)]
@@ -119,6 +119,11 @@ impl FreeIds {
         self.inventory@.owns_number(bit, number)
     }
 
+    pub(super) proof fn anchor_agrees(&self, bit: IdLease)
+        ensures self.owns_anchor(bit) == (bit.occupation_id().inventory == self.inventory_id()
+            && registered_anchor(bit.occupation_id(), bit.anchor_id(), self.anchor_budget())),
+    {}
+
     pub(super) proof fn agree_anchor_number(
         &self, inventory: &Inventory, bit: IdLease, number: Option<EpochAnchorNumber>,
     )
@@ -168,7 +173,8 @@ impl FreeIds {
     pub(super) closed spec fn start_id(&self) -> InstanceId { self.startup@.id() }
 
     pub(super) closed spec fn directory(&self) -> IdDirectory {
-        (self.capacity(), self.words@.map_values(|word: FreeWord| (word.loc(), word.identity())), self.keys(), self.inventory_id())
+        (self.capacity(), self.words@.map_values(|word: FreeWord| (word.loc(), word.identity())),
+            self.keys(), self.inventory_id(), self.anchor_budget())
     }
 
     pub(super) open spec fn started(&self, ready: IdStart::ready) -> bool {
@@ -176,6 +182,7 @@ impl FreeIds {
         &&& ready.key() == ()
         &&& ready.value() == self.directory()
         &&& ready.value().0 == self.capacity() && ready.value().2 == self.keys() && ready.value().3 == self.inventory_id()
+        &&& ready.value().4 == self.anchor_budget()
     }
 
     pub(super) proof fn start(tracked &self, tracked permit: IdStart::unstarted) -> (tracked ready: IdStart::ready)
