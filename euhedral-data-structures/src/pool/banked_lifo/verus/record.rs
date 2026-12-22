@@ -1,8 +1,10 @@
 // verus: proven
 //! Publication receipts for the atomic fields of a head record.
 
+use core::sync::atomic::Ordering::AcqRel;
+
 use euhedral_weak_memory::atomic_weak::{
-    AtomicPointsTo, StoreData, group_view_history, store_relaxed,
+    AtomicPointsTo, StoreData, UpdateData, group_view_history, store_relaxed, update_success,
 };
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use vstd::cell::CellId;
@@ -154,6 +156,31 @@ impl FieldState {
             ==> #[trigger] self.debt.point.hist().contains_timestamp(at)
         &&& forall|at: nat| self.first_debt < at <= self.debt.last
             ==> #[trigger] self.debt.point.hist().value(at) == NO_DEBT as u64
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn extend_debt_suffix(
+        self, point: AtomicPointsTo<u64>, entered: ThreadView, returned: ThreadView, value: u64, event: UpdateData,
+    ) -> (updated: Self)
+        requires
+            self.debt_suffix(), event.load_timestamp == self.debt.last,
+            update_success(self.debt.point, point, entered, returned, value, NO_DEBT as u64, AcqRel, event),
+        ensures
+            updated == (Self { debt: FieldStamp { point, last: event.load_timestamp + 1 }, ..self }),
+            updated.debt_suffix(),
+    {
+        let before = self.debt.point;
+        let last = event.load_timestamp + 1;
+        assert(point.hist().contains_timestamp(last));
+        assert forall|at: nat| #[trigger] point.hist().contains_timestamp(at) implies at <= last by {
+            if at != last { assert(before.hist().contains_timestamp(at)); }
+        }
+        assert forall|at: nat| self.first_debt <= at <= last implies #[trigger] point.hist().contains_timestamp(at) by {
+            if at != last { assert(before.hist().contains_timestamp(at)); }
+        }
+        assert forall|at: nat| self.first_debt < at <= last implies #[trigger] point.hist().value(at) == NO_DEBT as u64 by {
+            if at != last { assert(before.hist().value(at) == NO_DEBT as u64); }
+        }
+        Self { debt: FieldStamp { point, last }, ..self }
     }
 
     pub(in crate::pool::banked_lifo) open spec fn same_publication(self, original: Self) -> bool {

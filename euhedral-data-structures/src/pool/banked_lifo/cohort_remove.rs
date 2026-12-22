@@ -9,10 +9,10 @@ use super::LifoHead;
 #[cfg(verus_keep_ghost)]
 use super::encoding::FIRST_EPOCH;
 #[cfg(verus_keep_ghost)]
+use super::free_ids::CandidateLoan;
+#[cfg(verus_keep_ghost)]
 use super::free_ids::{FreeIds, ceil_words};
 use super::record::NO_DEBT;
-#[cfg(verus_keep_ghost)]
-use super::record_allocate::CandidateLoan;
 #[cfg(verus_keep_ghost)]
 use super::references::ReferenceCount;
 #[cfg(verus_keep_ghost)]
@@ -227,9 +227,7 @@ impl BankedLifo {
                     let record = self.records@[id.unwrap() as int];
                     let (candidate, budget, draft) = receipt@.1.unwrap();
                     let fields = candidate.value().fields;
-                    &&& receipt@.4.unwrap().actor() == actor
-                    &&& receipt@.4.unwrap().occupation() == reservation.claim.unwrap().bit.occupation_id()
-                    &&& receipt@.4.unwrap().claim() == reservation.claim.unwrap().revision
+                    &&& receipt@.4.unwrap().issued(actor, reservation.claim.unwrap().bit, reservation.claim.unwrap().revision)
                     &&& id.unwrap() != previous
                     &&& reservation.claim.is_some() && reservation.sweep.is_none()
                     &&& self.witnessed_record_claim(id.unwrap(), bound, reservation.claim.unwrap(), sampled, allocated)

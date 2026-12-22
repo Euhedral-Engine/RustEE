@@ -7,8 +7,6 @@ use euhedral_weak_memory::atomic_weak::*;
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use vstd::cell::CellId;
 use vstd::invariant::InvariantPredicate;
-#[cfg(verus_keep_ghost)]
-use vstd::multiset::Multiset;
 use vstd::open_atomic_invariant;
 #[cfg(verus_keep_ghost)]
 use vstd::open_atomic_invariant_in_proof;
@@ -60,7 +58,7 @@ use super::trusted::refs_model::{DebtDraft, RootPublication};
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_model::{
     RecordLease, RefUnit, ReferenceUnits, ZeroReferenceCount, debt_covered, record_epoch_charge,
-    view_covers,
+    refresh_debt_reference, view_covers,
 };
 #[cfg(verus_keep_ghost)]
 use super::trusted::rejected_records::RejectedRetirement;
@@ -982,6 +980,7 @@ impl Record {
                     let ghost caller = vs@;
                     let ghost publication = held.publication.value();
                     let ghost original_units = held.token.multiset();
+                    let ghost original_view = vs@;
                     let ghost unit = original_units.choose();
                     proof {
                         DebtCustody::confirm(&debts, commit);
@@ -1039,21 +1038,7 @@ impl Record {
                                     assert(false);
                                 }
                             }
-                            let stamp = FieldStamp { point: permissions.0, last: event.load_timestamp + 1 };
-                            assert(permissions.0.hist().contains_timestamp(stamp.last));
-                            assert forall|at: nat| #[trigger] permissions.0.hist().contains_timestamp(at)
-                                implies at <= stamp.last by {
-                                if at != stamp.last { assert(before.hist().contains_timestamp(at)); }
-                            }
-                            assert forall|at: nat| previous.first_debt <= at <= stamp.last
-                                implies #[trigger] permissions.0.hist().contains_timestamp(at) by {
-                                if at != stamp.last { assert(before.hist().contains_timestamp(at)); }
-                            }
-                            assert forall|at: nat| previous.first_debt < at <= stamp.last
-                                implies #[trigger] permissions.0.hist().value(at) == NO_DEBT as u64 by {
-                                if at != stamp.last { assert(before.hist().value(at) == NO_DEBT as u64); }
-                            }
-                            let updated = FieldState { debt: stamp, ..previous };
+                            let updated = previous.extend_debt_suffix(permissions.0, caller, vs@, word, event);
                             lease.update_writer(&mut authority, updated);
                             evidence = (before, permissions.0, event);
                             fields = (permissions, authority);
@@ -1082,32 +1067,10 @@ impl Record {
                         paid = receipt;
                         held.token.insert(replacement);
                         let refreshed = held.token.multiset();
-                        if original.ordinary() {
-                            assert forall|item: RefUnit| #[trigger] refreshed.count(item) > 0 implies item.raw.is_none() by {
-                                if item != new_unit {
-                                    assert(original_units.count(item) > 0);
-                                }
-                            }
-                            assert(held.ordinary());
-                        }
-                        if amount == 1 {
-                            assert(original_units.choose() == unit);
-                            assert(refreshed.count(new_unit) > 0);
-                            assert(refreshed.remove(new_unit).insert(new_unit) =~= refreshed);
-                            assert(refreshed.remove(new_unit).len() == 0);
-                            super::trusted::lemma_multiset_empty_len(refreshed.remove(new_unit));
-                            assert(refreshed =~= Multiset::singleton(new_unit));
-                            assert(refreshed.choose() == new_unit);
-                            assert(held.raw_actor() == original.raw_actor());
-                        }
+                        assert(refreshed =~= original_units.remove(unit).insert(new_unit));
+                        refresh_debt_reference(original_units, refreshed, unit, new_unit, held.birth, original_view, vs@);
                         assert(ledger.value().units.count(new_unit) > 0);
                         assert(debt_covered(debt, ledger.value().units, counter.hist().thread_view(ledger.value().region.last)));
-                        assert forall|item: RefUnit| #[trigger] held.token.multiset().count(item) > 0 implies
-                            item.birth == held.birth && vs@.contains(item.view) by {
-                            if item != new_unit {
-                                assert(original_units.count(item) > 0);
-                            }
-                        }
                         self.refs.put_state_facts((counter, (ledger, (writes, rejected))));
                         reference = (counter, (ledger, (writes, rejected)));
                     }
