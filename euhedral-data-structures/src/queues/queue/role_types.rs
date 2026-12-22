@@ -307,6 +307,8 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
             &&& reader.head() == self.arc().head_counter().loc()
             &&& reader.ready_to_return()
             &&& reader.parking_id() == right.parking_id()
+            &&& self.arc().role_fields().consumer_flag().initial_reader_view().is_none() && reader.parking_id().is_some()
+                ==> reader.parking_receipt().is_some()
         }
     }
 

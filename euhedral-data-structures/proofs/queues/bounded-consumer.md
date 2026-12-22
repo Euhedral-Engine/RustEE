@@ -69,9 +69,24 @@ precedes the return of the word permission.
 
 ## Public calls and cleanup
 
-The remaining proof must connect the public poll and peek loops to these
-slot operations. For peek, the reader must keep the item readable until
-the returned reference expires. If the consumer then releases its handle,
-the next consumer must inherit the view that made the item readable.
-Final cleanup needs the returned reader and visibility of any remaining
-item in the same allocation.
+The compact constructor that issues a consumer handle moves its idle
+parking receipt into that consumer's reader before Arc adoption. Release
+returns the idle receipt with the reader. A marked receipt carries the
+view of the original compact publication through the flag's Release
+and the next successful Acquire.
+
+The public peek result must borrow the consumer for the lifetime of the
+returned `&T`. The checked shared peek client ends its local borrow before
+returning the word loan. The public path must keep both that loan and
+the readable permission in the consumer's custody until the receiver
+borrow ends. A repeated peek still samples the advertised head and
+acquires the same slot.
+
+The compact Core can install the shared front invariant from its owned
+initial slot state before Arc adoption. The reader takes the corresponding
+front custody. Both producer admission and publication then use that
+same invariant and preserve the withdrawn front while its slot lies
+outside the producer window. The consumer can return the loan after
+the borrow and before clearing the slot or returning its role. Final
+cleanup separately needs the returned reader and visibility of the
+remaining items in the same allocation.

@@ -1,7 +1,7 @@
 // verus: proven
 //! Affine custody of the bounded single consumer's physical reader.
 
-use super::chunk::compact_payload::ParkingReceipt;
+use super::chunk::compact_payload::{ParkingMark, ParkingReceipt};
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewAt};
 #[cfg(verus_keep_ghost)]
@@ -49,7 +49,11 @@ impl ReaderProgress {
 }
 
 pub(in crate::queues) type PhysicalReader = GhostVar<ReaderProgress>;
-pub(super) type ParkedReader = (Ghost<CellId>, (PhysicalReader, Option<ViewAt<ParkingReceipt>>));
+pub(super) type IdleParking = GhostVar<Option<ParkingMark>>;
+pub(super) type ParkedReader = (
+    (Ghost<CellId>, Option<IdleParking>),
+    (PhysicalReader, Option<ViewAt<ParkingReceipt>>),
+);
 pub(super) type EnrollmentValue = (Option<Loc>, Option<Loc>);
 
 #[allow(dead_code, reason = "the enrollment is authenticated only by proofs")]
@@ -72,9 +76,10 @@ impl ReaderEnrollment {
     {}
 }
 
-pub(super) open spec fn parked_reader_matches(parked: ParkedReader, flag: Loc) -> bool {
+pub(super) open spec fn parked_reader_matches(parked: ParkedReader, flag: Loc, parking_id: Option<Loc>) -> bool {
     let (reader, receipt) = parked.1;
     &&& !reader@.parked
+    &&& parked.0.1 matches Some(idle) ==> idle@.is_none() && Some(idle.id()) == parking_id && receipt.is_none()
     &&& if receipt.is_some() {
         &&& receipt.unwrap().value().matches_reader(reader, flag)
         &&& receipt.unwrap().thread_view().contains(reader@.seen)
@@ -109,7 +114,8 @@ impl ReaderLease {
     }
 
     pub(in crate::queues) open spec fn at_published_head(&self) -> bool {
-        self.physical()@.at_published_head() && self.parking_receipt().is_none()
+        self.physical()@.at_published_head()
+            && (self.parking_receipt() matches Some(receipt) ==> receipt.mark().is_none())
     }
 
     pub(in crate::queues) proof fn borrow_physical(tracked &self, flag: Loc, stamp: nat)
@@ -135,13 +141,30 @@ impl ReaderLease {
         Self { head, flag, stamp, parking_id, reader, parking: None }
     }
 
-    pub(super) proof fn park(tracked self, flag: Loc, stamp: nat) -> (tracked out: (Ghost<CellId>, PhysicalReader))
-        requires self.matches(flag, stamp), self.parking_receipt().is_none(),
+    pub(super) proof fn park(tracked self, flag: Loc, stamp: nat)
+        -> (tracked out: (Ghost<CellId>, PhysicalReader, Option<ParkingReceipt>))
+        requires self.matches(flag, stamp), self.at_published_head(), self.ready_to_return(),
         ensures
             out.0@ == self.head(), self.stamp() == stamp, out.1 == self.physical(), !out.1@.parked,
-            out.1@.at_published_head() == self.at_published_head(), out.1@.seen == self.required_view(),
+            out.1@.at_published_head(), out.1@.seen == self.required_view(),
+            out.2 == self.parking_receipt(),
+            out.2 matches Some(idle) ==> idle.mark().is_none() && Some(idle.id()) == self.parking_id(),
     {
-        (Ghost(self.head), self.reader)
+        (Ghost(self.head), self.reader, self.parking)
+    }
+
+    pub(in crate::queues) proof fn with_idle(tracked self, tracked idle: Option<ParkingReceipt>) -> (tracked lease: Self)
+        requires
+            self.parking_receipt().is_none(), self.at_published_head(),
+            idle matches Some(receipt) ==> receipt.mark().is_none() && Some(receipt.id()) == self.parking_id(),
+        ensures
+            lease.physical() == self.physical(), lease.stamp() == self.stamp(),
+            lease.flag() == self.flag(), lease.head() == self.head(), lease.parking_id() == self.parking_id(),
+            lease.parking_receipt() == idle, lease.at_published_head(), lease.ready_to_return(),
+            lease.matches(self.flag(), self.stamp()) == self.matches(self.flag(), self.stamp()),
+            lease.required_view() == self.required_view(),
+    {
+        Self { head: self.head, flag: self.flag, stamp: self.stamp, parking_id: self.parking_id, reader: self.reader, parking: idle }
     }
 
     pub(in crate::queues) closed spec fn parking_id(&self) -> Option<Loc> { self.parking_id }
@@ -167,7 +190,11 @@ impl ReaderLease {
         if self.parking_receipt().is_some() {
             let receipt = self.parking_receipt().unwrap();
             Some(receipt.id()) == self.parking_id()
-                && receipt.matches_reader(self.physical(), flag) && receipt.mark().unwrap().stamp <= self.stamp()
+                && if receipt.mark().is_some() {
+                    receipt.matches_reader(self.physical(), flag) && receipt.mark().unwrap().stamp <= self.stamp()
+                } else {
+                    self.at_published_head()
+                }
         } else {
             self.at_published_head()
         }
@@ -194,6 +221,7 @@ impl ReaderLease {
         tracked self, flag: Loc, stamp: nat,
     ) -> (tracked out: (Ghost<CellId>, PhysicalReader, ParkingReceipt))
         requires self.matches(flag, stamp), self.ready_to_return(), self.parking_receipt().is_some(),
+            self.parking_receipt().unwrap().mark().is_some(),
         ensures
             out.0@ == self.head(), out.1 == self.physical(),
             Some(out.2) == self.parking_receipt(), Some(out.2.id()) == self.parking_id(),
@@ -206,22 +234,29 @@ impl ReaderLease {
         flag: Loc, stamp: nat, parking_id: Option<Loc>, tracked parked: ParkedReader, tracked seen: ViewSeen,
     ) -> (tracked lease: Self)
         requires
-            parked_reader_matches(parked, flag),
+            parked_reader_matches(parked, flag, parking_id),
             parked.1.1 matches Some(receipt) ==> {
                 &&& Some(receipt.value().id()) == parking_id
                 &&& receipt.value().mark().unwrap().stamp < stamp
                 &&& seen@.contains(receipt.thread_view())
             },
         ensures
-            lease.head() == parked.0@, lease.physical() == parked.1.0,
+            lease.head() == parked.0.0@, lease.physical() == parked.1.0,
             lease.matches(flag, stamp), lease.stamp() == stamp, lease.parking_id() == parking_id, lease.ready_to_return(),
-            lease.parking_receipt() == (if parked.1.1.is_some() { Some(parked.1.1.unwrap().value()) } else { None }),
-            lease.parking_receipt() matches Some(receipt) ==> receipt.mark().unwrap().stamp < stamp,
+            lease.parking_receipt() == (if parked.1.1.is_some() {
+                Some(parked.1.1.unwrap().value())
+            } else if parked.0.1.is_some() {
+                Some(ParkingReceipt::from_idle_value(parked.0.1.unwrap()))
+            } else { None }),
+            lease.parking_receipt() matches Some(receipt)
+                ==> receipt.mark().is_some() ==> receipt.mark().unwrap().stamp < stamp,
             lease.required_view() == parked.1.0@.seen,
     {
-        let tracked (head, (reader, parked_receipt)) = parked;
+        let tracked ((head, idle), (reader, parked_receipt)) = parked;
         let tracked parking = if parked_receipt.is_some() {
             Some(parked_receipt.tracked_unwrap().into_inner(seen))
+        } else if idle.is_some() {
+            Some(ParkingReceipt::from_idle(idle.tracked_unwrap()))
         } else {
             None
         };
@@ -235,9 +270,13 @@ impl ReaderLease {
             self.matches(flag, stamp), self.ready_to_return(),
             seen@.contains(self.required_view()),
         ensures
-            result.0.0@ == self.head(), result.0.1.0 == self.physical(),
-            (if result.0.1.1.is_some() { Some(result.0.1.1.unwrap().value()) } else { None }) == self.parking_receipt(),
-            parked_reader_matches(result.0, flag),
+            result.0.0.0@ == self.head(), result.0.1.0 == self.physical(),
+            (if result.0.1.1.is_some() {
+                Some(result.0.1.1.unwrap().value())
+            } else if result.0.0.1.is_some() {
+                Some(ParkingReceipt::from_idle_value(result.0.0.1.unwrap()))
+            } else { None }) == self.parking_receipt(),
+            parked_reader_matches(result.0, flag, self.parking_id()),
             result.0.1.1 matches Some(receipt) ==> {
                 &&& receipt.value().mark().unwrap().stamp <= stamp
                 &&& result.1@.contains(receipt.thread_view())
@@ -245,14 +284,19 @@ impl ReaderLease {
             result.1@.contains(result.0.1.0@.seen),
             result.1@.contains(seen@),
     {
-        let tracked (parking, received) = if self.parking.is_some() {
-            let tracked (receipt, next) = ViewAt::new_incl(self.parking.tracked_unwrap(), seen);
-            ThreadView::contains_trans(next@, seen@, self.reader@.seen);
-            (Some(receipt), next)
+        let tracked (idle, parking, received) = if self.parking.is_some() {
+            let tracked token = self.parking.tracked_unwrap();
+            if token.mark().is_some() {
+                let tracked (receipt, next) = ViewAt::new_incl(token, seen);
+                ThreadView::contains_trans(next@, seen@, self.reader@.seen);
+                (None, Some(receipt), next)
+            } else {
+                (Some(token.into_idle()), None, seen)
+            }
         } else {
-            (None, seen)
+            (None, None, seen)
         };
-        ((Ghost(self.head), (self.reader, parking)), received)
+        (((Ghost(self.head), idle), (self.reader, parking)), received)
     }
 
     pub(super) proof fn is_stale(&self, flag: Loc, prior: nat)

@@ -74,9 +74,10 @@ impl InvariantPredicate<ClaimKey, State> for ClaimPredicate {
                 (key.4 matches Some((at, startup)) && at == latest && startup.contains(parked.thread_view())))
         }
         &&& reader matches Some(returned) ==> {
-            &&& key.2 == Some(returned.0@)
+            &&& key.2 == Some(returned.0.0@)
             &&& enrolled_id == Some(returned.1.0.id())
-            &&& parked_reader_matches(returned, key.1)
+            &&& parked_reader_matches(returned, key.1, parking_id)
+            &&& parking_id.is_some() && key.4.is_none() ==> returned.0.1.is_some() || returned.1.1.is_some()
             &&& if returned.1.1.is_some() {
                 let receipt = returned.1.1.unwrap();
                 &&& Some(receipt.value().id()) == parking_id
@@ -322,7 +323,7 @@ impl QueueClaim {
                 enrolled.update(&mut enrollment, (id, parking_id));
                 let ghost key = (prior_key.0, prior_key.1, prior_key.2, prior_key.3, Some((stamp, reader@.seen)), prior_key.5);
                 let tracked state = (points, ((authority, Some(claim)), (
-                    Some((Ghost(head), (reader, None))), ((enrolled, None), None),
+                    Some(((Ghost(head), None), (reader, None))), ((enrolled, None), None),
                 )));
                 self.key = Ghost(key);
                 *self.invariant.borrow_mut() = Some(SharedClaim::new(key, state, claim_namespace()));
@@ -484,7 +485,9 @@ impl QueueClaim {
                 &&& !reader.matches(self.id(), out.2@.0.load_timestamp)
                 &&& reader.ready_to_return()
                 &&& reader.parking_id() == out.1@.unwrap()@.4
-                &&& reader.parking_receipt() matches Some(receipt) ==> {
+                &&& self.initial_reader_view().is_none() && reader.parking_id().is_some()
+                    ==> reader.parking_receipt().is_some()
+                &&& reader.parking_receipt() matches Some(receipt) ==> receipt.mark().is_some() ==> {
                     &&& receipt.mark().unwrap().stamp < reader.stamp()
                     &&& out.2@.0.load_message_view.contains(reader.required_view())
                 }
@@ -763,6 +766,7 @@ impl QueueClaim {
                 && old(view)@.contains(lease.progress().required_view()),
             reader matches Some(lease) ==> self.reader_role() && lease.matches(self.id(), token@.0)
                 && lease.ready_to_return() && lease.parking_id() == token@.4 && self.reader_head() == Some(lease.head())
+                && (self.initial_reader_view().is_none() && lease.parking_id().is_some() ==> lease.parking_receipt().is_some())
                 && old(view)@.contains(lease.required_view()),
         ensures
             released@.order == Ordering::Release,
