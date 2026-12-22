@@ -100,8 +100,8 @@ that advances beyond a retired ticket carries the view of that slot's
 EMPTY store. The corresponding producer Acquire covers that clear when
 bounded credit reaches the next turn of the same cell. The [head visibility proof](../../src/queues/verus/bounded_reuse_view.rs)
 uses the exact native Acquire receipt for its sampled head message.
-The bounded activation supplies the original allocation and each slot's
-initial history for shared dispatch.
+The shared-dispatch caller still supplies the original allocation and
+each slot's initial history.
 
 The [FIFO tests](../../tests/spsc_queue.rs) exercise stalled consumers,
 fill and offer, producer handoff, and chunk reuse.

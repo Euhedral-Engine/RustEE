@@ -3,6 +3,14 @@
 
 use super::{TaggedSlot, boxed_storage::box_tagged_slots};
 use crate::collections::vec_support::{vec_push_reserved, vec_with_capacity};
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::bounded_physical::{
+    Cells, PhysicalInvariant, PhysicalReader, ReaderProgress, install,
+};
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::bounded_spsc::{BoundedKey, Window};
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::Objective;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
@@ -39,6 +47,103 @@ pub(in crate::queues) closed spec fn initialized_tagged<T>(
         &&& sees_latest(tag, ready@.1, ready@.0)
         &&& view.contains(ready@.1)
     }
+}
+
+
+type TaggedCells<T> = Map<usize, (PointsTo<T>, AtomicPointsTo<u8>, Ghost<(nat, ThreadView)>)>;
+
+pub(in crate::queues) type TaggedVacancies<T> = Map<usize, PointsTo<T>>;
+
+/// Separates the real atomic histories from the uninitialized value permissions.
+proof fn split_tagged<T>(tracked original: TaggedCells<T>, len: usize)
+    -> (tracked out: (TaggedVacancies<T>, Cells<u8>))
+    requires forall |i: usize| #[trigger] original.contains_key(i) <==> i < len,
+    ensures
+        forall |i: usize| #[trigger] out.0.contains_key(i) <==> i < len,
+        forall |i: usize| #[trigger] out.1.contains_key(i) <==> i < len,
+        forall |i: usize| i < len ==> #[trigger] out.0[i] == original[i].0,
+        forall |i: usize| i < len ==> #[trigger] out.1[i] == (original[i].1, original[i].2),
+    decreases len,
+{
+    if len == 0 {
+        (Map::tracked_empty(), Map::tracked_empty())
+    } else {
+        let last = (len - 1) as usize;
+        let tracked mut remaining = original;
+        let tracked (value, tag, receipt) = remaining.tracked_remove(last);
+        assert forall |i: usize| #[trigger] remaining.contains_key(i) <==> i < last by {
+            assert(original.contains_key(i) <==> i < len);
+        };
+        let ghost prefix = remaining;
+        let tracked (mut values, mut histories) = split_tagged(remaining, last);
+        let ghost prior_values = values;
+        let ghost prior_histories = histories;
+        values.tracked_insert(last, value);
+        histories.tracked_insert(last, (tag, receipt));
+        assert forall |i: usize| i < len implies #[trigger] values[i] == original[i].0 by {
+            if i != last {
+                assert(prefix[i] == original[i]);
+                assert(prior_values[i] == prefix[i].0);
+            } else {
+                assert(values[i] == value && value == original[last].0);
+            }
+        };
+        assert forall |i: usize| i < len implies #[trigger] histories[i] == (original[i].1, original[i].2) by {
+            if i != last {
+                assert(prefix[i] == original[i]);
+                assert(prior_histories[i] == (prefix[i].1, prefix[i].2));
+            } else {
+                assert(histories[i] == (tag, receipt));
+            }
+        };
+        (values, histories)
+    }
+}
+
+impl<T> TaggedSlot<T> {
+    pub(in crate::queues) closed spec fn bounded_word(&self) -> vstd::cell::CellId {
+        self.state.loc()
+    }
+}
+
+/// Installs the original tag histories and returns the original vacant value cells separately.
+pub(in crate::queues) proof fn install_physical<T, R: Objective>(
+    slots: Seq<TaggedSlot<T>>, key: BoundedKey, namespace: int,
+    tracked init: TaggedInitialization<T>, tracked window: Window<R>,
+) -> (tracked out: (PhysicalInvariant<R, u8>, PhysicalReader, ViewSeen, TaggedVacancies<T>))
+    requires
+        initialized_tagged(slots, init.0, init.1@),
+        slots.len() == key.cells.len(), slots.len() <= usize::MAX,
+        forall |i: usize| i < slots.len() ==> #[trigger] slots[i as int].bounded_word() == key.cells[i as int],
+        window.valid(key), window.first() == 0, window.end() == 0,
+        window.claim.is_none(), window.reservation().is_none(),
+        window.head_ticket() == 0, window.tail_ticket() == 0,
+        window.released == 0, window.cleared == 0,
+        window.rights == Map::empty(), window.retired == Map::empty(),
+    ensures
+        out.0.constant().window == key, out.0.constant().vacancy == EMPTY,
+        out.0.constant().reader == out.1.id(), out.0.constant().initial == out.2@,
+        out.0.namespace() == namespace,
+        out.1@ == (ReaderProgress { ticket: 0, claimed: false, seen: init.1@ }),
+        out.2@ == init.1@,
+        forall |i: usize| #[trigger] out.3.contains_key(i) <==> i < slots.len(),
+        forall |i: usize| i < slots.len() ==> #[trigger] out.3[i] == init.0[i].0,
+{
+    let tracked (initial, initialized) = init;
+    let ghost original = initial;
+    let tracked (values, histories) = split_tagged(initial, slots.len() as usize);
+    assert forall |i: usize| i < slots.len() implies {
+        let (point, ready) = #[trigger] histories[i];
+        &&& point.loc() == key.cells[i as int]
+        &&& point.hist().is_singleton(ready@.0, (EMPTY, ready@.1))
+        &&& point.get_timestamp(ready@.1) matches Some(seen) && ready@.0 <= seen
+        &&& initialized@.contains(ready@.1)
+    } by {
+        assert(histories[i] == (original[i].1, original[i].2));
+        assert(slots[i as int].bounded_word() == key.cells[i as int]);
+    };
+    let tracked (invariant, reader) = install(key, EMPTY, initialized@, namespace, window, histories);
+    (invariant, reader, initialized, values)
 }
 
 } // verus!
