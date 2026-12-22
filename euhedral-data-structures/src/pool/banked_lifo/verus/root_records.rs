@@ -21,6 +21,7 @@ use super::chain::{LinkDirectory, publication_in};
 use super::debt_calls::{DebtCommitted, DebtCustody, DebtInstall, DebtInvariant, DebtOrigin};
 use super::epoch_word::EpochAdoption;
 use super::id_model::IdRelease;
+use super::inventory::WordObservation;
 use super::link_model::{LinkOwner, LinkPublication};
 use super::metadata::MetadataKey;
 use super::pending::BackedPop;
@@ -68,6 +69,7 @@ pub(in crate::pool::banked_lifo) tracked struct CohortRemoval {
     pub tracked raw_permit: Option<RawActorRight>,
     pub tracked comparison: Option<CohortCas>,
     pub ghost allocation: RecordAllocation,
+    pub tracked missed_words: Option<Map<nat, WordObservation>>,
     pub ghost allocation_views: (ThreadView, ThreadView),
     pub ghost proposed: Option<(PublicationKey, RecordPublication)>,
     pub ghost compared: Option<(ThreadView, ThreadView)>,

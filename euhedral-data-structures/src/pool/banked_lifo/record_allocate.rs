@@ -3,6 +3,8 @@
 
 use super::BankedLifo;
 #[cfg(verus_keep_ghost)]
+use super::free_ids::FreeIds;
+#[cfg(verus_keep_ghost)]
 use super::free_ids::{ceil_words, prefix_mask, prefix_mask_bits};
 #[cfg(verus_keep_ghost)]
 use super::trusted::IdStart;
@@ -70,6 +72,7 @@ impl BankedLifo {
                         &&& self.free_records.missed(bound, ceil_words(bound as nat), attempt@.inspected)
                         &&& attempt@.inspected.dom() == Set::<nat>::range(0, ceil_words(bound as nat))
                         &&& self.free_records.completed(bound, attempt@.inspected, attempt@.sweep.unwrap())
+                        &&& FreeIds::scanned_in(attempt@.inspected, old(vs)@, final(vs)@)
                         &&& attempt@.sweep.unwrap().witnessed(self.free_records.inventory_id(), bound as nat)
                     },
                 }

@@ -4,7 +4,7 @@
 #[cfg(verus_keep_ghost)]
 use super::super::encoding::FIRST_EPOCH;
 #[cfg(verus_keep_ghost)]
-use super::super::free_ids::ceil_words;
+use super::super::free_ids::{FreeIds, ceil_words};
 #[cfg(verus_keep_ghost)]
 use super::super::references::ReferenceCount;
 #[cfg(verus_keep_ghost)]
@@ -124,13 +124,18 @@ impl BankedLifo {
             receipt@.comparison.is_some() == receipt@.compared.is_some(),
             receipt@.comparison.is_some() == receipt@.proposed.is_some(),
             receipt@.comparison.is_some() == receipt@.allocation.claim.is_some(),
+            receipt@.comparison.is_none() == receipt@.missed_words.is_some(),
+            receipt@.missed_words.is_some() ==> receipt@.missed_words.unwrap() == receipt@.allocation.inspected,
             receipt@.comparison.is_none() ==> {
                 let scan = receipt@.allocation;
                 let bound = self.encoding.physical_bound(available) as usize;
+                &&& receipt@.allocation_views.0.contains(old(view)@)
+                &&& final(view)@ == receipt@.allocation_views.1
                 &&& scan.sweep.is_some()
                 &&& self.free_records.missed(bound, ceil_words(bound as nat), scan.inspected)
                 &&& scan.inspected.dom() == Set::<nat>::range(0, ceil_words(bound as nat))
                 &&& self.free_records.completed(bound, scan.inspected, scan.sweep.unwrap())
+                &&& FreeIds::scanned_in(scan.inspected, receipt@.allocation_views.0, receipt@.allocation_views.1)
                 &&& scan.sweep.unwrap().witnessed(self.free_records.inventory_id(), bound as nat)
             },
             receipt@.comparison.is_some() ==> {
@@ -336,7 +341,7 @@ impl BankedLifo {
             return {
                 proof_decl! { let tracked result = CohortRemoval {
                     owner: None, retry: Some((backed, pinned)), epoch_permit: None, raw_permit: None,
-                    comparison: None, allocation, allocation_views, proposed: None, compared: None, release: None,
+                    comparison: None, allocation, missed_words: prepared.3, allocation_views, proposed: None, compared: None, release: None,
                 }; }
                 proof_with! { |= Tracked(result) }
                 None
@@ -399,7 +404,7 @@ impl BankedLifo {
                 owner.point.get_timestamp_monotonic(view@, after_cas);
                 let tracked result = CohortRemoval {
                     owner: effect.owner, retry: None, epoch_permit: permit, raw_permit: released.1,
-                    comparison: Some(compared.0), allocation, allocation_views, proposed: proposed_origin, compared: pair,
+                    comparison: Some(compared.0), allocation, missed_words: None, allocation_views, proposed: proposed_origin, compared: pair,
                     release: if released.0@.0.is_some() { Some((released.0@.0.unwrap(), released.0@.1)) } else { None },
                 };
             }
@@ -419,7 +424,7 @@ impl BankedLifo {
                 let tracked result = CohortRemoval {
                     owner: None, retry: Some((retry, pinned)),
                     epoch_permit: None, raw_permit: None, comparison: Some(compared.0),
-                    allocation, allocation_views, proposed: proposed_origin, compared: pair,
+                    allocation, missed_words: None, allocation_views, proposed: proposed_origin, compared: pair,
                     release: Some(released),
                 };
             }
