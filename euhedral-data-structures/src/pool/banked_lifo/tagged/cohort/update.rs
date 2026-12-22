@@ -707,7 +707,7 @@ impl TaggedHead {
                         );
 
                         assert(actors.1.value().unwrap().1.dom().len() == next.0);
-                        evidence = (CohortCas { before, after: point, event: step, roots: Some(roots), failed: None, prior_debt }, None, retired, None, Some(effect), None, committed, Ghost(recovered_right), actor_effect);
+                        evidence = (CohortCas { before, after: point, event: step, roots: Some((roots.0, roots.1)), failed: None, prior_debt }, None, retired, None, Some(effect), None, committed, Ghost(recovered_right), actor_effect);
                         contents = ((tagged, (point, held)), actors);
                     } else {
                         assert(observed_message(records.value(), before, step.load_timestamp));

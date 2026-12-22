@@ -8,6 +8,7 @@ use vstd::set_lib::range_set_properties;
 use vstd::tokens::InstanceId;
 
 use crate::pool::banked_lifo::free_ids::FreeIds;
+use crate::pool::banked_lifo::tagged::cohort::verus::CensusAnchor;
 use crate::pool::banked_lifo::trusted::backings::{BackingInvariant, BackingPred};
 use crate::pool::banked_lifo::trusted::inventory::bitmap_inventory;
 use crate::pool::banked_lifo::trusted::slot_actor_roster::{
@@ -15,6 +16,8 @@ use crate::pool::banked_lifo::trusted::slot_actor_roster::{
 };
 use crate::pool::banked_lifo::trusted::slot_actors::members_of;
 use crate::pool::banked_lifo::trusted::{CohortRoots, MetadataKey};
+
+use super::raw_lanes::RawLaneSnapshot;
 
 verus! {
 
@@ -30,9 +33,8 @@ pub(in crate::pool::banked_lifo) tracked struct CohortCensus {
     tracked epochs: bitmap_inventory::samples,
     ghost head: (InstanceId, nat, InstanceId),
     ghost root: CohortRoots::messages,
-    ghost parked: Map<nat, nat>,
+    tracked actors: RawLaneSnapshot,
     ghost available: Set<nat>,
-    ghost raw_lanes: Map<nat, (InstanceId, nat)>,
 }
 
 impl CensusSource<'_> {
@@ -60,7 +62,7 @@ impl CensusSource<'_> {
 
     pub(in crate::pool::banked_lifo::tagged::cohort::sample) proof fn sample(
         tracked &self, tracked held: &HeadActorState, head: (InstanceId, nat, InstanceId),
-        capacity: u32, available: u32, tracked root: &CohortRoots::messages,
+        capacity: u32, available: u32, tracked anchor: CensusAnchor,
         tracked actor_credit: OpenInvariantCredit, tracked record_credit: OpenInvariantCredit,
         tracked epoch_credit: OpenInvariantCredit, tracked backing_credit: OpenInvariantCredit,
     ) -> (tracked census: CohortCensus)
@@ -77,29 +79,23 @@ impl CensusSource<'_> {
             held.0.id() == head.0 && held.0.capacity() == capacity,
             registered_roster(held.0, head.1, head.2, held.1, held.2),
             held.1.dom().len() == available,
-        ensures census.at(*self, head, capacity, available, *root),
+        ensures census.at(*self, head, capacity, available, anchor.root()),
         opens_invariants self.namespaces()
     {
         let tracked records = self.records.inventory();
         let tracked epochs = self.epochs.inventory();
         let tracked sampled;
+        let root = anchor.root();
         open_atomic_invariant_in_proof!(actor_credit => self.roster.inner() => current => {
             held.0.project_roster(head.1, head.2, held.1, &held.2, &current.1);
             open_atomic_invariant_in_proof!(backing_credit => self.backing.inner() => backing => {
                 BackingPred::opened(self.backing.constant(), &backing);
                 let tracked records = records.sample_current(record_credit);
                 let tracked epochs = epochs.sample_current(epoch_credit);
-                held.0.raw_lane_range(&backing.1.1.1);
-                let raw_lanes = backing.1.1.1.value();
-                assert forall|actor: nat| #[trigger] held.1.dom().contains(actor) implies !raw_lanes.dom().contains(actor) by {
-                    let tracked member = held.1.tracked_borrow(actor);
-                    held.0.observed_raw_lane(actor, None, &member.1, &backing.1.1.1);
-                }
-                sampled = CohortCensus {
-                    records, epochs, head, root: *root, parked: current.1.value(), available: held.1.dom(), raw_lanes,
-                };
+                let tracked actors = RawLaneSnapshot::read(anchor, &held.0, &current.1, &backing.1.1.1);
+                sampled = CohortCensus { records, epochs, head, root, actors, available: held.1.dom() };
             });
-            assert(sampled.parked == current.1.value());
+            assert(sampled.parked() == current.1.value());
             assert(sampled.available == held.1.dom());
         });
         range_set_properties(0nat, capacity as nat);
@@ -121,11 +117,15 @@ impl CohortCensus {
 
     pub(in crate::pool::banked_lifo) closed spec fn epochs(self) -> bitmap_inventory::samples { self.epochs }
 
-    pub(in crate::pool::banked_lifo) closed spec fn parked(self) -> Map<nat, nat> { self.parked }
+    pub(in crate::pool::banked_lifo) closed spec fn parked(self) -> Map<nat, nat> { self.actors.parked() }
 
     pub(in crate::pool::banked_lifo) closed spec fn available(self) -> Set<nat> { self.available }
 
-    pub(in crate::pool::banked_lifo) closed spec fn raw_lanes(self) -> Map<nat, (InstanceId, nat)> { self.raw_lanes }
+    pub(in crate::pool::banked_lifo) closed spec fn raw_lanes(self) -> Map<nat, (InstanceId, nat)> { self.actors.lanes() }
+
+    pub(in crate::pool::banked_lifo) closed spec fn lanes_at(self, root: CohortRoots::messages, catalog: InstanceId) -> bool {
+        self.actors.at(root, catalog)
+    }
 
     pub(in crate::pool::banked_lifo) proof fn record_snapshot(tracked &self) -> (tracked snapshot: &bitmap_inventory::samples)
         ensures *snapshot == self.records(),
@@ -143,7 +143,7 @@ impl CohortCensus {
         self, source: CensusSource<'_>, head: (InstanceId, nat, InstanceId), capacity: u32,
         available: u32, root: CohortRoots::messages,
     ) -> bool {
-        &&& self.head() == head && self.root() == root
+        &&& self.head() == head && self.root() == root && self.lanes_at(root, head.0)
         &&& self.records().instance_id() == source.records.inventory_id()
         &&& self.records().key() == self.records().value().revision && self.records().value().valid()
         &&& self.epochs().instance_id() == source.epochs.inventory_id()
