@@ -55,8 +55,6 @@ use euhedral_weak_memory::atomic_weak::*;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::open_atomic_invariant;
-#[cfg(verus_keep_ghost)]
-use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
@@ -631,11 +629,7 @@ impl TaggedHead {
                                 bundle.forward_for(count.key(), step.store_message_view, vs@, amount);
                                 let tracked right = escrow.tracked_unwrap();
                                 let tracked catalog = catalog.tracked_unwrap();
-                                let tracked reference = count.proof_invariant();
-                                let tracked settled;
-                                open_atomic_invariant_in_proof!(escrow_credit => reference.inner() => temporary => {
-                                    settled = count.escrow_unit(&mut temporary, units, right, catalog, vs@);
-                                });
+                                let tracked settled = count.escrow_current_unit(units, right, catalog, escrow_credit, vs@);
                                 ready_actor = Some(settled.1);
                                 pin = Some(settled.0);
                             } else {

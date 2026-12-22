@@ -66,7 +66,7 @@ impl BankedLifo {
             let tracked scanned;
         }
         let id = {
-            proof_with! { Tracked(&mut *vs), Tracked(epochs), Tracked(floor), Tracked(Some(charge)) => Tracked(scanned) }
+            proof_with! { Tracked(&mut *vs), Tracked(epochs), Tracked(floor), Tracked(Some(charge)), Tracked(None) => Tracked(scanned) }
             self.free_epochs.take_below(self.epochs.len())
         };
         if let Some(index) = id {
