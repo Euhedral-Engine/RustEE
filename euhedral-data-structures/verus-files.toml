@@ -64,6 +64,7 @@ proven = [
     "src/queues/consumer_claim.rs",
     "src/queues/core/assembly.rs",
     "src/queues/core/assembly/activation.rs",
+    "src/queues/core/assembly/arc_adoption.rs",
     "src/queues/core/indexing.rs",
     "src/queues/core/initial_chunk.rs",
     "src/queues/core/storage.rs",

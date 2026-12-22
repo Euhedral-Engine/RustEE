@@ -31,6 +31,22 @@ panic hook still runs for caught panics. Concurrent chunk traversal and slot
 ownership remain native pending the concurrent queue proofs. The source
 audit pins the automatic dispatch and the native panic operations.
 
+A new concurrent queue Core has a single adoption permission bound to its
+actual head-chunk cell and a fresh lifecycle location. The ordinary queue
+constructor moves that Core into its owning Arc, then records adoption in
+erased proof state and consumes the permission. A standalone Core stays in the
+local phase. The native batch-setting path can mutate only the configuration
+inside a unique Arc. Adoption accounts for the ownership route. Cleanup
+still needs evidence that the caller is destroying the final owning Arc and
+that its receiving view covers earlier owners' completed accesses. Local
+retirement needs its own exact permissions and view.
+
+The checked chunk recovery helper takes the exact raw allocation permission
+and the corresponding successor-word permission. It recovers the original
+Box and reads that word with Relaxed ordering. A bounded cleanup must also
+supply the exact terminal slot rights and exclude links to other chunks.
+A growing queue needs custody for each allocation it can follow.
+
 The [compiled regressions](../../tests/automatic_cleanup.rs) check exact
 destructor calls across chunks, partitions, and the object pool's separate
 storage during normal drop and an active unwind. They also check preservation
