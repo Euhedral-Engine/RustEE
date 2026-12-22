@@ -43,19 +43,18 @@ pub(super) fn drop_tagged_slot<T>(
         let tracked view = _view.get();
         let tracked (rest, point, tip, result) = take_terminal(key, state, index, view@);
         advance_scan(key, state, rest, index, view@);
-        let tracked readable = match result {
-        Ok(full) => {
+        let tracked readable = if result is Ok {
+            let tracked full = result.tracked_unwrap();
             let ghost receipt = state.3@.0[index].1;
             let tracked published = PublishedValue::unpack_recorded(slots, index, full, point, receipt);
             assert(receipt.word == FULL);
             assert(point.hist().get(tip@) == Some((FULL, receipt.message)));
             Some(published.access(&*slot, point, view))
-        },
-        Err(empty) => {
+        } else {
+            let tracked empty = result.tracked_unwrap_err();
             let tracked _vacant = take_tagged_vacancy(slots, index, empty, (state.3@.1)(index), view);
             assert(point.hist().value(tip@) == EMPTY);
             None
-        },
         };
         assert(state.0[index].0.loc() == key.window.cells[index as int]);
         assert(point.loc() == slots[index as int].bounded_word());
@@ -96,18 +95,17 @@ pub(super) fn drop_compact_slot<T: CompactPointer>(
         let tracked view = _view.get();
         let tracked (rest, point, tip, result) = take_terminal(key, state, index, view@);
         advance_scan(key, state, rest, index, view@);
-        let tracked readable = match result {
-        Ok(full) => {
+        let tracked readable = if result is Ok {
+            let tracked full = result.tracked_unwrap();
             let ghost receipt = state.3@.0[index].1;
             let tracked published = CompactPublication::unpack_recorded(slots, index, full, point, receipt);
             published.recorded_message(&*slot, point);
             assert(receipt.word.addr() != 0 && receipt.word.addr() != LINK_ADDRESS);
             Some(published.access(&*slot, point, view))
-        },
-        Err(()) => {
+        } else {
+            result.tracked_unwrap_err();
             assert(point.hist().value(tip@).addr() == 0);
             None
-        },
         };
         assert(state.0[index].0.loc() == key.window.cells[index as int]);
         assert(point.loc() == slots[index as int].bounded_word());
