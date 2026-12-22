@@ -59,6 +59,16 @@ impl RejectedRecord {
         }
     }
 
+    pub open spec fn payers(self) -> Set<nat> {
+        if self.raw.is_some() {
+            self.raw.unwrap()
+        } else if self.retiring_actor.is_some() {
+            Set::empty().insert(self.retiring_actor.unwrap())
+        } else {
+            Set::empty()
+        }
+    }
+
     pub open spec fn describes(self, update: RejectedCoverage) -> bool {
         &&& self.catalog == update.catalog && self.binding == update.binding && self.birth == update.birth
         &&& self.at == update.at && self.raw == update.raw && self.retiring_actor == update.retiring_actor
@@ -80,6 +90,44 @@ impl RejectedRecord {
         &&& returned.value().change.unwrap().index() == id.index
     }
 
+}
+
+pub(in crate::pool::banked_lifo) open spec fn rejected_lanes_match(
+    rows: Map<RejectedKey, RejectedRecord>, lanes: Map<nat, RejectedKey>,
+) -> bool {
+    forall|key: RejectedKey, actor: nat|
+        #[trigger] rows[key].payers().contains(actor) && rows.dom().contains(key)
+            ==> lanes.get(actor) == Some(key)
+}
+
+pub(in crate::pool::banked_lifo) proof fn update_rejected_lanes(
+    before: (Map<RejectedKey, RejectedRecord>, Map<nat, RejectedKey>),
+    after: (Map<RejectedKey, RejectedRecord>, Map<nat, RejectedKey>),
+    key: RejectedKey, actor: Option<nat>,
+)
+    requires
+        rejected_lanes_match(before.0, before.1),
+        after.0.remove(key) == before.0.remove(key),
+        if actor.is_some() {
+            &&& before.1.get(actor.unwrap()).is_none() || before.1.get(actor.unwrap()) == Some(key)
+            &&& after.1.remove(actor.unwrap()) == before.1.remove(actor.unwrap())
+        } else {
+            after.1 == before.1
+        },
+        forall|payer: nat| #[trigger] after.0[key].payers().contains(payer) && after.0.dom().contains(key)
+            ==> after.1.get(payer) == Some(key),
+    ensures rejected_lanes_match(after.0, after.1),
+{
+    assert forall|current: RejectedKey, payer: nat| #[trigger] after.0[current].payers().contains(payer)
+        && after.0.dom().contains(current) implies after.1.get(payer) == Some(current) by {
+        if current != key {
+            assert(before.0.dom().contains(current));
+            assert(before.0[current] == after.0[current]);
+            assert(before.0[current].payers().contains(payer));
+            assert(before.1.get(payer) == Some(current));
+            assert(actor != Some(payer));
+        }
+    }
 }
 
 impl backings::Instance {

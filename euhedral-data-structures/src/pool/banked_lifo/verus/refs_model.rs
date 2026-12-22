@@ -753,6 +753,20 @@ tokenized_state_machine! {
         }
 
         #[invariant]
+        pub fn current_rejection_known(&self) -> bool {
+            self.state.rejected ==
+                (self.state.count > 0 && self.rejections.dom().contains(self.state.region.first))
+        }
+
+        property! {
+            observe_current_rejection(birth: nat, coverage: RejectedCoverage) {
+                have rejections >= [birth => coverage];
+                require(pre.state.count > 0 && pre.state.region.first == birth);
+                assert(pre.state.rejected);
+            }
+        }
+
+        #[invariant]
         pub fn coverage_update_order(&self) -> bool {
             &&& self.state.zero_rejection.is_some() ==> self.state.count == 0
             &&& forall|at: nat| #[trigger] self.coverage_updates.dom().contains(at) ==>
