@@ -294,6 +294,26 @@ proof fn apply_root_chain(
 
 verus! {
 
+/// Decodes a published message at the pair used by the physical comparison.
+proof fn project_compared_root(key: Key, message: CohortMessage, pair: (u32, usize))
+    requires
+        cohort_encoding(key.2).wf(),
+        cohort_encoding(key.2).valid(pair.0, pair.1),
+        message.word == cohort_encoding(key.2).word(pair.0, pair.1),
+        message.decoded(cohort_encoding(key.2), key.10.0),
+        message.decoded_closure(cohort_encoding(key.2), key.9),
+        message.decoded_tip(cohort_encoding(key.2), key.9.domain),
+    ensures
+        message.describes(cohort_encoding(key.2), key.10.0, pair),
+        message.closure_describes(cohort_encoding(key.2), key.9, pair),
+        message.tip_describes(cohort_encoding(key.2), key.9.domain, pair),
+{
+    let encoding = cohort_encoding(key.2);
+    message.decode(encoding, key.10.0, pair);
+    message.decode_closure(encoding, key.9, pair);
+    message.decode_tip(encoding, key.9.domain, pair);
+}
+
 /// Settles a winning push's bitmap loan before the same comparison parks the actor.
 proof fn settle_push_actor<'a>(
     tracked loan: Option<(&Inventory, CandidateLoan)>, tracked mut edit: CohortActorEdit<'a>,
@@ -770,19 +790,13 @@ impl TaggedHead {
                             let owner = effect.owner.unwrap();
                             owner.point.get_timestamp_monotonic(vs@, step.store_message_view);
                         }
-                        preceding.1.value().describe_snapshot(encoding, registry, previous, step.load_message_view);
-                        records.value().describe_snapshot(encoding, registry, next, step.store_message_view);
                         let tracked mut held = ((chain, started), records);
                         assert(follows_root(preceding.1.value().snapshot(expected, step.load_message_view),
                             following.snapshot(new, step.store_message_view), key.9));
                         let tracked roots = advance_cohort(self.record_roots.borrow(), key,
                             before, &point, &mut held, preceding, expected, new, step);
-                        roots.0.value().decode_closure(encoding, key.9, previous);
-                        roots.1.value().decode_closure(encoding, key.9, next);
-                        roots.0.value().decode_tip(encoding, key.9.domain, previous);
-                        roots.1.value().decode_tip(encoding, key.9.domain, next);
-                        assert(roots.0.value().describes(encoding, registry, previous));
-                        assert(roots.1.value().describes(encoding, registry, next));
+                        project_compared_root(key, roots.0.value(), previous);
+                        project_compared_root(key, roots.1.value(), next);
                         assert(roots.1.value().publication == held.1.value().publication());
                         let tracked prior_debt = self.record_roots.borrow().read_debt(&held.1, &roots.0);
                         let raw_actor = if push_pin.is_some() { push_pin.unwrap().1.raw_actor() } else { None };
