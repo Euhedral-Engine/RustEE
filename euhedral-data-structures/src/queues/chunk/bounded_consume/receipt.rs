@@ -1,13 +1,22 @@
 // verus: proven
 //! Exact read, clearance, and Release evidence from a bounded poll.
 
-use super::{Core, PhysicalReader, SlotStorage};
+use super::SlotStorage;
+#[cfg(verus_keep_ghost)]
+use super::{Core, PhysicalReader};
+#[cfg(verus_keep_ghost)]
 use crate::queues::consumer_reader::ReaderProgress;
+#[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::HeadSample;
+#[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_spsc::BoundedKey;
+#[cfg(verus_keep_ghost)]
 use crate::queues::verus::front_history::FrontRead;
+#[cfg(verus_keep_ghost)]
 use crate::queues::verus::front_history::poll::{HeadRelease, PollReceipt, SlotClear};
+#[cfg(verus_keep_ghost)]
 use crate::queues::verus::publication_registry::ClaimedPublication;
+#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::prelude::*;
 
@@ -18,12 +27,14 @@ verus! {
 
 pub(super) type ConsumeOutcome<T, S> = (Option<T>, Tracked<<S as BoundedRead<T>>::Evidence>);
 
+#[cfg(verus_keep_ghost)]
 pub(in crate::queues) ghost struct BoundedPollRead<V> {
     pub head: HeadSample,
     pub slot: FrontRead<V>,
     pub consumed: Option<(SlotClear<V>, HeadRelease)>,
 }
 
+#[cfg(verus_keep_ghost)]
 impl<P, V, R> PollReceipt<P, V, R> {
     pub(super) open spec fn observation(self, head: HeadSample) -> BoundedPollRead<V> {
         BoundedPollRead { head, slot: self.front, consumed: if self.consumed.is_some() {
