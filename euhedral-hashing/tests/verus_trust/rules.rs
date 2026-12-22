@@ -10,6 +10,7 @@
 //!
 //! A trusted file may hold anything.
 
+use super::head_release;
 use super::tokens::{Token, is_ident_start};
 
 /// The `verifier::` attributes allowed in every proven file.
@@ -160,6 +161,11 @@ pub(super) fn proven_problems(
     let before = |at: usize, back: usize| at.checked_sub(back).map_or("", text);
     let machine = machine_ranges(tokens);
     let mut problems = atomic_effect_problems(path, tokens);
+    let head_release_attribute = if path == head_release::SOURCE {
+        head_release::attribute(tokens)
+    } else {
+        None
+    };
     if path == "euhedral-data-structures/src/sync/waiters/registrations.rs"
         && !single_wake_entry(tokens)
     {
@@ -197,11 +203,13 @@ pub(super) fn proven_problems(
                     allows_owned_write_transition(path, tokens, start)
                         || allows_collection_prophecy(path, tokens, start)
                 });
+            let head_release = attribute == "atomic" && head_release_attribute == Some(at);
             if !ALLOWED_VERIFIER.contains(&attribute)
                 && !waiter_loop
                 && !cas_retry
                 && !guarded_retry
                 && !prophetic
+                && !head_release
             {
                 add(
                     at,
@@ -1166,11 +1174,27 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         problems.push((1, "bounded head must sample once with Relaxed".to_owned()));
     }
 
+    if path == head_release::SOURCE {
+        if head_release::attribute(tokens).is_none() {
+            problems.push((1, "queue head store must be one checked Release".to_owned()));
+        }
+        if !one_word_effect(
+            tokens,
+            "publish_head",
+            "self.release_head_word(value, Tracked(view), Tracked(&mut right.point))",
+        ) {
+            problems.push((
+                1,
+                "queue head publication must use the shared Release".to_owned(),
+            ));
+        }
+    }
+
     if file == "queues/sp_access/native/bounded_head/commit.rs"
         && !one_word_effect(
             tokens,
             "sc_commit_bounded_head",
-            "(self.0).store(value, Ordering::Release, Tracked(view), Tracked(&mut window.head.point))",
+            "self.release_head_word(value, Tracked(view), Tracked(&mut window.head.point))",
         )
     {
         problems.push((1, "bounded head must publish once with Release".to_owned()));
@@ -2194,7 +2218,10 @@ fn one_word_effect(tokens: &[Token], method: &str, effect: &str) -> bool {
     method_body(tokens, method).is_some_and(|body| {
         body.windows(2)
             .filter(|pair| {
-                matches!(pair[0].text.as_str(), "load" | "new" | "store") && pair[1].text == "("
+                matches!(
+                    pair[0].text.as_str(),
+                    "load" | "new" | "store" | "release_head_word"
+                ) && pair[1].text == "("
             })
             .count()
             == 1
