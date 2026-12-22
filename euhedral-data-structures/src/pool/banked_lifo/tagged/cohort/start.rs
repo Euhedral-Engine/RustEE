@@ -315,9 +315,14 @@ impl TaggedHead {
             encoding.pack(0, empty)
         } else {
             proof_decl! { let tracked walked; }
-            let count = {
-                proof_with! { Tracked(&mut *vs), Ghost(links_ns) => Tracked(walked) }
-                NextLink::chain_length(links, slot)
+            let (traversed, terminal) = {
+                proof_with! { Tracked(&mut *vs), Ghost(links_ns), Ghost(walk_view) => Tracked(walked) }
+                NextLink::chain_length(links, slot, links.len())
+            };
+            let count = if terminal == END {
+                Some(traversed)
+            } else {
+                None
             };
             let Some(count) = count else {
                 proof_decl! { let tracked ready; }

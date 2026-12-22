@@ -84,7 +84,10 @@ impl Epoch {
             output@.0.is_some() ==> {
                 let notice = output@.0.unwrap();
                 &&& notice.value().1 == result
-                &&& notice.value().0 <= output@.3@.2.load_timestamp
+                &&& self.access_reset(*access).suffix.last < notice.value().0 <= output@.3@.2.load_timestamp
+                &&& result < observed.binding.value().limit
+                &&& output@.3@.1.hist().contains_timestamp(notice.value().0)
+                &&& output@.3@.1.hist().value(notice.value().0) == result
                 &&& notice.instance_id() == observed.binding.instance_id()
             },
             output@.1.is_some() == (result != INIT && drain.is_some()),
@@ -94,6 +97,7 @@ impl Epoch {
                 let chain = output@.1.unwrap();
                 &&& top(chain.order) == result
                 &&& chain.order.len() == drain.unwrap().0.cut()
+                &&& chain.order.len() == observed.binding.value().cut
                 &&& chain.valid(observed.binding.value().directory, final(vs)@)
             },
             output@.2 == if result == INIT { drain } else { None },
@@ -173,6 +177,9 @@ impl Epoch {
             {
                 let (before, after, event) = output@.2@;
                 let (installed_at, slot) = output@.0.value();
+                &&& self.access_reset(*access).suffix.last < installed_at
+                &&& slot < observed.binding.value().limit
+                &&& after.hist().contains_timestamp(installed_at) && after.hist().value(installed_at) == slot
                 &&& before.loc() == self.suffix_loc() && after.loc() == self.suffix_loc()
                 &&& event.success_order == Ordering::AcqRel && event.failure_order == Some(Ordering::Acquire)
                 &&& event.weak == Some(false)
@@ -199,6 +206,7 @@ impl Epoch {
                 let chain = output@.1.unwrap();
                 &&& top(chain.order) == output@.0.value().1
                 &&& chain.order.len() == drain.unwrap().0.cut()
+                &&& chain.order.len() == observed.binding.value().cut
                 &&& chain.valid(observed.binding.value().directory, final(vs)@)
             },
         opens_invariants iset![self.namespace(), self.ref_count().namespace(), backing.namespace()].union(access.namespaces())

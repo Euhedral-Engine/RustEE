@@ -196,7 +196,11 @@ impl EpochSegments {
             reset.domain == Some((self.binding.directory, self.binding.limit)),
             self.published == reset.cursor.last + 1 && self.published <= epoch_last(cursor),
             self.cursor_word(cursor.hist().value(epoch_last(cursor))),
-            self.links.installed().is_some() ==> self.links.installed().unwrap().slot < self.binding.limit,
+            self.links.installed().is_some() ==> {
+                let witness = self.links.installed().unwrap();
+                &&& witness.slot < self.binding.limit
+                &&& reset.suffix.last < witness.timestamp <= epoch_last(suffix)
+            },
             self.seal.is_some() ==> self.binding.cut > 0,
             self.seal.is_some() && self.links.installed().is_none() ==> self.links.front() == self.seal.unwrap().1,
     {
@@ -651,6 +655,7 @@ impl EpochSegments {
                 let chain = out.2.unwrap();
                 &&& chain.valid(self.binding.directory, view)
                 &&& chain.order.len() == drain.unwrap().0.cut()
+                &&& chain.order.len() == self.binding.cut
                 &&& top(chain.order) == out.1.unwrap().value().1
             },
             out.3 == if out.1.is_none() { drain } else { None },
@@ -693,6 +698,7 @@ impl EpochSegments {
             result.1.binding() == pending.binding(), result.1.sealed() == pending.sealed(),
             result.1.installed() == pending.installed(),
             result.2.valid(binding.directory, view), result.2.order.len() == ticket.cut(),
+            result.2.order.len() == binding.cut,
             top(result.2.order) == links.installed().unwrap().slot,
     {
         pending.observe_drain(&ticket);

@@ -13,7 +13,7 @@ use link::NextLink;
 use record::{NO_DEBT, Record};
 use references::ReferenceCount;
 pub(super) use word::END;
-use word::{CLOSED, INIT, cursor};
+use word::{CLOSED, cursor};
 #[cfg(test)]
 use word::{COHORT, FROZEN, UNINITIALIZED};
 
@@ -21,6 +21,7 @@ mod banks;
 mod custody;
 pub(super) use custody::{BankedLifo, LifoHead};
 mod cohort_clear;
+mod cohort_detached;
 mod cohort_remove;
 mod encoding;
 mod epoch;
@@ -57,10 +58,6 @@ const LAST_STAMP: u32 = (FROZEN - 2) >> 1;
 impl BankedLifo {
     fn replace(head: &LifoHead, old: u64, new: u64) -> bool {
         head.fast.tagged.compare_cohort(old, new).is_ok()
-    }
-
-    fn chain_length(&self, slot: u32) -> Option<u32> {
-        NextLink::chain_length(&self.links, slot)
     }
 
     fn new_epoch(&self) -> usize {
@@ -222,39 +219,6 @@ impl BankedLifo {
                 Ok(_) => return slot,
                 Err(actual) => current = actual,
             }
-        }
-    }
-
-    fn install_suffix(&self, epoch: &Epoch, sealed: u64) -> u32 {
-        let known = epoch.sample_suffix(Acquire);
-        if known != INIT {
-            return known;
-        }
-        let cut = (sealed >> 32) as u32;
-        let mut slot = sealed as u32;
-        // Until a helper publishes the suffix, valid split traversals see the same chain.
-        if let Some(length) = self.chain_length(slot) {
-            if let Some(steps) = length.checked_sub(cut) {
-                for _ in 0..steps {
-                    let Some(node) = self.links.get(slot as usize) else {
-                        break;
-                    };
-                    slot = node.load();
-                }
-            } else {
-                slot = END;
-            }
-        } else {
-            slot = END;
-        }
-        if slot as usize >= self.links.len() {
-            let installed = epoch.sample_suffix(AcqRel);
-            assert_ne!(installed, INIT);
-            return installed;
-        }
-        match epoch.compare_suffix(INIT, slot) {
-            Ok(_) => slot,
-            Err(actual) => actual,
         }
     }
 
