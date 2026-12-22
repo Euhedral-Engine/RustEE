@@ -626,6 +626,28 @@ fn a_role_can_be_taken_again_after_its_handle_is_dropped() {
 }
 
 #[test]
+fn the_single_roles_can_be_reacquired_after_their_owner_unwinds() {
+    let (queue, producer, consumer) = SpscQueue::bounded_with_handles(1);
+
+    assert!(queue.try_producer().is_none());
+    assert!(queue.try_consumer().is_none());
+    let unwound = catch_unwind(AssertUnwindSafe(move || {
+        let (_producer, _consumer) = (producer, consumer);
+        panic!("unwind through both handles");
+    }));
+    assert!(unwound.is_err());
+
+    let mut producer = queue
+        .try_producer()
+        .expect("producer role returned on unwind");
+    let mut consumer = queue
+        .try_consumer()
+        .expect("consumer role returned on unwind");
+    assert_eq!(producer.offer(7), Ok(()));
+    assert_eq!(consumer.poll(), Some(7));
+}
+
+#[test]
 fn the_producer_and_consumer_roles_are_independent() {
     let (queue, producer, consumer) = SpscQueue::<i32>::new_with_handles(4);
 

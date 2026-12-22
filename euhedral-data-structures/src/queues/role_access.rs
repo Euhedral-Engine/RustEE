@@ -1,33 +1,99 @@
 // verus: proven
-//! The native single-role flags and their atomic access contracts.
+//! Single-role flags and the rights transferred through them.
 
-use std::sync::atomic::Ordering;
-
-use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, PAtomicWeakBool};
 use euhedral_weak_memory::thread_view::ViewSeen;
+use vstd::cell::CellId;
 use vstd::prelude::*;
 
-#[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::{
-    StoreData, UpdateData, group_view_history, store_release, update_fail, update_success,
-};
-#[cfg(verus_keep_ghost)]
-use vstd::cell::CellId;
+use super::consumer_claim::{Claim, QueueClaim};
 
 #[cfg(verus_keep_ghost)]
-use super::consumer_claim::closed_free_messages;
+use super::consumer_claim::claim_namespace;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::{StoreData, UpdateData};
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::{ThreadView, ViewAt};
+#[cfg(verus_keep_ghost)]
+use std::sync::atomic::Ordering;
+#[cfg(verus_keep_ghost)]
+use vstd::resource::Loc;
 
 verus! {
 
-broadcast use group_view_history;
-
-type InitialRole = (Tracked<AtomicPointsTo<bool>>, Tracked<ViewSeen>, Ghost<nat>);
-
 #[repr(transparent)]
-pub(super) struct RoleFlag(PAtomicWeakBool);
+pub(super) struct RoleFlag(QueueClaim);
+
+#[allow(dead_code, reason = "only proofs can read the role witness")]
+pub(super) tracked struct RoleRight {
+    ghost cell: CellId,
+    tracked claim: Claim,
+}
+
+impl RoleRight {
+    pub(super) closed spec fn matches(&self, flag: &RoleFlag) -> bool {
+        self.cell == flag.loc() && self.claim.id() == flag.id() && self.claim@.1
+    }
+
+    pub(super) closed spec fn required_view(&self) -> ThreadView {
+        self.claim@.2
+    }
+
+    pub(super) closed spec fn stamp(&self) -> nat {
+        self.claim@.0
+    }
+
+    /// Carry the right alongside a live handle through an ordered handoff.
+    pub(super) proof fn park(tracked self, tracked view: ViewSeen)
+        -> (tracked out: (ViewAt<Self>, ViewSeen))
+        requires view@.contains(self.required_view()),
+        ensures
+            out.0.value() == self,
+            out.0.thread_view().contains(self.required_view()),
+            out.1@ == out.0.thread_view(),
+    {
+        let tracked (parked, after) = ViewAt::new_incl(self, view);
+        ThreadView::contains_trans(parked.thread_view(), view@, self.required_view());
+        (parked, after)
+    }
+
+    pub(super) proof fn resume(tracked parked: ViewAt<Self>, tracked view: ViewSeen)
+        -> (tracked right: Self)
+        requires view@.contains(parked.thread_view()),
+        ensures right == parked.value(),
+    {
+        parked.into_inner(view)
+    }
+}
+
+type InitialRole = (Tracked<Option<RoleRight>>, Tracked<ViewSeen>);
 
 impl RoleFlag {
+    pub(super) closed spec fn id(&self) -> Loc { self.0.id() }
+
     pub(super) closed spec fn loc(&self) -> CellId { self.0.loc() }
+
+    pub(super) closed spec fn namespace(&self) -> int { self.0.namespace() }
+
+    #[inline(always)]
+    fn new(held: bool) -> ((flag, initialized): (Self, InitialRole))
+        ensures
+            flag.namespace() == claim_namespace(),
+            initialized_for(&flag, initialized, held),
+    {
+        let (claim, Tracked(initial), seen) = QueueClaim::initialize(held);
+        let tracked right = if held {
+            Some(RoleRight { cell: claim.loc(), claim: initial.tracked_unwrap() })
+        } else {
+            None
+        };
+        (Self(claim), (Tracked(right), seen))
+    }
+}
+
+pub(super) open spec fn initialized_for(flag: &RoleFlag, initial: InitialRole, held: bool) -> bool {
+    &&& held == initial.0@.is_some()
+    &&& held ==> initial.0@.unwrap().matches(flag)
+    &&& held ==> initial.1@@.contains(initial.0@.unwrap().required_view())
 }
 
 #[repr(C)]
@@ -58,33 +124,18 @@ impl RoleFlags {
     {
         &self.consumer
     }
-}
 
-pub(super) open spec fn initialized(flag: RoleFlag, role: InitialRole, held: bool) -> bool {
-    &&& role.0@.loc() == flag.loc()
-    &&& role.0@.hist().is_singleton(role.2@, (held, role.1@@))
-    &&& role.0@.get_timestamp(role.1@@) == Some(role.2@)
-}
-
-impl RoleFlags {
     pub(super) fn new(producer_held: bool, consumer_held: bool)
         -> ((flags, initial): (Self, (InitialRole, InitialRole)))
         ensures
-            initialized(flags.producer_flag(), initial.0, producer_held),
-            initialized(flags.consumer_flag(), initial.1, consumer_held),
+            flags.producer_flag().namespace() == claim_namespace(),
+            flags.consumer_flag().namespace() == claim_namespace(),
+            initialized_for(&flags.producer_flag(), initial.0, producer_held),
+            initialized_for(&flags.consumer_flag(), initial.1, consumer_held),
     {
         let (producer, producer_initial) = RoleFlag::new(producer_held);
         let (consumer, consumer_initial) = RoleFlag::new(consumer_held);
         (Self { producer, consumer }, (producer_initial, consumer_initial))
-    }
-}
-
-impl RoleFlag {
-    fn new(held: bool) -> ((flag, initial): (Self, InitialRole))
-        ensures initialized(flag, initial, held),
-    {
-        let (atomic, points, seen, stamp) = PAtomicWeakBool::new(held);
-        (Self(atomic), (points, seen, stamp))
     }
 }
 
@@ -94,121 +145,63 @@ impl RoleFlag {
 impl RoleFlag {
     #[inline]
     #[verus_spec(acquired =>
-        with Tracked(points): Tracked<&mut AtomicPointsTo<bool>>, Tracked(seen): Tracked<&mut ViewSeen>,
-            Ghost(latest): Ghost<nat> -> exchange: Ghost<UpdateData>
-        requires
-            old(points).loc() == self.loc(),
-            old(points).hist().is_max_timestamp(latest),
-            closed_free_messages(old(points).hist(), latest),
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(live): Tracked<Option<&RoleRight>>
+            -> acquired_role: (Tracked<Option<RoleRight>>, Ghost<UpdateData>)
+        requires live matches Some(right) ==> right.matches(self),
         ensures
-            exchange@.success_order == Ordering::Acquire,
-            exchange@.failure_order == Some(Ordering::Relaxed),
-            exchange@.weak == Some(false),
-            acquired ==> exchange@.load_timestamp == latest,
-            acquired ==> final(seen)@.contains(exchange@.load_message_view),
-            acquired ==> final(points).hist().is_max_timestamp(latest + 1),
-            acquired ==> closed_free_messages(final(points).hist(), latest + 1),
-            acquired ==>
-                update_success(*old(points), *final(points), old(seen)@, final(seen)@,
-                    false, true, Ordering::Acquire, exchange@),
-            !acquired ==>
-                update_fail(*old(points), *final(points), old(seen)@, final(seen)@,
-                    true, Ordering::Relaxed, exchange@),
-            old(points).hist().get_value(latest) == Some(true) ==> !acquired,
-            old(points).hist().get_value(latest) == Some(false)
-                && old(points).get_timestamp(old(seen)@).is_some()
-                && latest <= old(points).get_timestamp(old(seen)@).unwrap() ==> acquired,
-        opens_invariants none
+            acquired == acquired_role.0@.is_some(),
+            live.is_some() ==> !acquired,
+            acquired ==> acquired_role.0@.unwrap().matches(self),
+            acquired ==> acquired_role.0@.unwrap().stamp() == acquired_role.1@.load_timestamp + 1,
+            acquired ==> final(view)@.contains(acquired_role.0@.unwrap().required_view()),
+            acquired ==> final(view)@.contains(acquired_role.1@.load_message_view),
+            acquired_role.1@.success_order == Ordering::Acquire,
+            acquired_role.1@.failure_order == Some(Ordering::Relaxed),
+            acquired_role.1@.weak == Some(false),
+            final(view)@.contains(old(view)@),
+        opens_invariants [self.namespace()]
         no_unwind
     )]
-    #[allow(
-        clippy::redundant_pattern_matching,
-        reason = "Verus has no empty invariant mask for Result::is_ok"
-    )]
     pub(super) fn try_take(&self) -> bool {
-        proof_decl! { let ghost before = *points; let ghost seen_before = seen@; }
-        let (outcome, _exchange) = verus_exec_expr! {
-            self.0.compare_exchange(
-                false, true, Ordering::Acquire, Ordering::Relaxed, Tracked(seen), Tracked(points),
-            )
-        };
-        let acquired = matches!(outcome, Ok(_));
-        proof! {
-            if acquired {
-                assert(before.hist().get_value(_exchange@.load_timestamp) == Some(false));
-                assert(!before.hist().contains_timestamp(_exchange@.load_timestamp + 1));
-                assert(_exchange@.load_timestamp == latest);
-                assert forall|stamp: nat| #[trigger] points.hist().contains_timestamp(stamp)
-                    implies stamp <= latest + 1 by {
-                    if stamp != latest + 1 {
-                        assert(before.hist().contains_timestamp(stamp));
-                    }
-                }
-                assert forall|at: nat| #[trigger] points.hist().get_value(at) == Some(false)
-                    && at != latest + 1 implies points.hist().contains_timestamp(at + 1) by {
-                    assert(before.hist().get_value(at) == Some(false));
-                    if at != latest {
-                        assert(before.hist().contains_timestamp(at + 1));
-                    }
-                }
-            } else if before.hist().get_value(latest) == Some(false)
-                && before.get_timestamp(seen_before).is_some()
-                && latest <= before.get_timestamp(seen_before).unwrap()
-            {
-                assert(before.hist().get_value(_exchange@.load_timestamp) == Some(true));
-                assert(latest <= _exchange@.load_timestamp <= latest);
-                assert(false);
-            }
+        proof_decl! {
+            let tracked held = match live {
+                Some(right) => Some(&right.claim),
+                None => None,
+            };
         }
-        proof_with! { |= _exchange }
+        let (acquired, _claim, _receipt) = verus_exec_expr! {
+            self.0.try_acquire(Tracked(view), Tracked(held))
+        };
+        proof_decl! {
+            let tracked right = if acquired {
+                Some(RoleRight { cell: self.loc(), claim: _claim.get().tracked_unwrap() })
+            } else {
+                None
+            };
+        }
+        proof_with! { |= (Tracked(right), _receipt) }
         acquired
     }
 
     #[inline]
     #[allow(
         clippy::unused_unit,
-        reason = "Verus returns the role release receipt with unit"
+        reason = "Verus attaches the role witnesses to the return"
     )]
     #[verus_spec(
-        with Tracked(points): Tracked<&mut AtomicPointsTo<bool>>, Tracked(seen): Tracked<&mut ViewSeen>,
-            Ghost(latest): Ghost<nat> -> released: Ghost<StoreData>
-        requires
-            old(points).loc() == self.loc(),
-            old(points).hist().is_max_timestamp(latest),
-            old(points).hist().get_value(latest) == Some(true),
-            old(points).get_timestamp(old(seen)@).is_some(),
-            latest <= old(points).get_timestamp(old(seen)@).unwrap(),
-            closed_free_messages(old(points).hist(), latest),
+        with Tracked(right): Tracked<RoleRight>, Tracked(view): Tracked<&mut ViewSeen>
+            -> released: Ghost<StoreData>
+        requires right.matches(self), old(view)@.contains(right.required_view()),
         ensures
             released@.order == Ordering::Release,
-            released@.timestamp > latest,
-            store_release(*old(points), *final(points), old(seen)@, final(seen)@,
-                false, released@.timestamp, released@.message_view),
-            final(points).hist().is_max_timestamp(released@.timestamp),
-            closed_free_messages(final(points).hist(), released@.timestamp),
-        opens_invariants none
+            released@.timestamp > right.stamp(),
+            released@.message_view == final(view)@,
+            final(view)@.contains(old(view)@),
+        opens_invariants [self.namespace()]
         no_unwind
     )]
     pub(super) fn release(&self) {
-        proof_decl! { let ghost before = *points; }
-        let _released = verus_exec_expr! {
-            self.0.store(false, Ordering::Release, Tracked(seen), Tracked(points))
-        };
-        proof! {
-            assert(latest < _released@.timestamp);
-            assert forall|stamp: nat| #[trigger] points.hist().contains_timestamp(stamp)
-                implies stamp <= _released@.timestamp by {
-                if stamp != _released@.timestamp {
-                    assert(before.hist().contains_timestamp(stamp));
-                }
-            }
-            assert forall|at: nat| #[trigger] points.hist().get_value(at) == Some(false)
-                && at != _released@.timestamp implies points.hist().contains_timestamp(at + 1) by {
-                assert(before.hist().get_value(at) == Some(false));
-                assert(at != latest);
-                assert(before.hist().contains_timestamp(at + 1));
-            }
-        }
+        let _released = verus_exec_expr! { self.0.release(Tracked(right.claim), Tracked(view)) };
         proof_with! { |= _released }
         ()
     }

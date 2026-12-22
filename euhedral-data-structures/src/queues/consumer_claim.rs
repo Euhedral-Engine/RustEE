@@ -4,7 +4,7 @@
 use core::sync::atomic::Ordering;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::AtomicHistory;
-use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, PAtomicWeakBool};
+use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, PAtomicWeakBool, StoreData, UpdateData};
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::cell::CellId;
@@ -22,7 +22,7 @@ broadcast use euhedral_weak_memory::atomic_weak::group_view_history;
 pub open spec fn claim_namespace() -> int { 0 }
 
 type Latest = (nat, bool, ThreadView);
-type Claim = GhostVar<Latest>;
+pub(super) type Claim = GhostVar<Latest>;
 type State = (AtomicPointsTo<bool>, (GhostVarAuth<Latest>, Option<Claim>));
 
 struct ClaimPredicate;
@@ -120,6 +120,10 @@ impl QueueClaim {
             && self.namespace() == claim_namespace()
     }
 
+    pub(super) closed spec fn loc(&self) -> CellId {
+        self.invariant@.constant().0
+    }
+
     pub closed spec fn id(&self) -> Loc {
         self.invariant@.constant().1
     }
@@ -131,19 +135,34 @@ impl QueueClaim {
     pub(super) fn new() -> (claim: Self)
         ensures claim.namespace() == claim_namespace(),
     {
-        let (native, Tracked(points), Tracked(view), Ghost(at)) = PAtomicWeakBool::new(false);
-        let ghost latest = (at, false, view@);
+        let (claim, _, _) = Self::initialize(false);
+        claim
+    }
+
+    #[inline(always)]
+    pub(super) fn initialize(held: bool)
+        -> ((claim, initial, view): (Self, Tracked<Option<Claim>>, Tracked<ViewSeen>))
+        ensures
+            claim.namespace() == claim_namespace(),
+            held == initial@.is_some(),
+            held ==> initial@.unwrap().id() == claim.id(),
+            held ==> initial@.unwrap()@.1,
+            held ==> view@@.contains(initial@.unwrap()@.2),
+    {
+        let (native, Tracked(points), Tracked(view), Ghost(at)) = PAtomicWeakBool::new(held);
+        let ghost latest = (at, held, view@);
         let tracked (authority, token) = GhostVarAuth::new(latest);
+        let tracked (available, initial) = if held { (None, Some(token)) } else { (Some(token), None) };
         proof {
-            assert(points.hist().get(at) == Some((false, view@)));
+            assert(points.hist().get(at) == Some((held, view@)));
             assert(closed_free_messages(points.hist(), at));
         }
         let tracked invariant = ObjectiveInvariant::<(CellId, Loc), State, ClaimPredicate>::new(
             (native.loc(), authority.id()),
-            (points, (authority, Some(token))),
+            (points, (authority, available)),
             claim_namespace(),
         );
-        Self { native, invariant: Tracked(invariant) }
+        (Self { native, invariant: Tracked(invariant) }, Tracked(initial), Tracked(view))
     }
 
     #[inline(always)]
@@ -171,7 +190,7 @@ impl QueueClaim {
     {
         proof { use_type_invariant(self); }
         let tracked mut view = ViewSeen::new();
-        let (acquired, Tracked(claim)) = self.try_acquire(Tracked(&mut view));
+        let (acquired, Tracked(claim), _) = self.try_acquire(Tracked(&mut view), Tracked(None));
         let tracked right = if acquired {
             Some((claim.tracked_unwrap(), view))
         } else {
@@ -193,18 +212,27 @@ impl QueueClaim {
 
     #[inline(always)]
     #[allow(clippy::redundant_pattern_matching, reason = "is_ok is not an atomic operation in Verus")]
-    fn try_acquire(&self, Tracked(view): Tracked<&mut ViewSeen>)
-        -> (out: (bool, Tracked<Option<Claim>>))
-        requires self.wf(),
+    pub(super) fn try_acquire(
+        &self, Tracked(view): Tracked<&mut ViewSeen>, Tracked(live): Tracked<Option<&Claim>>,
+    ) -> (out: (bool, Tracked<Option<Claim>>, Ghost<UpdateData>))
+        requires live matches Some(token) ==> token.id() == self.id() && token@.1,
         ensures
+            live.is_some() ==> !out.0,
             out.0 == out.1@.is_some(),
             out.0 ==> out.1@.unwrap().id() == self.id(),
-            out.0 ==> out.1@.unwrap()@.1,
-            out.0 ==> final(view)@.contains(out.1@.unwrap()@.2),
+            out.0 ==> out.1@.unwrap()@ == (out.2@.load_timestamp + 1, true, out.2@.store_message_view),
+            out.0 ==> final(view)@.contains(out.2@.store_message_view),
+            out.0 ==> final(view)@.contains(out.2@.load_message_view),
+            out.2@.success_order == Ordering::Acquire,
+            out.2@.failure_order == Some(Ordering::Relaxed),
+            out.2@.weak == Some(false),
+            final(view)@.contains(old(view)@),
         opens_invariants [self.namespace()]
         no_unwind
     {
+        proof { use_type_invariant(self); }
         let acquired: bool;
+        let ghost receipt;
         let tracked mut claim = None;
         open_atomic_invariant!(self.invariant.borrow().inner() => state => {
             let tracked (mut points, (mut authority, mut available)) = state;
@@ -216,7 +244,12 @@ impl QueueClaim {
             );
             acquired = matches!(result, Ok(_));
             proof {
+                receipt = update;
                 if acquired {
+                    if let Some(live) = live {
+                        authority.agree(live);
+                        assert(authority@.1);
+                    }
                     assert(before.get_value(update.load_timestamp) == Some(false));
                     assert(!before.contains_timestamp(update.load_timestamp + 1));
                     assert(closed_free_messages(before, latest));
@@ -245,15 +278,23 @@ impl QueueClaim {
                 state = (points, (authority, available));
             }
         });
-        (acquired, Tracked(claim))
+        (acquired, Tracked(claim), Ghost(receipt))
     }
 
     #[inline(always)]
-    fn release(&self, Tracked(token): Tracked<Claim>, Tracked(view): Tracked<&mut ViewSeen>)
-        requires self.wf(), token.id() == self.id(), token@.1, old(view)@.contains(token@.2),
+    pub(super) fn release(&self, Tracked(token): Tracked<Claim>, Tracked(view): Tracked<&mut ViewSeen>)
+        -> (released: Ghost<StoreData>)
+        requires token.id() == self.id(), token@.1, old(view)@.contains(token@.2),
+        ensures
+            released@.order == Ordering::Release,
+            released@.timestamp > token@.0,
+            final(view)@ == released@.message_view,
+            final(view)@.contains(old(view)@),
         opens_invariants [self.namespace()]
         no_unwind
     {
+        proof { use_type_invariant(self); }
+        let ghost released;
         open_atomic_invariant!(self.invariant.borrow().inner() => state => {
             let tracked (mut points, (mut authority, _available)) = state;
             let tracked mut token = token;
@@ -268,6 +309,7 @@ impl QueueClaim {
             let Ghost(store) = self.native.store(false, Ordering::Release, Tracked(view), Tracked(&mut points));
             proof {
                 assert(latest < store.timestamp);
+                released = store;
                 let ghost unlocked = (store.timestamp, false, store.message_view);
                 authority.update(&mut token, unlocked);
                 assert forall|ts: nat| #[trigger] points.hist().contains_timestamp(ts) implies ts <= store.timestamp by {
@@ -284,6 +326,7 @@ impl QueueClaim {
                 state = (points, (authority, Some(token)));
             }
         });
+        Ghost(released)
     }
 }
 

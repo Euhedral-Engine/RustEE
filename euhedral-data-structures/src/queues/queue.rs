@@ -11,6 +11,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 pub(super) mod consumer_claims;
+mod role_drop;
 
 pub(super) mod sealed {
     pub trait Sealed {}
@@ -311,14 +312,6 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
     }
 }
 
-impl<T, P: Role, S: SlotStorage<T>> Drop for Producer<T, P, S> {
-    fn drop(&mut self) {
-        if !P::MULTI {
-            self.core.shared.roles.producer().release();
-        }
-    }
-}
-
 impl<T, S: SlotStorage<T>> Producer<T, Single, S> {
     /// Appends `item`, or returns it if a bounded queue is full.
     #[inline]
@@ -382,14 +375,6 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
     #[inline]
     pub fn capacity(&self) -> u64 {
         self.core.capacity()
-    }
-}
-
-impl<T, C: Role, S: SlotStorage<T>> Drop for Consumer<T, C, S> {
-    fn drop(&mut self) {
-        if !C::MULTI {
-            self.core.shared.roles.consumer().release();
-        }
     }
 }
 
