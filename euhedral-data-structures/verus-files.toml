@@ -52,6 +52,8 @@ proven = [
     "src/queues/chunk/assembly/retirement.rs",
     "src/queues/chunk/compact_allocation.rs",
     "src/queues/chunk/compact_payload.rs",
+    "src/queues/chunk/compact_payload/bounded_release.rs",
+    "src/queues/chunk/compact_payload/bounded_release/transition.rs",
     "src/queues/chunk/compact_payload/physical.rs",
     "src/queues/chunk/empty_slots.rs",
     "src/queues/chunk/raw_owner.rs",
@@ -74,6 +76,7 @@ proven = [
     "src/queues/core/assembly/arc_adoption.rs",
     "src/queues/core/assembly/bounded_loan.rs",
     "src/queues/core/assembly/bounded_protocol.rs",
+    "src/queues/core/assembly/bounded_retirement.rs",
     "src/queues/core/indexing.rs",
     "src/queues/core/initial_chunk.rs",
     "src/queues/core/storage.rs",
@@ -113,6 +116,7 @@ proven = [
     "src/queues/vec_prefix.rs",
     "src/queues/verus/bounded_fifo.rs",
     "src/queues/verus/bounded_physical.rs",
+    "src/queues/verus/bounded_physical/live.rs",
     "src/queues/verus/bounded_physical/rear.rs",
     "src/queues/verus/bounded_physical/terminal.rs",
     "src/queues/verus/bounded_reuse_view.rs",
@@ -192,7 +196,7 @@ proven = [
 "src/pool/queue_boundary.rs" = "9fd60207d186cc7f97a22d57c0b764348023a4a3a76cd729dc86376175417163"
 "src/pool/recycler/native.rs" = "1af736b763b2fe22cb5a5c79edbb73bed609147eefa7f4553dee1f97af82b98d"
 "src/pool/return_drop/native.rs" = "81e19cc2416152ce83a751fae2485bb4643f149252e553fe80446c75470b63ba"
-"src/queues/chunk/boxed_storage.rs" = "73e430fc5d4c0774165d2b4180e8cc20b543f7a486751c4d394c7a8b79f3b88f"
+"src/queues/chunk/boxed_storage.rs" = "23b703ebe7da07d26f527f2e72c79b2735abad66843313d27e866f88e09a64da"
 "src/queues/chunk/compact_payload/native.rs" = "1990d4c9373ac952fd6fd0268c1809976bcb4b33baa059b433b63cfa1976c321"
 "src/queues/chunk/raw_owner/native.rs" = "3384068594c0b2fc0758dfef67532df4dd165d41b297def53ac80eb75bc74e38"
 "src/queues/chunk/tagged_payload/drop.rs" = "988614314e4033c8d1a98546cb7d9706e04f9546c991b7143ae6aeab067b8f29"

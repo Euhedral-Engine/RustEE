@@ -3,9 +3,13 @@
 
 use super::PAtomicWeakPtr;
 use crate::atomic_weak::{AtomicPointsTo, StoreData};
-use crate::thread_view::ViewSeen;
+use crate::invariant::ObjectiveInvariant;
+use crate::invariant::pointer_publication::PeekWriteTransition;
+use crate::thread_view::{Objective, ViewSeen};
 use core::sync::atomic::Ordering;
 use vstd::cell::CellId;
+use vstd::invariant::InvariantPredicate;
+use vstd::open_atomic_invariant;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
@@ -77,6 +81,39 @@ impl PAtomicWeakPtr<u8> {
             assert(point.hist().contains_timestamp(release.timestamp));
         }
         Tracked(PeekPublication { location: self.loc(), value, release })
+    }
+
+    /// Keeps the permission inside one atomic opening and seals the receipt of the real Release.
+    #[inline(always)]
+    pub fn store_for_peek_in<K, S: Objective, P: InvariantPredicate<K, S>, R: PeekWriteTransition<K, S, P>>(
+        &self, value: *mut u8, Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(invariant): Tracked<&ObjectiveInvariant<K, S, P>>, Tracked(request): Tracked<R>,
+    ) -> (out: (Tracked<R::Completed>, Ghost<PeekPublication>))
+        requires request.ready(invariant.constant(), (self.loc(), value, old(view)@)),
+        ensures
+            request.completed(invariant.constant(), (self.loc(), value, old(view)@), out.1@, out.0@, final(view)@),
+        opens_invariants [invariant.namespace()]
+        no_unwind
+    {
+        let tracked completed;
+        let ghost receipt;
+        open_atomic_invariant!(invariant.inner() => state => {
+            let ghost key = invariant.constant();
+            let ghost write = (self.loc(), value, view@);
+            let ghost original = request;
+            let tracked (mut point, pending) = request.prepare(key, write, state);
+            let ghost prior = point;
+            let Ghost(release) = self.store(value, Ordering::Release, Tracked(view), Tracked(&mut point));
+            proof {
+                let tracked publication = PeekPublication { location: self.loc(), value, release };
+                assert(point.hist().contains_timestamp(release.timestamp));
+                receipt = publication;
+                let tracked (restored, output) = R::finish(original, key, write, prior, view@, point, publication, pending);
+                state = restored;
+                completed = output;
+            }
+        });
+        (Tracked(completed), Ghost(receipt))
     }
 }
 
