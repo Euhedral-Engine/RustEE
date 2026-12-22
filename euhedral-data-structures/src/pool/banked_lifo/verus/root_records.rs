@@ -12,7 +12,6 @@ use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
 use super::super::encoding::{Encoding, FIRST_EPOCH};
-use super::super::record_allocate::CandidateLoan;
 use super::super::references::ReferenceCount;
 use super::super::tagged::census::CohortCensus;
 use super::super::tagged::{EpochDeparture, TaggedHead, cohort_encoding};
@@ -35,6 +34,7 @@ use super::refs_model::{
     DebtDraft, EscrowRight, RawRetainer, RecordDecrement, RecordPublication, ReferenceUnits,
     RootPublication,
 };
+use super::rejected_records::RejectedHandoff;
 use super::startup::RecordAllocation;
 
 euhedral_weak_memory::objective_tokens!(cohort_roots {
@@ -70,7 +70,7 @@ pub(in crate::pool::banked_lifo) tracked struct CohortCas {
 
 pub(in crate::pool::banked_lifo) tracked struct CohortRemoval {
     pub tracked actor: Option<SlotActor>,
-    pub tracked candidate_loan: Option<CandidateLoan>,
+    pub tracked transferred_candidate: Option<RejectedHandoff>,
     pub tracked retired_candidate: Option<bitmap_inventory::samples>,
     pub ghost retainer: Option<RawRetainer>,
     pub tracked owner: Option<LinkOwner>,

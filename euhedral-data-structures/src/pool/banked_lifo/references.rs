@@ -44,7 +44,7 @@ use super::trusted::refs_model::{
     release_debt_cover, units, units_weight,
 };
 #[cfg(verus_keep_ghost)]
-use super::trusted::rejected_records::RejectedRow;
+use super::trusted::rejected_records::{RejectedHandoff, RejectedRow, covers_handoff};
 #[cfg(verus_keep_ghost)]
 use super::trusted::root_records::{RootBudget, RootPinSource, RootZeroProgress};
 #[cfg(verus_keep_ghost)]
@@ -807,7 +807,7 @@ impl ReferenceCount {
             Tracked(raw): Tracked<Option<&SlotActorCatalog>>, Ghost(actor): Ghost<Option<nat>>,
             Tracked(unspent): Tracked<Option<EscrowRight>>
             -> receipt: Tracked<(Option<(ZeroReferenceCount, RecordLease)>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>,
-                Option<RawActorRight>, Ghost<Option<RawRetainer>>)>
+                Option<RawActorRight>, Ghost<Option<RawRetainer>>, Option<RejectedHandoff>)>
         requires self.wf(), held.acquired(self, old(vs)@, amount), carries_raw(held.token.multiset(), actor),
             raw.is_some() == actor.is_some(),
             unspent.is_some() ==> {
@@ -838,10 +838,12 @@ impl ReferenceCount {
                 permit.instance_id() == self.slot_catalog().0 && permit.key() == actor.unwrap() && permit.value().is_none()
             }
             &&& receipt@.3@.is_some() == (unspent.is_some() && before > amount)
+            &&& receipt@.4.is_some() == receipt@.3@.is_some()
             &&& receipt@.3@.is_some() ==> {
                 let subject = ((held.publication.instance_id(), held.birth), held.publication.value());
-                receipt@.3@.unwrap().witnessed(RecordDecrement { subject, before, prior, after, event, view: final(vs)@ },
-                    self.slot_catalog(), amount)
+                let dec = RecordDecrement { subject, before, prior, after, event, view: final(vs)@ };
+                &&& receipt@.3@.unwrap().witnessed(dec, self.slot_catalog(), amount)
+                &&& covers_handoff(receipt@.4.unwrap(), self.backing_id(), dec, receipt@.3@.unwrap())
             }
             &&& receipt@.0.is_some() == (before == amount)
             &&& receipt@.0.is_some() ==> {
@@ -875,7 +877,7 @@ impl ReferenceCount {
         no_unwind
     )]
     pub(super) fn release(&self, amount: u64) -> u64 {
-        proof_decl! { let tracked zero; let ghost evidence; let tracked returned; let ghost retained; }
+        proof_decl! { let tracked zero; let ghost evidence; let tracked returned; let ghost retained; let tracked handoff; }
         let value = verus_exec_expr! {{
             let value;
             open_atomic_invariant!(backing.inner() => registered => {
@@ -988,7 +990,9 @@ impl ReferenceCount {
                         if unspent.is_some() && word > amount {
                             assert(state.value().raw == old_model.raw);
                             let tracked birth = self.model.borrow().reject(held.birth, &mut state, unspent.tracked_unwrap());
-                            rejected = Some(registered.0.hand_off(&mut registered.1, birth, self.model.borrow(), &state));
+                            let tracked (row, receipt) = registered.0.hand_off(&mut registered.1, birth, self.model.borrow(), &state);
+                            rejected = Some(row);
+                            handoff = Some(receipt);
                             assert(state.value().raw == old_model.raw);
                             let raw_actor = state.value().raw.dom().choose();
                             let subject = ((held.publication.instance_id(), held.birth), held.publication.value());
@@ -997,6 +1001,7 @@ impl ReferenceCount {
                             retained = Some(RawRetainer::capture(self.model.borrow(), &state, raw_actor, decrement, amount));
                         } else {
                             retained = None;
+                            handoff = None;
                             if rejected.is_some() {
                                 let tracked row = rejected.tracked_unwrap();
                                 self.model.borrow().observe_rejected_raw(&state);
@@ -1011,7 +1016,7 @@ impl ReferenceCount {
             });
             value
         }};
-        proof_with! { |= Tracked((zero, Ghost(evidence), returned, Ghost(retained))) }
+        proof_with! { |= Tracked((zero, Ghost(evidence), returned, Ghost(retained), handoff)) }
         value
     }
 }

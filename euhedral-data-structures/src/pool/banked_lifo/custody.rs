@@ -85,6 +85,8 @@ use super::trusted::refs_model::{DebtDraft, EscrowRight, RawRetainer, RootPublic
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_model::{RecordDecrement, ReferenceUnits};
 #[cfg(verus_keep_ghost)]
+use super::trusted::rejected_records::{RejectedHandoff, covers_handoff};
+#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::group_view_history;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ThreadView;
@@ -1817,7 +1819,7 @@ impl BankedLifo {
             Tracked(records): Tracked<&IdStart::ready>, Tracked(epochs): Tracked<&IdStart::ready>, Ghost(actor): Ghost<Option<nat>>,
             Tracked(unspent): Tracked<Option<EscrowRight>>
             -> outcome: Tracked<(Ghost<(Option<RecordDecrement>, Option<(IdRelease, ThreadView)>)>,
-                Option<RawActorRight>, Option<bitmap_inventory::samples>, Ghost<Option<RawRetainer>>)>
+                Option<RawActorRight>, Option<bitmap_inventory::samples>, Ghost<Option<RawRetainer>>, Option<RejectedHandoff>)>
         requires
             held.is_some() == (id != FIRST_EPOCH), actor.is_some() ==> held.is_some(),
             self.free_records.started(*records), self.free_epochs.started(*epochs),
@@ -1848,8 +1850,13 @@ impl BankedLifo {
             outcome@.0@.0.is_some() == held.is_some(),
             outcome@.2.is_some() == outcome@.0@.1.is_some(),
             outcome@.3@.is_some() == (unspent.is_some() && outcome@.0@.0.unwrap().before > refs),
-            outcome@.3@.is_some() ==> outcome@.3@.unwrap().witnessed(
-                outcome@.0@.0.unwrap(), (self.slot_actor_id(), self.capacity()), refs),
+            outcome@.4.is_some() == outcome@.3@.is_some(),
+            outcome@.3@.is_some() ==> {
+                let dec = outcome@.0@.0.unwrap();
+                let retained = outcome@.3@.unwrap();
+                &&& retained.witnessed(dec, (self.slot_actor_id(), self.capacity()), refs)
+                &&& covers_handoff(outcome@.4.unwrap(), self.backing_id(), dec, retained)
+            },
             if outcome@.0@.0.is_some() {
                 let dec = outcome@.0@.0.unwrap();
                 &&& dec.witnessed(self.records@[id as int].ref_count(), refs, old(vs)@)
@@ -1874,7 +1881,7 @@ impl BankedLifo {
     pub(super) fn release_record(&self, id: usize, refs: u64) {
         if id == FIRST_EPOCH {
             return {
-                proof_with! { |= Tracked((Ghost((None, None)), None, None, Ghost(None))) }
+                proof_with! { |= Tracked((Ghost((None, None)), None, None, Ghost(None), None)) }
                 ()
             };
         }
@@ -1917,14 +1924,14 @@ impl BankedLifo {
             proof_with! { Tracked(vs), Tracked(zero), Tracked(slot), Tracked(records), Tracked(retired), Tracked(self.backing.borrow()) => Tracked(returned) }
             record.return_slot(&self.free_records, id);
             proof_decl! {
-                let tracked result = (Ghost((Some(decrement), Some((returned.0@, entered)))), released.2, Some(returned.1), released.3);
+                let tracked result = (Ghost((Some(decrement), Some((returned.0@, entered)))), released.2, Some(returned.1), released.3, released.4);
             }
             return {
                 proof_with! { |= Tracked(result) }
                 ()
             };
         }
-        proof_decl! { let tracked result = (Ghost((Some(decrement), None)), released.2, None, released.3); }
+        proof_decl! { let tracked result = (Ghost((Some(decrement), None)), released.2, None, released.3, released.4); }
         proof_with! { |= Tracked(result) }
         ()
     }

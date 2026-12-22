@@ -16,7 +16,7 @@ use super::inventory::bitmap_inventory;
 use super::metadata::MetadataKey;
 use super::pending::MemberIssue;
 use super::refs_model::{
-    CoverageUpdate, RecordPublication, ReferenceUnits, RejectedBirth, ref_model,
+    CoverageUpdate, RecordPublication, ReferenceUnits, RejectedBirth, RejectedCoverage, ref_model,
 };
 use super::rejected_records::{RejectedKey, RejectedRecord};
 
@@ -28,7 +28,8 @@ euhedral_weak_memory::objective_tokens!(backings {
     handles,
     roots,
     rejected_rows,
-    rejected_retirements
+    rejected_retirements,
+    rejected_handoffs
 });
 
 verus! {
@@ -271,7 +272,7 @@ impl BackingPred {
     pub(in crate::pool::banked_lifo) proof fn initialize(budget: InstanceId, namespace: int) -> (tracked registry: BackingInvariant)
         ensures registry.constant().0 == budget, registry.namespace() == namespace,
     {
-        let tracked (Tracked(instance), Tracked(ledger), _, _, _, _, _, _) =
+        let tracked (Tracked(instance), Tracked(ledger), _, _, _, _, _, _, _) =
             backings::Instance::new(budget, Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(),
                 Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty());
         let ghost id = instance.id();
@@ -306,6 +307,8 @@ tokenized_state_machine! {
             pub stored_roots: Map<RootKey, ReferenceUnits>,
             #[sharding(map)]
             pub rejected_rows: Map<RejectedKey, RejectedRecord>,
+            #[sharding(persistent_map)]
+            pub rejected_handoffs: Map<RejectedKey, RejectedCoverage>,
             #[sharding(storage_map)]
             pub rejected_births: Map<RejectedKey, RejectedBirth>,
             #[sharding(storage_map)]
@@ -376,6 +379,7 @@ tokenized_state_machine! {
                 init stored_issues = Map::empty();
                 init stored_roots = Map::empty();
                 init rejected_rows = Map::empty();
+                init rejected_handoffs = Map::empty();
                 init rejected_births = Map::empty();
                 init rejected_updates = Map::empty();
                 init rejected_returns = Map::empty();
@@ -387,6 +391,9 @@ tokenized_state_machine! {
         pub fn rejected_records_match(&self) -> bool {
             &&& self.state.rejected == self.rejected_rows
             &&& self.state.rejected_origins == self.rejected_births
+            &&& self.rejected_handoffs.dom() == self.state.rejected_origins.dom()
+            &&& forall|key: RejectedKey| #[trigger] self.rejected_handoffs.dom().contains(key) ==>
+                self.rejected_handoffs[key] == self.state.rejected_origins[key].value()
             &&& self.state.rejected_edits == self.rejected_updates
             &&& self.state.retired_rejections == self.rejected_returns
             &&& self.rejected_retirements.dom() == self.state.retired_rejections.dom()
@@ -424,6 +431,7 @@ tokenized_state_machine! {
                 };
                 add rejected_rows += [key => row];
                 deposit rejected_births += [key => birth];
+                add rejected_handoffs (union)= [key => birth.value()];
             }
         }
 
