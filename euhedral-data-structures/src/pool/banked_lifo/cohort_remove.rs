@@ -1,6 +1,8 @@
 // verus: proven
 //! Preparing and recycling a conditional cohort removal.
 
+mod operation;
+
 use super::BankedLifo;
 #[cfg(verus_keep_ghost)]
 use super::LifoHead;
@@ -307,7 +309,9 @@ impl BankedLifo {
                 &&& self.record_at(id)
                 &&& root.acquired(count, old(view)@, (available as u64 + 1) as u64) && root.ordinary()
                 &&& pin.acquired(count, old(view)@, 1) && carries_raw(pin.token.multiset(), actor)
-                &&& root.birth == pin.birth && root.publication == pin.publication
+                &&& root.birth == pin.birth
+                &&& root.publication.instance_id() == pin.publication.instance_id()
+                &&& root.publication.value() == pin.publication.value()
                 &&& self.epoch_at(root.publication.value().epoch.index(), root.publication.value().epoch)
             },
         ensures

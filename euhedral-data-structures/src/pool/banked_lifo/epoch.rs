@@ -118,7 +118,10 @@ impl Epoch {
         &&& key.0 == self.cursor.loc() && key.1 == self.suffix.loc()
         &&& key.2 == self.key().writer && key.3 == self.key() && key.5 == self.ref_count().key().3
         &&& key.6 == self.permanent()
-        &&& self.permanent@.is_some() ==> self.permanent@.unwrap().id() == key.2
+        &&& self.permanent@.is_some() ==> {
+            &&& self.permanent@.unwrap().id() == key.2
+            &&& self.permanent@.unwrap()@.presence == key.4
+        }
     }
 
     pub(super) closed spec fn namespace(&self) -> int { self.fields@.namespace() }

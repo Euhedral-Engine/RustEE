@@ -1,0 +1,7 @@
+# Cohort removal
+
+A pop with a live admission can try to remove the current first slot while the cohort remains open. The original admission or a revalidated raw pin keeps the source record's metadata lease live across the successor read and comparison. The replacement record gets a separate bitmap lease. Lease uniqueness excludes the live source index even when both records point to the permanent epoch. A failed reservation carries the observations for the entire bounded prefix or identifies intervening allocator progress. [Preparation and record release](../../src/pool/banked_lifo/cohort_remove.rs)
+
+The root comparison uses the exact observed record birth and first-link write. On success, it transfers the removed link and the old root's ordinary references. The decrement joins those references with the reference used by the operation. It returns an idle raw-pin permit when the caller supplied one. For a promoted admission, completion also returns its idle epoch charge. [Strong root comparison](../../src/pool/banked_lifo/tagged/cohort/update.rs)
+
+A losing comparison returns the original admission for retry and retires the unpublished candidate's budget. The physical decrement determines whether the metadata slot can return immediately. A concurrent speculative pin can keep the record live until its own release. The receipt identifies the original comparison and the exact record birth released on either outcome. [Removal operation](../../src/pool/banked_lifo/cohort_remove/operation.rs)

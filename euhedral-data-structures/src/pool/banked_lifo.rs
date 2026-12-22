@@ -188,26 +188,6 @@ impl BankedLifo {
         Some(top)
     }
 
-    fn remove_pinned(
-        &self,
-        head: &LifoHead,
-        expected: u64,
-        available: u32,
-        id: usize,
-        epoch: usize,
-    ) -> Option<u32> {
-        self.settle_debt(id);
-        let top = self.record_slot(head, id);
-        let proposed = self.propose_removal(top, available, epoch)?;
-        if Self::replace(head, expected, self.encoding.pack(available, proposed)) {
-            self.release_removed_record(id, available);
-            Some(top)
-        } else {
-            self.release_proposed_record(proposed, available);
-            None
-        }
-    }
-
     fn pop_detached(&self, head: &LifoHead, id: usize) -> u32 {
         let epoch = self.epoch(head, id);
         let mut current = epoch.fetch_or_cursor(0, Acquire);

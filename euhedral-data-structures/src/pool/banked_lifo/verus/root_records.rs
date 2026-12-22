@@ -11,22 +11,24 @@ use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
-use super::super::{BankedLifo, LifoHead};
 use super::super::encoding::{Encoding, FIRST_EPOCH};
 use super::super::references::ReferenceCount;
 use super::super::word::{END, UNINITIALIZED};
+use super::super::{BankedLifo, LifoHead};
 use super::active_chain::{EpochRegistration, root_epoch};
-use super::backings::{BackingPred, BackingState, MemberHandle, RootHold};
+use super::backings::{BackingPred, BackingState, ChargeTicket, MemberHandle, RootHold};
 use super::chain::{LinkDirectory, publication_in};
 use super::debt_calls::{DebtCommitted, DebtCustody, DebtInstall, DebtInvariant, DebtOrigin};
 use super::epoch_word::EpochAdoption;
 use super::id_model::IdRelease;
-use super::link_model::LinkPublication;
+use super::link_model::{LinkOwner, LinkPublication};
 use super::metadata::MetadataKey;
+use super::pending::BackedPop;
 use super::refs_history::RawRecordPin;
 use super::refs_model::{
     DebtDraft, EscrowRight, RecordDecrement, RecordPublication, ReferenceUnits, RootPublication,
 };
+use super::startup::RecordAllocation;
 
 euhedral_weak_memory::objective_tokens!(cohort_roots {
     Instance,
@@ -56,6 +58,18 @@ pub(in crate::pool::banked_lifo) tracked struct CohortCas {
     pub ghost event: UpdateData,
     pub tracked roots: Option<(cohort_roots::messages, cohort_roots::messages)>,
     pub tracked prior_debt: Option<DebtCommitted>,
+}
+
+pub(in crate::pool::banked_lifo) tracked struct CohortRemoval {
+    pub tracked owner: Option<LinkOwner>,
+    pub tracked retry: Option<(BackedPop, Option<ReferenceUnits>)>,
+    pub tracked epoch_permit: Option<ChargeTicket>,
+    pub tracked raw_permit: Option<RawActorRight>,
+    pub tracked comparison: Option<CohortCas>,
+    pub ghost allocation: RecordAllocation,
+    pub ghost proposed: Option<(PublicationKey, RecordPublication)>,
+    pub ghost compared: Option<(ThreadView, ThreadView)>,
+    pub ghost release: Option<(RecordDecrement, Option<(IdRelease, ThreadView)>)>,
 }
 
 pub(in crate::pool::banked_lifo) tracked struct CohortSample {
