@@ -49,7 +49,15 @@ runtime enforcement, and safe-API behavior outside them remains unresolved.
 
 A consumer can `poll` one element, `peek` at it, `drain` up to a limit into a closure, `drain_while`
 up to the first element a `stop` predicate matches (leaving it queued), or `drain_to` another
-queue's producer or a `Vec`. With a `Multi` consumer, `poll` returns `None` and `drain` stops early if another consumer is in the queue. `with_max_consume_batch` caps how many elements one consumer takes at a time.
+queue's producer or a `Vec`. Peek and poll can return `None` when the first item is unavailable.
+Drain stops at that position and leaves later items queued. A `Multi` consumer can also return
+`None` or stop draining when another consumer is active. `with_max_consume_batch` caps how many
+elements one consumer takes at a time.
+
+`size_long` is exact at rest and is an estimate while a thread is adding or removing items.
+A single producer can publish items before updating the tail. Multiple producers claim tail
+positions before publishing the items in them. The size estimate can lag published single-producer
+items or include multi-producer positions whose items are unavailable.
 
 ### Plain queue
 
