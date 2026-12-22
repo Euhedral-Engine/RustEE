@@ -1,6 +1,8 @@
 // verus: proven
 //! Bounded slots borrow the original allocation through Core.
 
+#[cfg(verus_keep_ghost)]
+use super::producer_slot::view_selects_tail_chunk;
 use super::{Core, SlotStorage};
 use crate::atomics::padding::padded_get;
 use crate::queues::chunk::raw_owner::borrow_raw;
@@ -160,20 +162,19 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let tracked initial = self.bounded_chunk.borrow().tracked_borrow();
             let tracked (lease, pointer_right, Ghost(stamp)) = initial.tail_loan(
                 self.head_chunk_id(), self.tail_chunk_loc(), binding.pointer(), binding.slot_values());
-            let ghost observed;
+            let ghost expected = binding.pointer();
+            assert forall |read: nat| #[trigger] pointer_right.hist().contains_timestamp(read) implies
+                pointer_right.hist().value(read) == expected by {
+                assert(read == stamp);
+            };
+            assert(view_selects_tail_chunk(*pointer_right, view@, expected));
         }
-        let pointer = {
-            proof_with! { Tracked(pointer_right), Tracked(view) => Ghost(observed) }
-            padded_get(&self.producer).read_chunk()
-        };
-        proof! {
-            assert(pointer_right.hist().contains_timestamp(observed.timestamp));
-            assert(observed.timestamp == stamp);
+        proof_decl! { let ghost _observed; }
+        // SAFETY: This role protects the original stationary chunk for the returned loan.
+        unsafe {
+            proof_with! { Ghost(expected), Tracked(lease), Tracked(pointer_right), Tracked(view) => Ghost(_observed) }
+            self.producer_tail_slot(position)
         }
-        // SAFETY: The original Core allocation is borrowed for the entire returned lifetime.
-        let chunk =
-            verus_exec_expr! { unsafe { borrow_raw(pointer, Tracked(lease), Tracked(&*view)) } };
-        unsafe { self.slot_at(chunk, position) }
     }
 
     /// Commits the tail after the corresponding slot Release.
