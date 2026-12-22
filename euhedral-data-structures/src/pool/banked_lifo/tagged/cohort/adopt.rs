@@ -218,6 +218,7 @@ impl TaggedHead {
             receipt@.0.instance_id() == self.record_log_id(),
             receipt@.0.key() == closed.value().closure.unwrap().epoch,
             receipt@.0.key().presence == epoch.presence_id(),
+            epoch.access_reset(*access).presence == epoch.presence_id(),
             receipt@.0.value() == epoch.access_reset(*access).cursor.last + 1,
             epoch.cursor_published(*access, final(vs)@),
             {

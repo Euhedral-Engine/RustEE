@@ -2,7 +2,8 @@
 //! Publication rights for records installed as the cohort root.
 
 use super::{RawActorRight, UniqueKeyValueToken};
-use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, UpdateData};
+use core::sync::atomic::Ordering::{AcqRel, Acquire};
+use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, UpdateData, update_fail, update_success};
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use verus_state_machines_macros::tokenized_state_machine;
 use vstd::invariant::OpenInvariantCredit;
@@ -10,6 +11,7 @@ use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
+use super::super::{BankedLifo, LifoHead};
 use super::super::encoding::{Encoding, FIRST_EPOCH};
 use super::super::references::ReferenceCount;
 use super::super::word::{END, UNINITIALIZED};
@@ -69,6 +71,61 @@ pub(in crate::pool::banked_lifo) tracked struct ClearedRoot {
     pub ghost entered: ThreadView,
     pub ghost compared: ThreadView,
     pub ghost released: Option<(RecordDecrement, Option<(IdRelease, ThreadView)>)>,
+}
+
+impl ClearedRoot {
+    pub(in crate::pool::banked_lifo) open spec fn witnessed(
+        self, lifo: &BankedLifo, head: &LifoHead, expected: u64, id: usize,
+        observed: CohortMessage, finished: ThreadView,
+    ) -> bool {
+        &&& finished.contains(self.compared) && self.compared.contains(self.entered)
+        &&& self.cas.before.loc() == head.fast.tagged.cohort_loc()
+        &&& self.cas.after.loc() == head.fast.tagged.cohort_loc()
+        &&& self.cas.event.success_order == AcqRel
+        &&& self.cas.event.failure_order == Some(Acquire) && self.cas.event.weak == Some(false)
+        &&& if self.cas.roots.is_some() {
+            let (prior, following) = self.cas.roots.unwrap();
+            let successor = lifo.encoding.word(0, lifo.encoding.empty_id());
+            &&& update_success(self.cas.before, self.cas.after, self.entered, self.compared,
+                expected, successor, AcqRel, self.cas.event)
+            &&& prior.instance_id() == head.fast.tagged.record_log_id()
+            &&& following.instance_id() == prior.instance_id()
+            &&& prior.key() == self.cas.event.load_timestamp && following.key() == prior.key() + 1
+            &&& self.cas.before.hist().is_max_timestamp(prior.key())
+            &&& self.cas.after.hist().is_max_timestamp(following.key())
+            &&& prior.value().word == expected
+            &&& prior.value().identity == observed.identity
+            &&& prior.value().publication == observed.publication
+            &&& prior.value().view == self.cas.event.load_message_view
+            &&& following.value().view == self.cas.event.store_message_view
+            &&& following.value().word == successor
+            &&& following.value().identity.is_none() && following.value().publication.is_none()
+            &&& self.released.is_some() == (id != FIRST_EPOCH)
+            &&& self.released.is_some() ==> {
+                let (dec, vacancy) = self.released.unwrap();
+                &&& dec.subject == (prior.value().identity.unwrap(), prior.value().publication.unwrap())
+                &&& dec.witnessed(lifo.records@[id as int].ref_count(), 1, self.compared)
+                &&& dec.before >= 1 && finished.contains(dec.view)
+                &&& vacancy.is_some() == (dec.before == 1)
+                &&& if vacancy.is_some() {
+                    let (bit, entered) = vacancy.unwrap();
+                    &&& entered.contains(dec.view)
+                    &&& lifo.free_records.released(id, bit, entered, finished)
+                } else {
+                    finished == dec.view
+                }
+            }
+        } else {
+            &&& self.released.is_none() && finished == self.compared
+            &&& self.cas.before == self.cas.after
+            &&& {
+                let actual = self.cas.before.hist().value(self.cas.event.load_timestamp);
+                &&& actual != expected
+                &&& update_fail(self.cas.before, self.cas.after, self.entered, finished,
+                    actual, Acquire, self.cas.event)
+            }
+        }
+    }
 }
 
 pub(in crate::pool::banked_lifo) tracked struct CohortPin<'a> {

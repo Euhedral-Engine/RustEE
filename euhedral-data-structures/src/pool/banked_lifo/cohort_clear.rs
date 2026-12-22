@@ -4,6 +4,8 @@
 #[cfg(verus_keep_ghost)]
 use super::encoding::FIRST_EPOCH;
 #[cfg(verus_keep_ghost)]
+use super::epoch::Epoch;
+#[cfg(verus_keep_ghost)]
 use super::tagged::tag;
 #[cfg(verus_keep_ghost)]
 use super::trusted::active_chain::{EpochRegistration, RootEdit, root_epoch};
@@ -15,7 +17,7 @@ use super::trusted::debt_calls::DebtCommitted;
 use super::trusted::epoch_word::{EpochAccess, EpochReset};
 #[cfg(verus_keep_ghost)]
 use super::trusted::root_records::{
-    ClearedRoot, CohortAction, CohortRecords, RootDependency, registered_epoch,
+    ClearedRoot, CohortAction, CohortMessage, CohortRecords, RootDependency, registered_epoch,
 };
 #[cfg(verus_keep_ghost)]
 use super::trusted::tags::MarkObservation;
@@ -25,9 +27,7 @@ use super::trusted::{BankedReady, CohortRoots};
 use super::word::{COHORT, UNINITIALIZED};
 use super::{BankedLifo, LifoHead};
 #[cfg(verus_keep_ghost)]
-use core::sync::atomic::Ordering::{AcqRel, Acquire};
-#[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::{group_view_history, update_fail, update_success};
+use euhedral_weak_memory::atomic_weak::group_view_history;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
 use vstd::prelude::*;
@@ -35,49 +35,6 @@ use vstd::prelude::*;
 verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};
-
-#[cfg(verus_keep_ghost)]
-impl ClearedRoot {
-    pub(super) open spec fn witnessed(self, lifo: &BankedLifo, head: &LifoHead, expected: u64, id: usize, finished: ThreadView) -> bool {
-        &&& finished.contains(self.compared) && self.compared.contains(self.entered)
-        &&& self.cas.before.loc() == head.fast.tagged.cohort_loc()
-        &&& self.cas.after.loc() == head.fast.tagged.cohort_loc()
-        &&& self.cas.event.success_order == AcqRel
-        &&& self.cas.event.failure_order == Some(Acquire) && self.cas.event.weak == Some(false)
-        &&& if self.cas.roots.is_some() {
-            let (prior, following) = self.cas.roots.unwrap();
-            let successor = lifo.encoding.word(0, lifo.encoding.empty_id());
-            &&& update_success(self.cas.before, self.cas.after, self.entered, self.compared,
-                expected, successor, AcqRel, self.cas.event)
-            &&& prior.instance_id() == head.fast.tagged.record_log_id()
-            &&& following.instance_id() == prior.instance_id()
-            &&& prior.key() == self.cas.event.load_timestamp && following.key() == prior.key() + 1
-            &&& following.value().word == successor
-            &&& following.value().identity.is_none() && following.value().publication.is_none()
-            &&& self.released.is_some() == (id != FIRST_EPOCH)
-            &&& self.released.is_some() ==> {
-                let (dec, vacancy) = self.released.unwrap();
-                &&& dec.subject == (prior.value().identity.unwrap(), prior.value().publication.unwrap())
-                &&& dec.witnessed(lifo.records@[id as int].ref_count(), 1, self.compared)
-                &&& vacancy.is_some() == (dec.before == 1)
-                &&& vacancy.is_some() ==> {
-                    let (bit, entered) = vacancy.unwrap();
-                    &&& entered.contains(dec.view)
-                    &&& lifo.free_records.released(id, bit, entered, finished)
-                }
-            }
-        } else {
-            &&& self.released.is_none() && finished == self.compared
-            &&& self.cas.before == self.cas.after
-            &&& {
-                let actual = self.cas.before.hist().value(self.cas.event.load_timestamp);
-                &&& actual != expected
-                &&& update_fail(self.cas.before, self.cas.after, self.entered, finished,
-                    actual, Acquire, self.cas.event)
-            }
-        }
-    }
-}
 
 } // verus!
 
@@ -134,7 +91,7 @@ impl BankedLifo {
                 &&& observed.value().publication == Some(held.snapshot().unwrap().publication.value())
                 &&& observed.value().identity == Some((held.snapshot().unwrap().publication.instance_id(), held.snapshot().unwrap().birth))
             },
-        ensures output@.entered == old(vs)@, output@.witnessed(self, head, expected, id, final(vs)@),
+        ensures output@.entered == old(vs)@, output@.witnessed(self, head, expected, id, observed.value(), final(vs)@),
         no_unwind
     )]
     #[allow(
@@ -252,6 +209,7 @@ impl BankedLifo {
             },
         ensures
             final(vs)@.contains(old(vs)@),
+            id == FIRST_EPOCH ==> cleared@.0 == held,
             cleared@.0.snapshot().is_some() == held.snapshot().is_some(),
             cleared@.0.for_registry(self.backing_id()),
             cleared@.0.member.is_some() == held.member.is_some(),
@@ -267,11 +225,31 @@ impl BankedLifo {
             cleared@.1.key() == observed.value().closure.unwrap().epoch,
             cleared@.1.value() == observed.value().closure.unwrap().epoch.reset_at + 1,
             cleared@.2.entered.contains(old(vs)@),
-            cleared@.2.witnessed(self, head, expected, id, final(vs)@),
-            cleared@.3@.birth == cleared@.1.key().identity.birth,
-            cleared@.3@.cursor.last + 1 == cleared@.1.value(),
-            cleared@.3@.cursor.point.get_timestamp(final(vs)@).is_some(),
-            cleared@.3@.cursor.point.get_timestamp(final(vs)@).unwrap() > cleared@.3@.cursor.last,
+            cleared@.2.witnessed(self, head, expected, id, observed.value(), final(vs)@),
+            {
+                let registration = cleared@.1.key();
+                let counted = registration.identity.birth.is_some();
+                let index = registration.identity.index();
+                let epoch = if counted { self.epochs@[index as int] } else { head.initial_epoch };
+                let reset = cleared@.3@;
+                let finished = final(vs)@;
+                &&& counted ==> index < self.epochs@.len()
+                &&& epoch.key() == registration.identity.key
+                &&& !counted ==> reset == head.initial_epoch.access_reset(EpochAccess::Permanent)
+                &&& observed.value().publication.is_some() ==> reset == observed.value().publication.unwrap().epoch_reset
+                &&& reset.birth == registration.identity.birth
+                &&& reset.pending == Some(registration.pending)
+                &&& reset.domain == Some(registration.domain)
+                &&& reset.presence == registration.presence && reset.presence == epoch.presence_id()
+                &&& reset.cursor.point.loc() == epoch.cursor_loc()
+                &&& reset.cursor.last + 1 == cleared@.1.value()
+                &&& reset.cursor.point.get_timestamp(finished).is_some()
+                &&& reset.cursor.point.get_timestamp(finished).unwrap() > reset.cursor.last
+                &&& forall|selected: &Epoch, access: EpochAccess|
+                    *selected == epoch && selected.can_access(access, finished)
+                        && #[trigger] selected.access_reset(access) == reset
+                    ==> selected.cursor_published(access, finished)
+            },
         no_unwind
     )]
     #[allow(
@@ -358,6 +336,13 @@ impl BankedLifo {
                 let publication = epoch.inline_publication(vs@);
                 assert(publication.reset.pending.is_some() && publication.reset.domain.is_some());
                 assert(origin == head.fast.tagged.inline_registration());
+                assert(origin.inline_reset == Some(reset));
+                if observed.value().publication.is_some() {
+                    let published = observed.value().publication.unwrap();
+                    assert(published.epoch.birth.is_none());
+                    assert(EpochRegistration::from_record(published) == origin);
+                    assert(published.epoch_reset == reset);
+                }
             } else {
                 let publication = support.snapshot().unwrap().publication.value();
                 assert(EpochRegistration::described_by(publication));
@@ -402,6 +387,21 @@ impl BankedLifo {
                 units.forward(self.records@[id as int].ref_count(), settled_view, vs@, amount);
             }
             epoch.keep_cursor_publication(access, after_adoption, vs@);
+            assert(epoch.key() == keep.key().identity.key);
+            assert(reset.birth == keep.key().identity.birth);
+            assert(reset.pending == Some(keep.key().pending));
+            assert(reset.domain == Some(keep.key().domain));
+            assert(reset.presence == keep.key().presence && reset.presence == epoch.presence_id());
+            assert(reset.cursor.point.loc() == epoch.cursor_loc());
+            assert(reset.cursor.last + 1 == keep.value());
+            assert(reset.cursor.point.get_timestamp(vs@).is_some());
+            assert(reset.cursor.point.get_timestamp(vs@).unwrap() > reset.cursor.last);
+            assert forall|selected: &Epoch, reader: EpochAccess|
+                *selected == *epoch && selected.can_access(reader, vs@)
+                    && #[trigger] selected.access_reset(reader) == reset
+                implies selected.cursor_published(reader, vs@) by {
+            }
+
             let tracked cleared = (support, keep, root, Ghost(reset));
         }
         proof_with! { |= Tracked(cleared) }
