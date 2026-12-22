@@ -22,14 +22,14 @@ use super::super::trusted::refs_model::{RawRetainer, RecordDecrement, ReferenceU
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::rejected_records::{RejectedHandoff, covers_handoff};
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::root_records::{CohortCas, RootProposal};
+use super::super::trusted::root_records::{CohortCas, RootProposal, debt_on_head};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::startup::BankedReady;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::{RawActorRight, SlotActor, SlotActorCatalog};
 use super::super::{BankedLifo, LifoHead};
 #[cfg(verus_keep_ghost)]
-use core::sync::atomic::Ordering::Acquire;
+use core::sync::atomic::Ordering::{AcqRel, Acquire};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{group_view_history, update_fail};
 #[cfg(verus_keep_ghost)]
@@ -81,6 +81,10 @@ impl BankedLifo {
             final(view)@.contains(settled@.compared) && settled@.compared.contains(old(view)@),
             settled@.comparison.roots.is_some() == pushed,
             settled@.comparison.failed.is_some() == !pushed,
+            settled@.comparison.before.loc() == head.fast.tagged.cohort_loc(),
+            settled@.comparison.after.loc() == head.fast.tagged.cohort_loc(),
+            settled@.comparison.event.success_order == AcqRel,
+            settled@.comparison.event.failure_order == Some(Acquire), settled@.comparison.event.weak == Some(false),
             settled@.release.is_some() == !pushed,
             if pushed {
                 &&& final(view)@ == settled@.compared
@@ -91,14 +95,26 @@ impl BankedLifo {
                 &&& settled@.idle.is_none() && settled@.actor.is_none()
                 &&& settled@.revision.is_none() && settled@.retainer.is_none() && settled@.handoff.is_none()
                 &&& settled@.debt.is_some() == (previous.1 != self.encoding.empty_id())
-                &&& settled@.debt.is_some() ==> Some(settled@.debt.unwrap().value()) == settled@.comparison.roots.unwrap().1.value().debt
+                &&& settled@.comparison.roots.unwrap().0.value().describes(self.encoding, self.free_records.start_id(), previous)
+                &&& settled@.comparison.roots.unwrap().1.value().describes(self.encoding, self.free_records.start_id(), (available, id))
+                &&& settled@.debt.is_some() ==> {
+                    let debt = settled@.debt.unwrap();
+                    let current = settled@.comparison.roots.unwrap().1.value();
+                    &&& Some(debt.value()) == current.debt && Some(debt.key()) == current.identity
+                    &&& debt.instance_id() == self.debt_id()
+                    &&& debt.value().install.before == settled@.comparison.before
+                    &&& debt.value().install.after == settled@.comparison.after
+                    &&& debt.value().install.event == settled@.comparison.event
+                    &&& debt_on_head(debt.value(), self.encoding, self.free_records.keys(),
+                        self.backing_id(), self.free_epochs.keys(), head.fast.tagged.inline_registration())
+                }
             } else {
                 let cas = settled@.comparison;
                 let failed = cas.failed.unwrap();
                 let (dec, returned) = settled@.release.unwrap();
                 &&& failed.instance_id() == head.fast.tagged.record_log_id()
                 &&& failed.key() == cas.event.load_timestamp && failed.value().view == cas.event.load_message_view
-                &&& cas.before == cas.after && cas.before.loc() == head.fast.tagged.cohort_loc()
+                &&& cas.before == cas.after
                 &&& failed.value().word != expected
                 &&& update_fail(cas.before, cas.after, old(view)@, settled@.compared, failed.value().word, Acquire, cas.event)
                 &&& settled@.retry == Some(edit) && settled@.idle == actors.idle && settled@.actor == Some(loan.actor())
