@@ -29,7 +29,7 @@ use super::super::super::trusted::create_open_invariant_credit;
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::debt_calls::{DebtCommitted, DebtInstall};
 #[cfg(verus_keep_ghost)]
-use super::super::super::trusted::refs_model::ReferenceUnits;
+use super::super::super::trusted::refs_model::{EscrowRight, ReferenceUnits};
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::refs_model::carries_raw;
 #[cfg(verus_keep_ghost)]
@@ -98,6 +98,34 @@ proof fn validate_root_ref(
     let tracked budget = roots.live_budget(budget, records);
     let tracked (held, Ghost(weight)) = budget.live(backing, publication, row.root.unwrap().1, row.backing, available, root_view);
     count.agree_live(held, pin, credit, acquired, (root_view, caller), weight, amount);
+}
+
+/// Convert the pin to ordinary predecessor debt and return its idle raw right.
+proof fn escrow_predecessor_pin(
+    tracked count: &ReferenceCount, tracked units: ReferenceUnits, tracked right: EscrowRight,
+    tracked catalog: &SlotActorCatalog, tracked credit: OpenInvariantCredit,
+    entered: ThreadView, returned: ThreadView, tracked backing: &mut BackingState,
+) -> (tracked settled: (ReferenceUnits, RawActorRight))
+    requires
+        count.wf(), units.acquired(count, entered, 1), returned.contains(entered),
+        units.raw_actor().is_some(), carries_raw(units.token.multiset(), units.raw_actor()),
+        right.instance_id() == count.id() && right.key() == units.birth,
+        (catalog.id(), catalog.capacity()) == count.slot_catalog(),
+        BackingPred::well_formed(*old(backing), count.backing_id()), old(backing).1.1.1.instance_id() == catalog.id(),
+    ensures
+        settled.0.acquired(count, returned, 1), settled.0.ordinary(),
+        settled.0.birth == units.birth && settled.0.publication == units.publication,
+        settled.1.instance_id() == catalog.id() && settled.1.key() == units.raw_actor().unwrap(),
+        settled.1.value().is_none(),
+        BackingPred::well_formed(*final(backing), count.backing_id()),
+        final(backing).0 == old(backing).0 && final(backing).1.0 == old(backing).1.0,
+        final(backing).1.1.0 == old(backing).1.1.0,
+        final(backing).1.1.1.instance_id() == catalog.id(),
+        final(backing).1.1.1.value() == old(backing).1.1.1.value().remove(units.raw_actor().unwrap()),
+    opens_invariants [count.namespace()]
+{
+    units.forward(count, entered, returned, 1);
+    count.escrow_current_unit(units, right, catalog, credit, returned, backing)
 }
 
 /// Match a withdrawn member reference to the structural hold of the same root.
@@ -773,11 +801,12 @@ impl TaggedHead {
                                 let tracked (count, units) = push_pin.tracked_unwrap();
                                 let tracked bundle = retired.tracked_borrow();
                                 let amount = (previous.0 + 1) as u64;
-                                units.forward(count, caller, vs@, 1);
                                 bundle.forward_for(count.key(), step.store_message_view, vs@, amount);
                                 let tracked right = escrow.tracked_unwrap();
                                 let tracked catalog = catalog.tracked_unwrap();
-                                let tracked settled = count.escrow_current_unit(units, right, catalog, escrow_credit, vs@, &mut registered);
+                                let tracked settled = escrow_predecessor_pin(
+                                    count, units, right, catalog, escrow_credit, caller, vs@, &mut registered,
+                                );
                                 ready_actor = Some(settled.1);
                                 pin = Some(settled.0);
                             } else {

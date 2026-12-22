@@ -451,7 +451,7 @@ impl ProposalCustody {
             Self::wf(*final(state)), Self::registry(*final(state)) == Self::registry(*old(state)),
             Self::id(*final(state)) == Self::id(*old(state)),
             Self::active(*final(state)) == Self::active(*old(state)).remove(proposal.actor().key()),
-            sponsor.0 == proposal.actor(),
+            sponsor.0 == proposal.actor(), sponsor.0.instance_id() == Self::registry(*old(state)).1,
             sponsor.1.instance_id() == Self::registry(*old(state)).0,
             sponsor.1.instance_id() == proposal.occupation().inventory,
             sponsor.1.key() == proposal.occupation().birth,
@@ -462,6 +462,7 @@ impl ProposalCustody {
         let owner = proposal.ticket.value();
         state.0.current_ticket(id, owner, &state.1.0, &proposal.ticket);
         let tracked guarded = state.0.sponsor_at(id, &state.1.0);
+        assert(guarded.0.instance_id() == Self::registry(*state).1);
         assert(guarded.1.instance_id() == proposal.occupation().inventory);
         assert(guarded.1.value() == (proposal.occupation().index, proposal.actor().instance_id(), id));
         let tracked sponsor = state.0.collect(id, owner, &mut state.1.0, proposal.ticket);
@@ -504,6 +505,10 @@ impl ProposalCustody {
             assert(false);
         }
         let root = InstalledOccupation { occupation, publication: cas.roots.unwrap().1, claim: right };
+        assert(root.names(state.0.inventory(), index));
+        assert(right.instance_id() == state.0.inventory());
+        assert(right.key() == root.occupation.birth);
+        assert(right.value().0 == index && right.value().1 == state.0.catalog());
         state.0.install_root(root, right, &mut state.1.1, right);
         actor
     }
