@@ -7,97 +7,31 @@ use super::epoch::CursorObservation;
 use super::epoch::Epoch;
 use super::link::NextLink;
 #[cfg(verus_keep_ghost)]
-use super::trusted::backings::{MemberId, MemberKey, ReleasedBacking, released_for};
-#[cfg(verus_keep_ghost)]
-use super::trusted::chain::{OwnedChain, top};
+use super::trusted::backings::{MemberId, MemberKey};
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_word::{EpochAccess, SuffixWalk};
 #[cfg(verus_keep_ghost)]
-use super::trusted::link_model::{ChainWalk, describes_links};
+use super::trusted::link_model::describes_links;
 #[cfg(verus_keep_ghost)]
-use super::trusted::pending::{BackedDrain, PendingSuffix};
+use super::trusted::pending::BackedDrain;
 use super::word::{END, INIT};
 use core::sync::atomic::Ordering::{AcqRel, Acquire};
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::{
-    AtomicPointsTo, UpdateData, group_view_history, update_fail, update_success,
-};
+use euhedral_weak_memory::atomic_weak::group_view_history;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
+use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
 use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+mod receipt;
+#[cfg(verus_keep_ghost)]
+pub(super) use receipt::InstalledSuffix;
+#[cfg(verus_keep_ghost)]
+use receipt::SuffixUpdate;
 
 verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};
-
-pub(super) ghost struct SuffixUpdate {
-    pub before: AtomicPointsTo<u32>,
-    pub after: AtomicPointsTo<u32>,
-    pub event: UpdateData,
-    pub entered: ThreadView,
-    pub exchanged: Option<bool>,
-}
-
-pub(super) tracked struct InstalledSuffix {
-    pub tracked notice: PendingSuffix,
-    pub tracked chain: Option<OwnedChain>,
-    pub tracked released: Option<ReleasedBacking>,
-    pub ghost update: SuffixUpdate,
-}
-
-impl InstalledSuffix {
-    pub(super) open spec fn witnessed(
-        self, epoch: &Epoch, access: EpochAccess, cursor: CursorObservation, drain: Option<BackedDrain>,
-        first: u32, invoked: ThreadView, returned: ThreadView,
-    ) -> bool {
-        let update = self.update;
-        let event = update.event;
-        let (installed_at, slot) = self.notice.value();
-        &&& first == slot && first < cursor.binding.value().limit
-        &&& self.notice.instance_id() == cursor.binding.instance_id()
-        &&& epoch.access_reset(access).suffix.last < installed_at
-        &&& update.after.hist().contains_timestamp(installed_at)
-        &&& update.after.hist().value(installed_at) == first
-        &&& update.entered.contains(invoked) && returned.contains(update.entered)
-        &&& update.before.loc() == epoch.suffix_loc() && update.after.loc() == epoch.suffix_loc()
-        &&& match update.exchanged {
-            Some(true) => {
-                &&& event.success_order == AcqRel && event.failure_order == Some(Acquire)
-                &&& event.weak == Some(false)
-                &&& update.before.hist().is_max_timestamp(event.load_timestamp)
-                &&& update.after.hist().is_max_timestamp(event.load_timestamp + 1)
-                &&& installed_at == event.load_timestamp + 1
-                &&& update_success(update.before, update.after, update.entered, returned, INIT, first, AcqRel, event)
-            },
-            Some(false) => {
-                &&& event.success_order == AcqRel && event.failure_order == Some(Acquire)
-                &&& event.weak == Some(false)
-                &&& update.before == update.after
-                &&& installed_at <= event.load_timestamp
-                &&& update_fail(update.before, update.after, update.entered, returned, first, Acquire, event)
-            },
-            None => {
-                let order = event.success_order;
-                &&& order == Acquire || order == AcqRel
-                &&& event.failure_order.is_none() && event.weak.is_none()
-                &&& update.before.hist().is_max_timestamp(event.load_timestamp)
-                &&& update.after.hist().is_max_timestamp(event.load_timestamp + 1)
-                &&& installed_at <= event.load_timestamp
-                &&& update_success(update.before, update.after, update.entered, returned, first, first | 0, order, event)
-            },
-        }
-        &&& self.chain.is_some() == drain.is_some()
-        &&& self.released.is_some() == drain.is_some()
-        &&& drain.is_some() ==> {
-            let chain = self.chain.unwrap();
-            &&& top(chain.order) == first
-            &&& chain.order.len() == drain.unwrap().0.cut()
-            &&& chain.order.len() == cursor.binding.value().cut
-            &&& chain.valid(cursor.binding.value().directory, returned)
-            &&& released_for(self.released.unwrap(), drain.unwrap().1)
-        }
-    }
-}
 
 } // verus!
 
@@ -170,42 +104,19 @@ impl BankedLifo {
             let tracked prefix;
             let tracked drain = sampled.2;
         }
-        let length = {
-            proof_with! { Tracked(&mut *vs), Ghost(link_ns) => Tracked(length_walk) }
-            NextLink::chain_length(&self.links, slot)
+        let (count, terminal) = {
+            proof_with! { Tracked(&mut *vs), Ghost(link_ns), Ghost(walk_view) => Tracked(length_walk) }
+            NextLink::chain_length(&self.links, slot, self.links.len())
         };
+        let length = if terminal == END { Some(count) } else { None };
         if let Some(length) = length {
             if let Some(steps) = length.checked_sub(cut) {
-                let mut walked = 0u32;
-                proof_decl! { let tracked mut trace = ChainWalk::start(slot, self.links@, walk_view); }
-                #[cfg_attr(verus_keep_ghost, verus_spec(
-                    invariant
-                        self.links@.len() < END,
-                        walked <= steps, trace.slots.len() == walked + 1, trace.slots.last() == slot,
-                        trace.from_links(self.links@, sealed as u32, walk_view), vs@.contains(walk_view),
-                        forall|index: int| 0 <= index < self.links@.len() ==> {
-                            let link = #[trigger] self.links@[index];
-                            link.wf() && link.namespace() == link_ns
-                        },
-                    ensures
-                        trace.from_links(self.links@, sealed as u32, walk_view), vs@.contains(walk_view),
-                        trace.slots.last() == slot, trace.slots.len() <= steps + 1,
-                        trace.slots.len() < steps + 1 ==> slot >= self.links@.len(),
-                    decreases steps - walked,
-                ))]
-                while walked < steps {
-                    let Some(node) = self.links.get(slot as usize) else {
-                        break;
-                    };
-                    proof_decl! { let tracked seen; let ghost before = vs@; }
-                    let next = {
-                        proof_with! { Tracked(&mut *vs) => Tracked(seen) }
-                        node.load()
-                    };
-                    proof! { trace.extend(seen, self.links@, sealed as u32, walk_view, before); }
-                    slot = next;
-                    walked += 1;
-                }
+                proof_decl! { let tracked trace; }
+                let (_, last) = {
+                    proof_with! { Tracked(&mut *vs), Ghost(link_ns), Ghost(walk_view) => Tracked(trace) }
+                    NextLink::chain_length(&self.links, slot, steps as usize)
+                };
+                slot = last;
                 proof! { prefix = Some(trace); }
             } else {
                 slot = END;
