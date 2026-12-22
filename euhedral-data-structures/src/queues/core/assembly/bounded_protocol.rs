@@ -297,6 +297,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         requires
             old(self).without_bounded_protocol(), old(self).without_reader_enrollment(),
             old(self).accepts_adoption(*pending), old(self).starts_bounded(capacity, start), 0 < capacity <= usize::MAX,
+            old(self).role_fields().consumer_flag().ready(),
             attach ==> consumer.is_some(),
             consumer matches Some(right) ==> right.matches(&old(self).role_fields().consumer_flag()) && right.reader_id().is_none(),
         ensures

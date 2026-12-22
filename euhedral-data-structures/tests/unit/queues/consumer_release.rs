@@ -7,8 +7,12 @@ use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::prelude::*;
 
 #[verus_verify]
+#[verus_spec(
+    with Tracked(receiving): Tracked<ViewSeen>
+    requires queue.consumer_checkout_ready(receiving@),
+)]
 fn an_issued_single_consumer_can_release_its_exact_role(queue: &SpscQueue<u64>) {
-    proof_decl! { let tracked mut view = ViewSeen::new(); }
+    proof_decl! { let tracked mut view = receiving; }
     let acquired = {
         proof_with! { Tracked(&mut view), Tracked(None) }
         queue.try_consumer()

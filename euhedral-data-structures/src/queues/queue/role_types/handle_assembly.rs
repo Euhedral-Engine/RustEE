@@ -20,8 +20,11 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     #[inline]
     #[verus_spec(queue =>
         with Tracked(pending): Tracked<Unpublished>
-        requires core.accepts_adoption(pending),
-        ensures *queue.arc() == core,
+        requires core.accepts_adoption(pending), core.role_fields().consumer_flag().ready(),
+        ensures
+            *queue.arc() == core,
+            forall |view: ThreadView| #[trigger] queue.consumer_checkout_ready(view)
+                <==> core.role_fields().consumer_flag().covers_startup(view),
     )]
     pub(in crate::queues::queue) fn from_core(core: Core<T, S>) -> Self {
         let queue = Self {
@@ -38,7 +41,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             Tracked(consumer): Tracked<Option<RoleRight>>, Tracked(consumer_seen): Tracked<ViewSeen>,
             Tracked(pending): Tracked<Unpublished>, Tracked(reader): Tracked<Option<ReaderLease>>
         requires
-            core.accepts_adoption(pending),
+            core.accepts_adoption(pending), core.role_fields().consumer_flag().ready(),
             producer.is_some() == !P::MULTI,
             consumer.is_some() == !C::MULTI,
             producer matches Some(right) ==> {
@@ -58,6 +61,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             },
         ensures
             *handles.0.arc() == core,
+            forall |view: ThreadView| #[trigger] handles.0.consumer_checkout_ready(view)
+                <==> core.role_fields().consumer_flag().covers_startup(view),
             handles.1.arc() == handles.0.arc(),
             handles.2.arc() == handles.0.arc(),
             handles.1.carried().is_some() == producer.is_some(),
@@ -176,7 +181,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     #[verus_spec(result =>
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(live): Tracked<Option<&RoleRight>>
         requires
-            !C::MULTI,
+            !C::MULTI, self.consumer_checkout_ready(old(view)@),
             live matches Some(right) ==> right.matches(&self.arc().role_fields().consumer_flag()),
         ensures
             live.is_some() ==> result.is_none(),
@@ -189,7 +194,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             final(view)@.contains(old(view)@),
     )]
     fn acquire_consumer(&self) -> Option<Consumer<T, C, S>> {
-        proof! { self.bind_arc(); }
+        proof! {
+            self.bind_arc();
+            self.consumer_checkout_at(view@);
+        }
         let flag = self.core.role_flags().consumer();
         proof_decl! { let tracked right; let ghost _receipt; let tracked reader; }
         let acquired = {
@@ -239,6 +247,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
 
     #[verus_spec(result =>
         with Tracked(view): Tracked<&mut ViewSeen>
+        requires !C::MULTI ==> self.consumer_checkout_ready(old(view)@),
         ensures
             C::MULTI ==> result.is_some(),
             result matches Some(handle) ==> {
@@ -347,7 +356,9 @@ impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Single, S> {
     /// Takes the single consumer if no live handle owns it.
     #[verus_spec(result =>
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(live): Tracked<Option<&Consumer<T, Single, S>>>
-        requires live matches Some(handle) ==> self.consumer_here(handle),
+        requires
+            self.consumer_checkout_ready(old(view)@),
+            live matches Some(handle) ==> self.consumer_here(handle),
         ensures
             live.is_some() ==> result.is_none(),
             result matches Some(handle) ==> {

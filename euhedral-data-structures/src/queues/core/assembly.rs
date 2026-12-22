@@ -280,6 +280,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         ensures
             initialized_for(&core.role_fields().producer_flag(), (roles.0, roles.1), producer_held),
             initialized_for(&core.role_fields().consumer_flag(), (roles.2, roles.3), consumer_held),
+            core.role_fields().consumer_flag().ready(),
+            core.role_fields().consumer_flag().initial_reader_view().is_none(),
             core.owns_first_chunk_slots(roles.4@),
             core.accepts_adoption(roles.5@),
             core.has_adoption_phase(),
@@ -317,6 +319,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         ensures
             initialized_for(&core.role_fields().producer_flag(), (roles.0, roles.1), producer_held),
             initialized_for(&core.role_fields().consumer_flag(), (roles.2, roles.3), consumer_held),
+            core.role_fields().consumer_flag().ready(),
+            core.role_fields().consumer_flag().initial_reader_view().is_none(),
             core.bounded_capacity() == Some(capacity as u64),
             core.ring_layout().slots() == rounded_slots((capacity as u64 + 1) as u64),
             core.ring_layout().slots() > capacity,
@@ -364,6 +368,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         ensures
             initialized_for(&core.role_fields().producer_flag(), (initial.0, initial.1), held.0),
             initialized_for(&core.role_fields().consumer_flag(), (initial.2, initial.3), held.1),
+            core.role_fields().consumer_flag().ready(),
+            core.role_fields().consumer_flag().initial_reader_view().is_none(),
             core.owns_first_chunk_slots(initial.4@),
             core.configuration() == config,
             core.ring_layout() == config.ring_layout(),
