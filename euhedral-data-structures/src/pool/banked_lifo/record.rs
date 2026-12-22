@@ -63,6 +63,8 @@ use super::trusted::refs_model::{
     view_covers,
 };
 #[cfg(verus_keep_ghost)]
+use super::trusted::rejected_records::RejectedRetirement;
+#[cfg(verus_keep_ghost)]
 use super::trusted::root_records::RootBudget;
 use super::trusted::{DebtCalls, FieldState};
 #[cfg(verus_keep_ghost)]
@@ -574,7 +576,7 @@ impl Record {
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(zero): Tracked<ZeroReferenceCount>,
             Tracked(lease): Tracked<RecordLease>, Tracked(ready): Tracked<&IdStart::ready>,
             Tracked(retired): Tracked<Option<EpochRetirement>>, Tracked(backing): Tracked<&BackingInvariant>
-            -> returned: Tracked<(Ghost<IdRelease>, bitmap_inventory::samples)>
+            -> returned: Tracked<(Ghost<IdRelease>, bitmap_inventory::samples, Ghost<Option<RejectedRetirement>>)>
         requires
             self.wf(), ids.wf(), ids.started(*ready), ids.anchor_budget().is_none(),
             self.key().registry == ids.start_id(), self.key().index == id,
@@ -587,6 +589,13 @@ impl Record {
             final(vs)@.contains(old(vs)@),
             ids.released_at_revision(id, returned@.0@, returned@.1, old(vs)@, final(vs)@),
             returned@.0@.occupation == lease.binding().occupation,
+            returned@.2@.is_some() == zero.rejected_birth().is_some(),
+            returned@.2@.is_some() ==> {
+                let attribution = returned@.2@.unwrap();
+                &&& attribution.instance_id() == backing.constant().1
+                &&& attribution.key() == zero.rejected_birth().unwrap()
+                &&& attribution.value() == (lease.binding().occupation, zero.receipt.value().2.unwrap().2)
+            },
         no_unwind
     )]
     #[allow(
@@ -605,7 +614,7 @@ impl Record {
         }
         proof_with! { Tracked(vs), Tracked(bit), Tracked(Some(vacancy)), Tracked(None), Tracked(Some(backing)) => Tracked(released) }
         ids.release(id);
-        proof_decl! { let tracked returned = (released.0, released.1); }
+        proof_decl! { let tracked returned = (released.0, released.1, Ghost(released.3@.unwrap().returned_rejection())); }
         proof_with! { |= Tracked(returned) }
         ()
     }
