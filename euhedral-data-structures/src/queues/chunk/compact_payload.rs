@@ -54,7 +54,31 @@ pub(super) tracked struct CompactRead<T> {
     tracked write: PeekPublication,
 }
 
+pub(super) type CompactTransfer<T> = ViewAt<CompactLease<T>>;
+
 impl<T: CompactPointer> CompactPublication<T> {
+    pub(super) closed spec fn matches_parts(
+        &self, lease: CompactTransfer<T>, write: PeekPublication,
+    ) -> bool {
+        self.lease == lease && self.write == write
+    }
+
+    pub(super) proof fn into_parts(tracked self) -> (tracked parts: (CompactTransfer<T>, PeekPublication))
+        ensures self.matches_parts(parts.0, parts.1),
+    {
+        (self.lease, self.write)
+    }
+
+    pub(super) proof fn from_parts(
+        original: Self, tracked parts: (CompactTransfer<T>, PeekPublication),
+    ) -> (tracked published: Self)
+        requires original.matches_parts(parts.0, parts.1),
+        ensures published == original,
+    {
+        let tracked (lease, write) = parts;
+        CompactPublication { lease, write }
+    }
+
     pub(super) closed spec fn matches(
         &self, slot: &PointerSlot<T>, point: AtomicPointsTo<*mut u8>,
     ) -> bool {
@@ -62,6 +86,7 @@ impl<T: CompactPointer> CompactPublication<T> {
         &&& self.write.recorded_by(point)
         &&& self.write.value() == self.lease.value().pointer()
         &&& self.write.message_view().contains(self.lease.thread_view())
+        &&& self.lease.thread_view().contains(self.lease.value().initialized_at())
         &&& self.write.value().addr() != 0
         &&& self.write.value().addr() != LINK_ADDRESS
     }
@@ -88,7 +113,10 @@ impl<T: CompactPointer> CompactPublication<T> {
             readable.raw() == self.raw(), readable.stamp() == self.stamp(),
             readable.required_view() == self.required_view(),
     {
-        CompactRead { lease: self.lease.into_inner(seen), write: self.write }
+        let ghost staged = self.lease.thread_view();
+        let tracked lease = self.lease.into_inner(seen);
+        ThreadView::contains_trans(self.write.message_view(), staged, lease.initialized_at());
+        CompactRead { lease, write: self.write }
     }
 }
 
@@ -99,6 +127,7 @@ impl<T: CompactPointer> CompactRead<T> {
         &&& slot.ptr.loc() == point.loc()
         &&& self.write.recorded_by(point)
         &&& self.write.value() == self.lease.pointer()
+        &&& self.write.message_view().contains(self.lease.initialized_at())
         &&& self.write.value().addr() != 0
         &&& self.write.value().addr() != LINK_ADDRESS
     }
@@ -146,7 +175,7 @@ impl<T: CompactPointer> PointerSlot<T> {
             store_insert_history(*old(point), *final(point), published@.raw(),
                 published@.stamp(), published@.required_view()),
             sees_latest(*final(point), final(view)@, published@.stamp()),
-            final(view)@.contains(published@.required_view()),
+            final(view)@ == published@.required_view(),
             final(view)@.contains(old(view)@),
         opens_invariants any
         no_unwind
@@ -203,7 +232,7 @@ impl<T: CompactPointer> PointerSlot<T> {
             self.ptr.borrow_word_for_peek()
         };
         // SAFETY: The current pointer word and readable lease describe the same shared value.
-        verus_exec_expr! { unsafe { native::borrow(word, Tracked(&readable.lease)) } }
+        verus_exec_expr! { unsafe { native::borrow(word, Tracked(&readable.lease), Tracked(view)) } }
     }
 
     #[inline(always)]
@@ -242,7 +271,7 @@ impl<T: CompactPointer> PointerSlot<T> {
             published_latest(before, *point, loaded, view@, ptr::null_mut(), readable.stamp(), cleared);
         }
         // SAFETY: The latest load returned the exact original pointer and its lease is consumed.
-        let value = verus_exec_expr! { unsafe { native::recover(raw, Tracked(readable.lease)) } };
+        let value = verus_exec_expr! { unsafe { native::recover(raw, Tracked(readable.lease), Tracked(&*view)) } };
         proof_with! { |= Ghost(cleared) }
         value
     }
@@ -271,7 +300,7 @@ impl<T: CompactPointer> PointerSlot<T> {
             proof_decl! { let tracked full = readable.tracked_unwrap(); }
             proof! { full.write.recorded_message(snapshot); }
             // SAFETY: The exclusive latest FULL word supplies the matching still-owned lease.
-            verus_exec_expr! { unsafe { native::discard::<T>(raw, Tracked(full.lease)) } };
+            verus_exec_expr! { unsafe { native::discard::<T>(raw, Tracked(full.lease), Tracked(&view)) } };
         }
     }
 }

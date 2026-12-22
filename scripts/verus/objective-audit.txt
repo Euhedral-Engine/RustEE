@@ -64,8 +64,8 @@ euhedral-data-structures/src/queues/sp_access/verus/single_producer.rs ProducerP
 euhedral-data-structures/src/queues/sp_access/verus/single_producer.rs ProducerTickets objective
 euhedral-data-structures/src/queues/verus/chunk_access.rs CellLease objective
 euhedral-data-structures/src/queues/chunk/compact_payload.rs CompactPublication objective
-euhedral-data-structures/src/queues/chunk/compact_payload.rs CompactRead objective
-euhedral-data-structures/src/queues/chunk/compact_payload/native.rs CompactLease objective
+euhedral-data-structures/src/queues/chunk/compact_payload.rs CompactRead contains-negative
+euhedral-data-structures/src/queues/chunk/compact_payload/native.rs CompactLease contains-negative
 euhedral-data-structures/src/queues/chunk/successor/verus/mod.rs LinkHandoff objective
 euhedral-data-structures/src/queues/chunk/successor/verus/mod.rs LinkPublication objective
 euhedral-data-structures/src/queues/chunk/successor/verus/mod.rs StagedSuccessor objective
