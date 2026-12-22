@@ -1226,6 +1226,11 @@ impl ZeroReferenceCount {
             final(self).receipt == old(self).receipt,
             final(self).retirement_returned.is_some() == old(self).retiring.is_some(),
             final(self).retirement_returned.is_some() == old(self).receipt.value().2.is_some(),
+            final(self).retirement_returned.is_some() ==> {
+                let returned = final(self).retirement_returned.unwrap();
+                &&& returned.instance_id() == old(backing).0.id()
+                &&& returned.value() == (occupation, old(self).retiring.unwrap().value().retiring_actor.unwrap())
+            },
             BackingPred::well_formed(*final(backing), old(backing).0.id()),
             final(backing).0 == old(backing).0,
     {
