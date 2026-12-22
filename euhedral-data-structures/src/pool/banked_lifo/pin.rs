@@ -83,7 +83,7 @@ impl BankedLifo {
                 refs.key().index == id && refs.key().registry == self.free_records.start_id(),
                 (catalog.id(), catalog.capacity()) == refs.slot_catalog(),
                 backing.namespace() != refs.namespace(),
-                backing.constant() == (refs.key().budget.0, refs.backing_id()),
+                backing.constant() == (refs.key().budget.0, refs.backing_id(), catalog.id()),
                 refs.epoch_ids() == self.free_epochs.start_id(),
                 actor.instance_id() == catalog.id(), actor.value().can_pin(),
                 right == original, original == raw, right.instance_id() == catalog.id(),

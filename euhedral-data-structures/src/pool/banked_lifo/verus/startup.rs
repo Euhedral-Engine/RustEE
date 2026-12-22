@@ -408,6 +408,7 @@ impl BankedLifo {
         &&& epoch::directory(self.epochs@, self.free_epochs.keys(), epoch_ns.0, epoch_ns.1,
             initial.charges.instance_id(), epoch_count, self.backing_id())
         &&& self.backing_budget() == initial.charges.instance_id()
+        &&& self.backing_catalog() == self.slot_actor_id()
         &&& self.backing_namespace() == backing_namespace(record_ns, epoch_ns)
         &&& initial.record_start.instance_id() == self.free_records.start_id()
         &&& initial.epoch_start.instance_id() == self.free_epochs.start_id()

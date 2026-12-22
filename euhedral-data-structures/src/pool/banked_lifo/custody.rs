@@ -307,8 +307,12 @@ impl BankedLifo {
         self.backing@.constant().0
     }
 
+    pub(super) closed spec fn backing_catalog(&self) -> InstanceId {
+        self.backing@.constant().2
+    }
+
     pub(super) proof fn allocator_backing(tracked &self) -> (tracked backing: &BackingInvariant)
-        ensures *backing == self.backing@, backing.constant() == (self.backing_budget(), self.backing_id()),
+        ensures *backing == self.backing@, backing.constant() == (self.backing_budget(), self.backing_id(), self.backing_catalog()),
             backing.namespace() == self.backing_namespace(),
     {
         self.backing.borrow()
@@ -449,6 +453,7 @@ impl BankedLifo {
         &&& self.records@[id as int].key().budget == (self.backing_budget(), self.epochs@.len() as int)
         &&& self.records@[id as int].ref_count().backing_id() == self.backing_id()
         &&& self.records@[id as int].ref_count().slot_catalog() == (self.slot_actor_id(), self.capacity())
+        &&& self.backing_catalog() == self.slot_actor_id()
         &&& self.slot_actor_capacity() == self.capacity()
         &&& self.records@[id as int].ref_count().epoch_ids() == self.free_epochs.start_id()
         &&& self.records@[id as int].ref_count().namespace() != self.backing_namespace()
@@ -459,6 +464,7 @@ impl BankedLifo {
 
     pub(super) open spec fn record_allocation_shape(&self) -> bool {
         &&& self.encoding.wf()
+        &&& self.backing_catalog() == self.slot_actor_id()
         &&& self.records@.len() == 2 * (self.encoding.capacity() as int)
         &&& self.free_records.wf() && self.free_records.anchor_budget().is_none()
         &&& self.free_records.capacity() == self.records@.len()
@@ -471,6 +477,7 @@ impl BankedLifo {
             self.free_records.wf(), self.free_records.anchor_budget().is_none(),
             self.free_records.capacity() == self.records@.len(),
             self.backing_namespace() != ns.1, self.slot_actor_capacity() == self.capacity(),
+            self.backing_catalog() == self.slot_actor_id(),
             self.free_records.namespace() != self.backing_namespace(),
             ns.1 < self.free_epochs.inventory_namespace(),
             super::record::directory(self.records@, self.free_records.keys(), ns.0, ns.1, ns.2,
@@ -496,6 +503,7 @@ impl BankedLifo {
             self.free_records.namespace() != self.backing_namespace(),
             self.records@[id as int].ref_count().namespace() < self.free_epochs.inventory_namespace(),
             self.records@[id as int].ref_count().slot_catalog() == (self.slot_actor_id(), self.capacity()),
+            self.backing_catalog() == self.slot_actor_id(),
             self.slot_actor_capacity() == self.capacity(),
             self.records@[id as int].ref_count().epoch_ids() == self.free_epochs.start_id(),
             self.free_records.keys().dom().contains(id as nat),
@@ -730,8 +738,10 @@ impl BankedLifo {
     ) -> Result<Self, StorageError> {
         proof_decl! {
             let tracked (Tracked(budget), Tracked(mut charges)) = epoch_charges::Instance::new(epoch_count as int);
-            let tracked backing = BackingPred::initialize(budget.id(), super::trusted::startup::backing_namespace(record_ns, epoch_ns));
-            let tracked (Tracked(catalog), Tracked(actors), Tracked(raw_rights), Tracked(parked), Tracked(heads)) = SlotActorCatalog::new(capacity, head_count);
+            let tracked (Tracked(catalog), Tracked(actors), Tracked(raw_rights), Tracked(parked), Tracked(heads), Tracked(raw_census)) =
+                SlotActorCatalog::new(capacity, head_count);
+            let tracked backing = BackingPred::initialize(budget.id(), super::trusted::startup::backing_namespace(record_ns, epoch_ns),
+                catalog.clone(), raw_census);
             let tracked head_start = RosterStartup::new(heads, parked, catalog);
             let tracked (Tracked(epoch_ids), Tracked(epoch_unstarted), _) = IdStart::Instance::new();
             let tracked epoch_permit = epoch_unstarted.tracked_unwrap();
@@ -1934,11 +1944,7 @@ impl BankedLifo {
             proof_with! { Tracked(vs), Tracked(zero), Tracked(slot), Tracked(records), Tracked(retired), Tracked(self.backing.borrow()) => Tracked(returned) }
             record.return_slot(&self.free_records, id);
             proof_decl! {
-                let tracked ready_right = if returned.3.is_some() {
-                    let tracked pinned = returned.3.tracked_unwrap();
-                    let tracked catalog = self.slot_actor_catalog();
-                    Some(catalog.finish_raw_pin(actor.unwrap(), subject.1.binding.key.writer, subject.0.1, pinned))
-                } else { released.2 };
+                let tracked ready_right = if returned.3.is_some() { returned.3 } else { released.2 };
                 let tracked result = (Ghost((Some(decrement), Some((returned.0@, entered)))), ready_right,
                     Some(returned.1), released.3, released.4, returned.2);
             }

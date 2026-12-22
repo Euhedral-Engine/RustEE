@@ -434,7 +434,7 @@ impl Record {
             lifetime.seen(old(vs)@), lifetime.identity().index() == epoch,
             lifetime.identity().birth.is_some() ==> lifetime.identity().key.registry == self.ref_count().epoch_ids(),
             record_epoch_charge(self.key(), lifetime, inline_charge), lifetime.idle(),
-            backing.constant() == (self.key().budget.0, self.ref_count().backing_id()),
+            (backing.constant().0, backing.constant().1) == (self.key().budget.0, self.ref_count().backing_id()),
             backing.namespace() != self.ref_count().namespace(),
             lifetime.identity().birth.is_some() == lifetime.backing().is_some(),
             lifetime.backing().is_some() ==> lifetime.backing() == Some(backing.constant().1),
@@ -589,7 +589,7 @@ impl Record {
             returned@.0@.occupation == lease.binding().occupation,
             returned@.2@.is_some() == zero.rejected_birth().is_some(),
             returned@.3.is_some() == zero.rejected_birth().is_some(),
-            returned@.3.is_some() ==> zero.holds_final_right(returned@.3.unwrap()),
+            returned@.3.is_some() ==> zero.idle_final_right(returned@.3.unwrap()),
             returned@.2@.is_some() ==> {
                 let attribution = returned@.2@.unwrap();
                 &&& attribution.instance_id() == backing.constant().1
