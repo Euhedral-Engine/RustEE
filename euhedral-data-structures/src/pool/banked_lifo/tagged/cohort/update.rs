@@ -340,7 +340,7 @@ impl TaggedHead {
                 evidence@.0.before.get_timestamp(old(vs)@).unwrap() <= evidence@.0.event.load_timestamp,
             if result.is_ok() {
                 &&& evidence@.1.is_none() && evidence@.3.is_none() && evidence@.4.is_some() && evidence@.5.is_none()
-                &&& evidence@.8.describes(action, self.actor_registration().0, self.capacity(), evidence@.4.unwrap(), previous.0 as nat)
+                &&& evidence@.8.for_transition(action, self.actor_registration().0, self.capacity(), evidence@.4.unwrap(), previous.0 as nat)
             } else {
                 evidence@.1 == proposal && evidence@.2.is_none() && evidence@.3 == Some(edit) && evidence@.4.is_none()
                     && evidence@.5 == if push_pin.is_some() { Some(push_pin.unwrap().1) } else { None }
@@ -681,15 +681,6 @@ impl TaggedHead {
                         assert(chain_at_pair(key, updated, following, next, step.store_message_view));
                         project_unreserved(key, updated, following, next, step.store_message_view);
                         let ghost recovered_right = ready_actor;
-                        let raw_actor = if push_pin.is_some() { push_pin.unwrap().1.raw_actor() } else { None };
-                        let tracked (actors, actor_effect) = move_cohort_actors(
-                            action, key.16, key.4, encoding, previous, next, tip.0, raw_actor,
-                            self.namespace(), backing.namespace(), effect, actors, actor_edit, ready_actor, actor_credit,
-                        );
-
-                        assert(actors.1.value().unwrap().1.dom().len() == next.0);
-                        assert(actor_effect.describes(action, key.16.0, self.capacity(), effect, previous.0 as nat));
-
                         if retired.is_some() {
                             let units = retired.unwrap();
                             let amount = previous.0 as u64 + 1;
@@ -713,6 +704,13 @@ impl TaggedHead {
                         assert(roots.1.value().describes(encoding, registry, next));
                         assert(roots.1.value().publication == held.1.value().publication());
                         let tracked prior_debt = self.record_roots.borrow().read_debt(&held.1, &roots.0);
+                        let raw_actor = if push_pin.is_some() { push_pin.unwrap().1.raw_actor() } else { None };
+                        let tracked (actors, actor_effect) = move_cohort_actors(
+                            action, key.16, key.4, encoding, previous, next, tip.0, raw_actor,
+                            self.namespace(), backing.namespace(), effect, actors, actor_edit, ready_actor, actor_credit,
+                        );
+
+                        assert(actors.1.value().unwrap().1.dom().len() == next.0);
                         evidence = (CohortCas { before, after: point, event: step, roots: Some(roots), failed: None, prior_debt }, None, retired, None, Some(effect), None, committed, Ghost(recovered_right), actor_effect);
                         contents = ((tagged, (point, held)), actors);
                     } else {

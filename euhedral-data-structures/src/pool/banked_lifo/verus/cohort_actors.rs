@@ -71,6 +71,19 @@ impl CohortActorEffect {
         Self { member: None, drain: None, actor: edit.actor, idle: edit.idle }
     }
 
+    pub(in crate::pool::banked_lifo) closed spec fn for_transition(
+        self, action: CohortAction, catalog: InstanceId, capacity: u32, root: RootEffect, available: nat,
+    ) -> bool {
+        self.describes(action, catalog, capacity, root, available)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn project_transition(
+        self, action: CohortAction, catalog: InstanceId, capacity: u32, root: RootEffect, available: nat,
+    )
+        requires self.for_transition(action, catalog, capacity, root, available),
+        ensures self.describes(action, catalog, capacity, root, available),
+    {}
+
     pub(in crate::pool::banked_lifo) open spec fn describes(
         self, action: CohortAction, catalog: InstanceId, capacity: u32, root: RootEffect, available: nat,
     ) -> bool {
@@ -127,7 +140,7 @@ pub(in crate::pool::banked_lifo) proof fn move_cohort_actors(
             &&& registered_roster(held.0, registration.1, selector, held.1, held.2)
             &&& held.1.dom().len() == next.0
         }),
-        moved.1.describes(action, registration.0, encoding.capacity(), root, previous.0 as nat),
+        moved.1.for_transition(action, registration.0, encoding.capacity(), root, previous.0 as nat),
     opens_invariants edit.namespaces()
 {
     if edit.authority.is_some() {
