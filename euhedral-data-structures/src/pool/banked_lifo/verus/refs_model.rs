@@ -245,12 +245,8 @@ impl RecordLease {
         }
     }
 
-    pub(in crate::pool::banked_lifo) closed spec fn census_matches(self) -> bool {
-        self.token.census_matches()
-    }
-
     pub(in crate::pool::banked_lifo) open spec fn matches(self, ids: &FreeIds, id: usize) -> bool {
-        self.binding().matches(ids, id) && self.census_matches()
+        self.binding().matches(ids, id)
     }
 
     pub(in crate::pool::banked_lifo) proof fn distinct_reservation(
@@ -468,7 +464,7 @@ impl RecordLease {
         tracked self, ids: &FreeIds, id: usize, view: ThreadView, tracked zero: ZeroReferenceCount,
         tracked retired: Option<EpochRetirement>,
     ) -> (tracked result: (IdLease, VacantRecord))
-        requires self.matches(ids, id), self.writer_matches(), self.fields().seen(view),
+        requires self.matches(ids, id), self.registered(), self.writer_matches(), self.fields().seen(view),
             !self.key().is_epoch, zero.ready_at(self.key().refs, view), self.can_return_epoch(retired),
         ensures
             ids.owns(id, result.0), result.1.returning_at(ids.keys()[id as nat], view),
@@ -509,6 +505,37 @@ pub(in crate::pool::banked_lifo) proof fn units_weight(unit: RefUnit, n: nat)
     if n != 0 {
         units_weight(unit, (n - 1) as nat);
         assert(units(unit, n) == units(unit, (n - 1) as nat).insert(unit));
+    }
+}
+
+pub(in crate::pool::banked_lifo) proof fn refresh_debt_reference(
+    original: Multiset<RefUnit>, refreshed: Multiset<RefUnit>, unit: RefUnit, new_unit: RefUnit,
+    birth: nat, before: ThreadView, after: ThreadView,
+)
+    requires
+        unit == original.choose(), original.count(unit) > 0,
+        new_unit == (RefUnit { raw: unit.raw, birth, view: after }),
+        refreshed == original.remove(unit).insert(new_unit),
+        view_covers(original, birth, before), after.contains(before),
+    ensures
+        view_covers(refreshed, birth, after),
+        carries_raw(original, None) ==> carries_raw(refreshed, None),
+        original.len() == 1 ==> refreshed.choose().raw == original.choose().raw,
+{
+    assert forall|item: RefUnit| #[trigger] refreshed.count(item) > 0 implies
+        item.birth == birth && after.contains(item.view) by {
+        if item != new_unit { assert(original.count(item) > 0); }
+    }
+    if carries_raw(original, None) {
+        assert forall|item: RefUnit| #[trigger] refreshed.count(item) > 0 implies item.raw.is_none() by {
+            if item != new_unit { assert(original.count(item) > 0); }
+        }
+    }
+    if original.len() == 1 {
+        assert(original.remove(unit).len() == 0);
+        lemma_multiset_empty_len(original.remove(unit));
+        assert(refreshed =~= Multiset::singleton(new_unit));
+        assert(refreshed.choose() == new_unit);
     }
 }
 
