@@ -74,6 +74,17 @@ impl<T, S: SlotStorage<T>> Chunk<T, S> {
         &self.next
     }
 
+    #[inline(always)]
+    #[allow(dead_code, reason = "the checked successor loan uses this projection")]
+    #[verus_spec(marker =>
+        ensures marker.loc() == self.entry_location(),
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::queues) fn entry_marker(&self) -> &ChunkEntry {
+        &self.consumer_entered
+    }
+
     #[verus_spec(result =>
         with -> entered: (
             Tracked<EntryRight>, Tracked<ViewSeen>, Tracked<S::Initialization>,
@@ -83,6 +94,7 @@ impl<T, S: SlotStorage<T>> Chunk<T, S> {
             (*result).slot_values().len() == len,
             (*result).successor_location() == entered.3@.loc(),
             entered.3@.hist().is_singleton(entered.5@, (ptr::null_mut::<Self>(), entered.4@@)),
+            entered.3@.get_timestamp(entered.4@@) == Some(entered.5@),
             S::slots_initialized((*result).slot_values(), entered.2@),
             (*result).entry_location() == entered.0@.word().loc(),
             entered.0@.valid(),
@@ -128,6 +140,7 @@ impl<T, S: SlotStorage<T>> Chunk<T, S> {
             result.terminal_empty(),
             (*result).successor_location() == initial.0@.loc(),
             initial.0@.hist().is_singleton(initial.2@, (ptr::null_mut::<Self>(), initial.1@@)),
+            initial.0@.get_timestamp(initial.1@@) == Some(initial.2@),
             (*result).entry_location() == initial.3@.word().loc(),
             initial.3@.valid(),
             initial.3@.initial_entered() == entered,

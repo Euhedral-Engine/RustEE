@@ -105,6 +105,7 @@ impl<T> Ring<T> {
             ready@.0.constant().head_owner == ready@.1.id(),
             ready@.0.constant().tail_owner == ready@.2.id(),
             ready@.1@.position == 0, ready@.2@.position == 0,
+            ready@.2@.peer_position == 0,
             !ready@.1@.pending, !ready@.2@.pending,
             ready@.1@.view == ready@.3@, ready@.2@.view == ready@.3@,
     )]
@@ -344,6 +345,7 @@ impl<T> Ring<T> {
             final(owner)@.position == old(owner)@.position
                 + if max > 0 && old(owner)@.position - final(owner)@.peer_position < max { 1int } else { 0int },
             transfer@.is_some() <==> final(owner)@.position == old(owner)@.position + 1,
+            old(owner)@.peer_position <= final(owner)@.peer_position,
             transfer@ matches Some((ticket, lease)) ==> {
                 &&& ticket == old(owner)@.position
                 &&& lease.loc() == invariant.constant().cells[invariant.constant().index(ticket) as int]
