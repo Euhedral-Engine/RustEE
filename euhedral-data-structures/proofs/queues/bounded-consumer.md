@@ -74,10 +74,13 @@ rear slot.
 
 The [checked Arc client](../../tests/unit/queues/chunk/shared_front.rs)
 starts with a claimed front and the reader enrolled in the same Core.
-It borrows the original slot's word from that Core's invariant and
-checks that the native reference points to the item from the original
-enqueue. Its last use of the reference precedes restoration of the
-word permission.
+While it holds the word loan, it samples the advertised head, selects
+the original slot, and acquires the exact publication again. The
+reader's logical ticket is one ahead of the advertised head because it
+has already claimed that item. The native borrow returns a reference
+to the original enqueue. The client ends the reference's use and
+restores the word permission before it returns.
+[Advertised head read](../../src/queues/core/assembly/bounded_loan.rs).
 
 ## Public calls and cleanup
 
