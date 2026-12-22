@@ -47,6 +47,10 @@ impl ActorPhase {
         matches!(self, Self::Reserved(_) | Self::Admitted(_, _))
     }
 
+    pub open spec fn can_sponsor_record(self) -> bool {
+        matches!(self, Self::Reserved(_) | Self::Admitted(_, MemberId::Pop(_)))
+    }
+
     pub open spec fn can_hold_pin(self) -> bool {
         self.can_pin() || matches!(self, Self::Returning(_))
     }
@@ -260,6 +264,14 @@ tokenized_state_machine! {
                 assert(pre.raw_lanes.dom().subset_of(Set::<nat>::range(0, pre.capacity as nat)));
                 assert(forall|actor: nat| #[trigger] pre.raw_lanes.dom().contains(actor)
                     ==> !pre.parked.dom().contains(actor));
+            }
+        }
+
+        property! {
+            candidate_unparked(actor: nat, phase: ActorPhase) {
+                have actors >= [actor => phase];
+                require(phase.can_sponsor_record());
+                assert(actor < pre.capacity && !pre.parked.dom().contains(actor));
             }
         }
 

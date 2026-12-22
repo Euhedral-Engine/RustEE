@@ -10,7 +10,9 @@ use vstd::tokens::InstanceId;
 use crate::pool::banked_lifo::free_ids::FreeIds;
 use crate::pool::banked_lifo::tagged::cohort::verus::CensusAnchor;
 use crate::pool::banked_lifo::trusted::backings::{BackingInvariant, BackingPred};
-use crate::pool::banked_lifo::trusted::inventory::bitmap_inventory;
+use crate::pool::banked_lifo::trusted::id_model::OccupationId;
+use crate::pool::banked_lifo::trusted::inventory::{Revision, bitmap_inventory};
+use crate::pool::banked_lifo::trusted::proposal_custody::ProposalSample;
 use crate::pool::banked_lifo::trusted::rejected_records::{
     RejectedKey, RejectedRecord, rejected_lanes_match,
 };
@@ -32,12 +34,12 @@ pub(in crate::pool::banked_lifo) tracked struct CensusSource<'a> {
 }
 
 pub(in crate::pool::banked_lifo) tracked struct CohortCensus {
-    tracked records: bitmap_inventory::samples,
     tracked epochs: bitmap_inventory::samples,
     ghost head: (InstanceId, nat, InstanceId),
     ghost root: CohortRoots::messages,
     tracked actors: RawLaneSnapshot,
     ghost available: Set<nat>,
+    tracked proposals: ProposalSample,
 }
 
 impl CensusSource<'_> {
@@ -54,6 +56,8 @@ impl CensusSource<'_> {
         let epoch_ns = self.epochs.inventory_namespace();
         let roster_ns = self.roster.namespace();
         &&& self.records.wf() && self.records.start_id() == records
+        &&& self.records.proposal_registry().is_some()
+        &&& (self.records.proposal_registry().unwrap().0, self.records.proposal_registry().unwrap().1) == (catalog, backing)
         &&& self.epochs.wf() && self.epochs.keys() == epoch_keys
         &&& self.roster.constant() == (catalog, capacity)
         &&& self.backing.constant().1 == backing && self.backing.constant().2 == catalog
@@ -73,6 +77,7 @@ impl CensusSource<'_> {
             self.records.wf(), self.epochs.wf(),
             self.roster.constant() == (head.0, capacity),
             self.backing.constant().2 == head.0,
+            self.records.proposal_registry().is_some(), self.records.proposal_registry().unwrap().0 == head.0,
             self.backing.namespace() != self.records.inventory_namespace(),
             self.backing.namespace() != self.epochs.inventory_namespace(),
             self.backing.namespace() != self.roster.namespace(),
@@ -93,13 +98,14 @@ impl CensusSource<'_> {
             held.0.project_roster(head.1, head.2, held.1, &held.2, &current.1);
             open_atomic_invariant_in_proof!(backing_credit => self.backing.inner() => backing => {
                 BackingPred::opened(self.backing.constant(), &backing);
-                let tracked records = records.sample_current(record_credit);
+                let tracked proposals = records.sample_proposals(record_credit, &held.0, &current.1);
                 let tracked epochs = epochs.sample_current(epoch_credit);
                 let tracked actors = RawLaneSnapshot::read(anchor, &held.0, &backing, &current.1);
-                sampled = CohortCensus { records, epochs, head, root, actors, available: held.1.dom() };
+                sampled = CohortCensus { epochs, head, root, actors, available: held.1.dom(), proposals };
             });
             assert(sampled.parked() == current.1.value());
             assert(sampled.available == held.1.dom());
+            assert(sampled.proposal_positions_match(capacity));
         });
         range_set_properties(0nat, capacity as nat);
         assert forall|actor: nat| #[trigger] sampled.available.contains(actor)
@@ -116,13 +122,15 @@ impl CohortCensus {
 
     pub(in crate::pool::banked_lifo) closed spec fn root(self) -> CohortRoots::messages { self.root }
 
-    pub(in crate::pool::banked_lifo) closed spec fn records(self) -> bitmap_inventory::samples { self.records }
+    pub(in crate::pool::banked_lifo) closed spec fn records(self) -> bitmap_inventory::samples { self.proposals.records() }
 
     pub(in crate::pool::banked_lifo) closed spec fn epochs(self) -> bitmap_inventory::samples { self.epochs }
 
     pub(in crate::pool::banked_lifo) closed spec fn parked(self) -> Map<nat, nat> { self.actors.parked() }
 
     pub(in crate::pool::banked_lifo) closed spec fn available(self) -> Set<nat> { self.available }
+
+    pub(in crate::pool::banked_lifo) closed spec fn proposals(self) -> Map<(nat, nat), OccupationId> { self.proposals.positions() }
 
     pub(in crate::pool::banked_lifo) closed spec fn raw_lanes(self) -> Map<nat, RejectedKey> { self.actors.lanes() }
 
@@ -132,10 +140,42 @@ impl CohortCensus {
         self.actors.at(root, catalog)
     }
 
+    pub(in crate::pool::banked_lifo) closed spec fn pending_proposals(self) -> Map<nat, OccupationId> {
+        self.proposals.pending()
+    }
+
+    pub(in crate::pool::banked_lifo) closed spec fn proposal_origin(self) -> ProposalSample { self.proposals }
+
+    pub(in crate::pool::banked_lifo) open spec fn proposal_book(self) -> InstanceId {
+        self.proposal_origin().book()
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn proposal_position_domain(self, position: (nat, nat)) -> bool {
+        self.proposal_origin().billable(position)
+    }
+
+    pub(in crate::pool::banked_lifo) closed spec fn proposal_positions_match(self, capacity: u32) -> bool {
+        self.proposals.parked() == self.parked() && self.proposals.projects(capacity)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn project_proposals(self, book: InstanceId, capacity: u32)
+        requires self.proposal_book() == book, self.proposal_positions_match(capacity),
+        ensures
+            self.proposal_origin().book() == book, self.proposal_origin().records() == self.records(),
+            self.proposal_origin().pending() == self.pending_proposals(), self.proposal_origin().positions() == self.proposals(),
+            forall|position: (nat, nat)| #[trigger] self.proposals().dom().contains(position)
+                <==> self.proposal_position_domain(position),
+            forall|position: (nat, nat)| #[trigger] self.proposals().dom().contains(position) ==> {
+                &&& position.0 < capacity && !self.parked().dom().contains(position.0)
+                &&& self.proposals()[position] == self.pending_proposals()[position.0]
+                &&& Revision::of(self.records()).has_occupation(self.proposals()[position])
+            },
+    {}
+
     pub(in crate::pool::banked_lifo) proof fn record_snapshot(tracked &self) -> (tracked snapshot: &bitmap_inventory::samples)
         ensures *snapshot == self.records(),
     {
-        &self.records
+        self.proposals.borrow_records()
     }
 
     pub(in crate::pool::banked_lifo) proof fn epoch_snapshot(tracked &self) -> (tracked snapshot: &bitmap_inventory::samples)
@@ -158,6 +198,9 @@ impl CohortCensus {
         &&& self.available() == members_of(self.parked(), head.1)
         &&& self.available().len() == available
         &&& self.available().subset_of(Set::<nat>::range(0, capacity as nat))
+        &&& source.records.proposal_registry().is_some()
+        &&& self.proposal_book() == source.records.proposal_registry().unwrap().2
+        &&& self.proposal_positions_match(capacity)
         &&& rejected_lanes_match(self.rejected(), self.raw_lanes())
         &&& forall|key: RejectedKey| #[trigger] self.rejected().dom().contains(key)
             ==> self.rejected()[key].valid(key) && self.rejected()[key].catalog == head.0

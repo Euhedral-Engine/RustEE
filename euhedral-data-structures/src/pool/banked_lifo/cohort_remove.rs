@@ -228,6 +228,7 @@ impl BankedLifo {
                     let (candidate, budget, draft) = receipt@.1.unwrap();
                     let fields = candidate.value().fields;
                     &&& receipt@.4.unwrap().issued(actor, reservation.claim.unwrap().bit, reservation.claim.unwrap().revision)
+                    &&& receipt@.4.unwrap().belongs_to(self.free_records.inventory_id(), self.free_records.proposal_registry())
                     &&& id.unwrap() != previous
                     &&& reservation.claim.is_some() && reservation.sweep.is_none()
                     &&& self.witnessed_record_claim(id.unwrap(), bound, reservation.claim.unwrap(), sampled, allocated)

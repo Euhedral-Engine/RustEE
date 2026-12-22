@@ -36,6 +36,8 @@ use super::super::trusted::{ActorPhase, BankedReady, CohortRoots, SlotActor};
 use super::super::word::{COHORT, UNINITIALIZED};
 use super::super::{BankedLifo, LifoHead};
 #[cfg(verus_keep_ghost)]
+use crate::pool::banked_lifo::trusted::create_open_invariant_credit;
+#[cfg(verus_keep_ghost)]
 use core::sync::atomic::Ordering::{AcqRel, Acquire};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{group_view_history, update_fail, update_success};
@@ -385,6 +387,8 @@ impl BankedLifo {
         proof_decl! {
             let tracked candidate = prepared.1.tracked_unwrap();
             let tracked loan = prepared.4.tracked_unwrap();
+            let tracked inventory = self.free_records.inventory();
+            let tracked settlement_credit = create_open_invariant_credit();
             self.project_record_at(proposed);
             let ghost published = candidate.0.value();
             if epoch != FIRST_EPOCH {
@@ -445,7 +449,7 @@ impl BankedLifo {
                 let ghost owner = effect.owner.unwrap();
                 owner.point.get_timestamp_monotonic(view@, after_cas);
                 let tracked result = CohortRemoval {
-                    actor: Some(loan.installed(&head.fast.tagged, compared.0, before_cas, after_cas)), transferred_candidate: None, retired_candidate: None, retainer: None, owner: effect.owner, retry: None, epoch_permit: permit, raw_permit: released.1,
+                    actor: Some(loan.installed(inventory, settlement_credit, &head.fast.tagged, compared.0, before_cas, after_cas)), transferred_candidate: None, retired_candidate: None, retainer: None, owner: effect.owner, retry: None, epoch_permit: permit, raw_permit: released.1,
                     comparison: Some(compared.0), allocation, missed_words: None, allocation_views, proposed: proposed_origin, compared: pair,
                     release: if released.0@.0.is_some() { Some((released.0@.0.unwrap(), released.0@.1)) } else { None },
                 };
@@ -465,9 +469,9 @@ impl BankedLifo {
                 }
                 let tracked available_actor = if released.0@.1.is_some() {
                     let (bit, entered) = released.0@.1.unwrap();
-                    loan.retired(&self.free_records, bit, released.1.tracked_borrow(), entered, view@)
+                    loan.retired(inventory, settlement_credit, &self.free_records, proposed, bit, released.1.tracked_borrow(), entered, view@)
                 } else {
-                    loan.transferred(released.3.tracked_borrow(), self.backing_id(), released.0@.0, released.2@.unwrap())
+                    loan.transferred(inventory, settlement_credit, released.3.tracked_borrow(), self.backing_id(), released.0@.0, released.2@.unwrap())
                 };
                 if released.2@.is_some() {
                     let retainer = released.2@.unwrap();

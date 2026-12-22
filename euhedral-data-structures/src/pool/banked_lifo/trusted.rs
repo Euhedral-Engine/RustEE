@@ -345,6 +345,9 @@ pub(super) type Inventory = ();
 pub(super) type InventoryWord = ();
 
 #[cfg(verus_keep_ghost)]
+#[path = "verus/proposal_custody.rs"]
+pub(super) mod proposal_custody;
+#[cfg(verus_keep_ghost)]
 #[path = "verus/quota.rs"]
 pub(super) mod quota;
 

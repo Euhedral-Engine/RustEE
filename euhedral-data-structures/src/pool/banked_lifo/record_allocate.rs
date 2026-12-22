@@ -79,6 +79,7 @@ impl BankedLifo {
                         &&& attempt@.0.claim.is_some() && attempt@.0.sweep.is_none()
                         &&& attempt@.1.is_some() && attempt@.2.is_none()
                         &&& attempt@.1.unwrap().issued(actor, attempt@.0.claim.unwrap().bit, attempt@.0.claim.unwrap().revision)
+                        &&& attempt@.1.unwrap().belongs_to(self.free_records.inventory_id(), self.free_records.proposal_registry())
                         &&& self.witnessed_record_claim(id, bound, attempt@.0.claim.unwrap(), old(vs)@, final(vs)@)
                     },
                     None => {
