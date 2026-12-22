@@ -107,6 +107,7 @@ proven = [
     "src/pool/banked_lifo/tagged/cohort/sample/proof.rs",
     "src/pool/banked_lifo/tagged/cohort/sample/proof/verus/census.rs",
     "src/pool/banked_lifo/tagged/cohort/sample/proof/verus/mod.rs",
+    "src/pool/banked_lifo/tagged/cohort/sample/proof/verus/predecessors.rs",
     "src/pool/banked_lifo/tagged/cohort/sample/proof/verus/raw_lanes.rs",
     "src/pool/banked_lifo/tagged/cohort/start.rs",
     "src/pool/banked_lifo/tagged/cohort/update.rs",
