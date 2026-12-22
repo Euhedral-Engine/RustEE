@@ -8,7 +8,7 @@ mod multi_producer;
 mod single_producer;
 
 pub(in crate::queues) use consumer::{
-    BoundaryHead, ConsumerPosition, HeadCursor, HeadFloor, HeadRight,
+    BoundaryHead, ConsumerPosition, HeadCursor, HeadFloor, HeadParts, HeadRight,
 };
 pub(in crate::queues) use entry::{EntryCache, EntryPublication, EntryRight, EntryWrite};
 pub(in crate::queues) use history::{
@@ -17,7 +17,9 @@ pub(in crate::queues) use history::{
 pub(in crate::queues) use multi_producer::{
     MpQueueWords, ResizeClaim, ResizeSample, TailReservation,
 };
-pub(in crate::queues) use single_producer::{CreditRenewal, ProducerPositions, ProducerTickets};
+pub(in crate::queues) use single_producer::{
+    CreditRenewal, ProducerParts, ProducerPositions, ProducerTickets,
+};
 
 pub(super) use consumer::{consumer_fields, head_fields};
 pub(super) use entry::{cache_fields, marker_fields};

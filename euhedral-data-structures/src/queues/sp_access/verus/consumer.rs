@@ -19,7 +19,26 @@ pub(in crate::queues) tracked struct HeadRight {
     pub(in crate::queues::sp_access) tip: Ghost<nat>,
 }
 
+pub(in crate::queues) type HeadParts = (AtomicPointsTo<i64>, (Ghost<Map<nat, int>>, Ghost<nat>));
+
 impl HeadRight {
+    pub(in crate::queues) closed spec fn from_parts(parts: HeadParts) -> Self {
+        Self { point: parts.0, logical: parts.1.0, tip: parts.1.1 }
+    }
+
+    pub(in crate::queues) proof fn unpack(tracked parts: HeadParts) -> (tracked right: Self)
+        ensures right == Self::from_parts(parts),
+    {
+        let tracked (point, (logical, tip)) = parts;
+        Self { point, logical, tip }
+    }
+
+    pub(in crate::queues) proof fn pack(tracked self) -> (tracked parts: HeadParts)
+        ensures Self::from_parts(parts) == self,
+    {
+        (self.point, (self.logical, self.tip))
+    }
+
     pub(in crate::queues) closed spec fn word(self) -> AtomicPointsTo<i64> {
         self.point
     }
