@@ -958,6 +958,14 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             "queue Arc adoption retirement belongs to Core::drop".to_owned(),
         ));
     }
+    let chunk_drop_sites = tokens
+        .iter()
+        .filter(|token| token.text == "drop_slots")
+        .count();
+    let expected_chunk_drop_sites = if file == "queues/chunk.rs" { 2 } else { 0 };
+    if chunk_drop_sites != expected_chunk_drop_sites {
+        problems.push((1, "chunk slot scan belongs to Chunk::drop".to_owned()));
+    }
     let unsafe_impl_count = tokens
         .windows(2)
         .filter(|pair| pair[0].text == "unsafe" && pair[1].text == "impl")
@@ -995,9 +1003,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         "queues/chunk.rs" => &[
             (
                 "impl<T, S: SlotStorage<T>> Drop for Chunk<T, S> {",
-                "fn drop(&mut self) { for slot in self.slots.iter_mut() {
-                    unsafe { slot.drop_if_full() };
-                } } }",
+                "fn drop(&mut self) { self.drop_slots(); } }",
             ),
             (
                 "impl<T, S: SlotStorage<T>> Drop for ChunkPool<T, S> {",
@@ -1114,6 +1120,18 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 "Self::assemble(empty_slots::boxed_empty::<S>(len), entered)",
             )],
             "chunk successor initialization",
+        ));
+        problems.extend(required_effects(
+            chunk,
+            &[(
+                "drop_slots",
+                "let mut remaining = &mut *self.slots;
+                 while let Some((slot, tail)) = remaining.split_first_mut() {
+                     unsafe { slot.drop_if_full() };
+                     remaining = tail;
+                 }",
+            )],
+            "chunk slot scan",
         ));
         for (head, state, link, clear) in [
             (
