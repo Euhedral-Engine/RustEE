@@ -8,6 +8,7 @@ use super::{
 use crate::queues::sp_access::verus::{HeadFloor, ProducerTickets};
 use crate::queues::verus::bounded_reuse_view::covers_head_message;
 use crate::queues::verus::bounded_spsc::Window;
+use crate::queues::verus::sp_credit::sees_latest;
 use euhedral_weak_memory::thread_view::{Objective, ThreadView};
 use vstd::invariant::InvariantPredicate;
 use vstd::prelude::*;
@@ -42,10 +43,19 @@ pub(in crate::queues) open spec fn writer_matches<R>(window: Window<R>, capacity
     &&& window.tickets.positions().epoch == writer.floor.position + 2 * capacity
 }
 
+/// The reader retains the exact advertised head and the view of its last publication.
+pub(in crate::queues) open spec fn reader_matches_head<R>(
+    window: Window<R>, reader: super::ReaderProgress,
+) -> bool {
+    &&& reader.published == window.head_ticket()
+    &&& sees_latest(window.head.word(), reader.seen, window.head.tip())
+}
+
 impl<R: Objective, E: Objective, V> InvariantPredicate<PhysicalKey<R, E, V>, LiveParts<R, E, V>> for LiveInterval {
     closed spec fn inv(key: PhysicalKey<R, E, V>, live: LiveParts<R, E, V>) -> bool {
         let (parts, (writer, parked)) = live;
         &&& PhysicalInterval::inv(key, parts)
+        &&& reader_matches_head(Window::from_parts(parts.0), parts.1.1.1.0@)
         &&& writer.id() == key.writer
         &&& writer_matches(Window::from_parts(parts.0), key.window.capacity, writer@)
         &&& writer@.reserved ==> !parts.1.1.1.1.contains_key(key.index(writer@.end))
@@ -64,6 +74,7 @@ pub(in crate::queues) proof fn live_parts_valid<R: Objective, E: Objective, V>(
     requires LiveInterval::inv(key, live),
     ensures
         PhysicalInterval::inv(key, live.0),
+        reader_matches_head(Window::from_parts(live.0.0), live.0.1.1.1.0@),
         live.1.0.id() == key.writer,
         writer_matches(Window::from_parts(live.0.0), key.window.capacity, live.1.0@),
         live.1.0@.reserved ==> !live.0.1.1.1.1.contains_key(key.index(live.1.0@.end)),
@@ -81,6 +92,7 @@ pub(in crate::queues) proof fn assemble<R: Objective, E: Objective, V>(
 ) -> (tracked live: LiveParts<R, E, V>)
     requires
         PhysicalInterval::inv(key, parts), writer.id() == key.writer,
+        reader_matches_head(Window::from_parts(parts.0), parts.1.1.1.0@),
         writer_matches(Window::from_parts(parts.0), key.window.capacity, writer@),
         writer@.reserved ==> !parts.1.1.1.1.contains_key(key.index(writer@.end)),
         parked.is_some() == parts.1.1.1.0@.parked,

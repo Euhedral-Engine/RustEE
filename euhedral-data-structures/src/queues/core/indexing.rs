@@ -30,6 +30,18 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         chunk.slot_values().len() == self.ring_layout().slots()
     }
 
+    /// Identifies the physical index of a sampled logical ticket.
+    pub(in crate::queues) proof fn index_matches_ticket(&self, position: i64, ticket: int)
+        requires
+            represents(position, 2 * ticket),
+            exists |shift: nat| shift <= 30 && self.ring_layout().slots() == #[trigger] pow2(shift),
+        ensures self.slot_index(position) == ticket % self.ring_layout().slots() as int,
+    {
+        let ring = self.ring_layout();
+        let shift = choose |shift: nat| shift <= 30 && ring.slots() == pow2(shift);
+        self.index_at_ticket(position, ticket, shift);
+    }
+
     /// The real signed counter word selects the logical FIFO ticket's slot even at rollover.
     pub(in crate::queues) proof fn index_at_ticket(&self, position: i64, ticket: int, shift: nat)
         requires
@@ -68,6 +80,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     #[inline]
     #[verus_spec(index =>
         ensures index < self.ring_layout().slots(), index as int == self.slot_index(position),
+        opens_invariants none
     )]
     pub(super) fn index(&self, position: i64) -> usize {
         self.ring_config().index(position)
@@ -81,6 +94,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         ensures
             0 <= self.slot_index(position) < chunk.slot_values().len(),
             *slot == chunk.slot_values()[self.slot_index(position)],
+        opens_invariants none
     )]
     pub(in crate::queues) unsafe fn slot_at<'a>(
         &self,

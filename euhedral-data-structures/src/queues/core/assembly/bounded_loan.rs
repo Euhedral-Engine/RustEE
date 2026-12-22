@@ -13,9 +13,11 @@ use crate::queues::role_access::RoleRight;
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::ProducerPositions;
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::bounded_physical::PhysicalInvariant;
+use crate::queues::sp_access::verus::{HeadCursor, HeadSample};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::live::PhysicalWriter;
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::bounded_physical::{PhysicalInvariant, PhysicalReader};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::represents;
 #[cfg(verus_keep_ghost)]
@@ -52,6 +54,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         ensures
             0 <= self.slot_index(position) < binding.slot_values().len(),
             *slot == binding.slot_values()[self.slot_index(position)],
+        opens_invariants none
     )]
     pub(in crate::queues) unsafe fn bounded_head_slot(&self, position: i64) -> &S {
         proof_decl! {
@@ -67,6 +70,59 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         let chunk =
             verus_exec_expr! { unsafe { borrow_raw(pointer, Tracked(lease), Tracked(view)) } };
         unsafe { self.slot_at(chunk, position) }
+    }
+
+    /// Samples the advertised head and borrows the slot for that exact logical ticket.
+    ///
+    /// # Safety
+    ///
+    /// The caller must be the sole consumer of this bounded Core and must cover its
+    /// initialization. The original chunk must remain the head chunk for the whole
+    /// borrow, and the reference must expire before any later consumer operation.
+    #[inline(always)]
+    #[allow(
+        dead_code,
+        clippy::extra_unused_type_parameters,
+        reason = "the bounded reader carries erased per-slot and cursor permissions"
+    )]
+    #[verus_spec(slot =>
+        with Ghost(binding): Ghost<FirstChunkBinding<T, S>>,
+            Tracked(shared): Tracked<&PhysicalInvariant<R, E, V>>,
+            Tracked(role): Tracked<&RoleRight>, Tracked(reader): Tracked<&PhysicalReader>,
+            Tracked(view): Tracked<&mut ViewSeen>
+            -> sample: (Tracked<HeadCursor>, Ghost<HeadSample>)
+        requires
+            shared.constant().window.matches_core(self),
+            self.retains_first_chunk(binding.pointer(), binding.slot_values()),
+            binding.slot_values().len() == self.ring_layout().slots(),
+            self.initial_allocation_view() matches Some(initial) && old(view)@.contains(initial),
+            role.matches(&self.role_fields().consumer_flag()),
+            old(view)@.contains(role.required_view()), old(view)@.contains(reader@.seen),
+            reader.id() == shared.constant().reader,
+            reader@.at_published_head(), !reader@.parked,
+        ensures
+            final(view)@.contains(old(view)@),
+            shared.constant().index(reader@.ticket) < binding.slot_values().len(),
+            *slot == binding.slot_values()[shared.constant().index(reader@.ticket) as int],
+            sample.0@.position().first == 2 * reader@.ticket,
+            sample.1@.at(self.head_counter().loc(), reader@.ticket, old(view)@, final(view)@),
+        opens_invariants [shared.namespace()]
+    )]
+    pub(in crate::queues) unsafe fn bounded_front_slot<R: Objective, E: Objective, V>(&self) -> &S {
+        proof_decl! { let tracked cursor; let ghost head; }
+        let position = {
+            proof_with! { Tracked(shared), Tracked(reader), Tracked(view) => (Tracked(cursor), Ghost(head)) }
+            self.head_word().sc_sample_bounded_head::<R, E, V>()
+        };
+        self.ring_config().slots_are_power_of_two();
+        proof! { self.index_matches_ticket(position, reader@.ticket); }
+        // SAFETY: The caller holds the sole reader, and the loan uses the stationary head chunk.
+        let slot = unsafe {
+            proof_with! { Ghost(binding), Tracked(role), Tracked(&*view) }
+            self.bounded_head_slot(position)
+        };
+        proof_with! { |= (Tracked(cursor), Ghost(head)) }
+        slot
     }
 
     /// The producer's actual Relaxed cursor read selects the original bounded allocation.
@@ -91,6 +147,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             final(view)@.contains(old(view)@),
             0 <= self.slot_index(position) < binding.slot_values().len(),
             *slot == binding.slot_values()[self.slot_index(position)],
+        opens_invariants none
     )]
     pub(in crate::queues) unsafe fn bounded_tail_slot(&self, position: i64) -> &S {
         proof_decl! {

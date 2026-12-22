@@ -98,7 +98,7 @@ proof fn prepare_pair<R: Objective, E: Objective, V>(
     let ghost stamped = FrontMessage { stamp: release.timestamp, word: message, message: release.message_view };
     record_publication(before, first, empty_first.0, vacancy, stamped);
     let tracked _role = window.release_slot(key, full, &first, before, message, release, reservation);
-    let tracked (authority, reader) = GhostVarAuth::new(ReaderProgress { ticket: 0, claimed: false, parked: false, seen });
+    let tracked (authority, reader) = GhostVarAuth::new(ReaderProgress { ticket: 0, published: 0, claimed: false, parked: false, seen });
     let ghost physical = PhysicalKey { window: key, vacancy, payload, records, vacant, initial: seen, reader: reader.id(), writer: reader.id() };
     assert(physical.index(0) == 0) by (compute);
     let tracked mut cells = Map::tracked_empty();
@@ -308,18 +308,19 @@ fn acquires_the_head_slot_in_the_original_bounded_allocation() {
     proof_decl! {
         assert(slot.bounded_word() == key.window.cells[0]);
         slot.bounded_word_is_tag();
-        let ghost acquired;
-        let ghost published;
+        let ghost observed_read;
     }
     let observed = {
         proof_with! {
-            Tracked(invariant), Tracked(&reader), Tracked(&mut seen) => (Ghost(acquired), Ghost(published))
+            Tracked(invariant), Tracked(&reader), Tracked(&mut seen) => Ghost(observed_read)
         }
         slot.state
             .observe_bounded::<tagged::PublicationParts<u64>, tagged::Vacancy<u64>>()
     };
     proof! {
         assert(observed == EMPTY || observed == FULL);
+        let acquired = observed_read.read;
+        let published = observed_read.publication;
         assert(acquired.order == Ordering::Acquire);
         assert(published matches Some(actual) ==> actual.word == FULL
             && actual.stamp == acquired.timestamp && seen@.contains(actual.message));
@@ -365,18 +366,19 @@ fn acquires_the_pointer_word_from_the_adopted_bounded_allocation<T: CompactPoint
     proof_decl! {
         assert(slot.bounded_word() == key.window.cells[0]);
         slot.bounded_word_is_tag();
-        let ghost acquired;
-        let ghost published;
+        let ghost observed_read;
     }
     let observed = {
         proof_with! {
-            Tracked(invariant), Tracked(&reader), Tracked(&mut seen) => (Ghost(acquired), Ghost(published))
+            Tracked(invariant), Tracked(&reader), Tracked(&mut seen) => Ghost(observed_read)
         }
         slot.ptr
             .observe_bounded::<compact::PublicationParts<T>, ()>()
     };
     proof! {
         assert(observed.addr() != crate::queues::queue_utils::LINK_ADDRESS);
+        let acquired = observed_read.read;
+        let published = observed_read.publication;
         assert(acquired.order == Ordering::Acquire);
         assert(published.is_none() ==> observed == ptr::null_mut::<u8>());
         assert(published matches Some(actual) ==> actual.word == observed && observed.addr() != 0
@@ -552,12 +554,11 @@ fn releases_the_original_compact_item_into_the_adopted_bounded_allocation<T: Com
     proof_decl! {
         assert(front.bounded_word() == key.window.cells[0]);
         front.bounded_word_is_tag();
-        let ghost acquired;
-        let ghost published;
+        let ghost observed_read;
     }
     let observed = {
         proof_with! {
-            Tracked(invariant), Tracked(&reader), Tracked(&mut seen) => (Ghost(acquired), Ghost(published))
+            Tracked(invariant), Tracked(&reader), Tracked(&mut seen) => Ghost(observed_read)
         }
         front
             .ptr
@@ -565,6 +566,8 @@ fn releases_the_original_compact_item_into_the_adopted_bounded_allocation<T: Com
     };
     proof! {
         assert(observed.addr() != crate::queues::queue_utils::LINK_ADDRESS);
+        let acquired = observed_read.read;
+        let published = observed_read.publication;
         assert(acquired.order == Ordering::Acquire);
         assert(published matches Some(full) ==> full.word == observed && seen@.contains(full.message));
     }
@@ -673,12 +676,11 @@ fn releases_the_original_tagged_item_into_the_adopted_bounded_allocation(item: u
     proof_decl! {
         assert(front.bounded_word() == key.window.cells[0]);
         front.bounded_word_is_tag();
-        let ghost acquired;
-        let ghost published;
+        let ghost observed_read;
     }
     let observed = {
         proof_with! {
-            Tracked(invariant), Tracked(&reader), Tracked(&mut seen) => (Ghost(acquired), Ghost(published))
+            Tracked(invariant), Tracked(&reader), Tracked(&mut seen) => Ghost(observed_read)
         }
         front
             .state
@@ -686,6 +688,8 @@ fn releases_the_original_tagged_item_into_the_adopted_bounded_allocation(item: u
     };
     proof! {
         assert(observed == EMPTY || observed == FULL);
+        let acquired = observed_read.read;
+        let published = observed_read.publication;
         assert(acquired.order == Ordering::Acquire);
         assert(published matches Some(full) ==> full.word == observed && seen@.contains(full.message));
     }

@@ -229,7 +229,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         &&& self.carried_reader() matches Some(reader) ==> {
             &&& reader.matches(self.arc().role_fields().consumer_flag().id(), right.stamp())
             &&& reader.head() == self.arc().head_counter().loc()
-            &&& reader.unclaimed()
+            &&& reader.at_published_head()
         }
     }
 

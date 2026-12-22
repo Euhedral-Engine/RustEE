@@ -210,6 +210,7 @@ pub(in crate::queues) proof fn install<R: Objective, E: Objective, V>(
         window.tickets.positions().epoch == floor.position + 2 * key.capacity,
         window.claim.is_none(), window.reservation().is_none(),
         window.head_ticket() == 0, window.tail_ticket() == 0,
+        sees_latest(window.head.word(), initialized, window.head.tip()),
         window.released == 0, window.cleared == 0,
         window.rights == Map::empty(), window.retired == Map::empty(),
         key.cells.len() <= usize::MAX,
@@ -226,11 +227,11 @@ pub(in crate::queues) proof fn install<R: Objective, E: Objective, V>(
     ensures
         out.0.constant() == (PhysicalKey { window: key, vacancy, payload, records, vacant, initial: initialized, reader: out.1.id(), writer: out.2.id() }),
         out.0.namespace() == namespace,
-        out.1@ == (ReaderProgress { ticket: 0, claimed: false, parked: false, seen: initialized }),
+        out.1@ == (ReaderProgress { ticket: 0, published: 0, claimed: false, parked: false, seen: initialized }),
         out.2@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: producer_seen, floor }),
 {
     let tracked (reader, owner) = GhostVarAuth::new(ReaderProgress {
-        ticket: 0, claimed: false, parked: false, seen: initialized,
+        ticket: 0, published: 0, claimed: false, parked: false, seen: initialized,
     });
     let tracked (writer, writer_owner) = GhostVarAuth::new(WriterProgress {
         tickets: window.tickets, end: window.end(), reserved: false, seen: producer_seen, floor,
@@ -277,6 +278,7 @@ pub(in crate::queues) proof fn receive<R: Objective, E: Objective, V>(
         PhysicalInterval::inv(key, out.0),
         final(owner).id() == old(owner).id(),
         final(owner)@.seen == old(owner)@.seen,
+        final(owner)@.published == old(owner)@.published,
         observed == key.vacancy || (key.payload)(observed),
         out.0.1.0 == parts.1.0, out.0.1.1.0@ == parts.1.1.0@,
         out.0.1.1.1.1 == parts.1.1.1.1,
@@ -318,7 +320,7 @@ pub(in crate::queues) proof fn receive<R: Objective, E: Objective, V>(
         assert(window.rights.contains_key(ticket));
         let tracked right = window.claim_front(key.window, ticket, &cells.tracked_borrow(index).0,
             observed, before, after, read);
-        reader.update(owner, ReaderProgress { ticket: ticket + 1, claimed: true, parked: false, seen: owner@.seen });
+        reader.update(owner, ReaderProgress { ticket: ticket + 1, claimed: true, ..owner@ });
         assert forall |i: usize| #[trigger] publication.contains_key(i) implies
             agrees_with_window(key, window, cells, publication, i) by {
             assert(agrees_with_window(key, snapshot, cells, publication, i));

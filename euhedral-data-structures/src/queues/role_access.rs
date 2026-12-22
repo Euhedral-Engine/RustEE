@@ -190,7 +190,7 @@ impl RoleFlags {
         requires
             initial.is_some() == old(self).consumer_flag().needs_initial_reader(),
             initial matches Some(reader) ==> old(self).consumer_flag().reader_head() == Some(head)
-                && !reader@.parked && !reader@.claimed,
+                && !reader@.parked && reader@.at_published_head(),
             initial.is_none() ==> old(self).consumer_flag().ready(),
         ensures
             final(self).producer_flag() == old(self).producer_flag(),
@@ -254,7 +254,7 @@ impl RoleFlag {
             acquired_role.2@ matches Some(reader) ==> {
                 &&& reader.matches(self.id(), acquired_role.1@.0.load_timestamp + 1)
                 &&& !reader.matches(self.id(), acquired_role.1@.0.load_timestamp)
-                &&& reader.unclaimed()
+                &&& reader.at_published_head()
                 &&& self.reader_head() == Some(reader.head())
                 &&& final(view)@.contains(reader.required_view())
             },
@@ -299,7 +299,7 @@ impl RoleFlag {
             -> registered: Tracked<ReaderEnrollment>
         requires
             self.ready(), self.reader_role(), old(right).matches(self), old(right).reader_id().is_none(),
-            lease.matches(self.id(), old(right).stamp()), lease.unclaimed(), self.reader_head() == Some(lease.head()),
+            lease.matches(self.id(), old(right).stamp()), lease.at_published_head(), self.reader_head() == Some(lease.head()),
         ensures
             final(right).matches(self), final(right).stamp() == old(right).stamp(),
             final(right).required_view() == old(right).required_view(),
@@ -325,7 +325,7 @@ impl RoleFlag {
             -> enrolled: Tracked<Option<(RoleRight, ReaderLease, ReaderEnrollment)>>
         requires self.ready(), initial matches Some((right, lease)) ==> {
             &&& self.reader_role() &&& right.matches(self) &&& right.reader_id().is_none()
-            &&& lease.matches(self.id(), right.stamp()) &&& lease.unclaimed() &&& self.reader_head() == Some(lease.head())
+            &&& lease.matches(self.id(), right.stamp()) &&& lease.at_published_head() &&& self.reader_head() == Some(lease.head())
         },
         ensures
             enrolled@.is_some() == initial.is_some(),
@@ -389,7 +389,7 @@ impl RoleFlag {
             self.ready(), right.matches(self), old(view)@.contains(right.required_view()),
             self.reader_role() ==> ReaderLease::reader_id(reader) == right.reader_id(),
             reader matches Some(lease) ==> self.reader_role() && lease.matches(self.id(), right.stamp())
-                && lease.unclaimed() && self.reader_head() == Some(lease.head())
+                && lease.at_published_head() && self.reader_head() == Some(lease.head())
                 && old(view)@.contains(lease.required_view()),
         ensures
             released@.order == Ordering::Release,

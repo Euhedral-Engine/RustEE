@@ -217,6 +217,7 @@ euhedral-data-structures/src/queues/sp_access/verus/consumer.rs ConsumerPosition
 euhedral-data-structures/src/queues/sp_access/verus/consumer.rs HeadCursor objective
 euhedral-data-structures/src/queues/sp_access/verus/consumer.rs HeadFloor objective
 euhedral-data-structures/src/queues/sp_access/verus/consumer.rs HeadRight objective
+euhedral-data-structures/src/queues/sp_access/verus/consumer.rs HeadSample objective
 euhedral-data-structures/src/queues/sp_access/verus/entry.rs EntryCache objective
 euhedral-data-structures/src/queues/sp_access/verus/entry.rs EntryPublication objective
 euhedral-data-structures/src/queues/sp_access/verus/entry.rs EntryRight objective
@@ -267,7 +268,9 @@ euhedral-data-structures/src/queues/verus/chunk_window.rs RingKey objective
 euhedral-data-structures/src/queues/verus/chunk_window.rs SampleFrom objective
 euhedral-data-structures/src/queues/verus/chunk_window.rs Side objective
 euhedral-data-structures/src/queues/verus/chunk_window.rs Window objective
+euhedral-data-structures/src/queues/verus/front_history.rs BoundedFrontRead objective
 euhedral-data-structures/src/queues/verus/front_history.rs FrontMessage objective
+euhedral-data-structures/src/queues/verus/front_history.rs FrontRead objective
 euhedral-data-structures/src/queues/verus/ownership.rs LedgerEvent objective
 euhedral-data-structures/src/queues/verus/ownership.rs Occurrence objective
 euhedral-data-structures/src/queues/verus/ownership.rs OwnsOccurrence objective

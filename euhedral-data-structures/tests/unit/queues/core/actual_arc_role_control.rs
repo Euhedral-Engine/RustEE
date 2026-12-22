@@ -31,7 +31,7 @@ fn public_constructor_gives_both_exact_initial_roles() {
 #[verus_verify]
 #[verus_spec(
     with Ghost(head): Ghost<CellId>, Tracked(reader): Tracked<PhysicalReader>, Tracked(seen): Tracked<ViewSeen>
-    requires !reader@.parked, !reader@.claimed, seen@.contains(reader@.seen),
+    requires !reader@.parked, reader@.at_published_head(), seen@.contains(reader@.seen),
 )]
 fn a_reissued_consumer_right_authenticates_its_enrolled_reader() {
     let (roles, initial) =
@@ -70,7 +70,7 @@ fn a_reissued_consumer_right_authenticates_its_enrolled_reader() {
         }
         proof! {
             assert(ReaderLease::reader_id(received) == Some(reader_id));
-            assert(received.unwrap().unclaimed());
+            assert(received.unwrap().at_published_head());
             assert(received.unwrap().head() == head);
             assert(view@.contains(received.unwrap().required_view()));
             assert(!received.unwrap().matches(flag.id(), observed.0.load_timestamp));
@@ -86,7 +86,7 @@ fn a_reissued_consumer_right_authenticates_its_enrolled_reader() {
 #[verus_verify]
 #[verus_spec(
     with Ghost(head): Ghost<CellId>, Tracked(reader): Tracked<PhysicalReader>, Tracked(receiving): Tracked<ViewSeen>
-    requires !reader@.parked, !reader@.claimed, receiving@.contains(reader@.seen),
+    requires !reader@.parked, reader@.at_published_head(), receiving@.contains(reader@.seen),
 )]
 fn a_fresh_free_flag_hands_its_reader_to_a_covered_receiver() {
     proof_decl! {
