@@ -13,6 +13,7 @@ use vstd::invariant::InvariantPredicate;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
+use super::super::custody::{DebtPaymentDone, DebtReleaseSeal};
 use super::super::encoding::{Encoding, FIRST_EPOCH};
 
 use super::super::record::NO_DEBT;
@@ -20,6 +21,7 @@ use super::UniqueKeyValueToken;
 use super::epoch_charges::epoch_charges;
 use super::epoch_refs::{EpochIdentity, EpochLifetime};
 use super::id_model::IdRelease;
+use super::inventory::bitmap_inventory;
 use super::metadata::{MetadataBinding, MetadataKey};
 use super::record_fields::FieldState;
 use super::refs_model::{DebtDraft, RecordDecrement, RecordPublication, ReferenceUnits, ref_model};
@@ -54,6 +56,7 @@ pub ghost struct DebtSettlement {
     pub predecessor: Option<(DebtKey, RecordPublication)>,
     pub decremented: Option<(ThreadView, RecordDecrement)>,
     pub returned: Option<(IdRelease, ThreadView)>,
+    pub discharged: Option<DebtDischarged>,
 }
 
 pub ghost struct DebtCheckout {
@@ -110,7 +113,9 @@ mod debt_storage_tokens {
     euhedral_weak_memory::objective_tokens!(debt_storage {
         Instance,
         state,
-        committed
+        committed,
+        paying,
+        discharged
     });
 }
 
@@ -120,6 +125,8 @@ broadcast use group_view_history;
 
 pub type DebtKey = (InstanceId, nat);
 pub type DebtCommitted = debt_storage::committed;
+pub(in crate::pool::banked_lifo) type DebtPayment = debt_storage::paying;
+pub(in crate::pool::banked_lifo) type DebtDischarged = debt_storage::discharged;
 pub type DebtState = (debt_storage::Instance, debt_storage::state);
 pub type DebtInvariant = ObjectiveInvariant<(InstanceId, InstanceId), DebtState, DebtCustody>;
 
@@ -247,6 +254,9 @@ impl DebtOrigin {
 pub ghost struct DebtLedger {
     pub origins: Map<DebtKey, DebtOrigin>,
     pub paid: Map<DebtKey, ref_model::exchanges>,
+    pub paying: Map<DebtKey, ReferenceUnits>,
+    pub discharged: Map<DebtKey, DebtPaymentDone>,
+    pub seals: Map<DebtKey, DebtReleaseSeal>,
     pub drafts: Map<DebtKey, DebtDraft>,
 }
 
@@ -269,6 +279,12 @@ tokenized_state_machine! {
             pub state: DebtLedger,
             #[sharding(persistent_map)]
             pub committed: Map<DebtKey, DebtOrigin>,
+            #[sharding(map)]
+            pub paying: Map<DebtKey, ReferenceUnits>,
+            #[sharding(persistent_map)]
+            pub discharged: Map<DebtKey, DebtPaymentDone>,
+            #[sharding(storage_map)]
+            pub seals: Map<DebtKey, DebtReleaseSeal>,
             #[sharding(storage_map)]
             pub outstanding: Map<DebtKey, Option<ReferenceUnits>>,
             #[sharding(storage_map)]
@@ -281,6 +297,24 @@ tokenized_state_machine! {
         pub fn ownership(&self) -> bool {
             &&& self.committed == self.state.origins
             &&& self.exchanges == self.state.paid
+            &&& self.paying == self.state.paying
+            &&& self.discharged == self.state.discharged
+            &&& self.seals == self.state.seals && self.seals.dom() == self.discharged.dom()
+            &&& forall|key: DebtKey| #[trigger] self.state.seals.dom().contains(key)
+                ==> self.state.seals[key].done() == self.state.discharged[key]
+                && self.state.seals[key].bitmap_sample() == self.state.discharged[key].bitmap_receipt()
+            &&& self.paying.dom().disjoint(self.discharged.dom())
+            &&& self.discharged.dom().subset_of(self.state.paid.dom())
+            &&& forall|key: DebtKey| #[trigger] self.state.discharged.dom().contains(key) ==>
+                self.committed.get(key).is_some()
+                && self.committed[key].units == Some(self.state.discharged[key].units())
+                && self.state.discharged[key].key() == key
+            &&& self.paying.dom().subset_of(self.state.paid.dom())
+            &&& forall|key: DebtKey| #[trigger] self.state.paid.dom().contains(key) ==>
+                (self.committed[key].units.is_some() ==
+                    (self.state.paying.dom().contains(key) || self.state.discharged.dom().contains(key)))
+            &&& forall|key: DebtKey| #[trigger] self.state.paying.dom().contains(key) ==>
+                self.committed.get(key).is_some() && self.committed[key].units == Some(self.state.paying[key])
             &&& self.drafts == self.state.drafts && self.drafts.dom() == self.committed.dom()
             &&& forall|key: DebtKey| #[trigger] self.state.drafts.dom().contains(key) ==> {
                 let draft = self.state.drafts[key];
@@ -299,8 +333,11 @@ tokenized_state_machine! {
         init! {
             start(registry: InstanceId) {
                 init registry = registry;
-                init state = DebtLedger { origins: Map::empty(), paid: Map::empty(), drafts: Map::empty() };
+                init state = DebtLedger { origins: Map::empty(), paid: Map::empty(), paying: Map::empty(), discharged: Map::empty(), seals: Map::empty(), drafts: Map::empty() };
                 init committed = Map::empty();
+                init paying = Map::empty();
+                init discharged = Map::empty();
+                init seals = Map::empty();
                 init outstanding = Map::empty();
                 init exchanges = Map::empty();
                 init drafts = Map::empty();
@@ -327,7 +364,51 @@ tokenized_state_machine! {
                 require(paid_matches(key, origin, exchange));
                 withdraw outstanding -= [key => origin.units];
                 deposit exchanges += [key => exchange];
-                update state = DebtLedger { paid: pre.state.paid.insert(key, exchange), ..pre.state };
+                let added = if origin.units.is_some() {
+                    Map::empty().insert(key, origin.units.unwrap())
+                } else { Map::empty() };
+                add paying += (added);
+                let paying = if origin.units.is_some() {
+                    pre.state.paying.insert(key, origin.units.unwrap())
+                } else { pre.state.paying };
+                update state = DebtLedger { paid: pre.state.paid.insert(key, exchange), paying, ..pre.state };
+            }
+        }
+
+        transition! {
+            discharge(key: DebtKey, seal: DebtReleaseSeal) {
+                let done = seal.done();
+                require(done.key() == key && seal.bitmap_sample() == done.bitmap_receipt());
+                remove paying -= [key => done.units()];
+                deposit seals += [key => seal];
+                add discharged (union)= [key => done];
+                update state = DebtLedger { paying: pre.state.paying.remove(key),
+                    discharged: pre.state.discharged.insert(key, done), seals: pre.state.seals.insert(key, seal), ..pre.state };
+            }
+        }
+
+        #[inductive(discharge)]
+        fn discharge_inductive(pre: Self, post: Self, key: DebtKey, seal: DebtReleaseSeal) {
+            assert(post.paying =~= pre.paying.remove(key));
+            assert(post.discharged =~= pre.discharged.insert(key, seal.done()));
+            assert(post.seals.dom() =~= post.discharged.dom());
+        }
+
+        property! {
+            settled_seal(key: DebtKey, done: DebtPaymentDone) {
+                have discharged >= [key => done];
+                guard seals >= [key => pre.state.seals[key]];
+                assert(pre.state.seals[key].done() == done);
+                assert(pre.state.seals[key].bitmap_sample() == done.bitmap_receipt());
+            }
+        }
+
+        property! {
+            checkout(key: DebtKey, units: ReferenceUnits) {
+                have paying >= [key => units];
+                assert(pre.state.paying.get(key) == Some(units));
+                assert(pre.state.paid.dom().contains(key));
+                assert(pre.state.origins.get(key).is_some() && pre.state.origins[key].units == Some(units));
             }
         }
 
@@ -384,6 +465,7 @@ tokenized_state_machine! {
         #[inductive(withdraw)]
         fn withdraw_inductive(pre: Self, post: Self, key: DebtKey, origin: DebtOrigin, exchange: ref_model::exchanges) {
             assert(post.outstanding.dom() =~= post.committed.dom().difference(post.exchanges.dom()));
+            assert(post.paying =~= post.state.paying);
         }
     }
 }
@@ -406,8 +488,8 @@ impl DebtCustody {
         -> (tracked custody: DebtInvariant)
         ensures custody.constant().0 == registry, custody.namespace() == namespace,
     {
-        let tracked (Tracked(instance), Tracked(state), _) =
-            debt_storage::Instance::start(registry, Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty());
+        let tracked (Tracked(instance), Tracked(state), _, _, _) =
+            debt_storage::Instance::start(registry, Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty());
         let ghost key = (registry, instance.id());
         ObjectiveInvariant::new(key, (instance, state), namespace)
     }
@@ -483,19 +565,33 @@ impl DebtCustody {
         state.0.payment(commit.key(), commit.value(), state.1.value().paid[commit.key()], &state.1, commit)
     }
 
-    pub(in crate::pool::banked_lifo) proof fn withdraw(
-        tracked state: &mut DebtState, tracked commit: &DebtCommitted, tracked paid: ref_model::exchanges,
-    ) -> (tracked predecessor: Option<ReferenceUnits>)
+    pub(in crate::pool::banked_lifo) proof fn settled_bitmap(
+        tracked state: &DebtState, tracked receipt: &DebtDischarged,
+    ) -> (tracked sample: Option<bitmap_inventory::samples>)
+        requires state.0.id() == state.1.instance_id(), receipt.instance_id() == state.0.id(),
+        ensures sample == receipt.value().bitmap_receipt(),
+    {
+        let tracked seal = state.0.settled_seal(receipt.key(), receipt.value(), &state.1, receipt);
+        seal.clone_bitmap_sample()
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn discharge(
+        tracked state: &mut DebtState, tracked payment: DebtPayment, tracked seal: DebtReleaseSeal,
+    ) -> (tracked receipt: DebtDischarged)
         requires
-            old(state).0.id() == old(state).1.instance_id() && old(state).0.id() == commit.instance_id(),
-            !old(state).1.value().paid.dom().contains(commit.key()),
-            paid_matches(commit.key(), commit.value(), paid),
+            old(state).0.id() == old(state).1.instance_id(),
+            payment.instance_id() == old(state).0.id(),
+            seal.instance_id() == payment.instance_id(),
+            payment.key() == seal.done().key(), payment.value() == seal.done().units(),
+            seal.bitmap_sample() == seal.done().bitmap_receipt(),
         ensures
             final(state).0 == old(state).0, final(state).1.instance_id() == old(state).1.instance_id(),
-            final(state).1.value().paid.get(commit.key()) == Some(paid),
-            predecessor == commit.value().units,
+            final(state).1.value().paying == old(state).1.value().paying.remove(payment.key()),
+            receipt.instance_id() == payment.instance_id(),
+            receipt.key() == payment.key(), receipt.value() == seal.done(),
     {
-        state.0.withdraw(commit.key(), commit.value(), paid, &mut state.1, commit, paid)
+        state.0.checkout(payment.key(), payment.value(), &state.1, &payment);
+        state.0.discharge(payment.key(), seal, &mut state.1, payment, seal)
     }
 }
 

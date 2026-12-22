@@ -171,6 +171,7 @@ fn a_delayed_renewal_preserves_the_installed_logical_epoch() {
         assert(epochs.before_recurrence(sampled_epoch.observation().stamp));
         assert(0 <= 2int - 2int < TICKET_PERIOD);
         let ghost before_renewal = epoch;
+        let ghost before_epochs = epochs;
         let ghost renewal_seen = seen@;
         let ghost renewal;
         let ghost credit;
@@ -193,6 +194,14 @@ fn a_delayed_renewal_preserves_the_installed_logical_epoch() {
             assert(epochs.positions()[renewal.load_timestamp + 1] == 4);
             assert(credit.unwrap().observation().stamp == renewal.load_timestamp + 1);
             assert(credit.unwrap().recorded(epoch, seen@));
+
+            // Another producer can still hold the original observation when this CAS wins.
+            assert(epochs.before_recurrence(sampled_epoch.observation().stamp));
+            epochs.preserve_renewal_after_competing_cas(
+                before_epochs, before_renewal, epoch, sampled_epoch, renewal_seen, renewal, 4, 4,
+            );
+            assert(sampled_epoch.recorded(epoch, renewal_seen));
+            assert(epochs.renewal_fits(epoch, renewal_seen, exhausted, 4));
         } else {
             assert(result == Err(4));
             assert(renewal.load_timestamp == installed.timestamp);
@@ -201,3 +210,5 @@ fn a_delayed_renewal_preserves_the_installed_logical_epoch() {
         }
     }
 }
+
+mod induction;
