@@ -6,6 +6,8 @@ use super::BankedLifo;
 use super::LifoHead;
 #[cfg(verus_keep_ghost)]
 use super::encoding::FIRST_EPOCH;
+#[cfg(verus_keep_ghost)]
+use super::free_ids::ceil_words;
 use super::record::NO_DEBT;
 #[cfg(verus_keep_ghost)]
 use super::trusted::LinkPublication;
@@ -181,10 +183,14 @@ impl BankedLifo {
                     let record = self.records@[id.unwrap() as int];
                     let (candidate, budget, draft) = receipt@.1.unwrap();
                     let fields = candidate.value().fields;
-                    &&& reservation.claim.is_some()
+                    &&& reservation.claim.is_some() && reservation.sweep.is_none()
                     &&& self.witnessed_record_claim(id.unwrap(), bound, reservation.claim.unwrap(), sampled, allocated)
                     &&& candidate.value().binding.key == record.key()
+                    &&& candidate.value().binding.matches(&self.free_records, id.unwrap())
+                    &&& candidate.instance_id() == record.ref_count().id()
+                    &&& candidate.instance_id() == candidate.value().binding.key.refs.1
                     &&& candidate.value().epoch == origin.identity() && candidate.value().epoch_reset == origin.reset()
+                    &&& self.epoch_at(candidate.value().epoch.index(), candidate.value().epoch)
                     &&& candidate.value().view == final(view)@
                     &&& match *origin {
                         RetainOrigin::Record(source, _, _) => id.unwrap() != source.key().index,
@@ -197,7 +203,10 @@ impl BankedLifo {
                     &&& writes.unwrap().published(&record, allocated, final(view)@, next, available, epoch, NO_DEBT)
                 } else {
                     &&& reservation.claim.is_none() && reservation.sweep.is_some()
+                    &&& self.free_records.missed(bound, ceil_words(bound as nat), reservation.inspected)
+                    &&& reservation.inspected.dom() == Set::<nat>::range(0, ceil_words(bound as nat))
                     &&& self.free_records.completed(bound, reservation.inspected, reservation.sweep.unwrap())
+                    &&& reservation.sweep.unwrap().witnessed(self.free_records.inventory_id(), bound as nat)
                     &&& final(view)@ == allocated
                 }
             },
@@ -205,6 +214,7 @@ impl BankedLifo {
     pub(super) fn propose_removal(&self, top: u32, available: u32, epoch: usize) -> Option<usize> {
         proof_decl! {
             head.project_cohort(self, link_ns);
+            self.project_epoch_identity(epoch, origin.identity());
             assert(self.capacity() == self.encoding.capacity());
             let ghost entered = view@;
             let tracked seen;

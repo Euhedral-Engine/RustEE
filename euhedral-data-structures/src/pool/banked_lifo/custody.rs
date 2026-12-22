@@ -499,6 +499,11 @@ impl BankedLifo {
     {
     }
 
+    pub(super) proof fn project_epoch_identity(&self, id: usize, epoch: EpochIdentity)
+        requires self.epoch_at(id, epoch),
+        ensures epoch.index() == id, epoch.birth.is_some() == (id != FIRST_EPOCH),
+    {}
+
     pub(super) proof fn permanent_epoch_at(&self, epoch: EpochIdentity)
         requires epoch.birth.is_none(),
         ensures self.epoch_at(FIRST_EPOCH, epoch),
