@@ -8,7 +8,7 @@ use super::trusted::epoch_anchors::EpochAnchorNumber;
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_charges::epoch_charges;
 #[cfg(verus_keep_ghost)]
-use super::trusted::id_model::{IdLease, IdRelease, has_bit};
+use super::trusted::id_model::{IdLease, IdRelease, has_bit, registered_anchor};
 #[cfg(verus_keep_ghost)]
 use super::trusted::id_start::IdDirectory;
 #[cfg(verus_keep_ghost)]
@@ -118,6 +118,11 @@ impl FreeIds {
     pub(super) closed spec fn owns_number(&self, bit: IdLease, number: Option<EpochAnchorNumber>) -> bool {
         self.inventory@.owns_number(bit, number)
     }
+
+    pub(super) proof fn anchor_agrees(&self, bit: IdLease)
+        ensures self.owns_anchor(bit) == (bit.occupation_id().inventory == self.inventory_id()
+            && registered_anchor(bit.occupation_id(), bit.anchor_id(), self.anchor_budget())),
+    {}
 
     pub(super) proof fn agree_anchor_number(
         &self, inventory: &Inventory, bit: IdLease, number: Option<EpochAnchorNumber>,

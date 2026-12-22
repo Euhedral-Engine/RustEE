@@ -25,7 +25,7 @@ use crate::pool::banked_lifo::trusted::epoch_anchors::{
 };
 use crate::pool::banked_lifo::trusted::epoch_charges::epoch_charges;
 use crate::pool::banked_lifo::trusted::id_model::{
-    IdLease, OccupationId, has_bit, toggle, toggle_bit,
+    IdLease, OccupationId, has_bit, registered_anchor, toggle, toggle_bit,
 };
 
 euhedral_weak_memory::objective_tokens!(bitmap_inventory {
@@ -533,13 +533,7 @@ impl Inventory {
 
     pub(in crate::pool::banked_lifo) open spec fn owns_anchor(&self, bit: IdLease) -> bool {
         &&& bit.occupation_id().inventory == self.id()
-        &&& bit.anchor.is_some() == self.anchor_budget().is_some()
-        &&& bit.anchor.is_some() ==> {
-            let anchor = bit.anchor.unwrap();
-            let occupation = bit.occupation_id();
-            &&& anchor.instance_id() == self.anchor_budget().unwrap().2
-            &&& anchor.key() == occupation.index && anchor.value() == occupation.birth
-        }
+        &&& registered_anchor(bit.occupation_id(), bit.anchor_id(), self.anchor_budget())
     }
 
 
