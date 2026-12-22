@@ -22,7 +22,8 @@ use crate::atomics::CachePadded;
 use crate::box_lease;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
-mod assembly;
+pub(super) mod assembly;
+mod indexing;
 mod storage;
 pub(crate) use assembly::Core;
 use storage::{ConsumerState, ProducerState};
@@ -98,25 +99,6 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             return 0;
         }
         (distance as u64) >> SHIFT
-    }
-
-    /// The ring slot a counter position maps to.
-    #[inline]
-    fn index(&self, position: i64) -> usize {
-        self.config.ring().index(position)
-    }
-
-    /// Returns a reference to the slot at `position` in `chunk` without bounds checking.
-    ///
-    /// # Safety
-    ///
-    /// `chunk` must belong to this `Core` so `chunk.slots.len() == self.config.ring().len()`.
-    #[inline]
-    unsafe fn slot_at<'a>(&self, chunk: &'a Chunk<T, S>, position: i64) -> &'a S {
-        let idx = self.index(position);
-        debug_assert!(idx < chunk.slots.len());
-        // SAFETY: RingLayout::index proves the bound for the layout used to allocate this chunk.
-        unsafe { chunk.slots.get_unchecked(idx) }
     }
 
     fn allocate_chunk<const CONSUMER_ENTERED: bool>(&self) -> *mut Chunk<T, S> {

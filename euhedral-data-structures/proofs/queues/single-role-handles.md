@@ -26,10 +26,12 @@ initialized Core in one Arc and clone it for the two handles. Each single
 handle carries its matching initial or acquired right in an erased tracked
 field. Authority remains with the handle across moves and borrows. The proof
 binds the role to the exact flag location and claim identity in the shared
-Core. The native handles keep the same Arc allocation. The allocation proofs check
-each representation's initialized entries, while the generic slot factory
-hands Core the exact slot count. Retaining those slot permissions and the
-cursor and recycler rights for queue operations is a separate obligation.
+Core. The native handles keep the same Arc allocation. The sealed slot factory
+passes each representation's initialized slot rights through the boxed
+sequence into the first chunk. Core construction checks those rights against
+the matching raw box lease and returns them with the first chunk's pointer,
+slot sequence, and head cell binding. Shared queue operations still need to
+take custody of these slot rights and the cursor and recycler rights.
 
 [Owned state](../sync/owned.md) expresses the transfer requirement as local
 `ViewSeen` evidence covering the previous owner's view. The proof of a moved

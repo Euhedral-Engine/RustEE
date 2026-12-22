@@ -1,6 +1,8 @@
 // verus: proven
 //! Assembly of owned chunks and their recycler.
 
+mod indexing;
+
 use super::{ChunkEntry, ChunkNext, Ring, SlotStorage, TaggedSlot, ring_length};
 use std::marker::PhantomData;
 #[cfg(verus_keep_ghost)]
@@ -51,9 +53,10 @@ impl<T> Chunk<T, TaggedSlot<T>> {
 #[verus_verify]
 impl<T, S: SlotStorage<T>> Chunk<T, S> {
     #[verus_spec(result =>
-        with -> entered: (Tracked<EntryRight>, Tracked<ViewSeen>)
+        with -> entered: (Tracked<EntryRight>, Tracked<ViewSeen>, Tracked<S::Initialization>)
         ensures
             (*result).slot_values().len() == len,
+            S::slots_initialized((*result).slot_values(), entered.2@),
             (*result).entry_location() == entered.0@.word().loc(),
             entered.0@.valid(),
             entered.0@.start() == 0,
@@ -70,13 +73,17 @@ impl<T, S: SlotStorage<T>> Chunk<T, S> {
             let ghost _next_stamp;
             let tracked entry;
             let tracked seen;
+            let tracked initialization;
         }
-        let slots = S::boxed_empty(len);
+        let slots = {
+            proof_with! { => Tracked(initialization) }
+            super::empty_slots::boxed_empty::<S>(len)
+        };
         let first = {
             proof_with! { Tracked(&mut tickets), Ghost(0) => (Tracked(_next_points), Tracked(_next_view), Ghost(_next_stamp), Tracked(entry), Tracked(seen)) }
             Self::assemble(slots, true)
         };
-        proof_with! { |= (Tracked(entry), Tracked(seen)) }
+        proof_with! { |= (Tracked(entry), Tracked(seen), Tracked(initialization)) }
         first
     }
 
