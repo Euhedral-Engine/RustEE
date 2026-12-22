@@ -1,5 +1,7 @@
 // verus: proven
 pub(super) mod bounded_fifo;
+pub(super) mod bounded_reuse_view;
+pub(super) mod bounded_spsc;
 pub(super) mod chunk_access;
 pub(super) mod chunk_history;
 pub(super) mod chunk_reuse;

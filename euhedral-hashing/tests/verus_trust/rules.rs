@@ -1731,6 +1731,7 @@ fn compact_payload_effects(tokens: &[Token]) -> Vec<(usize, String)> {
                     assert(raw_address != LINK_ADDRESS) by (bit_vector)
                         requires raw_address & 1usize == 0, LINK_ADDRESS == 1;
                     assert(write.recorded_by(*point));
+                    write.recorded_message(*point);
                     assert(write.value() == owner.value().pointer());
                     assert(write.message_view().contains(owner.thread_view()));
                 }
