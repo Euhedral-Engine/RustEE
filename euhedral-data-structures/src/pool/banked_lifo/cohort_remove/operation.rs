@@ -4,7 +4,7 @@
 #[cfg(verus_keep_ghost)]
 use super::super::encoding::FIRST_EPOCH;
 #[cfg(verus_keep_ghost)]
-use super::super::free_ids::{FreeIds, ceil_words};
+use super::super::free_ids::{CandidateLoan, FreeIds, ceil_words};
 #[cfg(verus_keep_ghost)]
 use super::super::references::ReferenceCount;
 #[cfg(verus_keep_ghost)]
@@ -211,6 +211,8 @@ impl BankedLifo {
                 &&& cas.roots.is_some() == slot.is_some()
                 &&& if slot.is_some() {
                     let (prior, following) = cas.roots.unwrap();
+                    &&& CandidateLoan::installation_witness(
+                        claim.bit.occupation_id(), &head.fast.tagged, cas, entered, finished)
                     &&& update_success(cas.before, cas.after, entered, finished, expected, new, AcqRel, cas.event)
                     &&& prior.instance_id() == head.fast.tagged.record_log_id()
                     &&& following.instance_id() == prior.instance_id()
