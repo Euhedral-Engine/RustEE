@@ -44,12 +44,10 @@ use super::trusted::refs_model::{
     release_debt_cover, units, units_weight,
 };
 #[cfg(verus_keep_ghost)]
-use super::trusted::rejected_records::RejectedRow;
-#[cfg(verus_keep_ghost)]
 use super::trusted::root_records::{RootBudget, RootPinSource, RootZeroProgress};
 #[cfg(verus_keep_ghost)]
 use super::trusted::wrapping_sub;
-use super::trusted::{CountLog, CountWrites, MetadataKey, RefModel};
+use super::trusted::{CountLog, CountWrites, MetadataKey, RefModel, RejectedRow};
 #[cfg(verus_keep_ghost)]
 use super::trusted::{RawActorRight, SlotActor, SlotActorCatalog, UniqueKeyValueToken};
 #[cfg(verus_keep_ghost)]
