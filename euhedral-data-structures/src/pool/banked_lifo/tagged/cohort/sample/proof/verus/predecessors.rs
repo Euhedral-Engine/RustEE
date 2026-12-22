@@ -14,6 +14,7 @@ use crate::pool::banked_lifo::trusted::debt_calls::{
 use crate::pool::banked_lifo::trusted::id_model::OccupationId;
 use crate::pool::banked_lifo::trusted::inventory::{Revision, bitmap_inventory};
 use crate::pool::banked_lifo::trusted::root_records::exact_debt;
+use crate::pool::banked_lifo::trusted::slot_actors::{ParkedActors, SlotActorCatalog};
 
 verus! {
 
@@ -22,6 +23,9 @@ pub(in crate::pool::banked_lifo) tracked struct PredecessorCensus {
     ghost records: bitmap_inventory::samples,
     ghost ledger: DebtLedger,
     ghost registry: (InstanceId, InstanceId),
+    ghost catalog: InstanceId,
+    ghost capacity: u32,
+    ghost parked: Map<nat, nat>,
 }
 
 impl PredecessorCensus {
@@ -52,6 +56,53 @@ impl PredecessorCensus {
         &&& self.revision().has_occupation(occupation.unwrap())
     }
 
+    pub(in crate::pool::banked_lifo) closed spec fn payers_at(
+        self, catalog: InstanceId, capacity: u32, parked: Map<nat, nat>,
+    ) -> bool {
+        &&& (self.catalog, self.capacity, self.parked) == (catalog, capacity, parked)
+        &&& forall|key: DebtKey| #[trigger] self.ledger().paying.dom().contains(key) ==> {
+            let actor = self.ledger().paying[key].actor;
+            actor.is_some() && actor.unwrap().instance_id() == catalog
+                ==> actor.unwrap().key() < capacity && !parked.dom().contains(actor.unwrap().key())
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) closed spec fn payment_position(
+        self, key: DebtKey,
+    ) -> Option<((nat, nat), OccupationId)> {
+        if self.live_payment(key) {
+            let actor = self.ledger().paying[key].actor;
+            if actor.is_some() && actor.unwrap().instance_id() == self.catalog {
+                Some(((actor.unwrap().key(), 0nat), self.occupation(key).unwrap()))
+            } else { None }
+        } else { None }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn project_payment_position(
+        self, key: DebtKey, catalog: InstanceId, capacity: u32, parked: Map<nat, nat>,
+    )
+        requires self.payers_at(catalog, capacity, parked),
+        ensures
+            self.payment_position(key).is_some() == (self.live_payment(key)
+                && self.ledger().paying[key].actor.is_some()
+                && self.ledger().paying[key].actor.unwrap().instance_id() == catalog),
+            self.payment_position(key).is_some() ==> {
+                &&& self.payment_position(key).unwrap().0 == (self.ledger().paying[key].actor.unwrap().key(), 0nat)
+                &&& self.payment_position(key).unwrap().0.0 < capacity
+                &&& !parked.dom().contains(self.payment_position(key).unwrap().0.0)
+                &&& Some(self.payment_position(key).unwrap().1) == self.occupation(key)
+            },
+    {}
+
+    pub(in crate::pool::banked_lifo) proof fn distinct_payment_positions(
+        self, first: DebtKey, second: DebtKey, registry: InstanceId,
+    )
+        requires
+            self.ledger().registered(registry), first != second,
+            self.payment_position(first).is_some(), self.payment_position(second).is_some(),
+        ensures self.payment_position(first).unwrap().0 != self.payment_position(second).unwrap().0,
+    {}
+
     pub(in crate::pool::banked_lifo) closed spec fn at(
         self, root: CohortRoots::messages, records: bitmap_inventory::samples,
         registry: (InstanceId, InstanceId),
@@ -81,23 +132,29 @@ impl PredecessorCensus {
     pub(super) proof fn read(
         tracked anchor: &CensusAnchor, tracked records: &bitmap_inventory::samples,
         tracked debts: &DebtInvariant, tracked current: Option<&DebtCommitted>,
-        tracked credit: OpenInvariantCredit,
+        tracked catalog: &SlotActorCatalog, tracked parked: &ParkedActors, tracked credit: OpenInvariantCredit,
     ) -> (tracked snapshot: Self)
-        requires exact_debt(if current.is_some() { Some(*current.unwrap()) } else { None },
-            anchor.root().value(), debts.constant().1),
-        ensures snapshot.at(anchor.root(), *records, debts.constant()),
+        requires
+            exact_debt(if current.is_some() { Some(*current.unwrap()) } else { None },
+                anchor.root().value(), debts.constant().1),
+            parked.instance_id() == catalog.id(),
+        ensures
+            snapshot.at(anchor.root(), *records, debts.constant()),
+            snapshot.payers_at(catalog.id(), catalog.capacity(), parked.value()),
         opens_invariants [debts.namespace()]
     {
         let root = anchor.root();
         let ghost ledger;
         open_atomic_invariant_in_proof!(credit => debts.inner() => state => {
             DebtCustody::project_ledger(&state);
+            DebtCustody::unparked_payers(&state, catalog, parked, state.1.value().paying.dom());
             if current.is_some() {
                 DebtCustody::confirm(&state, current.tracked_unwrap());
             }
             ledger = state.1.value();
         });
-        Self { root, records: *records, ledger, registry: debts.constant() }
+        Self { root, records: *records, ledger, registry: debts.constant(),
+            catalog: catalog.id(), capacity: catalog.capacity(), parked: parked.value() }
     }
 }
 

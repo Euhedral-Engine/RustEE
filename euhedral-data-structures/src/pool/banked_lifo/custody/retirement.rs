@@ -92,14 +92,16 @@ impl BankedLifo {
                 &&& {
                     let (paying, seal) = outcome@.6.unwrap();
                     &&& paying.instance_id() == payment.unwrap().instance_id()
-                    &&& paying.key() == payment.unwrap().key() && paying.value() == payment.unwrap().snapshot()
+                    &&& paying.key() == payment.unwrap().key() && paying.value().units == payment.unwrap().snapshot()
+                    &&& paying.value().actor == payment.unwrap().actor()
                     &&& seal.instance_id() == paying.instance_id()
                     &&& seal.bitmap_sample().is_some() == outcome@.0@.0.unwrap().zero.is_some()
                     &&& seal.bitmap_sample() == outcome@.2
                     &&& seal.bitmap_sample() == seal.done().bitmap_receipt()
                     &&& seal.done().witnessed(self, paying.key(), payment.unwrap().snapshot(), old(vs)@,
                         outcome@.0@.0.unwrap(), outcome@.0@.1, final(vs)@)
-                    &&& seal.done().key() == paying.key() && seal.done().units() == paying.value()
+                    &&& seal.done().key() == paying.key() && seal.done().units() == paying.value().units
+                    &&& seal.done().actor() == paying.value().actor
                 }
             },
             outcome@.1.is_some() ==> {

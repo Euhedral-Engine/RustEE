@@ -25,6 +25,9 @@ use super::inventory::bitmap_inventory;
 use super::metadata::{MetadataBinding, MetadataKey};
 use super::record_fields::FieldState;
 use super::refs_model::{DebtDraft, RecordDecrement, RecordPublication, ReferenceUnits, ref_model};
+use super::slot_actors::SlotActor;
+
+mod debt_payers;
 
 euhedral_weak_memory::objective_tokens!(debt_calls {
     Instance,
@@ -251,10 +254,15 @@ impl DebtOrigin {
     {}
 }
 
+pub ghost struct PayingDebt {
+    pub units: ReferenceUnits,
+    pub actor: Option<SlotActor>,
+}
+
 pub ghost struct DebtLedger {
     pub origins: Map<DebtKey, DebtOrigin>,
     pub paid: Map<DebtKey, ref_model::exchanges>,
-    pub paying: Map<DebtKey, ReferenceUnits>,
+    pub paying: Map<DebtKey, PayingDebt>,
     pub discharged: Map<DebtKey, DebtPaymentDone>,
     pub seals: Map<DebtKey, DebtReleaseSeal>,
     pub drafts: Map<DebtKey, DebtDraft>,
@@ -266,10 +274,17 @@ impl DebtLedger {
         &&& self.paying.dom().subset_of(self.paid.dom())
         &&& self.discharged.dom().subset_of(self.paid.dom())
         &&& self.paying.dom().disjoint(self.discharged.dom())
+        &&& forall|first: DebtKey, second: DebtKey| first != second
+            && #[trigger] self.paying.dom().contains(first) && #[trigger] self.paying.dom().contains(second)
+            && self.paying[first].actor.is_some() && self.paying[second].actor.is_some() ==> {
+                let left = self.paying[first].actor.unwrap();
+                let right = self.paying[second].actor.unwrap();
+                (left.instance_id(), left.key()) != (right.instance_id(), right.key())
+            }
         &&& forall|key: DebtKey| #[trigger] self.origins.dom().contains(key)
             ==> self.origins[key].valid(key, registry)
         &&& forall|key: DebtKey| #[trigger] self.paying.dom().contains(key)
-            ==> self.origins.get(key).is_some() && self.origins[key].units == Some(self.paying[key])
+            ==> self.origins.get(key).is_some() && self.origins[key].units == Some(self.paying[key].units)
         &&& forall|key: DebtKey| #[trigger] self.paid.dom().contains(key)
             ==> (self.origins[key].units.is_some() == (self.paying.dom().contains(key) || self.discharged.dom().contains(key)))
     }
@@ -295,7 +310,7 @@ tokenized_state_machine! {
             #[sharding(persistent_map)]
             pub committed: Map<DebtKey, DebtOrigin>,
             #[sharding(map)]
-            pub paying: Map<DebtKey, ReferenceUnits>,
+            pub paying: Map<DebtKey, PayingDebt>,
             #[sharding(persistent_map)]
             pub discharged: Map<DebtKey, DebtPaymentDone>,
             #[sharding(storage_map)]
@@ -306,6 +321,21 @@ tokenized_state_machine! {
             pub exchanges: Map<DebtKey, ref_model::exchanges>,
             #[sharding(storage_map)]
             pub drafts: Map<DebtKey, DebtDraft>,
+            #[sharding(storage_map)]
+            pub actors: Map<DebtKey, SlotActor>,
+        }
+
+        #[invariant]
+        pub fn payment_actors(&self) -> bool {
+            &&& self.actors.dom().subset_of(self.paying.dom())
+            &&& forall|key: DebtKey| #[trigger] self.paying.dom().contains(key)
+                ==> self.actors.get(key) == self.paying[key].actor
+            &&& forall|key: DebtKey| #[trigger] self.actors.dom().contains(key)
+                ==> self.actors[key].value().can_pay_debt()
+            &&& forall|a: DebtKey, b: DebtKey| a != b && #[trigger] self.actors.dom().contains(a)
+                && #[trigger] self.actors.dom().contains(b) ==>
+                    (self.actors[a].instance_id(), self.actors[a].key()) !=
+                    (self.actors[b].instance_id(), self.actors[b].key())
         }
 
         #[invariant]
@@ -329,7 +359,7 @@ tokenized_state_machine! {
                 (self.committed[key].units.is_some() ==
                     (self.state.paying.dom().contains(key) || self.state.discharged.dom().contains(key)))
             &&& forall|key: DebtKey| #[trigger] self.state.paying.dom().contains(key) ==>
-                self.committed.get(key).is_some() && self.committed[key].units == Some(self.state.paying[key])
+                self.committed.get(key).is_some() && self.committed[key].units == Some(self.state.paying[key].units)
             &&& self.drafts == self.state.drafts && self.drafts.dom() == self.committed.dom()
             &&& forall|key: DebtKey| #[trigger] self.state.drafts.dom().contains(key) ==> {
                 let draft = self.state.drafts[key];
@@ -356,6 +386,7 @@ tokenized_state_machine! {
                 init outstanding = Map::empty();
                 init exchanges = Map::empty();
                 init drafts = Map::empty();
+                init actors = Map::empty();
             }
         }
 
@@ -373,28 +404,37 @@ tokenized_state_machine! {
         }
 
         transition! {
-            withdraw(key: DebtKey, origin: DebtOrigin, exchange: ref_model::exchanges) {
+            withdraw(key: DebtKey, origin: DebtOrigin, exchange: ref_model::exchanges, actor: Option<SlotActor>) {
                 have committed >= [key => origin];
                 require(!pre.state.paid.dom().contains(key));
                 require(paid_matches(key, origin, exchange));
+                require(actor.is_some() ==> origin.units.is_some() && actor.unwrap().value().can_pay_debt());
+                require(actor.is_some() ==> forall|prior: DebtKey| #[trigger] pre.state.paying.dom().contains(prior)
+                    && pre.state.paying[prior].actor.is_some() ==>
+                        (pre.state.paying[prior].actor.unwrap().instance_id(), pre.state.paying[prior].actor.unwrap().key())
+                            != (actor.unwrap().instance_id(), actor.unwrap().key()));
                 withdraw outstanding -= [key => origin.units];
                 deposit exchanges += [key => exchange];
                 let added = if origin.units.is_some() {
-                    Map::empty().insert(key, origin.units.unwrap())
+                    Map::empty().insert(key, PayingDebt { units: origin.units.unwrap(), actor })
                 } else { Map::empty() };
                 add paying += (added);
+                let rights = if actor.is_some() { Map::empty().insert(key, actor.unwrap()) } else { Map::empty() };
+                deposit actors += (rights);
                 let paying = if origin.units.is_some() {
-                    pre.state.paying.insert(key, origin.units.unwrap())
+                    pre.state.paying.insert(key, PayingDebt { units: origin.units.unwrap(), actor })
                 } else { pre.state.paying };
                 update state = DebtLedger { paid: pre.state.paid.insert(key, exchange), paying, ..pre.state };
             }
         }
 
         transition! {
-            discharge(key: DebtKey, seal: DebtReleaseSeal) {
+            discharge(key: DebtKey, seal: DebtReleaseSeal, actor: Option<SlotActor>) {
                 let done = seal.done();
                 require(done.key() == key && seal.bitmap_sample() == done.bitmap_receipt());
-                remove paying -= [key => done.units()];
+                remove paying -= [key => PayingDebt { units: done.units(), actor }];
+                let rights = if actor.is_some() { Map::empty().insert(key, actor.unwrap()) } else { Map::empty() };
+                withdraw actors -= (rights);
                 deposit seals += [key => seal];
                 add discharged (union)= [key => done];
                 update state = DebtLedger { paying: pre.state.paying.remove(key),
@@ -403,7 +443,7 @@ tokenized_state_machine! {
         }
 
         #[inductive(discharge)]
-        fn discharge_inductive(pre: Self, post: Self, key: DebtKey, seal: DebtReleaseSeal) {
+        fn discharge_inductive(pre: Self, post: Self, key: DebtKey, seal: DebtReleaseSeal, actor: Option<SlotActor>) {
             assert(post.paying =~= pre.paying.remove(key));
             assert(post.discharged =~= pre.discharged.insert(key, seal.done()));
             assert(post.seals.dom() =~= post.discharged.dom());
@@ -425,11 +465,19 @@ tokenized_state_machine! {
         }
 
         property! {
-            checkout(key: DebtKey, units: ReferenceUnits) {
-                have paying >= [key => units];
-                assert(pre.state.paying.get(key) == Some(units));
+            checkout(key: DebtKey, payment: PayingDebt) {
+                have paying >= [key => payment];
+                assert(pre.state.paying.get(key) == Some(payment));
                 assert(pre.state.paid.dom().contains(key));
-                assert(pre.state.origins.get(key).is_some() && pre.state.origins[key].units == Some(units));
+                assert(pre.state.origins.get(key).is_some() && pre.state.origins[key].units == Some(payment.units));
+            }
+        }
+
+        property! {
+            payment_actor(key: DebtKey, actor: SlotActor) {
+                require(pre.state.paying.dom().contains(key) && pre.state.paying[key].actor == Some(actor));
+                guard actors >= [key => actor];
+                assert(actor.value().can_pay_debt());
             }
         }
 
@@ -484,7 +532,7 @@ tokenized_state_machine! {
         }
 
         #[inductive(withdraw)]
-        fn withdraw_inductive(pre: Self, post: Self, key: DebtKey, origin: DebtOrigin, exchange: ref_model::exchanges) {
+        fn withdraw_inductive(pre: Self, post: Self, key: DebtKey, origin: DebtOrigin, exchange: ref_model::exchanges, actor: Option<SlotActor>) {
             assert(post.outstanding.dom() =~= post.committed.dom().difference(post.exchanges.dom()));
             assert(post.paying =~= post.state.paying);
         }
@@ -517,7 +565,8 @@ impl DebtCustody {
         ensures custody.constant().0 == registry, custody.namespace() == namespace,
     {
         let tracked (Tracked(instance), Tracked(state), _, _, _) =
-            debt_storage::Instance::start(registry, Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty());
+            debt_storage::Instance::start(registry, Map::tracked_empty(), Map::tracked_empty(),
+                Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty());
         let ghost key = (registry, instance.id());
         ObjectiveInvariant::new(key, (instance, state), namespace)
     }
@@ -605,21 +654,28 @@ impl DebtCustody {
 
     pub(in crate::pool::banked_lifo) proof fn discharge(
         tracked state: &mut DebtState, tracked payment: DebtPayment, tracked seal: DebtReleaseSeal,
-    ) -> (tracked receipt: DebtDischarged)
+    ) -> (tracked completed: (DebtDischarged, Option<SlotActor>))
         requires
             old(state).0.id() == old(state).1.instance_id(),
             payment.instance_id() == old(state).0.id(),
             seal.instance_id() == payment.instance_id(),
-            payment.key() == seal.done().key(), payment.value() == seal.done().units(),
+            payment.key() == seal.done().key(), payment.value().units == seal.done().units(),
+            payment.value().actor == seal.done().actor(),
             seal.bitmap_sample() == seal.done().bitmap_receipt(),
         ensures
             final(state).0 == old(state).0, final(state).1.instance_id() == old(state).1.instance_id(),
             final(state).1.value().paying == old(state).1.value().paying.remove(payment.key()),
-            receipt.instance_id() == payment.instance_id(),
-            receipt.key() == payment.key(), receipt.value() == seal.done(),
+            completed.0.instance_id() == payment.instance_id(),
+            completed.0.key() == payment.key(), completed.0.value() == seal.done(),
+            completed.1 == payment.value().actor,
     {
-        state.0.checkout(payment.key(), payment.value(), &state.1, &payment);
-        state.0.discharge(payment.key(), seal, &mut state.1, payment, seal)
+        let key = payment.key();
+        let actor = payment.value().actor;
+        state.0.checkout(key, payment.value(), &state.1, &payment);
+        let tracked (Tracked(receipt), Tracked(mut returned)) =
+            state.0.discharge(key, seal, actor, &mut state.1, payment, seal);
+        let tracked actor = if actor.is_some() { Some(returned.tracked_remove(key)) } else { None };
+        (receipt, actor)
     }
 }
 
