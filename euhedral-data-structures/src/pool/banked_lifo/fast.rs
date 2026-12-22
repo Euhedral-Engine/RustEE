@@ -5,6 +5,8 @@
 use super::trusted::metadata::MetadataKey;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
+use vstd::set_lib::range_set_properties;
+#[cfg(verus_keep_ghost)]
 use vstd::tokens::InstanceId;
 
 #[cfg(verus_keep_ghost)]
@@ -30,6 +32,11 @@ use super::word::{COHORT, FROZEN, advance_tag, cursor};
 use super::trusted::active_chain::{EpochRegistration, pristine};
 #[cfg(verus_keep_ghost)]
 use super::trusted::pending::PendingEpoch;
+#[cfg(verus_keep_ghost)]
+use super::trusted::slot_actors::{InitialHeadActors, RosterStartup, fresh_permits};
+#[cfg(verus_keep_ghost)]
+use super::trusted::{SlotActorCatalog, SlotActorPermits};
+
 
 verus! {
 
@@ -81,8 +88,10 @@ impl FastHead {
     #[verus_spec(head =>
         with Ghost(registry): Ghost<(InstanceId, Map<nat, MetadataKey>)>, Ghost(capacity): Ghost<u32>, Ghost(ns): Ghost<(int, int, int)>,
             Ghost(directory): Ghost<LinkDirectory>, Ghost(inline): Ghost<EpochRegistration>, Ghost(backing): Ghost<InstanceId>, Ghost(debt): Ghost<InstanceId>, Ghost(epochs): Ghost<Map<nat, MetadataKey>>,
-            Tracked(pending): Tracked<PendingEpoch>, Tracked(chain): Tracked<OwnedChain>, Tracked(initial_view): Tracked<ViewSeen>
-            -> initialized: Tracked<ViewSeen>
+            Tracked(pending): Tracked<PendingEpoch>, Tracked(chain): Tracked<OwnedChain>, Tracked(initial_view): Tracked<ViewSeen>,
+            Ghost(ordinal): Ghost<nat>, Tracked(catalog): Tracked<&SlotActorCatalog>,
+            Tracked(rosters): Tracked<&mut RosterStartup>, Tracked(actors): Tracked<Option<SlotActorPermits>>
+            -> initialized: Tracked<(ViewSeen, InitialHeadActors)>
         requires
             slot < capacity || slot == END,
             cohort_encoding(capacity).wf(),
@@ -91,6 +100,9 @@ impl FastHead {
             inline.registered(pending), pristine(pending), inline.identity.birth.is_none(), pending.covered(backing),
             inline.domain == (directory, capacity),
             top(chain.order) == slot,
+            catalog.capacity() == capacity, old(rosters).catalog() == catalog.id(), old(rosters).unbound(),
+            old(rosters).pending().contains(ordinal), actors.is_some() ==> fresh_permits(*catalog, actors.unwrap()),
+            chain.order.len() == if actors.is_some() { capacity as nat } else { 0nat },
         ensures
             head.wf(), head.tagged.record_registry() == registry.0, head.tagged.registered_records() == registry.1,
             head.capacity() == capacity, head.tagged.backing_id() == backing, head.tagged.debt_id() == debt,
@@ -98,7 +110,10 @@ impl FastHead {
             head.namespaces() === seq![ns.0, ns.1, ns.2],
             head.tagged.directory() == directory, head.tagged.inline_registration() == inline,
             head.tagged.initial_chain() == chain,
-            initialized@@.contains(initial_view@),
+            initialized@.0@.contains(initial_view@),
+            final(rosters).unbound(), final(rosters).catalog() == catalog.id(),
+            final(rosters).pending() == old(rosters).pending().remove(ordinal),
+            initialized@.1.bound(catalog.id(), ordinal, head.tagged.history_id(), chain.order.len()),
     )]
     pub(super) fn new(slot: u32) -> Self {
         proof_decl! { let tracked started; }
@@ -109,6 +124,9 @@ impl FastHead {
         proof_decl! {
             let tracked (head_init, initialized) = started;
             let ghost identity = (atomic.0.loc(), head_init.identity());
+            let tracked roster = rosters.install(catalog, ordinal, identity.1, actors);
+            range_set_properties(0nat, capacity as nat);
+            let tracked initial_actors = InitialHeadActors::new(*catalog, ordinal, identity.1, roster.0, roster.1);
             let tracked initial;
             let tracked unused;
         }
@@ -128,7 +146,7 @@ impl FastHead {
             proof_with! { Ghost(registry), Ghost(ns.0), Ghost(capacity), Ghost(inline), Ghost(backing), Ghost(debt), Ghost(epochs), Tracked(pending), Tracked(head_init), Tracked(models), Tracked(activation) }
             TaggedHead::finish(atomic)
         };
-        proof_with! { |= Tracked(initialized) }
+        proof_with! { |= Tracked((initialized, initial_actors)) }
         Self {
             tagged,
             banks: [zero, one],
