@@ -1203,6 +1203,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                     proof! {
                         broadcast use euhedral_weak_memory::atomic_weak::group_view_history;
                         published_latest(before_tag, *tag, before_view, view@, EMPTY, full, clear);
+                        record_retirement(before_tag, *tag, full, EMPTY, clear);
                     }
                     proof! {
                         broadcast use euhedral_weak_memory::atomic_weak::group_view_history;
@@ -1649,6 +1650,7 @@ fn compact_payload_effects(tokens: &[Token]) -> Vec<(usize, String)> {
                     assert(raw == readable.raw());
                     before.get_timestamp_monotonic(loaded, start);
                     published_latest(before, *point, loaded, view@, ptr::null_mut(), readable.stamp(), cleared);
+                    record_retirement(before, *point, readable.stamp(), ptr::null_mut(), cleared);
                 }
                 let value = verus_exec_expr! { unsafe { native::recover(raw, Tracked(readable.lease), Tracked(&*view)) } };
                 value"),

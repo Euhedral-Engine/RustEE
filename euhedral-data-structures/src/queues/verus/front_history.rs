@@ -3,7 +3,7 @@
 
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::{
-    AtomicPointsTo, LoadData, group_view_history, load_acquire, store_insert_history,
+    AtomicPointsTo, LoadData, StoreData, group_view_history, load_acquire, store_insert_history,
 };
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::prelude::*;
@@ -86,6 +86,24 @@ pub(in crate::queues) proof fn record_publication<V>(
             assert(stamp <= empty);
         }
     };
+}
+
+/// The exact clear records the vacancy for the next generation of this slot.
+pub(in crate::queues) proof fn record_retirement<V>(
+    prior: AtomicPointsTo<V>, after: AtomicPointsTo<V>, full: nat, vacancy: V, clear: StoreData,
+)
+    requires
+        prior.hist().is_max_timestamp(full),
+        clear.order == Ordering::Relaxed,
+        store_insert_history(prior, after, vacancy, clear.timestamp, clear.message_view),
+        after.hist().is_max_timestamp(clear.timestamp),
+    ensures
+        full < clear.timestamp,
+        front_history(after, clear.timestamp, vacancy, None),
+{
+    assert(after.hist().contains_timestamp(full));
+    assert(full != clear.timestamp);
+    assert(after.hist().get(clear.timestamp) == Some((vacancy, clear.message_view)));
 }
 
 } // verus!
