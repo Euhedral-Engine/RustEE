@@ -93,8 +93,9 @@ impl<T: CompactPointer> CompactPublication<T> {
 
     pub(super) closed spec fn item(&self) -> T { self.lease.value().value() }
     pub(super) closed spec fn raw(&self) -> *mut u8 { self.write.value() }
-    pub(super) closed spec fn stamp(&self) -> nat { self.write.timestamp() }
-    pub(super) closed spec fn required_view(&self) -> ThreadView { self.write.message_view() }
+    pub(super) closed spec fn receipt(&self) -> StoreData { self.write.receipt() }
+    pub(super) open spec fn stamp(&self) -> nat { self.receipt().timestamp }
+    pub(super) open spec fn required_view(&self) -> ThreadView { self.receipt().message_view }
 
     pub(super) proof fn recorded_message(
         tracked &self, slot: &PointerSlot<T>, point: AtomicPointsTo<*mut u8>,
@@ -175,6 +176,9 @@ impl<T: CompactPointer> PointerSlot<T> {
             old(point).hist().value(empty).addr() == 0,
         ensures self.ptr.loc() == final(point).loc(),
             published@.matches(self, *final(point)), published@.item() == value,
+            published@.receipt().order == Ordering::Release,
+            published@.receipt().timestamp == published@.stamp(),
+            published@.receipt().message_view == published@.required_view(),
             published@.raw().addr() != 0, published@.raw().addr() != LINK_ADDRESS,
             store_insert_history(*old(point), *final(point), published@.raw(),
                 published@.stamp(), published@.required_view()),
@@ -210,6 +214,7 @@ impl<T: CompactPointer> PointerSlot<T> {
             assert(raw_address != LINK_ADDRESS) by (bit_vector)
                 requires raw_address & 1usize == 0, LINK_ADDRESS == 1;
             assert(write.recorded_by(*point));
+            write.recorded_message(*point);
             assert(write.value() == owner.value().pointer());
             assert(write.message_view().contains(owner.thread_view()));
         }
