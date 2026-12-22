@@ -28,6 +28,7 @@ which functions Verus verified.
 
 - [Queue sizing and indexing](queues/sizing-and-indexing.md)
 - [Chunk reuse](queues/chunk-reuse.md)
+- [Slot payload ownership](queues/slot-payload-ownership.md)
 - [Single-role queue handles](queues/single-role-handles.md)
 - [Single-producer queue credit](queues/single-producer-credit.md)
 - [Multi-producer reservation and resize](queues/multi-producer-resize.md)

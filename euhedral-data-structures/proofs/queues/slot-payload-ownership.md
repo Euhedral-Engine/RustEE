@@ -1,0 +1,33 @@
+# Slot payload ownership
+
+An empty slot has one producer with permission to write it. Publication
+release-stores the full tag or pointer and records the initialized owner.
+The consumer's matching acquire brings the publication into its view.
+The readable right is affine and tied to that slot, the latest full
+publication, and the access view. A shared peek borrows the right
+for the reference's lifetime. Taking or exclusively dropping the payload
+consumes it. Reuse depends on the current empty state and the
+queue's separately ordered head handoff.
+
+[Tagged storage](../../src/queues/chunk/tagged_payload.rs) uses a pinned
+permission cell for the payload and a separate atomic byte. Its
+[exclusive destructor](../../src/queues/chunk/tagged_payload/drop.rs)
+consumes the initialized permission and destroys the value in place
+under panic containment. The tagged slot is Send for Send items and
+remains !Sync.
+
+[Compact storage](../../src/queues/chunk/compact_payload.rs) keeps the
+actual pointer and its provenance in one atomic word. Its
+[audited native operations](../../src/queues/chunk/compact_payload/native.rs)
+rely on the lossless CompactPointer contract for pointer conversions and
+the shared representation cast. Permitted changes to the separate
+pointee remain visible on recovery. Exclusive cleanup clears the word
+and consumes the lease under guarded destruction.
+
+An acquired right retains thread-specific permissions. A publication
+holds its owner in a view-bound form for transfer, and a consumer
+supplies a covering view to activate it. Queue initialization, role
+handoff, chunk linking and cursor advancement must supply physical
+authority and those views in the same Core invariant. See
+[single-role handles](single-role-handles.md) and
+[chunk reuse](chunk-reuse.md) for those layers.

@@ -1570,3 +1570,102 @@ fn compact_conversion_audit_requires_the_item_visible_in_place_and_at_recovery()
         );
     }
 }
+
+#[test]
+fn tagged_payload_audit_keeps_the_real_storage_and_in_place_drop() {
+    let (_, _, sources) = read_workspace();
+    for (file, before, after, expected) in [
+        (
+            "chunk.rs",
+            "self.publish_payload(value);",
+            "drop(value);",
+            "tagged payload dispatch: publish",
+        ),
+        (
+            "chunk.rs",
+            "self.take_payload()",
+            "panic!()",
+            "tagged payload dispatch: take",
+        ),
+        (
+            "chunk/tagged_payload.rs",
+            "self.state.store(FULL, Ordering::Release);",
+            "self.state.store(FULL, Ordering::Relaxed);",
+            "tagged payload storage: publish_payload",
+        ),
+        (
+            "chunk/tagged_payload.rs",
+            "self.state.store(EMPTY, Ordering::Relaxed);",
+            "self.state.store(FULL, Ordering::Relaxed);",
+            "tagged payload storage: take_payload",
+        ),
+        (
+            "chunk/tagged_payload.rs",
+            "PhantomData<*mut T>",
+            "PhantomData<T>",
+            "tagged payload storage: keep the invariant zero-sized marker",
+        ),
+        (
+            "chunk/tagged_payload.rs",
+            "unsafe impl<T: Send> Send for TaggedSlot<T>",
+            "unsafe impl<T> Send for TaggedSlot<T>",
+            "tagged payload storage: keep the invariant zero-sized marker",
+        ),
+        (
+            "chunk/tagged_payload.rs",
+            "unsafe impl<T: Send> Send for TaggedSlot<T> {}",
+            "unsafe impl<T: Send> Send for TaggedSlot<T> {} unsafe impl<T> Sync for TaggedSlot<T> {}",
+            "tagged payload storage: do not widen unsafe trait declarations",
+        ),
+        (
+            "chunk/tagged_payload.rs",
+            "*state = EMPTY;",
+            "*state = FULL;",
+            "tagged payload storage: drop_payload_if_full",
+        ),
+        (
+            "chunk/tagged_payload/drop.rs",
+            "run_quietly(|| unsafe { core::ptr::drop_in_place(value) });",
+            "let _ = value;",
+            "tagged payload cleanup: drop_in_place",
+        ),
+    ] {
+        let path = format!("euhedral-data-structures/src/queues/{file}");
+        let source = sources.iter().find(|source| source.path == path).unwrap();
+        assert!(cleanup_effect_problems(&path, &tokens(&source.text)).is_empty());
+        assert_eq!(source.text.matches(before).count(), 1, "{file}");
+        let mutant = source.text.replace(before, after);
+        let violations = cleanup_effect_problems(&path, &tokens(&mutant));
+        assert!(
+            violations
+                .iter()
+                .any(|(_, problem)| problem.contains(expected)),
+            "{file}: {violations:?}"
+        );
+    }
+}
+
+#[test]
+fn only_the_tagged_readable_type_check_may_use_its_verus_only_mount() {
+    let (_, _, sources) = read_workspace();
+    let path = "euhedral-data-structures/src/queues/chunk/tagged_payload.rs";
+    let source = &sources
+        .iter()
+        .find(|source| source.path == path)
+        .unwrap()
+        .text;
+    let check = |path: &str, text: &str| proven_problems(path, &tokens(text), false, true, None);
+    assert!(check(path, source).is_empty());
+    let bad = source.replacen("fn check() {}", "fn check() { std::process::abort(); }", 1);
+    assert_ne!(bad, *source);
+    assert!(
+        check(path, &bad)
+            .iter()
+            .any(|(_, problem)| problem.contains("Verus-only code"))
+    );
+    assert!(
+        check("euhedral-data-structures/src/queues/foreign.rs", source)
+            .iter()
+            .any(|(_, problem)| problem.contains("Verus-only code"))
+    );
+}

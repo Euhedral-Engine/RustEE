@@ -15,12 +15,10 @@ mod reuse;
 mod ring;
 mod slot_link;
 pub(super) mod successor;
+mod tagged_payload;
 
 use crate::atomics::CachePadded;
-use crate::cleanup::run_quietly;
-use std::cell::UnsafeCell;
 use std::marker::PhantomData;
-use std::mem::MaybeUninit;
 use std::ptr;
 #[cfg(not(loom))]
 use std::sync::atomic::AtomicUsize;
@@ -33,6 +31,7 @@ use reuse::ring_length;
 use ring::Ring;
 use slot_link::{ByteTag, PointerTag};
 use successor::ChunkNext;
+pub use tagged_payload::TaggedSlot;
 
 pub(crate) use super::queue_utils::{EMPTY, FULL, LINK};
 use super::queue_utils::{LINK_ADDRESS, compact_slot_state};
@@ -155,25 +154,12 @@ pub trait SlotStorage<T>: sealed::Sealed + Sized {
     unsafe fn drop_if_full(&mut self);
 }
 
-/// Default ring-buffer slot for arbitrary `T`: a separate state byte plus an uninitialized value
-/// cell.
-///
-/// A producer writes `value` and then release-stores `FULL`; a consumer acquire-loads the state
-/// before reading `value`.
-pub struct TaggedSlot<T> {
-    state: ByteTag,
-    value: UnsafeCell<MaybeUninit<T>>,
-}
-
 impl<T> sealed::Sealed for TaggedSlot<T> {}
 
 impl<T> SlotStorage<T> for TaggedSlot<T> {
     #[inline]
     fn new_empty() -> Self {
-        Self {
-            state: ByteTag::new(EMPTY),
-            value: UnsafeCell::new(MaybeUninit::uninit()),
-        }
+        Self::initialize_payload()
     }
 
     #[inline]
@@ -183,8 +169,7 @@ impl<T> SlotStorage<T> for TaggedSlot<T> {
 
     #[inline]
     unsafe fn publish(&self, value: T) {
-        unsafe { (*self.value.get()).write(value) };
-        self.state.store(FULL, Ordering::Release);
+        self.publish_payload(value);
     }
 
     #[inline]
@@ -194,16 +179,12 @@ impl<T> SlotStorage<T> for TaggedSlot<T> {
 
     #[inline]
     unsafe fn peek(&self) -> &T {
-        unsafe { (*self.value.get()).assume_init_ref() }
+        self.peek_payload()
     }
 
     #[inline]
     unsafe fn take(&self) -> T {
-        let value = unsafe { (*self.value.get()).assume_init_read() };
-        // Producers reuse the slot only after they acquire a head that the consumer has release-stored
-        // after this, so a relaxed store is enough.
-        self.state.store(EMPTY, Ordering::Relaxed);
-        value
+        self.take_payload()
     }
 
     #[inline]
@@ -213,12 +194,7 @@ impl<T> SlotStorage<T> for TaggedSlot<T> {
 
     #[inline]
     unsafe fn drop_if_full(&mut self) {
-        let state = self.state.word_for_drop();
-        if *state == FULL {
-            *state = EMPTY;
-            // SAFETY: slot state was `FULL`, so `value` is initialized and owned by this slot.
-            run_quietly(|| unsafe { self.value.get_mut().assume_init_drop() });
-        }
+        self.drop_payload_if_full();
     }
 }
 

@@ -263,13 +263,20 @@ pub(super) fn proven_problems(
                 );
             }
         } else if listed_vstd && name == "vstd" {
-            let path = vstd_path(tokens, at);
-            if !ALLOWED_VSTD.contains(&path.as_str()) {
+            let name = vstd_path(tokens, at);
+            let is_tagged_cell = path
+                == "euhedral-data-structures/src/queues/chunk/tagged_payload.rs"
+                && matches!(
+                    name.as_str(),
+                    "vstd::cell::pcell_maybe_uninit::PCell"
+                        | "vstd::cell::pcell_maybe_uninit::PointsTo"
+                );
+            if !ALLOWED_VSTD.contains(&name.as_str()) && !is_tagged_cell {
                 add(
                     at,
                     "vstd name",
                     format!(
-                        "`{path}` is not on `ALLOWED_VSTD` (verus_trust/rules.rs); name each allowed path whole, \
+                        "`{name}` is not on `ALLOWED_VSTD` (verus_trust/rules.rs); name each allowed path whole, \
                          with no brace group or glob but `prelude::*`"
                     ),
                 );
@@ -293,7 +300,7 @@ pub(super) fn proven_problems(
             );
         }
     }
-    for (at, what) in ghost_only_problems(tokens, ghost_only, &machine) {
+    for (at, what) in ghost_only_problems(path, tokens, ghost_only, &machine) {
         problems.push((tokens[at].line, format!("Verus-only code: {what}")));
     }
     problems
@@ -761,11 +768,13 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
 fn slot_word_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
     const CHUNK: &str = "euhedral-data-structures/src/queues/chunk.rs";
     const COMPACT: &str = "euhedral-data-structures/src/queues/chunk/compact_payload.rs";
+    const TAGGED_PAYLOAD: &str = "euhedral-data-structures/src/queues/chunk/tagged_payload.rs";
     const TAGS: &str = "euhedral-data-structures/src/queues/chunk/slot_link.rs";
     const BYTE: &str = "euhedral-weak-memory/src/atomic_weak.rs";
     const POINTER: &str = "euhedral-weak-memory/src/atomic_weak/pointer.rs";
     let (drop_sites, peek_sites) = match path {
-        CHUNK => (1, 0),
+        CHUNK => (0, 0),
+        TAGGED_PAYLOAD => (1, 0),
         COMPACT => (1, 1),
         TAGS => (4, 2),
         BYTE => (1, 0),
@@ -908,6 +917,20 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
     let Some(file) = path.strip_prefix("euhedral-data-structures/src/") else {
         return problems;
     };
+    let unsafe_impl_count = tokens
+        .windows(2)
+        .filter(|pair| pair[0].text == "unsafe" && pair[1].text == "impl")
+        .count();
+    if (file == "queues/chunk.rs" && unsafe_impl_count != 2)
+        || (file == "queues/chunk/tagged_payload.rs" && unsafe_impl_count != 1)
+        || (file == "queues/chunk/tagged_payload/drop.rs" && unsafe_impl_count != 0)
+    {
+        problems.push((
+            1,
+            "tagged payload storage: do not widen unsafe trait declarations".to_owned(),
+        ));
+    }
+
     let resize_epoch_access = match file {
         "queues/sp_access/native/resize.rs" => Some((
             "mp_install_epoch",
@@ -989,7 +1012,8 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
              mod reuse;
              mod ring;
              mod slot_link;
-             pub(super) mod successor;",
+             pub(super) mod successor;
+             mod tagged_payload;",
         );
         if !tokens.get(..dispatch.len()).is_some_and(|prefix| {
             prefix
@@ -1018,11 +1042,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         for (head, expected) in [
             (
                 "impl<T> SlotStorage<T> for TaggedSlot<T> {",
-                "let state = self.state.word_for_drop();
-                if *state == FULL {
-                *state = EMPTY;
-                run_quietly(|| unsafe { self.value.get_mut().assume_init_drop() });
-            }",
+                "self.drop_payload_if_full();",
             ),
             (
                 "impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {",
@@ -1072,6 +1092,18 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 "chunk LINK handoff",
             ));
         }
+        let tagged_slot =
+            unique_item_body(tokens, "impl<T> SlotStorage<T> for TaggedSlot<T> {").unwrap_or(&[]);
+        problems.extend(required_effects(
+            tagged_slot,
+            &[
+                ("new_empty", "Self::initialize_payload()"),
+                ("publish", "self.publish_payload(value);"),
+                ("peek", "self.peek_payload()"),
+                ("take", "self.take_payload()"),
+            ],
+            "tagged payload dispatch",
+        ));
         let pointer_slot = unique_item_body(
             tokens,
             "impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {",
@@ -1120,6 +1152,62 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 ),
             ],
             "compact pointer native boundary",
+        ));
+    }
+    if file == "queues/chunk/tagged_payload.rs" {
+        if !one_pool_item(
+            tokens,
+            "pub(super) struct TaggedPayload<T> {",
+            "cell: PCell<T>, auto_traits: PhantomData<*mut T>, }",
+        ) || !one_pool_item(tokens, "unsafe impl<T: Send> Send for TaggedSlot<T> {", "}")
+        {
+            problems.push((
+                1,
+                "tagged payload storage: keep the invariant zero-sized marker and conditional Send"
+                    .to_owned(),
+            ));
+        }
+        problems.extend(required_effects(
+            tokens,
+            &[
+                ("put", "verus_exec_expr! { self.cell.put(Tracked(permission), value) }"),
+                ("take", "verus_exec_expr! { self.cell.take(Tracked(permission)) }"),
+                ("borrow", "verus_exec_expr! { self.cell.borrow(Tracked(permission)) }"),
+                ("initialize_payload", "let state = { ByteTag::new(EMPTY) }; let payload = { TaggedPayload::empty() }; Self { state, value: payload }"),
+                ("publish_payload", "{ self.value.put(value); } { self.state.store(FULL, Ordering::Release); } proof! {
+                    broadcast use euhedral_weak_memory::atomic_weak::group_view_history;
+                    before.get_timestamp_monotonic(live.thread_view(), starting_view);
+                    published_latest(before, *tag, live.thread_view(), view@, FULL, empty_stamp, release);
+                    assert(tag.hist().get(release.timestamp) == Some((FULL, release.message_view)));
+                } ()"),
+                ("peek_payload", "self.value.borrow()"),
+                ("take_payload", "let value = { self.value.take() }; { self.state.store(EMPTY, Ordering::Relaxed); }
+                    proof! {
+                        broadcast use euhedral_weak_memory::atomic_weak::group_view_history;
+                        published_latest(before_tag, *tag, before_view, view@, EMPTY, full, clear);
+                    }
+                    proof! {
+                        broadcast use euhedral_weak_memory::atomic_weak::group_view_history;
+                        tag.get_timestamp_monotonic(view@, cleared);
+                        assert(sees_latest(*tag, view@, clear.timestamp));
+                    }
+                    value"),
+                ("drop_payload_if_full", "let state = { self.state.word_for_drop() };
+                    if *state == FULL { *state = EMPTY; unsafe { self.value.drop_in_place() }; }"),
+            ],
+            "tagged payload storage",
+        ));
+    }
+    if file == "queues/chunk/tagged_payload/drop.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[(
+                "drop_in_place",
+                "let value = verus_exec_expr! {
+                self.cell.borrow_mut(Tracked(&mut permission))
+            }; run_quietly(|| unsafe { core::ptr::drop_in_place(value) });",
+            )],
+            "tagged payload cleanup",
         ));
     }
     if file == "queues/core.rs" {
@@ -2095,6 +2183,7 @@ fn is_ghost_fn(tokens: &[Token], at: usize) -> bool {
 /// (outside a state machine); elsewhere, an item under `#[cfg(verus_keep_ghost)]` that is not a `use`, a `mod name;`
 /// or a spec or proof function.
 fn ghost_only_problems(
+    path: &str,
     tokens: &[Token],
     ghost_only: bool,
     machine: &[(usize, usize)],
@@ -2141,6 +2230,9 @@ fn ghost_only_problems(
         if !is_keep_ghost_attribute(tokens, at) {
             continue;
         }
+        if slot_readable_objective_control(path, &tokens[at..]) {
+            continue;
+        }
         let item = skip_attributes_and_visibility(tokens, at + 7);
         if text(item) == "use" || (text(item) == "mod" && text(item + 2) == ";") {
             continue;
@@ -2171,4 +2263,26 @@ fn ghost_only_problems(
         }
     }
     problems
+}
+
+// The final compile-time non-Objective check has no executed body.
+fn slot_readable_objective_control(path: &str, tail: &[Token]) -> bool {
+    let ty = match path {
+        "euhedral-data-structures/src/queues/chunk/tagged_payload.rs" => {
+            "tagged_payload::ReadableValue"
+        }
+        _ => return false,
+    };
+    let check = super::tokens::tokens(&format!(
+        "#[cfg(verus_keep_ghost)] const _: fn() = || {{
+            use euhedral_weak_memory::thread_view::Objective;
+            trait AmbiguousIfObjective<Marker> {{ fn check() {{}} }}
+            impl<T> AmbiguousIfObjective<()> for T {{}}
+            impl<T: Objective> AmbiguousIfObjective<u8> for T {{}}
+            let _ = <crate::queues::chunk::{ty}<u64> as AmbiguousIfObjective<_>>::check;
+        }};"
+    ));
+    tail.iter()
+        .map(|token| &token.text)
+        .eq(check.iter().map(|token| &token.text))
 }

@@ -34,7 +34,6 @@ euhedral-data-structures/src/queues/partitioned/trusted.rs DispatchHistory objec
 euhedral-data-structures/src/queues/partitioned/trusted.rs ExConsumer objective
 euhedral-data-structures/src/queues/partitioned/trusted.rs ExProducer objective
 euhedral-data-structures/src/queues/partitioned/trusted.rs ExQueue objective
-euhedral-data-structures/src/queues/partitioned/trusted.rs ExTaggedSlot objective
 euhedral-data-structures/src/queues/plain_queue/callbacks/invocation.rs Deliveries objective
 euhedral-data-structures/src/queues/plain_queue/callbacks/invocation.rs DrainHistory objective
 euhedral-data-structures/src/queues/plain_queue/std_glue.rs ChunkList objective
@@ -66,6 +65,8 @@ euhedral-data-structures/src/queues/verus/chunk_access.rs CellLease objective
 euhedral-data-structures/src/queues/chunk/compact_payload.rs CompactPublication objective
 euhedral-data-structures/src/queues/chunk/compact_payload.rs CompactRead objective
 euhedral-data-structures/src/queues/chunk/compact_payload/native.rs CompactLease objective
+euhedral-data-structures/src/queues/chunk/tagged_payload.rs PublishedValue objective
+euhedral-data-structures/src/queues/chunk/tagged_payload.rs ReadableValue contains-negative
 euhedral-data-structures/src/queues/chunk/successor/verus/mod.rs LinkHandoff objective
 euhedral-data-structures/src/queues/chunk/successor/verus/mod.rs LinkPublication objective
 euhedral-data-structures/src/queues/chunk/successor/verus/mod.rs StagedSuccessor objective

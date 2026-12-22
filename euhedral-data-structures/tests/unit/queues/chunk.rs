@@ -375,3 +375,47 @@ fn chunk_pool_pow2_ring_wraparound_preserves_non_pow2_logical_max() {
     assert_eq!(pool.len(), 2);
     drop(pool);
 }
+
+#[test]
+fn an_unpublished_recycler_tail_keeps_the_staged_allocation_hidden() {
+    let pool = ChunkPool::<u32>::new(1);
+    let chunk = Chunk::new(4);
+    let address = ptr::from_ref(chunk.as_ref());
+    let (raw, _, _) = crate::box_lease::into_raw(chunk);
+    pool.ring.cells[0].stage(raw);
+
+    assert!(pool.pop().is_none());
+    pool.ring.tail.store(1, Ordering::Release);
+    let returned = pool
+        .pop()
+        .expect("the released tail exposes the first cell");
+    assert_eq!(ptr::from_ref(returned.as_ref()), address);
+    assert!(pool.pop().is_none());
+}
+
+#[test]
+fn tagged_slots_transfer_only_send_items_and_do_not_share_their_payloads() {
+    struct ImplementsBound;
+
+    trait AmbiguousIfSend<Marker> {
+        fn probe() {}
+    }
+
+    impl<T> AmbiguousIfSend<()> for T {}
+    impl<T: Send> AmbiguousIfSend<ImplementsBound> for T {}
+
+    trait AmbiguousIfSync<Marker> {
+        fn probe() {}
+    }
+
+    impl<T> AmbiguousIfSync<()> for T {}
+    impl<T: Sync> AmbiguousIfSync<ImplementsBound> for T {}
+
+    fn require_send<T: Send>() {}
+
+    require_send::<TaggedSlot<u64>>();
+    require_send::<TaggedSlot<Cell<u64>>>();
+    let _ = <TaggedSlot<*mut ()> as AmbiguousIfSend<_>>::probe;
+    let _ = <TaggedSlot<u64> as AmbiguousIfSync<_>>::probe;
+    let _ = <TaggedSlot<Cell<u64>> as AmbiguousIfSync<_>>::probe;
+}

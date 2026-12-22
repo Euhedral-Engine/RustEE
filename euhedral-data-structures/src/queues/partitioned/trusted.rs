@@ -10,8 +10,6 @@ use super::super::queue::consumer_claims::{ClearObservation, clear_all, singleto
 #[cfg(verus_keep_ghost)]
 use super::super::queue::sealed::Sealed as QueueSealed;
 #[cfg(verus_keep_ghost)]
-use super::TaggedSlot;
-#[cfg(verus_keep_ghost)]
 use super::drains::callbacks_ready;
 #[cfg(verus_keep_ghost)]
 use super::layout::DispatchIssuer;
@@ -326,12 +324,6 @@ pub(super) fn poll_multi<T, S: SlotStorage<T>>(
     proof { history.append(Dispatch::Poll(*consumer, result)); }
     (result, Ghost((*consumer, result)))
 }
-
-#[cfg(verus_keep_ghost)]
-#[verifier::external_type_specification]
-#[verifier::external_body]
-#[verifier::reject_recursive_types(T)]
-pub struct ExTaggedSlot<T>(TaggedSlot<T>);
 
 #[cfg(verus_keep_ghost)]
 #[verifier::external_type_specification]
