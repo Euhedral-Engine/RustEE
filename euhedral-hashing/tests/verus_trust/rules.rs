@@ -287,9 +287,12 @@ pub(super) fn proven_problems(
                     "vstd::cell::pcell_maybe_uninit::PCell"
                         | "vstd::cell::pcell_maybe_uninit::PointsTo"
                 );
-            let tagged_initial_permission = path
-                == "euhedral-data-structures/src/queues/chunk/tagged_allocation.rs"
-                && name == "vstd::cell::pcell_maybe_uninit::PointsTo";
+            let tagged_slot_permission = matches!(
+                path,
+                "euhedral-data-structures/src/queues/chunk/tagged_allocation.rs"
+                    | "euhedral-data-structures/src/queues/chunk/tagged_payload/physical.rs"
+                    | "euhedral-data-structures/src/queues/core/assembly/activation/physical.rs"
+            ) && name == "vstd::cell::pcell_maybe_uninit::PointsTo";
             let cursor_cell = path == "euhedral-data-structures/src/queues/core/storage.rs"
                 && matches!(
                     name.as_str(),
@@ -307,7 +310,7 @@ pub(super) fn proven_problems(
                 && !queue_raw_owner
                 && !bounded_head_permission
                 && !is_tagged_cell
-                && !tagged_initial_permission
+                && !tagged_slot_permission
                 && !cursor_cell
             {
                 add(
@@ -1037,6 +1040,20 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
     let Some(file) = path.strip_prefix("euhedral-data-structures/src/") else {
         return problems;
     };
+    let adoption_retirement_sites = tokens
+        .iter()
+        .filter(|token| token.text == "retire_arc_adoption")
+        .count();
+    let expected_retirement_sites = usize::from(matches!(
+        file,
+        "queues/core.rs" | "queues/core/assembly/arc_adoption.rs"
+    ));
+    if adoption_retirement_sites != expected_retirement_sites {
+        problems.push((
+            1,
+            "queue Arc adoption retirement belongs to Core::drop".to_owned(),
+        ));
+    }
     let unsafe_impl_count = tokens
         .windows(2)
         .filter(|pair| pair[0].text == "unsafe" && pair[1].text == "impl")
@@ -1088,6 +1105,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         "queues/core.rs" => &[(
             "impl<T, S: SlotStorage<T>> Drop for Core<T, S> {",
             "fn drop(&mut self) {
+                Self::retire_arc_adoption(self);
                 let mut chunk = unsafe { self.consumer.read_chunk() };
                 while !chunk.is_null() {
                     let (_boxed, next) = unsafe { super::chunk::raw_owner::reclaim_chunk(chunk) };
@@ -1130,8 +1148,8 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
              use loom_access::{Cell, Cursor};
              mod assembly;
              mod boxed_storage;
-             mod compact_allocation;
-             mod compact_payload;
+             pub(super) mod compact_allocation;
+             pub(super) mod compact_payload;
              pub(super) mod empty_slots;
              pub(super) mod raw_owner;
              mod reuse;
@@ -1139,7 +1157,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
              mod slot_link;
              pub(super) mod successor;
              pub(super) mod tagged_allocation;
-             mod tagged_payload;",
+             pub(super) mod tagged_payload;",
         );
         if !tokens.get(..dispatch.len()).is_some_and(|prefix| {
             prefix
@@ -1462,7 +1480,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             tokens,
             &[(
                 "register_arc",
-                "open_atomic_invariant!(_owner.adoption.borrow().invariant.inner() => phase => {
+                "open_atomic_invariant!(_owner.adoption.borrow().tracked_borrow().invariant.inner() => phase => {
                      proof {
                          let tracked Unpublished { permit: mut adopted } = pending;
                          phase.0.agree(&adopted);

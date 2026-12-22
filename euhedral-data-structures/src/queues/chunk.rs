@@ -12,8 +12,8 @@ use loom_access::{Cell, Cursor};
 
 mod assembly;
 mod boxed_storage;
-mod compact_allocation;
-mod compact_payload;
+pub(super) mod compact_allocation;
+pub(super) mod compact_payload;
 pub(super) mod empty_slots;
 pub(super) mod raw_owner;
 mod reuse;
@@ -21,7 +21,7 @@ mod ring;
 mod slot_link;
 pub(super) mod successor;
 pub(super) mod tagged_allocation;
-mod tagged_payload;
+pub(super) mod tagged_payload;
 
 use std::ptr;
 #[cfg(not(loom))]

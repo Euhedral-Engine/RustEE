@@ -36,9 +36,10 @@ actual head-chunk cell and a fresh lifecycle location. The ordinary queue
 constructor moves that Core into its owning Arc, then records adoption in
 erased proof state and consumes the permission. A standalone Core stays in the
 local phase. The native batch-setting path can mutate only the configuration
-inside a unique Arc. Adoption accounts for the ownership route. Cleanup
-still needs evidence that the caller is destroying the final owning Arc and
-that its receiving view covers earlier owners' completed accesses. Local
+inside a unique Arc. The Core destructor consumes the erased lifecycle state
+once before visiting the first allocation. The consumed state records whether
+the same Core went through Arc adoption. The final owning Arc must also provide a
+receiving view that covers its earlier owners' completed accesses. Local
 retirement needs its own exact permissions and view.
 
 The checked chunk recovery helper takes the exact raw allocation permission
