@@ -878,7 +878,7 @@ impl BackingPred {
             Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
             permit.instance_id() == final(state).0.id(), permit.key() == key, permit.value() == ChargeRole::Idle,
     {
-        let tracked (instance, ledger) = state;
+        let tracked (instance, (ledger, _)) = state;
         if ledger.value().rights.dom().contains(key) {
             let ghost existing = ledger.value().rights[key];
             let tracked stored = instance.guard_charge(key, existing, ledger);
