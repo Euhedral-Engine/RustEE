@@ -125,6 +125,8 @@ impl BankedLifo {
                     else { None };
                 &&& receipt@.settlement.for_head(self, id, subject, commit, old(view)@, final(view)@)
                 &&& receipt@.allocation_views.0.contains(receipt@.settlement.finished())
+                &&& receipt@.settlement.discharged().is_some()
+                    ==> receipt@.settlement.discharged().unwrap().value().actor() == Some(sponsor)
             },
             final(view)@.contains(old(view)@),
             receipt@.actor == Some(sponsor),
@@ -317,10 +319,11 @@ impl BankedLifo {
             };
             let tracked settled;
         }
-        proof_with! { Tracked(&mut *view), Tracked(held), Ghost(1u64), Tracked(commit), Tracked(records), Tracked(epochs) => Tracked(settled) }
+        proof_with! { Tracked(&mut *view), Tracked(held), Ghost(1u64), Tracked(commit), Tracked(records), Tracked(epochs), Tracked(Some(sponsor)) => Tracked(settled) }
         self.settle_debt(id);
         proof_decl! {
-            let tracked (support, settlement) = settled;
+            let tracked (support, settlement, returned_actor) = settled;
+            let tracked paying_actor = returned_actor.tracked_unwrap();
             if id == FIRST_EPOCH {
                 mark.element().1.preserve_links(entered, view@);
             } else {
@@ -366,7 +369,7 @@ impl BankedLifo {
             let tracked prepared;
         }
         let proposal = {
-            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(&origin), Ghost(head), Ghost(link_ns), Ghost(tip), Ghost(id), Tracked(source), Tracked(sponsor) => Tracked(prepared) }
+            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(&origin), Ghost(head), Ghost(link_ns), Ghost(tip), Ghost(id), Tracked(source), Tracked(paying_actor) => Tracked(prepared) }
             self.propose_removal(top, available, epoch)
         };
         proof_decl! {

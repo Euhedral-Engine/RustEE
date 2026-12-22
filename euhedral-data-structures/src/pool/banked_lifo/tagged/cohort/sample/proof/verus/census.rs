@@ -111,7 +111,8 @@ impl CensusSource<'_> {
                 BackingPred::opened(self.backing.constant(), &backing);
                 let tracked proposals = records.sample_proposals(record_credit, &held.0, &current.1);
                 let tracked epochs = epochs.sample_current(epoch_credit);
-                let tracked predecessors = PredecessorCensus::read(&anchor, proposals.borrow_records(), self.debts, debt, debt_credit);
+                let tracked predecessors = PredecessorCensus::read(&anchor, proposals.borrow_records(), self.debts, debt,
+                    &held.0, &current.1, debt_credit);
                 let tracked actors = RawLaneSnapshot::read(anchor, &held.0, &backing, &current.1);
                 sampled = CohortCensus { epochs, head, root, actors, available: held.1.dom(), proposals, predecessors };
             });
@@ -218,6 +219,7 @@ impl CohortCensus {
     ) -> bool {
         &&& self.head() == head && self.root() == root && self.lanes_at(root, head.0)
         &&& self.predecessors().at(root, self.records(), source.debts.constant())
+        &&& self.predecessors().payers_at(head.0, capacity, self.parked())
         &&& self.records().instance_id() == source.records.inventory_id()
         &&& self.records().key() == self.records().value().revision && self.records().value().valid()
         &&& self.records().value().registered_claims(source.records.capacity() as nat, source.records.locations())

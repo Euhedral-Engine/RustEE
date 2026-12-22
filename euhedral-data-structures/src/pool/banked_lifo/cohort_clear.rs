@@ -289,10 +289,10 @@ impl BankedLifo {
             let tracked settled;
         }
         proof_with! { Tracked(&mut *vs), Tracked(held), Ghost(amount), Tracked(commit),
-        Tracked(records), Tracked(epochs) => Tracked(settled) }
+        Tracked(records), Tracked(epochs), Tracked(None) => Tracked(settled) }
         self.settle_debt(id);
         proof_decl! {
-            let tracked (support, settlement) = settled;
+            let tracked (support, settlement, _) = settled;
             let ghost settled_view = vs@;
             let tracked live = if id != FIRST_EPOCH { Some(&support) } else { None };
             let tracked epoch_read;

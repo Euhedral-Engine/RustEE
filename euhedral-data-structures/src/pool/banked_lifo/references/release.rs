@@ -88,6 +88,7 @@ impl ReferenceCount {
                 let zero = if receipt@.0.is_some() { Some(receipt@.0.unwrap().0.receipt) } else { None };
                 let subject = ((held.publication.instance_id(), held.birth), held.publication.value());
                 &&& count.units() == checkout.unwrap().snapshot()
+                &&& count.actor() == checkout.unwrap().actor()
                 &&& count.instance_id() == checkout.unwrap().instance_id() && count.key() == checkout.unwrap().key()
                 &&& count.entered() == old(vs)@ && count.amount() == amount
                 &&& count.decrement() == (RecordDecrement { subject, zero, before, prior, after, event, view: final(vs)@ })
