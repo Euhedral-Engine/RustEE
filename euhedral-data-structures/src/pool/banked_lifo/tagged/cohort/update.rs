@@ -557,9 +557,7 @@ impl TaggedHead {
                             let birth = records.value().root.unwrap().1;
                             let tracked (held, Ghost(weight)) = budget.live(&registered, published, birth, key.13, previous.0, step.load_message_view);
                             assert(held.publication.value().binding.key == count.key());
-                            pin.forward(count, caller, vs@, amount);
-                            held.forward_for(count.key(), step.load_message_view, vs@, weight);
-                            count.agree_live(held, pin, credit, vs@, weight, amount);
+                            count.agree_live(held, pin, credit, vs@, (step.load_message_view, caller), weight, amount);
                         }
                         let ghost previous_chain = chain.value().unwrap();
                         recover_chain(key, previous_chain, records.value(), expected, previous, step.load_message_view);
@@ -590,20 +588,21 @@ impl TaggedHead {
                         if retained {
                             let row = records.value();
                             let epoch = root_epoch(key.9, row.publication());
-                            if row.publication().is_some() {
-                                let publication = row.publication().unwrap();
-                                assert(EpochRegistration::described_by(publication));
-                                assert(member_unit.unwrap().publication.value() == publication);
-                                assert(row.budget.unwrap().describes(publication, row.root.unwrap().1, key.13, next.0, step.store_message_view));
-                                if epoch.identity.birth.is_some() {
-                                    assert(hold.is_some());
-                                    assert(*hold.unwrap() == row.budget.unwrap().hold.unwrap());
-                                    assert(hold.unwrap().element().birth == member_unit.unwrap().birth);
+                            assert(member_support(epoch.identity, epoch.pending, key.13, member_unit, hold)) by {
+                                if row.publication().is_some() {
+                                    let publication = row.publication().unwrap();
+                                    assert(EpochRegistration::described_by(publication));
+                                    assert(member_unit.unwrap().publication.value() == publication);
+                                    assert(row.budget.unwrap().describes(publication, row.root.unwrap().1, key.13, next.0, step.store_message_view));
+                                    if epoch.identity.birth.is_some() {
+                                        assert(hold.is_some());
+                                        assert(*hold.unwrap() == row.budget.unwrap().hold.unwrap());
+                                        assert(hold.unwrap().element().birth == member_unit.unwrap().birth);
+                                    }
+                                } else {
+                                    assert(epoch.identity.birth.is_none());
                                 }
-                            } else {
-                                assert(epoch.identity.birth.is_none());
                             }
-                            assert(member_support(epoch.identity, epoch.pending, key.13, member_unit, hold));
                         }
                         let tracked (updated, effect) = apply_root_chain(key, self.record_roots.borrow(), &records,
                             current_chain, edit, proposal, action, previous, next,

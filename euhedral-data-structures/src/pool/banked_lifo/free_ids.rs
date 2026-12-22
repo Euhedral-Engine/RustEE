@@ -2,6 +2,8 @@
 //! Reusable metadata IDs with a bounded prefix search.
 
 #[cfg(verus_keep_ghost)]
+use super::trusted::RawActorRight;
+#[cfg(verus_keep_ghost)]
 use super::trusted::backings::BackingInvariant;
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_anchors::EpochAnchorNumber;
@@ -1029,7 +1031,8 @@ impl FreeIds {
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(token): Tracked<IdLease>,
             Tracked(zero): Tracked<Option<MetadataVacancy>>, Tracked(number): Tracked<Option<EpochAnchorNumber>>,
             Tracked(backing): Tracked<Option<&BackingInvariant>>
-            -> released: Tracked<(Ghost<IdRelease>, bitmap_inventory::samples, Option<epoch_charges::slots>, Ghost<Option<MetadataVacancy>>)>
+            -> released: Tracked<(Ghost<IdRelease>, bitmap_inventory::samples, Option<epoch_charges::slots>,
+                Ghost<Option<MetadataVacancy>>, Option<RawActorRight>)>
         requires self.wf(), self.owns(index, token), self.owns_number(token, number),
             zero.is_some() == self.keys().dom().contains(index as nat),
             zero.is_some() ==> zero.unwrap().returnable(self.keys()[index as nat], old(vs)@,
@@ -1048,6 +1051,8 @@ impl FreeIds {
             released@.1.value().change.is_some(),
             released@.1.value().change.unwrap().index() == index,
             released@.0@.occupation == token.occupation_id(),
+            released@.4.is_some() == (zero.is_some() && zero.unwrap().rejected_birth().is_some()),
+            released@.4.is_some() ==> zero.unwrap().holds_final_right(released@.4.unwrap()),
             zero.is_some() ==> {
                 let vacancy = zero.unwrap();
                 let returned = released@.3@.unwrap().returned_rejection();
