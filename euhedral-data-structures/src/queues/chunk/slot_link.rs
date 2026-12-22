@@ -226,7 +226,7 @@ impl ByteTag {
                 proof {
                     live_parts_valid(key, live);
                     physical_parts_valid(key, *state);
-                    state.1.1.1.0.agree(reader);
+                    state.1.1.1.0.0.agree(reader);
                     assert(index < key.window.cells.len());
                 }
                 let ghost front = current(state.1.1.0@, index);
@@ -497,7 +497,7 @@ impl PointerTag {
                 proof {
                     live_parts_valid(key, live);
                     physical_parts_valid(key, *state);
-                    state.1.1.1.0.agree(reader);
+                    state.1.1.1.0.0.agree(reader);
                     assert(index < key.window.cells.len());
                 }
                 let ghost front = current(state.1.1.0@, index);

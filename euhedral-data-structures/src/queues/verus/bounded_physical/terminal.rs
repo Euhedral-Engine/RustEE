@@ -69,7 +69,7 @@ pub(in crate::queues) proof fn prepare_terminal<R: Objective, E: Objective, V>(
         state.3@.0 == parts.1.1.0@,
 {
     physical_parts_valid(key, parts);
-    let tracked (words, (cells, (Ghost(publication), (authority, empty)))) = parts;
+    let tracked (words, (cells, (Ghost(publication), ((authority, _), empty)))) = parts;
     authority.agree(&reader);
     let tracked window = Window::unpack(words, key.window);
     let ghost prior = window;

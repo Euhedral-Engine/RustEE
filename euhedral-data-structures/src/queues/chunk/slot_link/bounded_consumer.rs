@@ -73,7 +73,7 @@ impl ByteTag {
             result == shared.constant().vacancy || (shared.constant().payload)(result),
             final(reader).id() == old(reader).id(),
             final(reader)@.published == old(reader)@.published,
-            final(reader)@.seen == old(reader)@.seen, !final(reader)@.parked,
+            final(reader)@.seen == old(reader)@.seen, !final(reader)@.loaned(), !final(reader)@.parked,
             final(view)@.contains(old(view)@),
             out.0@.is_none() ==> final(reader)@ == old(reader)@,
             out.0@.is_some() ==> {
@@ -97,6 +97,10 @@ impl ByteTag {
                 proof {
                     live_parts_valid(key, live);
                     physical_parts_valid(key, live.0);
+                    live.0.1.1.1.0.0.agree(reader);
+                    assert(live.0.1.1.1.0.1@.is_none());
+                    assert(live.0.1.0.contains_key(index));
+                    assert(live.0.1.0[index].0.loc() == key.window.cells[index as int]);
                 }
                 let tracked (point, _) = live.0.1.0.tracked_borrow(index);
                 let (raw, Ghost(read)) = self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point));
@@ -150,7 +154,7 @@ impl PointerTag {
             result == shared.constant().vacancy || (shared.constant().payload)(result),
             final(reader).id() == old(reader).id(),
             final(reader)@.published == old(reader)@.published,
-            final(reader)@.seen == old(reader)@.seen, !final(reader)@.parked,
+            final(reader)@.seen == old(reader)@.seen, !final(reader)@.loaned(), !final(reader)@.parked,
             final(view)@.contains(old(view)@),
             out.0@.is_none() ==> final(reader)@ == old(reader)@,
             out.0@.is_some() ==> {
@@ -174,6 +178,10 @@ impl PointerTag {
                 proof {
                     live_parts_valid(key, live);
                     physical_parts_valid(key, live.0);
+                    live.0.1.1.1.0.0.agree(reader);
+                    assert(live.0.1.1.1.0.1@.is_none());
+                    assert(live.0.1.0.contains_key(index));
+                    assert(live.0.1.0[index].0.loc() == key.window.cells[index as int]);
                 }
                 let tracked (point, _) = live.0.1.0.tracked_borrow(index);
                 let (raw, Ghost(read)) = self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point));
@@ -213,7 +221,7 @@ impl PointerTag {
             acquired.at(self.loc(), reader@.ticket - 1, shared.constant().index(reader@.ticket - 1),
                 shared.constant().vacancy, acquired.before, acquired.after),
             acquired.publication.is_some(),
-            reader@.claim == Some(FrontClaim {
+            !reader@.loaned(), reader@.claim == Some(FrontClaim {
                 slot: self.loc(), stamp: acquired.read.timestamp, history: ClaimedHistory::Pointer(Ghost(acquired.point)),
             }),
             old(view)@.contains(acquired.after),
@@ -286,7 +294,7 @@ impl ByteTag {
             acquired.at(self.loc(), old(reader)@.ticket - 1, shared.constant().index(old(reader)@.ticket - 1),
                 shared.constant().vacancy, acquired.before, acquired.after),
             acquired.publication.is_some(),
-            old(reader)@.claim == Some(FrontClaim {
+            !old(reader)@.loaned(), old(reader)@.claim == Some(FrontClaim {
                 slot: self.loc(), stamp: acquired.read.timestamp, history: ClaimedHistory::Tag(Ghost(acquired.point)),
             }),
             old(view)@.contains(acquired.after), old(view)@.contains(old(reader)@.seen),
@@ -372,7 +380,7 @@ impl PointerTag {
             acquired.at(self.loc(), old(reader)@.ticket - 1, shared.constant().index(old(reader)@.ticket - 1),
                 shared.constant().vacancy, acquired.before, acquired.after),
             acquired.publication.is_some(),
-            old(reader)@.claim == Some(FrontClaim {
+            !old(reader)@.loaned(), old(reader)@.claim == Some(FrontClaim {
                 slot: self.loc(), stamp: acquired.read.timestamp, history: ClaimedHistory::Pointer(Ghost(acquired.point)),
             }),
             old(view)@.contains(acquired.after), old(view)@.contains(old(reader)@.seen),

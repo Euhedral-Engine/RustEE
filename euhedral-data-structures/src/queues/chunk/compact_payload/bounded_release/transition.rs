@@ -11,7 +11,8 @@ use crate::queues::verus::bounded_physical::live::{
 };
 use crate::queues::verus::bounded_physical::publications::{active_matches, record_released};
 use crate::queues::verus::bounded_physical::{
-    PhysicalKey, finish_release, physical_parts_valid, physical_valid, rear::reserve_writable,
+    PhysicalKey, all_cells, distinct_slots, finish_release, frame_insert, frame_replace,
+    loan_floor, loan_matches, physical_parts_valid, physical_valid, rear::reserve_writable,
 };
 use crate::queues::verus::bounded_spsc::{RearReservation, Window};
 use crate::queues::verus::front_history::FrontMessage;
@@ -138,16 +139,19 @@ impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, LiveInterval> f
         &&& point.loc() == write.0
         &&& sees_latest(point, write.2, pending.empty@.0)
         &&& !parts.1.0.contains_key(index) && !parts.1.1.1.1.contains_key(index)
-        &&& parts.1.1.1.0.id() == key.reader
-        &&& reader_matches_head(window, parts.1.1.1.0@)
+        &&& parts.1.1.1.0.0.id() == key.reader
+        &&& reader_matches_head(window, parts.1.1.1.0.0@)
         &&& pending.registry == self.registry
         &&& key.registry == Some(pending.registry.id())
         &&& active_matches(key, window, parts.1.1.0@, journal, self.registry.id())
-        &&& physical_valid(key, window, parts.1.0.insert(index, (point, pending.empty)),
-            parts.1.1.0@, parts.1.1.1.0@, parts.1.1.1.1)
-        &&& parked.is_some() == parts.1.1.1.0@.parked
+        &&& loan_matches(key, window, parts.1.0.insert(index, (point, pending.empty)), parts.1.1.1.0.1@)
+        &&& parts.1.1.1.0.0@.loan_floor == loan_floor(parts.1.1.1.0.1@)
+        &&& (parts.1.1.1.0.1@ matches Some((front, _)) ==> front != index)
+        &&& physical_valid(key, window, all_cells(parts.1.0, parts.1.1.1.0.1@).insert(index, (point, pending.empty)),
+            parts.1.1.0@, parts.1.1.1.0.0@, parts.1.1.1.1)
+        &&& parked.is_some() == parts.1.1.1.0.0@.parked
         &&& (parked matches Some(reader) ==> reader.id() == key.reader
-            && reader@ == parts.1.1.1.0@ && !reader@.claimed())
+            && reader@ == parts.1.1.1.0.0@ && !reader@.claimed())
     }
 
     closed spec fn completed(
@@ -168,13 +172,19 @@ impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, LiveInterval> f
         let tracked (parts, (authority, (parked, journal))) = state;
         let tracked (parts, rear) = reserve_writable(self.core, key, parts, progress.floor, write.2, self.role);
         physical_parts_valid(key, parts);
-        let tracked (words, (mut cells, (publication, (consumer, mut vacant)))) = parts;
+        let tracked (words, (mut cells, (publication, ((consumer, Ghost(loan)), mut vacant)))) = parts;
+        let ghost window = Window::from_parts(words);
+        if let Some((front, _)) = loan {
+            distinct_slots(key, window.first() - 1, window.end());
+            assert(front != i);
+        }
         let tracked (point, empty) = cells.tracked_remove(i);
         let tracked _vacancy = vacant.tracked_remove(i);
         assert(parts.1.0 == cells.insert(i, (point, empty)));
+        frame_insert(cells, loan, i, (point, empty));
         assert(parts.1.1.1.1 == vacant.insert(i, ()));
         let tracked pending = PendingWrite {
-            state: ((words, (cells, (publication, (consumer, vacant)))), (authority, (parked, journal))),
+            state: ((words, (cells, (publication, ((consumer, Ghost(loan)), vacant)))), (authority, (parked, journal))),
             rear, writer: self.writer, owner: self.owner, empty, registry: self.registry,
         };
         (point, pending)
@@ -187,7 +197,7 @@ impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, LiveInterval> f
     {
         let tracked PendingWrite { state, rear, mut writer, owner, empty, registry } = pending;
         let tracked (parts, (mut authority, (parked, journal))) = state;
-        let tracked (words, (mut cells, (publications, (consumer, vacant)))) = parts;
+        let tracked (words, (mut cells, (publications, ((consumer, Ghost(loan)), vacant)))) = parts;
         let ghost progress = writer@;
         let ghost i = key.index(progress.end);
         publication.recorded_message(point);
@@ -204,10 +214,14 @@ impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, LiveInterval> f
         receipt.bind_record(request.slots, i);
         request.slots[i as int].bounded_word_is_tag();
         let ghost prior_cells = cells.insert(i, (prior, empty));
+        frame_replace(cells, loan, i, (prior, empty), (point, empty));
         cells.tracked_insert(i, (point, empty));
         assert(cells[i] == (point, empty));
         assert(cells.insert(i, (prior, empty)) =~= prior_cells);
-        let tracked parts = (words, (cells, (publications, (consumer, vacant))));
+        assert(all_cells(cells, loan).insert(i, (prior, empty)) == all_cells(prior_cells, loan));
+        assert(physical_valid(key, Window::from_parts(words), all_cells(prior_cells, loan),
+            publications@, consumer@, vacant));
+        let tracked parts = (words, (cells, (publications, ((consumer, Ghost(loan)), vacant))));
         let ghost prior_parts = parts;
         let tracked (next, role) = finish_release(key, parts, rear, recorded,
             prior, write.1, store, write.2, after);

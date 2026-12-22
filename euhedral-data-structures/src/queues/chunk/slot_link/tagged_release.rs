@@ -20,7 +20,7 @@ use crate::queues::chunk::tagged_payload::physical::{
 use crate::queues::chunk::tagged_payload::{PublishedValue, TaggedBoundedState};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::{
-    finish_release,
+    all_cells, finish_release, frame_replace,
     live::{PhysicalWriter, WriterProgress, assemble, live_parts_valid},
     physical_parts_valid,
     rear::checked_rear_is_writable,
@@ -156,7 +156,8 @@ impl ByteTag {
                 let ghost i = key.index(progress.end);
                 let ghost before = view@;
                 proof { checked_rear_is_writable(key, parts, rear, progress.floor, before); }
-                let tracked (words, (mut cells, (publication, (consumer, vacant)))) = parts;
+                let ghost reserved_cells = parts.1.0;
+                let tracked (words, (mut cells, (publication, ((consumer, Ghost(loan)), vacant)))) = parts;
                 let tracked (mut point, empty) = cells.tracked_remove(i);
                 let ghost prior = point;
                 let Ghost(release) = self.atomic.store(FULL, Ordering::Release, Tracked(view), Tracked(&mut point));
@@ -173,9 +174,13 @@ impl ByteTag {
                     };
                     assert(written.appends(_slot, staged.value().value(), old(view)@, view@));
                     let ghost prior_cells = cells.insert(i, (prior, empty));
+                    assert(loan matches Some((front, _)) ==> front != i);
+                    frame_replace(cells, loan, i, (prior, empty), (point, empty));
+                    assert(prior_cells =~= reserved_cells);
                     cells.tracked_insert(i, (point, empty));
                     assert(cells.insert(i, (prior, empty)) =~= prior_cells);
-                    let tracked parts = (words, (cells, (publication, (consumer, vacant))));
+                    assert(all_cells(cells, loan).insert(i, (prior, empty)) == all_cells(reserved_cells, loan));
+                    let tracked parts = (words, (cells, (publication, ((consumer, Ghost(loan)), vacant))));
                     let ghost prior_parts = parts;
                     let tracked (next, role) = finish_release(key, parts, rear, right,
                         prior, FULL, release, before, view@);
