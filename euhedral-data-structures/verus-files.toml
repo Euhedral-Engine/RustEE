@@ -79,6 +79,7 @@ proven = [
     "src/queues/core/assembly/activation/handles.rs",
     "src/queues/core/assembly/activation/physical.rs",
     "src/queues/core/assembly/arc_adoption.rs",
+    "src/queues/core/assembly/bounded_free.rs",
     "src/queues/core/assembly/bounded_loan.rs",
     "src/queues/core/assembly/bounded_protocol.rs",
     "src/queues/core/assembly/bounded_retirement.rs",

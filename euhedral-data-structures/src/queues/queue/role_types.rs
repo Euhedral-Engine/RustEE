@@ -191,6 +191,19 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
 
     pub(in crate::queues) closed spec fn carried_reader(&self) -> Option<ReaderLease> { self.reader@ }
 
+    pub closed spec fn carries_enrolled_reader(&self) -> bool {
+        self.matches_reader_enrollment()
+    }
+
+    pub(in crate::queues) open spec fn matches_reader_enrollment(&self) -> bool {
+        forall |id: vstd::resource::Loc| #[trigger] self.arc().reader_enrolled(id)
+            ==> ReaderLease::reader_id(self.carried_reader()) == Some(id)
+    }
+
+    pub(in crate::queues) proof fn bind_reader_enrollment(&self)
+        ensures self.carries_enrolled_reader() == self.matches_reader_enrollment(),
+    {}
+
     pub closed spec fn can_release(&self, view: ThreadView) -> bool {
         self.release_bound() && self.accessible_at(view)
     }

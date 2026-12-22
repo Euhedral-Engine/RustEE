@@ -224,44 +224,56 @@ impl QueueClaim {
             Tracked(initial), Tracked(view))
     }
 
-    /// Installs a reader in the original free flag without rewriting its native message.
+    /// Installs the reader in a deferred free flag without rewriting its native message.
     #[inline(always)]
-    #[allow(dead_code, reason = "the bounded constructor composes this erased transition")]
-    pub(super) fn enroll_initial_reader(
-        &mut self, Ghost(head): Ghost<CellId>, Tracked(reader): Tracked<PhysicalReader>,
-    ) -> (receipt: Tracked<ReaderEnrollment>)
-        requires old(self).needs_initial_reader(), old(self).reader_head() == Some(head),
-            !reader@.parked, !reader@.claimed,
+    pub(super) fn prepare_free_reader(
+        &mut self, Ghost(head): Ghost<CellId>, Tracked(initial): Tracked<Option<PhysicalReader>>,
+    ) -> (receipt: Tracked<Option<ReaderEnrollment>>)
+        requires
+            initial.is_some() == old(self).needs_initial_reader(),
+            initial matches Some(reader) ==> old(self).reader_head() == Some(head)
+                && !reader@.parked && !reader@.claimed,
+            initial.is_none() ==> old(self).ready(),
         ensures
             final(self).ready(), !final(self).needs_initial_reader(),
             final(self).loc() == old(self).loc(), final(self).id() == old(self).id(),
             final(self).reader_head() == old(self).reader_head(),
-            final(self).initial_reader_view() == Some(reader@.seen),
             final(self).enrollment_id() == old(self).enrollment_id(),
-            receipt@.id() == final(self).enrollment_id(), receipt@@ == Some(reader.id()),
+            initial.is_none() ==> *final(self) == *old(self),
+            receipt@.is_some() == initial.is_some(),
+            initial matches Some(reader) ==> {
+                &&& final(self).initial_reader_view() == Some(reader@.seen)
+                &&& receipt@.unwrap().id() == final(self).enrollment_id()
+                &&& receipt@.unwrap()@ == Some(reader.id())
+            },
         opens_invariants none
         no_unwind
     {
         let tracked receipt;
         proof {
             use_type_invariant(&*self);
-            let ghost prior_key = self.key@;
-            let tracked (points, ((mut authority, available), (_, (mut enrolled, pending)))) =
-                self.initial_free.borrow_mut().tracked_take();
-            let ghost stamp = authority@.0;
-            let ghost written = authority@.2;
-            let tracked mut claim = available.tracked_unwrap();
-            let tracked mut enrollment = pending.tracked_unwrap();
-            let ghost id = Some(reader.id());
-            authority.update(&mut claim, (stamp, false, written, id));
-            enrolled.update(&mut enrollment, id);
-            let ghost key = (prior_key.0, prior_key.1, prior_key.2, prior_key.3, Some((stamp, reader@.seen)));
-            let tracked state = (points, ((authority, Some(claim)), (
-                Some((Ghost(head), reader)), (enrolled, None),
-            )));
-            self.key = Ghost(key);
-            *self.invariant.borrow_mut() = Some(SharedClaim::new(key, state, claim_namespace()));
-            receipt = enrollment;
+            if initial.is_some() {
+                let tracked reader = initial.tracked_unwrap();
+                let ghost prior_key = self.key@;
+                let tracked (points, ((mut authority, available), (_, (mut enrolled, pending)))) =
+                    self.initial_free.borrow_mut().tracked_take();
+                let ghost stamp = authority@.0;
+                let ghost written = authority@.2;
+                let tracked mut claim = available.tracked_unwrap();
+                let tracked mut enrollment = pending.tracked_unwrap();
+                let ghost id = Some(reader.id());
+                authority.update(&mut claim, (stamp, false, written, id));
+                enrolled.update(&mut enrollment, id);
+                let ghost key = (prior_key.0, prior_key.1, prior_key.2, prior_key.3, Some((stamp, reader@.seen)));
+                let tracked state = (points, ((authority, Some(claim)), (
+                    Some((Ghost(head), reader)), (enrolled, None),
+                )));
+                self.key = Ghost(key);
+                *self.invariant.borrow_mut() = Some(SharedClaim::new(key, state, claim_namespace()));
+                receipt = Some(enrollment);
+            } else {
+                receipt = None;
+            }
         }
         Tracked(receipt)
     }
@@ -293,7 +305,7 @@ impl QueueClaim {
     {
         proof { use_type_invariant(self); }
         let tracked mut view = ViewSeen::new();
-        let (acquired, Tracked(claim), _, Tracked(_reader)) = self.try_acquire(Tracked(&mut view), Tracked(None));
+        let (acquired, Tracked(claim), _, Tracked(_reader)) = self.try_acquire(Tracked(&mut view), Tracked(None), Tracked(None));
         let tracked right = if acquired {
             Some((claim.tracked_unwrap(), view))
         } else {
@@ -317,10 +329,12 @@ impl QueueClaim {
     #[allow(clippy::redundant_pattern_matching, reason = "is_ok is not an atomic operation in Verus")]
     pub(super) fn try_acquire(
         &self, Tracked(view): Tracked<&mut ViewSeen>, Tracked(live): Tracked<Option<&Claim>>,
+        Tracked(receipt): Tracked<Option<&ReaderEnrollment>>,
     ) -> (out: ClaimAttempt)
         requires
             self.ready(), self.covers_startup(old(view)@),
             live matches Some(token) ==> token.id() == self.id() && token@.1,
+            receipt matches Some(enrollment) ==> enrollment.id() == self.enrollment_id(),
         ensures
             live.is_some() ==> !out.0,
             out.0 == out.1@.is_some(),
@@ -328,6 +342,7 @@ impl QueueClaim {
             out.0 ==> out.1@.unwrap()@.0 == out.2@.0.load_timestamp + 1
                 && out.1@.unwrap()@.1 && out.1@.unwrap()@.2 == out.2@.0.store_message_view,
             out.0 ==> out.1@.unwrap()@.3 == ReaderLease::reader_id(out.3@),
+            out.0 && receipt.is_some() ==> ReaderLease::reader_id(out.3@) == receipt.unwrap()@,
             out.0 ==> final(view)@.contains(out.2@.0.store_message_view),
             out.0 ==> final(view)@.contains(out.2@.0.load_message_view),
             out.2@.0.success_order == Ordering::Acquire,
@@ -348,7 +363,7 @@ impl QueueClaim {
     {
         proof { use_type_invariant(self); }
         let acquired: bool;
-        let ghost receipt;
+        let ghost observation;
         let tracked mut claim = None;
         let tracked mut acquired_reader = None;
         open_atomic_invariant!(self.invariant.borrow().tracked_borrow().inner() => state => {
@@ -361,8 +376,11 @@ impl QueueClaim {
             );
             acquired = matches!(result, Ok(_));
             proof {
-                receipt = (update, before);
+                observation = (update, before);
                 if acquired {
+                    if receipt.is_some() {
+                        enrollment.0.agree(receipt.tracked_unwrap());
+                    }
                     if let Some(live) = live {
                         authority.agree(live);
                         assert(authority@.1);
@@ -411,7 +429,7 @@ impl QueueClaim {
                 state = (points, ((authority, available), (reader, enrollment)));
             }
         });
-        (acquired, Tracked(claim), Ghost(receipt), Tracked(acquired_reader))
+        (acquired, Tracked(claim), Ghost(observation), Tracked(acquired_reader))
     }
 
     proof fn enroll_held(

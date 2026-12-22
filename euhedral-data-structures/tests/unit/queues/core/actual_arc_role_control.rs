@@ -34,7 +34,8 @@ fn public_constructor_gives_both_exact_initial_roles() {
     requires !reader@.parked, !reader@.claimed, seen@.contains(reader@.seen),
 )]
 fn a_reissued_consumer_right_authenticates_its_enrolled_reader() {
-    let (roles, initial) = verus_exec_expr! { RoleFlags::new(false, true, Ghost(head)) };
+    let (roles, initial) =
+        verus_exec_expr! { RoleFlags::with_reader_start(false, true, Ghost(head), Ghost(false)) };
     let flag = verus_exec_expr! { roles.consumer() };
     proof_decl! {
         let tracked mut right = initial.1.0.get().tracked_unwrap();
@@ -58,7 +59,7 @@ fn a_reissued_consumer_right_authenticates_its_enrolled_reader() {
     }
     proof_decl! { let tracked checked_out; let ghost observed; let tracked received; }
     let acquired = {
-        proof_with! { Tracked(&mut view), Tracked(None) => (Tracked(checked_out), Ghost(observed), Tracked(received)) }
+        proof_with! { Tracked(&mut view), Tracked(None), Tracked(None) => (Tracked(checked_out), Ghost(observed), Tracked(received)) }
         flag.try_take()
     };
     if acquired {
@@ -96,14 +97,15 @@ fn a_fresh_free_flag_hands_its_reader_to_a_covered_receiver() {
         super::consumer_claim::QueueClaim::initialize(false, Ghost(Some(head)), Ghost(true))
     };
     let enrollment = verus_exec_expr! {
-        flag.enroll_initial_reader(Ghost(head), Tracked(reader))
+        flag.prepare_free_reader(Ghost(head), Tracked(Some(reader)))
     };
+    proof_decl! { let tracked enrollment = enrollment.get().tracked_unwrap(); }
     let (acquired, _role, _, _lease) = verus_exec_expr! {
-        flag.try_acquire(Tracked(&mut view), Tracked(None))
+        flag.try_acquire(Tracked(&mut view), Tracked(None), Tracked(Some(&enrollment)))
     };
     if acquired {
         proof_decl! { let tracked role = _role.get().tracked_unwrap(); }
-        verus_exec_expr! { flag.authenticate_reader(Tracked(&role), Tracked(enrollment.borrow())) };
+        verus_exec_expr! { flag.authenticate_reader(Tracked(&role), Tracked(&enrollment)) };
         proof! {
             assert(ReaderLease::reader_id(_lease@) == Some(reader_id));
             assert(_lease@.unwrap().head() == head);

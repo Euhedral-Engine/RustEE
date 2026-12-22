@@ -18,6 +18,7 @@ use crate::queues::chunk::sealed::{
     Sealed, match_slot_start, physical_cells, project_slot_progress,
 };
 use crate::queues::chunk::tagged_payload::TaggedBoundedState;
+use crate::queues::consumer_reader::ReaderEnrollment;
 #[cfg(verus_keep_ghost)]
 use crate::queues::consumer_reader::ReaderLease;
 #[cfg(verus_keep_ghost)]
@@ -104,6 +105,39 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         self.bounded_reader_enrollment@ matches Some(receipt)
             && receipt.id() == self.role_fields().consumer_flag().enrollment_id()
             && receipt@ == Some(reader)
+    }
+
+    pub(super) proof fn expose_bounded_state(&self)
+        ensures
+            self.without_bounded_protocol() == self.bounded_protocol@.is_none(),
+            !self.without_bounded_protocol() ==> self.bounded_state() == self.bounded_protocol@.unwrap(),
+    {}
+
+    pub(super) proof fn bind_reader_enrollment(&self, reader: Loc)
+        requires
+            self.bounded_reader_enrollment@ matches Some(receipt)
+                && receipt.id() == self.role_fields().consumer_flag().enrollment_id()
+                && receipt@ == Some(reader),
+        ensures self.reader_enrolled(reader),
+    {}
+
+    #[inline(always)]
+    pub(in crate::queues) fn reader_enrollment(&self) -> (enrollment: Tracked<Option<&ReaderEnrollment>>)
+        ensures
+            enrollment@ matches Some(receipt) ==> receipt.id() == self.role_fields().consumer_flag().enrollment_id(),
+            forall |id: Loc| #[trigger] self.reader_enrolled(id)
+                ==> (enrollment@ matches Some(receipt) && receipt@ == Some(id)),
+        opens_invariants none
+        no_unwind
+    {
+        let tracked enrollment = if self.bounded_reader_enrollment@.is_some()
+            && self.bounded_reader_enrollment@.unwrap().id() == self.role_fields().consumer_flag().enrollment_id()
+        {
+            Some(self.bounded_reader_enrollment.borrow().tracked_borrow())
+        } else {
+            None
+        };
+        Tracked(enrollment)
     }
 
     pub(in crate::queues) open spec fn reader_matches_start(

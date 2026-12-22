@@ -160,7 +160,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         let flag = self.core.role_flags().producer();
         proof_decl! { let tracked right; let ghost _receipt; let tracked _reader; }
         let acquired = {
-            proof_with! { Tracked(view), Tracked(live) => (Tracked(right), Ghost(_receipt), Tracked(_reader)) }
+            proof_with! { Tracked(view), Tracked(live), Tracked(None) => (Tracked(right), Ghost(_receipt), Tracked(_reader)) }
             flag.try_take()
         };
         if !acquired {
@@ -189,6 +189,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
                 &&& handle.arc() == self.arc()
                 &&& self.consumer_here(&handle)
                 &&& handle.can_release(final(view)@)
+                &&& handle.carries_enrolled_reader()
                 &&& handle.can_use(final(view)@)
             },
             final(view)@.contains(old(view)@),
@@ -199,9 +200,15 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             self.consumer_checkout_at(view@);
         }
         let flag = self.core.role_flags().consumer();
-        proof_decl! { let tracked right; let ghost _receipt; let tracked reader; }
+        let _enrollment = verus_exec_expr! { self.core.reader_enrollment() };
+        proof_decl! {
+            let tracked enrollment = _enrollment.get();
+            let tracked right;
+            let ghost _receipt;
+            let tracked reader;
+        }
         let acquired = {
-            proof_with! { Tracked(view), Tracked(live) => (Tracked(right), Ghost(_receipt), Tracked(reader)) }
+            proof_with! { Tracked(view), Tracked(live), Tracked(enrollment) => (Tracked(right), Ghost(_receipt), Tracked(reader)) }
             flag.try_take()
         };
         if !acquired {
@@ -215,6 +222,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             self.consumer_binding_fact(&handle);
             handle.can_use_at(view@);
             handle.can_release_at(view@);
+            handle.bind_reader_enrollment();
         }
         Some(handle)
     }
@@ -253,7 +261,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             result matches Some(handle) ==> {
                 &&& handle.arc() == self.arc()
                 &&& if C::MULTI { handle.carried().is_none() && handle.carried_reader().is_none() } else {
-                    self.consumer_here(&handle) && handle.can_release(final(view)@) && handle.can_use(final(view)@)
+                    self.consumer_here(&handle) && handle.can_release(final(view)@) && handle.can_use(final(view)@) && handle.carries_enrolled_reader()
                 }
             },
             final(view)@.contains(old(view)@),
@@ -364,6 +372,7 @@ impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Single, S> {
             result matches Some(handle) ==> {
                 &&& self.consumer_here(&handle)
                 &&& handle.can_release(final(view)@)
+                &&& handle.carries_enrolled_reader()
                 &&& handle.can_use(final(view)@)
             },
             final(view)@.contains(old(view)@),
