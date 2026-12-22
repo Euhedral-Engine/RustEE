@@ -4,9 +4,9 @@
 #[cfg(verus_keep_ghost)]
 use super::trusted::axiom_u64_trailing_zeros;
 #[cfg(verus_keep_ghost)]
-use super::trusted::epoch_anchors::EpochAnchorNumber;
-#[cfg(verus_keep_ghost)]
 use super::trusted::backings::BackingInvariant;
+#[cfg(verus_keep_ghost)]
+use super::trusted::epoch_anchors::EpochAnchorNumber;
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_charges::epoch_charges;
 #[cfg(verus_keep_ghost)]

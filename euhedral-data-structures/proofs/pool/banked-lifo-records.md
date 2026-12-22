@@ -72,3 +72,21 @@ covers the underlying sample, pin, and cleanup operations. The other
 failure path reports the physical zero counter RMW. Its connection to
 root interference still needs a proof across the count and root invariants.
 [Root sampling and revalidation](../../src/pool/banked_lifo/tagged/cohort/sample.rs)
+
+When a discarded proposal has a surviving speculative pin, the rejection
+consumes the publication's unused escrow right at the decrement. At that
+birth, the positive reference count stays bounded by the number of current
+raw holders. The decrement receipt identifies a holder from the exact
+post-decrement membership. It records a historical observation and does
+not grant custody of the holder's pin.
+
+The shared backing proof associates a rejected record with its counter
+birth and exact bitmap occupation. A winning raw pin or nonfinal decrement updates the holders during the
+physical count RMW. The final decrement leaves a retiring row and passes
+its exclusive token with the zero-count receipt. The bitmap's Release RMW
+consumes that row for the same occupation. Its backing receipt authorizes
+publishing the vacancy for reuse. The original rejection authority stays
+in the backing after retirement. The enclosing proof still needs to return
+the proposer to its caller and join the row to the allocator's
+same-revision census.
+[Shared rejected record coverage](../../src/pool/banked_lifo/verus/rejected_records.rs)

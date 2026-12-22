@@ -1822,10 +1822,12 @@ impl BankedLifo {
             held.is_some() == (id != FIRST_EPOCH), actor.is_some() ==> held.is_some(),
             self.free_records.started(*records), self.free_epochs.started(*epochs),
             unspent.is_some() ==> {
-                let units = held.unwrap();
                 &&& held.is_some() && actor.is_none()
-                &&& unspent.unwrap().instance_id() == units.publication.instance_id() && unspent.unwrap().key() == units.birth
-                &&& units.publication.value().initial_references() == refs
+                &&& {
+                    let units = held.unwrap();
+                    &&& unspent.unwrap().instance_id() == units.publication.instance_id() && unspent.unwrap().key() == units.birth
+                    &&& units.publication.value().initial_references() == refs
+                }
             },
             held.is_some() ==> {
                 let units = held.unwrap();

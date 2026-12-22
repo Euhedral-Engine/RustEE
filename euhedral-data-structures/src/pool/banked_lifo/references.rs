@@ -44,9 +44,9 @@ use super::trusted::refs_model::{
     release_debt_cover, units, units_weight,
 };
 #[cfg(verus_keep_ghost)]
-use super::trusted::root_records::{RootBudget, RootPinSource, RootZeroProgress};
-#[cfg(verus_keep_ghost)]
 use super::trusted::rejected_records::RejectedRow;
+#[cfg(verus_keep_ghost)]
+use super::trusted::root_records::{RootBudget, RootPinSource, RootZeroProgress};
 #[cfg(verus_keep_ghost)]
 use super::trusted::wrapping_sub;
 use super::trusted::{CountLog, CountWrites, MetadataKey, RefModel};
@@ -129,9 +129,10 @@ pub(super) open spec fn rejected_state(key: Key, state: State) -> bool {
         let row = rejected.unwrap();
         &&& row.instance_id() == backing
         &&& row.key() == (record.refs.1, phase.first)
+        &&& row.value().valid(row.key())
         &&& row.value().binding == model.value().publication.unwrap().binding
         &&& row.value().at <= phase.last
-        &&& row.value().raw == Some(model.value().raw_units.dom())
+        &&& row.value().raw == Some(model.value().raw.dom())
     }
 }
 
@@ -465,6 +466,7 @@ impl ReferenceCount {
                     proof {
                         let previous = zero.receipt.value();
                         self.model.borrow().zero_owner(previous, &state, &zero.receipt);
+                        assert(rejected.is_none());
                         self.model.borrow().observe_raw_pins(&state);
                         assert forall|id: nat| #[trigger] state.value().raw.dom().contains(id) implies false by {
                             let unit = state.value().raw_units[id];
@@ -730,6 +732,7 @@ impl ReferenceCount {
                         let region = apply_ref_update(before, point, old_region, expected, next, event);
                         let old_model = state.value();
                         let tracked model = self.model.borrow();
+                        model.coverage_not_future(&state);
                         let ghost id = actor.key();
                         model.observe_raw_pins(&state);
                         catalog.expose(actor);
@@ -856,6 +859,7 @@ impl ReferenceCount {
                     &&& zero.receipt.value().2 == Some((held.birth, lease.binding()))
                 }
                 &&& lease.binding() == held.publication.value().binding
+                &&& zero.can_return(lease.binding().occupation, Some(self.backing_id()))
                 &&& lease.writer_matches()
                 &&& lease.registered()
                 &&& lease.fields().seen(final(vs)@)
@@ -908,6 +912,7 @@ impl ReferenceCount {
                             pin_limit(self.slot_catalog().1));
                         self.log.borrow().append(event.load_timestamp + 1, next, event.store_message_view, &mut writes);
                         let old_model = state.value();
+                        self.model.borrow().coverage_not_future(&state);
                         if unspent.is_some() {
                             let tracked right = unspent.tracked_borrow();
                             self.model.borrow().observe_unspent_escrow(held.birth, &state, right);

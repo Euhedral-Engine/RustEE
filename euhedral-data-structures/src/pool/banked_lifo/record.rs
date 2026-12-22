@@ -429,6 +429,7 @@ impl Record {
         requires
             self.wf(), available <= self.ref_count().slot_catalog().1,
             ids.wf(), ids.started(*ready), vacant.fields_ready(self.key(), old(vs)@), vacant.charge.is_none(),
+            vacant.zero.bitmap_ready(),
             ids.owns(id, bit), ids.keys().dom().contains(id as nat), ids.keys()[id as nat] == self.key(),
             lifetime.seen(old(vs)@), lifetime.identity().index() == epoch,
             lifetime.identity().birth.is_some() ==> lifetime.identity().key.registry == self.ref_count().epoch_ids(),
@@ -1098,7 +1099,7 @@ impl Record {
                                 assert(original_units.count(item) > 0);
                             }
                         }
-                        self.refs.put_state_facts((counter, (ledger, writes)));
+                        self.refs.put_state_facts((counter, (ledger, (writes, rejected))));
                         reference = (counter, (ledger, (writes, rejected)));
                     }
                     });

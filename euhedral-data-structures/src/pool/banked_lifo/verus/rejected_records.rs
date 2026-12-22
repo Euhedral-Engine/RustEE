@@ -5,7 +5,7 @@ use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
 use super::UniqueKeyValueToken;
-use super::backings::backings;
+use super::backings::{BackingLedger, backings};
 use super::inventory::bitmap_inventory;
 use super::metadata::MetadataBinding;
 use super::refs_model::{CoverageUpdate, RejectedBirth, RejectedCoverage, ref_model};
@@ -23,6 +23,7 @@ pub ghost struct RejectedRecord {
 
 pub type RejectedKey = (InstanceId, nat);
 pub type RejectedRow = backings::rejected_rows;
+pub type RejectedRetirement = backings::rejected_retirements;
 
 impl RejectedRecord {
     pub open spec fn from_update(update: RejectedCoverage) -> Self {
@@ -66,6 +67,11 @@ impl backings::Instance {
         ensures
             final(state).instance_id() == self.id(), next.instance_id() == self.id(),
             next.key() == row.key() && next.value() == RejectedRecord::from_update(update.value()),
+            final(state).value() == (BackingLedger {
+                rejected: old(state).value().rejected.insert(row.key(), next.value()),
+                rejected_edits: old(state).value().rejected_edits.insert((row.key(), update.key()), update),
+                ..old(state).value()
+            }),
     {
         self.update_rejected_raw(row.key(), row.value(), RejectedRecord::from_update(update.value()), update,
             state, row, update)
@@ -89,8 +95,12 @@ impl backings::Instance {
         ensures
             final(current).instance_id() == self.id(), row.instance_id() == self.id(),
             row.key() == (birth.instance_id(), birth.key()),
-            row.value().describes(birth.value()), row.value().raw == Some(refs.value().raw_units.dom()),
-            final(current).value().rejected == old(current).value().rejected.insert(row.key(), row.value()),
+            row.value().describes(birth.value()), row.value().raw == Some(refs.value().raw.dom()),
+            final(current).value() == (BackingLedger {
+                rejected: old(current).value().rejected.insert(row.key(), row.value()),
+                rejected_origins: old(current).value().rejected_origins.insert(row.key(), birth),
+                ..old(current).value()
+            }),
     {
         let key = (birth.instance_id(), birth.key());
         if current.value().rejected_origins.dom().contains(key) {

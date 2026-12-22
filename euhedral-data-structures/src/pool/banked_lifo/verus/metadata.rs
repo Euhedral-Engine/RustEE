@@ -11,16 +11,16 @@ use vstd::tokens::InstanceId;
 
 use super::super::free_ids::FreeIds;
 use super::IdStart;
+use super::backings::{BackingInvariant, BackingPred};
 use super::epoch_anchors::EpochAnchorNumber;
 use super::epoch_charges::epoch_charges;
 use super::epoch_refs::EpochZero;
 use super::epoch_word::{EpochReset, EpochWriter};
 use super::id_model::{IdLease, OccupationId, registered_anchor};
-use super::record_fields::VacantRecord;
-use super::backings::{BackingInvariant, BackingPred};
 use super::inventory::bitmap_inventory;
-use vstd::open_atomic_invariant_in_proof;
+use super::record_fields::VacantRecord;
 use vstd::invariant::OpenInvariantCredit;
+use vstd::open_atomic_invariant_in_proof;
 
 verus! {
 

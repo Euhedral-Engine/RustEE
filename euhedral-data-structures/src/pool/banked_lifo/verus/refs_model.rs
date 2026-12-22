@@ -28,14 +28,14 @@ use super::epoch_charges::epoch_charges;
 use super::epoch_refs::{EpochIdentity, EpochLifetime};
 use super::epoch_word::EpochReset;
 use super::id_model::IdLease;
+use super::id_model::OccupationId;
+use super::inventory::bitmap_inventory;
 use super::lemma_len_subset;
 use super::lemma_multiset_empty_len;
 use super::metadata::{MetadataBinding, MetadataKey};
 use super::record_fields::{FieldStamp, FieldState, FieldWriter, VacantRecord};
 use super::refs_history::RefRegion;
-use super::rejected_records::RejectedRow;
-use super::id_model::OccupationId;
-use super::inventory::bitmap_inventory;
+use super::rejected_records::{RejectedRetirement, RejectedRow};
 use super::slot_actors::RawActorRight;
 
 euhedral_weak_memory::objective_tokens!(ref_model {
@@ -844,8 +844,15 @@ tokenized_state_machine! {
         }
 
         property! {
+            coverage_not_future() {
+                assert(pre.state.coverage_updated.is_some() ==> pre.state.coverage_updated.unwrap() <= pre.state.region.last);
+            }
+        }
+
+        property! {
             observe_rejected_raw() {
                 require(pre.state.rejected);
+                assert(pre.state.raw_units.dom() == pre.state.raw.dom());
                 assert(!pre.state.raw_units.dom().is_empty());
             }
         }
@@ -938,6 +945,7 @@ tokenized_state_machine! {
             zero_owner(receipt: (nat, ThreadView, Option<(nat, MetadataBinding)>)) {
                 have zero >= Some(receipt);
                 assert(pre.state.count == 0);
+                assert(!pre.state.rejected);
                 assert(receipt == (pre.state.region.first, pre.state.start_view, pre.state.zero_rejection));
             }
         }
@@ -1146,19 +1154,28 @@ verus! {
 pub tracked struct ZeroReferenceCount {
     pub(in crate::pool::banked_lifo) tracked receipt: ref_model::zero,
     pub(in crate::pool::banked_lifo) ghost point: AtomicPointsTo<u64>,
-    ghost retirement_returned: bool,
+    pub(in crate::pool::banked_lifo) tracked retirement_returned: Option<RejectedRetirement>,
     pub(in crate::pool::banked_lifo) tracked retiring: Option<RejectedRow>,
 }
 
 impl ZeroReferenceCount {
     pub(in crate::pool::banked_lifo) closed spec fn bitmap_ready(self) -> bool {
-        self.retiring.is_none() && (self.receipt.value().2.is_none() || self.retirement_returned)
+        &&& self.retiring.is_none()
+        &&& match self.receipt.value().2 {
+            None => self.retirement_returned.is_none(),
+            Some((birth, binding)) => {
+                &&& self.retirement_returned.is_some()
+                &&& self.retirement_returned.unwrap().key() == (self.receipt.instance_id(), birth)
+                &&& self.retirement_returned.unwrap().value() == binding.occupation
+            },
+        }
     }
 
     pub(in crate::pool::banked_lifo) open spec fn can_return(
         self, occupation: OccupationId, registry: Option<InstanceId>,
     ) -> bool {
-        if self.receipt.value().2.is_none() {
+        &&& self.retirement_returned.is_none()
+        &&& if self.receipt.value().2.is_none() {
             self.retiring.is_none()
         } else {
             let (birth, binding) = self.receipt.value().2.unwrap();
@@ -1176,13 +1193,14 @@ impl ZeroReferenceCount {
     ) -> (tracked zero: Self)
         ensures
             zero.receipt == receipt && zero.point == point && zero.retiring == retiring,
+            zero.retirement_returned.is_none(),
             zero.bitmap_ready() == (receipt.value().2.is_none() && retiring.is_none()),
     {
-        Self { receipt, point, retiring, retirement_returned: false }
+        Self { receipt, point, retiring, retirement_returned: None }
     }
 
     pub(in crate::pool::banked_lifo) proof fn empty_retirement_ready(&self)
-        requires self.retiring.is_none(), self.receipt.value().2.is_none(),
+        requires self.retiring.is_none(), self.retirement_returned.is_none(), self.receipt.value().2.is_none(),
         ensures self.bitmap_ready(),
     {}
 
@@ -1206,8 +1224,9 @@ impl ZeroReferenceCount {
         if self.retiring.is_some() {
             let tracked row = self.retiring.tracked_take();
             let tracked inventory_return = sample.clone();
-            backing.0.release_rejected(row.key(), row.value(), inventory_return, &mut backing.1, row, inventory_return);
-            self.retirement_returned = true;
+            let tracked returned = backing.0.release_rejected(row.key(), row.value(), inventory_return,
+                &mut backing.1, row, inventory_return);
+            self.retirement_returned = Some(returned);
         }
     }
 

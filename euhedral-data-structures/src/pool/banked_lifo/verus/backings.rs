@@ -11,6 +11,7 @@ use vstd::tokens::InstanceId;
 use super::UniqueElementToken;
 
 use super::epoch_refs::{EpochIdentity, epoch_refs};
+use super::id_model::OccupationId;
 use super::inventory::bitmap_inventory;
 use super::metadata::MetadataKey;
 use super::pending::MemberIssue;
@@ -26,7 +27,8 @@ euhedral_weak_memory::objective_tokens!(backings {
     members,
     handles,
     roots,
-    rejected_rows
+    rejected_rows,
+    rejected_retirements
 });
 
 verus! {
@@ -269,7 +271,7 @@ impl BackingPred {
     pub(in crate::pool::banked_lifo) proof fn initialize(budget: InstanceId, namespace: int) -> (tracked registry: BackingInvariant)
         ensures registry.constant().0 == budget, registry.namespace() == namespace,
     {
-        let tracked (Tracked(instance), Tracked(ledger), _, _, _, _, _) =
+        let tracked (Tracked(instance), Tracked(ledger), _, _, _, _, _, _) =
             backings::Instance::new(budget, Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(),
                 Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty());
         let ghost id = instance.id();
@@ -310,6 +312,8 @@ tokenized_state_machine! {
             pub rejected_updates: Map<(RejectedKey, nat), CoverageUpdate>,
             #[sharding(storage_map)]
             pub rejected_returns: Map<RejectedKey, bitmap_inventory::samples>,
+            #[sharding(persistent_map)]
+            pub rejected_retirements: Map<RejectedKey, OccupationId>,
         }
 
         #[invariant]
@@ -375,6 +379,7 @@ tokenized_state_machine! {
                 init rejected_births = Map::empty();
                 init rejected_updates = Map::empty();
                 init rejected_returns = Map::empty();
+                init rejected_retirements = Map::empty();
             }
         }
 
@@ -384,6 +389,7 @@ tokenized_state_machine! {
             &&& self.state.rejected_origins == self.rejected_births
             &&& self.state.rejected_edits == self.rejected_updates
             &&& self.state.retired_rejections == self.rejected_returns
+            &&& self.rejected_retirements.dom() == self.state.retired_rejections.dom()
             &&& forall|key: RejectedKey| #[trigger] self.state.rejected.dom().contains(key) ==> {
                 let row = self.state.rejected[key];
                 &&& !self.state.retired_rejections.dom().contains(key)
@@ -400,8 +406,10 @@ tokenized_state_machine! {
                 &&& self.state.rejected_origins.dom().contains(edit.0)
                 &&& self.state.rejected.dom().contains(edit.0) ==> edit.1 <= self.state.rejected[edit.0].at
             }
-            &&& forall|key: RejectedKey| #[trigger] self.state.retired_rejections.dom().contains(key) ==>
-                self.state.rejected_origins.dom().contains(key)
+            &&& forall|key: RejectedKey| #[trigger] self.state.retired_rejections.dom().contains(key) ==> {
+                &&& self.state.rejected_origins.dom().contains(key)
+                &&& self.rejected_retirements[key] == self.state.rejected_origins[key].value().binding.occupation
+            }
         }
 
         transition! {
@@ -440,6 +448,7 @@ tokenized_state_machine! {
                 require(row.raw.is_none() && row.returned_by(returned));
                 remove rejected_rows -= [key => row];
                 deposit rejected_returns += [key => returned];
+                add rejected_retirements (union)= [key => row.binding.occupation];
                 update state = BackingLedger {
                     rejected: pre.state.rejected.remove(key),
                     retired_rejections: pre.state.retired_rejections.insert(key, returned),
