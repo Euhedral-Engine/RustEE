@@ -512,8 +512,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             next
         };
         // SAFETY: only this consumer can change the head chunk.
-        unsafe { self.consumer.write_chunk(next) };
-        self.consumer.head.publish_boundary(head);
+        unsafe { self.consumer.advance_chunk_boundary(next, head) };
         // SAFETY: the sole consumer now holds the successor as its head chunk.
         unsafe { &*next }.consumer_entered.publish();
         unsafe { self.release_chunk(chunk_ptr) };

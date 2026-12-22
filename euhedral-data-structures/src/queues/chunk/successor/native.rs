@@ -358,7 +358,11 @@ impl<T, S: SlotStorage<T>> ChunkNext<Chunk<T, S>> {
             taken.0@ == staged.custody(),
             taken.0@.binds(result),
             taken.1@.write() == staged.write(),
+            taken.0@.allocation_identity() == taken.1@.write().cell.lease,
             taken.1@.matches(*point),
+            taken.1@.link_receipt() == link.receipt(),
+            taken.1@.link_receipt().order == Ordering::Acquire,
+            final(view)@.contains(taken.1@.link_receipt().message_view),
             taken.1@.before() == old(view)@,
             taken.1@.after() == final(view)@,
             result == taken.0@.pointer(), result.addr() != 0,
@@ -387,7 +391,7 @@ impl<T, S: SlotStorage<T>> ChunkNext<Chunk<T, S>> {
                 assert(value == original.cell.lease.pointer());
                 lease = staged.into_owned(*point, *view);
                 lease.expose_allocation_identity();
-                observed = SuccessorRead::confirm(original, *point, read, before, view@);
+                observed = SuccessorRead::confirm(original, *point, read, link, before, view@);
             }
             value
         }};

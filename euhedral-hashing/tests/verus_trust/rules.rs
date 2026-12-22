@@ -1626,7 +1626,33 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             "tagged payload cleanup",
         ));
     }
+    if file == "queues/core/storage/boundary.rs" {
+        let implementation = unique_item_body(
+            tokens,
+            "#[verus_verify] impl<T, S: SlotStorage<T>> ConsumerState<Chunk<T, S>> {",
+        )
+        .unwrap_or(&[]);
+        problems.extend(required_effects(
+            implementation,
+            &[(
+                "advance_chunk_boundary",
+                "unsafe { self.write_chunk(next); } { self.head.publish_boundary(head); } ()",
+            )],
+            "consumer boundary",
+        ));
+    }
     if file == "queues/core/storage.rs" {
+        if !tokens
+            .iter()
+            .take(3)
+            .map(|token| token.text.as_str())
+            .eq(["mod", "boundary", ";"])
+        {
+            problems.push((
+                1,
+                "consumer boundary must use its audited source module".to_owned(),
+            ));
+        }
         let consumer =
             unique_item_body(tokens, "#[verus_verify] impl<C> ConsumerState<C> {").unwrap_or(&[]);
         let producer =
@@ -1736,8 +1762,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                         unsafe { self.slot_at(chunk, head).clear_link() };
                         chunk.next.clear(); next
                     };
-                    unsafe { self.consumer.write_chunk(next) };
-                    self.consumer.head.publish_boundary(head);
+                    unsafe { self.consumer.advance_chunk_boundary(next, head) };
                     unsafe { &*next }.consumer_entered.publish();
                     unsafe { self.release_chunk(chunk_ptr) };",
                 ),

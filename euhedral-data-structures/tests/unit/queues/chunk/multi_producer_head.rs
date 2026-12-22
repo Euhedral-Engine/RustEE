@@ -13,6 +13,9 @@ use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, group_view_history};
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::prelude::*;
 
+mod pre_crossing;
+mod traversal;
+
 verus! {
 broadcast use group_view_history;
 }

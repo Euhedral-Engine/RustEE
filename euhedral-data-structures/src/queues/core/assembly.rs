@@ -38,6 +38,8 @@ use std::sync::atomic::AtomicUsize;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
+pub(in crate::queues) use super::storage::PointsTo as HeadChunkPointsTo;
+#[cfg(verus_keep_ghost)]
 use super::storage::PointsTo;
 #[cfg(verus_keep_ghost)]
 use crate::atomics::verus::padding::padded_inner;

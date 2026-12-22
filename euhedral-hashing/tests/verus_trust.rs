@@ -1421,6 +1421,18 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
     let (_, _, sources) = read_workspace();
     for (file, original, replacement, diagnostic) in [
         (
+            "core/storage.rs",
+            "mod boundary;",
+            "#[path = \"storage/elsewhere.rs\"] mod boundary;",
+            "consumer boundary must use its audited source module",
+        ),
+        (
+            "core.rs",
+            "unsafe { self.consumer.advance_chunk_boundary(next, head) };",
+            "unsafe { self.consumer.write_chunk(next) }; self.consumer.head.publish_boundary(head);",
+            "chunk successor dispatch: sc_advance_chunk",
+        ),
+        (
             "core.rs",
             "old.next.stage(next);",
             "old.next.stage(std::ptr::null_mut());",
@@ -1470,9 +1482,21 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
         ),
         (
             "core.rs",
-            "self.consumer.head.publish_boundary(head);",
+            "unsafe { self.consumer.advance_chunk_boundary(next, head) };",
             "",
             "chunk successor dispatch: sc_advance_chunk",
+        ),
+        (
+            "core/storage/boundary.rs",
+            "self.head.publish_boundary(head);",
+            "",
+            "consumer boundary: advance_chunk_boundary",
+        ),
+        (
+            "core/storage/boundary.rs",
+            "self.write_chunk(next);",
+            "",
+            "consumer boundary: advance_chunk_boundary",
         ),
         (
             "core.rs",
@@ -1508,6 +1532,25 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
         assert_eq!(problems.len(), 1, "{file}: {problems:?}");
         assert!(problems[0].1.contains(diagnostic), "{file}: {problems:?}");
     }
+
+    let path = "euhedral-data-structures/src/queues/core/storage/boundary.rs";
+    let source = sources.iter().find(|source| source.path == path).unwrap();
+    let write_pointer = "self.write_chunk(next);";
+    let publish_head = "self.head.publish_boundary(head);";
+    assert_eq!(source.text.matches(write_pointer).count(), 1);
+    assert_eq!(source.text.matches(publish_head).count(), 1);
+    let reversed = source
+        .text
+        .replacen(write_pointer, "reversed_boundary_store();", 1)
+        .replacen(publish_head, write_pointer, 1)
+        .replacen("reversed_boundary_store();", publish_head, 1);
+    let problems = cleanup_effect_problems(path, &tokens(&reversed));
+    assert_eq!(problems.len(), 1, "{path}: {problems:?}");
+    assert!(
+        problems[0]
+            .1
+            .contains("consumer boundary: advance_chunk_boundary")
+    );
 }
 
 #[test]
