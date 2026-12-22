@@ -8,18 +8,15 @@ use super::super::super::references::ReferenceCount;
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::DebtInvariant;
 #[cfg(verus_keep_ghost)]
+use super::super::super::trusted::EpochRegistration;
+#[cfg(verus_keep_ghost)]
 use super::super::super::trusted::Inventory;
 #[cfg(verus_keep_ghost)]
-use super::super::super::trusted::active_chain::{
-    RootChain, RootEdit, RootEffect, member_support, pristine, root_epoch,
-};
+use super::super::super::trusted::active_chain::{RootEdit, RootEffect, root_epoch};
 #[cfg(verus_keep_ghost)]
-use super::super::super::trusted::backings::{
-    BackingInvariant, BackingPred, BackingState, MemberId, MemberKey, MemberMode, RootHold,
-    positive_units, released_for,
-};
+use super::super::super::trusted::backings::{BackingInvariant, MemberId, MemberKey, released_for};
 #[cfg(verus_keep_ghost)]
-use super::super::super::trusted::chain::{ChainEdit, owns_write};
+use super::super::super::trusted::chain::owns_write;
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::cohort_actors::{
     CohortActorEdit, CohortActorEffect, move_cohort_actors,
@@ -34,21 +31,29 @@ use super::super::super::trusted::refs_model::ReferenceUnits;
 use super::super::super::trusted::refs_model::carries_raw;
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::root_records::{
-    CohortAction, CohortCas, CohortMessage, CohortRecords, RootClosure, RootDependency,
-    RootProposal, candidate_key, commit_predecessor, debt_on_head, exact_debt, matches_admission,
-    registered_epoch, registered_publication,
+    CohortAction, CohortCas, CohortRecords, RootClosure, RootDependency, RootProposal,
+    candidate_key, debt_on_head, exact_debt, matches_admission, registered_epoch,
+    registered_publication,
 };
 #[cfg(verus_keep_ghost)]
-use super::super::super::trusted::{CohortRoots, EpochRegistration};
-#[cfg(verus_keep_ghost)]
-use super::super::super::trusted::{RawActorRight, SlotActorCatalog};
+use super::super::super::trusted::{RawActorRight, SlotActor, SlotActorCatalog};
 #[cfg(verus_keep_ghost)]
 use super::super::super::word::{END, UNINITIALIZED};
 use super::super::TaggedHead;
 #[cfg(verus_keep_ghost)]
-use super::super::{Key, cohort_encoding};
+use super::super::cohort_encoding;
+#[cfg(verus_keep_ghost)]
+use super::verus::candidate_install::{project_compared_root, settle_candidate_actor};
+#[cfg(verus_keep_ghost)]
+use super::verus::chain_edits::apply_root_chain;
 #[cfg(verus_keep_ghost)]
 use super::verus::departure::follows_root;
+#[cfg(verus_keep_ghost)]
+use super::verus::predecessor_debt::settle_predecessor;
+#[cfg(verus_keep_ghost)]
+use super::verus::reference_support::{
+    previous_reference, validate_member_support, validate_root_ref,
+};
 #[cfg(verus_keep_ghost)]
 use super::verus::{advance_cohort, chain_at_pair, observed_message, recover_chain};
 #[cfg(verus_keep_ghost)]
@@ -58,8 +63,6 @@ use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::*;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
-#[cfg(verus_keep_ghost)]
-use vstd::invariant::OpenInvariantCredit;
 use vstd::open_atomic_invariant;
 use vstd::prelude::*;
 
@@ -69,275 +72,6 @@ use super::verus::project_unreserved;
 verus! {
 
 broadcast use group_view_history;
-
-/// Identify the root's live publication with the caller's live reference.
-proof fn validate_root_ref(
-    tracked roots: &CohortRoots::Instance, tracked records: &CohortRoots::state,
-    tracked backing: &BackingState, tracked count: &ReferenceCount, tracked pin: &ReferenceUnits,
-    tracked credit: OpenInvariantCredit, available: u32, amount: u64,
-    root_view: ThreadView, caller: ThreadView, acquired: ThreadView,
-)
-    requires
-        records.instance_id() == roots.id(), records.value().root.is_some(), records.value().publication().is_some(),
-        records.value().budget.is_some(),
-        records.value().budget.unwrap().describes(
-            records.value().publication().unwrap(), records.value().root.unwrap().1,
-            records.value().backing, available, root_view),
-        BackingPred::well_formed(*backing, records.value().backing),
-        count.wf(), count.backing_id() == records.value().backing,
-        records.value().publication().unwrap().binding.key == count.key(),
-        pin.acquired(count, caller, amount), acquired.contains(root_view), acquired.contains(caller),
-    ensures pin.birth == records.value().root.unwrap().1, Some(pin.publication.value()) == records.value().publication(),
-    opens_invariants [count.namespace()]
-{
-    let row = records.value();
-    let publication = row.publication().unwrap();
-    let budget = row.budget.unwrap();
-    let tracked budget = roots.live_budget(budget, records);
-    let tracked (held, Ghost(weight)) = budget.live(backing, publication, row.root.unwrap().1, row.backing, available, root_view);
-    count.agree_live(held, pin, credit, acquired, (root_view, caller), weight, amount);
-}
-
-/// Match a withdrawn member reference to the structural hold of the same root.
-proof fn validate_member_support(
-    inline: EpochRegistration, row: CohortRecords, registry: InstanceId,
-    available: u32, view: ThreadView, unit: Option<ReferenceUnits>, hold: Option<&RootHold>,
-)
-    requires
-        inline.identity.birth.is_none(),
-        unit.is_some() == row.publication().is_some(),
-        if row.publication().is_some() {
-            let publication = row.publication().unwrap();
-            let unit = unit.unwrap();
-            &&& EpochRegistration::described_by(publication)
-            &&& unit.publication.value() == publication && unit.birth == row.root.unwrap().1
-            &&& positive_units(unit, publication.binding.key, unit.birth) && unit.ordinary()
-            &&& row.budget.is_some() && row.budget.unwrap().describes(publication, unit.birth, registry, available, view)
-            &&& hold.is_some() == row.budget.unwrap().hold.is_some()
-            &&& hold.is_some() ==> *hold.unwrap() == row.budget.unwrap().hold.unwrap()
-        } else { hold.is_none() },
-    ensures
-        member_support(root_epoch(inline, row.publication()).identity, root_epoch(inline, row.publication()).pending,
-            registry, unit, hold),
-{
-    if unit.is_some() && hold.is_some() {
-        assert(hold.unwrap().element().birth == unit.unwrap().birth);
-    }
-}
-
-proof fn apply_root_chain(
-    key: Key, tracked roots: &CohortRoots::Instance, tracked ledger: &CohortRoots::state,
-    tracked chain: RootChain, tracked edit: RootEdit, proposal: Option<RootProposal>,
-    action: CohortAction, previous: (u32, usize), next: (u32, usize),
-    before: ThreadView, caller: ThreadView, after: ThreadView,
-    tracked backing: &mut BackingState, tracked member_unit: Option<ReferenceUnits>, tracked root_hold: Option<&RootHold>,
-) -> (tracked updated: (RootChain, RootEffect))
-    requires
-        roots.id() == key.11, ledger.instance_id() == key.11,
-        BackingPred::well_formed(*old(backing), key.13),
-        edit.fresh.is_some() ==> edit.fresh.unwrap().covered(key.13),
-        edit.ticket.is_some() ==> {
-            let (pop, handle) = edit.ticket.unwrap();
-            &&& handle.instance_id() == key.13
-            &&& handle.key() == (MemberKey { epoch: pop.epoch(), pending: pop.instance(), member: MemberId::Pop(pop.id()) })
-        },
-        action == CohortAction::Admit || action == CohortAction::Drain ==> {
-            let epoch = root_epoch(key.9, ledger.value().publication());
-            member_support(epoch.identity, epoch.pending, key.13, member_unit, root_hold)
-        },
-        key.9.domain == (key.5, key.2),
-        forall|slot: nat| #[trigger] key.5.dom().contains(slot) ==> slot < key.2,
-        cohort_encoding(key.2).wf(), cohort_encoding(key.2).valid(previous.0, previous.1),
-        cohort_encoding(key.2).valid(next.0, next.1),
-        proposal.is_some() == (cohort_encoding(key.2).record_id(next.1) && previous.1 != next.1),
-        action.allows(cohort_encoding(key.2), previous, next),
-        chain_at_pair(key, chain, ledger.value(), previous, before),
-        ledger.value().matches(cohort_encoding(key.2), key.10.0, previous.1),
-        after.contains(before), after.contains(caller),
-        edit.offered(action, key.9, previous, cohort_encoding(key.2), key.11, key.10.0, proposal, caller),
-        edit.observed.is_some() ==> {
-            &&& edit.observed.unwrap().value().identity == ledger.value().root
-            &&& edit.observed.unwrap().value().publication == ledger.value().publication()
-        },
-    ensures
-        BackingPred::well_formed(*final(backing), key.13), old(backing).0 == final(backing).0,
-        updated.0.active.is_some() ==> updated.0.active.unwrap().pending.covered(key.13),
-        edit.observed.is_some() ==> edit.observed.unwrap().value().tip == chain.tip(),
-        action == CohortAction::Push ==> updated.0.tip().1 == Some(edit.owner.unwrap().publication()),
-        updated.1.pop.is_some() == (action == CohortAction::Admit),
-        updated.1.drain.is_some() == (action == CohortAction::Drain),
-        updated.1.owner.is_some() == (action == CohortAction::Remove),
-        updated.1.released.is_some() == (action == CohortAction::Remove),
-        updated.1.released.is_some() ==> released_for(updated.1.released.unwrap(), edit.ticket.unwrap().1),
-        updated.1.pop.is_some() ==> {
-            let (ticket, handle) = updated.1.pop.unwrap();
-            let epoch = root_epoch(key.9, ledger.value().publication());
-            &&& updated.0.active.unwrap().pending.owns_pop(ticket)
-            &&& handle.instance_id() == key.13
-            &&& handle.key() == (MemberKey { epoch: ticket.epoch(), pending: ticket.instance(), member: MemberId::Pop(ticket.id()) })
-            &&& handle.value() == if member_unit.is_some() { MemberMode::Record(member_unit.unwrap()) } else { MemberMode::Direct(None) }
-            &&& ticket.epoch() == epoch.identity && ticket.instance() == epoch.pending && ticket.domain() == epoch.domain
-            &&& updated.0.active.unwrap().pending.cut() == if previous.0 == 1 { Some(0u32) } else { None }
-        },
-        updated.1.drain.is_some() ==> {
-            let (right, handle) = updated.1.drain.unwrap();
-            let epoch = root_epoch(key.9, ledger.value().publication());
-            &&& updated.0.active.unwrap().pending.owns_drain(right)
-            &&& handle.instance_id() == key.13
-            &&& handle.key() == (MemberKey { epoch: right.epoch(), pending: right.instance(), member: MemberId::Drain })
-            &&& handle.value() == if member_unit.is_some() { MemberMode::Record(member_unit.unwrap()) } else { MemberMode::Direct(None) }
-            &&& right.epoch() == epoch.identity && right.instance() == epoch.pending && right.domain() == epoch.domain
-            &&& right.cut() == previous.0
-            &&& updated.0.active.unwrap().pending.cut() == Some(previous.0)
-        },
-        updated.1.owner.is_some() ==> {
-            &&& owns_write(key.5, chain.tip().0 as nat, updated.1.owner.unwrap(), after)
-            &&& chain.tip().1 == Some(updated.1.owner.unwrap().publication())
-            &&& updated.1.owner.unwrap().write.value().at == edit.link.unwrap().load.timestamp
-            &&& updated.1.owner.unwrap().write.value().successor == updated.0.tip().0
-        },
-        if next.1 == cohort_encoding(key.2).empty_id() { updated.0.vacant() } else {
-            let registration = if proposal.is_some() {
-                EpochRegistration::from_record(proposal.unwrap().0.value())
-            } else {
-                root_epoch(key.9, ledger.value().publication())
-            };
-            &&& updated.0.ready(registration, next.0, after)
-            &&& updated.0.active.is_some()
-            &&& registration.domain == key.9.domain
-            &&& !ledger.value().adoptions.dom().contains(registration)
-        },
-        action == CohortAction::Admit && next.0 == 0 ==> updated.0.active.unwrap().pending.cut() == Some(0u32),
-        action == CohortAction::Drain ==> updated.0.active.unwrap().pending.cut() == Some(previous.0),
-        if proposal.is_some() {
-            let record = proposal.unwrap().0.value();
-            updated.0.tip().0 == record.fields.slot.point.hist().value(record.fields.slot.last)
-        } else if action != CohortAction::Clear { updated.0.tip() == chain.tip() }
-        else { updated.0.tip() == (END, None) },
-{
-    let encoding = cohort_encoding(key.2);
-    let current = ledger.value();
-    let prior_epoch = root_epoch(key.9, current.publication());
-    let new_record = proposal.unwrap().0.value();
-    let new_epoch = if proposal.is_some() { EpochRegistration::from_record(new_record) } else { prior_epoch };
-    let slot = if proposal.is_some() { new_record.fields.slot.point.hist().value(new_record.fields.slot.last) }
-        else { chain.tip().0 };
-    let empty = previous.1 == encoding.empty_id();
-    assert(prior_epoch.domain == new_epoch.domain);
-    if edit.observed.is_some() {
-        let tracked receipt = edit.observed.tracked_borrow();
-        roots.observed_tip(receipt.key(), receipt.value(), ledger, receipt);
-        assert(receipt.value().inline == current.inline);
-        assert(receipt.value().tip == current.current_tip());
-    }
-    if edit.adopted.is_some() {
-        let tracked seen = edit.adopted.tracked_borrow();
-        roots.observed_adoption(seen.key(), seen.value(), ledger, seen);
-        assert(chain.detached.is_some());
-    }
-    if edit.fresh.is_some() && current.adoptions.dom().contains(new_epoch) {
-        let binding = current.adoptions[new_epoch].1;
-        let tracked recorded = roots.adopted_binding(new_epoch, binding, ledger);
-        let tracked fresh = edit.fresh.tracked_borrow();
-        fresh.agree_binding(&recorded.binding);
-        assert(false);
-    }
-    if action == CohortAction::Push {
-        assert(proposal.is_some());
-        assert(edit.owner.is_some());
-        assert(edit.owner.unwrap().write.value().successor == chain.tip().0);
-        assert(ChainEdit::Push(edit.owner.unwrap()).valid(prior_epoch.domain.0, caller, chain.tip().0, slot, chain.tip().1));
-        if empty {
-            assert(edit.fresh.is_some());
-            assert(new_epoch.registered(edit.fresh.unwrap()) && pristine(edit.fresh.unwrap()));
-        } else {
-            assert(new_epoch == prior_epoch);
-        }
-    }
-    if action == CohortAction::Remove {
-        assert(proposal.is_some() && !empty && previous.0 > 0);
-        assert(prior_epoch == new_epoch);
-        assert(ChainEdit::Pop(edit.link.unwrap(), edit.read_view).valid(
-            prior_epoch.domain.0, caller, chain.tip().0, slot, chain.tip().1));
-    }
-    if empty {
-        assert(previous.0 == 0);
-        assert(chain.vacant());
-    } else {
-        assert(chain.ready(prior_epoch, previous.0, before));
-    }
-    if action == CohortAction::Clear {
-        assert(edit.adopted.is_some());
-        assert(!empty && previous.0 == 0 && chain.detached.is_some());
-    }
-    if action == CohortAction::Admit || action == CohortAction::Drain {
-        assert(proposal.is_none());
-        assert(!empty && previous.0 > 0 && new_epoch == prior_epoch);
-    }
-    let tracked (updated, effect) = chain.edit(edit, action, prior_epoch, new_epoch, slot, previous.0, empty, before, caller, after, backing, key.13, member_unit, root_hold);
-    if action == CohortAction::Admit {
-        assert(updated.ready(prior_epoch, (previous.0 - 1) as u32, after));
-        let active = updated.active.unwrap();
-        assert(prior_epoch.registered(active.pending));
-        assert(active.pending.owns_pop(effect.pop.unwrap().0));
-    }
-    if action == CohortAction::Drain {
-        assert(updated.ready(prior_epoch, 0, after));
-        let active = updated.active.unwrap();
-        assert(prior_epoch.registered(active.pending));
-        assert(active.pending.owns_drain(effect.drain.unwrap().0));
-    }
-    (updated, effect)
-}
-
-} // verus!
-
-verus! {
-
-/// Decodes a published message at the pair used by the physical comparison.
-proof fn project_compared_root(key: Key, message: CohortMessage, pair: (u32, usize))
-    requires
-        cohort_encoding(key.2).wf(),
-        cohort_encoding(key.2).valid(pair.0, pair.1),
-        message.word == cohort_encoding(key.2).word(pair.0, pair.1),
-        message.decoded(cohort_encoding(key.2), key.10.0),
-        message.decoded_closure(cohort_encoding(key.2), key.9),
-        message.decoded_tip(cohort_encoding(key.2), key.9.domain),
-    ensures
-        message.describes(cohort_encoding(key.2), key.10.0, pair),
-        message.closure_describes(cohort_encoding(key.2), key.9, pair),
-        message.tip_describes(cohort_encoding(key.2), key.9.domain, pair),
-{
-    let encoding = cohort_encoding(key.2);
-    message.decode(encoding, key.10.0, pair);
-    message.decode_closure(encoding, key.9, pair);
-    message.decode_tip(encoding, key.9.domain, pair);
-}
-
-/// Settles a winning push's bitmap loan before the same comparison parks the actor.
-proof fn settle_push_actor<'a>(
-    tracked loan: Option<(&Inventory, CandidateLoan)>, tracked mut edit: CohortActorEdit<'a>,
-    tracked credit: OpenInvariantCredit, head: &TaggedHead, cas: CohortCas,
-    entered: ThreadView, returned: ThreadView,
-) -> (tracked adjusted: CohortActorEdit<'a>)
-    requires
-        edit.actor.is_none(),
-        loan.is_some() ==> {
-            let (inventory, candidate) = loan.unwrap();
-            &&& inventory.valid() && candidate.belongs_to(inventory.id(), inventory.proposal_registry())
-            &&& CandidateLoan::installed_occupation(candidate.occupation(), head, cas, entered, returned)
-        },
-    ensures
-        adjusted == edit.with_actor(if loan.is_some() { Some(loan.unwrap().1.actor()) } else { None }),
-        loan.is_some() ==> CandidateLoan::installation_witness(loan.unwrap().1.occupation(), head, cas, entered, returned),
-    opens_invariants if loan.is_some() { iset![loan.unwrap().0.namespace()] } else { iset![] }
-{
-    if loan.is_some() {
-        let tracked (inventory, candidate) = loan.tracked_unwrap();
-        edit.actor = Some(candidate.installed(inventory, credit, head, cas, entered, returned));
-    }
-    edit
-}
 
 } // verus!
 
@@ -353,24 +87,28 @@ impl TaggedHead {
             Tracked(debts): Tracked<&DebtInvariant>,
             Tracked(push_pin): Tracked<Option<(&ReferenceCount, ReferenceUnits)>>,
             Tracked(catalog): Tracked<Option<&SlotActorCatalog>>, Tracked(actor_edit): Tracked<CohortActorEdit<'_>>,
-            Tracked(push_loan): Tracked<Option<(&Inventory, CandidateLoan)>>
+            Tracked(proposal_loan): Tracked<Option<(&Inventory, CandidateLoan, &ReferenceCount)>>
             -> evidence: Tracked<(CohortCas, Option<RootProposal>, Option<ReferenceUnits>, Option<RootEdit>,
-                Option<RootEffect>, Option<ReferenceUnits>, Option<DebtCommitted>, Ghost<Option<RawActorRight>>, CohortActorEffect, Option<CandidateLoan>)>
+                Option<RootEffect>, Option<ReferenceUnits>, Option<DebtCommitted>, Ghost<Option<RawActorRight>>, CohortActorEffect, Option<CandidateLoan>, Option<SlotActor>)>
         requires
             self.wf(), expected != UNINITIALIZED, new != UNINITIALIZED,
             backing.constant().1 == self.backing_id(), backing.namespace() != self.namespace(),
             debts.constant() == (self.record_registry(), self.debt_id()),
             debts.namespace() != self.namespace() && debts.namespace() != backing.namespace(),
             actor_edit.actor.is_none(),
-            push_loan.is_some() == (action == CohortAction::Push),
-            push_loan.is_some() ==> {
-                let (inventory, candidate) = push_loan.unwrap();
+            proposal_loan.is_some() == matches!(action, CohortAction::Push | CohortAction::Remove),
+            proposal_loan.is_some() ==> {
+                let (inventory, candidate, count) = proposal_loan.unwrap();
                 &&& inventory.valid() && candidate.belongs_to(inventory.id(), inventory.proposal_registry())
                 &&& proposal.is_some()
                 &&& candidate.occupation() == proposal.unwrap().0.value().binding.occupation
+                &&& count.wf() && count.key() == proposal.unwrap().0.value().binding.key
+                &&& count.backing_id() == self.backing_id()
                 &&& inventory.namespace() != self.namespace() && inventory.namespace() != backing.namespace()
+                &&& count.namespace() != inventory.namespace() && count.namespace() != self.namespace()
+                &&& count.namespace() != backing.namespace()
             },
-            actor_edit.with_actor(if push_loan.is_some() { Some(push_loan.unwrap().1.actor()) } else { None }).accepts(action, self.actor_registration().0, self.capacity(),
+            actor_edit.with_actor(if action == CohortAction::Push { Some(proposal_loan.unwrap().1.actor()) } else { None }).accepts(action, self.actor_registration().0, self.capacity(),
                 if proposal.is_some() {
                     let slot = proposal.unwrap().0.value().fields.slot;
                     slot.point.hist().value(slot.last)
@@ -441,9 +179,12 @@ impl TaggedHead {
             }),
         ensures
             final(vs)@.contains(old(vs)@),
-            evidence@.9 == if result.is_err() && push_loan.is_some() { Some(push_loan.unwrap().1) } else { None },
-            result.is_ok() && push_loan.is_some() ==> CandidateLoan::installation_witness(
-                push_loan.unwrap().1.occupation(), self, evidence@.0, old(vs)@, final(vs)@),
+            evidence@.9 == if result.is_err() && proposal_loan.is_some() { Some(proposal_loan.unwrap().1) } else { None },
+            evidence@.10 == if result.is_ok() && action == CohortAction::Remove {
+                Some(proposal_loan.unwrap().1.actor())
+            } else { None },
+            result.is_ok() && proposal_loan.is_some() ==> CandidateLoan::installation_witness(
+                proposal_loan.unwrap().1.occupation(), self, evidence@.0, old(vs)@, final(vs)@),
             evidence@.0.before.loc() == self.cohort_loc(), evidence@.0.after.loc() == self.cohort_loc(),
             evidence@.0.event.success_order == Ordering::AcqRel,
             evidence@.0.event.failure_order == Some(Ordering::Acquire), evidence@.0.event.weak == Some(false),
@@ -614,7 +355,7 @@ impl TaggedHead {
             if dependency.is_some() { dependency.unwrap().count.namespace() }
                 else if member_counter.is_some() { member_counter.unwrap().namespace() }
                 else if push_pin.is_some() { push_pin.unwrap().0.namespace() } else { self.namespace() }].union(actor_edit.namespaces())
-                .union(if push_loan.is_some() { iset![push_loan.unwrap().0.namespace()] } else { iset![] })
+                .union(if proposal_loan.is_some() { iset![proposal_loan.unwrap().0.namespace(), proposal_loan.unwrap().2.namespace()] } else { iset![] })
         no_unwind
     )]
     pub(in crate::pool::banked_lifo) fn compare_cohort(
@@ -629,6 +370,7 @@ impl TaggedHead {
             let tracked escrow_credit = create_open_invariant_credit();
             let tracked actor_credit = create_open_invariant_credit();
             let tracked proposal_credit = create_open_invariant_credit();
+            let tracked candidate_count_credit = create_open_invariant_credit();
             let result;
             open_atomic_invariant!(backing.inner() => registered => {
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
@@ -659,25 +401,9 @@ impl TaggedHead {
                             budget.forward(right.value(), right.key(), key.13, next.0, caller, step.store_message_view);
                         }
                         if dependency.is_some() || member_counter.is_some() || push_pin.is_some() {
-                            let tracked count;
-                            let tracked pin;
-                            let ghost amount;
-                            if dependency.is_some() {
-                                let tracked pinned = dependency.tracked_borrow();
-                                count = pinned.count;
-                                pin = pinned.borrow_units(&registered, self.backing_id());
-                                amount = pinned.amount;
-                            } else if member_counter.is_some() {
-                                let tracked ticket = edit.ticket.tracked_borrow();
-                                count = *member_counter.tracked_borrow();
-                                pin = BackingPred::member_record(&registered, &ticket.1);
-                                amount = 1;
-                            } else {
-                                let tracked pinned = push_pin.tracked_borrow();
-                                count = pinned.0;
-                                pin = &pinned.1;
-                                amount = 1;
-                            }
+                            let tracked (count, pin, Ghost(amount)) = previous_reference(
+                                &dependency, &member_counter, &edit, &push_pin, &registered, self.backing_id(),
+                            );
                             validate_root_ref(self.record_roots.borrow(), &records, &registered, count, pin,
                                 credit, previous.0, amount, step.load_message_view, caller, vs@);
                         }
@@ -726,27 +452,15 @@ impl TaggedHead {
                             let ghost previous_origin = if prior.root.is_some() {
                                 Some((prior.root.unwrap(), prior.publication().unwrap()))
                             } else { None };
-                            let tracked pin;
-                            if push_pin.is_some() {
-                                let tracked (count, units) = push_pin.tracked_unwrap();
-                                let tracked bundle = retired.tracked_borrow();
-                                let amount = (previous.0 + 1) as u64;
-                                units.forward(count, caller, vs@, 1);
-                                bundle.forward_for(count.key(), step.store_message_view, vs@, amount);
-                                let tracked right = escrow.tracked_unwrap();
-                                let tracked catalog = catalog.tracked_unwrap();
-                                let tracked settled = count.escrow_current_unit(units, right, catalog, escrow_credit, vs@, &mut registered);
-                                ready_actor = Some(settled.1);
-                                pin = Some(settled.0);
-                            } else {
-                                pin = None;
-                            }
                             let install = DebtInstall {
                                 encoding, available: previous.0, previous: previous.1, previous_origin,
                                 before, after: point, event: step, entered: caller, finished: vs@,
                             };
-                            let tracked receipt = commit_predecessor(debt_credit, debts, self.record_roots.borrow(),
-                                &mut records, proposal, retired, pin, install);
+                            let tracked (receipt, idle) = settle_predecessor(
+                                debts, self.record_roots.borrow(), &mut records, &mut registered,
+                                proposal, retired, push_pin, escrow, catalog, install, debt_credit, escrow_credit,
+                            );
+                            ready_actor = idle;
                             retired = None;
                             if prior.publication().is_some() {
                                 let publication = prior.publication().unwrap();
@@ -803,12 +517,13 @@ impl TaggedHead {
                         let tracked comparison = CohortCas {
                             before, after: point, event: step, roots: Some((roots.0, roots.1)), failed: None, prior_debt,
                         };
-                        if push_loan.is_some() && expected == new {
+                        if proposal_loan.is_some() && expected == new {
                             encoding.same_word(previous, next);
                             assert(false);
                         }
-                        let tracked actor_edit = settle_push_actor(
-                            push_loan, actor_edit, proposal_credit, self, comparison, caller, vs@,
+                        let tracked (actor_edit, installed) = settle_candidate_actor(
+                            proposal_loan, actor_edit, self.record_roots.borrow(), &held.1, &registered,
+                            proposal_credit, candidate_count_credit, self, comparison, caller, vs@, action, next.0,
                         );
                         let tracked (actors, actor_effect) = move_cohort_actors(
                             action, key.16, key.4, encoding, previous, next, tip.0, raw_actor,
@@ -816,14 +531,14 @@ impl TaggedHead {
                         );
 
                         assert(actors.1.value().unwrap().1.dom().len() == next.0);
-                        evidence = (comparison, None, retired, None, Some(effect), None, committed, Ghost(recovered_right), actor_effect, None);
+                        evidence = (comparison, None, retired, None, Some(effect), None, committed, Ghost(recovered_right), actor_effect, None, installed);
                         contents = ((tagged, (point, held)), actors);
                     } else {
                         assert(observed_message(records.value(), before, step.load_timestamp));
                         let tracked failure = self.record_roots.borrow().read_message(step.load_timestamp, &records);
                         let tracked untouched = CohortActorEffect::unchanged(actor_edit);
-                        let tracked retained_loan = if push_loan.is_some() { Some(push_loan.tracked_unwrap().1) } else { None };
-                        evidence = (CohortCas { before, after: point, event: step, roots: None, failed: Some(failure), prior_debt: None }, proposal, None, Some(edit), None, if push_pin.is_some() { Some(push_pin.tracked_unwrap().1) } else { None }, None, Ghost(None), untouched, retained_loan);
+                        let tracked retained_loan = if proposal_loan.is_some() { Some(proposal_loan.tracked_unwrap().1) } else { None };
+                        evidence = (CohortCas { before, after: point, event: step, roots: None, failed: Some(failure), prior_debt: None }, proposal, None, Some(edit), None, if push_pin.is_some() { Some(push_pin.tracked_unwrap().1) } else { None }, None, Ghost(None), untouched, retained_loan, None);
                         contents = ((tagged, (point, ((chain, started), records))), actors);
                     }
                 }

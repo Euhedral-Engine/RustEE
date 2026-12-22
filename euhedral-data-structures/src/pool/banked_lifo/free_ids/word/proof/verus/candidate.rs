@@ -128,17 +128,22 @@ impl CandidateLoan {
     {}
 
     pub(in crate::pool::banked_lifo) proof fn installed(
-        tracked self, tracked inventory: &Inventory, tracked credit: OpenInvariantCredit, head: &TaggedHead, cas: CohortCas, entered: ThreadView, returned: ThreadView,
+        tracked self, tracked inventory: &Inventory, tracked credit: OpenInvariantCredit,
+        tracked live: &bitmap_inventory::census, head: &TaggedHead, cas: CohortCas,
+        entered: ThreadView, returned: ThreadView,
     ) -> (tracked actor: SlotActor)
         requires
             inventory.valid(), self.belongs_to(inventory.id(), inventory.proposal_registry()),
+            (live.instance_id(), live.key(), live.value()) == (
+                self.occupation().inventory, self.occupation().index, self.occupation().birth,
+            ),
             Self::installed_occupation(self.occupation(), head, cas, entered, returned),
         ensures
             actor == self.actor(),
             Self::installation_witness(self.occupation(), head, cas, entered, returned),
         opens_invariants [inventory.namespace()]
     {
-        inventory.install_proposal(credit, self.proposal, head, cas, entered, returned)
+        inventory.install_proposal(credit, self.proposal, live, head, cas, entered, returned)
     }
 
     pub(in crate::pool::banked_lifo) proof fn transferred(

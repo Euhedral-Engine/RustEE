@@ -52,7 +52,7 @@ impl BankedLifo {
             Tracked(owner): Tracked<&mut LinkOwner>, Tracked(actor): Tracked<SlotActor>,
             Tracked(floor): Tracked<Option<&bitmap_inventory::samples>>,
             Ghost(link_ns): Ghost<int>
-        -> receipt: Tracked<(Ghost<RecordAllocation>, Option<(CandidateLoan, RootProposal)>, Option<SlotActor>, Ghost<ThreadView>)>
+        -> receipt: Tracked<(Ghost<RecordAllocation>, Option<(CandidateLoan, RootProposal, &'a ReferenceCount)>, Option<SlotActor>, Ghost<ThreadView>)>
         requires
             head.uses(self, link_ns), self.record_allocation_shape(), self.epoch_storage_started(*ready),
             self.free_records.started(ready.record_registration().0),
@@ -107,7 +107,7 @@ impl BankedLifo {
             receipt@.2 == if id.is_none() { Some(actor) } else { None },
             if id.is_some() {
                 let index = id.unwrap();
-                let (loan, proposal) = receipt@.1.unwrap();
+                let (loan, proposal, counter) = receipt@.1.unwrap();
                 let claim = receipt@.0@.claim.unwrap();
                 let bound = self.encoding.physical_bound((available + 1) as u32) as usize;
                 &&& receipt@.0@.claim.is_some() && receipt@.0@.sweep.is_none()
@@ -118,6 +118,7 @@ impl BankedLifo {
                 &&& owns_write(self.link_directory(), slot as nat, *final(owner), final(view)@)
                 &&& final(owner).write.value().successor == observed.value().tip.0
                 &&& final(owner).write.value().at > old(owner).write.value().at
+                &&& counter == self.records@[index as int].ref_count()
                 &&& proposal.0.value().binding.key == self.records@[index as int].key()
                 &&& proposal.0.value().binding.matches(&self.free_records, index)
                 &&& proposal.0.value().view == final(view)@
@@ -141,8 +142,12 @@ impl BankedLifo {
                 &&& *final(owner) == *old(owner) && final(view)@ == receipt@.3@
             },
     )]
-    pub(in crate::pool::banked_lifo) fn propose_extension(
-        &self,
+    #[allow(
+        clippy::needless_lifetimes,
+        reason = "the proof result borrows the proposed counter"
+    )]
+    pub(in crate::pool::banked_lifo) fn propose_extension<'a>(
+        &'a self,
         head: &LifoHead,
         node: &NextLink,
         slot: u32,
@@ -179,7 +184,7 @@ impl BankedLifo {
             }
         }
         let Some(proposed) = proposed else {
-            proof_decl! { let tracked rejected = (Ghost(allocation), None::<(CandidateLoan, RootProposal)>, attempt.2, Ghost(reserved)); }
+            proof_decl! { let tracked rejected = (Ghost(allocation), None::<(CandidateLoan, RootProposal, &'a ReferenceCount)>, attempt.2, Ghost(reserved)); }
             return {
                 proof_with! { |= Tracked(rejected) }
                 None
@@ -250,7 +255,7 @@ impl BankedLifo {
             if previous != FIRST_EPOCH {
                 source.raw.unwrap().forward(count.unwrap(), reserved, view@, 1);
             }
-            let tracked receipt = (Ghost(allocation), Some((loan, proposal)), None::<SlotActor>, Ghost(reserved));
+            let tracked receipt = (Ghost(allocation), Some((loan, proposal, published.4)), None::<SlotActor>, Ghost(reserved));
         }
         proof_with! { |= Tracked(receipt) }
         Some(proposed)

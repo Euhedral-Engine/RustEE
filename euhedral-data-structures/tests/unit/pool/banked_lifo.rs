@@ -171,3 +171,30 @@ fn stage(head: &LifoHead, word: u64) {
             .is_ok()
     );
 }
+
+#[test]
+fn the_next_push_reuses_a_record_released_by_remove() {
+    let lifo = BankedLifo::new(3, true).unwrap();
+    let head = lifo.head(true);
+    stage(&head, cursor(0, COHORT));
+
+    assert_eq!(lifo.pop(&head), Some(0));
+    let (available, first_record) = lifo.encoding.unpack(head.fast.tagged.current());
+    assert_eq!(available, 2);
+    assert_eq!(first_record, 0);
+
+    assert_eq!(lifo.pop(&head), Some(1));
+    let (available, second_record) = lifo.encoding.unpack(head.fast.tagged.current());
+    assert_eq!(available, 1);
+    assert_ne!(second_record, first_record);
+    assert_eq!(lifo.records[first_record].refs.load(Acquire), 0);
+
+    lifo.push(&head, 1);
+    assert_eq!(
+        lifo.encoding.unpack(head.fast.tagged.current()),
+        (2, first_record),
+    );
+    assert_eq!(lifo.pop(&head), Some(1));
+    assert_eq!(lifo.pop(&head), Some(2));
+    assert!(lifo.is_empty(&head));
+}
