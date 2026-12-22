@@ -173,12 +173,12 @@ impl<E: Entry + Send + 'static> Sequencer<E> {
         }
     }
 
-    /// Entries offered and not yet concluded.
+    /// The number of entries in the order at rest, or an estimate during offers and drains.
     pub fn len(&self) -> usize {
         usize::try_from(self.producer.size_long()).unwrap_or(usize::MAX)
     }
 
-    /// Whether every entry offered so far has concluded.
+    /// Reports whether the observed number of entries in the order is zero.
     pub fn is_empty(&self) -> bool {
         self.producer.is_empty()
     }
