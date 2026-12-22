@@ -24,7 +24,6 @@ euhedral-data-structures/src/pool/recycler/native.rs WeakReturn objective
 euhedral-data-structures/src/pool/return_drop.rs ReturnDisposition objective
 euhedral-data-structures/src/pool/return_drop/native.rs Reset objective
 euhedral-data-structures/src/pool/return_drop/native.rs ResetCall objective
-euhedral-data-structures/src/queues/chunk/bounded_read.rs BoundedFrontRead objective
 euhedral-data-structures/src/queues/chunk/raw_owner.rs ChunkLease contains-negative
 euhedral-data-structures/src/queues/chunk/retirement/packet.rs CompactTerminal objective
 euhedral-data-structures/src/queues/chunk/retirement/packet.rs TaggedTerminal objective
@@ -105,6 +104,7 @@ euhedral-data-structures/src/queues/verus/chunk_window.rs RingKey objective
 euhedral-data-structures/src/queues/verus/chunk_window.rs SampleFrom objective
 euhedral-data-structures/src/queues/verus/chunk_window.rs Side objective
 euhedral-data-structures/src/queues/verus/chunk_window.rs Window objective
+euhedral-data-structures/src/queues/verus/front_history.rs BoundedFrontRead objective
 euhedral-data-structures/src/queues/verus/front_history.rs FrontMessage objective
 euhedral-data-structures/src/queues/verus/front_history.rs FrontRead objective
 euhedral-data-structures/src/queues/verus/ownership.rs LedgerEvent objective

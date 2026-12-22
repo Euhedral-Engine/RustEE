@@ -1,6 +1,7 @@
 // verus: proven
 //! Which publication an acquire at the FIFO head can observe.
 
+use crate::queues::sp_access::verus::HeadSample;
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::{
     AtomicPointsTo, LoadData, StoreData, group_view_history, load_acquire, store_insert_history,
@@ -16,6 +17,11 @@ pub(in crate::queues) ghost struct FrontMessage<V> {
     pub(in crate::queues) stamp: nat,
     pub(in crate::queues) word: V,
     pub(in crate::queues) message: ThreadView,
+}
+
+pub(in crate::queues) ghost struct BoundedFrontRead<V> {
+    pub head: HeadSample,
+    pub slot: FrontRead<V>,
 }
 
 /// A single Acquire, tied to its selected physical cell and logical ticket.

@@ -12,21 +12,14 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use crate::queues::role_access::RoleRight;
 #[cfg(verus_keep_ghost)]
-use crate::queues::sp_access::verus::HeadSample;
-#[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::PhysicalReader;
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::front_history::FrontRead;
+use crate::queues::verus::front_history::BoundedFrontRead;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
 
 verus! {
 broadcast use group_thread_view_axioms;
-
-pub(in crate::queues) ghost struct BoundedFrontRead<V> {
-    pub head: HeadSample,
-    pub slot: FrontRead<V>,
-}
 }
 
 #[verus_verify]
