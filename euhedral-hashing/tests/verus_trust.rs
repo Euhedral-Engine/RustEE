@@ -1427,6 +1427,12 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
             "queue core must use its audited storage module",
         ),
         (
+            "core.rs",
+            "mod storage;",
+            "#[path = \"core/elsewhere.rs\"] pub(super) mod storage;",
+            "queue core must use its audited storage module",
+        ),
+        (
             "core/storage/boundary.rs",
             "unsafe fn advance_chunk_boundary(",
             "fn advance_chunk_boundary(",
@@ -1436,6 +1442,12 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
             "core/storage.rs",
             "mod boundary;",
             "#[path = \"storage/elsewhere.rs\"] mod boundary;",
+            "consumer boundary must use its audited source module",
+        ),
+        (
+            "core/storage.rs",
+            "mod boundary;",
+            "#[path = \"storage/elsewhere.rs\"] pub(super) mod boundary;",
             "consumer boundary must use its audited source module",
         ),
         (

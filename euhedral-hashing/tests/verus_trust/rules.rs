@@ -1655,7 +1655,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         ));
     }
     if file == "queues/core/storage.rs" {
-        if unconditional_item_start(tokens, &super::tokens::tokens("mod boundary;")).is_none() {
+        if !unconditional_private_module(tokens, "mod boundary;") {
             problems.push((
                 1,
                 "consumer boundary must use its audited source module".to_owned(),
@@ -1732,7 +1732,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         ));
     }
     if file == "queues/core.rs" {
-        if unconditional_item_start(tokens, &super::tokens::tokens("mod storage;")).is_none() {
+        if !unconditional_private_module(tokens, "mod storage;") {
             problems.push((
                 1,
                 "queue core must use its audited storage module".to_owned(),
@@ -2375,6 +2375,16 @@ fn item_body_matches(tokens: &[Token], open: usize, expected: &str) -> bool {
                 .map(|token| &token.text)
                 .eq(expected.iter().map(|token| &token.text))
         })
+}
+
+fn unconditional_private_module(tokens: &[Token], declaration: &str) -> bool {
+    let head = super::tokens::tokens(declaration);
+    unconditional_item_start(tokens, &head).is_some_and(|start| {
+        // A visibility prefix before `mod` must not hide an attribute on the declaration.
+        tokens[..start]
+            .last()
+            .is_none_or(|before| matches!(before.text.as_str(), ";" | "}"))
+    })
 }
 
 fn unconditional_module_item(tokens: &[Token], head: &str, body: &str) -> bool {
