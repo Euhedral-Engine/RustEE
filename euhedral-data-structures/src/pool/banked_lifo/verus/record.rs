@@ -41,6 +41,10 @@ impl VacantRecord {
     }
 
     pub(in crate::pool::banked_lifo) open spec fn ready_at(self, key: MetadataKey, view: ThreadView) -> bool {
+        self.returning_at(key, view) && self.zero.bitmap_ready()
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn returning_at(self, key: MetadataKey, view: ThreadView) -> bool {
         self.fields_ready(key, view) && self.charge.is_some() && key.record_charge(self.charge.unwrap())
     }
 
@@ -49,6 +53,7 @@ impl VacantRecord {
     ) -> (tracked charge: epoch_charges::slots)
         requires old(self).ready_at(key, view),
         ensures key.record_charge(charge), final(self).fields_ready(key, view), final(self).charge.is_none(),
+            final(self).zero.bitmap_ready(),
     {
         self.charge.tracked_take()
     }

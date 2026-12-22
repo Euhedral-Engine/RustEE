@@ -44,10 +44,12 @@ use super::trusted::refs_model::{
     release_debt_cover, units, units_weight,
 };
 #[cfg(verus_keep_ghost)]
+use super::trusted::rejected_records::{RejectedHandoff, covers_handoff};
+#[cfg(verus_keep_ghost)]
 use super::trusted::root_records::{RootBudget, RootPinSource, RootZeroProgress};
 #[cfg(verus_keep_ghost)]
 use super::trusted::wrapping_sub;
-use super::trusted::{CountLog, CountWrites, MetadataKey, RefModel};
+use super::trusted::{CountLog, CountWrites, MetadataKey, RefModel, RejectedRow};
 #[cfg(verus_keep_ghost)]
 use super::trusted::{RawActorRight, SlotActor, SlotActorCatalog, UniqueKeyValueToken};
 #[cfg(verus_keep_ghost)]
@@ -58,7 +60,7 @@ verus! {
 broadcast use {group_view_history, group_thread_view_axioms, group_multiset_axioms};
 
 pub(super) type Key = (MetadataKey, InstanceId, InstanceId, (InstanceId, u32), InstanceId);
-pub(super) type State = (AtomicPointsTo<u64>, (RefModel::state, CountWrites));
+pub(super) type State = (AtomicPointsTo<u64>, (RefModel::state, (CountWrites, Option<RejectedRow>)));
 pub(super) type Inv = ObjectiveInvariant<Key, State, RefPred>;
 
 pub(super) struct ReferenceCount {
@@ -77,7 +79,7 @@ pub(super) open spec fn pin_limit(capacity: u32) -> nat {
     2 * capacity as nat + 2
 }
 
-pub(super) open spec fn reference_state(key: Key, state: State) -> bool {
+pub(super) open spec fn reference_state(key: Key, state: (AtomicPointsTo<u64>, (RefModel::state, CountWrites))) -> bool {
     let (record, backing, history, catalog, epoch_ids) = key;
     let (point, (model, writes)) = state;
     let phase = model.value().region;
@@ -118,9 +120,26 @@ pub(super) open spec fn reference_state(key: Key, state: State) -> bool {
     }
 }
 
+pub(super) open spec fn rejected_state(key: Key, state: State) -> bool {
+    let (record, backing, _, _, _) = key;
+    let (_, (model, (_, rejected))) = state;
+    let phase = model.value().region;
+    &&& rejected.is_some() == model.value().rejected
+    &&& rejected.is_some() ==> {
+        let row = rejected.unwrap();
+        &&& row.instance_id() == backing
+        &&& row.key() == (record.refs.1, phase.first)
+        &&& row.value().valid(row.key())
+        &&& row.value().binding == model.value().publication.unwrap().binding
+        &&& row.value().at <= phase.last
+        &&& row.value().raw == Some(model.value().raw.dom())
+    }
+}
+
 impl InvariantPredicate<Key, State> for RefPred {
     closed spec fn inv(key: Key, state: State) -> bool {
-        reference_state(key, state)
+        &&& reference_state(key, (state.0, (state.1.0, state.1.1.0)))
+        &&& rejected_state(key, state)
     }
 }
 
@@ -201,12 +220,16 @@ impl ReferenceCount {
 
     pub(super) proof fn take_state_facts(&self, state: State)
         requires RefPred::inv((self.key(), self.backing_id(), self.history_id(), self.slot_catalog(), self.epoch_ids()), state),
-        ensures reference_state((self.key(), self.backing_id(), self.history_id(), self.slot_catalog(), self.epoch_ids()), state),
+        ensures reference_state((self.key(), self.backing_id(), self.history_id(), self.slot_catalog(), self.epoch_ids()),
+            (state.0, (state.1.0, state.1.1.0))),
+            rejected_state((self.key(), self.backing_id(), self.history_id(), self.slot_catalog(), self.epoch_ids()), state),
     {
     }
 
     pub(super) proof fn put_state_facts(&self, state: State)
-        requires reference_state((self.key(), self.backing_id(), self.history_id(), self.slot_catalog(), self.epoch_ids()), state),
+        requires reference_state((self.key(), self.backing_id(), self.history_id(), self.slot_catalog(), self.epoch_ids()),
+            (state.0, (state.1.0, state.1.1.0))),
+            rejected_state((self.key(), self.backing_id(), self.history_id(), self.slot_catalog(), self.epoch_ids()), state),
         ensures RefPred::inv((self.key(), self.backing_id(), self.history_id(), self.slot_catalog(), self.epoch_ids()), state),
     {
     }
@@ -225,7 +248,7 @@ impl ReferenceCount {
             reference.1.0.value().region.first == held.birth,
             reference.1.0.value().publication == Some(held.publication.value()),
     {
-        let tracked (_, (ledger, _)) = reference;
+        let tracked (_, (ledger, (_, _))) = reference;
         let publication = held.publication.value();
         let tracked model = self.model.borrow();
         assert(held.token.multiset().count(held.token.multiset().choose()) > 0);
@@ -326,7 +349,7 @@ impl ReferenceCount {
             result.1.instance_id() == catalog.id() && result.1.key() == held.raw_actor().unwrap(),
             result.1.value().is_none(),
     {
-        let tracked (point, (ledger, _)) = reference;
+        let tracked (point, (ledger, (_, rejected))) = reference;
         let old = ledger.value();
         let tracked model = self.model.borrow();
         let unit = held.token.multiset().choose();
@@ -342,6 +365,8 @@ impl ReferenceCount {
         assert(remaining.insert(unit) =~= original);
         assert(remaining.len() == 0);
         super::trusted::lemma_multiset_empty_len(remaining);
+        model.observe_unspent_escrow(held.birth, ledger, &right);
+        assert(rejected.is_none());
         let tracked (Tracked(ordinary), Tracked(charged)) = model.escrow(unit, actor, ledger, pinned, right);
         held.token.insert(ordinary);
         let ordinary_unit = RefUnit { raw: None, ..unit };
@@ -373,7 +398,7 @@ impl ReferenceCount {
         ensures cell.wf(), cell.namespace() == ns, cell.key().writer == writer, cell.debt_source() == debt_source,
             cell.key().registry == registry, cell.key().index == index, !cell.key().is_epoch, cell.key().budget == budget,
             cell.backing_id() == backing, cell.slot_catalog() == catalog, cell.epoch_ids() == epoch_ids,
-            created@.0.ready(&cell, created@.1@), created@.1@.contains(initial@),
+            created@.0.ready(&cell, created@.1@), created@.0.bitmap_ready(), created@.1@.contains(initial@),
     )]
     pub(super) fn new() -> Self {
         proof_decl! { let tracked created; }
@@ -386,9 +411,9 @@ impl ReferenceCount {
                 initial_ref_region(point, at, view@);
                 assert(point.hist().0 =~= writes.value());
                 let tracked receipt = zero.tracked_unwrap();
-                created = (ZeroReferenceCount { receipt, point }, view);
+                created = (ZeroReferenceCount::from_count(receipt, point, None), view);
             }
-            let tracked invariant = Inv::new((MetadataKey { refs: (atomic.loc(), model.id()), writer, registry, index, is_epoch: false, budget }, backing, log.id(), catalog, epoch_ids), (point, (state, writes)), ns);
+            let tracked invariant = Inv::new((MetadataKey { refs: (atomic.loc(), model.id()), writer, registry, index, is_epoch: false, budget }, backing, log.id(), catalog, epoch_ids), (point, (state, (writes, None))), ns);
             Self { atomic, model: Tracked(model), log: Tracked(log), invariant: Tracked(invariant) }
         }};
         proof_with! { |= Tracked(created) }
@@ -400,7 +425,7 @@ impl ReferenceCount {
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(zero): Tracked<ZeroReferenceCount>,
             Tracked(lease): Tracked<RecordLease>, Tracked(backing): Tracked<&BackingInvariant> -> published: Tracked<(RootBudget, RootPublication, DebtDraft)>
         requires
-            self.wf(), zero.ready(self, old(vs)@), 0 < count <= self.slot_catalog().1 as u64 + 1,
+            self.wf(), zero.ready(self, old(vs)@), zero.bitmap_ready(), 0 < count <= self.slot_catalog().1 as u64 + 1,
             lease.key() == self.key(), lease.writer_matches(), lease.registered(),
             lease.publication(old(vs)@).initial_references() == count,
             lease.fields().seen(old(vs)@), lease.fields().first_debt == lease.fields().debt.last,
@@ -434,13 +459,14 @@ impl ReferenceCount {
         verus_exec_expr! {{
             open_atomic_invariant!(backing.inner() => registered => {
                 open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                    let tracked (mut point, (mut state, mut writes)) = contents;
+                    let tracked (mut point, (mut state, (mut writes, rejected))) = contents;
                     let ghost old = point;
                     let ghost before = vs@;
                     let Ghost(event) = self.atomic.store(count, Ordering::Release, Tracked(vs), Tracked(&mut point));
                     proof {
                         let previous = zero.receipt.value();
                         self.model.borrow().zero_owner(previous, &state, &zero.receipt);
+                        assert(rejected.is_none());
                         self.model.borrow().observe_raw_pins(&state);
                         assert forall|id: nat| #[trigger] state.value().raw.dom().contains(id) implies false by {
                             let unit = state.value().raw_units[id];
@@ -505,7 +531,7 @@ impl ReferenceCount {
                         }
                         assert(budget.describes(root.value(), root.key(), backing.constant().1, (count - 1) as u32, vs@));
                         published = (budget, root, draft);
-                        contents = (point, (state, writes));
+                        contents = (point, (state, (writes, rejected)));
                     }
                 });
             });
@@ -537,7 +563,7 @@ impl ReferenceCount {
         let value = verus_exec_expr! {{
             let value;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked (point, (_, writes)) = &contents;
+                let tracked (point, (_, (writes, _))) = &contents;
                 let (observed, Ghost(event)) = self.atomic.load(order, Tracked(vs), Tracked(point));
                 value = observed;
                 proof {
@@ -592,7 +618,7 @@ impl ReferenceCount {
             let tracked root_credit = create_open_invariant_credit();
             let tracked backing_credit = create_open_invariant_credit();
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked (mut point, (mut state, mut writes)) = contents;
+                let tracked (mut point, (mut state, (mut writes, rejected))) = contents;
                 let ghost before = point;
                 let ghost entered = vs@;
                 let (word, Ghost(event)) = self.atomic.fetch_or(0, Ordering::Relaxed, Tracked(vs), Tracked(&mut point));
@@ -624,7 +650,7 @@ impl ReferenceCount {
                     let tracked observation = self.observe_count(
                         &writes, point, event.load_timestamp + 1, word, event.store_message_view, vs@);
                     sampled = (Ghost((before, point, event)), observation, progress);
-                    contents = (point, (state, writes));
+                    contents = (point, (state, (writes, rejected)));
                 }
             });
             value
@@ -636,11 +662,14 @@ impl ReferenceCount {
     #[inline]
     #[verus_spec(result =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(catalog): Tracked<&SlotActorCatalog>,
-             Tracked(actor): Tracked<&SlotActor>, Tracked(raw): Tracked<RawActorRight>
+             Tracked(actor): Tracked<&SlotActor>, Tracked(raw): Tracked<RawActorRight>,
+             Tracked(backing): Tracked<&BackingInvariant>
             -> observed: Tracked<(Option<ReferenceUnits>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>,
                 CountObservation, Option<RawActorRight>)>
         requires
             self.wf(), 0 < expected <= pin_limit(self.slot_catalog().1),
+            backing.namespace() != self.namespace(),
+            backing.constant() == (self.key().budget.0, self.backing_id()),
             (catalog.id(), catalog.capacity()) == self.slot_catalog(),
             actor.instance_id() == catalog.id(), actor.value().can_pin(),
             raw.instance_id() == catalog.id(), raw.key() == actor.key(), raw.value().is_none(),
@@ -680,7 +709,7 @@ impl ReferenceCount {
                 },
             }
         }),
-        opens_invariants [self.namespace()]
+        opens_invariants [self.namespace(), backing.namespace()]
         no_unwind
     )]
     pub(super) fn try_pin(&self, expected: u64) -> Result<u64, u64> {
@@ -689,8 +718,9 @@ impl ReferenceCount {
         proof_decl! { let tracked held; let ghost evidence; let tracked observation; let tracked returned; }
         let result = verus_exec_expr! {{
             let result;
+            open_atomic_invariant!(backing.inner() => registered => {
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked (mut point, (mut state, mut writes)) = contents;
+                let tracked (mut point, (mut state, (mut writes, mut rejected))) = contents;
                 let ghost before = point;
                 let (out, Ghost(event)) = self.atomic.compare_exchange(
                     expected, next, Ordering::AcqRel, Ordering::Relaxed, Tracked(vs), Tracked(&mut point),
@@ -702,6 +732,7 @@ impl ReferenceCount {
                         let region = apply_ref_update(before, point, old_region, expected, next, event);
                         let old_model = state.value();
                         let tracked model = self.model.borrow();
+                        model.coverage_not_future(&state);
                         let ghost id = actor.key();
                         model.observe_raw_pins(&state);
                         catalog.expose(actor);
@@ -713,6 +744,12 @@ impl ReferenceCount {
                         }
                         let tracked charged = catalog.start_raw_pin(id, actor.value(), self.key().writer, region.first, actor, raw);
                         let tracked (Tracked(unit), Tracked(publication)) = model.take(region, charged, &mut state, charged);
+                        if rejected.is_some() {
+                            let tracked row = rejected.tracked_unwrap();
+                            model.observe_rejected_raw(&state);
+                            let tracked update = model.register_coverage_update(&mut state);
+                            rejected = Some(registered.0.apply_coverage(&mut registered.1, row, update));
+                        }
                         model.bounded_count(&state);
                         preserve_history_bound(before, point, event.load_timestamp + 1, next, event.store_message_view,
                             pin_limit(self.slot_catalog().1));
@@ -754,8 +791,9 @@ impl ReferenceCount {
                     assert(before.hist().value(event.load_timestamp) == word);
                     assert(word <= pin_limit(self.slot_catalog().1));
                     evidence = (before, point, event);
-                    contents = (point, (state, writes));
+                    contents = (point, (state, (writes, rejected)));
                 }
+            });
             });
             result
         }};
@@ -769,7 +807,7 @@ impl ReferenceCount {
             Tracked(raw): Tracked<Option<&SlotActorCatalog>>, Ghost(actor): Ghost<Option<nat>>,
             Tracked(unspent): Tracked<Option<EscrowRight>>
             -> receipt: Tracked<(Option<(ZeroReferenceCount, RecordLease)>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>,
-                Option<RawActorRight>, Ghost<Option<RawRetainer>>)>
+                Option<RawActorRight>, Ghost<Option<RawRetainer>>, Option<RejectedHandoff>)>
         requires self.wf(), held.acquired(self, old(vs)@, amount), carries_raw(held.token.multiset(), actor),
             raw.is_some() == actor.is_some(),
             unspent.is_some() ==> {
@@ -800,17 +838,30 @@ impl ReferenceCount {
                 permit.instance_id() == self.slot_catalog().0 && permit.key() == actor.unwrap() && permit.value().is_none()
             }
             &&& receipt@.3@.is_some() == (unspent.is_some() && before > amount)
+            &&& receipt@.4.is_some() == receipt@.3@.is_some()
             &&& receipt@.3@.is_some() ==> {
                 let subject = ((held.publication.instance_id(), held.birth), held.publication.value());
-                receipt@.3@.unwrap().witnessed(RecordDecrement { subject, before, prior, after, event, view: final(vs)@ },
-                    self.slot_catalog(), amount)
+                let dec = RecordDecrement { subject, before, prior, after, event, view: final(vs)@ };
+                &&& receipt@.3@.unwrap().witnessed(dec, self.slot_catalog(), amount)
+                &&& covers_handoff(receipt@.4.unwrap(), self.backing_id(), dec, receipt@.3@.unwrap())
             }
             &&& receipt@.0.is_some() == (before == amount)
             &&& receipt@.0.is_some() ==> {
                 let (zero, lease) = receipt@.0.unwrap();
                 &&& zero.ready(self, final(vs)@)
-                &&& zero.point == after && zero.receipt.value() == (event.load_timestamp + 1, event.store_message_view)
+                &&& zero.point == after
+                &&& zero.receipt.value().0 == event.load_timestamp + 1
+                &&& zero.receipt.value().1 == event.store_message_view
+                &&& zero.receipt.value().2.is_some() == zero.retiring.is_some()
+                &&& zero.retiring.is_some() ==> {
+                    let row = zero.retiring.unwrap();
+                    &&& row.instance_id() == self.backing_id()
+                    &&& row.key() == (self.id(), held.birth)
+                    &&& row.value().raw.is_none() && row.value().binding == lease.binding()
+                    &&& zero.receipt.value().2 == Some((held.birth, lease.binding()))
+                }
                 &&& lease.binding() == held.publication.value().binding
+                &&& zero.can_return(lease.binding().occupation, Some(self.backing_id()))
                 &&& lease.writer_matches()
                 &&& lease.registered()
                 &&& lease.fields().seen(final(vs)@)
@@ -826,12 +877,12 @@ impl ReferenceCount {
         no_unwind
     )]
     pub(super) fn release(&self, amount: u64) -> u64 {
-        proof_decl! { let tracked zero; let ghost evidence; let tracked returned; let ghost retained; }
+        proof_decl! { let tracked zero; let ghost evidence; let tracked returned; let ghost retained; let tracked handoff; }
         let value = verus_exec_expr! {{
             let value;
             open_atomic_invariant!(backing.inner() => registered => {
                 open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                    let tracked (mut point, (mut state, mut writes)) = contents;
+                    let tracked (mut point, (mut state, (mut writes, mut rejected))) = contents;
                     let ghost before = point;
                     let ghost caller = vs@;
                     let (word, Ghost(event)) = self.atomic.fetch_sub_wrapping(amount, Ordering::AcqRel, Tracked(vs), Tracked(&mut point));
@@ -863,6 +914,7 @@ impl ReferenceCount {
                             pin_limit(self.slot_catalog().1));
                         self.log.borrow().append(event.load_timestamp + 1, next, event.store_message_view, &mut writes);
                         let old_model = state.value();
+                        self.model.borrow().coverage_not_future(&state);
                         if unspent.is_some() {
                             let tracked right = unspent.tracked_borrow();
                             self.model.borrow().observe_unspent_escrow(held.birth, &state, right);
@@ -911,7 +963,13 @@ impl ReferenceCount {
                                     self.model.borrow(), &state, self.key(), held.birth);
                                 let tracked _ = lease.replace_epoch_permit(Some(idle), vs@);
                             }
-                            zero = Some((ZeroReferenceCount { receipt, point }, lease));
+                            let tracked retiring = if rejected.is_some() {
+                                let tracked row = rejected.tracked_unwrap();
+                                let tracked update = self.model.borrow().register_coverage_update(&mut state);
+                                Some(registered.0.apply_coverage(&mut registered.1, row, update))
+                            } else { None };
+                            rejected = None;
+                            zero = Some((ZeroReferenceCount::from_count(receipt, point, retiring), lease));
                         } else {
                             let tracked right = self.model.borrow().release_some(
                                 held.token.multiset(), region, actor, &mut state, held.token);
@@ -931,7 +989,10 @@ impl ReferenceCount {
                         };
                         if unspent.is_some() && word > amount {
                             assert(state.value().raw == old_model.raw);
-                            let tracked _birth = self.model.borrow().reject(held.birth, &mut state, unspent.tracked_unwrap());
+                            let tracked birth = self.model.borrow().reject(held.birth, &mut state, unspent.tracked_unwrap());
+                            let tracked (row, receipt) = registered.0.hand_off(&mut registered.1, birth, self.model.borrow(), &state);
+                            rejected = Some(row);
+                            handoff = Some(receipt);
                             assert(state.value().raw == old_model.raw);
                             let raw_actor = state.value().raw.dom().choose();
                             let subject = ((held.publication.instance_id(), held.birth), held.publication.value());
@@ -940,15 +1001,22 @@ impl ReferenceCount {
                             retained = Some(RawRetainer::capture(self.model.borrow(), &state, raw_actor, decrement, amount));
                         } else {
                             retained = None;
+                            handoff = None;
+                            if rejected.is_some() {
+                                let tracked row = rejected.tracked_unwrap();
+                                self.model.borrow().observe_rejected_raw(&state);
+                                let tracked update = self.model.borrow().register_coverage_update(&mut state);
+                                rejected = Some(registered.0.apply_coverage(&mut registered.1, row, update));
+                            }
                         }
                         evidence = (before, point, event);
-                        contents = (point, (state, writes));
+                        contents = (point, (state, (writes, rejected)));
                     }
                 });
             });
             value
         }};
-        proof_with! { |= Tracked((zero, Ghost(evidence), returned, Ghost(retained))) }
+        proof_with! { |= Tracked((zero, Ghost(evidence), returned, Ghost(retained), handoff)) }
         value
     }
 }

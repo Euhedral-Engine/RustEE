@@ -20,6 +20,8 @@ use crate::pool::trusted::history::{advance, contiguous, last_is_unique, last_of
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::IdStart;
 #[cfg(verus_keep_ghost)]
+use super::super::trusted::backings::BackingInvariant;
+#[cfg(verus_keep_ghost)]
 use super::super::trusted::epoch_anchors::EpochAnchorNumber;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::epoch_charges::epoch_charges;
@@ -530,19 +532,22 @@ impl FreeWord {
     #[verus_spec(before =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(lease): Tracked<IdLease>,
             Tracked(zero): Tracked<Option<MetadataVacancy>>, Tracked(inventory): Tracked<&Inventory>,
-            Tracked(number): Tracked<Option<EpochAnchorNumber>>
-            -> released: Tracked<(Ghost<IdRelease>, bitmap_inventory::samples, Option<epoch_charges::slots>)>
+            Tracked(number): Tracked<Option<EpochAnchorNumber>>, Tracked(backing): Tracked<Option<&BackingInvariant>>
+            -> released: Tracked<(Ghost<IdRelease>, bitmap_inventory::samples, Option<epoch_charges::slots>, Ghost<Option<MetadataVacancy>>)>
         requires self.wf(), self.matches_inventory(inventory), inventory.owns_number(lease, number),
             bit < 64, lease.instance_id() == self.identity(), lease.bit() == bit,
             lease.occupation_id().inventory == inventory.id(),
             lease.occupation_id().index == 64 * self.word_index() + bit,
             zero.is_some() == self.keys().dom().contains(bit),
-            zero.is_some() ==> zero.unwrap().ready_at(self.keys()[bit], old(vs)@),
+            zero.is_some() ==> zero.unwrap().returnable(self.keys()[bit], old(vs)@,
+                lease.occupation_id(), MetadataVacancy::retirement_registry(backing)),
+            backing.is_some() ==> backing.unwrap().namespace() != self.namespace(),
         ensures
             final(vs)@.contains(old(vs)@), !has_bit(before, bit),
             released@.0@.prior == before,
             released@.0@.witnessed(self.loc(), self.identity(), bit, old(vs)@, final(vs)@),
-            zero.is_some() ==> zero.unwrap().ready_at(self.keys()[bit], released@.0@.event.store_message_view),
+            released@.3@.is_some() == zero.is_some(),
+            released@.3@.is_some() ==> released@.3@.unwrap().ready_at(self.keys()[bit], released@.0@.event.store_message_view),
             released@.1.instance_id() == inventory.id() && released@.1.value().valid(),
             released@.1.key() == released@.1.value().revision,
             inventory.accepts_charge(released@.2),
@@ -554,7 +559,7 @@ impl FreeWord {
                 before: released@.0@.before, after: released@.0@.after, event: released@.0@.event,
                 entered: old(vs)@, returned: final(vs)@,
             }),
-        opens_invariants [self.namespace(), inventory.namespace()]
+        opens_invariants iset![self.namespace(), inventory.namespace()].union(MetadataVacancy::retirement_namespaces(backing))
         no_unwind
     )]
     pub(super) fn release(&self, bit: u32) -> u64 {
@@ -562,6 +567,7 @@ impl FreeWord {
         proof_decl! { let tracked released; }
         let prior = verus_exec_expr! {{
             let tracked credit = create_open_invariant_credit();
+            let tracked retirement_credit = create_open_invariant_credit();
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => state => {
                 let tracked (mut point, (mut free, (mut stamps, (mut ready, (bitmap, mut writes))))) = state;
@@ -598,12 +604,14 @@ impl FreeWord {
                     advance_stamps(before, point, first, last, word, next, prior_stamps, Some((bit, true)));
                     let keys = self.keys();
                     let ghost old_zeroes = ready.value();
-                    let ghost added = zero;
+                    let ghost added;
                     if zero.is_some() {
-                        let tracked put = zero.tracked_unwrap();
+                        let tracked put = zero.tracked_unwrap().finish_return(keys[bit], caller,
+                            occupation, &observed, backing, retirement_credit);
                         put.forward(keys[bit], caller, event.store_message_view);
+                        added = Some(put);
                         self.zero_storage.borrow().put(bit, put, &mut ready, put);
-                    }
+                    } else { added = None; }
                     let zeroes = ready.value();
                     toggle_bit(word, bit, true);
                     assert forall|other: u32| #[trigger] zeroes.dom().contains(other) <==>
@@ -630,7 +638,7 @@ impl FreeWord {
                         }
                     }
                     released = (Ghost(IdRelease { occupation, instance: self.identity(), bit, before, after: point, event, prior: word }),
-                        observed, charge);
+                        observed, charge, Ghost(added));
                     state = (point, (free, (stamps, (ready, (bitmap, writes)))));
                 }
             });

@@ -13,6 +13,10 @@ use euhedral_weak_memory::atomic_weak::update_success;
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::prelude::*;
 
+use crate::pool::banked_lifo::trusted::refs_model::{RawRetainer, RecordDecrement};
+use crate::pool::banked_lifo::trusted::rejected_records::{RejectedHandoff, covers_handoff};
+use vstd::tokens::InstanceId;
+
 verus! {
 
 pub(in crate::pool::banked_lifo) tracked struct CandidateLoan {
@@ -66,6 +70,18 @@ impl CandidateLoan {
                 &&& update_success(cas.before, cas.after, entered, returned,
                     previous.value().word, next.value().word, AcqRel, event)
             },
+        ensures actor == self.actor(),
+    {
+        self.actor
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn transferred(
+        tracked self, tracked handoff: &RejectedHandoff, registry: InstanceId,
+        decrement: RecordDecrement, retained: RawRetainer,
+    ) -> (tracked actor: SlotActor)
+        requires
+            covers_handoff(*handoff, registry, decrement, retained),
+            decrement.subject.1.binding.occupation == self.occupation(),
         ensures actor == self.actor(),
     {
         self.actor

@@ -119,8 +119,8 @@ impl BankedLifo {
             },
         ensures
             final(view)@.contains(old(view)@),
-            receipt@.actor.is_some() != receipt@.candidate_loan.is_some(),
-            receipt@.candidate_loan.is_some() == receipt@.retainer.is_some(),
+            receipt@.actor == Some(sponsor),
+            receipt@.transferred_candidate.is_some() == receipt@.retainer.is_some(),
             receipt@.retainer.is_some() ==> {
                 let retainer = receipt@.retainer.unwrap();
                 let decrement = receipt@.release.unwrap().0;
@@ -137,18 +137,15 @@ impl BankedLifo {
                 &&& self.free_records.released_at_revision(candidate.index as usize, returned,
                     receipt@.retired_candidate.unwrap(), entered, final(view)@)
             },
-            receipt@.candidate_loan.is_some() == (slot.is_none() && receipt@.comparison.is_some()
+            receipt@.transferred_candidate.is_some() == (slot.is_none() && receipt@.comparison.is_some()
                 && receipt@.release.is_some() && receipt@.release.unwrap().1.is_none()),
-            receipt@.candidate_loan.is_some() ==> {
-                let loan = receipt@.candidate_loan.unwrap();
-                &&& slot.is_none()
+            receipt@.transferred_candidate.is_some() ==> {
+                let handoff = receipt@.transferred_candidate.unwrap();
                 &&& receipt@.proposed.is_some()
-                &&& receipt@.release.is_some() && receipt@.release.unwrap().1.is_none()
-                &&& loan.actor() == sponsor
-                &&& loan.occupation() == receipt@.proposed.unwrap().1.binding.occupation
-                &&& loan.claim() == receipt@.allocation.claim.unwrap().revision
+                &&& super::super::trusted::rejected_records::covers_handoff(handoff, self.backing_id(),
+                    receipt@.release.unwrap().0, receipt@.retainer.unwrap())
+                &&& handoff.value().binding.occupation == receipt@.proposed.unwrap().1.binding.occupation
             },
-            receipt@.actor.is_some() ==> receipt@.actor.unwrap() == sponsor,
             slot.is_some() == receipt@.owner.is_some(), slot.is_none() == receipt@.retry.is_some(),
             slot.is_some() ==> slot.unwrap() == observed.value().tip.0,
             slot.is_some() ==> {
@@ -378,7 +375,7 @@ impl BankedLifo {
         let Some(proposed) = proposal else {
             return {
                 proof_decl! { let tracked result = CohortRemoval {
-                    actor: prepared.5, candidate_loan: None, retired_candidate: None, retainer: None, owner: None, retry: Some((backed, pinned)), epoch_permit: None, raw_permit: None,
+                    actor: prepared.5, transferred_candidate: None, retired_candidate: None, retainer: None, owner: None, retry: Some((backed, pinned)), epoch_permit: None, raw_permit: None,
                     comparison: None, allocation, missed_words: prepared.3, allocation_views, proposed: None, compared: None, release: None,
                 }; }
                 proof_with! { |= Tracked(result) }
@@ -448,7 +445,7 @@ impl BankedLifo {
                 let ghost owner = effect.owner.unwrap();
                 owner.point.get_timestamp_monotonic(view@, after_cas);
                 let tracked result = CohortRemoval {
-                    actor: Some(loan.installed(&head.fast.tagged, compared.0, before_cas, after_cas)), candidate_loan: None, retired_candidate: None, retainer: None, owner: effect.owner, retry: None, epoch_permit: permit, raw_permit: released.1,
+                    actor: Some(loan.installed(&head.fast.tagged, compared.0, before_cas, after_cas)), transferred_candidate: None, retired_candidate: None, retainer: None, owner: effect.owner, retry: None, epoch_permit: permit, raw_permit: released.1,
                     comparison: Some(compared.0), allocation, missed_words: None, allocation_views, proposed: proposed_origin, compared: pair,
                     release: if released.0@.0.is_some() { Some((released.0@.0.unwrap(), released.0@.1)) } else { None },
                 };
@@ -466,11 +463,11 @@ impl BankedLifo {
                 } else if id != FIRST_EPOCH {
                     retry.1.value().record().unwrap().forward(counter.unwrap(), before_cas, view@, 1);
                 }
-                let tracked (available_actor, deferred) = if released.0@.1.is_some() {
+                let tracked available_actor = if released.0@.1.is_some() {
                     let (bit, entered) = released.0@.1.unwrap();
-                    (Some(loan.retired(&self.free_records, bit, released.1.tracked_borrow(), entered, view@)), None)
+                    loan.retired(&self.free_records, bit, released.1.tracked_borrow(), entered, view@)
                 } else {
-                    (None, Some(loan))
+                    loan.transferred(released.3.tracked_borrow(), self.backing_id(), released.0@.0, released.2@.unwrap())
                 };
                 if released.2@.is_some() {
                     let retainer = released.2@.unwrap();
@@ -478,7 +475,7 @@ impl BankedLifo {
                     retainer.project(decrement, (self.slot_actor_id(), self.capacity()), (available + 1) as u64);
                 }
                 let tracked result = CohortRemoval {
-                    actor: available_actor, candidate_loan: deferred, retired_candidate: released.1, retainer: released.2@, owner: None, retry: Some((retry, pinned)),
+                    actor: Some(available_actor), transferred_candidate: released.3, retired_candidate: released.1, retainer: released.2@, owner: None, retry: Some((retry, pinned)),
                     epoch_permit: None, raw_permit: None, comparison: Some(compared.0),
                     allocation, missed_words: None, allocation_views, proposed: proposed_origin, compared: pair,
                     release: Some(released.0@),

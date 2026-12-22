@@ -62,6 +62,7 @@ impl BankedLifo {
         proof_decl! {
             self.project_record_at(id);
             let tracked catalog = self.slot_actor_catalog();
+            let tracked backing = self.allocator_backing();
             let ghost invoked = vs@;
             let ghost original = raw;
             let tracked mut right = raw;
@@ -81,6 +82,8 @@ impl BankedLifo {
                 id < self.records@.len(), refs == self.records@[id as int].ref_count(), refs.wf(),
                 refs.key().index == id && refs.key().registry == self.free_records.start_id(),
                 (catalog.id(), catalog.capacity()) == refs.slot_catalog(),
+                backing.namespace() != refs.namespace(),
+                backing.constant() == (refs.key().budget.0, refs.backing_id()),
                 refs.epoch_ids() == self.free_epochs.start_id(),
                 actor.instance_id() == catalog.id(), actor.value().can_pin(),
                 right == original, original == raw, right.instance_id() == catalog.id(),
@@ -128,7 +131,7 @@ impl BankedLifo {
             }
             proof_decl! { let ghost entered = vs@; let tracked attempted; }
             let result = {
-                proof_with! { Tracked(&mut *vs), Tracked(catalog), Tracked(actor), Tracked(right) => Tracked(attempted) }
+                proof_with! { Tracked(&mut *vs), Tracked(catalog), Tracked(actor), Tracked(right), Tracked(backing) => Tracked(attempted) }
                 refs.try_pin(count)
             };
             match result {
