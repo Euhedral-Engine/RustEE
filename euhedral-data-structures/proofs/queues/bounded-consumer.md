@@ -1,0 +1,77 @@
+# Reading a bounded queue
+
+A producer can reserve a position before its item is ready. The consumer
+checks the slot itself. An EMPTY observation leaves the front in place,
+so a later call can try again without skipping an item.
+
+## Selecting the front
+
+At startup the reader can see the head counter, the original chunk and
+the initial state of each slot. It tracks both the head advertised to
+producers and the slots it has already processed. These can differ while
+a drain is in progress.
+
+The [bounded front reader](../../src/queues/chunk/bounded_read.rs) reads
+the head with Relaxed ordering. Even across signed counter rollover, that
+value selects the physical slot for the next FIFO ticket. The consumer
+holds the head cursor steady while it reads the slot with Acquire ordering.
+It can see EMPTY or the publication for that ticket. The proof identifies
+the exact write behind each read, including the tag byte or compact pointer
+and the view published with it. The [checkout proofs](../../tests/unit/queues/consumer_release.rs)
+exercise both slot types on the same queue that issued the reader.
+
+## Poll and reuse
+
+A successful poll takes the item, writes EMPTY, then publishes the next
+head with Release ordering. When poll observes EMPTY, the reader keeps its
+current ticket. In both cases the reader can return to the role flag once
+it reaches the advertised head with no outstanding claim. The flag's
+Release passes the reader's view to the next successful Acquire.
+
+The capacity-one examples use two physical slots. After two offer and
+poll pairs, the third offer wraps back to the original slot. The
+[tagged](../../tests/unit/queues/chunk/tagged_reuse.rs) and
+[compact](../../tests/unit/queues/chunk/compact_reuse.rs) proofs follow
+the head publication through credit renewal. The producer sees the EMPTY
+write before it reuses the cell.
+
+The queue records each publication under the next FIFO ticket, starting
+at zero. Publishing advances both the registry and the end of the occupied
+interval by one. A successful claim removes that ticket's original record,
+including the payload and the timestamp of its Release. The ordered
+[tagged](../../tests/unit/queues/consumer_poll/tagged_fifo.rs) and
+[compact](../../tests/unit/queues/consumer_poll/compact_fifo.rs) examples
+prove that the first offer succeeds and a subsequent poll returns that
+item. The compact example checks that the pointer reloaded before clearing
+the slot matches the one the consumer acquired.
+
+## Compact peek
+
+The [compact front loan clients](../../tests/unit/queues/chunk/front_loan.rs)
+retain the original FIFO claim while lending the word permission for a shared
+borrow. While the reader holds the front, no ticket in the current
+producer window can select that slot. With the original publication visible in the receiving thread,
+the client peeks twice and takes the same item through the native slot
+methods. An EMPTY Acquire leaves the entire slot protocol intact.
+
+The [shared slot proof](../../src/queues/verus/bounded_physical/front_loan/shared.rs)
+lets a reader borrow the pointer word without holding the queue invariant
+open during the borrow. It removes the permission for one slot and records
+its index and history. The rest of the queue retains its permissions.
+Returning the word requires the same reader and the matching record.
+A record from another queue cannot restore it.
+
+The [shared peek client](../../tests/unit/queues/chunk/shared_front.rs)
+starts with a claimed front, the reader enrolled in the owning Arc, and
+the slot in the original allocation. It checks that the native reference
+points to the item from the original enqueue. The reference's last use
+precedes the return of the word permission.
+
+## Public calls and cleanup
+
+The remaining proof must connect the public poll and peek loops to these
+slot operations. For peek, the reader must keep the item readable until
+the returned reference expires. If the consumer then releases its handle,
+the next consumer must inherit the view that made the item readable.
+Final cleanup needs the returned reader and visibility of any remaining
+item in the same allocation.
