@@ -532,6 +532,7 @@ impl Inventory {
     }
 
     pub(in crate::pool::banked_lifo) open spec fn owns_anchor(&self, bit: IdLease) -> bool {
+        &&& bit.occupation_id().inventory == self.id()
         &&& bit.anchor.is_some() == self.anchor_budget().is_some()
         &&& bit.anchor.is_some() ==> {
             let anchor = bit.anchor.unwrap();

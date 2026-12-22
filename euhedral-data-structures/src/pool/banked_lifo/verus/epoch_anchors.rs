@@ -4,7 +4,9 @@
 use verus_state_machines_macros::tokenized_state_machine;
 use vstd::prelude::*;
 use vstd::set_lib::range_set_properties;
-use vstd::tokens::{InstanceId, UniqueElementToken};
+use vstd::tokens::InstanceId;
+
+use super::UniqueElementToken;
 
 use super::epoch_charges::epoch_charges;
 use super::id_model::OccupationId;
