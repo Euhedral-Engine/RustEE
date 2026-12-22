@@ -44,28 +44,15 @@ pub(crate) struct Shared<T, S: SlotStorage<T> = TaggedSlot<T>> {
     pub(super) roles: RoleFlags,
 }
 
-/// The queue's state, padded the way upstream pads it.
+/// The first three adjacent 128-byte groups hold the tail, the consumer's head and head chunk,
+/// and the producer's epoch and tail chunk, in that order.
 ///
-/// Upstream stacks base classes to put each hot group between 128-byte runs of dead `long`s:
+/// An ordinary offer reads the tail and epoch. The epoch caches a safe limit, so the producer
+/// consults the head for reuse only when it needs to renew that limit. A fresh chunk can grant
+/// a new limit directly. The epoch changes less often than the tail.
 ///
-/// ```text
-/// TailPad(128) | tail | MidPad1(128) | head, headQueue | MidPad2(120) | tailEpoch, tailQueue | StartPad(128)
-/// ```
-///
-/// followed by its read-only configuration and, for multiple consumers, the consumer flag with padding
-/// of its own. Here `CachePadded` gives each group a 128-byte aligned block to itself, and `repr(C)`
-/// keeps them in upstream's order, so a producer, a consumer and a resizing thread never contend for a
-/// line they do not both need:
-///
-/// | block | here                            | upstream                        |
-/// |-------|---------------------------------|---------------------------------|
-/// | before | the `Arc` header, alone in its block | `TailPad`                       |
-/// | 1     | `tail`                          | `tail` between `TailPad`/`MidPad1` |
-/// | 2     | `consumer`: `head`, head chunk  | `head`, `headQueue` + `MidPad2` |
-/// | 3     | `producer`: `epoch`, tail chunk | `tailEpoch`, `tailQueue` + `StartPad` |
-/// | 4     | `config`, read by every operation | `chunkMask`, `bounded`, ...     |
-/// | 5     | `shared`: pool, statistics, role flags | the allocator, which is its own padded queue upstream |
-/// | 6     | `mc_lock`                       | `mcFlag` + the `MultiConsumer` padding |
+/// Placing the head between the frequently sampled tail and epoch is intended to help hardware
+/// prefetch it before a renewal needs it. Correctness is independent of cache residency.
 #[repr(C)]
 pub(crate) struct Core<T, S: SlotStorage<T> = TaggedSlot<T>> {
     tail: CachePadded<QueueWord>,
