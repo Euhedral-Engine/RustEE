@@ -1,5 +1,6 @@
 use super::{
-    BankedLifo, CLOSED, COHORT, FIRST_EPOCH, FROZEN, LAST_STAMP, LifoHead, UNINITIALIZED, cursor,
+    BankedLifo, CLOSED, COHORT, FIRST_EPOCH, FROZEN, LAST_STAMP, LifoHead, NO_DEBT, UNINITIALIZED,
+    cursor,
 };
 use std::sync::atomic::Ordering::Acquire;
 
@@ -196,5 +197,60 @@ fn the_next_push_reuses_a_record_released_by_remove() {
     );
     assert_eq!(lifo.pop(&head), Some(1));
     assert_eq!(lifo.pop(&head), Some(2));
+    assert!(lifo.is_empty(&head));
+}
+
+#[test]
+fn a_predecessor_stays_reserved_from_its_final_decrement_until_bitmap_return() {
+    let lifo = BankedLifo::new(3, false).unwrap();
+    let head = lifo.head(false);
+    stage(&head, cursor(super::END, COHORT));
+
+    lifo.push(&head, 0);
+    let (available, predecessor) = lifo.encoding.unpack(head.fast.tagged.current());
+    assert_eq!(available, 1);
+    lifo.push(&head, 1);
+    let expected = head.fast.tagged.current();
+    let (available, current) = lifo.encoding.unpack(expected);
+    assert_eq!(available, 2);
+    assert_ne!(current, predecessor);
+    let admitted = lifo.encoding.pack(available - 1, current);
+    assert!(lifo.claim_pop(&head, expected, admitted));
+
+    let successor = &lifo.records[current];
+    assert_eq!(successor.take_debt(), predecessor as u64);
+    let references = u64::from(successor.birth()) + 1;
+    let old_record = &lifo.records[predecessor];
+    assert_eq!(old_record.count().release(references), references);
+
+    // Sample between the final count decrement and the physical return.
+    assert!(!lifo.is_empty(&head));
+    assert_eq!(head.fast.tagged.current(), admitted);
+    assert_eq!(successor.debt(), NO_DEBT as u64);
+    assert_eq!(old_record.refs.load(Acquire), 0);
+    assert_eq!(
+        lifo.free_records.take_below(predecessor + 1),
+        None,
+        "the predecessor's bitmap slot was reusable before its return"
+    );
+
+    lifo.release_epoch(lifo.record_epoch(predecessor));
+    old_record.return_slot(&lifo.free_records, predecessor);
+    assert_eq!(
+        lifo.remove_pinned(
+            &head,
+            admitted,
+            available - 1,
+            current,
+            lifo.record_epoch(current),
+        ),
+        Some(1)
+    );
+    assert_eq!(
+        lifo.encoding.unpack(head.fast.tagged.current()),
+        (1, predecessor)
+    );
+    assert_eq!(old_record.refs.load(Acquire), 2);
+    assert_eq!(lifo.pop(&head), Some(0));
     assert!(lifo.is_empty(&head));
 }
