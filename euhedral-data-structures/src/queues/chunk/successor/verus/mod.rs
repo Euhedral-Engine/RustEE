@@ -1,7 +1,7 @@
 // verus: proven
 //! Seals successor custody and the receipts that transfer it.
 
-use crate::box_lease::BoxLease;
+use crate::queues::chunk::{Chunk, SlotStorage, raw_owner::ChunkLease};
 use crate::queues::verus::chunk_access::SuccessorWrite;
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::{
@@ -14,45 +14,65 @@ verus! {
 
 broadcast use group_view_history;
 
-pub(in crate::queues) tracked struct StagedSuccessor<T> {
-    lease: ViewAt<BoxLease<T>>,
+pub(in crate::queues) tracked struct StagedSuccessor<T, S: SlotStorage<T>> {
+    lease: ViewAt<ChunkLease<T, S>>,
+    write: Ghost<SuccessorWrite<Chunk<T, S>>>,
+}
+
+pub(in crate::queues) tracked struct StagedLink<T> {
     write: Ghost<SuccessorWrite<T>>,
 }
 
-impl<T> StagedSuccessor<T> {
+impl<T> StagedLink<T> {
     pub(in crate::queues) closed spec fn write(&self) -> SuccessorWrite<T> { self.write@ }
+}
 
-    pub(in crate::queues) closed spec fn matches(&self, point: AtomicPointsTo<*mut T>) -> bool {
+impl<T, S: SlotStorage<T>> StagedSuccessor<T, S> {
+    pub(in crate::queues) closed spec fn write(&self) -> SuccessorWrite<Chunk<T, S>> { self.write@ }
+
+    pub(in crate::queues) closed spec fn custody(&self) -> ChunkLease<T, S> { self.lease.value() }
+
+    pub(in crate::queues) closed spec fn matches(&self, point: AtomicPointsTo<*mut Chunk<T, S>>) -> bool {
         &&& self.write@.cell.matches(point)
-        &&& self.lease.value() == self.write@.cell.lease
+        &&& self.custody().allocation_identity() == self.write@.cell.lease
+        &&& self.custody().binds(self.write@.cell.lease.pointer())
         &&& self.write@.cell.stored_at().contains(self.lease.thread_view())
     }
 
-    pub(super) proof fn match_write(&self, point: AtomicPointsTo<*mut T>)
+    pub(super) proof fn match_write(&self, point: AtomicPointsTo<*mut Chunk<T, S>>)
         requires self.matches(point),
         ensures self.write().cell.matches(point),
     {}
+
     pub(super) proof fn seal(
-        tracked lease: ViewAt<BoxLease<T>>, write: SuccessorWrite<T>, point: AtomicPointsTo<*mut T>,
-    ) -> (tracked staged: Self)
+        tracked lease: ViewAt<ChunkLease<T, S>>, write: SuccessorWrite<Chunk<T, S>>, point: AtomicPointsTo<*mut Chunk<T, S>>,
+    ) -> (tracked staged: (Self, StagedLink<Chunk<T, S>>))
         requires
             write.cell.matches(point),
-            lease.value() == write.cell.lease,
+            lease.value().allocation_identity() == write.cell.lease,
+            lease.value().binds(write.cell.lease.pointer()),
             write.cell.stored_at().contains(lease.thread_view()),
-        ensures staged.write() == write, staged.matches(point),
+        ensures staged.0.write() == write, staged.0.matches(point), staged.0.custody() == lease.value(),
+            staged.1.write() == write,
     {
-        Self { lease, write: Ghost(write) }
+        (Self { lease, write: Ghost(write) }, StagedLink { write: Ghost(write) })
     }
 
     pub(super) proof fn into_owned(
-        tracked self, point: AtomicPointsTo<*mut T>, tracked view: ViewSeen,
-    ) -> (tracked lease: BoxLease<T>)
+        tracked self, point: AtomicPointsTo<*mut Chunk<T, S>>, tracked view: ViewSeen,
+    ) -> (tracked lease: ChunkLease<T, S>)
         requires self.matches(point), view@.contains(self.write().cell.stored_at()),
-        ensures lease == self.write().cell.lease,
+        ensures
+            lease == self.custody(),
+            lease.binds(self.write().cell.lease.pointer()),
+            lease.allocation_identity() == self.write().cell.lease,
+            view@.contains(lease.initialized_at()),
     {
-        self.lease.into_inner(view)
+        let tracked lease = self.lease.into_inner(view);
+        lease.expose_allocation_identity();
+        ThreadView::contains_trans(view@, self.write().cell.stored_at(), lease.initialized_at());
+        lease
     }
-
 }
 
 pub(in crate::queues) tracked struct SuccessorRead<T> {
