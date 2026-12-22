@@ -61,6 +61,12 @@ class MountedProofClients(unittest.TestCase):
         path.write_text(text)
         return path
 
+    def client_record(self, source, module):
+        return (
+            f'(@ "c/src/queues/../../{source}:1:1: 1:21 (#0)" (Function :name (Fun :path {module}::client) '
+            f':owning_module {module} :mode Proof :body (Block)))\n'
+        )
+
     def nested_clients(self):
         child = "tests/unit/queues/core/scan.rs"
         grandchild = "tests/unit/queues/core/scan/packet.rs"
@@ -70,13 +76,9 @@ class MountedProofClients(unittest.TestCase):
         self.write(grandchild, "proof fn client() {}")
         proven, sourced = vir_trust.read_proven(self.root)
         records = [
-            f'(@ "c/src/queues/../../{source}:1:1: 1:21 (#0)" (Function :name (Fun :path {module}::client) '
-            f':owning_module {module} :mode Proof :body (Block)))\n'
-            for source, module in (
-                (self.CLIENT, self.MODULE),
-                (child, self.MODULE + "::scan"),
-                (grandchild, self.MODULE + "::scan::packet"),
-            )
+            self.client_record(self.CLIENT, self.MODULE),
+            self.client_record(child, self.MODULE + "::scan"),
+            self.client_record(grandchild, self.MODULE + "::scan::packet"),
         ]
         return proven, sourced, records
 
@@ -110,6 +112,35 @@ class MountedProofClients(unittest.TestCase):
         problems = vir_trust.check({"c": "".join(records)}, unlisted, {"c"}, sourced)
         self.assertTrue(any(": VIR function" in problem for problem in problems), problems)
 
+    def test_a_mounted_stub_needs_its_own_verified_twin_body(self):
+        flat = (*vir_trust.read_proven(self.root), [self.client_record(self.CLIENT, self.MODULE)])
+        for proven, sourced, records in (flat, self.nested_clients()):
+            file = proven["c"][-1]
+            for mode in ("Exec", "Proof"):
+                record = records[-1].replace(":mode Proof", f":mode {mode}")
+                stub = record.replace("::client)", "::extra)").replace(
+                    ":body (Block)", ":attrs (FunctionAttrs :is_external_body true) :body None"
+                )
+                twin = record.replace("::client)", "::_VERUS_VERIFIED_extra)")
+                log = "".join(records) + stub
+                with self.subTest(client=file.path, mode=mode):
+                    self.assertEqual(vir_trust.check({"c": log + twin}, proven, {"c"}, sourced), [])
+                for invalid in (
+                    "",
+                    twin.replace(":body (Block)", ":body None"),
+                    twin.replace(":body (Block)", ":body ()"),
+                    twin.replace(f":mode {mode}", ":mode Spec"),
+                    twin.replace(f":mode {mode}", ":mode Spec").replace("queues/core/", "unknown/").replace(
+                        f":owning_module {file.module}", ":owning_module c::other"
+                    ),
+                    twin.replace("queues/core/", "unknown/"),
+                    twin.replace(f":owning_module {file.module}", ":owning_module c::other"),
+                    twin.replace("_VERUS_VERIFIED_extra", "_VERUS_VERIFIED_other"),
+                ):
+                    with self.subTest(client=file.path, mode=mode, invalid=invalid):
+                        problems = vir_trust.check({"c": log + invalid}, proven, {"c"}, sourced)
+                        self.assertTrue(any(problem.startswith(file.path + ":") for problem in problems), problems)
+
     def test_the_active_mount_supplies_the_client_source_and_vir_module(self):
         proven, sourced = vir_trust.read_proven(self.root)
         client, = proven["c"]
@@ -117,10 +148,7 @@ class MountedProofClients(unittest.TestCase):
         self.assertIn(self.MODULE, sourced["c"])
         path = "c/" + self.CLIENT
         span = f"c/src/queues/../../{self.CLIENT}"
-        body = (
-            f'(@ "{span}:1:1: 1:21 (#0)" (Function :name (Fun :path {self.MODULE}::client) '
-            f':owning_module {self.MODULE} :mode Proof :body (Block)))'
-        )
+        body = self.client_record(self.CLIENT, self.MODULE)
         self.assertEqual(vir_trust.check({"c": body}, proven, {"c"}, sourced), [])
         for wrong in (
             "",

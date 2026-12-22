@@ -558,13 +558,13 @@ def nearest_module(module, modules):
 
 
 def check_clients(files, records):
-    """Each client needs its own body and matching source, function path and owner."""
+    """Return diagnostics and each client's body paths with matching source and owner."""
     clients = {file.module: file for file in files if file.requires_body}
     if not clients:
-        return []
+        return [], {}
     sources = {file.path: file for file in clients.values()}
     problems = []
-    bodies = set()
+    bodies = {module: set() for module in clients}
     for source, path, owner_name, has_body in records:
         module, _, name = path.rpartition("::")
         # An unknown descendant must still answer to its nearest mounted client.
@@ -579,11 +579,11 @@ def check_clients(files, records):
                 f"expected a function in `{file.module}` from this file"
             )
         elif has_body:
-            bodies.add(module)
+            bodies[module].add(path)
     for file in clients.values():
-        if file.module not in bodies:
+        if not bodies[file.module]:
             problems.append(f"{file.path}: no Exec or Proof function body in its module `{file.module}`")
-    return problems
+    return problems, bodies
 
 
 def owner(files, module, sourced):
@@ -629,7 +629,7 @@ def check(logs, proven, crates=(), sourced=None):
             problems.append(f"{crate}: no Exec or Proof function body from a proven file in its VIR log")
         if not functions:
             problems.append(f"{crate}: the VIR log holds none of the crate's functions")
-        client_problems = check_clients(crate_files, records)
+        client_problems, client_bodies = check_clients(crate_files, records)
         if not functions or client_problems:
             problems.extend(client_problems)
             continue
@@ -649,8 +649,9 @@ def check(logs, proven, crates=(), sourced=None):
             file, machine = owner(crate_files, module, (sourced or {}).get(crate, ()))
             if pattern not in UNCHECKED or file is None or machine:
                 continue
+            twin_paths = client_bodies[file.module] if file.requires_body else functions
             for item in sorted(names):
-                if not accepted(file, module, pattern, item, functions):
+                if not accepted(file, module, pattern, item, twin_paths):
                     problems.append(f"{file.path}: `{item}` is `{pattern}`, which a proven file may not hold")
     return problems
 
