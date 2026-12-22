@@ -175,6 +175,11 @@ proven = [
     "src/queues/chunk/assembly.rs",
     "src/queues/chunk/assembly/indexing.rs",
     "src/queues/chunk/assembly/retirement.rs",
+    "src/queues/chunk/bounded_consume.rs",
+    "src/queues/chunk/bounded_consume/receipt.rs",
+    "src/queues/chunk/bounded_consume/receipt/compact.rs",
+    "src/queues/chunk/bounded_consume/receipt/tagged.rs",
+    "src/queues/chunk/bounded_consume/receipt/types.rs",
     "src/queues/chunk/bounded_offer.rs",
     "src/queues/chunk/bounded_read.rs",
     "src/queues/chunk/compact_allocation.rs",
@@ -235,6 +240,7 @@ proven = [
     "src/queues/queue/construction.rs",
     "src/queues/queue/consumer_claims.rs",
     "src/queues/queue/role_types.rs",
+    "src/queues/queue/role_types/bounded_consume.rs",
     "src/queues/queue/role_types/bounded_offer.rs",
     "src/queues/queue/role_types/handle_assembly.rs",
     "src/queues/queue/role_types/role_drop/release.rs",
@@ -329,6 +335,9 @@ proven = [
     "tests/unit/queues/chunk/terminal_scan.rs",
     "tests/unit/queues/chunk/typed_poll.rs",
     "tests/unit/queues/chunk/typed_terminal.rs",
+    "tests/unit/queues/consumer_poll.rs",
+    "tests/unit/queues/consumer_poll/compact_fifo.rs",
+    "tests/unit/queues/consumer_poll/tagged_fifo.rs",
     "tests/unit/queues/consumer_release.rs",
     "tests/unit/queues/core/actual_arc_role_control.rs",
     "tests/unit/queues/core/raw_chunk_retirement.rs",
@@ -358,7 +367,7 @@ proven = [
 "src/pool/size_class_pool/available_slots/credits/trusted.rs" = "e3f9cd9961cab1d8151a834b5ce3e1a20b69f5fb99b4a20511bf0c4080a8d146"
 "src/pool/size_class_pool/construction/native.rs" = "5dc613a1dbe3452d6bb275c8a8873fa5cba201a237940567f3ccf99a29d4ef48"
 "src/pool/trusted.rs" = "b1a37b4658b1eae0f508df1d62f6a8fefc605b7223688835d149a0867000707e"
-"src/queues/chunk/boxed_storage.rs" = "4f9a149c849ac50ce39be51f4aaeb1d97153ad1aa2851506c7a8305f51b92d50"
+"src/queues/chunk/boxed_storage.rs" = "c8de47fc493afe8b8b04c8cdaa826c6ff807698d14db55262a62f01d57794f25"
 "src/queues/chunk/compact_payload/native.rs" = "1990d4c9373ac952fd6fd0268c1809976bcb4b33baa059b433b63cfa1976c321"
 "src/queues/chunk/raw_owner/native.rs" = "3384068594c0b2fc0758dfef67532df4dd165d41b297def53ac80eb75bc74e38"
 "src/queues/chunk/tagged_payload/drop.rs" = "988614314e4033c8d1a98546cb7d9706e04f9546c991b7143ae6aeab067b8f29"

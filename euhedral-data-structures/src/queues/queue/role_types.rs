@@ -1,6 +1,7 @@
 // verus: proven
 //! Public queue and handle representations with the actual shared Core.
 
+mod bounded_consume;
 mod bounded_offer;
 mod handle_assembly;
 mod role_drop;
