@@ -187,6 +187,7 @@ impl QueueWord {
             write@.order == Ordering::Release,
             write@.message_view.contains(old(view)@),
             old(claim).sample().epoch_stamp < write@.timestamp,
+            old(epoch_history).tip() < write@.timestamp,
             represents(wrapping_add(ticket, window), old(claim).sample().logical_tail + window),
             store_release(*old(point), *final(point), old(view)@, final(view)@,
                 wrapping_add(ticket, window), write@.timestamp, write@.message_view),

@@ -180,6 +180,7 @@ impl MpEpochHistory {
             represents(value, position),
         ensures
             final(self).valid(after),
+            old(self).positions().contains_key(event.load_timestamp),
             old(self).positions()[event.load_timestamp] == old(self).positions()[receipt.observation().stamp],
             final(self).installed() == old(self).installed(),
             final(self).tip() == if old(self).tip() < event.load_timestamp + 1 {

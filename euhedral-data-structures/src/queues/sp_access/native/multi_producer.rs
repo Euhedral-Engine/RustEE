@@ -188,6 +188,7 @@ impl QueueWord {
                     let evidence = observed.0@.unwrap();
                     &&& previous == current
                     &&& epoch_read.observation().stamp <= observed.1@.load_timestamp
+                    &&& old(progress).positions().contains_key(observed.1@.load_timestamp)
                     &&& old(progress).positions()[observed.1@.load_timestamp] == positions.0
                     &&& unsigned_ticket_distance(current, head) as int == positions.0 - positions.1
                     &&& 0 <= positions.0 - positions.1 < window
