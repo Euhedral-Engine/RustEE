@@ -72,6 +72,19 @@ idle side rights and the view that covers their initialization. The
 narrow native boundary. Its audited contract preserves the initialized
 cells in order.
 
+After following a LINK, the consumer clears the old slot and its
+successor pointer. It installs the successor as the head, publishes
+entry, then returns the predecessor to the pool. The
+[return operation](../../src/queues/chunk/assembly/recycling.rs) recovers
+the predecessor from its allocation right and checks the recorded null
+reset against the successor read. If the ring has room, it stages the
+recovered box. The allocator recovers that occurrence using the pointer
+and lease from the ring cell. A subsequent raw conversion issues the right
+for the pointer it returns. The checked box conversions establish the
+same chunk value across recovery and staging. Equality of the pointer
+before recovery and after restaging would require an additional fact
+about the intervening box.
+
 The [queue callers](../../src/queues/core.rs) must supply exclusive
 operation rights and preserve each side's view across a handoff. The
 consumer role or multi-consumer claim must carry the return right. The
@@ -79,9 +92,8 @@ producer role or resize claim must carry the allocation right. The
 [current Core constructor](../../src/queues/core/assembly.rs) discards the
 recycler's initial rights and uses an unrestricted payload predicate.
 Verified dispatch still needs to retain those rights through returns,
-allocations, and final cleanup. It must also establish that each returned
-chunk is uniquely owned, with empty slots and a null successor, and
-preserve those facts until the allocator recovers it.
+allocations, and final cleanup. It must carry the slots' empty
+permissions and the successor's null history from return to allocation.
 
 Exclusive teardown consumes both idle rights and takes the exact head and
 tail snapshot while preserving the physical ring. Its wrapping distance is

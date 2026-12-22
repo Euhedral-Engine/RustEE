@@ -64,18 +64,20 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     /// Returns `None` if the front item is unavailable or another consumer is active.
     #[inline]
     pub fn poll(&self) -> Option<T> {
-        let _lock = self.core.try_lock_consumers()?;
-        // SAFETY: the lock makes this thread the only consumer until `_lock` drops.
-        unsafe { self.core.sc_poll() }
+        self.core.with_consumer_lock(None, || {
+            // SAFETY: The guard stays live until this callback returns.
+            unsafe { self.core.sc_poll() }
+        })
     }
 
     /// Runs `look` on the first item if it has been published, leaving it queued.
     /// Returns `None` if the front item is unavailable or another consumer is active.
     #[inline]
     pub fn peek_with<R>(&self, look: impl FnOnce(&T) -> R) -> Option<R> {
-        let _lock = self.core.try_lock_consumers()?;
-        // SAFETY: as for `poll`; the borrow ends inside `look`, before the lock is released.
-        unsafe { self.core.sc_peek() }.map(look)
+        self.core.with_consumer_lock(None, || {
+            // SAFETY: The shared borrow ends before the callback releases the guard.
+            unsafe { self.core.sc_peek() }.map(look)
+        })
     }
 
     /// Hands up to `limit` elements to `consume` in FIFO order and returns how many.
@@ -102,14 +104,14 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     ) -> u64 {
         let mut total = 0;
         while total < limit {
-            let Some(_lock) = self.core.try_lock_consumers() else {
-                break;
-            };
-            let batch = (limit - total).min(self.core.max_consume_batch());
-            // SAFETY: as for `poll`.
-            let drained = unsafe { self.core.sc_drain(&mut consume, &mut stop, batch) };
-            total += drained;
-            if drained < batch {
+            let completed = self.core.with_consumer_lock(false, || {
+                let batch = (limit - total).min(self.core.max_consume_batch());
+                // SAFETY: The guard stays live until this callback returns.
+                let drained = unsafe { self.core.sc_drain(&mut consume, &mut stop, batch) };
+                total += drained;
+                drained >= batch
+            });
+            if !completed {
                 break;
             }
         }

@@ -129,7 +129,13 @@ uses the matched LINK Acquire to follow the exact successor, clears both
 predecessor words, and calls the same
 [head update](../../src/queues/core/storage/boundary.rs) as the queue.
 That update stores the new head pointer and then releases the boundary
-head. The [old-slot check](../../tests/unit/queues/chunk/multi_producer_head/pre_crossing.rs)
+head. The [entry operation](../../src/queues/core/storage/boundary.rs)
+uses the matching boundary and successor allocation. It reads the
+marker and leaves a marker that is already set unchanged. A growing
+single producer instead waits for the consumer's entry Release. The
+[single-producer schedule](../../tests/unit/queues/chunk/growing_boundary.rs)
+follows that path and returns the predecessor before the producer
+updates its chunk cursor. The [old-slot check](../../tests/unit/queues/chunk/multi_producer_head/pre_crossing.rs)
 shows why a current-generation EMPTY or LINK at the frozen boundary
 prevents a FULL observation from advancing past it. A head publication
 after taking an earlier item preserves the bound. The full queue still

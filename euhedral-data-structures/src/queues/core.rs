@@ -79,6 +79,15 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         self.mc_lock.try_lock()
     }
 
+    /// Runs the operation while the consumer guard is live, including during unwinding.
+    #[inline(always)]
+    pub(crate) fn with_consumer_lock<R>(&self, unavailable: R, use_lock: impl FnOnce() -> R) -> R {
+        let Some(_lock) = self.try_lock_consumers() else {
+            return unavailable;
+        };
+        use_lock()
+    }
+
     pub(super) fn consumer_claim(&self) -> &QueueClaim {
         &self.mc_lock
     }
@@ -113,16 +122,6 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             Chunk::with_consumer_entry(self.config.ring().len(), CONSUMER_ENTERED)
         };
         box_lease::into_raw(chunk).0
-    }
-
-    /// Hands a fully consumed chunk to the pool, or frees it.
-    ///
-    /// # Safety
-    ///
-    /// `chunk` must be a chunk of this queue whose slots are all `EMPTY` and whose `next` is null, and
-    /// the caller must not touch it afterwards: a producer may reuse it at once.
-    unsafe fn release_chunk(&self, chunk: *mut Chunk<T, S>) {
-        self.shared.pool.push(unsafe { Box::from_raw(chunk) });
     }
 
     /// Ends `old` at the slot for `position` and continues in `next`.
@@ -514,8 +513,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         // SAFETY: only this consumer can change the head chunk.
         unsafe { self.consumer.advance_chunk_boundary(next, head) };
         // SAFETY: the sole consumer now holds the successor as its head chunk.
-        unsafe { &*next }.consumer_entered.publish();
-        unsafe { self.release_chunk(chunk_ptr) };
+        unsafe { self.consumer.publish_successor_entry(next) };
+        // SAFETY: All slots have been cleared and the consumer has left this chunk.
+        unsafe { self.shared.pool.return_retired(chunk_ptr) };
     }
 }
 
