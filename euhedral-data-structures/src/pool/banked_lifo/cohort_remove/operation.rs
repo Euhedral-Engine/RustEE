@@ -136,8 +136,27 @@ impl BankedLifo {
             receipt@.comparison.is_some() ==> {
                 let cas = receipt@.comparison.unwrap();
                 let (entered, finished) = receipt@.compared.unwrap();
-                let candidate = receipt@.allocation.claim.unwrap().key.index;
+                let claim = receipt@.allocation.claim.unwrap();
+                let candidate = claim.key.index;
+                let proposed = receipt@.proposed.unwrap();
+                let bound = self.encoding.physical_bound(available) as usize;
+                let (sampled, allocated) = receipt@.allocation_views;
+                let selected = root_epoch(head.fast.tagged.inline_registration(), observed.value().publication);
                 let new = self.encoding.word(available, candidate);
+                &&& receipt@.allocation.sweep.is_none()
+                &&& self.witnessed_record_claim(candidate, bound, claim, sampled, allocated)
+                &&& candidate != id && self.encoding.valid(available, candidate) && self.encoding.record_id(candidate)
+                &&& proposed.1.binding.key == claim.key
+                &&& proposed.1.binding.matches(&self.free_records, candidate)
+                &&& proposed.0.0 == claim.key.refs.1
+                &&& proposed.0.0 == self.records@[candidate as int].ref_count().id()
+                &&& proposed.1.epoch == selected.identity
+                &&& self.epoch_at(proposed.1.epoch.index(), proposed.1.epoch)
+                &&& EpochRegistration::described_by(proposed.1)
+                &&& EpochRegistration::from_record(proposed.1) == selected
+                &&& registered_epoch(proposed.1, self.free_epochs.keys(), head.fast.tagged.inline_registration())
+                &&& proposed.1.view == entered
+                &&& sampled.contains(old(view)@) && allocated.contains(sampled) && entered.contains(allocated)
                 &&& entered.contains(old(view)@) && final(view)@.contains(finished)
                 &&& cas.before.loc() == head.fast.tagged.cohort_loc() && cas.after.loc() == cas.before.loc()
                 &&& cas.event.success_order == AcqRel && cas.event.failure_order == Some(Acquire) && cas.event.weak == Some(false)
@@ -145,8 +164,16 @@ impl BankedLifo {
                 &&& if slot.is_some() {
                     let (prior, following) = cas.roots.unwrap();
                     &&& update_success(cas.before, cas.after, entered, finished, expected, new, AcqRel, cas.event)
+                    &&& prior.instance_id() == head.fast.tagged.record_log_id()
+                    &&& following.instance_id() == prior.instance_id()
+                    &&& prior.value().word == expected && following.value().word == new
+                    &&& prior.value().describes(self.encoding, self.free_records.start_id(), (available, id))
+                    &&& following.value().describes(self.encoding, self.free_records.start_id(), (available, candidate))
                     &&& prior.value().identity == observed.value().identity
                     &&& prior.value().publication == observed.value().publication
+                    &&& prior.value().tip == observed.value().tip
+                    &&& following.value().tip.0 == receipt@.owner.unwrap().write.value().successor
+                    &&& root_epoch(head.fast.tagged.inline_registration(), following.value().publication) == selected
                     &&& prior.key() == cas.event.load_timestamp && following.key() == prior.key() + 1
                     &&& prior.value().view == cas.event.load_message_view && following.value().view == cas.event.store_message_view
                     &&& cas.before.hist().is_max_timestamp(prior.key()) && cas.after.hist().is_max_timestamp(following.key())
@@ -293,6 +320,7 @@ impl BankedLifo {
         };
         proof_decl! {
             let ghost allocation = prepared.2@.3;
+            let ghost allocation_views = (prepared.2@.1, prepared.2@.2);
             let ghost before_cas = view@;
             if counter.is_some() {
                 support.snapshot().unwrap().forward(counter.unwrap(), settled_view, view@, 1);
@@ -308,7 +336,7 @@ impl BankedLifo {
             return {
                 proof_decl! { let tracked result = CohortRemoval {
                     owner: None, retry: Some((backed, pinned)), epoch_permit: None, raw_permit: None,
-                    comparison: None, allocation, proposed: None, compared: None, release: None,
+                    comparison: None, allocation, allocation_views, proposed: None, compared: None, release: None,
                 }; }
                 proof_with! { |= Tracked(result) }
                 None
@@ -371,7 +399,7 @@ impl BankedLifo {
                 owner.point.get_timestamp_monotonic(view@, after_cas);
                 let tracked result = CohortRemoval {
                     owner: effect.owner, retry: None, epoch_permit: permit, raw_permit: released.1,
-                    comparison: Some(compared.0), allocation, proposed: proposed_origin, compared: pair,
+                    comparison: Some(compared.0), allocation, allocation_views, proposed: proposed_origin, compared: pair,
                     release: if released.0@.0.is_some() { Some((released.0@.0.unwrap(), released.0@.1)) } else { None },
                 };
             }
@@ -391,7 +419,7 @@ impl BankedLifo {
                 let tracked result = CohortRemoval {
                     owner: None, retry: Some((retry, pinned)),
                     epoch_permit: None, raw_permit: None, comparison: Some(compared.0),
-                    allocation, proposed: proposed_origin, compared: pair,
+                    allocation, allocation_views, proposed: proposed_origin, compared: pair,
                     release: Some(released),
                 };
             }

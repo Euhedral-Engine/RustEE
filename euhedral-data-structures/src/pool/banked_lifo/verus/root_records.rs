@@ -67,6 +67,7 @@ pub(in crate::pool::banked_lifo) tracked struct CohortRemoval {
     pub tracked raw_permit: Option<RawActorRight>,
     pub tracked comparison: Option<CohortCas>,
     pub ghost allocation: RecordAllocation,
+    pub ghost allocation_views: (ThreadView, ThreadView),
     pub ghost proposed: Option<(PublicationKey, RecordPublication)>,
     pub ghost compared: Option<(ThreadView, ThreadView)>,
     pub ghost release: Option<(RecordDecrement, Option<(IdRelease, ThreadView)>)>,
