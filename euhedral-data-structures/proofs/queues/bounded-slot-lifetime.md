@@ -107,8 +107,8 @@ dispatch still needs to carry the writer across calls and across producer
 release and checkout. The checkout proof starts from the original writer
 and an explicit receiving view.
 
-Public dispatch still needs to use the checked front path. Poll needs the
-same-slot take, EMPTY write, and head Release. Peek needs the slot's shared
-value borrow to stay valid until the borrowed reference ends. Final cleanup
-needs a completed reader handback and a receiving view that covers the
-retained payloads.
+The checked front lookup carries the sampled head into poll. A successful
+poll takes the selected slot's item, writes EMPTY, and releases the exact
+next head. Public dispatch and producer reuse still need to carry that
+evidence. Peek needs to keep its shared slot borrow live until the reference
+ends. Final cleanup needs reader handback and a view covering retained payloads.

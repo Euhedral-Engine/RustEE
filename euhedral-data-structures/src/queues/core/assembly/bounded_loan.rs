@@ -85,7 +85,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         clippy::extra_unused_type_parameters,
         reason = "the bounded reader carries erased per-slot and cursor permissions"
     )]
-    #[verus_spec(slot =>
+    #[verus_spec(result =>
         with Ghost(binding): Ghost<FirstChunkBinding<T, S>>,
             Tracked(shared): Tracked<&PhysicalInvariant<R, E, V>>,
             Tracked(role): Tracked<&RoleRight>, Tracked(reader): Tracked<&PhysicalReader>,
@@ -103,12 +103,18 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         ensures
             final(view)@.contains(old(view)@),
             shared.constant().index(reader@.ticket) < binding.slot_values().len(),
-            *slot == binding.slot_values()[shared.constant().index(reader@.ticket) as int],
+            *result.0 == binding.slot_values()[shared.constant().index(reader@.ticket) as int],
+            result.1 == sample.1@.word, sample.0@.at(result.1),
+            sample.0@.position().word == self.head_counter().loc(),
+            sample.0@.position().published_stamp == sample.1@.read.timestamp,
+            sample.0@.position().completed == 0, sample.0@.position().limit == 1, !sample.0@.position().pending,
             sample.0@.position().first == 2 * reader@.ticket,
             sample.1@.at(self.head_counter().loc(), reader@.ticket, old(view)@, final(view)@),
         opens_invariants any
     )]
-    pub(in crate::queues) unsafe fn bounded_front_slot<R: Objective, E: Objective, V>(&self) -> &S {
+    pub(in crate::queues) unsafe fn bounded_front_slot<R: Objective, E: Objective, V>(
+        &self,
+    ) -> (&S, i64) {
         proof_decl! { let tracked cursor; let ghost head; }
         let position = {
             proof_with! { Tracked(shared), Tracked(reader), Tracked(view) => (Tracked(cursor), Ghost(head)) }
@@ -122,7 +128,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             self.bounded_head_slot(position)
         };
         proof_with! { |= (Tracked(cursor), Ghost(head)) }
-        slot
+        (slot, position)
     }
 
     /// The producer's actual Relaxed cursor read selects the original bounded allocation.
