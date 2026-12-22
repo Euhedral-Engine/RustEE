@@ -73,13 +73,14 @@ pub ghost struct RefState {
 }
 
 impl RefState {
-    pub open spec fn raw_pins(self, catalog: InstanceId, record: InstanceId) -> bool {
+    pub open spec fn raw_pins(self, catalog: InstanceId) -> bool {
         &&& self.raw_units.dom() == self.raw.dom()
         &&& forall|actor: nat| #[trigger] self.raw.dom().contains(actor) ==> {
             let right = self.raw[actor];
             let unit = self.raw_units[actor];
             &&& right.instance_id() == catalog && right.key() == actor
-            &&& right.value() == Some((record, self.region.first))
+            &&& self.publication.is_some()
+            &&& right.value() == Some((self.publication.unwrap().binding.key.refs.1, self.region.first))
             &&& unit.raw == Some(actor) && self.units.count(unit) == 1
         }
         &&& forall|unit: RefUnit| #[trigger] self.units.count(unit) > 0 && unit.raw.is_some() ==>
@@ -732,7 +733,7 @@ tokenized_state_machine! {
 
         #[invariant]
         pub fn raw_pin_rights(&self) -> bool {
-            self.raw_rights == self.state.raw && self.state.raw_pins(self.slot_catalog.0, self.record)
+            self.raw_rights == self.state.raw && self.state.raw_pins(self.slot_catalog.0)
         }
 
         #[invariant]
@@ -748,6 +749,20 @@ tokenized_state_machine! {
             self.state.rejected ==> {
                 &&& 0 < self.state.count <= self.state.raw.dom().len()
                 &&& !self.escrow_rights.dom().contains(self.state.region.first)
+            }
+        }
+
+        #[invariant]
+        pub fn current_rejection_known(&self) -> bool {
+            self.state.rejected ==
+                (self.state.count > 0 && self.rejections.dom().contains(self.state.region.first))
+        }
+
+        property! {
+            observe_current_rejection(birth: nat, coverage: RejectedCoverage) {
+                have rejections >= [birth => coverage];
+                require(pre.state.count > 0 && pre.state.region.first == birth);
+                assert(pre.state.rejected);
             }
         }
 
@@ -877,7 +892,7 @@ tokenized_state_machine! {
 
         property! {
             observe_raw_pins() {
-                assert(pre.state.raw_pins(pre.slot_catalog.0, pre.record));
+                assert(pre.state.raw_pins(pre.slot_catalog.0));
                 assert(pre.state.raw.dom().subset_of(Set::<nat>::range(0, pre.slot_catalog.1 as nat)));
             }
         }
@@ -920,7 +935,8 @@ tokenized_state_machine! {
                 let actor = right.key();
                 require(pre.state.count != 0 && region.first == pre.state.region.first && region.last >= pre.state.region.last);
                 require(right.instance_id() == pre.slot_catalog.0 && actor < pre.slot_catalog.1);
-                require(right.value() == Some((pre.record, region.first)));
+                require(pre.state.publication.is_some());
+                require(right.value() == Some((pre.state.publication.unwrap().binding.key.refs.1, region.first)));
                 require(!pre.state.raw.dom().contains(actor));
                 let unit = RefUnit { raw: Some(actor), birth: region.first, view: pre.state.start_view };
                 add refs += { unit };
@@ -1300,6 +1316,8 @@ impl ZeroReferenceCount {
             final(backing).0 == old(backing).0,
     {
         if self.retiring.is_some() {
+            BackingPred::project_rejected_census(*backing);
+            let census = BackingPred::rejected_census(*backing);
             let tracked row = self.retiring.tracked_take();
             backing.0.current_rejected(row.key(), row.value(), &backing.1.0, &row);
             let tracked live = backing.0.borrow_retiring_raw(row.key(), &backing.1.0);
@@ -1307,10 +1325,16 @@ impl ZeroReferenceCount {
             let tracked inventory_return = sample.clone();
             let tracked (Tracked(pin), Tracked(returned)) = backing.0.release_rejected(row.key(), row.value(), inventory_return,
                 &mut backing.1.0, row, inventory_return);
-            let key = row.value().binding.key;
-            let birth = row.value().birth;
-            backing.1.1.0.observed_raw_lane(pin.key(), Some((key.writer, birth)), &pin, &backing.1.1.1);
-            let tracked idle = backing.1.1.0.finish_raw_pin(pin.key(), key.writer, birth, pin, &mut backing.1.1.1);
+            let origin = row.key();
+            let actor = pin.key();
+            backing.1.1.0.observed_raw_lane(actor, Some(origin), &pin, &backing.1.1.1);
+            assert(census.1.get(actor) == Some(origin));
+            let tracked idle = backing.1.1.0.finish_raw_pin(actor, origin.0, origin.1, pin, &mut backing.1.1.1);
+            let next = BackingPred::rejected_census(*backing);
+            assert(next.0.remove(row.key()) =~= census.0.remove(row.key()));
+            assert(next.1.remove(idle.key()) =~= census.1.remove(idle.key()));
+            super::rejected_records::update_rejected_lanes(census, next, row.key(), Some(idle.key()));
+            BackingPred::seal_rejected_census(*backing);
             self.retirement_returned = Some(returned);
             Some(idle)
         } else { None }
@@ -1396,7 +1420,7 @@ impl RawRetainer {
         &&& self.present_after(decrement, catalog, amount)
         &&& self.permit.instance_id() == catalog.0
         &&& self.permit.key() == self.actor
-        &&& self.permit.value() == Some((origin.binding.key.writer, decrement.subject.0.1))
+        &&& self.permit.value() == Some(decrement.subject.0)
     }
 
     pub(in crate::pool::banked_lifo) proof fn project(
@@ -1414,6 +1438,7 @@ impl RawRetainer {
             state.instance_id() == model.id(),
             decrement.subject.0.0 == model.id(),
             decrement.subject.1.binding.key.writer == model.record(),
+            decrement.subject.1.binding.key.refs.1 == model.id(),
             state.value().region.first == decrement.subject.0.1,
             state.value().region.last == decrement.event.load_timestamp + 1,
             state.value().publication == Some(decrement.subject.1),

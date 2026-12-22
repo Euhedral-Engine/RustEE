@@ -629,8 +629,7 @@ impl TaggedHead {
                                 bundle.forward_for(count.key(), step.store_message_view, vs@, amount);
                                 let tracked right = escrow.tracked_unwrap();
                                 let tracked catalog = catalog.tracked_unwrap();
-                                let tracked settled = count.escrow_current_unit(units, right, catalog, escrow_credit, vs@,
-                                    &mut registered.1.1.1);
+                                let tracked settled = count.escrow_current_unit(units, right, catalog, escrow_credit, vs@, &mut registered);
                                 ready_actor = Some(settled.1);
                                 pin = Some(settled.0);
                             } else {

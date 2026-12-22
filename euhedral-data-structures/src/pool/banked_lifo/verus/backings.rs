@@ -18,7 +18,7 @@ use super::pending::MemberIssue;
 use super::refs_model::{
     CoverageUpdate, RecordPublication, ReferenceUnits, RejectedBirth, RejectedCoverage, ref_model,
 };
-use super::rejected_records::{RejectedKey, RejectedRecord};
+use super::rejected_records::{RejectedKey, RejectedRecord, rejected_lanes_match};
 use super::slot_actors::{RawActorRight, RawLaneCensus, SlotActorCatalog};
 
 euhedral_weak_memory::objective_tokens!(backings {
@@ -505,6 +505,13 @@ tokenized_state_machine! {
         }
 
         property! {
+            live_rejection_has_origin(key: RejectedKey) {
+                require(pre.state.rejected.dom().contains(key));
+                assert(pre.state.rejected_origins.dom().contains(key));
+            }
+        }
+
+        property! {
             borrow_rejection(key: RejectedKey) {
                 require(pre.state.rejected_origins.dom().contains(key));
                 let birth = pre.state.rejected_origins[key];
@@ -516,7 +523,7 @@ tokenized_state_machine! {
         property! {
             current_rejected(key: RejectedKey, row: RejectedRecord) {
                 have rejected_rows >= [key => row];
-                assert(pre.state.rejected.get(key) == Some(row) && row.catalog == pre.catalog);
+                assert(pre.state.rejected.get(key) == Some(row) && row.catalog == pre.catalog && row.valid(key));
             }
         }
 
@@ -856,9 +863,30 @@ impl BackingPred {
         state.1.1.0.id() == state.0.catalog() && state.1.1.1.instance_id() == state.0.catalog()
     }
 
+    pub open spec fn rejected_census(state: BackingState) ->
+        (Map<RejectedKey, RejectedRecord>, Map<nat, RejectedKey>)
+    {
+        (state.1.0.value().rejected, state.1.1.1.value())
+    }
+
+    pub closed spec fn accounts_rejected(state: BackingState) -> bool {
+        let census = Self::rejected_census(state);
+        rejected_lanes_match(census.0, census.1)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn project_rejected_census(state: BackingState)
+        requires Self::accounts_rejected(state),
+        ensures rejected_lanes_match(Self::rejected_census(state).0, Self::rejected_census(state).1),
+    {}
+
+    pub(in crate::pool::banked_lifo) proof fn seal_rejected_census(state: BackingState)
+        requires rejected_lanes_match(Self::rejected_census(state).0, Self::rejected_census(state).1),
+        ensures Self::accounts_rejected(state),
+    {}
+
     pub open spec fn well_formed(state: BackingState, registry: InstanceId) -> bool {
         &&& state.0.id() == registry && state.1.0.instance_id() == registry
-        &&& Self::catalog_matches(state)
+        &&& Self::catalog_matches(state) && Self::accounts_rejected(state)
         &&& state.1.0.value().editing.is_none()
         &&& forall|member: MemberKey| #[trigger] state.1.0.value().members.dom().contains(member) ==> {
             let support = state.1.0.value().members[member];
@@ -1081,7 +1109,7 @@ impl BackingPred {
             final(state).0 == old(state).0,
             final(state).1.0.instance_id() == member.instance_id(),
             final(state).1.1 == old(state).1.1,
-            Self::catalog_matches(*final(state)),
+            Self::catalog_matches(*final(state)), Self::accounts_rejected(*final(state)),
             final(state).1.0.value() == (BackingLedger { editing: Some(member.key()), ..old(state).1.0.value() }),
             final(state).1.0.value().members.dom().contains(member.key()),
             support == old(state).1.0.value().members[member.key()], support.matches(member.key()),
@@ -1099,7 +1127,7 @@ impl BackingPred {
     ) -> (tracked member: MemberHandle)
         requires
             old(state).1.0.instance_id() == old(state).0.id(),
-            Self::catalog_matches(*old(state)),
+            Self::catalog_matches(*old(state)), Self::accounts_rejected(*old(state)),
             old(state).1.0.value().editing == Some(key),
             old(state).1.0.value().members.dom().contains(key),
             support.matches(key), support.record.is_some(),
@@ -1248,6 +1276,7 @@ impl BackingPred {
             model.id() == key.refs.1 && refs.instance_id() == key.refs.1 && refs.value().count == 0,
         ensures
             Self::well_formed(*final(state), permit.instance_id()), final(state).0 == old(state).0,
+            Self::rejected_census(*final(state)) == Self::rejected_census(*old(state)),
             idle.instance_id() == permit.instance_id(), idle.key() == permit.key(),
             idle.value() == ChargeRole::Idle,
     {

@@ -25,7 +25,9 @@ use vstd::tokens::InstanceId;
 #[cfg(verus_keep_ghost)]
 use super::free_ids::FreeIds;
 #[cfg(verus_keep_ghost)]
-use super::trusted::backings::{BackingInvariant, BackingPred, ChargeRole, RecordSupport, RootKey};
+use super::trusted::backings::{
+    BackingInvariant, BackingPred, BackingState, ChargeRole, RecordSupport, RootKey,
+};
 #[cfg(verus_keep_ghost)]
 use super::trusted::create_open_invariant_credit;
 #[cfg(verus_keep_ghost)]
@@ -44,11 +46,11 @@ use super::trusted::refs_model::{
     release_debt_cover, units, units_weight,
 };
 #[cfg(verus_keep_ghost)]
-use super::trusted::rejected_records::{RejectedHandoff, covers_handoff};
+use super::trusted::rejected_records::{
+    RejectedHandoff, covers_handoff, project_live_raw_lanes, update_rejected_lanes,
+};
 #[cfg(verus_keep_ghost)]
 use super::trusted::root_records::{RootBudget, RootPinSource, RootZeroProgress};
-#[cfg(verus_keep_ghost)]
-use super::trusted::slot_actors::RawLaneCensus;
 #[cfg(verus_keep_ghost)]
 use super::trusted::wrapping_sub;
 use super::trusted::{CountLog, CountWrites, MetadataKey, RefModel, RejectedRow};
@@ -342,27 +344,31 @@ impl ReferenceCount {
     pub(in crate::pool::banked_lifo) proof fn escrow_current_unit(
         tracked &self, tracked held: ReferenceUnits, tracked right: EscrowRight,
         tracked catalog: &SlotActorCatalog, tracked credit: OpenInvariantCredit, view: ThreadView,
-        tracked lanes: &mut RawLaneCensus,
+        tracked backing: &mut BackingState,
     ) -> (tracked result: (ReferenceUnits, RawActorRight))
         requires
             self.wf(), held.acquired(self, view, 1), held.raw_actor().is_some(),
             carries_raw(held.token.multiset(), held.raw_actor()),
             right.instance_id() == self.id() && right.key() == held.birth,
             (catalog.id(), catalog.capacity()) == self.slot_catalog(),
-            old(lanes).instance_id() == catalog.id(),
+            BackingPred::well_formed(*old(backing), self.backing_id()),
+            old(backing).1.1.1.instance_id() == catalog.id(),
         ensures
             result.0.acquired(self, view, 1), result.0.ordinary(),
             result.0.birth == held.birth && result.0.publication == held.publication,
             result.1.instance_id() == catalog.id() && result.1.key() == held.raw_actor().unwrap(),
             result.1.value().is_none(),
-            final(lanes).instance_id() == catalog.id(),
-            final(lanes).value() == old(lanes).value().remove(held.raw_actor().unwrap()),
+            BackingPred::well_formed(*final(backing), self.backing_id()),
+            final(backing).0 == old(backing).0 && final(backing).1.0 == old(backing).1.0,
+            final(backing).1.1.0 == old(backing).1.1.0,
+            final(backing).1.1.1.instance_id() == catalog.id(),
+            final(backing).1.1.1.value() == old(backing).1.1.1.value().remove(held.raw_actor().unwrap()),
         opens_invariants [self.namespace()]
     {
         let tracked invariant = self.proof_invariant();
         let tracked result;
         open_atomic_invariant_in_proof!(credit => invariant.inner() => reference => {
-            result = self.escrow_unit(&mut reference, held, right, catalog, view, lanes);
+            result = self.escrow_unit(&mut reference, held, right, catalog, view, backing);
         });
         result
     }
@@ -370,7 +376,7 @@ impl ReferenceCount {
     pub(super) proof fn escrow_unit(
         tracked &self, tracked reference: &mut State, tracked mut held: ReferenceUnits,
         tracked right: EscrowRight, tracked catalog: &SlotActorCatalog, view: ThreadView,
-        tracked lanes: &mut RawLaneCensus,
+        tracked backing: &mut BackingState,
     ) -> (tracked result: (ReferenceUnits, RawActorRight))
         requires
             self.wf(), RefPred::inv((self.key(), self.backing_id(), self.history_id(), self.slot_catalog(), self.epoch_ids()), *old(reference)),
@@ -378,7 +384,8 @@ impl ReferenceCount {
             carries_raw(held.token.multiset(), held.raw_actor()),
             right.instance_id() == self.id() && right.key() == held.birth,
             (catalog.id(), catalog.capacity()) == self.slot_catalog(),
-            old(lanes).instance_id() == catalog.id(),
+            BackingPred::well_formed(*old(backing), self.backing_id()),
+            old(backing).1.1.1.instance_id() == catalog.id(),
         ensures
             RefPred::inv((self.key(), self.backing_id(), self.history_id(), self.slot_catalog(), self.epoch_ids()), *final(reference)),
             final(reference).0 == old(reference).0,
@@ -386,8 +393,11 @@ impl ReferenceCount {
             result.0.birth == held.birth && result.0.publication == held.publication,
             result.1.instance_id() == catalog.id() && result.1.key() == held.raw_actor().unwrap(),
             result.1.value().is_none(),
-            final(lanes).instance_id() == catalog.id(),
-            final(lanes).value() == old(lanes).value().remove(held.raw_actor().unwrap()),
+            BackingPred::well_formed(*final(backing), self.backing_id()),
+            final(backing).0 == old(backing).0 && final(backing).1.0 == old(backing).1.0,
+            final(backing).1.1.0 == old(backing).1.1.0,
+            final(backing).1.1.1.instance_id() == catalog.id(),
+            final(backing).1.1.1.value() == old(backing).1.1.1.value().remove(held.raw_actor().unwrap()),
     {
         let tracked (point, (ledger, (_, rejected))) = reference;
         let old = ledger.value();
@@ -407,6 +417,10 @@ impl ReferenceCount {
         super::trusted::lemma_multiset_empty_len(remaining);
         model.observe_unspent_escrow(held.birth, ledger, &right);
         assert(rejected.is_none());
+        backing.0.no_live_rejected_row(&backing.1.0, model, ledger);
+        BackingPred::project_rejected_census(*backing);
+        let census = BackingPred::rejected_census(*backing);
+        let key = (self.id(), held.birth);
         let tracked (Tracked(ordinary), Tracked(charged)) = model.escrow(unit, actor, ledger, pinned, right);
         held.token.insert(ordinary);
         let ordinary_unit = RefUnit { raw: None, ..unit };
@@ -420,7 +434,12 @@ impl ReferenceCount {
             assert(ledger.value().units.count(kept) > 0);
             assert(debt.seen(kept.view));
         }
-        let tracked ready = catalog.finish_raw_pin(actor, self.key().writer, held.birth, charged, lanes);
+        catalog.observed_raw_lane(actor, Some(key), &charged, &backing.1.1.1);
+        let tracked ready = catalog.finish_raw_pin(actor, self.id(), held.birth, charged, &mut backing.1.1.1);
+        let next = BackingPred::rejected_census(*backing);
+        assert(next.1.remove(actor) =~= census.1.remove(actor));
+        update_rejected_lanes(census, next, key, Some(actor));
+        BackingPred::seal_rejected_census(*backing);
         (held, ready)
     }
 
@@ -782,7 +801,15 @@ impl ReferenceCount {
                             raw.unique(duplicate);
                             assert(false);
                         }
-                        let tracked charged = catalog.start_raw_pin(id, actor.value(), self.key().writer, region.first,
+                        BackingPred::project_rejected_census(registered);
+                        let census = BackingPred::rejected_census(registered);
+                        let key = (self.id(), region.first);
+                        assert(state.value().count > 0);
+                        if rejected.is_none() {
+                            registered.0.no_live_rejected_row(&registered.1.0, model, &state);
+                        }
+                        catalog.observed_raw_lane(id, None, &raw, &registered.1.1.1);
+                        let tracked charged = catalog.start_raw_pin(id, actor.value(), self.id(), region.first,
                             actor, raw, &mut registered.1.1.1);
                         let tracked (Tracked(unit), Tracked(publication)) = model.take(region, charged, &mut state, charged);
                         if rejected.is_some() {
@@ -790,7 +817,14 @@ impl ReferenceCount {
                             model.observe_rejected_raw(&state);
                             let tracked update = model.register_coverage_update(&mut state);
                             rejected = Some(registered.0.apply_coverage(&mut registered.1.0, row, update, None));
+                            let actors = state.value().raw_units.dom();
+                            project_live_raw_lanes(catalog, &registered.1.1.1, model, &state, actors);
                         }
+                        let next_census = BackingPred::rejected_census(registered);
+                        assert(next_census.0.remove(key) =~= census.0.remove(key));
+                        assert(next_census.1.remove(id) =~= census.1.remove(id));
+                        update_rejected_lanes(census, next_census, key, Some(id));
+                        BackingPred::seal_rejected_census(registered);
                         model.bounded_count(&state);
                         preserve_history_bound(before, point, event.load_timestamp + 1, next, event.store_message_view,
                             pin_limit(self.slot_catalog().1));
@@ -959,7 +993,13 @@ impl ReferenceCount {
                             pin_limit(self.slot_catalog().1));
                         self.log.borrow().append(event.load_timestamp + 1, next, event.store_message_view, &mut writes);
                         let old_model = state.value();
+                        BackingPred::project_rejected_census(registered);
+                        let census = BackingPred::rejected_census(registered);
+                        let key = (self.id(), held.birth);
                         self.model.borrow().coverage_not_future(&state);
+                        if rejected.is_none() {
+                            registered.0.no_live_rejected_row(&registered.1.0, self.model.borrow(), &state);
+                        }
                         if unspent.is_some() {
                             let tracked right = unspent.tracked_borrow();
                             self.model.borrow().observe_unspent_escrow(held.birth, &state, right);
@@ -1020,6 +1060,7 @@ impl ReferenceCount {
                                 let tracked row = rejected.tracked_unwrap();
                                 let tracked update = self.model.borrow().register_coverage_update(&mut state);
                                 let tracked final_right = charged.tracked_take();
+                                registered.1.1.0.observed_raw_lane(final_right.key(), Some(key), &final_right, &registered.1.1.1);
                                 Some(registered.0.apply_coverage(&mut registered.1.0, row, update, Some(final_right)))
                             } else { None };
                             rejected = None;
@@ -1037,7 +1078,8 @@ impl ReferenceCount {
                             let tracked right = charged.tracked_unwrap();
                             assert(right == old_model.raw[actor.unwrap()]);
                             let tracked catalog = raw.tracked_unwrap();
-                            Some(catalog.finish_raw_pin(actor.unwrap(), self.key().writer, held.birth, right, &mut registered.1.1.1))
+                            catalog.observed_raw_lane(actor.unwrap(), Some(key), &right, &registered.1.1.1);
+                            Some(catalog.finish_raw_pin(actor.unwrap(), self.id(), held.birth, right, &mut registered.1.1.1))
                         } else {
                             None
                         };
@@ -1063,6 +1105,20 @@ impl ReferenceCount {
                                 rejected = Some(registered.0.apply_coverage(&mut registered.1.0, row, update, None));
                             }
                         }
+                        if rejected.is_some() {
+                            let actors = state.value().raw_units.dom();
+                            self.model.borrow().observe_rejected_raw(&state);
+                            project_live_raw_lanes(&registered.1.1.0, &registered.1.1.1, self.model.borrow(), &state, actors);
+                        }
+                        let cleared = if returned.is_some() { actor } else { None };
+                        let next_census = BackingPred::rejected_census(registered);
+                        assert(next_census.0.remove(key) =~= census.0.remove(key));
+                        if cleared.is_some() {
+                            let id = cleared.unwrap();
+                            assert(next_census.1.remove(id) =~= census.1.remove(id));
+                        }
+                        update_rejected_lanes(census, next_census, key, cleared);
+                        BackingPred::seal_rejected_census(registered);
                         evidence = (before, point, event);
                         contents = (point, (state, (writes, rejected)));
                     }

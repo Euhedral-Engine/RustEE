@@ -11,7 +11,7 @@ use super::metadata::MetadataBinding;
 use super::refs_model::{
     CoverageUpdate, RawRetainer, RecordDecrement, RejectedBirth, RejectedCoverage, ref_model,
 };
-use super::slot_actors::RawActorRight;
+use super::slot_actors::{RawActorRight, RawLaneCensus, SlotActorCatalog};
 
 verus! {
 
@@ -59,6 +59,16 @@ impl RejectedRecord {
         }
     }
 
+    pub open spec fn payers(self) -> Set<nat> {
+        if self.raw.is_some() {
+            self.raw.unwrap()
+        } else if self.retiring_actor.is_some() {
+            Set::empty().insert(self.retiring_actor.unwrap())
+        } else {
+            Set::empty()
+        }
+    }
+
     pub open spec fn describes(self, update: RejectedCoverage) -> bool {
         &&& self.catalog == update.catalog && self.binding == update.binding && self.birth == update.birth
         &&& self.at == update.at && self.raw == update.raw && self.retiring_actor == update.retiring_actor
@@ -69,7 +79,7 @@ impl RejectedRecord {
     }
 
     pub open spec fn holds_final_right(self, right: RawActorRight) -> bool {
-        self.owns_actor_right(right) && right.value() == Some((self.binding.key.writer, self.birth))
+        self.owns_actor_right(right) && right.value() == Some((self.binding.key.refs.1, self.birth))
     }
 
     pub open spec fn returned_by(self, returned: bitmap_inventory::samples) -> bool {
@@ -82,7 +92,115 @@ impl RejectedRecord {
 
 }
 
+pub open spec fn rejected_lanes_match(
+    rows: Map<RejectedKey, RejectedRecord>, lanes: Map<nat, RejectedKey>,
+) -> bool {
+    forall|key: RejectedKey, actor: nat|
+        rows.dom().contains(key) && #[trigger] rows[key].payers().contains(actor)
+            ==> lanes.get(actor) == Some(key)
+}
+
+pub(in crate::pool::banked_lifo) proof fn update_rejected_lanes(
+    before: (Map<RejectedKey, RejectedRecord>, Map<nat, RejectedKey>),
+    after: (Map<RejectedKey, RejectedRecord>, Map<nat, RejectedKey>),
+    key: RejectedKey, actor: Option<nat>,
+)
+    requires
+        rejected_lanes_match(before.0, before.1),
+        after.0.remove(key) == before.0.remove(key),
+        if actor.is_some() {
+            &&& before.1.get(actor.unwrap()).is_none() || before.1.get(actor.unwrap()) == Some(key)
+            &&& after.1.remove(actor.unwrap()) == before.1.remove(actor.unwrap())
+        } else {
+            after.1 == before.1
+        },
+        forall|payer: nat| after.0.dom().contains(key) && #[trigger] after.0[key].payers().contains(payer)
+            ==> after.1.get(payer) == Some(key),
+    ensures rejected_lanes_match(after.0, after.1),
+{
+    assert forall|current: RejectedKey, payer: nat| after.0.dom().contains(current)
+        && #[trigger] after.0[current].payers().contains(payer) implies after.1.get(payer) == Some(current) by {
+        if current == key {
+            assert(after.0[key].payers().contains(payer));
+        } else {
+            assert(after.0.remove(key).dom().contains(current));
+            assert(before.0.remove(key).dom().contains(current));
+            assert(before.0.dom().contains(current));
+            assert(before.0[current] == before.0.remove(key)[current]);
+            assert(after.0[current] == after.0.remove(key)[current]);
+            assert(before.0[current].payers().contains(payer));
+            assert(before.1.get(payer) == Some(current));
+            if actor.is_some() {
+                let changed = actor.unwrap();
+                assert(payer != changed);
+                assert(before.1.dom().contains(payer));
+                assert(before.1.remove(changed).dom().contains(payer));
+                assert(after.1.remove(changed).dom().contains(payer));
+                assert(after.1.dom().contains(payer));
+                assert(after.1[payer] == after.1.remove(changed)[payer]);
+                assert(before.1[payer] == before.1.remove(changed)[payer]);
+            }
+        }
+    }
+}
+
+/// Match every live actor of this record against the authoritative catalog,
+/// using its actual raw rights while the count and backing invariants are open.
+pub(in crate::pool::banked_lifo) proof fn project_live_raw_lanes(
+    tracked catalog: &SlotActorCatalog, tracked lanes: &RawLaneCensus,
+    tracked model: &ref_model::Instance, tracked refs: &ref_model::state, actors: Set<nat>,
+)
+    requires
+        lanes.instance_id() == catalog.id(), model.slot_catalog().0 == catalog.id(),
+        refs.instance_id() == model.id(),
+        refs.value().publication.is_some(), refs.value().publication.unwrap().binding.key.refs.1 == model.id(),
+        actors.subset_of(refs.value().raw.dom()),
+    ensures
+        forall|actor: nat| #[trigger] actors.contains(actor)
+            ==> lanes.value().get(actor) == Some((model.id(), refs.value().region.first)),
+    decreases actors.len(),
+{
+    if !actors.is_empty() {
+        let actor = actors.choose();
+        model.observe_raw_pins(refs);
+        assert(refs.value().raw.dom().contains(actor));
+        let tracked right = model.guard_raw(actor, refs);
+        let origin = Some((model.id(), refs.value().region.first));
+        assert(*right == refs.value().raw[actor]);
+        assert(right.key() == actor && right.value() == origin);
+        catalog.observed_raw_lane(actor, origin, right, lanes);
+        let remaining = actors.remove(actor);
+        project_live_raw_lanes(catalog, lanes, model, refs, remaining);
+        assert forall|payer: nat| #[trigger] actors.contains(payer) implies lanes.value().get(payer) == origin by {
+            if payer != actor {
+                assert(remaining.contains(payer));
+            }
+        }
+    }
+}
+
 impl backings::Instance {
+    /// A shared row for a positive generation must have its authenticated
+    /// rejection in the same reference-count model.
+    pub(in crate::pool::banked_lifo) proof fn no_live_rejected_row(
+        tracked &self, tracked ledger: &backings::state,
+        tracked model: &ref_model::Instance, tracked refs: &ref_model::state,
+    )
+        requires
+            ledger.instance_id() == self.id(), refs.instance_id() == model.id(),
+            refs.value().count > 0, !refs.value().rejected,
+        ensures !ledger.value().rejected.dom().contains((model.id(), refs.value().region.first)),
+    {
+        let key = (model.id(), refs.value().region.first);
+        if ledger.value().rejected.dom().contains(key) {
+            self.live_rejection_has_origin(key, ledger);
+            let tracked rejected = self.borrow_rejection(key, ledger);
+            assert(rejected.instance_id() == model.id() && rejected.key() == refs.value().region.first);
+            model.observe_current_rejection(rejected.key(), rejected.value(), refs, rejected);
+            assert(false);
+        }
+    }
+
     pub(in crate::pool::banked_lifo) proof fn apply_coverage(
         tracked &self, tracked state: &mut backings::state, tracked row: RejectedRow,
         tracked update: CoverageUpdate, tracked retiring: Option<RawActorRight>,
