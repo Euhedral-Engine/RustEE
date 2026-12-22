@@ -271,7 +271,12 @@ pub(super) fn proven_problems(
                     "vstd::cell::pcell_maybe_uninit::PCell"
                         | "vstd::cell::pcell_maybe_uninit::PointsTo"
                 );
-            if !ALLOWED_VSTD.contains(&name.as_str()) && !is_tagged_cell {
+            let cursor_cell = path == "euhedral-data-structures/src/queues/core/storage.rs"
+                && matches!(
+                    name.as_str(),
+                    "vstd::cell::pcell::PCell" | "vstd::cell::pcell::PointsTo"
+                );
+            if !ALLOWED_VSTD.contains(&name.as_str()) && !is_tagged_cell && !cursor_cell {
                 add(
                     at,
                     "vstd name",
@@ -968,7 +973,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         "queues/core.rs" => &[(
             "impl<T, S: SlotStorage<T>> Drop for Core<T, S> {",
             "fn drop(&mut self) {
-                let mut chunk = *self.consumer.head_chunk.get_mut();
+                let mut chunk = unsafe { self.consumer.read_chunk() };
                 while !chunk.is_null() {
                     let boxed = unsafe { Box::from_raw(chunk) };
                     chunk = boxed.next.load(Ordering::Relaxed);
@@ -1213,6 +1218,46 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             "tagged payload cleanup",
         ));
     }
+    if file == "queues/core/storage.rs" {
+        let consumer =
+            unique_item_body(tokens, "#[verus_verify] impl<C> ConsumerState<C> {").unwrap_or(&[]);
+        let producer =
+            unique_item_body(tokens, "#[verus_verify] impl<C> ProducerState<C> {").unwrap_or(&[]);
+        problems.extend(required_effects(
+            consumer,
+            &[
+                (
+                    "new",
+                    "let (head_chunk, _pointer) = PCell::new(first); Self { head, head_chunk }",
+                ),
+                (
+                    "read_chunk",
+                    "verus_exec_expr! { self.head_chunk.read(Tracked(permission)) }",
+                ),
+                (
+                    "write_chunk",
+                    "verus_exec_expr! { self.head_chunk.write(Tracked(permission), pointer) }",
+                ),
+            ],
+            "consumer cursor",
+        ));
+        problems.extend(required_effects(
+            producer,
+            &[
+                ("new", "let (tail_chunk, _points, _view, _stamp) = PAtomicWeakPtr::new(first);
+                    let (waiting_for_entry, _waiting) = PCell::new(false);
+                    Self { epoch, tail_chunk, waiting_for_entry, }"),
+                ("read_chunk", "let (pointer, _read) = verus_exec_expr! {
+                    self.tail_chunk.load(Ordering::Relaxed, Tracked(view), Tracked(points))
+                }; pointer"),
+                ("write_chunk", "let _write = verus_exec_expr! {
+                    self.tail_chunk.store(pointer, Ordering::Relaxed, Tracked(view), Tracked(points))
+                }; ()"),
+                ("waiting", "verus_exec_expr! { self.waiting_for_entry.borrow_mut(Tracked(permission)) }"),
+            ],
+            "producer cursor",
+        ));
+    }
     if file == "queues/core.rs" {
         problems.extend(required_effects(
             tokens,
@@ -1234,7 +1279,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 (
                     "sc_slot",
                     "loop {
-                        let chunk_ptr = unsafe { *self.consumer.head_chunk.get() };
+                        let chunk_ptr = unsafe { self.consumer.read_chunk() };
                         let chunk = unsafe { &*chunk_ptr };
                         let slot = unsafe { self.slot_at(chunk, head) };
                         match slot.state() {
@@ -1252,7 +1297,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                         unsafe { self.slot_at(chunk, head).clear_link() };
                         chunk.next.clear(); next
                     };
-                    unsafe { *self.consumer.head_chunk.get() = next };
+                    unsafe { self.consumer.write_chunk(next) };
                     self.consumer.head.publish_boundary(head);
                     unsafe { &*next }.consumer_entered.publish();
                     unsafe { self.release_chunk(chunk_ptr) };",
@@ -1260,7 +1305,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 (
                     "mp_resize",
                     "let next = self.allocate_chunk::<true>();
-                    self.producer.tail_chunk.store(next, Ordering::Relaxed);
+                    self.producer.write_chunk(next);
                     self.producer.epoch.mp_install_epoch(tail, self.config.window());
                     unsafe { self.link(old, next, tail) };
                     self.tail.mp_finish_resize(); next",

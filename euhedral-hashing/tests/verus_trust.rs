@@ -1690,3 +1690,71 @@ fn the_tagged_objective_guard_belongs_to_the_pinned_native_source() {
             .any(|(_, problem)| problem.contains("Verus-only code"))
     );
 }
+
+#[test]
+fn queue_cursor_permissions_remain_scoped_to_the_checked_fields() {
+    const CURSOR: &str = "euhedral-data-structures/src/queues/core/storage.rs";
+    const FOREIGN: &str = "euhedral-data-structures/src/queues/core/foreign.rs";
+    for use_clause in [
+        "use vstd::cell::pcell::PCell;",
+        "use vstd::cell::pcell::PointsTo;",
+    ] {
+        let imported = tokens(use_clause);
+        assert!(proven_problems(CURSOR, &imported, false, true, None).is_empty());
+        let elsewhere = proven_problems(FOREIGN, &imported, false, true, None);
+        assert!(
+            elsewhere
+                .iter()
+                .any(|(_, problem)| problem.contains("vstd name"))
+        );
+    }
+    let other_cell = tokens("use vstd::cell::pcell_maybe_uninit::PCell;");
+    assert!(
+        proven_problems(CURSOR, &other_cell, false, true, None)
+            .iter()
+            .any(|(_, problem)| problem.contains("vstd name"))
+    );
+
+    const TAGGED: &str = "euhedral-data-structures/src/queues/chunk/tagged_payload.rs";
+    for use_clause in [
+        "use vstd::cell::pcell_maybe_uninit::PCell;",
+        "use vstd::cell::pcell_maybe_uninit::PointsTo;",
+    ] {
+        let imported = tokens(use_clause);
+        assert!(proven_problems(TAGGED, &imported, false, true, None).is_empty());
+        for elsewhere in [CURSOR, FOREIGN] {
+            assert!(
+                proven_problems(elsewhere, &imported, false, true, None)
+                    .iter()
+                    .any(|(_, problem)| problem.contains("vstd name"))
+            );
+        }
+    }
+
+    let (_, _, sources) = read_workspace();
+    let cursor = sources.iter().find(|source| source.path == CURSOR).unwrap();
+    assert!(cleanup_effect_problems(CURSOR, &tokens(&cursor.text)).is_empty());
+    for (before, after, diagnostic) in [
+        (
+            "self.head_chunk.write(Tracked(permission), pointer)",
+            "self.head_chunk.write(Tracked(permission), std::ptr::null_mut())",
+            "consumer cursor: write_chunk",
+        ),
+        (
+            "self.tail_chunk.load(Ordering::Relaxed, Tracked(view), Tracked(points))",
+            "self.tail_chunk.load(Ordering::Acquire, Tracked(view), Tracked(points))",
+            "producer cursor: read_chunk",
+        ),
+        (
+            "self.waiting_for_entry.borrow_mut(Tracked(permission))",
+            "self.waiting_for_entry.borrow(Tracked(permission))",
+            "producer cursor: waiting",
+        ),
+    ] {
+        assert_eq!(cursor.text.matches(before).count(), 1);
+        let mutant = cursor.text.replacen(before, after, 1);
+        let problems = cleanup_effect_problems(CURSOR, &tokens(&mutant));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].1.contains(diagnostic), "{problems:?}");
+    }
+}

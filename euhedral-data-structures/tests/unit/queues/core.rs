@@ -86,7 +86,7 @@ fn size_is_empty_when_the_consumer_wraps_before_the_producer_commits_its_tail() 
         let core = Core::bounded(3, false, false);
         set_empty_tickets(&core, position);
         // SAFETY: this test owns both roles and runs the consumer between payload and tail publication.
-        let chunk = unsafe { &*core.producer.tail_chunk.load(Ordering::Relaxed) };
+        let chunk = unsafe { &*core.producer.read_chunk() };
         unsafe { core.slot_at(chunk, position).publish(42) };
 
         assert_eq!(unsafe { core.sc_poll() }, Some(42));
@@ -343,7 +343,7 @@ fn a_resize_keeps_its_first_slot_when_epoch_renewal_races_its_install() {
             }
             let resize_tail = core.tail.mp_observe();
             let resize_epoch = core.producer.epoch.mp_observe();
-            let old = core.producer.tail_chunk.load(Ordering::Relaxed);
+            let old = core.producer.read_chunk();
             let resize_head = core.consumer.head.mp_observe();
             assert_eq!((resize_tail, resize_epoch, resize_head), (6, 6, 0));
             assert_eq!(resize_tail.wrapping_sub(resize_head), core.config.window());
@@ -402,7 +402,7 @@ fn a_stale_resize_attempt_uses_the_published_head_before_retrying() {
             assert_eq!(core.mp_offer(item), Ok(()));
         }
         let tail = core.tail.mp_observe();
-        let old = core.producer.tail_chunk.load(Ordering::Relaxed);
+        let old = core.producer.read_chunk();
         let head = core.consumer.head.mp_observe();
         let window = core.config.window();
         assert_eq!((tail, head, window), (-6, -12, 6));
@@ -410,7 +410,7 @@ fn a_stale_resize_attempt_uses_the_published_head_before_retrying() {
         assert_eq!(core.tail.mp_freeze(tail), Ok(tail));
 
         let next = core.allocate_chunk::<true>();
-        core.producer.tail_chunk.store(next, Ordering::Relaxed);
+        core.producer.write_chunk(next);
         core.producer.epoch.mp_install_epoch(tail, window);
 
         let sampled_epoch = core.producer.epoch.mp_observe();
@@ -449,14 +449,14 @@ fn a_producer_with_a_retired_chunk_sample_must_retry_its_reservation() {
 
         let tail = core.tail.mp_observe();
         let limit = core.producer.epoch.mp_observe();
-        let old = core.producer.tail_chunk.load(Ordering::Relaxed);
+        let old = core.producer.read_chunk();
         assert_eq!(limit, tail.wrapping_add(INCREMENT));
 
         assert_eq!(core.mp_offer(2), Ok(()));
         assert_eq!(core.mp_offer(3), Ok(()));
         assert_eq!(drain_all_sc(&core), [0, 1, 2, 3]);
         assert_eq!(core.pooled_chunks(), 1);
-        assert_ne!(core.producer.tail_chunk.load(Ordering::Relaxed), old);
+        assert_ne!(core.producer.read_chunk(), old);
 
         assert_eq!(
             core.tail.mp_claim::<true>(tail, INCREMENT),
@@ -488,8 +488,8 @@ fn the_groups_follow_upstreams_order_each_alone_in_its_own_128_byte_block() {
 fn each_groups_data_fits_inside_its_block_so_dead_space_separates_it_from_the_next() {
     // What follows each group's data, up to the next group, is padding.
     assert!(size_of::<AtomicI64>() <= 128);
-    assert!(size_of::<ConsumerState<u64>>() <= 128);
-    assert!(size_of::<ProducerState<u64>>() <= 128);
+    assert!(size_of::<ConsumerState<Chunk<u64>>>() <= 128);
+    assert!(size_of::<ProducerState<Chunk<u64>>>() <= 128);
     assert!(size_of::<Config>() <= 128);
     assert!(size_of::<Shared<u64>>() <= 128);
 }
@@ -700,7 +700,7 @@ fn vec_prefix_drain_restores_the_suffix_when_a_batch_callback_panics() {
 fn the_consumer_can_take_a_full_slot_before_tail_advances() {
     let core = Core::<u64>::bounded(1, true, true);
     let tail = core.tail.sp_load_tail();
-    let chunk = core.producer.tail_chunk.load(Ordering::Relaxed);
+    let chunk = core.producer.read_chunk();
     // SAFETY: The producer is suspended after publishing the first payload in its only slot.
     unsafe { core.slot_at(&*chunk, tail).publish(41) };
 
