@@ -45,7 +45,7 @@ impl BankedLifo {
         clippy::needless_lifetimes,
         reason = "the proof returns the retiring reference and restored actor rights"
     )]
-    pub(super) fn clear_pinned<'a>(&self, head: &LifoHead, expected: u64, id: usize) {
+    pub(super) fn clear_pinned<'a>(&'a self, head: &LifoHead, expected: u64, id: usize) {
         proof_decl! {
             let ghost entered = view@;
             let tracked sample = pin.sample.tracked_unwrap();
