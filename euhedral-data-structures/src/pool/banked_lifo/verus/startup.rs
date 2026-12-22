@@ -191,7 +191,8 @@ impl BankedLifo {
     }
 
     pub(in crate::pool) closed spec fn epoch_storage_started(&self, ready: BankedReady) -> bool {
-        &&& self.free_epochs.wf() && self.free_epochs.capacity() == self.epochs@.len() < FIRST_EPOCH
+        &&& self.free_epochs.wf() && self.free_epochs.anchor_budget().is_none()
+        &&& self.free_epochs.capacity() == self.epochs@.len() < FIRST_EPOCH
         &&& self.free_epochs.started(ready.epoch_registration().0)
         &&& self.backing_budget() == ready.charges.instance_id()
         &&& epoch::directory(self.epochs@, self.free_epochs.keys(), ready.epoch_ns.0, ready.epoch_ns.1,
@@ -285,6 +286,7 @@ impl BankedLifo {
         ensures
             id < self.epochs@.len(),
             self.free_epochs.wf(), self.free_epochs.started(ready.epoch_registration().0),
+            self.free_epochs.anchor_budget().is_none(),
             self.free_epochs.keys().dom().contains(id as nat),
             self.free_epochs.keys()[id as nat] == self.epochs@[id as int].key(),
             self.epochs@[id as int].wf(), !self.epochs@[id as int].permanent(),
@@ -309,6 +311,7 @@ impl BankedLifo {
         requires self.epoch_storage_started(ready),
         ensures self.free_epochs.wf(), self.free_epochs.started(ready.epoch_registration().0),
             self.free_epochs.capacity() == self.epochs@.len() < FIRST_EPOCH,
+            self.free_epochs.anchor_budget().is_none(),
     {}
 
     pub(in crate::pool) proof fn split_initial(
@@ -372,8 +375,10 @@ impl BankedLifo {
         &&& self.fresh_slot_actors(initial.actors)
         &&& self.fresh_head_start(initial.head_start)
         &&& self.free_records.wf() && self.free_records.capacity() == record_count
+        &&& self.free_records.anchor_budget().is_none()
         &&& self.debt_custody@.constant().0 == self.free_records.start_id()
         &&& self.free_epochs.wf() && self.free_epochs.capacity() == epoch_count
+        &&& self.free_epochs.anchor_budget().is_none()
         &&& self.free_records.namespace() == record_ns.3 && self.free_epochs.namespace() == epoch_ns.2
         &&& record::directory(self.records@, self.free_records.keys(), record_ns.0, record_ns.1, record_ns.2,
             (initial.charges.instance_id(), epoch_count), self.backing_id(), (self.slot_actor_id(), self.capacity()), self.free_epochs.start_id())

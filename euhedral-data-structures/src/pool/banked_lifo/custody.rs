@@ -436,7 +436,7 @@ impl BankedLifo {
     pub(super) closed spec fn record_at(&self, id: usize) -> bool {
         &&& id != FIRST_EPOCH && id < self.records@.len()
         &&& self.records@[id as int].wf()
-        &&& self.free_records.wf()
+        &&& self.free_records.wf() && self.free_records.anchor_budget().is_none()
         &&& self.free_records.keys().dom().contains(id as nat)
         &&& self.free_records.keys()[id as nat] == self.records@[id as int].key()
         &&& self.records@[id as int].key().index == id
@@ -452,14 +452,16 @@ impl BankedLifo {
     pub(super) open spec fn record_allocation_shape(&self) -> bool {
         &&& self.encoding.wf()
         &&& self.records@.len() == 2 * (self.encoding.capacity() as int)
-        &&& self.free_records.wf() && self.free_records.capacity() == self.records@.len()
+        &&& self.free_records.wf() && self.free_records.anchor_budget().is_none()
+        &&& self.free_records.capacity() == self.records@.len()
         &&& forall|id: usize| id < self.records@.len() ==> #[trigger] self.record_at(id)
     }
 
     pub(super) proof fn confirm_record_allocation_shape(&self, ns: (int, int, int))
         requires
             self.encoding.wf(), self.records@.len() == 2 * (self.encoding.capacity() as int),
-            self.free_records.wf(), self.free_records.capacity() == self.records@.len(),
+            self.free_records.wf(), self.free_records.anchor_budget().is_none(),
+            self.free_records.capacity() == self.records@.len(),
             self.backing_namespace() != ns.1, self.slot_actor_capacity() == self.capacity(),
             super::record::directory(self.records@, self.free_records.keys(), ns.0, ns.1, ns.2,
                 (self.backing_budget(), self.epochs@.len() as int), self.backing_id(), (self.slot_actor_id(), self.capacity()), self.free_epochs.start_id()),
@@ -506,7 +508,7 @@ impl BankedLifo {
             &&& self.epochs@[id as int].ref_count().key().1 == self.backing_budget()
             &&& self.epochs@[id as int].ref_count().namespace() != self.backing_namespace()
             &&& self.epochs@[id as int].namespace() != self.backing_namespace()
-            &&& self.free_epochs.wf()
+            &&& self.free_epochs.wf() && self.free_epochs.anchor_budget().is_none()
             &&& self.free_epochs.keys().dom().contains(id as nat)
             &&& self.free_epochs.keys()[id as nat] == epoch.key
             &&& epoch.key.index == id && epoch.key.registry == self.free_epochs.start_id()

@@ -88,9 +88,9 @@ impl BankedLifo {
     )]
     pub(super) fn try_allocate_record(&self, available: u32) -> Option<usize> {
         let bound = self.encoding.bound(available);
-        proof_decl! { let tracked scan; }
+        proof_decl! { self.free_records.ordinary_inventory(); let tracked scan; }
         let id = {
-            proof_with! { Tracked(&mut *vs), Tracked(ready), Tracked(floor) => Tracked(scan) }
+            proof_with! { Tracked(&mut *vs), Tracked(ready), Tracked(floor), Tracked(None) => Tracked(scan) }
             self.free_records.take_below(bound)
         };
         proof_decl! {

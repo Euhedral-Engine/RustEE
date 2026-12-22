@@ -296,6 +296,7 @@ impl Record {
                 let (records, ids) = result.unwrap();
                 &&& records@.len() == count
                 &&& ids.wf() && ids.capacity() == count && ids.namespace() == bitmap_ns
+                &&& ids.anchor_budget().is_none()
                 &&& ids.inventory_namespace() == {
                     let after_refs = if refs_ns > ns { refs_ns } else { ns };
                     let after_debt = if debt_ns > after_refs { debt_ns } else { after_refs };
@@ -403,7 +404,7 @@ impl Record {
         }
         let ids = {
             proof_with! { Ghost(bitmap_ns), Tracked(view), Ghost(keys), Tracked(zeroes),
-            Tracked(startup), Tracked(permit), Ghost(inventory_ns) => Tracked(installed) }
+            Tracked(startup), Tracked(permit), Ghost(inventory_ns), Ghost(None) => Tracked(installed) }
             FreeIds::new(count)
         };
         if ids.is_err() {
@@ -570,7 +571,7 @@ impl Record {
             Tracked(retired): Tracked<Option<EpochRetirement>>
             -> returned: Ghost<IdRelease>
         requires
-            self.wf(), ids.wf(), ids.started(*ready),
+            self.wf(), ids.wf(), ids.started(*ready), ids.anchor_budget().is_none(),
             self.key().registry == ids.start_id(), self.key().index == id,
             ids.keys().dom().contains(id as nat), ids.keys()[id as nat] == self.key(),
             lease.registered(), lease.key() == self.key(), lease.writer_matches(),
@@ -588,6 +589,7 @@ impl Record {
     )]
     pub(super) fn return_slot(&self, ids: &FreeIds, id: usize) {
         proof_decl! {
+            ids.ordinary_inventory();
             lease.matches_directory(ids, id, ready);
             let tracked (bit, vacant) = lease.for_return(ids, id, vs@, zero, retired);
             let tracked released;
@@ -595,7 +597,7 @@ impl Record {
         proof_decl! {
             let tracked vacancy = MetadataVacancy::for_record(vacant);
         }
-        proof_with! { Tracked(vs), Tracked(bit), Tracked(Some(vacancy)) => Tracked(released) }
+        proof_with! { Tracked(vs), Tracked(bit), Tracked(Some(vacancy)), Tracked(None) => Tracked(released) }
         ids.release(id);
         proof_decl! { let ghost physical = released.0@; }
         proof_with! { |= Ghost(physical) }
