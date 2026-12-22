@@ -26,6 +26,7 @@ Usage: vir_trust.py <log dir>   (the directory that holds one directory per crat
 """
 
 import pathlib
+import posixpath
 import re
 import sys
 import tomllib
@@ -38,6 +39,7 @@ from source_modules import IDENTIFIER, modules_of  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 FILE_LIST = "verus-files.toml"
+PROOF_CLIENTS = "tests/unit/"
 PATTERNS = (
     "external_body",
     "fn_specification",
@@ -473,10 +475,11 @@ class ProvenFile:
     """A proven file: its path, its module (`crate::a::b`), the state machines it declares, whether it calls
     `objective_tokens!` and whether it defines a function."""
 
-    def __init__(self, path, module, text, outer_rules=(), externs=()):
+    def __init__(self, path, module, text, outer_rules=(), externs=(), *, requires_body=False):
         code = "\n".join(line.split("//", 1)[0] for line in text.splitlines())
         self.path = path
         self.module = module
+        self.requires_body = requires_body
         self.machines, self.objective_modules = set(), set()
         for owner, macro, prefix in source_macro_calls(text, module, outer_rules, externs):
             if macro == "tokenized_state_machine":
@@ -499,23 +502,35 @@ def read_proven(root):
         texts = {
             path.relative_to(root / member).as_posix(): path.read_text() for path in (root / member / "src").rglob("*.rs")
         }
+        proven = tomllib.loads(listed.read_text()).get("proven", [])
+        member_dir = (root / member).resolve()
+        for relative in proven:
+            if not relative.startswith(PROOF_CLIENTS):
+                continue
+            path = pathlib.PurePosixPath(relative)
+            source = member_dir / path
+            if (path.as_posix() != relative or ".." in path.parts or path.suffix != ".rs"
+                    or source.resolve() != source or not source.is_file()):
+                raise ValueError(f"{member}/{relative}: expected a regular proof client beneath {PROOF_CLIENTS}")
+            texts[relative] = source.read_text()
         rules = {}
         modules = modules_of(crate, texts, inherited_rules=rules)
         sourced[crate] = set(modules.values())
         externs = crate_externs(texts.get("src/lib.rs", texts.get("src/main.rs", "")))
-        for relative in tomllib.loads(listed.read_text()).get("proven", []):
+        for relative in proven:
             if relative not in modules:
                 raise ValueError(f"{member}/{relative}: proven, but no module in the proof build declares this file")
             found.setdefault(crate, []).append(ProvenFile(
                 f"{member}/{relative}", modules[relative], texts[relative], rules[relative], externs,
+                requires_body=relative.startswith(PROOF_CLIENTS),
             ))
     return found, sourced
 
 
-def function_paths(items, crate, proven_paths):
-    """The crate function paths, their source files, and whether a proven file supplies an Exec or Proof body."""
+def function_paths(items, crate):
+    """The crate function paths, their source files, and metadata for Exec and Proof functions."""
     paths, files = set(), set()
-    has_body = False
+    records = []
     for item in items:
         function = spanned(item, "Function")
         if function is None:
@@ -525,10 +540,34 @@ def function_paths(items, crate, proven_paths):
             paths.add(module_name(path))
             file = item[1].strip('"').split(":", 1)[0]
             files.add(file)
-            if not has_body and file in proven_paths and field(function, ":mode") in ("Exec", "Proof"):
+            # Verus retains the relative #[path] spelling in mounted source spans.
+            source = posixpath.normpath(file)
+            if field(function, ":mode") in ("Exec", "Proof"):
                 body = field(function, ":body")
-                has_body = isinstance(body, list) and bool(body)
-    return paths, files, has_body
+                owning_module = field(function, ":owning_module")
+                owner_name = module_name(owning_module) if isinstance(owning_module, str) else None
+                records.append((source, module_name(path), owner_name, isinstance(body, list) and bool(body)))
+    return paths, files, records
+
+
+def check_client(file, records):
+    """Require the client span, function name, and owning module to agree."""
+    problems = []
+    found_body = False
+    prefix = file.module + "::"
+    for source, path, owner_name, has_body in records:
+        if source != file.path and owner_name != file.module and not path.startswith(prefix):
+            continue
+        if source != file.path or owner_name != file.module or path.rpartition("::")[0] != file.module:
+            problems.append(
+                f"{file.path}: VIR function `{path}` has source `{source}` and owner {owner_name!r}, "
+                f"expected a function in `{file.module}` from this file"
+            )
+            continue
+        found_body |= has_body
+    if not found_body:
+        problems.append(f"{file.path}: no Exec or Proof function body in its module `{file.module}`")
+    return problems
 
 
 def owner(files, module, sourced):
@@ -569,16 +608,24 @@ def check(logs, proven, crates=(), sourced=None):
         if previous != crate:
             problems.append(f"{crate}: VIR log has the same contents as {previous}")
         items = parse(text)
-        by_item = {}
         crate_files = proven.get(crate, [])
-        crate_uses(items, crate, by_item, audited_modules=(file.module for file in crate_files))
-        functions, files, has_body = function_paths(items, crate, {file.path for file in crate_files})
-        if crate in crates and not has_body:
+        functions, files, records = function_paths(items, crate)
+        proven_paths = {file.path for file in crate_files}
+        if crate in crates and not any(has_body and source in proven_paths for source, _, _, has_body in records):
             problems.append(f"{crate}: no Exec or Proof function body from a proven file in its VIR log")
         if not functions:
             problems.append(f"{crate}: the VIR log holds none of the crate's functions")
+        client_problems = [
+            problem for file in crate_files if file.requires_body for problem in check_client(file, records)
+        ]
+        if not functions or client_problems:
+            problems.extend(client_problems)
             continue
+        by_item = {}
+        crate_uses(items, crate, by_item, audited_modules=(file.module for file in crate_files))
         for file in crate_files:
+            if file.requires_body:
+                continue
             if file.defines_fn and file.path not in files:
                 problems.append(f"{file.path}: proven, but Verus checked none of its functions")
             elif file.defines_fn and not any(path.startswith(file.module + "::") for path in functions):
