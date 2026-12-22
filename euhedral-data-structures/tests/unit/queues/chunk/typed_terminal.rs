@@ -437,7 +437,7 @@ fn publishes_acquires_and_takes_the_item_in_the_original_compact_slot<T: Compact
         let ghost cleared;
     }
     let recovered = {
-        proof_with! { Tracked(readable), Tracked(&mut point), Tracked(&mut seen) => Ghost(cleared) }
+        proof_with! { Tracked(readable), Tracked(&mut point), Tracked(&mut seen) => (Ghost(cleared), _, _) }
         slot.take_payload()
     };
     proof! {
@@ -447,6 +447,7 @@ fn publishes_acquires_and_takes_the_item_in_the_original_compact_slot<T: Compact
     }
 }
 
+mod payload_clearance;
 mod terminal_scan;
 
 #[verus_verify]
