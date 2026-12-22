@@ -44,6 +44,8 @@ use super::super::TaggedHead;
 #[cfg(verus_keep_ghost)]
 use super::super::{Key, cohort_encoding};
 #[cfg(verus_keep_ghost)]
+use super::verus::departure::follows_root;
+#[cfg(verus_keep_ghost)]
 use super::verus::{advance_cohort, chain_at_pair, observed_message, recover_chain};
 #[cfg(verus_keep_ghost)]
 use crate::pool::trusted::history::{advance, last_of};
@@ -691,6 +693,8 @@ impl TaggedHead {
                         preceding.1.value().describe_snapshot(encoding, registry, previous, step.load_message_view);
                         records.value().describe_snapshot(encoding, registry, next, step.store_message_view);
                         let tracked mut held = ((chain, started), records);
+                        assert(follows_root(preceding.1.value().snapshot(expected, step.load_message_view),
+                            following.snapshot(new, step.store_message_view), key.9));
                         let tracked roots = advance_cohort(self.record_roots.borrow(), key,
                             before, &point, &mut held, preceding, expected, new, step);
                         roots.0.value().decode_closure(encoding, key.9, previous);

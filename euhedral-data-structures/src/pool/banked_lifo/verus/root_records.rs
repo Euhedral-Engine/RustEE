@@ -14,7 +14,7 @@ use vstd::tokens::InstanceId;
 use super::super::encoding::{Encoding, FIRST_EPOCH};
 use super::super::references::ReferenceCount;
 use super::super::tagged::census::CohortCensus;
-use super::super::tagged::{TaggedHead, cohort_encoding};
+use super::super::tagged::{EpochDeparture, TaggedHead, cohort_encoding};
 use super::super::word::{END, UNINITIALIZED};
 use super::super::{BankedLifo, LifoHead};
 use super::active_chain::{EpochRegistration, root_epoch};
@@ -85,6 +85,7 @@ pub(in crate::pool::banked_lifo) tracked struct CohortSample {
     pub tracked stored: cohort_roots::messages,
     pub tracked debt: Option<DebtCommitted>,
     pub tracked census: Option<CohortCensus>,
+    pub tracked departed: Option<EpochDeparture>,
     pub ghost before: AtomicPointsTo<u64>,
     pub ghost after: AtomicPointsTo<u64>,
     pub ghost event: UpdateData,

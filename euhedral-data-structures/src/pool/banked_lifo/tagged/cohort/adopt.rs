@@ -164,7 +164,7 @@ proof fn finish_handoff(
         let last = last_of(point, key.8);
         let encoding = cohort_encoding(key.2);
         assert(class_word != UNINITIALIZED);
-        assert(cohort_record_history(point, records.value(), last));
+        assert(cohort_record_history(point, records.value(), last, key.9));
         records.value().preserve_after_adoption(prior_records, encoding, key.10.0, class_word, root_view);
         assert(records.value().seen(root_view));
         assert(records.value().registered(key.10.1));
