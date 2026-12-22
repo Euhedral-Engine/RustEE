@@ -630,7 +630,7 @@ impl TaggedHead {
                                 let tracked right = escrow.tracked_unwrap();
                                 let tracked catalog = catalog.tracked_unwrap();
                                 let tracked settled = count.escrow_current_unit(units, right, catalog, escrow_credit, vs@,
-                                    &mut registered.2.1);
+                                    &mut registered.1.1.1);
                                 ready_actor = Some(settled.1);
                                 pin = Some(settled.0);
                             } else {

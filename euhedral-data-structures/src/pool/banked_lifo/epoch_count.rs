@@ -173,8 +173,8 @@ impl EpochCount {
             let id = pending.support_ids().choose();
             assert(pending.support_ids().contains(id));
             let tracked member = pending.support(key.5, id);
-            backing.0.current_member(member.element(), &backing.1, member);
-            assert(backing.1.value().members.dom().contains(member.element()));
+            backing.0.current_member(member.element(), &backing.1.0, member);
+            assert(backing.1.0.value().members.dom().contains(member.element()));
             assert(false);
         }
     }

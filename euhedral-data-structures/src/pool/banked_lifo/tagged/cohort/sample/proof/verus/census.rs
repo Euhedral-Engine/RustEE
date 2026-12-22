@@ -89,11 +89,11 @@ impl CensusSource<'_> {
                 BackingPred::opened(self.backing.constant(), &backing);
                 let tracked records = records.sample_current(record_credit);
                 let tracked epochs = epochs.sample_current(epoch_credit);
-                held.0.raw_lane_range(&backing.2.1);
-                let raw_lanes = backing.2.1.value();
+                held.0.raw_lane_range(&backing.1.1.1);
+                let raw_lanes = backing.1.1.1.value();
                 assert forall|actor: nat| #[trigger] held.1.dom().contains(actor) implies !raw_lanes.dom().contains(actor) by {
                     let tracked member = held.1.tracked_borrow(actor);
-                    held.0.observed_raw_lane(actor, None, &member.1, &backing.2.1);
+                    held.0.observed_raw_lane(actor, None, &member.1, &backing.1.1.1);
                 }
                 sampled = CohortCensus {
                     records, epochs, head, root: *root, parked: current.1.value(), available: held.1.dom(), raw_lanes,
