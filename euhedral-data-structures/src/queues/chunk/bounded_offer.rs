@@ -15,7 +15,7 @@ use vstd::prelude::*;
 use crate::queues::core::assembly::activation::BoundedActors;
 #[cfg(verus_keep_ghost)]
 use crate::queues::core::assembly::bounded_admission::{
-    bounded_offer_ready, same_bounded_activation,
+    bounded_writer_ready, same_bounded_activation,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::ProducerPositions;
@@ -106,7 +106,7 @@ pub(in crate::queues) trait BoundedOffer<T>: BoundedPublication<T> {
         Tracked(actors): Tracked<BoundedOfferActors<T, Self>>, Tracked(role): Tracked<RoleRight>,
         Tracked(view): Tracked<&mut ViewSeen>,
     ) -> (out: OfferOutcome<T, Self>)
-        requires bounded_offer_ready(core, actors, role, old(view)@),
+        requires bounded_writer_ready(core, actors, role, old(view)@),
         ensures bounded_offer_finished(core, actors, out.1@, value, out.0, out.3@.0, out.3@.1,
             old(view)@, final(view)@),
             out.2@ == role, final(view)@.contains(old(view)@),

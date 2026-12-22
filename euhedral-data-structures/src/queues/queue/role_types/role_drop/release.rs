@@ -16,13 +16,14 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
     #[verus_spec(
         with Tracked(view): Tracked<&mut ViewSeen> -> released: Ghost<StoreData>
         requires
-            old(self).carried() matches Some(right) && right.matches(&old(self).arc().role_fields().producer_flag()),
+            old(self).release_bound(),
             old(self).can_use(old(view)@),
         ensures
             final(self).arc() == old(self).arc(),
-            final(self).carried().is_none(),
+            final(self).carried().is_none(), final(self).carried_writer().is_none(),
             released@.order == Ordering::Release,
             released@.timestamp > old(self).carried().unwrap().stamp(),
+            released@.message_view == final(view)@,
             final(view)@.contains(old(view)@),
         opens_invariants [old(self).arc().role_fields().producer_flag().namespace()]
         no_unwind
@@ -36,10 +37,15 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
         }
         proof_decl! {
             let tracked right = self.custody.borrow_mut().tracked_take();
+            let tracked writer = if self.writer@.is_some() {
+                Some(self.writer.borrow_mut().tracked_take())
+            } else {
+                None
+            };
             let ghost released;
         }
         {
-            proof_with! { Tracked(right), Tracked(view), Tracked(None) => Ghost(released) }
+            proof_with! { Tracked(right), Tracked(view), Tracked(None), Tracked(writer) => Ghost(released) }
             flag.release()
         }
         proof! {
@@ -65,6 +71,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
             final(self).carried_reader().is_none(),
             released@.order == Ordering::Release,
             released@.timestamp > old(self).carried().unwrap().stamp(),
+            released@.message_view == final(view)@,
             final(view)@.contains(old(view)@),
         opens_invariants [old(self).arc().role_fields().consumer_flag().namespace()]
         no_unwind
@@ -86,7 +93,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
             let ghost released;
         }
         {
-            proof_with! { Tracked(right), Tracked(view), Tracked(reader) => Ghost(released) }
+            proof_with! { Tracked(right), Tracked(view), Tracked(reader), Tracked(None) => Ghost(released) }
             flag.release()
         }
         proof! {

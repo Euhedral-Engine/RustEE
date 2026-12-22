@@ -11,7 +11,9 @@ use crate::queues::role_access::RoleRight;
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::{CreditRenewal, EntryCache, HeadRight, ProducerPositions};
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::bounded_physical::{PhysicalInvariant, live::PhysicalWriter};
+use crate::queues::verus::bounded_physical::{
+    PhysicalInvariant, PhysicalReader, live::PhysicalWriter,
+};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_reuse_view::covers_head_message;
 #[cfg(verus_keep_ghost)]
@@ -39,7 +41,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     #[verus_spec(epoch =>
         with Tracked(shared): Tracked<&PhysicalInvariant<R, E, V>>,
             Tracked(writer): Tracked<&mut PhysicalWriter>, Tracked(cache): Tracked<&mut EntryCache>,
-            Tracked(role): Tracked<&RoleRight>, Tracked(view): Tracked<&mut ViewSeen>
+            Tracked(role): Tracked<&RoleRight>, Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(reader_hint): Tracked<Option<&PhysicalReader>>
             -> renewal: Ghost<(HeadRight, CreditRenewal)>
         requires
             shared.constant().window.matches_core(self),
@@ -56,6 +59,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             old(view)@.contains(old(writer)@.seen),
             old(cache).current_for(old(writer)@.tickets), old(cache).origin() == old(writer)@.floor,
             represents(tail, old(writer)@.tickets.positions().tail),
+            reader_hint matches Some(reader) ==> reader.id() == shared.constant().reader
+                && old(view)@.contains(reader@.seen),
         ensures
             final(writer).id() == old(writer).id(),
             final(writer)@.end == old(writer)@.end, !final(writer)@.reserved,
@@ -74,6 +79,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             renewal@.1.read.timestamp == renewal@.1.floor.stamp,
             load_acquire(renewal@.0.word(), old(view)@, renewal@.1.floor.seen, renewal@.1.sampled,
                 renewal@.1.read.timestamp, renewal@.1.read.message_view),
+            reader_hint matches Some(reader) ==> renewal@.1.read.timestamp == renewal@.0.tip()
+                && renewal@.1.floor.position == 2 * reader@.published,
             epoch.is_some() <==> old(writer)@.floor.position < renewal@.1.floor.position,
             if epoch.is_some() {
                 let write = renewal@.1.epoch_write.unwrap();
@@ -107,7 +114,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let ghost start = view@;
         }
         let head = {
-            proof_with! { Tracked(shared), Tracked(&mut *writer), Tracked(&mut *view) => Ghost(observed) }
+            proof_with! { Tracked(shared), Tracked(&mut *writer), Tracked(&mut *view), Tracked(reader_hint) => Ghost(observed) }
             self.head_word().acquire_bounded_credit_head::<R, E, V>()
         };
         proof! {

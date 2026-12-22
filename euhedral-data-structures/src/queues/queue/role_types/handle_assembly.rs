@@ -7,7 +7,7 @@ use super::{multi_permits_shared_ownership, single_requires_exclusive_ownership}
 #[cfg(verus_keep_ghost)]
 use crate::queues::core::assembly::arc_adoption::Unpublished;
 #[cfg(verus_keep_ghost)]
-use crate::queues::{consumer_reader::ReaderLease, role_access::RoleRight};
+use crate::queues::{WriterLease, consumer_reader::ReaderLease, role_access::RoleRight};
 use std::marker::PhantomData;
 use std::sync::Arc;
 use vstd::prelude::*;
@@ -20,9 +20,11 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     #[inline]
     #[verus_spec(queue =>
         with Tracked(pending): Tracked<Unpublished>
-        requires core.accepts_adoption(pending), core.role_fields().consumer_flag().ready(),
+        requires core.accepts_adoption(pending), core.role_fields().consumer_flag().ready(), core.role_fields().producer_flag().ready(),
         ensures
             *queue.arc() == core,
+            forall |view: ThreadView| #[trigger] queue.producer_checkout_ready(view)
+                <==> core.role_fields().producer_flag().covers_startup(view),
             forall |view: ThreadView| #[trigger] queue.consumer_checkout_ready(view)
                 <==> core.role_fields().consumer_flag().covers_startup(view),
     )]
@@ -39,14 +41,22 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     #[verus_spec(handles =>
         with Tracked(producer): Tracked<Option<RoleRight>>, Tracked(producer_seen): Tracked<ViewSeen>,
             Tracked(consumer): Tracked<Option<RoleRight>>, Tracked(consumer_seen): Tracked<ViewSeen>,
-            Tracked(pending): Tracked<Unpublished>, Tracked(reader): Tracked<Option<ReaderLease>>
+            Tracked(pending): Tracked<Unpublished>, Tracked(reader): Tracked<Option<ReaderLease>>,
+            Tracked(writer): Tracked<Option<WriterLease>>
         requires
             core.accepts_adoption(pending), core.role_fields().consumer_flag().ready(),
+            core.role_fields().producer_flag().ready(),
             producer.is_some() == !P::MULTI,
             consumer.is_some() == !C::MULTI,
             producer matches Some(right) ==> {
                 &&& right.matches(&core.role_fields().producer_flag())
                 &&& producer_seen@.contains(right.required_view())
+                &&& right.writer_id() == WriterLease::writer_id(writer)
+            },
+            writer matches Some(lease) ==> producer matches Some(right) && {
+                &&& lease.matches(core.role_fields().producer_flag().id(), right.stamp())
+                &&& core.role_fields().producer_flag().writer_head() == Some(lease.progress().head())
+                &&& producer_seen@.contains(lease.progress().required_view())
             },
             consumer matches Some(right) ==> {
                 &&& right.matches(&core.role_fields().consumer_flag())
@@ -61,6 +71,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             },
         ensures
             *handles.0.arc() == core,
+            forall |view: ThreadView| #[trigger] handles.0.producer_checkout_ready(view)
+                <==> core.role_fields().producer_flag().covers_startup(view),
             forall |view: ThreadView| #[trigger] handles.0.consumer_checkout_ready(view)
                 <==> core.role_fields().consumer_flag().covers_startup(view),
             handles.1.arc() == handles.0.arc(),
@@ -68,6 +80,9 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             handles.1.carried().is_some() == producer.is_some(),
             handles.2.carried().is_some() == consumer.is_some(),
             handles.1.carried() == producer,
+            handles.1.carried_writer() == writer,
+            producer.is_some() ==> handles.1.can_release(producer_seen@),
+            producer.is_some() ==> handles.1.release_bound() && handles.1.can_use(producer_seen@),
             producer.is_some() ==> handles.0.producer_here(&handles.1),
             handles.2.carried() == consumer,
             handles.2.carried_reader() == reader,
@@ -83,7 +98,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             Self::from_core(core)
         };
         let producer = {
-            proof_with! { Tracked(producer) }
+            proof_with! { Tracked(producer), Tracked(writer) }
             queue.producer_handle()
         };
         let consumer = {
@@ -92,6 +107,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         };
         proof! {
             queue.producer_binding_fact(&producer);
+            producer.can_use_at(producer_seen@);
+            producer.can_release_at(producer_seen@);
             queue.consumer_binding_fact(&consumer);
             consumer.can_use_at(consumer_seen@);
             consumer.can_release_at(consumer_seen@);
@@ -101,14 +118,20 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
 
     #[inline(always)]
     #[verus_spec(handle =>
-        with Tracked(custody): Tracked<Option<RoleRight>>
+        with Tracked(custody): Tracked<Option<RoleRight>>, Tracked(writer): Tracked<Option<WriterLease>>
         requires
             custody.is_some() == !P::MULTI,
-            custody matches Some(right) ==> right.matches(&self.arc().role_fields().producer_flag()),
-        ensures handle.arc() == self.arc(), handle.carried() == custody,
+            custody matches Some(right) ==> right.matches(&self.arc().role_fields().producer_flag())
+                && right.writer_id() == WriterLease::writer_id(writer),
+            writer matches Some(lease) ==> custody matches Some(right) && {
+                &&& lease.matches(self.arc().role_fields().producer_flag().id(), right.stamp())
+                &&& self.arc().role_fields().producer_flag().writer_head() == Some(lease.progress().head())
+            },
+        ensures handle.arc() == self.arc(), handle.carried() == custody, handle.carried_writer() == writer,
+            custody.is_some() ==> handle.release_bound(),
     )]
     fn producer_handle(&self) -> Producer<T, P, S> {
-        let handle = verus_exec_expr! { Producer { core: Arc::clone(&self.core), role: PhantomData, custody: Tracked(custody) } };
+        let handle = verus_exec_expr! { Producer { core: Arc::clone(&self.core), role: PhantomData, custody: Tracked(custody), writer: Tracked(writer) } };
         proof! {
             self.bind_arc();
             handle.bind_arc();
@@ -144,35 +167,43 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     #[verus_spec(result =>
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(live): Tracked<Option<&RoleRight>>
         requires
-            !P::MULTI,
+            !P::MULTI, self.producer_checkout_ready(old(view)@),
             live matches Some(right) ==> right.matches(&self.arc().role_fields().producer_flag()),
         ensures
             live.is_some() ==> result.is_none(),
             result matches Some(handle) ==> {
                 &&& handle.arc() == self.arc()
                 &&& self.producer_here(&handle)
+                &&& handle.release_bound()
                 &&& handle.can_use(final(view)@)
+                &&& handle.carries_enrolled_writer()
             },
             final(view)@.contains(old(view)@),
     )]
     fn acquire_producer(&self) -> Option<Producer<T, P, S>> {
-        proof! { self.bind_arc(); }
+        proof! {
+            self.bind_arc();
+            self.producer_checkout_at(view@);
+        }
         let flag = self.core.role_flags().producer();
-        proof_decl! { let tracked right; let ghost _receipt; let tracked _reader; }
+        proof_decl! { let tracked right; let ghost _receipt; let tracked _reader; let tracked writer; }
+        let _enrollment = verus_exec_expr! { self.core.writer_enrollment() };
         let acquired = {
-            proof_with! { Tracked(view), Tracked(live), Tracked(None) => (Tracked(right), Ghost(_receipt), Tracked(_reader)) }
+            proof_with! { Tracked(view), Tracked(live), _enrollment => (Tracked(right), Ghost(_receipt), Tracked(_reader), Tracked(writer)) }
             flag.try_take()
         };
         if !acquired {
             return None;
         }
         let handle = {
-            proof_with! { Tracked(right) }
+            proof_with! { Tracked(right), Tracked(writer) }
             self.producer_handle()
         };
         proof! {
             self.producer_binding_fact(&handle);
             handle.can_use_at(view@);
+            handle.can_release_at(view@);
+            handle.bind_writer_enrollment();
         }
         Some(handle)
     }
@@ -207,8 +238,9 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             let ghost _receipt;
             let tracked reader;
         }
+        proof_decl! { let tracked _writer; }
         let acquired = {
-            proof_with! { Tracked(view), Tracked(live), Tracked(enrollment) => (Tracked(right), Ghost(_receipt), Tracked(reader)) }
+            proof_with! { Tracked(view), Tracked(live), Tracked(enrollment) => (Tracked(right), Ghost(_receipt), Tracked(reader), Tracked(_writer)) }
             flag.try_take()
         };
         if !acquired {
@@ -229,6 +261,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
 
     #[verus_spec(result =>
         with Tracked(view): Tracked<&mut ViewSeen>
+        requires !P::MULTI ==> self.producer_checkout_ready(old(view)@),
         ensures
             P::MULTI ==> result.is_some(),
             result matches Some(handle) ==> {
@@ -243,7 +276,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         if P::MULTI {
             proof! { ThreadView::contains_refl(view@); }
             let handle = {
-                proof_with! { Tracked(None) }
+                proof_with! { Tracked(None), Tracked(None) }
                 self.producer_handle()
             };
             Some(handle)
@@ -286,7 +319,7 @@ impl<T, C: Role, S: SlotStorage<T>> Queue<T, Multi, C, S> {
     /// Creates a producer handle.
     pub fn producer(&self) -> Producer<T, Multi, S> {
         proof! { multi_permits_shared_ownership(); }
-        proof_with! { Tracked(None) }
+        proof_with! { Tracked(None), Tracked(None) }
         self.producer_handle()
     }
 }
@@ -306,7 +339,7 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
     #[inline]
     #[verus_spec(handle => ensures handle.arc() == self.arc(), handle.carried().is_none())]
     pub(in crate::queues::queue) fn clone_handle(&self) -> Self {
-        let handle = verus_exec_expr! { Self { core: Arc::clone(&self.core), role: PhantomData, custody: Tracked(None) } };
+        let handle = verus_exec_expr! { Self { core: Arc::clone(&self.core), role: PhantomData, custody: Tracked(None), writer: Tracked(None) } };
         proof! {
             self.bind_arc();
             handle.bind_arc();
@@ -336,14 +369,18 @@ impl<T, C: Role, S: SlotStorage<T>> Queue<T, Single, C, S> {
     /// Takes the single producer if no live handle owns it.
     #[verus_spec(result =>
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(live): Tracked<Option<&Producer<T, Single, S>>>
-        requires live matches Some(handle) ==> self.producer_here(handle),
+        requires self.producer_checkout_ready(old(view)@),
+            live matches Some(handle) ==> self.producer_here(handle),
         ensures
             live.is_some() ==> result.is_none(),
-            result matches Some(handle) ==> self.producer_here(&handle) && handle.can_use(final(view)@),
+            result matches Some(handle) ==> self.producer_here(&handle)
+                && handle.can_release(final(view)@) && handle.can_use(final(view)@) && handle.carries_enrolled_writer(),
             final(view)@.contains(old(view)@),
+            self.producer_checkout_ready(final(view)@),
     )]
     pub fn try_producer(&self) -> Option<Producer<T, Single, S>> {
         proof_decl! {
+            let ghost before = view@;
             let tracked witness = match live {
                 Some(handle) => {
                     self.producer_binding_fact(handle);
@@ -354,8 +391,12 @@ impl<T, C: Role, S: SlotStorage<T>> Queue<T, Single, C, S> {
             };
         }
         proof! { single_requires_exclusive_ownership(); }
-        proof_with! { Tracked(view), Tracked(witness) }
-        self.acquire_producer()
+        let received = {
+            proof_with! { Tracked(view), Tracked(witness) }
+            self.acquire_producer()
+        };
+        proof! { self.retain_producer_checkout_view(before, view@); }
+        received
     }
 }
 

@@ -225,6 +225,11 @@ impl<T> TaggedBoundedState<T> {
             out.6@.tickets.valid(), out.6@.tickets.visible(out.3@),
             out.6@.tickets.positions().tail == 0,
             out.6@.tickets.positions().epoch == 2 * capacity,
+            out.6@.pending_refresh.is_none(), out.6@.floor.position == 0,
+            out.6@.tickets.positions().window == 2 * capacity,
+            out.2.current_for(out.6@.tickets),
+            out.6@.tickets.epoch_word().loc() == core.epoch_counter().loc(),
+
             out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, parked: false, seen: out.5@ }),
             core.initial_allocation_view() == Some(out.4@),
             out.2 == start.entry_cache(),
