@@ -143,6 +143,10 @@ impl<T> TaggedSlot<T> {
     pub(in crate::queues) closed spec fn bounded_word(&self) -> vstd::cell::CellId {
         self.state.loc()
     }
+
+    pub(in crate::queues::chunk) proof fn bounded_word_is_tag(&self)
+        ensures self.bounded_word() == self.state.loc(),
+    {}
 }
 
 pub(in crate::queues) open spec fn tagged_payload_word() -> spec_fn(u8) -> bool {

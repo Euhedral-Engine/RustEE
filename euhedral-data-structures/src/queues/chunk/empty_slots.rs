@@ -16,6 +16,7 @@ pub(in crate::queues) mod sealed {
 
     pub trait Sealed: Sized {
         type Initialization;
+        type BoundedProtocol;
 
         spec fn slots_initialized(slots: Seq<Self>, initialization: Self::Initialization) -> bool;
 
@@ -42,6 +43,7 @@ verus! {
 
 impl<T> Sealed for TaggedSlot<T> {
     type Initialization = tagged_allocation::TaggedInitialization<T>;
+    type BoundedProtocol = super::tagged_payload::TaggedBoundedState<T>;
 
     closed spec fn slots_initialized(slots: Seq<Self>, initialization: Self::Initialization) -> bool {
         tagged_allocation::initialized_tagged(slots, initialization.0, initialization.1@)
@@ -60,6 +62,7 @@ impl<T> Sealed for TaggedSlot<T> {
 
 impl<T: CompactPointer> Sealed for PointerSlot<T> {
     type Initialization = compact_allocation::CompactInitialization;
+    type BoundedProtocol = ();
 
     closed spec fn slots_initialized(slots: Seq<Self>, initialization: Self::Initialization) -> bool {
         compact_allocation::initialized_compact(slots, initialization.0, initialization.1@)
