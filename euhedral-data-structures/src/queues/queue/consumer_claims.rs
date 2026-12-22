@@ -267,7 +267,9 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
 
 #[verus_verify]
 impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
-    /// Removes published elements, returning false without draining if a consumer is active.
+    /// Drains the available FIFO prefix under one consumer claim. An unpublished front item
+    /// ends the drain and leaves later items queued.
+    /// Returns false without draining if a consumer is active.
     #[verus_spec(
         with Tracked(permit): Tracked<ClearPermit<Self>>
         requires permit.consumers() == seq![*self],

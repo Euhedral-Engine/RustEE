@@ -56,6 +56,9 @@ Drain stops at that position and leaves later items queued. A `Multi` consumer c
 `None` or stop draining when another consumer is active. `with_max_consume_batch` caps how many
 elements one consumer takes at a time.
 
+An unpublished front item can also stop `drain_to` or end a `clear`, leaving later items queued.
+A sink refusal stops `drain_to` and keeps the refused item at the front.
+
 `size_long` is exact at rest for bounded queues and for unbounded queues with
 `2 * backlog < 2^64 - W`, where `W` is the chunk's credit window in counter units.
 It is an estimate while a thread is adding or removing items.

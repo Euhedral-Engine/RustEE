@@ -433,13 +433,14 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
         unsafe { self.core.sc_drain(&mut consume, &mut stop, limit) }
     }
 
-    /// Removes every published element.
+    /// Removes items in FIFO order until a drain makes no progress.
+    /// An unpublished front item can leave later items queued.
     pub fn clear(&mut self) {
         while self.drain_all(drop) > 0 {}
     }
 
-    /// Moves up to `limit` elements, oldest first, into `sink` and returns how many moved. Stops at the
-    /// first element the sink rejects, which stays at the front of this queue.
+    /// Moves up to `limit` elements in FIFO order into `sink` and returns how many moved.
+    /// Stops at an unavailable front item or a sink refusal. A refused item stays at the front.
     #[inline]
     pub fn drain_to(&mut self, sink: &mut impl Sink<T>, limit: u64) -> u64 {
         self.drain_to_inspect(sink, |_| {}, limit)
