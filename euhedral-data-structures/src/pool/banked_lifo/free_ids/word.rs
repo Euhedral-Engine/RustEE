@@ -318,6 +318,7 @@ impl FreeWord {
                 let prior = previous.unwrap();
                 &&& prior.key() <= seen@.2.key()
                 &&& prior.key() == seen@.2.key() ==> prior.value() == seen@.2.value()
+                &&& seen@.2.value().carries_older_occupations(prior.value())
             }
         }),
         opens_invariants [self.namespace(), inventory.namespace()]

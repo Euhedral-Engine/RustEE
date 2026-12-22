@@ -15,6 +15,7 @@ mod boxed_storage;
 pub(super) mod compact_allocation;
 pub(super) mod compact_payload;
 pub(super) mod empty_slots;
+mod link_clear;
 pub(super) mod raw_owner;
 mod retirement;
 mod reuse;
@@ -195,7 +196,7 @@ impl<T> SlotStorage<T> for TaggedSlot<T> {
 
     #[inline]
     unsafe fn clear_link(&self) {
-        self.state.store(EMPTY, Ordering::Relaxed);
+        self.state.clear_link();
     }
 
     #[inline]
@@ -237,7 +238,7 @@ impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {
 
     #[inline]
     unsafe fn clear_link(&self) {
-        self.ptr.store(ptr::null_mut(), Ordering::Relaxed);
+        self.ptr.clear_link();
     }
 
     #[inline]

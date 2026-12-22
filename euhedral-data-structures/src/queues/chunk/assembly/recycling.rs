@@ -43,6 +43,7 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
             old(owner)@.peer_position <= final(owner)@.peer_position,
             transfer@ matches Some((ticket, lease)) ==> {
                 &&& ticket == old(owner)@.position
+                &&& invariant.constant().index(ticket) < invariant.constant().cells.len()
                 &&& lease.loc() == invariant.constant().cells[invariant.constant().index(ticket) as int]
                 &&& lease.lease.value() == *chunk
                 &&& lease.lease.pointer().addr() != 0
@@ -100,6 +101,7 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
             old(owner)@.peer_position <= final(owner)@.peer_position,
             transfer@ matches Some((ticket, lease)) ==> {
                 &&& ticket == old(owner)@.position
+                &&& invariant.constant().index(ticket) < invariant.constant().cells.len()
                 &&& lease.loc() == invariant.constant().cells[invariant.constant().index(ticket) as int]
                 &&& lease.lease.value() == custody.chunk_value()
                 &&& lease.lease.pointer().addr() != 0

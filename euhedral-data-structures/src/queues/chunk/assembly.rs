@@ -71,7 +71,7 @@ impl<T, S: SlotStorage<T>> Chunk<T, S> {
         opens_invariants none
         no_unwind
     )]
-    pub(super) fn successor(&self) -> &ChunkNext<Self> {
+    pub(in crate::queues) fn successor(&self) -> &ChunkNext<Self> {
         &self.next
     }
 

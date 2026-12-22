@@ -5,6 +5,7 @@ pub(in crate::pool::banked_lifo) mod census;
 pub(in crate::pool::banked_lifo) mod outstanding;
 mod predecessors;
 mod raw_lanes;
+mod survivors;
 
 use crate::pool::banked_lifo::tagged::cohort::verus::departure::{
     EpochDeparture, recover_departure,

@@ -20,6 +20,7 @@ use std::sync::atomic::Ordering;
 use vstd::prelude::*;
 
 mod commit;
+mod compact_link;
 mod follow;
 mod producer_progress;
 

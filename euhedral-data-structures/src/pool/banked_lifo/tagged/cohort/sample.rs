@@ -259,7 +259,7 @@ impl TaggedHead {
             floor.is_some() ==> floor.unwrap().instance_id() == self.record_log_id(),
             census.is_some() ==> {
                 &&& recheck.is_none()
-                &&& census.unwrap().sponsor_visible(old(vs)@)
+                &&& census.unwrap().authority_visible(old(vs)@)
                 &&& census.unwrap().registered(self.record_registry(), self.registered_epochs(),
                     self.actor_registration().0, self.capacity(), self.namespace(), self.backing_id(), self.debt_id())
             },
@@ -371,7 +371,7 @@ impl TaggedHead {
             floor.is_some() ==> floor.unwrap().instance_id() == self.record_log_id(),
             census.is_some() ==> {
                 &&& recheck.is_none()
-                &&& census.unwrap().sponsor_visible(old(vs)@)
+                &&& census.unwrap().authority_visible(old(vs)@)
                 &&& census.unwrap().registered(self.record_registry(), self.registered_epochs(),
                     self.actor_registration().0, self.capacity(), self.namespace(), self.backing_id(), self.debt_id())
             },

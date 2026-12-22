@@ -114,10 +114,26 @@ A full cohort can have unpaid debt with every actor parked. The debt is
 still visible without a payer position.
 [Outstanding sponsor](../../src/pool/banked_lifo/tagged/cohort/sample/proof/verus/outstanding.rs)
 
-Allocation accounting starts after admission and predecessor settlement.
-The proof still needs to carry the unpaid predecessor through admission
-and relate discharge to the next allocation sample. Surviving references
-after a nonfinal discharge need their own accounting. Position
-exclusivity, total quota coverage, and the public pop retry, inline,
-and epoch-mismatch paths remain open.
+At full availability the head's roster contains every slot actor. The
+successful pop admission grants an actor from that roster. A sampled
+root's debt follows the matching publication through admission and into
+settlement. When Remove pays the final references, the first bitmap
+sample of a bounded miss follows the exact return receipt. That birth
+cannot be present at the later sample, even if the same index has been
+reserved again.
+[Bitmap occupation history](../../src/pool/banked_lifo/free_ids/verus/inventory/history.rs)
+
+A nonfinal decrement can leave a raw pin or an earlier admitted member
+holding the predecessor. The later cohort sample matches the recorded
+payment to the exact live bitmap occupation. It can charge a raw
+position when the sampled lane still names the same record incarnation.
+A caller can also lend a live counted membership, its admitted actor,
+and the actor's idle raw right. That right excludes a raw pin in the
+same second position at this sample.
+[Surviving references](../../src/pool/banked_lifo/tagged/cohort/sample/proof/verus/survivors.rs)
+
+An actor returned to the Remove caller is distinct from actors in
+payment custody while the caller holds it. Complete coverage of
+surviving members, global position exclusivity, total quota, and the
+public pop retry, inline, and epoch-mismatch paths remain open.
 [Snapshot records and reference counts](banked-lifo-records.md)
