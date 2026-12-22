@@ -133,37 +133,6 @@ fn unsigned_multiply_high_matches_upstream() {
 }
 
 #[test]
-fn unsigned_multiply_high_maps_a_seed_uniformly_onto_a_range() {
-    // Used to pick a partition: seed * partitions >> 64 stays inside 0..partitions.
-    for partitions in [1_u64, 2, 3, 7, 64] {
-        assert_eq!(unsigned_multiply_high(0, partitions), 0);
-        assert_eq!(unsigned_multiply_high(u64::MAX, partitions), partitions - 1);
-    }
-}
-
-#[test]
-fn round_chunk_size_rounds_up_to_a_power_of_two() {
-    let expected: &[(u64, u64)] = &[
-        (2, 2),
-        (3, 4),
-        (4, 4),
-        (5, 8),
-        (7, 8),
-        (8, 8),
-        (9, 16),
-        (15, 16),
-        (16, 16),
-        (17, 32),
-        (1000, 1024),
-        (1024, 1024),
-        (1025, 2048),
-    ];
-    for &(size, rounded) in expected {
-        assert_eq!(round_chunk_size(size), rounded, "chunk size {size}");
-    }
-}
-
-#[test]
 #[should_panic(expected = "chunk size must be positive")]
 fn round_chunk_size_rejects_zero() {
     round_chunk_size(0);

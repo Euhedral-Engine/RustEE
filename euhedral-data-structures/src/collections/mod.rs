@@ -17,7 +17,7 @@ pub mod intrusive_list;
 pub mod slab;
 pub mod u32_slot_map;
 mod u32_slot_map_support;
-mod vec_support;
+pub(crate) mod vec_support;
 #[cfg(verus_keep_ghost)]
 mod verus;
 

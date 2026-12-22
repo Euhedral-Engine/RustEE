@@ -51,7 +51,10 @@ rust_library(
             "tests/unit/collections/intrusive_list.rs",
             "tests/unit/collections/slab.rs",
             "tests/unit/collections/u32_slot_map.rs",
-            "tests/unit/pool.rs",
+            "tests/unit/pool/banked_lifo.rs",
+            "tests/unit/pool/recycler.rs",
+            "tests/unit/pool/size_class_pool.rs",
+            "tests/unit/pool/size_class_pool/available_slots.rs",
             "tests/unit/queues/chunk.rs",
             "tests/unit/queues/chunk_loom.rs",
             "tests/unit/queues/core.rs",
@@ -146,6 +149,39 @@ rust_test(
     srcs = glob(
         [
             "tests/atomic_double.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "automatic_cleanup_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_name = "automatic_cleanup",
+    crate_root = "tests/automatic_cleanup.rs",
+    deps = [
+        "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
+        ":euhedral_data_structures",
+        "@crates//:vstd",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/automatic_cleanup.rs",
             "tests/*/**/*.rs",
         ],
         allow_empty = True,

@@ -593,6 +593,12 @@ impl<P> ClearPermit<P> {
     pub closed spec fn consumers(&self) -> Seq<P> {
         self._consumers
     }
+
+    pub(in crate::queues) proof fn for_consumer(consumer: P) -> (tracked permit: Self)
+        ensures permit.consumers() == seq![consumer],
+    {
+        Self { _consumers: seq![consumer] }
+    }
 }
 
 #[inline]

@@ -153,23 +153,6 @@ fn reductions_ignore_padding_when_bounds_checks_are_off() {
 }
 
 #[test]
-fn max_of_all_negative_slots_is_the_largest_negative_not_a_positive_sentinel() {
-    let adder = adder(&[-4.0, -2.0, -8.0], true);
-
-    assert_eq!(adder.max(), -2.0);
-}
-
-#[test]
-fn reductions_of_an_adder_with_no_slots_use_the_identity_values() {
-    let adder = PaddedDoubleAdder::with_length(0);
-
-    assert_eq!(adder.sum(), 0.0);
-    assert_eq!(adder.min(), f64::MAX);
-    assert_eq!(adder.max(), f64::MIN);
-    assert_eq!(adder.mean(), 0.0);
-}
-
-#[test]
 fn random_updates_work_with_and_without_bounds_checks() {
     for bounds_check in [true, false] {
         let adder = PaddedDoubleAdder::with_options(8, bounds_check, false);

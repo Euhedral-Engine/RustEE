@@ -1,0 +1,82 @@
+# Metadata storage and availability
+
+The stack reserves at most two snapshot slots and three epoch slots per
+physical entry. Snapshot availability ranges narrow as more entries are
+available to a caller. A push, admitted pop, or drain must account for
+each retained snapshot, debt, and cleanup with its still-unreleased
+physical slots. A failed proposal never pays its speculative predecessor
+debt. A pop revalidates the current counted head before comparing its
+epoch to the epoch of its admission. Slot recycling happens after all
+of the operation's metadata cleanup.
+
+Positive availability rows admit the required prefix of snapshot IDs
+and the permanent transition ID. The zero row also contains the empty
+code. This layout fits into 64 bits at the largest logical capacity
+(`u32::MAX - 1`). The constructors check the target's array layouts and
+can refuse insufficient storage. All operation storage is reserved before
+construction succeeds.
+
+The [storage constructor](../../src/pool/banked_lifo/custody.rs)
+checks each array's physical byte bound before allocation. A
+successful construction returns the original link owners, the
+unused metadata startup permits, and the complete epoch charge
+budget. Head construction transfers the exact initial chain into
+the tagged head. An empty head returns every original link owner
+for its caller's slot or index accounting. Its permanent epoch
+has its own verified cursor and suffix initialization.
+
+An emptiness query records the latest tagged observation from the actual
+head. If the head has entered the fallback, the query acquires its cohort
+readiness and checks the decoded availability from a fresh cohort RMW.
+The receipt includes the selector's physical Acquire update and its
+completed view. The cohort observation starts after that view and
+decodes its sampled word at the stack's capacity.
+
+The [metadata bitmap](../../src/pool/banked_lifo/free_ids.rs) reserves the
+full word vector up front and checks the mask of each initial word.
+Record and epoch bits share that allocator. Their registered keys
+identify which zero receipt and field writer each bit holds. An epoch
+claim takes its exact vacancy, resets the cursor and suffix, and
+publishes the bit lease and writer in the epoch count. The last
+decrement returns those resources with the zero receipt. Releasing
+an epoch pin returns its charge and identifies the actual decrement.
+If the count drops to zero, the release also requires the actual
+bitmap publication to the same bit before returning the charge.
+A bitmap acquisition returns a unique ID lease below the requested
+bound or a latest masked-zero receipt for each word in the prefix.
+Each receipt ties the Relaxed RMW to the allocator's shared revision
+and exact occupied IDs. The word's inventory position follows its atomic
+timestamp, so an earlier receipt cannot account for a later transition.
+Successful AcqRel claims and Release returns advance the common revision
+at their bit transitions and return authenticated revision receipts.
+A successful claim acquires the view published when its bit most
+recently became free. Each physical word operation opens only its bitmap
+word and shared inventory invariants. Callers invoke the enclosing scan and
+return outside open invariants because the standard library specifications
+for indexing and trailing-zero counting leave their invariant masks open.
+
+A sweep that stays at one revision proves that every ID in the requested
+prefix was occupied at that revision. A sweep that spans revisions
+identifies the earlier and later observations and the physical bit
+transition recorded at the later revision. The transition identifies its
+physical word in the allocator directory and can fall anywhere within
+the allocator's capacity. A zero-length prefix uses the initial inventory.
+
+The [quota proof](../../src/pool/banked_lifo/verus/quota.rs) counts one
+authenticated bitmap revision. With capacity N and A excluded slot
+actors, each of the other N-A actors can account for two records. One
+additional record can belong to the structural root. For A greater than
+zero, this leaves room in the actual record search below 2*(N-A+1).
+The zero-availability row searches below 2*N. Its requester needs an
+unused position, or both positions unused when the structural record is
+present. Epoch charges occupy 2*N record positions and N direct
+positions. A requester holding its unused direct charge leaves room
+below 3*N. The caller supplies the injective accounting for the same
+revision. A sweep that observes a revision change can still miss.
+
+Immutable record and epoch registrations survive direct-charge withdrawal
+and return. A stable occupied sweep can only rule out allocation failure
+once the caller supplies the actor accounting for that exact revision.
+A sweep that crosses a revision carries evidence of a physical
+transition. The caller still needs to connect these cases to its retry.
+[Startup registrations](../../src/pool/banked_lifo/verus/startup.rs)

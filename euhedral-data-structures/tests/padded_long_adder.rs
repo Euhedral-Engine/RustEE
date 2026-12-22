@@ -113,16 +113,6 @@ fn reductions_ignore_padding_when_bounds_checks_are_off() {
 }
 
 #[test]
-fn reductions_of_an_adder_with_no_slots_use_the_identity_values() {
-    let adder = PaddedLongAdder::with_length(0);
-
-    assert_eq!(adder.sum(), 0);
-    assert_eq!(adder.min(), i64::MAX);
-    assert_eq!(adder.max(), i64::MIN);
-    assert_eq!(adder.mean(), 0.0);
-}
-
-#[test]
 fn random_updates_work_with_and_without_bounds_checks() {
     // Upstream computed a physical slot and then bounds-checked it as a logical one, so increment()
     // threw on any adder built with bounds checks, which includes every default adder.

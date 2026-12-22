@@ -2,6 +2,7 @@
 //! One fixed-size ring in the queue's chunk chain.
 
 use super::std_glue::{empty_matching_slots, empty_slots};
+use crate::cleanup::{PanicPayload, catch_slot_drop};
 use vstd::prelude::*;
 
 verus! {
@@ -153,6 +154,40 @@ impl<T> RingChunk<T> {
             Some(item) => item,
             _vacant => unreachable!("occupied ring slot"),
         };
+        self.advance_past_vacant_head(Ghost(before));
+        item
+    }
+
+    #[inline]
+    pub(super) fn discard_front(&mut self) -> Result<(), PanicPayload>
+        requires old(self).valid(), old(self).contents().len() > 0,
+        ensures
+            final(self).valid(),
+            final(self).slot_count() == old(self).slot_count(),
+            final(self).contents() == old(self).contents().skip(1),
+        no_unwind
+    {
+        let ghost before = *self;
+        let head = self.head;
+        let tail = self.tail;
+        let result = catch_slot_drop(&mut self.slots, head, tail);
+        self.advance_past_vacant_head(Ghost(before));
+        result
+    }
+
+    #[inline]
+    fn advance_past_vacant_head(&mut self, Ghost(before): Ghost<Self>)
+        requires
+            before.valid(), before.contents().len() > 0,
+            old(self).head == before.head, old(self).tail == before.tail,
+            old(self).slots@ == before.slots@.update(before.head as int, None),
+        ensures
+            final(self).valid(),
+            final(self).slot_count() == before.slot_count(),
+            final(self).contents() == before.contents().skip(1),
+        no_unwind
+    {
+        let head = self.head;
         self.head = Self::advance(head, self.slots.len());
         proof {
             assert(self.len() + 1 == before.len());
@@ -168,7 +203,6 @@ impl<T> RingChunk<T> {
             }
             assert(self.contents() =~= before.contents().skip(1));
         }
-        item
     }
 }
 

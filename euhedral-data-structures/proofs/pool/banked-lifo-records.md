@@ -1,0 +1,68 @@
+# Snapshot records and reference counts
+
+The [physical snapshot reference count](../../src/pool/banked_lifo/references.rs)
+checks each native acquire-release pin and decrement. The positive count
+matches its weighted reference units for a single publication. A final
+decrement hands a unique zero-count receipt to the reclaimer. The
+counter records the physical history of each observation. With capacity
+N, a record starts with at most N+1 references and each of the N slot
+actors can own one speculative pin. A successful root replacement can
+transfer one pin to predecessor debt during that record's lifetime.
+The count therefore stays within 2*N+2 at every recorded timestamp.
+A successful increment deposits the actor's unique permit for the
+registered record and birth. A failed increment returns the same permit.
+Decrement returns the permit with its exact raw reference, including a
+release that also pays the ordinary root budget. The successful
+replacement spends its predecessor's one escrow right and returns the
+actor permit while preserving the count. Debt refresh preserves the
+reference's actor and birth when it acquires the newer view.
+
+Republishing consumes that receipt and requires a view covering the final decrement.
+The count proof distinguishes historical zero samples from the positive
+frontier. A successful pin acquires the view of the publication that
+created its units. The checked record constructor installs one matching counter and zero
+receipt per snapshot in the bitmap. The record writer's Release
+publication covers the actual stores of the slot, birth budget, epoch,
+and predecessor debt. The bitmap transfers the current zero receipt at
+the claim and release RMWs for a registered record ID. A successful
+claim acquires the complete publication view for that receipt. A return
+receipt identifies the physical word and the prior clear bit, with the
+actual Release update and its publication view. A startup permit leaves
+allocation before any claim is enabled. Starting the allocator consumes
+that permit and publishes its exact word and metadata-key directories.
+Each record's immutable key includes its index and this startup identity.
+A claim and count publication carry the matching directory witness.
+
+The field writer's linear handle agrees with the physical histories.
+Publication binds to the fresh final stamp of each of the four stores.
+A later write changes the handle and prevents an earlier stamp from
+satisfying the publication contract. Pin and decrement receipts bind
+their results to the physical transitions, including an unchanged
+counter on a failed pin. Reference publication takes the bitmap lease
+and writer for the snapshot. Each count is permanently registered with
+its record's writer ID, so a successful pin authenticates the full
+record key before any root comparison. A speculative pin confirms a zero observation with an RMW and retries a
+failed increment on an observed count change. If the second cohort sample matches, the held reference
+and the current head authenticate the same count birth at that sample.
+A mismatch releases the exact birth acquired by the speculative pin,
+even if it belongs to a different class or never became the head.
+
+Every counted reference carries the epoch allocator's startup witness.
+This identifies the correct epoch during final cleanup without using a
+head observation. The final record decrement returns the lease and
+writer with the zero receipt. Recycling uses directory agreement to
+identify the original bitmap word and bit. Slot and epoch reads can
+use a raw reference or the reference held by an admitted member. Both
+identify the exact published incarnation and its acquired view. The
+epoch read carries the actual record counter for subsequent validation
+and can also use the retired record's zero receipt and exclusive lease.
+The inline cohort retains its original selector tip and publication
+stamp after later root changes, so its slot read uses the immutable
+frozen selector.
+
+An isolated pin-revalidation fixture proves that a mismatch observes a
+root message after the first sample's own store. Release verification
+covers the underlying sample, pin, and cleanup operations. The other
+failure path reports the physical zero counter RMW. Its connection to
+root interference still needs a proof across the count and root invariants.
+[Root sampling and revalidation](../../src/pool/banked_lifo/tagged/cohort/sample.rs)

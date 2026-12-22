@@ -1,4 +1,5 @@
 use super::*;
+use crate::collections::Slab;
 
 struct Node {
     primary: ListLink,

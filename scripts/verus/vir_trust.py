@@ -19,16 +19,22 @@ verified `_VERUS_VERIFIED_<name>` function, everything `tokenized_state_machine!
 token methods, which Verus trusts by design), and the `const _` that `objective_tokens!` writes are accepted. It also
 fails when a proven file that defines functions has none in the log (Verus did not see it), and it fails closed: every
 crate with a proven file and every workspace member whose manifest sets `[package.metadata.verus] verify = true` must
-have a log that holds the crate's own functions.
+have a separate log with an Exec or Proof function body from one of the crate's proven files. Imported declarations
+and spec bodies do not establish the logging crate's identity.
 
 Usage: vir_trust.py <log dir>   (the directory that holds one directory per crate, named as the crate)
 """
 
 import pathlib
-import posixpath
 import re
 import sys
 import tomllib
+
+
+# Scripts also run under python -I, which omits their directory from sys.path.
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from macro_bindings import crate_externs, source_macro_calls  # noqa: E402
+from source_modules import IDENTIFIER, modules_of  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 FILE_LIST = "verus-files.toml"
@@ -51,28 +57,52 @@ ORDERING = "core::t%sync::t%atomic::t%Ordering"
 TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|[()]|[^\s()"]+')
 STUB = "_VERUS_VERIFIED_"
 INFERRED_SPEC_READ = ["UnfinalizedReadKind", ":preliminary_kind", ["ReadKind", "Spec"], ":id", "18446744073709551615"]
+# Each row pins the method's VIR impl and the origin of its enum scrutinee.
+# None is a verifier-created temporary. A string is a named Rust local.
 SCOPED_ENUM_MOVES = {
     "euhedral_data_structures::sync::completion_hook::registration": {
-        "register": "hook_claim",
-        "begin": "slot_claim",
-        "finish": "slot_claim",
-        "prepare_fire": "slot_claim",
-        "deliver": "slot_callback",
-        "finish_registration": "registration_refusal",
+        "impl&%3::register": (("hook_claim", "decision"),),
+        "begin": (("slot_claim", "claim"),),
+        "finish": (("slot_claim", "claim"),),
+        "prepare_fire": (("slot_claim", "claim"),),
+        "deliver": (("slot_callback", "pending"),),
+        "finish_registration": (("registration_refusal", "outcome"),),
+    },
+    "euhedral_data_structures::pool::banked_lifo::trusted::chain": {
+        "impl&%5::apply": (("chain_push", "edit"), ("chain_pop", "edit")),
+        "impl&%4::lost": (("chain_push", "edit"), ("chain_pop", "edit")),
+    },
+    "euhedral_data_structures::pool::banked_lifo::banks": {
+        "impl&%1::_VERUS_VERIFIED_guard_current": (("bank_reader", "attempt"),),
+        "impl&%1::_VERUS_VERIFIED_pop_tagged": (("guarded_head", "current"),),
     },
     "euhedral_data_structures::pool::object": {
-        "_VERUS_VERIFIED_take": "option_value",
-        "_VERUS_VERIFIED_get_or_create": "option_value",
-        "_VERUS_VERIFIED_take_with_reset": "option_box",
-        "_VERUS_VERIFIED_get_or_create_with_reset": "option_box",
+        "impl&%7::_VERUS_VERIFIED_take": (("option_value", None),),
+        "impl&%7::_VERUS_VERIFIED_get_or_create": (("option_value", "item"),),
+        "impl&%8::_VERUS_VERIFIED_get_or_create": (("option_value", "item"),),
+        "impl&%9::_VERUS_VERIFIED_take_with_reset": (("option_box", "item"),),
+        "impl&%9::_VERUS_VERIFIED_get_or_create_with_reset": (("option_box", "item"),),
+        "impl&%10::_VERUS_VERIFIED_take_with_reset": (("option_box", "item"),),
+        "impl&%10::_VERUS_VERIFIED_get_or_create_with_reset": (("option_box", "item"),),
     },
     "euhedral_data_structures::pool::pooled": {
-        "_VERUS_VERIFIED_return_on_drop": "option_box",
-        "_VERUS_VERIFIED_return_box": "result_panic",
+        "impl&%3::_VERUS_VERIFIED_return_on_drop": (("option_checked_box", None),),
+        "impl&%3::_VERUS_VERIFIED_return_box": (("result_panic", "result"),),
+    },
+    "euhedral_data_structures::pool::recycler": {
+        "impl&%0::_VERUS_VERIFIED_close": (("option_owner", None),),
     },
     "euhedral_data_structures::pool::return_drop": {
-        "drop_quietly": "result_panic",
-        "recycle_outcome": "result_value",
+        "finish_return": (("result_value", "result"),),
+    },
+    "euhedral_data_structures::cleanup": {
+        "drop_and_record": (("result_panic", None),),
+        "discard_panic_and_record": (("result_panic", None),),
+        "clear_remaining": (("result_panic", "result"),),
+        "discard_remaining": (("result_panic", "result"),),
+    },
+    "euhedral_data_structures::queues::plain_queue": {
+        "impl&%1::clear_items": (("result_panic", None),),
     },
 }
 POOL_PARAM = ["Typ", "TypParam", '"T"']
@@ -83,8 +113,24 @@ POOL_BOX = [
 ]
 POOL_PANIC_PAYLOAD = [
     "Typ", "Datatype",
-    ["Dt", "Path", "euhedral_data_structures::t%pool::t%return_drop::t%native::t%PanicPayload"], [], [],
+    ["Dt", "Path", "euhedral_data_structures::t%cleanup::t%native::t%PanicPayload"], [], [],
 ]
+BANK_READER = [
+    "Typ", "Datatype",
+    ["Dt", "Path", "euhedral_data_structures::t%pool::t%banked_lifo::t%gate::t%BankReader"], [], [],
+]
+U64 = ["Typ", "Int", ["IntRange", "U", "64"]]
+GUARDED_HEAD = ["Typ", "Datatype", ["Dt", "Tuple", "2"], [U64, BANK_READER], []]
+GUARDED_RESULT = {
+    "bank_reader": BANK_READER,
+    "guarded_head": GUARDED_HEAD,
+}
+CHAIN_EDIT = "euhedral_data_structures::t%pool::t%banked_lifo::t%trusted::t%chain::t%ChainEdit"
+LINK_MODEL = "euhedral_data_structures::t%pool::t%banked_lifo::t%trusted::t%link_model"
+CHAIN_MOVES = {
+    "chain_push": ('"Push"', ["Typ", "Datatype", ["Dt", "Path", LINK_MODEL + "::t%LinkOwner"], [], []]),
+    "chain_pop": ('"Pop"', ["Typ", "Datatype", ["Dt", "Path", LINK_MODEL + "::t%SeenLink"], [], []]),
+}
 ENTRY = ["Dt", "Path", "euhedral_data_structures::t%sync::t%completion_hook::t%registration::t%Entry"]
 OFFERED_ENTRY = ["Typ", "Datatype", ENTRY, [POOL_PARAM], []]
 SLOT_CLAIM = [
@@ -96,26 +142,25 @@ SCOPED_ENUM_PAYLOAD = {
     "hook_claim": ('"Held"', SLOT_CLAIM),
     "slot_callback": ('"Some"', OFFERED_ENTRY),
     "registration_refusal": ('"Err"', OFFERED_ENTRY),
+    **CHAIN_MOVES,
+    "bank_reader": ('"Ok"', BANK_READER),
+    "guarded_head": ('"Ok"', GUARDED_HEAD),
     "option_value": ('"Some"', POOL_PARAM),
     "option_box": ('"Some"', POOL_BOX),
+    "option_checked_box": ('"Some"', [
+        "Typ", "Datatype",
+        ["Dt", "Path", "euhedral_data_structures::t%pool::t%pooled::t%CheckedBox"], [POOL_PARAM], [],
+    ]),
+    "option_owner": ('"Some"', [
+        "Typ", "Datatype",
+        ["Dt", "Path", "euhedral_data_structures::t%pool::t%recycler::t%LiveReturnOwner"], [POOL_PARAM], [],
+    ]),
     "result_value": ('"Err"', POOL_PARAM),
     "result_panic": ('"Err"', POOL_PANIC_PAYLOAD),
 }
-SCOPED_ENUM_LOCAL = {
-    "slot_claim": '"claim"',
-    "hook_claim": '"decision"',
-    "slot_callback": '"pending"',
-    "registration_refusal": '"outcome"',
-    "option_value": '"item"',
-    "option_box": '"item"',
-    "result_value": '"result"',
-    "result_panic": '"result"',
-}
 UNIT = ["Typ", "Datatype", ["Dt", "Tuple", "0"], [], []]
 
-MACHINE = re.compile(r"tokenized_state_machine!\s*[({]\s*(\w+)")
 FN = re.compile(r"\bfn\s+\w")
-MOUNT = re.compile(r'#\[path\s*=\s*"([^"]+)"\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;')
 
 
 def parse(text):
@@ -191,7 +236,7 @@ def view_constructors(items):
     return found
 
 
-def is_resolved_enum_temporary(expr, scoped_move=None):
+def is_resolved_enum_temporary(expr, scoped_moves=()):
     """Recognize the pinned verifier's inferred resolution of an enum payload."""
     match expr:
         case ["@@", _, [">", "Logical", ["LogicalOp", "Implies"],
@@ -202,31 +247,41 @@ def is_resolved_enum_temporary(expr, scoped_move=None):
             pass
         case _:
             return False
+    move_kinds = {move for move, _ in scoped_moves}
+    guarded_result = next((GUARDED_RESULT[move] for move in move_kinds if move in GUARDED_RESULT), None)
+    chain_payload = next(
+        (CHAIN_MOVES[move][1] for move in move_kinds if move in CHAIN_MOVES and CHAIN_MOVES[move][0] == variant),
+        None,
+    )
     registration = "euhedral_data_structures::t%sync::t%completion_hook::t%registration::t%Registration"
     match datatype, variant:
+        case ["Dt", "Path", name], '"Held"' if "hook_claim" in move_kinds and name == registration:
+            arity = 1
         case ["Dt", "Path", "core::t%option::t%Option"], '"Some"':
             arity = 1
         case ["Dt", "Path", "core::t%ops::t%control_flow::t%ControlFlow"], '"Continue"':
             arity = 2
-        case ["Dt", "Path", "core::t%result::t%Result"], '"Err"' if scoped_move:
+        case ["Dt", "Path", "core::t%result::t%Result"], '"Err"' if scoped_moves:
             arity = 2
-        case ["Dt", "Path", name], '"Held"' if scoped_move == "hook_claim" and name == registration:
-            arity = 1
+        case ["Dt", "Path", "core::t%result::t%Result"], '"Ok"' if guarded_result is not None:
+            arity = 2
+        case ["Dt", "Path", path], _ if path == CHAIN_EDIT and chain_payload is not None:
+            arity = 0
         case _:
             return False
-    # The ordinary path requires a verifier-created temporary. The scoped paths also match
-    # their named enum locals and require both synthesized reads below.
+    # The ordinary path requires a verifier-created temporary. The scoped move path also
+    # matches the named enum locals, but still requires both synthesized reads below.
     match scrutinee_read:
         case ["@@", _, [">", "ReadPlace", ["@@", _, scrutinee,
                                           ["Typ", "Datatype", enum_type, [*type_arguments], []] as scrutinee_type],
                         guard_kind], read_type]:
             match scrutinee:
                 case ["Place", "Local", ["VarIdent", '"tmp"', ["VarIdentDisambiguate", "ResInfTemp", number]]]:
-                    temporary = True
+                    local = None
                 case ["Place", "Local", ["VarIdent", name, ["VarIdentDisambiguate", "RustcId", number]]] if (
-                    name == SCOPED_ENUM_LOCAL.get(scoped_move)
+                    any(expected is not None and name == f'"{expected}"' for _, expected in scoped_moves)
                 ):
-                    temporary = False
+                    local = name[1:-1]
                 case _:
                     return False
             if not isinstance(number, str) or not re.fullmatch(r"0|[1-9][0-9]{0,19}", number):
@@ -235,21 +290,31 @@ def is_resolved_enum_temporary(expr, scoped_move=None):
                 return False
             if variant == '"Err"' and type_arguments[0] != UNIT:
                 return False
+            if variant == '"Ok"' and type_arguments != [guarded_result, U64]:
+                return False
+            expected_payload = chain_payload if arity == 0 else type_arguments[0 if variant == '"Ok"' else -1]
+            if variant == '"Held"':
+                if type_arguments != [POOL_PARAM]:
+                    return False
+                expected_payload = SLOT_CLAIM
         case _:
             return False
     match payload_read:
         case ["@@", _, [">", "ReadPlace", ["@@", _, ["Place", "Field", field_op, ["@@", _, base, base_type]],
                                           payload_type], payload_kind], read_type]:
             old_form = (
-                variant not in {'"Err"', '"Held"'} and temporary and isinstance(payload_type, list)
+                not any(SCOPED_ENUM_PAYLOAD[move][0] == variant for move in move_kinds)
+                and variant != '"Err"' and local is None and isinstance(payload_type, list)
                 and len(payload_type) == 3 and payload_type[:2] == ["Typ", "MutRef"]
             )
-            allowed_type = old_form or SCOPED_ENUM_PAYLOAD.get(scoped_move) == (variant, payload_type)
+            allowed_type = old_form or any(
+                local == expected and SCOPED_ENUM_PAYLOAD[move] == (variant, payload_type)
+                for move, expected in scoped_moves
+            )
             return (
                 allowed_type and base == scrutinee and base_type == scrutinee_type
                 and guard_kind == payload_kind == INFERRED_SPEC_READ
-                and resolved_type == read_type == payload_type
-                and (type_arguments == [POOL_PARAM] if variant == '"Held"' else payload_type == type_arguments[-1])
+                and resolved_type == read_type == payload_type == expected_payload
                 and field_op == ["FieldOpr", ":datatype", datatype, ":variant", variant, ":field", '"0"',
                                  ":get_variant", "false", ":check", ["VariantCheck", "None"]]
             )
@@ -257,12 +322,12 @@ def is_resolved_enum_temporary(expr, scoped_move=None):
             return False
 
 
-def is_has_resolved(assumption, scoped_move=None):
+def is_has_resolved(assumption, scoped_moves=()):
     """Whether an `AssertAssume` form is Verus's own assumption that a moved value is resolved."""
     if len(assumption) != 8 or field(assumption, ":msg") != "None":
         return False
     expr = field(assumption, ":expr")
-    if is_resolved_enum_temporary(expr, scoped_move):
+    if is_resolved_enum_temporary(expr, scoped_moves):
         return True
     match expr:
         case ["@@", _, [">", "UnaryOpr", ["UnaryOpr", "HasResolved", resolved_type],
@@ -279,10 +344,11 @@ def uses_in_body(function, views):
     found = {}
     module = field(function, ":owning_module")
     path = fun_path(field(function, ":name"))
-    scoped_move = (
-        SCOPED_ENUM_MOVES.get(module_name(module), {}).get(last(path))
-        if isinstance(module, str) and path is not None else None
-    )
+    scoped_moves = ()
+    if isinstance(module, str) and path is not None:
+        owner = module_name(module)
+        if module_name(path).startswith(owner + "::"):
+            scoped_moves = SCOPED_ENUM_MOVES.get(owner, {}).get(within(path, module), ())
 
     def add(pattern):
         found[pattern] = found.get(pattern, 0) + 1
@@ -291,7 +357,7 @@ def uses_in_body(function, views):
         if not isinstance(node, list) or len(node) < 2:
             continue
         if node[0] == ">" and node[1] == "AssertAssume" and field(node, ":is_assume") == "true":
-            if not is_has_resolved(node, scoped_move):
+            if not is_has_resolved(node, scoped_moves):
                 add("assume")
         if node[0] == ">" and node[1] == "Call":
             target = field(node, ":target")
@@ -325,10 +391,11 @@ def within(path, module):
     return path[len(module) + 2 :] if path.startswith(module + "::") else last(path)
 
 
-def crate_uses(items, crate, by_item=None):
+def crate_uses(items, crate, by_item=None, audited_modules=()):
     """(module, pattern) -> count for the crate's own items, and how many of its functions the log holds. `by_item`, a
     dict, gets (module, pattern) -> {item name: count} for every pattern but `objective_impl` (the VIR names an
-    `Objective` impl only by its number in the module)."""
+    `Objective` impl only by its number in the module). Explicitly audited modules count external functions even
+    without any verified function in or above them."""
     views = view_constructors(items)
     counts = {}
     functions = 0
@@ -341,7 +408,7 @@ def crate_uses(items, crate, by_item=None):
             names[item] = names.get(item, 0) + count
 
     own = crate + "::"
-    verified = set()
+    scoped = set(audited_modules)
     external = []
     for item in items:
         if isinstance(item, list) and len(item) >= 2 and item[0] == "external_fn":
@@ -365,7 +432,7 @@ def crate_uses(items, crate, by_item=None):
             functions += 1
             module = field(function, ":owning_module")
             if isinstance(module, str):
-                verified.add(module_name(module))
+                scoped.add(module_name(module))
             if field(field(function, ":attrs") or [], ":is_external_body") == "true":
                 add(module, "external_body", item=within(path, module))
             if field(function, ":proxy") not in (None, "None"):
@@ -385,7 +452,7 @@ def crate_uses(items, crate, by_item=None):
     for path in external:
         module = re.sub(r"::impl&%\d+$", "", module_name(path).rsplit("::", 1)[0])
         parts = module.split("::")
-        if any("::".join(parts[:end]) in verified for end in range(1, len(parts) + 1)):
+        if any("::".join(parts[:end]) in scoped for end in range(1, len(parts) + 1)):
             add(module, "external_fn", item=within(path, module))
     return counts, functions
 
@@ -406,35 +473,18 @@ class ProvenFile:
     """A proven file: its path, its module (`crate::a::b`), the state machines it declares, whether it calls
     `objective_tokens!` and whether it defines a function."""
 
-    def __init__(self, path, module, text):
+    def __init__(self, path, module, text, outer_rules=(), externs=()):
         code = "\n".join(line.split("//", 1)[0] for line in text.splitlines())
         self.path = path
         self.module = module
-        self.machines = set(MACHINE.findall(code))
-        self.objective_tokens = "objective_tokens!" in code
+        self.machines, self.objective_modules = set(), set()
+        for owner, macro, prefix in source_macro_calls(text, module, outer_rules, externs):
+            if macro == "tokenized_state_machine":
+                if len(prefix) == 2 and IDENTIFIER.fullmatch(prefix[0]) and prefix[1] == "{":
+                    self.machines.add(f"{owner}::{prefix[0].removeprefix('r#')}")
+            elif macro == "objective_tokens":
+                self.objective_modules.add(owner)
         self.defines_fn = FN.search(code) is not None
-
-
-
-def module_of(crate, relative):
-    """The module path of the file at `relative` (from the crate's directory): `src/a/b.rs` and `src/a/b/mod.rs` are
-    `crate::a::b`, `src/lib.rs` is `crate`."""
-    parts = relative.removeprefix("src/").removesuffix(".rs").split("/")
-    if parts[-1] in ("lib", "main", "mod"):
-        parts.pop()
-    return "::".join([crate] + parts)
-
-
-def modules_of(crate, texts):
-    """relative path -> module for the files `texts` (relative path from the crate's directory -> text): from the path,
-    or for a file a `#[path = ".."] mod name;` mounts, the module that declaration names."""
-    modules = {relative: module_of(crate, relative) for relative in texts}
-    for relative, text in texts.items():
-        code = "\n".join(line.split("//", 1)[0] for line in text.splitlines())
-        for target, name in MOUNT.findall(code):
-            mounted = posixpath.normpath(posixpath.join(posixpath.dirname(relative), target))
-            modules[mounted] = f"{modules[relative]}::{name}"
-    return modules
 
 
 def read_proven(root):
@@ -449,16 +499,23 @@ def read_proven(root):
         texts = {
             path.relative_to(root / member).as_posix(): path.read_text() for path in (root / member / "src").rglob("*.rs")
         }
-        modules = modules_of(crate, texts)
+        rules = {}
+        modules = modules_of(crate, texts, inherited_rules=rules)
         sourced[crate] = set(modules.values())
+        externs = crate_externs(texts.get("src/lib.rs", texts.get("src/main.rs", "")))
         for relative in tomllib.loads(listed.read_text()).get("proven", []):
-            found.setdefault(crate, []).append(ProvenFile(f"{member}/{relative}", modules[relative], texts[relative]))
+            if relative not in modules:
+                raise ValueError(f"{member}/{relative}: proven, but no module in the proof build declares this file")
+            found.setdefault(crate, []).append(ProvenFile(
+                f"{member}/{relative}", modules[relative], texts[relative], rules[relative], externs,
+            ))
     return found, sourced
 
 
-def function_paths(items, crate):
-    """The paths (`a::b::f`) of the crate's own functions in the log, and the workspace files their spans are in."""
+def function_paths(items, crate, proven_paths):
+    """The crate function paths, their source files, and whether a proven file supplies an Exec or Proof body."""
     paths, files = set(), set()
+    has_body = False
     for item in items:
         function = spanned(item, "Function")
         if function is None:
@@ -466,8 +523,12 @@ def function_paths(items, crate):
         path = fun_path(field(function, ":name"))
         if path is not None and path.startswith(crate + "::"):
             paths.add(module_name(path))
-            files.add(item[1].strip('"').split(":", 1)[0])
-    return paths, files
+            file = item[1].strip('"').split(":", 1)[0]
+            files.add(file)
+            if not has_body and file in proven_paths and field(function, ":mode") in ("Exec", "Proof"):
+                body = field(function, ":body")
+                has_body = isinstance(body, list) and bool(body)
+    return paths, files, has_body
 
 
 def owner(files, module, sourced):
@@ -479,8 +540,8 @@ def owner(files, module, sourced):
         ancestor = ancestor.rpartition("::")[0]
     for file in files:
         if file.module == ancestor:
-            below = module.removeprefix(ancestor + "::").split("::")[0] if module != ancestor else None
-            return file, below in file.machines
+            machine = any(module == name or module.startswith(name + "::") for name in file.machines)
+            return file, machine
     return None, False
 
 
@@ -490,27 +551,34 @@ def accepted(file, module, pattern, item, functions):
         parent, _, name = item.rpartition("::")
         twin = f"{parent}::{STUB}{name}" if parent else f"{STUB}{name}"
         return f"{module}::{twin}" in functions
-    return pattern == "external_fn" and item == "_" and file.objective_tokens
+    return pattern == "external_fn" and item == "_" and module in file.objective_modules
 
 
 def check(logs, proven, crates=(), sourced=None):
     """The problems found in each crate's log (logs: crate -> log text or None) for the proven files (crate ->
-    [ProvenFile]); `crates`, more crates whose log must be there; `sourced`, crate -> the modules with a file of their
+    [ProvenFile]); `crates`, roots that must supply a proven body; `sourced`, crate -> the modules with a file of their
     own."""
     problems = []
+    seen = {}
     for crate in sorted(set(proven) | set(logs) | set(crates)):
         text = logs.get(crate)
         if not text:
             problems.append(f"{crate}: no VIR log, or an empty one: the check cannot see what Verus checked")
             continue
+        previous = seen.setdefault(text, crate)
+        if previous != crate:
+            problems.append(f"{crate}: VIR log has the same contents as {previous}")
         items = parse(text)
         by_item = {}
-        crate_uses(items, crate, by_item)
-        functions, files = function_paths(items, crate)
+        crate_files = proven.get(crate, [])
+        crate_uses(items, crate, by_item, audited_modules=(file.module for file in crate_files))
+        functions, files, has_body = function_paths(items, crate, {file.path for file in crate_files})
+        if crate in crates and not has_body:
+            problems.append(f"{crate}: no Exec or Proof function body from a proven file in its VIR log")
         if not functions:
             problems.append(f"{crate}: the VIR log holds none of the crate's functions")
             continue
-        for file in proven.get(crate, []):
+        for file in crate_files:
             if file.defines_fn and file.path not in files:
                 problems.append(f"{file.path}: proven, but Verus checked none of its functions")
             elif file.defines_fn and not any(path.startswith(file.module + "::") for path in functions):
@@ -519,7 +587,7 @@ def check(logs, proven, crates=(), sourced=None):
                     "code cannot be held to it"
                 )
         for (module, pattern), names in sorted(by_item.items()):
-            file, machine = owner(proven.get(crate, []), module, (sourced or {}).get(crate, ()))
+            file, machine = owner(crate_files, module, (sourced or {}).get(crate, ()))
             if pattern not in UNCHECKED or file is None or machine:
                 continue
             for item in sorted(names):
@@ -532,14 +600,27 @@ def main(argv):
     if len(argv) != 1:
         raise SystemExit(__doc__)
     directory = pathlib.Path(argv[0])
-    proven, sourced = read_proven(ROOT)
+    try:
+        proven, sourced = read_proven(ROOT)
+    except ValueError as error:
+        print(f"FAIL {error}")
+        return 1
     crates = verified_members(ROOT)
     logged = {path.name for path in directory.iterdir() if path.is_dir()} if directory.is_dir() else set()
     logs = {}
-    for crate in set(proven) | logged | crates:
+    paths = {}
+    for crate in sorted(set(proven) | logged | crates):
         log = directory / crate / "crate.vir"
-        logs[crate] = log.read_text() if log.is_file() else None
-    problems = check(logs, proven, crates, sourced)
+        if not log.is_file():
+            logs[crate] = None
+            continue
+        stat = log.stat()
+        previous = paths.setdefault((stat.st_dev, stat.st_ino), crate)
+        if previous != crate:
+            print(f"FAIL {crate}: VIR path points to the same file as {previous}")
+            return 1
+        logs[crate] = log.read_text()
+    problems = check(logs, proven, crates | set(proven), sourced)
     for problem in problems:
         print(f"FAIL {problem}")
     if not problems:

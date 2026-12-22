@@ -20,11 +20,21 @@ which functions Verus verified.
 - [Slab](collections/slab.md)
 - [U32SlotMap](collections/u32-slot-map.md)
 
+## Pools
+
+- [Bounded pool stacks](pool/banked-lifo.md)
+- [Cohort pop admission](pool/cohort-admission.md)
+- [Cohort removal](pool/cohort-removal.md)
+- [Free-index stack bitmap](pool/free-index-stack.md)
+- [Object pools](pool/object-pools.md)
+- [Size-class pool admission and slot ownership](pool/size-class-pool.md)
+
 ## Queues
 
 - [Queue sizing and indexing](queues/sizing-and-indexing.md)
 - [PlainQueue](queues/plain-queue.md)
 - [Partitioned queues](queues/partitioned-queues.md)
+- [Automatic queue and pool cleanup](queues/automatic-cleanup.md)
 
 ## Synchronization
 

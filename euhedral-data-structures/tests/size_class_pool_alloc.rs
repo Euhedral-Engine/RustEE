@@ -1,6 +1,4 @@
-//! Verifies zero upfront heap allocations for `SizeClassPool::new()` / `with_max_entries` until
-//! the first valid `push()`, and zero steady-state allocations for recycled `SizeClassPool` and
-//! `FreeIndexStack` operations.
+//! Verifies that `SizeClassPool` and `FreeIndexStack` operations do not allocate after construction.
 //!
 //! This integration binary installs a counting `#[global_allocator]` that counts per thread, so
 //! only the allocations made by the measuring thread are counted, not those of other test threads.
@@ -27,92 +25,68 @@ impl Drop for StopGuard<'_> {
 }
 
 #[test]
-fn size_class_pool_lazy_init_and_steady_state_zero_alloc() {
-    // Prove the counting allocator observes heap allocations.
+fn size_class_pool_fills_drains_and_reuses_preallocated_storage() {
     let probe = allocations();
     drop(black_box(Box::new(7u64)));
     assert!(allocations() > probe, "the counting allocator is live");
 
-    // 1. Construction and read/refused ops on untouched SizeClassPool do zero heap allocations.
-    let before_new = allocations();
-    let default_pool = SizeClassPool::<16>::new();
-    let bounded_pool = SizeClassPool::<8>::with_max_entries(256).unwrap();
+    let default_pool = SizeClassPool::<2>::new();
+    let before_default_ops = allocations();
     assert_eq!(default_pool.pop(0), None);
-    assert_eq!(default_pool.pop(15), None);
-    assert_eq!(default_pool.pop(16), None);
-    default_pool.drain_class(0, |_| panic!("empty pool should not drain"));
-    assert_eq!(default_pool.push(16, 42), Err(42));
-    assert_eq!(bounded_pool.pop(7), None);
-    assert_eq!(bounded_pool.push(8, 99), Err(99));
+    assert_eq!(default_pool.push(0, 42), Ok(()));
+    assert_eq!(default_pool.pop(0), Some(42));
     assert_eq!(
-        allocations() - before_new,
-        0,
-        "SizeClassPool::new(), with_max_entries(), and untouched ops must perform zero heap allocations"
+        allocations(),
+        before_default_ops,
+        "the default pool must serve its first push without allocating"
     );
 
-    // 2. First valid push lazily allocates the chunk directory and chunk 0.
-    let before_first_push = allocations();
-    assert_eq!(bounded_pool.push(3, 100), Ok(()));
-    assert!(
-        allocations() > before_first_push,
-        "first valid push should initialize lazy chunk storage"
-    );
-    assert_eq!(bounded_pool.pop(3), Some(100));
+    const CAPACITY: u64 = 257;
+    let pool = SizeClassPool::<2>::with_max_entries(CAPACITY as usize).unwrap();
+    let before_pool_ops = allocations();
+    assert_eq!(pool.pop(0), None);
+    assert_eq!(pool.push(2, 42), Err(42));
 
-    // 3. Steady-state push/pop/drain_class reuse within chunk 0 (<= 64 live entries) does zero
-    // additional heap allocations across all 8 classes.
-    let before_steady = allocations();
-    for round in 0..2_000u64 {
-        for i in 0..64u64 {
-            let class = (i as usize) & 7;
-            assert_eq!(bounded_pool.push(class, round * 64 + i), Ok(()));
-        }
-        if round & 1 == 0 {
-            for class in 0..8 {
-                let mut count = 0usize;
-                bounded_pool.drain_class(class, |val| {
-                    black_box(val);
-                    count += 1;
-                });
-                assert_eq!(count, 8);
-            }
-        } else {
-            for class in 0..8 {
-                for _ in 0..8 {
-                    black_box(bounded_pool.pop(class).unwrap());
-                }
-            }
-        }
+    for value in 0..CAPACITY {
+        let class = (value as usize) & 1;
+        assert_eq!(pool.push(class, value), Ok(()));
     }
+    assert_eq!(pool.push(0, u64::MAX), Err(u64::MAX));
     assert_eq!(
-        allocations() - before_steady,
-        0,
-        "steady-state SizeClassPool reuse within allocated chunks must not allocate"
+        allocations(),
+        before_pool_ops,
+        "filling the pool to capacity must use only preallocated storage"
     );
 
-    // 4. Crossing into chunk 1 (65th live entry) allocates once, then stays allocation-free.
-    for i in 0..65u64 {
-        assert_eq!(bounded_pool.push(0, i), Ok(()));
+    let mut expected = (0..CAPACITY).rev().filter(|value| value & 1 == 0);
+    pool.drain_class(0, |value| assert_eq!(Some(value), expected.next()));
+    assert_eq!(expected.next(), None);
+    assert_eq!(pool.pop(0), None);
+    for value in (0..CAPACITY).rev().filter(|value| value & 1 == 1) {
+        assert_eq!(pool.pop(1), Some(value));
     }
-    let before_chunk1_steady = allocations();
-    let mut drained = 0usize;
-    bounded_pool.drain_class(0, |_| drained += 1);
-    assert_eq!(drained, 65);
-    for _ in 0..256 {
-        for i in 0..65u64 {
-            assert_eq!(bounded_pool.push(1, i), Ok(()));
-        }
-        for _ in 0..65 {
-            black_box(bounded_pool.pop(1).unwrap());
-        }
+    assert_eq!(pool.pop(1), None);
+
+    for value in 0..CAPACITY {
+        let class = 1 - ((value as usize) & 1);
+        assert_eq!(pool.push(class, value), Ok(()));
     }
+    assert_eq!(pool.push(1, u64::MAX), Err(u64::MAX));
+    for value in (0..CAPACITY).rev() {
+        let class = 1 - ((value as usize) & 1);
+        assert_eq!(pool.pop(class), Some(value));
+    }
+    assert_eq!(pool.pop(0), None);
+    assert_eq!(pool.pop(1), None);
     assert_eq!(
-        allocations() - before_chunk1_steady,
-        0,
-        "steady-state SizeClassPool reuse across chunks 0..=1 must not allocate"
+        allocations(),
+        before_pool_ops,
+        "refusal, drain, and reuse across classes must not allocate"
     );
+}
 
-    // 5. FreeIndexStack performs zero heap allocations after construction.
+#[test]
+fn free_index_stack_recycles_without_allocating() {
     let stack = FreeIndexStack::new_full(256).unwrap();
     let before_stack = allocations();
     for _ in 0..1_000 {

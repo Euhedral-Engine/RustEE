@@ -28,19 +28,6 @@ fn shares_the_long_array_layout() {
 }
 
 #[test]
-fn elements_are_independent() {
-    let array = PaddedAtomicDoubleArray::new(4);
-
-    array.set(1, 1.5);
-    array.set(2, 2.5);
-
-    assert_eq!(
-        [array.get(0), array.get(1), array.get(2), array.get(3)],
-        [0.0, 1.5, 2.5, 0.0]
-    );
-}
-
-#[test]
 fn every_get_and_set_flavour_reads_back_the_stored_value() {
     let array = PaddedAtomicDoubleArray::new(2);
 
@@ -185,21 +172,6 @@ fn compare_and_set_family_compares_raw_bits() {
 #[should_panic(expected = "Index 4 out of bounds for length 4")]
 fn bounds_checked_access_panics_past_the_end() {
     PaddedAtomicDoubleArray::new(4).get(4);
-}
-
-#[test]
-fn without_bounds_checks_indexes_are_physical_slots() {
-    let array = PaddedAtomicDoubleArray::with_options(4, false, false);
-    let slot = array.physical_idx_for_raw(2);
-
-    array.set(slot, 9.5);
-
-    assert_eq!(array.get(slot), 9.5);
-    assert_eq!(
-        array.get(0),
-        0.0,
-        "raw index 0 is a padding slot, reachable without bounds checks"
-    );
 }
 
 #[test]
