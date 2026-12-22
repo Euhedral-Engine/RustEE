@@ -1106,6 +1106,27 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         ));
     }
 
+    let bounded_publication = match file {
+        "queues/chunk/compact_payload/bounded_release.rs"
+        | "queues/chunk/tagged_payload/bounded_release.rs" => Some("publish_bounded_payload"),
+        "queues/chunk/slot_link/tagged_release.rs" => Some("release_bounded_tag"),
+        "queues/core/assembly/bounded_loan.rs" => Some("commit_bounded_tail"),
+        "queues/sp_access/native/bounded_tail.rs" => Some("sp_publish_bounded_tail"),
+        _ => None,
+    };
+    if let Some(method) = bounded_publication {
+        let mut declarations = tokens
+            .windows(3)
+            .filter(|site| site[1].text == "fn" && site[2].text == method);
+        if declarations
+            .next()
+            .is_none_or(|site| site[0].text != "unsafe")
+            || declarations.next().is_some()
+        {
+            problems.push((1, format!("bounded publication: {method} must be unsafe")));
+        }
+    }
+
     if file == "queues/chunk/slot_link/tagged_release.rs"
         && !one_word_effect(
             tokens,

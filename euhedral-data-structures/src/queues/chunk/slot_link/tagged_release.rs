@@ -71,6 +71,13 @@ impl TaggedRelease {
 
 #[verus_verify]
 impl ByteTag {
+    /// Publishes the tag of the producer's initialized rear slot.
+    ///
+    /// # Safety
+    ///
+    /// `self` must be the EMPTY tag of `_slot` in `_core`'s original bounded
+    /// allocation. The producer must own the rear reservation and have fully
+    /// initialized that slot's value cell for transfer to the consumer.
     #[inline(always)]
     #[allow(
         dead_code,
@@ -112,7 +119,7 @@ impl ByteTag {
         opens_invariants [protocol.namespace()]
         no_unwind
     )]
-    pub(in crate::queues::chunk) fn release_bounded_tag<T>(
+    pub(in crate::queues::chunk) unsafe fn release_bounded_tag<T>(
         &self,
         _core: &Core<T, TaggedSlot<T>>,
         _slot: &TaggedSlot<T>,
