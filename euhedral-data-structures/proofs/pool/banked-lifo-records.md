@@ -100,8 +100,11 @@ bitmap return update that census within their physical transitions.
 A cohort sample binds the rejected rows, raw lanes, and parked actors
 to the same root revision as both bitmap inventories. The bitmap
 snapshot keeps the original physical claim while each occupation is
-live. A rejected row contributes a payer when its exact occupation
-appears in that snapshot. The positive-row bound rules out a stable miss
+live. A sponsored record claim issues a linear right at the successful
+bitmap comparison. That right identifies the inventory, occupation
+birth, and exact sponsoring actor. The proposal loan carries it through
+field initialization. A rejected row contributes a payer when its exact
+occupation appears in the sampled inventory. The positive-row bound rules out a stable miss
 when the same snapshot accounts for every occupied record outside the
 structural root. The ordinary role assignments and the enclosing retry
 proofs are still open.

@@ -33,10 +33,17 @@ impl CandidateLoan {
 
     pub(in crate::pool::banked_lifo) closed spec fn claim(self) -> bitmap_inventory::samples { self.claim }
 
-    pub(in crate::pool::banked_lifo) closed spec fn has_claim_right(self) -> bool {
-        &&& self.authority.instance_id() == self.occupation.inventory
-        &&& self.authority.key() == self.occupation.birth
-        &&& self.authority.value() == (self.occupation.index, self.actor.instance_id(), self.actor.key())
+    pub(in crate::pool::banked_lifo) closed spec fn claim_right(self) -> bitmap_inventory::proposal_claims {
+        self.authority
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn has_claim_right(self) -> bool {
+        let occupation = self.occupation();
+        let actor = self.actor();
+        let authority = self.claim_right();
+        &&& authority.instance_id() == occupation.inventory
+        &&& authority.key() == occupation.birth
+        &&& authority.value() == (occupation.index, actor.instance_id(), actor.key())
     }
 
     pub(in crate::pool::banked_lifo) open spec fn accepts(actor: SlotActor) -> bool {
