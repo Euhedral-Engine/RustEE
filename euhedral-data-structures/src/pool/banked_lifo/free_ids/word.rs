@@ -31,7 +31,7 @@ use super::super::trusted::id_model::{
 };
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::inventory::{
-    InventoryChange, InventorySample, bitmap_inventory, occupied_in_word,
+    ChargeSample, InventoryChange, InventorySample, Revision, bitmap_inventory, occupied_in_word,
 };
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::metadata::MetadataVacancy;
@@ -234,9 +234,10 @@ impl FreeWord {
     #[inline]
     #[verus_spec(bits =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(inventory): Tracked<&Inventory>,
-            Tracked(previous): Tracked<Option<&bitmap_inventory::samples>>
-            -> seen: Tracked<(WordIds::samples, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>, bitmap_inventory::samples)>
-        requires self.wf(), self.matches_inventory(inventory),
+            Tracked(previous): Tracked<Option<&bitmap_inventory::samples>>, Tracked(requester): Tracked<Option<epoch_charges::slots>>
+            -> seen: Tracked<(WordIds::samples, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>,
+                bitmap_inventory::samples, Ghost<Option<ChargeSample>>, Option<epoch_charges::slots>)>
+        requires self.wf(), self.matches_inventory(inventory), inventory.accepts_charge(requester),
             previous.is_some() ==> previous.unwrap().instance_id() == inventory.id(),
         ensures ({
             let evidence = seen@.1@;
@@ -252,6 +253,12 @@ impl FreeWord {
             &&& update_success(evidence.0, evidence.1, old(vs)@, final(vs)@, bits, bits, Ordering::Relaxed, evidence.2)
             &&& seen@.2.instance_id() == inventory.id()
             &&& seen@.2.key() == seen@.2.value().revision && seen@.2.value().valid()
+            &&& seen@.4 == requester && seen@.3@.is_some() == requester.is_some()
+            &&& requester.is_some() ==> seen@.3@.unwrap().describes(
+                Revision::of(seen@.2), InventorySample {
+                    bits, before: evidence.0, after: evidence.1, event: evidence.2,
+                    entered: old(vs)@, returned: final(vs)@,
+                }, requester.unwrap(), inventory.anchor_budget().unwrap().1)
             &&& seen@.2.value().change.is_some() ==>
                 seen@.2.value().change.unwrap().registered(inventory.capacity(), inventory.locations())
             &&& occupied_in_word(seen@.2.value().occupied, inventory.capacity(), self.word_index(), bits)
@@ -265,7 +272,10 @@ impl FreeWord {
         no_unwind
     )]
     pub(super) fn sample(&self) -> u64 {
-        proof_decl! { let tracked receipt; let ghost evidence; let tracked observed; }
+        proof_decl! {
+            let tracked receipt; let ghost evidence; let tracked observed;
+            let tracked charges; let tracked retained;
+        }
         let bits = verus_exec_expr! {{
             let tracked credit = create_open_invariant_credit();
             let result;
@@ -286,14 +296,16 @@ impl FreeWord {
                     evidence = (before, point, event);
                     receipt = self.ids.borrow().record_sample(last + 1, bits, &free);
                     let sample = InventorySample { bits, before, after: point, event, entered, returned: vs@ };
-                    let tracked (bitmap, latest) = inventory.observe(credit, bitmap, sample, previous);
+                    let tracked (bitmap, latest, accounting, held) = inventory.observe(credit, bitmap, sample, previous, requester);
                     observed = latest;
+                    charges = accounting;
+                    retained = held;
                     state = (point, (free, (stamps, (ready, bitmap))));
                 }
             });
             result
         }};
-        proof_with! { |= Tracked((receipt, Ghost(evidence), observed)) }
+        proof_with! { |= Tracked((receipt, Ghost(evidence), observed, charges, retained)) }
         bits
     }
 

@@ -90,15 +90,16 @@ The zero-availability row searches below 2*N. Its requester needs an
 unused position, or both positions unused when the structural record is
 present. Epoch charges occupy 2*N record positions and N direct
 positions. A requester holding its unused direct charge leaves room
-below 3*N. The epoch bitmap inventory supplies an injective assignment of
-occupied IDs to charges at a sampled revision. A sweep that observes a
-revision change can still miss.
+below 3*N. The first physical confirmation in the epoch sweep records an
+injective assignment of occupied IDs to charges at that same revision. The
+requester still owns its charge during the confirmation, so this charge
+is absent from the assignment. A miss therefore carries a strictly later
+revision observed by the sweep and identifies its physical mutation.
 
 Immutable record and epoch registrations survive direct-charge withdrawal
 and return. A stable occupied sweep can only rule out allocation failure
 once the caller supplies the accounting for that exact revision. Record
-allocation needs the actor assignments. Epoch allocation needs to apply
-the charge assignment and the requester's held direct charge at the
-sweep's revision. A sweep that crosses a revision carries evidence of a
-physical transition. The enclosing retry loops still need these proofs.
+allocation still needs the actor assignments. Epoch allocation applies the
+charge assignment at its first confirmation to rule out a stable miss.
+The enclosing retry loops still need to use their bounded attempt receipts.
 [Startup registrations](../../src/pool/banked_lifo/verus/startup.rs)
