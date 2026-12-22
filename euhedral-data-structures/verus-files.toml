@@ -76,7 +76,7 @@ proven = [
     "src/pool/banked_lifo/free_ids/proof.rs",
     "src/pool/banked_lifo/free_ids/proof/verus/mod.rs",
     "src/pool/banked_lifo/free_ids/proof/verus/progress.rs",
-    "src/pool/banked_lifo/free_ids/verus/inventory.rs",
+    "src/pool/banked_lifo/free_ids/verus/inventory/mod.rs",
     "src/pool/banked_lifo/free_ids/verus/inventory/proposal_operations.rs",
     "src/pool/banked_lifo/free_ids/word.rs",
     "src/pool/banked_lifo/free_ids/word/proof.rs",
@@ -102,7 +102,7 @@ proven = [
     "src/pool/banked_lifo/tagged/cohort/verus/mod.rs",
     "src/pool/banked_lifo/tagged/selector.rs",
     "src/pool/banked_lifo/verus/active_chain.rs",
-    "src/pool/banked_lifo/verus/backings.rs",
+    "src/pool/banked_lifo/verus/backings/mod.rs",
     "src/pool/banked_lifo/verus/backings/operations.rs",
     "src/pool/banked_lifo/verus/chain.rs",
     "src/pool/banked_lifo/verus/cohort_actors.rs",
@@ -127,10 +127,10 @@ proven = [
     "src/pool/banked_lifo/verus/quota.rs",
     "src/pool/banked_lifo/verus/record.rs",
     "src/pool/banked_lifo/verus/refs_history.rs",
-    "src/pool/banked_lifo/verus/refs_model.rs",
+    "src/pool/banked_lifo/verus/refs_model/mod.rs",
     "src/pool/banked_lifo/verus/refs_model/publication.rs",
     "src/pool/banked_lifo/verus/rejected_records.rs",
-    "src/pool/banked_lifo/verus/root_records.rs",
+    "src/pool/banked_lifo/verus/root_records/mod.rs",
     "src/pool/banked_lifo/verus/root_records/receipts.rs",
     "src/pool/banked_lifo/verus/slot_actor_custody.rs",
     "src/pool/banked_lifo/verus/slot_actor_roster.rs",
@@ -238,7 +238,7 @@ proven = [
 "src/collections/verus/u32_slot_map_support.rs" = "f57199b813533e35a551f4f0b996763c8407ab987347168a0981b4d4a1f4115d"
 "src/lib.rs" = "cb768ba6b89b16bec2ebc6b6e19fc5430d31a6ec0ff2a1cdba32126966a91c2f"
 "src/pool/banked_lifo/gate/guard_drop.rs" = "d8d3819b3c1685f52a40e8417ad10b24236c037f2f666d509714d46975de31cc"
-"src/pool/banked_lifo/trusted.rs" = "bf453c170f33d79bdc7236842239b8f5c009f8584b3e60845dfb9cc990fb24da"
+"src/pool/banked_lifo/trusted.rs" = "2362b87e4d92a2799b54372bddd1f944ee7485e0a0d22adcc71d0db37ccb5084"
 "src/pool/queue_boundary.rs" = "8eebe6883cade056392f2c6b57a2be039ca6095c384609faad6eb54a494abe15"
 "src/pool/recycler/native.rs" = "1af736b763b2fe22cb5a5c79edbb73bed609147eefa7f4553dee1f97af82b98d"
 "src/pool/return_drop/native.rs" = "81e19cc2416152ce83a751fae2485bb4643f149252e553fe80446c75470b63ba"
