@@ -300,7 +300,7 @@ pub(super) fn proven_problems(
             );
         }
     }
-    for (at, what) in ghost_only_problems(path, tokens, ghost_only, &machine) {
+    for (at, what) in ghost_only_problems(tokens, ghost_only, &machine) {
         problems.push((tokens[at].line, format!("Verus-only code: {what}")));
     }
     problems
@@ -1173,7 +1173,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 ("put", "verus_exec_expr! { self.cell.put(Tracked(permission), value) }"),
                 ("take", "verus_exec_expr! { self.cell.take(Tracked(permission)) }"),
                 ("borrow", "verus_exec_expr! { self.cell.borrow(Tracked(permission)) }"),
-                ("initialize_payload", "let state = { ByteTag::new(EMPTY) }; let payload = { TaggedPayload::empty() }; Self { state, value: payload }"),
+                ("initialize_payload", "let state = { ByteTag::new(EMPTY) }; let payload = { TaggedPayload::empty() }; Self { state, value: payload, }"),
                 ("publish_payload", "{ self.value.put(value); } { self.state.store(FULL, Ordering::Release); } proof! {
                     broadcast use euhedral_weak_memory::atomic_weak::group_view_history;
                     before.get_timestamp_monotonic(live.thread_view(), starting_view);
@@ -2183,7 +2183,6 @@ fn is_ghost_fn(tokens: &[Token], at: usize) -> bool {
 /// (outside a state machine); elsewhere, an item under `#[cfg(verus_keep_ghost)]` that is not a `use`, a `mod name;`
 /// or a spec or proof function.
 fn ghost_only_problems(
-    path: &str,
     tokens: &[Token],
     ghost_only: bool,
     machine: &[(usize, usize)],
@@ -2230,9 +2229,6 @@ fn ghost_only_problems(
         if !is_keep_ghost_attribute(tokens, at) {
             continue;
         }
-        if slot_readable_objective_control(path, &tokens[at..]) {
-            continue;
-        }
         let item = skip_attributes_and_visibility(tokens, at + 7);
         if text(item) == "use" || (text(item) == "mod" && text(item + 2) == ";") {
             continue;
@@ -2263,26 +2259,4 @@ fn ghost_only_problems(
         }
     }
     problems
-}
-
-// The final compile-time non-Objective check has no executed body.
-fn slot_readable_objective_control(path: &str, tail: &[Token]) -> bool {
-    let ty = match path {
-        "euhedral-data-structures/src/queues/chunk/tagged_payload.rs" => {
-            "tagged_payload::ReadableValue"
-        }
-        _ => return false,
-    };
-    let check = super::tokens::tokens(&format!(
-        "#[cfg(verus_keep_ghost)] const _: fn() = || {{
-            use euhedral_weak_memory::thread_view::Objective;
-            trait AmbiguousIfObjective<Marker> {{ fn check() {{}} }}
-            impl<T> AmbiguousIfObjective<()> for T {{}}
-            impl<T: Objective> AmbiguousIfObjective<u8> for T {{}}
-            let _ = <crate::queues::chunk::{ty}<u64> as AmbiguousIfObjective<_>>::check;
-        }};"
-    ));
-    tail.iter()
-        .map(|token| &token.text)
-        .eq(check.iter().map(|token| &token.text))
 }

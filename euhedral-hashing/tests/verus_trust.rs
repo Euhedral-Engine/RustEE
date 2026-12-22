@@ -1589,6 +1589,12 @@ fn tagged_payload_audit_keeps_the_real_storage_and_in_place_drop() {
         ),
         (
             "chunk/tagged_payload.rs",
+            "ByteTag::new(EMPTY)",
+            "ByteTag::new(FULL)",
+            "tagged payload storage: initialize_payload",
+        ),
+        (
+            "chunk/tagged_payload.rs",
             "self.state.store(FULL, Ordering::Release);",
             "self.state.store(FULL, Ordering::Relaxed);",
             "tagged payload storage: publish_payload",
@@ -1633,8 +1639,23 @@ fn tagged_payload_audit_keeps_the_real_storage_and_in_place_drop() {
         let path = format!("euhedral-data-structures/src/queues/{file}");
         let source = sources.iter().find(|source| source.path == path).unwrap();
         assert!(cleanup_effect_problems(&path, &tokens(&source.text)).is_empty());
-        assert_eq!(source.text.matches(before).count(), 1, "{file}");
-        let mutant = source.text.replace(before, after);
+        let mutant = if file == "chunk.rs" {
+            let tagged = "impl<T> SlotStorage<T> for TaggedSlot<T> {";
+            let compact = "impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {";
+            let (prefix, payloads) = source.text.split_once(tagged).unwrap();
+            let (tagged_dispatch, compact_dispatch) = payloads.split_once(compact).unwrap();
+            assert_eq!(tagged_dispatch.matches(before).count(), 1, "{file}");
+            assert_eq!(compact_dispatch.matches(before).count(), 1, "{file}");
+            let mutant = format!(
+                "{prefix}{tagged}{}{compact}{compact_dispatch}",
+                tagged_dispatch.replace(before, after),
+            );
+            assert_eq!(mutant.split_once(compact).unwrap().1, compact_dispatch);
+            mutant
+        } else {
+            assert_eq!(source.text.matches(before).count(), 1, "{file}");
+            source.text.replace(before, after)
+        };
         let violations = cleanup_effect_problems(&path, &tokens(&mutant));
         assert!(
             violations
@@ -1646,25 +1667,25 @@ fn tagged_payload_audit_keeps_the_real_storage_and_in_place_drop() {
 }
 
 #[test]
-fn only_the_tagged_readable_type_check_may_use_its_verus_only_mount() {
+fn the_tagged_objective_guard_belongs_to_the_pinned_native_source() {
     let (_, _, sources) = read_workspace();
     let path = "euhedral-data-structures/src/queues/chunk/tagged_payload.rs";
-    let source = &sources
-        .iter()
-        .find(|source| source.path == path)
-        .unwrap()
-        .text;
-    let check = |path: &str, text: &str| proven_problems(path, &tokens(text), false, true, None);
-    assert!(check(path, source).is_empty());
-    let bad = source.replacen("fn check() {}", "fn check() { std::process::abort(); }", 1);
-    assert_ne!(bad, *source);
-    assert!(
-        check(path, &bad)
+    let native = "euhedral-data-structures/src/queues/chunk/tagged_payload/drop.rs";
+    let source_at = |path: &str| {
+        &sources
             .iter()
-            .any(|(_, problem)| problem.contains("Verus-only code"))
-    );
+            .find(|source| source.path == path)
+            .unwrap()
+            .text
+    };
+    let (_, probe) = source_at(native)
+        .rsplit_once("\n#[cfg(verus_keep_ghost)]\n")
+        .unwrap();
+    let check = |text: &str| proven_problems(path, &tokens(text), false, true, None);
+    assert!(check(source_at(path)).is_empty());
+    let moved = format!("{}\n#[cfg(verus_keep_ghost)]\n{probe}", source_at(path));
     assert!(
-        check("euhedral-data-structures/src/queues/foreign.rs", source)
+        check(&moved)
             .iter()
             .any(|(_, problem)| problem.contains("Verus-only code"))
     );

@@ -341,17 +341,3 @@ impl<T> TaggedSlot<T> {
         }
     }
 }
-
-#[cfg(verus_keep_ghost)]
-const _: fn() = || {
-    use euhedral_weak_memory::thread_view::Objective;
-
-    trait AmbiguousIfObjective<Marker> {
-        fn check() {}
-    }
-
-    impl<T> AmbiguousIfObjective<()> for T {}
-    impl<T: Objective> AmbiguousIfObjective<u8> for T {}
-
-    let _ = <crate::queues::chunk::tagged_payload::ReadableValue<u64> as AmbiguousIfObjective<_>>::check;
-};

@@ -24,10 +24,15 @@ the shared representation cast. Permitted changes to the separate
 pointee remain visible on recovery. Exclusive cleanup clears the word
 and consumes the lease under guarded destruction.
 
-An acquired right retains thread-specific permissions. A publication
-holds its owner in a view-bound form for transfer, and a consumer
-supplies a covering view to activate it. Queue initialization, role
-handoff, chunk linking and cursor advancement must supply physical
-authority and those views in the same Core invariant. See
+An acquired right retains thread-specific permissions. Compact encoding
+binds the lease to its initialization view, and each native operation
+requires an access view that covers it. The checked compact handoff
+parks the existing `ViewAt` owner in an objective invariant before
+the consumer activates it with an acquire. Its separate release
+receipt ties restoration to the exact original publication.
+
+Queue initialization, role handoff, chunk linking and cursor
+advancement must supply physical authority and the access views in
+the same Core invariant. See
 [single-role handles](single-role-handles.md) and
 [chunk reuse](chunk-reuse.md) for those layers.
