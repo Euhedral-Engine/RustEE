@@ -77,7 +77,7 @@ impl InvariantPredicate<Key, State> for EpochPred {
         &&& ledger.instance_id() == key.0.refs.1
         &&& 0 <= key.2 <= u64::MAX
         &&& phase.region.covers(point.hist())
-        &&& phase.charges == phase.assignments.dom()
+        &&& phase.charges == phase.assignments.dom() && phase.anchor.is_none()
         &&& phase.charges.len() == point.hist().value(phase.region.last)
         &&& point.hist().thread_view(phase.region.first) == phase.publication
         &&& point.hist().thread_view(phase.region.last).contains(phase.publication)

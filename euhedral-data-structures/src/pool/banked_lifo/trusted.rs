@@ -212,6 +212,10 @@ pub(super) mod GateModel {
 }
 
 #[cfg(verus_keep_ghost)]
+#[path = "verus/epoch_anchors.rs"]
+pub(super) mod epoch_anchors;
+
+#[cfg(verus_keep_ghost)]
 #[path = "verus/epoch_charges.rs"]
 pub(super) mod epoch_charges;
 

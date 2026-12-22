@@ -71,6 +71,7 @@ pub ghost struct EpochPhase {
     pub charges: Set<int>,
     pub publication: ThreadView,
     pub assignments: Map<int, epoch_charges::slots>,
+    pub anchor: Option<int>,
     pub slot: Option<EpochSlot>,
 }
 
@@ -510,7 +511,12 @@ tokenized_state_machine! {
 
         #[invariant]
         pub fn charges_match(&self) -> bool {
-            self.assigned == self.state.assignments && self.assigned.dom() == self.state.charges
+            &&& self.assigned == self.state.assignments
+            &&& match self.state.anchor {
+                Some(number) => self.state.charges.contains(number)
+                    && self.assigned.dom() == self.state.charges.remove(number),
+                None => self.assigned.dom() == self.state.charges,
+            }
         }
 
         #[invariant]
@@ -543,7 +549,7 @@ tokenized_state_machine! {
             new(start: nat, view: ThreadView) {
                 init state = EpochPhase {
                     region: RefRegion { first: start, last: start },
-                    charges: Set::empty(), publication: view, assignments: Map::empty(), slot: None,
+                    charges: Set::empty(), publication: view, assignments: Map::empty(), anchor: None, slot: None,
                 };
                 init live = Set::empty();
                 init release_rights = Set::empty();
@@ -566,7 +572,25 @@ tokenized_state_machine! {
                 update state = EpochPhase {
                     region: RefRegion { first: birth, last: birth },
                     charges: Set::empty().insert(id), publication: view,
-                    assignments: Map::empty().insert(id, charge), slot: Some(slot),
+                    assignments: Map::empty().insert(id, charge), anchor: None, slot: Some(slot),
+                };
+            }
+        }
+
+        transition! {
+            publish_anchored(id: int, birth: nat, view: ThreadView, prior: (nat, ThreadView), slot: EpochSlot) {
+                require birth > pre.state.region.first;
+                remove zero -= Some(prior);
+                add live += set { (id, birth) };
+                add release_rights += set { (id, birth) };
+                add publications (union)= [birth => EpochPublication {
+                    key: slot.key(), binding: Some(slot.binding()), reset: slot.reset(), view,
+                }];
+                deposit held_slot += Some(slot);
+                update state = EpochPhase {
+                    region: RefRegion { first: birth, last: birth },
+                    charges: Set::empty().insert(id), publication: view,
+                    assignments: Map::empty(), anchor: Some(id), slot: Some(slot),
                 };
             }
         }
@@ -588,6 +612,7 @@ tokenized_state_machine! {
 
         transition! {
             release_some(id: int, region: RefRegion) {
+                require pre.state.anchor != Some(id);
                 remove live -= set { (id, pre.state.region.first) };
                 remove release_rights -= set { (id, pre.state.region.first) };
                 withdraw assigned -= [id => pre.state.assignments[id]];
@@ -601,6 +626,7 @@ tokenized_state_machine! {
 
         transition! {
             release_last(id: int, region: RefRegion, message: ThreadView) {
+                require pre.state.anchor.is_none();
                 remove live -= set { (id, pre.state.region.first) };
                 remove release_rights -= set { (id, pre.state.region.first) };
                 withdraw assigned -= [id => pre.state.assignments[id]];
@@ -609,7 +635,36 @@ tokenized_state_machine! {
                 require left.is_empty() && region.first > pre.state.region.first && region.last == region.first;
                 add zero += Some((region.first, message));
                 withdraw held_slot -= Some(pre.state.slot.unwrap());
-                update state = EpochPhase { region, charges: left, publication: message, assignments, slot: None };
+                update state = EpochPhase { region, charges: left, publication: message, assignments, anchor: None, slot: None };
+            }
+        }
+
+        transition! {
+            release_anchor(id: int, next: int, region: RefRegion) {
+                require pre.state.anchor == Some(id) && id != next;
+                require pre.state.charges.contains(next) && region.first == pre.state.region.first;
+                remove live -= set { (id, pre.state.region.first) };
+                remove release_rights -= set { (id, pre.state.region.first) };
+                withdraw assigned -= [next => pre.state.assignments[next]];
+                update state = EpochPhase {
+                    region, charges: pre.state.charges.remove(id),
+                    assignments: pre.state.assignments.remove(next), anchor: Some(next), ..pre.state
+                };
+            }
+        }
+
+        transition! {
+            release_last_anchor(id: int, region: RefRegion, message: ThreadView) {
+                require pre.state.anchor == Some(id);
+                remove live -= set { (id, pre.state.region.first) };
+                remove release_rights -= set { (id, pre.state.region.first) };
+                let left = pre.state.charges.remove(id);
+                require left.is_empty() && region.first > pre.state.region.first && region.last == region.first;
+                add zero += Some((region.first, message));
+                withdraw held_slot -= Some(pre.state.slot.unwrap());
+                update state = EpochPhase {
+                    region, charges: left, publication: message, assignments: Map::empty(), anchor: None, slot: None,
+                };
             }
         }
 
@@ -642,7 +697,7 @@ tokenized_state_machine! {
 
         property! {
             guard_charge(id: int, saved: epoch_charges::slots) {
-                require pre.state.charges.contains(id) && pre.state.assignments[id] == saved;
+                require pre.state.assignments.dom().contains(id) && pre.state.assignments[id] == saved;
                 guard assigned >= [id => saved];
             }
         }
@@ -669,11 +724,60 @@ tokenized_state_machine! {
             };
         }
 
+        #[inductive(publish_anchored)]
+        fn publish_anchored_inductive(pre: Self, post: Self, id: int, birth: nat, view: ThreadView, prior: (nat, ThreadView), slot: EpochSlot) {
+            assert(!pre.publications.dom().contains(birth));
+            assert(pre.assigned =~= Map::empty());
+            assert(post.assigned.dom() =~= post.state.charges.remove(id));
+            assert(pre.live.is_empty()) by {
+                assert forall|pin: (int, nat)| #[trigger] pre.live.contains(pin) implies false by {
+                    assert(pre.state.charges.contains(pin.0));
+                }
+            };
+        }
+
         #[inductive(retain)]
-        fn retain_inductive(pre: Self, post: Self, id: int, region: RefRegion, charge: epoch_charges::slots) {}
+        fn retain_inductive(pre: Self, post: Self, id: int, region: RefRegion, charge: epoch_charges::slots) {
+            match pre.state.anchor {
+                Some(anchor) => {
+                    assert(anchor != id);
+                    assert(pre.assigned.dom().insert(id) =~= post.state.charges.remove(anchor));
+                    assert(post.assigned.dom() =~= post.state.charges.remove(anchor));
+                },
+                None => assert(post.assigned.dom() =~= post.state.charges),
+            }
+        }
 
         #[inductive(release_some)]
-        fn release_some_inductive(pre: Self, post: Self, id: int, region: RefRegion) {}
+        fn release_some_inductive(pre: Self, post: Self, id: int, region: RefRegion) {
+            match pre.state.anchor {
+                Some(anchor) => {
+                    assert(anchor != id);
+                    assert(pre.assigned.dom().remove(id) =~= post.state.charges.remove(anchor));
+                    assert(post.assigned.dom() =~= post.state.charges.remove(anchor));
+                },
+                None => assert(post.assigned.dom() =~= post.state.charges),
+            }
+        }
+
+        #[inductive(release_anchor)]
+        fn release_anchor_inductive(pre: Self, post: Self, id: int, next: int, region: RefRegion) {
+            assert(post.assigned.dom() =~= pre.state.charges.remove(id).remove(next));
+        }
+
+        #[inductive(release_last_anchor)]
+        fn release_last_anchor_inductive(pre: Self, post: Self, id: int, region: RefRegion, message: ThreadView) {
+            assert(pre.assigned =~= Map::empty());
+            assert forall|pin: (int, nat)| !#[trigger] post.live.contains(pin) by {
+                if post.live.contains(pin) {
+                    assert(pre.live.contains(pin));
+                    assert(pin.1 == pre.state.region.first);
+                    assert(pre.state.charges.contains(pin.0));
+                    assert(pin.0 == id);
+                    assert(pin == (id, pre.state.region.first));
+                }
+            };
+        }
 
         #[inductive(release_last)]
         fn release_last_inductive(pre: Self, post: Self, id: int, region: RefRegion, message: ThreadView) {

@@ -12,6 +12,7 @@ use vstd::tokens::InstanceId;
 
 use crate::pool::trusted::history::contiguous;
 
+use super::epoch_anchors::EpochAnchorLease;
 use super::inventory::bitmap_inventory;
 
 euhedral_weak_memory::objective_tokens!(word_ids {
@@ -101,6 +102,7 @@ impl IdRelease {
 
 pub tracked struct IdLease {
     pub(in crate::pool::banked_lifo) tracked occupation: bitmap_inventory::occupations,
+    pub(in crate::pool::banked_lifo) tracked anchor: Option<EpochAnchorLease>,
     pub(in crate::pool::banked_lifo) tracked token: word_ids::leased,
     pub(in crate::pool::banked_lifo) ghost released_at: nat,
     pub(in crate::pool::banked_lifo) ghost release_view: ThreadView,
