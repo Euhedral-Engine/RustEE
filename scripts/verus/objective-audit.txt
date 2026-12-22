@@ -24,7 +24,7 @@ euhedral-data-structures/src/pool/recycler/native.rs WeakReturn objective
 euhedral-data-structures/src/pool/return_drop.rs ReturnDisposition objective
 euhedral-data-structures/src/pool/return_drop/native.rs Reset objective
 euhedral-data-structures/src/pool/return_drop/native.rs ResetCall objective
-euhedral-data-structures/src/queues/chunk/bounded_offer.rs FirstBoundedWrite objective
+euhedral-data-structures/src/queues/chunk/bounded_offer.rs BoundedWrite objective
 euhedral-data-structures/src/queues/chunk/raw_owner.rs ChunkLease contains-negative
 euhedral-data-structures/src/queues/chunk/retirement/packet.rs CompactTerminal objective
 euhedral-data-structures/src/queues/chunk/retirement/packet.rs TaggedTerminal objective
@@ -32,7 +32,7 @@ euhedral-data-structures/src/queues/core/assembly/activation.rs BoundedStart con
 euhedral-data-structures/src/queues/core/assembly/activation.rs InitialQueueWords contains-negative
 euhedral-data-structures/src/queues/core/assembly/activation/handles.rs BoundedActors contains-negative
 euhedral-data-structures/src/queues/core/assembly/activation/handles.rs BoundedHandleStart contains-negative
-euhedral-data-structures/src/queues/core/assembly/first_offer.rs FirstOfferCredit objective
+euhedral-data-structures/src/queues/core/assembly/bounded_admission.rs BoundedAdmission objective
 euhedral-data-structures/src/queues/core/assembly/arc_adoption.rs ArcAdoption objective
 euhedral-data-structures/src/queues/core/assembly/arc_adoption.rs Unpublished objective
 euhedral-data-structures/src/queues/core/assembly.rs FirstChunkBinding objective
