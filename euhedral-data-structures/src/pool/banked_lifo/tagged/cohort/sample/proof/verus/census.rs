@@ -12,7 +12,7 @@ use crate::pool::banked_lifo::tagged::cohort::verus::CensusAnchor;
 use crate::pool::banked_lifo::trusted::backings::{BackingInvariant, BackingPred};
 use crate::pool::banked_lifo::trusted::id_model::OccupationId;
 use crate::pool::banked_lifo::trusted::inventory::{Revision, bitmap_inventory};
-use crate::pool::banked_lifo::trusted::proposal_custody::ProposalSample;
+use crate::pool::banked_lifo::trusted::proposal_custody::{InstalledOccupation, ProposalSample};
 use crate::pool::banked_lifo::trusted::rejected_records::{
     RejectedKey, RejectedRecord, rejected_lanes_match,
 };
@@ -157,6 +157,20 @@ impl CohortCensus {
     pub(in crate::pool::banked_lifo) closed spec fn proposal_positions_match(self, capacity: u32) -> bool {
         self.proposals.parked() == self.parked() && self.proposals.projects(capacity)
     }
+
+    pub(in crate::pool::banked_lifo) open spec fn installed_records(self) -> Map<nat, InstalledOccupation> {
+        self.proposal_origin().installed()
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn project_installed_records(self, capacity: u32)
+        requires self.proposal_positions_match(capacity),
+        ensures
+            forall|index: nat| #[trigger] self.installed_records().dom().contains(index) ==> {
+                let role = self.installed_records()[index];
+                &&& role.names(self.records().instance_id(), index)
+                &&& Revision::of(self.records()).has_occupation(role.occupation)
+            },
+    {}
 
     pub(in crate::pool::banked_lifo) proof fn project_proposals(self, book: InstanceId, capacity: u32)
         requires self.proposal_book() == book, self.proposal_positions_match(capacity),

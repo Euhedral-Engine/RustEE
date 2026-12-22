@@ -244,6 +244,7 @@ pub(in crate::pool::banked_lifo) tracked struct ProposalSample {
     ghost parked: Map<nat, nat>,
     ghost pending: Map<nat, OccupationId>,
     ghost positions: Map<(nat, nat), OccupationId>,
+    ghost installed: Map<nat, InstalledOccupation>,
 }
 
 impl ProposalSample {
@@ -257,12 +258,23 @@ impl ProposalSample {
 
     pub(in crate::pool::banked_lifo) closed spec fn positions(self) -> Map<(nat, nat), OccupationId> { self.positions }
 
+    pub(in crate::pool::banked_lifo) closed spec fn installed(self) -> Map<nat, InstalledOccupation> { self.installed }
+
+    pub(in crate::pool::banked_lifo) open spec fn installed_at_revision(self) -> bool {
+        forall|index: nat| #[trigger] self.installed().dom().contains(index) ==> {
+            let role = self.installed()[index];
+            &&& role.names(self.records().instance_id(), index)
+            &&& Revision::of(self.records()).has_occupation(role.occupation)
+        }
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn billable(self, position: (nat, nat)) -> bool {
         &&& position.1 == 0 && self.pending().dom().contains(position.0)
         &&& Revision::of(self.records()).has_occupation(self.pending()[position.0])
     }
 
     pub(in crate::pool::banked_lifo) open spec fn projects(self, capacity: u32) -> bool {
+        &&& self.installed_at_revision()
         &&& forall|position: (nat, nat)| #[trigger] self.positions().dom().contains(position) <==> self.billable(position)
         &&& forall|position: (nat, nat)| #[trigger] self.positions().dom().contains(position) ==> {
             &&& position.0 < capacity && !self.parked().dom().contains(position.0)
@@ -396,11 +408,13 @@ impl ProposalCustody {
         requires
             Self::wf(*state), Self::registry(*state).1 == catalog.id(), parked.instance_id() == catalog.id(),
             sample.instance_id() == Self::registry(*state).0,
+            Self::installed_live(*state, sample.value()),
         ensures
             sampled.records() == sample,
             sampled.book() == Self::id(*state), sampled.parked() == parked.value(),
             sampled.pending() == Self::active(*state).map_values(|row: (OccupationId, (SlotActor, bitmap_inventory::proposal_claims))| row.0),
             sampled.projects(catalog.capacity()),
+            sampled.installed() == Self::installed(*state),
     {
         let active = Self::active(*state);
         Self::sponsor_scope(state, catalog, parked, active.dom());
@@ -422,7 +436,10 @@ impl ProposalCustody {
         }
         let occupations = active.map_values(|row: (OccupationId, (SlotActor, bitmap_inventory::proposal_claims))| row.0);
         assert(occupations.dom() == active.dom());
-        ProposalSample { records: sample, book: Self::id(*state), parked: parked.value(), pending: occupations, positions }
+        ProposalSample {
+            records: sample, book: Self::id(*state), parked: parked.value(), pending: occupations, positions,
+            installed: Self::installed(*state),
+        }
     }
 
     proof fn collect(tracked state: &mut ProposalState, tracked proposal: SponsoredProposal)
