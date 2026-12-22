@@ -9,7 +9,7 @@ use crate::queues::chunk::boxed_storage::{TaggedReadParts, TaggedVacancy};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::{bounded_poll_completed, claims_publication, types::BoundedPollRead};
+use super::{bounded_poll_completed, claims_publication, poll_observation, types::BoundedPollRead};
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::{EMPTY, FULL};
 #[cfg(verus_keep_ghost)]
@@ -23,12 +23,13 @@ verus! {
 
 broadcast use group_thread_view_axioms;
 
-impl<T> TaggedPollEvidence<T> {
-    pub(in crate::queues) proof fn observes_full(&self, core: &Core<T, TaggedSlot<T>>, item: Option<T>)
-        requires item.is_some(), TaggedSlot::<T>::result_matches(core, item, *self),
-        ensures TaggedSlot::<T>::observation(*self).slot.word == FULL,
-    {}
-}
+
+pub(in crate::queues) proof fn tagged_poll_observes_full<T>(
+    evidence: TaggedPollEvidence<T>, core: &Core<T, TaggedSlot<T>>, item: Option<T>,
+)
+    requires item.is_some(), TaggedSlot::<T>::result_matches(core, item, evidence),
+    ensures TaggedSlot::<T>::observation(evidence).slot.word == FULL,
+{}
 
 impl<T> BoundedRead<T> for TaggedSlot<T> {
     type Word = u8;
@@ -45,7 +46,7 @@ impl<T> BoundedRead<T> for TaggedSlot<T> {
     }
 
     closed spec fn observation(evidence: Self::Evidence) -> BoundedPollRead<u8> {
-        evidence.events.observation(evidence.sample)
+        poll_observation(evidence.events, evidence.sample)
     }
 
     open spec fn vacancy() -> u8 { EMPTY }

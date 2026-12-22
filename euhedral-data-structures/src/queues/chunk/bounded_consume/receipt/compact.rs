@@ -9,7 +9,7 @@ use crate::queues::chunk::{CompactPointer, PointerSlot};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::{bounded_poll_completed, claims_publication, types::BoundedPollRead};
+use super::{bounded_poll_completed, claims_publication, poll_observation, types::BoundedPollRead};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_spsc::BoundedKey;
 #[cfg(verus_keep_ghost)]
@@ -21,18 +21,18 @@ verus! {
 
 broadcast use group_thread_view_axioms;
 
-impl<T> CompactPollEvidence<T> {
-    pub(in crate::queues) closed spec fn reload(self) -> Option<CompactReload> {
-        if self.events.consumed.is_some() { Some(self.events.consumed.unwrap().reload) } else { None }
-    }
+
+pub(in crate::queues) closed spec fn compact_poll_reload<T>(evidence: CompactPollEvidence<T>) -> Option<CompactReload> {
+    if evidence.events.consumed.is_some() { Some(evidence.events.consumed.unwrap().reload) } else { None }
 }
 
-impl<T: CompactPointer> CompactPollEvidence<T> {
-    pub(in crate::queues) proof fn reload_matches(&self, core: &Core<T, PointerSlot<T>>, item: Option<T>)
-        requires item.is_some(), PointerSlot::<T>::result_matches(core, item, *self),
-        ensures self.reload() matches Some(reload) && reload.rereads(PointerSlot::<T>::observation(*self).slot),
-    {}
-}
+pub(in crate::queues) proof fn compact_reload_matches<T: CompactPointer>(
+    evidence: CompactPollEvidence<T>, core: &Core<T, PointerSlot<T>>, item: Option<T>,
+)
+    requires item.is_some(), PointerSlot::<T>::result_matches(core, item, evidence),
+    ensures compact_poll_reload(evidence) matches Some(reload)
+        && reload.rereads(PointerSlot::<T>::observation(evidence).slot),
+{}
 
 impl<T: CompactPointer> BoundedRead<T> for PointerSlot<T> {
     type Word = *mut u8;
@@ -49,7 +49,7 @@ impl<T: CompactPointer> BoundedRead<T> for PointerSlot<T> {
     }
 
     closed spec fn observation(evidence: Self::Evidence) -> BoundedPollRead<*mut u8> {
-        evidence.events.observation(evidence.sample)
+        poll_observation(evidence.events, evidence.sample)
     }
 
     open spec fn vacancy() -> *mut u8 { core::ptr::null_mut() }

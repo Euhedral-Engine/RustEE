@@ -29,15 +29,13 @@ verus! {
 
 pub(super) type ConsumeOutcome<T, S> = (Option<T>, Tracked<<S as BoundedRead<T>>::Evidence>);
 
-impl<P, V, R> PollReceipt<P, V, R> {
-    pub(super) open spec fn observation(self, head: HeadSample) -> BoundedPollRead<V> {
-        BoundedPollRead { head, slot: self.front, consumed: if self.consumed.is_some() {
-            let hit = self.consumed.unwrap();
-            Some((hit.clear, hit.head))
-        } else {
-            None
-        } }
-    }
+pub(super) open spec fn poll_observation<P, V, R>(events: PollReceipt<P, V, R>, head: HeadSample) -> BoundedPollRead<V> {
+    BoundedPollRead { head, slot: events.front, consumed: if events.consumed.is_some() {
+        let hit = events.consumed.unwrap();
+        Some((hit.clear, hit.head))
+    } else {
+        None
+    } }
 }
 
 pub(in crate::queues) trait BoundedRead<T>: SlotStorage<T> {
