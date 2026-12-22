@@ -38,6 +38,32 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         startup.attached matches Some(actors) ==> view.contains(actors.slots_seen@)
     }
 
+    /// Borrows the startup evidence for this queue to obtain a view ready for consumer checkout.
+    /// A receiving view that contains this view also satisfies the startup requirement.
+    pub proof fn bounded_checkout_view(
+        &self, capacity: u64, tracked startup: &BoundedHandleStart<T, S>,
+    ) -> (tracked seen: ViewSeen)
+        requires self.starts_bounded_free(capacity, *startup),
+        ensures
+            self.consumer_checkout_ready(seen@),
+            forall |view: ThreadView| #[trigger] self.consumer_checkout_ready(view)
+                <==> Self::bounded_startup_covers(*startup, view),
+            forall |view: ThreadView| view.contains(seen@)
+                ==> #[trigger] self.consumer_checkout_ready(view),
+    {
+        self.bind_arc();
+        self.bound_free_start_at_core(capacity, startup);
+        let tracked seen = if startup.attached.is_some() {
+            let tracked actors = startup.attached.tracked_borrow();
+            actors.slots_seen
+        } else {
+            ViewSeen::new()
+        };
+        ThreadView::contains_refl(seen@);
+        assert(self.consumer_checkout_ready(seen@));
+        seen
+    }
+
     pub(in crate::queues) proof fn bound_free_start_at_core(
         &self, capacity: u64, startup: &BoundedHandleStart<T, S>,
     )
@@ -140,6 +166,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             queue.configured_ring_slots() == rounded_slots((capacity as u64 + 1) as u64),
             queue.configured_ring_slots() > capacity,
             queue.starts_bounded_free(capacity as u64, start@),
+            P::MULTI || C::MULTI
+                ==> (forall |view: ThreadView| #[trigger] queue.consumer_checkout_ready(view)),
             forall |view: ThreadView| #[trigger] queue.consumer_checkout_ready(view)
                 <==> Self::bounded_startup_covers(start@, view),
     )]

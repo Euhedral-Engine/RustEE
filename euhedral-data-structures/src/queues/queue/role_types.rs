@@ -44,9 +44,18 @@ pub(in crate::queues) proof fn single_requires_exclusive_ownership()
     ensures !Single::MULTI,
 {}
 
+impl Multi {
+    /// Instantiates the shared-role constant in a checked caller.
+    pub proof fn permits_shared_ownership()
+        ensures Multi::MULTI,
+    {}
+}
+
 pub(in crate::queues) proof fn multi_permits_shared_ownership()
     ensures Multi::MULTI,
-{}
+{
+    Multi::permits_shared_ownership();
+}
 
 /// An unbounded or bounded FIFO queue, generic over its producer and consumer roles and slot
 /// storage.

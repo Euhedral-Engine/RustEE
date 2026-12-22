@@ -66,8 +66,10 @@ held role. Without initial handles, the constructor parks the original reader
 in the initially free flag and retains the matching enrollment receipt in
 the Core. Checked checkout for this startup path requires a receiver view covering the
 initialized slots, because the original false flag write may precede that
-view. Later releases publish the view covering the returned reader's current
-progress. Bounded queues with multi roles retain their unattached startup
+view. The constructor's startup packet supplies this view through the
+checked `bounded_checkout_view` projection. Later releases publish the view
+covering the returned reader's current progress. Bounded queues with a
+multi role accept any initial consumer view on their unattached startup
 path.
 
 Exclusive cleanup still needs to withdraw the parked reader from the adopted
