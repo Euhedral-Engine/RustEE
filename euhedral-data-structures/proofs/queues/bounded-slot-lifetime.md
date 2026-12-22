@@ -129,5 +129,15 @@ clients prove that the first offer succeeds and the ensuing poll returns that
 item. They compare the original enqueue with the claimed ticket, then return
 the reader under the reached view. The compact client also proves the exact
 acquired and reloaded pointer and carries that read into the EMPTY write.
-Public dispatch and peek still need their caller proofs. Final cleanup needs
-reader handback and a view covering retained payloads.
+The [compact front loan clients](../../tests/unit/queues/chunk/front_loan.rs)
+retain the original FIFO claim while lending the word permission for a shared
+borrow. Every ticket the producer can reach maps to a different physical
+slot. With the original publication visible in the receiving thread,
+the client peeks twice and takes the same item through the native slot
+methods. An EMPTY Acquire leaves the entire slot protocol intact.
+
+Public poll and peek still need this custody through the Core slot loop.
+Peek also needs to preserve the readable permission across the returned
+reference's lifetime and carry its receiving view through role handback.
+Final cleanup needs the returned reader and visibility of any retained
+front payload on the same allocation.

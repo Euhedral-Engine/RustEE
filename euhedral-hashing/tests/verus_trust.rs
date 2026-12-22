@@ -90,7 +90,7 @@ const SIZE_CLASS_ARRAY_SOURCES: [(&str, Label, &str); 2] = [
     (
         SIZE_CLASS_CONSTRUCTION,
         Label::Proven,
-        "232c742dcd53a4f2ce175f750c9e8582fd48d2f4ce5d230b76114a5b439b1ede",
+        "7a127e8d7cf079e5efc9f28afd810a548be8698f52bd9e448c9a175432ae5368",
     ),
     (
         SIZE_CLASS_ARRAY_ADAPTER,
@@ -1425,6 +1425,24 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
             "old.next.stage(next);",
             "old.next.stage(std::ptr::null_mut());",
             "chunk successor dispatch: link",
+        ),
+        (
+            "core.rs",
+            "ChunkEntry::wait_for_entry(waiting_for_entry);",
+            "",
+            "chunk successor dispatch: sp_make_room",
+        ),
+        (
+            "core.rs",
+            "Some(unsafe { self.producer.advance_linked_chunk(next, tail, &self.config) })",
+            "Some(unsafe { self.producer.advance_linked_chunk(old, tail, &self.config) })",
+            "chunk successor dispatch: sp_make_room",
+        ),
+        (
+            "core/storage.rs",
+            "self.epoch.grant_window(tail, config.window())",
+            "config.window()",
+            "producer cursor: advance_linked_chunk",
         ),
         (
             "core.rs",

@@ -51,13 +51,15 @@ impl BankedLifo {
             Tracked(pin): Tracked<Option<(&ReferenceCount, ReferenceUnits)>>,
             Tracked(catalog): Tracked<Option<&SlotActorCatalog>>,
             Tracked(actors): Tracked<CohortActorEdit<'_>>, Tracked(loan): Tracked<CandidateLoan>,
-            Tracked(ready): Tracked<&BankedReady>
+            Tracked(ready): Tracked<&BankedReady>, Tracked(candidate_count): Tracked<&ReferenceCount>
         -> settled: Tracked<PushSettlement>
         requires
             self.push_comparison_input(head, expected, self.encoding.word(available, id), old(view)@,
                 link_ns, previous, (available, id), proposal, edit, pin, catalog, actors, loan),
             self.epoch_storage_started(*ready), self.free_records.started(ready.record_registration().0),
             self.record_at(id), id < self.records@.len(),
+            candidate_count == self.records@[id as int].ref_count(),
+            head.record_operations_ready(self, *ready),
             proposal.0.value().binding.key == self.records@[id as int].key(),
             proposal.0.instance_id() == proposal.0.value().binding.key.refs.1,
             proposal.0.value().initial_references() == available as nat + 1,
@@ -139,7 +141,11 @@ impl BankedLifo {
         available: u32,
         id: usize,
     ) -> bool {
-        proof! { head.project_cohort(self, link_ns); }
+        proof! {
+            head.project_cohort(self, link_ns);
+            head.project_record_operations(self, *ready);
+            self.record_startup_namespaces(*ready, id);
+        }
         let next = self.encoding.pack(available, id);
         proof_decl! {
             let ghost entered = view@;
@@ -150,7 +156,7 @@ impl BankedLifo {
         }
         let pushed = {
             proof_with! { Tracked(&mut *view), Ghost(link_ns), Ghost(previous), Ghost((available, id)),
-            Tracked(proposal), Tracked(edit), Tracked(pin), Tracked(catalog), Tracked(actors), Tracked(loan) => Tracked(compared) }
+            Tracked(proposal), Tracked(edit), Tracked(pin), Tracked(catalog), Tracked(actors), Tracked(loan), Tracked(candidate_count) => Tracked(compared) }
             self.claim_push(head, expected, next)
         };
         proof_decl! { let ghost compared_view = view@; }

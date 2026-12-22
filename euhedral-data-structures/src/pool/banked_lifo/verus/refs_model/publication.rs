@@ -11,6 +11,7 @@ use super::super::epoch_charges::epoch_charges;
 use super::super::epoch_refs::{EpochIdentity, EpochLifetime};
 use super::super::epoch_word::EpochReset;
 use super::super::id_model::IdLease;
+use super::super::inventory::bitmap_inventory;
 use super::super::metadata::{MetadataBinding, MetadataKey};
 use super::super::record_fields::{FieldState, FieldWriter, VacantRecord};
 use super::{ZeroReferenceCount, ref_model};
@@ -135,6 +136,18 @@ impl RecordLease {
 
     pub(in crate::pool::banked_lifo) open spec fn matches(self, ids: &FreeIds, id: usize) -> bool {
         self.binding().matches(ids, id)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn borrow_census(
+        tracked &self,
+    ) -> (tracked census: &bitmap_inventory::census)
+        requires self.registered(),
+        ensures
+            census.instance_id() == self.binding().occupation.inventory,
+            census.key() == self.binding().occupation.index,
+            census.value() == self.binding().occupation.birth,
+    {
+        &self.token.census
     }
 
     pub(in crate::pool::banked_lifo) proof fn distinct_reservation(

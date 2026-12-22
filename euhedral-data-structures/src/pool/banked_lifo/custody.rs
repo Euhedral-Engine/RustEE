@@ -253,6 +253,22 @@ impl LifoHead {
         witness.expose(lifo.capacity());
     }
 
+    pub(in crate::pool) closed spec fn cohort_namespace(&self) -> int {
+        self.fast.tagged.namespace()
+    }
+
+    pub(super) proof fn project_cohort_namespace(&self)
+        ensures self.cohort_namespace() == self.fast.tagged.namespace(),
+    {}
+
+    pub(in crate::pool) proof fn project_started_cohort_namespace(
+        &self, lifo: &BankedLifo, view: ThreadView, owners: Map<nat, LinkOwner>,
+        link_ns: int, head_ns: (int, int, int), epoch_ns: (int, int), full: bool,
+    )
+        requires self.started(lifo, view, owners, link_ns, head_ns, epoch_ns, full),
+        ensures self.cohort_namespace() == head_ns.0,
+    {}
+
     pub(in crate::pool) closed spec fn started(
         &self, lifo: &BankedLifo, view: ThreadView, owners: Map<nat, LinkOwner>,
         ns: int, head_ns: (int, int, int), epoch_ns: (int, int), full: bool,
@@ -260,6 +276,7 @@ impl LifoHead {
         &&& self.uses(lifo, ns)
         &&& self.fast.tagged.directory() == initial_directory(lifo.links@, owners.dom())
         &&& self.fast.namespaces() === seq![head_ns.0, head_ns.1, head_ns.2]
+        &&& self.cohort_namespace() == head_ns.0
         &&& self.fast.tagged.initial_chain().order == initial_order(lifo.encoding.capacity(), full)
         &&& if full { self.fast.tagged.initial_chain().owners == owners }
             else { self.fast.tagged.initial_chain().owners.dom().is_empty() }
@@ -1052,7 +1069,7 @@ impl BankedLifo {
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(vacant): Tracked<VacantRecord>,
             Tracked(ready): Tracked<&IdStart::ready>, Tracked(bit): Tracked<IdLease>,
             Tracked(origin): Tracked<&RetainOrigin>, Tracked(epochs): Tracked<Option<&IdStart::ready>>
-            -> published: Tracked<(RootBudget, Ghost<(FieldWrites, FieldState)>, RootPublication, DebtDraft)>
+            -> published: Tracked<(RootBudget, Ghost<(FieldWrites, FieldState)>, RootPublication, DebtDraft, &'a ReferenceCount)>
         requires
             self.record_at(id), available <= self.capacity(), vacant.ready_at(self.records@[id as int].key(), old(vs)@),
             self.free_records.started(*ready), self.free_records.owns(id, bit),
@@ -1067,7 +1084,8 @@ impl BankedLifo {
             epoch != FIRST_EPOCH ==> origin.identity().key.budget == self.records@[id as int].key().budget,
         ensures
             final(vs)@.contains(old(vs)@), origin.seen(self.backing_id(), final(vs)@),
-            published@.2.instance_id() == self.records@[id as int].ref_count().id(),
+            published@.4 == self.records@[id as int].ref_count(),
+            published@.2.instance_id() == published@.4.id(),
             published@.2.value().binding.key == self.records@[id as int].key(),
             published@.2.value().initial_references() == available as nat + 1,
             published@.2.value().binding.occupation == bit.occupation_id(),
@@ -1094,8 +1112,12 @@ impl BankedLifo {
         clippy::unused_unit,
         reason = "the proof attaches the published record to the unit return"
     )]
-    pub(super) fn write_record(
-        &self,
+    #[allow(
+        clippy::needless_lifetimes,
+        reason = "the proof result borrows the published counter"
+    )]
+    pub(super) fn write_record<'a>(
+        &'a self,
         id: usize,
         slot: u32,
         epoch: usize,
@@ -1130,7 +1152,10 @@ impl BankedLifo {
             writes.epoch.0.get_timestamp_monotonic(retained, entered);
             writes.debt.0.get_timestamp_monotonic(retained, entered);
         }
-        proof_with! { |= Tracked(published) }
+        proof_decl! {
+            let tracked publication = (published.0, published.1, published.2, published.3, record.borrow_count());
+        }
+        proof_with! { |= Tracked(publication) }
         ()
     }
 }

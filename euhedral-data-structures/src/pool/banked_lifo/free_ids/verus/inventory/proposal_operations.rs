@@ -23,6 +23,19 @@ use super::{Inventory, Revision, bitmap_inventory};
 verus! {
 
 impl Inventory {
+    /// Match a held record generation against the inventory at its current revision.
+    pub(in crate::pool::banked_lifo) proof fn match_live_occupation(
+        tracked &self, tracked current: &bitmap_inventory::current,
+        tracked live: &bitmap_inventory::census,
+    )
+        requires
+            current.instance_id() == self.id(),
+            live.instance_id() == self.id(),
+        ensures current.value().occupations.get(live.key()) == Some(live.value()),
+    {
+        self.machine.census_at(live.key(), live.value(), live, current);
+    }
+
     pub(in crate::pool::banked_lifo) proof fn sample_proposals(
         tracked &self, tracked credit: OpenInvariantCredit,
         tracked catalog: &SlotActorCatalog, tracked parked: &ParkedActors,
@@ -56,10 +69,14 @@ impl Inventory {
 
     pub(in crate::pool::banked_lifo) proof fn install_proposal(
         tracked &self, tracked credit: OpenInvariantCredit, tracked proposal: SponsoredProposal,
+        tracked live: &bitmap_inventory::census,
         head: &TaggedHead, cas: CohortCas, entered: ThreadView, returned: ThreadView,
     ) -> (tracked actor: SlotActor)
         requires
             self.valid(), self.owns_proposal(proposal),
+            (live.instance_id(), live.key(), live.value()) == (
+                proposal.occupation().inventory, proposal.occupation().index, proposal.occupation().birth,
+            ),
             CandidateLoan::installed_occupation(proposal.occupation(), head, cas, entered, returned),
         ensures actor == proposal.actor(),
         opens_invariants [self.namespace()]
@@ -67,7 +84,8 @@ impl Inventory {
         let tracked actor;
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
             let tracked mut book = state.1.1.tracked_take();
-            actor = ProposalCustody::install(&mut book, proposal, head, cas, entered, returned);
+            self.match_live_occupation(&state.0, live);
+            actor = ProposalCustody::install(&mut book, proposal, head, cas, entered, returned, state.0.value());
             state.1.1 = Some(book);
         });
         actor

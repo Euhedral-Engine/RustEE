@@ -250,6 +250,7 @@ impl BankedLifo {
         ensures
             built@.1@.contains(initial@),
             head.links() == self.link_directory(),
+            head.cohort_namespace() == head_ns.0,
             head.uses(self, link_ns),
             self.initial_loose_links(built@.0, built@.1@, full),
             if full {
@@ -305,6 +306,7 @@ impl BankedLifo {
             FastHead::new(slot)
         };
         proof! {
+            fast.project_cohort_namespace();
             initial_epoch.forward_initial(ready_view@, fast_ready.0@);
         }
         proof_decl! {

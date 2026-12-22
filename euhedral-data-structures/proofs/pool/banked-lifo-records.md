@@ -119,8 +119,19 @@ occupation or authenticates a surviving raw payer. The cleanup returns
 the reserved actor, the source pin or idle right, and the unchanged
 root edit to the enclosing attempt.
 
+A winning Push or Remove checks that its candidate still owns the
+same bitmap occupation. The comparison borrows the census token from
+the live candidate count and checks the token in the inventory opening
+that installs the claim. Push parks its sponsoring actor and Remove
+recovers its sponsoring actor during that comparison. The bitmap's
+Release RMW withdraws the installed claim for that generation. A
+later claim at the same index has a fresh generation. The same-revision
+sample captures the installed roles with the proposal book.
+[Candidate installation](../../src/pool/banked_lifo/tagged/cohort/verus/candidate_install.rs)
+
 The positive-row bound rules out a stable miss when the same snapshot
 accounts for every occupied record outside the structural root.
-Structural and predecessor roles, ordinary retirement, and the enclosing
-Push and Pop retry proofs still need composition.
+The classification of installed records into structural, predecessor,
+and retiring payers and the enclosing Push and Pop retry proofs still
+need composition.
 [Shared rejected record coverage](../../src/pool/banked_lifo/verus/rejected_records.rs)

@@ -98,11 +98,17 @@ impl BankedLifo {
             Ghost(previous): Ghost<(u32, usize)>, Ghost(following): Ghost<(u32, usize)>,
             Tracked(proposal): Tracked<RootProposal>, Tracked(edit): Tracked<RootEdit>,
             Tracked(pin): Tracked<Option<(&ReferenceCount, ReferenceUnits)>>,
-            Tracked(catalog): Tracked<Option<&SlotActorCatalog>>, Tracked(actors): Tracked<CohortActorEdit<'_>>, Tracked(loan): Tracked<CandidateLoan>
+            Tracked(catalog): Tracked<Option<&SlotActorCatalog>>, Tracked(actors): Tracked<CohortActorEdit<'_>>, Tracked(loan): Tracked<CandidateLoan>,
+            Tracked(candidate_count): Tracked<&ReferenceCount>
             -> receipt: Tracked<(CohortCas, Option<RootProposal>, Option<RootEdit>, Option<ReferenceUnits>,
                 Option<DebtCommitted>, CohortActorEffect, Option<CandidateLoan>)>
         requires
             next != UNINITIALIZED,
+            self.record_at(following.1), following.1 < self.records@.len(),
+            candidate_count == self.records@[following.1 as int].ref_count(),
+            candidate_count.key() == proposal.0.value().binding.key,
+            candidate_count.namespace() != head.fast.tagged.namespace(),
+            candidate_count.namespace() != self.free_records.inventory_namespace(),
             self.push_comparison_input(head, expected, next, old(view)@, link_ns,
                 previous, following, proposal, edit, pin, catalog, actors, loan),
         ensures
@@ -163,6 +169,7 @@ impl BankedLifo {
         proof_decl! {
             head.project_cohort(self, link_ns);
             head.project_inline_backing(self, link_ns);
+            self.project_record_at(following.1);
             let tracked backing = self.allocator_backing();
             let tracked debts = self.allocator_debts();
             let tracked inventory = self.free_records.inventory();
@@ -171,7 +178,7 @@ impl BankedLifo {
         let result = {
             proof_with! { Tracked(view), Tracked(Some(proposal)), Tracked(None), Tracked(None),
             Ghost(previous), Ghost(following), Ghost(CohortAction::Push), Tracked(edit),
-            Tracked(backing), Tracked(debts), Tracked(pin), Tracked(catalog), Tracked(actors), Tracked(Some((inventory, loan))) => Tracked(changed) }
+            Tracked(backing), Tracked(debts), Tracked(pin), Tracked(catalog), Tracked(actors), Tracked(Some((inventory, loan, candidate_count))) => Tracked(changed) }
             head.fast.tagged.compare_cohort(expected, next)
         };
         proof_decl! {

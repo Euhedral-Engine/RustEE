@@ -27,8 +27,7 @@ mod indexing;
 pub(super) mod initial_chunk;
 mod storage;
 pub(crate) use assembly::Core;
-pub(super) use storage::ConsumerState;
-use storage::ProducerState;
+pub(super) use storage::{ConsumerState, ProducerState};
 
 const _: () = {
     assert!(size_of::<RoleFlag>() == size_of::<AtomicBool>());
@@ -227,8 +226,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         let next = self.allocate_chunk::<false>();
         ChunkEntry::wait_for_entry(waiting_for_entry);
         unsafe { self.link(old, next, tail) };
-        self.producer.write_chunk(next);
-        Some(self.producer.epoch.grant_window(tail, self.config.window()))
+        // SAFETY: This producer just published the successor at its exhausted tail.
+        Some(unsafe { self.producer.advance_linked_chunk(next, tail, &self.config) })
     }
 
     /// # Safety
