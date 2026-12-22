@@ -630,7 +630,7 @@ impl TaggedHead {
                                 let tracked right = escrow.tracked_unwrap();
                                 let tracked catalog = catalog.tracked_unwrap();
                                 let tracked settled = count.escrow_current_unit(units, right, catalog, escrow_credit, vs@,
-                                    &mut registered.2.1);
+                                    &mut registered.1.1.1);
                                 ready_actor = Some(settled.1);
                                 pin = Some(settled.0);
                             } else {
@@ -707,7 +707,7 @@ impl TaggedHead {
                         );
 
                         assert(actors.1.value().unwrap().1.dom().len() == next.0);
-                        evidence = (CohortCas { before, after: point, event: step, roots: Some(roots), failed: None, prior_debt }, None, retired, None, Some(effect), None, committed, Ghost(recovered_right), actor_effect);
+                        evidence = (CohortCas { before, after: point, event: step, roots: Some((roots.0, roots.1)), failed: None, prior_debt }, None, retired, None, Some(effect), None, committed, Ghost(recovered_right), actor_effect);
                         contents = ((tagged, (point, held)), actors);
                     } else {
                         assert(observed_message(records.value(), before, step.load_timestamp));

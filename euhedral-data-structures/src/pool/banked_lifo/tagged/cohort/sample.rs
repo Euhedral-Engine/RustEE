@@ -461,6 +461,7 @@ impl TaggedHead {
         proof_decl! { let tracked evidence; }
         let word = verus_exec_expr! {{
             let tracked backing_credit = create_open_invariant_credit();
+            let tracked census_backing_credit = create_open_invariant_credit();
             let tracked pin_credit = create_open_invariant_credit();
             let tracked actor_credit = create_open_invariant_credit();
             let tracked record_credit = create_open_invariant_credit();
@@ -526,8 +527,8 @@ impl TaggedHead {
                         let head = (self.actor_registration().0, self.actor_registration().1, self.history_id());
                         let tracked (storage, mut roster) = actors;
                         let tracked available = storage.take(roster.value().unwrap(), &mut roster);
-                        let tracked sampled = source.sample(&available, head, self.capacity(), pair.0, &messages.1,
-                            actor_credit, record_credit, epoch_credit, backing_credit);
+                        let tracked sampled = source.sample(&available, head, self.capacity(), pair.0, messages.2,
+                            actor_credit, record_credit, epoch_credit, census_backing_credit);
                         storage.put(available, &mut roster, available);
                         actors = (storage, roster);
                         Some(sampled)

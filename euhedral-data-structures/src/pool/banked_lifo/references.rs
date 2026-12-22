@@ -783,13 +783,13 @@ impl ReferenceCount {
                             assert(false);
                         }
                         let tracked charged = catalog.start_raw_pin(id, actor.value(), self.id(), region.first,
-                            actor, raw, &mut registered.2.1);
+                            actor, raw, &mut registered.1.1.1);
                         let tracked (Tracked(unit), Tracked(publication)) = model.take(region, charged, &mut state, charged);
                         if rejected.is_some() {
                             let tracked row = rejected.tracked_unwrap();
                             model.observe_rejected_raw(&state);
                             let tracked update = model.register_coverage_update(&mut state);
-                            rejected = Some(registered.0.apply_coverage(&mut registered.1, row, update, None));
+                            rejected = Some(registered.0.apply_coverage(&mut registered.1.0, row, update, None));
                         }
                         model.bounded_count(&state);
                         preserve_history_bound(before, point, event.load_timestamp + 1, next, event.store_message_view,
@@ -1020,7 +1020,7 @@ impl ReferenceCount {
                                 let tracked row = rejected.tracked_unwrap();
                                 let tracked update = self.model.borrow().register_coverage_update(&mut state);
                                 let tracked final_right = charged.tracked_take();
-                                Some(registered.0.apply_coverage(&mut registered.1, row, update, Some(final_right)))
+                                Some(registered.0.apply_coverage(&mut registered.1.0, row, update, Some(final_right)))
                             } else { None };
                             rejected = None;
                             zero = Some((ZeroReferenceCount::from_count(receipt, point, retiring), lease));
@@ -1037,14 +1037,14 @@ impl ReferenceCount {
                             let tracked right = charged.tracked_unwrap();
                             assert(right == old_model.raw[actor.unwrap()]);
                             let tracked catalog = raw.tracked_unwrap();
-                            Some(catalog.finish_raw_pin(actor.unwrap(), self.id(), held.birth, right, &mut registered.2.1))
+                            Some(catalog.finish_raw_pin(actor.unwrap(), self.id(), held.birth, right, &mut registered.1.1.1))
                         } else {
                             None
                         };
                         if unspent.is_some() && word > amount {
                             assert(state.value().raw == old_model.raw);
                             let tracked birth = self.model.borrow().reject(held.birth, &mut state, unspent.tracked_unwrap());
-                            let tracked (row, receipt) = registered.0.hand_off(&mut registered.1, birth, self.model.borrow(), &state);
+                            let tracked (row, receipt) = registered.0.hand_off(&mut registered.1.0, birth, self.model.borrow(), &state);
                             rejected = Some(row);
                             handoff = Some(receipt);
                             assert(state.value().raw == old_model.raw);
@@ -1060,7 +1060,7 @@ impl ReferenceCount {
                                 let tracked row = rejected.tracked_unwrap();
                                 self.model.borrow().observe_rejected_raw(&state);
                                 let tracked update = self.model.borrow().register_coverage_update(&mut state);
-                                rejected = Some(registered.0.apply_coverage(&mut registered.1, row, update, None));
+                                rejected = Some(registered.0.apply_coverage(&mut registered.1.0, row, update, None));
                             }
                         }
                         evidence = (before, point, event);

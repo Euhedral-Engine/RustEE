@@ -256,8 +256,10 @@ tokenized_state_machine! {
         }
 
         property! {
-            raw_lane_range() {
+            raw_lane_scope() {
                 assert(pre.raw_lanes.dom().subset_of(Set::<nat>::range(0, pre.capacity as nat)));
+                assert(forall|actor: nat| #[trigger] pre.raw_lanes.dom().contains(actor)
+                    ==> !pre.parked.dom().contains(actor));
             }
         }
 
