@@ -32,6 +32,7 @@ use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::prelude::*;
 
 mod extension;
+mod extension_debt;
 mod settlement;
 
 verus! {

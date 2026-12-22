@@ -65,13 +65,12 @@ that sample contains its exact inventory, index, and birth. A checked-out
 payment remains live after its last decrement until the bitmap return.
 [Predecessor census](../../src/pool/banked_lifo/tagged/cohort/sample/proof/verus/predecessors.rs)
 
-When Remove takes a counted predecessor, debt custody holds its actual
-admitted actor until discharge. The census projects that actor's proposal
+When a helper takes a counted predecessor, debt custody holds the
+helper's actual actor until discharge. The census projects that actor's proposal
 position only while the payment is checked out, the actor belongs to the
 sampled roster's catalog, and the predecessor's exact bitmap occupation
 remains live. The stored actor right establishes that the actor is outside
-the parked roster. Discharge returns the actor before Remove reserves a
-proposal.
+the parked roster. Discharge returns the actor before Push or Remove reserves a proposal.
 [Payment position](../../src/pool/banked_lifo/verus/quota.rs)
 
 The last admitted pop supplies its own actor and keeps its idle right
@@ -100,8 +99,25 @@ comparison. Whether the comparison succeeds or loses, the adoption
 receipt and the strict cursor timestamp survive the raw pin release and
 support the detached pop.
 
-Outstanding obligations still need a payer from the root's actual
-ownership. After a nonfinal discharge, surviving record references
-supply their own accounting. Complete quota coverage and the outer pop
-retry proof remain open.
+A nonempty push settles its predecessor before reserving a replacement.
+Settlement keeps the push's reserved actor and any counted raw pin and
+returns both with the exact payment receipt.
+[Push extension](../../src/pool/banked_lifo/cohort_push/extension_debt.rs)
+
+Before checkout, the census can name a payer when its caller lends a live
+raw pin held by a reserved push actor for the sampled open root, or a
+live admitted membership for its
+sampled closure. The reference or membership must name the exact root
+incarnation. The actor must be outside the parked roster at the same RMW,
+and the predecessor must still occupy its sampled bitmap index and birth.
+A full cohort can have unpaid debt with every actor parked. The debt is
+still visible without a payer position.
+[Outstanding sponsor](../../src/pool/banked_lifo/tagged/cohort/sample/proof/verus/outstanding.rs)
+
+Allocation accounting starts after admission and predecessor settlement.
+The proof still needs to carry the unpaid predecessor through admission
+and relate discharge to the next allocation sample. Surviving references
+after a nonfinal discharge need their own accounting. Position
+exclusivity, total quota coverage, and the public pop retry, inline,
+and epoch-mismatch paths remain open.
 [Snapshot records and reference counts](banked-lifo-records.md)
