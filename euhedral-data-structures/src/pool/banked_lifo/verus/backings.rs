@@ -787,7 +787,7 @@ tokenized_state_machine! {
         }
 
         #[inductive(new)]
-        fn new_inductive(post: Self, budget: InstanceId) {}
+        fn new_inductive(post: Self, budget: InstanceId, catalog: InstanceId) {}
 
         #[inductive(take_member_record)]
         fn take_member_record_inductive(pre: Self, post: Self, key: MemberKey, units: ReferenceUnits) {
