@@ -170,17 +170,20 @@ impl FieldsPred {
     ) -> (tracked read: CursorObservation)
         requires
             Self::inv(key, *fields), epoch.wf(),
-            key.4 == epoch.presence_id(), key.3 == epoch.key(),
+            key.4 == epoch.presence_id(), key.3 == epoch.key(), key.0 == epoch.cursor_loc(),
             fields.1.0@ == epoch.access_reset(*access),
             epoch.access_reset(*access).birth == epoch.access_identity(*access).birth,
             Self::active(*fields).is_some(),
             Self::active(*fields).unwrap().published <= time <= epoch_last(fields.0.0),
             fields.0.0.hist().contains_timestamp(time),
+            fields.0.0.get_timestamp(view).is_some(), time <= fields.0.0.get_timestamp(view).unwrap(),
             fields.0.0.hist().value(time) as u32 != END,
             view.contains(Self::active(*fields).unwrap().binding.origin),
         ensures
             read.ready(epoch, *access, view), read.word == fields.0.0.hist().value(time),
             read.binding.value() == Self::active(*fields).unwrap().binding.data(),
+            read.point == fields.0.0, read.at() == time,
+            read.rank() == Self::active(*fields).unwrap().rank_at(time),
     {
         let tracked (events, (ledger, _)) = &fields.1.1;
         let tracked state = events.borrow_state(ledger.value().active.unwrap(), ledger);
@@ -208,7 +211,12 @@ impl FieldsPred {
         if (word >> 32) as u32 > 0 && suffix.is_none() {
             assert(word as u32 == state.seal.unwrap().1);
         }
-        CursorObservation { present, binding, seal, suffix, word }
+        state.progress_at(fields.0.0, fields.0.1, fields.1.0@, time);
+        events.exposes_progress(ledger.value().active.unwrap(), ledger);
+        let tracked read = events.read_cursor(time, (word, state.rank_at(time)), ledger);
+        assert(read.element().0 == epoch.access_reset(*access).cursor.last);
+        assert(fields.0.0.loc() == epoch.cursor_loc());
+        CursorObservation { present, binding, seal, suffix, word, point: fields.0.0, read }
     }
 
     proof fn authenticate_walk(

@@ -3,4 +3,6 @@
 
 mod verus;
 
-pub(in crate::pool::banked_lifo) use verus::{InstalledSuffix, SuffixUpdate};
+pub(in crate::pool::banked_lifo) use verus::{
+    CursorStep, DetachedPop, InstalledSuffix, SuffixUpdate,
+};

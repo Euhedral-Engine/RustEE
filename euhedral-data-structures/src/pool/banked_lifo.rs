@@ -1,6 +1,6 @@
 //! Fixed-capacity linked stacks with guarded tags and a bounded fallback.
 
-use std::sync::atomic::Ordering::{AcqRel, Acquire};
+use std::sync::atomic::Ordering::AcqRel;
 use std::sync::atomic::{AtomicU32, AtomicU64};
 
 #[cfg(test)]
@@ -184,23 +184,6 @@ impl BankedLifo {
         let top = self.pop_detached(head, epoch_id);
         self.release_epoch(epoch_id);
         Some(top)
-    }
-
-    fn pop_detached(&self, head: &LifoHead, id: usize) -> u32 {
-        let epoch = self.epoch(head, id);
-        let mut current = epoch.fetch_or_cursor(0, Acquire);
-        loop {
-            let slot = current as u32;
-            let cut = (current >> 32) as u32;
-            if cut != 0 {
-                self.install_suffix(epoch, current);
-            }
-            let next = self.links[slot as usize].load();
-            match epoch.compare_cursor(current, cursor(next, cut)) {
-                Ok(_) => return slot,
-                Err(actual) => current = actual,
-            }
-        }
     }
 
     pub(super) fn detach(&self, head: &LifoHead) -> u32 {

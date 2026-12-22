@@ -12,6 +12,9 @@ use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, UpdateData, update_fail,
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::prelude::*;
 
+mod pop;
+pub(in crate::pool::banked_lifo) use pop::{CursorStep, DetachedPop};
+
 verus! {
 
 pub(in crate::pool::banked_lifo) ghost struct SuffixUpdate {

@@ -1,7 +1,7 @@
 use super::{
-    Acquire, BankedLifo, CLOSED, COHORT, FIRST_EPOCH, FROZEN, LAST_STAMP, LifoHead, UNINITIALIZED,
-    cursor,
+    BankedLifo, CLOSED, COHORT, FIRST_EPOCH, FROZEN, LAST_STAMP, LifoHead, UNINITIALIZED, cursor,
 };
+use std::sync::atomic::Ordering::Acquire;
 
 #[test]
 fn a_paused_guarded_bank_allows_other_bank_then_cohort_progress() {
