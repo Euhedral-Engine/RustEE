@@ -5,7 +5,9 @@
 pub(in crate::queues) mod handles;
 pub(in crate::queues) mod physical;
 #[cfg(verus_keep_ghost)]
-pub(in crate::queues) use handles::{BoundedActors, BoundedHandleStart, bounded_slot_namespace};
+pub(in crate::queues) use handles::{
+    BoundedActors, BoundedHandleStart, bounded_slot_namespace, initial_producer_state,
+};
 
 use super::{Config, FirstChunkSlots, QueueWord};
 use crate::queues::chunk::SlotStorage;

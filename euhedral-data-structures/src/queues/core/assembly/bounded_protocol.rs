@@ -7,7 +7,9 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use super::activation::physical::initial_window;
 #[cfg(verus_keep_ghost)]
-use super::activation::{BoundedActors, BoundedHandleStart, BoundedStart, bounded_slot_namespace};
+use super::activation::{
+    BoundedActors, BoundedHandleStart, BoundedStart, bounded_slot_namespace, initial_producer_state,
+};
 #[cfg(verus_keep_ghost)]
 use super::arc_adoption::Unpublished;
 use crate::queues::chunk::TaggedSlot;
@@ -49,9 +51,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         &&& actors.writer@.end == 0 &&& !actors.writer@.reserved
         &&& actors.writer@.floor == actors.entry.origin()
         &&& actors.writer@.seen == actors.words_seen@
-        &&& actors.writer@.tickets.valid() &&& actors.writer@.tickets.visible(actors.words_seen@)
-        &&& actors.writer@.tickets.positions().tail == 0
-        &&& actors.writer@.tickets.positions().epoch == 2 * capacity
+        &&& initial_producer_state(actors.key@, actors.writer@.tickets, actors.entry, actors.words_seen@)
         &&& self.initial_allocation_view() == Some(actors.allocation_seen@)
     }
 
@@ -74,9 +74,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& actors.writer@.end == 0 &&& !actors.writer@.reserved
                 &&& actors.writer@.floor == actors.entry.origin()
                 &&& actors.writer@.seen == actors.words_seen@
-                &&& actors.writer@.tickets.valid() &&& actors.writer@.tickets.visible(actors.words_seen@)
-                &&& actors.writer@.tickets.positions().tail == 0
-                &&& actors.writer@.tickets.positions().epoch == 2 * capacity
+                &&& initial_producer_state(actors.key@, actors.writer@.tickets, actors.entry, actors.words_seen@)
                 &&& actors.entry == start.entry_cache()
                 &&& self.initial_allocation_view() == Some(actors.allocation_seen@)
             }),

@@ -2,7 +2,7 @@
 //! Bounded activation joins the original allocation, slot histories and cursor permissions.
 
 use super::super::{Core, FirstChunkBinding};
-use super::BoundedStart;
+use super::{BoundedStart, initial_producer_state};
 use crate::queues::chunk::SlotStorage;
 use crate::queues::chunk::sealed::Sealed;
 pub(in crate::queues) use crate::queues::chunk::sealed::physical_cells;
@@ -27,7 +27,8 @@ pub(in crate::queues::core) proof fn initial_window<T, S: SlotStorage<T>>(
         out.6@.capacity == capacity,
         out.2.is_initial(out.6@, out.3.origin(), out.4@),
         out.0@ == start.binding(),
-        out.3 == start.entry_cache(), out.3.origin().position == 0,
+        out.3 == start.entry_cache(),
+        initial_producer_state(out.6@, out.2.tickets, out.3, out.4@),
         core.initial_allocation_view() == Some(out.5@),
 {
     let tracked (slots, producer, head, entry, words_seen, allocation_seen) =

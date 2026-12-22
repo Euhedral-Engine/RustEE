@@ -69,7 +69,20 @@ fn the_bounded_tagged_handles_share_the_installed_original_slots() {
                 assert(protocol.reader_id() == actors.reader.id() && protocol.writer_id() == actors.writer.id());
                 assert(protocol.initial_view() == actors.slots_seen@);
                 assert(!actors.reader@.parked && !actors.reader@.claimed && actors.reader@.ticket == 0);
-                assert(actors.writer@.tickets.positions().epoch == 10);
+                let ghost tickets = actors.writer@.tickets;
+                let ghost origin = actors.entry.origin();
+                assert(tickets.valid() && tickets.visible(actors.words_seen@));
+                assert(tickets.positions().head == core.head_counter().loc());
+                assert(tickets.tail_word().loc() == core.tail_counter().loc());
+                assert(tickets.epoch_word().loc() == core.epoch_counter().loc());
+                assert(tickets.positions().bounded);
+                assert(tickets.positions().window == 2 * actors.key@.capacity);
+                assert(tickets.positions().tail == 0 && tickets.positions().epoch == tickets.positions().window);
+                assert(actors.entry.current_for(tickets));
+                assert(actors.entry.owner() == core.head_counter().loc());
+                assert(actors.entry.marker() == tickets.positions().current);
+                assert(origin.head == core.head_counter().loc() && origin.position == 0);
+                assert(actors.words_seen@.contains(origin.seen));
             }
             BoundedHandleStart::Detached(_) => { assert(false); }
         }
@@ -103,7 +116,20 @@ fn the_bounded_compact_handles_share_the_installed_original_slots<T: CompactPoin
                 assert(protocol.reader_id() == actors.reader.id() && protocol.writer_id() == actors.writer.id());
                 assert(protocol.initial_view() == actors.slots_seen@);
                 assert(!actors.reader@.parked && !actors.reader@.claimed && actors.reader@.ticket == 0);
-                assert(actors.writer@.tickets.positions().tail == 0);
+                let ghost tickets = actors.writer@.tickets;
+                let ghost origin = actors.entry.origin();
+                assert(tickets.valid() && tickets.visible(actors.words_seen@));
+                assert(tickets.positions().head == core.head_counter().loc());
+                assert(tickets.tail_word().loc() == core.tail_counter().loc());
+                assert(tickets.epoch_word().loc() == core.epoch_counter().loc());
+                assert(tickets.positions().bounded);
+                assert(tickets.positions().window == 2 * actors.key@.capacity);
+                assert(tickets.positions().tail == 0 && tickets.positions().epoch == tickets.positions().window);
+                assert(actors.entry.current_for(tickets));
+                assert(actors.entry.owner() == core.head_counter().loc());
+                assert(actors.entry.marker() == tickets.positions().current);
+                assert(origin.head == core.head_counter().loc() && origin.position == 0);
+                assert(actors.words_seen@.contains(origin.seen));
             }
             BoundedHandleStart::Detached(_) => { assert(false); }
         }
