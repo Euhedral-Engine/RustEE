@@ -4,11 +4,13 @@
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::chain::{ChainEdit, ChainEditResult, OwnedChain, publication_in};
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::gate_model::publish_bank;
-#[cfg(verus_keep_ghost)]
 use super::super::trusted::create_open_invariant_credit;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::tagged_actors::{TaggedActorEdit, TaggedActorEffect, apply_tagged_actors};
+use super::super::trusted::gate_model::publish_bank;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::tagged_actors::{
+    TaggedActorEdit, TaggedActorEffect, apply_tagged_actors,
+};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::tags::{
     self, DependentRead, FrozenObservation, Generations, HeadMark, LatestSample, MarkObservation,

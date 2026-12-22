@@ -25,13 +25,13 @@ use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
+use super::trusted::ActorPhase;
+#[cfg(verus_keep_ghost)]
 use super::trusted::cohort_actors::CohortActorEdit;
 #[cfg(verus_keep_ghost)]
 use super::trusted::slot_actors::RosterInvariant;
 #[cfg(verus_keep_ghost)]
 use super::trusted::tagged_actors::SlotActors;
-#[cfg(verus_keep_ghost)]
-use super::trusted::ActorPhase;
 
 verus! {
 
@@ -93,7 +93,7 @@ impl BankedLifo {
                     &&& ticket.epoch() == epoch.identity && ticket.domain() == epoch.domain && ticket.instance() == epoch.pending
                     &&& {
                         let (actor, idle) = receipt@.2.unwrap();
-                        let catalog = head.fast.tagged.actor_registration().0;
+                        let catalog = self.slot_actor_id();
                         &&& actor.instance_id() == catalog
                         &&& actor.value() == ActorPhase::Admitted(ticket.instance(), MemberId::Pop(ticket.id()))
                         &&& idle.instance_id() == catalog && idle.key() == actor.key() && idle.value().is_none()

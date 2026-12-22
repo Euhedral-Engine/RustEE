@@ -7,7 +7,9 @@ use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
 use crate::pool::banked_lifo::trusted::BankedReady;
-use crate::pool::banked_lifo::trusted::{InitialHeadActors, LinkOwner, RosterStartup};
+use crate::pool::banked_lifo::trusted::{
+    InitialHeadActors, LinkOwner, RosterInvariant, RosterStartup,
+};
 use crate::pool::trusted::free_index_bitmap::SlotCustody;
 
 verus! {
@@ -16,7 +18,8 @@ pub tracked struct FreeIndexStackInitial {
     pub(in crate::pool) tracked lifo: BankedReady,
     pub(in crate::pool) ghost initial_actors: InitialHeadActors,
     pub(in crate::pool) ghost full: bool,
-    pub(in crate::pool) tracked head_rosters: RosterStartup,
+    pub(in crate::pool) ghost head_rosters: RosterStartup,
+    pub(in crate::pool) tracked actor_census: RosterInvariant,
     pub(in crate::pool) ghost bitmap_owners: Map<nat, SlotCustody>,
     pub(in crate::pool) ghost owners: Map<nat, LinkOwner>,
     pub(in crate::pool) ghost allocated: ThreadView,
@@ -47,6 +50,7 @@ pub(in crate::pool) ghost struct StackNamespaces {
     pub(in crate::pool) inline_epoch: (int, int),
     pub(in crate::pool) bitmap: int,
     pub(in crate::pool) debt: int,
+    pub(in crate::pool) actor_census: int,
 }
 
 pub(in crate::pool) open spec fn constructor_namespaces(start: int) -> StackNamespaces {
@@ -58,6 +62,7 @@ pub(in crate::pool) open spec fn constructor_namespaces(start: int) -> StackName
         inline_epoch: (start + 11, start + 12),
         bitmap: start + 13,
         debt: start + 14,
+        actor_census: start + 15,
     }
 }
 

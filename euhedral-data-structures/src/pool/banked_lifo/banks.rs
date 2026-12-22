@@ -14,15 +14,17 @@ use super::link::valid_successor;
 #[cfg(verus_keep_ghost)]
 use super::tagged::{bank_of, in_range, tag};
 #[cfg(verus_keep_ghost)]
+use super::trusted::ActorPhase;
+#[cfg(verus_keep_ghost)]
 use super::trusted::chain::{ChainEdit, ChainEditResult, OwnedChain, owns_write, top};
 #[cfg(verus_keep_ghost)]
 use super::trusted::link_model::{LinkOwner, SeenLink, TaggedPop};
 #[cfg(verus_keep_ghost)]
 use super::trusted::slot_actors::{HeadActors, RosterInvariant, actors_accounted};
 #[cfg(verus_keep_ghost)]
-use super::trusted::tagged_actors::{SlotActors, TaggedActorEdit, TaggedActorEffect, reserved, returning};
-#[cfg(verus_keep_ghost)]
-use super::trusted::ActorPhase;
+use super::trusted::tagged_actors::{
+    SlotActors, TaggedActorEdit, TaggedActorEffect, reserved, returning,
+};
 #[cfg(verus_keep_ghost)]
 use super::trusted::tags::{DependentRead, LatestSample, MarkObservation, TaggedMutation};
 use super::word::{CLOSED, COHORT, END, FROZEN, MAX_READERS, low_index};

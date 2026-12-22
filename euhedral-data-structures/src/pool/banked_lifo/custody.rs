@@ -122,6 +122,7 @@ impl LifoHead {
         &&& lifo.encoding.wf()
         &&& lifo.links@.len() == lifo.capacity() < END
         &&& self.fast.wf()
+        &&& self.fast.tagged.actor_registration().0 == lifo.slot_actor_id()
         &&& self.fast.tagged.record_registry() == lifo.free_records.start_id()
         &&& self.fast.tagged.registered_records() == lifo.free_records.keys()
         &&& self.fast.tagged.registered_epochs() == lifo.free_epochs.keys()
@@ -231,6 +232,10 @@ impl LifoHead {
         } else {
             returned == witness.selector_exit && empty == (witness.tagged as u32 == END)
         }
+    }
+
+    pub(in crate::pool) closed spec fn actor_ordinal(&self) -> nat {
+        self.fast.tagged.actor_registration().1
     }
 
     pub(in crate::pool) closed spec fn selector_identity(&self) -> (CellId, InstanceId) {
@@ -593,9 +598,9 @@ impl BankedLifo {
 } // verus!
 
 #[cfg(verus_keep_ghost)]
-use super::trusted::slot_actors::{InitialHeadActors, RosterStartup};
-#[cfg(verus_keep_ghost)]
 use super::trusted::SlotActorPermits;
+#[cfg(verus_keep_ghost)]
+use super::trusted::slot_actors::{InitialHeadActors, RosterStartup};
 #[cfg(verus_keep_ghost)]
 use super::trusted::startup::{BankedInitial, BankedReady};
 
@@ -805,6 +810,7 @@ impl BankedLifo {
             head.started(self, built@.1@, owners, link_ns, head_ns, epoch_ns, full),
             final(rosters).unbound(), final(rosters).catalog() == self.slot_actor_id(),
             final(rosters).pending() == old(rosters).pending().remove(ordinal),
+            head.actor_ordinal() == ordinal,
             built@.2@.bound(self.slot_actor_id(), ordinal, head.selector_identity().1,
                 if full { self.capacity() as nat } else { 0nat }),
             built@.2@.members() == if full { Set::<nat>::range(0, self.capacity() as nat) } else { Set::<nat>::empty() },

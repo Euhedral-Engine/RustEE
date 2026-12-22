@@ -6,7 +6,9 @@ use vstd::prelude::*;
 use super::active_chain::RootEffect;
 use super::backings::MemberId;
 use super::root_records::CohortAction;
-use super::slot_actors::{HeadActorState, HeadActors, RosterInvariant, RosterState, actors_accounted, registered_roster};
+use super::slot_actors::{
+    HeadActorState, HeadActors, RosterInvariant, RosterState, actors_accounted, registered_roster,
+};
 use super::tagged_actors::{SlotActors, reserved};
 use super::{ActorPhase, RawActorRight, SlotActor};
 use vstd::tokens::InstanceId;

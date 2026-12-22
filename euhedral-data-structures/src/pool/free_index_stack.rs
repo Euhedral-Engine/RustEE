@@ -190,11 +190,14 @@ impl FreeIndexStack {
         &&& self.lifo.capacity() == self.slots()
         &&& !self.lifo.has_initial_slot_actors(startup.lifo)
         &&& startup.keeps_initial_slot_actors() == full
+        &&& padded_inner(self.head).actor_ordinal() == 0
         &&& startup.initial_actors.bound(self.slot_actor_id(), 0, startup.identity.1,
             if full { self.slots() as nat } else { 0nat })
         &&& startup.initial_actors.members() == if full { Set::<nat>::range(0, self.slots() as nat) } else { Set::<nat>::empty() }
         &&& startup.head_rosters.catalog() == self.slot_actor_id()
         &&& startup.head_rosters.unbound() && startup.head_rosters.pending().is_empty()
+        &&& startup.actor_census.constant() == (self.slot_actor_id(), self.slots())
+        &&& startup.actor_census.namespace() == constructor_namespaces(namespace).actor_census
         &&& forall|idx: nat| #[trigger] startup.bitmap_owners.dom().contains(idx) <==> !full && idx < self.slots()
         &&& forall|idx: nat| #[trigger] startup.bitmap_owners.dom().contains(idx) ==> {
             &&& startup.bitmap_owners[idx].0 == startup.owners[idx]
@@ -485,10 +488,12 @@ impl FreeIndexStack {
         }
         let in_use = in_use.unwrap();
         proof_decl! {
+            let ghost head_rosters = rosters;
+            let tracked actor_census = lifo.activate_actor_census(rosters, ns.actor_census);
             let tracked startup = FreeIndexStackInitial {
                 lifo: ready, owners: original, allocated, headed: head_view,
                 identity: padded_inner(head).selector_identity(),
-                initial_actors: headed.2@, full, head_rosters: rosters, bitmap_owners: installed,
+                initial_actors: headed.2@, full, head_rosters, actor_census, bitmap_owners: installed,
             };
             startup.project_receipt();
             let ghost stack = Self { head, lifo, in_use };

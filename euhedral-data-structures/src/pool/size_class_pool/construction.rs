@@ -20,7 +20,7 @@ use super::{CreditCall, CreditRequest};
 use crate::atomics::verus::padding::padded_inner;
 use crate::pool::banked_lifo::StorageError;
 #[cfg(verus_keep_ghost)]
-use crate::pool::banked_lifo::trusted::{InitialHeadActors, RosterStartup};
+use crate::pool::banked_lifo::trusted::{InitialHeadActors, RosterInvariant, RosterStartup};
 use native::{HeadOwner, Issuer, Ready};
 #[cfg(verus_keep_ghost)]
 use vstd::modes::tracked_swap;
@@ -41,6 +41,7 @@ ghost struct StartupNamespaces {
     credit: int,
     bitmap: int,
     debt: int,
+    actor_census: int,
 }
 
 /// Namespace for the links shared by the class heads.
@@ -60,13 +61,15 @@ spec fn startup_namespaces(base: int) -> StartupNamespaces {
         credit: base + 13,
         bitmap: startup_bitmap_namespace(base),
         debt: startup_debt_namespace(base),
+        actor_census: base + 17,
     }
 }
 
 #[allow(dead_code, reason = "only proofs carry construction custody")]
 pub tracked struct SizeClassPoolInitial {
     ghost initial_actors: Map<nat, InitialHeadActors>,
-    tracked head_rosters: RosterStartup,
+    ghost head_rosters: RosterStartup,
+    tracked actor_census: RosterInvariant,
     ghost initial_owners: Map<nat, HeadOwner>,
     tracked banked: Ready,
     tracked issuer: Issuer,
@@ -133,6 +136,7 @@ impl<'a> HeadBuilder<'a> {
             let entry = #[trigger] self.progress@.trace[i];
             &&& padded_inner(entry.0).links() == self.lifo.link_directory()
             &&& padded_inner(entry.0).uses(self.lifo, names.links)
+            &&& padded_inner(entry.0).actor_ordinal() == i as nat
             &&& padded_inner(entry.0).started(self.lifo, entry.1, self.progress@.owners, names.links, names.heads, names.inline_epoch, false)
             &&& self.view@@.contains(entry.1)
             &&& self.progress@.initial_actors[i as nat].members().is_empty()
@@ -208,6 +212,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         let head = self.head_at(index);
         &&& index < CLASSES
         &&& head.links() == self.lifo.link_directory()
+        &&& head.actor_ordinal() == index
         &&& head.started(&self.lifo, startup.head_views[index as int], startup.initial_owners,
             names.links, names.heads, names.inline_epoch, false)
         &&& view.contains(startup.head_views[index as int])
@@ -225,6 +230,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
     /// This class is bound to the pool's shared banked storage and link namespace.
     pub closed spec fn class_head_ready(&self, class: nat, base: int) -> bool {
         &&& class < CLASSES
+        &&& self.head_at(class).actor_ordinal() == class
         &&& self.head_at(class).uses(&self.lifo, class_link_namespace(base))
     }
 
@@ -301,6 +307,8 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         &&& startup.head_views.len() == CLASSES
         &&& startup.initial_actors.dom() == Set::<nat>::range(0, CLASSES as nat)
         &&& startup.head_rosters.unbound() && startup.head_rosters.pending().is_empty()
+        &&& startup.actor_census.constant() == (self.slot_actor_id(), max_entries as u32)
+        &&& startup.actor_census.namespace() == names.actor_census
         &&& startup.head_rosters.catalog() == self.lifo.slot_actor_id()
         &&& forall|i: nat| i < CLASSES ==> #[trigger] self.class_starts_empty(i, base, view, startup)
     }
@@ -376,6 +384,7 @@ impl HeadBuilder<'_> {
                 let entry = #[trigger] trace[i];
                 &&& padded_inner(entry.0).links() == self.lifo.link_directory()
                 &&& padded_inner(entry.0).uses(self.lifo, names.links)
+                &&& padded_inner(entry.0).actor_ordinal() == i as nat
                 &&& padded_inner(entry.0).started(self.lifo, entry.1, built.0,
                     names.links, names.heads, names.inline_epoch, false)
                 &&& built.1@.contains(entry.1)
@@ -568,8 +577,10 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             slots: slots.unwrap(),
         };
         proof_decl! {
+            let ghost started_rosters = head_rosters;
+            let tracked actor_census = lifo.activate_actor_census(head_rosters, names.actor_census);
             let tracked startup = SizeClassPoolInitial {
-                initial_owners: shared_owners, banked: ready, issuer: initialized.1.tracked_unwrap(), initial_actors, head_rosters,
+                initial_owners: shared_owners, banked: ready, issuer: initialized.1.tracked_unwrap(), initial_actors, head_rosters: started_rosters, actor_census,
                 head_views: trace.map_values(|entry: (CachePadded<LifoHead>, ThreadView)| entry.1),
             };
             assert forall|i: nat| i < CLASSES implies #[trigger] pool.class_starts_empty(i, base, initialized.0@, startup) by {

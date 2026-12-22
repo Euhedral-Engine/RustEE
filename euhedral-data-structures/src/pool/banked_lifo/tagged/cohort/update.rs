@@ -17,9 +17,11 @@ use super::super::super::trusted::backings::{
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::chain::{ChainEdit, owns_write};
 #[cfg(verus_keep_ghost)]
-use super::super::super::trusted::create_open_invariant_credit;
+use super::super::super::trusted::cohort_actors::{
+    CohortActorEdit, CohortActorEffect, apply_cohort_actors,
+};
 #[cfg(verus_keep_ghost)]
-use super::super::super::trusted::cohort_actors::{CohortActorEdit, CohortActorEffect, apply_cohort_actors};
+use super::super::super::trusted::create_open_invariant_credit;
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::debt_calls::{DebtCommitted, DebtInstall};
 #[cfg(verus_keep_ghost)]

@@ -5,7 +5,9 @@ use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
 use super::chain::ChainEdit;
-use super::slot_actors::{HeadActorState, HeadActors, RosterInvariant, RosterState, actors_accounted, registered_roster};
+use super::slot_actors::{
+    HeadActorState, HeadActors, RosterInvariant, RosterState, actors_accounted, registered_roster,
+};
 use super::{ActorPhase, RawActorRight, SlotActor};
 
 verus! {

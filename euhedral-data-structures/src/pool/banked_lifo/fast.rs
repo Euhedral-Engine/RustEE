@@ -33,12 +33,13 @@ use super::trusted::active_chain::{EpochRegistration, pristine};
 #[cfg(verus_keep_ghost)]
 use super::trusted::pending::PendingEpoch;
 #[cfg(verus_keep_ghost)]
-use super::trusted::slot_actors::{InitialHeadActors, RosterInvariant, RosterStartup, fresh_permits};
-#[cfg(verus_keep_ghost)]
-use super::trusted::{SlotActorCatalog, SlotActorPermits};
+use super::trusted::slot_actors::{
+    InitialHeadActors, RosterInvariant, RosterStartup, fresh_permits,
+};
 #[cfg(verus_keep_ghost)]
 use super::trusted::tagged_actors::{TaggedActorEdit, TaggedActorEffect};
-
+#[cfg(verus_keep_ghost)]
+use super::trusted::{SlotActorCatalog, SlotActorPermits};
 
 verus! {
 

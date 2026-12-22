@@ -338,7 +338,8 @@ pub(super) mod slot_actors;
 
 #[cfg(verus_keep_ghost)]
 pub(in crate::pool) use slot_actors::{
-    ActorPhase, InitialHeadActors, RawActorRight, RosterStartup, SlotActor, SlotActorCatalog,
+    ActorPhase, InitialHeadActors, RawActorRight, RosterInvariant, RosterStartup, SlotActor,
+    SlotActorCatalog,
 };
 #[cfg(not(verus_keep_ghost))]
 pub(super) type SlotActorCatalog = ();
@@ -362,7 +363,6 @@ pub(super) type HeadPermitMap = vstd::tokens::MapToken<
     slot_actors::HeadRosterValue,
     slot_actors::HeadRoster,
 >;
-
 
 #[cfg(verus_keep_ghost)]
 #[path = "verus/tagged_actors.rs"]
