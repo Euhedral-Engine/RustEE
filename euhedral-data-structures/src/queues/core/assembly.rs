@@ -16,6 +16,7 @@ use super::{
 use crate::queues::chunk::raw_owner::ChunkLease;
 use crate::queues::chunk::raw_owner::DetachedChunk;
 use crate::queues::chunk::sealed::Sealed;
+use crate::queues::consumer_reader::ReaderEnrollment;
 #[cfg(verus_keep_ghost)]
 use crate::queues::queue_utils::rounded_slots;
 use crate::queues::queue_utils::{MAX_SIZE, RingLayout};
@@ -80,6 +81,11 @@ pub(crate) struct Core<T, S: SlotStorage<T> = TaggedSlot<T>> {
     adoption: Tracked<Option<ArcAdoption>>,
     #[allow(dead_code, reason = "the active bounded protocol is erased")]
     bounded_protocol: Tracked<Option<S::BoundedProtocol>>,
+    #[allow(
+        dead_code,
+        reason = "consumer enrollment is held by the adopted Core only in proofs"
+    )]
+    bounded_reader_enrollment: Tracked<Option<ReaderEnrollment>>,
 }
 
 verus! {
@@ -122,6 +128,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         &&& padded_inner(self.config).bounded_mode()
         &&& self.bounded_chunk@.is_some()
         &&& self.bounded_chunk@.unwrap().binds(self.head_chunk_id(), self.tail_chunk_loc(), pointer, slots)
+    }
+
+    pub(in crate::queues) closed spec fn without_reader_enrollment(&self) -> bool {
+        self.bounded_reader_enrollment@.is_none()
     }
 
     pub(in crate::queues) closed spec fn binding_for_slots(&self, slots: Seq<S>) -> FirstChunkBinding<T, S> {
@@ -273,7 +283,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             core.owns_first_chunk_slots(roles.4@),
             core.accepts_adoption(roles.5@),
             core.has_adoption_phase(),
-            core.without_bounded_protocol(),
+            core.without_bounded_protocol(), core.without_reader_enrollment(),
     )]
     pub(in crate::queues) fn new(
         chunk_size: usize,
@@ -313,7 +323,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             core.starts_bounded(capacity as u64, roles.4@),
             core.accepts_adoption(roles.5@),
             core.has_adoption_phase(),
-            core.without_bounded_protocol(),
+            core.without_bounded_protocol(), core.without_reader_enrollment(),
     )]
     pub(in crate::queues) fn bounded(
         capacity: usize,
@@ -361,7 +371,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             initial.5@.matches(config, core.tail_counter(), core.head_counter(), core.epoch_counter()),
             core.accepts_adoption(initial.7@),
             core.has_adoption_phase(),
-            core.without_bounded_protocol(),
+            core.without_bounded_protocol(), core.without_reader_enrollment(),
             config.bounded_mode() ==> core.bounded_chunk@.unwrap().seen() == initial.6@@,
             config.bounded_mode() ==> core.retains_first_chunk(initial.4@.0@.pointer(), initial.4@.0@.slot_values()),
     )]
@@ -466,7 +476,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             core.owns_first_chunk_slots(initial.1@),
             core.accepts_adoption(initial.2@),
             core.has_adoption_phase(),
-            core.without_bounded_protocol(),
+            core.without_bounded_protocol(), core.without_reader_enrollment(),
             initial.1@.0@.pointer() == first,
             initial.1@.0@.slot_values() == lease.chunk_value().slot_values(),
             initial.1@.1 == slot_custody,
@@ -529,6 +539,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             bounded_chunk: verus_exec_expr! { Tracked(bounded_chunk) },
             adoption: verus_exec_expr! { Tracked(Some(adoption)) },
             bounded_protocol: verus_exec_expr! { Tracked(None) },
+            bounded_reader_enrollment: verus_exec_expr! { Tracked(None) },
         };
         proof! { core.unpublished_here(&pending); }
         proof_with! { |= (Tracked(waiting), Tracked(first_slots), Tracked(pending)) }
