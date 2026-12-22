@@ -94,7 +94,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         ensures
             0 <= self.slot_index(position) < chunk.slot_values().len(),
             *slot == chunk.slot_values()[self.slot_index(position)],
-        opens_invariants none
+        opens_invariants any
     )]
     pub(in crate::queues) unsafe fn slot_at<'a>(
         &self,
