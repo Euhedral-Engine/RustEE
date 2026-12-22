@@ -31,6 +31,10 @@ euhedral-data-structures/src/pool/banked_lifo/verus/active_chain.rs RootEffect o
 euhedral-data-structures/src/pool/banked_lifo/verus/chain.rs ChainEdit objective
 euhedral-data-structures/src/pool/banked_lifo/verus/chain.rs ChainEditResult objective
 euhedral-data-structures/src/pool/banked_lifo/verus/chain.rs OwnedChain objective
+euhedral-data-structures/src/pool/banked_lifo/custody/retirement/proof/verus.rs DebtPaymentDone objective
+euhedral-data-structures/src/pool/banked_lifo/custody/retirement/proof/verus.rs DebtReleaseSeal objective
+euhedral-data-structures/src/pool/banked_lifo/references/release/proof/verus.rs PredecessorPayment objective
+euhedral-data-structures/src/pool/banked_lifo/references/release/proof/verus.rs DebtCountRelease objective
 euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtCheck objective
 euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtCheckout objective
 euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtInstall objective
