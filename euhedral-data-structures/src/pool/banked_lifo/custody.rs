@@ -699,7 +699,7 @@ impl BankedLifo {
         proof_decl! {
             let tracked (Tracked(budget), Tracked(mut charges)) = epoch_charges::Instance::new(epoch_count as int);
             let tracked backing = BackingPred::initialize(budget.id(), super::trusted::startup::backing_namespace(record_ns, epoch_ns));
-            let tracked (Tracked(catalog), Tracked(actors), Tracked(raw_rights), Tracked(_parked)) = SlotActorCatalog::new(capacity);
+            let tracked (Tracked(catalog), Tracked(actors), Tracked(raw_rights), Tracked(_parked), Tracked(_heads)) = SlotActorCatalog::new(capacity, 1);
             let tracked (Tracked(epoch_ids), Tracked(epoch_unstarted), _) = IdStart::Instance::new();
             let tracked epoch_permit = epoch_unstarted.tracked_unwrap();
             let ghost epoch_registry = epoch_ids.id();
