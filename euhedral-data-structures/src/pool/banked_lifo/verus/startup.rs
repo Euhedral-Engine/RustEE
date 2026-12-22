@@ -441,7 +441,7 @@ impl BankedLifo {
             == (initial.charges.instance_id(), epoch_count)
         &&& self.free_epochs.inventory_namespace() == epoch_inventory_namespace(record_ns, epoch_ns)
         &&& self.free_records.namespace() == record_ns.3 && self.free_epochs.namespace() == epoch_ns.2
-        &&& self.record_inventory_namespace() == record_inventory_namespace(record_ns)
+        &&& self.free_records.inventory_namespace() == record_inventory_namespace(record_ns)
         &&& record::directory(self.records@, self.free_records.keys(), record_ns.0, record_ns.1, record_ns.2,
             (initial.charges.instance_id(), epoch_count), self.backing_id(), (self.slot_actor_id(), self.capacity()), self.free_epochs.start_id())
         &&& epoch::directory(self.epochs@, self.free_epochs.keys(), epoch_ns.0, epoch_ns.1,
