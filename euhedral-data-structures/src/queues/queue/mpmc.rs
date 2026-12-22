@@ -1,7 +1,6 @@
 //! Multi-producer and multi-consumer handle operations.
 
 use super::{Consumer, Multi, Producer, Queue, Role, Sink, SlotStorage};
-use std::marker::PhantomData;
 use std::sync::Arc;
 
 impl<T, S: SlotStorage<T>> Sink<T> for Producer<T, Multi, S> {
@@ -11,19 +10,7 @@ impl<T, S: SlotStorage<T>> Sink<T> for Producer<T, Multi, S> {
     }
 }
 
-impl<T, C: Role, S: SlotStorage<T>> Queue<T, Multi, C, S> {
-    /// Creates a producer handle.
-    pub fn producer(&self) -> Producer<T, Multi, S> {
-        self.producer_handle()
-    }
-}
-
 impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Multi, S> {
-    /// Creates a consumer handle.
-    pub fn consumer(&self) -> Consumer<T, Multi, S> {
-        self.consumer_handle()
-    }
-
     /// Caps how many elements one consumer takes per lock hold. A `drain` above the cap releases the
     /// lock between batches so other consumers can interleave.
     ///
@@ -45,10 +32,7 @@ impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Multi, S> {
 
 impl<T, S: SlotStorage<T>> Clone for Producer<T, Multi, S> {
     fn clone(&self) -> Self {
-        Self {
-            core: Arc::clone(&self.core),
-            role: PhantomData,
-        }
+        self.clone_handle()
     }
 }
 
@@ -71,10 +55,7 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
 
 impl<T, S: SlotStorage<T>> Clone for Consumer<T, Multi, S> {
     fn clone(&self) -> Self {
-        Self {
-            core: Arc::clone(&self.core),
-            role: PhantomData,
-        }
+        self.clone_handle()
     }
 }
 

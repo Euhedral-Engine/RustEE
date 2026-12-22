@@ -1,0 +1,187 @@
+// verus: proven
+//! Public queue and handle representations with the actual shared Core.
+
+mod handle_assembly;
+mod role_drop;
+
+use super::{Core, SlotStorage, TaggedSlot};
+use crate::queues::role_access::RoleRight;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::ThreadView;
+use std::marker::PhantomData;
+use std::sync::Arc;
+use vstd::prelude::*;
+
+pub(super) mod sealed {
+    use vstd::prelude::*;
+
+    verus! { pub trait Sealed {} }
+}
+
+verus! {
+
+/// Whether a queue side is used by one thread or many.
+pub trait Role: sealed::Sealed {
+    const MULTI: bool;
+}
+
+/// At most one handle exists at a time and its operations take `&mut self`.
+pub struct Single;
+/// Handles are cloneable and may be used from many threads at once.
+pub struct Multi;
+
+impl sealed::Sealed for Single {}
+impl sealed::Sealed for Multi {}
+impl Role for Single {
+    const MULTI: bool = false;
+}
+impl Role for Multi {
+    const MULTI: bool = true;
+}
+
+pub(in crate::queues) proof fn single_requires_exclusive_ownership()
+    ensures !Single::MULTI,
+{}
+
+proof fn multi_permits_shared_ownership()
+    ensures Multi::MULTI,
+{}
+
+/// An unbounded or bounded FIFO queue, generic over its producer and consumer roles and slot
+/// storage.
+/// When its last handle drops, cleanup contains individual item destructor panics and continues
+/// across the remaining items and chunks.
+///
+/// Multi-producer reservation and resize proofs require less than one full counter cycle between each
+/// tail or epoch write actually observed and a dependent compare-and-exchange. A full cycle spans
+/// `2^63` item positions. The condition applies per observation regardless of elapsed time, throughput,
+/// or total queue lifetime. At a successful epoch renewal, the logical epoch must be at or ahead
+/// of the observed head by strictly less than one full cycle. That distance includes any head
+/// progress the producer has yet to observe.
+///
+/// For a bounded full check, the observed head must be less than `2^63 - capacity` item positions
+/// ahead of the observed tail.
+///
+/// Unbounded queues have no configured item cap. The counter conditions have no runtime
+/// enforcement. Safe-API behavior outside them remains unresolved.
+///
+/// The shared Core keeps the tail, consumer head, and producer epoch in that order in
+/// separate 128-byte groups.
+pub struct Queue<T, P: Role, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
+    pub(super) core: Arc<Core<T, S>>,
+    pub(super) roles: PhantomData<(P, C)>,
+}
+
+/// The producing side of a [`Queue`].
+pub struct Producer<T, P: Role, S: SlotStorage<T> = TaggedSlot<T>> {
+    pub(super) core: Arc<Core<T, S>>,
+    pub(super) role: PhantomData<P>,
+    #[allow(dead_code, reason = "linear role ownership is erased from the native handle")]
+    custody: Tracked<Option<RoleRight>>,
+}
+
+/// The consuming side of a [`Queue`].
+pub struct Consumer<T, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
+    pub(super) core: Arc<Core<T, S>>,
+    pub(super) role: PhantomData<C>,
+    #[allow(dead_code, reason = "linear role ownership is erased from the native handle")]
+    custody: Tracked<Option<RoleRight>>,
+}
+
+impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
+    pub(in crate::queues) closed spec fn arc(&self) -> Arc<Core<T, S>> { self.core }
+
+    pub(super) proof fn bind_arc(&self)
+        ensures self.arc() == self.core,
+    {}
+
+
+    pub closed spec fn producer_here(&self, handle: &Producer<T, P, S>) -> bool {
+        self.producer_binding(handle)
+    }
+
+    pub(super) proof fn producer_binding_fact(&self, handle: &Producer<T, P, S>)
+        ensures self.producer_here(handle) == self.producer_binding(handle),
+    {}
+
+    pub(super) open spec fn producer_binding(&self, handle: &Producer<T, P, S>) -> bool {
+        &&& handle.arc() == self.arc()
+        &&& handle.carried() matches Some(right)
+        &&& right.matches(&self.arc().role_fields().producer_flag())
+    }
+
+    pub closed spec fn consumer_here(&self, handle: &Consumer<T, C, S>) -> bool {
+        self.consumer_binding(handle)
+    }
+
+    pub(super) proof fn consumer_binding_fact(&self, handle: &Consumer<T, C, S>)
+        ensures self.consumer_here(handle) == self.consumer_binding(handle),
+    {}
+
+    pub(super) open spec fn consumer_binding(&self, handle: &Consumer<T, C, S>) -> bool {
+        &&& handle.arc() == self.arc()
+        &&& handle.carried() matches Some(right)
+        &&& right.matches(&self.arc().role_fields().consumer_flag())
+    }
+
+}
+
+impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
+    pub(in crate::queues) closed spec fn arc(&self) -> Arc<Core<T, S>> { self.core }
+
+    proof fn bind_arc(&self)
+        ensures self.arc() == self.core,
+    {}
+
+
+    pub(in crate::queues) closed spec fn carried(&self) -> Option<RoleRight> { self.custody@ }
+
+    proof fn bind_custody(&self)
+        ensures self.carried() == self.custody@,
+    {}
+
+
+    pub closed spec fn can_use(&self, view: ThreadView) -> bool {
+        self.accessible_at(view)
+    }
+
+    pub(in crate::queues) open spec fn accessible_at(&self, view: ThreadView) -> bool {
+        self.carried() matches Some(right) && view.contains(right.required_view())
+    }
+
+    pub(in crate::queues) proof fn can_use_at(&self, view: ThreadView)
+        ensures self.can_use(view) == self.accessible_at(view),
+    {}
+
+}
+
+impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
+    pub(in crate::queues) closed spec fn arc(&self) -> Arc<Core<T, S>> { self.core }
+
+    proof fn bind_arc(&self)
+        ensures self.arc() == self.core,
+    {}
+
+
+    pub(in crate::queues) closed spec fn carried(&self) -> Option<RoleRight> { self.custody@ }
+
+    proof fn bind_custody(&self)
+        ensures self.carried() == self.custody@,
+    {}
+
+
+    pub closed spec fn can_use(&self, view: ThreadView) -> bool {
+        self.accessible_at(view)
+    }
+
+    pub(in crate::queues) open spec fn accessible_at(&self, view: ThreadView) -> bool {
+        self.carried() matches Some(right) && view.contains(right.required_view())
+    }
+
+    pub(in crate::queues) proof fn can_use_at(&self, view: ThreadView)
+        ensures self.can_use(view) == self.accessible_at(view),
+    {}
+
+}
+
+} // verus!

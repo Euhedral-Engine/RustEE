@@ -12,17 +12,19 @@ use super::consumer_claim::{ConsumerLock, QueueClaim};
 use super::core_config::Config;
 use super::queue::Sink;
 use super::queue_utils::{
-    INCREMENT, MAX_SIZE, RESIZING, SHIFT, mp_fill_count, mp_fill_wanted, mp_min_count, mp_room,
-    mp_used, sp_batch_count, sp_credit_exhausted, sp_next_ticket, sp_room,
+    INCREMENT, RESIZING, SHIFT, mp_fill_count, mp_fill_wanted, mp_min_count, mp_room, mp_used,
+    sp_batch_count, sp_credit_exhausted, sp_next_ticket, sp_room,
 };
 use super::role_access::{RoleFlag, RoleFlags};
 use super::sp_access::{ChunkEntry, QueueWord};
 use super::vec_prefix::VecPrefixDrain;
 use crate::atomics::CachePadded;
 use crate::box_lease;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
+mod assembly;
 mod storage;
+pub(crate) use assembly::Core;
 use storage::{ConsumerState, ProducerState};
 
 const _: () = {
@@ -36,87 +38,10 @@ const _: () = {
     assert!(align_of::<QueueWord>() == align_of::<AtomicI64>());
 };
 
-/// Written only occasionally: the pool at chunk boundaries, the role flags when a handle is made, and
-/// the statistics. Kept off the hot lines so that traffic never invalidates them.
-pub(crate) struct Shared<T, S: SlotStorage<T> = TaggedSlot<T>> {
-    pool: ChunkPool<T, S>,
-    chunks_allocated: AtomicUsize,
-    pub(super) roles: RoleFlags,
-}
-
-/// The first three adjacent 128-byte groups hold the tail, the consumer's head and head chunk,
-/// and the producer's epoch and tail chunk, in that order.
-///
-/// An ordinary offer reads the tail and epoch. The epoch caches a safe limit, so the producer
-/// consults the head for reuse only when it needs to renew that limit. A fresh chunk can grant
-/// a new limit directly. One renewal can grant room for several offers, so the epoch typically
-/// changes less often than the tail.
-///
-/// Placing the head between the frequently sampled tail and epoch is intended to help hardware
-/// prefetch it before a renewal needs it. Correctness is independent of cache residency.
-#[repr(C)]
-pub(crate) struct Core<T, S: SlotStorage<T> = TaggedSlot<T>> {
-    tail: CachePadded<QueueWord>,
-    consumer: CachePadded<ConsumerState<Chunk<T, S>>>,
-    producer: CachePadded<ProducerState<Chunk<T, S>>>,
-    config: CachePadded<Config>,
-    pub(crate) shared: CachePadded<Shared<T, S>>,
-    /// Whether a consumer currently holds this multi-consumer queue.
-    mc_lock: CachePadded<QueueClaim>,
-}
-
 unsafe impl<T: Send, S: SlotStorage<T>> Send for Core<T, S> {}
 unsafe impl<T: Send, S: SlotStorage<T>> Sync for Core<T, S> {}
 
 impl<T, S: SlotStorage<T>> Core<T, S> {
-    /// An unbounded queue whose chunks hold `round_chunk_size(chunk_size)` ring slots.
-    pub(super) fn new(
-        chunk_size: usize,
-        max_pooled_chunks: usize,
-        producer_held: bool,
-        consumer_held: bool,
-    ) -> Self {
-        Self::build(
-            Config::new(chunk_size),
-            max_pooled_chunks,
-            (producer_held, consumer_held),
-        )
-    }
-
-    /// A queue that holds exactly `capacity` elements and never allocates another chunk.
-    pub(super) fn bounded(capacity: usize, producer_held: bool, consumer_held: bool) -> Self {
-        assert!(capacity > 0, "capacity must be positive");
-        assert!(
-            (capacity as u64) < MAX_SIZE,
-            "capacity must be below {MAX_SIZE}"
-        );
-        Self::build(Config::bounded(capacity), 0, (producer_held, consumer_held))
-    }
-
-    fn build(
-        config: Config,
-        max_pooled_chunks: usize,
-        (producer_held, consumer_held): (bool, bool),
-    ) -> Self {
-        let roles = RoleFlags::new(producer_held, consumer_held).0;
-        let first = Chunk::new(config.ring().len());
-        let pool = ChunkPool::new(max_pooled_chunks);
-        let first = Box::into_raw(first);
-        let (tail, head, epoch) = QueueWord::new_tickets(&config);
-        Self {
-            tail: CachePadded::new(tail),
-            consumer: CachePadded::new(ConsumerState::new(head, first)),
-            producer: CachePadded::new(ProducerState::new(epoch, first)),
-            shared: CachePadded::new(Shared {
-                pool,
-                chunks_allocated: AtomicUsize::new(0),
-                roles,
-            }),
-            config: CachePadded::new(config),
-            mc_lock: CachePadded::new(QueueClaim::new()),
-        }
-    }
-
     #[inline]
     pub(crate) fn capacity(&self) -> u64 {
         self.config.capacity()

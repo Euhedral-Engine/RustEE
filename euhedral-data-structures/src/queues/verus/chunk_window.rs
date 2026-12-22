@@ -1,6 +1,7 @@
 // verus: proven
 //! The shared interval and custody of physical reuse cells.
 
+use super::bounded_fifo;
 use super::chunk_access::CellLease;
 use super::chunk_history::CursorHistory;
 use super::chunk_reuse::{cell_identity, counter, stage_cell};
@@ -50,6 +51,8 @@ pub(in crate::queues) type SideRight = GhostVar<Side>;
 
 pub(in crate::queues) type IdleRights<'a> = Option<(&'a SideRight, &'a SideRight)>;
 
+pub(in crate::queues) type PayloadPredicate<T> = spec_fn(T) -> bool;
+
 #[verifier::reject_recursive_types(T)]
 pub(in crate::queues) ghost struct RingKey<T> {
     pub(in crate::queues) head: CellId,
@@ -60,7 +63,7 @@ pub(in crate::queues) ghost struct RingKey<T> {
     pub(in crate::queues) max: usize,
     pub(in crate::queues) shift: nat,
     pub(in crate::queues) mask: usize,
-    pub(in crate::queues) accepts: spec_fn(T) -> bool,
+    pub(in crate::queues) accepts: PayloadPredicate<T>,
 }
 
 impl<T> RingKey<T> {
@@ -143,7 +146,7 @@ pub(in crate::queues) open spec fn live_entry<T>(
 pub(in crate::queues) open spec fn live_leases<T>(
     key: RingKey<T>, cells: Map<usize, CellParts<T>>, leased: Map<int, LeaseParts<T>>, first: int, end: int,
 ) -> bool {
-    &&& forall|ticket: int| #[trigger] leased.contains_key(ticket) <==> first <= ticket < end
+    &&& bounded_fifo::occupies(leased, first, end)
     &&& forall|ticket: int| first <= ticket < end ==> #[trigger] live_entry(key, cells, leased, ticket)
 }
 
@@ -378,7 +381,7 @@ impl<T> Window<T> {
         let ghost at = prior.tail.tip();
         prior.head.position_at_most_tip(prior.returner@.peer_sample);
         assert(0 <= at - prior.head.tip() < key.max <= pow2(key.shift));
-        self.leased.tracked_insert(at, lease);
+        bounded_fifo::append(&mut self.leased, prior.first(), at, key.max, lease);
         self.returner.update(right, Side { pending: true, view, ..right@ });
         prior.head.point.get_timestamp_monotonic(view, prior.returner@.view);
         prior.tail.point.get_timestamp_monotonic(view, prior.returner@.view);
@@ -411,12 +414,6 @@ impl<T> Window<T> {
                 assert(key.index(ticket) < key.cells.len());
                 assert(self.leased[ticket] == prior.leased[ticket]);
                 assert(self.cells[key.index(ticket)] == prior.cells[key.index(ticket)]);
-            }
-        };
-        assert forall |ticket: int| #[trigger] self.leased.contains_key(ticket)
-            <==> self.first() <= ticket < self.end() by {
-            if ticket != at {
-                assert(self.leased.contains_key(ticket) == prior.leased.contains_key(ticket));
             }
         };
         assert(live_leases(key, self.cells, self.leased, self.first(), self.end()));
@@ -454,18 +451,11 @@ impl<T> Window<T> {
         let at = self.head.tip();
         self.tail.position_at_most_tip(self.taker@.peer_sample);
         assert(self.first() == at < self.tail.tip() <= self.end());
-        assert(self.leased.contains_key(at));
-        let tracked lease = self.leased.tracked_remove(at);
+        let tracked lease = bounded_fifo::remove_front(&mut self.leased, at, prior.end());
         self.taker.update(right, Side { pending: true, view, ..right@ });
         prior.head.point.get_timestamp_monotonic(view, prior.taker@.view);
         prior.tail.point.get_timestamp_monotonic(view, prior.taker@.view);
         assert(self.first() == at + 1 && self.end() == prior.end());
-        assert forall |ticket: int| #[trigger] self.leased.contains_key(ticket)
-            <==> self.first() <= ticket < self.end() by {
-            if ticket != at {
-                assert(self.leased.contains_key(ticket) == prior.leased.contains_key(ticket));
-            }
-        };
         assert forall |ticket: int| self.first() <= ticket < self.end()
             implies #[trigger] live_entry(key, self.cells, self.leased, ticket) by {
             prior.live_cell(key, ticket);

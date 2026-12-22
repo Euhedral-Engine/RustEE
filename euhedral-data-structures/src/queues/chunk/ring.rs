@@ -1,12 +1,22 @@
 // verus: proven
 //! The single-returner, single-allocator reuse ring.
 
+use super::boxed_storage::box_recycler_cells;
 use super::reuse::{cell_index, has_room, observed_count};
 use super::{Cell, Cursor};
 use crate::atomics::padding::{CachePadded, padded_get};
 use crate::box_lease;
 use crate::cleanup::drop_value;
+#[cfg(verus_keep_ghost)]
+use crate::collections::vec_support::allocated_capacity;
+use crate::collections::vec_support::{vec_push_reserved, vec_with_capacity};
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::chunk_history::CursorHistory;
+#[cfg(verus_keep_ghost)]
+use core::ptr;
 use core::sync::atomic::Ordering;
+#[cfg(verus_keep_ghost)]
+use vstd::arithmetic::power2::pow2;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
@@ -21,7 +31,8 @@ use crate::queues::verus::chunk_history::{CountSamples, CursorObservation};
 use crate::queues::verus::chunk_reuse::{counter, wrapping_distance, wrapping_successor};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::chunk_window::{
-    IdleRights, RingInvariant, RingKey, SampleFrom, SideRight, Window,
+    CellParts, IdleRights, PayloadPredicate, PhysicalCell, RingInvariant, RingKey, SampleFrom,
+    SideRight, Window, initial_cells, open_empty_ring,
 };
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
@@ -61,10 +72,165 @@ impl<T> Ring<T> {
 
 }
 
-} // verus!
+spec fn initialized_cells<T>(cells: Seq<Cell<T>>, parts: Map<usize, CellParts<T>>, view: ThreadView) -> bool {
+    &&& forall|index: usize| #[trigger] parts.contains_key(index) <==> index < cells.len()
+    &&& forall|index: usize| index < cells.len() ==> {
+        let (point, last) = #[trigger] parts[index];
+        &&& point.loc() == cells[index as int].loc()
+        &&& point.hist().is_singleton(last@.0, (ptr::null_mut::<T>(), last@.1))
+        &&& point.get_timestamp(last@.1) == Some(last@.0)
+        &&& view.contains(last@.1)
+    }
+}
+
+}
 
 #[verus_verify]
 impl<T> Ring<T> {
+    #[verus_spec(result =>
+        with Ghost(max): Ghost<usize>, Ghost(accepts): Ghost<PayloadPredicate<T>>, Ghost(namespace): Ghost<int>
+            -> ready: Tracked<(RingInvariant<T>, SideRight, SideRight, ViewSeen)>
+        requires
+            if max == 0 { length == 0 } else {
+                &&& max <= length
+                &&& exists|shift: nat| shift < usize::BITS && length == #[trigger] pow2(shift)
+            },
+        ensures
+            result.matches(ready@.0.constant(), max, length.saturating_sub(1)),
+            result.cells@.len() == length,
+            ready@.0.constant().max == max,
+            ready@.0.constant().mask == length.saturating_sub(1),
+            ready@.0.namespace() == namespace,
+            ready@.0.constant().accepts == accepts,
+            ready@.0.constant().head_owner == ready@.1.id(),
+            ready@.0.constant().tail_owner == ready@.2.id(),
+            ready@.1@.position == 0, ready@.2@.position == 0,
+            !ready@.1@.pending, !ready@.2@.pending,
+            ready@.1@.view == ready@.3@, ready@.2@.view == ready@.3@,
+    )]
+    pub(super) fn new(length: usize) -> Self {
+        proof_decl! {
+            let tracked head_point;
+            let tracked tail_point;
+            let tracked head_view;
+            let tracked tail_view;
+            let ghost head_stamp;
+            let ghost tail_stamp;
+            let tracked allocated;
+        }
+        let head = {
+            proof_with! { => (Tracked(head_point), Tracked(head_view), Ghost(head_stamp)) }
+            Cursor::new(0)
+        };
+        let tail = {
+            proof_with! { => (Tracked(tail_point), Tracked(tail_view), Ghost(tail_stamp)) }
+            Cursor::new(0)
+        };
+        let cells = {
+            proof_with! { => Tracked(allocated) }
+            Self::allocate_cells(length)
+        };
+        let boxed = box_recycler_cells(cells);
+        let ring = Self {
+            head: CachePadded::new(head),
+            tail: CachePadded::new(tail),
+            cells: boxed,
+        };
+        proof_decl! {
+            let tracked ready;
+        }
+        verus_exec_expr! { proof {
+            let tracked (parts, cell_view) = allocated;
+            let tracked h = CursorHistory::initial(head_point, head_stamp, head_view@);
+            let tracked t = CursorHistory::initial(tail_point, tail_stamp, tail_view@);
+            let tracked view = head_view.join(tail_view).join(cell_view);
+            let shift = if max == 0 { 0nat } else { choose|s: nat| s < usize::BITS && length == pow2(s) };
+            let key = RingKey {
+                head: head.loc(), tail: tail.loc(), head_owner: arbitrary(), tail_owner: arbitrary(),
+                cells: Seq::new(length as nat, |i: int| boxed@[i].loc()),
+                max, mask: length.saturating_sub(1), shift, accepts,
+            };
+            assert(key.cells.len() == length);
+            if max == 0 {
+                assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
+                assert(key.mask == 0);
+            } else {
+                assert(length == pow2(shift));
+                assert(key.mask == length - 1);
+            }
+            assert(key.layout());
+            assert forall|i: usize| i < key.cells.len() implies {
+                let (point, last) = #[trigger] parts[i];
+                &&& PhysicalCell { point, last }.valid(key.cells[i as int])
+                &&& view@.contains(last@.1)
+            } by {
+                assert(cells@[i as int] == boxed@[i as int]);
+                let (point, last) = parts[i];
+                assert(point.hist().is_max_timestamp(last@.0));
+            };
+            assert(initial_cells(key, parts, view@));
+            let tracked (invariant, taker, returner) = open_empty_ring(key, h, t, parts, view@, namespace);
+            assert(ring.matches(invariant.constant(), max, length.saturating_sub(1)));
+            ready = (invariant, taker, returner, view);
+        } }
+        proof_with! { |= Tracked(ready) }
+        ring
+    }
+
+    #[verus_spec(result =>
+        with -> parts: Tracked<(Map<usize, CellParts<T>>, ViewSeen)>
+        ensures result@.len() == length, initialized_cells(result@, parts@.0, parts@.1@),
+    )]
+    fn allocate_cells(length: usize) -> Vec<Cell<T>> {
+        let mut cells = vec_with_capacity(length);
+        let mut index = 0;
+        proof_decl! {
+            let tracked mut parts = Map::tracked_empty();
+            let tracked mut view = ViewSeen::new();
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant index <= length, cells@.len() == index, allocated_capacity(cells) >= length,
+                initialized_cells(cells@, parts, view@),
+            decreases length - index
+        ))]
+        while index < length {
+            proof_decl! {
+                let ghost previous_cells = cells@;
+                let ghost previous_parts = parts;
+                let ghost previous_view = view@;
+                let tracked point;
+                let tracked ready;
+                let ghost stamp;
+            }
+            let cell = {
+                proof_with! { => (Tracked(point), Tracked(ready), Ghost(stamp)) }
+                Cell::new()
+            };
+            vec_push_reserved(&mut cells, cell);
+            verus_exec_expr! { proof {
+                let ghost fresh = ready@;
+                parts.tracked_insert(index, (point, Ghost((stamp, fresh))));
+                view = view.join(ready);
+                assert forall|i: usize| i < cells@.len() implies {
+                    let (point, last) = #[trigger] parts[i];
+                    &&& point.loc() == cells@[i as int].loc()
+                    &&& point.hist().is_singleton(last@.0, (ptr::null_mut::<T>(), last@.1))
+                    &&& point.get_timestamp(last@.1) == Some(last@.0)
+                    &&& view@.contains(last@.1)
+                } by {
+                    if i != index {
+                        assert(previous_parts[i] == parts[i]);
+                        assert(previous_cells[i as int] == cells@[i as int]);
+                        assert(previous_view.contains(parts[i].1@.1));
+                    }
+                };
+            } }
+            index += 1;
+        }
+        proof_with! { |= Tracked((parts, view)) }
+        cells
+    }
+
     #[inline]
     #[verus_spec(result =>
         with Tracked(invariant): Tracked<&RingInvariant<T>>, Tracked(view): Tracked<&mut ViewSeen>,

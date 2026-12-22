@@ -2,9 +2,9 @@
 //! Native consumer claims and their exclusive release permission.
 
 use core::sync::atomic::Ordering;
-#[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::AtomicHistory;
-use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, PAtomicWeakBool, StoreData, UpdateData};
+use euhedral_weak_memory::atomic_weak::{
+    AtomicHistory, AtomicPointsTo, PAtomicWeakBool, StoreData, UpdateData,
+};
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::cell::CellId;
@@ -214,18 +214,19 @@ impl QueueClaim {
     #[allow(clippy::redundant_pattern_matching, reason = "is_ok is not an atomic operation in Verus")]
     pub(super) fn try_acquire(
         &self, Tracked(view): Tracked<&mut ViewSeen>, Tracked(live): Tracked<Option<&Claim>>,
-    ) -> (out: (bool, Tracked<Option<Claim>>, Ghost<UpdateData>))
+    ) -> (out: (bool, Tracked<Option<Claim>>, Ghost<(UpdateData, AtomicHistory<bool>)>))
         requires live matches Some(token) ==> token.id() == self.id() && token@.1,
         ensures
             live.is_some() ==> !out.0,
             out.0 == out.1@.is_some(),
             out.0 ==> out.1@.unwrap().id() == self.id(),
-            out.0 ==> out.1@.unwrap()@ == (out.2@.load_timestamp + 1, true, out.2@.store_message_view),
-            out.0 ==> final(view)@.contains(out.2@.store_message_view),
-            out.0 ==> final(view)@.contains(out.2@.load_message_view),
-            out.2@.success_order == Ordering::Acquire,
-            out.2@.failure_order == Some(Ordering::Relaxed),
-            out.2@.weak == Some(false),
+            out.0 ==> out.1@.unwrap()@ == (out.2@.0.load_timestamp + 1, true, out.2@.0.store_message_view),
+            out.0 ==> final(view)@.contains(out.2@.0.store_message_view),
+            out.0 ==> final(view)@.contains(out.2@.0.load_message_view),
+            out.2@.0.success_order == Ordering::Acquire,
+            out.2@.0.failure_order == Some(Ordering::Relaxed),
+            out.2@.0.weak == Some(false),
+            out.2@.1.get(out.2@.0.load_timestamp) == Some((!out.0, out.2@.0.load_message_view)),
             final(view)@.contains(old(view)@),
         opens_invariants [self.namespace()]
         no_unwind
@@ -244,7 +245,7 @@ impl QueueClaim {
             );
             acquired = matches!(result, Ok(_));
             proof {
-                receipt = update;
+                receipt = (update, before);
                 if acquired {
                     if let Some(live) = live {
                         authority.agree(live);
@@ -274,6 +275,9 @@ impl QueueClaim {
                     assert(view@.contains(update.load_message_view));
                     available = None;
                     claim = Some(token);
+                } else {
+                    assert(result == Err(true));
+                    assert(before.get(update.load_timestamp) == Some((true, update.load_message_view)));
                 }
                 state = (points, (authority, available));
             }

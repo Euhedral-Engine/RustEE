@@ -176,9 +176,6 @@ euhedral-data-structures/src/queues/partitioned/trusted.rs CallbackReceipt objec
 euhedral-data-structures/src/queues/partitioned/trusted.rs ClearPermit objective
 euhedral-data-structures/src/queues/partitioned/trusted.rs Dispatch objective
 euhedral-data-structures/src/queues/partitioned/trusted.rs DispatchHistory objective
-euhedral-data-structures/src/queues/partitioned/trusted.rs ExConsumer objective
-euhedral-data-structures/src/queues/partitioned/trusted.rs ExProducer objective
-euhedral-data-structures/src/queues/partitioned/trusted.rs ExQueue objective
 euhedral-data-structures/src/queues/plain_queue/callbacks/invocation.rs Deliveries objective
 euhedral-data-structures/src/queues/plain_queue/callbacks/invocation.rs DrainHistory objective
 euhedral-data-structures/src/queues/plain_queue/std_glue.rs ChunkList objective

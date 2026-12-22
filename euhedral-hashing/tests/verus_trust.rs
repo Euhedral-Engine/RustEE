@@ -2191,3 +2191,41 @@ fn queue_cursor_permissions_remain_scoped_to_the_checked_fields() {
         assert!(problems[0].1.contains(diagnostic), "{problems:?}");
     }
 }
+
+#[test]
+fn queue_boxed_storage_transfers_owned_elements_in_order() {
+    const PATH: &str = "euhedral-data-structures/src/queues/chunk/boxed_storage.rs";
+    let (_, _, sources) = read_workspace();
+    let source = sources.iter().find(|source| source.path == PATH).unwrap();
+    let check = |source: &str| cleanup_effect_problems(PATH, &tokens(source));
+    assert!(check(&source.text).is_empty());
+    for (original, mutation, method) in [
+        (
+            "slots.into_boxed_slice()",
+            "let mut slots = slots; slots.reverse(); slots.into_boxed_slice()",
+            "box_tagged_slots",
+        ),
+        (
+            "slots.into_boxed_slice()",
+            "drop(slots); Box::new([])",
+            "box_compact_slots",
+        ),
+        (
+            "cells.into_boxed_slice()",
+            "drop(cells); Box::new([])",
+            "box_recycler_cells",
+        ),
+    ] {
+        let (prefix, body) = source.text.split_once(&format!("fn {method}<")).unwrap();
+        let altered = format!(
+            "{prefix}fn {method}<{}",
+            body.replacen(original, mutation, 1)
+        );
+        assert_ne!(source.text, altered);
+        assert!(
+            check(&altered)
+                .iter()
+                .any(|(_, issue)| issue.contains(method))
+        );
+    }
+}
