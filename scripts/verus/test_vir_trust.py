@@ -26,6 +26,20 @@ def function(path, module, external_body=False):
     return f'(@ "c/src/m.rs:1:1: 1:2 (#0)" (Function :name (Fun :path {path}) :owning_module {module} :attrs {attrs}))\n'
 
 
+def root_function(crate, mode, body, source=None):
+    source = source or f"{crate}/src/m.rs"
+    return (
+        f'(@ "{source}:1:1: 1:2 (#0)" '
+        f'(Function :name (Fun :path {crate}::t%m::f) :mode {mode} :body {body}))\n'
+    )
+
+
+ROOT_FILES = {
+    crate: [vir_trust.ProvenFile(f"{crate}/src/m.rs", f"{crate}::m", "fn f() {}")]
+    for crate in ("a", "b")
+}
+
+
 class VirTrust(unittest.TestCase):
     def test_only_the_compilers_enum_temporary_resolution_is_accepted(self):
         datatype = "(Dt Path core::t%option::t%Option)"
@@ -264,6 +278,36 @@ class VirTrust(unittest.TestCase):
     def test_a_log_of_another_crate_fails(self):
         problems = vir_trust.check({"euhedral_hashing": PLANTED}, {})
         self.assertIn("none of the crate's functions", problems[0])
+
+    def test_roots_with_separate_exec_and_proof_bodies_pass(self):
+        logs = {"a": root_function("a", "Exec", "(Block)"), "b": root_function("b", "Proof", "(Block)")}
+        self.assertEqual(vir_trust.check(logs, ROOT_FILES, ROOT_FILES), [])
+
+    def test_roots_cannot_share_identical_vir(self):
+        shared = root_function("a", "Exec", "(Block)") + root_function("b", "Proof", "(Block)")
+        self.assertEqual(
+            vir_trust.check({"a": shared, "b": shared}, ROOT_FILES, ROOT_FILES),
+            ["b: VIR log has the same contents as a"],
+        )
+
+    def test_swapped_root_logs_do_not_prove_either_crate(self):
+        logs = {"a": root_function("b", "Exec", "(Block)"), "b": root_function("a", "Proof", "(Block)")}
+        problems = vir_trust.check(logs, ROOT_FILES, ROOT_FILES)
+        for crate in ROOT_FILES:
+            self.assertIn(f"{crate}: no Exec or Proof function body from a proven file in its VIR log", problems)
+
+    def test_imported_functions_do_not_establish_the_logging_crate(self):
+        owner = root_function("b", "Exec", "(Block)")
+        for imported in (
+            root_function("a", "Exec", "None"),
+            root_function("a", "Proof", "()"),
+            root_function("a", "Spec", "(Block)"),
+            root_function("a", "Exec", "(Block)", source="b/src/m.rs"),
+            root_function("b", "Exec", "(Block)", source="a/src/m.rs"),
+        ):
+            with self.subTest(imported=imported):
+                problems = vir_trust.check({"a": imported + owner, "b": owner}, ROOT_FILES, ROOT_FILES)
+                self.assertIn("a: no Exec or Proof function body from a proven file in its VIR log", problems)
 
     def test_the_workspace_s_verified_crates_are_found_from_their_manifests(self):
         found = vir_trust.verified_members(vir_trust.ROOT)
