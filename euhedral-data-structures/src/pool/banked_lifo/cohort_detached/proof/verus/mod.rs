@@ -1,12 +1,12 @@
 // verus: proven
 //! Physical publication and custody receipts for a detached suffix.
 
-use super::super::epoch::{CursorObservation, Epoch};
-use super::super::trusted::backings::{ReleasedBacking, released_for};
-use super::super::trusted::chain::{OwnedChain, top};
-use super::super::trusted::epoch_word::EpochAccess;
-use super::super::trusted::pending::{BackedDrain, PendingSuffix};
-use super::super::word::INIT;
+use crate::pool::banked_lifo::epoch::{CursorObservation, Epoch};
+use crate::pool::banked_lifo::trusted::backings::{ReleasedBacking, released_for};
+use crate::pool::banked_lifo::trusted::chain::{OwnedChain, top};
+use crate::pool::banked_lifo::trusted::epoch_word::EpochAccess;
+use crate::pool::banked_lifo::trusted::pending::{BackedDrain, PendingSuffix};
+use crate::pool::banked_lifo::word::INIT;
 use core::sync::atomic::Ordering::{AcqRel, Acquire};
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, UpdateData, update_fail, update_success};
 use euhedral_weak_memory::thread_view::ThreadView;

@@ -23,11 +23,11 @@ use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-mod receipt;
+mod proof;
 #[cfg(verus_keep_ghost)]
-pub(super) use receipt::InstalledSuffix;
+pub(super) use proof::InstalledSuffix;
 #[cfg(verus_keep_ghost)]
-use receipt::SuffixUpdate;
+use proof::SuffixUpdate;
 
 verus! {
 
