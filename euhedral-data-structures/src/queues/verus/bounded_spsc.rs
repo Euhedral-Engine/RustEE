@@ -150,7 +150,13 @@ impl<R> Window<R> {
             tickets.tail_word().loc() == key.tail, tickets.epoch_word().loc() == key.epoch,
             tickets.positions().window == 2 * key.capacity,
             head.positions()[head.tip()] == tickets.positions().tail == 0,
-        ensures window.valid(key), window.first() == 0, window.end() == 0,
+        ensures
+            window.valid(key), window.head == head, window.tickets == tickets,
+            window.head_ticket() == 0, window.tail_ticket() == 0,
+            window.first() == 0, window.end() == 0,
+            window.reservation().is_none(), window.reserved.is_none(), window.claim.is_none(),
+            window.released == 0, window.cleared == 0,
+            window.rights == Map::empty(), window.retired == Map::empty(),
     {
         Self { head, tickets, reserved: None, released: 0, cleared: 0, claim: None, rights: Map::tracked_empty(), retired: Map::tracked_empty() }
     }
