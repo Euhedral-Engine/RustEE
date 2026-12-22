@@ -516,6 +516,7 @@ impl InvariantPredicate<InventoryKey, InventoryState> for InventoryPred {
             &&& ProposalCustody::wf(ledger)
             &&& ProposalCustody::registry(ledger) == (key.0, registration.0, registration.1)
             &&& ProposalCustody::id(ledger) == registration.2
+            &&& ProposalCustody::installed_live(ledger, current.value())
         }
         &&& anchors.is_some() == key.3.is_some()
         &&& anchors.is_some() ==> {
@@ -895,9 +896,22 @@ impl Inventory {
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
             state.0.value().advance_directory(change, self.capacity(), self.locations());
             self.machine.census_at(census.key(), census.value(), &census, &state.0);
+            let prior = state.0.value();
+            let retired = OccupationId { inventory: self.id(), index: occupation.key(), birth: occupation.value() };
             let tracked (Tracked(word), Tracked(observed)) =
                 self.machine.retire(change, occupation.value(), word, occupation, census, &mut state.0);
             self.machine.word_agrees(word.key(), word.value(), &word, &state.0);
+            if state.1.1.is_some() {
+                let tracked mut book = state.1.1.tracked_take();
+                let roles = ProposalCustody::installed(book);
+                if roles.dom().contains(retired.index) {
+                    assert(roles[retired.index].names(self.id(), retired.index));
+                    assert(prior.occupations.get(retired.index) == Some(roles[retired.index].occupation.birth));
+                    assert(roles[retired.index].occupation == retired);
+                }
+                ProposalCustody::retire_installed(&mut book, retired, &observed);
+                state.1.1 = Some(book);
+            }
             result = (word, observed);
         });
         result

@@ -67,7 +67,7 @@ impl Inventory {
         let tracked actor;
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
             let tracked mut book = state.1.1.tracked_take();
-            actor = ProposalCustody::install(&mut book, proposal, head, cas, entered, returned);
+            actor = ProposalCustody::install(&mut book, proposal, head, cas, entered, returned, state.0.value());
             state.1.1 = Some(book);
         });
         actor
