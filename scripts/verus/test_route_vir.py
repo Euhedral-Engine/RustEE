@@ -13,6 +13,11 @@ WEAK_MEMORY = " __VERUS_DRIVER_ARGS_FOR_euhedral-weak-memory-1"
 DATA_STRUCTURES = " __VERUS_DRIVER_ARGS_FOR_euhedral-data-structures-2"
 VERIFY_FLAGS = ["", "--VIA-CARGO", "import-dep-if-present=vstd", "--log", "vir"]
 FLAGS = SEPARATOR.join(VERIFY_FLAGS)
+DATA_FLAGS = SEPARATOR.join([
+    "", "--VIA-CARGO", "import-dep-if-present=euhedral_weak_memory",
+    *VERIFY_FLAGS[1:-2], "--VIA-CARGO", "import-dep-if-present=euhedral_data_structures",
+    "--log", "vir",
+])
 
 
 class RouteVir(unittest.TestCase):
@@ -22,7 +27,7 @@ class RouteVir(unittest.TestCase):
             "REAL_CARGO": "/usr/bin/env",
             "VIR_OUTPUT": str(self.output),
             WEAK_MEMORY: FLAGS,
-            DATA_STRUCTURES: FLAGS,
+            DATA_STRUCTURES: DATA_FLAGS,
         }
 
     def invoke(self, *args):
@@ -44,11 +49,11 @@ class RouteVir(unittest.TestCase):
         self.assertIn("['check', '--release']", result.stdout)
         self.assertIn(f"CARGO={cargo}\n", result.stdout)
         for key, crate in [(WEAK_MEMORY, "euhedral_weak_memory"), (DATA_STRUCTURES, "euhedral_data_structures")]:
-            self.assertIn(f"{key}={FLAGS}{SEPARATOR}--log-dir{SEPARATOR}{self.output / crate}\n", result.stdout)
+            self.assertIn(f"{key}={self.env[key]}{SEPARATOR}--log-dir{SEPARATOR}{self.output / crate}\n", result.stdout)
 
     def test_missing_or_ambiguous_routes_stop_before_cargo(self):
         self.env.pop(DATA_STRUCTURES)
-        for extra_routes in ({}, {DATA_STRUCTURES: FLAGS, WEAK_MEMORY + "0": FLAGS}):
+        for extra_routes in ({}, {DATA_STRUCTURES: DATA_FLAGS, WEAK_MEMORY + "0": FLAGS}):
             with self.subTest(extra_routes=list(extra_routes)):
                 self.env.update(extra_routes)
                 result = self.invoke("check")
@@ -60,6 +65,8 @@ class RouteVir(unittest.TestCase):
         for flags in (
             ["--log=vir"],
             ["--log", "vir"],
+            ["", "--VIA-CARGO", "--log", "vir"],
+            ["", "--VIA-CARGO", "--log-dir=/old", "--log", "vir"],
             ["--no-cheating", "--log-dir=/old", "--log", "vir"],
             ["--no-cheating", "--log", "vir", "--log", "vir"],
             ["--no-cheating", "--log", "vir", "--compile"],

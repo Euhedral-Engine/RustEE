@@ -3,12 +3,12 @@
 
 import os
 import pathlib
+import re
 import sys
 
 ROOTS = ("euhedral-weak-memory", "euhedral-data-structures")
 PREFIX = " __VERUS_DRIVER_ARGS_FOR_"
 SEPARATOR = "__VERUS_DRIVER_ARGS_SEP__"
-VERIFY_FLAGS = ["", "--VIA-CARGO", "import-dep-if-present=vstd", "--log", "vir"]
 
 
 def route(env, output):
@@ -23,7 +23,10 @@ def route(env, output):
             raise ValueError(f"{package}: expected a single Verus argument key, got {keys!r}")
         key = keys[0]
         flags = env[key].split(SEPARATOR)
-        if flags != VERIFY_FLAGS:
+        imports = flags[1:-2]
+        if (flags[:1] != [""] or flags[-2:] != ["--log", "vir"] or len(imports) % 2
+                or any(marker != "--VIA-CARGO" or not re.fullmatch(r"import-dep-if-present=[A-Za-z0-9_]+", argument)
+                       for marker, argument in zip(imports[::2], imports[1::2]))):
             raise ValueError(f"{package}: unexpected Verus arguments {flags!r}")
         directory = output / package.replace("-", "_")
         routed[key] = SEPARATOR.join([*flags, "--log-dir", str(directory)])
