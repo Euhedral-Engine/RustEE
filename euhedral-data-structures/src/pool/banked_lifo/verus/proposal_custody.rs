@@ -29,6 +29,7 @@ verus! {
 pub ghost struct InstalledOccupation {
     pub occupation: OccupationId,
     pub publication: CohortRoots::messages,
+    claim: bitmap_inventory::proposal_claims,
 }
 
 impl InstalledOccupation {
@@ -93,7 +94,7 @@ tokenized_state_machine! {
             &&& forall|index: nat| #[trigger] self.installed.dom().contains(index) ==> {
                 let right = self.installed_rights[index];
                 let root = self.installed[index];
-                &&& root.names(self.inventory, index)
+                &&& root.names(self.inventory, index) && root.claim == right
                 &&& right.instance_id() == self.inventory && right.key() == root.occupation.birth
                 &&& right.value().0 == root.occupation.index && right.value().1 == self.catalog
             }
@@ -160,7 +161,7 @@ tokenized_state_machine! {
         property! {
             installed_at(index: nat) {
                 require(pre.installed.dom().contains(index));
-                let right = pre.installed_rights[index];
+                let right = pre.installed[index].claim;
                 assert(right.instance_id() == pre.inventory && right.key() == pre.installed[index].occupation.birth);
                 guard installed_rights >= [index => right];
             }
@@ -170,7 +171,7 @@ tokenized_state_machine! {
             install_root(root: InstalledOccupation, right: bitmap_inventory::proposal_claims) {
                 let index = root.occupation.index;
                 require(!pre.installed.dom().contains(index));
-                require(root.names(pre.inventory, index));
+                require(root.names(pre.inventory, index) && root.claim == right);
                 require(right.instance_id() == pre.inventory && right.key() == root.occupation.birth);
                 require(right.value().0 == index && right.value().1 == pre.catalog);
                 deposit installed_rights += [index => right];
@@ -182,7 +183,7 @@ tokenized_state_machine! {
             retire_root(occupation: OccupationId) {
                 let index = occupation.index;
                 require(pre.installed.dom().contains(index) && pre.installed[index].occupation == occupation);
-                withdraw installed_rights -= [index => pre.installed_rights[index]];
+                withdraw installed_rights -= [index => pre.installed[index].claim];
                 update installed = pre.installed.remove(index);
             }
         }
@@ -475,10 +476,12 @@ impl ProposalCustody {
             snapshot.occupations.get(proposal.occupation().index) == Some(proposal.occupation().birth),
         ensures
             Self::installed_live(*final(state), snapshot),
-            Self::installed(*final(state)) ==
-                Self::installed(*old(state)).insert(proposal.occupation().index, InstalledOccupation {
-                    occupation: proposal.occupation(), publication: cas.roots.unwrap().1,
-                }),
+            Self::installed(*final(state)).dom() ==
+                Self::installed(*old(state)).dom().insert(proposal.occupation().index),
+            Self::installed(*final(state))[proposal.occupation().index].occupation == proposal.occupation(),
+            Self::installed(*final(state))[proposal.occupation().index].publication == cas.roots.unwrap().1,
+            Self::installed(*final(state)).remove(proposal.occupation().index) ==
+                Self::installed(*old(state)).remove(proposal.occupation().index),
             Self::wf(*final(state)), Self::registry(*final(state)) == Self::registry(*old(state)),
             Self::id(*final(state)) == Self::id(*old(state)),
             Self::active(*final(state)) == Self::active(*old(state)).remove(proposal.actor().key()),
@@ -492,7 +495,7 @@ impl ProposalCustody {
             right.unique(prior);
             assert(false);
         }
-        let root = InstalledOccupation { occupation, publication: cas.roots.unwrap().1 };
+        let root = InstalledOccupation { occupation, publication: cas.roots.unwrap().1, claim: right };
         state.0.install_root(root, right, &mut state.1.1, right);
         actor
     }
