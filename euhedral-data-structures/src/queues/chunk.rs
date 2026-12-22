@@ -42,6 +42,8 @@ pub use tagged_payload::TaggedSlot;
 pub(crate) use super::queue_utils::{EMPTY, FULL, LINK};
 use super::queue_utils::{LINK_ADDRESS, compact_slot_state};
 
+mod bounded_read;
+
 #[cfg(not(loom))]
 const _: () = assert!(size_of::<Cursor>() == size_of::<AtomicUsize>());
 #[cfg(not(loom))]

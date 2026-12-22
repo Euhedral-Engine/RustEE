@@ -12,12 +12,13 @@ A slot reference borrows the Core, so removing the owning Arc cannot
 end the allocation while the reference is still in use. See the
 [bounded slot loans](../../src/queues/core/assembly/bounded_loan.rs).
 
-The bounded SPSC constructor with handles installs the slot protocol
-while it still owns the Core. The sealed storage code uses the original
-slot permissions for either tagged or compact items. The startup proof
-retains the original full pointer and ties the initial reader and
-writer to the installed protocol. The returned handles share the same
-adopted Core. The [constructor clients](../../tests/unit/queues/bounded_activation.rs)
+The bounded SPSC constructors install the slot protocol before sharing
+the Core. The sealed storage code uses the original slot permissions
+for either tagged or compact items. The startup proof retains the
+original full pointer and ties the initial reader and writer to the
+installed protocol. Construction with handles puts the original reader
+in the initial consumer. Construction without handles leaves it in the
+free consumer flag. The [constructor clients](../../tests/unit/queues/bounded_activation.rs)
 check both storage types and the detached startup used by a queue with
 a multi-producer role.
 
@@ -49,6 +50,22 @@ and the [tagged](../../src/queues/chunk/tagged_payload/bounded_release.rs)
 and [compact](../../src/queues/chunk/compact_payload/bounded_release.rs)
 publication paths.
 
+## Observing the front
+
+The bounded reader's initial view covers the head word, the original chunk
+allocation, and the slot histories. The reader tracks the advertised head
+separately from completed physical slot operations. The role flag returns
+the reader to the next consumer only at the advertised position, with an
+unclaimed front. The flag's Release carries its current view.
+
+The [bounded front reader](../../src/queues/chunk/bounded_read.rs) uses
+the reader's advertised position to sample the actual head word with
+Relaxed. The signed sample selects the same physical slot as the logical
+ticket, including across counter rollover. The subsequent slot Acquire can
+observe EMPTY or the matching FULL publication. EMPTY leaves reader and
+slot custody intact. The same-Core [checkout clients](../../tests/unit/queues/consumer_release.rs)
+exercise this path for both storage types.
+
 ## Checked callers and public dispatch
 
 The [bounded slot proof clients](../../tests/unit/queues/chunk/typed_terminal.rs)
@@ -61,6 +78,8 @@ publication. It advances the advertised tail and leaves the FIFO's
 published end fixed. The tagged and compact clients each check both
 operations on the same adopted Core.
 
-Public offer and poll still need to carry these permissions through role
-handoff, cursor sampling and renewal, and the consumer's take and clear. Final cleanup needs a completed reader handback and
-a receiving view that covers the retained payloads.
+Public dispatch still needs to use the checked front path. Poll needs the
+same-slot take, EMPTY write, and head Release. Peek needs the slot's shared
+value borrow to stay valid until the borrowed reference ends. Final cleanup
+needs a completed reader handback and a receiving view that covers the
+retained payloads.

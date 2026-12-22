@@ -34,6 +34,14 @@ impl<R: Objective> Window<R> {
         }
     }
 
+    pub(in crate::queues) proof fn original_head(parts: WindowParts<R>)
+        ensures
+            Self::from_parts(parts).head == HeadRight::from_parts(parts.0.0),
+            Self::from_parts(parts).head.word() == parts.0.0.0,
+    {
+        HeadRight::original_word(parts.0.0);
+    }
+
     pub(in crate::queues) proof fn unpack(tracked parts: WindowParts<R>, key: BoundedKey)
         -> (tracked window: Self)
         requires Self::from_parts(parts).valid(key),

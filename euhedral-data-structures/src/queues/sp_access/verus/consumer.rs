@@ -26,6 +26,10 @@ impl HeadRight {
         Self { point: parts.0, logical: parts.1.0, tip: parts.1.1 }
     }
 
+    pub(in crate::queues) proof fn original_word(parts: HeadParts)
+        ensures Self::from_parts(parts).word() == parts.0,
+    {}
+
     pub(in crate::queues) proof fn unpack(tracked parts: HeadParts) -> (tracked right: Self)
         ensures right == Self::from_parts(parts),
     {

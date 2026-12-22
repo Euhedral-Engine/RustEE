@@ -34,6 +34,7 @@ impl InitialQueueWords {
         &&& self.head.valid()
         &&& self.head.word().loc() == head.loc()
         &&& self.head.positions()[self.head.tip()] == 0
+        &&& crate::queues::verus::sp_credit::sees_latest(self.head.word(), self.seen@, self.head.tip())
         &&& self.producer.tail_word().loc() == tail.loc()
         &&& self.producer.epoch_word().loc() == epoch.loc()
         &&& self.producer.positions().head == head.loc()

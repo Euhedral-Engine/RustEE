@@ -1039,6 +1039,16 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         problems.push((1, "bounded tagged payload must initialize the original value cell before publication".to_owned()));
     }
 
+    if file == "queues/sp_access/native/bounded_head.rs"
+        && !one_word_effect(
+            tokens,
+            "sc_sample_bounded_head",
+            "(self.0).load(Ordering::Relaxed, Tracked(view), Tracked(&parts.0))",
+        )
+    {
+        problems.push((1, "bounded head must sample once with Relaxed".to_owned()));
+    }
+
     if file == "queues/sp_access/native/bounded_tail.rs"
         && !one_word_effect(
             tokens,

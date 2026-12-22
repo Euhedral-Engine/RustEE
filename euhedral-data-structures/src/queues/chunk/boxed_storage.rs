@@ -14,6 +14,20 @@ pub(in crate::queues) use super::compact_payload::physical::CompactBoundedState;
 #[cfg(not(verus_keep_ghost))]
 pub(in crate::queues) type CompactBoundedState<T> = core::marker::PhantomData<fn() -> T>;
 
+// The bounded read uses these types only to name its erased invariant parameters.
+#[cfg(verus_keep_ghost)]
+pub(super) use super::compact_payload::physical::PublicationParts as CompactReadParts;
+#[cfg(verus_keep_ghost)]
+pub(super) use super::tagged_payload::physical::{
+    PublicationParts as TaggedReadParts, Vacancy as TaggedVacancy,
+};
+#[cfg(not(verus_keep_ghost))]
+pub(super) type CompactReadParts<T> = core::marker::PhantomData<fn() -> T>;
+#[cfg(not(verus_keep_ghost))]
+pub(super) type TaggedReadParts<T> = core::marker::PhantomData<fn() -> T>;
+#[cfg(not(verus_keep_ghost))]
+pub(super) type TaggedVacancy<T> = core::marker::PhantomData<fn() -> T>;
+
 #[cfg(verus_keep_ghost)]
 pub(super) use super::retirement::packet::{CompactTerminal, TaggedTerminal};
 #[cfg(not(verus_keep_ghost))]

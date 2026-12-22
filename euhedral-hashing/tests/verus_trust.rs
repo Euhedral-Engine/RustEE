@@ -1303,6 +1303,28 @@ fn a_bounded_tagged_slot_initializes_before_releasing_full() {
 }
 
 #[test]
+fn the_bounded_head_is_sampled_once_with_relaxed() {
+    let (_, _, sources) = read_workspace();
+    let path = "euhedral-data-structures/src/queues/sp_access/native/bounded_head.rs";
+    let source = &sources
+        .iter()
+        .find(|source| source.path == path)
+        .unwrap()
+        .text;
+    let load = "(self.0).load(Ordering::Relaxed, Tracked(view), Tracked(&parts.0))";
+    assert!(cleanup_effect_problems(path, &tokens(source)).is_empty());
+    assert_eq!(source.matches(load).count(), 1);
+    for mutant in [
+        source.replacen(load, &load.replace("Relaxed", "Acquire"), 1),
+        source.replacen(load, &format!("{load}; {load}"), 1),
+    ] {
+        let problems = cleanup_effect_problems(path, &tokens(&mutant));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].1, "bounded head must sample once with Relaxed");
+    }
+}
+
+#[test]
 fn the_bounded_tail_is_published_once_with_release() {
     let (_, _, sources) = read_workspace();
     let path = "euhedral-data-structures/src/queues/sp_access/native/bounded_tail.rs";

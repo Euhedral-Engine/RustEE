@@ -12,9 +12,16 @@ verus! {
 #[allow(dead_code, reason = "the progress is only inspected in proofs")]
 pub(in crate::queues) ghost struct ReaderProgress {
     pub ticket: int,
+    pub published: int,
     pub claimed: bool,
     pub parked: bool,
     pub seen: ThreadView,
+}
+
+impl ReaderProgress {
+    pub(in crate::queues) open spec fn at_published_head(self) -> bool {
+        !self.claimed && self.ticket == self.published
+    }
 }
 
 pub(in crate::queues) type PhysicalReader = GhostVar<ReaderProgress>;
@@ -44,7 +51,17 @@ impl ReaderLease {
         self.flag == flag && self.stamp == stamp && !self.reader@.parked
     }
 
-    pub(in crate::queues) closed spec fn unclaimed(&self) -> bool { !self.reader@.claimed }
+    pub(in crate::queues) open spec fn at_published_head(&self) -> bool {
+        self.physical()@.at_published_head()
+    }
+
+    pub(in crate::queues) proof fn borrow_physical(tracked &self, flag: Loc, stamp: nat)
+        -> (tracked reader: &PhysicalReader)
+        requires self.matches(flag, stamp),
+        ensures *reader == self.physical(), reader@.seen == self.required_view(), !reader@.parked,
+    {
+        &self.reader
+    }
 
     pub(in crate::queues) closed spec fn required_view(&self) -> ThreadView { self.reader@.seen }
 
@@ -54,7 +71,7 @@ impl ReaderLease {
         requires !reader@.parked,
         ensures
             lease.head() == head, lease.physical() == reader, lease.matches(flag, stamp),
-            lease.stamp() == stamp, lease.unclaimed() == !reader@.claimed, lease.required_view() == reader@.seen,
+            lease.stamp() == stamp, lease.required_view() == reader@.seen,
     {
         Self { head, flag, stamp, reader }
     }
@@ -63,7 +80,7 @@ impl ReaderLease {
         requires self.matches(flag, stamp),
         ensures
             out.0@ == self.head(), out.1 == self.physical(), !out.1@.parked,
-            !out.1@.claimed == self.unclaimed(), out.1@.seen == self.required_view(),
+            out.1@.at_published_head() == self.at_published_head(), out.1@.seen == self.required_view(),
     {
         (Ghost(self.head), self.reader)
     }

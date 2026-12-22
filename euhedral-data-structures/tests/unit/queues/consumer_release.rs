@@ -9,8 +9,10 @@ use crate::queues::queue::role_types::{
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::queue_utils::MAX_SIZE;
-use crate::queues::{MpscQueue, Queue, Role, Single, SpscQueue};
+use crate::queues::{CompactPointer, MpscQueue, PointerSpscQueue, Queue, Role, Single, SpscQueue};
 use core::sync::atomic::Ordering;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::ThreadView;
 use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
@@ -99,4 +101,124 @@ fn a_bounded_constructor_releases_checkout_after_covering_the_initial_reader() {
     }
     proof_with! { Tracked(receiving), Ghost(expected) }
     an_issued_single_consumer_can_release_its_exact_role(&queue);
+}
+
+#[verus_verify]
+fn the_issued_tagged_reader_acquires_its_actual_bounded_front() {
+    proof! { assert(3 < MAX_SIZE) by (compute); }
+    proof_decl! { let tracked startup; }
+    let queue = {
+        proof_with! { => Tracked(startup) }
+        SpscQueue::<u64>::bounded(3)
+    };
+    proof_decl! {
+        let tracked mut view = queue.bounded_checkout_view(3, &startup);
+        let ghost startup_view = view@;
+    }
+    let acquired = {
+        proof_with! { Tracked(&mut view), Tracked(None) }
+        queue.try_consumer()
+    };
+    if acquired.is_some() {
+        let handle = acquired.unwrap();
+        proof_decl! {
+            single_requires_exclusive_ownership();
+            queue.consumer_binding_fact(&handle);
+            queue.bound_free_start_at_core(3, &startup);
+            handle.bind_arc();
+            handle.bind_custody();
+            handle.bind_reader_enrollment();
+            handle.can_release_at(view@);
+            let ghost actors = startup.attached.unwrap();
+            let ghost core = &*handle.arc();
+            let ghost protocol = core.tagged_bounded_protocol();
+            crate::queues::chunk::empty_slots::tagged_bounded_slots_match(
+                protocol, actors.binding@.slot_values(), actors.key@,
+                crate::queues::core::assembly::activation::bounded_slot_namespace(),
+                actors.reader.id(), actors.writer.id(), actors.slots_seen@);
+            core.bind_original_slots(actors.binding@.pointer(), actors.binding@.slot_values());
+            assert(core.retains_slot_values(protocol.slot_values()));
+            let tracked role = handle.custody.borrow().tracked_borrow();
+            let tracked lease = handle.reader.borrow().tracked_borrow();
+            let tracked reader = lease.borrow_physical(core.role_fields().consumer_flag().id(), role.stamp());
+            assert(queue.consumer_checkout_ready(startup_view));
+            assert(startup_view.contains(actors.slots_seen@));
+            ThreadView::contains_trans(view@, startup_view, actors.slots_seen@);
+            ThreadView::contains_trans(view@, actors.slots_seen@, actors.allocation_seen@);
+            let ghost before_read = view@;
+            let ghost sample;
+        }
+        let state = {
+            proof_with! { Tracked(role), Tracked(reader), Tracked(&mut view) => Ghost(sample) }
+            handle.core.observe_tagged_bounded_front()
+        };
+        proof! {
+            ThreadView::contains_trans(view@, before_read, lease.required_view());
+            ThreadView::contains_trans(view@, before_read, role.required_view());
+            handle.can_release_at(view@);
+            assert(handle.can_release(view@));
+            assert(sample.0.order == Ordering::Relaxed && sample.1.order == Ordering::Acquire);
+            assert(state == crate::queues::queue_utils::EMPTY || state == crate::queues::queue_utils::FULL);
+        }
+    }
+}
+
+#[verus_verify]
+fn the_issued_compact_reader_acquires_its_actual_bounded_front<T: CompactPointer>() {
+    proof! { assert(3 < MAX_SIZE) by (compute); }
+    proof_decl! { let tracked startup; }
+    let queue = {
+        proof_with! { => Tracked(startup) }
+        PointerSpscQueue::<T>::bounded(3)
+    };
+    proof_decl! {
+        let tracked mut view = queue.bounded_checkout_view(3, &startup);
+        let ghost startup_view = view@;
+    }
+    let acquired = {
+        proof_with! { Tracked(&mut view), Tracked(None) }
+        queue.try_consumer()
+    };
+    if acquired.is_some() {
+        let handle = acquired.unwrap();
+        proof_decl! {
+            single_requires_exclusive_ownership();
+            queue.consumer_binding_fact(&handle);
+            queue.bound_free_start_at_core(3, &startup);
+            handle.bind_arc();
+            handle.bind_custody();
+            handle.bind_reader_enrollment();
+            handle.can_release_at(view@);
+            let ghost actors = startup.attached.unwrap();
+            let ghost core = &*handle.arc();
+            let ghost protocol = core.compact_bounded_protocol();
+            crate::queues::chunk::empty_slots::compact_bounded_slots_match(
+                protocol, actors.binding@.slot_values(), actors.key@,
+                crate::queues::core::assembly::activation::bounded_slot_namespace(),
+                actors.reader.id(), actors.writer.id(), actors.slots_seen@);
+            core.bind_original_slots(actors.binding@.pointer(), actors.binding@.slot_values());
+            assert(core.retains_slot_values(protocol.slot_values()));
+            let tracked role = handle.custody.borrow().tracked_borrow();
+            let tracked lease = handle.reader.borrow().tracked_borrow();
+            let tracked reader = lease.borrow_physical(core.role_fields().consumer_flag().id(), role.stamp());
+            assert(queue.consumer_checkout_ready(startup_view));
+            assert(startup_view.contains(actors.slots_seen@));
+            ThreadView::contains_trans(view@, startup_view, actors.slots_seen@);
+            ThreadView::contains_trans(view@, actors.slots_seen@, actors.allocation_seen@);
+            let ghost before_read = view@;
+            let ghost sample;
+        }
+        let state = {
+            proof_with! { Tracked(role), Tracked(reader), Tracked(&mut view) => Ghost(sample) }
+            handle.core.observe_compact_bounded_front()
+        };
+        proof! {
+            ThreadView::contains_trans(view@, before_read, lease.required_view());
+            ThreadView::contains_trans(view@, before_read, role.required_view());
+            handle.can_release_at(view@);
+            assert(handle.can_release(view@));
+            assert(sample.0.order == Ordering::Relaxed && sample.1.order == Ordering::Acquire);
+            assert(state == crate::queues::queue_utils::EMPTY || state == crate::queues::queue_utils::FULL);
+        }
+    }
 }

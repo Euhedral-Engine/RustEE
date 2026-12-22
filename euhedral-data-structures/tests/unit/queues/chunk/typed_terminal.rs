@@ -98,7 +98,7 @@ proof fn prepare_pair<R: Objective, E: Objective, V>(
     let ghost stamped = FrontMessage { stamp: release.timestamp, word: message, message: release.message_view };
     record_publication(before, first, empty_first.0, vacancy, stamped);
     let tracked _role = window.release_slot(key, full, &first, before, message, release, reservation);
-    let tracked (authority, reader) = GhostVarAuth::new(ReaderProgress { ticket: 0, claimed: false, parked: false, seen });
+    let tracked (authority, reader) = GhostVarAuth::new(ReaderProgress { ticket: 0, published: 0, claimed: false, parked: false, seen });
     let ghost physical = PhysicalKey { window: key, vacancy, payload, records, vacant, initial: seen, reader: reader.id(), writer: reader.id() };
     assert(physical.index(0) == 0) by (compute);
     let tracked mut cells = Map::tracked_empty();
