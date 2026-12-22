@@ -38,7 +38,7 @@ impl BankedLifo {
                 DebtSettlementReceipt)>
         requires
             self.clear_input(head, expected, id, ready, stamp, observed,
-                RecordSupport { raw: None, member: Some(admission.1) }, commit, Some(rights.0), 1, link_ns, old(view)@),
+                RecordSupport { raw: None, member: Some(admission.1) }, commit, rights.0, 1, link_ns, old(view)@),
             admission.0.epoch() == observed.value().closure.unwrap().epoch.identity,
             admission.0.instance() == observed.value().closure.unwrap().epoch.pending,
             admission.1.key() == (MemberKey {
@@ -51,9 +51,9 @@ impl BankedLifo {
             outcome@.0.0 == admission.0,
             outcome@.1 == rights,
             self.clear_output(head, expected, id, observed, RecordSupport { raw: None, member: Some(admission.1) },
-                commit, Some(rights.0), 1, old(view)@, final(view)@,
+                commit, rights.0, 1, old(view)@, final(view)@,
                 (RecordSupport { raw: None, member: Some(outcome@.0.1) },
-                    outcome@.2, outcome@.3, outcome@.4, outcome@.5, Some(outcome@.1.0))),
+                    outcome@.2, outcome@.3, outcome@.4, outcome@.5, outcome@.1.0)),
         no_unwind
     )]
     #[allow(
@@ -68,12 +68,11 @@ impl BankedLifo {
             let tracked cleared;
         }
         proof_with! { Tracked(view), Tracked(ready), Tracked(stamp), Tracked(observed), Tracked(support),
-        Tracked(commit), Ghost(1u64), Ghost(link_ns), Tracked(Some(actor)) => Tracked(cleared) }
+        Tracked(commit), Ghost(1u64), Ghost(link_ns), Tracked(actor), Tracked(None) => Tracked(cleared) }
         self.clear(head, expected, id);
         proof_decl! {
-            let tracked (support, adopted, root, reset, settlement, returned) = cleared;
+            let tracked (support, adopted, root, reset, settlement, actor) = cleared;
             let tracked member = support.member.tracked_unwrap();
-            let tracked actor = returned.tracked_unwrap();
             let tracked outcome = ((ticket, member), (actor, idle), adopted, root, reset, settlement);
         }
         proof_with! { |= Tracked(outcome) }
@@ -99,15 +98,15 @@ impl BankedLifo {
             }),
             self.clear_input(head, expected, id, ready, stamp, observed,
                 RecordSupport { raw: None, member: Some(drain.1) }, commit,
-                Some(roster[roster.dom().choose()].0), drain.0.cut() as u64, link_ns, old(view)@),
+                roster[roster.dom().choose()].0, drain.0.cut() as u64, link_ns, old(view)@),
         ensures
             outcome@.0.0 == drain.0,
             outcome@.1 == roster,
             outcome@.6@ == roster.dom().choose() && roster.dom().contains(outcome@.6@),
             self.clear_output(head, expected, id, observed, RecordSupport { raw: None, member: Some(drain.1) },
-                commit, Some(roster[outcome@.6@].0), drain.0.cut() as u64, old(view)@, final(view)@,
+                commit, roster[outcome@.6@].0, drain.0.cut() as u64, old(view)@, final(view)@,
                 (RecordSupport { raw: None, member: Some(outcome@.0.1) },
-                    outcome@.2, outcome@.3, outcome@.4, outcome@.5, Some(outcome@.1[outcome@.6@].0))),
+                    outcome@.2, outcome@.3, outcome@.4, outcome@.5, outcome@.1[outcome@.6@].0)),
         no_unwind
     )]
     #[allow(
@@ -125,12 +124,11 @@ impl BankedLifo {
             let tracked cleared;
         }
         proof_with! { Tracked(view), Tracked(ready), Tracked(stamp), Tracked(observed), Tracked(support),
-        Tracked(commit), Ghost(amount), Ghost(link_ns), Tracked(Some(actor)) => Tracked(cleared) }
+        Tracked(commit), Ghost(amount), Ghost(link_ns), Tracked(actor), Tracked(None) => Tracked(cleared) }
         self.clear(head, expected, id);
         proof_decl! {
-            let tracked (support, adopted, root, reset, settlement, returned) = cleared;
+            let tracked (support, adopted, root, reset, settlement, actor) = cleared;
             let tracked member = support.member.tracked_unwrap();
-            let tracked actor = returned.tracked_unwrap();
             roster.tracked_insert(key, (actor, idle));
             let tracked outcome = ((entitlement, member), roster, adopted, root, reset, settlement, Ghost(key));
         }

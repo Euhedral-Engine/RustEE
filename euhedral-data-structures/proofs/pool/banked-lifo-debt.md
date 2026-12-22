@@ -78,9 +78,27 @@ The last admitted pop supplies its own actor and keeps its idle right
 while Clear settles the predecessor. A drain lends one actor from the
 nonempty roster issued by its successful close comparison. After
 settlement, Clear returns the actor to the pop or to its original drain
-roster, along with the caller's live membership. Push and retry still
-need to compose their sponsorship at the outer Clear calls.
+roster, along with the caller's live membership.
 [Clear after admission](../../src/pool/banked_lifo/cohort_clear_admitted.rs)
+
+A push that encounters a closed root uses its reserved actor. A pop
+retry uses the actor from its original admission and keeps its direct
+membership and retained epoch lifetime. For a counted root, each caller
+pays through the actor that owns the revalidated raw pin, then releases
+that pin and receives the same actor's idle right. An inline root has no
+counted pin or predecessor payment, so the idle right stays with the
+caller throughout. The raw pin's release receipt identifies its exact
+record occupation and carries a bitmap sample if the decrement is final.
+[Clear after a raw pin](../../src/pool/banked_lifo/cohort_clear_pinned.rs)
+
+A counted retry's charge belongs to its direct membership, while its
+retained epoch lifetime holds the live reference. When the physical
+record read matches the retained epoch index, the proof checks both live
+references against the same epoch count. This identifies the exact
+incarnation and reset. Clear adopts the cursor before the root
+comparison. Whether the comparison succeeds or loses, the adoption
+receipt and the strict cursor timestamp survive the raw pin release and
+support the detached pop.
 
 Outstanding obligations still need a payer from the root's actual
 ownership. After a nonfinal discharge, surviving record references

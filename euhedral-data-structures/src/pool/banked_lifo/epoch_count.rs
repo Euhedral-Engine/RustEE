@@ -145,6 +145,23 @@ impl EpochCount {
         slot.writer(view)
     }
 
+    pub(super) proof fn agree_live_pins(
+        tracked &self, tracked state: &State, tracked first: &EpochLease, tracked second: &EpochLease,
+        view: ThreadView,
+    )
+        requires
+            self.wf(), EpochPred::inv(self.key(), *state),
+            first.acquired(self.key().0, view), second.acquired(self.key().0, view),
+        ensures
+            first.pin.element().1 == second.pin.element().1,
+            first.origin.value().reset == second.origin.value().reset,
+    {
+        let tracked (_, (ledger, _)) = state;
+        let tracked model = self.model.borrow();
+        model.current(first.pin.element(), first.origin.value(), ledger, &first.pin, &first.origin);
+        model.current(second.pin.element(), second.origin.value(), ledger, &second.pin, &second.origin);
+    }
+
     pub(super) proof fn vacant_state(tracked &self, tracked count: &State, tracked zero: &EpochZero)
         requires
             self.wf(), EpochPred::inv(self.key(), *count),

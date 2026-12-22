@@ -16,6 +16,8 @@ use super::trusted::backings::RecordSupport;
 #[cfg(verus_keep_ghost)]
 use super::trusted::debt_calls::DebtCommitted;
 #[cfg(verus_keep_ghost)]
+use super::trusted::epoch_refs::EpochLifetime;
+#[cfg(verus_keep_ghost)]
 use super::trusted::epoch_word::{EpochAccess, EpochReset};
 #[cfg(verus_keep_ghost)]
 use super::trusted::root_records::{
@@ -24,7 +26,9 @@ use super::trusted::root_records::{
 #[cfg(verus_keep_ghost)]
 use super::trusted::tags::MarkObservation;
 #[cfg(verus_keep_ghost)]
-use super::trusted::{ActorPhase, BankedReady, CohortRoots, SlotActor};
+use super::trusted::{
+    ActorPhase, BankedReady, CohortRoots, SlotActor, create_open_invariant_credit,
+};
 #[cfg(verus_keep_ghost)]
 use super::word::{COHORT, UNINITIALIZED};
 use super::{BankedLifo, LifoHead};
@@ -45,7 +49,7 @@ impl BankedLifo {
     pub(in crate::pool::banked_lifo) open spec fn clear_input(
         &self, head: &LifoHead, expected: u64, id: usize, ready: &BankedReady, stamp: &MarkObservation,
         observed: &CohortRoots::messages, held: RecordSupport, commit: Option<&DebtCommitted>,
-        sponsor: Option<SlotActor>, amount: u64, link_ns: int, entered: ThreadView,
+        sponsor: SlotActor, amount: u64, link_ns: int, entered: ThreadView,
     ) -> bool {
         &&& head.uses(self, link_ns) && self.record_allocation_shape()
         &&& self.epoch_storage_started(*ready) && self.free_records.started(ready.record_registration().0)
@@ -61,18 +65,14 @@ impl BankedLifo {
         &&& tag(stamp.element().1.word) == COHORT
         &&& head.fast.tagged.observes(stamp.element().1.word, *stamp, entered)
         &&& self.debt_settlement_input(id, held, amount, commit, entered)
-        &&& held.member.is_some() ==> sponsor.is_some()
-        &&& sponsor.is_some() ==> {
-            let actor = sponsor.unwrap();
-            &&& actor.instance_id() == self.slot_actor_id()
-            &&& actor.value().can_pay_debt()
-            &&& if held.member.is_some() {
-                let member = held.member.unwrap().key();
-                actor.value() == ActorPhase::Admitted(member.pending, member.member)
-            } else {
-                &&& held.raw.is_some()
-                &&& held.raw.unwrap().raw_actor() == Some(actor.key())
-            }
+        &&& sponsor.instance_id() == self.slot_actor_id()
+        &&& sponsor.value().can_pay_debt()
+        &&& if held.member.is_some() {
+            let member = held.member.unwrap().key();
+            sponsor.value() == ActorPhase::Admitted(member.pending, member.member)
+        } else {
+            &&& amount == 1 && sponsor.value().can_pin()
+            &&& held.raw.is_some() ==> held.raw.unwrap().raw_actor() == Some(sponsor.key())
         }
         &&& self.backing_namespace() != head.fast.tagged.namespace()
         &&& self.debt_namespace() != self.backing_namespace()
@@ -103,18 +103,34 @@ impl BankedLifo {
         }
     }
 
+    pub(in crate::pool::banked_lifo) open spec fn clear_retained_input(
+        &self, head: &LifoHead, origin: EpochRegistration, held: RecordSupport,
+        retained: EpochLifetime, entered: ThreadView,
+    ) -> bool {
+        let identity = retained.identity();
+        &&& retained.seen(entered)
+        &&& identity.index() == origin.identity.index()
+        &&& self.epoch_at(identity.index(), identity)
+        &&& if identity.birth.is_some() {
+            held.raw.is_some()
+        } else {
+            &&& identity.key == head.initial_epoch.key()
+            &&& retained.reset() == head.initial_epoch.access_reset(EpochAccess::Permanent)
+        }
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn clear_output(
         &self, head: &LifoHead, expected: u64, id: usize, observed: &CohortRoots::messages,
-        held: RecordSupport, commit: Option<&DebtCommitted>, sponsor: Option<SlotActor>, amount: u64,
+        held: RecordSupport, commit: Option<&DebtCommitted>, sponsor: SlotActor, amount: u64,
         entered: ThreadView, finished: ThreadView,
         cleared: (RecordSupport, CohortRoots::adopted, ClearedRoot, Ghost<EpochReset>,
-            DebtSettlementReceipt, Option<SlotActor>),
+            DebtSettlementReceipt, SlotActor),
     ) -> bool {
         &&& finished.contains(entered)
         &&& id == FIRST_EPOCH ==> cleared.0 == held
         &&& cleared.5 == sponsor
         &&& cleared.4.discharged().is_some()
-            ==> cleared.4.discharged().unwrap().value().actor() == sponsor
+            ==> cleared.4.discharged().unwrap().value().actor() == Some(sponsor)
         &&& cleared.0.snapshot().is_some() == held.snapshot().is_some()
         &&& cleared.0.for_registry(self.backing_id())
         &&& cleared.0.member.is_some() == held.member.is_some()
@@ -153,6 +169,8 @@ impl BankedLifo {
             &&& reset.domain == Some(registration.domain)
             &&& reset.presence == registration.presence && reset.presence == epoch.presence_id()
             &&& reset.cursor.point.loc() == epoch.cursor_loc()
+            &&& reset.cursor.point == registration.cursor_point
+            &&& reset.cursor.last == registration.reset_at
             &&& reset.cursor.last + 1 == cleared.1.value()
             &&& reset.cursor.point.get_timestamp(finished).is_some()
             &&& reset.cursor.point.get_timestamp(finished).unwrap() > reset.cursor.last
@@ -298,11 +316,19 @@ impl BankedLifo {
             Tracked(stamp): Tracked<&MarkObservation>, Tracked(observed): Tracked<&CohortRoots::messages>,
             Tracked(held): Tracked<RecordSupport>, Tracked(commit): Tracked<Option<&DebtCommitted>>,
             Ghost(amount): Ghost<u64>, Ghost(link_ns): Ghost<int>,
-            Tracked(sponsor): Tracked<Option<SlotActor>>
+            Tracked(sponsor): Tracked<SlotActor>, Tracked(retained): Tracked<Option<&EpochLifetime>>
             -> cleared: Tracked<(RecordSupport, CohortRoots::adopted, ClearedRoot, Ghost<EpochReset>,
-                DebtSettlementReceipt, Option<SlotActor>)>
-        requires self.clear_input(head, expected, id, ready, stamp, observed, held, commit, sponsor, amount, link_ns, old(vs)@),
-        ensures self.clear_output(head, expected, id, observed, held, commit, sponsor, amount, old(vs)@, final(vs)@, cleared@),
+                DebtSettlementReceipt, SlotActor)>
+        requires
+            self.clear_input(head, expected, id, ready, stamp, observed, held, commit, sponsor, amount, link_ns, old(vs)@),
+            retained.is_some() ==> self.clear_retained_input(head, observed.value().closure.unwrap().epoch,
+                held, *retained.unwrap(), old(vs)@),
+        ensures
+            self.clear_output(head, expected, id, observed, held, commit, sponsor, amount, old(vs)@, final(vs)@, cleared@),
+            retained.is_some() ==> {
+                &&& retained.unwrap().identity() == cleared@.1.key().identity
+                &&& retained.unwrap().reset() == cleared@.3@
+            },
         no_unwind
     )]
     #[allow(
@@ -323,7 +349,7 @@ impl BankedLifo {
             let tracked settled;
         }
         proof_with! { Tracked(&mut *vs), Tracked(held), Ghost(amount), Tracked(commit),
-        Tracked(records), Tracked(epochs), Tracked(sponsor) => Tracked(settled) }
+        Tracked(records), Tracked(epochs), Tracked(Some(sponsor)) => Tracked(settled) }
         self.settle_debt(id);
         proof_decl! {
             let tracked (support, settlement, returned_actor) = settled;
@@ -401,6 +427,26 @@ impl BankedLifo {
                 assert(EpochRegistration::described_by(publication));
                 assert(origin == EpochRegistration::from_record(publication));
             }
+            let tracked record_credit = create_open_invariant_credit();
+            let tracked epoch_credit = create_open_invariant_credit();
+            if retained.is_some() {
+                let tracked lifetime = retained.tracked_unwrap();
+                self.project_epoch_identity(epoch_id, lifetime.identity());
+                lifetime.forward(invoked, vs@);
+                if epoch_id != FIRST_EPOCH {
+                    self.project_counted_epoch(epoch_id, lifetime.identity());
+                    let tracked count = *epoch_read.1.tracked_borrow();
+                    let tracked units = support.raw.tracked_borrow();
+                    assert(units.publication.value().epoch == origin.identity);
+                    assert(lifetime.identity().key == epoch.key());
+                    epoch.agree_retained_record_epoch(count, units, lifetime, vs@, amount, record_credit, epoch_credit);
+                } else {
+                    assert(lifetime.identity().birth.is_none() && origin.identity.birth.is_none());
+                    assert(lifetime.identity().key == head.initial_epoch.key() && origin.identity.key == head.initial_epoch.key());
+                }
+                assert(lifetime.identity() == origin.identity);
+                assert(lifetime.reset() == reset);
+            }
             let ghost closure = observed.value().closure.unwrap();
             assert(top == closure.tip.0);
             assert(origin.identity == epoch.access_identity(access));
@@ -457,7 +503,8 @@ impl BankedLifo {
                 implies selected.cursor_published(reader, vs@) by {
             }
 
-            let tracked cleared = (support, keep, root, Ghost(reset), settlement, returned_actor);
+            let tracked actor = returned_actor.tracked_unwrap();
+            let tracked cleared = (support, keep, root, Ghost(reset), settlement, actor);
         }
         proof_with! { |= Tracked(cleared) }
         ()
