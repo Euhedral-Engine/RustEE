@@ -545,7 +545,9 @@ def function_paths(items, crate, proven_paths):
             if source in proven_paths and field(function, ":mode") in ("Exec", "Proof"):
                 body = field(function, ":body")
                 if isinstance(body, list) and body:
-                    bodies.add((source, module_name(path)))
+                    owning_module = field(function, ":owning_module")
+                    owner_name = module_name(owning_module) if isinstance(owning_module, str) else None
+                    bodies.add((source, module_name(path), owner_name))
     return paths, files, bodies
 
 
@@ -598,7 +600,10 @@ def check(logs, proven, crates=(), sourced=None):
             continue
         for file in crate_files:
             if file.requires_body:
-                if not any(source == file.path and path.startswith(file.module + "::") for source, path in bodies):
+                if not any(
+                    source == file.path and owner_name == file.module and path.rpartition("::")[0] == file.module
+                    for source, path, owner_name in bodies
+                ):
                     problems.append(f"{file.path}: no Exec or Proof function body in its module `{file.module}`")
                 continue
             if file.defines_fn and file.path not in files:

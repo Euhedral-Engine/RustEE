@@ -68,7 +68,10 @@ class MountedProofClients(unittest.TestCase):
         self.assertIn(self.MODULE, sourced["c"])
         path = "c/" + self.CLIENT
         span = f"c/src/queues/../../{self.CLIENT}"
-        body = f'(@ "{span}:1:1: 1:21 (#0)" (Function :name (Fun :path {self.MODULE}::client) :mode Proof :body (Block)))'
+        body = (
+            f'(@ "{span}:1:1: 1:21 (#0)" (Function :name (Fun :path {self.MODULE}::client) '
+            f':owning_module {self.MODULE} :mode Proof :body (Block)))'
+        )
         self.assertEqual(vir_trust.check({"c": body}, proven, {"c"}, sourced), [])
         for wrong in (
             "",
@@ -80,6 +83,22 @@ class MountedProofClients(unittest.TestCase):
                 unrelated = root_function("c", "Exec", "(Block)")
                 problems = vir_trust.check({"c": unrelated + wrong}, proven, {"c"}, sourced)
                 self.assertIn(f"{path}: no Exec or Proof function body in its module `{self.MODULE}`", problems)
+
+    def test_the_clients_function_name_and_owner_must_agree(self):
+        proven, sourced = vir_trust.read_proven(self.root)
+        path = "c/" + self.CLIENT
+        module = "c::t%queues::t%actual_arc_role_control"
+        for mode in ("Exec", "Proof"):
+            for name, owner, body in (
+                (module + "::client", "", "(Block)"),
+                (module + "::client", ":owning_module c::t%queues::t%different",
+                 "(Block (> AssertAssume :is_assume true :expr (False) :msg None))"),
+                (module + "::t%nested::client", f":owning_module {module}", "(Block)"),
+            ):
+                with self.subTest(mode=mode, name=name, owner=owner):
+                    log = f'(@ "{path}:1:1: 1:21 (#0)" (Function :name (Fun :path {name}) {owner} :mode {mode} :body {body}))'
+                    problems = vir_trust.check({"c": log}, proven, {"c"}, sourced)
+                    self.assertIn(f"{path}: no Exec or Proof function body in its module `{self.MODULE}`", problems)
 
     def test_unmounted_inactive_mismatched_and_ambiguous_clients_are_rejected(self):
         for declaration, problem in (
