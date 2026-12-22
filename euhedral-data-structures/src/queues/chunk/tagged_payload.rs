@@ -98,6 +98,8 @@ impl<T> TaggedPayload<T> {
 
 use super::{ByteTag, EMPTY, FULL, Ordering};
 #[cfg(verus_keep_ghost)]
+use crate::queues::verus::front_history::{front_history, record_retirement};
+#[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::{published_latest, sees_latest};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
@@ -280,7 +282,9 @@ impl<T> TaggedSlot<T> {
             retired.1@.order == Ordering::Relaxed,
             final(view)@.contains(retired.2@), final(view)@.contains(old(view)@),
             sees_latest(*final(tag), final(view)@, retired.1@.timestamp),
+            readable.receipt().timestamp < retired.1@.timestamp,
             final(tag).hist().value(retired.1@.timestamp) == EMPTY,
+            front_history(*final(tag), retired.1@.timestamp, EMPTY, None),
             store_relaxed(*old(tag), *final(tag), old(view)@, retired.2@,
                 EMPTY, retired.1@.timestamp, retired.1@.message_view),
         opens_invariants none
@@ -306,6 +310,7 @@ impl<T> TaggedSlot<T> {
         proof! {
             broadcast use euhedral_weak_memory::atomic_weak::group_view_history;
             published_latest(before_tag, *tag, before_view, view@, EMPTY, full, clear);
+            record_retirement(before_tag, *tag, full, EMPTY, clear);
         }
         proof_decl! {
             let ghost cleared = view@;

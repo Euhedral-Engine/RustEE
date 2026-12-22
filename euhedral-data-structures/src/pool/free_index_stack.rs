@@ -190,7 +190,11 @@ impl FreeIndexStack {
         &&& self.lifo.capacity() == self.slots()
         &&& !self.lifo.has_initial_slot_actors(startup.lifo)
         &&& startup.keeps_initial_slot_actors() == full
-        &&& full ==> self.lifo.fresh_slot_actors(startup.full_actors.unwrap())
+        &&& startup.initial_actors.bound(self.slot_actor_id(), 0, startup.identity.1,
+            if full { self.slots() as nat } else { 0nat })
+        &&& startup.initial_actors.members() == if full { Set::<nat>::range(0, self.slots() as nat) } else { Set::<nat>::empty() }
+        &&& startup.head_rosters.catalog() == self.slot_actor_id()
+        &&& startup.head_rosters.unbound() && startup.head_rosters.pending().is_empty()
         &&& forall|idx: nat| #[trigger] startup.bitmap_owners.dom().contains(idx) <==> !full && idx < self.slots()
         &&& forall|idx: nat| #[trigger] startup.bitmap_owners.dom().contains(idx) ==> {
             &&& startup.bitmap_owners[idx].0 == startup.owners[idx]
@@ -206,14 +210,10 @@ impl FreeIndexStack {
     )
         requires self.actor_startup(namespace, true, startup, view),
         ensures
-            startup.full_actors.is_some(),
-            startup.full_actors.unwrap().0.instance_id() == self.slot_actor_id(),
-            startup.full_actors.unwrap().1.instance_id() == self.slot_actor_id(),
-            startup.full_actors.unwrap().0.map().dom() == Set::<nat>::range(0, self.slots() as nat),
-            startup.full_actors.unwrap().1.map().dom() == Set::<nat>::range(0, self.slots() as nat),
-            forall|idx: nat| #[trigger] startup.full_actors.unwrap().0.map().dom().contains(idx) ==>
-                startup.full_actors.unwrap().0.map()[idx] == ActorPhase::Outside(idx as u32)
-                && startup.full_actors.unwrap().1.map()[idx].is_none(),
+            startup.initial_actors.bound(self.slot_actor_id(), 0, startup.identity().1, self.slots() as nat),
+            startup.initial_actors.members() == Set::<nat>::range(0, self.slots() as nat),
+            startup.head_rosters.unbound() && startup.head_rosters.pending().is_empty(),
+            startup.head_rosters.catalog() == self.slot_actor_id(),
     {
         startup.project_receipt();
     }
@@ -419,7 +419,7 @@ impl FreeIndexStack {
             let tracked built;
         }
         let lifo = {
-            proof_with! { Ghost(ns.records), Ghost(ns.epochs), Ghost(ns.links), Ghost(ns.debt), Tracked(view) => Tracked(built) }
+            proof_with! { Ghost(ns.records), Ghost(ns.epochs), Ghost(ns.links), Ghost(ns.debt), Ghost(1nat), Tracked(view) => Tracked(built) }
             BankedLifo::new(capacity, full)
         };
         proof_decl! { let ghost storage_requested = true; }
@@ -441,27 +441,33 @@ impl FreeIndexStack {
                 startup, allocated, ns.records, ns.epochs, ns.links, capacity, full,
             );
             let tracked permits = lifo.take_slot_actors(&mut ready);
+            let tracked (head_actors, bitmap_actors) = if full { (Some(permits), None) } else { (None, Some(permits)) };
+            let tracked mut rosters = lifo.take_head_startup(&mut ready);
             let ghost catalog = lifo.slot_actor_id();
             let tracked headed;
         }
         let head = {
             proof_with! {
                 Ghost(ns.links), Ghost(ns.head), Ghost(ns.inline_epoch), Tracked(owners),
-                Tracked(lifo_view) => Tracked(headed)
+                Tracked(lifo_view), Ghost(0nat), Tracked(&mut rosters), Tracked(head_actors) => Tracked(headed)
             }
             lifo.head(full)
         };
         let head = CachePadded::new(head);
         proof_decl! {
             let ghost head_view = headed.1@;
+            range_set_properties(0nat, 1nat);
+            assert(rosters.pending() =~= Set::<nat>::empty());
+            assert(headed.2.bound(catalog, 0, padded_inner(head).selector_identity().1,
+                if full { capacity as nat } else { 0nat }));
             if !full {
                 range_set_properties(0nat, capacity as nat);
                 assert(headed.0.dom() =~= Set::<nat>::range(0, capacity as nat));
             }
-            let tracked (bitmap_owners, full_actors) = if full {
-                (Map::tracked_empty(), Some(permits))
+            let tracked bitmap_owners = if full {
+                Map::tracked_empty()
             } else {
-                (bitmap::join_initial_owners(headed.0, permits, catalog), None)
+                bitmap::join_initial_owners(headed.0, bitmap_actors.tracked_unwrap(), catalog)
             };
             let ghost installed = bitmap_owners;
             assert(bitmap::pending_owners(installed, installed, directory, catalog, 0, len as nat, full, head_view));
@@ -482,9 +488,16 @@ impl FreeIndexStack {
             let tracked startup = FreeIndexStackInitial {
                 lifo: ready, owners: original, allocated, headed: head_view,
                 identity: padded_inner(head).selector_identity(),
-                full_actors, bitmap_owners: installed,
+                initial_actors: headed.2, full, head_rosters: rosters, bitmap_owners: installed,
             };
             startup.project_receipt();
+            let ghost stack = Self { head, lifo, in_use };
+            assert(startup.head_rosters.catalog() == lifo.slot_actor_id());
+            assert(startup.head_rosters.pending().is_empty());
+            assert(startup.initial_actors.bound(lifo.slot_actor_id(), 0, startup.identity.1,
+                if full { capacity as nat } else { 0nat }));
+            assert(stack.actor_startup(namespace, full, startup, initialized@));
+            assert(stack.initialized(capacity, full, namespace, initialized@, startup));
             let tracked publication = (initialized, Some(startup), Ghost(storage_requested));
         }
         proof_with! { |= Tracked(publication) }
