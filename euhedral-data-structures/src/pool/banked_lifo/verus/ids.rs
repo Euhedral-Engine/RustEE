@@ -108,7 +108,21 @@ pub tracked struct IdLease {
     pub(in crate::pool::banked_lifo) ghost release_view: ThreadView,
 }
 
+pub(in crate::pool::banked_lifo) open spec fn registered_anchor(
+    occupation: OccupationId, anchor: Option<(InstanceId, nat, nat)>, registration: Option<(InstanceId, int, InstanceId)>,
+) -> bool {
+    &&& anchor.is_some() == registration.is_some()
+    &&& anchor.is_some() ==> anchor.unwrap() == (registration.unwrap().2, occupation.index, occupation.birth)
+}
+
 impl IdLease {
+    pub(in crate::pool::banked_lifo) open spec fn anchor_id(self) -> Option<(InstanceId, nat, nat)> {
+        if self.anchor.is_some() {
+            let anchor = self.anchor.unwrap();
+            Some((anchor.instance_id(), anchor.key(), anchor.value()))
+        } else { None }
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn occupation_id(self) -> OccupationId {
         OccupationId {
             inventory: self.occupation.instance_id(), index: self.occupation.key(), birth: self.occupation.value(),

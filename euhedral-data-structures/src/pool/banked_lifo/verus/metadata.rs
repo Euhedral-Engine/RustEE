@@ -14,7 +14,7 @@ use super::IdStart;
 use super::epoch_charges::epoch_charges;
 use super::epoch_refs::EpochZero;
 use super::epoch_word::{EpochReset, EpochWriter};
-use super::id_model::{IdLease, OccupationId};
+use super::id_model::{IdLease, OccupationId, registered_anchor};
 use super::record_fields::VacantRecord;
 
 verus! {
@@ -43,11 +43,12 @@ pub ghost struct MetadataBinding {
     pub instance: InstanceId,
     pub bit: u32,
     pub occupation: OccupationId,
+    pub anchor: Option<(InstanceId, nat, nat)>,
 }
 
 impl MetadataBinding {
     pub(in crate::pool::banked_lifo) open spec fn registered_by(self, ready: IdStart::ready) -> bool {
-        let (capacity, words, keys, inventory) = ready.value();
+        let (capacity, words, keys, inventory, anchor_budget) = ready.value();
         &&& ready.key() == ()
         &&& ready.instance_id() == self.key.registry
         &&& self.key.index < capacity
@@ -56,6 +57,7 @@ impl MetadataBinding {
         &&& words[(self.key.index / 64) as int].1 == self.instance
         &&& self.bit == (self.key.index % 64) as u32
         &&& self.occupation.inventory == inventory && self.occupation.index == self.key.index
+        &&& registered_anchor(self.occupation, self.anchor, anchor_budget)
     }
 
     pub(in crate::pool::banked_lifo) open spec fn matches(self, ids: &FreeIds, id: usize) -> bool {
@@ -64,6 +66,7 @@ impl MetadataBinding {
         &&& ids.word_at(id).unwrap().1 == self.instance
         &&& self.bit == (id % 64) as u32
         &&& self.occupation.inventory == ids.inventory_id() && self.occupation.index == id
+        &&& registered_anchor(self.occupation, self.anchor, ids.anchor_budget())
         &&& ids.keys().dom().contains(id as nat)
         &&& ids.keys()[id as nat] == self.key
     }
@@ -172,7 +175,10 @@ pub tracked struct EpochSlot {
 
 impl EpochSlot {
     pub closed spec fn binding(self) -> MetadataBinding {
-        MetadataBinding { key: self.key, instance: self.bit.instance_id(), bit: self.bit.bit(), occupation: self.bit.occupation_id() }
+        MetadataBinding {
+            key: self.key, instance: self.bit.instance_id(), bit: self.bit.bit(),
+            occupation: self.bit.occupation_id(), anchor: self.bit.anchor_id(),
+        }
     }
 
     pub open spec fn key(self) -> MetadataKey { self.binding().key }
@@ -242,6 +248,7 @@ impl EpochSlot {
     {
         ids.registered_key(id);
         ids.registered_word(id, ready);
+        ids.anchor_agrees(bit);
         Self { bit, writer, registry: ready, key }
     }
 
@@ -257,6 +264,7 @@ impl EpochSlot {
             returned.0.occupation_id() == self.binding().occupation,
     {
         self.binding().matches_directory(ids, id, &self.registry, ready);
+        ids.anchor_agrees(self.bit);
         (self.bit, MetadataVacancy::for_epoch(VacantEpoch { zero, writer: self.writer }))
     }
 }
