@@ -1,6 +1,8 @@
 // verus: proven
 //! Bounded activation receives the original queue-word and slot permissions.
 
+pub(in crate::queues) mod physical;
+
 use super::{Config, FirstChunkSlots, QueueWord};
 use crate::queues::chunk::SlotStorage;
 use crate::queues::sp_access::verus::{EntryCache, HeadRight, ProducerTickets};

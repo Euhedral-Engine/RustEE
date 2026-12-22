@@ -176,7 +176,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         requires self.owns_first_chunk_slots(slots),
         ensures
             slots.0@.pointer().addr() != 0,
-            slots.0@.slot_values().len() == self.ring_slots(),
+            slots.0@.slot_values().len() == self.ring_layout().slots(),
             S::slots_initialized(slots.0@.slot_values(), slots.1),
     {}
 
