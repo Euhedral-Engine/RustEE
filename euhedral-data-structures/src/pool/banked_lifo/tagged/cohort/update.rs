@@ -64,6 +64,8 @@ use vstd::invariant::OpenInvariantCredit;
 use vstd::open_atomic_invariant_in_proof;
 use vstd::open_atomic_invariant;
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::InstanceId;
 
 #[cfg(verus_keep_ghost)]
 use super::verus::project_unreserved;
@@ -71,6 +73,48 @@ use super::verus::project_unreserved;
 verus! {
 
 broadcast use group_view_history;
+
+/// Borrow the record dependency used by this comparison.
+proof fn previous_reference<'a>(
+    tracked dependency: &'a Option<RootDependency<'_>>,
+    tracked member_counter: &'a Option<&ReferenceCount>,
+    tracked edit: &'a RootEdit, tracked push_pin: &'a Option<(&ReferenceCount, ReferenceUnits)>,
+    tracked backing: &'a BackingState, backing_id: InstanceId,
+) -> (tracked borrowed: (&'a ReferenceCount, &'a ReferenceUnits, Ghost<u64>))
+    requires
+        BackingPred::well_formed(*backing, backing_id),
+        dependency.is_some() || member_counter.is_some() || push_pin.is_some(),
+        dependency.is_some() ==> dependency.unwrap().snapshot().is_some() && dependency.unwrap().for_backing(backing_id),
+        member_counter.is_some() ==> {
+            &&& edit.ticket.is_some()
+            &&& edit.ticket.unwrap().1.instance_id() == backing_id
+            &&& edit.ticket.unwrap().1.value().record().is_some()
+        },
+    ensures
+        if dependency.is_some() {
+            let supplied = dependency.unwrap();
+            borrowed.0 == supplied.count && Some(*borrowed.1) == supplied.snapshot() && borrowed.2@ == supplied.amount
+        } else if member_counter.is_some() {
+            borrowed.0 == member_counter.unwrap()
+                && Some(*borrowed.1) == edit.ticket.unwrap().1.value().record()
+                && borrowed.2@ == 1
+        } else {
+            borrowed.0 == push_pin.unwrap().0 && *borrowed.1 == push_pin.unwrap().1 && borrowed.2@ == 1
+        },
+{
+    if dependency.is_some() {
+        let tracked supplied = dependency.tracked_borrow();
+        let tracked units = supplied.borrow_units(backing, backing_id);
+        (supplied.count, units, Ghost(supplied.amount))
+    } else if member_counter.is_some() {
+        let tracked ticket = edit.ticket.tracked_borrow();
+        let tracked units = BackingPred::member_record(backing, &ticket.1);
+        (*member_counter.tracked_borrow(), units, Ghost(1u64))
+    } else {
+        let tracked pinned = push_pin.tracked_borrow();
+        (pinned.0, &pinned.1, Ghost(1u64))
+    }
+}
 
 /// Identify the root's live publication with the caller's live reference.
 proof fn validate_root_ref(
@@ -729,25 +773,9 @@ impl TaggedHead {
                             budget.forward(right.value(), right.key(), key.13, next.0, caller, step.store_message_view);
                         }
                         if dependency.is_some() || member_counter.is_some() || push_pin.is_some() {
-                            let tracked count;
-                            let tracked pin;
-                            let ghost amount;
-                            if dependency.is_some() {
-                                let tracked pinned = dependency.tracked_borrow();
-                                count = pinned.count;
-                                pin = pinned.borrow_units(&registered, self.backing_id());
-                                amount = pinned.amount;
-                            } else if member_counter.is_some() {
-                                let tracked ticket = edit.ticket.tracked_borrow();
-                                count = *member_counter.tracked_borrow();
-                                pin = BackingPred::member_record(&registered, &ticket.1);
-                                amount = 1;
-                            } else {
-                                let tracked pinned = push_pin.tracked_borrow();
-                                count = pinned.0;
-                                pin = &pinned.1;
-                                amount = 1;
-                            }
+                            let tracked (count, pin, Ghost(amount)) = previous_reference(
+                                &dependency, &member_counter, &edit, &push_pin, &registered, self.backing_id(),
+                            );
                             validate_root_ref(self.record_roots.borrow(), &records, &registered, count, pin,
                                 credit, previous.0, amount, step.load_message_view, caller, vs@);
                         }
