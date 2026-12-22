@@ -444,3 +444,5 @@ fn publishes_acquires_and_takes_the_item_in_the_original_compact_slot<T: Compact
         assert(point.hist().get_value(cleared.timestamp) == Some(ptr::null_mut::<u8>()));
     }
 }
+
+mod terminal_scan;
