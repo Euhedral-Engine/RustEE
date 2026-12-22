@@ -332,6 +332,30 @@ impl ReferenceCount {
         });
     }
 
+    pub(in crate::pool::banked_lifo) proof fn escrow_current_unit(
+        tracked &self, tracked held: ReferenceUnits, tracked right: EscrowRight,
+        tracked catalog: &SlotActorCatalog, tracked credit: OpenInvariantCredit, view: ThreadView,
+    ) -> (tracked result: (ReferenceUnits, RawActorRight))
+        requires
+            self.wf(), held.acquired(self, view, 1), held.raw_actor().is_some(),
+            carries_raw(held.token.multiset(), held.raw_actor()),
+            right.instance_id() == self.id() && right.key() == held.birth,
+            (catalog.id(), catalog.capacity()) == self.slot_catalog(),
+        ensures
+            result.0.acquired(self, view, 1), result.0.ordinary(),
+            result.0.birth == held.birth && result.0.publication == held.publication,
+            result.1.instance_id() == catalog.id() && result.1.key() == held.raw_actor().unwrap(),
+            result.1.value().is_none(),
+        opens_invariants [self.namespace()]
+    {
+        let tracked invariant = self.proof_invariant();
+        let tracked result;
+        open_atomic_invariant_in_proof!(credit => invariant.inner() => reference => {
+            result = self.escrow_unit(&mut reference, held, right, catalog, view);
+        });
+        result
+    }
+
     pub(super) proof fn escrow_unit(
         tracked &self, tracked reference: &mut State, tracked mut held: ReferenceUnits,
         tracked right: EscrowRight, tracked catalog: &SlotActorCatalog, view: ThreadView,

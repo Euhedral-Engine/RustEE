@@ -3,7 +3,7 @@
 
 use super::BankedLifo;
 #[cfg(verus_keep_ghost)]
-mod proof;
+use super::free_ids::CandidateLoan;
 #[cfg(verus_keep_ghost)]
 use super::free_ids::FreeIds;
 #[cfg(verus_keep_ghost)]
@@ -20,8 +20,6 @@ use super::trusted::inventory::bitmap_inventory;
 use super::trusted::startup::{RecordAllocation, RecordClaim};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
-#[cfg(verus_keep_ghost)]
-pub(super) use proof::CandidateLoan;
 use vstd::prelude::*;
 
 verus! {
@@ -80,9 +78,7 @@ impl BankedLifo {
                     Some(id) => {
                         &&& attempt@.0.claim.is_some() && attempt@.0.sweep.is_none()
                         &&& attempt@.1.is_some() && attempt@.2.is_none()
-                        &&& attempt@.1.unwrap().actor() == actor
-                        &&& attempt@.1.unwrap().occupation() == attempt@.0.claim.unwrap().bit.occupation_id()
-                        &&& attempt@.1.unwrap().claim() == attempt@.0.claim.unwrap().revision
+                        &&& attempt@.1.unwrap().issued(actor, attempt@.0.claim.unwrap().bit, attempt@.0.claim.unwrap().revision)
                         &&& self.witnessed_record_claim(id, bound, attempt@.0.claim.unwrap(), old(vs)@, final(vs)@)
                     },
                     None => {
@@ -102,7 +98,7 @@ impl BankedLifo {
         let bound = self.encoding.bound(available);
         proof_decl! { self.free_records.ordinary_inventory(); let tracked scan; }
         let id = {
-            proof_with! { Tracked(&mut *vs), Tracked(ready), Tracked(floor), Tracked(None) => Tracked(scan) }
+            proof_with! { Tracked(&mut *vs), Tracked(ready), Tracked(floor), Tracked(None), Tracked(Some(actor)) => Tracked(scan) }
             self.free_records.take_below(bound)
         };
         proof_decl! {
@@ -117,14 +113,13 @@ impl BankedLifo {
                 assert(change.word < ceil_words(bound as nat)) by (nonlinear_arith)
                     requires 64 * change.word + change.bit < bound, bound <= 64 * ceil_words(bound as nat);
                 prefix_mask_bits(bound as nat, change.word, change.bit);
-                let tracked loan = CandidateLoan::reserve(actor, bit, revision.clone());
                 let tracked allocation = RecordAllocation {
                     claim: Some(RecordClaim { key, bit, vacancy, revision }), inspected: scan.1, sweep: None,
                 };
-                (allocation, Some(loan), None)
+                (allocation, scan.7, scan.8)
             } else {
                 self.free_records.missed_domain(bound, ceil_words(bound as nat), scan.1);
-                (RecordAllocation { claim: None, inspected: scan.1, sweep: scan.4@ }, None, Some(actor))
+                (RecordAllocation { claim: None, inspected: scan.1, sweep: scan.4@ }, scan.7, scan.8)
             };
         }
         proof_with! { |= Tracked(attempt) }

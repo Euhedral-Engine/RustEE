@@ -287,6 +287,7 @@ impl EpochSlot {
         &&& self.writer.id() == self.key.writer
         &&& self.writer@.seen(view) && self.writer@.initialized()
         &&& self.binding().registered_by(self.registry)
+        &&& self.bit.census_matches()
     }
 
     pub closed spec fn reset(self) -> EpochReset { self.writer@ }
