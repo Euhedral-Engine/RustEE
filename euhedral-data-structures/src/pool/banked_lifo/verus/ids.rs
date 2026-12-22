@@ -105,6 +105,7 @@ impl IdRelease {
 
 pub tracked struct IdLease {
     pub(in crate::pool::banked_lifo) tracked occupation: bitmap_inventory::occupations,
+    pub(in crate::pool::banked_lifo) tracked census: bitmap_inventory::census,
     pub(in crate::pool::banked_lifo) tracked anchor: Option<EpochAnchorLease>,
     pub(in crate::pool::banked_lifo) tracked token: word_ids::leased,
     pub(in crate::pool::banked_lifo) ghost released_at: nat,
@@ -130,6 +131,12 @@ impl IdLease {
         OccupationId {
             inventory: self.occupation.instance_id(), index: self.occupation.key(), birth: self.occupation.value(),
         }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn census_matches(self) -> bool {
+        &&& self.census.instance_id() == self.occupation_id().inventory
+        &&& self.census.key() == self.occupation_id().index
+        &&& self.census.value() == self.occupation_id().birth
     }
 
     pub(in crate::pool::banked_lifo) open spec fn instance_id(self) -> InstanceId {
