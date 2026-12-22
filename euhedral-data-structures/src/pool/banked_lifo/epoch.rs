@@ -446,7 +446,7 @@ impl Epoch {
         proof_decl! { let tracked installed; }
         let ids = {
             proof_with! { Ghost(bitmap_ns), Tracked(view), Ghost(keys), Tracked(zeroes),
-            Tracked(startup), Tracked(permit), Ghost(inventory_ns), Ghost(Some((budget, count as int))) => Tracked(installed) }
+            Tracked(startup), Tracked(permit), Ghost(inventory_ns), Ghost(Some((budget, count as int))), Ghost(None) => Tracked(installed) }
             FreeIds::new(count)
         };
         if ids.is_err() {
