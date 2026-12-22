@@ -337,16 +337,28 @@ pub(super) mod quota;
 pub(super) mod slot_actors;
 
 #[cfg(verus_keep_ghost)]
-pub(in crate::pool) use slot_actors::{ActorPhase, RawActorRight, SlotActor, SlotActorCatalog};
+pub(in crate::pool) use slot_actors::{
+    ActorPhase, InitialHeadActors, RawActorRight, RosterStartup, SlotActor, SlotActorCatalog,
+};
 #[cfg(not(verus_keep_ghost))]
 pub(super) type SlotActorCatalog = ();
 
 #[cfg(verus_keep_ghost)]
+pub(super) type ActorPermitMap = vstd::tokens::MapToken<vstd::prelude::nat, ActorPhase, SlotActor>;
+
+#[cfg(verus_keep_ghost)]
 pub(in crate::pool) type SlotActorPermits = (
-    vstd::tokens::MapToken<vstd::prelude::nat, ActorPhase, SlotActor>,
+    ActorPermitMap,
     vstd::tokens::MapToken<
         vstd::prelude::nat,
         Option<(vstd::tokens::InstanceId, vstd::prelude::nat)>,
         RawActorRight,
     >,
 );
+
+#[cfg(verus_keep_ghost)]
+pub(super) type HeadPermitMap = vstd::tokens::MapToken<
+    vstd::prelude::nat,
+    slot_actors::HeadRosterValue,
+    slot_actors::HeadRoster,
+>;
