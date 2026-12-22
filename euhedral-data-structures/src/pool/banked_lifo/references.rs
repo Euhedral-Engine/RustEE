@@ -27,10 +27,12 @@ use super::free_ids::FreeIds;
 #[cfg(verus_keep_ghost)]
 use super::trusted::backings::{BackingInvariant, BackingPred, ChargeRole, RecordSupport, RootKey};
 #[cfg(verus_keep_ghost)]
+use super::trusted::create_open_invariant_credit;
+#[cfg(verus_keep_ghost)]
 use super::trusted::id_model::IdLease;
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_history::{
-    CountObservation, apply_ref_update, history_bounded, initial_ref_region,
+    CountObservation, PinUpdate, apply_ref_update, history_bounded, initial_ref_region,
     preserve_history_bound, publish_region,
 };
 #[cfg(verus_keep_ghost)]
@@ -42,7 +44,7 @@ use super::trusted::refs_model::{
     units_weight,
 };
 #[cfg(verus_keep_ghost)]
-use super::trusted::root_records::RootBudget;
+use super::trusted::root_records::{RootBudget, RootPinSource, RootZeroProgress};
 #[cfg(verus_keep_ghost)]
 use super::trusted::wrapping_sub;
 use super::trusted::{CountLog, CountWrites, MetadataKey, RefModel};
@@ -86,6 +88,8 @@ pub(super) open spec fn reference_state(key: Key, state: State) -> bool {
     &&& phase.covers(point.hist())
     &&& model.value().count == point.hist().value(phase.last)
     &&& point.hist().thread_view(phase.first) == model.value().start_view
+    &&& point.get_timestamp(model.value().start_view).is_some()
+    &&& point.get_timestamp(model.value().start_view).unwrap() >= phase.first
     &&& point.hist().thread_view(phase.last).contains(model.value().start_view)
     &&& model.value().lease.is_some() == (model.value().count > 0)
     &&& model.value().units.len() == model.value().count
@@ -255,6 +259,32 @@ impl ReferenceCount {
                 lease.distinct_reservation(ids, self.key().index, proposed, claim);
             });
         });
+    }
+
+    /// A count read cannot be zero after seeing the birth of a live reference.
+    pub(super) proof fn exclude_visible_live_zero(
+        tracked &self, tracked ledger: &RefModel::state, tracked writes: &CountWrites,
+        tracked live: &ReferenceUnits, amount: u64, live_view: ThreadView,
+        before: AtomicPointsTo<u64>, after: AtomicPointsTo<u64>, event: UpdateData,
+        entered: ThreadView, returned: ThreadView,
+    )
+        requires
+            self.wf(),
+            reference_state((self.key(), self.backing_id(), self.history_id(), self.slot_catalog(), self.epoch_ids()),
+                (before, (*ledger, *writes))),
+            live.acquired_for(self.key(), live_view, amount),
+            entered.contains(live.publication_view),
+            update_success(before, after, entered, returned, 0, 0, Ordering::Relaxed, event),
+        ensures false,
+    {
+        let tracked model = self.model.borrow();
+        let phase = ledger.value().region;
+        assert(live.token.multiset().count(live.token.multiset().choose()) > 0);
+        model.live_refs(live.token.multiset(), live.birth, ledger, &live.token);
+        model.current_publication(live.birth, live.publication.value(), ledger, &live.publication);
+        before.get_timestamp_monotonic(entered, ledger.value().start_view);
+        assert(phase.first <= event.load_timestamp <= phase.last);
+        assert(before.hist().value(event.load_timestamp) != 0);
     }
 
     pub(super) proof fn agree_live(
@@ -524,9 +554,10 @@ impl ReferenceCount {
 
     #[inline]
     #[verus_spec(value =>
-        with Tracked(vs): Tracked<&mut ViewSeen>
-            -> sampled: Tracked<(Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>, CountObservation)>
-        requires self.wf(),
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(source): Tracked<&RootPinSource>
+            -> sampled: Tracked<(Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>,
+                CountObservation, Option<RootZeroProgress>)>
+        requires source.ready(self, old(vs)@),
         ensures
             final(vs)@.contains(old(vs)@),
             sampled@.0@.0.loc() == self.loc(), sampled@.0@.1.loc() == self.loc(),
@@ -540,20 +571,38 @@ impl ReferenceCount {
             sampled@.1.at() == sampled@.0@.2.load_timestamp + 1,
             value <= pin_limit(self.slot_catalog().1),
             sampled@.1.count() == value && sampled@.1.message() == sampled@.0@.2.store_message_view,
-        opens_invariants [self.namespace()]
+            sampled@.2.is_some() == (value == 0),
+            sampled@.2.is_some() ==> {
+                let evidence = sampled@.2.unwrap();
+                &&& evidence.conflicts(*source.initial, self, source.head.cohort_loc())
+                &&& evidence.zero == (PinUpdate {
+                    before: sampled@.0@.0, after: sampled@.0@.1, event: sampled@.0@.2,
+                    entered: old(vs)@, returned: final(vs)@,
+                })
+            },
+        opens_invariants [self.namespace(), source.head.namespace(), source.backing.namespace()]
         no_unwind
     )]
     pub(super) fn sample(&self) -> u64 {
         proof_decl! { let tracked sampled; }
         let value = verus_exec_expr! {{
             let value;
+            let tracked root_credit = create_open_invariant_credit();
+            let tracked backing_credit = create_open_invariant_credit();
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
                 let tracked (mut point, (mut state, mut writes)) = contents;
                 let ghost before = point;
+                let ghost entered = vs@;
                 let (word, Ghost(event)) = self.atomic.fetch_or(0, Ordering::Relaxed, Tracked(vs), Tracked(&mut point));
                 value = word;
                 proof {
                     assert(word | 0u64 == word) by (bit_vector);
+                    let tracked progress = if word == 0 {
+                        let step = PinUpdate { before, after: point, event, entered, returned: vs@ };
+                        Some(source.head.zero_requires_root_change(
+                            source, step, self, &state, &writes, root_credit, backing_credit,
+                        ))
+                    } else { None };
                     let old_region = state.value().region;
                     let region = apply_ref_update(before, point, old_region, word, word, event);
                     preserve_history_bound(before, point, event.load_timestamp + 1, word, event.store_message_view,
@@ -572,7 +621,7 @@ impl ReferenceCount {
                     self.model.borrow().sample(region, &mut state);
                     let tracked observation = self.observe_count(
                         &writes, point, event.load_timestamp + 1, word, event.store_message_view, vs@);
-                    sampled = (Ghost((before, point, event)), observation);
+                    sampled = (Ghost((before, point, event)), observation, progress);
                     contents = (point, (state, writes));
                 }
             });
