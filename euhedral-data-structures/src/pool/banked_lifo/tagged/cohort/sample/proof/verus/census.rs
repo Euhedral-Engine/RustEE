@@ -5,7 +5,7 @@ use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::invariant::OpenInvariantCredit;
 use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
-use vstd::set_lib::{lemma_len_subset, range_set_properties};
+use vstd::set_lib::range_set_properties;
 use vstd::tokens::InstanceId;
 
 use crate::pool::banked_lifo::free_ids::FreeIds;
@@ -23,7 +23,7 @@ use crate::pool::banked_lifo::trusted::slot_actor_roster::{
     HeadActorState, RosterInvariant, registered_roster,
 };
 use crate::pool::banked_lifo::trusted::slot_actors::members_of;
-use crate::pool::banked_lifo::trusted::{CohortRoots, MetadataKey};
+use crate::pool::banked_lifo::trusted::{CohortRoots, MetadataKey, lemma_len_subset};
 
 pub(in crate::pool::banked_lifo) use super::outstanding::{
     OutstandingLane, OutstandingPosition, OutstandingSponsor,
