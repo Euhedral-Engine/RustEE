@@ -24,11 +24,9 @@ use super::super::TaggedHead;
 #[cfg(verus_keep_ghost)]
 use super::super::{CohortHeld, cohort_encoding};
 #[cfg(verus_keep_ghost)]
-use super::verus::departure::recover_departure;
+use super::verus::{advance_cohort, cohort_valid};
 #[cfg(verus_keep_ghost)]
-use super::verus::{advance_cohort, cohort_valid, sampled_availability};
-#[cfg(verus_keep_ghost)]
-use crate::pool::trusted::history::{contiguous, last_of};
+use crate::pool::trusted::history::last_of;
 use core::sync::atomic::Ordering;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::*;
@@ -483,37 +481,14 @@ impl TaggedHead {
                     assert(before.hist().value(step.load_timestamp) == word);
                     self.stamp_log.borrow().cohort_is_ready(ready.element(), &held.0.1, ready);
                     let tracked roots = self.record_roots.borrow();
-                    if floor.is_some() {
-                        let tracked lower = floor.tracked_unwrap();
-                        roots.recorded_message(lower.key(), lower.value(), &held.1, lower);
-                        assert(held.1.value().messages.dom().contains(lower.key()));
-                        assert(before.hist().contains_timestamp(lower.key()));
-                        assert(before.hist().get(lower.key()) == Some((lower.value().word, lower.value().view)));
-                    }
-                    let tracked read = roots.read_message(step.load_timestamp, &held.1);
-                    let ghost inline = self.inline_registration();
-                    let tracked departure = if floor.is_some() {
-                        let tracked lower = floor.tracked_unwrap();
-                        let message = lower.value().rooted_epoch(inline);
-                        if message.is_some() && message != read.value().rooted_epoch(inline) {
-                            let key = self.invariant@.constant();
-                            let last = last_of(before, key.8);
-                            assert(last == step.load_timestamp);
-                            assert(contiguous(before.hist(), key.8, last));
-                            ThreadView::contains_strict_contains(step.store_message_view, step.load_message_view);
-                            assert(vs@.contains(read.value().view));
-                            let tracked departed = recover_departure(roots, &held.1, lower, &read,
-                                inline, before, key.8, vs@);
-                            Some(departed)
-                        } else { None }
-                    } else { None };
+                    ThreadView::contains_strict_contains(step.store_message_view, step.load_message_view);
+                    assert(vs@.contains(before.hist().thread_view(step.load_timestamp))) by {};
+                    let tracked (read, departure) = self.sample_departure(&held, floor, before, step.load_timestamp, vs@);
                     let ghost preceding = held;
                     let tracked messages = advance_cohort(roots, self.invariant@.constant(),
                         before, &point, &mut held, preceding, word, word, step);
+                    assert(messages.0.value() == read.value()) by {};
                     assert(messages.1.value().debt == messages.0.value().debt) by {};
-                    if floor.is_some() {
-                        assert(floor.unwrap().key() <= step.load_timestamp);
-                    }
                     let tracked debt = self.record_roots.borrow().read_debt(&held.1, &messages.0);
                     let encoding = cohort_encoding(self.capacity());
                     if recheck.is_some() && word == encoding.word(expected.0, expected.1) {
@@ -525,17 +500,10 @@ impl TaggedHead {
                     }
                     let tracked census = if census.is_some() {
                         let tracked source = census.tracked_unwrap();
-                        let key = self.invariant@.constant();
-                        let revision = messages.1.key();
-                        let pair = sampled_availability(key, (point, held), word, revision);
-                        let head = (self.actor_registration().0, self.actor_registration().1, self.history_id());
-                        let tracked (storage, mut roster) = actors;
-                        let tracked available = storage.take(roster.value().unwrap(), &mut roster);
-                        let tracked commit = if debt.is_some() { Some(debt.tracked_borrow()) } else { None };
-                        let tracked sampled = source.sample(&available, head, self.capacity(), pair.0, messages.2,
-                            commit, debt_credit, actor_credit, record_credit, epoch_credit, census_backing_credit);
-                        storage.put(available, &mut roster, available);
-                        actors = (storage, roster);
+                        let tracked (restored, sampled) = self.collect_census(
+                            source, actors, (point, held), word, messages.2, &debt,
+                            debt_credit, actor_credit, record_credit, epoch_credit, census_backing_credit);
+                        actors = restored;
                         Some(sampled)
                     } else { None };
                     assert(actors.0 == original_actors.0);
