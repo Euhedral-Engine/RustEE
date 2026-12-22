@@ -181,6 +181,8 @@ euhedral-data-structures/src/pool/return_drop/native.rs ResetCall objective
 euhedral-data-structures/src/queues/chunk/raw_owner.rs ChunkLease contains-negative
 euhedral-data-structures/src/queues/core/assembly/activation.rs BoundedStart contains-negative
 euhedral-data-structures/src/queues/core/assembly/activation.rs InitialQueueWords contains-negative
+euhedral-data-structures/src/queues/core/assembly/arc_adoption.rs ArcAdoption objective
+euhedral-data-structures/src/queues/core/assembly/arc_adoption.rs Unpublished objective
 euhedral-data-structures/src/queues/core/assembly.rs FirstChunkBinding objective
 euhedral-data-structures/src/queues/core/initial_chunk.rs InitialChunk contains-negative
 euhedral-data-structures/src/queues/partitioned/layout.rs DispatchIssuer objective

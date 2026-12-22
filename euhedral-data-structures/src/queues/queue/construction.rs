@@ -67,11 +67,13 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             let tracked _consumer;
             let tracked _consumer_seen;
             let tracked _first_slots;
+            let tracked pending;
         }
         let core = {
-            proof_with! { => (Tracked(_producer), Tracked(_producer_seen), Tracked(_consumer), Tracked(_consumer_seen), Tracked(_first_slots)) }
+            proof_with! { => (Tracked(_producer), Tracked(_producer_seen), Tracked(_consumer), Tracked(_consumer_seen), Tracked(_first_slots), Tracked(pending)) }
             Core::new(chunk_size, max_pooled_chunks, false, false)
         };
+        proof_with! { Tracked(pending) }
         Self::from_core(core)
     }
 
@@ -97,12 +99,16 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             let tracked _consumer;
             let tracked _consumer_seen;
             let tracked start;
+            let tracked pending;
         }
         let core = {
-            proof_with! { => (Tracked(_producer), Tracked(_producer_seen), Tracked(_consumer), Tracked(_consumer_seen), Tracked(start)) }
+            proof_with! { => (Tracked(_producer), Tracked(_producer_seen), Tracked(_consumer), Tracked(_consumer_seen), Tracked(start), Tracked(pending)) }
             Core::bounded(capacity, false, false)
         };
-        let queue = Self::from_core(core);
+        let queue = {
+            proof_with! { Tracked(pending) }
+            Self::from_core(core)
+        };
         proof_with! { |= Tracked(start) }
         queue
     }
@@ -155,13 +161,14 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             let tracked consumer;
             let tracked consumer_seen;
             let tracked _first_slots;
+            let tracked pending;
         }
         let core = {
-            proof_with! { => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(_first_slots)) }
+            proof_with! { => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(_first_slots), Tracked(pending)) }
             Core::new(chunk_size, max_pooled_chunks, !P::MULTI, !C::MULTI)
         };
         let out = {
-            proof_with! { Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen) }
+            proof_with! { Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(pending) }
             Self::from_core_with_handles(core)
         };
         proof! {
@@ -196,13 +203,14 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             let tracked consumer;
             let tracked consumer_seen;
             let tracked start;
+            let tracked pending;
         }
         let core = {
-            proof_with! { => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start)) }
+            proof_with! { => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending)) }
             Core::bounded(capacity, !P::MULTI, !C::MULTI)
         };
         let out = {
-            proof_with! { Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen) }
+            proof_with! { Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(pending) }
             Self::from_core_with_handles(core)
         };
         proof! {
