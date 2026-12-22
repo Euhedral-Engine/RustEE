@@ -42,7 +42,7 @@ euhedral_weak_memory::objective_tokens!(bitmap_inventory {
 });
 
 use super::SlotActor;
-use super::proposal_custody::{ProposalCustody, ProposalState, SponsoredProposal};
+use super::proposal_custody::{ProposalCustody, ProposalSample, ProposalState, SponsoredProposal};
 use super::refs_model::{RawRetainer, RecordDecrement};
 use super::rejected_records::{RejectedHandoff, covers_handoff};
 use super::root_records::CohortCas;
@@ -832,32 +832,24 @@ impl Inventory {
     pub(in crate::pool::banked_lifo) proof fn sample_proposals(
         tracked &self, tracked credit: OpenInvariantCredit,
         tracked catalog: &SlotActorCatalog, tracked parked: &ParkedActors,
-    ) -> (tracked observed: (bitmap_inventory::samples, Ghost<(Map<(nat, nat), OccupationId>, Map<nat, OccupationId>)>))
+    ) -> (tracked observed: ProposalSample)
         requires
             self.valid(), self.proposal_registry().is_some(),
             self.proposal_registry().unwrap().0 == catalog.id(), parked.instance_id() == catalog.id(),
         ensures
-            observed.0.instance_id() == self.id(),
-            observed.0.key() == observed.0.value().revision,
-            observed.0.value().valid(),
-            observed.0.value().registered_claims(self.capacity(), self.locations()),
-            forall|position: (nat, nat)| #[trigger] observed.1@.0.dom().contains(position) <==> {
-                &&& position.1 == 0 && observed.1@.1.dom().contains(position.0)
-                &&& Revision::of(observed.0).has_occupation(observed.1@.1[position.0])
-            },
-            forall|position: (nat, nat)| #[trigger] observed.1@.0.dom().contains(position) ==> {
-                &&& position.0 < catalog.capacity() && !parked.value().dom().contains(position.0)
-                &&& observed.1@.0[position] == observed.1@.1[position.0]
-                &&& Revision::of(observed.0).has_occupation(observed.1@.0[position])
-            },
+            observed.records().instance_id() == self.id(),
+            observed.records().key() == observed.records().value().revision,
+            observed.records().value().valid(),
+            observed.records().value().registered_claims(self.capacity(), self.locations()),
+            observed.book() == self.proposal_registry().unwrap().2,
+            observed.parked() == parked.value(), observed.projects(catalog.capacity()),
         opens_invariants [self.namespace()]
     {
         let tracked observed;
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
             let tracked sample = self.machine.sample_current(&state.0);
             let tracked proposals = state.1.1.tracked_borrow();
-            let positioned = ProposalCustody::sampled_positions(proposals, catalog, parked, &sample);
-            observed = (sample, Ghost(positioned));
+            observed = ProposalCustody::sampled_positions(proposals, catalog, parked, sample);
         });
         observed
     }
