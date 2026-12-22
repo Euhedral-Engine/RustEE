@@ -92,7 +92,7 @@ impl BankedLifo {
         ensures
             final(view)@.contains(old(view)@),
             receipt@.6 == if pushed { None } else { Some(loan) },
-            pushed ==> CandidateLoan::installed_occupation(
+            pushed ==> CandidateLoan::installation_witness(
                 loan.occupation(), &head.fast.tagged, receipt@.0, old(view)@, final(view)@),
             ({
                 let cas = receipt@.0;

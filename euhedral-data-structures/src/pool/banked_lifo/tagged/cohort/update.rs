@@ -307,7 +307,9 @@ proof fn settle_push_actor<'a>(
             &&& inventory.valid() && candidate.belongs_to(inventory.id(), inventory.proposal_registry())
             &&& CandidateLoan::installed_occupation(candidate.occupation(), head, cas, entered, returned)
         },
-    ensures adjusted == edit.with_actor(if loan.is_some() { Some(loan.unwrap().1.actor()) } else { None }),
+    ensures
+        adjusted == edit.with_actor(if loan.is_some() { Some(loan.unwrap().1.actor()) } else { None }),
+        loan.is_some() ==> CandidateLoan::installation_witness(loan.unwrap().1.occupation(), head, cas, entered, returned),
     opens_invariants if loan.is_some() { iset![loan.unwrap().0.namespace()] } else { iset![] }
 {
     if loan.is_some() {
@@ -420,7 +422,7 @@ impl TaggedHead {
         ensures
             final(vs)@.contains(old(vs)@),
             evidence@.9 == if result.is_err() && push_loan.is_some() { Some(push_loan.unwrap().1) } else { None },
-            result.is_ok() && push_loan.is_some() ==> CandidateLoan::installed_occupation(
+            result.is_ok() && push_loan.is_some() ==> CandidateLoan::installation_witness(
                 push_loan.unwrap().1.occupation(), self, evidence@.0, old(vs)@, final(vs)@),
             evidence@.0.before.loc() == self.cohort_loc(), evidence@.0.after.loc() == self.cohort_loc(),
             evidence@.0.event.success_order == Ordering::AcqRel,
