@@ -92,7 +92,7 @@ impl RejectedRecord {
 
 }
 
-pub(in crate::pool::banked_lifo) open spec fn rejected_lanes_match(
+pub open spec fn rejected_lanes_match(
     rows: Map<RejectedKey, RejectedRecord>, lanes: Map<nat, RejectedKey>,
 ) -> bool {
     forall|key: RejectedKey, actor: nat|
