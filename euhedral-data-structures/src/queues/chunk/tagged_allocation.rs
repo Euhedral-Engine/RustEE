@@ -61,6 +61,22 @@ pub(in crate::queues) closed spec fn initialized_tagged<T>(
 
 
 
+pub(in crate::queues::chunk) proof fn project_initial_tag<T>(
+    slots: Seq<TaggedSlot<T>>, initial: TaggedInitialization<T>, index: usize,
+)
+    requires initialized_tagged(slots, initial.0, initial.1@), index < slots.len(),
+    ensures
+        initial.0.contains_key(index),
+        initial.0[index].0.is_uninit(),
+        initial.0[index].0.id() == slots[index as int].value.id(),
+        initial.1@.contains(initial.0[index].2@.1),
+        initial.0[index].1.loc() == slots[index as int].state.loc(),
+        initial.0[index].1.hist().is_singleton(initial.0[index].2@.0, (EMPTY, initial.0[index].2@.1)),
+        sees_latest(initial.0[index].1, initial.1@, initial.0[index].2@.0),
+{
+    initial.0[index].1.get_timestamp_monotonic(initial.1@, initial.0[index].2@.1);
+}
+
 pub(in crate::queues) closed spec fn tagged_vacancy<T>(
     slots: Seq<TaggedSlot<T>>, index: usize, value: ViewAt<PointsTo<T>>, seen: ThreadView,
 ) -> bool {

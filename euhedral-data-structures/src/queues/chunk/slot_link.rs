@@ -14,9 +14,9 @@ pub(super) use tagged_release::TaggedRelease;
 
 use super::successor::native;
 #[cfg(verus_keep_ghost)]
-use super::{LINK, LINK_ADDRESS};
+use super::{EMPTY, LINK, LINK_ADDRESS};
 #[cfg(verus_keep_ghost)]
-use crate::queues::chunk::successor::verus::{LinkHandoff, LinkPublication, StagedSuccessor};
+use crate::queues::chunk::successor::verus::{LinkHandoff, LinkPublication, StagedLink};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::live::live_parts_valid;
 #[cfg(verus_keep_ghost)]
@@ -26,6 +26,10 @@ use crate::queues::verus::bounded_physical::{
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::front_history::{FrontRead, classify_acquire};
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::sp_credit::sees_latest;
+#[cfg(verus_keep_ghost)]
+use core::ptr;
 use euhedral_weak_memory::atomic_weak::PeekPublication;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{
@@ -108,11 +112,20 @@ impl ByteTag {
     #[inline(always)]
     #[verus_spec(
         with Tracked(point): Tracked<&mut AtomicPointsTo<u8>>, Tracked(view): Tracked<&mut ViewSeen>,
-            Tracked(staged): Tracked<&StagedSuccessor<T>> -> published: Tracked<LinkPublication<T, u8>>
+            Tracked(staged): Tracked<StagedLink<T>>, Tracked(successor): Tracked<&AtomicPointsTo<*mut T>>, Ghost(vacant): Ghost<nat>
+            -> published: Tracked<LinkPublication<T, u8>>
         requires
             self.loc() == old(point).loc(), self.loc() == staged.write().slot,
+            staged.write().cell.matches(*successor),
             old(view)@.contains(staged.write().cell.stored_at()),
+            sees_latest(*old(point), old(view)@, vacant),
+            old(view)@.contains(old(point).hist().thread_view(vacant)),
+            old(point).hist().get_value(vacant) == Some(EMPTY),
         ensures
+            sees_latest(*final(point), final(view)@, published@.receipt().timestamp),
+            vacant < published@.receipt().timestamp,
+            published@.receipt().order == Ordering::Release,
+            published@.receipt().message_view.contains(old(point).hist().thread_view(vacant)),
             published@.successor() == staged.write(), published@.marker() == LINK,
             published@.recorded_by(*final(point)), final(view)@.contains(old(view)@),
             store_release(*old(point), *final(point), old(view)@, final(view)@, LINK,
@@ -128,7 +141,7 @@ impl ByteTag {
     pub(super) fn publish_link<T>(&self) {
         proof_decl! { let tracked published; }
         {
-            proof_with! { Tracked(point), Tracked(view), Tracked(staged) => Tracked(published) }
+            proof_with! { Tracked(point), Tracked(view), Tracked(staged), Tracked(successor), Ghost(vacant) => Tracked(published) }
             native::publish_byte_link::<T>(&self.atomic);
         }
         proof_with! { |= Tracked(published) }
@@ -367,12 +380,21 @@ impl PointerTag {
     #[inline(always)]
     #[verus_spec(
         with Tracked(point): Tracked<&mut AtomicPointsTo<*mut u8>>, Tracked(view): Tracked<&mut ViewSeen>,
-            Tracked(staged): Tracked<&StagedSuccessor<T>> -> published: Tracked<LinkPublication<T, *mut u8>>
+            Tracked(staged): Tracked<StagedLink<T>>, Tracked(successor): Tracked<&AtomicPointsTo<*mut T>>, Ghost(vacant): Ghost<nat>
+            -> published: Tracked<LinkPublication<T, *mut u8>>
         requires
             self.loc() == old(point).loc(), self.loc() == staged.write().slot,
             marker.addr() == LINK_ADDRESS,
+            staged.write().cell.matches(*successor),
             old(view)@.contains(staged.write().cell.stored_at()),
+            sees_latest(*old(point), old(view)@, vacant),
+            old(view)@.contains(old(point).hist().thread_view(vacant)),
+            old(point).hist().get_value(vacant) == Some(ptr::null_mut::<u8>()),
         ensures
+            sees_latest(*final(point), final(view)@, published@.receipt().timestamp),
+            vacant < published@.receipt().timestamp,
+            published@.receipt().order == Ordering::Release,
+            published@.receipt().message_view.contains(old(point).hist().thread_view(vacant)),
             published@.successor() == staged.write(), published@.marker() == marker,
             published@.recorded_by(*final(point)), final(view)@.contains(old(view)@),
             store_release(*old(point), *final(point), old(view)@, final(view)@, marker,
@@ -388,7 +410,7 @@ impl PointerTag {
     pub(super) fn publish_link<T>(&self, marker: *mut u8) {
         proof_decl! { let tracked published; }
         {
-            proof_with! { Tracked(point), Tracked(view), Tracked(staged) => Tracked(published) }
+            proof_with! { Tracked(point), Tracked(view), Tracked(staged), Tracked(successor), Ghost(vacant) => Tracked(published) }
             native::publish_pointer_link::<T>(&self.atomic, marker);
         }
         proof_with! { |= Tracked(published) }

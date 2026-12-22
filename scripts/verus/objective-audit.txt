@@ -105,6 +105,7 @@ euhedral-data-structures/src/queues/chunk/tagged_payload.rs ReadableValue contai
 euhedral-data-structures/src/queues/chunk/tagged_payload/physical.rs TaggedBoundedState objective
 euhedral-data-structures/src/queues/chunk/successor/verus/mod.rs LinkHandoff objective
 euhedral-data-structures/src/queues/chunk/successor/verus/mod.rs LinkPublication objective
+euhedral-data-structures/src/queues/chunk/successor/verus/mod.rs StagedLink objective
 euhedral-data-structures/src/queues/chunk/successor/verus/mod.rs StagedSuccessor objective
 euhedral-data-structures/src/queues/chunk/successor/verus/mod.rs SuccessorRead objective
 euhedral-data-structures/src/queues/verus/chunk_access.rs SuccessorWrite objective
