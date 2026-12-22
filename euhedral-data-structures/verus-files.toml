@@ -109,6 +109,7 @@ proven = [
     "src/queues/vec_prefix.rs",
     "src/queues/verus/bounded_fifo.rs",
     "src/queues/verus/bounded_physical.rs",
+    "src/queues/verus/bounded_physical/rear.rs",
     "src/queues/verus/bounded_physical/terminal.rs",
     "src/queues/verus/bounded_reuse_view.rs",
     "src/queues/verus/bounded_spsc.rs",
