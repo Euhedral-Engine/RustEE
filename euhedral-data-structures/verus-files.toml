@@ -354,6 +354,7 @@ proven = [
     "tests/unit/queues/consumer_poll/tagged_fifo.rs",
     "tests/unit/queues/consumer_release.rs",
     "tests/unit/queues/core/actual_arc_role_control.rs",
+    "tests/unit/queues/core/multi_producer_epoch.rs",
     "tests/unit/queues/core/raw_chunk_retirement.rs",
 ]
 
