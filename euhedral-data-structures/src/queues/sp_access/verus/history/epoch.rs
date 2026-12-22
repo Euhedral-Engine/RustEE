@@ -113,6 +113,7 @@ impl MpEpochHistory {
                 let write = claim.installed().unwrap().0;
                 &&& prior.tip() < write.timestamp
                 &&& self.installed() == write.timestamp && self.tip() == write.timestamp
+                &&& after.hist().contains_timestamp(write.timestamp)
                 &&& store_insert_history(before, after, after.hist().value(write.timestamp),
                     write.timestamp, write.message_view)
                 &&& self.positions() == prior.positions().insert(

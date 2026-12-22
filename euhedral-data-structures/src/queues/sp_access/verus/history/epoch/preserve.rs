@@ -33,6 +33,7 @@ impl MpEpochHistory {
                 &&& prior.tip() < write.timestamp
                 &&& prior.positions()[prior.tip()] <= position
                 &&& self.installed() == write.timestamp && self.tip() == write.timestamp
+                &&& after.hist().contains_timestamp(write.timestamp)
                 &&& store_insert_history(before, after, after.hist().value(write.timestamp),
                     write.timestamp, write.message_view)
                 &&& self.positions() == prior.positions().insert(write.timestamp, position)
@@ -78,6 +79,7 @@ impl MpEpochHistory {
             self.before_recurrence(receipt.observation().stamp),
             prior.positions().contains_key(step.load_timestamp),
             prior.positions()[step.load_timestamp] < position,
+            after.hist().contains_timestamp(step.load_timestamp + 1),
             store_insert_history(before, after, after.hist().value(step.load_timestamp + 1),
                 step.load_timestamp + 1, step.store_message_view),
             self.positions() == prior.positions().insert(step.load_timestamp + 1, position),
