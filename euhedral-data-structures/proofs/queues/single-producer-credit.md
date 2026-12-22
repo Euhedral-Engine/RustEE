@@ -67,10 +67,11 @@ covering the staged successor. It also yields the right to reset the
 predecessor's pointer to null with Relaxed.
 
 For single-producer growth, the [cursor transition](../../src/queues/core/storage.rs)
-requires the Release for the same successor pointer and entry activation.
-It writes the successor cursor with Relaxed before granting the new epoch
-with Relaxed. The
-[growing boundary client](../../tests/unit/queues/chunk/growing_boundary.rs)
+requires the Release for the same prior cursor, boundary slot, successor
+pointer, and entry activation. The LINK Release consumes the staged right
+and issues separate producer and consumer receipts. The producer writes
+the successor cursor with Relaxed before granting the new epoch with
+Relaxed. The [growing boundary client](../../tests/unit/queues/chunk/growing_boundary.rs)
 recycles the old chunk after LINK and before either producer store. Live
 Core composition still needs to carry the producer's successor loan and
 supply the LINK receipt.

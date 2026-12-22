@@ -2,7 +2,10 @@
 //! Seals successor custody and the receipts that transfer it.
 
 use crate::queues::chunk::{Chunk, SlotStorage, raw_owner::ChunkLease};
+use crate::queues::queue_utils::RingLayout;
+use crate::queues::sp_access::verus::{EntryRight, ProducerTickets};
 use crate::queues::verus::chunk_access::SuccessorWrite;
+use crate::queues::verus::sp_credit::sees_latest;
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::{
     AtomicPointsTo, LoadData, StoreData, group_view_history, load_acquire, store_release,
@@ -19,12 +22,56 @@ pub(in crate::queues) tracked struct StagedSuccessor<T, S: SlotStorage<T>> {
     write: Ghost<SuccessorWrite<Chunk<T, S>>>,
 }
 
+/// The old physical cursor, its tip, the pending ticket state, and the ring size.
+pub(in crate::queues) type GrowthSource<C> = (AtomicPointsTo<*mut C>, nat, ProducerTickets, usize);
+
 pub(in crate::queues) tracked struct StagedLink<T> {
     write: Ghost<SuccessorWrite<T>>,
+    source: Option<Ghost<GrowthSource<T>>>,
 }
 
 impl<T> StagedLink<T> {
     pub(in crate::queues) closed spec fn write(&self) -> SuccessorWrite<T> { self.write@ }
+
+    pub(in crate::queues) closed spec fn source(&self) -> Option<GrowthSource<T>> {
+        match self.source { None => None, Some(source) => Some(source@) }
+    }
+}
+
+impl<T, S: SlotStorage<T>> StagedLink<Chunk<T, S>> {
+    pub(in crate::queues) proof fn bind_cursor(
+        tracked self,
+        tracked cursor: &AtomicPointsTo<*mut Chunk<T, S>>,
+        tracked prior: &ChunkLease<T, S>,
+        tracked entry: &EntryRight,
+        tracked tickets: &ProducerTickets,
+        tracked view: &ViewSeen,
+        ring: RingLayout, wire: i64, stamp: nat,
+    ) -> (tracked staged: Self)
+        requires
+            self.source().is_none(),
+            prior.binds(prior.pointer()), view@.contains(prior.initialized_at()),
+            sees_latest(*cursor, view@, stamp), cursor.hist().get_value(stamp) == Some(prior.pointer()),
+            entry.valid(), entry.activation() == tickets.active(),
+            entry.owner() == Some(tickets.positions().head),
+            prior.chunk_value().entry_location() == entry.activation().0,
+            prior.chunk_value().slot_values().len() == ring.slots(),
+            self.write().cell.loc() == prior.chunk_value().successor_location(),
+            {
+                let index = (wire as int / 2) % ring.slots() as int;
+                &&& 0 <= index < ring.slots()
+                &&& self.write().slot == S::physical_cell(prior.chunk_value().slot_values()[index])
+            },
+            tickets.valid(), tickets.visible(view@), !tickets.positions().bounded,
+            tickets.positions().pending.is_some(),
+            self.write().activation == tickets.positions().pending,
+            tickets.tail_word().hist().get_value(tickets.positions().tail_stamp) == Some(wire),
+        ensures
+            staged.write() == self.write(),
+            staged.source() == Some((*cursor, stamp, *tickets, ring.slots())),
+    {
+        StagedLink { write: Ghost(self.write()), source: Some(Ghost((*cursor, stamp, *tickets, ring.slots()))) }
+    }
 }
 
 impl<T, S: SlotStorage<T>> StagedSuccessor<T, S> {
@@ -53,9 +100,9 @@ impl<T, S: SlotStorage<T>> StagedSuccessor<T, S> {
             lease.value().binds(write.cell.lease.pointer()),
             write.cell.stored_at().contains(lease.thread_view()),
         ensures staged.0.write() == write, staged.0.matches(point), staged.0.custody() == lease.value(),
-            staged.1.write() == write,
+            staged.1.write() == write, staged.1.source().is_none(),
     {
-        (Self { lease, write: Ghost(write) }, StagedLink { write: Ghost(write) })
+        (Self { lease, write: Ghost(write) }, StagedLink { write: Ghost(write), source: None })
     }
 
     pub(super) proof fn into_owned(
@@ -133,9 +180,12 @@ pub(in crate::queues) tracked struct LinkPublication<T, A> {
 pub(in crate::queues) tracked struct ReleasedSuccessor<T> {
     successor: Ghost<SuccessorWrite<T>>,
     release: Ghost<StoreData>,
+    source: Ghost<GrowthSource<T>>,
 }
 
 impl<T> ReleasedSuccessor<T> {
+    pub(in crate::queues) closed spec fn source(&self) -> GrowthSource<T> { self.source@ }
+
     pub(in crate::queues) closed spec fn successor(&self) -> SuccessorWrite<T> { self.successor@ }
 
     pub(in crate::queues) closed spec fn receipt(&self) -> StoreData { self.release@ }
@@ -143,6 +193,18 @@ impl<T> ReleasedSuccessor<T> {
     pub(in crate::queues) open spec fn valid(&self) -> bool {
         &&& self.receipt().order == Ordering::Release
         &&& self.receipt().message_view.contains(self.successor().cell.stored_at())
+        &&& self.successor().activation == self.source().2.positions().pending
+    }
+
+    pub(in crate::queues) open spec fn issued(
+        staged: StagedLink<T>, receipt: StoreData, result: Option<Self>,
+    ) -> bool {
+        match staged.source() {
+            None => result.is_none(),
+            Some(source) => result matches Some(released)
+                && released.valid() && released.source() == source
+                && released.successor() == staged.write() && released.receipt() == receipt,
+        }
     }
 }
 
@@ -152,16 +214,6 @@ impl<T, A> LinkPublication<T, A> {
     pub(in crate::queues) closed spec fn marker(&self) -> A { self.marker@ }
 
     pub(in crate::queues) closed spec fn receipt(&self) -> StoreData { self.release@ }
-
-    pub(in crate::queues) proof fn released_successor(&self, point: AtomicPointsTo<A>)
-        -> (tracked released: ReleasedSuccessor<T>)
-        requires self.recorded_by(point),
-        ensures
-            released.valid(),
-            released.successor() == self.successor(), released.receipt() == self.receipt(),
-    {
-        ReleasedSuccessor { successor: Ghost(self.successor()), release: Ghost(self.receipt()) }
-    }
 
     pub(in crate::queues) closed spec fn recorded_by(&self, point: AtomicPointsTo<A>) -> bool {
         &&& point.loc() == self.successor@.slot
@@ -194,21 +246,35 @@ impl<T> LinkHandoff<T> {
 }
 
 pub(super) proof fn published_link<T, A>(
-    successor: SuccessorWrite<T>, old_point: AtomicPointsTo<A>, point: AtomicPointsTo<A>, marker: A,
+    tracked staged: StagedLink<T>, old_point: AtomicPointsTo<A>, point: AtomicPointsTo<A>, marker: A,
     before: ThreadView, after: ThreadView, release: StoreData,
-) -> (tracked publication: LinkPublication<T, A>)
+) -> (tracked result: (LinkPublication<T, A>, Option<ReleasedSuccessor<T>>))
     requires
-        old_point.loc() == successor.slot,
-        before.contains(successor.cell.stored_at()),
+        old_point.loc() == staged.write().slot,
+        before.contains(staged.write().cell.stored_at()),
         release.order == Ordering::Release,
+        staged.source().is_some() ==> staged.write().activation == staged.source().unwrap().2.positions().pending,
         store_release(old_point, point, before, after, marker, release.timestamp, release.message_view),
     ensures
-        publication.successor() == successor,
-        publication.marker() == marker,
-        publication.receipt() == release,
-        publication.recorded_by(point),
+        result.0.successor() == staged.write(),
+        result.0.marker() == marker,
+        result.0.receipt() == release,
+        result.0.recorded_by(point),
+        ReleasedSuccessor::issued(staged, release, result.1),
 {
-    LinkPublication { successor: Ghost(successor), marker: Ghost(marker), release: Ghost(release) }
+    ThreadView::contains_strict_contains(after, before);
+    ThreadView::contains_trans(after, before, staged.write().cell.stored_at());
+    let tracked publication = LinkPublication {
+        successor: Ghost(staged.write()), marker: Ghost(marker), release: Ghost(release),
+    };
+    let ghost write = staged.write();
+    let tracked cursor = match staged.source {
+        None => None,
+        Some(source) => Some(ReleasedSuccessor {
+            successor: Ghost(write), release: Ghost(release), source: Ghost(source@),
+        }),
+    };
+    (publication, cursor)
 }
 
 pub(super) proof fn acquired_link<T, A>(

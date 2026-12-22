@@ -276,7 +276,7 @@ pub(in crate::queues) proof fn compact_bounded_slots_match<T: CompactPointer>(
         protocol.matches_physical_slots(),
 {}
 
-proof fn tagged_physical_cell_matches<T>(slot: TaggedSlot<T>)
+pub(in crate::queues::chunk) proof fn tagged_physical_cell_matches<T>(slot: TaggedSlot<T>)
     ensures TaggedSlot::<T>::physical_cell(slot) == slot.bounded_word(),
 {}
 

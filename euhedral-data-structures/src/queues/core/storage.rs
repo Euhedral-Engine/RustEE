@@ -202,6 +202,10 @@ impl<C> ProducerState<C> {
                 -> writes: (Ghost<StoreData>, Ghost<StoreData>, Ghost<ThreadView>)
         requires
             old(points).loc() == self.tail_chunk_loc(),
+            *old(points) == linked.source().0,
+            previous == linked.source().1,
+            *old(tickets) == linked.source().2,
+            config.ring_layout().slots() == linked.source().3,
             sees_latest(*old(points), old(view)@, previous),
             linked.successor().cell.lease.pointer() == next,
             linked.valid(),

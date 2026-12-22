@@ -14,7 +14,9 @@ broadcast use {group_view_history, group_thread_view_axioms};
 
 #[verus_verify]
 fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
-    use crate::queues::chunk::empty_slots::tagged_initialization_matches;
+    use crate::queues::chunk::empty_slots::{
+        tagged_initialization_matches, tagged_physical_cell_matches,
+    };
     use crate::queues::chunk::raw_owner::{DetachedChunk, borrow_raw, recover_raw};
     use crate::queues::chunk::tagged_allocation::project_initial_tag;
     use crate::queues::chunk::{Chunk, ring::Ring};
@@ -215,14 +217,25 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
             proof_with! { Tracked(&mut next), Tracked(&mut seen), Tracked(new_lease), Tracked(new_view), Tracked(Some(&successor_entry)), Ghost(slot.state.loc()), Ghost(null_stamp) => (Tracked(staged), Tracked(staged_link), _) }
             chunk.successor().stage(new_pointer);
         }
-        proof_decl! { let ghost before_link = seen@; }
+        proof_decl! {
+            let ghost before_link = seen@;
+            tail_point.get_timestamp_monotonic(seen@, tail_initial_view@);
+            next_tickets.tail_word().get_timestamp_monotonic(seen@, credit_seen@);
+            next_tickets.epoch_word().get_timestamp_monotonic(seen@, credit_seen@);
+            slot.bounded_word_is_tag();
+            tagged_physical_cell_matches(*slot);
+            let tracked bound = staged_link.bind_cursor(
+                &tail_point, &owner, &first_entry, &next_tickets, &seen, config.ring_layout(), 2, tail_stamp,
+            );
+            let tracked producer_receipt;
+        }
         {
-            proof_with! { Tracked(&mut tag), Tracked(&mut seen), Tracked(staged_link), Tracked(&next), Ghost(start.0) => Tracked(published) }
+            proof_with! { Tracked(&mut tag), Tracked(&mut seen), Tracked(bound), Tracked(&next), Ghost(start.0) => (Tracked(published), Tracked(producer_receipt)) }
             slot.state.publish_link::<Chunk<u64>>();
         }
         proof! {
             assert(seen@.contains(before_link));
-            released = published.released_successor(tag);
+            released = producer_receipt.tracked_unwrap();
         }
     }
     proof_decl! {
