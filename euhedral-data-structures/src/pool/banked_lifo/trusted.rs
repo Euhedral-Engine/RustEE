@@ -342,8 +342,11 @@ pub(in crate::pool) use slot_actors::{ActorPhase, RawActorRight, SlotActor, Slot
 pub(super) type SlotActorCatalog = ();
 
 #[cfg(verus_keep_ghost)]
+pub(super) type ActorPermitMap = vstd::tokens::MapToken<vstd::prelude::nat, ActorPhase, SlotActor>;
+
+#[cfg(verus_keep_ghost)]
 pub(in crate::pool) type SlotActorPermits = (
-    vstd::tokens::MapToken<vstd::prelude::nat, ActorPhase, SlotActor>,
+    ActorPermitMap,
     vstd::tokens::MapToken<
         vstd::prelude::nat,
         Option<(vstd::tokens::InstanceId, vstd::prelude::nat)>,
