@@ -98,9 +98,12 @@ pub type PointerMpmcQueue<T> = Queue<T, Multi, Multi, PointerSlot<T>>;
 /// Multi-producer reservation and resize proofs require less than one full counter cycle between each
 /// tail or epoch write actually observed and a dependent compare-and-exchange. A full cycle spans
 /// `2^63` item positions. The condition applies per observation regardless of elapsed time, throughput,
-/// or total queue lifetime. The queue-level proof still needs to establish coherence across the tail,
-/// epoch, and head observations, logical ticket progress, and custody of chunks and slots.
-/// Safe-API behavior across a full cycle in this interval remains unresolved.
+/// or total queue lifetime. At a successful epoch renewal, the logical epoch must be at or ahead
+/// of the observed head by strictly less than one full cycle. That distance includes any head
+/// progress the producer has yet to observe.
+///
+/// Unbounded queues have no configured item cap. The counter conditions have no runtime
+/// enforcement. Safe-API behavior outside them remains unresolved.
 ///
 /// The queue's tail, head, epoch, configuration and consumer lock each live alone in a 128-byte block,
 /// in the order and with the isolation upstream gets from its `TailPad`/`MidPad` chain; see

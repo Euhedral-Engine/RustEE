@@ -906,7 +906,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
     let Some(file) = path.strip_prefix("euhedral-data-structures/src/") else {
         return problems;
     };
-    if let Some((operation, access)) = match file {
+    let resize_epoch_access = match file {
         "queues/sp_access/native/resize.rs" => Some((
             "mp_install_epoch",
             "atomic.store(epoch, Ordering::Release, Tracked(view), Tracked(point))",
@@ -916,13 +916,14 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             "atomic.load(Ordering::Acquire, Tracked(view), Tracked(point))",
         )),
         _ => None,
-    } {
-        if !one_word_effect(tokens, operation, access) {
-            problems.push((
-                1,
-                format!("resize epoch visibility: {operation} must use the recorded atomic access"),
-            ));
-        }
+    };
+    if let Some((operation, access)) = resize_epoch_access
+        && !one_word_effect(tokens, operation, access)
+    {
+        problems.push((
+            1,
+            format!("resize epoch visibility: {operation} must use the recorded atomic access"),
+        ));
     }
     let implementations: &[(&str, &str)] = match file {
         "queues/chunk.rs" => &[

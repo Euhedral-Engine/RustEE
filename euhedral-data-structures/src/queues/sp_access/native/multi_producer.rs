@@ -7,15 +7,17 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use super::super::verus::{
-    MpEpochHistory, MpQueueWords, MpTailHistory, TailReservation, TicketEvidence,
+    HeadRight, MpEpochHistory, MpQueueWords, MpTailHistory, TailReservation, TicketEvidence,
     TicketObservation, tail_reservation, ticket_observation,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::queue_utils::{INCREMENT, RESIZING};
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::sp_credit::{exact_wrapping_credit, represents};
+use crate::queues::verus::sp_credit::{TICKET_PERIOD, exact_wrapping_credit, represents};
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::ticket_period::reservation_count;
+use crate::queues::verus::ticket_period::{
+    exact_observed_head_distance, reservation_count, unsigned_ticket_distance,
+};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{
     AtomicPointsTo, LoadData, UpdateData, group_view_history, load_acquire, update_fail,
@@ -101,29 +103,34 @@ impl QueueWord {
     }
 
     /// The epoch CAS preserves the observed logical epoch across matching writes.
-    /// The caller relates the observed tail and head writes to the logical credit calculation.
+    /// A matching epoch write must be within one unsigned period of the observed head.
     #[inline(always)]
     #[verus_spec(result =>
         with Tracked(epoch): Tracked<&mut AtomicPointsTo<i64>>, Tracked(progress): Tracked<&mut MpEpochHistory>,
             Tracked(view): Tracked<&mut ViewSeen>,
             Ghost(tail_read): Ghost<TicketEvidence>, Ghost(epoch_read): Ghost<TicketEvidence>,
-            Ghost(head_read): Ghost<TicketEvidence>, Ghost(head_point): Ghost<AtomicPointsTo<i64>>,
+            Ghost(head_read): Ghost<TicketEvidence>, Ghost(head_right): Ghost<HeadRight>,
             Ghost(words): Ghost<MpQueueWords>, Ghost(positions): Ghost<(int, int)>
             -> observed: (Ghost<Option<TicketEvidence>>, Ghost<UpdateData>)
         requires
             self.loc() == old(epoch).loc(), self.loc() == words.epoch(),
             old(progress).valid(*old(epoch)),
-            tail_read.observation().word == words.tail(), head_point.loc() == words.head(),
+            tail_read.observation().word == words.tail(), head_right.word().loc() == words.head(),
             epoch_read.recorded(*old(epoch), old(view)@),
-            head_read.recorded(head_point, old(view)@),
+            head_right.valid(), head_read.recorded(head_right.word(), old(view)@),
             old(view)@.contains(tail_read.observation().seen),
             current == epoch_read.observation().ticket == tail_read.observation().ticket,
             head == head_read.observation().ticket,
             0 < window, window == words.window(),
             represents(current, positions.0), represents(head, positions.1),
-            0 <= positions.0 - positions.1 < window,
+            unsigned_ticket_distance(current, head) < window as u64,
+            head_right.positions()[head_read.observation().stamp] == positions.1,
             old(progress).positions()[epoch_read.observation().stamp] == positions.0,
             old(progress).before_recurrence(epoch_read.observation().stamp),
+            forall |read: nat| #[trigger] old(epoch).hist().get_value(read) == Some(current)
+                && (old(epoch).get_timestamp(old(view)@) matches Some(floor) && floor <= read)
+                && !old(epoch).hist().contains_timestamp(read + 1)
+                ==> 0 <= positions.0 - positions.1 < TICKET_PERIOD,
             old(progress).renewal_fits(*old(epoch), old(view)@, current, positions.1 + window),
         ensures
             final(progress).valid(*final(epoch)),
@@ -140,6 +147,8 @@ impl QueueWord {
                     &&& previous == current
                     &&& epoch_read.observation().stamp <= observed.1@.load_timestamp
                     &&& old(progress).positions()[observed.1@.load_timestamp] == positions.0
+                    &&& unsigned_ticket_distance(current, head) as int == positions.0 - positions.1
+                    &&& 0 <= positions.0 - positions.1 < window
                     &&& final(progress).installed() == old(progress).installed()
                     &&& final(progress).tip() == if old(progress).tip() < observed.1@.load_timestamp + 1 {
                         observed.1@.load_timestamp + 1
@@ -179,9 +188,10 @@ impl QueueWord {
         };
         proof_decl! {
             broadcast use ticket_observation;
-            exact_wrapping_credit(head, current, window, positions.1, positions.0);
+            exact_wrapping_credit(head, head, window, positions.1, positions.1);
             let ghost evidence = if result.is_ok() {
                 assert(old(epoch).hist().get_value(event.load_timestamp) == Some(current));
+                exact_observed_head_distance(current, head, positions.0, positions.1);
                 progress.record_renewal(*old(epoch), *epoch, old(view)@, epoch_read, next, event, positions.1 + window);
                 let entry = TicketEvidence { observation: TicketObservation {
                     word: self.loc(), ticket: next, stamp: event.load_timestamp + 1,
