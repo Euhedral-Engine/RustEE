@@ -1891,6 +1891,18 @@ fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
         ),
         (
             CORE,
+            "Self::retire_arc_adoption(self);",
+            "",
+            "queue Arc adoption retirement belongs to Core::drop",
+        ),
+        (
+            CORE,
+            "Self::retire_arc_adoption(self);",
+            "Self::retire_arc_adoption(self); Self::retire_arc_adoption(self);",
+            "queue Arc adoption retirement belongs to Core::drop",
+        ),
+        (
+            CORE,
             "chunk = next;",
             "std::mem::forget(_boxed); chunk = next;",
             "cleanup effects",

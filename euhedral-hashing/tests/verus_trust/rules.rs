@@ -941,6 +941,20 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
     let Some(file) = path.strip_prefix("euhedral-data-structures/src/") else {
         return problems;
     };
+    let adoption_retirement_sites = tokens
+        .iter()
+        .filter(|token| token.text == "retire_arc_adoption")
+        .count();
+    let expected_retirement_sites = usize::from(matches!(
+        file,
+        "queues/core.rs" | "queues/core/assembly/arc_adoption.rs"
+    ));
+    if adoption_retirement_sites != expected_retirement_sites {
+        problems.push((
+            1,
+            "queue Arc adoption retirement belongs to Core::drop".to_owned(),
+        ));
+    }
     let unsafe_impl_count = tokens
         .windows(2)
         .filter(|pair| pair[0].text == "unsafe" && pair[1].text == "impl")
@@ -992,6 +1006,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         "queues/core.rs" => &[(
             "impl<T, S: SlotStorage<T>> Drop for Core<T, S> {",
             "fn drop(&mut self) {
+                Self::retire_arc_adoption(self);
                 let mut chunk = unsafe { self.consumer.read_chunk() };
                 while !chunk.is_null() {
                     let (_boxed, next) = unsafe { super::chunk::raw_owner::reclaim_chunk(chunk) };
@@ -1366,7 +1381,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             tokens,
             &[(
                 "register_arc",
-                "open_atomic_invariant!(_owner.adoption.borrow().invariant.inner() => phase => {
+                "open_atomic_invariant!(_owner.adoption.borrow().tracked_borrow().invariant.inner() => phase => {
                      proof {
                          let tracked Unpublished { permit: mut adopted } = pending;
                          phase.0.agree(&adopted);

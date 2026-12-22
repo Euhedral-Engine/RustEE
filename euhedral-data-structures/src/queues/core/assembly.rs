@@ -74,7 +74,7 @@ pub(crate) struct Core<T, S: SlotStorage<T> = TaggedSlot<T>> {
     #[allow(dead_code, reason = "the initial allocation right is erased")]
     bounded_chunk: Tracked<Option<InitialChunk<T, S>>>,
     #[allow(dead_code, reason = "the Arc adoption permission is erased")]
-    adoption: Tracked<ArcAdoption>,
+    adoption: Tracked<Option<ArcAdoption>>,
 }
 
 verus! {
@@ -228,6 +228,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             initialized_for(&core.role_fields().consumer_flag(), (roles.2, roles.3), consumer_held),
             core.owns_first_chunk_slots(roles.4@),
             core.accepts_adoption(roles.5@),
+            core.has_adoption_phase(),
     )]
     pub(in crate::queues) fn new(
         chunk_size: usize,
@@ -266,6 +267,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             core.ring_layout().slots() > capacity,
             core.starts_bounded(capacity as u64, roles.4@),
             core.accepts_adoption(roles.5@),
+            core.has_adoption_phase(),
     )]
     pub(in crate::queues) fn bounded(
         capacity: usize,
@@ -312,6 +314,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             core.bounded_capacity() == if config.bounded_mode() { Some(config.configured_capacity()) } else { None },
             initial.5@.matches(config, core.tail_counter(), core.head_counter(), core.epoch_counter()),
             core.accepts_adoption(initial.7@),
+            core.has_adoption_phase(),
             config.bounded_mode() ==> core.bounded_chunk@.unwrap().seen() == initial.6@@,
             config.bounded_mode() ==> core.retains_first_chunk(initial.4@.0@.pointer(), initial.4@.0@.slot_values()),
     )]
@@ -409,6 +412,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             *initial.0@.value() == false,
             core.owns_first_chunk_slots(initial.1@),
             core.accepts_adoption(initial.2@),
+            core.has_adoption_phase(),
             initial.1@.0@.pointer() == first,
             initial.1@.0@.slot_values() == lease.chunk_value().slot_values(),
             initial.1@.1 == slot_custody,
@@ -469,7 +473,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             config: CachePadded::new(config),
             mc_lock: CachePadded::new(claim),
             bounded_chunk: verus_exec_expr! { Tracked(bounded_chunk) },
-            adoption: verus_exec_expr! { Tracked(adoption) },
+            adoption: verus_exec_expr! { Tracked(Some(adoption)) },
         };
         proof! { core.unpublished_here(&pending); }
         proof_with! { |= (Tracked(waiting), Tracked(first_slots), Tracked(pending)) }
