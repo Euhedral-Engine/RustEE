@@ -223,6 +223,17 @@ impl RingLayout {
         self.mask
     }
 
+    #[inline(always)]
+    #[allow(dead_code, reason = "the exponent is erased from the native slot lookup")]
+    pub(in crate::queues) fn slot_exponent(&self) -> (out: Ghost<nat>)
+        ensures out@ <= 30, self.slots() == pow2(out@),
+        opens_invariants none
+        no_unwind
+    {
+        proof { use_type_invariant(self); }
+        Ghost(choose|shift: nat| shift <= 30 && self.slots() == #[trigger] pow2(shift))
+    }
+
     #[inline]
     pub(crate) fn index(&self, position: i64) -> (index: usize)
         ensures
@@ -292,12 +303,11 @@ fn ring_index(position: u64, mask: u64) -> (slot: usize)
 
 #[inline(always)]
 #[verus_spec(exhausted =>
-    with Ghost(config): Ghost<Config>, Ghost(positions): Ghost<(int, int)>
+    with Ghost(positions): Ghost<(int, int)>
     requires
-        config.valid_credit_window(),
         represents(tail, positions.0),
         represents(epoch, positions.1),
-        0 <= positions.1 - positions.0 <= config.credit_window(),
+        0 <= positions.1 - positions.0 <= i64::MAX,
     ensures exhausted <==> positions.0 == positions.1,
     opens_invariants none
     no_unwind

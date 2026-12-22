@@ -75,6 +75,24 @@ pub(in crate::queues) open spec fn covers_head_message(head: HeadRight, floor: H
     &&& floor.seen.contains(head.word().hist().thread_view(floor.stamp))
 }
 
+/// A later head Release leaves an already acquired message and its view intact.
+pub(in crate::queues) proof fn retain_acquired_head(
+    before: HeadRight, after: HeadRight, floor: HeadFloor, wire: i64, position: int, write: StoreData,
+)
+    requires
+        covers_head_message(before, floor),
+        before.valid(),
+        after.positions() == before.positions().insert(write.timestamp, position),
+        store_insert_history(before.word(), after.word(), wire, write.timestamp, write.message_view),
+    ensures covers_head_message(after, floor),
+{
+    assert(before.word().hist().contains_timestamp(floor.stamp));
+    assert(floor.stamp != write.timestamp);
+    assert(after.positions()[floor.stamp] == before.positions()[floor.stamp]);
+    assert(after.word().hist().thread_view(floor.stamp) == before.word().hist().thread_view(floor.stamp));
+    before.word().get_timestamp_loc(after.word(), floor.seen);
+}
+
 /// Records the exact message observed by the existing head Acquire.
 pub(in crate::queues) proof fn after_head_acquire(
     head: HeadRight, floor: HeadFloor, before: ThreadView, actual: i64, read: LoadData,
