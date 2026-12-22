@@ -38,7 +38,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             0 <= self.slot_index(position) < binding.slot_values().len(),
             *slot == binding.slot_values()[self.slot_index(position)],
     )]
-    pub(in crate::queues) unsafe fn bounded_head_slot<'a>(&'a self, position: i64) -> &'a S {
+    pub(in crate::queues) unsafe fn bounded_head_slot(&self, position: i64) -> &S {
         proof_decl! {
             let tracked initial = self.bounded_chunk.borrow().tracked_borrow();
             let tracked (lease, pointer_right) = initial.head_loan(
