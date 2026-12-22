@@ -1300,7 +1300,7 @@ impl BankedLifo {
         }
         let epoch = &self.epochs[id];
         proof_decl! {
-            epoch.ref_count().expose_budget();
+            epoch.count_budget();
             let tracked pin = lifetime.into_pin(vs@);
             let tracked retired;
         }

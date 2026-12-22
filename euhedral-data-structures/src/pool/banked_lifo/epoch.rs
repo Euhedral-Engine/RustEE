@@ -130,6 +130,13 @@ impl Epoch {
 
     pub(super) closed spec fn ref_count(&self) -> &EpochCount { &self.refs }
 
+    pub(super) proof fn count_budget(&self)
+        requires self.wf(),
+        ensures self.key().budget == (self.ref_count().key().1, self.ref_count().key().2),
+    {
+        self.ref_count().expose_budget();
+    }
+
     pub(super) closed spec fn permanent(&self) -> bool { self.permanent@.is_some() }
 
     pub(super) open spec fn vacant(&self, zero: EpochZero, writer: EpochWriter, view: ThreadView) -> bool {

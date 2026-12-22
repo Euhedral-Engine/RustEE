@@ -86,6 +86,7 @@ impl InvariantPredicate<Key, State> for EpochPred {
             let number = anchor.unwrap().value();
             &&& phase.anchor == Some(number)
             &&& 0 <= number < key.2
+            &&& !phase.assignments.dom().contains(number)
             &&& phase.charges == phase.assignments.dom().insert(number)
             &&& phase.slot.unwrap().matches_number(anchor.unwrap())
             &&& phase.slot.unwrap().anchor_registration().unwrap().0 == key.1
@@ -683,6 +684,7 @@ impl EpochCount {
                             let original = anchor.unwrap().value();
                             assert(prior.charges =~= prior.assignments.dom().insert(original));
                             assert(prior.charges.contains(original));
+                            assert(prior.assignments.dom() =~= prior.charges.remove(original));
                             if word == 1 {
                                 let current = prior.slot.unwrap();
                                 assert(prior.charges =~= Set::empty().insert(pin.0));
@@ -699,9 +701,17 @@ impl EpochCount {
                                 self.current_anchor(bitmap, ready, &slot, &number, vs@);
                                 retired = (None, Some((EpochZero { zero, retired: Some(held.origin), point }, slot, number)),
                                     Ghost((before, point, event)));
+                                let empty = ledger.value();
+                                assert(anchor.is_none() && empty.anchor.is_none() && empty.slot.is_none());
+                                assert(empty.assignments.dom() =~= empty.charges);
+                                assert(empty.region.first == event.load_timestamp + 1 && empty.region.last == empty.region.first);
+                                assert(point.hist().value(empty.region.last) == 0);
+                                assert(point.hist().thread_view(empty.region.first) == empty.publication);
+                                assert(valid_charges(empty.assignments, self.key().1, self.key().2));
                                 assert(EpochPred::inv(self.key(), (point, (ledger, anchor))));
                             } else if anchor.unwrap().value() == pin.0 {
                                 let ghost next = prior.charges.remove(pin.0).choose();
+                                assert(prior.assignments.dom().contains(next));
                                 let tracked replacement = self.model.borrow().release_anchor(pin.0, next, region, &mut ledger, held.pin, right);
                                 let tracked slot = self.model.borrow().live_slot(prior.slot.unwrap(), &ledger);
                                 let tracked number = anchor.tracked_take();
@@ -710,6 +720,7 @@ impl EpochCount {
                                 let tracked (charge, installed) = bitmap.exchange_epoch_anchor(bitmap_credit, slot.borrow_bit(), number, replacement);
                                 anchor = Some(installed);
                                 let advanced = ledger.value();
+                                assert(advanced.assignments.dom() =~= prior.assignments.dom().remove(next));
                                 assert(advanced.charges =~= advanced.assignments.dom().insert(next));
                                 assert(EpochPred::inv(self.key(), (point, (ledger, anchor))));
                                 retired = (Some(charge), None, Ghost((before, point, event)));
