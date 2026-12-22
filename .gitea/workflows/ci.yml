@@ -533,7 +533,7 @@ jobs:
       run:
         shell: bash
     env:
-      ARBITER_ARGS: "--threads 8 --mem 6G"
+      ARBITER_ARGS: "--threads 8 --mem 8G"
       ARBITER_EST: "600"
     steps:
       - uses: actions/checkout@v4
