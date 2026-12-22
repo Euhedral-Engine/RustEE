@@ -170,7 +170,7 @@ impl BankedLifo {
             let tracked receipt;
         }
         let exchanged = {
-            proof_with! { Tracked(&mut *vs), Tracked(None), Tracked(dependency), Ghost((0u32, id)),
+            proof_with! { Tracked(&mut *vs), Tracked(None), Tracked(dependency), Tracked(None), Ghost((0u32, id)),
             Ghost((0u32, empty)), Ghost(CohortAction::Clear), Tracked(edit), Tracked(backing),
             Tracked(debts), Tracked(None), Tracked(None) => Tracked(receipt) }
             head.fast.tagged.compare_cohort(expected, next)
