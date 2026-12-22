@@ -113,7 +113,7 @@ impl BankedLifo {
                 &&& proposal.0.value().binding.key == self.records@[index as int].key()
                 &&& proposal.0.value().binding.matches(&self.free_records, index)
                 &&& proposal.0.value().view == final(view)@
-                &&& proposal.0.value().fields.slot.point.hist().get_value(proposal.0.value().fields.slot.last) == Some(slot as u64)
+                &&& proposal.0.value().fields.slot.point.hist().get_value(proposal.0.value().fields.slot.last) == Some(slot)
                 &&& proposal.0.value().epoch == origin.identity() && proposal.0.value().epoch_reset == origin.reset()
                 &&& CohortRecords::proposed_root(self.encoding, (available, previous), ((available + 1) as u32, index),
                     self.free_records.start_id(), CohortAction::Push, Some(proposal), final(view)@, self.backing_id())
