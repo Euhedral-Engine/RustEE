@@ -13,7 +13,8 @@ use crate::pool::banked_lifo::trusted::debt_calls::{
 };
 use crate::pool::banked_lifo::trusted::id_model::OccupationId;
 use crate::pool::banked_lifo::trusted::inventory::{Revision, bitmap_inventory};
-use crate::pool::banked_lifo::trusted::root_records::{CohortMessage, exact_debt};
+use crate::pool::banked_lifo::trusted::refs_model::RecordPublication;
+use crate::pool::banked_lifo::trusted::root_records::{CohortMessage, PublicationKey, exact_debt};
 use crate::pool::banked_lifo::trusted::slot_actors::{ParkedActors, SlotActorCatalog};
 
 verus! {
@@ -57,6 +58,18 @@ impl PredecessorCensus {
         {
             let key = root.identity.unwrap();
             Some((key, self.occupation(key).unwrap()))
+        } else {
+            None
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn live_remainder(self, key: DebtKey) -> Option<(PublicationKey, RecordPublication)> {
+        let ledger = self.ledger();
+        if ledger.discharged.dom().contains(key) && ledger.discharged[key].bitmap_receipt().is_none()
+            && self.revision().has_occupation(ledger.discharged[key].units().publication.value().binding.occupation)
+        {
+            let paid = ledger.discharged[key].units();
+            Some(((paid.publication.instance_id(), paid.birth), paid.publication.value()))
         } else {
             None
         }
