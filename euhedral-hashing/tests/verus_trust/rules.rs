@@ -1672,6 +1672,31 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             "producer cursor",
         ));
     }
+    if file == "queues/core/storage/entry.rs" {
+        let mut declarations = tokens
+            .windows(3)
+            .filter(|site| site[1].text == "fn" && site[2].text == "observe_tail_entry");
+        if declarations
+            .next()
+            .is_none_or(|site| site[0].text != "unsafe")
+            || declarations.next().is_some()
+        {
+            problems.push((
+                1,
+                "producer entry: observe_tail_entry must be unsafe".to_owned(),
+            ));
+        }
+        problems.extend(required_effects(
+            tokens,
+            &[(
+                "observe_tail_entry",
+                "let pointer = { self.read_chunk() };
+                 let chunk = verus_exec_expr! { unsafe { borrow_raw(pointer, Tracked(lease), Tracked(&*view)) } };
+                 { chunk.entry_marker().observe(waiting); } ()",
+            )],
+            "producer entry",
+        ));
+    }
     if file == "queues/core.rs" {
         problems.extend(required_effects(
             tokens,
@@ -1721,8 +1746,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                     "if self.config.is_bounded() { return unsafe { self.sp_refresh_credit(tail) }; }
                      let waiting_for_entry = unsafe { self.producer.waiting() };
                      if *waiting_for_entry {
-                        let chunk = self.producer.read_chunk();
-                        unsafe { &*chunk }.consumer_entered.observe(waiting_for_entry);
+                        unsafe { self.producer.observe_tail_entry(waiting_for_entry) };
                      }
                      if !*waiting_for_entry && let Some(epoch) = unsafe { self.sp_refresh_credit(tail) } {
                         return Some(epoch);

@@ -234,6 +234,7 @@ proven = [
     "src/queues/core/indexing.rs",
     "src/queues/core/initial_chunk.rs",
     "src/queues/core/storage.rs",
+    "src/queues/core/storage/entry.rs",
     "src/queues/core_config.rs",
     "src/queues/partition_traversal.rs",
     "src/queues/partitioned/accessors.rs",

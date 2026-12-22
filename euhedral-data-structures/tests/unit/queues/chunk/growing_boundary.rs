@@ -309,6 +309,8 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
         assert(successor_entry.entry().unwrap().floor == floor);
         assert(marker_event.write.unwrap().message_view.contains(floor.seen));
         assert(marker_event.write.unwrap().order == Ordering::Release);
+        let ghost marker_after = seen@;
+        assert(sees_latest(successor_entry.word(), marker_after, successor_entry.latest()));
         assert(tag.hist().get_value(cleared.timestamp) == Some(EMPTY));
         assert(last_tag.hist().get_value(last_clear.timestamp) == Some(EMPTY));
         assert(next.hist().get_value(reset.timestamp) == Some(ptr::null_mut::<Chunk<u64>>()));
@@ -359,6 +361,37 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
         assert(next_tickets.active() == successor_entry.activation());
         assert(cache.current_for(next_tickets));
         assert(cache.floor().is_none() && cache.renewed().is_none());
+    }
+    proof_decl! {
+        let ghost before_join = producer_view@;
+        producer_view = producer_view.join(consumer_view);
+        assert(producer_view@.contains(consumer_view@));
+        assert(producer_view@.contains(marker_after));
+        tail_point.get_timestamp_monotonic(producer_view@, before_join);
+        successor_entry.word().get_timestamp_monotonic(producer_view@, marker_after);
+        let ghost tail_sample;
+        let ghost entry_sample;
+    }
+    {
+        let waiting_for_entry = unsafe {
+            proof_with! { Tracked(&mut waiting) }
+            producer.waiting()
+        };
+        unsafe {
+            proof_with! { Ghost(followed), Ghost(cursor_write.timestamp), Tracked(&new_owner), Tracked(&tail_point),
+            Tracked(&mut producer_view), Tracked(&successor_entry), Tracked(&mut cache), Tracked(&next_tickets)
+            => (Ghost(tail_sample), Ghost(entry_sample), _) }
+            producer.observe_tail_entry(waiting_for_entry);
+        }
+        proof! {
+            assert(tail_sample.order == Ordering::Relaxed);
+            assert(tail_sample.timestamp == cursor_write.timestamp);
+            assert(entry_sample.order == Ordering::Acquire);
+            assert(!*waiting_for_entry);
+            assert(entry_sample.timestamp == marker_event.write.unwrap().timestamp);
+            assert(cache.floor() == Some(floor));
+            assert(producer_view@.contains(floor.seen));
+        }
     }
     let _successor_box = verus_exec_expr! {
         unsafe { recover_raw(followed, Tracked(new_owner), Tracked(consumer_view)) }

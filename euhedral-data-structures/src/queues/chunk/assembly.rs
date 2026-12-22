@@ -75,7 +75,6 @@ impl<T, S: SlotStorage<T>> Chunk<T, S> {
     }
 
     #[inline(always)]
-    #[allow(dead_code, reason = "the checked successor loan uses this projection")]
     #[verus_spec(marker =>
         ensures marker.loc() == self.entry_location(),
         opens_invariants none

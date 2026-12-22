@@ -1,5 +1,8 @@
 // verus: proven
 //! The native head and tail cursor fields.
+
+mod entry;
+
 use super::{Config, QueueWord};
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::successor::verus::ReleasedSuccessor;
