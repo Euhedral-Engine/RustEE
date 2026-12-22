@@ -111,6 +111,8 @@ use euhedral_weak_memory::thread_view::ViewAt;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::cell::pcell_maybe_uninit::PointsTo;
 
+mod bounded_release;
+
 #[cfg(verus_keep_ghost)]
 pub(in crate::queues) mod physical;
 
@@ -127,6 +129,25 @@ pub(in crate::queues) tracked struct PublishedValue<T> {
 
 
 impl<T> PublishedValue<T> {
+
+    pub(super) proof fn from_tag_release(
+        slot: &TaggedSlot<T>, point: AtomicPointsTo<u8>, tracked value: ViewAt<PointsTo<T>>,
+        tracked written: super::slot_link::TaggedRelease,
+    ) -> (tracked published: Self)
+        requires
+            written.records(point), written.word() == FULL,
+            point.loc() == slot.state.loc(),
+            value.value().id() == slot.value.id(), value.value().is_init(),
+            written.receipt().message_view.contains(value.thread_view()),
+        ensures
+            published.matches(slot, point), published.item() == value.value().value(),
+            published.receipt() == written.receipt(),
+            published.staged_view() == value.thread_view(),
+    {
+        written.recorded_message(point);
+        PublishedValue { value, release: written.receipt(), tag: point.loc() }
+    }
+
     pub(super) closed spec fn matches(&self, slot: &TaggedSlot<T>, tag: AtomicPointsTo<u8>) -> bool {
         &&& slot.value.id() == self.value.value().id()
         &&& slot.state.loc() == self.tag
@@ -136,6 +157,11 @@ impl<T> PublishedValue<T> {
         &&& tag.hist().get(self.release.timestamp) == Some((FULL, self.release.message_view))
         &&& self.release.message_view.contains(self.value.thread_view())
     }
+
+    pub(super) proof fn recorded_tag(&self, slot: &TaggedSlot<T>, tag: AtomicPointsTo<u8>)
+        requires self.matches(slot, tag),
+        ensures tag.hist().get(self.receipt().timestamp) == Some((FULL, self.receipt().message_view)),
+    {}
 
     pub(super) closed spec fn item(&self) -> T { self.value.value().value() }
     pub(super) closed spec fn staged_view(&self) -> ThreadView { self.value.thread_view() }

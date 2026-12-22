@@ -44,7 +44,7 @@ impl<T: CompactPointer> PointerSlot<T> {
             -> finished: (Tracked<RoleRight>, Tracked<PhysicalWriter>,
                 Ghost<(FrontMessage<*mut u8>, PublicationParts<T>, AtomicPointsTo<*mut u8>)>)
         requires
-            protocol.matches_core(_core), writer.id() == protocol.writer_id(),
+            protocol.matches_core(_core), !writer@.reserved, writer.id() == protocol.writer_id(),
             role.matches(&_core.role_fields().producer_flag()),
             old(view)@.contains(role.required_view()),
             old(view)@.contains(writer@.seen), old(view)@.contains(protocol.initial_view()),

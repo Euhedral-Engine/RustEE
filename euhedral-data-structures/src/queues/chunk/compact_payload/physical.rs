@@ -189,7 +189,7 @@ impl<T: CompactPointer> CompactBoundedState<T> {
             out.0.matches_core(core), out.0.reader_id() == out.1.id(),
             out.0.initial_view() == out.5@,
             out.0.writer_id() == out.6.id(),
-            out.6@.end == 0, out.6@.seen == out.3@, out.6@.floor == out.2.origin(),
+            out.6@.end == 0, !out.6@.reserved, out.6@.seen == out.3@, out.6@.floor == out.2.origin(),
             out.6@.tickets.valid(), out.6@.tickets.visible(out.3@),
             out.6@.tickets.positions().tail == 0,
             out.6@.tickets.positions().epoch == 2 * capacity,

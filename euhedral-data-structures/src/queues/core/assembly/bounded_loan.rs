@@ -127,7 +127,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             Tracked(role): Tracked<&RoleRight> -> receipt: Ghost<StoreData>
         requires
             shared.constant().window.matches_core(self),
-            old(writer).id() == shared.constant().writer,
+            old(writer).id() == shared.constant().writer, !old(writer)@.reserved,
             role.matches(&self.role_fields().producer_flag()),
             old(view)@.contains(role.required_view()),
             old(view)@.contains(old(writer)@.seen),
@@ -136,7 +136,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             represents(value, old(writer)@.tickets.positions().tail + 2),
         ensures
             final(writer).id() == old(writer).id(),
-            final(writer)@.end == old(writer)@.end,
+            final(writer)@.end == old(writer)@.end, !final(writer)@.reserved,
             final(writer)@.floor == old(writer)@.floor,
             final(writer)@.seen == final(view)@,
             final(view)@.contains(old(view)@),

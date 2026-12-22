@@ -45,14 +45,14 @@ impl QueueWord {
             -> receipt: Ghost<StoreData>
         requires
             self.loc() == shared.constant().window.tail,
-            old(writer).id() == shared.constant().writer,
+            old(writer).id() == shared.constant().writer, !old(writer)@.reserved,
             old(view)@.contains(old(writer)@.seen),
             old(writer)@.end == old(writer)@.tickets.positions().tail / 2 + 1,
             old(writer)@.tickets.positions().tail + 2 <= old(writer)@.tickets.positions().epoch,
             represents(value, old(writer)@.tickets.positions().tail + 2),
         ensures
             final(writer).id() == old(writer).id(),
-            final(writer)@.end == old(writer)@.end,
+            final(writer)@.end == old(writer)@.end, !final(writer)@.reserved,
             final(writer)@.floor == old(writer)@.floor,
             final(writer)@.seen == final(view)@,
             final(view)@.contains(old(view)@),
