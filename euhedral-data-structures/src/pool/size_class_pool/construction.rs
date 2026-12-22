@@ -331,7 +331,9 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             startup.roster_start().catalog() == self.slot_actor_id(),
             startup.initial_actor_roster(index).members().is_empty(),
             startup.initial_actor_roster(index).bound(self.slot_actor_id(), index, self.class_head_identity(index).1, 0),
-    {}
+    {
+        assert(self.class_starts_empty(index, base, view, startup));
+    }
 
     pub proof fn started_class(&self, max_entries: usize, base: int, view: ThreadView,
         startup: SizeClassPoolInitial, index: nat)

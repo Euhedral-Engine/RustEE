@@ -61,7 +61,7 @@ const SIZE_CLASS_ARRAY_SOURCES: [(&str, Label, &str); 2] = [
     (
         SIZE_CLASS_CONSTRUCTION,
         Label::Proven,
-        "4aecdbbcc78f047e6d47b949c5e09b75f9dd5a36b7f432faaef82c4c0d6623ca",
+        "664e899f2eb4c3651b3ce0b45176461b14bec58bbbd32477053cda8bb24c9a29",
     ),
     (
         SIZE_CLASS_ARRAY_ADAPTER,
