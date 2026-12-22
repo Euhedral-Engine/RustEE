@@ -82,11 +82,11 @@ the readable permission in the consumer's custody until the receiver
 borrow ends. A repeated peek still samples the advertised head and
 acquires the same slot.
 
-The compact Core can install the shared front invariant from its owned
-initial slot state before Arc adoption. The reader takes the corresponding
-front custody. Both producer admission and publication then use that
-same invariant and preserve the withdrawn front while its slot lies
-outside the producer window. The consumer can return the loan after
-the borrow and before clearing the slot or returning its role. Final
-cleanup separately needs the returned reader and visibility of the
-remaining items in the same allocation.
+The public peek proof still needs to install the shared front invariant
+from the compact Core's owned initial slot state before Arc adoption.
+The reader must take the corresponding front custody. Producer admission
+and publication must use that same invariant and prove they preserve the
+withdrawn front while its slot lies outside the producer window. The
+consumer must return the loan after the borrow and before clearing the
+slot or returning its role. Final cleanup separately needs the returned
+reader and visibility of the remaining items in the same allocation.
