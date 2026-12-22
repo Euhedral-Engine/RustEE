@@ -20,6 +20,8 @@ use crate::pool::trusted::history::{advance, contiguous, last_is_unique, last_of
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::IdStart;
 #[cfg(verus_keep_ghost)]
+use super::super::trusted::RawActorRight;
+#[cfg(verus_keep_ghost)]
 use super::super::trusted::backings::BackingInvariant;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::epoch_anchors::EpochAnchorNumber;
@@ -533,7 +535,8 @@ impl FreeWord {
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(lease): Tracked<IdLease>,
             Tracked(zero): Tracked<Option<MetadataVacancy>>, Tracked(inventory): Tracked<&Inventory>,
             Tracked(number): Tracked<Option<EpochAnchorNumber>>, Tracked(backing): Tracked<Option<&BackingInvariant>>
-            -> released: Tracked<(Ghost<IdRelease>, bitmap_inventory::samples, Option<epoch_charges::slots>, Ghost<Option<MetadataVacancy>>)>
+            -> released: Tracked<(Ghost<IdRelease>, bitmap_inventory::samples, Option<epoch_charges::slots>,
+                Ghost<Option<MetadataVacancy>>, Option<RawActorRight>)>
         requires self.wf(), self.matches_inventory(inventory), inventory.owns_number(lease, number),
             bit < 64, lease.instance_id() == self.identity(), lease.bit() == bit,
             lease.occupation_id().inventory == inventory.id(),
@@ -553,6 +556,8 @@ impl FreeWord {
             inventory.accepts_charge(released@.2),
             number.is_some() ==> released@.2.unwrap().element() == number.unwrap().value(),
             released@.0@.occupation == lease.occupation_id(),
+            released@.4.is_some() == (zero.is_some() && zero.unwrap().rejected_birth().is_some()),
+            released@.4.is_some() ==> zero.unwrap().holds_final_right(released@.4.unwrap()),
             zero.is_some() ==> {
                 let vacancy = zero.unwrap();
                 let returned = released@.3@.unwrap().returned_rejection();
@@ -617,13 +622,18 @@ impl FreeWord {
                     let keys = self.keys();
                     let ghost old_zeroes = ready.value();
                     let ghost added;
+                    let tracked returned_pin;
                     if zero.is_some() {
-                        let tracked put = zero.tracked_unwrap().finish_return(keys[bit], caller,
+                        let tracked (put, pin) = zero.tracked_unwrap().finish_return(keys[bit], caller,
                             occupation, &observed, backing, retirement_credit);
+                        returned_pin = pin;
                         put.forward(keys[bit], caller, event.store_message_view);
                         added = Some(put);
                         self.zero_storage.borrow().put(bit, put, &mut ready, put);
-                    } else { added = None; }
+                    } else {
+                        added = None;
+                        returned_pin = None;
+                    }
                     let zeroes = ready.value();
                     toggle_bit(word, bit, true);
                     assert forall|other: u32| #[trigger] zeroes.dom().contains(other) <==>
@@ -650,7 +660,7 @@ impl FreeWord {
                         }
                     }
                     released = (Ghost(IdRelease { occupation, instance: self.identity(), bit, before, after: point, event, prior: word }),
-                        observed, charge, Ghost(added));
+                        observed, charge, Ghost(added), returned_pin);
                     state = (point, (free, (stamps, (ready, (bitmap, writes)))));
                 }
             });

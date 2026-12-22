@@ -20,6 +20,7 @@ use super::id_model::{IdLease, OccupationId, registered_anchor};
 use super::inventory::bitmap_inventory;
 use super::record_fields::VacantRecord;
 use super::rejected_records::RejectedRetirement;
+use super::slot_actors::RawActorRight;
 use vstd::invariant::OpenInvariantCredit;
 use vstd::open_atomic_invariant_in_proof;
 
@@ -133,6 +134,7 @@ impl MetadataVacancy {
         ensures
             forall|key: MetadataKey, view: ThreadView| #[trigger] vacancy.ready_at(key, view) == record.ready_at(key, view),
             vacancy.rejected_birth() == record.zero.rejected_birth(),
+            forall|right: RawActorRight| #[trigger] vacancy.holds_final_right(right) == record.zero.holds_final_right(right),
             vacancy.retiring_actor() == (if record.zero.retiring.is_some() {
                 record.zero.retiring.unwrap().value().retiring_actor
             } else { None }),
@@ -188,11 +190,15 @@ impl MetadataVacancy {
         } else { None }
     }
 
+    pub(in crate::pool::banked_lifo) closed spec fn holds_final_right(self, right: RawActorRight) -> bool {
+        self.record.is_some() && self.record.unwrap().zero.holds_final_right(right)
+    }
+
     pub(in crate::pool::banked_lifo) proof fn finish_return(
         tracked mut self, key: MetadataKey, view: ThreadView, id: OccupationId,
         tracked sample: &bitmap_inventory::samples, tracked backing: Option<&BackingInvariant>,
         tracked credit: OpenInvariantCredit,
-    ) -> (tracked ready: Self)
+    ) -> (tracked outcome: (Self, Option<RawActorRight>))
         requires
             self.returnable(key, view, id, Self::retirement_registry(backing)),
             sample.instance_id() == id.inventory, sample.value().valid(),
@@ -200,9 +206,11 @@ impl MetadataVacancy {
             sample.value().change.is_some() && sample.value().change.unwrap().available,
             sample.value().change.unwrap().index() == id.index,
         ensures
-            ready.ready_at(key, view), ready.returned_rejection().is_some() == self.rejected_birth().is_some(),
-            ready.returned_rejection().is_some() ==> {
-                let returned = ready.returned_rejection().unwrap();
+            outcome.0.ready_at(key, view), outcome.0.returned_rejection().is_some() == self.rejected_birth().is_some(),
+            outcome.1.is_some() == self.rejected_birth().is_some(),
+            outcome.1.is_some() ==> self.holds_final_right(outcome.1.unwrap()),
+            outcome.0.returned_rejection().is_some() ==> {
+                let returned = outcome.0.returned_rejection().unwrap();
                 &&& Self::retirement_registry(backing) == Some(returned.instance_id())
                 &&& returned.key() == self.rejected_birth().unwrap()
                 &&& self.retiring_actor().is_some()
@@ -210,20 +218,21 @@ impl MetadataVacancy {
             },
         opens_invariants Self::retirement_namespaces(backing),
     {
+        let tracked mut pin = None;
         if !key.is_epoch {
             let tracked mut record = self.record.tracked_take();
             if record.zero.retiring.is_some() {
                 let tracked registry = backing.tracked_unwrap();
                 open_atomic_invariant_in_proof!(credit => registry.inner() => state => {
                     BackingPred::opened(registry.constant(), &state);
-                    record.zero.complete_bitmap_return(id, sample, &mut state);
+                    pin = record.zero.complete_bitmap_return(id, sample, &mut state);
                 });
             } else {
                 record.zero.empty_retirement_ready();
             }
             self.record = Some(record);
         }
-        self
+        (self, pin)
     }
 
     pub(in crate::pool::banked_lifo) proof fn take_record(

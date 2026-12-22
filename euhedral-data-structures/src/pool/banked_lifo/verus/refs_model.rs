@@ -814,7 +814,7 @@ tokenized_state_machine! {
                 require(0 < pre.state.count <= pre.state.raw.dom().len());
                 remove escrow_rights -= [birth => ()];
                 let row = RejectedCoverage { birth, binding: pre.state.publication.unwrap().binding,
-                    at: pre.state.region.last, raw: Some(pre.state.raw_units.dom()), retiring_actor: None };
+                    at: pre.state.region.last, raw: Some(pre.state.raw_units.dom()), retiring_actor: None, catalog: pre.slot_catalog.0 };
                 add rejections += [birth => row];
                 update state = RefState { rejected: true, coverage_updated: Some(row.at), ..pre.state };
             }
@@ -831,10 +831,10 @@ tokenized_state_machine! {
                 require(pre.state.coverage_updated.is_none() || pre.state.coverage_updated.unwrap() < at);
                 let row = if pre.state.rejected {
                     RejectedCoverage { birth: pre.state.region.first, binding: pre.state.publication.unwrap().binding,
-                        at, raw: Some(pre.state.raw_units.dom()), retiring_actor: None }
+                        at, raw: Some(pre.state.raw_units.dom()), retiring_actor: None, catalog: pre.slot_catalog.0 }
                 } else {
                     let (birth, binding, actor) = pre.state.zero_rejection.unwrap();
-                    RejectedCoverage { birth, binding, at, raw: None, retiring_actor: Some(actor) }
+                    RejectedCoverage { birth, binding, at, raw: None, retiring_actor: Some(actor), catalog: pre.slot_catalog.0 }
                 };
                 add coverage_updates += [at => row];
                 update state = RefState { coverage_updated: Some(at), ..pre.state };
@@ -1187,6 +1187,10 @@ impl ZeroReferenceCount {
         } else { None }
     }
 
+    pub(in crate::pool::banked_lifo) open spec fn holds_final_right(self, right: RawActorRight) -> bool {
+        self.retiring.is_some() && self.retiring.unwrap().value().holds_final_right(right)
+    }
+
     pub(in crate::pool::banked_lifo) closed spec fn bitmap_ready(self) -> bool {
         &&& self.retiring.is_none()
         &&& match self.receipt.value().2 {
@@ -1236,7 +1240,7 @@ impl ZeroReferenceCount {
     pub(in crate::pool::banked_lifo) proof fn complete_bitmap_return(
         tracked &mut self, occupation: OccupationId, tracked sample: &bitmap_inventory::samples,
         tracked backing: &mut BackingState,
-    )
+    ) -> (tracked pin: Option<RawActorRight>)
         requires
             old(self).can_return(occupation, Some(old(backing).0.id())),
             BackingPred::well_formed(*old(backing), old(backing).0.id()),
@@ -1249,6 +1253,8 @@ impl ZeroReferenceCount {
             final(self).receipt == old(self).receipt,
             final(self).retirement_returned.is_some() == old(self).retiring.is_some(),
             final(self).retirement_returned.is_some() == old(self).receipt.value().2.is_some(),
+            pin.is_some() == old(self).rejected_birth().is_some(),
+            pin.is_some() ==> old(self).holds_final_right(pin.unwrap()),
             final(self).retirement_returned.is_some() ==> {
                 let returned = final(self).retirement_returned.unwrap();
                 &&& returned.instance_id() == old(backing).0.id()
@@ -1261,10 +1267,11 @@ impl ZeroReferenceCount {
         if self.retiring.is_some() {
             let tracked row = self.retiring.tracked_take();
             let tracked inventory_return = sample.clone();
-            let tracked returned = backing.0.release_rejected(row.key(), row.value(), inventory_return,
+            let tracked (Tracked(pin), Tracked(returned)) = backing.0.release_rejected(row.key(), row.value(), inventory_return,
                 &mut backing.1, row, inventory_return);
             self.retirement_returned = Some(returned);
-        }
+            Some(pin)
+        } else { None }
     }
 
     pub(in crate::pool::banked_lifo) open spec fn ready(self, cell: &ReferenceCount, view: ThreadView) -> bool {
@@ -1294,6 +1301,7 @@ pub type RejectedBirth = ref_model::rejections;
 pub type CoverageUpdate = ref_model::coverage_updates;
 
 pub ghost struct RejectedCoverage {
+    pub catalog: InstanceId,
     pub birth: nat,
     pub binding: MetadataBinding,
     pub at: nat,

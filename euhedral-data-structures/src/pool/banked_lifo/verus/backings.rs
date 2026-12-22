@@ -19,6 +19,7 @@ use super::refs_model::{
     CoverageUpdate, RecordPublication, ReferenceUnits, RejectedBirth, RejectedCoverage, ref_model,
 };
 use super::rejected_records::{RejectedKey, RejectedRecord};
+use super::slot_actors::RawActorRight;
 
 euhedral_weak_memory::objective_tokens!(backings {
     Instance,
@@ -181,6 +182,7 @@ pub ghost struct BackingLedger {
     pub rejected: Map<RejectedKey, RejectedRecord>,
     pub rejected_origins: Map<RejectedKey, RejectedBirth>,
     pub rejected_edits: Map<(RejectedKey, nat), CoverageUpdate>,
+    pub retiring_raw: Map<RejectedKey, RawActorRight>,
     pub retired_rejections: Map<RejectedKey, (bitmap_inventory::samples, nat)>,
 }
 
@@ -274,7 +276,8 @@ impl BackingPred {
     {
         let tracked (Tracked(instance), Tracked(ledger), _, _, _, _, _, _, _) =
             backings::Instance::new(budget, Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(),
-                Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty());
+                Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(),
+                Map::tracked_empty());
         let ghost id = instance.id();
         ObjectiveInvariant::new((budget, id), (instance, ledger), namespace)
     }
@@ -315,6 +318,8 @@ tokenized_state_machine! {
             pub rejected_updates: Map<(RejectedKey, nat), CoverageUpdate>,
             #[sharding(storage_map)]
             pub rejected_returns: Map<RejectedKey, bitmap_inventory::samples>,
+            #[sharding(storage_map)]
+            pub rejected_raw_rights: Map<RejectedKey, RawActorRight>,
             #[sharding(persistent_map)]
             pub rejected_retirements: Map<RejectedKey, (OccupationId, nat)>,
         }
@@ -369,7 +374,8 @@ tokenized_state_machine! {
             new(budget: InstanceId) {
                 init budget = budget;
                 init state = BackingLedger { rights: Map::empty(), roles: Map::empty(), members: Map::empty(), issues: Map::empty(), roots: Map::empty(), editing: None, rejected: Map::empty(),
-                    rejected_origins: Map::empty(), rejected_edits: Map::empty(), retired_rejections: Map::empty() };
+                    rejected_origins: Map::empty(), rejected_edits: Map::empty(), retiring_raw: Map::empty(),
+                    retired_rejections: Map::empty() };
                 init charges = Map::empty();
                 init members = Set::empty();
                 init handles = Map::empty();
@@ -383,6 +389,7 @@ tokenized_state_machine! {
                 init rejected_births = Map::empty();
                 init rejected_updates = Map::empty();
                 init rejected_returns = Map::empty();
+                init rejected_raw_rights = Map::empty();
                 init rejected_retirements = Map::empty();
             }
         }
@@ -402,6 +409,7 @@ tokenized_state_machine! {
                 &&& !self.state.retired_rejections.dom().contains(key)
                 &&& self.state.rejected_origins.dom().contains(key)
                 &&& self.state.rejected_origins[key].value().binding == row.binding
+                &&& self.state.rejected_origins[key].value().catalog == row.catalog
                 &&& self.state.rejected_origins[key].value().at <= row.at
                 &&& row.valid(key) && row.binding.key.budget.0 == self.budget
             }
@@ -418,6 +426,17 @@ tokenized_state_machine! {
                 &&& self.state.retired_rejections[key].0 == self.rejected_returns[key]
                 &&& self.rejected_retirements[key] == (self.state.rejected_origins[key].value().binding.occupation,
                     self.state.retired_rejections[key].1)
+            }
+        }
+
+        #[invariant]
+        pub fn retiring_rights_match(&self) -> bool {
+            &&& self.state.retiring_raw == self.rejected_raw_rights
+            &&& self.state.retiring_raw.dom().subset_of(self.state.rejected.dom())
+            &&& forall|key: RejectedKey| #[trigger] self.state.rejected.dom().contains(key) ==> {
+                let row = self.state.rejected[key];
+                &&& self.state.retiring_raw.dom().contains(key) == row.retiring_actor.is_some()
+                &&& self.state.retiring_raw.dom().contains(key) ==> row.holds_final_right(self.state.retiring_raw[key])
             }
         }
 
@@ -438,16 +457,23 @@ tokenized_state_machine! {
         }
 
         transition! {
-            update_rejected_raw(key: RejectedKey, before: RejectedRecord, after: RejectedRecord, update: CoverageUpdate) {
-                require(before.raw.is_some() && before.binding == after.binding && after.valid(key));
+            update_rejected_raw(key: RejectedKey, before: RejectedRecord, after: RejectedRecord, update: CoverageUpdate,
+                rights: Map<RejectedKey, RawActorRight>) {
+                require(before.raw.is_some() && before.binding == after.binding && before.catalog == after.catalog && after.valid(key));
+                require(rights.dom() == if after.retiring_actor.is_some() { Set::empty().insert(key) } else { Set::empty() });
+                require(rights.dom().contains(key) ==> after.holds_final_right(rights[key]));
                 require(update.instance_id() == key.0 && update.key() == after.at && after.describes(update.value()));
                 require(before.at < after.at);
                 remove rejected_rows -= [key => before];
+                assert(pre.state.rejected.get(key) == Some(before));
+                assert(!pre.state.retiring_raw.dom().contains(key));
                 add rejected_rows += [key => after];
                 deposit rejected_updates += [(key, after.at) => update];
+                deposit rejected_raw_rights += (rights);
                 update state = BackingLedger {
                     rejected: pre.state.rejected.insert(key, after),
                     rejected_edits: pre.state.rejected_edits.insert((key, after.at), update),
+                    retiring_raw: pre.state.retiring_raw.union_prefer_right(rights),
                     ..pre.state
                 };
             }
@@ -458,10 +484,12 @@ tokenized_state_machine! {
                 require(row.raw.is_none() && row.retiring_actor.is_some() && row.returned_by(returned));
                 remove rejected_rows -= [key => row];
                 deposit rejected_returns += [key => returned];
+                withdraw rejected_raw_rights -= [key => pre.state.retiring_raw[key]];
                 let actor = row.retiring_actor.unwrap();
                 add rejected_retirements (union)= [key => (row.binding.occupation, actor)];
                 update state = BackingLedger {
                     rejected: pre.state.rejected.remove(key),
+                    retiring_raw: pre.state.retiring_raw.remove(key),
                     retired_rejections: pre.state.retired_rejections.insert(key, (returned, actor)),
                     ..pre.state
                 };
@@ -484,11 +512,24 @@ tokenized_state_machine! {
             }
         }
 
+        property! {
+            borrow_retiring_raw(key: RejectedKey) {
+                require(pre.state.rejected.dom().contains(key));
+                let row = pre.state.rejected[key];
+                require(row.retiring_actor.is_some());
+                assert(pre.state.retiring_raw.dom().contains(key));
+                let right = pre.state.retiring_raw[key];
+                assert(row.holds_final_right(right));
+                guard rejected_raw_rights >= [key => right];
+            }
+        }
+
         #[inductive(transfer_rejected)]
         fn transfer_rejected_inductive(pre: Self, post: Self, key: RejectedKey, row: RejectedRecord, birth: RejectedBirth) {}
 
         #[inductive(update_rejected_raw)]
-        fn update_rejected_raw_inductive(pre: Self, post: Self, key: RejectedKey, before: RejectedRecord, after: RejectedRecord, update: CoverageUpdate) {
+        fn update_rejected_raw_inductive(pre: Self, post: Self, key: RejectedKey, before: RejectedRecord, after: RejectedRecord,
+            update: CoverageUpdate, rights: Map<RejectedKey, RawActorRight>) {
             assert(pre.state.rejected.get(key) == Some(before));
             assert(post.state.rejected =~= post.rejected_rows);
             assert(post.state.rejected_edits =~= post.rejected_updates);
