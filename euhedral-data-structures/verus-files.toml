@@ -194,6 +194,7 @@ proven = [
     "tests/unit/queue_checkout.rs",
     "tests/unit/queues/actual_role_ordered_view.rs",
     "tests/unit/queues/bounded_activation.rs",
+    "tests/unit/queues/chunk/compact_reuse.rs",
     "tests/unit/queues/chunk/payload_clearance.rs",
     "tests/unit/queues/chunk/tagged_reuse.rs",
     "tests/unit/queues/chunk/terminal_scan.rs",
