@@ -63,20 +63,22 @@ Loom. Both native wrapper sizes and alignments match the original atomics.
 
 ## Construction, handoff, and teardown
 
-The interval requires a binding to the ring's actual head, tail, and
-cell locations. Its ghost initialization consumes the exact atomic
-authorities and returns both side rights. The native boxed-slice collection
-in [ChunkPool's constructor](../../src/queues/chunk.rs) remains a native
-construction obligation.
-The pinned verifier lacks a specification for the Vec-to-boxed-slice
-conversion needed by a reserve-and-fill constructor.
+The [pool constructor](../../src/queues/chunk/assembly.rs) computes the
+rounded capacity and calls the [ring constructor](../../src/queues/chunk/ring.rs).
+The ring initializes the head and tail to zero and each cell to null. Its
+proof binds the interval to those exact atomic locations and returns both
+idle side rights and the view that covers their initialization. The
+[boxed-slice conversion](../../src/queues/chunk/boxed_storage.rs) is the
+narrow native boundary. Its audited contract preserves the initialized
+cells in order.
 
 The [queue callers](../../src/queues/core.rs) supply exclusive operation
 rights, preserve each side's view across a handoff, and supply a uniquely
 owned retired chunk with empty slots and a null successor. The consumer
 role or multi-consumer claim supplies the return right. The producer role
-or resize claim supplies the allocation right. Native Core dispatch into
-the ring has yet to supply those tracked rights and views.
+or resize claim supplies the allocation right. The remaining dispatch
+proof must retain the constructor's rights and carry them with those roles
+through returns, allocations, and final cleanup.
 
 Exclusive teardown consumes both idle rights and takes the exact head and
 tail snapshot while preserving the physical ring. Its wrapping distance is
