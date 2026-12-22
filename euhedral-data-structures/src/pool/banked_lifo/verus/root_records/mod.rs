@@ -27,7 +27,6 @@ euhedral_weak_memory::objective_tokens!(cohort_roots {
     adopted
 });
 
-#[path = "root_records/receipts.rs"]
 mod receipts;
 pub(in crate::pool::banked_lifo) use receipts::{
     ClearedRoot, CohortCas, CohortPin, CohortRemoval, CohortSample, RootPinSource,
