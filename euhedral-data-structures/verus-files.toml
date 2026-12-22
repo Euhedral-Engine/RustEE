@@ -14,11 +14,13 @@ proven = [
     "src/atomics/padded_index.rs",
     "src/atomics/padded_long_adder.rs",
     "src/atomics/padded_slots.rs",
+    "src/atomics/padding.rs",
     "src/atomics/thread_random.rs",
     "src/atomics/verus/closable_count.rs",
     "src/atomics/verus/float.rs",
     "src/atomics/verus/mod.rs",
     "src/atomics/verus/padded_index.rs",
+    "src/atomics/verus/padding.rs",
     "src/atomics/verus/word.rs",
     "src/cleanup.rs",
     "src/collections/index_pool.rs",
@@ -149,7 +151,6 @@ proven = [
 "src/atomics/parallelism.rs" = "66c138d38f9227323f4202440cfd9c752e57a383eb86bdc620938e9a6537c785"
 "src/atomics/thread_random/state.rs" = "6269805c59d311ca1fbbc5605737e3ed03d549b3710dbd4dbfa41333243a4576"
 "src/atomics/verus/float_primitives.rs" = "c0c28a7c8cc5302ad2b6864c27113213a4e869dfa7c3731ff1ca8c68a37293ac"
-"src/atomics/verus/padding.rs" = "089639aba13b59531c3baa72c0f68bb8eeb7bf69f8a7bb4bb4f9160ab105b9d7"
 "src/box_lease.rs" = "8f8939fa6959d4c737ce9a4b55019d239471be558bf61c522a33329444abe730"
 "src/cleanup/native.rs" = "c2c73e26bc5f83497a76c9583d89d3a6d8b97cc515fbb5174ecfb843cb7b5c5b"
 "src/collections/intrusive_list/trusted.rs" = "cfb4d5cb44954f3f2b280698ef8e0a3cacf82b0fe8a8412125e21eafbfeb7926"
