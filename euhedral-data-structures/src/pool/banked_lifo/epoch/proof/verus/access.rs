@@ -1,12 +1,12 @@
 // verus: proven
 //! Authorization to use a live epoch field writer.
 
-use super::super::epoch_count::{EpochPred, State as CountState};
-use super::super::trusted::backings::BackingPred;
-use super::super::trusted::chain::LinkDirectory;
-use super::super::trusted::epoch_refs::{EpochIdentity, EpochPublication};
-use super::super::trusted::epoch_word::{EpochAccess, EpochReset, EpochWriter};
-use super::Epoch;
+use crate::pool::banked_lifo::epoch::Epoch;
+use crate::pool::banked_lifo::epoch_count::{EpochPred, State as CountState};
+use crate::pool::banked_lifo::trusted::backings::BackingPred;
+use crate::pool::banked_lifo::trusted::chain::LinkDirectory;
+use crate::pool::banked_lifo::trusted::epoch_refs::{EpochIdentity, EpochPublication};
+use crate::pool::banked_lifo::trusted::epoch_word::{EpochAccess, EpochReset, EpochWriter};
 use euhedral_weak_memory::atomic_weak::group_view_history;
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use vstd::invariant::InvariantPredicate;

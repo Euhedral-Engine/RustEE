@@ -15,7 +15,8 @@ use vstd::tokens::InstanceId;
 
 use super::super::encoding::FIRST_EPOCH;
 use super::super::epoch::Epoch;
-use super::backings::{ChargeKey, ChargeRole, ChargeTicket};
+use super::super::references::ReferenceCount;
+use super::backings::{ChargeKey, ChargeRole, ChargeTicket, RecordSupport};
 use super::chain::LinkDirectory;
 use super::epoch_word::{EpochAccess, EpochReset};
 use super::id_start::id_start as IdStart;
@@ -347,6 +348,69 @@ impl EpochLifetime {
     {
         if self.pin().is_some() {
             self.pin().unwrap().point.get_timestamp_monotonic(later, prior);
+        }
+    }
+}
+
+pub(in crate::pool::banked_lifo) tracked enum RetainOrigin<'a> {
+    Lifetime(tracked &'a EpochLifetime),
+    Record(tracked &'a ReferenceCount, tracked &'a RecordSupport, ghost u64),
+}
+
+impl RetainOrigin<'_> {
+    pub(in crate::pool::banked_lifo) open spec fn identity(self) -> EpochIdentity {
+        match self {
+            Self::Lifetime(epoch) => epoch.identity(),
+            Self::Record(_, support, _) => support.snapshot().unwrap().publication.value().epoch,
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn reset(self) -> EpochReset {
+        match self {
+            Self::Lifetime(epoch) => epoch.reset(),
+            Self::Record(_, support, _) => support.snapshot().unwrap().publication.value().epoch_reset,
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn record_namespace(self) -> Option<int> {
+        match self {
+            Self::Lifetime(_) => None,
+            Self::Record(count, _, _) => Some(count.namespace()),
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn seen(self, backing: InstanceId, view: ThreadView) -> bool {
+        match self {
+            Self::Lifetime(epoch) => epoch.seen(view),
+            Self::Record(count, support, amount) => {
+                &&& count.wf() && count.backing_id() == backing
+                &&& support.for_registry(backing) && support.snapshot().is_some()
+                &&& support.snapshot().unwrap().acquired(count, view, amount)
+                &&& self.identity().birth.is_some()
+            },
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn forward(&self, backing: InstanceId, before: ThreadView, after: ThreadView)
+        requires self.seen(backing, before), after.contains(before),
+        ensures self.seen(backing, after),
+    {
+        match self {
+            Self::Lifetime(epoch) => epoch.forward(before, after),
+            Self::Record(count, support, amount) => support.snapshot().unwrap().forward(count, before, after, *amount),
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn clone_inline(
+        tracked &self, backing: InstanceId, view: ThreadView,
+    ) -> (tracked epoch: EpochLifetime)
+        requires self.seen(backing, view), self.identity().birth.is_none(),
+        ensures epoch.seen(view), epoch.identity() == self.identity(),
+            epoch.reset() == self.reset(), epoch.charge().is_none(), epoch.idle(), epoch.backing().is_none(),
+    {
+        match self {
+            Self::Lifetime(epoch) => epoch.clone_inline(view),
+            Self::Record(_, _, _) => proof_from_false(),
         }
     }
 }

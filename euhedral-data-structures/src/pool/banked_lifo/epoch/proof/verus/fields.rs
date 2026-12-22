@@ -1,22 +1,22 @@
 // verus: proven
 //! Epoch field custody and transitions between publications.
 
-use super::super::link::NextLink;
-use super::super::trusted::backings::{
+use crate::pool::banked_lifo::epoch::{Epoch, FieldKey, Fields, FieldsPred};
+use crate::pool::banked_lifo::link::NextLink;
+use crate::pool::banked_lifo::trusted::backings::{
     BackingPred, BackingState, MemberId, MemberKey, ReleasedBacking, released_for,
 };
-use super::super::trusted::chain::{LinkDirectory, OwnedChain, top};
-use super::super::trusted::epoch_refs::EpochIdentity;
-use super::super::trusted::epoch_word::{
+use crate::pool::banked_lifo::trusted::chain::{LinkDirectory, OwnedChain, top};
+use crate::pool::banked_lifo::trusted::epoch_refs::EpochIdentity;
+use crate::pool::banked_lifo::trusted::epoch_word::{
     CursorObservation, EpochAccess, EpochAdoption, EpochBinding, EpochLinks, EpochRegion,
     EpochSegments, SuffixWalk, advance_epoch_word, epoch_last, epoch_presence,
 };
-use super::super::trusted::link_model::describes_links;
-use super::super::trusted::metadata::EpochSlot;
-use super::super::trusted::pending::{BackedDrain, PendingEpoch, PendingSuffix};
-use super::super::trusted::{EpochReset, EpochWriter};
-use super::super::word::{END, INIT};
-use super::{Epoch, FieldKey, Fields, FieldsPred};
+use crate::pool::banked_lifo::trusted::link_model::describes_links;
+use crate::pool::banked_lifo::trusted::metadata::EpochSlot;
+use crate::pool::banked_lifo::trusted::pending::{BackedDrain, PendingEpoch, PendingSuffix};
+use crate::pool::banked_lifo::trusted::{EpochReset, EpochWriter};
+use crate::pool::banked_lifo::word::{END, INIT};
 use euhedral_weak_memory::atomic_weak::{
     AtomicPointsTo, UpdateData, group_view_history, store_insert_history,
 };
@@ -164,7 +164,7 @@ impl FieldsPred {
     }
 
     #[verifier::rlimit(5)]
-    pub(super) proof fn observe_cursor(
+    pub(in crate::pool::banked_lifo::epoch) proof fn observe_cursor(
         key: FieldKey, tracked fields: &Fields, epoch: &Epoch, tracked access: &EpochAccess,
         time: nat, view: ThreadView,
     ) -> (tracked read: CursorObservation)
@@ -300,7 +300,7 @@ impl FieldsPred {
     }
 
     #[verifier::rlimit(8)]
-    pub(super) proof fn sample_suffix_effect(
+    pub(in crate::pool::banked_lifo::epoch) proof fn sample_suffix_effect(
         key: FieldKey, tracked fields: &mut Fields, prior: AtomicPointsTo<u32>, word: u32, event: UpdateData,
         tracked registered: &mut BackingState, tracked observed: &CursorObservation, tracked drain: Option<BackedDrain>,
         tracked invalid: Option<SuffixWalk>, links: Seq<NextLink>, read_view: ThreadView, view: ThreadView,
@@ -380,7 +380,7 @@ impl FieldsPred {
     }
 
     #[verifier::rlimit(7)]
-    pub(super) proof fn publish_suffix(
+    pub(in crate::pool::banked_lifo::epoch) proof fn publish_suffix(
         key: FieldKey, tracked fields: &mut Fields, before: AtomicPointsTo<u32>, next: u32,
         event: UpdateData, tracked observed: &CursorObservation, tracked walk: SuffixWalk,
         links: Seq<NextLink>, read_view: ThreadView,
@@ -427,7 +427,7 @@ impl FieldsPred {
         assert(Self::suffix_known(*fields, *observed, next));
     }
 
-    pub(super) closed spec fn suffix_known(fields: Fields, observed: CursorObservation, slot: u32) -> bool {
+    pub(in crate::pool::banked_lifo::epoch) closed spec fn suffix_known(fields: Fields, observed: CursorObservation, slot: u32) -> bool {
         let segments = Self::active(fields);
         let state = segments.unwrap();
         &&& segments.is_some()
@@ -437,7 +437,7 @@ impl FieldsPred {
         &&& state.links.installed().unwrap().slot == slot
     }
 
-    pub(super) proof fn observe_suffix(
+    pub(in crate::pool::banked_lifo::epoch) proof fn observe_suffix(
         key: FieldKey, tracked fields: &Fields, tracked observed: &CursorObservation, at: nat, actual: u32,
     )
         requires
@@ -460,7 +460,7 @@ impl FieldsPred {
     }
 
     #[verifier::rlimit(8)]
-    pub(super) proof fn checkout_suffix(
+    pub(in crate::pool::banked_lifo::epoch) proof fn checkout_suffix(
         key: FieldKey, tracked fields: &mut Fields, tracked observed: &CursorObservation,
         tracked registered: &mut BackingState,
         tracked drain: Option<BackedDrain>, slot: u32, view: ThreadView,

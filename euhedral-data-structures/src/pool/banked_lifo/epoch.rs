@@ -1,11 +1,9 @@
 // verus: proven
 //! Reusable cursor and suffix fields of a detached epoch.
 
-#[cfg(verus_keep_ghost)]
-mod access;
 mod cursor;
 #[cfg(verus_keep_ghost)]
-mod fields;
+mod proof;
 mod suffix;
 
 use core::sync::atomic::Ordering;
