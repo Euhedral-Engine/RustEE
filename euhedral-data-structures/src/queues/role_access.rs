@@ -6,6 +6,8 @@ use vstd::cell::CellId;
 use vstd::prelude::*;
 
 use super::consumer_claim::{Claim, QueueClaim};
+#[cfg(verus_keep_ghost)]
+use super::consumer_reader::{ReaderEnrollment, ReaderLease};
 
 #[cfg(verus_keep_ghost)]
 use super::consumer_claim::claim_namespace;
@@ -42,6 +44,10 @@ impl RoleRight {
         self.claim@.0
     }
 
+    pub(super) closed spec fn reader_id(&self) -> Option<Loc> {
+        self.claim@.3
+    }
+
     /// Carry the right alongside a live handle through an ordered handoff.
     pub(super) proof fn park(tracked self, tracked view: ViewSeen)
         -> (tracked out: (ViewAt<Self>, ViewSeen))
@@ -74,13 +80,19 @@ impl RoleFlag {
 
     pub(super) closed spec fn namespace(&self) -> int { self.0.namespace() }
 
+    pub(super) closed spec fn reader_head(&self) -> Option<CellId> { self.0.reader_head() }
+
+    pub(super) open spec fn reader_role(&self) -> bool { self.reader_head().is_some() }
+
+    pub(super) closed spec fn enrollment_id(&self) -> Loc { self.0.enrollment_id() }
+
     #[inline(always)]
-    fn new(held: bool) -> ((flag, initialized): (Self, InitialRole))
+    fn new(held: bool, Ghost(reader_head): Ghost<Option<CellId>>) -> ((flag, initialized): (Self, InitialRole))
         ensures
-            flag.namespace() == claim_namespace(),
+            flag.namespace() == claim_namespace(), flag.reader_head() == reader_head,
             initialized_for(&flag, initialized, held),
     {
-        let (claim, Tracked(initial), seen) = QueueClaim::initialize(held);
+        let (claim, Tracked(initial), seen) = QueueClaim::initialize(held, Ghost(reader_head));
         let tracked right = if held {
             Some(RoleRight { cell: claim.loc(), claim: initial.tracked_unwrap() })
         } else {
@@ -92,7 +104,7 @@ impl RoleFlag {
 
 pub(super) open spec fn initialized_for(flag: &RoleFlag, initial: InitialRole, held: bool) -> bool {
     &&& held == initial.0@.is_some()
-    &&& held ==> initial.0@.unwrap().matches(flag)
+    &&& held ==> initial.0@.unwrap().matches(flag) && initial.0@.unwrap().reader_id().is_none()
     &&& held ==> initial.1@@.contains(initial.0@.unwrap().required_view())
 }
 
@@ -103,38 +115,46 @@ pub(super) struct RoleFlags {
 }
 
 impl RoleFlags {
+    #[verifier::type_invariant]
+    closed spec fn role_modes(&self) -> bool {
+        !self.producer.reader_role() && self.consumer.reader_role()
+    }
+
     pub(super) closed spec fn producer_flag(&self) -> RoleFlag { self.producer }
 
     pub(super) closed spec fn consumer_flag(&self) -> RoleFlag { self.consumer }
 
     #[inline]
     pub(super) fn producer(&self) -> (flag: &RoleFlag)
-        ensures *flag == self.producer_flag(),
+        ensures *flag == self.producer_flag(), !flag.reader_role(),
         opens_invariants none
         no_unwind
     {
+        proof { use_type_invariant(self); }
         &self.producer
     }
 
     #[inline]
     pub(super) fn consumer(&self) -> (flag: &RoleFlag)
-        ensures *flag == self.consumer_flag(),
+        ensures *flag == self.consumer_flag(), flag.reader_role(),
         opens_invariants none
         no_unwind
     {
+        proof { use_type_invariant(self); }
         &self.consumer
     }
 
-    pub(super) fn new(producer_held: bool, consumer_held: bool)
+    pub(super) fn new(producer_held: bool, consumer_held: bool, Ghost(head): Ghost<CellId>)
         -> ((flags, initial): (Self, (InitialRole, InitialRole)))
         ensures
             flags.producer_flag().namespace() == claim_namespace(),
             flags.consumer_flag().namespace() == claim_namespace(),
+            flags.consumer_flag().reader_head() == Some(head),
             initialized_for(&flags.producer_flag(), initial.0, producer_held),
             initialized_for(&flags.consumer_flag(), initial.1, consumer_held),
     {
-        let (producer, producer_initial) = RoleFlag::new(producer_held);
-        let (consumer, consumer_initial) = RoleFlag::new(consumer_held);
+        let (producer, producer_initial) = RoleFlag::new(producer_held, Ghost(None));
+        let (consumer, consumer_initial) = RoleFlag::new(consumer_held, Ghost(Some(head)));
         (Self { producer, consumer }, (producer_initial, consumer_initial))
     }
 }
@@ -161,15 +181,24 @@ impl RoleFlag {
     #[inline]
     #[verus_spec(acquired =>
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(live): Tracked<Option<&RoleRight>>
-            -> acquired_role: (Tracked<Option<RoleRight>>, Ghost<(UpdateData, AtomicHistory<bool>)>)
+            -> acquired_role: (Tracked<Option<RoleRight>>, Ghost<(UpdateData, AtomicHistory<bool>)>, Tracked<Option<ReaderLease>>)
         requires live matches Some(right) ==> right.matches(self),
         ensures
             acquired == acquired_role.0@.is_some(),
             live.is_some() ==> !acquired,
             acquired ==> acquired_role.0@.unwrap().matches(self),
+            acquired ==> acquired_role.0@.unwrap().reader_id() == ReaderLease::reader_id(acquired_role.2@),
             acquired ==> acquired_role.0@.unwrap().stamp() == acquired_role.1@.0.load_timestamp + 1,
             acquired ==> final(view)@.contains(acquired_role.0@.unwrap().required_view()),
             acquired ==> final(view)@.contains(acquired_role.1@.0.load_message_view),
+            (!self.reader_role() || !acquired) ==> acquired_role.2@.is_none(),
+            acquired_role.2@ matches Some(reader) ==> {
+                &&& reader.matches(self.id(), acquired_role.1@.0.load_timestamp + 1)
+                &&& !reader.matches(self.id(), acquired_role.1@.0.load_timestamp)
+                &&& reader.unclaimed()
+                &&& self.reader_head() == Some(reader.head())
+                &&& final(view)@.contains(reader.required_view())
+            },
             acquired_role.1@.0.success_order == Ordering::Acquire,
             acquired_role.1@.0.failure_order == Some(Ordering::Relaxed),
             acquired_role.1@.0.weak == Some(false),
@@ -186,7 +215,7 @@ impl RoleFlag {
                 None => None,
             };
         }
-        let (acquired, _claim, _receipt) = verus_exec_expr! {
+        let (acquired, _claim, _receipt, _reader) = verus_exec_expr! {
             self.0.try_acquire(Tracked(view), Tracked(held))
         };
         proof_decl! {
@@ -196,8 +225,51 @@ impl RoleFlag {
                 None
             };
         }
-        proof_with! { |= (Tracked(right), _receipt) }
+        proof_with! { |= (Tracked(right), _receipt, _reader) }
         acquired
+    }
+
+    #[inline(always)]
+    #[allow(
+        clippy::unused_unit,
+        dead_code,
+        reason = "the typed constructor supplies the physical reader"
+    )]
+    #[verus_spec(
+        with Tracked(right): Tracked<&mut RoleRight>, Tracked(lease): Tracked<&ReaderLease>
+            -> registered: Tracked<ReaderEnrollment>
+        requires
+            self.reader_role(), old(right).matches(self), old(right).reader_id().is_none(),
+            lease.matches(self.id(), old(right).stamp()), lease.unclaimed(), self.reader_head() == Some(lease.head()),
+        ensures
+            final(right).matches(self), final(right).stamp() == old(right).stamp(),
+            final(right).required_view() == old(right).required_view(),
+            final(right).reader_id() == Some(lease.physical().id()),
+            registered@.id() == self.enrollment_id(), registered@@ == Some(lease.physical().id()),
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    pub(super) fn enroll_reader(&self) {
+        let _registered =
+            verus_exec_expr! { self.0.enroll_reader(Tracked(&mut right.claim), Tracked(lease)) };
+        proof_with! { |= _registered }
+        ()
+    }
+
+    #[inline(always)]
+    #[allow(
+        dead_code,
+        reason = "checked consumer issuance clients authenticate the enrollment"
+    )]
+    #[verus_spec(
+        with Tracked(right): Tracked<&RoleRight>, Tracked(receipt): Tracked<&ReaderEnrollment>
+        requires right.matches(self), receipt.id() == self.enrollment_id(),
+        ensures right.reader_id() == receipt@,
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    pub(super) fn authenticate_reader(&self) {
+        verus_exec_expr! { self.0.authenticate_reader(Tracked(&right.claim), Tracked(receipt)) };
     }
 
     #[inline]
@@ -206,9 +278,14 @@ impl RoleFlag {
         reason = "Verus attaches the role witnesses to the return"
     )]
     #[verus_spec(
-        with Tracked(right): Tracked<RoleRight>, Tracked(view): Tracked<&mut ViewSeen>
-            -> released: Ghost<StoreData>
-        requires right.matches(self), old(view)@.contains(right.required_view()),
+        with Tracked(right): Tracked<RoleRight>, Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(reader): Tracked<Option<ReaderLease>> -> released: Ghost<StoreData>
+        requires
+            right.matches(self), old(view)@.contains(right.required_view()),
+            self.reader_role() ==> ReaderLease::reader_id(reader) == right.reader_id(),
+            reader matches Some(lease) ==> self.reader_role() && lease.matches(self.id(), right.stamp())
+                && lease.unclaimed() && self.reader_head() == Some(lease.head())
+                && old(view)@.contains(lease.required_view()),
         ensures
             released@.order == Ordering::Release,
             released@.timestamp > right.stamp(),
@@ -218,7 +295,7 @@ impl RoleFlag {
         no_unwind
     )]
     pub(super) fn release(&self) {
-        let _released = verus_exec_expr! { self.0.release(Tracked(right.claim), Tracked(view)) };
+        let _released = verus_exec_expr! { self.0.release(Tracked(right.claim), Tracked(view), Tracked(reader)) };
         proof_with! { |= _released }
         ()
     }
