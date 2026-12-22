@@ -34,6 +34,7 @@ euhedral-data-structures/src/pool/banked_lifo/verus/chain.rs OwnedChain objectiv
 euhedral-data-structures/src/pool/banked_lifo/custody/retirement/proof/verus.rs DebtPaymentDone objective
 euhedral-data-structures/src/pool/banked_lifo/custody/retirement/proof/verus.rs DebtReleaseSeal objective
 euhedral-data-structures/src/pool/banked_lifo/custody/settlement/receipt.rs DebtSettlementReceipt objective
+euhedral-data-structures/src/pool/banked_lifo/cohort_clear_pinned/proof.rs PinnedClear objective
 euhedral-data-structures/src/pool/banked_lifo/references/release/proof/verus.rs PredecessorPayment objective
 euhedral-data-structures/src/pool/banked_lifo/references/release/proof/verus.rs DebtCountRelease objective
 euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtCheck objective
