@@ -41,12 +41,6 @@ verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};
 
-#[cfg(verus_keep_ghost)]
-pub(in crate::pool::banked_lifo) type ClearResult = (
-    RecordSupport, CohortRoots::adopted, ClearedRoot, Ghost<EpochReset>,
-    DebtSettlementReceipt, Option<SlotActor>,
-);
-
 impl BankedLifo {
     pub(in crate::pool::banked_lifo) open spec fn clear_input(
         &self, head: &LifoHead, expected: u64, id: usize, ready: &BankedReady, stamp: &MarkObservation,
@@ -112,7 +106,9 @@ impl BankedLifo {
     pub(in crate::pool::banked_lifo) open spec fn clear_output(
         &self, head: &LifoHead, expected: u64, id: usize, observed: &CohortRoots::messages,
         held: RecordSupport, commit: Option<&DebtCommitted>, sponsor: Option<SlotActor>, amount: u64,
-        entered: ThreadView, finished: ThreadView, cleared: ClearResult,
+        entered: ThreadView, finished: ThreadView,
+        cleared: (RecordSupport, CohortRoots::adopted, ClearedRoot, Ghost<EpochReset>,
+            DebtSettlementReceipt, Option<SlotActor>),
     ) -> bool {
         &&& finished.contains(entered)
         &&& id == FIRST_EPOCH ==> cleared.0 == held
@@ -302,7 +298,9 @@ impl BankedLifo {
             Tracked(stamp): Tracked<&MarkObservation>, Tracked(observed): Tracked<&CohortRoots::messages>,
             Tracked(held): Tracked<RecordSupport>, Tracked(commit): Tracked<Option<&DebtCommitted>>,
             Ghost(amount): Ghost<u64>, Ghost(link_ns): Ghost<int>,
-            Tracked(sponsor): Tracked<Option<SlotActor>> -> cleared: Tracked<ClearResult>
+            Tracked(sponsor): Tracked<Option<SlotActor>>
+            -> cleared: Tracked<(RecordSupport, CohortRoots::adopted, ClearedRoot, Ghost<EpochReset>,
+                DebtSettlementReceipt, Option<SlotActor>)>
         requires self.clear_input(head, expected, id, ready, stamp, observed, held, commit, sponsor, amount, link_ns, old(vs)@),
         ensures self.clear_output(head, expected, id, observed, held, commit, sponsor, amount, old(vs)@, final(vs)@, cleared@),
         no_unwind
