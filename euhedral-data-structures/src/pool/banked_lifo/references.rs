@@ -315,12 +315,17 @@ impl ReferenceCount {
 
     pub(super) proof fn agree_live(
         tracked &self, tracked first: &ReferenceUnits, tracked second: &ReferenceUnits,
-        tracked credit: OpenInvariantCredit, view: ThreadView, first_count: u64, second_count: u64,
+        tracked credit: OpenInvariantCredit, view: ThreadView, sources: (ThreadView, ThreadView),
+        first_count: u64, second_count: u64,
     )
-        requires self.wf(), first.acquired(self, view, first_count), second.acquired(self, view, second_count),
+        requires
+            self.wf(), first.acquired_for(self.key(), sources.0, first_count), second.acquired(self, sources.1, second_count),
+            first.publication.value().backed_by(self.backing_id()), view.contains(sources.0), view.contains(sources.1),
         ensures first.birth == second.birth, first.publication.value() == second.publication.value(),
         opens_invariants [self.namespace()]
     {
+        first.forward_for(self.key(), sources.0, view, first_count);
+        second.forward(self, sources.1, view, second_count);
         let tracked invariant = self.proof_invariant();
         let tracked model = self.proof_model();
         open_atomic_invariant_in_proof!(credit => invariant.inner() => state => {
@@ -895,6 +900,7 @@ impl ReferenceCount {
                     &&& row.instance_id() == self.backing_id()
                     &&& row.value().catalog == self.slot_catalog().0
                     &&& row.key() == (self.id(), held.birth)
+                    &&& row.value().birth == held.birth
                     &&& row.value().raw.is_none() && row.value().binding == lease.binding()
                     &&& actor.is_some() && row.value().retiring_actor == actor
                     &&& zero.receipt.value().2 == Some((held.birth, lease.binding(), actor.unwrap()))

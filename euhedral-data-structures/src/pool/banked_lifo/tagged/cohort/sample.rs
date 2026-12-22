@@ -204,9 +204,7 @@ impl TaggedHead {
             let tracked (units, Ghost(amount)) =
                 budget.live(&registered, publication, birth, key.13, expected.0, step.store_message_view);
             let tracked selected = pin.borrow_units(&registered, self.backing_id());
-            selected.forward(pin.count, entered, viewed, pin.amount);
-            units.forward_for(pin.count.key(), step.store_message_view, viewed, amount);
-            pin.count.agree_live(units, selected, pin_credit, viewed, amount, pin.amount);
+            pin.count.agree_live(units, selected, pin_credit, viewed, (step.store_message_view, entered), amount, pin.amount);
             assert(publication == pin.snapshot().unwrap().publication.value());
         });
     }
