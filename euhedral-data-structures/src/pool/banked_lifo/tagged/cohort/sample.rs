@@ -24,7 +24,7 @@ use super::super::TaggedHead;
 #[cfg(verus_keep_ghost)]
 use super::super::{CohortHeld, cohort_encoding};
 #[cfg(verus_keep_ghost)]
-use super::verus::{advance_cohort, cohort_valid};
+use super::verus::{advance_cohort, cohort_valid, sampled_availability};
 #[cfg(verus_keep_ghost)]
 use crate::pool::trusted::history::last_of;
 use core::sync::atomic::Ordering;
@@ -38,6 +38,13 @@ use vstd::open_atomic_invariant;
 #[cfg(verus_keep_ghost)]
 use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+mod proof;
+#[cfg(verus_keep_ghost)]
+use census::CensusSource;
+#[cfg(verus_keep_ghost)]
+pub(in crate::pool::banked_lifo) use proof::census;
 
 verus! {
 
@@ -248,10 +255,15 @@ impl TaggedHead {
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&CohortReady>,
             Tracked(floor): Tracked<Option<&CohortRoots::messages>>,
             Tracked(recheck): Tracked<Option<(&BackingInvariant, RootDependency<'_>)>>,
-            Ghost(expected): Ghost<(u32, usize)>
+            Ghost(expected): Ghost<(u32, usize)>, Tracked(census): Tracked<Option<CensusSource<'_>>>
             -> evidence: Tracked<CohortSample>
         requires self.wf(), ready.instance_id() == self.history_id(),
             floor.is_some() ==> floor.unwrap().instance_id() == self.record_log_id(),
+            census.is_some() ==> {
+                &&& recheck.is_none()
+                &&& census.unwrap().registered(self.record_registry(), self.registered_epochs(),
+                    self.actor_registration().0, self.capacity(), self.namespace())
+            },
             recheck.is_some() ==> {
                 let (backing, pin) = recheck.unwrap();
                 let encoding = cohort_encoding(self.capacity());
@@ -270,6 +282,15 @@ impl TaggedHead {
                 &&& evidence@.message.value().identity == Some((pin.snapshot().unwrap().publication.instance_id(), pin.snapshot().unwrap().birth))
                 &&& evidence@.message.value().publication == Some(pin.snapshot().unwrap().publication.value())
                 &&& pin.snapshot().unwrap().acquired(pin.count, final(vs)@, pin.amount)
+            },
+            evidence@.census.is_some() == census.is_some(),
+            census.is_some() ==> {
+                let encoding = cohort_encoding(self.capacity());
+                let head = (self.actor_registration().0, self.actor_registration().1, self.history_id());
+                exists|pair: (u32, usize)| encoding.valid(pair.0, pair.1)
+                    && #[trigger] encoding.word(pair.0, pair.1) == word
+                    && evidence@.census.unwrap().at(census.unwrap(), head, self.capacity(),
+                        pair.0, evidence@.stored)
             },
             evidence@.message.instance_id() == self.record_log_id(),
             evidence@.message.key() == evidence@.event.load_timestamp,
@@ -314,15 +335,16 @@ impl TaggedHead {
             evidence@.after.hist().is_max_timestamp(evidence@.event.load_timestamp + 1),
             update_success(evidence@.before, evidence@.after, old(vs)@, final(vs)@, word, word, Ordering::Acquire, evidence@.event),
             final(vs)@.contains(old(vs)@),
-        opens_invariants [self.namespace(),
+        opens_invariants iset![self.namespace(),
             if recheck.is_some() { recheck.unwrap().0.namespace() } else { self.namespace() },
             if recheck.is_some() { recheck.unwrap().1.count.namespace() } else { self.namespace() }]
+            .union(if census.is_some() { census.unwrap().namespaces() } else { iset![] })
         no_unwind
     )]
     pub(in crate::pool::banked_lifo) fn current(&self) -> u64 {
         proof_decl! { let tracked evidence; }
         let word = {
-            proof_with! { Tracked(vs), Tracked(ready), Tracked(floor), Tracked(recheck), Ghost(expected) => Tracked(evidence) }
+            proof_with! { Tracked(vs), Tracked(ready), Tracked(floor), Tracked(recheck), Ghost(expected), Tracked(census) => Tracked(evidence) }
             self.sample_cohort(Ordering::Acquire)
         };
         proof_with! { |= Tracked(evidence) }
@@ -337,10 +359,15 @@ impl TaggedHead {
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&CohortReady>,
             Tracked(floor): Tracked<Option<&CohortRoots::messages>>,
             Tracked(recheck): Tracked<Option<(&BackingInvariant, RootDependency<'_>)>>,
-            Ghost(expected): Ghost<(u32, usize)>
+            Ghost(expected): Ghost<(u32, usize)>, Tracked(census): Tracked<Option<CensusSource<'_>>>
             -> evidence: Tracked<CohortSample>
         requires self.wf(), ready.instance_id() == self.history_id(),
             floor.is_some() ==> floor.unwrap().instance_id() == self.record_log_id(),
+            census.is_some() ==> {
+                &&& recheck.is_none()
+                &&& census.unwrap().registered(self.record_registry(), self.registered_epochs(),
+                    self.actor_registration().0, self.capacity(), self.namespace())
+            },
             order == Ordering::Acquire || order == Ordering::AcqRel,
             recheck.is_some() ==> {
                 let (backing, pin) = recheck.unwrap();
@@ -360,6 +387,15 @@ impl TaggedHead {
                 &&& evidence@.message.value().identity == Some((pin.snapshot().unwrap().publication.instance_id(), pin.snapshot().unwrap().birth))
                 &&& evidence@.message.value().publication == Some(pin.snapshot().unwrap().publication.value())
                 &&& pin.snapshot().unwrap().acquired(pin.count, final(vs)@, pin.amount)
+            },
+            evidence@.census.is_some() == census.is_some(),
+            census.is_some() ==> {
+                let encoding = cohort_encoding(self.capacity());
+                let head = (self.actor_registration().0, self.actor_registration().1, self.history_id());
+                exists|pair: (u32, usize)| encoding.valid(pair.0, pair.1)
+                    && #[trigger] encoding.word(pair.0, pair.1) == word
+                    && evidence@.census.unwrap().at(census.unwrap(), head, self.capacity(),
+                        pair.0, evidence@.stored)
             },
             evidence@.message.instance_id() == self.record_log_id(),
             evidence@.message.key() == evidence@.event.load_timestamp,
@@ -403,9 +439,10 @@ impl TaggedHead {
             update_success(evidence@.before, evidence@.after, old(vs)@, final(vs)@, word, word, order, evidence@.event),
             word != UNINITIALIZED && cohort_encoding(self.capacity()).valid_word(word),
             final(vs)@.contains(old(vs)@),
-        opens_invariants [self.namespace(),
+        opens_invariants iset![self.namespace(),
             if recheck.is_some() { recheck.unwrap().0.namespace() } else { self.namespace() },
             if recheck.is_some() { recheck.unwrap().1.count.namespace() } else { self.namespace() }]
+            .union(if census.is_some() { census.unwrap().namespaces() } else { iset![] })
         no_unwind
     )]
     pub(in crate::pool::banked_lifo) fn sample_cohort(&self, order: Ordering) -> u64 {
@@ -413,9 +450,13 @@ impl TaggedHead {
         let word = verus_exec_expr! {{
             let tracked backing_credit = create_open_invariant_credit();
             let tracked pin_credit = create_open_invariant_credit();
+            let tracked actor_credit = create_open_invariant_credit();
+            let tracked record_credit = create_open_invariant_credit();
+            let tracked epoch_credit = create_open_invariant_credit();
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked ((tagged, (mut point, mut held)), actors) = contents;
+                let tracked ((tagged, (mut point, mut held)), mut actors) = contents;
+                let ghost original_actors = actors;
                 let ghost before = point;
                 let ghost entered = vs@;
                 let (word, Ghost(step)) = self.cohort.fetch_or(0, order, Tracked(vs), Tracked(&mut point));
@@ -448,8 +489,25 @@ impl TaggedHead {
                         assert(messages.0.value().publication == held.1.value().publication());
                         assert(messages.0.value().identity == held.1.value().root);
                     }
+                    let tracked census = if census.is_some() {
+                        let tracked source = census.tracked_unwrap();
+                        let key = self.invariant@.constant();
+                        let revision = messages.1.key();
+                        let pair = sampled_availability(key, (point, held), word, revision);
+                        let head = (self.actor_registration().0, self.actor_registration().1, self.history_id());
+                        let tracked (storage, mut roster) = actors;
+                        let tracked available = storage.take(roster.value().unwrap(), &mut roster);
+                        let tracked sampled = source.sample(&available, head, self.capacity(), pair.0, &messages.1,
+                            actor_credit, record_credit, epoch_credit);
+                        storage.put(available, &mut roster, available);
+                        actors = (storage, roster);
+                        Some(sampled)
+                    } else { None };
+                    assert(actors.0 == original_actors.0);
+                    assert(actors.1.instance_id() == original_actors.1.instance_id());
+                    assert(actors.1.value() == original_actors.1.value());
                     evidence = CohortSample {
-                        message: messages.0, stored: messages.1, debt, before, after: point, event: step,
+                        message: messages.0, stored: messages.1, debt, census, before, after: point, event: step,
                     };
                     contents = ((tagged, (point, held)), actors);
                 }

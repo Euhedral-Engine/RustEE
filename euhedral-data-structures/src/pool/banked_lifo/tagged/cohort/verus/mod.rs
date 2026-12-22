@@ -237,6 +237,32 @@ pub(in crate::pool::banked_lifo::tagged) open spec fn cohort_valid(key: Key, sta
     }
 }
 
+pub(in crate::pool::banked_lifo::tagged) proof fn sampled_availability(
+    key: Key, state: CohortState, word: u64, at: nat,
+) -> (pair: (u32, usize))
+    requires
+        cohort_valid(key, state),
+        state.0.hist().is_max_timestamp(at),
+        state.0.hist().value(at) == word,
+        word != UNINITIALIZED,
+    ensures
+        cohort_encoding(key.2).valid(pair.0, pair.1),
+        cohort_encoding(key.2).word(pair.0, pair.1) == word,
+        state.1.0.0.value().unwrap().unreserved() == pair.0,
+{
+    let last = last_of(state.0, key.8);
+    assert(state.0.hist().is_max_timestamp(last));
+    assert(at == last);
+    let encoding = cohort_encoding(key.2);
+    let chain = state.1.0.0.value().unwrap();
+    let records = state.1.1.value();
+    let view = state.0.hist().thread_view(at);
+    let pair = choose|p: (u32, usize)| encoding.valid(p.0, p.1)
+        && #[trigger] encoding.word(p.0, p.1) == word && chain_at_pair(key, chain, records, p, view);
+    project_unreserved(key, chain, records, pair, view);
+    pair
+}
+
 pub(in crate::pool::banked_lifo::tagged) proof fn advance_cohort(
     tracked roots: &CohortRoots::Instance, key: Key, before: AtomicPointsTo<u64>,
     after: &AtomicPointsTo<u64>, tracked held: &mut CohortHeld,

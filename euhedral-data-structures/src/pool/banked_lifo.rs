@@ -23,6 +23,7 @@ pub(super) use custody::{BankedLifo, LifoHead};
 mod cohort_admission;
 mod cohort_clear;
 mod cohort_detached;
+mod cohort_push;
 mod cohort_remove;
 mod encoding;
 mod epoch;
@@ -57,10 +58,6 @@ const _: () = assert!(align_of::<Record>() == align_of::<AtomicU64>());
 const LAST_STAMP: u32 = (FROZEN - 2) >> 1;
 
 impl BankedLifo {
-    fn replace(head: &LifoHead, old: u64, new: u64) -> bool {
-        head.fast.tagged.compare_cohort(old, new).is_ok()
-    }
-
     fn new_epoch(&self) -> usize {
         // The caller already owns an unpublished record reservation.
         loop {
@@ -91,7 +88,7 @@ impl BankedLifo {
                 node.store(END);
                 self.write_record(proposed, slot, epoch, 1, NO_DEBT);
                 self.release_epoch(epoch);
-                if Self::replace(head, expected, self.encoding.pack(1, proposed)) {
+                if self.claim_push(head, expected, self.encoding.pack(1, proposed)) {
                     return;
                 }
                 self.release_record(proposed, 2);
@@ -115,7 +112,7 @@ impl BankedLifo {
             // Publication transfers the old root budget and our pin as predecessor debt.
             // The candidate may be pinned speculatively, but only a published root can pay it.
             self.write_record(proposed, slot, self.record_epoch(id), available + 1, id);
-            if Self::replace(head, expected, self.encoding.pack(available + 1, proposed)) {
+            if self.claim_push(head, expected, self.encoding.pack(available + 1, proposed)) {
                 return;
             }
             self.release_record(proposed, u64::from(available) + 2);
@@ -206,7 +203,7 @@ impl BankedLifo {
             // Take the availability budget as a drain pin. The admitted pops own the
             // prefix and consume at most that prefix while the cut is being installed.
             let closed = self.encoding.pack(0, id);
-            if !Self::replace(head, expected, closed) {
+            if !self.claim_drain(head, expected, closed) {
                 continue;
             }
             self.clear(head, closed, id);

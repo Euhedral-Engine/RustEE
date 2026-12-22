@@ -320,6 +320,13 @@ tokenized_state_machine! {
             }
         }
 
+        transition! {
+            sample_current() {
+                assert(pre.current.valid());
+                add samples (union)= [pre.current.revision => pre.current];
+            }
+        }
+
         property! {
             word_agrees(word: nat, bits: WordValue) {
                 have words >= [word => bits];
@@ -375,6 +382,9 @@ tokenized_state_machine! {
             assert(0 < birth <= pre.current.revision);
             preserve_inventory_bits(pre.current, post.current, pre.words, post.words, pre.capacity, change);
         }
+
+        #[inductive(sample_current)]
+        fn sample_current_inductive(pre: Self, post: Self) {}
 
         #[inductive(observe)]
         fn observe_inductive(pre: Self, post: Self, word: nat, sample: InventorySample) {
@@ -539,6 +549,25 @@ impl Inventory {
     {
         let tracked invariant = ObjectiveInvariant::new((machine.id(), machine.capacity(), locations), current, namespace);
         Self { machine, invariant, genesis }
+    }
+
+    pub proof fn sample_current(
+        tracked &self, tracked credit: OpenInvariantCredit,
+    ) -> (tracked sample: bitmap_inventory::samples)
+        requires self.valid(),
+        ensures
+            sample.instance_id() == self.id(),
+            sample.key() == sample.value().revision,
+            sample.value().valid(),
+        opens_invariants [self.namespace()]
+    {
+        let tracked sample;
+        open_atomic_invariant_in_proof!(credit => self.invariant.inner() => current => {
+            let tracked observed = self.machine.sample_current(&current);
+            sample = observed;
+            assert(sample.value() == current.value());
+        });
+        sample
     }
 
     pub proof fn reserve(

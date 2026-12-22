@@ -3,11 +3,13 @@
 
 use super::BankedLifo;
 #[cfg(verus_keep_ghost)]
-use super::free_ids::ceil_words;
+use super::free_ids::{FreeIds, ceil_words};
 #[cfg(verus_keep_ghost)]
 use super::trusted::BankedReady;
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_charges::epoch_charges;
+#[cfg(verus_keep_ghost)]
+use super::trusted::inventory::bitmap_inventory;
 #[cfg(verus_keep_ghost)]
 use super::trusted::startup::{EpochAllocation, StartedEpoch};
 #[cfg(verus_keep_ghost)]
@@ -25,11 +27,13 @@ impl BankedLifo {
     #[inline]
     #[verus_spec(id =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
-            Tracked(charge): Tracked<epoch_charges::slots> -> attempt: Tracked<EpochAllocation>
+            Tracked(charge): Tracked<epoch_charges::slots>,
+            Tracked(floor): Tracked<Option<&bitmap_inventory::samples>> -> attempt: Tracked<EpochAllocation>
         requires
             self.epoch_storage_started(*ready),
             charge.instance_id() == self.backing_budget(),
             self.records@.len() <= charge.element() < self.epochs@.len(),
+            floor.is_some() ==> floor.unwrap().instance_id() == self.free_epochs.inventory_id(),
         ensures
             final(vs)@.contains(old(vs)@),
             match id {
@@ -44,6 +48,7 @@ impl BankedLifo {
                     &&& attempt@.sweep.is_some()
                     &&& self.free_epochs.completed(bound, attempt@.inspected, attempt@.sweep.unwrap())
                     &&& attempt@.sweep.unwrap().witnessed(self.free_epochs.inventory_id(), bound as nat)
+                    &&& floor.is_some() ==> FreeIds::follows_floor(*floor.unwrap(), attempt@.sweep.unwrap().first)
                 },
             },
     )]
@@ -54,7 +59,7 @@ impl BankedLifo {
             let tracked scanned;
         }
         let id = {
-            proof_with! { Tracked(&mut *vs), Tracked(epochs) => Tracked(scanned) }
+            proof_with! { Tracked(&mut *vs), Tracked(epochs), Tracked(floor) => Tracked(scanned) }
             self.free_epochs.take_below(self.epochs.len())
         };
         if let Some(index) = id {
