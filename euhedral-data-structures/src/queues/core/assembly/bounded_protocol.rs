@@ -220,9 +220,14 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& lease.head() == self.head_counter().loc()
                 &&& lease.physical() == actors.reader
                 &&& lease.at_published_head()
+                &&& lease.ready_to_return()
                 &&& lease.parking_id() == self.reader_parking_id()
+                &&& lease.parking_receipt().is_some() == lease.parking_id().is_some()
+                &&& lease.parking_receipt() matches Some(idle)
+                    ==> idle.mark().is_none() && Some(idle.id()) == lease.parking_id()
                 &&& self.reader_parking_id() == S::parking_id(self.bounded_state())
                 &&& lease.required_view() == actors.slots_seen@
+                &&& self.role_fields().consumer_flag().initial_reader_view().is_none()
                 &&& self.reader_enrolled(actors.reader.id())
             }
         } else {
@@ -424,12 +429,15 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             old(self).without_bounded_protocol(), old(self).without_reader_enrollment(), old(self).without_writer_enrollment(),
             old(self).accepts_adoption(*pending), old(self).starts_bounded(capacity, start), 0 < capacity <= usize::MAX,
             old(self).role_fields().consumer_flag().ready(), old(self).role_fields().producer_flag().ready(),
-            attach ==> consumer.is_some() && producer.is_some() && old(self).role_fields().producer_flag().writer_head() == Some(old(self).head_counter().loc()),
+            attach ==> consumer.is_some() && producer.is_some()
+                && old(self).role_fields().consumer_flag().initial_reader_view().is_none()
+                && old(self).role_fields().producer_flag().writer_head() == Some(old(self).head_counter().loc()),
             consumer matches Some(right) ==> right.matches(&old(self).role_fields().consumer_flag()) && right.reader_id().is_none(),
             producer matches Some(right) ==> right.matches(&old(self).role_fields().producer_flag()) && right.writer_id().is_none(),
         ensures
             final(self).starts_with_handles(capacity, attach, prepared@.0),
-            attach ==> S::parking_start_available(final(self).bounded_state()),
+            attach && S::parking_id(final(self).bounded_state()).is_some()
+                ==> !S::parking_start_available(final(self).bounded_state()),
             final(self).reader_matches_start(prepared@.0, prepared@.2),
             prepared@.1.is_some() == consumer.is_some(),
             consumer matches Some(prior) ==> prepared@.1 matches Some(right) && {
@@ -474,10 +482,14 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let tracked writer_request;
             let tracked detached_producer;
             if attach {
-                let tracked (typed, actors, reader) = self.build_bounded_protocol(capacity, bounded_slot_namespace(), start);
+                let tracked (mut typed, actors, reader) = self.build_bounded_protocol(capacity, bounded_slot_namespace(), start);
                 let tracked right = consumer.tracked_unwrap();
                 let ghost flag = prior.role_fields().consumer_flag();
+                let tracked idle = S::move_held_parking(&mut typed, actors.binding@.slot_values(), actors.key@,
+                    bounded_slot_namespace(), actors.reader.id(), actors.writer.id(), actors.slots_seen@);
+                crate::queues::chunk::sealed::idle_parking_parts(idle, S::parking_id(typed));
                 let tracked lease = ReaderLease::bind(prior.head_counter().loc(), flag.id(), right.stamp(), S::parking_id(typed), reader);
+                let tracked lease = lease.with_idle(idle);
                 protocol = Some(typed);
                 let ghost initial = actors;
                 let tracked writing = producer.tracked_unwrap();

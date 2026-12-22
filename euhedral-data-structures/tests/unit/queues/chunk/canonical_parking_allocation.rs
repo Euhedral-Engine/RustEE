@@ -76,18 +76,12 @@ fn the_held_compact_constructor_transfers_its_idle_receipt_once<T: CompactPointe
         proof_with! { Ghost(1), Ghost(true), Tracked(start), Tracked(&pending), Tracked(consumer), Tracked(producer) => Tracked(prepared) }
         core.prepare_bounded_handles();
     }
-    proof_decl! {
-        let ghost actors = prepared.0.attached.unwrap();
-        let ghost enrolled = core.reader_parking_id();
-        crate::queues::chunk::empty_slots::compact_parking_id(core.compact_bounded_protocol());
-        let tracked idle;
-    }
-    {
-        proof_with! { Ghost(actors), Tracked(&pending) => Tracked(idle) }
-        core.take_initial_compact_parking();
-    }
     proof! {
-        assert(enrolled == Some(idle.id()));
+        let ghost lease = prepared.2.unwrap();
+        let ghost idle = lease.parking_receipt().unwrap();
+        crate::queues::chunk::empty_slots::compact_parking_id(core.compact_bounded_protocol());
+        assert(lease.parking_receipt().is_some());
+        assert(core.reader_parking_id() == Some(idle.id()));
         assert(idle.mark().is_none());
         assert(!core.compact_bounded_protocol().has_parking_start());
     }

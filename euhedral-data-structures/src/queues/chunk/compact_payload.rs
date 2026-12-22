@@ -31,7 +31,7 @@ use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 
 #[cfg(verus_keep_ghost)]
 pub(super) mod parked_front;
-pub(in crate::queues) use parking_receipt::ParkingReceipt;
+pub(in crate::queues) use parking_receipt::{ParkingMark, ParkingReceipt};
 #[cfg(verus_keep_ghost)]
 pub(in crate::queues) mod physical;
 

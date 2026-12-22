@@ -261,6 +261,7 @@ euhedral-data-structures/src/queues/consumer_reader.rs ReaderProgress objective
 euhedral-data-structures/src/queues/consumer_reader.rs ReaderEnrollment objective
 euhedral-data-structures/src/queues/consumer_reader.rs ReaderLease objective
 euhedral-data-structures/src/queues/verus/bounded_physical/front_loan.rs FrontWordLoan objective
+euhedral-data-structures/src/queues/verus/bounded_physical/initialization.rs InitializedWindow objective
 euhedral-data-structures/src/queues/verus/bounded_physical/live.rs WriterProgress objective
 euhedral-data-structures/src/queues/verus/bounded_reuse_view.rs SlotRetirement objective
 euhedral-data-structures/src/queues/verus/bounded_spsc.rs BoundedKey objective

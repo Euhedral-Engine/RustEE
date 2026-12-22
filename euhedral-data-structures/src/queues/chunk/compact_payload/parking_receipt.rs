@@ -42,6 +42,24 @@ impl ParkingReceipt {
         }
     }
 
+    pub(in crate::queues) closed spec fn from_idle_value(token: GhostVar<Option<ParkingMark>>) -> Self {
+        Self { token }
+    }
+
+    pub(in crate::queues) proof fn into_idle(tracked self) -> (tracked token: GhostVar<Option<ParkingMark>>)
+        requires self.mark().is_none(),
+        ensures token@.is_none(), token.id() == self.id(), Self::from_idle_value(token) == self,
+    {
+        self.token
+    }
+
+    pub(in crate::queues) proof fn from_idle(tracked token: GhostVar<Option<ParkingMark>>) -> (tracked idle: Self)
+        requires token@.is_none(),
+        ensures idle.mark().is_none(), idle.id() == token.id(), idle == Self::from_idle_value(token),
+    {
+        Self { token }
+    }
+
     pub(super) proof fn idle() -> (tracked pair: (GhostVarAuth<Option<ParkingMark>>, Self))
         ensures pair.0.id() == pair.1.id(), pair.0@.is_none(), pair.1.mark().is_none(),
     {

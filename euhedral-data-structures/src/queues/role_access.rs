@@ -342,7 +342,9 @@ impl RoleFlag {
                 &&& !reader.matches(self.id(), acquired_role.1@.0.load_timestamp)
                 &&& reader.ready_to_return()
                 &&& reader.parking_id() == acquired_role.0@.unwrap().parking_id()
-                &&& reader.parking_receipt() matches Some(receipt) ==> {
+                &&& self.initial_reader_view().is_none() && reader.parking_id().is_some()
+                    ==> reader.parking_receipt().is_some()
+                &&& reader.parking_receipt() matches Some(receipt) ==> receipt.mark().is_some() ==> {
                     &&& receipt.mark().unwrap().stamp < reader.stamp()
                     &&& acquired_role.1@.0.load_message_view.contains(reader.required_view())
                 }
@@ -538,6 +540,7 @@ impl RoleFlag {
                 && old(view)@.contains(lease.progress().required_view()),
             reader matches Some(lease) ==> self.reader_role() && lease.matches(self.id(), right.stamp())
                 && lease.ready_to_return() && lease.parking_id() == right.parking_id() && self.reader_head() == Some(lease.head())
+                && (self.initial_reader_view().is_none() && lease.parking_id().is_some() ==> lease.parking_receipt().is_some())
                 && old(view)@.contains(lease.required_view()),
         ensures
             released@.order == Ordering::Release,
