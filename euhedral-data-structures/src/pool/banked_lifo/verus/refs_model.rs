@@ -142,7 +142,7 @@ pub(in crate::pool::banked_lifo) proof fn carries_raw_join(
 
 pub ghost struct RecordDecrement {
     pub subject: ((InstanceId, nat), RecordPublication),
-    pub retiring_actor: Option<nat>,
+    pub zero: Option<ref_model::zero>,
     pub before: u64,
     pub prior: AtomicPointsTo<u64>,
     pub after: AtomicPointsTo<u64>,
@@ -151,6 +151,12 @@ pub ghost struct RecordDecrement {
 }
 
 impl RecordDecrement {
+    pub(in crate::pool::banked_lifo) open spec fn retiring_actor(self) -> Option<nat> {
+        if self.zero.is_some() && self.zero.unwrap().value().2.is_some() {
+            Some(self.zero.unwrap().value().2.unwrap().2)
+        } else { None }
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn witnessed(
         self, count: &ReferenceCount, amount: u64, entered: ThreadView,
     ) -> bool {
@@ -165,6 +171,17 @@ impl RecordDecrement {
         &&& self.after.hist().is_max_timestamp(self.event.load_timestamp + 1)
         &&& self.event.success_order == Ordering::AcqRel
         &&& self.event.failure_order.is_none() && self.event.weak.is_none()
+        &&& self.zero.is_some() == (self.before == amount)
+        &&& self.zero.is_some() ==> {
+            let zero = self.zero.unwrap();
+            &&& zero.instance_id() == id
+            &&& zero.value().0 == self.event.load_timestamp + 1
+            &&& zero.value().1 == self.event.store_message_view
+            &&& zero.value().2.is_some() ==> {
+                let (rejected_birth, binding, _) = zero.value().2.unwrap();
+                rejected_birth == birth && binding == origin.binding
+            }
+        }
         &&& update_success(self.prior, self.after, entered, self.view,
             self.before, (self.before - amount) as u64, Ordering::AcqRel, self.event)
     }
@@ -1168,6 +1185,12 @@ pub tracked struct ZeroReferenceCount {
 }
 
 impl ZeroReferenceCount {
+    pub(in crate::pool::banked_lifo) open spec fn rejected_birth(self) -> Option<(InstanceId, nat)> {
+        if self.receipt.value().2.is_some() {
+            Some((self.receipt.instance_id(), self.receipt.value().2.unwrap().0))
+        } else { None }
+    }
+
     pub(in crate::pool::banked_lifo) closed spec fn bitmap_ready(self) -> bool {
         &&& self.retiring.is_none()
         &&& match self.receipt.value().2 {
@@ -1233,6 +1256,7 @@ impl ZeroReferenceCount {
             final(self).retirement_returned.is_some() ==> {
                 let returned = final(self).retirement_returned.unwrap();
                 &&& returned.instance_id() == old(backing).0.id()
+                &&& returned.key() == old(self).rejected_birth().unwrap()
                 &&& returned.value() == (occupation, old(self).retiring.unwrap().value().retiring_actor.unwrap())
             },
             BackingPred::well_formed(*final(backing), old(backing).0.id()),

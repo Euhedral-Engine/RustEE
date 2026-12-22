@@ -1028,10 +1028,16 @@ impl FreeIds {
             released@.1.value().change.unwrap().index() == index,
             released@.0@.occupation == token.occupation_id(),
             zero.is_some() ==> {
-                let actor = zero.unwrap().retiring_actor();
-                &&& released@.3@.unwrap().returned_rejection().is_some() == actor.is_some()
-                &&& actor.is_some() ==> released@.3@.unwrap().returned_rejection().unwrap().value()
-                    == (released@.0@.occupation, actor.unwrap())
+                let vacancy = zero.unwrap();
+                let returned = released@.3@.unwrap().returned_rejection();
+                &&& returned.is_some() == vacancy.rejected_birth().is_some()
+                &&& returned.is_some() ==> {
+                    let attribution = returned.unwrap();
+                    &&& MetadataVacancy::retirement_registry(backing) == Some(attribution.instance_id())
+                    &&& attribution.key() == vacancy.rejected_birth().unwrap()
+                    &&& vacancy.retiring_actor().is_some()
+                    &&& attribution.value() == (released@.0@.occupation, vacancy.retiring_actor().unwrap())
+                }
             },
             released@.1.value().changed_birth == Some(token.occupation_id().birth),
             released@.1.value().change.unwrap().available,

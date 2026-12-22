@@ -841,7 +841,7 @@ impl ReferenceCount {
             &&& receipt@.4.is_some() == receipt@.3@.is_some()
             &&& receipt@.3@.is_some() ==> {
                 let subject = ((held.publication.instance_id(), held.birth), held.publication.value());
-                let dec = RecordDecrement { subject, retiring_actor: None, before, prior, after, event, view: final(vs)@ };
+                let dec = RecordDecrement { subject, zero: None, before, prior, after, event, view: final(vs)@ };
                 &&& receipt@.3@.unwrap().witnessed(dec, self.slot_catalog(), amount)
                 &&& covers_handoff(receipt@.4.unwrap(), self.backing_id(), dec, receipt@.3@.unwrap())
             }
@@ -1005,7 +1005,7 @@ impl ReferenceCount {
                             assert(state.value().raw == old_model.raw);
                             let raw_actor = state.value().raw.dom().choose();
                             let subject = ((held.publication.instance_id(), held.birth), held.publication.value());
-                            let decrement = RecordDecrement { subject, retiring_actor: None, before: word, prior: before, after: point,
+                            let decrement = RecordDecrement { subject, zero: None, before: word, prior: before, after: point,
                                 event, view: vs@ };
                             retained = Some(RawRetainer::capture(self.model.borrow(), &state, raw_actor, decrement, amount));
                         } else {
