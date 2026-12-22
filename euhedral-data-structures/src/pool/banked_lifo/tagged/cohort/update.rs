@@ -243,6 +243,7 @@ impl TaggedHead {
     #[verus_spec(result =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(proposal): Tracked<Option<RootProposal>>,
             Tracked(dependency): Tracked<Option<RootDependency<'_>>>,
+            Tracked(admitted_count): Tracked<Option<&ReferenceCount>>,
             Ghost(previous): Ghost<(u32, usize)>, Ghost(next): Ghost<(u32, usize)>, Ghost(action): Ghost<CohortAction>,
             Tracked(edit): Tracked<RootEdit>, Tracked(backing): Tracked<&BackingInvariant>,
             Tracked(debts): Tracked<&DebtInvariant>,
@@ -271,7 +272,23 @@ impl TaggedHead {
                     &&& registered_publication(proposal.unwrap().0.value(), self.registered_records())
                     &&& registered_epoch(proposal.unwrap().0.value(), self.registered_epochs(), self.inline_registration())
                 }
-                &&& dependency.is_some() == (action != CohortAction::Push && action.dependent(encoding, previous.1))
+                &&& (dependency.is_some() || admitted_count.is_some()) ==
+                    (action != CohortAction::Push && action.dependent(encoding, previous.1))
+                &&& !(dependency.is_some() && admitted_count.is_some())
+                &&& admitted_count.is_some() ==> {
+                    let counter = admitted_count.unwrap();
+                    let member = edit.ticket.unwrap().1;
+                    let snapshot = member.value().record();
+                    &&& action == CohortAction::Remove && edit.ticket.is_some()
+                    &&& counter.wf() && counter.backing_id() == self.backing_id()
+                    &&& counter.namespace() != self.namespace() && counter.namespace() != backing.namespace()
+                    &&& self.registered_records().get(previous.1 as nat) == Some(counter.key())
+                    &&& snapshot.is_some() && snapshot.unwrap().acquired(counter, old(vs)@, 1)
+                    &&& edit.observed.is_some()
+                    &&& edit.observed.unwrap().value().identity ==
+                        Some((snapshot.unwrap().publication.instance_id(), snapshot.unwrap().birth))
+                    &&& edit.observed.unwrap().value().publication == Some(snapshot.unwrap().publication.value())
+                }
                 &&& push_pin.is_some() == (action == CohortAction::Push && encoding.record_id(previous.1))
                 &&& catalog.is_some() == push_pin.is_some()
                 &&& push_pin.is_some() ==> {
@@ -345,8 +362,14 @@ impl TaggedHead {
                     &&& EpochRegistration::described_by(following.value().publication.unwrap())
                     &&& following.value().publication.unwrap().backed_by(self.backing_id())
                 }
-                &&& (dependency.is_some() || push_pin.is_some()) ==> {
-                    let held = if dependency.is_some() { dependency.unwrap().snapshot().unwrap() } else { push_pin.unwrap().1 };
+                &&& (dependency.is_some() || admitted_count.is_some() || push_pin.is_some()) ==> {
+                    let held = if dependency.is_some() {
+                        dependency.unwrap().snapshot().unwrap()
+                    } else if admitted_count.is_some() {
+                        edit.ticket.unwrap().1.value().record().unwrap()
+                    } else {
+                        push_pin.unwrap().1
+                    };
                     &&& prior.value().identity == Some((held.publication.instance_id(), held.birth))
                     &&& prior.value().publication == Some(held.publication.value())
                 }
@@ -446,6 +469,7 @@ impl TaggedHead {
             },
         opens_invariants [self.namespace(), backing.namespace(), debts.namespace(),
             if dependency.is_some() { dependency.unwrap().count.namespace() }
+                else if admitted_count.is_some() { admitted_count.unwrap().namespace() }
                 else if push_pin.is_some() { push_pin.unwrap().0.namespace() } else { self.namespace() }]
         no_unwind
     )]
@@ -488,7 +512,7 @@ impl TaggedHead {
                             let (right, budget, _) = proposal.unwrap();
                             budget.forward(right.value(), right.key(), key.13, next.0, caller, step.store_message_view);
                         }
-                        if dependency.is_some() || push_pin.is_some() {
+                        if dependency.is_some() || admitted_count.is_some() || push_pin.is_some() {
                             let tracked count;
                             let tracked pin;
                             let ghost amount;
@@ -497,6 +521,11 @@ impl TaggedHead {
                                 count = pinned.count;
                                 pin = pinned.borrow_units(&registered, self.backing_id());
                                 amount = pinned.amount;
+                            } else if admitted_count.is_some() {
+                                let tracked admitted = edit.ticket.tracked_borrow();
+                                count = *admitted_count.tracked_borrow();
+                                pin = BackingPred::member_record(&registered, &admitted.1);
+                                amount = 1;
                             } else {
                                 let tracked pinned = push_pin.tracked_borrow();
                                 count = pinned.0;
