@@ -440,6 +440,7 @@ impl Revision {
 
 pub ghost struct ChargeSample {
     revision: Revision,
+    word: InventorySample,
     budget: InstanceId,
     requester: int,
     limit: int,
@@ -449,17 +450,22 @@ pub ghost struct ChargeSample {
 impl ChargeSample {
     pub closed spec fn assignments(self) -> Map<nat, nat> { self.assignments }
 
-    pub closed spec fn describes(self, revision: Revision, charge: epoch_charges::slots, limit: int) -> bool {
-        &&& self.revision == revision && self.budget == charge.instance_id()
+    pub closed spec fn word(self) -> InventorySample { self.word }
+
+    pub closed spec fn describes(
+        self, revision: Revision, word: InventorySample, charge: epoch_charges::slots, limit: int,
+    ) -> bool {
+        &&& self.revision == revision && self.word == word && self.budget == charge.instance_id()
         &&& self.requester == charge.element() && self.limit == limit
         &&& self.assignments.dom() == revision.snapshot.occupied && self.assignments.is_injective()
         &&& self.assignments.values().subset_of(Set::<nat>::range(0, limit as nat))
         &&& !self.assignments.values().contains(charge.element() as nat)
     }
 
-    pub proof fn account(self, revision: Revision, charge: epoch_charges::slots, limit: int)
-        requires self.describes(revision, charge, limit),
+    pub proof fn account(self, revision: Revision, word: InventorySample, charge: epoch_charges::slots, limit: int)
+        requires self.describes(revision, word, charge, limit),
         ensures
+            self.word() == word,
             self.assignments().dom() == revision.snapshot.occupied && self.assignments().is_injective(),
             self.assignments().values().subset_of(Set::<nat>::range(0, limit as nat)),
             !self.assignments().values().contains(charge.element() as nat),
@@ -481,6 +487,13 @@ impl WordObservation {
     pub open spec fn observed(self) -> Revision { Revision::of(self.snapshot) }
 
     pub open spec fn bits(self) -> u64 { self.word_sample.element().1 }
+
+    pub open spec fn physical(self) -> InventorySample {
+        InventorySample {
+            bits: self.bits(), before: self.before, after: self.after, event: self.event,
+            entered: self.entered, returned: self.returned,
+        }
+    }
 
     pub open spec fn witnessed(
         self, inventory: InstanceId, capacity: nat, locations: Seq<CellId>, word: nat, loc: CellId, word_id: InstanceId,
@@ -886,7 +899,7 @@ impl Inventory {
             result.1.key() == result.1.value().revision,
             result.3 == requester, result.2@.is_some() == requester.is_some(),
             requester.is_some() ==> result.2@.unwrap().describes(
-                Revision::of(result.1), requester.unwrap(), self.anchor_budget().unwrap().1),
+                Revision::of(result.1), sample, requester.unwrap(), self.anchor_budget().unwrap().1),
             result.1.value().change.is_some() ==>
                 result.1.value().change.unwrap().registered(self.capacity(), self.locations()),
             occupied_in_word(result.1.value().occupied, self.capacity(), word.key(), sample.bits),
@@ -910,7 +923,7 @@ impl Inventory {
                 let tracked anchors = state.1.tracked_borrow();
                 let assignments = epoch_anchors::charge_map(anchors, &observed, &mut direct);
                 let evidence = ChargeSample {
-                    revision: Revision::of(observed), budget: direct.instance_id(),
+                    revision: Revision::of(observed), word: sample, budget: direct.instance_id(),
                     requester: direct.element(), limit: self.anchor_budget().unwrap().1, assignments,
                 };
                 (Ghost(Some(evidence)), Some(direct))

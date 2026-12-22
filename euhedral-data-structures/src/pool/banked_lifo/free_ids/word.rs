@@ -255,7 +255,10 @@ impl FreeWord {
             &&& seen@.2.key() == seen@.2.value().revision && seen@.2.value().valid()
             &&& seen@.4 == requester && seen@.3@.is_some() == requester.is_some()
             &&& requester.is_some() ==> seen@.3@.unwrap().describes(
-                Revision::of(seen@.2), requester.unwrap(), inventory.anchor_budget().unwrap().1)
+                Revision::of(seen@.2), InventorySample {
+                    bits, before: evidence.0, after: evidence.1, event: evidence.2,
+                    entered: old(vs)@, returned: final(vs)@,
+                }, requester.unwrap(), inventory.anchor_budget().unwrap().1)
             &&& seen@.2.value().change.is_some() ==>
                 seen@.2.value().change.unwrap().registered(inventory.capacity(), inventory.locations())
             &&& occupied_in_word(seen@.2.value().occupied, inventory.capacity(), self.word_index(), bits)

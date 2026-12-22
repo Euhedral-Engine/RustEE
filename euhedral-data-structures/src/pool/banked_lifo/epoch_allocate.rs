@@ -109,7 +109,7 @@ impl BankedLifo {
                 let ghost first = scanned.1[0nat];
                 assert(first.observed() == sweep.first);
                 let ghost evidence = first.charges.unwrap();
-                evidence.account(first.observed(), direct, bound as int);
+                evidence.account(first.observed(), first.physical(), direct, bound as int);
                 self.epoch_prefix_has_room(&sample, requester, &direct, evidence.assignments());
                 assert(false);
             }

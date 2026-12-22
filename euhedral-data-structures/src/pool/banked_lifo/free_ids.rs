@@ -633,7 +633,7 @@ impl FreeIds {
             charge.is_some() && scanned@.1.dom().contains(0nat) ==> {
                 let first = scanned@.1[0nat];
                 &&& first.charges.is_some()
-                &&& first.charges.unwrap().describes(first.observed(), charge.unwrap(), self.anchor_budget().unwrap().1)
+                &&& first.charges.unwrap().describes(first.observed(), first.physical(), charge.unwrap(), self.anchor_budget().unwrap().1)
             },
             match out {
                 Some(id) => {
@@ -689,7 +689,7 @@ impl FreeIds {
                 charge.is_some() && index > 0 ==> {
                     let first = inspected[0nat];
                     &&& first.charges.is_some()
-                    &&& first.charges.unwrap().describes(first.observed(), charge.unwrap(), self.anchor_budget().unwrap().1)
+                    &&& first.charges.unwrap().describes(first.observed(), first.physical(), charge.unwrap(), self.anchor_budget().unwrap().1)
                 },
                 floor.is_some() ==> bound > 0 && floor.unwrap().instance_id() == self.inventory_id(),
                 floor.is_some() && index > 0 ==> Self::follows_floor(*floor.unwrap(), inspected[0].observed()),
@@ -852,7 +852,7 @@ impl FreeIds {
                     &&& observed.bits() & mask == 0
                     &&& observed.charges.is_some() == charge.is_some()
                     &&& charge.is_some() ==> observed.charges.unwrap().describes(
-                        observed.observed(), charge.unwrap(), inventory.anchor_budget().unwrap().1)
+                        observed.observed(), observed.physical(), charge.unwrap(), inventory.anchor_budget().unwrap().1)
                     &&& observed.entered.contains(old(vs)@) && observed.returned == final(vs)@
                     &&& prior.is_some() ==> {
                         let before = prior.unwrap();
