@@ -20,6 +20,10 @@ broadcast use group_thread_view_axioms;
 #[verus_verify]
 impl<T, S: SlotStorage<T>> Core<T, S> {
     /// The actual cursor and slot read hold an immutable loan of the original allocation.
+    ///
+    /// # Safety
+    /// The caller owns the consumer cursor and can see the chunk's initialization. The bounded
+    /// allocation must remain stationary for the entire shared slot loan.
     #[inline(always)]
     #[allow(
         dead_code,

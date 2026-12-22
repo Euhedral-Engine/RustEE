@@ -146,7 +146,8 @@ verus! {
 /// Borrows the allocation identified by an already-observed live pointer.
 ///
 /// # Safety
-/// The allocation must remain owned and initialized throughout the loan.
+/// The pointer must retain its original provenance, and initialization must happen before the
+/// borrow. The allocation must remain owned and the shared reference valid throughout the loan.
 #[inline(always)]
 pub(in crate::queues) unsafe fn borrow_raw<'a, T, S: SlotStorage<T>>(
     pointer: *mut Chunk<T, S>, Tracked(custody): Tracked<&'a ChunkLease<T, S>>,
