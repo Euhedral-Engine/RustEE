@@ -40,6 +40,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                 let prior = old(self).carried_reader().unwrap();
                 &&& lease.head() == prior.head() &&& lease.stamp() == prior.stamp()
                 &&& lease.physical().id() == prior.physical().id()
+                &&& lease.parking_receipt() == prior.parking_receipt()
                 &&& S::matches_reader(&*final(self).arc(), lease.physical())
                 &&& bounded_poll_completed(&*final(self).arc(), prior.physical()@, lease.physical()@,
                     result, events@, old(view)@, final(view)@)
@@ -61,7 +62,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             let ghost before = view@;
             let ghost prior = lease.physical()@;
             let ghost parking_id = lease.parking_id();
-            let tracked (Ghost(head), mut reader) = lease.park(flag.id(), role.stamp());
+            let tracked (Ghost(head), mut reader, idle) = lease.park(flag.id(), role.stamp());
         }
         // SAFETY: This handle owns the reader of the original bounded allocation.
         let (item, _events) = verus_exec_expr! {
@@ -75,7 +76,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                 ThreadView::contains_refl(view@);
             }
             let tracked lease = ReaderLease::bind(head, flag.id(), role.stamp(), parking_id, reader);
-            *self.reader.borrow_mut() = Some(lease);
+            *self.reader.borrow_mut() = Some(lease.with_idle(idle));
             self.bind_custody();
         }
         proof_with! { |= _events }

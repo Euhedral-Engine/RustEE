@@ -69,9 +69,29 @@ precedes the return of the word permission.
 
 ## Public calls and cleanup
 
-The remaining proof must connect the public poll and peek loops to these
-slot operations. For peek, the reader must keep the item readable until
-the returned reference expires. If the consumer then releases its handle,
-the next consumer must inherit the view that made the item readable.
-Final cleanup needs the returned reader and visibility of any remaining
-item in the same allocation.
+For a compact bounded SPSC queue, `bounded_with_handles` attaches the
+slot protocol and moves its idle parking receipt into the initial reader
+before Arc adoption. Attachment requires two single roles. Release
+returns the idle receipt with the reader. A marked receipt carries the
+view of the original compact publication through the flag's Release
+and the next successful Acquire.
+
+The [public poll](../../src/queues/queue/spsc.rs) calls `Core::sc_poll`.
+The bounded clients exercise `poll_bounded_checked`. The public loop
+still needs to carry the same slot custody through its native poll path.
+
+The public peek result must borrow the consumer for the lifetime of the
+returned `&T`. The checked shared peek client ends its local borrow before
+returning the word loan. The public path must keep both that loan and
+the readable permission in the consumer's custody until the receiver
+borrow ends. A repeated peek still samples the advertised head and
+acquires the same slot.
+
+The public peek proof still needs to install the shared front invariant
+from the compact Core's owned initial slot state before Arc adoption.
+The reader must take the corresponding front custody. Producer admission
+and publication must use that same invariant and prove they preserve the
+withdrawn front while its slot lies outside the producer window. The
+consumer must return the loan after the borrow and before clearing the
+slot or returning its role. Final cleanup separately needs the returned
+reader and visibility of the remaining items in the same allocation.

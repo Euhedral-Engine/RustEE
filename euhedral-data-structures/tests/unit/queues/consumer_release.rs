@@ -218,7 +218,7 @@ fn the_issued_compact_reader_acquires_its_actual_bounded_front<T: CompactPointer
             let tracked role = handle.custody.borrow().tracked_borrow();
             let tracked lease = handle.reader.borrow().tracked_borrow();
             let tracked reader = lease.borrow_physical(core.role_fields().consumer_flag().id(), role.stamp());
-            if lease.parking_receipt().is_some() {
+            if lease.parking_receipt().is_some() && lease.parking_receipt().unwrap().mark().is_some() {
                 let tracked receipt = lease.borrow_parking_receipt();
                 assert(Some(receipt.id()) == core.reader_parking_id());
                 assert(receipt.matches_reader(*reader, core.role_fields().consumer_flag().id()));
@@ -258,10 +258,10 @@ fn the_issued_compact_reader_acquires_its_actual_bounded_front<T: CompactPointer
 }
 
 #[verus_verify]
-fn the_initial_compact_reader_acquires_its_actual_bounded_front<T: CompactPointer>() {
+fn the_initial_compact_reader_keeps_its_receipt_through_adoption_and_reissue<T: CompactPointer>() {
     proof! { assert(3 < MAX_SIZE) by (compute); }
     proof_decl! { let tracked startup; let tracked _producer_view; let tracked mut view; }
-    let (queue, _producer, handle) = {
+    let (queue, _producer, mut handle) = {
         proof_with! { => (Tracked(_producer_view), Tracked(view), Tracked(startup)) }
         PointerSpscQueue::<T>::bounded_with_handles(3)
     };
@@ -285,6 +285,11 @@ fn the_initial_compact_reader_acquires_its_actual_bounded_front<T: CompactPointe
             assert(core.retains_slot_values(protocol.slot_values()));
             let tracked role = handle.custody.borrow().tracked_borrow();
             let tracked lease = handle.reader.borrow().tracked_borrow();
+            crate::queues::chunk::empty_slots::compact_parking_id(protocol);
+            let ghost enrolled = core.reader_parking_id();
+            assert(lease.parking_receipt().is_some());
+            assert(Some(lease.parking_receipt().unwrap().id()) == enrolled);
+            assert(lease.parking_receipt().unwrap().mark().is_none());
             let tracked reader = lease.borrow_physical(core.role_fields().consumer_flag().id(), role.stamp());
             assert(view@.contains(actors.slots_seen@));
             ThreadView::contains_trans(view@, actors.slots_seen@, actors.allocation_seen@);
@@ -308,6 +313,27 @@ fn the_initial_compact_reader_acquires_its_actual_bounded_front<T: CompactPointe
                 && full.stamp == sample.slot.read.timestamp && full.message == sample.slot.read.message_view);
             assert(state == crate::queues::queue_utils::EMPTY || state == crate::queues::queue_utils::FULL);
         }
+    }
+    {
+        proof_with! { Tracked(&mut view) => _ }
+        handle.release_claim();
+    }
+    let reissued = {
+        proof_with! { Tracked(&mut view), Tracked(None) }
+        queue.try_consumer()
+    };
+    if reissued.is_some() {
+        let mut handle = reissued.unwrap();
+        proof! {
+            queue.consumer_binding_fact(&handle);
+            handle.bind_reader_enrollment();
+            handle.can_release_at(view@);
+            let ghost lease = handle.carried_reader().unwrap();
+            assert(lease.parking_receipt().is_some());
+            assert(Some(lease.parking_receipt().unwrap().id()) == handle.arc().reader_parking_id());
+        }
+        proof_with! { Tracked(&mut view) => _ }
+        handle.release_claim();
     }
 }
 

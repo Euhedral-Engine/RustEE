@@ -69,7 +69,7 @@ fn the_real_checkout_recovers_the_matching_parked_publication<T: CompactPointer>
             let tracked fresh = right.tracked_unwrap();
             let tracked lease = lease.tracked_unwrap();
             let tracked state = original.get();
-            let tracked returned = if lease.parking_receipt().is_some() {
+            let tracked returned = if lease.parking_receipt().is_some() && lease.parking_receipt().unwrap().mark().is_some() {
                 let ghost prior = lease.parking_receipt().unwrap();
                 let tracked (Ghost(head), mut reader, mut receipt) = lease.into_reissued(flag.id(), fresh.stamp());
                 let ghost claim = reader@.claim.unwrap();

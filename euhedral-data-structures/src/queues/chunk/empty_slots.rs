@@ -2,6 +2,8 @@
 //! Native allocation of empty slots in either representation.
 
 pub(in crate::queues) mod sealed {
+    #[cfg(verus_keep_ghost)]
+    use super::super::compact_payload::ParkingReceipt;
     use super::super::retirement::sealed::SlotRetirement;
     #[cfg(verus_keep_ghost)]
     use crate::queues::sp_access::verus::HeadFloor;
@@ -84,6 +86,16 @@ pub(in crate::queues) mod sealed {
         ensures initial_slot_progress(reader, initial, writer, window, floor, seen),
     {}
 
+    #[allow(private_interfaces, reason = "the sealed contract names erased parking custody")]
+    pub closed spec fn matches_idle_parking(idle: Option<ParkingReceipt>, id: Option<Loc>) -> bool {
+        idle matches Some(receipt) ==> receipt.mark().is_none() && Some(receipt.id()) == id
+    }
+
+    pub(in crate::queues) proof fn idle_parking_parts(idle: Option<ParkingReceipt>, id: Option<Loc>)
+        ensures matches_idle_parking(idle, id) <==>
+            (idle matches Some(receipt) ==> receipt.mark().is_none() && Some(receipt.id()) == id),
+    {}
+
     pub trait Sealed: Sized + SlotRetirement {
         type Initialization;
         type BoundedProtocol;
@@ -115,6 +127,21 @@ pub(in crate::queues) mod sealed {
                 Self::parking_start_available(out.0),
                 initial_slot_progress(out.1, out.2@, out.3, window, floor, seen@),
                 out.2@.contains(seen@), out.2@.contains(allocation_seen@);
+
+        #[allow(private_interfaces, reason = "the sealed initializer supplies erased parking custody")]
+        proof fn move_held_parking(
+            tracked protocol: &mut Self::BoundedProtocol, slots: Seq<Self>, key: BoundedKey,
+            namespace: int, reader: Loc, writer: Loc, initial: ThreadView,
+        ) -> (tracked idle: Option<ParkingReceipt>)
+            requires
+                Self::parking_start_available(*old(protocol)),
+                Self::bounded_slots_match(*old(protocol), slots, key, namespace, reader, writer, initial),
+            ensures
+                Self::bounded_slots_match(*final(protocol), slots, key, namespace, reader, writer, initial),
+                Self::parking_id(*final(protocol)) == Self::parking_id(*old(protocol)),
+                idle.is_some() == Self::parking_id(*old(protocol)).is_some(),
+                matches_idle_parking(idle, Self::parking_id(*old(protocol))),
+                idle.is_some() ==> !Self::parking_start_available(*final(protocol));
 
         fn allocate_empty(
             len: usize,
@@ -148,6 +175,9 @@ use vstd::cell::CellId;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::resource::Loc;
+
+#[cfg(verus_keep_ghost)]
+use super::compact_payload::ParkingReceipt;
 
 verus! {
 
@@ -192,6 +222,15 @@ impl<T> Sealed for TaggedSlot<T> {
         let tracked out = Self::BoundedProtocol::start_slots(slots, key, namespace, floor, seen, allocation_seen, initialization, window);
         sealed::record_slot_progress(out.1, out.2@, out.3, window, floor, seen@);
         out
+    }
+
+    #[allow(private_interfaces, reason = "the sealed initializer supplies erased parking custody")]
+    proof fn move_held_parking(
+        tracked protocol: &mut Self::BoundedProtocol, slots: Seq<Self>, key: BoundedKey,
+        namespace: int, reader: Loc, writer: Loc, initial: ThreadView,
+    ) -> (tracked idle: Option<ParkingReceipt>) {
+        sealed::idle_parking_parts(None, Self::parking_id(*old(protocol)));
+        None
     }
 
     closed spec fn slots_initialized(slots: Seq<Self>, initialization: Self::Initialization) -> bool {
@@ -254,6 +293,18 @@ impl<T: CompactPointer> Sealed for PointerSlot<T> {
         let tracked out = Self::BoundedProtocol::start_slots(slots, key, namespace, floor, seen, allocation_seen, initialization, window);
         sealed::record_slot_progress(out.1, out.2@, out.3, window, floor, seen@);
         out
+    }
+
+    #[allow(private_interfaces, reason = "the sealed initializer supplies erased parking custody")]
+    proof fn move_held_parking(
+        tracked protocol: &mut Self::BoundedProtocol, slots: Seq<Self>, key: BoundedKey,
+        namespace: int, reader: Loc, writer: Loc, initial: ThreadView,
+    ) -> (tracked idle: Option<ParkingReceipt>) {
+        compact_bounded_slots_match(*protocol, slots, key, namespace, reader, writer, initial);
+        let tracked idle = protocol.take_parking_start();
+        bind_compact_bounded_slots(*protocol, slots, key, namespace, reader, writer, initial);
+        sealed::idle_parking_parts(Some(idle), Self::parking_id(*protocol));
+        Some(idle)
     }
 
     closed spec fn slots_initialized(slots: Seq<Self>, initialization: Self::Initialization) -> bool {
