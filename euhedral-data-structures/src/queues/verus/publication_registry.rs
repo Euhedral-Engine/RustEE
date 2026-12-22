@@ -7,8 +7,11 @@ use verus_state_machines_macros::tokenized_state_machine;
 use vstd::cell::CellId;
 use vstd::prelude::*;
 use vstd::resource::Loc;
-use vstd::resource::ghost_var::{GhostVar, GhostVarAuth};
-use vstd::tokens::{InstanceId, KeyValueToken, ValueToken};
+use vstd::resource::ghost_var::GhostVar;
+use vstd::resource::ghost_var::GhostVarAuth;
+use vstd::tokens::ElementToken;
+use vstd::tokens::InstanceId;
+use vstd::tokens::ValueToken;
 
 verus! {
 
@@ -17,45 +20,52 @@ tokenized_state_machine! { publication_tickets {
         #[sharding(variable)]
         pub next: int,
 
-        #[sharding(persistent_map)]
-        pub issued: Map<int, Ghost<Loc>>,
+        #[sharding(persistent_set)]
+        pub issued: Set<(int, Ghost<Loc>)>,
     }
 
     init! {
         initialize() {
             init next = 0;
-            init issued = Map::empty();
+            init issued = Set::empty();
         }
     }
 
     transition! {
         append(ticket: int, identity: Ghost<Loc>) {
             require ticket == pre.next;
-            add issued (union)= [ticket => identity] by {
-                assert(!pre.issued.contains_key(ticket));
-            };
+            add issued (union)= set { (ticket, identity) };
             update next = ticket + 1;
         }
     }
 
+    property! {
+        agrees(a: (int, Ghost<Loc>), b: (int, Ghost<Loc>)) {
+            have issued >= set { a };
+            have issued >= set { b };
+            assert a.0 == b.0 ==> a == b;
+        }
+    }
+
     #[invariant]
-    pub fn issued_prefix(&self) -> bool {
+    pub fn issued_in_range(&self) -> bool {
         &&& 0 <= self.next
-        &&& forall |ticket: int| #[trigger] self.issued.contains_key(ticket) <==> 0 <= ticket < self.next
+        &&& forall |entry: (int, Ghost<Loc>)| #[trigger] self.issued.contains(entry) ==>
+            0 <= entry.0 < self.next
+    }
+
+    #[invariant]
+    pub fn unique_ticket(&self) -> bool {
+        forall |a: (int, Ghost<Loc>), b: (int, Ghost<Loc>)|
+            #![trigger self.issued.contains(a), self.issued.contains(b)]
+            self.issued.contains(a) && self.issued.contains(b) && a.0 == b.0 ==> a == b
     }
 
     #[inductive(initialize)]
     fn initialize_inductive(post: Self) {}
 
     #[inductive(append)]
-    fn append_inductive(pre: Self, post: Self, ticket: int, identity: Ghost<Loc>) {
-        assert forall |prior: int| #[trigger] post.issued.contains_key(prior)
-            <==> 0 <= prior < post.next by {
-            if prior != ticket {
-                assert(pre.issued.contains_key(prior) <==> 0 <= prior < pre.next);
-            }
-        }
-    }
+    fn append_inductive(pre: Self, post: Self, ticket: int, identity: Ghost<Loc>) {}
 }}
 
 objective_tokens!(publication_tickets { next, issued });
@@ -77,6 +87,7 @@ pub(in crate::queues) type StoredPublication<R, V> = (
 );
 
 pub(in crate::queues) tracked struct EnqueuedPublication<R, V> {
+    instance: PublicationInstance,
     ticket: publication_tickets::issued,
     snapshot: GhostVar<Publication<R, V>>,
 }
@@ -96,8 +107,8 @@ pub(in crate::queues) open spec fn stored_matches<R, V>(
     stored: StoredPublication<R, V>, registry: InstanceId, record: Publication<R, V>,
 ) -> bool {
     &&& stored.0.instance_id() == registry
-    &&& stored.0.key() == record.ticket
-    &&& stored.0.value()@ == stored.1.id()
+    &&& stored.0.element().0 == record.ticket
+    &&& stored.0.element().1@ == stored.1.id()
     &&& stored.1@ == record
 }
 
@@ -107,7 +118,8 @@ impl<R, V> EnqueuedPublication<R, V> {
 
     #[verifier::type_invariant]
     spec fn authentic(&self) -> bool {
-        self.ticket.key() == self.snapshot@.ticket && self.ticket.value()@ == self.snapshot.id()
+        self.instance.id() == self.ticket.instance_id()
+            && self.ticket.element().0 == self.snapshot@.ticket && self.ticket.element().1@ == self.snapshot.id()
     }
 }
 
@@ -117,7 +129,7 @@ impl<R, V> ClaimedPublication<R, V> {
 
     #[verifier::type_invariant]
     spec fn authentic(&self) -> bool {
-        self.ticket.key() == self.snapshot@.ticket && self.ticket.value()@ == self.snapshot.id()
+        self.ticket.element().0 == self.snapshot@.ticket && self.ticket.element().1@ == self.snapshot.id()
     }
 
     pub(in crate::queues) proof fn agrees_with(tracked &self, tracked other: &EnqueuedPublication<R, V>)
@@ -128,7 +140,7 @@ impl<R, V> ClaimedPublication<R, V> {
     {
         use_type_invariant(self);
         use_type_invariant(other);
-        self.ticket.agree(&other.ticket);
+        other.instance.agrees(self.ticket.element(), other.ticket.element(), &self.ticket, &other.ticket);
         self.snapshot.agree(&other.snapshot);
     }
 }
@@ -153,7 +165,7 @@ pub(in crate::queues) proof fn record_publication<R, V>(
 {
     let tracked (auth, snapshot) = GhostVarAuth::new(record);
     let tracked ticket = instance.append(record.ticket, Ghost(auth.id()), registry);
-    ((ticket, auth), EnqueuedPublication { ticket, snapshot })
+    ((ticket, auth), EnqueuedPublication { instance: instance.clone(), ticket, snapshot })
 }
 
 pub(in crate::queues) proof fn claim_publication<R, V>(
