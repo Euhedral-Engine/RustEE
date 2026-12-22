@@ -69,11 +69,16 @@ precedes the return of the word permission.
 
 ## Public calls and cleanup
 
-The compact constructor that issues a consumer handle moves its idle
-parking receipt into that consumer's reader before Arc adoption. Release
+For a compact bounded SPSC queue, `bounded_with_handles` attaches the
+slot protocol and moves its idle parking receipt into the initial reader
+before Arc adoption. Attachment requires two single roles. Release
 returns the idle receipt with the reader. A marked receipt carries the
 view of the original compact publication through the flag's Release
 and the next successful Acquire.
+
+The [public poll](../../src/queues/queue/spsc.rs) calls `Core::sc_poll`.
+The bounded clients exercise `poll_bounded_checked`. The public loop
+still needs to carry the same slot custody through its native poll path.
 
 The public peek result must borrow the consumer for the lifetime of the
 returned `&T`. The checked shared peek client ends its local borrow before
