@@ -1,0 +1,37 @@
+# Bounded writer custody
+
+A bounded SPSC queue installs one writer and its producer entry cache for
+the original slot array. Enrollment ties the writer to the producer flag
+and the Core's physical head counter. The writer carries the current
+tail and epoch permissions and the cache records the head observation
+that granted their credit. A held producer owns both through its role.
+
+The constructor that issues handles puts the writer in the first
+producer. The constructor that leaves the role free parks that same
+writer in the producer flag. Its startup view covers initialization
+beyond what the flag's first free write may show. A checked caller can
+join the constructor's startup view into its own view before checkout.
+A successful attempt advances the view, and the new view remains ready
+for another attempt. A bounded queue with a multi role leaves the
+physical writer protocol unattached and accepts any initial producer
+checkout view.
+
+A held producer returns the writer and entry cache in the flag's
+existing Release. The next successful Acquire recovers the writer under
+the published view and binds it to the new checkout stamp. The released
+stamp cannot authorize the new handle. The Core's enrollment receipt
+lets checkout confirm it recovered the original writer.
+
+A checked bounded offer takes the writer from the actual handle. Its
+Relaxed tail sample relates the writer's current credit to the physical
+head, tail, and epoch words. A successful offer updates the published
+tail. A refusal hands back the original item, writer, and cache. The
+handle regains custody in either case.
+
+The [public checkout clients](../../tests/unit/queue_checkout.rs)
+exercise startup with a joined view, checkout with the resulting view,
+and unattached startup. The [bounded offer clients](../../tests/unit/queues/bounded_activation.rs)
+exercise the original writer through tagged and compact publication.
+The [flag clients](../../tests/unit/queues/core/actual_arc_role_control.rs)
+check the exact Release and Acquire handoff. Verification of the public
+offer still needs to compose the Core path shared with growing queues.
