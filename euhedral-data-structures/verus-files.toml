@@ -270,6 +270,7 @@ proven = [
     "src/queues/sp_access/verus/entry.rs",
     "src/queues/sp_access/verus/history.rs",
     "src/queues/sp_access/verus/history/epoch.rs",
+    "src/queues/sp_access/verus/history/epoch/preserve.rs",
     "src/queues/sp_access/verus/history/tail.rs",
     "src/queues/sp_access/verus/mod.rs",
     "src/queues/sp_access/verus/multi_producer.rs",

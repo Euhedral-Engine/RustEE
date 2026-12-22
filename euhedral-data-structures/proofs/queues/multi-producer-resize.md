@@ -45,6 +45,14 @@ both real stamps, leaving the resize install at the tip. The
 [checked caller](../../tests/unit/queues/core/multi_producer_epoch.rs)
 also covers failure when the CAS reads the installed epoch.
 
+Once the delayed grant fits and is no greater than the epoch tip, a
+later install preserves the bound. A competing renewal either fills a
+candidate gap or inserts after an earlier write that already bounds
+the delayed grant. Its new write cannot become another matching read
+before the delayed producer's actual observation recurs. That follows
+from the competing CAS's strict logical advance and the per-observation
+counter bound. [Epoch history preservation](../../src/queues/sp_access/verus/history/epoch/preserve.rs)
+
 ## Observed head distance
 
 For an epoch renewal that succeeds, let `E` be the logical position of
