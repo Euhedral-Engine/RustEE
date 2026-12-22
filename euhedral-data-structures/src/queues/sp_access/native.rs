@@ -1,6 +1,13 @@
 // verus: proven
 //! Queue atomic layouts, initialization, and shared access primitives.
 
+// The ordinary and invariant-backed producer reads execute this same Relaxed load.
+macro_rules! read_credit_word {
+    ($word:expr, $view:expr, $point:expr) => {
+        verus_exec_expr! { ($word).0.load(Ordering::Relaxed, Tracked($view), Tracked($point)) }
+    };
+}
+
 mod bounded_tail;
 mod consumer;
 mod entry;
@@ -230,9 +237,7 @@ impl QueueWord {
         no_unwind
     )]
     fn load_latest_relaxed(&self) -> i64 {
-        let (value, _read) = verus_exec_expr! {
-            self.0.load(Ordering::Relaxed, Tracked(view), Tracked(point))
-        };
+        let (value, _read) = read_credit_word!(self, view, point);
         proof! { assert(point.hist().contains_timestamp(_read@.timestamp)); }
         proof_with! { |= _read }
         value

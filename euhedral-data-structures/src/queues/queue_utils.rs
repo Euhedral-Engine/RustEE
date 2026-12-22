@@ -280,12 +280,11 @@ fn ring_index(position: u64, mask: u64) -> (slot: usize)
 
 #[inline(always)]
 #[verus_spec(exhausted =>
-    with Ghost(config): Ghost<Config>, Ghost(positions): Ghost<(int, int)>
+    with Ghost(positions): Ghost<(int, int)>
     requires
-        config.valid_credit_window(),
         represents(tail, positions.0),
         represents(epoch, positions.1),
-        0 <= positions.1 - positions.0 <= config.credit_window(),
+        0 <= positions.1 - positions.0 <= i64::MAX,
     ensures exhausted <==> positions.0 == positions.1,
     opens_invariants none
     no_unwind

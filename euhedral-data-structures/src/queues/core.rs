@@ -13,7 +13,7 @@ use super::core_config::Config;
 use super::queue::Sink;
 use super::queue_utils::{
     INCREMENT, RESIZING, SHIFT, mp_fill_count, mp_fill_wanted, mp_min_count, mp_room, mp_used,
-    sp_batch_count, sp_credit_exhausted, sp_next_ticket, sp_room,
+    sp_batch_count, sp_next_ticket, sp_room,
 };
 use super::role_access::{RoleFlag, RoleFlags};
 use super::sp_access::{ChunkEntry, QueueWord};
@@ -146,10 +146,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// At most one thread may call the `sp_*` methods at a time, and none may call the `mp_*` ones.
     #[inline]
     pub(crate) unsafe fn sp_offer(&self, item: T) -> Result<(), T> {
-        let tail = self.tail.sp_load_tail();
-        if sp_credit_exhausted(self.producer.epoch.sp_load_epoch(), tail)
-            && unsafe { self.sp_make_room(tail) }.is_none()
-        {
+        let (tail, exhausted) = self.sp_sample_offer_credit();
+        if exhausted && unsafe { self.sp_make_room(tail) }.is_none() {
             return Err(item);
         }
         let chunk = unsafe { &*self.producer.read_chunk() };

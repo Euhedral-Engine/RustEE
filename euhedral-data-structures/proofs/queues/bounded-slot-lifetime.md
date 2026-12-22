@@ -61,6 +61,15 @@ publication. It advances the advertised tail and leaves the FIFO's
 published end fixed. The tagged and compact clients each check both
 operations on the same adopted Core.
 
-Public offer and poll still need to carry these permissions through role
-handoff, cursor sampling and renewal, and the consumer's take and clear. Final cleanup needs a completed reader handback and
-a receiving view that covers the retained payloads.
+The checked first offer starts with the producer returned by the public
+constructor. It reads tail and epoch with Relaxed, in that order, using
+the same load as an ordinary offer. The original word permissions prove
+that the cached epoch grants room. Both storage types then borrow slot zero
+from the original allocation, publish the item, and commit the tail. The
+[public producer clients](../../tests/unit/queues/bounded_activation.rs)
+check the receipts and the preserved role and entry cache.
+
+General public dispatch still needs to carry these permissions through role
+handoff, later offers and credit renewal, and the consumer's take and clear.
+Final cleanup needs a completed reader handback and a receiving view that
+covers the retained payloads.

@@ -54,6 +54,22 @@ pub(in crate::queues::chunk) closed spec fn records<T: CompactPointer>(
     &&& parts.0.thread_view().contains(parts.0.value().initialized_at())
 }
 
+pub(in crate::queues::chunk) proof fn recorded_release<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>, index: usize, parts: PublicationParts<T>,
+    point: AtomicPointsTo<*mut u8>, message: FrontMessage<*mut u8>,
+)
+    requires records(slots, index, parts, point, message),
+    ensures
+        point.loc() == slots[index as int].bounded_word(),
+        parts.1@.receipt().order == Ordering::Release,
+        parts.1@.receipt().timestamp == message.stamp,
+        parts.1@.receipt().message_view == message.message,
+{
+    slots[index as int].bounded_word_is_tag();
+    let tracked receipt = super::PeekPublication::from_metadata(parts.1);
+    receipt.recorded_message(point);
+}
+
 impl<T: CompactPointer> CompactPublication<T> {
     pub(in crate::queues::chunk) closed spec fn physical_parts(self) -> PublicationParts<T> {
         (self.lease, Ghost(self.write))

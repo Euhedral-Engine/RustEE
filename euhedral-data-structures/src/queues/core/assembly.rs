@@ -7,6 +7,8 @@ pub(in crate::queues) mod arc_adoption;
 mod bounded_loan;
 mod bounded_protocol;
 mod bounded_retirement;
+pub(in crate::queues) mod first_offer;
+mod producer_credit;
 use super::initial_chunk::InitialChunk;
 use super::{
     CachePadded, Chunk, ChunkPool, Config, ConsumerState, ProducerState, QueueClaim, QueueWord,

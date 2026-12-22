@@ -2,7 +2,7 @@
 //! The actual tail Release after publication in the bounded interval.
 
 #[cfg(verus_keep_ghost)]
-use super::super::verus::{ProducerPositions, ticket_fields};
+use super::super::verus::{ProducerPositions, ProducerTickets, ticket_fields};
 use super::QueueWord;
 use euhedral_weak_memory::thread_view::Objective;
 use std::sync::atomic::Ordering;
@@ -20,9 +20,11 @@ use crate::queues::verus::bounded_physical::{
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_spsc::Window;
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::sp_credit::represents;
+use crate::queues::verus::sp_credit::{represents, sees_latest};
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::{StoreData, group_view_history, store_release};
+use euhedral_weak_memory::atomic_weak::{
+    LoadData, StoreData, group_view_history, load_relaxed, store_release,
+};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
 
@@ -32,6 +34,78 @@ broadcast use {group_view_history, group_thread_view_axioms, ticket_fields};
 
 #[verus_verify]
 impl QueueWord {
+    /// Reads the live producer's tail or epoch through the same Relaxed load used by ordinary offers.
+    #[inline(always)]
+    #[allow(
+        dead_code,
+        clippy::extra_unused_type_parameters,
+        reason = "the slot representation is carried by the erased bounded invariant"
+    )]
+    #[verus_spec(value =>
+        with Tracked(shared): Tracked<&PhysicalInvariant<R, E, V>>,
+            Tracked(writer): Tracked<&PhysicalWriter>, Tracked(view): Tracked<&mut ViewSeen>
+            -> observed: Ghost<LoadData>
+        requires
+            self.loc() == if TAIL { shared.constant().window.tail } else { shared.constant().window.epoch },
+            writer.id() == shared.constant().writer, old(view)@.contains(writer@.seen),
+        ensures
+            ({
+                let tickets = writer@.tickets;
+                let point = if TAIL { tickets.tail_word() } else { tickets.epoch_word() };
+                let stamp = if TAIL { tickets.positions().tail_stamp } else { tickets.positions().epoch_stamp };
+                let logical = if TAIL { tickets.positions().tail } else { tickets.positions().epoch };
+                &&& point.loc() == self.loc()
+                &&& observed@.order == Ordering::Relaxed &&& observed@.timestamp == stamp
+                &&& represents(value, logical)
+                &&& load_relaxed(point, old(view)@, final(view)@, value, stamp, observed@.message_view)
+            }),
+            final(view)@.contains(old(view)@),
+            writer@.tickets.valid(), writer@.tickets.visible(final(view)@),
+        opens_invariants [shared.namespace()]
+        no_unwind
+    )]
+    pub(in crate::queues) fn sp_load_bounded<R: Objective, E: Objective, V, const TAIL: bool>(
+        &self,
+    ) -> i64 {
+        proof_decl! { let ghost received; }
+        let value;
+        verus_exec_expr! {{
+            open_atomic_invariant!(shared.inner() => state => {
+                let ghost key = shared.constant();
+                let ghost prior = view@;
+                proof {
+                    live_parts_valid(key, state);
+                    physical_parts_valid(key, state.0);
+                    state.1.0.agree(writer);
+                }
+                let ghost tickets = writer@.tickets;
+                let tracked words = &state.0.0.0.1;
+                let ghost stamp = if TAIL { tickets.positions().tail_stamp } else { tickets.positions().epoch_stamp };
+                let tracked point = if TAIL { &words.0.0 } else { &words.0.1 };
+                proof {
+                    Window::packed_tickets(state.0.0);
+                    ProducerTickets::packed_words(*words);
+                    assert(tickets == ProducerTickets::from_parts(*words));
+                    assert(*point == if TAIL { tickets.tail_word() } else { tickets.epoch_word() });
+                    tickets.tail_word().get_timestamp_monotonic(prior, writer@.seen);
+                    tickets.epoch_word().get_timestamp_monotonic(prior, writer@.seen);
+                    assert(sees_latest(*point, prior, stamp));
+                }
+                let (sample, _read) = read_credit_word!(self, view, point);
+                value = sample;
+                proof {
+                    assert(point.hist().contains_timestamp(_read@.timestamp));
+                    assert(_read@.timestamp == stamp);
+                    tickets.tail_word().get_timestamp_monotonic(view@, prior);
+                    tickets.epoch_word().get_timestamp_monotonic(view@, prior);
+                    received = _read@;
+                }
+            });
+        }};
+        proof_with! { |= Ghost(received) }
+        value
+    }
+
     #[inline(always)]
     #[allow(
         dead_code,

@@ -171,3 +171,77 @@ fn the_multi_producer_constructor_keeps_its_detached_start() {
         assert(producer.positions().window == 6);
     }
 }
+
+#[verus_verify]
+fn the_first_tagged_offer_uses_the_original_producer_window(item: u64) {
+    proof! { assert(5 < MAX_SIZE) by (compute); }
+    proof_decl! { let tracked mut producer_seen; let tracked consumer_seen; let tracked start; }
+    let (queue, mut producer, consumer) = {
+        proof_with! { => (Tracked(producer_seen), Tracked(consumer_seen), Tracked(start)) }
+        Queue::<u64, Single, Single>::bounded_with_handles(5)
+    };
+    proof_decl! {
+        single_requires_exclusive_ownership();
+        producer.can_use_at(producer_seen@);
+        queue.bound_handle_start_at_core(5, &start, &producer, &consumer);
+        let tracked actors = start.attached.tracked_unwrap();
+        let ghost initial = actors;
+        let ghost before = producer_seen@.join(actors.words_seen@)
+            .join(actors.allocation_seen@).join(actors.slots_seen@);
+        let tracked next;
+        let ghost write;
+    }
+    // SAFETY: The constructor issued this producer and its exact first bounded window.
+    unsafe {
+        proof_with! { Tracked(actors), Tracked(&mut producer_seen) => (Tracked(next), Ghost(write)) }
+        producer.offer_first_bounded(item);
+    }
+    proof! {
+        use std::sync::atomic::Ordering;
+        assert(next.entry.current_for(next.writer@.tickets));
+        assert(next.entry.entered(initial.initial_head));
+        assert(write.item == item && write.slot == initial.key@.cells[0]);
+        assert(write.credit.tail.order == Ordering::Relaxed && write.credit.epoch.order == Ordering::Relaxed);
+        assert(write.credit.before == before);
+        assert(write.publication.order == Ordering::Release && write.tail.order == Ordering::Release);
+        assert(write.tail.message_view.contains(write.publication.message_view));
+        assert(next.writer@.tickets.positions().tail == 2);
+    }
+}
+
+#[verus_verify]
+fn the_first_compact_offer_uses_the_original_producer_window<T: CompactPointer>(item: T) {
+    proof! { assert(3 < MAX_SIZE) by (compute); }
+    proof_decl! { let tracked mut producer_seen; let tracked consumer_seen; let tracked start; }
+    let (queue, mut producer, consumer) = {
+        proof_with! { => (Tracked(producer_seen), Tracked(consumer_seen), Tracked(start)) }
+        Queue::<T, Single, Single, PointerSlot<T>>::bounded_with_handles(3)
+    };
+    proof_decl! {
+        single_requires_exclusive_ownership();
+        producer.can_use_at(producer_seen@);
+        queue.bound_handle_start_at_core(3, &start, &producer, &consumer);
+        let tracked actors = start.attached.tracked_unwrap();
+        let ghost initial = actors;
+        let ghost before = producer_seen@.join(actors.words_seen@)
+            .join(actors.allocation_seen@).join(actors.slots_seen@);
+        let tracked next;
+        let ghost write;
+    }
+    // SAFETY: The constructor issued this producer and its exact first bounded window.
+    unsafe {
+        proof_with! { Tracked(actors), Tracked(&mut producer_seen) => (Tracked(next), Ghost(write)) }
+        producer.offer_first_bounded(item);
+    }
+    proof! {
+        use std::sync::atomic::Ordering;
+        assert(next.entry.current_for(next.writer@.tickets));
+        assert(next.entry.entered(initial.initial_head));
+        assert(write.item == item && write.slot == initial.key@.cells[0]);
+        assert(write.credit.tail.order == Ordering::Relaxed && write.credit.epoch.order == Ordering::Relaxed);
+        assert(write.credit.before == before);
+        assert(write.publication.order == Ordering::Release && write.tail.order == Ordering::Release);
+        assert(write.tail.message_view.contains(write.publication.message_view));
+        assert(next.writer@.tickets.positions().tail == 2);
+    }
+}

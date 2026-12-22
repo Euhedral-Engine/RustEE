@@ -21,6 +21,26 @@ pub(super) type TaggedTerminal<T> = core::marker::PhantomData<fn() -> T>;
 #[cfg(not(verus_keep_ghost))]
 pub(super) type CompactTerminal<T> = core::marker::PhantomData<fn() -> T>;
 
+// The checked producer's startup and record types have no native payload.
+#[cfg(verus_keep_ghost)]
+pub(super) mod first_offer_types {
+    pub(in crate::queues::chunk) use super::super::compact_payload::physical::PublicationParts as CompactRecord;
+    pub(in crate::queues::chunk) use super::super::tagged_payload::physical::{
+        PublicationParts as TaggedRecord, Vacancy as TaggedVacancy,
+    };
+    pub(in crate::queues::chunk) use crate::queues::core::assembly::activation::BoundedActors as FirstOfferActors;
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(super) mod first_offer_types {
+    use core::marker::PhantomData;
+
+    pub(in crate::queues::chunk) type FirstOfferActors<T, S> = PhantomData<fn() -> (T, S)>;
+    pub(in crate::queues::chunk) type CompactRecord<T> = PhantomData<fn() -> T>;
+    pub(in crate::queues::chunk) type TaggedRecord<T> = PhantomData<fn() -> T>;
+    pub(in crate::queues::chunk) type TaggedVacancy<T> = PhantomData<fn() -> T>;
+}
+
 verus! {
 
 #[verifier::external_body]
