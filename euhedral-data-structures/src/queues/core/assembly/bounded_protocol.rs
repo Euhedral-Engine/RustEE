@@ -363,6 +363,11 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
             aux@.5@.tickets.valid(), aux@.5@.tickets.visible(aux@.2@),
             aux@.5@.tickets.positions().tail == 0,
             aux@.5@.tickets.positions().epoch == 2 * capacity,
+            aux@.5@.pending_refresh.is_none(), aux@.5@.floor.position == 0,
+            aux@.5@.tickets.positions().window == 2 * capacity,
+            aux@.1.current_for(aux@.5@.tickets),
+            aux@.5@.tickets.epoch_word().loc() == final(self).epoch_counter().loc(),
+
             aux@.0@ == (ReaderProgress { ticket: 0, published: 0, claim: None, parked: false, seen: aux@.4@ }),
             final(self).initial_allocation_view() == Some(aux@.3@),
             final(self).role_fields() == old(self).role_fields(),
