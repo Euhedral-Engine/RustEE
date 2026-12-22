@@ -9,6 +9,7 @@ use euhedral_weak_memory::atomic_weak::{
     AtomicPointsTo, LoadData, StoreData, group_view_history, load_acquire, store_release,
 };
 use euhedral_weak_memory::thread_view::ThreadView;
+use std::sync::atomic::Ordering;
 use vstd::arithmetic::div_mod::lemma_fundamental_div_mod;
 use vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse_mod;
 use vstd::prelude::*;
@@ -50,7 +51,7 @@ impl ResizeClaim {
             self.sample() == prior.sample(),
             prior.linked().is_none(), prior.boundary_slot(before, vacant),
             self.linked() == Some(write),
-            write.order == std::sync::atomic::Ordering::Release,
+            write.order == Ordering::Release,
             after.hist().is_max_timestamp(write.timestamp), vacant < write.timestamp,
             store_release(before, after, incoming, outgoing, LINK, write.timestamp, write.message_view),
         ensures self.boundary_slot(after, vacant),
@@ -64,6 +65,28 @@ impl ResizeClaim {
         };
     }
 
+    pub(in crate::queues) proof fn classify_boundary_load(
+        &self, point: AtomicPointsTo<u8>, vacant: nat, before: ThreadView, after: ThreadView,
+        word: u8, read: LoadData,
+    )
+        requires
+            self.boundary_slot(point, vacant),
+            point.get_timestamp(before) matches Some(floor) && vacant <= floor,
+            read.order == Ordering::Acquire,
+            load_acquire(point, before, after, word, read.timestamp, read.message_view),
+        ensures
+            (word == EMPTY && read.timestamp == vacant) ||
+                (word == LINK && (self.linked() matches Some(write) &&
+                    read.timestamp == write.timestamp && read.message_view == write.message_view)),
+    {
+        assert(vacant <= read.timestamp);
+        assert(point.hist().contains_timestamp(read.timestamp));
+        if read.timestamp != vacant {
+            assert(self.linked().is_some());
+            assert(read.timestamp == self.linked().unwrap().timestamp);
+        }
+    }
+
     pub(in crate::queues) proof fn advance_before_boundary(
         &self, head: HeadRight, prior: HeadCursor, cursor: HeadCursor, point: AtomicPointsTo<u8>,
         vacant: nat, before: ThreadView, after: ThreadView, read: LoadData,
@@ -74,6 +97,7 @@ impl ResizeClaim {
             cursor.position().logical() == prior.position().logical() + INCREMENT,
             self.sample().ticket & RESIZING == 0,
             represents(self.sample().ticket, self.sample().logical_tail),
+            read.order == Ordering::Acquire,
             load_acquire(point, before, after, FULL, read.timestamp, read.message_view),
             prior.position().logical() == self.sample().logical_tail ==> {
                 &&& self.boundary_slot(point, vacant)
@@ -84,17 +108,8 @@ impl ResizeClaim {
         let old = prior.position().logical();
         let boundary = self.sample().logical_tail;
         if old == boundary {
-            assert(vacant <= read.timestamp);
-            assert(point.hist().contains_timestamp(read.timestamp));
-            if read.timestamp == vacant {
-                assert(point.hist().get_value(read.timestamp) == Some(EMPTY));
-                assert(EMPTY != FULL) by (compute);
-            } else {
-                assert(self.linked().is_some());
-                assert(read.timestamp == self.linked().unwrap().timestamp);
-                assert(point.hist().get_value(read.timestamp) == Some(LINK));
-                assert(LINK != FULL) by (compute);
-            }
+            self.classify_boundary_load(point, vacant, before, after, FULL, read);
+            assert(EMPTY != FULL && LINK != FULL) by (compute);
         }
         assert(INCREMENT == 2) by (compute);
         even_logical_boundary(self.sample().ticket, boundary);

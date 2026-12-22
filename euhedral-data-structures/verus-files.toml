@@ -349,6 +349,7 @@ proven = [
     "tests/unit/queues/chunk/growing_boundary.rs",
     "tests/unit/queues/chunk/multi_producer_head.rs",
     "tests/unit/queues/chunk/multi_producer_head/pre_crossing.rs",
+    "tests/unit/queues/chunk/multi_producer_head/publication.rs",
     "tests/unit/queues/chunk/multi_producer_head/traversal.rs",
     "tests/unit/queues/chunk/parked_compact_front.rs",
     "tests/unit/queues/chunk/payload_clearance.rs",

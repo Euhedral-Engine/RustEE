@@ -1421,6 +1421,18 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
     let (_, _, sources) = read_workspace();
     for (file, original, replacement, diagnostic) in [
         (
+            "core.rs",
+            "mod storage;",
+            "#[path = \"core/elsewhere.rs\"] mod storage;",
+            "queue core must use its audited storage module",
+        ),
+        (
+            "core/storage/boundary.rs",
+            "unsafe fn advance_chunk_boundary(",
+            "fn advance_chunk_boundary(",
+            "consumer boundary: advance_chunk_boundary must be unsafe",
+        ),
+        (
             "core/storage.rs",
             "mod boundary;",
             "#[path = \"storage/elsewhere.rs\"] mod boundary;",

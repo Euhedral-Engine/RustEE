@@ -2,7 +2,7 @@
 //! A head publication after crossing LINK carries the corresponding epoch install.
 
 use super::ResizeClaim;
-use crate::queues::chunk::successor::verus::{LinkHandoff, LinkPublication, SuccessorRead};
+use crate::queues::chunk::successor::verus::{LinkPublication, SuccessorRead};
 use crate::queues::sp_access::verus::{BoundaryHead, HeadFloor, HeadRight, TicketEvidence};
 use euhedral_weak_memory::atomic_weak::{
     AtomicPointsTo, StoreData, group_view_history, store_release,
@@ -28,31 +28,6 @@ impl ResizeClaim {
                 head.word().hist().thread_view(stamp).contains(self.installed().unwrap().1)
     }
 
-    pub(in crate::queues) proof fn record_boundary_head<T, A>(
-        &self, publication: &LinkPublication<T, A>, handoff: &LinkHandoff<T>, prior: HeadRight,
-        head: HeadRight, boundary: &BoundaryHead, before: ThreadView, write: StoreData, value: i64,
-    )
-        requires
-            self.installed().is_some(),
-            self.linked() == Some(publication.receipt()),
-            publication.successor().slot == self.sample().link_slot,
-            publication.successor().cell.loc() == self.sample().successor_cell,
-            publication.receipt().message_view.contains(self.installed().unwrap().1),
-            handoff.acquired_from(publication, before),
-            head.valid(), head.word().loc() == self.head(),
-            boundary.floor().matches(head),
-            boundary.floor().position == self.sample().logical_tail,
-            boundary.floor().stamp == head.tip() == write.timestamp,
-            write.order == Ordering::Release,
-            store_release(prior.word(), head.word(), before, boundary.floor().seen,
-                value, write.timestamp, write.message_view),
-        ensures self.head_carries_install(head, boundary.floor()),
-    {
-        let installed = self.installed().unwrap().1;
-        ThreadView::contains_trans(before, publication.receipt().message_view, installed);
-        self.record_head_with_install(prior, head, boundary, before, write, value);
-    }
-
     pub(in crate::queues) proof fn record_followed_boundary<T, A>(
         &self, publication: &LinkPublication<T, A>, followed: &SuccessorRead<T>, prior: HeadRight,
         head: HeadRight, boundary: &BoundaryHead, before: ThreadView, write: StoreData, value: i64,
@@ -76,24 +51,6 @@ impl ResizeClaim {
     {
         ThreadView::contains_trans(before, followed.after(), publication.receipt().message_view);
         ThreadView::contains_trans(before, publication.receipt().message_view, self.installed().unwrap().1);
-        self.record_head_with_install(prior, head, boundary, before, write, value);
-    }
-
-    proof fn record_head_with_install(
-        &self, prior: HeadRight, head: HeadRight, boundary: &BoundaryHead,
-        before: ThreadView, write: StoreData, value: i64,
-    )
-        requires
-            self.installed().is_some(), before.contains(self.installed().unwrap().1),
-            head.valid(), head.word().loc() == self.head(),
-            boundary.floor().matches(head),
-            boundary.floor().position == self.sample().logical_tail,
-            boundary.floor().stamp == head.tip() == write.timestamp,
-            write.order == Ordering::Release,
-            store_release(prior.word(), head.word(), before, boundary.floor().seen,
-                value, write.timestamp, write.message_view),
-        ensures self.head_carries_install(head, boundary.floor()),
-    {
         let installed = self.installed().unwrap().1;
         ThreadView::contains_strict_contains(write.message_view, before);
         ThreadView::contains_trans(write.message_view, before, installed);

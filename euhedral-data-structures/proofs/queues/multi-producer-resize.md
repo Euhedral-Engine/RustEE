@@ -121,7 +121,10 @@ ticket before the consumer crosses the boundary. The
 uses the boundary's physical write stamp. Earlier observations are at or
 below the frozen tail. Observations of that write or a later head write
 receive the install, provided each later head writer keeps the previous
-publication view. The [traversal check](../../tests/unit/queues/chunk/multi_producer_head/traversal.rs)
+publication view. At the boundary, a consumer that has seen the current
+vacancy can still read EMPTY after the producer releases LINK. It keeps
+the staged successor and its current head cursor in that case. A single
+Acquire of LINK authorizes the move. The [traversal check](../../tests/unit/queues/chunk/multi_producer_head/traversal.rs)
 uses the matched LINK Acquire to follow the exact successor, clears both
 predecessor words, and calls the same
 [head update](../../src/queues/core/storage/boundary.rs) as the queue.
