@@ -94,6 +94,9 @@ impl BankedLifo {
                     &&& paying.instance_id() == payment.unwrap().instance_id()
                     &&& paying.key() == payment.unwrap().key() && paying.value() == payment.unwrap().snapshot()
                     &&& seal.instance_id() == paying.instance_id()
+                    &&& seal.bitmap_sample().is_some() == outcome@.0@.0.unwrap().zero.is_some()
+                    &&& seal.bitmap_sample() == outcome@.2
+                    &&& seal.bitmap_sample() == seal.done().bitmap_receipt()
                     &&& seal.done().witnessed(self, paying.key(), payment.unwrap().snapshot(), old(vs)@,
                         outcome@.0@.0.unwrap(), outcome@.0@.1, final(vs)@)
                     &&& seal.done().key() == paying.key() && seal.done().units() == paying.value()
@@ -195,7 +198,8 @@ impl BankedLifo {
                 let ghost returned_at = Some((returned.0@, entered));
                 let tracked debt_release = if released.5.is_some() {
                     let tracked count = released.5.tracked_unwrap();
-                    Some(DebtReleaseSeal::from_release(self, count, returned_at, Some((returned.0@, entered, returned.1)), vs@))
+                    let tracked sample = Some(returned.1.clone());
+                    Some(DebtReleaseSeal::from_release(self, count, returned_at, sample, vs@))
                 } else { None };
                 let tracked result = (Ghost((Some(decrement), returned_at)), ready_right,
                     Some(returned.1), released.3, released.4, returned.2, debt_release);

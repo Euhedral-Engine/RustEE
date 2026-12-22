@@ -21,6 +21,7 @@ use super::UniqueKeyValueToken;
 use super::epoch_charges::epoch_charges;
 use super::epoch_refs::{EpochIdentity, EpochLifetime};
 use super::id_model::IdRelease;
+use super::inventory::bitmap_inventory;
 use super::metadata::{MetadataBinding, MetadataKey};
 use super::record_fields::FieldState;
 use super::refs_model::{DebtDraft, RecordDecrement, RecordPublication, ReferenceUnits, ref_model};
@@ -301,6 +302,7 @@ tokenized_state_machine! {
             &&& self.seals == self.state.seals && self.seals.dom() == self.discharged.dom()
             &&& forall|key: DebtKey| #[trigger] self.state.seals.dom().contains(key)
                 ==> self.state.seals[key].done() == self.state.discharged[key]
+                && self.state.seals[key].bitmap_sample() == self.state.discharged[key].bitmap_receipt()
             &&& self.paying.dom().disjoint(self.discharged.dom())
             &&& self.discharged.dom().subset_of(self.state.paid.dom())
             &&& forall|key: DebtKey| #[trigger] self.state.discharged.dom().contains(key) ==>
@@ -376,7 +378,7 @@ tokenized_state_machine! {
         transition! {
             discharge(key: DebtKey, seal: DebtReleaseSeal) {
                 let done = seal.done();
-                require(done.key() == key);
+                require(done.key() == key && seal.bitmap_sample() == done.bitmap_receipt());
                 remove paying -= [key => done.units()];
                 deposit seals += [key => seal];
                 add discharged (union)= [key => done];
@@ -390,6 +392,15 @@ tokenized_state_machine! {
             assert(post.paying =~= pre.paying.remove(key));
             assert(post.discharged =~= pre.discharged.insert(key, seal.done()));
             assert(post.seals.dom() =~= post.discharged.dom());
+        }
+
+        property! {
+            settled_seal(key: DebtKey, done: DebtPaymentDone) {
+                have discharged >= [key => done];
+                guard seals >= [key => pre.state.seals[key]];
+                assert(pre.state.seals[key].done() == done);
+                assert(pre.state.seals[key].bitmap_sample() == done.bitmap_receipt());
+            }
         }
 
         property! {
@@ -554,6 +565,16 @@ impl DebtCustody {
         state.0.payment(commit.key(), commit.value(), state.1.value().paid[commit.key()], &state.1, commit)
     }
 
+    pub(in crate::pool::banked_lifo) proof fn settled_bitmap(
+        tracked state: &DebtState, tracked receipt: &DebtDischarged,
+    ) -> (tracked sample: Option<bitmap_inventory::samples>)
+        requires state.0.id() == state.1.instance_id(), receipt.instance_id() == state.0.id(),
+        ensures sample == receipt.value().bitmap_receipt(),
+    {
+        let tracked seal = state.0.settled_seal(receipt.key(), receipt.value(), &state.1, receipt);
+        seal.clone_bitmap_sample()
+    }
+
     pub(in crate::pool::banked_lifo) proof fn discharge(
         tracked state: &mut DebtState, tracked payment: DebtPayment, tracked seal: DebtReleaseSeal,
     ) -> (tracked receipt: DebtDischarged)
@@ -562,6 +583,7 @@ impl DebtCustody {
             payment.instance_id() == old(state).0.id(),
             seal.instance_id() == payment.instance_id(),
             payment.key() == seal.done().key(), payment.value() == seal.done().units(),
+            seal.bitmap_sample() == seal.done().bitmap_receipt(),
         ensures
             final(state).0 == old(state).0, final(state).1.instance_id() == old(state).1.instance_id(),
             final(state).1.value().paying == old(state).1.value().paying.remove(payment.key()),

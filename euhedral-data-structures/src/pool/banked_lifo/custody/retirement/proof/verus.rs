@@ -26,6 +26,7 @@ pub(in crate::pool::banked_lifo) ghost struct DebtPaymentDone {
 pub(in crate::pool::banked_lifo) tracked struct DebtReleaseSeal {
     ghost instance: InstanceId,
     ghost done: DebtPaymentDone,
+    tracked sample: Option<bitmap_inventory::samples>,
 }
 
 impl DebtReleaseSeal {
@@ -33,32 +34,49 @@ impl DebtReleaseSeal {
 
     pub closed spec fn done(self) -> DebtPaymentDone { self.done }
 
+    pub closed spec fn bitmap_sample(self) -> Option<bitmap_inventory::samples> { self.sample }
+
+    pub(in crate::pool::banked_lifo) proof fn clone_bitmap_sample(tracked &self)
+        -> (tracked sample: Option<bitmap_inventory::samples>)
+        ensures sample == self.bitmap_sample(),
+    {
+        if self.sample.is_some() {
+            Some(self.sample.tracked_borrow().clone())
+        } else {
+            None
+        }
+    }
+
     pub(in crate::pool::banked_lifo::custody::retirement) proof fn from_release(
         lifo: &BankedLifo, tracked count: DebtCountRelease, returned: Option<(IdRelease, ThreadView)>,
-        bitmap: Option<(IdRelease, ThreadView, bitmap_inventory::samples)>, finished: ThreadView,
+        tracked sample: Option<bitmap_inventory::samples>, finished: ThreadView,
     ) -> (tracked completion: (DebtPayment, Self))
         requires
-            bitmap.is_some() == count.decrement().zero.is_some(),
-            returned.is_some() == bitmap.is_some(),
-            bitmap.is_some() ==> {
-                let (physical, observed, sample) = bitmap.unwrap();
-                &&& returned == Some((physical, observed))
+            sample.is_some() == count.decrement().zero.is_some(),
+            returned.is_some() == sample.is_some(),
+            returned.is_some() ==> {
+                let (physical, observed) = returned.unwrap();
                 &&& physical.occupation == count.units().publication.value().binding.occupation
                 &&& observed.contains(count.decrement().view)
                 &&& lifo.free_records.released_at_revision(count.units().publication.value().binding.key.index, physical,
-                    sample, observed, finished)
+                    sample.unwrap(), observed, finished)
             },
         ensures
             completion.0.instance_id() == count.instance_id() && completion.0.key() == count.key(),
             completion.0.value() == count.units() && completion.1.instance_id() == count.instance_id(),
             completion.1.done().key() == count.key(), completion.1.done().units() == count.units(),
+            completion.1.bitmap_sample() == sample,
+            completion.1.bitmap_sample() == completion.1.done().bitmap_receipt(),
             completion.1.done().witnessed(lifo, count.key(), count.units(), count.entered(), count.decrement(), returned, finished),
     {
+        let ghost bitmap = if let Some((physical, observed)) = returned {
+            Some((physical, observed, sample.unwrap()))
+        } else { None };
         let ghost done = DebtPaymentDone {
             key: count.key(), units: count.units(), entered: count.entered(), decrement: count.decrement(), bitmap,
         };
         let ghost instance = count.instance_id();
-        (count.into_payment(), Self { instance, done })
+        (count.into_payment(), Self { instance, done, sample })
     }
 
 }
@@ -68,7 +86,7 @@ impl DebtPaymentDone {
 
     pub closed spec fn units(self) -> ReferenceUnits { self.units }
 
-    pub(in crate::pool::banked_lifo) closed spec fn bitmap_receipt(self) -> Option<bitmap_inventory::samples> {
+    pub closed spec fn bitmap_receipt(self) -> Option<bitmap_inventory::samples> {
         if self.bitmap.is_some() { Some(self.bitmap.unwrap().2) } else { None }
     }
 

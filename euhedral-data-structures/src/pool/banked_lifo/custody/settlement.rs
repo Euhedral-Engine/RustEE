@@ -10,7 +10,9 @@ use super::super::trusted::backings::RecordSupport;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::create_open_invariant_credit;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::debt_calls::{DebtCommitted, DebtCustody, DebtSettlement};
+use super::super::trusted::debt_calls::{
+    DebtCommitted, DebtCustody, DebtDischarged, DebtSettlement,
+};
 use super::BankedLifo;
 #[cfg(verus_keep_ghost)]
 use core::sync::atomic::Ordering;
@@ -38,12 +40,13 @@ impl BankedLifo {
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<RecordSupport>,
             Ghost(amount): Ghost<u64>, Tracked(commit): Tracked<Option<&DebtCommitted>>,
             Tracked(records): Tracked<&IdStart::ready>, Tracked(epochs): Tracked<&IdStart::ready>
-            -> result: Tracked<(RecordSupport, Ghost<DebtSettlement>)>
+            -> result: Tracked<(RecordSupport, Ghost<DebtSettlement>, Option<DebtDischarged>)>
         requires
             self.debt_settlement_input(id, held, amount, commit, old(vs)@),
             self.free_records.started(*records), self.free_epochs.started(*epochs),
         ensures
             final(vs)@.contains(old(vs)@),
+            result@.2 == result@.1@.discharged,
             result@.1@.discharged.is_some() == result@.1@.decremented.is_some(),
             result@.1@.discharged.is_some() ==> {
                 &&& result@.1@.decremented.is_some()
@@ -53,6 +56,7 @@ impl BankedLifo {
                     let paid = result@.1@.discharged.unwrap();
                     let (entered, decrement) = result@.1@.decremented.unwrap();
                     let units = commit.unwrap().value().units.unwrap();
+                    &&& self.record_at(units.publication.value().binding.key.index)
                     &&& result@.1@.predecessor == Some(decrement.subject)
                     &&& decrement.subject == ((units.publication.instance_id(), units.birth), units.publication.value())
                     &&& paid.instance_id() == self.debt_id() && paid.key() == commit.unwrap().key()
@@ -162,7 +166,7 @@ impl BankedLifo {
                     subject: None, checked: None, exchanged: None, birth_read: None,
                     predecessor: None, decremented: None, returned: None, discharged: None,
                 }; }
-                proof_with! { |= Tracked((held, Ghost(receipt))) }
+                proof_with! { |= Tracked((held, Ghost(receipt), None)) }
                 ()
             };
         }
@@ -184,7 +188,7 @@ impl BankedLifo {
                 proof_decl! { let ghost receipt = DebtSettlement {
                     subject, checked: check, exchanged: None, birth_read: None, predecessor, decremented: None, returned: None, discharged: None,
                 }; }
-                proof_with! { |= Tracked((original, Ghost(receipt))) }
+                proof_with! { |= Tracked((original, Ghost(receipt), None)) }
                 ()
             };
         }
@@ -254,7 +258,7 @@ impl BankedLifo {
                 subject, checked: check, exchanged: exchange, birth_read: born, predecessor, decremented, returned, discharged,
             };
         }
-        proof_with! { |= Tracked((updated, Ghost(receipt))) }
+        proof_with! { |= Tracked((updated, Ghost(receipt), discharged)) }
         ()
     }
 }

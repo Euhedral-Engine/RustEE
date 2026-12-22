@@ -96,7 +96,9 @@ references together with their release obligation. The count decrement
 consumes those references and supplies the evidence used to settle the
 checkout. The last decrement also requires the bitmap return for the
 same occupation. The settlement receipt identifies the predecessor
-generation, the birth read, and that return.
+generation, the birth read, and that return. The release evidence retains
+a tracked copy of the bitmap revision that callers can recover for later
+inventory proofs.
 A raw pin or a pending membership covers the debt operations.
 The exchange updates one of the updater's references with the new view.
 A membership keeps its backing until it completes or is promoted.
