@@ -1428,6 +1428,24 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
         ),
         (
             "core.rs",
+            "ChunkEntry::wait_for_entry(waiting_for_entry);",
+            "",
+            "chunk successor dispatch: sp_make_room",
+        ),
+        (
+            "core.rs",
+            "Some(unsafe { self.producer.advance_linked_chunk(next, tail, &self.config) })",
+            "Some(unsafe { self.producer.advance_linked_chunk(old, tail, &self.config) })",
+            "chunk successor dispatch: sp_make_room",
+        ),
+        (
+            "core/storage.rs",
+            "self.epoch.grant_window(tail, config.window())",
+            "config.window()",
+            "producer cursor: advance_linked_chunk",
+        ),
+        (
+            "core.rs",
             "chunk.next.clear();",
             "",
             "chunk successor dispatch: sc_advance_chunk",

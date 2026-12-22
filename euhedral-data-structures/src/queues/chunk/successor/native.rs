@@ -16,8 +16,8 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use super::verus::{
-    LinkHandoff, LinkPublication, StagedLink, StagedSuccessor, SuccessorRead, acquired_link,
-    published_link,
+    LinkHandoff, LinkPublication, ReleasedSuccessor, StagedLink, StagedSuccessor, SuccessorRead,
+    acquired_link, published_link,
 };
 
 #[cfg(verus_keep_ghost)]
@@ -64,36 +64,40 @@ impl<T> ChunkNext<T> {
 #[verus_spec(
     with Tracked(point): Tracked<&mut AtomicPointsTo<u8>>, Tracked(view): Tracked<&mut ViewSeen>,
         Tracked(staged): Tracked<StagedLink<T>>, Tracked(successor): Tracked<&AtomicPointsTo<*mut T>>, Ghost(vacant): Ghost<nat>
-        -> published: Tracked<LinkPublication<T, u8>>
+        -> published: (Tracked<LinkPublication<T, u8>>, Tracked<Option<ReleasedSuccessor<T>>>)
     requires
         tag.loc() == old(point).loc(), tag.loc() == staged.write().slot,
         staged.write().cell.matches(*successor),
+        staged.source().is_some() ==> staged.write().activation == staged.source().unwrap().2.positions().pending,
         old(view)@.contains(staged.write().cell.stored_at()),
         sees_latest(*old(point), old(view)@, vacant),
         old(view)@.contains(old(point).hist().thread_view(vacant)),
         old(point).hist().get_value(vacant) == Some(EMPTY),
     ensures
-        sees_latest(*final(point), final(view)@, published@.receipt().timestamp),
-        vacant < published@.receipt().timestamp,
-        published@.receipt().order == Ordering::Release,
-        published@.receipt().message_view.contains(old(point).hist().thread_view(vacant)),
-        published@.successor() == staged.write(), published@.marker() == LINK,
-        published@.recorded_by(*final(point)), final(view)@.contains(old(view)@),
+        sees_latest(*final(point), final(view)@, published.0@.receipt().timestamp),
+        vacant < published.0@.receipt().timestamp,
+        published.0@.receipt().order == Ordering::Release,
+        published.0@.receipt().message_view.contains(old(point).hist().thread_view(vacant)),
+        published.0@.successor() == staged.write(), published.0@.marker() == LINK,
+        published.0@.recorded_by(*final(point)), final(view)@.contains(old(view)@),
         store_release(*old(point), *final(point), old(view)@, final(view)@, LINK,
-            published@.receipt().timestamp, published@.receipt().message_view),
+            published.0@.receipt().timestamp, published.0@.receipt().message_view),
+        ReleasedSuccessor::issued(staged, published.0@.receipt(), published.1@),
     opens_invariants none
     no_unwind
 )]
 pub(in crate::queues) fn publish_byte_link<T>(tag: &PAtomicWeakU8) {
-    proof_decl! { let ghost prior = *point; let ghost before = view@; let tracked published; }
+    proof_decl! { let ghost prior = *point; let ghost before = view@; let tracked published; let tracked producer; }
     verus_exec_expr! {{
         let Ghost(release) = tag.store(LINK, Ordering::Release, Tracked(view), Tracked(point));
         proof {
             published_latest(prior, *point, before, view@, LINK, vacant, release);
-            published = published_link(staged.write(), prior, *point, LINK, before, view@, release);
+            let tracked result = published_link(staged, prior, *point, LINK, before, view@, release);
+            published = result.0;
+            producer = result.1;
         }
     }};
-    proof_with! { |= Tracked(published) }
+    proof_with! { |= (Tracked(published), Tracked(producer)) }
     ()
 }
 
@@ -151,37 +155,41 @@ pub(in crate::queues) fn observe_byte_link<T>(tag: &PAtomicWeakU8) -> u8 {
 #[verus_spec(
     with Tracked(point): Tracked<&mut AtomicPointsTo<*mut u8>>, Tracked(view): Tracked<&mut ViewSeen>,
         Tracked(staged): Tracked<StagedLink<T>>, Tracked(successor): Tracked<&AtomicPointsTo<*mut T>>, Ghost(vacant): Ghost<nat>
-        -> published: Tracked<LinkPublication<T, *mut u8>>
+        -> published: (Tracked<LinkPublication<T, *mut u8>>, Tracked<Option<ReleasedSuccessor<T>>>)
     requires
         tag.loc() == old(point).loc(), tag.loc() == staged.write().slot,
         marker.addr() == LINK_ADDRESS,
         staged.write().cell.matches(*successor),
+        staged.source().is_some() ==> staged.write().activation == staged.source().unwrap().2.positions().pending,
         old(view)@.contains(staged.write().cell.stored_at()),
         sees_latest(*old(point), old(view)@, vacant),
         old(view)@.contains(old(point).hist().thread_view(vacant)),
         old(point).hist().get_value(vacant) == Some(ptr::null_mut::<u8>()),
     ensures
-        sees_latest(*final(point), final(view)@, published@.receipt().timestamp),
-        vacant < published@.receipt().timestamp,
-        published@.receipt().order == Ordering::Release,
-        published@.receipt().message_view.contains(old(point).hist().thread_view(vacant)),
-        published@.successor() == staged.write(), published@.marker() == marker,
-        published@.recorded_by(*final(point)), final(view)@.contains(old(view)@),
+        sees_latest(*final(point), final(view)@, published.0@.receipt().timestamp),
+        vacant < published.0@.receipt().timestamp,
+        published.0@.receipt().order == Ordering::Release,
+        published.0@.receipt().message_view.contains(old(point).hist().thread_view(vacant)),
+        published.0@.successor() == staged.write(), published.0@.marker() == marker,
+        published.0@.recorded_by(*final(point)), final(view)@.contains(old(view)@),
         store_release(*old(point), *final(point), old(view)@, final(view)@, marker,
-            published@.receipt().timestamp, published@.receipt().message_view),
+            published.0@.receipt().timestamp, published.0@.receipt().message_view),
+        ReleasedSuccessor::issued(staged, published.0@.receipt(), published.1@),
     opens_invariants none
     no_unwind
 )]
 pub(in crate::queues) fn publish_pointer_link<T>(tag: &PAtomicWeakPtr<u8>, marker: *mut u8) {
-    proof_decl! { let ghost prior = *point; let ghost before = view@; let tracked published; }
+    proof_decl! { let ghost prior = *point; let ghost before = view@; let tracked published; let tracked producer; }
     verus_exec_expr! {{
         let Ghost(release) = tag.store(marker, Ordering::Release, Tracked(view), Tracked(point));
         proof {
             published_latest(prior, *point, before, view@, marker, vacant, release);
-            published = published_link(staged.write(), prior, *point, marker, before, view@, release);
+            let tracked result = published_link(staged, prior, *point, marker, before, view@, release);
+            published = result.0;
+            producer = result.1;
         }
     }};
-    proof_with! { |= Tracked(published) }
+    proof_with! { |= (Tracked(published), Tracked(producer)) }
     ()
 }
 
@@ -282,7 +290,7 @@ impl<T, S: SlotStorage<T>> ChunkNext<Chunk<T, S>> {
             staged.0@.write().activation == successor_activation(entry),
             staged.2@.order == Ordering::Relaxed,
             staged.2@.timestamp == staged.0@.write().cell.stamp(),
-            staged.1@.write() == staged.0@.write(),
+            staged.1@.write() == staged.0@.write(), staged.1@.source().is_none(),
             staged.1@.write().cell.matches(*final(point)),
             empty < staged.2@.timestamp,
             final(view)@.contains(old(view)@),

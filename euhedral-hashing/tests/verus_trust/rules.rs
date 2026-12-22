@@ -1661,6 +1661,12 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 ("write_chunk", "let _write = verus_exec_expr! {
                     self.tail_chunk.store(pointer, Ordering::Relaxed, Tracked(view), Tracked(points))
                 }; ()"),
+                (
+                    "advance_linked_chunk",
+                    "{ self.write_chunk(next); }
+                     let epoch = { self.epoch.grant_window(tail, config.window()) };
+                     epoch",
+                ),
                 ("waiting", "verus_exec_expr! { self.waiting_for_entry.borrow_mut(Tracked(permission)) }"),
             ],
             "producer cursor",
@@ -1709,6 +1715,23 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                     self.consumer.head.publish_boundary(head);
                     unsafe { &*next }.consumer_entered.publish();
                     unsafe { self.release_chunk(chunk_ptr) };",
+                ),
+                (
+                    "sp_make_room",
+                    "if self.config.is_bounded() { return unsafe { self.sp_refresh_credit(tail) }; }
+                     let waiting_for_entry = unsafe { self.producer.waiting() };
+                     if *waiting_for_entry {
+                        let chunk = self.producer.read_chunk();
+                        unsafe { &*chunk }.consumer_entered.observe(waiting_for_entry);
+                     }
+                     if !*waiting_for_entry && let Some(epoch) = unsafe { self.sp_refresh_credit(tail) } {
+                        return Some(epoch);
+                     }
+                     let old = self.producer.read_chunk();
+                     let next = self.allocate_chunk::<false>();
+                     ChunkEntry::wait_for_entry(waiting_for_entry);
+                     unsafe { self.link(old, next, tail) };
+                     Some(unsafe { self.producer.advance_linked_chunk(next, tail, &self.config) })",
                 ),
                 (
                     "mp_resize",
