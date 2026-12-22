@@ -1676,13 +1676,13 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 "#[verus_verify] impl<T> LinkClearance for TaggedSlot<T> {",
                 "{ self.state.clear_link(); } verus_exec_expr! { Ghost(write) }",
                 "#[verus_verify] impl ByteTag {",
-                "{ self.store(EMPTY, Ordering::Relaxed); } ()",
+                "{ self.store(EMPTY, Ordering::Relaxed); }",
             ),
             (
                 "#[verus_verify] impl<T: CompactPointer> LinkClearance for PointerSlot<T> {",
                 "{ self.ptr.clear_link(); } verus_exec_expr! { Ghost(write) }",
                 "#[verus_verify] impl PointerTag {",
-                "{ self.store(ptr::null_mut(), Ordering::Relaxed); } ()",
+                "{ self.store(ptr::null_mut(), Ordering::Relaxed); }",
             ),
         ] {
             problems.extend(required_effects(

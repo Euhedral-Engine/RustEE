@@ -159,12 +159,11 @@ impl ByteTag {
     )]
     pub(super) fn clear_link(&self) {
         proof_decl! { let ghost write; }
+        proof_with! { |= Ghost(write) }
         {
             proof_with! { Tracked(tag), Tracked(view) => Ghost(write) }
             self.store(EMPTY, Ordering::Relaxed);
         }
-        proof_with! { |= Ghost(write) }
-        ()
     }
 }
 
@@ -184,11 +183,10 @@ impl PointerTag {
     )]
     pub(super) fn clear_link(&self) {
         proof_decl! { let ghost write; }
+        proof_with! { |= Ghost(write) }
         {
             proof_with! { Tracked(tag), Tracked(view) => Ghost(write) }
             self.store(ptr::null_mut(), Ordering::Relaxed);
         }
-        proof_with! { |= Ghost(write) }
-        ()
     }
 }
