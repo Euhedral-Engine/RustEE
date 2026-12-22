@@ -1003,7 +1003,7 @@ impl ReferenceCount {
                                 let tracked row = rejected.tracked_unwrap();
                                 let tracked update = self.model.borrow().register_coverage_update(&mut state);
                                 let tracked final_right = charged.tracked_take();
-                                Some(registered.0.apply_coverage(&mut registered.1, row, update, final_right))
+                                Some(registered.0.apply_coverage(&mut registered.1, row, update, Some(final_right)))
                             } else { None };
                             rejected = None;
                             zero = Some((ZeroReferenceCount::from_count(receipt, point, retiring), lease));
