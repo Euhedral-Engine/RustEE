@@ -1,0 +1,430 @@
+// verus: proven
+//! Conditional removal from an open cohort.
+
+#[cfg(verus_keep_ghost)]
+use super::super::encoding::FIRST_EPOCH;
+#[cfg(verus_keep_ghost)]
+use super::super::free_ids::ceil_words;
+#[cfg(verus_keep_ghost)]
+use super::super::references::ReferenceCount;
+#[cfg(verus_keep_ghost)]
+use super::super::tagged::tag;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::active_chain::{EpochRegistration, RootEdit, root_epoch};
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::backings::{ChargeRole, MemberId, MemberKey, MemberMode, RecordSupport};
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::chain::owns_write;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::debt_calls::DebtCommitted;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::epoch_refs::{EpochLifetime, RetainOrigin};
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::pending::BackedPop;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::refs_model::{ReferenceUnits, carries_raw, carries_raw_single};
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::root_records::{
+    CohortAction, CohortRecords, CohortRemoval, RootDependency, belongs_to, registered_epoch,
+    registered_publication,
+};
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::tags::MarkObservation;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::{BankedReady, CohortRoots};
+#[cfg(verus_keep_ghost)]
+use super::super::word::{COHORT, UNINITIALIZED};
+use super::super::{BankedLifo, LifoHead};
+#[cfg(verus_keep_ghost)]
+use core::sync::atomic::Ordering::{AcqRel, Acquire};
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::{group_view_history, update_fail, update_success};
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
+use vstd::prelude::*;
+
+verus! {
+
+broadcast use {group_view_history, group_thread_view_axioms};
+
+} // verus!
+
+#[verus_verify]
+impl BankedLifo {
+    #[verus_spec(slot =>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
+            Tracked(mark): Tracked<&MarkObservation>, Tracked(observed): Tracked<&CohortRoots::messages>,
+            Tracked(member): Tracked<BackedPop>, Tracked(raw): Tracked<Option<ReferenceUnits>>,
+            Tracked(counter): Tracked<Option<&ReferenceCount>>, Tracked(commit): Tracked<Option<&DebtCommitted>>,
+            Ghost(actor): Ghost<Option<nat>>, Ghost(link_ns): Ghost<int>
+            -> receipt: Tracked<CohortRemoval>
+        requires
+            head.uses(self, link_ns), self.record_allocation_shape(), self.owns_debt_registry(),
+            self.epoch_storage_started(*ready), self.free_records.started(ready.record_registration().0),
+            available > 0 && self.encoding.valid(available, id),
+            expected == self.encoding.word(available, id), expected != UNINITIALIZED,
+            observed.instance_id() == head.fast.tagged.record_log_id(),
+            observed.value().describes(self.encoding, self.free_records.start_id(), (available, id)),
+            observed.value().tip_describes(self.encoding, (self.link_directory(), self.capacity()), (available, id)),
+            old(view)@.contains(observed.value().view),
+            tag(mark.element().1.word) == COHORT,
+            head.fast.tagged.observes(mark.element().1.word, *mark, old(view)@),
+            self.backing_namespace() != head.fast.tagged.namespace(),
+            self.debt_namespace() != self.backing_namespace(), self.debt_namespace() != head.fast.tagged.namespace(),
+            counter.is_some() == (id != FIRST_EPOCH),
+            raw.is_some() == actor.is_some(), raw.is_some() ==> counter.is_some(),
+            id == FIRST_EPOCH ==> epoch == FIRST_EPOCH,
+            {
+                let selected = root_epoch(head.fast.tagged.inline_registration(), observed.value().publication);
+                &&& self.epoch_at(epoch, selected.identity)
+                &&& member.0.epoch() == selected.identity && member.0.instance() == selected.pending
+                &&& member.0.domain() == selected.domain
+                &&& member.1.instance_id() == self.backing_id()
+                &&& member.1.key() == (MemberKey {
+                    epoch: selected.identity, pending: selected.pending, member: MemberId::Pop(member.0.id()),
+                })
+                &&& if epoch == FIRST_EPOCH {
+                    head.initial_epoch.initial_seen(old(view)@)
+                } else {
+                    &&& epoch < self.epochs@.len()
+                    &&& counter.is_some()
+                    &&& counter.unwrap().namespace() != self.epochs@[epoch as int].ref_count().namespace()
+                }
+            },
+            {
+                let held = RecordSupport { raw, member: if raw.is_some() { None } else { Some(member.1) } };
+                &&& self.debt_settlement_input(id, held, 1, commit, old(view)@)
+                &&& raw.is_some() ==> {
+                    &&& member.1.value().record().is_none()
+                    &&& carries_raw(raw.unwrap().token.multiset(), actor)
+                }
+                &&& raw.is_none() && counter.is_some() ==> held.snapshot().unwrap().ordinary()
+                &&& counter.is_some() ==> {
+                    let publication = held.snapshot().unwrap();
+                    &&& self.record_at(id) && id < self.records@.len()
+                    &&& counter.unwrap() == self.records@[id as int].ref_count()
+                    &&& counter.unwrap().namespace() != head.fast.tagged.namespace()
+                    &&& Some(publication.publication.value()) == observed.value().publication
+                    &&& Some((publication.publication.instance_id(), publication.birth)) == observed.value().identity
+                    &&& publication.publication.value().binding.matches(&self.free_records, id)
+                    &&& EpochRegistration::described_by(publication.publication.value())
+                    &&& registered_epoch(publication.publication.value(), self.free_epochs.keys(), head.fast.tagged.inline_registration())
+                }
+            },
+        ensures
+            final(view)@.contains(old(view)@),
+            slot.is_some() == receipt@.owner.is_some(), slot.is_none() == receipt@.retry.is_some(),
+            slot.is_some() ==> slot.unwrap() == observed.value().tip.0,
+            slot.is_some() ==> {
+                let link = receipt@.owner.unwrap();
+                &&& link.publication() == observed.value().tip.1.unwrap()
+                &&& owns_write(self.link_directory(), slot.unwrap() as nat, link, final(view)@)
+            },
+            slot.is_some() ==> receipt@.comparison.is_some(),
+            receipt@.comparison.is_some() == receipt@.compared.is_some(),
+            receipt@.comparison.is_some() == receipt@.proposed.is_some(),
+            receipt@.comparison.is_some() == receipt@.allocation.claim.is_some(),
+            receipt@.comparison.is_none() ==> {
+                let scan = receipt@.allocation;
+                let bound = self.encoding.physical_bound(available) as usize;
+                &&& scan.sweep.is_some()
+                &&& self.free_records.missed(bound, ceil_words(bound as nat), scan.inspected)
+                &&& scan.inspected.dom() == Set::<nat>::range(0, ceil_words(bound as nat))
+                &&& self.free_records.completed(bound, scan.inspected, scan.sweep.unwrap())
+                &&& scan.sweep.unwrap().witnessed(self.free_records.inventory_id(), bound as nat)
+            },
+            receipt@.comparison.is_some() ==> {
+                let cas = receipt@.comparison.unwrap();
+                let (entered, finished) = receipt@.compared.unwrap();
+                let claim = receipt@.allocation.claim.unwrap();
+                let candidate = claim.key.index;
+                let proposed = receipt@.proposed.unwrap();
+                let bound = self.encoding.physical_bound(available) as usize;
+                let (sampled, allocated) = receipt@.allocation_views;
+                let selected = root_epoch(head.fast.tagged.inline_registration(), observed.value().publication);
+                let new = self.encoding.word(available, candidate);
+                &&& receipt@.allocation.sweep.is_none()
+                &&& self.witnessed_record_claim(candidate, bound, claim, sampled, allocated)
+                &&& candidate != id && self.encoding.valid(available, candidate) && self.encoding.record_id(candidate)
+                &&& proposed.1.binding.key == claim.key
+                &&& proposed.1.binding.matches(&self.free_records, candidate)
+                &&& proposed.0.0 == claim.key.refs.1
+                &&& proposed.0.0 == self.records@[candidate as int].ref_count().id()
+                &&& proposed.1.epoch == selected.identity
+                &&& self.epoch_at(proposed.1.epoch.index(), proposed.1.epoch)
+                &&& EpochRegistration::described_by(proposed.1)
+                &&& EpochRegistration::from_record(proposed.1) == selected
+                &&& registered_epoch(proposed.1, self.free_epochs.keys(), head.fast.tagged.inline_registration())
+                &&& proposed.1.view == entered
+                &&& sampled.contains(old(view)@) && allocated.contains(sampled) && entered.contains(allocated)
+                &&& entered.contains(old(view)@) && final(view)@.contains(finished)
+                &&& cas.before.loc() == head.fast.tagged.cohort_loc() && cas.after.loc() == cas.before.loc()
+                &&& cas.event.success_order == AcqRel && cas.event.failure_order == Some(Acquire) && cas.event.weak == Some(false)
+                &&& cas.roots.is_some() == slot.is_some()
+                &&& if slot.is_some() {
+                    let (prior, following) = cas.roots.unwrap();
+                    &&& update_success(cas.before, cas.after, entered, finished, expected, new, AcqRel, cas.event)
+                    &&& prior.instance_id() == head.fast.tagged.record_log_id()
+                    &&& following.instance_id() == prior.instance_id()
+                    &&& prior.value().word == expected && following.value().word == new
+                    &&& prior.value().describes(self.encoding, self.free_records.start_id(), (available, id))
+                    &&& following.value().describes(self.encoding, self.free_records.start_id(), (available, candidate))
+                    &&& prior.value().identity == observed.value().identity
+                    &&& prior.value().publication == observed.value().publication
+                    &&& prior.value().tip == observed.value().tip
+                    &&& following.value().tip.0 == receipt@.owner.unwrap().write.value().successor
+                    &&& root_epoch(head.fast.tagged.inline_registration(), following.value().publication) == selected
+                    &&& prior.key() == cas.event.load_timestamp && following.key() == prior.key() + 1
+                    &&& prior.value().view == cas.event.load_message_view && following.value().view == cas.event.store_message_view
+                    &&& cas.before.hist().is_max_timestamp(prior.key()) && cas.after.hist().is_max_timestamp(following.key())
+                    &&& following.value().identity == Some(receipt@.proposed.unwrap().0)
+                    &&& following.value().publication == Some(receipt@.proposed.unwrap().1)
+                } else {
+                    let actual = cas.before.hist().value(cas.event.load_timestamp);
+                    &&& actual != expected && cas.before == cas.after
+                    &&& update_fail(cas.before, cas.after, entered, finished, actual, Acquire, cas.event)
+                }
+            },
+            receipt@.epoch_permit.is_some() == (slot.is_some() && match member.1.value() {
+                MemberMode::Record(_) => false,
+                MemberMode::Direct(charge) => charge.is_some(),
+            }),
+            receipt@.epoch_permit.is_some() ==> {
+                let right = receipt@.epoch_permit.unwrap();
+                &&& MemberMode::Direct(Some(right.key())) == member.1.value()
+                &&& right.instance_id() == self.backing_id() && right.value() == ChargeRole::Idle
+            },
+            receipt@.release.is_some() == (receipt@.comparison.is_some() && (slot.is_none() || id != FIRST_EPOCH)),
+            receipt@.release.is_some() ==> {
+                let (decrement, vacancy) = receipt@.release.unwrap();
+                let index = if slot.is_some() { id } else { receipt@.allocation.claim.unwrap().key.index };
+                let amount = (available as u64 + if slot.is_some() { 2u64 } else { 1u64 }) as u64;
+                &&& decrement.subject == if slot.is_some() {
+                    (observed.value().identity.unwrap(), observed.value().publication.unwrap())
+                } else { receipt@.proposed.unwrap() }
+                &&& decrement.witnessed(self.records@[index as int].ref_count(), amount, receipt@.compared.unwrap().1)
+                &&& final(view)@.contains(decrement.view)
+                &&& vacancy.is_some() == (decrement.before == amount)
+                &&& if vacancy.is_some() {
+                    let (bit, returned) = vacancy.unwrap();
+                    &&& returned.contains(decrement.view)
+                    &&& self.free_records.released(index, bit, returned, final(view)@)
+                } else { final(view)@ == decrement.view }
+            },
+            receipt@.raw_permit.is_some() == (slot.is_some() && actor.is_some()),
+            receipt@.raw_permit.is_some() ==> {
+                let right = receipt@.raw_permit.unwrap();
+                &&& right.instance_id() == self.slot_actor_id() && right.key() == actor.unwrap()
+                &&& right.value().is_none()
+            },
+            receipt@.retry.is_some() ==> {
+                let (retry, pinned) = receipt@.retry.unwrap();
+                &&& retry.0 == member.0 && retry.1.key() == member.1.key()
+                &&& retry.1.instance_id() == member.1.instance_id()
+                &&& (raw.is_some() || id == FIRST_EPOCH) ==> retry.1 == member.1
+                &&& pinned.is_some() == raw.is_some()
+                &&& raw.is_none() && id != FIRST_EPOCH ==> {
+                    let prior = member.1.value().record().unwrap();
+                    let retained = retry.1.value().record();
+                    &&& retained.is_some()
+                    &&& retained.unwrap().acquired(counter.unwrap(), final(view)@, 1)
+                    &&& retained.unwrap().birth == prior.birth
+                    &&& retained.unwrap().publication == prior.publication
+                    &&& retained.unwrap().ordinary()
+                }
+                &&& pinned.is_some() ==> {
+                    &&& pinned.unwrap().acquired(counter.unwrap(), final(view)@, 1)
+                    &&& pinned.unwrap().birth == raw.unwrap().birth
+                    &&& pinned.unwrap().publication == raw.unwrap().publication
+                    &&& carries_raw(pinned.unwrap().token.multiset(), actor)
+                }
+            },
+    )]
+    pub(in crate::pool::banked_lifo) fn remove_pinned(
+        &self,
+        head: &LifoHead,
+        expected: u64,
+        available: u32,
+        id: usize,
+        epoch: usize,
+    ) -> Option<u32> {
+        proof_decl! {
+            head.project_cohort(self, link_ns);
+            head.project_inline_backing(self, link_ns);
+            self.epoch_allocation_range(*ready);
+            let tracked records = ready.borrow_records();
+            let tracked epochs = ready.borrow_epochs();
+            let ghost entered = view@;
+            if raw.is_some() {
+                carries_raw_single(raw.unwrap().token.multiset(), actor);
+            }
+            let tracked (ticket, handle) = member;
+            let tracked (held, parked) = if raw.is_some() {
+                (RecordSupport { raw, member: None }, Some(handle))
+            } else {
+                (RecordSupport { raw: None, member: Some(handle) }, None)
+            };
+            let tracked settled;
+        }
+        proof_with! { Tracked(&mut *view), Tracked(held), Ghost(1u64), Tracked(commit), Tracked(records), Tracked(epochs) => Tracked(settled) }
+        self.settle_debt(id);
+        proof_decl! {
+            let tracked support = settled.0;
+            if id == FIRST_EPOCH {
+                mark.element().1.preserve_links(entered, view@);
+            } else {
+                self.project_record_at(id);
+            }
+            if actor.is_some() {
+                carries_raw_single(support.snapshot().unwrap().token.multiset(), actor);
+            }
+            let ghost settled_view = view@;
+            let ghost read;
+        }
+        let top = {
+            proof_with! { Tracked(&mut *view), Tracked(mark), Tracked(observed), Tracked(&support), Ghost(available), Ghost(1u64), Ghost(link_ns) => Ghost(read) }
+            self.record_slot(head, id)
+        };
+        proof_decl! {
+            let ghost selected = root_epoch(head.fast.tagged.inline_registration(), observed.value().publication);
+            self.project_epoch_identity(epoch, selected.identity);
+            if counter.is_some() {
+                support.snapshot().unwrap().forward(counter.unwrap(), settled_view, view@, 1);
+            }
+            let tracked inline = if epoch == FIRST_EPOCH {
+                head.initial_epoch.forward_initial(entered, view@);
+                let ghost permanent = head.initial_epoch.inline_publication(view@);
+                assert(permanent.reset == head.fast.tagged.inline_registration().inline_reset.unwrap());
+                Some(EpochLifetime::inline(&head.initial_epoch, view@))
+            } else { None };
+            let tracked origin = if inline.is_some() {
+                RetainOrigin::Lifetime(inline.tracked_borrow())
+            } else {
+                RetainOrigin::Record(*counter.tracked_borrow(), &support, 1)
+            };
+            assert(origin.identity() == selected.identity);
+            assert(origin.seen(self.backing_id(), view@));
+            assert(origin.reset().pending == Some(selected.pending));
+            assert(origin.reset().domain == Some(selected.domain));
+            assert(origin.reset().birth == selected.identity.birth);
+            assert(origin.reset().presence == selected.presence);
+            assert(origin.reset().cursor.last == selected.reset_at);
+            let tracked source = if counter.is_some() { Some((*counter.tracked_borrow(), &support)) } else { None };
+            let ghost tip = observed.value().tip.1.unwrap();
+            let ghost before_link = view@;
+            let tracked prepared;
+        }
+        let proposal = {
+            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(&origin), Ghost(head), Ghost(link_ns), Ghost(tip), Ghost(id), Tracked(source) => Tracked(prepared) }
+            self.propose_removal(top, available, epoch)
+        };
+        proof_decl! {
+            let ghost allocation = prepared.2@.3;
+            let ghost allocation_views = (prepared.2@.1, prepared.2@.2);
+            let ghost before_cas = view@;
+            if counter.is_some() {
+                support.snapshot().unwrap().forward(counter.unwrap(), settled_view, view@, 1);
+            }
+            let tracked (handle, pinned) = if parked.is_some() {
+                (parked.tracked_unwrap(), support.raw)
+            } else {
+                (support.member.tracked_unwrap(), None)
+            };
+            let tracked backed = (ticket, handle);
+        }
+        let Some(proposed) = proposal else {
+            return {
+                proof_decl! { let tracked result = CohortRemoval {
+                    owner: None, retry: Some((backed, pinned)), epoch_permit: None, raw_permit: None,
+                    comparison: None, allocation, allocation_views, proposed: None, compared: None, release: None,
+                }; }
+                proof_with! { |= Tracked(result) }
+                None
+            };
+        };
+        proof_decl! {
+            let tracked candidate = prepared.1.tracked_unwrap();
+            self.project_record_at(proposed);
+            let ghost published = candidate.0.value();
+            if epoch != FIRST_EPOCH {
+                self.project_counted_epoch(epoch, published.epoch);
+            }
+            assert(proposed != id);
+            assert(self.encoding.valid(available, proposed));
+            assert(self.encoding.record_id(proposed));
+            assert(belongs_to(candidate.0, self.free_records.start_id(), proposed));
+            assert(registered_publication(published, head.fast.tagged.registered_records()));
+            assert(EpochRegistration::described_by(published));
+            assert(EpochRegistration::from_record(published) == selected);
+            assert(registered_epoch(published, head.fast.tagged.registered_epochs(), head.fast.tagged.inline_registration()));
+            assert(CohortRecords::proposed_root(self.encoding, (available, id), (available, proposed),
+                self.free_records.start_id(), CohortAction::Remove, Some(candidate), view@, self.backing_id()));
+            let ghost proposed_origin = Some(((candidate.0.instance_id(), candidate.0.key()), candidate.0.value()));
+            let tracked dependency = if pinned.is_some() {
+                Some(RootDependency::raw(*counter.tracked_borrow(), pinned.tracked_borrow(), 1))
+            } else { None };
+            let tracked member_counter = if pinned.is_none() && counter.is_some() {
+                Some(*counter.tracked_borrow())
+            } else { None };
+            let tracked edit = RootEdit { owner: None, fresh: None, ticket: Some(backed),
+                observed: Some(observed.clone()), link: Some(prepared.0), adopted: None, read_view: before_link };
+            assert(edit.offered(CohortAction::Remove, head.fast.tagged.inline_registration(), (available, id),
+                self.encoding, head.fast.tagged.record_log_id(), self.free_records.start_id(), Some(candidate), view@));
+            let tracked backing = self.allocator_backing();
+            let tracked debts = self.allocator_debts();
+            let tracked compared;
+        }
+        let replacement = self.encoding.pack(available, proposed);
+        let changed = {
+            proof_with! { Tracked(&mut *view), Tracked(Some(candidate)), Tracked(dependency), Tracked(member_counter),
+            Ghost((available, id)), Ghost((available, proposed)), Ghost(CohortAction::Remove),
+            Tracked(edit), Tracked(backing), Tracked(debts), Tracked(None), Tracked(None) => Tracked(compared) }
+            head.fast.tagged.compare_cohort(expected, replacement)
+        };
+        proof_decl! { let ghost after_cas = view@; let ghost pair = Some((before_cas, after_cas)); }
+        if changed.is_ok() {
+            proof_decl! {
+                let tracked effect = compared.4.tracked_unwrap();
+                let tracked (admission, permit) = effect.released.tracked_unwrap();
+                let tracked operation = if pinned.is_some() {
+                    pinned.unwrap().forward(counter.unwrap(), before_cas, view@, 1);
+                    pinned
+                } else { admission };
+                let tracked released;
+            }
+            proof_with! { Tracked(view), Tracked(ready), Tracked(compared.2), Tracked(operation), Ghost(actor) => Tracked(released) }
+            self.release_removed_record(id, available);
+            proof_decl! {
+                let ghost owner = effect.owner.unwrap();
+                owner.point.get_timestamp_monotonic(view@, after_cas);
+                let tracked result = CohortRemoval {
+                    owner: effect.owner, retry: None, epoch_permit: permit, raw_permit: released.1,
+                    comparison: Some(compared.0), allocation, allocation_views, proposed: proposed_origin, compared: pair,
+                    release: if released.0@.0.is_some() { Some((released.0@.0.unwrap(), released.0@.1)) } else { None },
+                };
+            }
+            proof_with! { |= Tracked(result) }
+            Some(top)
+        } else {
+            proof_decl! { let tracked rejected = compared.1.tracked_unwrap(); let ghost released; }
+            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(rejected) => Ghost(released) }
+            self.release_proposed_record(proposed, available);
+            proof_decl! {
+                let tracked retry = compared.3.tracked_unwrap().ticket.tracked_unwrap();
+                if pinned.is_some() {
+                    pinned.unwrap().forward(counter.unwrap(), before_cas, view@, 1);
+                } else if id != FIRST_EPOCH {
+                    retry.1.value().record().unwrap().forward(counter.unwrap(), before_cas, view@, 1);
+                }
+                let tracked result = CohortRemoval {
+                    owner: None, retry: Some((retry, pinned)),
+                    epoch_permit: None, raw_permit: None, comparison: Some(compared.0),
+                    allocation, allocation_views, proposed: proposed_origin, compared: pair,
+                    release: Some(released),
+                };
+            }
+            proof_with! { |= Tracked(result) }
+            None
+        }
+    }
+}

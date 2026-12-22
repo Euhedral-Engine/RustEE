@@ -94,6 +94,25 @@ pub open spec fn carries_raw(held: Multiset<RefUnit>, actor: Option<nat>) -> boo
     }
 }
 
+pub(in crate::pool::banked_lifo) proof fn carries_raw_single(held: Multiset<RefUnit>, actor: Option<nat>)
+    requires held.len() == 1,
+    ensures carries_raw(held, actor) <==> held.choose().raw == actor,
+{
+    let unit = held.choose();
+    let rest = held.remove(unit);
+    assert(held.count(unit) > 0);
+    assert(rest.len() == 0);
+    lemma_multiset_empty_len(rest);
+    assert(rest.insert(unit) =~= held);
+    assert(held =~= Multiset::singleton(unit));
+    if unit.raw.is_some() {
+        assert(raw_unit(held, unit.raw.unwrap()) == unit);
+    }
+    if actor.is_some() && carries_raw(held, actor) {
+        assert(raw_unit(held, actor.unwrap()) == unit);
+    }
+}
+
 pub(in crate::pool::banked_lifo) proof fn carries_raw_join(
     ordinary: Multiset<RefUnit>, pinned: Multiset<RefUnit>, actor: nat,
 )

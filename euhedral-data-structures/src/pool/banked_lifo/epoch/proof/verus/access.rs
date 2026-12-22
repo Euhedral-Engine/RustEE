@@ -33,6 +33,7 @@ impl Epoch {
             publication.key == self.key(), publication.key.is_epoch,
             publication.reset.initialized(), publication.reset.live(), publication.reset.seen(view),
             publication.view == view, publication.reset == self.access_reset(EpochAccess::Permanent),
+            publication.reset.presence == self.presence_id(),
             publication.reset.pending.is_some(), publication.reset.domain.is_some(), publication.reset.birth.is_none(),
     {
         EpochPublication { key: self.key(), binding: None, reset: self.permanent@.unwrap()@, view }

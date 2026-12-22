@@ -110,6 +110,7 @@ euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs RootClosure 
 euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs RootBudget objective
 euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs CohortAction objective
 euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs CohortCas objective
+euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs CohortRemoval objective
 euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs ClearedRoot objective
 euhedral-data-structures/src/pool/banked_lifo/cohort_detached/proof/verus/mod.rs InstalledSuffix objective
 euhedral-data-structures/src/pool/banked_lifo/cohort_detached/proof/verus/mod.rs SuffixUpdate objective
