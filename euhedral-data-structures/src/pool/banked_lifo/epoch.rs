@@ -563,7 +563,6 @@ impl Epoch {
             let tracked bitmap = ids.inventory();
             let tracked origin = lease.origin.clone();
             let tracked dropped;
-            let tracked recovered;
             let ghost entered = vs@;
             let ghost mut returned = None;
         }
@@ -573,6 +572,7 @@ impl Epoch {
             self.refs.release()
         };
         debug_assert!(before > 0);
+        proof_decl! { let tracked mut recovered = dropped.0; }
         if before == 1 {
             proof_decl! {
                 let tracked (zero, slot, number) = dropped.1.tracked_unwrap();
@@ -582,13 +582,11 @@ impl Epoch {
             }
             proof_with! { Tracked(&mut *vs), Tracked(zero), Tracked(slot), Tracked(ready), Tracked(number) => Tracked(released) }
             self.return_slot(ids, id);
-            proof! { returned = Some((released.0@, cleaned)); recovered = released.1; }
-        } else {
-            proof! { recovered = dropped.0.tracked_unwrap(); }
+            proof! { returned = Some((released.0@, cleaned)); recovered = Some(released.1); }
         }
         proof_decl! {
             let tracked retired = EpochRetirement::new(
-                self, self.fields.borrow(), recovered, origin, ids, id, entered, vs@, before, dropped.2@, returned,
+                self, self.fields.borrow(), recovered.tracked_unwrap(), origin, ids, id, entered, vs@, before, dropped.2@, returned,
             );
         }
         proof_with! { |= Tracked(retired) }
