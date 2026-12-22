@@ -2,7 +2,7 @@
 //! The actual tail Release after publication in the bounded interval.
 
 #[cfg(verus_keep_ghost)]
-use super::super::verus::ticket_fields;
+use super::super::verus::{ProducerPositions, ticket_fields};
 use super::QueueWord;
 use euhedral_weak_memory::thread_view::Objective;
 use std::sync::atomic::Ordering;
@@ -56,10 +56,17 @@ impl QueueWord {
             final(writer)@.floor == old(writer)@.floor,
             final(writer)@.seen == final(view)@,
             final(view)@.contains(old(view)@),
-            final(writer)@.tickets.positions().tail == old(writer)@.tickets.positions().tail + 2,
-            final(writer)@.tickets.positions().epoch == old(writer)@.tickets.positions().epoch,
+            final(writer)@.tickets.tail_word().loc() == self.loc(),
+            old(writer)@.tickets.tail_word().loc() == self.loc(),
+            final(writer)@.tickets.valid(),
+            final(writer)@.tickets.visible(final(view)@),
+            final(writer)@.tickets.positions() == (ProducerPositions {
+                tail: old(writer)@.tickets.positions().tail + 2,
+                tail_stamp: receipt@.timestamp,
+                ..old(writer)@.tickets.positions()
+            }),
             final(writer)@.tickets.epoch_word() == old(writer)@.tickets.epoch_word(),
-            final(writer)@.tickets.positions().tail_stamp == receipt@.timestamp,
+            old(writer)@.tickets.positions().tail_stamp < receipt@.timestamp,
             receipt@.order == Ordering::Release,
             store_release(old(writer)@.tickets.tail_word(), final(writer)@.tickets.tail_word(),
                 old(view)@, final(view)@, value, receipt@.timestamp, receipt@.message_view),

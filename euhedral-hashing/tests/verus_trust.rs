@@ -1279,8 +1279,7 @@ fn the_bounded_tail_is_published_once_with_release() {
         .find(|source| source.path == path)
         .unwrap()
         .text;
-    let release =
-        "(self.0).store(value, Ordering::Release, Tracked(view), Tracked(&mut window.tickets.tail))";
+    let release = "(self.0).store(value, Ordering::Release, Tracked(view), Tracked(&mut window.tickets.tail))";
     assert!(cleanup_effect_problems(path, &tokens(source)).is_empty());
     assert_eq!(source.matches(release).count(), 1);
     for mutant in [
