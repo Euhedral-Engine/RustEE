@@ -4,18 +4,32 @@
 use super::{FULL, Ordering, PublishedValue, StoreData, TaggedSlot};
 use crate::queues::chunk::tagged_allocation::tagged_vacancy;
 use crate::queues::core::Core;
+use crate::queues::core::assembly::FirstChunkBinding;
 use crate::queues::core::assembly::activation::BoundedStart;
-use crate::queues::core::assembly::activation::physical::activate_tagged;
+use crate::queues::core::assembly::activation::physical::{activate_tagged, physical_cells};
+use crate::queues::sp_access::verus::EntryCache;
+use crate::queues::verus::bounded_physical::{
+    PhysicalInvariant, PhysicalKey, PhysicalReader, ReaderProgress,
+};
 use crate::queues::verus::front_history::FrontMessage;
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
-use euhedral_weak_memory::thread_view::{ThreadView, ViewAt};
+use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, ViewSeen};
 use vstd::cell::CellId;
 use vstd::cell::pcell_maybe_uninit::PointsTo;
 use vstd::prelude::*;
 
 verus! {
 
+#[verifier::reject_recursive_types(T)]
+pub tracked struct TaggedBoundedState<T> {
+    ghost binding: FirstChunkBinding<T, TaggedSlot<T>>,
+    tracked slots: PhysicalInvariant<PublicationParts<T>, Vacancy<T>, u8>,
+}
+
+
+
 pub(in crate::queues::chunk) type PublicationParts<T> = (ViewAt<PointsTo<T>>, Ghost<(StoreData, CellId)>);
+pub(in crate::queues::chunk) type Vacancy<T> = ViewAt<PointsTo<T>>;
 
 pub(in crate::queues::chunk) closed spec fn records<T>(
     slots: Seq<TaggedSlot<T>>, index: usize, parts: PublicationParts<T>, point: AtomicPointsTo<u8>, message: FrontMessage<u8>,
@@ -82,6 +96,68 @@ impl<T> PublishedValue<T> {
     }
 }
 
+
+impl<T> TaggedBoundedState<T> {
+    pub(in crate::queues) closed spec fn binding(&self) -> FirstChunkBinding<T, TaggedSlot<T>> {
+        self.binding
+    }
+
+    pub(in crate::queues) closed spec fn reader_id(&self) -> vstd::resource::Loc {
+        self.slots.constant().reader
+    }
+
+    pub(in crate::queues) closed spec fn initial_view(&self) -> ThreadView {
+        self.slots.constant().initial
+    }
+
+    pub(in crate::queues) closed spec fn shared_key(&self) -> PhysicalKey<PublicationParts<T>, Vacancy<T>, u8> {
+        self.slots.constant()
+    }
+
+    pub(in crate::queues) open spec fn matches_core(&self, core: &Core<T, TaggedSlot<T>>) -> bool {
+        let binding = self.binding();
+        let key = self.shared_key();
+        &&& core.retains_first_chunk(binding.pointer(), binding.slot_values())
+        &&& key.window.matches_core(core)
+        &&& key.window.cells == physical_cells(binding.slot_values(), |slot: TaggedSlot<T>| slot.bounded_word())
+        &&& key.vacancy == crate::queues::queue_utils::EMPTY
+        &&& key.payload == crate::queues::chunk::tagged_allocation::tagged_payload_word()
+    }
+
+    pub(in crate::queues::chunk) proof fn borrow_slots<'a>(
+        tracked &'a self, core: &Core<T, TaggedSlot<T>>,
+    ) -> (tracked shared: &'a PhysicalInvariant<PublicationParts<T>, Vacancy<T>, u8>)
+        requires self.matches_core(core),
+        ensures
+            core.retains_first_chunk(self.binding().pointer(), self.binding().slot_values()),
+            shared.constant().window.matches_core(core),
+            shared.constant().window.cells == physical_cells(self.binding().slot_values(),
+                |slot: TaggedSlot<T>| slot.bounded_word()),
+            shared.constant().vacancy == crate::queues::queue_utils::EMPTY,
+            shared.constant().payload == crate::queues::chunk::tagged_allocation::tagged_payload_word(),
+            shared.constant().reader == self.reader_id(),
+            shared.constant().initial == self.initial_view(),
+    {
+        &self.slots
+    }
+
+    pub(in crate::queues) proof fn activate(
+        core: &Core<T, TaggedSlot<T>>, capacity: u64, namespace: int,
+        tracked start: BoundedStart<T, TaggedSlot<T>>,
+    ) -> (tracked out: (Self, PhysicalReader, EntryCache, ViewSeen, ViewSeen, ViewSeen))
+        requires core.starts_bounded(capacity, start), 0 < capacity <= usize::MAX,
+        ensures
+            out.0.matches_core(core), out.0.reader_id() == out.1.id(),
+            out.0.initial_view() == out.5@,
+            out.1@ == (ReaderProgress { ticket: 0, claimed: false, seen: out.5@ }),
+            core.initial_allocation_view() == Some(out.4@),
+    {
+        let tracked (binding, slots, reader, entry, words, allocation, seen) =
+            activate_tagged::<T, PublicationParts<T>>(core, capacity, namespace,
+                |slots, i, data, point, message| records::<T>(slots, i, data, point, message), start);
+        (Self { binding: binding@, slots }, reader, entry, words, allocation, seen)
+    }
+}
 
 pub(in crate::queues) proof fn check_initial_activation<T>(
     core: &Core<T, TaggedSlot<T>>, capacity: u64, tracked start: BoundedStart<T, TaggedSlot<T>>,

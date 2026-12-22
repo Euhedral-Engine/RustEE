@@ -4,6 +4,11 @@
 use super::{Cell, CompactPointer, PointerSlot, TaggedSlot};
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) use super::tagged_payload::physical::TaggedBoundedState;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type TaggedBoundedState<T> = core::marker::PhantomData<fn() -> T>;
+
 verus! {
 
 #[verifier::external_body]

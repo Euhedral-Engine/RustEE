@@ -5,6 +5,7 @@
 pub(in crate::queues) mod activation;
 pub(in crate::queues) mod arc_adoption;
 mod bounded_loan;
+mod bounded_protocol;
 use super::initial_chunk::InitialChunk;
 use super::{
     CachePadded, Chunk, ChunkPool, Config, ConsumerState, ProducerState, QueueClaim, QueueWord,
@@ -76,6 +77,8 @@ pub(crate) struct Core<T, S: SlotStorage<T> = TaggedSlot<T>> {
     bounded_chunk: Tracked<Option<InitialChunk<T, S>>>,
     #[allow(dead_code, reason = "the Arc adoption permission is erased")]
     adoption: Tracked<Option<ArcAdoption>>,
+    #[allow(dead_code, reason = "the active bounded protocol is erased")]
+    bounded_protocol: Tracked<Option<S::BoundedProtocol>>,
 }
 
 verus! {
@@ -102,6 +105,10 @@ pub(in crate::queues) type FirstChunkSlots<T, S> =
 
 impl<T, S: SlotStorage<T>> Core<T, S> {
     spec fn configuration(&self) -> Config { padded_inner(self.config) }
+
+    pub(in crate::queues) closed spec fn without_bounded_protocol(&self) -> bool {
+        self.bounded_protocol@.is_none()
+    }
 
     pub(in crate::queues) closed spec fn retains_first_chunk(
         &self, pointer: *mut Chunk<T, S>, slots: Seq<S>,
@@ -231,6 +238,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             core.owns_first_chunk_slots(roles.4@),
             core.accepts_adoption(roles.5@),
             core.has_adoption_phase(),
+            core.without_bounded_protocol(),
     )]
     pub(in crate::queues) fn new(
         chunk_size: usize,
@@ -270,6 +278,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             core.starts_bounded(capacity as u64, roles.4@),
             core.accepts_adoption(roles.5@),
             core.has_adoption_phase(),
+            core.without_bounded_protocol(),
     )]
     pub(in crate::queues) fn bounded(
         capacity: usize,
@@ -317,6 +326,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             initial.5@.matches(config, core.tail_counter(), core.head_counter(), core.epoch_counter()),
             core.accepts_adoption(initial.7@),
             core.has_adoption_phase(),
+            core.without_bounded_protocol(),
             config.bounded_mode() ==> core.bounded_chunk@.unwrap().seen() == initial.6@@,
             config.bounded_mode() ==> core.retains_first_chunk(initial.4@.0@.pointer(), initial.4@.0@.slot_values()),
     )]
@@ -415,6 +425,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             core.owns_first_chunk_slots(initial.1@),
             core.accepts_adoption(initial.2@),
             core.has_adoption_phase(),
+            core.without_bounded_protocol(),
             initial.1@.0@.pointer() == first,
             initial.1@.0@.slot_values() == lease.chunk_value().slot_values(),
             initial.1@.1 == slot_custody,
@@ -476,6 +487,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             mc_lock: CachePadded::new(claim),
             bounded_chunk: verus_exec_expr! { Tracked(bounded_chunk) },
             adoption: verus_exec_expr! { Tracked(Some(adoption)) },
+            bounded_protocol: verus_exec_expr! { Tracked(None) },
         };
         proof! { core.unpublished_here(&pending); }
         proof_with! { |= (Tracked(waiting), Tracked(first_slots), Tracked(pending)) }

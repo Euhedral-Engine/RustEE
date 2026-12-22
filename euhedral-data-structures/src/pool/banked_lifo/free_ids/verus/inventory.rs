@@ -438,9 +438,44 @@ impl Revision {
     }
 }
 
+pub ghost struct ChargeSample {
+    revision: Revision,
+    word: InventorySample,
+    budget: InstanceId,
+    requester: int,
+    limit: int,
+    assignments: Map<nat, nat>,
+}
+
+impl ChargeSample {
+    pub closed spec fn assignments(self) -> Map<nat, nat> { self.assignments }
+
+    pub closed spec fn word(self) -> InventorySample { self.word }
+
+    pub closed spec fn describes(
+        self, revision: Revision, word: InventorySample, charge: epoch_charges::slots, limit: int,
+    ) -> bool {
+        &&& self.revision == revision && self.word == word && self.budget == charge.instance_id()
+        &&& self.requester == charge.element() && self.limit == limit
+        &&& self.assignments.dom() == revision.snapshot.occupied && self.assignments.is_injective()
+        &&& self.assignments.values().subset_of(Set::<nat>::range(0, limit as nat))
+        &&& !self.assignments.values().contains(charge.element() as nat)
+    }
+
+    pub proof fn account(self, revision: Revision, word: InventorySample, charge: epoch_charges::slots, limit: int)
+        requires self.describes(revision, word, charge, limit),
+        ensures
+            self.word() == word,
+            self.assignments().dom() == revision.snapshot.occupied && self.assignments().is_injective(),
+            self.assignments().values().subset_of(Set::<nat>::range(0, limit as nat)),
+            !self.assignments().values().contains(charge.element() as nat),
+    {}
+}
+
 pub tracked struct WordObservation {
     pub tracked word_sample: WordIds::samples,
     pub tracked snapshot: bitmap_inventory::samples,
+    pub ghost charges: Option<ChargeSample>,
     pub ghost entered: ThreadView,
     pub ghost returned: ThreadView,
     pub ghost before: AtomicPointsTo<u64>,
@@ -452,6 +487,13 @@ impl WordObservation {
     pub open spec fn observed(self) -> Revision { Revision::of(self.snapshot) }
 
     pub open spec fn bits(self) -> u64 { self.word_sample.element().1 }
+
+    pub open spec fn physical(self) -> InventorySample {
+        InventorySample {
+            bits: self.bits(), before: self.before, after: self.after, event: self.event,
+            entered: self.entered, returned: self.returned,
+        }
+    }
 
     pub open spec fn witnessed(
         self, inventory: InstanceId, capacity: nat, locations: Seq<CellId>, word: nat, loc: CellId, word_id: InstanceId,
@@ -843,9 +885,11 @@ impl Inventory {
     pub proof fn observe(
         tracked &self, tracked credit: OpenInvariantCredit, tracked word: bitmap_inventory::words,
         sample: InventorySample, tracked prior: Option<&bitmap_inventory::samples>,
-    ) -> (tracked result: (bitmap_inventory::words, bitmap_inventory::samples))
+        tracked requester: Option<epoch_charges::slots>,
+    ) -> (tracked result: (bitmap_inventory::words, bitmap_inventory::samples,
+        Ghost<Option<ChargeSample>>, Option<epoch_charges::slots>))
         requires
-            self.valid(), word.instance_id() == self.id(), sample.valid(),
+            self.valid(), word.instance_id() == self.id(), sample.valid(), self.accepts_charge(requester),
             word.value() == (Some(sample.before.loc()), sample.bits, sample.event.load_timestamp),
             prior.is_some() ==> prior.unwrap().instance_id() == self.id(),
         ensures
@@ -853,6 +897,9 @@ impl Inventory {
             result.0.value() == (Some(sample.after.loc()), sample.bits, sample.event.load_timestamp + 1),
             result.1.instance_id() == self.id(), result.1.value().valid(),
             result.1.key() == result.1.value().revision,
+            result.3 == requester, result.2@.is_some() == requester.is_some(),
+            requester.is_some() ==> result.2@.unwrap().describes(
+                Revision::of(result.1), sample, requester.unwrap(), self.anchor_budget().unwrap().1),
             result.1.value().change.is_some() ==>
                 result.1.value().change.unwrap().registered(self.capacity(), self.locations()),
             occupied_in_word(result.1.value().occupied, self.capacity(), word.key(), sample.bits),
@@ -871,7 +918,19 @@ impl Inventory {
                 self.machine.earlier_sample(previous.key(), previous.value(), &state.0, previous);
             }
             let tracked (Tracked(word), Tracked(observed)) = self.machine.observe(word.key(), sample, word, &state.0);
-            result = (word, observed);
+            let tracked (charges, requester) = if requester.is_some() {
+                let tracked mut direct = requester.tracked_unwrap();
+                let tracked anchors = state.1.tracked_borrow();
+                let assignments = epoch_anchors::charge_map(anchors, &observed, &mut direct);
+                let evidence = ChargeSample {
+                    revision: Revision::of(observed), word: sample, budget: direct.instance_id(),
+                    requester: direct.element(), limit: self.anchor_budget().unwrap().1, assignments,
+                };
+                (Ghost(Some(evidence)), Some(direct))
+            } else {
+                (Ghost(None), None)
+            };
+            result = (word, observed, charges, requester);
         });
         result
     }

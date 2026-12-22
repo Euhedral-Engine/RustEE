@@ -11,6 +11,8 @@ use super::trusted::epoch_charges::epoch_charges;
 #[cfg(verus_keep_ghost)]
 use super::trusted::inventory::bitmap_inventory;
 #[cfg(verus_keep_ghost)]
+use super::trusted::quota::stable_sample;
+#[cfg(verus_keep_ghost)]
 use super::trusted::startup::{EpochAllocation, StartedEpoch};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
@@ -30,7 +32,7 @@ impl BankedLifo {
             Tracked(charge): Tracked<epoch_charges::slots>,
             Tracked(floor): Tracked<Option<&bitmap_inventory::samples>> -> attempt: Tracked<EpochAllocation>
         requires
-            self.epoch_storage_started(*ready),
+            self.epoch_storage_started(*ready), self.quota_layout(self.capacity()),
             charge.instance_id() == self.backing_budget(),
             self.records@.len() <= charge.element() < self.epochs@.len(),
             floor.is_some() ==> floor.unwrap().instance_id() == self.free_epochs.inventory_id(),
@@ -45,7 +47,8 @@ impl BankedLifo {
                     let bound = self.epochs@.len() as usize;
                     &&& attempt@.started.is_none() && attempt@.charge == Some(charge)
                     &&& self.free_epochs.missed(bound, ceil_words(bound as nat), attempt@.inspected)
-                    &&& attempt@.sweep.is_some()
+                    &&& attempt@.sweep.is_some() && attempt@.sweep.unwrap().later.is_some()
+                    &&& FreeIds::scanned_in(attempt@.inspected, old(vs)@, final(vs)@)
                     &&& self.free_epochs.completed(bound, attempt@.inspected, attempt@.sweep.unwrap())
                     &&& attempt@.sweep.unwrap().witnessed(self.free_epochs.inventory_id(), bound as nat)
                     &&& floor.is_some() ==> FreeIds::follows_floor(*floor.unwrap(), attempt@.sweep.unwrap().first)
@@ -95,8 +98,23 @@ impl BankedLifo {
             };
         }
         proof_decl! {
+            let tracked direct = scanned.5.tracked_unwrap();
+            let ghost sweep = scanned.4@.unwrap();
+            if sweep.later.is_none() {
+                self.project_quota_layout(self.capacity());
+                let ghost bound = self.epochs@.len() as usize;
+                let ghost requester = (direct.element() - self.records@.len()) as nat;
+                let tracked sample = stable_sample(&self.free_epochs, bound, &scanned.1, sweep);
+                self.free_epochs.missed_word(bound, ceil_words(bound as nat), scanned.1, 0);
+                let ghost first = scanned.1[0nat];
+                assert(first.observed() == sweep.first);
+                let ghost evidence = first.charges.unwrap();
+                evidence.account(first.observed(), first.physical(), direct, bound as int);
+                self.epoch_prefix_has_room(&sample, requester, &direct, evidence.assignments());
+                assert(false);
+            }
             let tracked attempt = EpochAllocation {
-                started: None, charge: scanned.5, inspected: scanned.1, sweep: scanned.4@,
+                started: None, charge: Some(direct), inspected: scanned.1, sweep: Some(sweep),
             };
         }
         proof_with! { |= Tracked(attempt) }
