@@ -1122,7 +1122,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
              mod boxed_storage;
              mod compact_allocation;
              mod compact_payload;
-             mod empty_slots;
+             pub(super) mod empty_slots;
              mod reuse;
              mod ring;
              mod slot_link;
@@ -1178,7 +1178,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             chunk,
             &[(
                 "with_consumer_entry",
-                "Self::assemble(S::boxed_empty(len), entered)",
+                "Self::assemble(empty_slots::boxed_empty::<S>(len), entered)",
             )],
             "chunk successor initialization",
         ));

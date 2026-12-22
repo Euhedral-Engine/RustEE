@@ -170,6 +170,7 @@ euhedral-data-structures/src/pool/recycler/native.rs WeakReturn objective
 euhedral-data-structures/src/pool/return_drop.rs ReturnDisposition objective
 euhedral-data-structures/src/pool/return_drop/native.rs Reset objective
 euhedral-data-structures/src/pool/return_drop/native.rs ResetCall objective
+euhedral-data-structures/src/queues/core/assembly.rs FirstChunkBinding objective
 euhedral-data-structures/src/queues/partitioned/layout.rs DispatchIssuer objective
 euhedral-data-structures/src/queues/partitioned/trusted.rs CallbackHistory objective
 euhedral-data-structures/src/queues/partitioned/trusted.rs CallbackReceipt objective
@@ -222,6 +223,7 @@ euhedral-data-structures/src/queues/verus/chunk_window.rs RingKey objective
 euhedral-data-structures/src/queues/verus/chunk_window.rs SampleFrom objective
 euhedral-data-structures/src/queues/verus/chunk_window.rs Side objective
 euhedral-data-structures/src/queues/verus/chunk_window.rs Window objective
+euhedral-data-structures/src/queues/verus/front_history.rs FrontMessage objective
 euhedral-data-structures/src/queues/verus/ownership.rs LedgerEvent objective
 euhedral-data-structures/src/queues/verus/ownership.rs Occurrence objective
 euhedral-data-structures/src/queues/verus/ownership.rs OwnsOccurrence objective

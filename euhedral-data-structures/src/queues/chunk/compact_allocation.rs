@@ -9,10 +9,12 @@ use vstd::prelude::*;
 use crate::collections::vec_support::allocated_capacity;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::sees_latest;
+use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, group_view_history};
+use euhedral_weak_memory::atomic_weak::group_view_history;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
+use euhedral_weak_memory::thread_view::group_thread_view_axioms;
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 #[cfg(verus_keep_ghost)]
 use std::ptr;
 
@@ -20,7 +22,9 @@ verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};
 
-pub(super) closed spec fn initialized_compact<T: CompactPointer>(
+pub(in crate::queues) type CompactInitialization = (Map<usize, (AtomicPointsTo<*mut u8>, Ghost<(nat, ThreadView)>)>, ViewSeen);
+
+pub(in crate::queues) closed spec fn initialized_compact<T: CompactPointer>(
     slots: Seq<PointerSlot<T>>, init: Map<usize, (AtomicPointsTo<*mut u8>, Ghost<(nat, ThreadView)>)>, view: ThreadView,
 ) -> bool {
     &&& forall|index: usize| #[trigger] init.contains_key(index) <==> index < slots.len()
@@ -94,16 +98,17 @@ fn allocate_compact<T: CompactPointer>(len: usize) -> Vec<PointerSlot<T>> {
 }
 
 #[verus_verify]
-#[verus_spec(slots =>
-    with -> initial: Tracked<(Map<usize, (AtomicPointsTo<*mut u8>, Ghost<(nat, ThreadView)>)>, ViewSeen)>
-    ensures slots@.len() == len, initialized_compact(slots@, initial@.0, initial@.1@),
+#[verus_spec(out =>
+    ensures out.0@.len() == len, initialized_compact(out.0@, out.1@.0, out.1@.1@),
 )]
-pub(super) fn boxed_compact<T: CompactPointer>(len: usize) -> Box<[PointerSlot<T>]> {
+pub(super) fn boxed_compact<T: CompactPointer>(
+    len: usize,
+) -> (Box<[PointerSlot<T>]>, Tracked<CompactInitialization>) {
     proof_decl! { let tracked initial; }
     let slots = {
         proof_with! { => Tracked(initial) }
         allocate_compact(len)
     };
-    proof_with! { |= Tracked(initial) }
-    box_compact_slots(slots)
+    let boxed = box_compact_slots(slots);
+    (boxed, verus_exec_expr! { Tracked(initial) })
 }
