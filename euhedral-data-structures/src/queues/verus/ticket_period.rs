@@ -112,9 +112,42 @@ pub(in crate::queues) proof fn exact_observed_head_distance(
         0 <= logical_epoch - logical_head < TICKET_PERIOD,
     ensures unsigned_ticket_distance(epoch, head) as int == logical_epoch - logical_head,
 {
-    let raw = epoch as int - head as int;
-    let signed = wrapping_sub(epoch, head);
-    let used = unsigned_ticket_distance(epoch, head) as int;
+    observed_ticket_residue(epoch, head, logical_epoch, logical_head);
+    lemma_fundamental_div_mod_converse_mod(logical_epoch - logical_head, TICKET_PERIOD, 0, logical_epoch - logical_head);
+}
+
+/// Bounded refusal cannot alias a head that advanced almost a full cycle past the sampled tail.
+pub(in crate::queues) proof fn bounded_full_distance(
+    tail: i64, head: i64, window: i64, logical_tail: int, logical_head: int,
+)
+    requires
+        represents(tail, logical_tail), represents(head, logical_head),
+        0 < window, unsigned_ticket_distance(tail, head) == window,
+        logical_head - logical_tail < TICKET_PERIOD - window,
+    ensures
+        window <= logical_tail - logical_head,
+        (logical_tail - logical_head) % TICKET_PERIOD == window,
+        logical_tail - logical_head < TICKET_PERIOD ==> logical_tail - logical_head == window,
+{
+    observed_ticket_residue(tail, head, logical_tail, logical_head);
+    let distance = logical_tail - logical_head;
+    lemma_fundamental_div_mod(distance, TICKET_PERIOD);
+    let turns = distance / TICKET_PERIOD;
+    if turns < 0 {
+        assert(turns * TICKET_PERIOD <= -TICKET_PERIOD);
+    }
+    if distance < TICKET_PERIOD {
+        lemma_fundamental_div_mod_converse_mod(distance, TICKET_PERIOD, 0, distance);
+    }
+}
+
+proof fn observed_ticket_residue(ticket: i64, head: i64, position: int, logical_head: int)
+    requires represents(ticket, position), represents(head, logical_head),
+    ensures unsigned_ticket_distance(ticket, head) as int == (position - logical_head) % TICKET_PERIOD,
+{
+    let raw = ticket as int - head as int;
+    let signed = wrapping_sub(ticket, head);
+    let used = unsigned_ticket_distance(ticket, head) as int;
     let wrap = if raw > i64::MAX { 1int } else if raw < i64::MIN { -1int } else { 0int };
     let unsigned = if signed < 0 { 1int } else { 0int };
     assert(raw == signed as int + wrap * TICKET_PERIOD);
@@ -131,13 +164,12 @@ pub(in crate::queues) proof fn exact_observed_head_distance(
             signed as i128
         };
     assert(used == signed as int + unsigned * TICKET_PERIOD);
-    lemma_fundamental_div_mod(logical_epoch - epoch as int, TICKET_PERIOD);
+    lemma_fundamental_div_mod(position - ticket as int, TICKET_PERIOD);
     lemma_fundamental_div_mod(logical_head - head as int, TICKET_PERIOD);
-    let turns = (logical_epoch - epoch as int) / TICKET_PERIOD
+    let turns = (position - ticket as int) / TICKET_PERIOD
         - (logical_head - head as int) / TICKET_PERIOD + wrap - unsigned;
-    assert(logical_epoch - logical_head == turns * TICKET_PERIOD + used);
-    lemma_fundamental_div_mod_converse_mod(logical_epoch - logical_head, TICKET_PERIOD, turns, used);
-    lemma_fundamental_div_mod_converse_mod(logical_epoch - logical_head, TICKET_PERIOD, 0, logical_epoch - logical_head);
+    assert(position - logical_head == turns * TICKET_PERIOD + used);
+    lemma_fundamental_div_mod_converse_mod(position - logical_head, TICKET_PERIOD, turns, used);
 }
 
 } // verus!

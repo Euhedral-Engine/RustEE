@@ -13,6 +13,11 @@ prefix before discarding any items and releases precisely the acquired
 claims on refusal or unwind. The [partition adapter](../../src/queues/queue/consumer_claims/trusted.rs)
 still ties those rights to the native queue and invokes its discard.
 
+A multi-consumer clear drains the available FIFO prefix of each claimed
+queue. A single consumer repeats its drain until one takes no items.
+An unpublished front item can end either clear with later items still
+queued.
+
 [Compact slot classification](../../src/queues/queue_utils.rs) checks the
 encoding used by native slot reads. Address zero is empty,
 address one is a link, and every non-null aligned payload address is full.
@@ -30,10 +35,21 @@ the physical head and tracks the completed slot count across signed
 ticket wrap. Peek leaves that count at zero. Poll advances after one
 successful take. Drain counts each taken slot within the requested limit
 and stops at an unavailable slot or before the first item for which
-`stop` returns true. Transfer advances tentatively before calling the
-sink and counts the slot on normal acceptance. The cursor proof checks
+`stop` returns true. Transfer stops at an unavailable front item. For an
+available item it advances tentatively before calling the sink and counts
+the slot on normal acceptance. The cursor proof checks
 that a rollback of the tentative advance restores the ticket and preserves
 the completed count.
+
+A slot Acquire determines whether the current item is available. Peek and
+poll can return empty, and a drain can stop, at a reservation the producer
+has yet to publish. None of these operations pass that slot to a later
+item in the same queue. A single producer can publish its slots before
+committing the tail. A multi-producer claim advances the tail before the
+producer publishes the slots. At rest, size is exact within its
+[idle bounds](sizing-and-indexing.md#idle-queue-size) and an estimate
+during operations. A sampled size can set a visit's budget, while each
+poll determines whether that visit can take another item.
 
 The checked head Release requires a current cursor with no tentative
 advance. At a chunk boundary, both producer modes publish the successor's

@@ -42,6 +42,13 @@ observations, logical ticket progress, and custody of chunks and slots. Native t
 wrap. The runtime can accept a stale sample after a full cycle, and safe-API behavior in that case remains unresolved.
 [Multi-producer proof scope](../../../../euhedral-data-structures/proofs/queues/multi-producer-resize.md#counter-cycle-scope)
 
+### Queue size observations
+
+`size_long` is an estimate during offers and removals. At rest, it is exact
+for bounded queues and for unbounded backlogs with `2 * backlog < 2^64 - W`,
+where `W` is the chunk's window in counter units. A consumer still checks
+the front slot for an item. [Idle queue size](../../../../euhedral-data-structures/proofs/queues/sizing-and-indexing.md#idle-queue-size)
+
 ### Six-Block 128-Byte Padded `Core` Layout
 
 [`queues/core.rs`](../../../../euhedral-data-structures/src/queues/core.rs) lays out `#[repr(C)] struct Core<T, S>` in six dedicated `CachePadded` (128-byte) blocks matching upstream `BaseConcurrentQueue`'s inheritance padding:

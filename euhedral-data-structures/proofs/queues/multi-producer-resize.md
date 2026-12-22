@@ -48,15 +48,41 @@ window, the CAS grants `H + window`, strictly above `E`. If the physical
 history permits only a failed CAS, there is no new grant and the head
 distance condition is unnecessary.
 
+## Bounded refusal
+
+Let `T` and `H` be the logical positions of the actual tail and head
+writes read by the producer. The bounded check returns full when the
+unsigned distance equals the configured window `W`. To exclude a head
+that has advanced almost a full cycle past the sampled tail, the check
+requires `H - T < P - W`, where `P = 2^64` counter units. The condition
+uses the tail write even when the epoch sample has the same bits.
+
+The checked comparison establishes `T - H >= W` and a residue of `W`
+modulo `P`. If the backward distance is below `P`, then `T - H = W`.
+An observed distance above `W` retries. Refusal performs no CAS, so the
+two CAS recurrence bounds cannot establish this read-distance condition.
+The whole-queue proof also needs to bound the backward distance and
+show that the two observations witness a full state during the call.
+
+## Storage and head visibility
+
 Unbounded queues have no configured item cap. With no consumer progress,
 each resize can advance the logical epoch by a whole chunk window.
 For a ring of 1024 slots the window is 2046 counter units. Let `P = 2^64`.
 After `k` resizes with `k * 2046 = P - 16` and a final fill, both tail and
 epoch are logically `P + 2030` while head is still zero. The unsigned check
 evaluates to 2030 and permits another eight item positions in the already
-full chunk. The retained slot arrays alone occupy about 10 EB with one-byte
-tags for zero-sized items or 74 EB with eight-byte slots, before objects
-and chunk metadata.
+full chunk. The `k + 1` retained slot arrays are separate allocations.
+With one-byte slots for zero-sized items with byte alignment, the arrays
+alone require about 9.23 EB. With two or more bytes per slot they exceed
+the entire 64-bit address space. Eight-byte slots alone would require
+about 73.86 EB. Ordinary 64-bit user address spaces are much smaller
+than this even for one-byte slots. [Linux x86 address space](https://docs.kernel.org/arch/x86/x86_64/5level-paging.html#user-space-and-large-virtual-address-space)
+
+The same storage constraints apply to the earlier
+[idle-size cutoff](sizing-and-indexing.md#idle-queue-size). They address a
+persistently undrained backlog. An old observed head can include already
+retired positions that no longer occupy that storage.
 
 Live storage can bound the gap from the actual consumer position. The
 producer uses an observed head write, which can predate retirements.

@@ -102,6 +102,9 @@ pub type PointerMpmcQueue<T> = Queue<T, Multi, Multi, PointerSlot<T>>;
 /// of the observed head by strictly less than one full cycle. That distance includes any head
 /// progress the producer has yet to observe.
 ///
+/// For a bounded full check, the observed head must be less than `2^63 - capacity` item positions
+/// ahead of the observed tail.
+///
 /// Unbounded queues have no configured item cap. The counter conditions have no runtime
 /// enforcement. Safe-API behavior outside them remains unresolved.
 ///
@@ -212,7 +215,11 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         Some(self.consumer_handle())
     }
 
-    /// Reserved slots, including any a producer has claimed but not yet published.
+    /// Returns the element count at rest for bounded queues and for unbounded queues with
+    /// `2 * backlog < 2^64 - W`, where `W` is twice the rounded chunk size minus two.
+    /// During additions or removals the count is an estimate.
+    /// A single producer can publish items before updating the tail. Multiple producers can
+    /// advance the tail before publishing items.
     /// During a drain or transfer, completed progress becomes visible as the consumer crosses
     /// chunk boundaries and when the batch ends.
     #[inline]
@@ -220,6 +227,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         self.core.size_long()
     }
 
+    /// Reports whether the observed size is zero.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.size_long() == 0
@@ -299,6 +307,7 @@ pub struct Producer<T, P: Role, S: SlotStorage<T> = TaggedSlot<T>> {
 }
 
 impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
+    /// The queue's [size estimate and idle-size bounds](Queue::size_long).
     #[inline]
     pub fn size_long(&self) -> u64 {
         self.core.size_long()
@@ -365,6 +374,7 @@ pub struct Consumer<T, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
 }
 
 impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
+    /// The queue's [size estimate and idle-size bounds](Queue::size_long).
     #[inline]
     pub fn size_long(&self) -> u64 {
         self.core.size_long()
@@ -382,21 +392,22 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
 }
 
 impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
-    /// Removes and returns the oldest published element.
+    /// Removes and returns the first item if it has been published.
     #[inline]
     pub fn poll(&mut self) -> Option<T> {
         // SAFETY: this is the only live single-consumer handle, and `&mut self` excludes concurrent use.
         unsafe { self.core.sc_poll() }
     }
 
-    /// The oldest published element, left in place. The borrow ends before the next `poll` or `drain`.
+    /// Borrows the first item if it has been published. The borrow ends before the next poll or drain.
     #[inline]
     pub fn peek(&mut self) -> Option<&T> {
         // SAFETY: as for `poll`; the returned borrow keeps `&mut self` alive, so nothing can consume it.
         unsafe { self.core.sc_peek() }
     }
 
-    /// Hands up to `limit` elements to `consume`, oldest first, and returns how many.
+    /// Hands up to `limit` elements to `consume` in FIFO order and returns how many.
+    /// Stops at the first unavailable item.
     #[inline]
     pub fn drain(&mut self, mut consume: impl FnMut(T), limit: u64) -> u64 {
         // SAFETY: as for `poll`.
@@ -422,13 +433,14 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
         unsafe { self.core.sc_drain(&mut consume, &mut stop, limit) }
     }
 
-    /// Removes every published element.
+    /// Removes items in FIFO order until a drain makes no progress.
+    /// An unpublished front item can leave later items queued.
     pub fn clear(&mut self) {
         while self.drain_all(drop) > 0 {}
     }
 
-    /// Moves up to `limit` elements, oldest first, into `sink` and returns how many moved. Stops at the
-    /// first element the sink rejects, which stays at the front of this queue.
+    /// Moves up to `limit` elements in FIFO order into `sink` and returns how many moved.
+    /// Stops at an unavailable front item or a sink refusal. A refused item stays at the front.
     #[inline]
     pub fn drain_to(&mut self, sink: &mut impl Sink<T>, limit: u64) -> u64 {
         self.drain_to_inspect(sink, |_| {}, limit)
@@ -448,22 +460,22 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
     }
 }
 
-/// The elements a single consumer may take in one visit: the count queued when the batch was made. An element
-/// offered while the visit runs waits for the next batch, so a stream of offers cannot hold the visit back.
+/// A single consumer's sampled item budget for one visit.
+/// The visit stops when the budget is spent or its next item is unavailable.
 /// Plain state: the holder of the consumer owns it.
 pub struct QueuedBatch {
     left: u64,
 }
 
 impl QueuedBatch {
-    /// A batch of what `consumer` holds now.
+    /// Samples the consumer's size estimate as the budget for this visit.
     pub fn of<T, S: SlotStorage<T>>(consumer: &Consumer<T, Single, S>) -> Self {
         Self {
             left: consumer.size_long(),
         }
     }
 
-    /// The next element of the batch, or `None` once it is spent or the queue is empty.
+    /// Takes the next item within the budget. An unavailable front item spends the rest of the batch.
     pub fn next<T, S: SlotStorage<T>>(
         &mut self,
         consumer: &mut Consumer<T, Single, S>,
@@ -490,8 +502,8 @@ impl<T, S: SlotStorage<T>> Clone for Consumer<T, Multi, S> {
 }
 
 impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
-    /// Removes and returns the oldest published element, or `None` if there is none or another
-    /// consumer is active.
+    /// Removes and returns the first item if it has been published.
+    /// Returns `None` if the front item is unavailable or another consumer is active.
     #[inline]
     pub fn poll(&self) -> Option<T> {
         let _lock = self.core.try_lock_consumers()?;
@@ -499,8 +511,8 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
         unsafe { self.core.sc_poll() }
     }
 
-    /// Runs `look` on the oldest published element, leaving it queued. Returns `None` if there is none
-    /// or another consumer is active.
+    /// Runs `look` on the first item if it has been published, leaving it queued.
+    /// Returns `None` if the front item is unavailable or another consumer is active.
     #[inline]
     pub fn peek_with<R>(&self, look: impl FnOnce(&T) -> R) -> Option<R> {
         let _lock = self.core.try_lock_consumers()?;
@@ -508,8 +520,8 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
         unsafe { self.core.sc_peek() }.map(look)
     }
 
-    /// Hands up to `limit` elements to `consume`, oldest first, and returns how many. It stops early if
-    /// another consumer is active.
+    /// Hands up to `limit` elements to `consume` in FIFO order and returns how many.
+    /// Stops at the first unavailable item or when another consumer is active.
     #[inline]
     pub fn drain(&self, consume: impl FnMut(T), limit: u64) -> u64 {
         self.drain_while(consume, |_| false, limit)

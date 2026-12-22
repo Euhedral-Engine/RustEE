@@ -209,7 +209,8 @@ macro_rules! partition_access {
 
         #[verus_verify]
         impl<T, S: SlotStorage<T>> PartitionedConsumer<T, $role, S> {
-            /// Removes the oldest published element, or returns `None` for an absent or empty partition.
+            /// Removes the partition's first item if it is available. Returns `None` if the
+            /// partition is absent, its front item is unavailable, or its consumer claim is refused.
             #[verus_spec(result =>
                 with Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, $role, S>, T>>
                 -> observation: Ghost<Option<PollEvent<T, Consumer<T, $role, S>>>>
@@ -228,7 +229,7 @@ macro_rules! partition_access {
                 result
             }
 
-            /// Removes the oldest published element of the first partition that has one.
+            /// Polls partitions in order and returns the first item taken.
             #[verus_spec(result =>
                 with Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, $role, S>, T>>
                 -> visits: Ghost<Seq<PollEvent<T, Consumer<T, $role, S>>>>
@@ -247,7 +248,9 @@ macro_rules! partition_access {
                 result
             }
 
-            /// Hands up to `limit` elements to `consume`, or returns `None` for an invalid partition.
+            /// Hands up to `limit` items from the partition's available FIFO prefix to `consume`.
+            /// Returns `None` for an absent partition. A present partition can return a short count
+            /// if its front item is unavailable or its consumer claim is refused.
             #[verus_spec(result =>
                 with Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, $role, S>, T>>
                 -> observation: Tracked<CheckedDrain<Consumer<T, $role, S>, C>>

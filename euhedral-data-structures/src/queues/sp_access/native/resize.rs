@@ -75,7 +75,7 @@ impl QueueWord {
             current & RESIZING == 0,
             represents(current, sample.logical_tail),
             config.valid_credit_window(), !config.bounded_mode(), sample.window == config.credit_window(),
-            sample.window == words.window(),
+            !words.bounded(), sample.window == words.window(),
             old(progress).valid(*old(tail)), tail_read.recorded(*old(tail), old(view)@),
             tail_read.observation().ticket == current, tail_read.observation().stamp == sample.tail_stamp,
             old(progress).before_recurrence(sample.tail_stamp),
