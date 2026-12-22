@@ -1,0 +1,124 @@
+// verus: proven
+//! Custody of the bounded single producer's writer and entry cache.
+
+use super::bounded_physical::live::PhysicalWriter;
+use crate::queues::sp_access::verus::EntryCache;
+use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, ViewSeen, group_thread_view_axioms};
+use vstd::cell::CellId;
+use vstd::prelude::*;
+use vstd::resource::Loc;
+
+verus! {
+
+broadcast use group_thread_view_axioms;
+
+pub(in crate::queues) tracked struct WriterState {
+    tracked writer: PhysicalWriter,
+    tracked entry: EntryCache,
+    ghost startup: ThreadView,
+}
+
+impl WriterState {
+    pub(in crate::queues) closed spec fn writer(self) -> PhysicalWriter { self.writer }
+
+    pub(in crate::queues) closed spec fn entry(self) -> EntryCache { self.entry }
+
+    pub(in crate::queues) closed spec fn startup(self) -> ThreadView { self.startup }
+
+    pub(in crate::queues) open spec fn valid(self) -> bool {
+        let writer = self.writer()@;
+        &&& !writer.reserved
+        &&& writer.pending_refresh.is_none()
+        &&& writer.tickets.valid()
+        &&& writer.tickets.visible(writer.seen)
+        &&& writer.tickets.positions().bounded
+        &&& 2 * writer.end == writer.tickets.positions().tail
+        &&& self.entry().current_for(writer.tickets)
+        &&& self.entry().origin() == writer.floor
+        &&& writer.seen.contains(writer.floor.seen)
+    }
+
+    pub(in crate::queues) open spec fn head(self) -> CellId {
+        self.writer()@.tickets.positions().head
+    }
+
+    pub(in crate::queues) open spec fn required_view(self) -> ThreadView {
+        self.writer()@.seen.join(self.startup())
+    }
+
+    pub(in crate::queues) proof fn new(
+        tracked writer: PhysicalWriter, tracked entry: EntryCache, startup: ThreadView,
+    ) -> (tracked state: Self)
+        ensures state.writer() == writer, state.entry() == entry, state.startup() == startup,
+    {
+        Self { writer, entry, startup }
+    }
+
+    pub(in crate::queues) proof fn into_parts(tracked self) -> (tracked parts: (PhysicalWriter, EntryCache))
+        ensures parts == (self.writer(), self.entry()),
+    {
+        (self.writer, self.entry)
+    }
+}
+
+pub(in crate::queues) tracked struct WriterLease {
+    ghost flag: Loc,
+    ghost stamp: nat,
+    tracked progress: WriterState,
+}
+
+impl WriterLease {
+    pub(in crate::queues) closed spec fn progress(self) -> WriterState { self.progress }
+
+    pub(in crate::queues) open spec fn writer_id(lease: Option<Self>) -> Option<Loc> {
+        if lease.is_some() { Some(lease.unwrap().progress().writer().id()) } else { None }
+    }
+
+    pub(in crate::queues) closed spec fn matches(self, flag: Loc, stamp: nat) -> bool {
+        self.flag == flag && self.stamp == stamp && self.progress().valid()
+    }
+
+    pub(in crate::queues) proof fn bind(flag: Loc, stamp: nat, tracked state: WriterState)
+        -> (tracked lease: Self)
+        requires state.valid(),
+        ensures lease.matches(flag, stamp), lease.progress() == state,
+    {
+        Self { flag, stamp, progress: state }
+    }
+
+    pub(in crate::queues) proof fn into_progress(
+        tracked self, flag: Loc, stamp: nat,
+    ) -> (tracked progress: WriterState)
+        requires self.matches(flag, stamp),
+        ensures progress == self.progress(), progress.valid(),
+    {
+        self.progress
+    }
+
+    pub(in crate::queues) proof fn park(
+        tracked self, flag: Loc, stamp: nat, tracked view: ViewSeen,
+    ) -> (tracked out: (ViewAt<WriterState>, ViewSeen))
+        requires self.matches(flag, stamp), view@.contains(self.progress().required_view()),
+        ensures
+            out.0.value() == self.progress(), out.0.value().valid(),
+            out.0.thread_view() == out.1@,
+            out.1@.contains(view@),
+            out.0.thread_view().contains(self.progress().required_view()),
+    {
+        let tracked (parked, seen) = ViewAt::new_incl(self.into_progress(flag, stamp), view);
+        ThreadView::contains_trans(seen@, view@, self.progress().required_view());
+        (parked, seen)
+    }
+
+    pub(in crate::queues) proof fn resume(
+        flag: Loc, stamp: nat, tracked parked: ViewAt<WriterState>, tracked seen: ViewSeen,
+    ) -> (tracked lease: Self)
+        requires parked.value().valid(), seen@.contains(parked.thread_view()),
+        ensures lease.matches(flag, stamp), lease.progress() == parked.value(),
+            forall |other: nat| #[trigger] lease.matches(flag, other) ==> other == stamp,
+    {
+        Self::bind(flag, stamp, parked.into_inner(seen))
+    }
+}
+
+} // verus!

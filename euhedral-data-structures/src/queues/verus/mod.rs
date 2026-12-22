@@ -12,3 +12,5 @@ pub(crate) mod ownership;
 pub(super) mod queue_utils;
 pub(super) mod sp_credit;
 pub(super) mod ticket_period;
+
+pub(in crate::queues) mod producer_writer;

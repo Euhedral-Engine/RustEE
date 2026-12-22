@@ -15,6 +15,12 @@ mod vec_prefix;
 #[cfg(verus_keep_ghost)]
 mod verus;
 #[cfg(verus_keep_ghost)]
+use verus::producer_writer::{WriterLease, WriterState};
+#[cfg(not(verus_keep_ghost))]
+type WriterLease = std::marker::PhantomData<fn()>;
+#[cfg(not(verus_keep_ghost))]
+type WriterState = std::marker::PhantomData<fn()>;
+#[cfg(verus_keep_ghost)]
 pub(crate) use verus::ownership;
 #[cfg(verus_keep_ghost)]
 pub use verus::ownership::{OwnsOccurrence, QueueFresh, QueueRead, QueueShared};
