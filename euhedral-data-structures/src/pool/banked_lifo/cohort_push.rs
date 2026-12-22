@@ -31,6 +31,8 @@ use euhedral_weak_memory::atomic_weak::{group_view_history, update_fail, update_
 use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::prelude::*;
 
+mod extension;
+
 verus! {
 
 broadcast use group_view_history;
