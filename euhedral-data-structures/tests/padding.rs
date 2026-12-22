@@ -10,10 +10,32 @@ fn cache_padded_occupies_a_full_128_byte_line() {
 
 #[test]
 fn cache_padded_derefs_to_the_wrapped_value() {
-    let mut padded = CachePadded::new(5_u32);
+    const PADDED: CachePadded<u32> = CachePadded::new(5);
+    let mut padded = PADDED;
+    assert_eq!(std::ptr::from_ref(&padded).addr() % 128, 0);
     assert_eq!(*padded, 5);
     *padded += 1;
     assert_eq!(padded.0, 6);
+}
+
+#[test]
+fn cache_padded_has_the_wrapped_default_and_tuple_debug_output() {
+    #[derive(Debug, Default)]
+    struct DerivedPadding<T>(T);
+
+    let padded = CachePadded::<[u8; 3]>::default();
+    assert_eq!(padded.0, DerivedPadding::<[u8; 3]>::default().0);
+
+    let padded = CachePadded::new([8, 13, 21]);
+    let expected = DerivedPadding([8, 13, 21]);
+    assert_eq!(
+        format!("{padded:?}"),
+        format!("{expected:?}").replacen("DerivedPadding", "CachePadded", 1)
+    );
+    assert_eq!(
+        format!("{padded:#?}"),
+        format!("{expected:#?}").replacen("DerivedPadding", "CachePadded", 1)
+    );
 }
 
 #[test]
