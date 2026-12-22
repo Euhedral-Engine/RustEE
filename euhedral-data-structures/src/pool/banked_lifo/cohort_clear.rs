@@ -80,6 +80,7 @@ impl BankedLifo {
             },
             adopted.instance_id() == head.fast.tagged.record_log_id(),
             adopted.key() == root_epoch(head.fast.tagged.inline_registration(), observed.value().publication),
+            adopted.key().cursor_visible(old(vs)@),
             self.backing_namespace() != head.fast.tagged.namespace(),
             self.debt_namespace() != self.backing_namespace(),
             self.debt_namespace() != head.fast.tagged.namespace(),
@@ -377,6 +378,8 @@ impl BankedLifo {
                     RootDependency::member(count, support.member.tracked_borrow(), amount)
                 })
             };
+            assert(origin.cursor_point == reset.cursor.point);
+            assert(origin.cursor_visible(vs@));
             let ghost after_adoption = vs@;
             let tracked keep = adopted.0.clone();
             let tracked root;

@@ -36,6 +36,8 @@ use vstd::tokens::InstanceId;
 
 mod cohort;
 #[cfg(verus_keep_ghost)]
+pub(super) use cohort::EpochDeparture;
+#[cfg(verus_keep_ghost)]
 pub(super) use cohort::census;
 mod selector;
 
@@ -437,7 +439,7 @@ impl TaggedHead {
                     implies observed_message(records.value(), cohort_point, at) by {
                     assert(at == cohort_first);
                 }
-                assert(cohort_record_history(cohort_point, records.value(), cohort_first));
+                assert(cohort_record_history(cohort_point, records.value(), cohort_first, inline));
             }
             let tracked roster = actors.into_state(actor_catalog, ordinal, stamp_log.id(), chain.order.len());
             let tracked (Tracked(actor_custody), Tracked(held_actors)) = head_actor_storage::Instance::initialize(roster, Some(roster));

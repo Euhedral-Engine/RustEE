@@ -88,6 +88,7 @@ proven = [
     "src/pool/banked_lifo/tagged/cohort/sample/proof/verus/mod.rs",
     "src/pool/banked_lifo/tagged/cohort/start.rs",
     "src/pool/banked_lifo/tagged/cohort/update.rs",
+    "src/pool/banked_lifo/tagged/cohort/verus/departure.rs",
     "src/pool/banked_lifo/tagged/cohort/verus/mod.rs",
     "src/pool/banked_lifo/tagged/selector.rs",
     "src/pool/banked_lifo/verus/active_chain.rs",
