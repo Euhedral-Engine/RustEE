@@ -147,7 +147,8 @@ impl Drop for AlignedItem {
 
 // SAFETY: `AlignedItem` is transparent over an owned `NonNull<AlignedInner>` with at least
 // two-byte alignment. A shared reference reads the separate allocation and preserves the
-// pointer word and ownership. Both conversions preserve provenance and return normally.
+// pointer word and ownership. Both conversions preserve provenance and the observable item,
+// including the current ID, and return normally.
 unsafe impl CompactPointer for AlignedItem {
     fn into_raw(self) -> *mut u8 {
         let this = std::mem::ManuallyDrop::new(self);
@@ -181,8 +182,12 @@ fn pointer_slot_is_8_bytes_and_handles_empty_link_full_transitions_and_drop() {
     unsafe { slot.publish(item) };
     assert_eq!(slot.state(), FULL);
     let peeked = unsafe { slot.peek() };
+    assert_eq!(peeked.ptr, owned);
     assert_eq!(peeked.id(), 42);
     peeked.update_id(43);
+    let peeked_again = unsafe { slot.peek() };
+    assert_eq!(peeked_again.ptr, owned);
+    assert_eq!(peeked_again.id(), 43);
     let taken = unsafe { slot.take() };
     assert_eq!(slot.state(), EMPTY);
     assert_eq!(taken.ptr, owned);
@@ -208,6 +213,42 @@ fn pointer_slot_is_8_bytes_and_handles_empty_link_full_transitions_and_drop() {
     assert_eq!(drops.load(Ordering::Acquire), 1);
     drop(chunk);
     assert_eq!(drops.load(Ordering::Acquire), 3);
+}
+
+#[test]
+fn a_compact_slot_drops_the_repeatedly_peeked_owner_once_after_a_panic() {
+    let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut slot = PointerSlot::<AlignedItem>::new_empty();
+    let item = AlignedItem::with_drop(42, Arc::clone(&drops), true);
+    let owned = item.ptr;
+    unsafe { slot.publish(item) };
+    assert_eq!(slot.state(), FULL);
+
+    let first = unsafe { slot.peek() };
+    assert_eq!(first.ptr, owned);
+    first.update_id(43);
+
+    let second = unsafe { slot.peek() };
+    assert_eq!(second.ptr, owned);
+    assert_eq!(second.id(), 43);
+    assert_eq!(drops.load(Ordering::Acquire), 0);
+
+    unsafe { slot.drop_if_full() };
+    assert_eq!(slot.state(), EMPTY);
+    assert_eq!(drops.load(Ordering::Acquire), 1);
+    unsafe { slot.drop_if_full() };
+    assert_eq!(drops.load(Ordering::Acquire), 1);
+
+    let next = AlignedItem::new(44, Arc::clone(&drops));
+    let next_owned = next.ptr;
+    unsafe { slot.publish(next) };
+    assert_eq!(slot.state(), FULL);
+    let taken = unsafe { slot.take() };
+    assert_eq!(taken.ptr, next_owned);
+    assert_eq!(taken.id(), 44);
+    assert_eq!(slot.state(), EMPTY);
+    drop(taken);
+    assert_eq!(drops.load(Ordering::Acquire), 2);
 }
 
 #[test]
@@ -333,4 +374,48 @@ fn chunk_pool_pow2_ring_wraparound_preserves_non_pow2_logical_max() {
     pool.push(marked(102, 102));
     assert_eq!(pool.len(), 2);
     drop(pool);
+}
+
+#[test]
+fn an_unpublished_recycler_tail_keeps_the_staged_allocation_hidden() {
+    let pool = ChunkPool::<u32>::new(1);
+    let chunk = Chunk::new(4);
+    let address = ptr::from_ref(chunk.as_ref());
+    let (raw, _, _) = crate::box_lease::into_raw(chunk);
+    pool.ring.cells[0].stage(raw);
+
+    assert!(pool.pop().is_none());
+    pool.ring.tail.store(1, Ordering::Release);
+    let returned = pool
+        .pop()
+        .expect("the released tail exposes the first cell");
+    assert_eq!(ptr::from_ref(returned.as_ref()), address);
+    assert!(pool.pop().is_none());
+}
+
+#[test]
+fn tagged_slots_transfer_only_send_items_and_do_not_share_their_payloads() {
+    struct ImplementsBound;
+
+    trait AmbiguousIfSend<Marker> {
+        fn probe() {}
+    }
+
+    impl<T> AmbiguousIfSend<()> for T {}
+    impl<T: Send> AmbiguousIfSend<ImplementsBound> for T {}
+
+    trait AmbiguousIfSync<Marker> {
+        fn probe() {}
+    }
+
+    impl<T> AmbiguousIfSync<()> for T {}
+    impl<T: Sync> AmbiguousIfSync<ImplementsBound> for T {}
+
+    fn require_send<T: Send>() {}
+
+    require_send::<TaggedSlot<u64>>();
+    require_send::<TaggedSlot<Cell<u64>>>();
+    let _ = <TaggedSlot<*mut ()> as AmbiguousIfSend<_>>::probe;
+    let _ = <TaggedSlot<u64> as AmbiguousIfSync<_>>::probe;
+    let _ = <TaggedSlot<Cell<u64>> as AmbiguousIfSync<_>>::probe;
 }

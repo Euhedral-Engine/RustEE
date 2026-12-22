@@ -264,12 +264,19 @@ pub(super) fn proven_problems(
             }
         } else if listed_vstd && name == "vstd" {
             let name = vstd_path(tokens, at);
+            let is_tagged_cell = path
+                == "euhedral-data-structures/src/queues/chunk/tagged_payload.rs"
+                && matches!(
+                    name.as_str(),
+                    "vstd::cell::pcell_maybe_uninit::PCell"
+                        | "vstd::cell::pcell_maybe_uninit::PointsTo"
+                );
             let cursor_cell = path == "euhedral-data-structures/src/queues/core/storage.rs"
                 && matches!(
                     name.as_str(),
                     "vstd::cell::pcell::PCell" | "vstd::cell::pcell::PointsTo"
                 );
-            if !ALLOWED_VSTD.contains(&name.as_str()) && !cursor_cell {
+            if !ALLOWED_VSTD.contains(&name.as_str()) && !is_tagged_cell && !cursor_cell {
                 add(
                     at,
                     "vstd name",
@@ -765,11 +772,15 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
 
 fn slot_word_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
     const CHUNK: &str = "euhedral-data-structures/src/queues/chunk.rs";
+    const COMPACT: &str = "euhedral-data-structures/src/queues/chunk/compact_payload.rs";
+    const TAGGED_PAYLOAD: &str = "euhedral-data-structures/src/queues/chunk/tagged_payload.rs";
     const TAGS: &str = "euhedral-data-structures/src/queues/chunk/slot_link.rs";
     const BYTE: &str = "euhedral-weak-memory/src/atomic_weak.rs";
     const POINTER: &str = "euhedral-weak-memory/src/atomic_weak/pointer.rs";
     let (drop_sites, peek_sites) = match path {
-        CHUNK => (2, 1),
+        CHUNK => (0, 0),
+        TAGGED_PAYLOAD => (1, 0),
+        COMPACT => (1, 1),
         TAGS => (4, 2),
         BYTE => (1, 0),
         POINTER => (1, 1),
@@ -911,6 +922,20 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
     let Some(file) = path.strip_prefix("euhedral-data-structures/src/") else {
         return problems;
     };
+    let unsafe_impl_count = tokens
+        .windows(2)
+        .filter(|pair| pair[0].text == "unsafe" && pair[1].text == "impl")
+        .count();
+    if (file == "queues/chunk.rs" && unsafe_impl_count != 2)
+        || (file == "queues/chunk/tagged_payload.rs" && unsafe_impl_count != 1)
+        || (file == "queues/chunk/tagged_payload/drop.rs" && unsafe_impl_count != 0)
+    {
+        problems.push((
+            1,
+            "tagged payload storage: do not widen unsafe trait declarations".to_owned(),
+        ));
+    }
+
     let resize_epoch_access = match file {
         "queues/sp_access/native/resize.rs" => Some((
             "mp_install_epoch",
@@ -988,10 +1013,12 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
              use access::{Cell, Cursor};
              #[cfg(loom)]
              use loom_access::{Cell, Cursor};
+             mod compact_payload;
              mod reuse;
              mod ring;
              mod slot_link;
-             pub(super) mod successor;",
+             pub(super) mod successor;
+             mod tagged_payload;",
         );
         if !tokens.get(..dispatch.len()).is_some_and(|prefix| {
             prefix
@@ -1020,20 +1047,11 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         for (head, expected) in [
             (
                 "impl<T> SlotStorage<T> for TaggedSlot<T> {",
-                "let state = self.state.word_for_drop();
-                if *state == FULL {
-                *state = EMPTY;
-                run_quietly(|| unsafe { self.value.get_mut().assume_init_drop() });
-            }",
+                "self.drop_payload_if_full();",
             ),
             (
                 "impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {",
-                "let word = self.ptr.word_for_drop();
-            let raw = *word;
-            if !raw.is_null() && raw != LINK_PTR {
-                *word = ptr::null_mut();
-                run_quietly(|| drop(unsafe { T::from_raw(raw) }));
-            }",
+                "self.drop_payload_if_full();",
             ),
         ] {
             let implementation = unique_item_body(tokens, head).unwrap_or(&[]);
@@ -1079,6 +1097,18 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 "chunk LINK handoff",
             ));
         }
+        let tagged_slot =
+            unique_item_body(tokens, "impl<T> SlotStorage<T> for TaggedSlot<T> {").unwrap_or(&[]);
+        problems.extend(required_effects(
+            tagged_slot,
+            &[
+                ("new_empty", "Self::initialize_payload()"),
+                ("publish", "self.publish_payload(value);"),
+                ("peek", "self.peek_payload()"),
+                ("take", "self.take_payload()"),
+            ],
+            "tagged payload dispatch",
+        ));
         let pointer_slot = unique_item_body(
             tokens,
             "impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {",
@@ -1087,19 +1117,105 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         problems.extend(required_effects(
             pointer_slot,
             &[
+                ("new_empty", "Self::initialize_payload()"),
+                ("publish", "self.publish_payload(value);"),
+                ("peek", "self.peek_payload()"),
+                ("take", "self.take_payload()"),
+            ],
+            "compact pointer dispatch",
+        ));
+    }
+    if file == "queues/chunk/compact_payload.rs" {
+        if !one_pool_item(
+            tokens,
+            "#[repr(transparent)] pub struct PointerSlot<T: CompactPointer> {",
+            "pub(super) ptr: PointerTag, pub(super) marker: PhantomData<T>, }",
+        ) {
+            problems.push((
+                1,
+                "compact pointer storage must retain its single transparent tag".to_owned(),
+            ));
+        }
+        problems.extend(compact_payload_effects(tokens));
+    }
+    if file == "queues/chunk/compact_payload/native.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[
                 (
-                    "peek",
-                    "let word = unsafe { self.ptr.borrow_word_for_peek() };
-                unsafe { &*ptr::from_ref(word).cast::<T>() }",
+                    "encode",
+                    "let ghost original = value; let raw = value.into_raw();
+                    let tracked seen = Tracked::<ViewSeen>::assume_new().get();
+                    let tracked lease = CompactLease { raw, value: original, initialized: seen };
+                    (raw, Tracked(lease), Tracked(seen))",
                 ),
                 (
-                    "publish",
-                    "let raw = value.into_raw();
-                debug_assert!(!raw.is_null() && raw != LINK_PTR && (raw.addr() & 1) == 0,);
-                self.ptr.publish_value(raw);",
+                    "borrow",
+                    "unsafe { &*core::ptr::from_ref(word).cast::<T>() }",
+                ),
+                ("recover", "unsafe { T::from_raw(raw) }"),
+                (
+                    "discard",
+                    "run_quietly(|| drop(unsafe { T::from_raw(raw) }));",
                 ),
             ],
-            "compact pointer storage",
+            "compact pointer native boundary",
+        ));
+    }
+    if file == "queues/chunk/tagged_payload.rs" {
+        if !one_pool_item(
+            tokens,
+            "pub(super) struct TaggedPayload<T> {",
+            "cell: PCell<T>, auto_traits: PhantomData<*mut T>, }",
+        ) || !one_pool_item(tokens, "unsafe impl<T: Send> Send for TaggedSlot<T> {", "}")
+        {
+            problems.push((
+                1,
+                "tagged payload storage: keep the invariant zero-sized marker and conditional Send"
+                    .to_owned(),
+            ));
+        }
+        problems.extend(required_effects(
+            tokens,
+            &[
+                ("put", "verus_exec_expr! { self.cell.put(Tracked(permission), value) }"),
+                ("take", "verus_exec_expr! { self.cell.take(Tracked(permission)) }"),
+                ("borrow", "verus_exec_expr! { self.cell.borrow(Tracked(permission)) }"),
+                ("initialize_payload", "let state = { ByteTag::new(EMPTY) }; let payload = { TaggedPayload::empty() }; Self { state, value: payload, }"),
+                ("publish_payload", "{ self.value.put(value); } { self.state.store(FULL, Ordering::Release); } proof! {
+                    broadcast use euhedral_weak_memory::atomic_weak::group_view_history;
+                    before.get_timestamp_monotonic(live.thread_view(), starting_view);
+                    published_latest(before, *tag, live.thread_view(), view@, FULL, empty_stamp, release);
+                    assert(tag.hist().get(release.timestamp) == Some((FULL, release.message_view)));
+                } ()"),
+                ("peek_payload", "self.value.borrow()"),
+                ("take_payload", "let value = { self.value.take() }; { self.state.store(EMPTY, Ordering::Relaxed); }
+                    proof! {
+                        broadcast use euhedral_weak_memory::atomic_weak::group_view_history;
+                        published_latest(before_tag, *tag, before_view, view@, EMPTY, full, clear);
+                    }
+                    proof! {
+                        broadcast use euhedral_weak_memory::atomic_weak::group_view_history;
+                        tag.get_timestamp_monotonic(view@, cleared);
+                        assert(sees_latest(*tag, view@, clear.timestamp));
+                    }
+                    value"),
+                ("drop_payload_if_full", "let state = { self.state.word_for_drop() };
+                    if *state == FULL { *state = EMPTY; unsafe { self.value.drop_in_place() }; }"),
+            ],
+            "tagged payload storage",
+        ));
+    }
+    if file == "queues/chunk/tagged_payload/drop.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[(
+                "drop_in_place",
+                "let value = verus_exec_expr! {
+                self.cell.borrow_mut(Tracked(&mut permission))
+            }; run_quietly(|| unsafe { core::ptr::drop_in_place(value) });",
+            )],
+            "tagged payload cleanup",
         ));
     }
     if file == "queues/core/storage.rs" {
@@ -1470,6 +1586,52 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
     };
     problems.extend(required_effects(tokens, methods, "cleanup effects"));
     problems
+}
+
+fn compact_payload_effects(tokens: &[Token]) -> Vec<(usize, String)> {
+    required_effects(
+        tokens,
+        &[
+            ("initialize_payload", "let ptr = { PointerTag::new(ptr::null_mut()) }; Self { ptr, marker: PhantomData, }"),
+            ("publish_payload", "let (raw, _lease, _seen) = native::encode(value);
+                debug_assert!(raw.addr() != 0 && raw.addr() != LINK_ADDRESS && (raw.addr() & 1) == 0,);
+                { self.ptr.publish_value(raw); }
+                proof! {
+                    before.get_timestamp_monotonic(owner.thread_view(), start);
+                    let ghost recorded = StoreData { timestamp: write.timestamp(), message_view: write.message_view(),
+                        order: Ordering::Release };
+                    published_latest(before, *point, owner.thread_view(), view@, raw, empty, recorded);
+                    let raw_address = raw.addr();
+                    assert(raw_address != LINK_ADDRESS) by (bit_vector)
+                        requires raw_address & 1usize == 0, LINK_ADDRESS == 1;
+                    assert(write.recorded_by(*point));
+                    assert(write.value() == owner.value().pointer());
+                    assert(write.message_view().contains(owner.thread_view()));
+                }
+                ()"),
+            ("peek_payload", "proof! { readable.write.recorded_message(*point); }
+                let word = unsafe { self.ptr.borrow_word_for_peek() };
+                verus_exec_expr! { unsafe { native::borrow(word, Tracked(&readable.lease), Tracked(view)) } }"),
+            ("take_payload", "let raw = { self.ptr.load(Ordering::Relaxed) };
+                { self.ptr.store(ptr::null_mut(), Ordering::Relaxed); }
+                proof! {
+                    readable.write.recorded_message(before);
+                    assert(read.timestamp == readable.stamp());
+                    assert(raw == readable.raw());
+                    before.get_timestamp_monotonic(loaded, start);
+                    published_latest(before, *point, loaded, view@, ptr::null_mut(), readable.stamp(), cleared);
+                }
+                let value = verus_exec_expr! { unsafe { native::recover(raw, Tracked(readable.lease), Tracked(&*view)) } };
+                value"),
+            ("drop_payload_if_full", "let word = { self.ptr.word_for_drop() }; let raw = *word;
+                if raw.addr() != 0 && raw.addr() != LINK_ADDRESS {
+                    *word = ptr::null_mut();
+                    proof! { full.write.recorded_message(snapshot); }
+                    verus_exec_expr! { unsafe { native::discard::<T>(raw, Tracked(full.lease), Tracked(&view)) } };
+                }"),
+        ],
+        "compact pointer storage",
+    )
 }
 
 fn one_word_effect(tokens: &[Token], method: &str, effect: &str) -> bool {

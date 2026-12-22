@@ -168,6 +168,10 @@ impl<C> ProducerState<C> {
         clippy::mut_from_ref,
         reason = "the caller holds the exclusive producer role for the borrow"
     )]
+    #[allow(
+        clippy::needless_lifetimes,
+        reason = "the proof ties the entry permission to the mutable borrow"
+    )]
     #[verus_spec(waiting =>
         with Tracked(permission): Tracked<&'a mut PointsTo<bool>>
         requires old(permission).id() == self.waiting_id(),

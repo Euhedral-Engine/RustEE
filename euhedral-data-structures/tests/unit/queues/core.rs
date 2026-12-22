@@ -695,3 +695,19 @@ fn vec_prefix_drain_restores_the_suffix_when_a_batch_callback_panics() {
     drop(items);
     assert_eq!(*drops.borrow(), [1, 0, 2, 3, 4, 5]);
 }
+
+#[test]
+fn the_consumer_can_take_a_full_slot_before_tail_advances() {
+    let core = Core::<u64>::bounded(1, true, true);
+    let tail = core.tail.sp_load_tail();
+    let chunk = core.producer.read_chunk();
+    // SAFETY: The producer is suspended after publishing the first payload in its only slot.
+    unsafe { core.slot_at(&*chunk, tail).publish(41) };
+
+    assert_eq!(core.tail.sp_load_tail(), tail);
+    // SAFETY: Only this consumer is active and the first slot is fully published.
+    assert_eq!(unsafe { core.sc_poll() }, Some(41));
+    core.tail.sp_publish_tail(sp_next_ticket(tail));
+    // SAFETY: Only this consumer is active and the next slot is empty.
+    assert_eq!(unsafe { core.sc_poll() }, None);
+}
