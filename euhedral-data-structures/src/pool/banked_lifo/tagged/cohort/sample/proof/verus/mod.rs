@@ -3,6 +3,7 @@
 
 pub(in crate::pool::banked_lifo) mod census;
 pub(in crate::pool::banked_lifo) mod outstanding;
+mod payment_history;
 mod predecessors;
 mod raw_lanes;
 mod survivors;

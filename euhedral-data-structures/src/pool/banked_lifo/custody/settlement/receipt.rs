@@ -47,16 +47,31 @@ impl DebtSettlementReceipt {
     pub(in crate::pool::banked_lifo) open spec fn exact_return(self, lifo: &BankedLifo) -> bool {
         let trace = self.trace();
         &&& self.returned().is_some() == trace.returned.is_some()
+        &&& self.returned() == if self.discharged().is_some() {
+            self.discharged().unwrap().value().bitmap_receipt()
+        } else { None }
         &&& self.returned().is_some() ==> {
             let (physical, entered) = trace.returned.unwrap();
             let sample = self.returned().unwrap();
             &&& self.discharged().is_some()
-            &&& self.returned() == self.discharged().unwrap().value().bitmap_receipt()
             &&& trace.predecessor.is_some()
             &&& physical.occupation == trace.predecessor.unwrap().1.binding.occupation
+            &&& physical.occupation == self.discharged().unwrap().value().units().publication.value().binding.occupation
             &&& lifo.free_records.released_at_revision(physical.occupation.index as usize, physical,
                 sample, entered, self.finished())
             &&& !Revision::of(sample).has_occupation(physical.occupation)
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn discharged_receipt(tracked &self)
+        -> (tracked discharge: Option<&DebtDischarged>)
+        ensures discharge.is_some() == self.discharged().is_some(),
+            discharge.is_some() ==> self.discharged() == Some(*discharge.unwrap()),
+    {
+        if self.discharged.is_some() {
+            Some(self.discharged.tracked_borrow())
+        } else {
+            None
         }
     }
 

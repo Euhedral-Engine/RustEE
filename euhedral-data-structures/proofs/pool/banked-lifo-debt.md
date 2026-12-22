@@ -123,6 +123,15 @@ cannot be present at the later sample, even if the same index has been
 reserved again.
 [Bitmap occupation history](../../src/pool/banked_lifo/free_ids/verus/inventory/history.rs)
 
+A later cohort RMW can confirm which actor paid an earlier predecessor.
+The caller lends the committed debt and the discharge receipt from
+settlement. The sampled ledger checks the same debt key and records
+that the actor's payment position has ended. After a final decrement,
+the receipt's bitmap sample also establishes a lower bound on this
+RMW's bitmap revision, so the proof can rule out the paid birth at its
+old index even after reuse.
+[Historical payment](../../src/pool/banked_lifo/tagged/cohort/sample/proof/verus/payment_history.rs)
+
 A nonfinal decrement can leave a raw pin or an earlier admitted member
 holding the predecessor. The later cohort sample matches the recorded
 payment to the exact live bitmap occupation. It can charge a raw
