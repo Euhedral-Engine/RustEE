@@ -114,6 +114,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     }
 
     /// Commits the tail after the corresponding slot Release.
+    ///
+    /// # Safety
+    ///
+    /// The caller must own this bounded queue's producer role. `value` must
+    /// advance its tail by one ticket for a slot already published under its
+    /// current credit.
     #[inline(always)]
     #[allow(
         dead_code,
@@ -157,9 +163,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         opens_invariants [shared.namespace()]
         no_unwind
     )]
-    pub(in crate::queues) fn commit_bounded_tail<R: Objective, E: Objective, V>(&self, value: i64) {
+    pub(in crate::queues) unsafe fn commit_bounded_tail<R: Objective, E: Objective, V>(
+        &self,
+        value: i64,
+    ) {
         proof_decl! { let ghost receipt; }
-        {
+        // SAFETY: This is the bounded queue's tail and the corresponding slot is published.
+        unsafe {
             proof_with! { Tracked(shared), Tracked(writer), Tracked(view) => Ghost(receipt) }
             padded_get(&self.tail).sp_publish_bounded_tail::<R, E, V>(value);
         }
