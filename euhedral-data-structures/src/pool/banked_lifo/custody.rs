@@ -1934,7 +1934,13 @@ impl BankedLifo {
             proof_with! { Tracked(vs), Tracked(zero), Tracked(slot), Tracked(records), Tracked(retired), Tracked(self.backing.borrow()) => Tracked(returned) }
             record.return_slot(&self.free_records, id);
             proof_decl! {
-                let tracked result = (Ghost((Some(decrement), Some((returned.0@, entered)))), released.2, Some(returned.1), released.3, released.4, returned.2);
+                let tracked ready_right = if returned.3.is_some() {
+                    let tracked pinned = returned.3.tracked_unwrap();
+                    let tracked catalog = self.slot_actor_catalog();
+                    Some(catalog.finish_raw_pin(actor.unwrap(), subject.1.binding.key.writer, subject.0.1, pinned))
+                } else { released.2 };
+                let tracked result = (Ghost((Some(decrement), Some((returned.0@, entered)))), ready_right,
+                    Some(returned.1), released.3, released.4, returned.2);
             }
             return {
                 proof_with! { |= Tracked(result) }
