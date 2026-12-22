@@ -1,6 +1,7 @@
 // verus: proven
 //! The native head and tail cursor fields.
 
+mod boundary;
 mod entry;
 
 use super::{Config, QueueWord};
@@ -24,7 +25,7 @@ use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 #[cfg(verus_keep_ghost)]
 use vstd::cell::CellId;
 #[cfg(verus_keep_ghost)]
-pub(super) use vstd::cell::pcell::PointsTo;
+pub(in crate::queues) use vstd::cell::pcell::PointsTo;
 
 verus! {
 

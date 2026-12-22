@@ -2,12 +2,14 @@
 //! Ownership of the actual references moved from the swap to the decrement.
 
 use crate::pool::banked_lifo::trusted::debt_calls::{
-    DebtCommitted, DebtCustody, DebtKey, DebtPayment, DebtState, paid_matches,
+    DebtCommitted, DebtCustody, DebtKey, DebtPayment, DebtState, PayingDebt, paid_matches,
 };
 use crate::pool::banked_lifo::trusted::refs_model::{RecordDecrement, ReferenceUnits, ref_model};
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
+
+use crate::pool::banked_lifo::trusted::{SlotActor, UniqueKeyValueToken};
 
 verus! {
 
@@ -24,7 +26,9 @@ impl PredecessorPayment {
 
     pub closed spec fn key(self) -> DebtKey { self.obligation.key() }
 
-    pub closed spec fn owns_original(self) -> bool { self.obligation.value() == self.units }
+    pub closed spec fn actor(self) -> Option<SlotActor> { self.obligation.value().actor }
+
+    pub closed spec fn owns_original(self) -> bool { self.obligation.value().units == self.units }
 
     pub(in crate::pool::banked_lifo) proof fn borrow_units(tracked &self) -> (tracked units: &ReferenceUnits)
         ensures *units == self.snapshot(),
@@ -36,7 +40,8 @@ impl PredecessorPayment {
         -> (tracked parts: (ReferenceUnits, DebtPayment))
         requires self.owns_original(),
         ensures
-            parts.0 == self.snapshot() && parts.1.value() == self.snapshot(),
+            parts.0 == self.snapshot() && parts.1.value().units == self.snapshot(),
+            parts.1.value().actor == self.actor(),
             parts.1.instance_id() == self.instance_id(), parts.1.key() == self.key(),
     {
         (self.units, self.obligation)
@@ -46,30 +51,52 @@ impl PredecessorPayment {
 impl DebtCustody {
     pub(in crate::pool::banked_lifo) proof fn withdraw(
         tracked state: &mut DebtState, tracked commit: &DebtCommitted, tracked paid: ref_model::exchanges,
-    ) -> (tracked checkout: Option<PredecessorPayment>)
+        tracked actor: Option<SlotActor>,
+    ) -> (tracked taken: (Option<PredecessorPayment>, Option<SlotActor>))
         requires
             old(state).0.id() == old(state).1.instance_id() && old(state).0.id() == commit.instance_id(),
             !old(state).1.value().paid.dom().contains(commit.key()),
             paid_matches(commit.key(), commit.value(), paid),
+            actor.is_some() ==> actor.unwrap().value().can_pay_debt(),
         ensures
             final(state).0 == old(state).0, final(state).1.instance_id() == old(state).1.instance_id(),
             final(state).1.value().paid.get(commit.key()) == Some(paid),
-            checkout.is_some() == commit.value().units.is_some(),
-            checkout.is_some() ==> {
-                let payment = checkout.unwrap();
+            taken.0.is_some() == commit.value().units.is_some(),
+            taken.1 == if taken.0.is_some() { None } else { actor },
+            taken.0.is_some() ==> {
+                let payment = taken.0.unwrap();
                 &&& payment.instance_id() == commit.instance_id() && payment.key() == commit.key()
                 &&& payment.snapshot() == commit.value().units.unwrap() && payment.owns_original()
-                &&& final(state).1.value().paying.get(payment.key()) == Some(payment.snapshot())
+                &&& payment.actor() == actor
+                &&& final(state).1.value().paying.get(payment.key()) == Some(PayingDebt { units: payment.snapshot(), actor })
             },
     {
+        let tracked (actor, returned) = if commit.value().units.is_some() { (actor, None) } else { (None, actor) };
+        let ghost payer = actor;
+        let tracked mut rights = Map::tracked_empty();
+        if actor.is_some() {
+            let tracked mut sponsor = actor.tracked_unwrap();
+            let active = state.1.value().paying;
+            if exists|key: DebtKey| #[trigger] active.dom().contains(key) && active[key].actor.is_some()
+                && (active[key].actor.unwrap().instance_id(), active[key].actor.unwrap().key()) == (sponsor.instance_id(), sponsor.key())
+            {
+                let key = choose|key: DebtKey| #[trigger] active.dom().contains(key) && active[key].actor.is_some()
+                    && (active[key].actor.unwrap().instance_id(), active[key].actor.unwrap().key()) == (sponsor.instance_id(), sponsor.key());
+                let tracked original = state.0.payment_actor(key, active[key].actor.unwrap(), &state.1);
+                sponsor.unique(original);
+                assert(false);
+            }
+            rights.tracked_insert(commit.key(), sponsor);
+        }
         let tracked (Tracked(mut payments), Tracked(predecessor)) =
-            state.0.withdraw(commit.key(), commit.value(), paid, &mut state.1, commit, paid);
-        if commit.value().units.is_some() {
+            state.0.withdraw(commit.key(), commit.value(), paid, payer, &mut state.1, commit, paid, rights);
+        let tracked checkout = if commit.value().units.is_some() {
             let tracked obligation = payments.remove(commit.key());
             Some(PredecessorPayment { units: predecessor.tracked_unwrap(), obligation })
         } else {
             None
-        }
+        };
+        (checkout, returned)
     }
 }
 
@@ -86,7 +113,9 @@ impl DebtCountRelease {
 
     pub closed spec fn key(self) -> DebtKey { self.payment.key() }
 
-    pub closed spec fn units(self) -> ReferenceUnits { self.payment.value() }
+    pub closed spec fn units(self) -> ReferenceUnits { self.payment.value().units }
+
+    pub closed spec fn actor(self) -> Option<SlotActor> { self.payment.value().actor }
 
     pub closed spec fn entered(self) -> ThreadView { self.entered }
 
@@ -99,14 +128,14 @@ impl DebtCountRelease {
     ) -> (tracked counted: Self)
         ensures
             counted.instance_id() == payment.instance_id(), counted.key() == payment.key(),
-            counted.units() == payment.value(), counted.entered() == entered,
+            counted.units() == payment.value().units, counted.actor() == payment.value().actor, counted.entered() == entered,
             counted.amount() == amount, counted.decrement() == decrement,
     {
         Self { payment, entered, amount, decrement }
     }
 
     pub(in crate::pool::banked_lifo) proof fn into_payment(tracked self) -> (tracked payment: DebtPayment)
-        ensures payment.instance_id() == self.instance_id(), payment.key() == self.key(), payment.value() == self.units(),
+        ensures payment.instance_id() == self.instance_id(), payment.key() == self.key(), payment.value().units == self.units(), payment.value().actor == self.actor(),
     {
         self.payment
     }

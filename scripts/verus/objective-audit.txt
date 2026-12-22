@@ -40,6 +40,7 @@ euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtCheck obje
 euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtCheckout objective
 euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtInstall objective
 euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtLedger objective
+euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs PayingDebt objective
 euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtOrigin objective
 euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtResult objective
 euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtSettlement objective

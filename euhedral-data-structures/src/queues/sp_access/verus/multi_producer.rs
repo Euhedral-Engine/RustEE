@@ -2,6 +2,7 @@
 //! Multi-producer initialization, reservations, and resize custody.
 
 mod head_boundary;
+mod pre_crossing;
 
 use euhedral_weak_memory::atomic_weak::{
     AtomicPointsTo, StoreData, UpdateData, group_view_history,

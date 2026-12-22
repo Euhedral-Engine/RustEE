@@ -6,6 +6,8 @@ use super::super::record::NO_DEBT;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::IdStart;
 #[cfg(verus_keep_ghost)]
+use super::super::trusted::SlotActor;
+#[cfg(verus_keep_ghost)]
 use super::super::trusted::backings::RecordSupport;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::create_open_invariant_credit;
@@ -42,14 +44,19 @@ impl BankedLifo {
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<RecordSupport>,
             Ghost(amount): Ghost<u64>, Tracked(commit): Tracked<Option<&DebtCommitted>>,
-            Tracked(records): Tracked<&IdStart::ready>, Tracked(epochs): Tracked<&IdStart::ready>
-            -> result: Tracked<(RecordSupport, DebtSettlementReceipt)>
+            Tracked(records): Tracked<&IdStart::ready>, Tracked(epochs): Tracked<&IdStart::ready>,
+            Tracked(actor): Tracked<Option<SlotActor>>
+            -> result: Tracked<(RecordSupport, DebtSettlementReceipt, Option<SlotActor>)>
         requires
             self.debt_settlement_input(id, held, amount, commit, old(vs)@),
             self.free_records.started(*records), self.free_epochs.started(*epochs),
+            actor.is_some() ==> actor.unwrap().instance_id() == self.slot_actor_id()
+                && actor.unwrap().value().can_pay_debt(),
         ensures
             final(vs)@.contains(old(vs)@),
             id == FIRST_EPOCH ==> result@.0 == held,
+            result@.2 == actor,
+            result@.1.discharged().is_some() ==> result@.1.discharged().unwrap().value().actor() == actor,
             result@.0.snapshot().is_some() == held.snapshot().is_some(),
             result@.0.for_registry(self.backing_id()),
             result@.0.member.is_some() == held.member.is_some(),
@@ -85,7 +92,7 @@ impl BankedLifo {
                 };
                     let tracked receipt = DebtSettlementReceipt::issue(self, trace, started, vs@, None, None);
                 }
-                proof_with! { |= Tracked((held, receipt)) }
+                proof_with! { |= Tracked((held, receipt, actor)) }
                 ()
             };
         }
@@ -109,19 +116,20 @@ impl BankedLifo {
                 };
                     let tracked receipt = DebtSettlementReceipt::issue(self, trace, started, vs@, None, None);
                 }
-                proof_with! { |= Tracked((original, receipt)) }
+                proof_with! { |= Tracked((original, receipt, actor)) }
                 ()
             };
         }
         proof_decl! {
             assert(commit.is_some() && checked.1.is_some());
+            self.project_record_at(id);
             let tracked receipt = commit.tracked_unwrap();
             let tracked attempt = checked.1.tracked_unwrap();
             let tracked paid;
         }
         let debt = {
             proof_with! { Tracked(&mut *vs), Tracked(original), Tracked(self.backing.borrow()), Ghost(amount), Tracked(attempt),
-            Tracked(self.debt_custody.borrow()), Tracked(receipt) => Tracked(paid) }
+            Tracked(self.debt_custody.borrow()), Tracked(receipt), Tracked(actor) => Tracked(paid) }
             record.take_debt()
         } as usize;
         proof_decl! {
@@ -134,6 +142,7 @@ impl BankedLifo {
         proof_decl! {
             let tracked mut discharged = None;
             let tracked mut bitmap = None;
+            let tracked mut available_actor = paid.4;
         }
         if debt != NO_DEBT {
             proof_decl! { let ghost birth_read; }
@@ -171,7 +180,8 @@ impl BankedLifo {
                     let tracked (paying, seal) = released.6.tracked_unwrap();
                     let tracked custody = self.debt_custody.borrow();
                     open_atomic_invariant_in_proof!(discharge_credit => custody.inner() => state => {
-                        let tracked completion = DebtCustody::discharge(&mut state, paying, seal);
+                        let tracked (completion, returned_actor) = DebtCustody::discharge(&mut state, paying, seal);
+                        available_actor = returned_actor;
                         bitmap = DebtCustody::settled_bitmap(&state, &completion);
                         discharged = Some(completion);
                     });
@@ -185,7 +195,7 @@ impl BankedLifo {
             };
             let tracked receipt = DebtSettlementReceipt::issue(self, trace, started, vs@, discharged, bitmap);
         }
-        proof_with! { |= Tracked((updated, receipt)) }
+        proof_with! { |= Tracked((updated, receipt, available_actor)) }
         ()
     }
 }

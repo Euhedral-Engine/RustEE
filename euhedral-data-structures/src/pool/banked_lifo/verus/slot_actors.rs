@@ -51,6 +51,10 @@ impl ActorPhase {
         matches!(self, Self::Reserved(_) | Self::Admitted(_, MemberId::Pop(_)))
     }
 
+    pub open spec fn can_pay_debt(self) -> bool {
+        matches!(self, Self::Reserved(_) | Self::Admitted(_, _) | Self::Detached(_, _, _))
+    }
+
     pub open spec fn can_hold_pin(self) -> bool {
         self.can_pin() || matches!(self, Self::Returning(_))
     }
@@ -271,6 +275,14 @@ tokenized_state_machine! {
             candidate_unparked(actor: nat, phase: ActorPhase) {
                 have actors >= [actor => phase];
                 require(phase.can_sponsor_record());
+                assert(actor < pre.capacity && !pre.parked.dom().contains(actor));
+            }
+        }
+
+        property! {
+            payer_unparked(actor: nat, phase: ActorPhase) {
+                have actors >= [actor => phase];
+                require(phase.can_pay_debt());
                 assert(actor < pre.capacity && !pre.parked.dom().contains(actor));
             }
         }

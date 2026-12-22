@@ -1626,7 +1626,41 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             "tagged payload cleanup",
         ));
     }
+    if file == "queues/core/storage/boundary.rs" {
+        let implementation = unique_item_body(
+            tokens,
+            "#[verus_verify] impl<T, S: SlotStorage<T>> ConsumerState<Chunk<T, S>> {",
+        )
+        .unwrap_or(&[]);
+        let mut declarations = implementation
+            .windows(3)
+            .filter(|site| site[1].text == "fn" && site[2].text == "advance_chunk_boundary");
+        if declarations
+            .next()
+            .is_none_or(|site| site[0].text != "unsafe")
+            || declarations.next().is_some()
+        {
+            problems.push((
+                1,
+                "consumer boundary: advance_chunk_boundary must be unsafe".to_owned(),
+            ));
+        }
+        problems.extend(required_effects(
+            implementation,
+            &[(
+                "advance_chunk_boundary",
+                "unsafe { self.write_chunk(next); } { self.head.publish_boundary(head); } ()",
+            )],
+            "consumer boundary",
+        ));
+    }
     if file == "queues/core/storage.rs" {
+        if !unconditional_private_module(tokens, "mod boundary;") {
+            problems.push((
+                1,
+                "consumer boundary must use its audited source module".to_owned(),
+            ));
+        }
         let consumer =
             unique_item_body(tokens, "#[verus_verify] impl<C> ConsumerState<C> {").unwrap_or(&[]);
         let producer =
@@ -1698,6 +1732,12 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         ));
     }
     if file == "queues/core.rs" {
+        if !unconditional_private_module(tokens, "mod storage;") {
+            problems.push((
+                1,
+                "queue core must use its audited storage module".to_owned(),
+            ));
+        }
         problems.extend(required_effects(
             tokens,
             &[
@@ -1736,8 +1776,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                         unsafe { self.slot_at(chunk, head).clear_link() };
                         chunk.next.clear(); next
                     };
-                    unsafe { self.consumer.write_chunk(next) };
-                    self.consumer.head.publish_boundary(head);
+                    unsafe { self.consumer.advance_chunk_boundary(next, head) };
                     unsafe { &*next }.consumer_entered.publish();
                     unsafe { self.release_chunk(chunk_ptr) };",
                 ),
@@ -2338,11 +2377,24 @@ fn item_body_matches(tokens: &[Token], open: usize, expected: &str) -> bool {
         })
 }
 
+fn unconditional_private_module(tokens: &[Token], declaration: &str) -> bool {
+    let head = super::tokens::tokens(declaration);
+    unconditional_item_start(tokens, &head).is_some_and(|start| {
+        // A visibility prefix before `mod` must not hide an attribute on the declaration.
+        tokens[..start]
+            .last()
+            .is_none_or(|before| matches!(before.text.as_str(), ";" | "}"))
+    })
+}
+
 fn unconditional_module_item(tokens: &[Token], head: &str, body: &str) -> bool {
     let head = super::tokens::tokens(head);
-    let Some(start) = unique_item_start(tokens, &head) else {
-        return false;
-    };
+    unconditional_item_start(tokens, &head)
+        .is_some_and(|start| item_body_matches(tokens, start + head.len() - 1, body))
+}
+
+fn unconditional_item_start(tokens: &[Token], head: &[Token]) -> Option<usize> {
+    let start = unique_item_start(tokens, head)?;
     let mut at = 0;
     let mut attributed = false;
     while at < start {
@@ -2358,7 +2410,7 @@ fn unconditional_module_item(tokens: &[Token], head: &str, body: &str) -> bool {
                 .get(3)
                 .is_some_and(|name| matches!(name.text.as_str(), "cfg" | "cfg_attr"))
             {
-                return false;
+                return None;
             }
             at = close_of(tokens, at + 2) + 1;
         } else if matches(&["#", "["]) {
@@ -2373,7 +2425,7 @@ fn unconditional_module_item(tokens: &[Token], head: &str, body: &str) -> bool {
             };
         }
     }
-    at == start && !attributed && item_body_matches(tokens, start + head.len() - 1, body)
+    (at == start && !attributed).then_some(start)
 }
 
 pub(super) fn unique_item_body<'a>(tokens: &'a [Token], head: &str) -> Option<&'a [Token]> {

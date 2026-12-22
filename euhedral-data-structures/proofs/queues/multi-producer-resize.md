@@ -121,9 +121,21 @@ ticket before the consumer crosses the boundary. The
 uses the boundary's physical write stamp. Earlier observations are at or
 below the frozen tail. Observations of that write or a later head write
 receive the install, provided each later head writer keeps the previous
-publication view. The [checked callers](../../tests/unit/queues/chunk/multi_producer_head.rs)
-use the native LINK Release and Acquire and the head Release and Acquire.
-The full queue still needs to preserve that view across consumer changes.
+publication view. At the boundary, a consumer that has seen the current
+vacancy can still read EMPTY after the producer releases LINK. It keeps
+the staged successor and its current head cursor in that case. A single
+Acquire of LINK authorizes the move. The [traversal check](../../tests/unit/queues/chunk/multi_producer_head/traversal.rs)
+uses the matched LINK Acquire to follow the exact successor, clears both
+predecessor words, and calls the same
+[head update](../../src/queues/core/storage/boundary.rs) as the queue.
+That update stores the new head pointer and then releases the boundary
+head. The [old-slot check](../../tests/unit/queues/chunk/multi_producer_head/pre_crossing.rs)
+shows why a current-generation EMPTY or LINK at the frozen boundary
+prevents a FULL observation from advancing past it. A head publication
+after taking an earlier item preserves the bound. The full queue still
+needs to retain these rights and the boundary evidence across consumer
+changes. The [head observer](../../tests/unit/queues/chunk/multi_producer_head.rs)
+uses the native head Acquire to recover the corresponding install view.
 
 ## Remaining caller obligations
 

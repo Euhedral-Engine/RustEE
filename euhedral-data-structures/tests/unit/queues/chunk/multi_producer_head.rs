@@ -1,125 +1,20 @@
 // verus: proven
 //! The native LINK and head operations transfer knowledge of a resize install.
 
-use crate::queues::chunk::slot_link::ByteTag;
-use crate::queues::chunk::successor::verus::StagedLink;
-use crate::queues::queue_utils::{EMPTY, INCREMENT, LINK};
+use crate::queues::queue_utils::INCREMENT;
 use crate::queues::sp_access::QueueWord;
-use crate::queues::sp_access::verus::{
-    EntryRight, HeadCursor, HeadFloor, HeadRight, MpEpochHistory, ResizeClaim,
-};
+use crate::queues::sp_access::verus::{HeadFloor, HeadRight, MpEpochHistory, ResizeClaim};
 use crate::queues::verus::sp_credit::sees_latest;
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, group_view_history};
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::prelude::*;
 
+mod pre_crossing;
+mod publication;
+mod traversal;
+
 verus! {
 broadcast use group_view_history;
-}
-
-#[verus_verify]
-#[verus_spec(crossed =>
-    with Tracked(claim): Tracked<&mut ResizeClaim>, Tracked(staged): Tracked<StagedLink<T>>,
-        Tracked(next): Tracked<&AtomicPointsTo<*mut T>>, Tracked(link): Tracked<&mut AtomicPointsTo<u8>>,
-        Tracked(head): Tracked<&mut HeadRight>, Tracked(cursor): Tracked<&mut HeadCursor>,
-        Tracked(entry): Tracked<&EntryRight>, Tracked(resizer): Tracked<&mut ViewSeen>,
-        Tracked(consumer): Tracked<&mut ViewSeen>, Ghost(vacant): Ghost<nat>
-        -> boundary: Ghost<Option<HeadFloor>>
-    requires
-        old(claim).installed().is_some(), old(claim).linked().is_none(),
-        staged.source().is_none(), staged.write().activation.is_none(),
-        staged.write().slot == old(claim).sample().link_slot,
-        staged.write().cell.loc() == old(claim).sample().successor_cell,
-        staged.write().cell.matches(*next),
-        tag.loc() == old(link).loc(), tag.loc() == staged.write().slot,
-        old(resizer)@.contains(staged.write().cell.stored_at()),
-        old(resizer)@.contains(old(claim).installed().unwrap().1),
-        sees_latest(*old(link), old(resizer)@, vacant),
-        old(resizer)@.contains(old(link).hist().thread_view(vacant)),
-        old(link).hist().get_value(vacant) == Some(EMPTY),
-        sees_latest(*old(link), old(consumer)@, vacant),
-        word.loc() == old(head).word().loc(), word.loc() == old(claim).head(),
-        old(cursor).current_for(*old(head)), old(cursor).at(ticket), !old(cursor).position().pending,
-        old(cursor).position().logical() == old(claim).sample().logical_tail,
-        entry.valid(), entry.owner().is_some() ==> entry.owner() == Some(word.loc()),
-        old(cursor).position().logical() == entry.start(),
-        sees_latest(old(head).word(), old(consumer)@, old(head).tip()),
-    ensures
-        crossed == boundary@.is_some(),
-        final(claim).sample() == old(claim).sample(),
-        final(claim).installed() == old(claim).installed(),
-        final(claim).linked().is_some(),
-        boundary@ matches Some(floor) ==> {
-            &&& final(claim).head_carries_install(*final(head), floor)
-            &&& floor.stamp == final(head).tip()
-            &&& floor.seen == final(consumer)@
-        },
-    opens_invariants none
-    no_unwind
-)]
-fn crossing_link_publishes_a_head_with_the_install<T>(
-    tag: &ByteTag,
-    word: &QueueWord,
-    ticket: i64,
-) -> bool {
-    proof_decl! {
-        let ghost prior_link = *link;
-        let ghost before_link = resizer@;
-        let tracked publication;
-    }
-    {
-        proof_with! { Tracked(link), Tracked(resizer), Tracked(staged), Tracked(next), Ghost(vacant) =>
-        (Tracked(publication), _) }
-        tag.publish_link::<T>();
-    }
-    proof_decl! {
-        let ghost write = publication.receipt();
-        assert(write.message_view.contains_strict(before_link));
-        ThreadView::contains_strict_contains(write.message_view, before_link);
-        ThreadView::contains_trans(write.message_view, before_link, claim.installed().unwrap().1);
-        claim.record_link(&publication, *link);
-        let ghost before_acquire = consumer@;
-        link.get_timestamp_loc(prior_link, before_acquire);
-        let tracked handoff;
-        let ghost read;
-    }
-    let tag_value = {
-        proof_with! { Tracked(&*link), Tracked(consumer), Tracked(Some(&publication)) =>
-        (Tracked(handoff), Ghost(read)) }
-        tag.observe_link::<T>()
-    };
-    proof_decl! { let ghost saved; }
-    let crossed = if tag_value == LINK {
-        proof_decl! {
-            if read.timestamp != write.timestamp {
-                assert(prior_link.hist().get_value(read.timestamp) == Some(LINK));
-                assert(read.timestamp <= vacant);
-                assert(vacant <= read.timestamp);
-            }
-            assert(handoff.is_some());
-            let tracked acquired = handoff.tracked_unwrap();
-            head.word().get_timestamp_monotonic(consumer@, before_acquire);
-            let ghost before_boundary = consumer@;
-            let ghost prior_head = *head;
-            let tracked boundary;
-            let ghost head_write;
-        }
-        {
-            proof_with! { Tracked(head), Tracked(consumer), Tracked(cursor), Tracked(entry) =>
-            (Tracked(boundary), Ghost(head_write)) }
-            word.publish_boundary(ticket);
-        }
-        proof! {
-            claim.record_boundary_head(&publication, &acquired, prior_head, *head, &boundary, before_boundary, head_write, ticket);
-        }
-        proof! { saved = Some(boundary.floor()); }
-        true
-    } else {
-        proof! { saved = None; }
-        false
-    };
-    proof_with! { |= Ghost(saved) }
-    crossed
 }
 
 #[verus_verify]

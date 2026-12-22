@@ -2,7 +2,7 @@
 //! A head publication after crossing LINK carries the corresponding epoch install.
 
 use super::ResizeClaim;
-use crate::queues::chunk::successor::verus::{LinkHandoff, LinkPublication};
+use crate::queues::chunk::successor::verus::{LinkPublication, SuccessorRead};
 use crate::queues::sp_access::verus::{BoundaryHead, HeadFloor, HeadRight, TicketEvidence};
 use euhedral_weak_memory::atomic_weak::{
     AtomicPointsTo, StoreData, group_view_history, store_release,
@@ -28,8 +28,8 @@ impl ResizeClaim {
                 head.word().hist().thread_view(stamp).contains(self.installed().unwrap().1)
     }
 
-    pub(in crate::queues) proof fn record_boundary_head<T, A>(
-        &self, publication: &LinkPublication<T, A>, handoff: &LinkHandoff<T>, prior: HeadRight,
+    pub(in crate::queues) proof fn record_followed_boundary<T, A>(
+        &self, publication: &LinkPublication<T, A>, followed: &SuccessorRead<T>, prior: HeadRight,
         head: HeadRight, boundary: &BoundaryHead, before: ThreadView, write: StoreData, value: i64,
     )
         requires
@@ -38,7 +38,8 @@ impl ResizeClaim {
             publication.successor().slot == self.sample().link_slot,
             publication.successor().cell.loc() == self.sample().successor_cell,
             publication.receipt().message_view.contains(self.installed().unwrap().1),
-            handoff.acquired_from(publication, before),
+            followed.followed_link(publication),
+            before.contains(followed.after()),
             head.valid(), head.word().loc() == self.head(),
             boundary.floor().matches(head),
             boundary.floor().position == self.sample().logical_tail,
@@ -48,8 +49,9 @@ impl ResizeClaim {
                 value, write.timestamp, write.message_view),
         ensures self.head_carries_install(head, boundary.floor()),
     {
+        ThreadView::contains_trans(before, followed.after(), publication.receipt().message_view);
+        ThreadView::contains_trans(before, publication.receipt().message_view, self.installed().unwrap().1);
         let installed = self.installed().unwrap().1;
-        ThreadView::contains_trans(before, publication.receipt().message_view, installed);
         ThreadView::contains_strict_contains(write.message_view, before);
         ThreadView::contains_trans(write.message_view, before, installed);
         assert forall|stamp: nat| #[trigger] head.word().hist().contains_timestamp(stamp)
