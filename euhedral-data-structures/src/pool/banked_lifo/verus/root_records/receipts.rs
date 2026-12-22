@@ -1,6 +1,7 @@
 // verus: proven
 //! Cohort root observations, comparison receipts, and decoding.
 
+use super::super::super::custody::DebtSettlementReceipt;
 use super::super::super::encoding::{Encoding, FIRST_EPOCH};
 use super::super::super::references::ReferenceCount;
 use super::super::super::tagged::census::CohortCensus;
@@ -53,6 +54,7 @@ pub(in crate::pool::banked_lifo) tracked struct CohortCas {
 }
 
 pub(in crate::pool::banked_lifo) tracked struct CohortRemoval {
+    pub tracked settlement: DebtSettlementReceipt,
     pub tracked actor: Option<SlotActor>,
     pub tracked transferred_candidate: Option<RejectedHandoff>,
     pub tracked retired_candidate: Option<bitmap_inventory::samples>,
@@ -83,6 +85,7 @@ pub(in crate::pool::banked_lifo) tracked struct CohortSample {
 
 pub(in crate::pool::banked_lifo) tracked struct ClearedRoot {
     pub tracked cas: CohortCas,
+    pub tracked vacancy_sample: Option<bitmap_inventory::samples>,
     pub ghost entered: ThreadView,
     pub ghost compared: ThreadView,
     pub ghost released: Option<(RecordDecrement, Option<(IdRelease, ThreadView)>)>,
@@ -93,6 +96,8 @@ impl ClearedRoot {
         self, lifo: &BankedLifo, head: &LifoHead, expected: u64, id: usize,
         observed: CohortMessage, finished: ThreadView,
     ) -> bool {
+        &&& self.vacancy_sample.is_some() ==
+            (self.released.is_some() && self.released.unwrap().1.is_some())
         &&& finished.contains(self.compared) && self.compared.contains(self.entered)
         &&& self.cas.before.loc() == head.fast.tagged.cohort_loc()
         &&& self.cas.after.loc() == head.fast.tagged.cohort_loc()
@@ -127,7 +132,9 @@ impl ClearedRoot {
                 &&& if vacancy.is_some() {
                     let (bit, entered) = vacancy.unwrap();
                     &&& entered.contains(dec.view)
-                    &&& lifo.free_records.released(id, bit, entered, finished)
+                    &&& bit.occupation == dec.subject.1.binding.occupation
+                    &&& self.vacancy_sample.is_some()
+                    &&& lifo.free_records.released_at_revision(id, bit, self.vacancy_sample.unwrap(), entered, finished)
                 } else {
                     finished == dec.view
                 }

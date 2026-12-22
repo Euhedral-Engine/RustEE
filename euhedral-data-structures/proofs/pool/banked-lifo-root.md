@@ -1,4 +1,4 @@
-# Cohort roots and predecessor debt
+# Cohort roots
 
 The fallback uses immutable head snapshots and detached epochs. Admission
 consumes one of the available entries and its snapshot reference. When
@@ -83,30 +83,8 @@ An isolated last-admission fixture checks the membership and exact
 predecessor through adoption and cleanup when an available direct charge
 is supplied. The enclosing retry loops remain open.
 
-A record's predecessor debt is committed at the successful root CAS.
-The commitment identifies the predecessor's exact publication birth and
-the new record's own physical publication. Root samples carry the
-commitment in their immutable history, tied to the head's capacity and
-the registered record and epoch directories.
-
-A relaxed debt precheck observing a predecessor issues one exchange
-right. The acquire-release exchange consumes that right and records
-its exact previous value. The claimant takes the original predecessor
-references together with their release obligation. The count decrement
-consumes those references and supplies the evidence used to settle the
-checkout. The last decrement also requires the bitmap return for the
-same occupation. The settlement receipt identifies the predecessor
-generation, the birth read, and that return. The release evidence retains
-a tracked copy of the bitmap revision that callers can recover for later
-inventory proofs.
-A raw pin or a pending membership covers the debt operations.
-The exchange updates one of the updater's references with the new view.
-A membership keeps its backing until it completes or is promoted.
-
-A decrement folds the views of its released references into the count
-message. The last decrement covers the newest debt stamp. Reuse
-acquires that view through the bitmap. The root comparison and removal
-proofs identify this custody on their actual success and failure paths.
+The installed record can carry the former root's references for a later
+helper to release. [Predecessor debt](banked-lifo-debt.md)
 
 [Cohort admission](cohort-admission.md) and [cohort removal](cohort-removal.md)
 cover the checked physical operations and their receipts.
