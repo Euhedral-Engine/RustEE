@@ -420,6 +420,8 @@ impl TaggedHead {
         ensures
             final(vs)@.contains(old(vs)@),
             evidence@.9 == if result.is_err() && push_loan.is_some() { Some(push_loan.unwrap().1) } else { None },
+            result.is_ok() && push_loan.is_some() ==> CandidateLoan::installed_occupation(
+                push_loan.unwrap().1.occupation(), self, evidence@.0, old(vs)@, final(vs)@),
             evidence@.0.before.loc() == self.cohort_loc(), evidence@.0.after.loc() == self.cohort_loc(),
             evidence@.0.event.success_order == Ordering::AcqRel,
             evidence@.0.event.failure_order == Some(Ordering::Acquire), evidence@.0.event.weak == Some(false),
