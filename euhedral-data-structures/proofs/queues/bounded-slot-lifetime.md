@@ -36,8 +36,12 @@ construct a real Core, attach the original slot permissions, and
 register the owning Arc. They exercise the original slot loans, tagged
 and compact Acquire, and compact publication and reader handback.
 
+The bounded tail commit uses the queue's existing Release after the slot
+publication. It advances the advertised tail and leaves the FIFO's
+published end fixed. The compact client checks both operations on the
+same adopted Core.
+
 Public offer and poll still need to carry these permissions through role
-handoff, actual cursor sampling and commit, and the consumer's take and
-clear. The tagged producer still needs to join its value-cell write to
+handoff, cursor sampling and renewal, and the consumer's take and clear. The tagged producer still needs to join its value-cell write to
 the shared Release. Final cleanup needs a completed reader handback and
 a receiving view that covers the retained payloads.

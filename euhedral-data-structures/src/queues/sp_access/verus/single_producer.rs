@@ -1,13 +1,16 @@
 // verus: proven
 //! Single-producer credit and paired queue-word authority.
 
-use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, LoadData, StoreData, group_view_history};
+use euhedral_weak_memory::atomic_weak::{
+    AtomicPointsTo, LoadData, StoreData, group_view_history, store_release,
+};
 use euhedral_weak_memory::thread_view::ThreadView;
+use std::sync::atomic::Ordering;
 use vstd::cell::CellId;
 use vstd::prelude::*;
 
 use super::HeadFloor;
-use crate::queues::verus::sp_credit::{represents, sees_latest};
+use crate::queues::verus::sp_credit::{published_latest, represents, sees_latest};
 
 verus! {
 
@@ -79,6 +82,40 @@ impl ProducerTickets {
         &&& self.epoch_word().hist().is_max_timestamp(p.epoch_stamp)
         &&& represents(self.tail_word().hist().value(p.tail_stamp), p.tail)
         &&& represents(self.epoch_word().hist().value(p.epoch_stamp), p.epoch)
+    }
+
+    /// Records the real tail Release while keeping the epoch authority unchanged.
+    pub(in crate::queues::sp_access) proof fn record_tail(
+        tracked &mut self, prior: Self, before: ThreadView, after: ThreadView,
+        wire: i64, count: nat, receipt: StoreData,
+    )
+        requires
+            prior.valid(), prior.visible(before), prior.positions().pending.is_none(),
+            old(self).positions() == prior.positions(),
+            old(self).epoch_word() == prior.epoch_word(),
+            0 < count, prior.positions().tail + 2 * count <= prior.positions().epoch,
+            represents(wire, prior.positions().tail + 2 * count),
+            receipt.order == Ordering::Release,
+            store_release(prior.tail_word(), old(self).tail_word(), before, after,
+                wire, receipt.timestamp, receipt.message_view),
+        ensures
+            final(self).valid(), final(self).visible(after),
+            final(self).tail_word() == old(self).tail_word(),
+            final(self).epoch_word() == prior.epoch_word(),
+            final(self).positions() == (ProducerPositions {
+                tail: prior.positions().tail + 2 * count,
+                tail_stamp: receipt.timestamp,
+                ..prior.positions()
+            }),
+            prior.positions().tail_stamp < receipt.timestamp,
+    {
+        published_latest(prior.tail_word(), self.tail, before, after, wire, prior.positions().tail_stamp, receipt);
+        self.epoch.get_timestamp_monotonic(after, before);
+        self.positions = ProducerPositions {
+            tail: prior.positions().tail + 2 * count,
+            tail_stamp: receipt.timestamp,
+            ..prior.positions()
+        };
     }
 
     pub(in crate::queues) open spec fn active(self) -> (CellId, nat) {

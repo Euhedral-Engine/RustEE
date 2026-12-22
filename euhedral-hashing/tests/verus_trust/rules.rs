@@ -1106,6 +1106,16 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         ));
     }
 
+    if file == "queues/sp_access/native/bounded_tail.rs"
+        && !one_word_effect(
+            tokens,
+            "sp_publish_bounded_tail",
+            "(self.0).store(value, Ordering::Release, Tracked(view), Tracked(&mut window.tickets.tail))",
+        )
+    {
+        problems.push((1, "bounded tail must publish once with Release".to_owned()));
+    }
+
     let resize_epoch_access = match file {
         "queues/sp_access/native/resize.rs" => Some((
             "mp_install_epoch",
