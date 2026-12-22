@@ -346,7 +346,10 @@ impl FieldsPred {
             output.0.is_some() ==> {
                 let notice = output.0.unwrap();
                 &&& notice.value().1 == word
-                &&& notice.value().0 <= event.load_timestamp
+                &&& Self::writer(*old(fields)).suffix.last < notice.value().0 <= event.load_timestamp
+                &&& word < observed.binding.value().limit
+                &&& old(fields).0.1.hist().contains_timestamp(notice.value().0)
+                &&& old(fields).0.1.hist().value(notice.value().0) == word
                 &&& notice.instance_id() == observed.binding.instance_id()
             },
             output.1.is_some() == (word != INIT && drain.is_some()),
@@ -354,6 +357,7 @@ impl FieldsPred {
                 let chain = output.1.unwrap();
                 &&& top(chain.order) == word
                 &&& chain.order.len() == drain.unwrap().0.cut()
+                &&& chain.order.len() == observed.binding.value().cut
                 &&& chain.valid(observed.binding.value().directory, view)
             },
             output.2 == if word == INIT { drain } else { None },
@@ -375,6 +379,11 @@ impl FieldsPred {
         );
         let tracked (state, witness, owner, entitlement, released) =
             state.checkout_suffix(drain, view, registered, key.5, cursor, after, reset);
+        if witness.is_some() {
+            let at = witness.unwrap().value().0;
+            assert(prior.hist().contains_timestamp(at));
+            old.read_suffix(cursor, prior, reset, at);
+        }
         events.put(state, ledger, state);
         (witness, owner, entitlement, released)
     }
@@ -484,12 +493,17 @@ impl FieldsPred {
             Self::inv(key, *final(fields)),
             output.0.value().1 == slot,
             output.0.value().0 == Self::active(*old(fields)).unwrap().links.installed().unwrap().timestamp,
+            Self::writer(*old(fields)).suffix.last < output.0.value().0,
+            slot < observed.binding.value().limit,
+            old(fields).0.1.hist().contains_timestamp(output.0.value().0),
+            old(fields).0.1.hist().value(output.0.value().0) == slot,
             output.0.instance_id() == observed.binding.instance_id(),
             output.1.is_some() == drain.is_some(),
             output.1.is_some() ==> {
                 let chain = output.1.unwrap();
                 &&& top(chain.order) == slot
                 &&& chain.order.len() == drain.unwrap().0.cut()
+                &&& chain.order.len() == observed.binding.value().cut
                 &&& chain.valid(observed.binding.value().directory, view)
             },
     {
@@ -498,6 +512,9 @@ impl FieldsPred {
         let tracked (events, (ledger, _)) = &mut fields.1.1;
         let tracked state = events.take(ledger.value().active.unwrap(), ledger);
         state.facts(cursor, suffix, reset);
+        let at = state.links.installed().unwrap().timestamp;
+        assert(suffix.hist().contains_timestamp(at));
+        state.read_suffix(cursor, suffix, reset, at);
         let tracked (state, witness, owners, _, released) =
             state.checkout_suffix(drain, view, registered, key.5, cursor, suffix, reset);
         events.put(state, ledger, state);

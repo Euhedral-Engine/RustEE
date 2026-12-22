@@ -155,6 +155,25 @@ impl LifoHead {
     {
     }
 
+    pub(super) proof fn project_links(&self, lifo: &BankedLifo, link_ns: int)
+        requires self.uses(lifo, link_ns),
+        ensures
+            lifo.links@.len() == lifo.capacity() < END,
+            describes_links(lifo.link_directory(), lifo.links@),
+            forall|index: int| 0 <= index < lifo.links@.len() ==> {
+                let link = #[trigger] lifo.links@[index];
+                link.wf() && link.namespace() == link_ns
+            },
+    {
+        assert forall|slot: nat| slot < lifo.links@.len() implies {
+            let link = #[trigger] lifo.links@[slot as int];
+            &&& lifo.link_directory().dom().contains(slot)
+            &&& lifo.link_directory()[slot] == (link.loc(), link.history_id())
+        } by {
+            assert(self.fast.uses_links(lifo.links@, link_ns));
+        }
+    }
+
     pub(super) proof fn project_inline_backing(&self, lifo: &BankedLifo, link_ns: int)
         requires self.uses(lifo, link_ns),
         ensures
@@ -263,7 +282,7 @@ impl BankedLifo {
     }
 
     pub(super) proof fn allocator_backing(tracked &self) -> (tracked backing: &BackingInvariant)
-        ensures backing.constant() == (self.backing_budget(), self.backing_id()),
+        ensures *backing == self.backing@, backing.constant() == (self.backing_budget(), self.backing_id()),
             backing.namespace() == self.backing_namespace(),
     {
         self.backing.borrow()

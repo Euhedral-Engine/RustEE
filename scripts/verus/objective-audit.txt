@@ -111,6 +111,8 @@ euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs RootBudget o
 euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs CohortAction objective
 euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs CohortCas objective
 euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs ClearedRoot objective
+euhedral-data-structures/src/pool/banked_lifo/cohort_detached.rs InstalledSuffix objective
+euhedral-data-structures/src/pool/banked_lifo/cohort_detached.rs SuffixUpdate objective
 euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs CohortSample objective
 euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs CohortPin objective
 euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs CohortMessage objective
