@@ -5,6 +5,8 @@ use super::{Consumer, Core, Multi, Producer, Queue, Role, Single, SlotStorage};
 #[cfg(verus_keep_ghost)]
 use super::{multi_permits_shared_ownership, single_requires_exclusive_ownership};
 #[cfg(verus_keep_ghost)]
+use crate::queues::core::assembly::arc_adoption::Unpublished;
+#[cfg(verus_keep_ghost)]
 use crate::queues::role_access::RoleRight;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -16,20 +18,27 @@ use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 #[verus_verify]
 impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     #[inline]
-    #[verus_spec(queue => ensures *queue.arc() == core)]
+    #[verus_spec(queue =>
+        with Tracked(pending): Tracked<Unpublished>
+        requires core.accepts_adoption(pending),
+        ensures *queue.arc() == core,
+    )]
     pub(in crate::queues::queue) fn from_core(core: Core<T, S>) -> Self {
         let queue = Self {
             core: Arc::new(core),
             roles: PhantomData,
         };
         proof! { queue.bind_arc(); }
+        verus_exec_expr! { Core::register_arc(&queue.core, Tracked(pending)) };
         queue
     }
 
     #[verus_spec(handles =>
         with Tracked(producer): Tracked<Option<RoleRight>>, Tracked(producer_seen): Tracked<ViewSeen>,
-            Tracked(consumer): Tracked<Option<RoleRight>>, Tracked(consumer_seen): Tracked<ViewSeen>
+            Tracked(consumer): Tracked<Option<RoleRight>>, Tracked(consumer_seen): Tracked<ViewSeen>,
+            Tracked(pending): Tracked<Unpublished>
         requires
+            core.accepts_adoption(pending),
             producer.is_some() == !P::MULTI,
             consumer.is_some() == !C::MULTI,
             producer matches Some(right) ==> {
@@ -54,7 +63,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     pub(in crate::queues::queue) fn from_core_with_handles(
         core: Core<T, S>,
     ) -> (Self, Producer<T, P, S>, Consumer<T, C, S>) {
-        let queue = Self::from_core(core);
+        let queue = {
+            proof_with! { Tracked(pending) }
+            Self::from_core(core)
+        };
         let producer = {
             proof_with! { Tracked(producer) }
             queue.producer_handle()
