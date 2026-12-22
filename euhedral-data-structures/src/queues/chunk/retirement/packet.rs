@@ -24,12 +24,26 @@ use vstd::prelude::*;
 
 verus! {
 
-pub(super) type TaggedParts<T> = TerminalParts<tagged::PublicationParts<T>, tagged::Vacancy<T>, u8>;
-pub(super) type TaggedKey<T> = PhysicalKey<tagged::PublicationParts<T>, tagged::Vacancy<T>, u8>;
-pub(super) type CompactParts<T> = TerminalParts<compact::PublicationParts<T>, (), *mut u8>;
-pub(super) type CompactKey<T> = PhysicalKey<compact::PublicationParts<T>, (), *mut u8>;
+pub(in crate::queues::chunk) type TaggedParts<T> = TerminalParts<tagged::PublicationParts<T>, tagged::Vacancy<T>, u8>;
+pub(in crate::queues::chunk) type TaggedKey<T> = PhysicalKey<tagged::PublicationParts<T>, tagged::Vacancy<T>, u8>;
+pub(in crate::queues::chunk) type CompactParts<T> = TerminalParts<compact::PublicationParts<T>, (), *mut u8>;
+pub(in crate::queues::chunk) type CompactKey<T> = PhysicalKey<compact::PublicationParts<T>, (), *mut u8>;
 
-pub(super) open spec fn tagged_key<T>(slots: Seq<TaggedSlot<T>>, key: TaggedKey<T>) -> bool {
+#[allow(dead_code, reason = "the terminal permissions are erased")]
+#[verifier::reject_recursive_types(T)]
+pub tracked struct TaggedTerminal<T> {
+    pub(super) ghost key: TaggedKey<T>,
+    pub(super) tracked state: TaggedParts<T>,
+}
+
+#[allow(dead_code, reason = "the terminal permissions are erased")]
+#[verifier::reject_recursive_types(T)]
+pub tracked struct CompactTerminal<T> {
+    pub(super) ghost key: CompactKey<T>,
+    pub(super) tracked state: CompactParts<T>,
+}
+
+pub(in crate::queues::chunk) open spec fn tagged_key<T>(slots: Seq<TaggedSlot<T>>, key: TaggedKey<T>) -> bool {
     &&& key.window.cells == physical_cells(slots, |slot: TaggedSlot<T>| slot.bounded_word())
     &&& key.vacancy == EMPTY
     &&& key.payload == (|word: u8| word == FULL)
@@ -38,7 +52,7 @@ pub(super) open spec fn tagged_key<T>(slots: Seq<TaggedSlot<T>>, key: TaggedKey<
     &&& key.vacant == (|i: usize, right: tagged::Vacancy<T>, view: ThreadView| tagged_vacancy(slots, i, right, view))
 }
 
-pub(super) open spec fn compact_key<T: CompactPointer>(slots: Seq<PointerSlot<T>>, key: CompactKey<T>) -> bool {
+pub(in crate::queues::chunk) open spec fn compact_key<T: CompactPointer>(slots: Seq<PointerSlot<T>>, key: CompactKey<T>) -> bool {
     &&& key.window.cells == physical_cells(slots, |slot: PointerSlot<T>| slot.bounded_word())
     &&& key.vacancy == ptr::null_mut::<u8>()
     &&& key.payload == compact_payload_word()
@@ -48,7 +62,7 @@ pub(super) open spec fn compact_key<T: CompactPointer>(slots: Seq<PointerSlot<T>
 
 
 /// Every unvisited cell has one word right and one publication or vacancy.
-pub(super) open spec fn remaining_from<R, E, V>(key: PhysicalKey<R,E,V>, state: TerminalParts<R,E,V>, first: int) -> bool {
+pub(in crate::queues::chunk) open spec fn remaining_from<R, E, V>(key: PhysicalKey<R,E,V>, state: TerminalParts<R,E,V>, first: int) -> bool {
     let publication = state.3@.0;
     &&& 0 <= first <= key.window.cells.len() <= usize::MAX
     &&& forall |i: usize| #[trigger] state.0.contains_key(i) <==> first <= i < key.window.cells.len()
@@ -59,7 +73,7 @@ pub(super) open spec fn remaining_from<R, E, V>(key: PhysicalKey<R,E,V>, state: 
     }
 }
 
-pub(super) proof fn advance_scan<R,E,V>(
+pub(in crate::queues::chunk) proof fn advance_scan<R,E,V>(
     key: PhysicalKey<R,E,V>, before: TerminalParts<R,E,V>, after: TerminalParts<R,E,V>,
     index: usize, seen: ThreadView,
 )
@@ -96,7 +110,7 @@ pub(super) proof fn advance_scan<R,E,V>(
         }
     };
 }
-pub(super) proof fn prepare_complete<R: Objective, E: Objective, V>(
+pub(in crate::queues::chunk) proof fn prepare_complete<R: Objective, E: Objective, V>(
     key: PhysicalKey<R,E,V>, tracked parts: PhysicalParts<R,E,V>,
     tracked reader: PhysicalReader, seen: ThreadView,
 ) -> (tracked state: TerminalParts<R,E,V>)

@@ -48,6 +48,8 @@ use super::trusted::epoch_refs::EpochLifetime;
 #[cfg(verus_keep_ghost)]
 use super::trusted::id_model::{IdLease, IdRelease};
 #[cfg(verus_keep_ghost)]
+use super::trusted::inventory::bitmap_inventory;
+#[cfg(verus_keep_ghost)]
 use super::trusted::metadata::MetadataVacancy;
 #[cfg(verus_keep_ghost)]
 use super::trusted::record_fields::{
@@ -569,7 +571,7 @@ impl Record {
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(zero): Tracked<ZeroReferenceCount>,
             Tracked(lease): Tracked<RecordLease>, Tracked(ready): Tracked<&IdStart::ready>,
             Tracked(retired): Tracked<Option<EpochRetirement>>
-            -> returned: Ghost<IdRelease>
+            -> returned: Tracked<(Ghost<IdRelease>, bitmap_inventory::samples)>
         requires
             self.wf(), ids.wf(), ids.started(*ready), ids.anchor_budget().is_none(),
             self.key().registry == ids.start_id(), self.key().index == id,
@@ -579,8 +581,8 @@ impl Record {
             lease.can_return_epoch(retired),
         ensures
             final(vs)@.contains(old(vs)@),
-            ids.released(id, returned@, old(vs)@, final(vs)@),
-            returned@.occupation == lease.binding().occupation,
+            ids.released_at_revision(id, returned@.0@, returned@.1, old(vs)@, final(vs)@),
+            returned@.0@.occupation == lease.binding().occupation,
         no_unwind
     )]
     #[allow(
@@ -599,8 +601,8 @@ impl Record {
         }
         proof_with! { Tracked(vs), Tracked(bit), Tracked(Some(vacancy)), Tracked(None) => Tracked(released) }
         ids.release(id);
-        proof_decl! { let ghost physical = released.0@; }
-        proof_with! { |= Ghost(physical) }
+        proof_decl! { let tracked returned = (released.0, released.1); }
+        proof_with! { |= Tracked(returned) }
         ()
     }
 

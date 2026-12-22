@@ -419,3 +419,42 @@ fn tagged_slots_transfer_only_send_items_and_do_not_share_their_payloads() {
     let _ = <TaggedSlot<u64> as AmbiguousIfSync<_>>::probe;
     let _ = <TaggedSlot<Cell<u64>> as AmbiguousIfSync<_>>::probe;
 }
+
+#[test]
+fn terminal_custody_preserves_the_original_chunk_layout() {
+    use std::marker::PhantomData;
+    use std::mem::offset_of;
+
+    struct NativeChunk<T, S: SlotStorage<T>> {
+        slots: Box<[S]>,
+        next: ChunkNext<Chunk<T, S>>,
+        consumer_entered: ChunkEntry,
+        _marker: PhantomData<T>,
+    }
+
+    fn assert_layout<T, S: SlotStorage<T>>() {
+        let actual = (
+            size_of::<Chunk<T, S>>(),
+            align_of::<Chunk<T, S>>(),
+            offset_of!(Chunk<T, S>, slots),
+            offset_of!(Chunk<T, S>, next),
+            offset_of!(Chunk<T, S>, consumer_entered),
+        );
+        let baseline = (
+            size_of::<NativeChunk<T, S>>(),
+            align_of::<NativeChunk<T, S>>(),
+            offset_of!(NativeChunk<T, S>, slots),
+            offset_of!(NativeChunk<T, S>, next),
+            offset_of!(NativeChunk<T, S>, consumer_entered),
+        );
+        assert_eq!(actual, baseline);
+        eprintln!("chunk size, alignment, slot, next, and entry offsets: {actual:?}");
+    }
+
+    fn retain_send<T: Send>() {}
+
+    assert_layout::<u64, TaggedSlot<u64>>();
+    assert_layout::<AlignedItem, PointerSlot<AlignedItem>>();
+    retain_send::<NativeChunk<u64, TaggedSlot<u64>>>();
+    retain_send::<Chunk<u64, TaggedSlot<u64>>>();
+}
