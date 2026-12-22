@@ -11,6 +11,7 @@ euhedral-data-structures/src/cleanup/native.rs VecDropRange objective
 euhedral-data-structures/src/collections/intrusive_list.rs LinkProjection objective
 euhedral-data-structures/src/collections/vec_support.rs WholeVecDrain objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochStartPublication objective
+euhedral-data-structures/src/pool/banked_lifo/verus/rejected_records.rs RejectedRecord objective
 euhedral-data-structures/src/pool/banked_lifo/verus/startup.rs RecordAllocation objective
 euhedral-data-structures/src/pool/banked_lifo/verus/startup.rs RecordClaim objective
 euhedral-data-structures/src/pool/banked_lifo/verus/startup.rs EpochAllocation objective
@@ -108,6 +109,7 @@ euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs RawRetainer ob
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs RecordDecrement objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs RecordLease objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs RecordPublication objective
+euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs RejectedCoverage objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs RefState objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs RefUnit objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs ReferenceUnits objective
@@ -229,7 +231,8 @@ euhedral-data-structures/src/queues/sp_access/verus/single_producer.rs CreditRen
 euhedral-data-structures/src/queues/sp_access/verus/single_producer.rs ProducerPositions objective
 euhedral-data-structures/src/queues/sp_access/verus/single_producer.rs ProducerTickets objective
 euhedral-data-structures/src/queues/verus/bounded_physical.rs PhysicalKey objective
-euhedral-data-structures/src/queues/verus/bounded_physical.rs ReaderProgress objective
+euhedral-data-structures/src/queues/consumer_reader.rs ReaderProgress objective
+euhedral-data-structures/src/queues/consumer_reader.rs ReaderLease objective
 euhedral-data-structures/src/queues/verus/bounded_physical/live.rs WriterProgress objective
 euhedral-data-structures/src/queues/verus/bounded_reuse_view.rs SlotRetirement objective
 euhedral-data-structures/src/queues/verus/bounded_spsc.rs BoundedKey objective
