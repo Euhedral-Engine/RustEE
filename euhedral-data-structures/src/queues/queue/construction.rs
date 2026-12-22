@@ -357,8 +357,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             let tracked pending;
         }
         let mut core = {
-            proof_with! { Ghost(false), Ghost(attach) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending)) }
-            Core::bounded_with_role_start(capacity, !P::MULTI, !C::MULTI)
+            proof_with! { Ghost(attach) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending)) }
+            Core::bounded(capacity, !P::MULTI, !C::MULTI)
         };
         proof_decl! {
             let ghost requested = capacity as u64;

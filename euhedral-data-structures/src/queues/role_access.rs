@@ -1,23 +1,24 @@
 // verus: proven
 //! Single-role flags and the rights transferred through them.
 
-use euhedral_weak_memory::thread_view::ViewSeen;
+use euhedral_weak_memory::thread_view::{ViewAt, ViewSeen};
 use vstd::cell::CellId;
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use super::WriterLease;
+use super::WriterState;
 use super::consumer_claim::{Claim, QueueClaim};
 #[cfg(verus_keep_ghost)]
 use super::consumer_reader::ReaderLease;
 use super::consumer_reader::{PhysicalReader, ReaderEnrollment};
-#[cfg(verus_keep_ghost)]
-use super::{WriterLease, WriterState};
 
 #[cfg(verus_keep_ghost)]
 use super::consumer_claim::claim_namespace;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{AtomicHistory, StoreData, UpdateData};
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ThreadView, ViewAt};
+use euhedral_weak_memory::thread_view::ThreadView;
 #[cfg(verus_keep_ghost)]
 use std::sync::atomic::Ordering;
 #[cfg(verus_keep_ghost)]
@@ -185,29 +186,6 @@ impl RoleFlags {
     {
         proof { use_type_invariant(self); }
         &self.consumer
-    }
-
-    #[cfg(verus_keep_ghost)]
-    #[inline(always)]
-    pub(super) fn with_reader_start(
-        producer_held: bool, consumer_held: bool, Ghost(head): Ghost<CellId>, Ghost(defer_free): Ghost<bool>,
-    )
-        -> ((flags, initial): (Self, (InitialRole, InitialRole)))
-        requires defer_free ==> !consumer_held,
-        ensures
-            flags.producer_flag().namespace() == claim_namespace(),
-            flags.consumer_flag().namespace() == claim_namespace(),
-            flags.consumer_flag().reader_head() == Some(head),
-            !flags.producer_flag().writer_role(), !flags.consumer_flag().writer_role(),
-            flags.consumer_flag().ready() == !defer_free,
-            flags.consumer_flag().needs_initial_reader() == defer_free,
-            flags.consumer_flag().initial_reader_view().is_none(),
-            flags.producer_flag().ready(), flags.producer_flag().initial_writer_start().is_none(),
-            flags.producer_flag().initial_reader_view().is_none(),
-            initialized_for(&flags.producer_flag(), initial.0, producer_held),
-            initialized_for(&flags.consumer_flag(), initial.1, consumer_held),
-    {
-        Self::with_role_start(producer_held, consumer_held, Ghost(head), Ghost(false), Ghost(defer_free), Ghost(false))
     }
 
     #[inline(always)]

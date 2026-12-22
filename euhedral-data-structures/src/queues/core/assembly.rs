@@ -326,9 +326,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     }
 
     /// A queue that never exceeds the requested capacity.
-    #[cfg(any(test, verus_keep_ghost))]
     #[verus_spec(core =>
-        with -> roles: (Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<BoundedStart<T, S>>, Tracked<Unpublished>)
+        with Ghost(writer_role): Ghost<bool> -> roles: (Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<BoundedStart<T, S>>, Tracked<Unpublished>)
         requires 1 <= capacity < MAX_SIZE,
         ensures
             initialized_for(&core.role_fields().producer_flag(), (roles.0, roles.1), producer_held),
@@ -337,6 +336,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             core.role_fields().consumer_flag().initial_reader_view().is_none(),
             core.role_fields().producer_flag().ready(),
             core.role_fields().producer_flag().initial_reader_view().is_none(),
+            core.role_fields().producer_flag().writer_head() == if writer_role { Some(core.head_counter().loc()) } else { None },
             core.bounded_capacity() == Some(capacity as u64),
             core.ring_layout().slots() == rounded_slots((capacity as u64 + 1) as u64),
             core.ring_layout().slots() > capacity,
@@ -359,7 +359,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let tracked pending;
         }
         let core = {
-            proof_with! { Ghost(false), Ghost(false) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending)) }
+            proof_with! { Ghost(false), Ghost(writer_role) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending)) }
             Self::bounded_with_role_start(capacity, producer_held, consumer_held)
         };
         proof_with! { |= (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending)) }

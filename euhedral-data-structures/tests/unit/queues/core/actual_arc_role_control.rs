@@ -34,8 +34,7 @@ fn public_constructor_gives_both_exact_initial_roles() {
     requires !reader@.parked, reader@.at_published_head(), seen@.contains(reader@.seen),
 )]
 fn a_reissued_consumer_right_authenticates_its_enrolled_reader() {
-    let (roles, initial) =
-        verus_exec_expr! { RoleFlags::with_reader_start(false, true, Ghost(head), Ghost(false)) };
+    let (roles, initial) = verus_exec_expr! { RoleFlags::with_role_start(false, true, Ghost(head), Ghost(false), Ghost(false), Ghost(false)) };
     let flag = verus_exec_expr! { roles.consumer() };
     proof_decl! {
         let tracked mut right = initial.1.0.get().tracked_unwrap();
