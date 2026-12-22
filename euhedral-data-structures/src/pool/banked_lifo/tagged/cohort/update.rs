@@ -243,7 +243,7 @@ impl TaggedHead {
     #[verus_spec(result =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(proposal): Tracked<Option<RootProposal>>,
             Tracked(dependency): Tracked<Option<RootDependency<'_>>>,
-            Tracked(admitted_count): Tracked<Option<&ReferenceCount>>,
+            Tracked(member_counter): Tracked<Option<&ReferenceCount>>,
             Ghost(previous): Ghost<(u32, usize)>, Ghost(next): Ghost<(u32, usize)>, Ghost(action): Ghost<CohortAction>,
             Tracked(edit): Tracked<RootEdit>, Tracked(backing): Tracked<&BackingInvariant>,
             Tracked(debts): Tracked<&DebtInvariant>,
@@ -272,11 +272,11 @@ impl TaggedHead {
                     &&& registered_publication(proposal.unwrap().0.value(), self.registered_records())
                     &&& registered_epoch(proposal.unwrap().0.value(), self.registered_epochs(), self.inline_registration())
                 }
-                &&& (dependency.is_some() || admitted_count.is_some()) ==
+                &&& (dependency.is_some() || member_counter.is_some()) ==
                     (action != CohortAction::Push && action.dependent(encoding, previous.1))
-                &&& !(dependency.is_some() && admitted_count.is_some())
-                &&& admitted_count.is_some() ==> {
-                    let counter = admitted_count.unwrap();
+                &&& !(dependency.is_some() && member_counter.is_some())
+                &&& member_counter.is_some() ==> {
+                    let counter = member_counter.unwrap();
                     let member = edit.ticket.unwrap().1;
                     let snapshot = member.value().record();
                     &&& action == CohortAction::Remove && edit.ticket.is_some()
@@ -362,10 +362,10 @@ impl TaggedHead {
                     &&& EpochRegistration::described_by(following.value().publication.unwrap())
                     &&& following.value().publication.unwrap().backed_by(self.backing_id())
                 }
-                &&& (dependency.is_some() || admitted_count.is_some() || push_pin.is_some()) ==> {
+                &&& (dependency.is_some() || member_counter.is_some() || push_pin.is_some()) ==> {
                     let held = if dependency.is_some() {
                         dependency.unwrap().snapshot().unwrap()
-                    } else if admitted_count.is_some() {
+                    } else if member_counter.is_some() {
                         edit.ticket.unwrap().1.value().record().unwrap()
                     } else {
                         push_pin.unwrap().1
@@ -469,7 +469,7 @@ impl TaggedHead {
             },
         opens_invariants [self.namespace(), backing.namespace(), debts.namespace(),
             if dependency.is_some() { dependency.unwrap().count.namespace() }
-                else if admitted_count.is_some() { admitted_count.unwrap().namespace() }
+                else if member_counter.is_some() { member_counter.unwrap().namespace() }
                 else if push_pin.is_some() { push_pin.unwrap().0.namespace() } else { self.namespace() }]
         no_unwind
     )]
@@ -512,7 +512,7 @@ impl TaggedHead {
                             let (right, budget, _) = proposal.unwrap();
                             budget.forward(right.value(), right.key(), key.13, next.0, caller, step.store_message_view);
                         }
-                        if dependency.is_some() || admitted_count.is_some() || push_pin.is_some() {
+                        if dependency.is_some() || member_counter.is_some() || push_pin.is_some() {
                             let tracked count;
                             let tracked pin;
                             let ghost amount;
@@ -521,10 +521,10 @@ impl TaggedHead {
                                 count = pinned.count;
                                 pin = pinned.borrow_units(&registered, self.backing_id());
                                 amount = pinned.amount;
-                            } else if admitted_count.is_some() {
-                                let tracked admitted = edit.ticket.tracked_borrow();
-                                count = *admitted_count.tracked_borrow();
-                                pin = BackingPred::member_record(&registered, &admitted.1);
+                            } else if member_counter.is_some() {
+                                let tracked ticket = edit.ticket.tracked_borrow();
+                                count = *member_counter.tracked_borrow();
+                                pin = BackingPred::member_record(&registered, &ticket.1);
                                 amount = 1;
                             } else {
                                 let tracked pinned = push_pin.tracked_borrow();
