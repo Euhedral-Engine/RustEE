@@ -561,8 +561,9 @@ impl<T, S: SlotStorage<T>> Drop for Core<T, S> {
         // SAFETY: this is the last queue owner and teardown holds exclusive access.
         let mut chunk = unsafe { self.consumer.read_chunk() };
         while !chunk.is_null() {
-            let boxed = unsafe { Box::from_raw(chunk) };
-            chunk = boxed.next.load(Ordering::Relaxed);
+            // SAFETY: Every allocation in the remaining chain belongs to this exclusive destructor.
+            let (_boxed, next) = unsafe { super::chunk::raw_owner::reclaim_chunk(chunk) };
+            chunk = next;
         }
     }
 }

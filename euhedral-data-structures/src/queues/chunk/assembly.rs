@@ -52,6 +52,16 @@ impl<T> Chunk<T, TaggedSlot<T>> {
 
 #[verus_verify]
 impl<T, S: SlotStorage<T>> Chunk<T, S> {
+    #[inline(always)]
+    #[verus_spec(result =>
+        ensures result.loc() == self.successor_location(),
+        opens_invariants none
+        no_unwind
+    )]
+    pub(super) fn successor(&self) -> &ChunkNext<Self> {
+        &self.next
+    }
+
     #[verus_spec(result =>
         with -> entered: (
             Tracked<EntryRight>, Tracked<ViewSeen>, Tracked<S::Initialization>,
