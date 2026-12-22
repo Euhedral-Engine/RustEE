@@ -11,10 +11,12 @@ use super::metadata::MetadataBinding;
 use super::refs_model::{
     CoverageUpdate, RawRetainer, RecordDecrement, RejectedBirth, RejectedCoverage, ref_model,
 };
+use super::slot_actors::RawActorRight;
 
 verus! {
 
 pub ghost struct RejectedRecord {
+    pub catalog: InstanceId,
     pub binding: MetadataBinding,
     pub birth: nat,
     pub at: nat,
@@ -43,7 +45,7 @@ pub type RejectedRetirement = backings::rejected_retirements;
 
 impl RejectedRecord {
     pub open spec fn from_update(update: RejectedCoverage) -> Self {
-        Self { binding: update.binding, birth: update.birth, at: update.at, raw: update.raw,
+        Self { catalog: update.catalog, binding: update.binding, birth: update.birth, at: update.at, raw: update.raw,
             retiring_actor: update.retiring_actor }
     }
 
@@ -58,8 +60,14 @@ impl RejectedRecord {
     }
 
     pub open spec fn describes(self, update: RejectedCoverage) -> bool {
-        &&& self.binding == update.binding && self.birth == update.birth
+        &&& self.catalog == update.catalog && self.binding == update.binding && self.birth == update.birth
         &&& self.at == update.at && self.raw == update.raw && self.retiring_actor == update.retiring_actor
+    }
+
+    pub open spec fn holds_final_right(self, right: RawActorRight) -> bool {
+        &&& self.retiring_actor.is_some()
+        &&& right.instance_id() == self.catalog && Some(right.key()) == self.retiring_actor
+        &&& right.value() == Some((self.binding.key.writer, self.birth))
     }
 
     pub open spec fn returned_by(self, returned: bitmap_inventory::samples) -> bool {
@@ -74,11 +82,15 @@ impl RejectedRecord {
 
 impl backings::Instance {
     pub(in crate::pool::banked_lifo) proof fn apply_coverage(
-        tracked &self, tracked state: &mut backings::state, tracked row: RejectedRow, tracked update: CoverageUpdate,
+        tracked &self, tracked state: &mut backings::state, tracked row: RejectedRow,
+        tracked update: CoverageUpdate, tracked retiring: Option<RawActorRight>,
     ) -> (tracked next: RejectedRow)
         requires
             old(state).instance_id() == self.id(), row.instance_id() == self.id(),
             row.value().raw.is_some() && row.value().binding == update.value().binding,
+            row.value().catalog == update.value().catalog,
+            retiring.is_some() == update.value().retiring_actor.is_some(),
+            retiring.is_some() ==> RejectedRecord::from_update(update.value()).holds_final_right(retiring.unwrap()),
             row.key() == (update.instance_id(), update.value().birth),
             row.value().at < update.value().at && update.key() == update.value().at,
             RejectedRecord::from_update(update.value()).valid(row.key()),
@@ -88,11 +100,22 @@ impl backings::Instance {
             final(state).value() == (BackingLedger {
                 rejected: old(state).value().rejected.insert(row.key(), next.value()),
                 rejected_edits: old(state).value().rejected_edits.insert((row.key(), update.key()), update),
+                retiring_raw: if retiring.is_some() { old(state).value().retiring_raw.insert(row.key(), retiring.unwrap()) }
+                    else { old(state).value().retiring_raw },
                 ..old(state).value()
             }),
     {
-        self.update_rejected_raw(row.key(), row.value(), RejectedRecord::from_update(update.value()), update,
-            state, row, update)
+        let prior = state.value().retiring_raw;
+        let tracked mut rights = Map::tracked_empty();
+        if retiring.is_some() {
+            rights.tracked_insert(row.key(), retiring.tracked_unwrap());
+        }
+        let tracked next = self.update_rejected_raw(
+            row.key(), row.value(), RejectedRecord::from_update(update.value()), update, rights, state, row, update, rights,
+        );
+        let expected = if retiring.is_some() { prior.insert(row.key(), retiring.unwrap()) } else { prior };
+        assert(state.value().retiring_raw =~= expected);
+        next
     }
 
     pub(in crate::pool::banked_lifo) proof fn hand_off(

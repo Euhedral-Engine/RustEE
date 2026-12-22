@@ -121,7 +121,7 @@ pub(super) open spec fn reference_state(key: Key, state: (AtomicPointsTo<u64>, (
 }
 
 pub(super) open spec fn rejected_state(key: Key, state: State) -> bool {
-    let (record, backing, _, _, _) = key;
+    let (record, backing, _, catalog, _) = key;
     let (_, (model, (_, rejected))) = state;
     let phase = model.value().region;
     &&& rejected.is_some() == model.value().rejected
@@ -131,6 +131,7 @@ pub(super) open spec fn rejected_state(key: Key, state: State) -> bool {
         &&& row.key() == (record.refs.1, phase.first)
         &&& row.value().valid(row.key())
         &&& row.value().binding == model.value().publication.unwrap().binding
+        &&& row.value().catalog == catalog.0
         &&& row.value().at <= phase.last
         &&& row.value().raw == Some(model.value().raw.dom())
     }
@@ -312,12 +313,17 @@ impl ReferenceCount {
 
     pub(super) proof fn agree_live(
         tracked &self, tracked first: &ReferenceUnits, tracked second: &ReferenceUnits,
-        tracked credit: OpenInvariantCredit, view: ThreadView, first_count: u64, second_count: u64,
+        tracked credit: OpenInvariantCredit, view: ThreadView, sources: (ThreadView, ThreadView),
+        first_count: u64, second_count: u64,
     )
-        requires self.wf(), first.acquired(self, view, first_count), second.acquired(self, view, second_count),
+        requires
+            self.wf(), first.acquired_for(self.key(), sources.0, first_count), second.acquired(self, sources.1, second_count),
+            first.publication.value().backed_by(self.backing_id()), view.contains(sources.0), view.contains(sources.1),
         ensures first.birth == second.birth, first.publication.value() == second.publication.value(),
         opens_invariants [self.namespace()]
     {
+        first.forward_for(self.key(), sources.0, view, first_count);
+        second.forward(self, sources.1, view, second_count);
         let tracked invariant = self.proof_invariant();
         let tracked model = self.proof_model();
         open_atomic_invariant_in_proof!(credit => invariant.inner() => state => {
@@ -772,7 +778,7 @@ impl ReferenceCount {
                             let tracked row = rejected.tracked_unwrap();
                             model.observe_rejected_raw(&state);
                             let tracked update = model.register_coverage_update(&mut state);
-                            rejected = Some(registered.0.apply_coverage(&mut registered.1, row, update));
+                            rejected = Some(registered.0.apply_coverage(&mut registered.1, row, update, None));
                         }
                         model.bounded_count(&state);
                         preserve_history_bound(before, point, event.load_timestamp + 1, next, event.store_message_view,
@@ -856,7 +862,8 @@ impl ReferenceCount {
             &&& event.failure_order.is_none() && event.weak.is_none()
             &&& update_success(prior, after, old(vs)@, final(vs)@, before,
                 (before - amount) as u64, Ordering::AcqRel, event)
-            &&& receipt@.2.is_some() == actor.is_some()
+            &&& receipt@.2.is_some() == (actor.is_some()
+                && !(receipt@.0.is_some() && receipt@.0.unwrap().0.rejected_birth().is_some()))
             &&& receipt@.2.is_some() ==> {
                 let permit = receipt@.2.unwrap();
                 permit.instance_id() == self.slot_catalog().0 && permit.key() == actor.unwrap() && permit.value().is_none()
@@ -880,7 +887,9 @@ impl ReferenceCount {
                 &&& zero.retiring.is_some() ==> {
                     let row = zero.retiring.unwrap();
                     &&& row.instance_id() == self.backing_id()
+                    &&& row.value().catalog == self.slot_catalog().0
                     &&& row.key() == (self.id(), held.birth)
+                    &&& row.value().birth == held.birth
                     &&& row.value().raw.is_none() && row.value().binding == lease.binding()
                     &&& actor.is_some() && row.value().retiring_actor == actor
                     &&& zero.receipt.value().2 == Some((held.birth, lease.binding(), actor.unwrap()))
@@ -960,7 +969,7 @@ impl ReferenceCount {
                         let left = old_model.units.sub(held_units);
                         release_debt_cover(debt, old_model.units, held_units, event.load_message_view, caller,
                             event.store_message_view, held.birth);
-                        let tracked charged;
+                        let tracked mut charged;
                         if word == amount {
                             let old_lease = state.value().lease.unwrap();
                             let published_fields = held.publication.value().fields;
@@ -999,7 +1008,8 @@ impl ReferenceCount {
                             let tracked retiring = if rejected.is_some() {
                                 let tracked row = rejected.tracked_unwrap();
                                 let tracked update = self.model.borrow().register_coverage_update(&mut state);
-                                Some(registered.0.apply_coverage(&mut registered.1, row, update))
+                                let tracked final_right = charged.tracked_take();
+                                Some(registered.0.apply_coverage(&mut registered.1, row, update, Some(final_right)))
                             } else { None };
                             rejected = None;
                             zero = Some((ZeroReferenceCount::from_count(receipt, point, retiring), lease));
@@ -1012,7 +1022,7 @@ impl ReferenceCount {
                             } else { None };
                             zero = None;
                         }
-                        returned = if raw.is_some() {
+                        returned = if charged.is_some() {
                             let tracked right = charged.tracked_unwrap();
                             assert(right == old_model.raw[actor.unwrap()]);
                             let tracked catalog = raw.tracked_unwrap();
@@ -1039,7 +1049,7 @@ impl ReferenceCount {
                                 let tracked row = rejected.tracked_unwrap();
                                 self.model.borrow().observe_rejected_raw(&state);
                                 let tracked update = self.model.borrow().register_coverage_update(&mut state);
-                                rejected = Some(registered.0.apply_coverage(&mut registered.1, row, update));
+                                rejected = Some(registered.0.apply_coverage(&mut registered.1, row, update, None));
                             }
                         }
                         evidence = (before, point, event);
