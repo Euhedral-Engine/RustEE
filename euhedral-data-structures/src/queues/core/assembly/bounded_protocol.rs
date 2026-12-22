@@ -37,6 +37,8 @@ use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::resource::Loc;
 
 use crate::queues::chunk::compact_payload::CompactBoundedState;
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::compact_payload::ParkingReceipt;
 use crate::queues::chunk::{CompactPointer, PointerSlot};
 
 verus! {
@@ -102,6 +104,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& 0 < actors.key@.capacity < actors.key@.cells.len()
                 &&& S::bounded_slots_match(protocol, actors.binding@.slot_values(), actors.key@,
                     namespace, actors.reader.id(), actors.writer.id(), actors.slots_seen@)
+                &&& S::parking_start_available(protocol)
                 &&& actors.reader@ == (ReaderProgress { ticket: 0, published: 0, claim: None, parked: false, seen: actors.slots_seen@ })
                 &&& actors.writer@.end == 0 &&& !actors.writer@.reserved &&& actors.writer@.pending_refresh.is_none()
                 &&& actors.writer@.floor == actors.entry.origin()
@@ -133,18 +136,26 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             && receipt@ == Some(reader)
     }
 
+    pub(in crate::queues) closed spec fn reader_parking_id(&self) -> Option<Loc> {
+        if self.bounded_reader_enrollment@.is_some() {
+            self.bounded_reader_enrollment@.unwrap().parking_id()
+        } else {
+            None
+        }
+    }
+
     pub(super) proof fn expose_bounded_state(&self)
         ensures
             self.without_bounded_protocol() == self.bounded_protocol@.is_none(),
             !self.without_bounded_protocol() ==> self.bounded_state() == self.bounded_protocol@.unwrap(),
     {}
 
-    pub(super) proof fn bind_reader_enrollment(&self, reader: Loc)
+    pub(super) proof fn bind_reader_enrollment(&self, reader: Loc, parking: Option<Loc>)
         requires
             self.bounded_reader_enrollment@ matches Some(receipt)
                 && receipt.id() == self.role_fields().consumer_flag().enrollment_id()
-                && receipt@ == Some(reader),
-        ensures self.reader_enrolled(reader),
+                && receipt@ == Some(reader) && receipt.parking_id() == parking,
+        ensures self.reader_enrolled(reader), self.reader_parking_id() == parking,
     {}
 
     #[inline(always)]
@@ -153,6 +164,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             enrollment@ matches Some(receipt) ==> receipt.id() == self.role_fields().consumer_flag().enrollment_id(),
             forall |id: Loc| #[trigger] self.reader_enrolled(id)
                 ==> (enrollment@ matches Some(receipt) && receipt@ == Some(id)),
+            enrollment@.is_some() ==> enrollment@.unwrap().parking_id() == self.reader_parking_id(),
         opens_invariants none
         no_unwind
     {
@@ -208,6 +220,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& lease.head() == self.head_counter().loc()
                 &&& lease.physical() == actors.reader
                 &&& lease.at_published_head()
+                &&& lease.parking_id() == self.reader_parking_id()
+                &&& self.reader_parking_id() == S::parking_id(self.bounded_state())
                 &&& lease.required_view() == actors.slots_seen@
                 &&& self.reader_enrolled(actors.reader.id())
             }
@@ -415,6 +429,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             producer matches Some(right) ==> right.matches(&old(self).role_fields().producer_flag()) && right.writer_id().is_none(),
         ensures
             final(self).starts_with_handles(capacity, attach, prepared@.0),
+            attach ==> S::parking_start_available(final(self).bounded_state()),
             final(self).reader_matches_start(prepared@.0, prepared@.2),
             prepared@.1.is_some() == consumer.is_some(),
             consumer matches Some(prior) ==> prepared@.1 matches Some(right) && {
@@ -422,6 +437,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& right.stamp() == prior.stamp() &&& right.required_view() == prior.required_view()
                 &&& right.reader_id() == ReaderLease::reader_id(prepared@.2)
                 &&& prepared@.2 matches Some(lease) ==> lease.matches(final(self).role_fields().consumer_flag().id(), right.stamp())
+                    && lease.parking_id() == right.parking_id()
             },
             prepared@.3.is_some() == producer.is_some(),
             producer matches Some(prior) ==> prepared@.3 matches Some(right) && {
@@ -461,7 +477,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 let tracked (typed, actors, reader) = self.build_bounded_protocol(capacity, bounded_slot_namespace(), start);
                 let tracked right = consumer.tracked_unwrap();
                 let ghost flag = prior.role_fields().consumer_flag();
-                let tracked lease = ReaderLease::bind(prior.head_counter().loc(), flag.id(), right.stamp(), reader);
+                let tracked lease = ReaderLease::bind(prior.head_counter().loc(), flag.id(), right.stamp(), S::parking_id(typed), reader);
                 protocol = Some(typed);
                 let ghost initial = actors;
                 let tracked writing = producer.tracked_unwrap();
@@ -521,11 +537,63 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             use_type_invariant(&*self);
             *self.bounded_protocol.borrow_mut() = protocol;
             if attach {
-                self.bind_writer_enrollment(startup.attached.unwrap().writer.id());
+                let ghost actors = startup.attached.unwrap();
+                self.bind_reader_enrollment(actors.reader.id(), S::parking_id(self.bounded_state()));
+                self.bind_writer_enrollment(actors.writer.id());
             }
             self.retain_pending_adoption(&prior, pending);
         }
         proof_with! { |= Tracked((startup, right, reader, producer, writer)) }
+        ()
+    }
+}
+
+#[verus_verify]
+impl<T: CompactPointer> Core<T, PointerSlot<T>> {
+    /// Moves the sole idle receipt from the typed protocol before sharing the Core.
+    #[inline(always)]
+    #[allow(
+        clippy::unused_unit,
+        dead_code,
+        reason = "the pre-adoption projection transfers only erased parking custody"
+    )]
+    #[verus_spec(
+        with Ghost(actors): Ghost<BoundedActors<T, PointerSlot<T>>>,
+            Tracked(pending): Tracked<&Unpublished> -> start: Tracked<ParkingReceipt>
+        requires
+            old(self).accepts_adoption(*pending), !old(self).without_bounded_protocol(),
+            old(self).starts_with_bounded_actors(actors.key@.capacity as u64, actors),
+            old(self).compact_bounded_protocol().has_parking_start(),
+            old(self).reader_parking_id() == Some(old(self).compact_bounded_protocol().parking_identity()),
+        ensures
+            final(self).accepts_adoption(*pending),
+            final(self).starts_with_bounded_actors(actors.key@.capacity as u64, actors),
+            final(self).role_fields() == old(self).role_fields(),
+            final(self).reader_enrolled(actors.reader.id()) == old(self).reader_enrolled(actors.reader.id()),
+            final(self).reader_parking_id() == old(self).reader_parking_id(),
+            final(self).writer_enrolled(actors.writer.id()) == old(self).writer_enrolled(actors.writer.id()),
+            start@.id() == final(self).compact_bounded_protocol().parking_identity(),
+            start@.id() == old(self).compact_bounded_protocol().parking_identity(),
+            old(self).reader_parking_id() == Some(start@.id()),
+            start@.mark().is_none(), !final(self).compact_bounded_protocol().has_parking_start(),
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::queues) fn take_initial_compact_parking(&mut self) {
+        proof_decl! {
+            let ghost prior = *self;
+            crate::queues::chunk::empty_slots::compact_bounded_slots_match(
+                self.compact_bounded_protocol(), actors.binding@.slot_values(), actors.key@,
+                bounded_slot_namespace(), actors.reader.id(), actors.writer.id(), actors.slots_seen@);
+            use_type_invariant(&*self);
+            let tracked typed = self.bounded_protocol.borrow_mut().tracked_borrow_mut();
+            let tracked start = typed.take_parking_start();
+            crate::queues::chunk::empty_slots::bind_compact_bounded_slots(
+                self.compact_bounded_protocol(), actors.binding@.slot_values(), actors.key@,
+                bounded_slot_namespace(), actors.reader.id(), actors.writer.id(), actors.slots_seen@);
+            self.retain_pending_adoption(&prior, pending);
+        }
+        proof_with! { |= Tracked(start) }
         ()
     }
 }

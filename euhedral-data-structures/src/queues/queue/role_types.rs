@@ -281,7 +281,8 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
 
     pub(in crate::queues) open spec fn matches_reader_enrollment(&self) -> bool {
         forall |id: vstd::resource::Loc| #[trigger] self.arc().reader_enrolled(id)
-            ==> ReaderLease::reader_id(self.carried_reader()) == Some(id)
+            ==> (self.carried_reader() matches Some(lease)
+                && lease.physical().id() == id && lease.parking_id() == self.arc().reader_parking_id())
     }
 
     pub(in crate::queues) proof fn bind_reader_enrollment(&self)
@@ -304,7 +305,8 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         &&& self.carried_reader() matches Some(reader) ==> {
             &&& reader.matches(self.arc().role_fields().consumer_flag().id(), right.stamp())
             &&& reader.head() == self.arc().head_counter().loc()
-            &&& reader.at_published_head()
+            &&& reader.ready_to_return()
+            &&& reader.parking_id() == right.parking_id()
         }
     }
 

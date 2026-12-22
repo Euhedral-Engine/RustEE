@@ -21,7 +21,6 @@ use euhedral_weak_memory::atomic_weak::{AtomicHistory, StoreData, UpdateData};
 use euhedral_weak_memory::thread_view::ThreadView;
 #[cfg(verus_keep_ghost)]
 use std::sync::atomic::Ordering;
-#[cfg(verus_keep_ghost)]
 use vstd::resource::Loc;
 
 verus! {
@@ -53,6 +52,8 @@ impl RoleRight {
     pub(super) closed spec fn reader_id(&self) -> Option<Loc> {
         if self.writer_role { None } else { self.claim@.3 }
     }
+
+    pub(super) closed spec fn parking_id(&self) -> Option<Loc> { self.claim@.4 }
 
     pub(super) closed spec fn writer_id(&self) -> Option<Loc> {
         if self.writer_role { self.claim@.3 } else { None }
@@ -218,7 +219,7 @@ impl RoleFlags {
 
     #[inline(always)]
     pub(super) fn prepare_free_reader(
-        &mut self, Ghost(head): Ghost<CellId>, Tracked(initial): Tracked<Option<PhysicalReader>>,
+        &mut self, Ghost(head): Ghost<CellId>, Ghost(parking_id): Ghost<Option<Loc>>, Tracked(initial): Tracked<Option<PhysicalReader>>,
     ) -> (receipt: Tracked<Option<ReaderEnrollment>>)
         requires
             initial.is_some() == old(self).consumer_flag().needs_initial_reader(),
@@ -238,12 +239,13 @@ impl RoleFlags {
                 &&& final(self).consumer_flag().initial_reader_view() == Some(reader@.seen)
                 &&& receipt@.unwrap().id() == final(self).consumer_flag().enrollment_id()
                 &&& receipt@.unwrap()@ == Some(reader.id())
+                &&& receipt@.unwrap().parking_id() == parking_id
             },
         opens_invariants none
         no_unwind
     {
         proof { use_type_invariant(&*self); }
-        self.consumer.0.prepare_free_reader(Ghost(head), Tracked(initial))
+        self.consumer.0.prepare_free_reader(Ghost(head), Ghost(parking_id), Tracked(initial))
     }
 
     #[inline(always)]
@@ -316,7 +318,10 @@ impl RoleFlag {
             acquired ==> acquired_role.0@.unwrap().writer_id() == WriterLease::writer_id(acquired_role.3@),
             acquired && receipt.is_some() ==> if self.writer_role() {
                 WriterLease::writer_id(acquired_role.3@) == receipt.unwrap()@
-            } else { ReaderLease::reader_id(acquired_role.2@) == receipt.unwrap()@ },
+            } else {
+                &&& ReaderLease::reader_id(acquired_role.2@) == receipt.unwrap()@
+                &&& acquired_role.0@.unwrap().parking_id() == receipt.unwrap().parking_id()
+            },
             (!self.writer_role() || !acquired) ==> acquired_role.3@.is_none(),
             acquired_role.3@ matches Some(writer) ==> {
                 &&& writer.matches(self.id(), acquired_role.1@.0.load_timestamp + 1)
@@ -333,8 +338,14 @@ impl RoleFlag {
             (!self.reader_role() || !acquired) ==> acquired_role.2@.is_none(),
             acquired_role.2@ matches Some(reader) ==> {
                 &&& reader.matches(self.id(), acquired_role.1@.0.load_timestamp + 1)
+                &&& reader.stamp() == acquired_role.1@.0.load_timestamp + 1
                 &&& !reader.matches(self.id(), acquired_role.1@.0.load_timestamp)
-                &&& reader.at_published_head()
+                &&& reader.ready_to_return()
+                &&& reader.parking_id() == acquired_role.0@.unwrap().parking_id()
+                &&& reader.parking_receipt() matches Some(receipt) ==> {
+                    &&& receipt.mark().unwrap().stamp < reader.stamp()
+                    &&& acquired_role.1@.0.load_message_view.contains(reader.required_view())
+                }
                 &&& self.reader_head() == Some(reader.head())
                 &&& final(view)@.contains(reader.required_view())
             },
@@ -386,6 +397,7 @@ impl RoleFlag {
             final(right).required_view() == old(right).required_view(),
             final(right).reader_id() == Some(lease.physical().id()),
             registered@.id() == self.enrollment_id(), registered@@ == Some(lease.physical().id()),
+            final(right).parking_id() == lease.parking_id(), registered@.parking_id() == lease.parking_id(),
         opens_invariants [self.namespace()]
         no_unwind
     )]
@@ -416,6 +428,7 @@ impl RoleFlag {
                 &&& right.required_view() == original.required_view() &&& lease == previous
                 &&& right.reader_id() == Some(lease.physical().id())
                 &&& receipt.id() == self.enrollment_id() &&& receipt@ == Some(lease.physical().id())
+                &&& right.parking_id() == lease.parking_id() &&& receipt.parking_id() == lease.parking_id()
             },
         opens_invariants [self.namespace()]
         no_unwind
@@ -452,7 +465,7 @@ impl RoleFlag {
     #[verus_spec(
         with Tracked(right): Tracked<&RoleRight>, Tracked(receipt): Tracked<&ReaderEnrollment>
         requires self.reader_role(), right.matches(self), receipt.id() == self.enrollment_id(),
-        ensures right.reader_id() == receipt@,
+        ensures right.reader_id() == receipt@, right.parking_id() == receipt.parking_id(),
         opens_invariants [self.namespace()]
         no_unwind
     )]
@@ -524,7 +537,7 @@ impl RoleFlag {
                 && self.writer_head() == Some(lease.progress().head())
                 && old(view)@.contains(lease.progress().required_view()),
             reader matches Some(lease) ==> self.reader_role() && lease.matches(self.id(), right.stamp())
-                && lease.at_published_head() && self.reader_head() == Some(lease.head())
+                && lease.ready_to_return() && lease.parking_id() == right.parking_id() && self.reader_head() == Some(lease.head())
                 && old(view)@.contains(lease.required_view()),
         ensures
             released@.order == Ordering::Release,

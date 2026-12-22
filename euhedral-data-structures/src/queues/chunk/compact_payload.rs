@@ -4,6 +4,7 @@
 mod bounded_poll;
 pub(super) mod bounded_release;
 mod native;
+mod parking_receipt;
 
 pub(in crate::queues) use super::boxed_storage::CompactBoundedState;
 
@@ -30,6 +31,7 @@ use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 
 #[cfg(verus_keep_ghost)]
 pub(super) mod parked_front;
+pub(in crate::queues) use parking_receipt::ParkingReceipt;
 #[cfg(verus_keep_ghost)]
 pub(in crate::queues) mod physical;
 
