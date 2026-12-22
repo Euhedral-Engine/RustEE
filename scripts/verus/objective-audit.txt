@@ -104,6 +104,7 @@ euhedral-data-structures/src/pool/banked_lifo/verus/refs_history.rs PinLoad obje
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_history.rs PinUpdate objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_history.rs RawRecordPin objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_history.rs RefRegion objective
+euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs RawRetainer objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs RecordDecrement objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs RecordLease objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_model.rs RecordPublication objective

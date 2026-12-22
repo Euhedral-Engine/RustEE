@@ -36,7 +36,9 @@ use super::trusted::link_model::SeenLink;
 #[cfg(verus_keep_ghost)]
 use super::trusted::record_fields::FieldWrites;
 #[cfg(verus_keep_ghost)]
-use super::trusted::refs_model::{RecordDecrement, ReferenceUnits, carries_raw, carries_raw_join};
+use super::trusted::refs_model::{
+    RawRetainer, RecordDecrement, ReferenceUnits, carries_raw, carries_raw_join,
+};
 #[cfg(verus_keep_ghost)]
 use super::trusted::root_records::RootProposal;
 #[cfg(verus_keep_ghost)]
@@ -103,12 +105,13 @@ impl BankedLifo {
     #[verus_spec(
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(proposal): Tracked<RootProposal>
-            -> receipt: Ghost<(RecordDecrement, Option<(IdRelease, ThreadView)>)>
+            -> receipt: Ghost<(RecordDecrement, Option<(IdRelease, ThreadView)>, Option<RawRetainer>)>
         requires
             self.record_at(id), id < self.records@.len(), self.epoch_storage_started(*ready),
             self.free_records.started(ready.record_registration().0),
             proposal.0.value().binding.key == self.records@[id as int].key(),
             proposal.0.instance_id() == proposal.0.value().binding.key.refs.1,
+            proposal.0.value().initial_references() == available as nat + 1,
             proposal.1.describes(proposal.0.value(), proposal.0.key(), self.backing_id(), available, old(view)@),
             self.epoch_at(proposal.0.value().epoch.index(), proposal.0.value().epoch),
         ensures
@@ -117,6 +120,9 @@ impl BankedLifo {
             receipt@.0.witnessed(self.records@[id as int].ref_count(), (available as u64 + 1) as u64, old(view)@),
             final(view)@.contains(receipt@.0.view),
             receipt@.1.is_some() == (receipt@.0.before == available as u64 + 1),
+            receipt@.2.is_some() == receipt@.1.is_none(),
+            receipt@.2.is_some() ==> receipt@.2.unwrap().witnessed(
+                receipt@.0, (self.slot_actor_id(), self.capacity()), available as u64 + 1),
             if receipt@.1.is_some() {
                 let (bit, returned) = receipt@.1.unwrap();
                 &&& returned.contains(receipt@.0.view)
@@ -143,16 +149,16 @@ impl BankedLifo {
             open_atomic_invariant_in_proof!(credit => backing.inner() => registered => {
                 BackingPred::opened(backing.constant(), &registered);
                 retired = proposal.1.retire(&mut registered, proposal.0.value(), proposal.0.key(),
-                    self.backing_id(), available, view@).0;
+                    self.backing_id(), available, view@);
             });
         }
         let amount = available as u64 + 1;
         proof_decl! { let tracked released; }
         proof_with! {
-            Tracked(view), Tracked(Some(retired)), Tracked(records), Tracked(epochs), Ghost(None) => Tracked(released)
+            Tracked(view), Tracked(Some(retired.0)), Tracked(records), Tracked(epochs), Ghost(None), Tracked(Some(&retired.1)) => Tracked(released)
         }
         self.release_record(id, amount);
-        proof_decl! { let ghost receipt = (released.0@.0.unwrap(), released.0@.1); }
+        proof_decl! { let ghost receipt = (released.0@.0.unwrap(), released.0@.1, released.2@); }
         proof_with! { |= Ghost(receipt) }
         ()
     }
@@ -219,6 +225,7 @@ impl BankedLifo {
                     &&& reservation.claim.is_some() && reservation.sweep.is_none()
                     &&& self.witnessed_record_claim(id.unwrap(), bound, reservation.claim.unwrap(), sampled, allocated)
                     &&& candidate.value().binding.key == record.key()
+                    &&& candidate.value().initial_references() == available as nat + 1
                     &&& candidate.value().binding.matches(&self.free_records, id.unwrap())
                     &&& candidate.value().binding.occupation == reservation.claim.unwrap().bit.occupation_id()
                     &&& candidate.instance_id() == record.ref_count().id()
@@ -389,9 +396,9 @@ impl BankedLifo {
             let tracked released;
         }
         let refs = available as u64 + 2;
-        proof_with! { Tracked(view), Tracked(remaining), Tracked(records), Tracked(epochs), Ghost(actor) => Tracked(released) }
+        proof_with! { Tracked(view), Tracked(remaining), Tracked(records), Tracked(epochs), Ghost(actor), Tracked(None) => Tracked(released) }
         self.release_record(id, refs);
-        proof_with! { |= Tracked(released) }
+        proof_with! { |= Tracked((released.0, released.1)) }
         ()
     }
 }

@@ -444,6 +444,7 @@ impl Record {
             published@.3.key() == published@.2.key(),
             published@.3.value() == published@.2.value(),
             published@.2.value().binding.matches(ids, id),
+            published@.2.value().initial_references() == available as nat + 1,
             published@.2.value().binding.key == self.key(),
             published@.2.value().binding.occupation == bit.occupation_id(),
             published@.2.value().fields == published@.1@.1,
@@ -544,6 +545,7 @@ impl Record {
         proof_decl! {
             let ghost written_view = vs@;
             let ghost final_fields = writer@;
+            assert(final_fields.birth.point.hist().value(final_fields.birth.last) == available);
             lifetime.forward(initial, vs@);
             let tracked lease = RecordLease::from_claim(ids, id, bit, writer, ready.clone(), lifetime, vs@, inline_charge);
         }

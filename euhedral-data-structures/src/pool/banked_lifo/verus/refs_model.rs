@@ -171,6 +171,10 @@ pub ghost struct RecordPublication {
 }
 
 impl RecordPublication {
+    pub(in crate::pool::banked_lifo) open spec fn initial_references(self) -> nat {
+        (self.fields.birth.point.hist().value(self.fields.birth.last) as nat + 1) as nat
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn backed_by(self, backing: InstanceId) -> bool {
         self.epoch_backing == if self.epoch.birth.is_some() { Some(backing) } else { None }
     }
@@ -597,6 +601,7 @@ tokenized_state_machine! {
                     &&& checkout.binding == current.binding && checkout.epoch_identity == current.epoch
                 }
                 &&& current.view == self.state.start_view
+                &&& current.initial_references() == self.state.birth_count
             }
         }
 
@@ -709,6 +714,7 @@ tokenized_state_machine! {
                 add refs += (introduced);
                 deposit stored_lease += Some(lease);
                 let made = lease.publication(message);
+                require(made.initial_references() == count);
                 add publications (union)= [at => made];
                 add root_candidates += [at => made];
                 add debt_drafts += [at => made];
@@ -739,8 +745,18 @@ tokenized_state_machine! {
         }
 
         property! {
+            observe_unspent_escrow(birth: nat) {
+                have escrow_rights >= [birth => ()];
+                require(pre.state.region.first == birth);
+                assert(!pre.state.escrowed);
+                assert(pre.state.count <= pre.state.birth_count + pre.state.raw.dom().len());
+            }
+        }
+
+        property! {
             observe_raw_pins() {
                 assert(pre.state.raw_pins(pre.slot_catalog.0, pre.record));
+                assert(pre.state.raw.dom().subset_of(Set::<nat>::range(0, pre.slot_catalog.1 as nat)));
             }
         }
 
@@ -940,6 +956,7 @@ tokenized_state_machine! {
                 assert(pre.state.publication == Some(publication));
                 assert(pre.state.lease.is_some() ==> pre.state.lease.unwrap().binding() == publication.binding);
                 assert(pre.state.start_view == publication.view);
+                assert(pre.state.birth_count == publication.initial_references());
             }
         }
 
@@ -1056,6 +1073,47 @@ impl ZeroReferenceCount {
 pub(in crate::pool::banked_lifo) type RootPublication = ref_model::root_candidates;
 pub(in crate::pool::banked_lifo) type DebtDraft = ref_model::debt_drafts;
 pub(in crate::pool::banked_lifo) type EscrowRight = ref_model::escrow_rights;
+
+/// A raw actor's reference remaining at the rejected candidate's decrement.
+pub(in crate::pool::banked_lifo) ghost struct RawRetainer {
+    actor: nat,
+    permit: RawActorRight,
+    decrement: RecordDecrement,
+}
+
+impl RawRetainer {
+    pub(in crate::pool::banked_lifo) closed spec fn witnessed(
+        self, decrement: RecordDecrement, catalog: (InstanceId, u32), amount: u64,
+    ) -> bool {
+        let origin = decrement.subject.1;
+        &&& self.decrement == decrement
+        &&& amount == origin.initial_references() < decrement.before
+        &&& self.actor < catalog.1
+        &&& self.permit.instance_id() == catalog.0
+        &&& self.permit.key() == self.actor
+        &&& self.permit.value() == Some((origin.binding.key.writer, decrement.subject.0.1))
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn capture(
+        tracked model: &ref_model::Instance, tracked state: &ref_model::state, actor: nat,
+        decrement: RecordDecrement, amount: u64,
+    ) -> (receipt: Self)
+        requires
+            state.instance_id() == model.id(),
+            decrement.subject.0.0 == model.id(),
+            decrement.subject.1.binding.key.writer == model.record(),
+            state.value().region.first == decrement.subject.0.1,
+            state.value().region.last == decrement.event.load_timestamp + 1,
+            state.value().publication == Some(decrement.subject.1),
+            decrement.subject.1.initial_references() == amount < decrement.before,
+            state.value().count == decrement.before - amount,
+            state.value().raw.dom().contains(actor),
+        ensures receipt.witnessed(decrement, model.slot_catalog(), amount),
+    {
+        model.observe_raw_pins(state);
+        Self { actor, permit: state.value().raw[actor], decrement }
+    }
+}
 
 pub(in crate::pool::banked_lifo) open spec fn root_publication(
     candidate: RootPublication, units: ReferenceUnits,
