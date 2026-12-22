@@ -88,10 +88,9 @@ impl BankedLifo {
                 node.store(END);
                 self.write_record(proposed, slot, epoch, 1, NO_DEBT);
                 self.release_epoch(epoch);
-                if self.claim_push(head, expected, self.encoding.pack(1, proposed)) {
+                if self.settle_push(head, expected, 1, proposed) {
                     return;
                 }
-                self.release_record(proposed, 2);
                 continue;
             }
             if !self.pin(head, expected, id) {
@@ -103,19 +102,13 @@ impl BankedLifo {
                 continue;
             }
             self.settle_debt(id);
-            let Some(proposed) = self.try_allocate_record(available + 1) else {
+            let Some(proposed) = self.propose_extension(head, node, slot, available, id) else {
                 self.release_record(id, 1);
                 continue;
             };
-            let top = self.record_slot(head, id);
-            node.store(top);
-            // Publication transfers the old root budget and our pin as predecessor debt.
-            // The candidate may be pinned speculatively, but only a published root can pay it.
-            self.write_record(proposed, slot, self.record_epoch(id), available + 1, id);
-            if self.claim_push(head, expected, self.encoding.pack(available + 1, proposed)) {
+            if self.settle_push(head, expected, available + 1, proposed) {
                 return;
             }
-            self.release_record(proposed, u64::from(available) + 2);
             self.release_record(id, 1);
         }
     }

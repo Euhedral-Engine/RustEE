@@ -110,8 +110,17 @@ rows together with the exact bitmap revision. The cohort census keeps
 that packet and projects only the live positions from its captured rows. A rejected row contributes a separate raw payer
 while its exact occupation remains live.
 
+A nonempty Push prepares its candidate from the real record bitmap,
+the borrowed prior record, and the new link write. A live prior pin
+excludes the candidate's zero-count authority for that same record.
+A winning comparison installs the exact proposal and parks its actor.
+On a loss the proposal decrement either returns that exact bitmap
+occupation or authenticates a surviving raw payer. The cleanup returns
+the reserved actor, the source pin or idle right, and the unchanged
+root edit to the enclosing attempt.
+
 The positive-row bound rules out a stable miss when the same snapshot
-accounts for every occupied record outside the structural root. Push
-settlement, structural and predecessor roles, ordinary retirement, and
-the enclosing retry proofs still need composition.
+accounts for every occupied record outside the structural root.
+Structural and predecessor roles, ordinary retirement, and the enclosing
+Push and Pop retry proofs still need composition.
 [Shared rejected record coverage](../../src/pool/banked_lifo/verus/rejected_records.rs)
