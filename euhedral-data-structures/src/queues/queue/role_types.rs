@@ -95,7 +95,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     pub(in crate::queues) closed spec fn arc(&self) -> Arc<Core<T, S>> { self.core }
 
     pub(super) proof fn bind_arc(&self)
-        ensures self.arc() == self.core,
+        ensures
+            self.arc() == self.core,
+            forall |view: ThreadView| #[trigger] self.consumer_checkout_ready(view)
+                <==> self.consumer_checkout_covered(view),
     {}
 
 
@@ -112,6 +115,19 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         &&& handle.carried() matches Some(right)
         &&& right.matches(&self.arc().role_fields().producer_flag())
     }
+
+    pub closed spec fn consumer_checkout_ready(&self, view: ThreadView) -> bool {
+        self.consumer_checkout_covered(view)
+    }
+
+    pub(super) open spec fn consumer_checkout_covered(&self, view: ThreadView) -> bool {
+        &&& self.arc().role_fields().consumer_flag().ready()
+        &&& self.arc().role_fields().consumer_flag().covers_startup(view)
+    }
+
+    pub(super) proof fn consumer_checkout_at(&self, view: ThreadView)
+        ensures self.consumer_checkout_ready(view) == self.consumer_checkout_covered(view),
+    {}
 
     pub closed spec fn consumer_here(&self, handle: &Consumer<T, C, S>) -> bool {
         self.consumer_binding(handle)
@@ -184,6 +200,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
     {}
 
     pub(in crate::queues) open spec fn release_bound(&self) -> bool {
+        &&& self.arc().role_fields().consumer_flag().ready()
         &&& self.carried() matches Some(right)
         &&& right.matches(&self.arc().role_fields().consumer_flag())
         &&& right.reader_id() == ReaderLease::reader_id(self.carried_reader())

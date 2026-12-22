@@ -11,7 +11,7 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::chunk_reuse::capacity_fits;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::ViewSeen;
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 
 verus! {
 
@@ -59,7 +59,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     ///
     /// Panics if rounding `max_pooled_chunks` up to a power of two would overflow, such as with
     /// `usize::MAX`, or if the chunk or pool storage exceeds `isize::MAX` bytes.
-    #[verus_spec(requires Self::supported_pool_limit(max_pooled_chunks))]
+    #[verus_spec(queue =>
+        requires Self::supported_pool_limit(max_pooled_chunks),
+        ensures forall |view: ThreadView| #[trigger] queue.consumer_checkout_ready(view),
+    )]
     pub fn with_pool(chunk_size: usize, max_pooled_chunks: usize) -> Self {
         proof_decl! {
             let tracked _producer;
@@ -91,6 +94,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             queue.configured_ring_slots() == rounded_slots((capacity as u64 + 1) as u64),
             queue.configured_ring_slots() > capacity,
             queue.starts_bounded(capacity as u64, start@),
+            forall |view: ThreadView| #[trigger] queue.consumer_checkout_ready(view),
     )]
     pub fn bounded(capacity: usize) -> Self {
         proof_decl! {
@@ -123,6 +127,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         ensures
             !P::MULTI ==> out.0.producer_here(&out.1) && out.1.can_use(seen.0@@),
             !C::MULTI ==> out.0.consumer_here(&out.2) && out.2.can_use(seen.1@@),
+            forall |view: ThreadView| #[trigger] out.0.consumer_checkout_ready(view),
     )]
     pub fn new_with_handles(chunk_size: usize) -> (Self, Producer<T, P, S>, Consumer<T, C, S>) {
         proof_decl! {
@@ -150,6 +155,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         ensures
             !P::MULTI ==> out.0.producer_here(&out.1) && out.1.can_use(seen.0@@),
             !C::MULTI ==> out.0.consumer_here(&out.2) && out.2.can_use(seen.1@@),
+            forall |view: ThreadView| #[trigger] out.0.consumer_checkout_ready(view),
     )]
     pub fn with_pool_and_handles(
         chunk_size: usize,
@@ -195,6 +201,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             out.0.starts_bounded(capacity as u64, seen.2@),
             !P::MULTI ==> out.0.producer_here(&out.1) && out.1.can_use(seen.0@@),
             !C::MULTI ==> out.0.consumer_here(&out.2) && out.2.can_use(seen.1@@),
+            forall |view: ThreadView| #[trigger] out.0.consumer_checkout_ready(view),
     )]
     pub fn bounded_with_handles(capacity: usize) -> (Self, Producer<T, P, S>, Consumer<T, C, S>) {
         proof_decl! {

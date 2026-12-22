@@ -81,3 +81,34 @@ fn a_reissued_consumer_right_authenticates_its_enrolled_reader() {
         flag.release();
     }
 }
+
+#[verus_verify]
+#[verus_spec(
+    with Ghost(head): Ghost<CellId>, Tracked(reader): Tracked<PhysicalReader>, Tracked(receiving): Tracked<ViewSeen>
+    requires !reader@.parked, !reader@.claimed, receiving@.contains(reader@.seen),
+)]
+fn a_fresh_free_flag_hands_its_reader_to_a_covered_receiver() {
+    proof_decl! {
+        let ghost reader_id = reader.id();
+        let tracked mut view = receiving;
+    }
+    let (mut flag, _, _) = verus_exec_expr! {
+        super::consumer_claim::QueueClaim::initialize(false, Ghost(Some(head)), Ghost(true))
+    };
+    let enrollment = verus_exec_expr! {
+        flag.enroll_initial_reader(Ghost(head), Tracked(reader))
+    };
+    let (acquired, _role, _, _lease) = verus_exec_expr! {
+        flag.try_acquire(Tracked(&mut view), Tracked(None))
+    };
+    if acquired {
+        proof_decl! { let tracked role = _role.get().tracked_unwrap(); }
+        verus_exec_expr! { flag.authenticate_reader(Tracked(&role), Tracked(enrollment.borrow())) };
+        proof! {
+            assert(ReaderLease::reader_id(_lease@) == Some(reader_id));
+            assert(_lease@.unwrap().head() == head);
+            assert(view@.contains(_lease@.unwrap().required_view()));
+        }
+        verus_exec_expr! { flag.release(Tracked(role), Tracked(&mut view), _lease) };
+    }
+}
