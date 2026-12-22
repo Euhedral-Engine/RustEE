@@ -63,6 +63,30 @@ pub(in crate::queues) closed spec fn tagged_vacancy<T>(
 }
 
 
+pub(in crate::queues::chunk) proof fn match_tagged_vacancy<T>(
+    slots: Seq<TaggedSlot<T>>, index: usize, value: ViewAt<PointsTo<T>>, floor: ThreadView,
+)
+    requires
+        index < slots.len(),
+        value.value().id() == slots[index as int].value.id(),
+        value.value().is_uninit(), floor.contains(value.thread_view()),
+    ensures tagged_vacancy(slots, index, value, floor),
+{}
+
+/// Recovers the original vacant value permission under its retirement or initialization view.
+pub(in crate::queues::chunk) proof fn take_tagged_vacancy<T>(
+    slots: Seq<TaggedSlot<T>>, index: usize, tracked value: ViewAt<PointsTo<T>>,
+    floor: ThreadView, tracked seen: ViewSeen,
+) -> (tracked permission: PointsTo<T>)
+    requires tagged_vacancy(slots, index, value, floor), seen@.contains(floor),
+    ensures
+        permission == value.value(), permission.is_uninit(),
+        permission.id() == slots[index as int].value.id(),
+{
+    ThreadView::contains_trans(seen@, floor, value.thread_view());
+    value.into_inner(seen)
+}
+
 /// Separates the real atomic histories from the uninitialized value permissions.
 proof fn split_tagged<T>(
     tracked original: Map<usize, (PointsTo<T>, AtomicPointsTo<u8>, Ghost<(nat, ThreadView)>)>,

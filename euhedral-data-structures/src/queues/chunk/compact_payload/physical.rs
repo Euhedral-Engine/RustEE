@@ -1,7 +1,9 @@
 // verus: proven
 //! Objective custody of the physical compact slot publication.
 
-use super::{CompactLease, CompactPointer, CompactPublication, LINK_ADDRESS, PointerSlot};
+use super::{
+    CompactLease, CompactPointer, CompactPublication, LINK_ADDRESS, Ordering, PointerSlot,
+};
 use crate::queues::core::Core;
 use crate::queues::core::assembly::activation::BoundedStart;
 use crate::queues::core::assembly::activation::physical::activate_compact;
@@ -14,6 +16,10 @@ use vstd::prelude::*;
 verus! {
 
 pub(in crate::queues::chunk) type PublicationParts<T> = (ViewAt<CompactLease<T>>, Ghost<PeekPublication>);
+
+pub(in crate::queues::chunk) closed spec fn packed_item<T>(parts: PublicationParts<T>) -> T {
+    parts.0.value().value()
+}
 
 pub(in crate::queues::chunk) closed spec fn records<T: CompactPointer>(
     slots: Seq<PointerSlot<T>>, index: usize, parts: PublicationParts<T>, point: AtomicPointsTo<*mut u8>, message: FrontMessage<*mut u8>,
@@ -28,6 +34,7 @@ pub(in crate::queues::chunk) closed spec fn records<T: CompactPointer>(
     &&& message.stamp == write.timestamp()
     &&& message.message == write.message_view()
     &&& message.message.contains(parts.0.thread_view())
+    &&& parts.0.thread_view().contains(parts.0.value().initialized_at())
 }
 
 impl<T: CompactPointer> CompactPublication<T> {
@@ -45,6 +52,38 @@ impl<T: CompactPointer> CompactPublication<T> {
         ensures published.physical_parts() == parts,
     {
         CompactPublication { lease: parts.0, write: PeekPublication::from_metadata(parts.1) }
+    }
+
+    pub(in crate::queues::chunk) proof fn unpack_recorded(
+        slots: Seq<PointerSlot<T>>, index: usize, tracked parts: PublicationParts<T>,
+        point: AtomicPointsTo<*mut u8>, message: FrontMessage<*mut u8>,
+    ) -> (tracked published: Self)
+        requires records(slots, index, parts, point, message),
+        ensures
+            published.physical_parts() == parts,
+            published.matches(&slots[index as int], point),
+            published.receipt().timestamp == message.stamp,
+            published.required_view() == message.message,
+            published.item() == packed_item(parts),
+            published.raw() == message.word,
+    {
+        Self::unpack_physical(parts)
+    }
+
+    pub(in crate::queues::chunk) proof fn pack_recorded(
+        tracked self, slots: Seq<PointerSlot<T>>, index: usize, point: AtomicPointsTo<*mut u8>,
+    ) -> (tracked parts: PublicationParts<T>)
+        requires index < slots.len(), self.matches(&slots[index as int], point),
+        ensures
+            parts == self.physical_parts(),
+            packed_item(parts) == self.item(),
+            self.receipt().order == Ordering::Release,
+            records(slots, index, parts, point, FrontMessage {
+                stamp: self.receipt().timestamp, word: self.raw(), message: self.required_view(),
+            }),
+    {
+        self.write.recorded_message(point);
+        self.pack_physical()
     }
 }
 

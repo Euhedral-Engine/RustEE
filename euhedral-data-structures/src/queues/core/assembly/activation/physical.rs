@@ -14,7 +14,7 @@ use crate::queues::verus::bounded_physical::{PhysicalInvariant, PhysicalReader, 
 use crate::queues::verus::bounded_spsc::{BoundedKey, Window};
 use crate::queues::verus::front_history::FrontMessage;
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
-use euhedral_weak_memory::thread_view::{Objective, ViewAt, ViewSeen};
+use euhedral_weak_memory::thread_view::{Objective, ThreadView, ViewAt, ViewSeen};
 use vstd::cell::CellId;
 use vstd::cell::pcell_maybe_uninit::PointsTo;
 use vstd::prelude::*;
@@ -113,10 +113,11 @@ pub(in crate::queues) proof fn activate_tagged<T, R: Objective>(
         out.1.constant().payload == tagged_allocation::tagged_payload_word(),
         out.1.constant().records == (|i: usize, data: R, point: AtomicPointsTo<u8>, message: FrontMessage<u8>|
             records(out.0@.slot_values(), i, data, point, message)),
+        out.1.constant().vacant == (|i: usize, value: ViewAt<PointsTo<T>>, seen: ThreadView|
+            tagged_allocation::tagged_vacancy(out.0@.slot_values(), i, value, seen)),
         out.1.namespace() == namespace,
         out.2@ == (ReaderProgress { ticket: 0, claimed: false, seen: out.6@ }),
         core.initial_allocation_view() == Some(out.5@),
-
 {
     let tracked (binding, initialized, window, entry, words_seen, allocation_seen, key) =
         initial_window::<T, TaggedSlot<T>, R>(core, capacity, |slot: TaggedSlot<T>| slot.bounded_word(), start);

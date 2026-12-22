@@ -2,12 +2,13 @@
 //! Objective custody of the physical tagged slot publication.
 
 use super::{FULL, Ordering, PublishedValue, StoreData, TaggedSlot};
+use crate::queues::chunk::tagged_allocation::tagged_vacancy;
 use crate::queues::core::Core;
 use crate::queues::core::assembly::activation::BoundedStart;
 use crate::queues::core::assembly::activation::physical::activate_tagged;
 use crate::queues::verus::front_history::FrontMessage;
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
-use euhedral_weak_memory::thread_view::ViewAt;
+use euhedral_weak_memory::thread_view::{ThreadView, ViewAt};
 use vstd::cell::CellId;
 use vstd::cell::pcell_maybe_uninit::PointsTo;
 use vstd::prelude::*;
@@ -49,6 +50,36 @@ impl<T> PublishedValue<T> {
     {
         PublishedValue { value: parts.0, release: parts.1@.0, tag: parts.1@.1 }
     }
+
+    pub(in crate::queues::chunk) proof fn unpack_recorded(
+        slots: Seq<TaggedSlot<T>>, index: usize, tracked parts: PublicationParts<T>,
+        point: AtomicPointsTo<u8>, message: FrontMessage<u8>,
+    ) -> (tracked published: Self)
+        requires records(slots, index, parts, point, message),
+        ensures
+            published.physical_parts() == parts,
+            published.matches(&slots[index as int], point),
+            published.receipt().timestamp == message.stamp,
+            published.required_view() == message.message,
+            published.item() == parts.0.value().value(),
+    {
+        Self::unpack_physical(parts)
+    }
+
+    pub(in crate::queues::chunk) proof fn pack_recorded(
+        tracked self, slots: Seq<TaggedSlot<T>>, index: usize, point: AtomicPointsTo<u8>,
+    ) -> (tracked parts: PublicationParts<T>)
+        requires index < slots.len(), self.matches(&slots[index as int], point),
+        ensures
+            parts == self.physical_parts(),
+            parts.0.value().value() == self.item(),
+            self.receipt().order == Ordering::Release,
+            records(slots, index, parts, point, FrontMessage {
+                stamp: self.receipt().timestamp, word: FULL, message: self.required_view(),
+            }),
+    {
+        self.pack_physical()
+    }
 }
 
 
@@ -64,6 +95,8 @@ pub(in crate::queues) proof fn check_initial_activation<T>(
     assert(packet.1.constant().records == (|i: usize, data: PublicationParts<T>,
         point: AtomicPointsTo<u8>, message: FrontMessage<u8>|
         records(packet.0@.slot_values(), i, data, point, message)));
+    assert(packet.1.constant().vacant == (|i: usize, value: ViewAt<PointsTo<T>>, seen: ThreadView|
+        tagged_vacancy(packet.0@.slot_values(), i, value, seen)));
 }
 
 } // verus!

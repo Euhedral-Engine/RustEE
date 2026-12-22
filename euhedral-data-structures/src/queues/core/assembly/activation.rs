@@ -37,6 +37,7 @@ impl InitialQueueWords {
         &&& self.producer.visible(self.seen@)
         &&& self.entry.current_for(self.producer)
         &&& self.entry.entered(self.head)
+        &&& self.entry.origin().position == 0
     }
 }
 

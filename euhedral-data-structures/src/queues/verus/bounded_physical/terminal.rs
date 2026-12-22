@@ -126,6 +126,7 @@ pub(in crate::queues) proof fn take_terminal<R, E, V>(
             let receipt = state.3@.0[index].1;
             &&& state.3@.0.contains_key(index)
             &&& out.2@ == receipt.stamp
+            &&& full == state.1[state.3@.0[index].0].0
             &&& out.0.1 == state.1.remove(state.3@.0[index].0)
             &&& out.0.2 == state.2
             &&& (key.records)(index, full, out.1, receipt)
@@ -134,6 +135,7 @@ pub(in crate::queues) proof fn take_terminal<R, E, V>(
         out.3 matches Err(empty) ==> {
             &&& !state.3@.0.contains_key(index)
             &&& out.2@ == state.0[index].1@.0
+            &&& empty == state.2[index]
             &&& out.1.hist().get_value(out.2@) == Some(key.vacancy)
             &&& out.0.1 == state.1
             &&& out.0.2 == state.2.remove(index)
