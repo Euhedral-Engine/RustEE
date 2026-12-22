@@ -7,6 +7,7 @@ use vstd::set_lib::range_set_properties;
 use super::super::BankedLifo;
 use super::super::free_ids::{FreeIds, ceil_words};
 use super::epoch_charges::epoch_charges;
+use super::id_model::OccupationId;
 use super::inventory::{Revision, SweepResult, WordObservation, bitmap_inventory};
 
 verus! {
@@ -83,6 +84,60 @@ pub(in crate::pool::banked_lifo) open spec fn record_accounts(
     } else {
         accounts.dom() == occupied
     }
+}
+
+/// Choose one payer for each billed occupation at this sampled revision.
+pub(in crate::pool::banked_lifo) proof fn account_live_positions(
+    tracked sample: &bitmap_inventory::samples, structural: Option<nat>,
+    positions: Map<(nat, nat), OccupationId>,
+) -> (accounts: Map<nat, (nat, nat)>)
+    requires
+        sample.value().valid(),
+        structural.is_some() ==> sample.value().occupied.contains(structural.unwrap()),
+        forall|id: nat| sample.value().occupied.contains(id) && Some(id) != structural ==>
+            exists|payer: (nat, nat)| #[trigger] positions.dom().contains(payer)
+                && positions[payer] == (OccupationId {
+                    inventory: sample.instance_id(), index: id, birth: sample.value().occupations[id],
+                }),
+    ensures
+        record_accounts(sample.value().occupied, structural, accounts),
+        accounts.values().subset_of(positions.dom()),
+        forall|id: nat| #[trigger] accounts.dom().contains(id) ==>
+            positions[accounts[id]] == (OccupationId {
+                inventory: sample.instance_id(), index: id, birth: sample.value().occupations[id],
+            }),
+{
+    let snapshot = sample.value();
+    let billed = if structural.is_some() {
+        snapshot.occupied.remove(structural.unwrap())
+    } else {
+        snapshot.occupied
+    };
+    let choose_payer = |id: nat| choose|payer: (nat, nat)| #[trigger] positions.dom().contains(payer)
+        && positions[payer] == (OccupationId { inventory: sample.instance_id(), index: id, birth: snapshot.occupations[id] });
+    let accounts = Map::new(billed, choose_payer);
+    assert(accounts.dom() =~= billed);
+    assert forall|id: nat| #[trigger] accounts.dom().contains(id) implies {
+        &&& positions.dom().contains(accounts[id])
+        &&& positions[accounts[id]] == (OccupationId {
+            inventory: sample.instance_id(), index: id, birth: snapshot.occupations[id],
+        })
+    } by {
+        assert(snapshot.occupied.contains(id) && Some(id) != structural);
+        assert(accounts[id] == choose_payer(id));
+    }
+    assert forall|a: nat, b: nat| accounts.dom().contains(a) && accounts.dom().contains(b)
+        && #[trigger] accounts[a] == #[trigger] accounts[b] implies a == b by {
+        assert(positions[accounts[a]].index == a && positions[accounts[b]].index == b);
+    }
+    assert(accounts.values().subset_of(positions.dom())) by {
+        assert forall|payer: (nat, nat)| #[trigger] accounts.values().contains(payer)
+            implies positions.dom().contains(payer) by {
+            let id = choose|id: nat| accounts.dom().contains(id) && #[trigger] accounts[id] == payer;
+            assert(positions.dom().contains(accounts[id]));
+        }
+    }
+    accounts
 }
 
 proof fn count_records(
