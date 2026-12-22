@@ -58,9 +58,14 @@ bitmap return for that predecessor's exact occupation.
 ## Live-record accounting
 
 The returned bitmap sample establishes vacancy at its own revision. The
-same index can later hold a new occupation with a fresh birth. Accounting
-for live records must sample outstanding debts and checked-out payments
-alongside the roster and bitmap at the observed root, then match each charge
-by inventory, index, and birth. It must also assign payment responsibility
-through the actual actor rights. This census and its use in the outer pop
-retry proof remain open. [Snapshot records and reference counts](banked-lifo-records.md)
+same index can later hold a new occupation with a fresh birth. The cohort
+RMW samples outstanding debts and checked-out payments alongside the roster
+and record bitmap. It includes each predecessor only while the bitmap at
+that sample contains its exact inventory, index, and birth. A checked-out
+payment remains live after its last decrement until the bitmap return.
+[Predecessor census](../../src/pool/banked_lifo/tagged/cohort/sample/proof/verus/predecessors.rs)
+
+The census records obligations. Assigning those obligations to payers
+requires tracking the actual actor rights. That accounting and its use
+in the outer pop retry proof remain open.
+[Snapshot records and reference counts](banked-lifo-records.md)

@@ -260,6 +260,21 @@ pub ghost struct DebtLedger {
     pub drafts: Map<DebtKey, DebtDraft>,
 }
 
+impl DebtLedger {
+    pub open spec fn registered(self, registry: InstanceId) -> bool {
+        &&& self.paid.dom().subset_of(self.origins.dom())
+        &&& self.paying.dom().subset_of(self.paid.dom())
+        &&& self.discharged.dom().subset_of(self.paid.dom())
+        &&& self.paying.dom().disjoint(self.discharged.dom())
+        &&& forall|key: DebtKey| #[trigger] self.origins.dom().contains(key)
+            ==> self.origins[key].valid(key, registry)
+        &&& forall|key: DebtKey| #[trigger] self.paying.dom().contains(key)
+            ==> self.origins.get(key).is_some() && self.origins[key].units == Some(self.paying[key])
+        &&& forall|key: DebtKey| #[trigger] self.paid.dom().contains(key)
+            ==> (self.origins[key].units.is_some() == (self.paying.dom().contains(key) || self.discharged.dom().contains(key)))
+    }
+}
+
 pub struct DebtCustody;
 
 impl InvariantPredicate<(InstanceId, InstanceId), DebtState> for DebtCustody {
@@ -404,6 +419,12 @@ tokenized_state_machine! {
         }
 
         property! {
+            registered_ledger() {
+                assert(pre.state.registered(pre.registry));
+            }
+        }
+
+        property! {
             checkout(key: DebtKey, units: ReferenceUnits) {
                 have paying >= [key => units];
                 assert(pre.state.paying.get(key) == Some(units));
@@ -484,6 +505,13 @@ pub open spec fn paid_matches(key: DebtKey, origin: DebtOrigin, exchange: ref_mo
 }
 
 impl DebtCustody {
+    pub(in crate::pool::banked_lifo) proof fn project_ledger(tracked state: &DebtState)
+        requires state.0.id() == state.1.instance_id(),
+        ensures state.1.value().registered(state.0.registry()),
+    {
+        state.0.registered_ledger(&state.1);
+    }
+
     pub(in crate::pool::banked_lifo) proof fn initialize(registry: InstanceId, namespace: int)
         -> (tracked custody: DebtInvariant)
         ensures custody.constant().0 == registry, custody.namespace() == namespace,
