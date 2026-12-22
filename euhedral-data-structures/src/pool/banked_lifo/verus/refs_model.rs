@@ -742,7 +742,8 @@ tokenized_state_machine! {
 
         transition! {
             publish(previous: (nat, ThreadView, Option<(nat, MetadataBinding)>), at: nat, count: nat, message: ThreadView, lease: RecordLease) {
-                require(0 < count <= pre.slot_catalog.1 + 1 && at > pre.state.region.last);
+                require(0 < count <= pre.slot_catalog.1 + 1);
+                require(at > pre.state.region.first && at > pre.state.region.last);
                 require(pre.state.raw.dom().is_empty());
                 remove zero -= Some(previous);
                 let introduced = units(RefUnit { raw: None, birth: at, view: message }, count);
@@ -808,6 +809,7 @@ tokenized_state_machine! {
             register_coverage_update() {
                 require(pre.state.rejected || pre.state.zero_rejection.is_some());
                 let at = pre.state.region.last;
+                require(pre.state.region.first <= at);
                 require(pre.state.coverage_updated.is_none() || pre.state.coverage_updated.unwrap() < at);
                 let row = if pre.state.rejected {
                     RejectedCoverage { birth: pre.state.region.first, binding: pre.state.publication.unwrap().binding,
@@ -917,7 +919,8 @@ tokenized_state_machine! {
 
         transition! {
             release_last(held: Multiset<RefUnit>, region: RefRegion, message: ThreadView, actor: Option<nat>) {
-                require(0 < held.len() == pre.state.count && region.first > pre.state.region.last && pre.state.lease.is_some());
+                require(0 < held.len() == pre.state.count && pre.state.lease.is_some());
+                require(region.first > pre.state.region.first && region.first > pre.state.region.last);
                 require(carries_raw(held, actor));
                 remove refs -= (held);
                 require(actor.is_some() ==> pre.state.raw.dom().contains(actor.unwrap()));
