@@ -958,11 +958,26 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             "queue Arc adoption retirement belongs to Core::drop".to_owned(),
         ));
     }
+    let terminal_install_sites = tokens
+        .iter()
+        .filter(|token| token.text == "install_terminal")
+        .count();
+    let expected_terminal_install_sites =
+        usize::from(file == "queues/chunk/assembly/retirement.rs");
+    if terminal_install_sites != expected_terminal_install_sites {
+        problems.push((
+            1,
+            "chunk terminal packet installation is exclusive to checked cleanup".to_owned(),
+        ));
+    }
     let chunk_drop_sites = tokens
         .iter()
         .filter(|token| token.text == "drop_slots")
         .count();
-    let expected_chunk_drop_sites = if file == "queues/chunk.rs" { 2 } else { 0 };
+    let expected_chunk_drop_sites = usize::from(matches!(
+        file,
+        "queues/chunk.rs" | "queues/chunk/assembly/retirement.rs"
+    ));
     if chunk_drop_sites != expected_chunk_drop_sites {
         problems.push((1, "chunk slot scan belongs to Chunk::drop".to_owned()));
     }
@@ -1062,6 +1077,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
              pub(super) mod compact_payload;
              pub(super) mod empty_slots;
              pub(super) mod raw_owner;
+             mod retirement;
              mod reuse;
              mod ring;
              mod slot_link;
@@ -1116,19 +1132,11 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             "impl<T, S: SlotStorage<T>> Chunk<T, S> {",
             "pub(crate) fn with_consumer_entry(len: usize, entered: bool) -> Box<Self> {
                  Self::assemble(empty_slots::boxed_empty::<S>(len), entered)
-             }
-             #[inline(always)]
-             fn drop_slots(&mut self) {
-                 let mut remaining = &mut *self.slots;
-                 while let Some((slot, tail)) = remaining.split_first_mut() {
-                     unsafe { slot.drop_if_full() };
-                     remaining = tail;
-                 }
              } }",
         ) {
             problems.push((
                 1,
-                "chunk slot scan: drop_slots must run the recorded synchronous scan".to_owned(),
+                "chunk assembly must retain the original entered allocation path".to_owned(),
             ));
         }
         for (head, state, link, clear) in [
@@ -1216,6 +1224,81 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             ],
             "compact pointer native boundary",
         ));
+    }
+    if file == "queues/chunk/assembly/retirement.rs"
+        && !one_pool_item(
+            tokens,
+            "pub(in crate::queues::chunk) fn drop_slots(&mut self) {",
+            "proof_decl! { let tracked (state, view) = self.terminal.borrow_mut().tracked_take(); }
+        verus_exec_expr! {{
+            let mut remaining: &mut [S] = &mut self.slots;
+            let ghost original = remaining@;
+            let ghost mut index = 0int;
+            let tracked mut pending = state;
+            loop
+                invariant
+                    remaining@ == original.subrange(index, original.len() as int),
+                    0 <= index <= original.len() <= usize::MAX, remaining@.len() + index == original.len(),
+                    S::suffix(original, pending, index, view@),
+                ensures S::suffix(original, pending, original.len() as int, view@),
+                decreases remaining@.len(),
+            {
+                if remaining.is_empty() {
+                    break;
+                }
+                let split = remaining.split_at_mut(1);
+                let slot = &mut split.0[0];
+                let tail = split.1;
+                proof {
+                    assert(0 <= index < original.len() <= usize::MAX);
+                    assert((index as usize) as int == index);
+                    assert(*slot == original[(index as usize) as int]);
+                    assert(tail@ =~= original.subrange(index + 1, original.len() as int));
+                }
+                let _rest = S::drop_terminal(slot, sealed::key(), Ghost(original), Ghost(index as usize),
+                    Tracked(pending), Tracked(view));
+                remaining = tail;
+                proof {
+                    pending = _rest.get();
+                    index = index + 1;
+                }
+            }
+            proof { S::finish(original, pending, view@); }
+        }}
+    }",
+        )
+    {
+        problems.push((1, "chunk slot scan: drop_slots must run the recorded synchronous scan".to_owned()));
+    }
+    if file == "queues/chunk/retirement/slots.rs" {
+        for (header, dispatch) in [
+            (
+                "impl<T> SlotRetirement for TaggedSlot<T> {",
+                "drop_tagged_terminal(self, _slots, _index, _state, _view)",
+            ),
+            (
+                "impl<T: CompactPointer> SlotRetirement for PointerSlot<T> {",
+                "drop_compact_terminal(self, _slots, _index, _state, _view)",
+            ),
+        ] {
+            let expected = super::tokens::tokens(dispatch);
+            if !unique_item_body(tokens, header)
+                .and_then(|body| method_body(body, "drop_terminal"))
+                .is_some_and(|body| {
+                    executable_pool_tokens(body)
+                        .eq(expected.iter().map(|token| token.text.as_str()))
+                })
+            {
+                problems.push((
+                    1,
+                    "chunk slot scan must dispatch to its original typed slot".to_owned(),
+                ));
+            }
+        }
+        problems.extend(required_effects(tokens, &[
+            ("drop_tagged_terminal", "slot.drop_payload_if_full(); verus_exec_expr! { Tracked(TaggedTerminal { key, state: rest }) }"),
+            ("drop_compact_terminal", "slot.drop_payload_if_full(); verus_exec_expr! { Tracked(CompactTerminal { key, state: rest }) }"),
+        ], "chunk slot scan must invoke the native leaf"));
     }
     if file == "queues/chunk/tagged_payload.rs" {
         if !one_pool_item(

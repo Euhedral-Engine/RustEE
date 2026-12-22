@@ -16,6 +16,7 @@ pub(super) mod compact_allocation;
 pub(super) mod compact_payload;
 pub(super) mod empty_slots;
 pub(super) mod raw_owner;
+mod retirement;
 mod reuse;
 mod ring;
 mod slot_link;
@@ -244,16 +245,6 @@ impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {
 impl<T, S: SlotStorage<T>> Chunk<T, S> {
     pub(crate) fn with_consumer_entry(len: usize, entered: bool) -> Box<Self> {
         Self::assemble(empty_slots::boxed_empty::<S>(len), entered)
-    }
-
-    #[inline(always)]
-    fn drop_slots(&mut self) {
-        let mut remaining = &mut *self.slots;
-        while let Some((slot, tail)) = remaining.split_first_mut() {
-            // SAFETY: The mutable slice gives exclusive ownership of this slot.
-            unsafe { slot.drop_if_full() };
-            remaining = tail;
-        }
     }
 }
 
