@@ -85,7 +85,7 @@ use super::trusted::refs_model::{DebtDraft, EscrowRight, RawRetainer, RootPublic
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_model::{RecordDecrement, ReferenceUnits};
 #[cfg(verus_keep_ghost)]
-use super::trusted::rejected_records::{RejectedHandoff, covers_handoff};
+use super::trusted::rejected_records::{RejectedHandoff, RejectedRetirement, covers_handoff};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::group_view_history;
 #[cfg(verus_keep_ghost)]
@@ -1819,7 +1819,7 @@ impl BankedLifo {
             Tracked(records): Tracked<&IdStart::ready>, Tracked(epochs): Tracked<&IdStart::ready>, Ghost(actor): Ghost<Option<nat>>,
             Tracked(unspent): Tracked<Option<EscrowRight>>
             -> outcome: Tracked<(Ghost<(Option<RecordDecrement>, Option<(IdRelease, ThreadView)>)>,
-                Option<RawActorRight>, Option<bitmap_inventory::samples>, Ghost<Option<RawRetainer>>, Option<RejectedHandoff>)>
+                Option<RawActorRight>, Option<bitmap_inventory::samples>, Ghost<Option<RawRetainer>>, Option<RejectedHandoff>, Ghost<Option<RejectedRetirement>>)>
         requires
             held.is_some() == (id != FIRST_EPOCH), actor.is_some() ==> held.is_some(),
             self.free_records.started(*records), self.free_epochs.started(*epochs),
@@ -1849,6 +1849,15 @@ impl BankedLifo {
             },
             outcome@.0@.0.is_some() == held.is_some(),
             outcome@.2.is_some() == outcome@.0@.1.is_some(),
+            outcome@.5@.is_some() == (outcome@.0@.0.is_some() && outcome@.0@.0.unwrap().retiring_actor().is_some()),
+            outcome@.5@.is_some() ==> {
+                let dec = outcome@.0@.0.unwrap();
+                let attribution = outcome@.5@.unwrap();
+                &&& dec.retiring_actor() == actor && actor.is_some() && outcome@.0@.1.is_some()
+                &&& attribution.instance_id() == self.backing_id()
+                &&& attribution.key() == dec.subject.0
+                &&& attribution.value() == (outcome@.0@.1.unwrap().0.occupation, actor.unwrap())
+            },
             outcome@.3@.is_some() == (unspent.is_some() && outcome@.0@.0.unwrap().before > refs),
             outcome@.4.is_some() == outcome@.3@.is_some(),
             outcome@.3@.is_some() ==> {
@@ -1881,7 +1890,7 @@ impl BankedLifo {
     pub(super) fn release_record(&self, id: usize, refs: u64) {
         if id == FIRST_EPOCH {
             return {
-                proof_with! { |= Tracked((Ghost((None, None)), None, None, Ghost(None), None)) }
+                proof_with! { |= Tracked((Ghost((None, None)), None, None, Ghost(None), None, Ghost(None))) }
                 ()
             };
         }
@@ -1900,7 +1909,8 @@ impl BankedLifo {
         debug_assert!(before >= refs);
         proof_decl! {
             let ghost (prior, after, event) = released.1@;
-            let ghost decrement = RecordDecrement { subject, before, prior, after, event, view: vs@ };
+            let ghost zero = if released.0.is_some() { Some(released.0.unwrap().0.receipt) } else { None };
+            let ghost decrement = RecordDecrement { subject, zero, before, prior, after, event, view: vs@ };
         }
         if before == refs {
             proof_decl! { let tracked (zero, mut slot) = released.0.tracked_unwrap(); let ghost seen; }
@@ -1924,14 +1934,14 @@ impl BankedLifo {
             proof_with! { Tracked(vs), Tracked(zero), Tracked(slot), Tracked(records), Tracked(retired), Tracked(self.backing.borrow()) => Tracked(returned) }
             record.return_slot(&self.free_records, id);
             proof_decl! {
-                let tracked result = (Ghost((Some(decrement), Some((returned.0@, entered)))), released.2, Some(returned.1), released.3, released.4);
+                let tracked result = (Ghost((Some(decrement), Some((returned.0@, entered)))), released.2, Some(returned.1), released.3, released.4, returned.2);
             }
             return {
                 proof_with! { |= Tracked(result) }
                 ()
             };
         }
-        proof_decl! { let tracked result = (Ghost((Some(decrement), None)), released.2, None, released.3, released.4); }
+        proof_decl! { let tracked result = (Ghost((Some(decrement), None)), released.2, None, released.3, released.4, Ghost(None)); }
         proof_with! { |= Tracked(result) }
         ()
     }

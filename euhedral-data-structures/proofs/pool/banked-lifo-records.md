@@ -80,11 +80,14 @@ raw holders. The decrement receipt identifies a holder from the exact
 post-decrement membership. It remains a historical observation as the current holders change.
 
 The shared backing proof associates a rejected record with its counter
-birth and exact bitmap occupation. A winning raw pin or nonfinal decrement updates the holders during the
-physical count RMW. The final decrement leaves a retiring row and passes
-its exclusive token with the zero-count receipt. The bitmap's Release RMW
-consumes that row for the same occupation. Its backing receipt authorizes
-publishing the vacancy for reuse. The original rejection authority stays
+birth and exact bitmap occupation. A winning raw pin or nonfinal decrement
+updates the holders during the physical count RMW. The final decrement
+carries the count machine's exact zero receipt, which identifies any
+rejected birth and the raw actor whose release reached zero. The exclusive
+retiring row stays assigned to that actor through epoch cleanup. The
+bitmap's Release RMW consumes the row. Its attribution identifies the
+backing registry, counter birth, occupation, and actor. The backing
+receipt authorizes publishing the vacancy for reuse. The original rejection authority stays
 in the backing after retirement. The rejecting decrement publishes a
 persistent receipt for the same occupation and count stamp. The caller
 uses it to recover the proposing actor. The allocator's same-revision

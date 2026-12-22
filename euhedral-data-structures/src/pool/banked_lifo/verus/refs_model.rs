@@ -68,7 +68,7 @@ pub ghost struct RefState {
     pub raw_units: Map<nat, RefUnit>,
     pub escrowed: bool,
     pub rejected: bool,
-    pub zero_rejection: Option<(nat, MetadataBinding)>,
+    pub zero_rejection: Option<(nat, MetadataBinding, nat)>,
     pub coverage_updated: Option<nat>,
 }
 
@@ -142,6 +142,7 @@ pub(in crate::pool::banked_lifo) proof fn carries_raw_join(
 
 pub ghost struct RecordDecrement {
     pub subject: ((InstanceId, nat), RecordPublication),
+    pub zero: Option<ref_model::zero>,
     pub before: u64,
     pub prior: AtomicPointsTo<u64>,
     pub after: AtomicPointsTo<u64>,
@@ -150,6 +151,12 @@ pub ghost struct RecordDecrement {
 }
 
 impl RecordDecrement {
+    pub(in crate::pool::banked_lifo) open spec fn retiring_actor(self) -> Option<nat> {
+        if self.zero.is_some() && self.zero.unwrap().value().2.is_some() {
+            Some(self.zero.unwrap().value().2.unwrap().2)
+        } else { None }
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn witnessed(
         self, count: &ReferenceCount, amount: u64, entered: ThreadView,
     ) -> bool {
@@ -164,6 +171,17 @@ impl RecordDecrement {
         &&& self.after.hist().is_max_timestamp(self.event.load_timestamp + 1)
         &&& self.event.success_order == Ordering::AcqRel
         &&& self.event.failure_order.is_none() && self.event.weak.is_none()
+        &&& self.zero.is_some() == (self.before == amount)
+        &&& self.zero.is_some() ==> {
+            let zero = self.zero.unwrap();
+            &&& zero.instance_id() == id
+            &&& zero.value().0 == self.event.load_timestamp + 1
+            &&& zero.value().1 == self.event.store_message_view
+            &&& zero.value().2.is_some() ==> {
+                let (rejected_birth, binding, _) = zero.value().2.unwrap();
+                rejected_birth == birth && binding == origin.binding
+            }
+        }
         &&& update_success(self.prior, self.after, entered, self.view,
             self.before, (self.before - amount) as u64, Ordering::AcqRel, self.event)
     }
@@ -564,7 +582,7 @@ tokenized_state_machine! {
             #[sharding(variable)]
             pub state: RefState,
             #[sharding(option)]
-            pub zero: Option<(nat, ThreadView, Option<(nat, MetadataBinding)>)>,
+            pub zero: Option<(nat, ThreadView, Option<(nat, MetadataBinding, nat)>)>,
             #[sharding(multiset)]
             pub refs: Multiset<RefUnit>,
             #[sharding(storage_option)]
@@ -741,7 +759,7 @@ tokenized_state_machine! {
         }
 
         transition! {
-            publish(previous: (nat, ThreadView, Option<(nat, MetadataBinding)>), at: nat, count: nat, message: ThreadView, lease: RecordLease) {
+            publish(previous: (nat, ThreadView, Option<(nat, MetadataBinding, nat)>), at: nat, count: nat, message: ThreadView, lease: RecordLease) {
                 require(0 < count <= pre.slot_catalog.1 + 1);
                 require(at > pre.state.region.first && at > pre.state.region.last);
                 require(pre.state.raw.dom().is_empty());
@@ -796,7 +814,7 @@ tokenized_state_machine! {
                 require(0 < pre.state.count <= pre.state.raw.dom().len());
                 remove escrow_rights -= [birth => ()];
                 let row = RejectedCoverage { birth, binding: pre.state.publication.unwrap().binding,
-                    at: pre.state.region.last, raw: Some(pre.state.raw_units.dom()) };
+                    at: pre.state.region.last, raw: Some(pre.state.raw_units.dom()), retiring_actor: None };
                 add rejections += [birth => row];
                 update state = RefState { rejected: true, coverage_updated: Some(row.at), ..pre.state };
             }
@@ -813,10 +831,10 @@ tokenized_state_machine! {
                 require(pre.state.coverage_updated.is_none() || pre.state.coverage_updated.unwrap() < at);
                 let row = if pre.state.rejected {
                     RejectedCoverage { birth: pre.state.region.first, binding: pre.state.publication.unwrap().binding,
-                        at, raw: Some(pre.state.raw_units.dom()) }
+                        at, raw: Some(pre.state.raw_units.dom()), retiring_actor: None }
                 } else {
-                    let (birth, binding) = pre.state.zero_rejection.unwrap();
-                    RejectedCoverage { birth, binding, at, raw: None }
+                    let (birth, binding, actor) = pre.state.zero_rejection.unwrap();
+                    RejectedCoverage { birth, binding, at, raw: None, retiring_actor: Some(actor) }
                 };
                 add coverage_updates += [at => row];
                 update state = RefState { coverage_updated: Some(at), ..pre.state };
@@ -930,8 +948,9 @@ tokenized_state_machine! {
                     Map::empty()
                 };
                 withdraw raw_rights -= (removed);
+                require(pre.state.rejected ==> actor.is_some() && actor.unwrap() < pre.slot_catalog.1);
                 let zero_rejection = if pre.state.rejected {
-                    Some((pre.state.region.first, pre.state.publication.unwrap().binding))
+                    Some((pre.state.region.first, pre.state.publication.unwrap().binding, actor.unwrap()))
                 } else { None };
                 add zero += Some((region.first, message, zero_rejection));
                 withdraw stored_lease -= Some(pre.state.lease.unwrap());
@@ -945,7 +964,7 @@ tokenized_state_machine! {
         }
 
         property! {
-            zero_owner(receipt: (nat, ThreadView, Option<(nat, MetadataBinding)>)) {
+            zero_owner(receipt: (nat, ThreadView, Option<(nat, MetadataBinding, nat)>)) {
                 have zero >= Some(receipt);
                 assert(pre.state.count == 0);
                 assert(!pre.state.rejected);
@@ -1089,7 +1108,7 @@ tokenized_state_machine! {
 
         #[inductive(publish)]
         fn publish_inductive(
-            pre: Self, post: Self, previous: (nat, ThreadView, Option<(nat, MetadataBinding)>), at: nat, count: nat, message: ThreadView, lease: RecordLease,
+            pre: Self, post: Self, previous: (nat, ThreadView, Option<(nat, MetadataBinding, nat)>), at: nat, count: nat, message: ThreadView, lease: RecordLease,
         ) {
             units_weight(RefUnit { raw: None, birth: at, view: message }, count);
             assert(pre.refs.len() == 0);
@@ -1162,14 +1181,20 @@ pub tracked struct ZeroReferenceCount {
 }
 
 impl ZeroReferenceCount {
+    pub(in crate::pool::banked_lifo) open spec fn rejected_birth(self) -> Option<(InstanceId, nat)> {
+        if self.receipt.value().2.is_some() {
+            Some((self.receipt.instance_id(), self.receipt.value().2.unwrap().0))
+        } else { None }
+    }
+
     pub(in crate::pool::banked_lifo) closed spec fn bitmap_ready(self) -> bool {
         &&& self.retiring.is_none()
         &&& match self.receipt.value().2 {
             None => self.retirement_returned.is_none(),
-            Some((birth, binding)) => {
+            Some((birth, binding, actor)) => {
                 &&& self.retirement_returned.is_some()
                 &&& self.retirement_returned.unwrap().key() == (self.receipt.instance_id(), birth)
-                &&& self.retirement_returned.unwrap().value() == binding.occupation
+                &&& self.retirement_returned.unwrap().value() == (binding.occupation, actor)
             },
         }
     }
@@ -1181,13 +1206,14 @@ impl ZeroReferenceCount {
         &&& if self.receipt.value().2.is_none() {
             self.retiring.is_none()
         } else {
-            let (birth, binding) = self.receipt.value().2.unwrap();
+            let (birth, binding, actor) = self.receipt.value().2.unwrap();
             &&& binding.occupation == occupation
             &&& self.retiring.is_some()
             &&& registry == Some(self.retiring.unwrap().instance_id())
             &&& self.retiring.unwrap().key() == (self.receipt.instance_id(), birth)
             &&& self.retiring.unwrap().value().binding == binding
             &&& self.retiring.unwrap().value().raw.is_none()
+            &&& self.retiring.unwrap().value().retiring_actor == Some(actor)
         }
     }
 
@@ -1221,6 +1247,14 @@ impl ZeroReferenceCount {
         ensures
             final(self).bitmap_ready(), final(self).point == old(self).point,
             final(self).receipt == old(self).receipt,
+            final(self).retirement_returned.is_some() == old(self).retiring.is_some(),
+            final(self).retirement_returned.is_some() == old(self).receipt.value().2.is_some(),
+            final(self).retirement_returned.is_some() ==> {
+                let returned = final(self).retirement_returned.unwrap();
+                &&& returned.instance_id() == old(backing).0.id()
+                &&& returned.key() == old(self).rejected_birth().unwrap()
+                &&& returned.value() == (occupation, old(self).retiring.unwrap().value().retiring_actor.unwrap())
+            },
             BackingPred::well_formed(*final(backing), old(backing).0.id()),
             final(backing).0 == old(backing).0,
     {
@@ -1264,6 +1298,7 @@ pub ghost struct RejectedCoverage {
     pub binding: MetadataBinding,
     pub at: nat,
     pub raw: Option<Set<nat>>,
+    pub retiring_actor: Option<nat>,
 }
 
 /// A raw actor's reference remaining at the rejected candidate's decrement.
