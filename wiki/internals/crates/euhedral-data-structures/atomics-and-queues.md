@@ -82,7 +82,9 @@ the front slot for an item. [Idle queue size](../../../../euhedral-data-structur
 
    A compact slot lends a shared reference directly from the stored pointer word. Shared access
    preserves the word without writing to it and retains the original pointer and ownership for
-   recovery. The [`CompactPointer` safety contract](../../../../euhedral-data-structures/src/queues/chunk.rs)
+   recovery. Each conversion preserves the logical item. A shared view already exposes that item
+   before recovery, and recovery preserves any changes made through valid shared access to the
+   separate pointee. The [`CompactPointer` safety contract](../../../../euhedral-data-structures/src/queues/chunk.rs)
    covers representation, shared access, and conversions. Eight `PointerSlot`s fit into a single
    64-byte cache line on 64-bit targets, and publishing is a single `Release` store.
 

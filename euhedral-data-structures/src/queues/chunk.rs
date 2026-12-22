@@ -71,6 +71,10 @@ const LINK_PTR: *mut u8 = ptr::without_provenance_mut(LINK_ADDRESS);
 /// - [`from_raw`](Self::from_raw) reconstructs `Self` from a pointer previously returned by
 ///   [`into_raw`](Self::into_raw) without losing provenance.
 /// - Both conversions return normally on valid inputs.
+/// - Each conversion preserves the logical item, including its observable pointee state. An
+///   in-place shared view of the word returned by `into_raw` must already expose the same item
+///   before `from_raw` runs. Recovery preserves the item as it exists at that time, including
+///   any changes made through permitted shared access.
 /// - Forming an in-place `&Self` over the stored pointer word is valid for the lifetime of
 ///   the slot borrow.
 /// - Shared access must never write to that word, even to store the same bits. It must preserve
@@ -79,9 +83,11 @@ const LINK_PTR: *mut u8 = ptr::without_provenance_mut(LINK_ADDRESS);
 ///   and synchronization rules permit it.
 pub unsafe trait CompactPointer: Sized {
     /// Consumes `self` and returns its non-null, at-least-2-byte-aligned raw pointer.
+    /// The in-place shared view of the returned word preserves the logical item.
     fn into_raw(self) -> *mut u8;
 
-    /// Reconstructs `Self` from a raw pointer previously produced by [`into_raw`](Self::into_raw).
+    /// Reconstructs `Self` from a raw pointer previously produced by [`into_raw`](Self::into_raw),
+    /// preserving the item and any permitted changes made since conversion.
     ///
     /// # Safety
     ///

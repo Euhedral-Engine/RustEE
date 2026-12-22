@@ -147,7 +147,8 @@ impl Drop for AlignedItem {
 
 // SAFETY: `AlignedItem` is transparent over an owned `NonNull<AlignedInner>` with at least
 // two-byte alignment. A shared reference reads the separate allocation and preserves the
-// pointer word and ownership. Both conversions preserve provenance and return normally.
+// pointer word and ownership. Both conversions preserve provenance and the observable item,
+// including the current ID, and return normally.
 unsafe impl CompactPointer for AlignedItem {
     fn into_raw(self) -> *mut u8 {
         let this = std::mem::ManuallyDrop::new(self);
@@ -181,8 +182,12 @@ fn pointer_slot_is_8_bytes_and_handles_empty_link_full_transitions_and_drop() {
     unsafe { slot.publish(item) };
     assert_eq!(slot.state(), FULL);
     let peeked = unsafe { slot.peek() };
+    assert_eq!(peeked.ptr, owned);
     assert_eq!(peeked.id(), 42);
     peeked.update_id(43);
+    let peeked_again = unsafe { slot.peek() };
+    assert_eq!(peeked_again.ptr, owned);
+    assert_eq!(peeked_again.id(), 43);
     let taken = unsafe { slot.take() };
     assert_eq!(slot.state(), EMPTY);
     assert_eq!(taken.ptr, owned);

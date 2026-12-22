@@ -703,7 +703,8 @@ unsafe impl Send for FrameBox {}
 // pointer with full `FrameInner<F>` provenance matching `FrameBox`'s in-memory representation.
 // A shared `FrameBox` borrows that same `NonNull`. Shared access can inspect the separate frame
 // allocation and preserves the stored pointer and its ownership.
-// `ManuallyDrop`, the pointer casts, and reconstruction from a valid non-null pointer return normally.
+// Both conversions preserve the frame and its observable state. The shared representation exposes
+// that frame before recovery. `ManuallyDrop`, pointer casts and reconstruction return normally.
 unsafe impl CompactPointer for FrameBox {
     #[inline]
     fn into_raw(self) -> *mut u8 {
@@ -881,7 +882,8 @@ pub struct TypedFrame<F> {
 // and provenance.
 // A shared `TypedFrame<F>` borrows the same `FrameBox` word. Shared access to the separate header
 // and body preserves the word and the original frame allocation's ownership.
-// Both conversions delegate to the non-unwinding `FrameBox` implementations.
+// Both conversions delegate to the lossless, non-unwinding `FrameBox` implementations.
+// The shared representation already exposes the same typed frame before recovery.
 unsafe impl<F: Frame> CompactPointer for TypedFrame<F> {
     #[inline]
     fn into_raw(self) -> *mut u8 {

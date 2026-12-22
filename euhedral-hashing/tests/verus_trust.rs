@@ -52,6 +52,31 @@ const PLAIN_QUEUE_CALLBACKS_SHA256: &str =
 const CALLBACK_INVOCATIONS: &str =
     "euhedral-data-structures/src/queues/plain_queue/callbacks/invocation.rs";
 
+const COMPACT_POINTER_SOURCE: &str = "euhedral-data-structures/src/queues/chunk.rs";
+const COMPACT_POINTER_CONTRACT_SHA256: &str =
+    "7889505af42d63bc760d3ee648b4192fa7d12fa15ca0292d407b5eadca3f761f";
+
+// The exact public safety contract supports the compact conversion and borrow boundaries.
+fn compact_pointer_contract_is_recorded(source: &str) -> bool {
+    const DECLARATION: &str = "pub unsafe trait CompactPointer: Sized {";
+    let Some((before, after)) = source.split_once(DECLARATION) else {
+        return false;
+    };
+    if after.contains(DECLARATION) {
+        return false;
+    }
+    let Some((_, docs)) = before.rsplit_once("\n\n") else {
+        return false;
+    };
+    let Some(end) = after.find("\n}\n") else {
+        return false;
+    };
+    let start = before.len() - docs.len();
+    let end = before.len() + DECLARATION.len() + end + 2;
+    docs.lines().all(|line| line.starts_with("///"))
+        && sha256(source[start..end].as_bytes()) == COMPACT_POINTER_CONTRACT_SHA256
+}
+
 /// What the check finds: the problems, and the file list each crate with labelled files should have.
 struct Checked {
     problems: Vec<String>,
@@ -97,6 +122,9 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
                 1,
                 "callback ownership: audited source differs from its pin".to_owned(),
             ));
+        }
+        if source.path == COMPACT_POINTER_SOURCE && !compact_pointer_contract_is_recorded(&source.text) {
+            lines.push((1, "compact pointer conversions: the public safety contract differs from its pin".to_owned()));
         }
         if source.path == CALLBACK_INVOCATIONS {
             lines.extend(callback_invocation_problems(tokens));
@@ -1458,4 +1486,30 @@ fn a_file_list_changes_with_a_trusted_file_or_a_label() {
     assert_ne!(base, list(&[("src/lib.rs", &edited)]));
     assert_ne!(base, list(&[("src/lib.rs", &proven)]));
     assert!(list(&[("src/lib.rs", "pub fn f() {}\n")]).is_empty());
+}
+
+#[test]
+fn compact_conversion_audit_requires_the_item_visible_in_place_and_at_recovery() {
+    let (_, _, sources) = read_workspace();
+    let declaration = &sources.iter().find(|source| source.path == COMPACT_POINTER_SOURCE).unwrap().text;
+    assert!(compact_pointer_contract_is_recorded(declaration));
+    for weakening in [
+        declaration.replace("Each conversion preserves the logical item", "Each conversion preserves the pointer"),
+        declaration.replace("before `from_raw` runs", "after `from_raw` runs"),
+        declaration.replace("any changes made through permitted shared access", "the state before shared access"),
+    ] {
+        assert_ne!(weakening, *declaration);
+        assert!(!compact_pointer_contract_is_recorded(&weakening));
+    }
+
+    let path = "euhedral-data-structures/tests/unit/queues/chunk.rs";
+    let implementation = &sources.iter().find(|source| source.path == path).unwrap().text;
+    let changed = implementation.replace(
+        "let this = std::mem::ManuallyDrop::new(self);",
+        "let this = std::mem::ManuallyDrop::new(self); unsafe { this.ptr.as_ref() }.id.set(0);",
+    );
+    assert_ne!(changed, *implementation);
+    assert!(cleanup_effect_problems(path, &tokens(&changed))
+        .iter()
+        .any(|(_, problem)| problem.contains("compact pointer conversions: into_raw")));
 }
