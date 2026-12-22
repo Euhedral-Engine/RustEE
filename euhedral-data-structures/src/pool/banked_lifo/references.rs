@@ -39,9 +39,9 @@ use super::trusted::refs_history::{
 use super::trusted::refs_model::DebtDraft;
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_model::{
-    EscrowRight, RecordLease, RefUnit, ReferenceUnits, RootPublication, ZeroReferenceCount,
-    carries_raw, debt_covered, preserve_debt_cover, raw_unit, release_debt_cover, units,
-    units_weight,
+    EscrowRight, RawRetainer, RecordDecrement, RecordLease, RefUnit, ReferenceUnits,
+    RootPublication, ZeroReferenceCount, carries_raw, debt_covered, preserve_debt_cover, raw_unit,
+    release_debt_cover, units, units_weight,
 };
 #[cfg(verus_keep_ghost)]
 use super::trusted::root_records::{RootBudget, RootPinSource, RootZeroProgress};
@@ -402,6 +402,7 @@ impl ReferenceCount {
         requires
             self.wf(), zero.ready(self, old(vs)@), 0 < count <= self.slot_catalog().1 as u64 + 1,
             lease.key() == self.key(), lease.writer_matches(), lease.registered(),
+            lease.publication(old(vs)@).initial_references() == count,
             lease.fields().seen(old(vs)@), lease.fields().first_debt == lease.fields().debt.last,
             lease.owns_epoch(old(vs)@), lease.epoch().unwrap().idle(),
             lease.epoch_identity().birth.is_some() ==> lease.epoch_identity().key.registry == self.epoch_ids(),
@@ -415,6 +416,7 @@ impl ReferenceCount {
             final(vs)@.contains(old(vs)@),
             published@.1.instance_id() == self.id(),
             published@.1.value() == lease.publication(final(vs)@),
+            published@.1.value().initial_references() == count,
             published@.2.instance_id() == published@.1.instance_id(),
             published@.2.key() == published@.1.key(),
             published@.2.value() == published@.1.value(),
@@ -764,11 +766,17 @@ impl ReferenceCount {
     #[inline]
     #[verus_spec(before =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<ReferenceUnits>, Tracked(backing): Tracked<&BackingInvariant>,
-            Tracked(raw): Tracked<Option<&SlotActorCatalog>>, Ghost(actor): Ghost<Option<nat>>
+            Tracked(raw): Tracked<Option<&SlotActorCatalog>>, Ghost(actor): Ghost<Option<nat>>,
+            Tracked(unspent): Tracked<Option<EscrowRight>>
             -> receipt: Tracked<(Option<(ZeroReferenceCount, RecordLease)>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>,
-                Option<RawActorRight>)>
+                Option<RawActorRight>, Ghost<Option<RawRetainer>>)>
         requires self.wf(), held.acquired(self, old(vs)@, amount), carries_raw(held.token.multiset(), actor),
             raw.is_some() == actor.is_some(),
+            unspent.is_some() ==> {
+                &&& actor.is_none()
+                &&& unspent.unwrap().instance_id() == self.id() && unspent.unwrap().key() == held.birth
+                &&& held.publication.value().initial_references() == amount
+            },
             raw.is_some() ==> (raw.unwrap().id(), raw.unwrap().capacity()) == self.slot_catalog(),
             backing.namespace() != self.namespace(),
             backing.constant() == (self.key().budget.0, self.backing_id()),
@@ -791,6 +799,12 @@ impl ReferenceCount {
                 let permit = receipt@.2.unwrap();
                 permit.instance_id() == self.slot_catalog().0 && permit.key() == actor.unwrap() && permit.value().is_none()
             }
+            &&& receipt@.3@.is_some() == (unspent.is_some() && before > amount)
+            &&& receipt@.3@.is_some() ==> {
+                let subject = ((held.publication.instance_id(), held.birth), held.publication.value());
+                receipt@.3@.unwrap().witnessed(RecordDecrement { subject, before, prior, after, event, view: final(vs)@ },
+                    self.slot_catalog(), amount)
+            }
             &&& receipt@.0.is_some() == (before == amount)
             &&& receipt@.0.is_some() ==> {
                 let (zero, lease) = receipt@.0.unwrap();
@@ -812,7 +826,7 @@ impl ReferenceCount {
         no_unwind
     )]
     pub(super) fn release(&self, amount: u64) -> u64 {
-        proof_decl! { let tracked zero; let ghost evidence; let tracked returned; }
+        proof_decl! { let tracked zero; let ghost evidence; let tracked returned; let ghost retained; }
         let value = verus_exec_expr! {{
             let value;
             open_atomic_invariant!(backing.inner() => registered => {
@@ -849,6 +863,14 @@ impl ReferenceCount {
                             pin_limit(self.slot_catalog().1));
                         self.log.borrow().append(event.load_timestamp + 1, next, event.store_message_view, &mut writes);
                         let old_model = state.value();
+                        if unspent.is_some() {
+                            let tracked right = unspent.tracked_borrow();
+                            self.model.borrow().observe_unspent_escrow(held.birth, &state, right);
+                            assert(old_model.birth_count == amount);
+                            assert(!old_model.escrowed);
+                            assert(word > amount ==> !old_model.raw.dom().is_empty());
+                        }
+
                         let debt = old_model.lease.unwrap().fields().debt;
                         let held_units = held.token.multiset();
                         self.model.borrow().observe_raw_pins(&state);
@@ -907,6 +929,18 @@ impl ReferenceCount {
                         } else {
                             None
                         };
+                        if unspent.is_some() && word > amount {
+                            assert(state.value().raw == old_model.raw);
+                            self.model.borrow().reject(held.birth, &mut state, unspent.tracked_unwrap());
+                            assert(state.value().raw == old_model.raw);
+                            let raw_actor = state.value().raw.dom().choose();
+                            let subject = ((held.publication.instance_id(), held.birth), held.publication.value());
+                            let decrement = RecordDecrement { subject, before: word, prior: before, after: point,
+                                event, view: vs@ };
+                            retained = Some(RawRetainer::capture(self.model.borrow(), &state, raw_actor, decrement, amount));
+                        } else {
+                            retained = None;
+                        }
                         evidence = (before, point, event);
                         contents = (point, (state, writes));
                     }
@@ -914,7 +948,7 @@ impl ReferenceCount {
             });
             value
         }};
-        proof_with! { |= Tracked((zero, Ghost(evidence), returned)) }
+        proof_with! { |= Tracked((zero, Ghost(evidence), returned, Ghost(retained))) }
         value
     }
 }

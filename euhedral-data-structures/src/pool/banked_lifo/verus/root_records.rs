@@ -32,7 +32,8 @@ use super::metadata::MetadataKey;
 use super::pending::BackedPop;
 use super::refs_history::{PinUpdate, RawRecordPin};
 use super::refs_model::{
-    DebtDraft, EscrowRight, RecordDecrement, RecordPublication, ReferenceUnits, RootPublication,
+    DebtDraft, EscrowRight, RawRetainer, RecordDecrement, RecordPublication, ReferenceUnits,
+    RootPublication,
 };
 use super::startup::RecordAllocation;
 
@@ -71,6 +72,7 @@ pub(in crate::pool::banked_lifo) tracked struct CohortRemoval {
     pub tracked actor: Option<SlotActor>,
     pub tracked candidate_loan: Option<CandidateLoan>,
     pub tracked retired_candidate: Option<bitmap_inventory::samples>,
+    pub ghost retainer: Option<RawRetainer>,
     pub tracked owner: Option<LinkOwner>,
     pub tracked retry: Option<(BackedPop, Option<ReferenceUnits>)>,
     pub tracked epoch_permit: Option<ChargeTicket>,
