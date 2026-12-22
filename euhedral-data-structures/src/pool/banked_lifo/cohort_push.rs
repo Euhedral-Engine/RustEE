@@ -48,7 +48,7 @@ impl BankedLifo {
         &&& head.uses(self, link_ns) && self.record_allocation_shape() && self.owns_debt_registry()
         &&& self.backing_namespace() != head.fast.tagged.namespace()
         &&& self.debt_namespace() != self.backing_namespace() && self.debt_namespace() != head.fast.tagged.namespace()
-        &&& expected != UNINITIALIZED && next != UNINITIALIZED
+        &&& expected != UNINITIALIZED
         &&& actors.actor.is_none()
         &&& self.free_records.inventory_namespace() != head.fast.tagged.namespace()
         &&& self.free_records.inventory_namespace() != self.backing_namespace()
@@ -101,8 +101,10 @@ impl BankedLifo {
             Tracked(catalog): Tracked<Option<&SlotActorCatalog>>, Tracked(actors): Tracked<CohortActorEdit<'_>>, Tracked(loan): Tracked<CandidateLoan>
             -> receipt: Tracked<(CohortCas, Option<RootProposal>, Option<RootEdit>, Option<ReferenceUnits>,
                 Option<DebtCommitted>, CohortActorEffect, Option<CandidateLoan>)>
-        requires self.push_comparison_input(head, expected, next, old(view)@, link_ns,
-            previous, following, proposal, edit, pin, catalog, actors, loan),
+        requires
+            next != UNINITIALIZED,
+            self.push_comparison_input(head, expected, next, old(view)@, link_ns,
+                previous, following, proposal, edit, pin, catalog, actors, loan),
         ensures
             final(view)@.contains(old(view)@),
             receipt@.6 == if pushed { None } else { Some(loan) },
