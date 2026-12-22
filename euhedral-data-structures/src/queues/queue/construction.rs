@@ -198,9 +198,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             let tracked _consumer_seen;
             let tracked _first_slots;
             let tracked pending;
+            let tracked _words;
         }
         let core = {
-            proof_with! { => (Tracked(_producer), Tracked(_producer_seen), Tracked(_consumer), Tracked(_consumer_seen), Tracked(_first_slots), Tracked(pending)) }
+            proof_with! { => (Tracked(_producer), Tracked(_producer_seen), Tracked(_consumer), Tracked(_consumer_seen), Tracked(_first_slots), Tracked(pending), Tracked(_words)) }
             Core::new(chunk_size, max_pooled_chunks, false, false)
         };
         proof_with! { Tracked(pending) }
@@ -315,9 +316,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             let tracked consumer_seen;
             let tracked _first_slots;
             let tracked pending;
+            let tracked _words;
         }
         let core = {
-            proof_with! { => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(_first_slots), Tracked(pending)) }
+            proof_with! { => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(_first_slots), Tracked(pending), Tracked(_words)) }
             Core::new(chunk_size, max_pooled_chunks, !P::MULTI, !C::MULTI)
         };
         let out = {
