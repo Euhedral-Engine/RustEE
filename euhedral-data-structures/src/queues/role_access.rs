@@ -298,16 +298,21 @@ impl RoleFlag {
     )]
     pub(super) fn enroll_initial_held_reader(&self) {
         proof_decl! {
-            let tracked request = match initial {
-                Some((right, lease)) => Some((right.claim, lease)),
-                None => None,
+            let tracked request = if initial.is_some() {
+                let tracked (right, lease) = initial.tracked_unwrap();
+                Some((right.claim, lease))
+            } else {
+                None
             };
         }
         let _enrolled = verus_exec_expr! { self.0.enroll_initial_held_reader(Tracked(request)) };
         proof_decl! {
-            let tracked enrolled = match _enrolled.get() {
-                Some((claim, lease, receipt)) => Some((RoleRight { cell: self.loc(), claim }, lease, receipt)),
-                None => None,
+            let tracked enrollment = _enrolled.get();
+            let tracked enrolled = if enrollment.is_some() {
+                let tracked (claim, lease, receipt) = enrollment.tracked_unwrap();
+                Some((RoleRight { cell: self.loc(), claim }, lease, receipt))
+            } else {
+                None
             };
         }
         proof_with! { |= Tracked(enrolled) }

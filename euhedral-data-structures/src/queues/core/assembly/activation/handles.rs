@@ -55,9 +55,9 @@ pub tracked struct BoundedActors<T, S: SlotStorage<T>> {
 
 #[verifier::reject_recursive_types(T)]
 #[verifier::reject_recursive_types(S)]
-pub tracked enum BoundedHandleStart<T, S: SlotStorage<T>> {
-    Attached(BoundedActors<T, S>),
-    Detached(BoundedStart<T, S>),
+pub tracked struct BoundedHandleStart<T, S: SlotStorage<T>> {
+    pub(in crate::queues) tracked attached: Option<BoundedActors<T, S>>,
+    pub(in crate::queues) tracked detached: Option<BoundedStart<T, S>>,
 }
 
 } // verus!

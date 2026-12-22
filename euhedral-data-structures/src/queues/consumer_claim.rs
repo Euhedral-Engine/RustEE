@@ -489,13 +489,13 @@ impl QueueClaim {
         let tracked enrolled;
         open_atomic_invariant!(self.invariant.borrow().tracked_borrow().inner() => state => {
             proof {
-                enrolled = match initial {
-                    Some((mut token, lease)) => {
-                        let tracked (next, receipt) = self.enroll_held(state, &mut token, &lease);
-                        state = next;
-                        Some((token, lease, receipt))
-                    }
-                    None => None,
+                enrolled = if initial.is_some() {
+                    let tracked (mut token, lease) = initial.tracked_unwrap();
+                    let tracked (next, receipt) = self.enroll_held(state, &mut token, &lease);
+                    state = next;
+                    Some((token, lease, receipt))
+                } else {
+                    None
                 };
             }
         });

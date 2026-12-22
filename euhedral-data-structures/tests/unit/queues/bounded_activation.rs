@@ -7,7 +7,6 @@ use super::queue::role_types::{
 };
 use super::queue_utils::MAX_SIZE;
 use super::{CompactPointer, Multi, PointerSlot, Queue, Single};
-use crate::queues::core::assembly::activation::BoundedHandleStart;
 use vstd::prelude::*;
 
 #[verus_verify]
@@ -56,46 +55,43 @@ fn the_bounded_tagged_handles_share_the_installed_original_slots() {
         assert(queue.consumer_here(&consumer) && consumer.can_use(consumer_seen@));
         queue.bound_handle_start_at_core(5, &start, &producer, &consumer);
         assert(queue.arc() == producer.arc() && queue.arc() == consumer.arc());
-        match start {
-            BoundedHandleStart::Attached(actors) => {
-                let ghost core = &*queue.arc();
-                let ghost protocol = core.tagged_bounded_protocol();
-                crate::queues::chunk::empty_slots::tagged_bounded_slots_match(protocol, actors.binding@.slot_values(), actors.key@,
-                    crate::queues::core::assembly::activation::bounded_slot_namespace(), actors.reader.id(), actors.writer.id(), actors.slots_seen@);
-                core.bind_original_slots(actors.binding@.pointer(), actors.binding@.slot_values());
-                assert(protocol.matches_core(core));
-                assert(actors.key@.head_chunk == core.head_chunk_id());
-                assert(actors.key@.head == core.head_counter().loc());
-                assert(protocol.reader_id() == actors.reader.id() && protocol.writer_id() == actors.writer.id());
-                assert(protocol.initial_view() == actors.slots_seen@);
-                assert(core.reader_enrolled(actors.reader.id()));
-                assert(consumer.carried_reader().unwrap().physical() == actors.reader);
-                assert(consumer.carried_reader().unwrap().head() == core.head_counter().loc());
-                assert(consumer.can_release(consumer_seen@));
-                assert(!actors.reader@.parked && !actors.reader@.claimed && actors.reader@.ticket == 0);
-                let ghost tickets = actors.writer@.tickets;
-                let ghost origin = actors.entry.origin();
-                assert(tickets.valid() && tickets.visible(actors.words_seen@));
-                assert(tickets.positions().head == core.head_counter().loc());
-                assert(tickets.tail_word().loc() == core.tail_counter().loc());
-                assert(tickets.epoch_word().loc() == core.epoch_counter().loc());
-                assert(tickets.positions().bounded);
-                assert(tickets.positions().window == 2 * actors.key@.capacity);
-                assert(tickets.positions().tail == 0 && tickets.positions().epoch == tickets.positions().window);
-                assert(actors.entry.current_for(tickets));
-                assert(actors.initial_head.valid());
-                assert(actors.initial_head.word().loc() == core.head_counter().loc());
-                assert(actors.initial_head.positions()[actors.initial_head.tip()] == 0);
-                assert(actors.entry.entered(actors.initial_head));
-                assert(actors.entry.start() == 0 && actors.entry.floor() == Some(origin));
-                assert(crate::queues::verus::bounded_reuse_view::covers_head_message(actors.initial_head, origin));
-                assert(actors.entry.owner() == core.head_counter().loc());
-                assert(actors.entry.marker() == tickets.positions().current);
-                assert(origin.head == core.head_counter().loc() && origin.position == 0);
-                assert(actors.words_seen@.contains(origin.seen));
-            }
-            BoundedHandleStart::Detached(_) => { assert(false); }
-        }
+        assert(start.attached.is_some() && start.detached.is_none());
+        let tracked actors = start.attached.tracked_unwrap();
+        let ghost core = &*queue.arc();
+        let ghost protocol = core.tagged_bounded_protocol();
+        crate::queues::chunk::empty_slots::tagged_bounded_slots_match(protocol, actors.binding@.slot_values(), actors.key@,
+            crate::queues::core::assembly::activation::bounded_slot_namespace(), actors.reader.id(), actors.writer.id(), actors.slots_seen@);
+        core.bind_original_slots(actors.binding@.pointer(), actors.binding@.slot_values());
+        assert(protocol.matches_core(core));
+        assert(actors.key@.head_chunk == core.head_chunk_id());
+        assert(actors.key@.head == core.head_counter().loc());
+        assert(protocol.reader_id() == actors.reader.id() && protocol.writer_id() == actors.writer.id());
+        assert(protocol.initial_view() == actors.slots_seen@);
+        assert(core.reader_enrolled(actors.reader.id()));
+        assert(consumer.carried_reader().unwrap().physical() == actors.reader);
+        assert(consumer.carried_reader().unwrap().head() == core.head_counter().loc());
+        assert(consumer.can_release(consumer_seen@));
+        assert(!actors.reader@.parked && !actors.reader@.claimed && actors.reader@.ticket == 0);
+        let ghost tickets = actors.writer@.tickets;
+        let ghost origin = actors.entry.origin();
+        assert(tickets.valid() && tickets.visible(actors.words_seen@));
+        assert(tickets.positions().head == core.head_counter().loc());
+        assert(tickets.tail_word().loc() == core.tail_counter().loc());
+        assert(tickets.epoch_word().loc() == core.epoch_counter().loc());
+        assert(tickets.positions().bounded);
+        assert(tickets.positions().window == 2 * actors.key@.capacity);
+        assert(tickets.positions().tail == 0 && tickets.positions().epoch == tickets.positions().window);
+        assert(actors.entry.current_for(tickets));
+        assert(actors.initial_head.valid());
+        assert(actors.initial_head.word().loc() == core.head_counter().loc());
+        assert(actors.initial_head.positions()[actors.initial_head.tip()] == 0);
+        assert(actors.entry.entered(actors.initial_head));
+        assert(actors.entry.start() == 0 && actors.entry.floor() == Some(origin));
+        assert(crate::queues::verus::bounded_reuse_view::covers_head_message(actors.initial_head, origin));
+        assert(actors.entry.owner() == core.head_counter().loc());
+        assert(actors.entry.marker() == tickets.positions().current);
+        assert(origin.head == core.head_counter().loc() && origin.position == 0);
+        assert(actors.words_seen@.contains(origin.seen));
     }
 }
 
@@ -113,46 +109,43 @@ fn the_bounded_compact_handles_share_the_installed_original_slots<T: CompactPoin
         assert(queue.consumer_here(&consumer) && consumer.can_use(consumer_seen@));
         queue.bound_handle_start_at_core(3, &start, &producer, &consumer);
         assert(queue.arc() == producer.arc() && queue.arc() == consumer.arc());
-        match start {
-            BoundedHandleStart::Attached(actors) => {
-                let ghost core = &*queue.arc();
-                let ghost protocol = core.compact_bounded_protocol();
-                crate::queues::chunk::empty_slots::compact_bounded_slots_match(protocol, actors.binding@.slot_values(), actors.key@,
-                    crate::queues::core::assembly::activation::bounded_slot_namespace(), actors.reader.id(), actors.writer.id(), actors.slots_seen@);
-                core.bind_original_slots(actors.binding@.pointer(), actors.binding@.slot_values());
-                assert(protocol.matches_core(core));
-                assert(actors.key@.head_chunk == core.head_chunk_id());
-                assert(actors.key@.head == core.head_counter().loc());
-                assert(protocol.reader_id() == actors.reader.id() && protocol.writer_id() == actors.writer.id());
-                assert(protocol.initial_view() == actors.slots_seen@);
-                assert(core.reader_enrolled(actors.reader.id()));
-                assert(consumer.carried_reader().unwrap().physical() == actors.reader);
-                assert(consumer.carried_reader().unwrap().head() == core.head_counter().loc());
-                assert(consumer.can_release(consumer_seen@));
-                assert(!actors.reader@.parked && !actors.reader@.claimed && actors.reader@.ticket == 0);
-                let ghost tickets = actors.writer@.tickets;
-                let ghost origin = actors.entry.origin();
-                assert(tickets.valid() && tickets.visible(actors.words_seen@));
-                assert(tickets.positions().head == core.head_counter().loc());
-                assert(tickets.tail_word().loc() == core.tail_counter().loc());
-                assert(tickets.epoch_word().loc() == core.epoch_counter().loc());
-                assert(tickets.positions().bounded);
-                assert(tickets.positions().window == 2 * actors.key@.capacity);
-                assert(tickets.positions().tail == 0 && tickets.positions().epoch == tickets.positions().window);
-                assert(actors.entry.current_for(tickets));
-                assert(actors.initial_head.valid());
-                assert(actors.initial_head.word().loc() == core.head_counter().loc());
-                assert(actors.initial_head.positions()[actors.initial_head.tip()] == 0);
-                assert(actors.entry.entered(actors.initial_head));
-                assert(actors.entry.start() == 0 && actors.entry.floor() == Some(origin));
-                assert(crate::queues::verus::bounded_reuse_view::covers_head_message(actors.initial_head, origin));
-                assert(actors.entry.owner() == core.head_counter().loc());
-                assert(actors.entry.marker() == tickets.positions().current);
-                assert(origin.head == core.head_counter().loc() && origin.position == 0);
-                assert(actors.words_seen@.contains(origin.seen));
-            }
-            BoundedHandleStart::Detached(_) => { assert(false); }
-        }
+        assert(start.attached.is_some() && start.detached.is_none());
+        let tracked actors = start.attached.tracked_unwrap();
+        let ghost core = &*queue.arc();
+        let ghost protocol = core.compact_bounded_protocol();
+        crate::queues::chunk::empty_slots::compact_bounded_slots_match(protocol, actors.binding@.slot_values(), actors.key@,
+            crate::queues::core::assembly::activation::bounded_slot_namespace(), actors.reader.id(), actors.writer.id(), actors.slots_seen@);
+        core.bind_original_slots(actors.binding@.pointer(), actors.binding@.slot_values());
+        assert(protocol.matches_core(core));
+        assert(actors.key@.head_chunk == core.head_chunk_id());
+        assert(actors.key@.head == core.head_counter().loc());
+        assert(protocol.reader_id() == actors.reader.id() && protocol.writer_id() == actors.writer.id());
+        assert(protocol.initial_view() == actors.slots_seen@);
+        assert(core.reader_enrolled(actors.reader.id()));
+        assert(consumer.carried_reader().unwrap().physical() == actors.reader);
+        assert(consumer.carried_reader().unwrap().head() == core.head_counter().loc());
+        assert(consumer.can_release(consumer_seen@));
+        assert(!actors.reader@.parked && !actors.reader@.claimed && actors.reader@.ticket == 0);
+        let ghost tickets = actors.writer@.tickets;
+        let ghost origin = actors.entry.origin();
+        assert(tickets.valid() && tickets.visible(actors.words_seen@));
+        assert(tickets.positions().head == core.head_counter().loc());
+        assert(tickets.tail_word().loc() == core.tail_counter().loc());
+        assert(tickets.epoch_word().loc() == core.epoch_counter().loc());
+        assert(tickets.positions().bounded);
+        assert(tickets.positions().window == 2 * actors.key@.capacity);
+        assert(tickets.positions().tail == 0 && tickets.positions().epoch == tickets.positions().window);
+        assert(actors.entry.current_for(tickets));
+        assert(actors.initial_head.valid());
+        assert(actors.initial_head.word().loc() == core.head_counter().loc());
+        assert(actors.initial_head.positions()[actors.initial_head.tip()] == 0);
+        assert(actors.entry.entered(actors.initial_head));
+        assert(actors.entry.start() == 0 && actors.entry.floor() == Some(origin));
+        assert(crate::queues::verus::bounded_reuse_view::covers_head_message(actors.initial_head, origin));
+        assert(actors.entry.owner() == core.head_counter().loc());
+        assert(actors.entry.marker() == tickets.positions().current);
+        assert(origin.head == core.head_counter().loc() && origin.position == 0);
+        assert(actors.words_seen@.contains(origin.seen));
     }
 }
 
@@ -170,14 +163,11 @@ fn the_multi_producer_constructor_keeps_its_detached_start() {
         assert(queue.consumer_here(&consumer) && consumer.can_use(consumer_seen@));
         queue.bound_handle_start_at_core(3, &start, &producer, &consumer);
         assert(queue.arc() == consumer.arc());
-        match start {
-            BoundedHandleStart::Detached(detached) => {
-                assert(queue.arc().without_bounded_protocol());
-                let tracked (_, producer, head, _, _, _) = queue.arc().into_bounded_start(3, detached);
-                assert(producer.positions().head == head.word().loc());
-                assert(producer.positions().window == 6);
-            }
-            BoundedHandleStart::Attached(_) => { assert(false); }
-        }
+        assert(start.detached.is_some() && start.attached.is_none());
+        let tracked detached = start.detached.tracked_unwrap();
+        assert(queue.arc().without_bounded_protocol());
+        let tracked (_, producer, head, _, _, _) = queue.arc().into_bounded_start(3, detached);
+        assert(producer.positions().head == head.word().loc());
+        assert(producer.positions().window == 6);
     }
 }
