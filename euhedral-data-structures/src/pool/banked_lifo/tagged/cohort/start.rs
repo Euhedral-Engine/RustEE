@@ -246,14 +246,14 @@ impl TaggedHead {
                     assert(word | 0u64 == word) by (bit_vector);
                     assert(before.hist().contains_timestamp(step.load_timestamp));
                     assert(before.hist().value(step.load_timestamp) == word);
-                    let ghost preceding = held;
-                    let tracked _messages = advance_cohort(self.record_roots.borrow(), self.invariant@.constant(),
-                        before, &point, &mut held, preceding, word, word, step);
                     if word == UNINITIALIZED {
                         let tracked _chain = self.take_frozen_chain(&mut stored, &ledger, &stamp, &trace,
                             tagged, generations(design.1), links, frozen, walk_view, None);
                         assert(false);
                     }
+                    let ghost preceding = held;
+                    let tracked _messages = advance_cohort(self.record_roots.borrow(), self.invariant@.constant(),
+                        before, &point, &mut held, preceding, word, word, step);
                     ready = self.stamp_log.borrow().observe_cohort(held.0.1.value().unwrap(), &held.0.1);
                     contents = (((tagged, ((design, ledger), stored)), (point, held)), actors);
                 }

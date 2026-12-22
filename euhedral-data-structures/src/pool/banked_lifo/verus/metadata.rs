@@ -362,6 +362,7 @@ impl EpochSlot {
             ids.wf(), ids.started(*ready), ids.keys().dom().contains(id as nat),
             ids.keys()[id as nat] == self.key(), self.key().index == id, self.key().registry == ids.start_id(),
         ensures ids.owns(id, returned.0), returned.1.ready_at(self.key(), view),
+            returned.1.returnable(self.key(), view, returned.0.occupation_id(), None),
             returned.0.occupation_id() == self.binding().occupation, returned.0 == self.bit_lease(),
     {
         self.binding().matches_directory(ids, id, &self.registry, ready);
