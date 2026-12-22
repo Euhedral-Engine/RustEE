@@ -34,6 +34,7 @@ euhedral-data-structures/src/pool/banked_lifo/verus/chain.rs OwnedChain objectiv
 euhedral-data-structures/src/pool/banked_lifo/custody/retirement/proof/verus.rs DebtPaymentDone objective
 euhedral-data-structures/src/pool/banked_lifo/custody/retirement/proof/verus.rs DebtReleaseSeal objective
 euhedral-data-structures/src/pool/banked_lifo/custody/settlement/receipt.rs DebtSettlementReceipt objective
+euhedral-data-structures/src/pool/banked_lifo/cohort_push/extension_debt/proof.rs ExtensionSettlement objective
 euhedral-data-structures/src/pool/banked_lifo/cohort_clear_pinned/proof.rs PinnedClear objective
 euhedral-data-structures/src/pool/banked_lifo/cohort_clear_pinned/proof.rs PinnedClearEffects objective
 euhedral-data-structures/src/pool/banked_lifo/references/release/proof/verus.rs PredecessorPayment objective
@@ -166,6 +167,9 @@ euhedral-data-structures/src/pool/banked_lifo/verus/tagged_actors.rs TaggedActor
 euhedral-data-structures/src/pool/banked_lifo/verus/cohort_actors.rs CohortActorEdit objective
 euhedral-data-structures/src/pool/banked_lifo/verus/cohort_actors.rs CohortActorEffect objective
 euhedral-data-structures/src/pool/banked_lifo/free_ids/word/proof/verus/candidate.rs CandidateLoan objective
+euhedral-data-structures/src/pool/banked_lifo/tagged/cohort/sample/proof/verus/outstanding.rs OutstandingLane objective
+euhedral-data-structures/src/pool/banked_lifo/tagged/cohort/sample/proof/verus/outstanding.rs OutstandingPosition objective
+euhedral-data-structures/src/pool/banked_lifo/tagged/cohort/sample/proof/verus/outstanding.rs OutstandingSponsor objective
 euhedral-data-structures/src/pool/banked_lifo/tagged/cohort/sample/proof/verus/census.rs CensusSource objective
 euhedral-data-structures/src/pool/banked_lifo/tagged/cohort/sample/proof/verus/census.rs CohortCensus objective
 euhedral-data-structures/src/pool/banked_lifo/tagged/cohort/sample/proof/verus/predecessors.rs PredecessorCensus objective

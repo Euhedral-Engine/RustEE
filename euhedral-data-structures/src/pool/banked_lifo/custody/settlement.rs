@@ -45,18 +45,17 @@ impl BankedLifo {
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<RecordSupport>,
             Ghost(amount): Ghost<u64>, Tracked(commit): Tracked<Option<&DebtCommitted>>,
             Tracked(records): Tracked<&IdStart::ready>, Tracked(epochs): Tracked<&IdStart::ready>,
-            Tracked(actor): Tracked<Option<SlotActor>>
-            -> result: Tracked<(RecordSupport, DebtSettlementReceipt, Option<SlotActor>)>
+            Tracked(sponsor): Tracked<SlotActor>
+            -> result: Tracked<(RecordSupport, DebtSettlementReceipt, SlotActor)>
         requires
             self.debt_settlement_input(id, held, amount, commit, old(vs)@),
             self.free_records.started(*records), self.free_epochs.started(*epochs),
-            actor.is_some() ==> actor.unwrap().instance_id() == self.slot_actor_id()
-                && actor.unwrap().value().can_pay_debt(),
+            sponsor.instance_id() == self.slot_actor_id() && sponsor.value().can_pay_debt(),
         ensures
             final(vs)@.contains(old(vs)@),
             id == FIRST_EPOCH ==> result@.0 == held,
-            result@.2 == actor,
-            result@.1.discharged().is_some() ==> result@.1.discharged().unwrap().value().actor() == actor,
+            result@.2 == sponsor,
+            result@.1.discharged().is_some() ==> result@.1.discharged().unwrap().value().actor() == Some(sponsor),
             result@.0.snapshot().is_some() == held.snapshot().is_some(),
             result@.0.for_registry(self.backing_id()),
             result@.0.member.is_some() == held.member.is_some(),
@@ -92,7 +91,7 @@ impl BankedLifo {
                 };
                     let tracked receipt = DebtSettlementReceipt::issue(self, trace, started, vs@, None, None);
                 }
-                proof_with! { |= Tracked((held, receipt, actor)) }
+                proof_with! { |= Tracked((held, receipt, sponsor)) }
                 ()
             };
         }
@@ -116,7 +115,7 @@ impl BankedLifo {
                 };
                     let tracked receipt = DebtSettlementReceipt::issue(self, trace, started, vs@, None, None);
                 }
-                proof_with! { |= Tracked((original, receipt, actor)) }
+                proof_with! { |= Tracked((original, receipt, sponsor)) }
                 ()
             };
         }
@@ -129,7 +128,7 @@ impl BankedLifo {
         }
         let debt = {
             proof_with! { Tracked(&mut *vs), Tracked(original), Tracked(self.backing.borrow()), Ghost(amount), Tracked(attempt),
-            Tracked(self.debt_custody.borrow()), Tracked(receipt), Tracked(actor) => Tracked(paid) }
+            Tracked(self.debt_custody.borrow()), Tracked(receipt), Tracked(Some(sponsor)) => Tracked(paid) }
             record.take_debt()
         } as usize;
         proof_decl! {
@@ -195,7 +194,8 @@ impl BankedLifo {
             };
             let tracked receipt = DebtSettlementReceipt::issue(self, trace, started, vs@, discharged, bitmap);
         }
-        proof_with! { |= Tracked((updated, receipt, available_actor)) }
+        proof_decl! { let tracked returned = available_actor.tracked_unwrap(); }
+        proof_with! { |= Tracked((updated, receipt, returned)) }
         ()
     }
 }

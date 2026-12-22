@@ -102,7 +102,7 @@ impl BankedLifo {
                 self.clear_pinned(head, expected, id);
                 continue;
             }
-            self.settle_debt(id);
+            self.settle_extension_debt(id);
             let Some(proposed) = self.propose_extension(head, node, slot, available, id) else {
                 self.release_record(id, 1);
                 continue;
