@@ -3,6 +3,8 @@
 
 use super::{ByteTag, PointerTag};
 use crate::queues::chunk::EMPTY;
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::publication_registry::ClaimedPublication;
 use core::{ptr, sync::atomic::Ordering};
 use euhedral_weak_memory::thread_view::Objective;
 use vstd::open_atomic_invariant;
@@ -49,7 +51,7 @@ impl ByteTag {
     #[verus_spec(result =>
         with Tracked(shared): Tracked<&PhysicalInvariant<R, E, u8>>,
             Tracked(reader): Tracked<&mut PhysicalReader>, Tracked(view): Tracked<&mut ViewSeen>
-            -> out: (Tracked<Option<R>>, Ghost<FrontRead<u8>>)
+            -> out: (Tracked<Option<R>>, Ghost<FrontRead<u8>>, Tracked<Option<ClaimedPublication<R, u8>>>)
         requires
             old(reader).id() == shared.constant().reader, old(reader)@.at_published_head(),
             !old(reader)@.parked, old(view)@.contains(old(reader)@.seen),
@@ -60,6 +62,14 @@ impl ByteTag {
                 shared.constant().vacancy, old(view)@, final(view)@),
             out.1@.follows_vacancy_floor(old(reader)@.seen),
             out.1@.word == result, out.0@.is_none() == out.1@.publication.is_none(),
+            out.0@.is_none() == out.2@.is_none(),
+            out.2@ matches Some(claim) ==> {
+                &&& Some(claim.registry()) == shared.constant().registry
+                &&& claim.record().ticket == out.1@.ticket
+                &&& claim.record().message == out.1@.publication.unwrap()
+                &&& claim.record().cell == out.1@.point.loc()
+                &&& claim.record().payload == out.0@.unwrap()
+            },
             result == shared.constant().vacancy || (shared.constant().payload)(result),
             final(reader).id() == old(reader).id(),
             final(reader)@.published == old(reader)@.published,
@@ -77,7 +87,7 @@ impl ByteTag {
         no_unwind
     )]
     pub(in crate::queues::chunk) fn claim_bounded<R: Objective, E: Objective>(&self) -> u8 {
-        proof_decl! { let tracked owned; let ghost receipt; }
+        proof_decl! { let tracked owned; let ghost receipt; let tracked claimed; }
         let result = verus_exec_expr! {{
             let observed;
             open_atomic_invariant!(shared.inner() => live => {
@@ -92,16 +102,17 @@ impl ByteTag {
                 let (raw, Ghost(read)) = self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point));
                 observed = raw;
                 proof {
-                    let tracked (next, transferred, Ghost(load)) =
+                    let tracked (next, transferred, Ghost(load), claim) =
                         receive_live(key, live, reader, before, view@, raw, read);
                     live = next;
                     owned = transferred;
                     receipt = load;
+                    claimed = claim;
                 }
             });
             observed
         }};
-        proof_with! { |= (Tracked(owned), Ghost(receipt)) }
+        proof_with! { |= (Tracked(owned), Ghost(receipt), Tracked(claimed)) }
         result
     }
 }
@@ -117,7 +128,7 @@ impl PointerTag {
     #[verus_spec(result =>
         with Tracked(shared): Tracked<&PhysicalInvariant<R, E, *mut u8>>,
             Tracked(reader): Tracked<&mut PhysicalReader>, Tracked(view): Tracked<&mut ViewSeen>
-            -> out: (Tracked<Option<R>>, Ghost<FrontRead<*mut u8>>)
+            -> out: (Tracked<Option<R>>, Ghost<FrontRead<*mut u8>>, Tracked<Option<ClaimedPublication<R, *mut u8>>>)
         requires
             old(reader).id() == shared.constant().reader, old(reader)@.at_published_head(),
             !old(reader)@.parked, old(view)@.contains(old(reader)@.seen),
@@ -128,6 +139,14 @@ impl PointerTag {
                 shared.constant().vacancy, old(view)@, final(view)@),
             out.1@.follows_vacancy_floor(old(reader)@.seen),
             out.1@.word == result, out.0@.is_none() == out.1@.publication.is_none(),
+            out.0@.is_none() == out.2@.is_none(),
+            out.2@ matches Some(claim) ==> {
+                &&& Some(claim.registry()) == shared.constant().registry
+                &&& claim.record().ticket == out.1@.ticket
+                &&& claim.record().message == out.1@.publication.unwrap()
+                &&& claim.record().cell == out.1@.point.loc()
+                &&& claim.record().payload == out.0@.unwrap()
+            },
             result == shared.constant().vacancy || (shared.constant().payload)(result),
             final(reader).id() == old(reader).id(),
             final(reader)@.published == old(reader)@.published,
@@ -145,7 +164,7 @@ impl PointerTag {
         no_unwind
     )]
     pub(in crate::queues::chunk) fn claim_bounded<R: Objective, E: Objective>(&self) -> *mut u8 {
-        proof_decl! { let tracked owned; let ghost receipt; }
+        proof_decl! { let tracked owned; let ghost receipt; let tracked claimed; }
         let result = verus_exec_expr! {{
             let observed;
             open_atomic_invariant!(shared.inner() => live => {
@@ -160,16 +179,17 @@ impl PointerTag {
                 let (raw, Ghost(read)) = self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point));
                 observed = raw;
                 proof {
-                    let tracked (next, transferred, Ghost(load)) =
+                    let tracked (next, transferred, Ghost(load), claim) =
                         receive_live(key, live, reader, before, view@, raw, read);
                     live = next;
                     owned = transferred;
                     receipt = load;
+                    claimed = claim;
                 }
             });
             observed
         }};
-        proof_with! { |= (Tracked(owned), Ghost(receipt)) }
+        proof_with! { |= (Tracked(owned), Ghost(receipt), Tracked(claimed)) }
         result
     }
 }
@@ -298,7 +318,7 @@ impl ByteTag {
                 proof {
                     full = claimed_front(key, &live, reader);
                 }
-                let tracked (parts, (writer, parked)) = live;
+                let tracked (parts, (writer, (parked, journal))) = live;
                 let tracked (words, (mut cells, publications)) = parts;
                 let tracked (mut point, empty) = cells.tracked_remove(index);
                 let ghost previous = point;
@@ -314,7 +334,7 @@ impl ByteTag {
                     cells.tracked_insert(index, (point, empty));
                     assert(cells =~= prior.0.1.0.insert(index, (clear.1, empty)));
                     match_tagged_vacancy(slots, index, vacancy, view@);
-                    live = finish_clear_live(key, prior, ((words, (cells, publications)), (writer, parked)),
+                    live = finish_clear_live(key, prior, ((words, (cells, publications)), (writer, (parked, journal))),
                         reader, write, before, view@, vacancy);
                 }
             });
@@ -382,7 +402,7 @@ impl PointerTag {
                 proof {
                     full = claimed_front(key, &live, reader);
                 }
-                let tracked (parts, (writer, parked)) = live;
+                let tracked (parts, (writer, (parked, journal))) = live;
                 let tracked (words, (mut cells, publications)) = parts;
                 let tracked (mut point, empty) = cells.tracked_remove(index);
                 let ghost previous = point;
@@ -398,7 +418,7 @@ impl PointerTag {
                     cells.tracked_insert(index, (point, empty));
                     assert(cells =~= prior.0.1.0.insert(index, (clear.1, empty)));
                     let tracked vacancy = ();
-                    live = finish_clear_live(key, prior, ((words, (cells, publications)), (writer, parked)),
+                    live = finish_clear_live(key, prior, ((words, (cells, publications)), (writer, (parked, journal))),
                         reader, write, before, view@, vacancy);
                 }
             });

@@ -16,6 +16,8 @@ use crate::queues::verus::bounded_reuse_view::covers_head_message;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_spsc::{BoundedKey, Window};
 #[cfg(verus_keep_ghost)]
+use crate::queues::verus::publication_registry::PublicationInstance;
+#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::Objective;
 use vstd::prelude::*;
 
@@ -165,7 +167,7 @@ pub(in crate::queues) proof fn install_physical<T, R: Objective>(
     records: spec_fn(usize, R, AtomicPointsTo<u8>, crate::queues::verus::front_history::FrontMessage<u8>) -> bool,
     tracked init: TaggedInitialization<T>, tracked window: Window<R>, floor: HeadFloor, tracked producer_seen: ViewSeen,
     tracked allocation_seen: ViewSeen,
-) -> (tracked out: (PhysicalInvariant<R, ViewAt<PointsTo<T>>, u8>, PhysicalReader, ViewSeen, PhysicalWriter))
+) -> (tracked out: (PhysicalInvariant<R, ViewAt<PointsTo<T>>, u8>, PhysicalReader, ViewSeen, PhysicalWriter, PublicationInstance))
     requires
         initialized_tagged(slots, init.0, init.1@),
         slots.len() == key.cells.len(), slots.len() <= usize::MAX,
@@ -187,6 +189,7 @@ pub(in crate::queues) proof fn install_physical<T, R: Objective>(
         out.0.constant().reader == out.1.id(), out.0.constant().initial == out.2@,
         out.0.namespace() == namespace,
         out.0.constant().writer == out.3.id(),
+        out.0.constant().registry == Some(out.4.id()),
         out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: producer_seen@, floor, pending_refresh: None }),
         out.0.constant().vacant == (|i: usize, value: ViewAt<PointsTo<T>>, seen: ThreadView|
             tagged_vacancy(slots, i, value, seen)),
@@ -216,10 +219,10 @@ pub(in crate::queues) proof fn install_physical<T, R: Objective>(
         assert(values[i].value() == original[i].0);
         assert(original.contains_key(i));
     };
-    let tracked (invariant, reader, writer) = install(key, EMPTY, tagged_payload_word(), |point: AtomicPointsTo<u8>| ClaimedHistory::Tag(Ghost(point)), initialized@,
+    let tracked (invariant, reader, writer, registry) = install(key, EMPTY, tagged_payload_word(), |point: AtomicPointsTo<u8>| ClaimedHistory::Tag(Ghost(point)), initialized@,
         namespace, records, |i, value, seen| tagged_vacancy(slots, i, value, seen),
         values, window, histories, floor, producer_seen@);
-    (invariant, reader, initialized, writer)
+    (invariant, reader, initialized, writer, registry)
 }
 
 } // verus!

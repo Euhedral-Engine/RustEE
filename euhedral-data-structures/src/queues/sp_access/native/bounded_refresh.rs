@@ -97,7 +97,7 @@ impl QueueWord {
                     physical_parts_valid(key, live.0);
                     live.1.0.agree(writer);
                 }
-                let tracked (parts, (mut authority, parked)) = live;
+                let tracked (parts, (mut authority, (parked, journal))) = live;
                 let tracked (words, (cells, (Ghost(publication), (reader_authority, vacant)))) = parts;
                 let tracked window = Window::unpack(words, key.window);
                 let tracked head = &window.head;
@@ -133,7 +133,7 @@ impl QueueWord {
                             pending_refresh: Some(floor), ..prior
                         });
                     }
-                    live = assemble(key, next, authority, parked);
+                    live = assemble(key, next, authority, parked, journal);
                     observed = (sampled_head, floor, read);
                 }
             });
@@ -211,7 +211,7 @@ impl QueueWord {
                     physical_parts_valid(key, live.0);
                     live.1.0.agree(writer);
                 }
-                let tracked (parts, (mut authority, parked)) = live;
+                let tracked (parts, (mut authority, (parked, journal))) = live;
                 let tracked (words, (cells, (Ghost(publication), (reader, vacant)))) = parts;
                 let tracked mut window = Window::unpack(words, key.window);
                 let ghost prior = writer@;
@@ -244,7 +244,7 @@ impl QueueWord {
                     authority.update(writer, WriterProgress {
                         tickets: window.tickets, seen: view@, floor, pending_refresh: None, ..prior
                     });
-                    live = assemble(key, parts, authority, parked);
+                    live = assemble(key, parts, authority, parked, journal);
                     cache.renewed = Some(floor);
                     installed = write;
                 }

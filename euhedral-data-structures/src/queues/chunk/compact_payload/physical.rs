@@ -16,6 +16,7 @@ use crate::queues::verus::bounded_physical::{
 };
 use crate::queues::verus::bounded_spsc::{BoundedKey, Window};
 use crate::queues::verus::front_history::FrontMessage;
+use crate::queues::verus::publication_registry::PublicationInstance;
 use crate::queues::verus::sp_credit::sees_latest;
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use euhedral_weak_memory::atomic_weak::{PeekPublication, StoreData, store_release};
@@ -29,6 +30,7 @@ verus! {
 pub tracked struct CompactBoundedState<T: CompactPointer> {
     ghost values: Seq<PointerSlot<T>>,
     tracked slots: PhysicalInvariant<PublicationParts<T>, (), *mut u8>,
+    tracked registry: PublicationInstance,
 }
 
 
@@ -76,6 +78,10 @@ impl<T: CompactPointer> CompactCommit<T> {
     pub(in crate::queues) closed spec fn history(self) -> CompactHistory { self.history }
 
     pub(in crate::queues) closed spec fn item(self) -> T { packed_item(self.payload) }
+
+    pub(in crate::queues::chunk) proof fn item_matches_record(self)
+        ensures self.item() == packed_item(self.payload),
+    {}
 
     pub(in crate::queues) closed spec fn raw(self) -> *mut u8 { self.payload.1@.value() }
 
@@ -215,6 +221,7 @@ impl<T: CompactPointer> CompactBoundedState<T> {
     pub(in crate::queues) closed spec fn matches_physical_slots(&self) -> bool {
         let key = self.shared_key();
         &&& self.has_typed_custody()
+        &&& key.registry == Some(self.registry.id())
         &&& key.window.cells == physical_cells(self.slot_values(), |slot: PointerSlot<T>| slot.bounded_word())
         &&& key.vacancy == ptr::null_mut::<u8>()
         &&& key.payload == crate::queues::chunk::compact_allocation::compact_payload_word()
@@ -227,12 +234,21 @@ impl<T: CompactPointer> CompactBoundedState<T> {
         &&& self.window_key().matches_core(core)
     }
 
+    pub(in crate::queues::chunk) proof fn publication_instance(tracked &self)
+        -> (tracked registry: &PublicationInstance)
+        requires self.matches_physical_slots(),
+        ensures Some(registry.id()) == self.shared_key().registry,
+    {
+        &self.registry
+    }
+
     pub(in crate::queues::chunk) proof fn borrow_slots<'a>(
         tracked &'a self, core: &Core<T, PointerSlot<T>>,
     ) -> (tracked shared: &'a PhysicalInvariant<PublicationParts<T>, (), *mut u8>)
         requires self.matches_core(core),
         ensures
             core.retains_slot_values(self.slot_values()),
+            shared.constant() == self.shared_key(),
             shared.constant().window == self.window_key(),
             shared.constant().window.matches_core(core),
             shared.namespace() == self.namespace(),
@@ -270,13 +286,13 @@ impl<T: CompactPointer> CompactBoundedState<T> {
     {
         assert(key.cells =~= physical_cells(values, |slot: PointerSlot<T>| slot.bounded_word()));
         let tracked concrete = window.initial_for::<PublicationParts<T>>(key, floor, seen@);
-        let tracked (slots, reader, initial, writer) = compact_allocation::install_physical(
+        let tracked (slots, reader, initial, writer, registry) = compact_allocation::install_physical(
             values, key, namespace, |i, data, point, message| records(values, i, data, point, message),
             init, concrete, floor, seen, allocation_seen);
         assert(slots.constant().records == (|i: usize, right: PublicationParts<T>,
             point: AtomicPointsTo<*mut u8>, message: FrontMessage<*mut u8>| records(values, i, right, point, message)));
         assert(slots.constant().vacant == (|_i: usize, _right: (), _view: ThreadView| true));
-        let tracked state = Self { values, slots };
+        let tracked state = Self { values, slots, registry };
         assert(state.has_typed_custody());
         (state, reader, initial, writer)
     }

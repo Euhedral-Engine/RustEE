@@ -93,9 +93,9 @@ impl QueueWord {
                     live_parts_valid(key, live);
                     physical_parts_valid(key, live.0);
                     live.0.1.1.1.0.agree(reader);
-                    assert(live.1.1.is_none());
+                    assert(live.1.1.0.is_none());
                 }
-                let tracked (parts, (writer, parked)) = live;
+                let tracked (parts, (writer, (parked, journal))) = live;
                 let tracked (words, (cells, (Ghost(publication), (mut authority, vacant)))) = parts;
                 let tracked mut window = Window::unpack(words, key.window);
                 let ghost prior = window;
@@ -142,7 +142,7 @@ impl QueueWord {
                     }
                     assert(writer_matches(window, key.window.capacity, writer@));
                     let tracked parts = pack_physical(key, window, cells, publication, authority, vacant);
-                    live = assemble(key, parts, writer, parked);
+                    live = assemble(key, parts, writer, parked, journal);
                     published = (prior.head, after_head, write);
                 }
             });
