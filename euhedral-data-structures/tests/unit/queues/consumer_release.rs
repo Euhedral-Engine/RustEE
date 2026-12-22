@@ -1,6 +1,7 @@
 // verus: proven
 //! Checked checkout and release through the actual public consumer handle.
 
+mod consumer_peek;
 mod consumer_poll;
 
 #[cfg(verus_keep_ghost)]

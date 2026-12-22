@@ -173,6 +173,20 @@ impl ReaderLease {
         Self { head: self.head, flag: self.flag, stamp: self.stamp, parking_id: self.parking_id, reader: self.reader, parking: idle }
     }
 
+    pub(in crate::queues) proof fn with_held_idle(tracked self, tracked idle: Option<ParkingReceipt>) -> (tracked lease: Self)
+        requires
+            self.parking_receipt().is_none(), self.physical()@.loaned(),
+            idle matches Some(receipt) ==> receipt.mark().is_none() && Some(receipt.id()) == self.parking_id(),
+        ensures
+            lease.physical() == self.physical(), lease.stamp() == self.stamp(),
+            lease.flag() == self.flag(), lease.head() == self.head(), lease.parking_id() == self.parking_id(),
+            lease.parking_receipt() == idle,
+            lease.matches(self.flag(), self.stamp()) == self.matches(self.flag(), self.stamp()),
+            lease.required_view() == self.required_view(),
+    {
+        Self { head: self.head, flag: self.flag, stamp: self.stamp, parking_id: self.parking_id, reader: self.reader, parking: idle }
+    }
+
     pub(in crate::queues) closed spec fn parking_id(&self) -> Option<Loc> { self.parking_id }
 
     pub(in crate::queues) closed spec fn parking_receipt(&self) -> Option<ParkingReceipt> {

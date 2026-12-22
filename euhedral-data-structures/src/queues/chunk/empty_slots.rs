@@ -96,9 +96,13 @@ pub(in crate::queues) mod sealed {
             (idle matches Some(receipt) ==> receipt.mark().is_none() && Some(receipt.id()) == id),
     {}
 
+    pub trait FrontStorage<S> {
+        type Loan;
+    }
+
     pub trait Sealed: Sized + SlotRetirement {
         type Initialization;
-        type BoundedProtocol;
+        type BoundedProtocol: FrontStorage<Self>;
 
         spec fn slots_initialized(slots: Seq<Self>, initialization: Self::Initialization) -> bool;
 
@@ -180,6 +184,14 @@ use vstd::resource::Loc;
 use super::compact_payload::ParkingReceipt;
 
 verus! {
+
+impl<T> sealed::FrontStorage<TaggedSlot<T>> for super::tagged_payload::TaggedBoundedState<T> {
+    type Loan = ();
+}
+
+impl<T: CompactPointer> sealed::FrontStorage<PointerSlot<T>> for super::compact_payload::CompactBoundedState<T> {
+    type Loan = super::boxed_storage::CompactFrontLoan<T>;
+}
 
 impl<T> Sealed for TaggedSlot<T> {
     type Initialization = tagged_allocation::TaggedInitialization<T>;

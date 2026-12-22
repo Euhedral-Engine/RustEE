@@ -82,6 +82,15 @@ The native borrow returns a reference to the enqueued item. The client
 finishes using the reference and restores the word before returning.
 [Advertised head read](../../src/queues/core/assembly/bounded_loan.rs).
 
+The checked first compact peek uses the actual single consumer's Arc
+and reader. A successful Acquire moves the claimed word and readable
+permission into that consumer's erased custody. The reference
+borrows the receiver and its retained word together. A racing vacancy
+preserves the reader and role, and another checkout refuses while the
+consumer holds the role.
+[Receiver borrow](../../src/queues/queue/role_types/bounded_peek.rs),
+[busy checkout client](../../tests/unit/queues/consumer_peek.rs).
+
 ## Public calls and cleanup
 
 For a compact bounded SPSC queue, `bounded_with_handles` attaches the
@@ -96,12 +105,11 @@ The bounded clients exercise `poll_bounded_checked`. The public loop
 still needs to carry the same slot custody through its native poll path.
 
 The [public peek](../../src/queues/queue/spsc.rs) calls `Core::sc_peek`.
-Its returned `&T` must borrow the consumer for the lifetime of the
-reference. The checked Arc client ends its borrow inside the call.
-The public path still needs to retain the word loan and readable
-permission in the receiver until the caller finishes borrowing it. A
-repeated peek must sample the advertised head and acquire the same
-slot. Poll and role handback need the word restored before they proceed.
+The shared native search still needs the checked receiver custody and
+the growing LINK transition. A repeated peek must sample the
+advertised head and acquire the same slot. Poll and role handback
+need the word restored before proceeding with an active front. The
+checked first-peek adapter supplies the receiver lifetime for this join.
 
 Final cleanup requires the returned reader and visibility of the
 remaining items in the same allocation.

@@ -3,10 +3,15 @@
 
 mod bounded_poll;
 pub(super) mod bounded_release;
+mod claim_front;
+#[cfg(verus_keep_ghost)]
+pub(super) mod held_front;
 mod native;
 mod parking_receipt;
 
 pub(in crate::queues) use super::boxed_storage::CompactBoundedState;
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) use held_front::HeldCompactFront;
 
 use super::{CompactPointer, Ordering, PointerTag};
 use core::marker::PhantomData;
