@@ -50,8 +50,10 @@ pub(in crate::queues) closed spec fn initialized_tagged<T>(
 }
 
 
+#[cfg(verus_keep_ghost)]
 type TaggedCells<T> = Map<usize, (PointsTo<T>, AtomicPointsTo<u8>, Ghost<(nat, ThreadView)>)>;
 
+#[cfg(verus_keep_ghost)]
 pub(in crate::queues) type TaggedVacancies<T> = Map<usize, PointsTo<T>>;
 
 /// Separates the real atomic histories from the uninitialized value permissions.
