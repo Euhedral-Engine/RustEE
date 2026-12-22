@@ -400,6 +400,12 @@ impl BankedLifo {
             let tracked compared;
         }
         let replacement = self.encoding.pack(available, proposed);
+        proof! {
+            if replacement == expected {
+                self.encoding.same_word((available, proposed), (available, id));
+                assert(false);
+            }
+        }
         let changed = {
             proof_with! { Tracked(&mut *view), Tracked(Some(candidate)), Tracked(dependency), Tracked(member_counter),
             Ghost((available, id)), Ghost((available, proposed)), Ghost(CohortAction::Remove),
