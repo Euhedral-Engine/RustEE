@@ -236,8 +236,19 @@ impl<T> LinkHandoff<T> {
         &&& self.successor@ == successor
         &&& self.acquire@.order == Ordering::Acquire
         &&& self.seen@.contains(successor.cell.stored_at())
+        &&& self.seen@.contains(self.acquire@.message_view)
         &&& view.contains(self.seen@)
     }
+
+    pub(in crate::queues) open spec fn acquired_from<A>(
+        &self, publication: &LinkPublication<T, A>, view: ThreadView,
+    ) -> bool {
+        &&& self.covers(publication.successor(), view)
+        &&& self.receipt().timestamp == publication.receipt().timestamp
+        &&& self.receipt().message_view == publication.receipt().message_view
+        &&& view.contains(publication.receipt().message_view)
+    }
+
     pub(super) proof fn visible(&self, successor: SuccessorWrite<T>, view: ThreadView)
         requires self.covers(successor, view),
         ensures view.contains(successor.cell.stored_at()),
@@ -290,7 +301,7 @@ pub(super) proof fn acquired_link<T, A>(
         handoff matches Some(found) ==> {
             &&& value == publication.marker()
             &&& found.receipt() == read
-            &&& found.covers(publication.successor(), after)
+            &&& found.acquired_from(publication, after)
         },
 {
     if read.timestamp == publication.receipt().timestamp {
