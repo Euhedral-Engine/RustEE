@@ -11,9 +11,13 @@ use vstd::tokens::InstanceId;
 use super::UniqueElementToken;
 
 use super::epoch_refs::{EpochIdentity, epoch_refs};
+use super::inventory::bitmap_inventory;
 use super::metadata::MetadataKey;
 use super::pending::MemberIssue;
-use super::refs_model::{RecordPublication, ReferenceUnits, ref_model};
+use super::refs_model::{
+    CoverageUpdate, RecordPublication, ReferenceUnits, RejectedBirth, ref_model,
+};
+use super::rejected_records::{RejectedKey, RejectedRecord};
 
 euhedral_weak_memory::objective_tokens!(backings {
     Instance,
@@ -21,7 +25,8 @@ euhedral_weak_memory::objective_tokens!(backings {
     charges,
     members,
     handles,
-    roots
+    roots,
+    rejected_rows
 });
 
 verus! {
@@ -170,6 +175,10 @@ pub ghost struct BackingLedger {
     pub issues: Map<MemberKey, MemberIssue>,
     pub roots: Map<RootKey, ReferenceUnits>,
     pub editing: Option<MemberKey>,
+    pub rejected: Map<RejectedKey, RejectedRecord>,
+    pub rejected_origins: Map<RejectedKey, RejectedBirth>,
+    pub rejected_edits: Map<(RejectedKey, nat), CoverageUpdate>,
+    pub retired_rejections: Map<RejectedKey, bitmap_inventory::samples>,
 }
 
 impl BackingLedger {
@@ -260,8 +269,9 @@ impl BackingPred {
     pub(in crate::pool::banked_lifo) proof fn initialize(budget: InstanceId, namespace: int) -> (tracked registry: BackingInvariant)
         ensures registry.constant().0 == budget, registry.namespace() == namespace,
     {
-        let tracked (Tracked(instance), Tracked(ledger), _, _, _, _) =
-            backings::Instance::new(budget, Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty());
+        let tracked (Tracked(instance), Tracked(ledger), _, _, _, _, _) =
+            backings::Instance::new(budget, Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(),
+                Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty());
         let ghost id = instance.id();
         ObjectiveInvariant::new((budget, id), (instance, ledger), namespace)
     }
@@ -292,6 +302,14 @@ tokenized_state_machine! {
             pub stored_issues: Map<MemberKey, MemberIssue>,
             #[sharding(storage_map)]
             pub stored_roots: Map<RootKey, ReferenceUnits>,
+            #[sharding(map)]
+            pub rejected_rows: Map<RejectedKey, RejectedRecord>,
+            #[sharding(storage_map)]
+            pub rejected_births: Map<RejectedKey, RejectedBirth>,
+            #[sharding(storage_map)]
+            pub rejected_updates: Map<(RejectedKey, nat), CoverageUpdate>,
+            #[sharding(storage_map)]
+            pub rejected_returns: Map<RejectedKey, bitmap_inventory::samples>,
         }
 
         #[invariant]
@@ -343,7 +361,8 @@ tokenized_state_machine! {
         init! {
             new(budget: InstanceId) {
                 init budget = budget;
-                init state = BackingLedger { rights: Map::empty(), roles: Map::empty(), members: Map::empty(), issues: Map::empty(), roots: Map::empty(), editing: None };
+                init state = BackingLedger { rights: Map::empty(), roles: Map::empty(), members: Map::empty(), issues: Map::empty(), roots: Map::empty(), editing: None, rejected: Map::empty(),
+                    rejected_origins: Map::empty(), rejected_edits: Map::empty(), retired_rejections: Map::empty() };
                 init charges = Map::empty();
                 init members = Set::empty();
                 init handles = Map::empty();
@@ -352,8 +371,107 @@ tokenized_state_machine! {
                 init stored_members = Map::empty();
                 init stored_issues = Map::empty();
                 init stored_roots = Map::empty();
+                init rejected_rows = Map::empty();
+                init rejected_births = Map::empty();
+                init rejected_updates = Map::empty();
+                init rejected_returns = Map::empty();
             }
         }
+
+        #[invariant]
+        pub fn rejected_records_match(&self) -> bool {
+            &&& self.state.rejected == self.rejected_rows
+            &&& self.state.rejected_origins == self.rejected_births
+            &&& self.state.rejected_edits == self.rejected_updates
+            &&& self.state.retired_rejections == self.rejected_returns
+            &&& forall|key: RejectedKey| #[trigger] self.state.rejected.dom().contains(key) ==> {
+                let row = self.state.rejected[key];
+                &&& !self.state.retired_rejections.dom().contains(key)
+                &&& self.state.rejected_origins.dom().contains(key)
+                &&& self.state.rejected_origins[key].value().binding == row.binding
+                &&& self.state.rejected_origins[key].value().at <= row.at
+                &&& row.valid(key) && row.binding.key.budget.0 == self.budget
+            }
+            &&& forall|key: RejectedKey| #[trigger] self.state.rejected_origins.dom().contains(key) ==> {
+                let birth = self.state.rejected_origins[key];
+                birth.instance_id() == key.0 && birth.key() == key.1
+            }
+            &&& forall|edit: (RejectedKey, nat)| #[trigger] self.state.rejected_edits.dom().contains(edit) ==> {
+                &&& self.state.rejected_origins.dom().contains(edit.0)
+                &&& self.state.rejected.dom().contains(edit.0) ==> edit.1 <= self.state.rejected[edit.0].at
+            }
+            &&& forall|key: RejectedKey| #[trigger] self.state.retired_rejections.dom().contains(key) ==>
+                self.state.rejected_origins.dom().contains(key)
+        }
+
+        transition! {
+            transfer_rejected(key: RejectedKey, row: RejectedRecord, birth: RejectedBirth) {
+                require(row.valid(key) && row.raw.is_some() && row.binding.key.budget.0 == pre.budget);
+                require(birth.instance_id() == key.0 && birth.key() == key.1 && row.describes(birth.value()));
+                require(!pre.state.rejected_origins.dom().contains(key));
+                update state = BackingLedger {
+                    rejected: pre.state.rejected.insert(key, row),
+                    rejected_origins: pre.state.rejected_origins.insert(key, birth),
+                    ..pre.state
+                };
+                add rejected_rows += [key => row];
+                deposit rejected_births += [key => birth];
+            }
+        }
+
+        transition! {
+            update_rejected_raw(key: RejectedKey, before: RejectedRecord, after: RejectedRecord, update: CoverageUpdate) {
+                require(before.raw.is_some() && before.binding == after.binding && after.valid(key));
+                require(update.instance_id() == key.0 && update.key() == after.at && after.describes(update.value()));
+                require(before.at < after.at);
+                remove rejected_rows -= [key => before];
+                add rejected_rows += [key => after];
+                deposit rejected_updates += [(key, after.at) => update];
+                update state = BackingLedger {
+                    rejected: pre.state.rejected.insert(key, after),
+                    rejected_edits: pre.state.rejected_edits.insert((key, after.at), update),
+                    ..pre.state
+                };
+            }
+        }
+
+        transition! {
+            release_rejected(key: RejectedKey, row: RejectedRecord, returned: bitmap_inventory::samples) {
+                require(row.raw.is_none() && row.returned_by(returned));
+                remove rejected_rows -= [key => row];
+                deposit rejected_returns += [key => returned];
+                update state = BackingLedger {
+                    rejected: pre.state.rejected.remove(key),
+                    retired_rejections: pre.state.retired_rejections.insert(key, returned),
+                    ..pre.state
+                };
+            }
+        }
+
+        property! {
+            borrow_rejection(key: RejectedKey) {
+                require(pre.state.rejected_origins.dom().contains(key));
+                let birth = pre.state.rejected_origins[key];
+                assert(birth.instance_id() == key.0 && birth.key() == key.1);
+                guard rejected_births >= [key => birth];
+            }
+        }
+
+        property! {
+            current_rejected(key: RejectedKey, row: RejectedRecord) {
+                have rejected_rows >= [key => row];
+                assert(pre.state.rejected.get(key) == Some(row));
+            }
+        }
+
+        #[inductive(transfer_rejected)]
+        fn transfer_rejected_inductive(pre: Self, post: Self, key: RejectedKey, row: RejectedRecord, birth: RejectedBirth) {}
+
+        #[inductive(update_rejected_raw)]
+        fn update_rejected_raw_inductive(pre: Self, post: Self, key: RejectedKey, before: RejectedRecord, after: RejectedRecord, update: CoverageUpdate) {}
+
+        #[inductive(release_rejected)]
+        fn release_rejected_inductive(pre: Self, post: Self, key: RejectedKey, row: RejectedRecord, returned: bitmap_inventory::samples) {}
 
         transition! {
             register(key: ChargeKey, right: epoch_refs::release_rights) {
