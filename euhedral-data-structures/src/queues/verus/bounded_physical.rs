@@ -255,6 +255,18 @@ pub(in crate::queues) proof fn physical_parts_valid<R: Objective, E: Objective, 
             parts.1.1.0@, parts.1.1.1.0.0@, parts.1.1.1.1),
 {}
 
+/// Checks the invariant without repacking the tracked window or its actors.
+proof fn validate_physical_parts<R: Objective, E: Objective, V>(
+    key: PhysicalKey<R, E, V>, parts: PhysicalParts<R, E, V>,
+)
+    requires
+        parts.1.1.1.0.0.id() == key.reader, parts.1.1.1.0.0@.loan_floor == loan_floor(parts.1.1.1.0.1@),
+        loan_matches(key, Window::from_parts(parts.0), parts.1.0, parts.1.1.1.0.1@),
+        physical_valid(key, Window::from_parts(parts.0), all_cells(parts.1.0, parts.1.1.1.0.1@),
+            parts.1.1.0@, parts.1.1.1.0.0@, parts.1.1.1.1),
+    ensures PhysicalInterval::inv(key, parts),
+{}
+
 pub(in crate::queues) proof fn pack_physical<R: Objective, E: Objective, V>(
     key: PhysicalKey<R, E, V>, tracked window: Window<R>, tracked cells: Cells<V>,
     publication: Publications<V>, tracked reader: GhostVarAuth<ReaderProgress>, tracked vacant: Map<usize, E>,

@@ -5,8 +5,8 @@ pub(in crate::queues) mod shared;
 
 use super::live::{LiveInterval, LiveParts, assemble, claimed_front, live_parts_valid};
 use super::{
-    CellHistory, PhysicalInvariant, PhysicalKey, PhysicalReader, pack_physical,
-    physical_parts_valid,
+    CellHistory, PhysicalInvariant, PhysicalKey, PhysicalReader, distinct_slots,
+    physical_parts_valid, validate_physical_parts,
 };
 use crate::queues::consumer_reader::FrontClaim;
 use crate::queues::verus::bounded_spsc::Window;
@@ -46,12 +46,6 @@ impl<V> FrontWordLoan<V> {
     {
         &self.cell.0
     }
-
-    pub(in crate::queues) proof fn into_cell(tracked self) -> (tracked cell: CellHistory<V>)
-        ensures cell == self.cell(),
-    {
-        self.cell
-    }
 }
 
 pub(in crate::queues) proof fn withdraw<R: Objective, E: Objective, V>(
@@ -62,14 +56,20 @@ pub(in crate::queues) proof fn withdraw<R: Objective, E: Objective, V>(
         old(reader)@.claimed(), !old(reader)@.loaned(),
     ensures
         LiveInterval::inv(key, out.0), out.1.matches(*final(reader)),
+        out.0.0.0 == live.0.0, out.0.0.1.1.0 == live.0.1.1.0,
+        out.0.0.1.1.1.1 == live.0.1.1.1.1, out.0.1 == live.1,
         final(reader).id() == old(reader).id(),
         final(reader)@ == (super::ReaderProgress { loan_floor: Some(out.1.cell().1@), ..old(reader)@ }),
         ({
             let ticket = old(reader)@.ticket - 1;
             let index = key.index(ticket);
+            let window = Window::from_parts(live.0.0);
             let cell = out.1.cell();
             let full = out.1.message();
+            &&& live.0.1.0.contains_key(index)
             &&& out.0.0.1.0 == live.0.1.0.remove(index)
+            &&& forall |rear: int| window.first() <= rear <= window.end()
+                ==> #[trigger] key.index(rear) != index
             &&& out.0.0.1.1.1.0.1@ == Some((index, cell))
             &&& cell == live.0.1.0[index]
             &&& cell.0.loc() == key.window.cells[index as int]
@@ -85,15 +85,20 @@ pub(in crate::queues) proof fn withdraw<R: Objective, E: Objective, V>(
     let ghost window = Window::from_parts(live.0.0);
     let ghost ticket = reader@.ticket - 1;
     let ghost index = key.index(ticket);
-    let tracked ((positions, (mut cells, (Ghost(publication), ((mut authority, _), vacant)))), (writer, (parked, journal))) = live;
+    let tracked ((positions, (mut cells, (publication, ((mut authority, _), vacant)))), (writer, (parked, journal))) = live;
     authority.agree(reader);
     let tracked cell = cells.tracked_remove(index);
     assert(cells.insert(index, cell) =~= live.0.1.0);
     let ghost previous = reader@;
     authority.update(reader, super::ReaderProgress { loan_floor: Some(cell.1@), ..previous });
-    let tracked words = Window::unpack(positions, key.window);
     assert(window.first() == reader@.ticket);
-    let tracked parts = pack_physical(key, words, cells, publication, authority, vacant, Some((index, cell)));
+    assert(ticket == window.head_ticket() + window.cleared);
+    assert forall |rear: int| window.first() <= rear <= window.end()
+        implies #[trigger] key.index(rear) != index by {
+        distinct_slots(key, ticket, rear);
+    }
+    let tracked parts = (positions, (cells, (publication, ((authority, Ghost(Some((index, cell)))), vacant))));
+    validate_physical_parts(key, parts);
     let tracked rest = assemble(key, parts, writer, parked, journal);
     (rest, FrontWordLoan {
         cell, reader: reader.id(), ticket, claim: reader@.claim.unwrap(), message: full,
@@ -110,6 +115,8 @@ pub(in crate::queues) proof fn restore<R: Objective, E: Objective, V>(
         rest.0.1.1.1.0.1@ == Some((key.index(old(reader)@.ticket - 1), loan.cell())),
     ensures
         LiveInterval::inv(key, live), live.0.1.1.1.0.1@.is_none(),
+        live.0.0 == rest.0.0, live.0.1.1.0 == rest.0.1.1.0,
+        live.0.1.1.1.1 == rest.0.1.1.1.1, live.1 == rest.1,
         live.0.1.1.1.0.0@ == final(reader)@,
         live.0.1.0 == rest.0.1.0.insert(key.index(old(reader)@.ticket - 1), loan.cell()),
         final(reader).id() == old(reader).id(),
@@ -117,13 +124,13 @@ pub(in crate::queues) proof fn restore<R: Objective, E: Objective, V>(
 {
     live_parts_valid(key, rest);
     physical_parts_valid(key, rest.0);
-    let tracked ((positions, (mut cells, (Ghost(publication), ((mut authority, _), vacant)))), (writer, (parked, journal))) = rest;
+    let tracked ((positions, (mut cells, (publication, ((mut authority, _), vacant)))), (writer, (parked, journal))) = rest;
     authority.agree(reader);
     cells.tracked_insert(key.index(reader@.ticket - 1), loan.cell);
     let ghost previous = reader@;
     authority.update(reader, super::ReaderProgress { loan_floor: None, ..previous });
-    let tracked words = Window::unpack(positions, key.window);
-    let tracked parts = pack_physical(key, words, cells, publication, authority, vacant, None);
+    let tracked parts = (positions, (cells, (publication, ((authority, Ghost(None)), vacant))));
+    validate_physical_parts(key, parts);
     assemble(key, parts, writer, parked, journal)
 }
 

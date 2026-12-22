@@ -57,8 +57,10 @@ methods. An EMPTY Acquire leaves the entire slot protocol intact.
 The compact Core's physical invariant lends the exact word permission
 for the claimed slot. Its tracked map loses that row until the reader
 returns it. The invariant records the slot index and the exact history
-alongside the reader's authority. The reader must return the same word
-permission before it can clear the slot or hand back its role.
+alongside the reader's authority. The loan exposes a shared borrow of the
+word history. The reader returns the permission before clearing the slot
+or handing back its role. Restoration puts the row back while preserving
+any producer progress made during the loan.
 [Physical invariant](../../src/queues/verus/bounded_physical.rs),
 [front loan](../../src/queues/verus/bounded_physical/front_loan.rs).
 

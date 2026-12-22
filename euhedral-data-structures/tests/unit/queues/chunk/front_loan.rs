@@ -200,6 +200,8 @@ fn the_ordered_front_can_be_peeked_twice_and_taken<T: CompactPointer>(slot: &Poi
             assert(acquire.word == enqueue.record().message.word);
         }
         let tracked (claim, readable) = held.tracked_unwrap();
+        let ghost snapshot = live_after_peek;
+        let ghost reader_before_loan = reader@;
         let tracked (rest, loan) = withdraw(key, live_after_peek, reader);
         assert(loan.cell().0 == prior_point);
         assert(reader@.claim.unwrap().history == ClaimedHistory::Pointer(Ghost(loan.cell().0)));
@@ -214,6 +216,13 @@ fn the_ordered_front_can_be_peeked_twice_and_taken<T: CompactPointer>(slot: &Poi
     }
     proof_decl! {
         let tracked restored = restore(key, rest, reader, loan);
+        assert(restored.0.0 == snapshot.0.0);
+        assert(restored.0.1.0 =~= snapshot.0.1.0);
+        assert(restored.0.1.1.0 == snapshot.0.1.1.0);
+        assert(restored.0.1.1.1.1 == snapshot.0.1.1.1.1);
+        assert(restored.1 == snapshot.1);
+        assert(restored.0.1.1.1.0.1@.is_none());
+        assert(reader@ == reader_before_loan);
         live_parts_valid(key, restored);
         physical_parts_valid(key, restored.0);
         restored.0.1.1.1.0.0.agree(reader);
