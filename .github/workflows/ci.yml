@@ -402,8 +402,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
 
-  # The proofs of euhedral-weak-memory and euhedral-data-structures (the closable count so far), checked by Verus, and the probes that check the weak-memory layer's hand-written rules grant no more than the hardware does (proven code has none). It runs when that crate is affected,
-  # and so on any change to the CI, the Rust pin or the Verus version, which affect every crate.
+  # Verify both crates in one release build. Check the verification counts and audit
+  # each crate's VIR from that build. Separate probes exercise the weak-memory rules.
   verus:
     needs: changes
     if: needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_data_structures == 'true'
