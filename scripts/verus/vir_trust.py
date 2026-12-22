@@ -550,33 +550,47 @@ def function_paths(items, crate):
     return paths, files, records
 
 
-def check_client(file, records):
-    """Require the client span, function name, and owning module to agree."""
+def nearest_module(module, modules):
+    """Find the innermost listed module containing this path."""
+    while module not in modules and "::" in module:
+        module = module.rpartition("::")[0]
+    return module
+
+
+def check_clients(files, records):
+    """Return diagnostics and each client's body paths with matching source and owner."""
+    clients = {file.module: file for file in files if file.requires_body}
+    if not clients:
+        return [], {}
+    sources = {file.path: file for file in clients.values()}
     problems = []
-    found_body = False
-    prefix = file.module + "::"
+    bodies = {module: set() for module in clients}
     for source, path, owner_name, has_body in records:
-        if source != file.path and owner_name != file.module and not path.startswith(prefix):
+        module, _, name = path.rpartition("::")
+        # An unknown descendant must still answer to its nearest mounted client.
+        file = sources.get(source) or clients.get(nearest_module(module, clients))
+        if file is None and owner_name:
+            file = clients.get(nearest_module(owner_name, clients))
+        if file is None:
             continue
-        if source != file.path or owner_name != file.module or path.rpartition("::")[0] != file.module:
+        if source != file.path or owner_name != file.module or module != file.module or not name:
             problems.append(
                 f"{file.path}: VIR function `{path}` has source `{source}` and owner {owner_name!r}, "
                 f"expected a function in `{file.module}` from this file"
             )
-            continue
-        found_body |= has_body
-    if not found_body:
-        problems.append(f"{file.path}: no Exec or Proof function body in its module `{file.module}`")
-    return problems
+        elif has_body:
+            bodies[module].add(path)
+    for file in clients.values():
+        if not bodies[file.module]:
+            problems.append(f"{file.path}: no Exec or Proof function body in its module `{file.module}`")
+    return problems, bodies
 
 
 def owner(files, module, sourced):
     """The proven file whose code `module` holds (the file of its nearest ancestor with a file of its own, so an inline
     module is its file's), and whether it is a state machine's module the file declares; or (None, False)."""
     modules = set(sourced) | {file.module for file in files}
-    ancestor = module
-    while ancestor not in modules and "::" in ancestor:
-        ancestor = ancestor.rpartition("::")[0]
+    ancestor = nearest_module(module, modules)
     for file in files:
         if file.module == ancestor:
             machine = any(module == name or module.startswith(name + "::") for name in file.machines)
@@ -615,9 +629,7 @@ def check(logs, proven, crates=(), sourced=None):
             problems.append(f"{crate}: no Exec or Proof function body from a proven file in its VIR log")
         if not functions:
             problems.append(f"{crate}: the VIR log holds none of the crate's functions")
-        client_problems = [
-            problem for file in crate_files if file.requires_body for problem in check_client(file, records)
-        ]
+        client_problems, client_bodies = check_clients(crate_files, records)
         if not functions or client_problems:
             problems.extend(client_problems)
             continue
@@ -637,8 +649,9 @@ def check(logs, proven, crates=(), sourced=None):
             file, machine = owner(crate_files, module, (sourced or {}).get(crate, ()))
             if pattern not in UNCHECKED or file is None or machine:
                 continue
+            twin_paths = client_bodies[file.module] if file.requires_body else functions
             for item in sorted(names):
-                if not accepted(file, module, pattern, item, functions):
+                if not accepted(file, module, pattern, item, twin_paths):
                     problems.append(f"{file.path}: `{item}` is `{pattern}`, which a proven file may not hold")
     return problems
 
