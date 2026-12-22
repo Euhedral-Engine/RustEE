@@ -6,6 +6,8 @@ use super::queue::role_types::{
 };
 use super::queue_utils::MAX_SIZE;
 use super::{CompactPointer, Multi, PointerSlot, Queue, Single};
+use crate::queues::WriterLease;
+use crate::queues::core::assembly::activation::BoundedActors;
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::prelude::*;
 
@@ -22,7 +24,7 @@ fn the_bounded_constructor_installs_the_original_tagged_reader() {
         queue.bound_free_start_at_core(3, &start);
         assert(queue.requested_bounded_capacity() == Some(3));
         let ghost original = start;
-        let tracked actors = start.attached.tracked_unwrap();
+        let ghost actors = start.attached.unwrap();
         let ghost core = &*queue.arc();
         let ghost protocol = core.tagged_bounded_protocol();
         crate::queues::chunk::empty_slots::tagged_bounded_slots_match(
@@ -53,7 +55,7 @@ fn the_bounded_constructor_installs_the_original_compact_reader<T: CompactPointe
         single_requires_exclusive_ownership();
         queue.bound_free_start_at_core(3, &start);
         let ghost original = start;
-        let tracked actors = start.attached.tracked_unwrap();
+        let ghost actors = start.attached.unwrap();
         let ghost core = &*queue.arc();
         let ghost protocol = core.compact_bounded_protocol();
         crate::queues::chunk::empty_slots::compact_bounded_slots_match(
@@ -87,7 +89,7 @@ fn the_bounded_tagged_handles_share_the_installed_original_slots() {
         queue.bound_handle_start_at_core(5, &start, &producer, &consumer);
         assert(queue.arc() == producer.arc() && queue.arc() == consumer.arc());
         assert(start.attached.is_some() && start.detached.is_none());
-        let tracked actors = start.attached.tracked_unwrap();
+        let ghost actors = start.attached.unwrap();
         let ghost core = &*queue.arc();
         let ghost protocol = core.tagged_bounded_protocol();
         crate::queues::chunk::empty_slots::tagged_bounded_slots_match(protocol, actors.binding@.slot_values(), actors.key@,
@@ -141,7 +143,7 @@ fn the_bounded_compact_handles_share_the_installed_original_slots<T: CompactPoin
         queue.bound_handle_start_at_core(3, &start, &producer, &consumer);
         assert(queue.arc() == producer.arc() && queue.arc() == consumer.arc());
         assert(start.attached.is_some() && start.detached.is_none());
-        let tracked actors = start.attached.tracked_unwrap();
+        let ghost actors = start.attached.unwrap();
         let ghost core = &*queue.arc();
         let ghost protocol = core.compact_bounded_protocol();
         crate::queues::chunk::empty_slots::compact_bounded_slots_match(protocol, actors.binding@.slot_values(), actors.key@,
@@ -218,24 +220,25 @@ fn the_bounded_tagged_offers_keep_the_original_writer(
     proof_decl! {
         single_requires_exclusive_ownership();
         producer.can_use_at(producer_seen@);
+        producer.can_release_at(producer_seen@);
         queue.bound_handle_start_at_core(2, &start, &producer, &consumer);
-        let tracked actors = start.attached.tracked_unwrap();
+        let ghost actors = start.attached.unwrap();
         let ghost initial = actors;
         broadcast use euhedral_weak_memory::thread_view::group_thread_view_axioms;
         let ghost initial_seen = producer_seen@;
-        producer_seen = producer_seen.join(actors.words_seen).join(actors.allocation_seen).join(actors.slots_seen);
+        producer_seen = producer_seen.join(start.words_seen).join(start.allocation_seen).join(start.checkout_seen);
         let ghost before = producer_seen@;
         let ghost role = producer.carried().unwrap();
         assert(before.contains(initial_seen));
         ThreadView::contains_trans(before, initial_seen, role.required_view());
         assert(producer.arc().active_bounded_writer(actors));
         assert(crate::queues::core::assembly::bounded_admission::bounded_offer_ready(&*producer.arc(), actors, role, before));
-        let tracked next;
-        let ghost write;
+        let ghost next;
+        let ghost write; let ghost _published_view;
     }
     // SAFETY: The constructor issued this producer and its exact first bounded window.
     let result = unsafe {
-        proof_with! { Tracked(actors), Tracked(&mut producer_seen) => (Tracked(next), Ghost(write)) }
+        proof_with! { Ghost(actors), Tracked(&start), Tracked(&mut producer_seen) => (Ghost(next), Ghost(write), Ghost(_published_view)) }
         producer.offer_bounded_checked(item)
     };
     proof! {
@@ -261,12 +264,12 @@ fn the_bounded_tagged_offers_keep_the_original_writer(
     }
     proof_decl! {
         let ghost first = next;
-        let tracked second;
-        let ghost second_receipt;
+        let ghost second;
+        let ghost second_receipt; let ghost _published_view;
     }
     // SAFETY: The same role and writer own the next slot.
     let second_result = unsafe {
-        proof_with! { Tracked(next), Tracked(&mut producer_seen) => (Tracked(second), Ghost(second_receipt)) }
+        proof_with! { Ghost(next), Tracked(&start), Tracked(&mut producer_seen) => (Ghost(second), Ghost(second_receipt), Ghost(_published_view)) }
         producer.offer_bounded_checked(second_item)
     };
     proof! {
@@ -282,12 +285,12 @@ fn the_bounded_tagged_offers_keep_the_original_writer(
     }
     proof_decl! {
         let ghost exhausted = second;
-        let tracked third;
-        let ghost third_receipt;
+        let ghost third;
+        let ghost third_receipt; let ghost _published_view;
     }
     // SAFETY: The same producer checks for renewed credit before touching another slot.
     let third_result = unsafe {
-        proof_with! { Tracked(second), Tracked(&mut producer_seen) => (Tracked(third), Ghost(third_receipt)) }
+        proof_with! { Ghost(second), Tracked(&start), Tracked(&mut producer_seen) => (Ghost(third), Ghost(third_receipt), Ghost(_published_view)) }
         producer.offer_bounded_checked(refused_or_renewed)
     };
     proof! {
@@ -319,24 +322,25 @@ fn the_bounded_compact_offers_use_the_original_slots<T: CompactPointer>(item: T,
     proof_decl! {
         single_requires_exclusive_ownership();
         producer.can_use_at(producer_seen@);
+        producer.can_release_at(producer_seen@);
         queue.bound_handle_start_at_core(3, &start, &producer, &consumer);
-        let tracked actors = start.attached.tracked_unwrap();
+        let ghost actors = start.attached.unwrap();
         let ghost initial = actors;
         broadcast use euhedral_weak_memory::thread_view::group_thread_view_axioms;
         let ghost initial_seen = producer_seen@;
-        producer_seen = producer_seen.join(actors.words_seen).join(actors.allocation_seen).join(actors.slots_seen);
+        producer_seen = producer_seen.join(start.words_seen).join(start.allocation_seen).join(start.checkout_seen);
         let ghost before = producer_seen@;
         let ghost role = producer.carried().unwrap();
         assert(before.contains(initial_seen));
         ThreadView::contains_trans(before, initial_seen, role.required_view());
         assert(producer.arc().active_bounded_writer(actors));
         assert(crate::queues::core::assembly::bounded_admission::bounded_offer_ready(&*producer.arc(), actors, role, before));
-        let tracked next;
-        let ghost write;
+        let ghost next;
+        let ghost write; let ghost _published_view;
     }
     // SAFETY: The constructor issued this producer and its exact first bounded window.
     let result = unsafe {
-        proof_with! { Tracked(actors), Tracked(&mut producer_seen) => (Tracked(next), Ghost(write)) }
+        proof_with! { Ghost(actors), Tracked(&start), Tracked(&mut producer_seen) => (Ghost(next), Ghost(write), Ghost(_published_view)) }
         producer.offer_bounded_checked(item)
     };
     proof! {
@@ -364,12 +368,12 @@ fn the_bounded_compact_offers_use_the_original_slots<T: CompactPointer>(item: T,
     }
     proof_decl! {
         let ghost prior = next;
-        let tracked second;
-        let ghost second_receipt;
+        let ghost second;
+        let ghost second_receipt; let ghost _published_view;
     }
     // SAFETY: The original role and writer own the next rear slot.
     let result = unsafe {
-        proof_with! { Tracked(next), Tracked(&mut producer_seen) => (Tracked(second), Ghost(second_receipt)) }
+        proof_with! { Ghost(next), Tracked(&start), Tracked(&mut producer_seen) => (Ghost(second), Ghost(second_receipt), Ghost(_published_view)) }
         producer.offer_bounded_checked(second_item)
     };
     proof! {
@@ -385,38 +389,60 @@ fn the_bounded_compact_offers_use_the_original_slots<T: CompactPointer>(item: T,
 }
 
 #[verus_verify]
-#[verus_spec(
-    with Tracked(actors): Tracked<super::core::assembly::activation::BoundedActors<u64, super::chunk::TaggedSlot<u64>>>,
-        Tracked(view): Tracked<&mut euhedral_weak_memory::thread_view::ViewSeen>
-    requires
-        queue.arc().active_bounded_writer(actors),
-        old(view)@.contains(actors.writer@.seen),
-        old(view)@.contains(actors.allocation_seen@),
-        old(view)@.contains(actors.slots_seen@),
-)]
-fn a_producer_checkout_can_continue_with_the_original_bounded_writer(
-    queue: &Queue<u64, Single, Single>,
-    item: u64,
+fn the_initially_free_producer_offers_with_its_original_bounded_writer<
+    T,
+    S: super::chunk::bounded_offer::BoundedOffer<T>,
+>(
+    item: T,
 ) {
-    proof_decl! { let ghost prior = actors; let ghost before = view@; }
-    let acquired = {
-        proof_with! { Tracked(&mut *view), Tracked(None) }
+    proof! { assert(3 < MAX_SIZE) by (compute); }
+    proof_decl! { let tracked start; }
+    let queue = {
+        proof_with! { => Tracked(start) }
+        Queue::<T, Single, Single, S>::bounded(3)
+    };
+    proof_decl! {
+        single_requires_exclusive_ownership();
+        queue.bound_free_start_at_core(3, &start);
+        let ghost original = start.attached.unwrap();
+        let tracked mut view = queue.bounded_producer_checkout_view(3, &start);
+        let ghost startup_view = view@;
+    }
+    let selected = {
+        proof_with! { Tracked(&mut view), Tracked(None) }
         queue.try_producer()
     };
-    if acquired.is_some() {
-        let mut producer = acquired.unwrap();
+    if selected.is_some() {
+        let mut producer = selected.unwrap();
         proof_decl! {
+            broadcast use euhedral_weak_memory::thread_view::group_thread_view_axioms;
             queue.bind_checked_producer(&producer, view@);
-            ThreadView::contains_trans(view@, before, actors.writer@.seen);
-            ThreadView::contains_trans(view@, before, actors.allocation_seen@);
-            ThreadView::contains_trans(view@, before, actors.slots_seen@);
-            let tracked returned;
+            producer.bind_writer_enrollment();
+            producer.can_release_at(view@);
+            assert(WriterLease::writer_id(producer.carried_writer()) == Some(original.writer.id()));
+            let ghost lease = producer.carried_writer().unwrap();
+            let ghost role = producer.carried().unwrap();
+            let ghost flag = queue.arc().role_fields().producer_flag();
+            lease.valid_progress(flag.id(), role.stamp());
+            assert(lease.progress().head() == original.key@.head);
+            assert(view@.contains(lease.progress().required_view()));
+            let ghost prior = BoundedActors {
+                binding: original.binding, key: original.key,
+                initial_head: original.initial_head, reader: original.reader,
+                words_seen: original.words_seen, allocation_seen: original.allocation_seen,
+                slots_seen: original.slots_seen,
+                writer: lease.progress().writer(), entry: lease.progress().entry(),
+            };
+            ThreadView::contains_trans(view@, startup_view, original.slots_seen@);
+            ThreadView::contains_trans(view@, original.slots_seen@, original.allocation_seen@);
+            ThreadView::contains_trans(view@, lease.progress().required_view(), prior.writer@.seen);
+            let ghost returned;
             let ghost receipt;
+            let ghost _published_view;
         }
-        // SAFETY: Checkout returned this Core's current role, with the original writer
-        // and its ordered view retained by the caller.
+        // SAFETY: The real Acquire gives the producer its original stationary writer.
         let result = unsafe {
-            proof_with! { Tracked(actors), Tracked(&mut *view) => (Tracked(returned), Ghost(receipt)) }
+            proof_with! { Ghost(prior), Tracked(&start), Tracked(&mut view) => (Ghost(returned), Ghost(receipt), Ghost(_published_view)) }
             producer.offer_bounded_checked(item)
         };
         proof! {

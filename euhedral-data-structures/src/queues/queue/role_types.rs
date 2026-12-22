@@ -6,6 +6,7 @@ mod handle_assembly;
 mod role_drop;
 
 use super::{Core, SlotStorage, TaggedSlot};
+use crate::queues::WriterLease;
 use crate::queues::consumer_reader::ReaderLease;
 use crate::queues::role_access::RoleRight;
 #[cfg(verus_keep_ghost)]
@@ -89,6 +90,8 @@ pub struct Producer<T, P: Role, S: SlotStorage<T> = TaggedSlot<T>> {
     pub(super) role: PhantomData<P>,
     #[allow(dead_code, reason = "linear role ownership is erased from the native handle")]
     custody: Tracked<Option<RoleRight>>,
+    #[allow(dead_code, reason = "physical writer custody is erased from the native handle")]
+    writer: Tracked<Option<WriterLease>>,
 }
 
 /// The consuming side of a [`Queue`].
@@ -107,6 +110,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     pub(super) proof fn bind_arc(&self)
         ensures
             self.arc() == self.core,
+            forall |view: ThreadView| #[trigger] self.producer_checkout_ready(view)
+                <==> self.producer_checkout_covered(view),
             forall |view: ThreadView| #[trigger] self.consumer_checkout_ready(view)
                 <==> self.consumer_checkout_covered(view),
     {}
@@ -134,6 +139,30 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         &&& handle.arc() == self.arc()
         &&& handle.carried() matches Some(right)
         &&& right.matches(&self.arc().role_fields().producer_flag())
+    }
+
+    pub closed spec fn producer_checkout_ready(&self, view: ThreadView) -> bool {
+        self.producer_checkout_covered(view)
+    }
+
+    pub(super) open spec fn producer_checkout_covered(&self, view: ThreadView) -> bool {
+        &&& self.arc().role_fields().producer_flag().ready()
+        &&& self.arc().role_fields().producer_flag().covers_startup(view)
+    }
+
+    pub(super) proof fn producer_checkout_at(&self, view: ThreadView)
+        ensures self.producer_checkout_ready(view) == self.producer_checkout_covered(view),
+    {}
+
+    pub(super) proof fn retain_producer_checkout_view(&self, before: ThreadView, after: ThreadView)
+        requires self.producer_checkout_ready(before), after.contains(before),
+        ensures self.producer_checkout_ready(after),
+    {
+        self.producer_checkout_at(before);
+        self.producer_checkout_at(after);
+        if let Some(startup) = self.arc().role_fields().producer_flag().initial_reader_view() {
+            ThreadView::contains_trans(after, before, startup);
+        }
     }
 
     pub closed spec fn consumer_checkout_ready(&self, view: ThreadView) -> bool {
@@ -175,9 +204,42 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
 
     pub(in crate::queues) closed spec fn carried(&self) -> Option<RoleRight> { self.custody@ }
 
+    pub(in crate::queues) closed spec fn carried_writer(&self) -> Option<WriterLease> { self.writer@ }
+
     proof fn bind_custody(&self)
-        ensures self.carried() == self.custody@,
+        ensures self.carried() == self.custody@, self.carried_writer() == self.writer@,
     {}
+
+    pub closed spec fn carries_enrolled_writer(&self) -> bool {
+        self.matches_writer_enrollment()
+    }
+
+    pub(in crate::queues) open spec fn matches_writer_enrollment(&self) -> bool {
+        forall |id| #[trigger] self.arc().writer_enrolled(id) ==> WriterLease::writer_id(self.carried_writer()) == Some(id)
+    }
+
+    pub(in crate::queues) proof fn bind_writer_enrollment(&self)
+        ensures self.carries_enrolled_writer() == self.matches_writer_enrollment(),
+    {}
+
+    pub closed spec fn can_release(&self, view: ThreadView) -> bool {
+        self.release_bound() && self.accessible_at(view)
+    }
+
+    pub(in crate::queues) proof fn can_release_at(&self, view: ThreadView)
+        ensures self.can_release(view) == (self.release_bound() && self.accessible_at(view)),
+    {}
+
+    pub(in crate::queues) open spec fn release_bound(&self) -> bool {
+        let flag = self.arc().role_fields().producer_flag();
+        &&& self.carried() matches Some(right)
+        &&& right.matches(&flag)
+        &&& right.writer_id() == WriterLease::writer_id(self.carried_writer())
+        &&& self.carried_writer() matches Some(lease) ==> {
+            &&& lease.matches(flag.id(), right.stamp())
+            &&& flag.writer_head() == Some(lease.progress().head())
+        }
+    }
 
 
     pub closed spec fn can_use(&self, view: ThreadView) -> bool {
@@ -185,7 +247,8 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
     }
 
     pub(in crate::queues) open spec fn accessible_at(&self, view: ThreadView) -> bool {
-        self.carried() matches Some(right) && view.contains(right.required_view())
+        &&& self.carried() matches Some(right) && view.contains(right.required_view())
+        &&& self.carried_writer() matches Some(lease) ==> view.contains(lease.progress().required_view())
     }
 
     pub(in crate::queues) proof fn can_use_at(&self, view: ThreadView)

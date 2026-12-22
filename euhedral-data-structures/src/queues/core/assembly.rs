@@ -90,6 +90,8 @@ pub(crate) struct Core<T, S: SlotStorage<T> = TaggedSlot<T>> {
         reason = "consumer enrollment is held by the adopted Core only in proofs"
     )]
     bounded_reader_enrollment: Tracked<Option<ReaderEnrollment>>,
+    #[allow(dead_code, reason = "the bounded writer's enrollment is erased")]
+    bounded_writer_enrollment: Tracked<Option<ReaderEnrollment>>,
 }
 
 verus! {
@@ -136,6 +138,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 
     pub(in crate::queues) closed spec fn without_reader_enrollment(&self) -> bool {
         self.bounded_reader_enrollment@.is_none()
+    }
+
+    pub(in crate::queues) closed spec fn without_writer_enrollment(&self) -> bool {
+        self.bounded_writer_enrollment@.is_none()
     }
 
     pub(in crate::queues) closed spec fn binding_for_slots(&self, slots: Seq<S>) -> FirstChunkBinding<T, S> {
@@ -287,10 +293,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             initialized_for(&core.role_fields().consumer_flag(), (roles.2, roles.3), consumer_held),
             core.role_fields().consumer_flag().ready(),
             core.role_fields().consumer_flag().initial_reader_view().is_none(),
+            core.role_fields().producer_flag().ready(),
+            core.role_fields().producer_flag().initial_reader_view().is_none(),
             core.owns_first_chunk_slots(roles.4@),
             core.accepts_adoption(roles.5@),
             core.has_adoption_phase(),
-            core.without_bounded_protocol(), core.without_reader_enrollment(),
+            core.without_bounded_protocol(), core.without_reader_enrollment(), core.without_writer_enrollment(),
     )]
     pub(in crate::queues) fn new(
         chunk_size: usize,
@@ -310,7 +318,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         }
         let config = Config::new(chunk_size);
         let core = {
-            proof_with! { Ghost(false) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(first_slots), Tracked(_words), Tracked(_allocation_seen), Tracked(pending)) }
+            proof_with! { Ghost(false), Ghost(false) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(first_slots), Tracked(_words), Tracked(_allocation_seen), Tracked(pending)) }
             Self::build(config, max_pooled_chunks, (producer_held, consumer_held))
         };
         proof_with! { |= (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(first_slots), Tracked(pending)) }
@@ -319,20 +327,23 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 
     /// A queue that never exceeds the requested capacity.
     #[verus_spec(core =>
-        with -> roles: (Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<BoundedStart<T, S>>, Tracked<Unpublished>)
+        with Ghost(writer_role): Ghost<bool> -> roles: (Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<BoundedStart<T, S>>, Tracked<Unpublished>)
         requires 1 <= capacity < MAX_SIZE,
         ensures
             initialized_for(&core.role_fields().producer_flag(), (roles.0, roles.1), producer_held),
             initialized_for(&core.role_fields().consumer_flag(), (roles.2, roles.3), consumer_held),
             core.role_fields().consumer_flag().ready(),
             core.role_fields().consumer_flag().initial_reader_view().is_none(),
+            core.role_fields().producer_flag().ready(),
+            core.role_fields().producer_flag().initial_reader_view().is_none(),
+            core.role_fields().producer_flag().writer_head() == if writer_role { Some(core.head_counter().loc()) } else { None },
             core.bounded_capacity() == Some(capacity as u64),
             core.ring_layout().slots() == rounded_slots((capacity as u64 + 1) as u64),
             core.ring_layout().slots() > capacity,
             core.starts_bounded(capacity as u64, roles.4@),
             core.accepts_adoption(roles.5@),
             core.has_adoption_phase(),
-            core.without_bounded_protocol(), core.without_reader_enrollment(),
+            core.without_bounded_protocol(), core.without_reader_enrollment(), core.without_writer_enrollment(),
     )]
     pub(in crate::queues) fn bounded(
         capacity: usize,
@@ -348,33 +359,37 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let tracked pending;
         }
         let core = {
-            proof_with! { Ghost(false) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending)) }
-            Self::bounded_with_reader_start(capacity, producer_held, consumer_held)
+            proof_with! { Ghost(false), Ghost(writer_role) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending)) }
+            Self::bounded_with_role_start(capacity, producer_held, consumer_held)
         };
         proof_with! { |= (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending)) }
         core
     }
 
-    /// Prepares the original consumer flag for a constructor-owned reader when requested.
+    /// Prepares the original flags for constructor-owned bounded roles.
     #[inline(always)]
     #[verus_spec(core =>
-        with Ghost(defer_free): Ghost<bool> -> roles: (Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<BoundedStart<T, S>>, Tracked<Unpublished>)
-        requires 1 <= capacity < MAX_SIZE, defer_free ==> !consumer_held,
+        with Ghost(defer_free): Ghost<bool>, Ghost(writer_role): Ghost<bool> -> roles: (Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<BoundedStart<T, S>>, Tracked<Unpublished>)
+        requires 1 <= capacity < MAX_SIZE, defer_free ==> !consumer_held && (writer_role ==> !producer_held),
         ensures
             initialized_for(&core.role_fields().producer_flag(), (roles.0, roles.1), producer_held),
             initialized_for(&core.role_fields().consumer_flag(), (roles.2, roles.3), consumer_held),
             core.role_fields().consumer_flag().ready() == !defer_free,
             core.role_fields().consumer_flag().needs_initial_reader() == defer_free,
             core.role_fields().consumer_flag().initial_reader_view().is_none(),
+            core.role_fields().producer_flag().ready() == !(defer_free && writer_role),
+            core.role_fields().producer_flag().needs_initial_writer() == (defer_free && writer_role),
+            core.role_fields().producer_flag().writer_head() == if writer_role { Some(core.head_counter().loc()) } else { None },
+            core.role_fields().producer_flag().initial_reader_view().is_none(),
             core.bounded_capacity() == Some(capacity as u64),
             core.ring_layout().slots() == rounded_slots((capacity as u64 + 1) as u64),
             core.ring_layout().slots() > capacity,
             core.starts_bounded(capacity as u64, roles.4@),
             core.accepts_adoption(roles.5@),
             core.has_adoption_phase(),
-            core.without_bounded_protocol(), core.without_reader_enrollment(),
+            core.without_bounded_protocol(), core.without_reader_enrollment(), core.without_writer_enrollment(),
     )]
-    pub(in crate::queues) fn bounded_with_reader_start(
+    pub(in crate::queues) fn bounded_with_role_start(
         capacity: usize,
         producer_held: bool,
         consumer_held: bool,
@@ -397,7 +412,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         }
         let config = Config::bounded(capacity);
         let core = {
-            proof_with! { Ghost(defer_free) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(first_slots), Tracked(words), Tracked(allocation_seen), Tracked(pending)) }
+            proof_with! { Ghost(defer_free), Ghost(writer_role) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(first_slots), Tracked(words), Tracked(allocation_seen), Tracked(pending)) }
             Self::build(config, 0, (producer_held, consumer_held))
         };
         proof_decl! {
@@ -408,14 +423,18 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     }
 
     #[verus_spec(core =>
-        with Ghost(defer_free): Ghost<bool> -> initial: (Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<FirstChunkSlots<T, S>>, Tracked<InitialQueueWords>, Tracked<ViewSeen>, Tracked<Unpublished>)
-        requires config.valid_credit_window(), capacity_fits(max_pooled_chunks), defer_free ==> !held.1,
+        with Ghost(defer_free): Ghost<bool>, Ghost(writer_role): Ghost<bool> -> initial: (Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<FirstChunkSlots<T, S>>, Tracked<InitialQueueWords>, Tracked<ViewSeen>, Tracked<Unpublished>)
+        requires config.valid_credit_window(), capacity_fits(max_pooled_chunks), defer_free ==> !held.1 && (writer_role ==> !held.0),
         ensures
             initialized_for(&core.role_fields().producer_flag(), (initial.0, initial.1), held.0),
             initialized_for(&core.role_fields().consumer_flag(), (initial.2, initial.3), held.1),
             core.role_fields().consumer_flag().ready() == !defer_free,
             core.role_fields().consumer_flag().needs_initial_reader() == defer_free,
             core.role_fields().consumer_flag().initial_reader_view().is_none(),
+            core.role_fields().producer_flag().ready() == !(defer_free && writer_role),
+            core.role_fields().producer_flag().needs_initial_writer() == (defer_free && writer_role),
+            core.role_fields().producer_flag().writer_head() == if writer_role { Some(core.head_counter().loc()) } else { None },
+            core.role_fields().producer_flag().initial_reader_view().is_none(),
             core.owns_first_chunk_slots(initial.4@),
             core.configuration() == config,
             core.ring_layout() == config.ring_layout(),
@@ -423,7 +442,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             initial.5@.matches(config, core.tail_counter(), core.head_counter(), core.epoch_counter()),
             core.accepts_adoption(initial.7@),
             core.has_adoption_phase(),
-            core.without_bounded_protocol(), core.without_reader_enrollment(),
+            core.without_bounded_protocol(), core.without_reader_enrollment(), core.without_writer_enrollment(),
             config.bounded_mode() ==> core.bounded_chunk@.unwrap().seen() == initial.6@@,
             config.bounded_mode() ==> core.retains_first_chunk(initial.4@.0@.pointer(), initial.4@.0@.slot_values()),
     )]
@@ -461,9 +480,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             proof_with! { Tracked(&mut entry), Tracked(entry_seen) => (Tracked(credits), Tracked(head), Tracked(entry_cache), Tracked(words_seen)) }
             QueueWord::new_tickets(&config)
         };
-        // Bind the consumer flag to its head while the first chunk is still boxed.
+        // Bind the role flags to the head while the first chunk is still boxed.
+        proof_decl! { let ghost defer_writer = defer_free && writer_role; }
         let (roles, (_producer, _consumer)) = verus_exec_expr! {
-            RoleFlags::with_reader_start(held.0, held.1, Ghost(tickets.1.loc()), Ghost(defer_free))
+            RoleFlags::with_role_start(held.0, held.1, Ghost(tickets.1.loc()), Ghost(writer_role),
+                Ghost(defer_free), Ghost(defer_writer))
         };
         let claim = QueueClaim::new();
         let allocated = AtomicUsize::new(0);
@@ -528,7 +549,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             core.owns_first_chunk_slots(initial.1@),
             core.accepts_adoption(initial.2@),
             core.has_adoption_phase(),
-            core.without_bounded_protocol(), core.without_reader_enrollment(),
+            core.without_bounded_protocol(), core.without_reader_enrollment(), core.without_writer_enrollment(),
             initial.1@.0@.pointer() == first,
             initial.1@.0@.slot_values() == lease.chunk_value().slot_values(),
             initial.1@.1 == slot_custody,
@@ -592,6 +613,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             adoption: verus_exec_expr! { Tracked(Some(adoption)) },
             bounded_protocol: verus_exec_expr! { Tracked(None) },
             bounded_reader_enrollment: verus_exec_expr! { Tracked(None) },
+            bounded_writer_enrollment: verus_exec_expr! { Tracked(None) },
         };
         proof! { core.unpublished_here(&pending); }
         proof_with! { |= (Tracked(waiting), Tracked(first_slots), Tracked(pending)) }

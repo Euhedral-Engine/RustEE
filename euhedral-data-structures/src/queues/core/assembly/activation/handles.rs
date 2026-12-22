@@ -56,7 +56,11 @@ pub tracked struct BoundedActors<T, S: SlotStorage<T>> {
 #[verifier::reject_recursive_types(T)]
 #[verifier::reject_recursive_types(S)]
 pub tracked struct BoundedHandleStart<T, S: SlotStorage<T>> {
-    pub(in crate::queues) tracked attached: Option<BoundedActors<T, S>>,
+    pub(in crate::queues) ghost attached: Option<BoundedActors<T, S>>,
+    pub(in crate::queues) tracked checkout_seen: ViewSeen,
+    pub(in crate::queues) tracked words_seen: ViewSeen,
+    pub(in crate::queues) tracked allocation_seen: ViewSeen,
+    pub(in crate::queues) tracked producer_startup: ViewSeen,
     pub(in crate::queues) tracked detached: Option<BoundedStart<T, S>>,
 }
 

@@ -34,8 +34,7 @@ fn public_constructor_gives_both_exact_initial_roles() {
     requires !reader@.parked, reader@.at_published_head(), seen@.contains(reader@.seen),
 )]
 fn a_reissued_consumer_right_authenticates_its_enrolled_reader() {
-    let (roles, initial) =
-        verus_exec_expr! { RoleFlags::with_reader_start(false, true, Ghost(head), Ghost(false)) };
+    let (roles, initial) = verus_exec_expr! { RoleFlags::with_role_start(false, true, Ghost(head), Ghost(false), Ghost(false), Ghost(false)) };
     let flag = verus_exec_expr! { roles.consumer() };
     proof_decl! {
         let tracked mut right = initial.1.0.get().tracked_unwrap();
@@ -54,12 +53,12 @@ fn a_reissued_consumer_right_authenticates_its_enrolled_reader() {
     }
     proof_decl! { let ghost release; }
     {
-        proof_with! { Tracked(right), Tracked(&mut view), Tracked(Some(lease)) => Ghost(release) }
+        proof_with! { Tracked(right), Tracked(&mut view), Tracked(Some(lease)), Tracked(None) => Ghost(release) }
         flag.release()
     }
-    proof_decl! { let tracked checked_out; let ghost observed; let tracked received; }
+    proof_decl! { let tracked checked_out; let ghost observed; let tracked received; let tracked _writer; }
     let acquired = {
-        proof_with! { Tracked(&mut view), Tracked(None), Tracked(None) => (Tracked(checked_out), Ghost(observed), Tracked(received)) }
+        proof_with! { Tracked(&mut view), Tracked(None), Tracked(None) => (Tracked(checked_out), Ghost(observed), Tracked(received), Tracked(_writer)) }
         flag.try_take()
     };
     if acquired {
@@ -78,7 +77,7 @@ fn a_reissued_consumer_right_authenticates_its_enrolled_reader() {
                 assert(!received.unwrap().matches(flag.id(), release.timestamp));
             }
         }
-        proof_with! { Tracked(checked_out), Tracked(&mut view), Tracked(received) => Ghost(_released) }
+        proof_with! { Tracked(checked_out), Tracked(&mut view), Tracked(received), Tracked(None) => Ghost(_released) }
         flag.release();
     }
 }
@@ -94,13 +93,13 @@ fn a_fresh_free_flag_hands_its_reader_to_a_covered_receiver() {
         let tracked mut view = receiving;
     }
     let (mut flag, _, _) = verus_exec_expr! {
-        super::consumer_claim::QueueClaim::initialize(false, Ghost(Some(head)), Ghost(true))
+        super::consumer_claim::QueueClaim::initialize(false, Ghost(Some(head)), Ghost(None), Ghost(true))
     };
     let enrollment = verus_exec_expr! {
         flag.prepare_free_reader(Ghost(head), Tracked(Some(reader)))
     };
     proof_decl! { let tracked enrollment = enrollment.get().tracked_unwrap(); }
-    let (acquired, _role, _, _lease) = verus_exec_expr! {
+    let (acquired, _role, _, _lease, _writer) = verus_exec_expr! {
         flag.try_acquire(Tracked(&mut view), Tracked(None), Tracked(Some(&enrollment)))
     };
     if acquired {
@@ -111,6 +110,98 @@ fn a_fresh_free_flag_hands_its_reader_to_a_covered_receiver() {
             assert(_lease@.unwrap().head() == head);
             assert(view@.contains(_lease@.unwrap().required_view()));
         }
-        verus_exec_expr! { flag.release(Tracked(role), Tracked(&mut view), _lease) };
+        verus_exec_expr! { flag.release(Tracked(role), Tracked(&mut view), _lease, Tracked(None)) };
+    }
+}
+
+#[verus_verify]
+#[verus_spec(
+    with Tracked(state): Tracked<super::WriterState>, Tracked(receiving): Tracked<ViewSeen>
+    requires state.valid(), receiving@.contains(state.required_view()),
+)]
+fn an_acquired_producer_role_receives_the_enrolled_writer_view() {
+    use super::WriterLease;
+    use super::consumer_claim::QueueClaim;
+
+    proof_decl! { let ghost previous = state; }
+    let (flag, initial, initial_view) = verus_exec_expr! {
+        QueueClaim::initialize(true, Ghost(None), Ghost(Some(state.head())), Ghost(false))
+    };
+    proof_decl! {
+        let tracked role = initial.get().tracked_unwrap();
+        let tracked mut releasing = initial_view.get().join(receiving);
+        ThreadView::join_contains(initial_view@@, receiving@);
+        ThreadView::contains_trans(releasing@, initial_view@@, role@.2);
+        ThreadView::contains_trans(releasing@, receiving@, state.required_view());
+        let tracked lease = WriterLease::bind(flag.id(), role@.0, state);
+    }
+    let _enrollment =
+        verus_exec_expr! { flag.enroll_initial_held_writer(Tracked(Some((role, lease)))) };
+    proof_decl! { let tracked (role, lease, enrollment) = _enrollment.get().tracked_unwrap(); }
+    let _released = verus_exec_expr! {
+        flag.release(Tracked(role), Tracked(&mut releasing), Tracked(None), Tracked(Some(lease)))
+    };
+    proof_decl! {
+        let tracked mut acquired_view = ViewSeen::new();
+    }
+    let (acquired, _right, observed, _reader, received) = verus_exec_expr! {
+        flag.try_acquire(Tracked(&mut acquired_view), Tracked(None), Tracked(Some(&enrollment)))
+    };
+    if acquired {
+        proof! {
+            let writer = received@.unwrap();
+            assert(writer.progress().writer().id() == previous.writer().id());
+            assert(writer.progress().head() == previous.head());
+            assert(observed@.0.load_message_view.contains(writer.progress().required_view()));
+            assert(acquired_view@.contains(writer.progress().required_view()));
+            assert(writer.matches(flag.id(), observed@.0.load_timestamp + 1));
+            assert(!writer.matches(flag.id(), observed@.0.load_timestamp));
+
+            let tracked lease = received.get().tracked_unwrap();
+            let tracked progress = lease.into_progress(flag.id(), observed@.0.load_timestamp + 1);
+            assert(progress.valid());
+            assert(progress.writer().id() == previous.writer().id());
+            assert(acquired_view@.contains(progress.required_view()));
+        }
+    }
+}
+
+#[verus_verify]
+#[verus_spec(
+    with Tracked(state): Tracked<super::WriterState>, Tracked(initial_view): Tracked<ViewSeen>
+    requires state.valid(), initial_view@.contains(state.required_view()),
+)]
+fn an_initially_free_producer_flag_uses_the_explicit_startup_view() {
+    use super::WriterLease;
+    use super::consumer_claim::QueueClaim;
+    use euhedral_weak_memory::thread_view::ViewAt;
+
+    proof_decl! {
+        let ghost previous = state;
+        let tracked (parked, mut receiving) = ViewAt::new_incl(state, initial_view);
+        ThreadView::contains_trans(receiving@, initial_view@, previous.required_view());
+    }
+    let (mut flag, _, _) = verus_exec_expr! {
+        QueueClaim::initialize(false, Ghost(None), Ghost(Some(previous.head())), Ghost(true))
+    };
+    let _enrollment = verus_exec_expr! {
+        flag.prepare_free_writer(Tracked(Some(parked)))
+    };
+    proof_decl! {
+        let tracked enrollment = _enrollment.get().tracked_unwrap();
+        ThreadView::contains_refl(receiving@);
+        assert(flag.covers_startup(receiving@));
+    }
+    let (acquired, _role, observed, _reader, writer) = verus_exec_expr! {
+        flag.try_acquire(Tracked(&mut receiving), Tracked(None), Tracked(Some(&enrollment)))
+    };
+    if acquired {
+        proof! {
+            assert(WriterLease::writer_id(writer@) == Some(previous.writer().id()));
+            let writer = writer@.unwrap();
+            assert(writer.progress().head() == previous.head());
+            assert(writer.matches(flag.id(), observed@.0.load_timestamp + 1));
+            assert(receiving@.contains(writer.progress().required_view()));
+        }
     }
 }

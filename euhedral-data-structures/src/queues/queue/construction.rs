@@ -38,6 +38,32 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         startup.attached matches Some(actors) ==> view.contains(actors.slots_seen@)
     }
 
+    pub closed spec fn bounded_producer_startup_covers(startup: BoundedHandleStart<T, S>, view: ThreadView) -> bool {
+        startup.attached.is_some() ==> view.contains(startup.producer_startup@)
+    }
+
+    pub closed spec fn bounded_producer_startup_view(startup: BoundedHandleStart<T, S>) -> ThreadView {
+        startup.producer_startup@
+    }
+
+    /// Borrows the constructor's view for the initially free producer flag.
+    pub proof fn bounded_producer_checkout_view(
+        &self, capacity: u64, tracked startup: &BoundedHandleStart<T, S>,
+    ) -> (tracked seen: ViewSeen)
+        requires self.starts_bounded_free(capacity, *startup),
+        ensures
+            self.producer_checkout_ready(seen@),
+            seen@ == Self::bounded_producer_startup_view(*startup),
+            forall |view: ThreadView| view.contains(seen@)
+                ==> #[trigger] self.producer_checkout_ready(view),
+    {
+        self.bind_arc();
+        self.bound_free_start_at_core(capacity, startup);
+        let tracked seen = startup.producer_startup;
+        ThreadView::contains_refl(seen@);
+        seen
+    }
+
     /// Borrows the startup evidence for this queue to obtain a view ready for consumer checkout.
     /// A receiving view that contains this view also satisfies the startup requirement.
     pub proof fn bounded_checkout_view(
@@ -53,12 +79,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     {
         self.bind_arc();
         self.bound_free_start_at_core(capacity, startup);
-        let tracked seen = if startup.attached.is_some() {
-            let tracked actors = startup.attached.tracked_borrow();
-            actors.slots_seen
-        } else {
-            ViewSeen::new()
-        };
+        let tracked seen = startup.checkout_seen;
         ThreadView::contains_refl(seen@);
         assert(self.consumer_checkout_ready(seen@));
         seen
@@ -70,6 +91,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         requires self.starts_bounded_free(capacity, *startup),
         ensures
             self.arc().starts_with_free_reader(capacity, !P::MULTI && !C::MULTI, *startup),
+            Self::bounded_producer_startup_view(*startup) == startup.producer_startup@,
             forall |view: ThreadView| #[trigger] Self::bounded_startup_covers(*startup, view)
                 <==> (startup.attached matches Some(actors) ==> view.contains(actors.slots_seen@)),
     {}
@@ -81,17 +103,42 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         &&& self.arc().reader_matches_start(startup, consumer.carried_reader())
     }
 
+    pub closed spec fn writer_starts_here(
+        &self, startup: BoundedHandleStart<T, S>, producer: &Producer<T, P, S>,
+    ) -> bool {
+        startup.attached matches Some(actors) ==> {
+            &&& self.arc().writer_enrolled(actors.writer.id())
+            &&& producer.carried_writer() matches Some(lease)
+                && lease.progress().writer() == actors.writer && lease.progress().entry() == actors.entry
+        }
+    }
+
+    proof fn bind_writer_start(&self, startup: BoundedHandleStart<T, S>, producer: &Producer<T, P, S>)
+        ensures self.writer_starts_here(startup, producer) <==>
+            (startup.attached matches Some(actors) ==> {
+                &&& self.arc().writer_enrolled(actors.writer.id())
+                &&& producer.carried_writer() matches Some(lease)
+                    && lease.progress().writer() == actors.writer && lease.progress().entry() == actors.entry
+            }),
+    {}
+
     pub(in crate::queues) proof fn bound_handle_start_at_core(
         &self, capacity: u64, startup: &BoundedHandleStart<T, S>,
         producer: &Producer<T, P, S>, consumer: &Consumer<T, C, S>,
     )
         requires
             self.starts_bounded_with_handles(capacity, *startup, consumer),
+            self.writer_starts_here(*startup, producer),
             !P::MULTI ==> self.producer_here(producer),
             !C::MULTI ==> self.consumer_here(consumer),
         ensures
             self.arc().starts_with_handles(capacity, !P::MULTI && !C::MULTI, *startup),
             self.arc().reader_matches_start(*startup, consumer.carried_reader()),
+            startup.attached matches Some(actors) ==> {
+                &&& self.arc().writer_enrolled(actors.writer.id())
+                &&& producer.carried_writer() matches Some(lease)
+                    && lease.progress().writer() == actors.writer && lease.progress().entry() == actors.entry
+            },
             !P::MULTI ==> {
                 &&& producer.arc() == self.arc()
                 &&& producer.carried() matches Some(right)
@@ -122,7 +169,9 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     ///
     /// Panics if the chunk's slot allocation exceeds `isize::MAX` bytes.
     #[verus_spec(queue =>
-        ensures forall |view: ThreadView| #[trigger] queue.consumer_checkout_ready(view),
+        ensures
+            forall |view: ThreadView| #[trigger] queue.consumer_checkout_ready(view),
+            forall |view: ThreadView| #[trigger] queue.producer_checkout_ready(view),
     )]
     pub fn new(chunk_size: usize) -> Self {
         proof! { crate::queues::verus::chunk_reuse::capacity_limit(); }
@@ -137,7 +186,9 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     /// `usize::MAX`, or if the chunk or pool storage exceeds `isize::MAX` bytes.
     #[verus_spec(queue =>
         requires Self::supported_pool_limit(max_pooled_chunks),
-        ensures forall |view: ThreadView| #[trigger] queue.consumer_checkout_ready(view),
+        ensures
+            forall |view: ThreadView| #[trigger] queue.consumer_checkout_ready(view),
+            forall |view: ThreadView| #[trigger] queue.producer_checkout_ready(view),
     )]
     pub fn with_pool(chunk_size: usize, max_pooled_chunks: usize) -> Self {
         proof_decl! {
@@ -172,8 +223,12 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             queue.starts_bounded_free(capacity as u64, start@),
             P::MULTI || C::MULTI
                 ==> (forall |view: ThreadView| #[trigger] queue.consumer_checkout_ready(view)),
+            P::MULTI || C::MULTI
+                ==> (forall |view: ThreadView| #[trigger] queue.producer_checkout_ready(view)),
             forall |view: ThreadView| #[trigger] queue.consumer_checkout_ready(view)
                 <==> Self::bounded_startup_covers(start@, view),
+            forall |view: ThreadView| #[trigger] queue.producer_checkout_ready(view)
+                <==> Self::bounded_producer_startup_covers(start@, view),
     )]
     pub fn bounded(capacity: usize) -> Self {
         proof_decl! {
@@ -188,8 +243,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             let tracked prepared;
         }
         let mut core = {
-            proof_with! { Ghost(attach) => (Tracked(_producer), Tracked(_producer_seen), Tracked(_consumer), Tracked(_consumer_seen), Tracked(start), Tracked(pending)) }
-            Core::bounded_with_reader_start(capacity, false, false)
+            proof_with! { Ghost(attach), Ghost(attach) => (Tracked(_producer), Tracked(_producer_seen), Tracked(_consumer), Tracked(_consumer_seen), Tracked(start), Tracked(pending)) }
+            Core::bounded_with_role_start(capacity, false, false)
         };
         {
             proof_with! { Ghost(requested), Ghost(attach), Tracked(start), Tracked(&pending) => Tracked(prepared) }
@@ -199,6 +254,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             proof_with! { Tracked(pending) }
             Self::from_core(core)
         };
+        proof! {
+            queue.bind_arc();
+            queue.bound_free_start_at_core(requested, &prepared);
+        }
         proof_with! { |= Tracked(prepared) }
         queue
     }
@@ -214,6 +273,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             !P::MULTI ==> out.0.producer_here(&out.1) && out.1.can_use(seen.0@@),
             !C::MULTI ==> out.0.consumer_here(&out.2) && out.2.can_use(seen.1@@),
             forall |view: ThreadView| #[trigger] out.0.consumer_checkout_ready(view),
+            forall |view: ThreadView| #[trigger] out.0.producer_checkout_ready(view),
     )]
     pub fn new_with_handles(chunk_size: usize) -> (Self, Producer<T, P, S>, Consumer<T, C, S>) {
         proof_decl! {
@@ -242,6 +302,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             !P::MULTI ==> out.0.producer_here(&out.1) && out.1.can_use(seen.0@@),
             !C::MULTI ==> out.0.consumer_here(&out.2) && out.2.can_use(seen.1@@),
             forall |view: ThreadView| #[trigger] out.0.consumer_checkout_ready(view),
+            forall |view: ThreadView| #[trigger] out.0.producer_checkout_ready(view),
     )]
     pub fn with_pool_and_handles(
         chunk_size: usize,
@@ -260,7 +321,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             Core::new(chunk_size, max_pooled_chunks, !P::MULTI, !C::MULTI)
         };
         let out = {
-            proof_with! { Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(pending), Tracked(None) }
+            proof_with! { Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(pending), Tracked(None), Tracked(None) }
             Self::from_core_with_handles(core)
         };
         proof! {
@@ -285,38 +346,47 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             out.0.configured_ring_slots() == rounded_slots((capacity as u64 + 1) as u64),
             out.0.configured_ring_slots() > capacity,
             out.0.starts_bounded_with_handles(capacity as u64, seen.2@, &out.2),
-            !P::MULTI ==> out.0.producer_here(&out.1) && out.1.can_use(seen.0@@),
+            !P::MULTI ==> out.0.producer_here(&out.1) && out.1.can_use(seen.0@@) && out.1.can_release(seen.0@@),
+            out.0.writer_starts_here(seen.2@, &out.1),
             !C::MULTI ==> out.0.consumer_here(&out.2) && out.2.can_use(seen.1@@) && out.2.can_release(seen.1@@),
             forall |view: ThreadView| #[trigger] out.0.consumer_checkout_ready(view),
+            forall |view: ThreadView| #[trigger] out.0.producer_checkout_ready(view),
     )]
     pub fn bounded_with_handles(capacity: usize) -> (Self, Producer<T, P, S>, Consumer<T, C, S>) {
         proof_decl! {
             let tracked producer;
             let tracked producer_seen;
+            let ghost attach = !P::MULTI && !C::MULTI;
             let tracked consumer;
             let tracked consumer_seen;
             let tracked start;
             let tracked pending;
         }
         let mut core = {
-            proof_with! { => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending)) }
+            proof_with! { Ghost(attach) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending)) }
             Core::bounded(capacity, !P::MULTI, !C::MULTI)
         };
         proof_decl! {
-            let ghost attach = !P::MULTI && !C::MULTI;
             let ghost requested = capacity as u64;
             let tracked prepared;
         }
         {
-            proof_with! { Ghost(requested), Ghost(attach), Tracked(start), Tracked(&pending), Tracked(consumer) => Tracked(prepared) }
+            proof_with! { Ghost(requested), Ghost(attach), Tracked(start), Tracked(&pending), Tracked(consumer), Tracked(producer) => Tracked(prepared) }
             core.prepare_bounded_handles();
         }
         proof_decl! {
-            let tracked (startup, consumer, reader) = prepared;
-            let tracked consumer_seen = if startup.attached.is_some() {
-                let tracked actors = startup.attached.tracked_borrow();
-                let tracked joined = consumer_seen.join(actors.slots_seen);
-                ThreadView::join_contains(consumer_seen@, actors.slots_seen@);
+            let tracked (startup, consumer, reader, producer, writer) = prepared;
+            let tracked producer_seen = if attach {
+                let tracked joined = producer_seen.join(startup.producer_startup);
+                ThreadView::join_contains(producer_seen@, startup.producer_startup@);
+                ThreadView::contains_trans(joined@, producer_seen@, producer.unwrap().required_view());
+                joined
+            } else {
+                producer_seen
+            };
+            let tracked consumer_seen = if attach {
+                let tracked joined = consumer_seen.join(startup.checkout_seen);
+                ThreadView::join_contains(consumer_seen@, startup.checkout_seen@);
                 if let Some(right) = &consumer {
                     ThreadView::contains_trans(joined@, consumer_seen@, right.required_view());
                 }
@@ -326,11 +396,13 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             };
         }
         let out = {
-            proof_with! { Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(pending), Tracked(reader) }
+            proof_with! { Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(pending), Tracked(reader), Tracked(writer) }
             Self::from_core_with_handles(core)
         };
         proof! {
             out.1.can_use_at(producer_seen@);
+            out.1.can_release_at(producer_seen@);
+            out.0.bind_writer_start(startup, &out.1);
             out.2.can_use_at(consumer_seen@);
             out.2.can_release_at(consumer_seen@);
         }

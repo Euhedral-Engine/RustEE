@@ -7,7 +7,10 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::{EntryCache, ProducerTickets};
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::bounded_physical::{PhysicalInvariant, live::PhysicalWriter};
+use crate::queues::verus::bounded_physical::{
+    PhysicalInvariant,
+    live::{PhysicalWriter, writer_matches_key},
+};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::represents;
 #[cfg(verus_keep_ghost)]
@@ -93,6 +96,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             represents(out.0, writer@.tickets.positions().tail),
             out.1 <==> writer@.tickets.positions().tail == writer@.tickets.positions().epoch,
             writer@.tickets.valid(), writer@.tickets.visible(final(view)@),
+            writer_matches_key(writer@, shared.constant().window),
             entry.current_for(writer@.tickets), entry.origin() == writer@.floor,
             final(view)@.contains(old(view)@),
             observed@.0.order == Ordering::Relaxed, observed@.1.order == Ordering::Relaxed,

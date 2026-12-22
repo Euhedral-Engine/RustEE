@@ -184,7 +184,7 @@ fn the_same_tagged_slot_is_reused_after_its_previous_item_is_polled(
         let tracked pending;
     }
     let mut core = {
-        proof_with! { => (Tracked(producer), Tracked(producer_seen), Tracked(consumer),
+        proof_with! { Ghost(false) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer),
         Tracked(consumer_seen), Tracked(start), Tracked(pending)) }
         Core::<u64, TaggedSlot<u64>>::bounded(1, true, true)
     };
