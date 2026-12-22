@@ -24,7 +24,9 @@ use euhedral_weak_memory::atomic_weak::{
     store_release,
 };
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
-use euhedral_weak_memory::thread_view::{Objective, ThreadView, group_thread_view_axioms};
+use euhedral_weak_memory::thread_view::{
+    Objective, ThreadView, ViewSeen, group_thread_view_axioms,
+};
 use vstd::arithmetic::div_mod::lemma_small_mod;
 use vstd::arithmetic::div_mod::lemma_sub_mod_noop;
 use vstd::invariant::InvariantPredicate;
@@ -370,6 +372,40 @@ pub(in crate::queues) proof fn receive<R: Objective, E: Objective, V>(
     }
 }
 
+
+/// Carries a covering receive view without changing the claim or any slot history.
+pub(in crate::queues) proof fn advance_claim_view<R: Objective, E: Objective, V>(
+    key: PhysicalKey<R, E, V>, tracked parts: PhysicalParts<R, E, V>,
+    tracked reader: &mut PhysicalReader, tracked seen: &ViewSeen,
+) -> (tracked next: PhysicalParts<R, E, V>)
+    requires
+        PhysicalInterval::inv(key, parts), old(reader).id() == key.reader,
+        old(reader)@.claimed(), seen@.contains(old(reader)@.seen),
+    ensures
+        PhysicalInterval::inv(key, next),
+        next.0 == parts.0, next.1.0 == parts.1.0,
+        next.1.1.0 == parts.1.1.0, next.1.1.1.1 == parts.1.1.1.1,
+        next.1.1.1.0@ == final(reader)@,
+        final(reader).id() == old(reader).id(),
+        final(reader)@ == (ReaderProgress { seen: seen@, ..old(reader)@ }),
+{
+    physical_parts_valid(key, parts);
+    let tracked (positions, (cells, (publication, (mut authority, vacant)))) = parts;
+    authority.agree(reader);
+    let ghost prior = reader@;
+    authority.update(reader, ReaderProgress { seen: seen@, ..prior });
+    let ghost window = Window::from_parts(positions);
+    ThreadView::contains_trans(seen@, prior.seen, key.initial);
+    assert forall |i: usize| i < key.window.cells.len() implies {
+        let cell = #[trigger] cells[i];
+        &&& cell_valid(key, i, cell, current(publication@, i), seen@)
+        &&& vacancy_origin(key, window, i, cell)
+    } by {
+        assert(cell_valid(key, i, cells[i], current(publication@, i), prior.seen));
+        ThreadView::contains_trans(seen@, prior.seen, cells[i].1@.1);
+    }
+    (positions, (cells, (publication, (authority, vacant))))
+}
 
 /// Installs the exact EMPTY written after the single claimed ticket.
 pub(in crate::queues) proof fn finish_clear<R: Objective, E: Objective, V>(
