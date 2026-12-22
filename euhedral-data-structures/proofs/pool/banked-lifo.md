@@ -94,9 +94,14 @@ Every counted reference carries the epoch allocator's startup witness.
 This identifies the correct epoch during final cleanup without using a
 head observation. The final record decrement returns the lease and
 writer with the zero receipt. Recycling uses directory agreement to
-identify the original bitmap word and bit. Slot and birth reads require
-a live reference for the exact published incarnation. The epoch read
-can also use the retired record's zero receipt and exclusive lease.
+identify the original bitmap word and bit. Slot and epoch reads can
+use a raw reference or the reference held by an admitted member. Both
+identify the exact published incarnation and its acquired view. The
+epoch read carries the actual record counter for subsequent validation
+and can also use the retired record's zero receipt and exclusive lease.
+The inline cohort retains its original selector tip and publication
+stamp after later root changes, so its slot read uses the immutable
+frozen selector.
 
 The Release store that publishes a record issues one affine root
 publication right tied to its exact count birth and physical metadata.
@@ -198,14 +203,15 @@ cursor, their invariant partitions the pending prefix from the drain
 suffix. A successful cursor CAS consumes one admission and returns the
 owner of the observed first link. The suffix install authenticates its
 walk against the sealed chain. One drain entitlement takes the suffix
-owners. The first cursor CAS transfers the closed root's exact chain and
-admission ledger into the epoch. A competing helper acquires an existing
-cursor publication for that same epoch and reset. Both results carry
-the adoption receipt needed to clear the root. A counted admission
-keeps an actual reference in the backing registry until completion or
-promotion to a retained epoch pin. An inline admission can carry no
-counted reference. The native caller proof still needs to compose
-these receipts through detached operations and cleanup.
+owners. A competing helper acquires the existing cursor publication
+for that same epoch and reset. The [root cleanup](../../src/pool/banked_lifo/cohort_clear.rs)
+uses the adopted cursor receipt to clear the head. Its successful CAS
+releases the old structural reference and retains the caller's raw or
+admitted reference. A counted admission keeps its backing reference
+until completion or promotion to a retained epoch pin. An inline
+admission can carry no counted reference. The outer pool operations
+still need to compose the admission receipts with detached pops and
+drain cleanup.
 
 Positive availability rows admit the required prefix of snapshot IDs
 and the permanent transition ID. The zero row also contains the empty
@@ -313,7 +319,7 @@ checks decoding, state bounds, and the reserved sentinel at full logical
 capacity. The 64-bit row layout has a monotone bounded lookup when the
 count and snapshot ID exceed the widths of the ordinary packed layout.
 
-The [physical tagged head](../../src/pool/banked_lifo/tagged.rs) checks
+The [physical tagged head](../../src/pool/banked_lifo/tagged/selector.rs) checks
 the actual Acquire observations and strong acquire-release CAS. It
 bounds the index of every recorded head word, distinguishes a historical
 observation from a latest RMW, and identifies the most recent word a
@@ -368,7 +374,7 @@ of that mark and the acquired publication view to the cohort boundary.
 The bounded link walk records the actual relaxed read at each visited
 index. A caller with ownership of the frozen chain and its publication
 view can prove the walk returns that chain's exact order and length.
-The [first cohort CAS](../../src/pool/banked_lifo/tagged.rs) checks that
+The [first cohort CAS](../../src/pool/banked_lifo/tagged/cohort/start.rs) checks that
 walk against the still-owned frozen chain and moves its exact authorities
 to shared cohort custody. An invalid speculative walk confirms the root
 with an AcqRel RMW. The ownership proof rules out a miss while the root

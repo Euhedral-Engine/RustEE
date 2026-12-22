@@ -11,8 +11,9 @@ use vstd::resource::Loc;
 use vstd::resource::ghost_var::GhostVar;
 use vstd::tokens::InstanceId;
 
+use super::backings::{BackingInvariant, RecordSupport};
 use super::metadata::MetadataKey;
-use super::refs_model::{RecordLease, ReferenceUnits, ZeroReferenceCount};
+use super::refs_model::{RecordLease, ZeroReferenceCount};
 
 use super::super::record::{NO_DEBT, Record};
 
@@ -69,15 +70,18 @@ impl VacantRecord {
 }
 
 pub(in crate::pool::banked_lifo) tracked enum EpochRead<'a> {
-    Live(tracked &'a ReferenceUnits),
+    Live(tracked &'a RecordSupport, tracked &'a BackingInvariant),
     Retired(tracked &'a RecordLease, tracked &'a ZeroReferenceCount),
 }
 
 impl<'a> EpochRead<'a> {
     pub(in crate::pool::banked_lifo) open spec fn allows(self, record: &Record, view: ThreadView, amount: u64) -> bool {
         match self {
-            Self::Live(held) => {
-                &&& held.acquired(record.ref_count(), view, amount)
+            Self::Live(held, backing) => {
+                &&& held.snapshot().is_some() && held.for_registry(backing.constant().1)
+                &&& record.ref_count().backing_id() == backing.constant().1
+                &&& backing.namespace() != record.namespace() && backing.namespace() != record.ref_count().namespace()
+                &&& held.snapshot().unwrap().acquired(record.ref_count(), view, amount)
             },
             Self::Retired(lease, zero) => {
                 &&& lease.key() == record.key()
@@ -91,14 +95,21 @@ impl<'a> EpochRead<'a> {
 
     pub(in crate::pool::banked_lifo) open spec fn identity(self) -> EpochIdentity {
         match self {
-            Self::Live(held) => held.publication.value().epoch,
+            Self::Live(held, _) => held.snapshot().unwrap().publication.value().epoch,
             Self::Retired(lease, _) => lease.epoch_identity(),
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn backing_namespace(self, fallback: int) -> int {
+        match self {
+            Self::Live(_, backing) => backing.namespace(),
+            Self::Retired(_, _) => fallback,
         }
     }
 
     pub(in crate::pool::banked_lifo) open spec fn stamp(self) -> FieldStamp<u64> {
         match self {
-            Self::Live(held) => held.publication.value().fields.epoch,
+            Self::Live(held, _) => held.snapshot().unwrap().publication.value().fields.epoch,
             Self::Retired(lease, _) => lease.fields().epoch,
         }
     }

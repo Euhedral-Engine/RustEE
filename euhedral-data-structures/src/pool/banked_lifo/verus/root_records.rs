@@ -2,7 +2,8 @@
 //! Publication rights for records installed as the cohort root.
 
 use super::{RawActorRight, UniqueKeyValueToken};
-use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, UpdateData};
+use core::sync::atomic::Ordering::{AcqRel, Acquire};
+use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, UpdateData, update_fail, update_success};
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use verus_state_machines_macros::tokenized_state_machine;
 use vstd::invariant::OpenInvariantCredit;
@@ -10,11 +11,12 @@ use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
+use super::super::{BankedLifo, LifoHead};
 use super::super::encoding::{Encoding, FIRST_EPOCH};
 use super::super::references::ReferenceCount;
 use super::super::word::{END, UNINITIALIZED};
 use super::active_chain::{EpochRegistration, root_epoch};
-use super::backings::{BackingPred, BackingState, RootHold};
+use super::backings::{BackingPred, BackingState, MemberHandle, RootHold};
 use super::chain::{LinkDirectory, publication_in};
 use super::debt_calls::{DebtCommitted, DebtCustody, DebtInstall, DebtInvariant, DebtOrigin};
 use super::epoch_word::EpochAdoption;
@@ -64,6 +66,68 @@ pub(in crate::pool::banked_lifo) tracked struct CohortSample {
     pub ghost event: UpdateData,
 }
 
+pub(in crate::pool::banked_lifo) tracked struct ClearedRoot {
+    pub tracked cas: CohortCas,
+    pub ghost entered: ThreadView,
+    pub ghost compared: ThreadView,
+    pub ghost released: Option<(RecordDecrement, Option<(IdRelease, ThreadView)>)>,
+}
+
+impl ClearedRoot {
+    pub(in crate::pool::banked_lifo) open spec fn witnessed(
+        self, lifo: &BankedLifo, head: &LifoHead, expected: u64, id: usize,
+        observed: CohortMessage, finished: ThreadView,
+    ) -> bool {
+        &&& finished.contains(self.compared) && self.compared.contains(self.entered)
+        &&& self.cas.before.loc() == head.fast.tagged.cohort_loc()
+        &&& self.cas.after.loc() == head.fast.tagged.cohort_loc()
+        &&& self.cas.event.success_order == AcqRel
+        &&& self.cas.event.failure_order == Some(Acquire) && self.cas.event.weak == Some(false)
+        &&& if self.cas.roots.is_some() {
+            let (prior, following) = self.cas.roots.unwrap();
+            let successor = lifo.encoding.word(0, lifo.encoding.empty_id());
+            &&& update_success(self.cas.before, self.cas.after, self.entered, self.compared,
+                expected, successor, AcqRel, self.cas.event)
+            &&& prior.instance_id() == head.fast.tagged.record_log_id()
+            &&& following.instance_id() == prior.instance_id()
+            &&& prior.key() == self.cas.event.load_timestamp && following.key() == prior.key() + 1
+            &&& self.cas.before.hist().is_max_timestamp(prior.key())
+            &&& self.cas.after.hist().is_max_timestamp(following.key())
+            &&& prior.value().word == expected
+            &&& prior.value().identity == observed.identity
+            &&& prior.value().publication == observed.publication
+            &&& prior.value().view == self.cas.event.load_message_view
+            &&& following.value().view == self.cas.event.store_message_view
+            &&& following.value().word == successor
+            &&& following.value().identity.is_none() && following.value().publication.is_none()
+            &&& self.released.is_some() == (id != FIRST_EPOCH)
+            &&& self.released.is_some() ==> {
+                let (dec, vacancy) = self.released.unwrap();
+                &&& dec.subject == (prior.value().identity.unwrap(), prior.value().publication.unwrap())
+                &&& dec.witnessed(lifo.records@[id as int].ref_count(), 1, self.compared)
+                &&& dec.before >= 1 && finished.contains(dec.view)
+                &&& vacancy.is_some() == (dec.before == 1)
+                &&& if vacancy.is_some() {
+                    let (bit, entered) = vacancy.unwrap();
+                    &&& entered.contains(dec.view)
+                    &&& lifo.free_records.released(id, bit, entered, finished)
+                } else {
+                    finished == dec.view
+                }
+            }
+        } else {
+            &&& self.released.is_none() && finished == self.compared
+            &&& self.cas.before == self.cas.after
+            &&& {
+                let actual = self.cas.before.hist().value(self.cas.event.load_timestamp);
+                &&& actual != expected
+                &&& update_fail(self.cas.before, self.cas.after, self.entered, finished,
+                    actual, Acquire, self.cas.event)
+            }
+        }
+    }
+}
+
 pub(in crate::pool::banked_lifo) tracked struct CohortPin<'a> {
     pub tracked pin: Option<RawRecordPin<'a>>,
     pub tracked sample: Option<CohortSample>,
@@ -102,7 +166,9 @@ pub(in crate::pool::banked_lifo) open spec fn registered_epoch(
     if epoch.birth.is_some() {
         epoch.index() != FIRST_EPOCH && keys.dom().contains(index) && keys[index] == epoch.key
     } else {
-        epoch == inline.identity && epoch.index() == FIRST_EPOCH
+        EpochRegistration::from_record(record) == inline
+            && EpochRegistration::described_by(record)
+            && epoch.index() == FIRST_EPOCH
     }
 }
 
@@ -270,18 +336,67 @@ impl CohortAction {
 
 pub(in crate::pool::banked_lifo) tracked struct RootDependency<'a> {
     pub tracked count: &'a ReferenceCount,
-    pub tracked units: &'a ReferenceUnits,
+    pub tracked raw: Option<&'a ReferenceUnits>,
+    pub tracked member: Option<&'a MemberHandle>,
     pub ghost amount: u64,
 }
 
-impl RootDependency<'_> {
+impl<'a> RootDependency<'a> {
+    pub(in crate::pool::banked_lifo) closed spec fn snapshot(self) -> Option<ReferenceUnits> {
+        if self.raw.is_some() {
+            Some(*self.raw.unwrap())
+        } else if self.member.is_some() {
+            self.member.unwrap().value().record()
+        } else {
+            None
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) closed spec fn for_backing(self, id: InstanceId) -> bool {
+        &&& !(self.raw.is_some() && self.member.is_some())
+        &&& self.member.is_some() ==> self.member.unwrap().instance_id() == id
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn acquired(
         self, registry: InstanceId, id: usize, view: ThreadView,
     ) -> bool {
         &&& self.count.wf()
         &&& self.count.key().registry == registry
         &&& self.count.key().index == id
-        &&& self.units.acquired(self.count, view, self.amount)
+        &&& self.snapshot().is_some()
+        &&& self.snapshot().unwrap().acquired(self.count, view, self.amount)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn raw(
+        tracked count: &'a ReferenceCount, tracked units: &'a ReferenceUnits, amount: u64,
+    ) -> (tracked dependency: Self)
+        ensures dependency.count == count, dependency.snapshot() == Some(*units),
+            dependency.amount == amount, forall|id: InstanceId| #[trigger] dependency.for_backing(id),
+    {
+        Self { count, raw: Some(units), member: None, amount }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn member(
+        tracked count: &'a ReferenceCount, tracked member: &'a MemberHandle, amount: u64,
+    ) -> (tracked dependency: Self)
+        ensures dependency.count == count, dependency.snapshot() == member.value().record(),
+            dependency.amount == amount, dependency.for_backing(member.instance_id()),
+    {
+        Self { count, raw: None, member: Some(member), amount }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn borrow_units<'b>(
+        tracked &'b self, tracked registered: &'b BackingState, registry: InstanceId,
+    ) -> (tracked units: &'b ReferenceUnits)
+        requires self.snapshot().is_some(), self.for_backing(registry),
+            BackingPred::well_formed(*registered, registry),
+        ensures Some(*units) == self.snapshot(),
+    {
+        if self.raw.is_some() {
+            *self.raw.tracked_borrow()
+        } else {
+            BackingPred::member_record(registered, *self.member.tracked_borrow())
+        }
     }
 }
 
@@ -1206,6 +1321,7 @@ impl cohort_roots::Instance {
             BackingPred::well_formed(*final(backing), final(state).value().backing), final(backing).0 == old(backing).0,
             final(state).value().matches(encoding, registry, next.1),
             final(state).value().messages == old(state).value().messages,
+            final(state).value().inline_tip == old(state).value().inline_tip,
             final(state).value().adoptions == old(state).value().adoptions,
             final(state).value().debt_registry == old(state).value().debt_registry,
             final(state).value().cohort_location == old(state).value().cohort_location,
@@ -1305,6 +1421,7 @@ impl cohort_roots::Instance {
             final(state).value().backing == old(state).value().backing,
             final(state).value().matches(encoding, registry, next.1),
             final(state).value().messages == old(state).value().messages,
+            final(state).value().inline_tip == old(state).value().inline_tip,
             final(state).value().adoptions == old(state).value().adoptions,
             final(state).value().debt_registry == old(state).value().debt_registry,
             final(state).value().cohort_location == old(state).value().cohort_location,

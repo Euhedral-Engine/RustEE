@@ -16,6 +16,7 @@ use super::backings::{
 };
 use super::chain::{ChainEdit, LinkDirectory, OwnedChain, owns_write, publication_in, top};
 use super::epoch_refs::EpochIdentity;
+use super::epoch_word::EpochReset;
 use super::link_model::{LinkOwner, SeenLink};
 use super::pending::{
     BackedDrain, BackedPop, DrainEntitlement, MemberIssue, PendingEpoch, PendingPop,
@@ -29,6 +30,7 @@ verus! {
 pub ghost struct EpochRegistration {
     pub presence: InstanceId,
     pub reset_at: nat,
+    pub inline_reset: Option<EpochReset>,
     pub identity: EpochIdentity,
     pub pending: InstanceId,
     pub domain: (LinkDirectory, u32),
@@ -40,6 +42,7 @@ impl EpochRegistration {
             identity: record.epoch,
             presence: record.epoch_reset.presence,
             reset_at: record.epoch_reset.cursor.last,
+            inline_reset: if record.epoch.birth.is_none() { Some(record.epoch_reset) } else { None },
             pending: record.epoch_reset.pending.unwrap(),
             domain: record.epoch_reset.domain.unwrap(),
         }

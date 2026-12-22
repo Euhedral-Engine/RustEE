@@ -3,6 +3,7 @@
 use std::sync::atomic::Ordering::{AcqRel, Acquire};
 use std::sync::atomic::{AtomicU32, AtomicU64};
 
+#[cfg(test)]
 use encoding::FIRST_EPOCH;
 use epoch::Epoch;
 use epoch_count::EpochCount;
@@ -19,6 +20,7 @@ use word::{COHORT, FROZEN, UNINITIALIZED};
 mod banks;
 mod custody;
 pub(super) use custody::{BankedLifo, LifoHead};
+mod cohort_clear;
 mod encoding;
 mod epoch;
 mod epoch_allocate;
@@ -52,10 +54,6 @@ const _: () = assert!(align_of::<Record>() == align_of::<AtomicU64>());
 const LAST_STAMP: u32 = (FROZEN - 2) >> 1;
 
 impl BankedLifo {
-    fn empty(&self) -> u64 {
-        self.encoding.pack(0, self.records.len())
-    }
-
     fn replace(head: &LifoHead, old: u64, new: u64) -> bool {
         head.fast.tagged.compare_cohort(old, new).is_ok()
     }
@@ -64,30 +62,12 @@ impl BankedLifo {
         NextLink::chain_length(&self.links, slot)
     }
 
-    fn record_slot(&self, head: &LifoHead, id: usize) -> u32 {
-        if id == FIRST_EPOCH {
-            head.fast.tagged.load() as u32
-        } else {
-            self.records[id].slot()
-        }
-    }
-
     fn new_epoch(&self) -> usize {
         // The caller already owns an unpublished record reservation.
         loop {
             if let Some(id) = self.try_allocate_epoch() {
                 return id;
             }
-        }
-    }
-
-    fn clear(&self, head: &LifoHead, expected: u64, id: usize) {
-        self.settle_debt(id);
-        let epoch = self.epoch(head, self.record_epoch(id));
-        let top = self.record_slot(head, id);
-        let _ = head.fast.tagged.adopt_epoch_cursor(epoch, top);
-        if Self::replace(head, expected, self.empty()) {
-            self.release_record(id, 1);
         }
     }
 
