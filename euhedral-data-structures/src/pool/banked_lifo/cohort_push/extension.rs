@@ -9,6 +9,8 @@ use super::super::link::NextLink;
 #[cfg(verus_keep_ghost)]
 use super::super::references::ReferenceCount;
 #[cfg(verus_keep_ghost)]
+use super::super::tagged::tag;
+#[cfg(verus_keep_ghost)]
 use super::super::trusted::backings::RecordSupport;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::chain::owns_write;
@@ -23,7 +25,7 @@ use super::super::trusted::startup::{BankedReady, RecordAllocation};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::{CohortRoots, LinkOwner, MarkObservation, SlotActor};
 #[cfg(verus_keep_ghost)]
-use super::super::word::{COHORT, tag};
+use super::super::word::COHORT;
 use super::super::{BankedLifo, LifoHead};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::group_view_history;
