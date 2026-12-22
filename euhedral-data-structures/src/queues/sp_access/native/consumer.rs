@@ -5,6 +5,8 @@ use super::QueueWord;
 use crate::queues::queue_utils::INCREMENT;
 use std::sync::atomic::Ordering;
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::wrapping::i64_specs::wrapping_add;
 
 #[cfg(verus_keep_ghost)]
 use super::super::verus::{
@@ -93,6 +95,7 @@ impl QueueWord {
             old(cursor).position().completed < old(cursor).position().limit,
         ensures
             final(cursor).at(next),
+            next == wrapping_add(ticket, INCREMENT),
             final(cursor).position().logical() == old(cursor).position().logical() + INCREMENT,
             final(cursor).position() == (ConsumerPosition {
                 completed: if PENDING { old(cursor).position().completed } else { (old(cursor).position().completed + 1) as u64 },

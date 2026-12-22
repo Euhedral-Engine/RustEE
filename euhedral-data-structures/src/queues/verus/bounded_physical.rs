@@ -11,7 +11,7 @@ use super::bounded_spsc::{BoundedKey, RearReservation, Window, WindowParts};
 use super::front_history::{FrontMessage, classify_acquire, front_history, record_publication};
 use super::sp_credit::{published_latest, sees_latest};
 pub(in crate::queues) use crate::queues::consumer_reader::{
-    ClaimedWord, FrontClaim, PhysicalReader, ReaderProgress,
+    ClaimedHistory, FrontClaim, PhysicalReader, ReaderProgress,
 };
 use crate::queues::role_access::RoleRight;
 use crate::queues::sp_access::verus::HeadFloor;
@@ -45,7 +45,7 @@ pub(in crate::queues) ghost struct PhysicalKey<R, E, V> {
     pub window: BoundedKey,
     pub vacancy: V,
     pub payload: spec_fn(V) -> bool,
-    pub claim_word: spec_fn(V) -> ClaimedWord,
+    pub claim_history: spec_fn(AtomicPointsTo<V>) -> ClaimedHistory,
     pub records: spec_fn(usize, R, AtomicPointsTo<V>, FrontMessage<V>) -> bool,
     pub vacant: spec_fn(usize, E, ThreadView) -> bool,
     pub initial: ThreadView,
@@ -162,7 +162,7 @@ pub(in crate::queues) open spec fn physical_valid<R: Objective, E: Objective, V>
         &&& reader.claim == Some(FrontClaim {
             slot: claim.loc,
             stamp: claim.stamp,
-            word: (key.claim_word)(publication[i].1.word),
+            history: (key.claim_history)(cells[i].0),
         })
     }
 }
@@ -206,7 +206,7 @@ pub(in crate::queues) proof fn pack_physical<R: Objective, E: Objective, V>(
 
 /// Takes the original initialized histories before either role can use the window.
 pub(in crate::queues) proof fn install<R: Objective, E: Objective, V>(
-    key: BoundedKey, vacancy: V, payload: spec_fn(V) -> bool, claim_word: spec_fn(V) -> ClaimedWord,
+    key: BoundedKey, vacancy: V, payload: spec_fn(V) -> bool, claim_history: spec_fn(AtomicPointsTo<V>) -> ClaimedHistory,
     initialized: ThreadView, namespace: int,
     records: spec_fn(usize, R, AtomicPointsTo<V>, FrontMessage<V>) -> bool,
     vacant: spec_fn(usize, E, ThreadView) -> bool, tracked vacancies: Map<usize, E>,
@@ -234,7 +234,7 @@ pub(in crate::queues) proof fn install<R: Objective, E: Objective, V>(
             &&& initialized.contains(ready@.1)
         },
     ensures
-        out.0.constant() == (PhysicalKey { window: key, vacancy, payload, claim_word, records, vacant, initial: initialized, reader: out.1.id(), writer: out.2.id() }),
+        out.0.constant() == (PhysicalKey { window: key, vacancy, payload, claim_history, records, vacant, initial: initialized, reader: out.1.id(), writer: out.2.id() }),
         out.0.namespace() == namespace,
         out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, parked: false, seen: initialized }),
         out.2@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: producer_seen, floor }),
@@ -246,7 +246,7 @@ pub(in crate::queues) proof fn install<R: Objective, E: Objective, V>(
         tickets: window.tickets, end: window.end(), reserved: false, seen: producer_seen, floor,
     });
     let ghost physical = PhysicalKey {
-        window: key, vacancy, payload, claim_word, records, vacant, initial: initialized,
+        window: key, vacancy, payload, claim_history, records, vacant, initial: initialized,
         reader: owner.id(), writer: writer_owner.id(),
     };
     let ghost publication = Map::<usize, (int, FrontMessage<V>)>::empty();
@@ -304,7 +304,7 @@ pub(in crate::queues) proof fn receive<R: Objective, E: Objective, V>(
             &&& final(owner)@.claim == Some(FrontClaim {
                 slot: parts.1.0[key.index(old(owner)@.ticket)].0.loc(),
                 stamp: read.timestamp,
-                word: (key.claim_word)(observed),
+                history: (key.claim_history)(parts.1.0[key.index(old(owner)@.ticket)].0),
             })
             &&& observed != key.vacancy && (key.payload)(observed)
             &&& (key.records)(key.index(old(owner)@.ticket), right, parts.1.0[key.index(old(owner)@.ticket)].0,
@@ -341,7 +341,7 @@ pub(in crate::queues) proof fn receive<R: Objective, E: Objective, V>(
         let tracked right = window.claim_front(key.window, ticket, &cells.tracked_borrow(index).0,
             observed, before, after, read);
         let ghost claim = FrontClaim {
-            slot: point.loc(), stamp: read.timestamp, word: (key.claim_word)(observed),
+            slot: point.loc(), stamp: read.timestamp, history: (key.claim_history)(point),
         };
         reader.update(owner, ReaderProgress { ticket: ticket + 1, claim: Some(claim), ..owner@ });
         assert forall |i: usize| #[trigger] publication.contains_key(i) implies

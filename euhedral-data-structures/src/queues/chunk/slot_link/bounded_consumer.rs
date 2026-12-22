@@ -20,7 +20,7 @@ use crate::queues::verus::bounded_physical::live::{
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::{
-    ClaimedWord, FrontClaim, PhysicalInvariant, PhysicalReader, ReaderProgress,
+    ClaimedHistory, FrontClaim, PhysicalInvariant, PhysicalReader, ReaderProgress,
     physical_parts_valid,
 };
 #[cfg(verus_keep_ghost)]
@@ -68,7 +68,7 @@ impl ByteTag {
             out.0@.is_some() ==> {
                 &&& final(reader)@.ticket == old(reader)@.ticket + 1
                 &&& final(reader)@.claim == Some(FrontClaim {
-                    slot: self.loc(), stamp: out.1@.read.timestamp, word: (shared.constant().claim_word)(result),
+                    slot: self.loc(), stamp: out.1@.read.timestamp, history: (shared.constant().claim_history)(out.1@.point),
                 })
                 &&& (shared.constant().records)(out.1@.index, out.0@.unwrap(), out.1@.point, out.1@.publication.unwrap())
             },
@@ -135,7 +135,7 @@ impl PointerTag {
             out.0@.is_some() ==> {
                 &&& final(reader)@.ticket == old(reader)@.ticket + 1
                 &&& final(reader)@.claim == Some(FrontClaim {
-                    slot: self.loc(), stamp: out.1@.read.timestamp, word: (shared.constant().claim_word)(result),
+                    slot: self.loc(), stamp: out.1@.read.timestamp, history: (shared.constant().claim_history)(out.1@.point),
                 })
                 &&& (shared.constant().records)(out.1@.index, out.0@.unwrap(), out.1@.point, out.1@.publication.unwrap())
             },
@@ -187,17 +187,17 @@ impl PointerTag {
             -> read: (Ghost<AtomicPointsTo<*mut u8>>, Ghost<LoadData>)
         requires
             reader.id() == shared.constant().reader,
-            shared.constant().claim_word == (|word: *mut u8| ClaimedWord::Pointer(Ghost(word))),
+            shared.constant().claim_history == (|point: AtomicPointsTo<*mut u8>| ClaimedHistory::Pointer(Ghost(point))),
             acquired.at(self.loc(), reader@.ticket - 1, shared.constant().index(reader@.ticket - 1),
                 shared.constant().vacancy, acquired.before, acquired.after),
             acquired.publication.is_some(),
             reader@.claim == Some(FrontClaim {
-                slot: self.loc(), stamp: acquired.read.timestamp, word: ClaimedWord::Pointer(Ghost(acquired.word)),
+                slot: self.loc(), stamp: acquired.read.timestamp, history: ClaimedHistory::Pointer(Ghost(acquired.point)),
             }),
             old(view)@.contains(acquired.after),
         ensures
             raw == acquired.word,
-            read.0@.loc() == self.loc(), read.1@.order == Ordering::Relaxed,
+            read.0@ == acquired.point, read.1@.order == Ordering::Relaxed,
             read.1@.timestamp == acquired.read.timestamp,
             load_relaxed(read.0@, old(view)@, final(view)@, raw, read.1@.timestamp, read.1@.message_view),
             final(view)@.contains(old(view)@),
@@ -216,7 +216,7 @@ impl PointerTag {
                 proof { full = claimed_front(key, &live, reader); }
                 let tracked (point, _) = live.0.1.0.tracked_borrow(index);
                 proof {
-                    point.get_timestamp_loc(acquired.point, acquired.after);
+                    assert(*point == acquired.point);
                     point.get_timestamp_monotonic(before, acquired.after);
                 }
                 let (raw, Ghost(read)) = self.atomic.load(Ordering::Relaxed, Tracked(view), Tracked(point));
@@ -259,13 +259,13 @@ impl ByteTag {
             -> clear: Ghost<(AtomicPointsTo<u8>, AtomicPointsTo<u8>, StoreData)>
         requires
             old(reader).id() == shared.constant().reader, !old(reader)@.parked,
-            shared.constant().claim_word == (|word: u8| ClaimedWord::Tag(word)),
+            shared.constant().claim_history == (|point: AtomicPointsTo<u8>| ClaimedHistory::Tag(Ghost(point))),
             shared.constant().vacancy == EMPTY,
             acquired.at(self.loc(), old(reader)@.ticket - 1, shared.constant().index(old(reader)@.ticket - 1),
                 shared.constant().vacancy, acquired.before, acquired.after),
             acquired.publication.is_some(),
             old(reader)@.claim == Some(FrontClaim {
-                slot: self.loc(), stamp: acquired.read.timestamp, word: ClaimedWord::Tag(acquired.word),
+                slot: self.loc(), stamp: acquired.read.timestamp, history: ClaimedHistory::Tag(Ghost(acquired.point)),
             }),
             old(view)@.contains(acquired.after), old(view)@.contains(old(reader)@.seen),
             shared.constant().vacant == (|i: usize, value: TaggedVacancy<T>, seen: euhedral_weak_memory::thread_view::ThreadView|
@@ -276,7 +276,7 @@ impl ByteTag {
             final(reader).id() == old(reader).id(),
             final(reader)@ == (ReaderProgress { claim: None, seen: final(view)@, ..old(reader)@ }),
             final(view)@.contains(old(view)@),
-            clear@.0.loc() == self.loc(), clear@.1.loc() == self.loc(),
+            clear@.0 == acquired.point, clear@.1.loc() == self.loc(),
             clear@.2.order == Ordering::Relaxed, acquired.read.timestamp < clear@.2.timestamp,
             sees_latest(clear@.1, final(view)@, clear@.2.timestamp),
             store_relaxed(clear@.0, clear@.1, old(view)@, final(view)@,
@@ -301,7 +301,7 @@ impl ByteTag {
                 let tracked (mut point, empty) = cells.tracked_remove(index);
                 let ghost previous = point;
                 proof {
-                    point.get_timestamp_loc(acquired.point, acquired.after);
+                    assert(point == acquired.point);
                     point.get_timestamp_monotonic(before, acquired.after);
                     assert(sees_latest(point, before, full.stamp));
                 }
@@ -345,13 +345,13 @@ impl PointerTag {
             -> clear: Ghost<(AtomicPointsTo<*mut u8>, AtomicPointsTo<*mut u8>, StoreData)>
         requires
             old(reader).id() == shared.constant().reader, !old(reader)@.parked,
-            shared.constant().claim_word == (|word: *mut u8| ClaimedWord::Pointer(Ghost(word))),
+            shared.constant().claim_history == (|point: AtomicPointsTo<*mut u8>| ClaimedHistory::Pointer(Ghost(point))),
             shared.constant().vacancy == ptr::null_mut::<u8>(),
             acquired.at(self.loc(), old(reader)@.ticket - 1, shared.constant().index(old(reader)@.ticket - 1),
                 shared.constant().vacancy, acquired.before, acquired.after),
             acquired.publication.is_some(),
             old(reader)@.claim == Some(FrontClaim {
-                slot: self.loc(), stamp: acquired.read.timestamp, word: ClaimedWord::Pointer(Ghost(acquired.word)),
+                slot: self.loc(), stamp: acquired.read.timestamp, history: ClaimedHistory::Pointer(Ghost(acquired.point)),
             }),
             old(view)@.contains(acquired.after), old(view)@.contains(old(reader)@.seen),
             shared.constant().vacant == (|_: usize, _: (), _: euhedral_weak_memory::thread_view::ThreadView| true),
@@ -359,7 +359,7 @@ impl PointerTag {
             final(reader).id() == old(reader).id(),
             final(reader)@ == (ReaderProgress { claim: None, seen: final(view)@, ..old(reader)@ }),
             final(view)@.contains(old(view)@),
-            clear@.0.loc() == self.loc(), clear@.1.loc() == self.loc(),
+            clear@.0 == acquired.point, clear@.1.loc() == self.loc(),
             clear@.2.order == Ordering::Relaxed, acquired.read.timestamp < clear@.2.timestamp,
             sees_latest(clear@.1, final(view)@, clear@.2.timestamp),
             store_relaxed(clear@.0, clear@.1, old(view)@, final(view)@,
@@ -385,7 +385,7 @@ impl PointerTag {
                 let tracked (mut point, empty) = cells.tracked_remove(index);
                 let ghost previous = point;
                 proof {
-                    point.get_timestamp_loc(acquired.point, acquired.after);
+                    assert(point == acquired.point);
                     point.get_timestamp_monotonic(before, acquired.after);
                     assert(sees_latest(point, before, full.stamp));
                 }

@@ -1,6 +1,8 @@
 // verus: proven
 //! Which publication an acquire at the FIFO head can observe.
 
+pub(in crate::queues) mod poll;
+
 use crate::queues::sp_access::verus::HeadSample;
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::{

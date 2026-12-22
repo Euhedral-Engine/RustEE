@@ -137,7 +137,7 @@ pub(in crate::queues) proof fn receive_live<R: Objective, E: Objective, V>(
         out.1.is_some() ==> {
             &&& final(reader)@.ticket == old(reader)@.ticket + 1
             &&& final(reader)@.claim == Some(super::FrontClaim {
-                slot: out.2@.point.loc(), stamp: read.timestamp, word: (key.claim_word)(observed),
+                slot: out.2@.point.loc(), stamp: read.timestamp, history: (key.claim_history)(out.2@.point),
             })
             &&& (key.records)(out.2@.index, out.1.unwrap(), out.2@.point, out.2@.publication.unwrap())
         },
@@ -178,7 +178,7 @@ pub(in crate::queues) proof fn claimed_front<R: Objective, E: Objective, V>(
         &&& point.loc() == key.window.cells[index as int]
         &&& reader@.claim.unwrap().slot == point.loc()
         &&& reader@.claim.unwrap().stamp == full.stamp
-        &&& reader@.claim.unwrap().word == (key.claim_word)(full.word)
+        &&& reader@.claim.unwrap().history == (key.claim_history)(point)
         &&& point.hist().is_max_timestamp(full.stamp)
         &&& point.hist().get(full.stamp) == Some((full.word, full.message))
     }),

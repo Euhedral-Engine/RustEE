@@ -70,7 +70,7 @@ euhedral-data-structures/src/queues/sp_access/verus/single_producer.rs CreditRen
 euhedral-data-structures/src/queues/sp_access/verus/single_producer.rs ProducerPositions objective
 euhedral-data-structures/src/queues/sp_access/verus/single_producer.rs ProducerTickets objective
 euhedral-data-structures/src/queues/verus/bounded_physical.rs PhysicalKey objective
-euhedral-data-structures/src/queues/consumer_reader.rs ClaimedWord objective
+euhedral-data-structures/src/queues/consumer_reader.rs ClaimedHistory objective
 euhedral-data-structures/src/queues/consumer_reader.rs FrontClaim objective
 euhedral-data-structures/src/queues/consumer_reader.rs ReaderProgress objective
 euhedral-data-structures/src/queues/consumer_reader.rs ReaderLease objective
@@ -109,6 +109,11 @@ euhedral-data-structures/src/queues/verus/chunk_window.rs Window objective
 euhedral-data-structures/src/queues/verus/front_history.rs BoundedFrontRead objective
 euhedral-data-structures/src/queues/verus/front_history.rs FrontMessage objective
 euhedral-data-structures/src/queues/verus/front_history.rs FrontRead objective
+euhedral-data-structures/src/queues/verus/front_history/poll.rs PollReceipt objective
+euhedral-data-structures/src/queues/verus/front_history/poll.rs PollHit objective
+euhedral-data-structures/src/queues/verus/front_history/poll.rs SlotClear objective
+euhedral-data-structures/src/queues/verus/front_history/poll.rs CompactReload objective
+euhedral-data-structures/src/queues/verus/front_history/poll.rs HeadRelease objective
 euhedral-data-structures/src/queues/verus/ownership.rs LedgerEvent objective
 euhedral-data-structures/src/queues/verus/ownership.rs Occurrence objective
 euhedral-data-structures/src/queues/verus/ownership.rs OwnsOccurrence objective

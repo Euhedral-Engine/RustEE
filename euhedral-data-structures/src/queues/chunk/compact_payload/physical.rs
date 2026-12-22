@@ -79,6 +79,8 @@ impl<T: CompactPointer> CompactPublication<T> {
         ensures
             published.physical_parts() == parts,
             published.matches(&slots[index as int], point),
+            parts.1@.value() == message.word,
+            parts.1@.timestamp() == message.stamp, parts.1@.message_view() == message.message,
             published.receipt().timestamp == message.stamp,
             published.required_view() == message.message,
             published.item() == packed_item(parts),
@@ -148,7 +150,7 @@ impl<T: CompactPointer> CompactBoundedState<T> {
         &&& key.window.cells == physical_cells(self.slot_values(), |slot: PointerSlot<T>| slot.bounded_word())
         &&& key.vacancy == ptr::null_mut::<u8>()
         &&& key.payload == crate::queues::chunk::compact_allocation::compact_payload_word()
-        &&& key.claim_word == (|word: *mut u8| crate::queues::consumer_reader::ClaimedWord::Pointer(Ghost(word)))
+        &&& key.claim_history == (|point: AtomicPointsTo<*mut u8>| crate::queues::consumer_reader::ClaimedHistory::Pointer(Ghost(point)))
     }
 
     pub(in crate::queues) open spec fn matches_core(&self, core: &Core<T, PointerSlot<T>>) -> bool {
@@ -170,7 +172,7 @@ impl<T: CompactPointer> CompactBoundedState<T> {
                 |slot: PointerSlot<T>| slot.bounded_word()),
             shared.constant().vacancy == ptr::null_mut::<u8>(),
             shared.constant().payload == crate::queues::chunk::compact_allocation::compact_payload_word(),
-            shared.constant().claim_word == (|word: *mut u8| crate::queues::consumer_reader::ClaimedWord::Pointer(Ghost(word))),
+            shared.constant().claim_history == (|point: AtomicPointsTo<*mut u8>| crate::queues::consumer_reader::ClaimedHistory::Pointer(Ghost(point))),
             shared.constant().reader == self.reader_id(),
             shared.constant().writer == self.writer_id(),
             shared.constant().initial == self.initial_view(),

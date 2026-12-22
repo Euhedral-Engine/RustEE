@@ -8,7 +8,7 @@ use crate::queues::sp_access::QueueWord;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::{PublishedValue, TaggedBoundedState};
+use super::{FULL, PublishedValue, TaggedBoundedState};
 #[cfg(verus_keep_ghost)]
 use crate::queues::role_access::RoleRight;
 #[cfg(verus_keep_ghost)]
@@ -16,11 +16,9 @@ use crate::queues::sp_access::verus::{HeadCursor, HeadSample};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::{PhysicalReader, ReaderProgress};
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::front_history::FrontRead;
+use crate::queues::verus::front_history::poll::{HeadRelease, PollHit, PollReceipt, SlotClear};
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::StoreData;
-#[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
+use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
 
 verus! {
 broadcast use group_thread_view_axioms;
@@ -44,7 +42,7 @@ impl<T> TaggedSlot<T> {
         with Tracked(protocol): Tracked<&TaggedBoundedState<T>>, Tracked(role): Tracked<&RoleRight>,
             Tracked(reader): Tracked<&mut PhysicalReader>, Tracked(view): Tracked<&mut ViewSeen>,
             Tracked(cursor): Tracked<HeadCursor>, Ghost(sample): Ghost<HeadSample>
-            -> events: Ghost<(FrontRead<u8>, Option<(T, StoreData, StoreData, ThreadView)>)>
+            -> events: Ghost<PollReceipt<TaggedReadParts<T>, u8, ()>>
         requires
             protocol.matches_core(core), role.matches(&core.role_fields().consumer_flag()),
             old(view)@.contains(role.required_view()), old(view)@.contains(old(reader)@.seen),
@@ -63,23 +61,30 @@ impl<T> TaggedSlot<T> {
             }),
         ensures
             final(reader).id() == old(reader).id(), final(view)@.contains(old(view)@),
-            events@.0.at(self.state.loc(), old(reader)@.ticket,
+            events@.front.at(self.state.loc(), old(reader)@.ticket,
                 (old(reader)@.ticket % protocol.window_key().cells.len() as int) as usize,
-                EMPTY, old(view)@, events@.0.after),
-            result.is_none() == events@.0.publication.is_none(),
-            result.is_none() ==> final(reader)@ == old(reader)@ && events@.1.is_none(),
+                EMPTY, old(view)@, events@.front.after),
+            result.is_none() == events@.front.publication.is_none(),
+            result.is_none() == events@.consumed.is_none(),
+            result.is_none() ==> final(reader)@ == old(reader)@ && events@.front.after == final(view)@,
             result.is_some() ==> {
-                &&& events@.1.is_some()
-                &&& result.unwrap() == events@.1.unwrap().0
-                &&& events@.0.read.timestamp < events@.1.unwrap().1.timestamp
-                &&& events@.1.unwrap().1.order == core::sync::atomic::Ordering::Relaxed
-                &&& events@.1.unwrap().2.order == core::sync::atomic::Ordering::Release
-                &&& events@.1.unwrap().2.message_view.contains(events@.1.unwrap().3)
+                let hit = events@.consumed.unwrap();
+                &&& events@.front.word == FULL
+                &&& super::physical::records(protocol.slot_values(), events@.front.index, hit.publication,
+                    events@.front.point, events@.front.publication.unwrap())
+                &&& result.unwrap() == hit.publication.0.value().value()
+                &&& hit.publication.0.value().id() == self.value.id()
+                &&& hit.publication.1@.1 == events@.front.point.loc()
+                &&& hit.publication.1@.0.timestamp == events@.front.read.timestamp
+                &&& hit.publication.1@.0.message_view == events@.front.read.message_view
                 &&& final(reader)@ == (ReaderProgress {
                     ticket: old(reader)@.ticket + 1, published: old(reader)@.published + 1,
                     seen: final(view)@, ..old(reader)@
                 })
             },
+            result.is_some() ==> events@.consumed.unwrap().clear.empties(events@.front, EMPTY),
+            result.is_some() ==> events@.consumed.unwrap().head.advances(
+                sample, events@.consumed.unwrap().clear.after, final(view)@),
         opens_invariants [protocol.namespace()]
         no_unwind
     )]
@@ -103,16 +108,16 @@ impl<T> TaggedSlot<T> {
         };
         proof_decl! { let ghost receipts; }
         let result = if observed == EMPTY {
-            proof! { receipts = (acquire, None); }
+            proof! { receipts = PollReceipt { front: acquire, consumed: None }; }
             None
         } else {
             proof_decl! {
                 assert(owned.is_some());
                 let tracked packed = owned.tracked_unwrap();
+                let ghost publication = packed;
                 let tracked published = PublishedValue::unpack_recorded(
                     protocol.slot_values(), index, packed, acquire.point, acquire.publication.unwrap());
                 let tracked readable = published.access(self, acquire.point, *view);
-                let ghost expected = readable.item();
             }
             proof_decl! { let tracked mut permission = readable.value; }
             let item = {
@@ -122,6 +127,7 @@ impl<T> TaggedSlot<T> {
             proof_decl! {
                 let tracked (vacancy, next) = euhedral_weak_memory::thread_view::ViewAt::new_incl(permission, *view);
                 *view = next;
+                let ghost clear_start = view@;
                 let ghost clear;
             }
             // SAFETY: The exclusive front owner just moved the value out of this cell.
@@ -144,7 +150,22 @@ impl<T> TaggedSlot<T> {
                 core.head_word()
                     .sc_commit_bounded_head::<TaggedReadParts<T>, TaggedVacancy<T>, u8>(next);
             }
-            proof! { receipts = (acquire, Some((expected, clear.2, commit.2, cleared_seen))); }
+            proof! {
+                receipts = PollReceipt {
+                    front: acquire,
+                    consumed: Some(PollHit {
+                        publication,
+                        reload: (),
+                        clear: SlotClear {
+                            prior: clear.0, emptied: clear.1, before: clear_start, after: cleared_seen, write: clear.2,
+                        },
+                        head: HeadRelease {
+                            prior: commit.0, published: commit.1, word: next,
+                            before: cleared_seen, after: view@, write: commit.2,
+                        },
+                    }),
+                };
+            }
             Some(item)
         };
         proof_with! { |= Ghost(receipts) }

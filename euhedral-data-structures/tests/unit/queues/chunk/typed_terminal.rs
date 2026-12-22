@@ -100,7 +100,7 @@ proof fn prepare_pair<R: Objective, E: Objective, V>(
     let tracked _role = window.release_slot(key, full, &first, before, message, release, reservation);
     let tracked (authority, reader) = GhostVarAuth::new(ReaderProgress { ticket: 0, published: 0, claim: None, parked: false, seen });
     let ghost physical = PhysicalKey {
-        window: key, vacancy, payload, claim_word: |_word: V| crate::queues::consumer_reader::ClaimedWord::Tag(0),
+        window: key, vacancy, payload, claim_history: |_point: AtomicPointsTo<V>| arbitrary::<crate::queues::consumer_reader::ClaimedHistory>(),
         records, vacant, initial: seen, reader: reader.id(), writer: reader.id(),
     };
     assert(physical.index(0) == 0) by (compute);
@@ -598,12 +598,43 @@ fn releases_the_original_compact_item_into_the_adopted_bounded_allocation<T: Com
         assert(seen@.contains(before_poll));
         assert(!reader@.claimed() && reader@.at_published_head());
         if recovered.is_some() {
+            let hit = events.consumed.unwrap();
             assert(reader@.ticket == prior_reader.ticket + 1);
             assert(reader@.published == prior_reader.published + 1);
-            assert(events.1.unwrap().1.order == Ordering::Relaxed);
-            assert(events.1.unwrap().2.order == Ordering::Release);
+            assert(compact::records(protocol.slot_values(), events.front.index, hit.publication,
+                events.front.point, events.front.publication.unwrap()));
+            assert(recovered.unwrap() == compact::packed_item(hit.publication));
+            assert(events.front.word.addr() != 0);
+            assert(events.front.word.addr() != crate::queues::queue_utils::LINK_ADDRESS);
+            assert(hit.publication.1@.value() == events.front.word);
+            assert(hit.publication.1@.timestamp() == events.front.read.timestamp);
+            assert(hit.publication.1@.message_view() == events.front.read.message_view);
+            assert(hit.reload.point == events.front.point);
+            assert(hit.reload.word == events.front.word);
+            assert(hit.reload.read.timestamp == events.front.read.timestamp);
+            assert(hit.reload.read.message_view == events.front.read.message_view);
+            assert(euhedral_weak_memory::atomic_weak::load_relaxed(hit.reload.point, events.front.after,
+                hit.clear.before, events.front.word, hit.reload.read.timestamp, hit.reload.read.message_view));
+            assert(hit.clear.prior == events.front.point);
+            assert(hit.clear.emptied.loc() == front.bounded_word());
+            assert(euhedral_weak_memory::atomic_weak::store_relaxed(hit.clear.prior, hit.clear.emptied,
+                hit.clear.before, hit.clear.after, core::ptr::null_mut::<u8>(), hit.clear.write.timestamp, hit.clear.write.message_view));
+            assert(hit.clear.emptied.hist() == hit.clear.prior.hist().insert(
+                hit.clear.write.timestamp, core::ptr::null_mut::<u8>(), hit.clear.write.message_view));
+            assert(hit.head.prior.word().loc() == core.head_counter().loc());
+            assert(hit.head.published.word().loc() == core.head_counter().loc());
+            assert(hit.head.word == vstd::wrapping::i64_specs::wrapping_add(head, 2));
+            assert(hit.head.published.positions() == hit.head.prior.positions().insert(
+                hit.head.write.timestamp, 2 * reader@.published));
+            assert(hit.head.published.word().hist() == hit.head.prior.word().hist().insert(
+                hit.head.write.timestamp, hit.head.word, hit.head.write.message_view));
+            assert(euhedral_weak_memory::atomic_weak::store_release(hit.head.prior.word(), hit.head.published.word(),
+                hit.clear.after, seen@, hit.head.word, hit.head.write.timestamp, hit.head.write.message_view));
+            assert(hit.head.write.message_view.contains(hit.clear.after));
         } else {
-            assert(reader@ == prior_reader && events.1.is_none());
+            assert(reader@ == prior_reader && events.consumed.is_none());
+            assert(events.front.publication.is_none() && events.front.word == core::ptr::null_mut::<u8>());
+            assert(events.front.after == seen@);
         }
     }
     {
@@ -751,12 +782,36 @@ fn releases_the_original_tagged_item_into_the_adopted_bounded_allocation(item: u
         assert(seen@.contains(before_poll));
         assert(!reader@.claimed() && reader@.at_published_head());
         if recovered.is_some() {
+            let hit = events.consumed.unwrap();
             assert(reader@.ticket == prior_reader.ticket + 1);
             assert(reader@.published == prior_reader.published + 1);
-            assert(events.1.unwrap().1.order == Ordering::Relaxed);
-            assert(events.1.unwrap().2.order == Ordering::Release);
+            assert(tagged::records(protocol.slot_values(), events.front.index, hit.publication,
+                events.front.point, events.front.publication.unwrap()));
+            assert(recovered.unwrap() == hit.publication.0.value().value());
+            assert(events.front.word == FULL);
+            assert(hit.publication.0.value().id() == front.value.id());
+            assert(hit.publication.1@.0.timestamp == events.front.read.timestamp);
+            assert(hit.publication.1@.0.message_view == events.front.read.message_view);
+            assert(hit.clear.prior == events.front.point);
+            assert(hit.clear.emptied.loc() == front.bounded_word());
+            assert(euhedral_weak_memory::atomic_weak::store_relaxed(hit.clear.prior, hit.clear.emptied,
+                hit.clear.before, hit.clear.after, EMPTY, hit.clear.write.timestamp, hit.clear.write.message_view));
+            assert(hit.clear.emptied.hist() == hit.clear.prior.hist().insert(
+                hit.clear.write.timestamp, EMPTY, hit.clear.write.message_view));
+            assert(hit.head.prior.word().loc() == core.head_counter().loc());
+            assert(hit.head.published.word().loc() == core.head_counter().loc());
+            assert(hit.head.word == vstd::wrapping::i64_specs::wrapping_add(head, 2));
+            assert(hit.head.published.positions() == hit.head.prior.positions().insert(
+                hit.head.write.timestamp, 2 * reader@.published));
+            assert(hit.head.published.word().hist() == hit.head.prior.word().hist().insert(
+                hit.head.write.timestamp, hit.head.word, hit.head.write.message_view));
+            assert(euhedral_weak_memory::atomic_weak::store_release(hit.head.prior.word(), hit.head.published.word(),
+                hit.clear.after, seen@, hit.head.word, hit.head.write.timestamp, hit.head.write.message_view));
+            assert(hit.head.write.message_view.contains(hit.clear.after));
         } else {
-            assert(reader@ == prior_reader && events.1.is_none());
+            assert(reader@ == prior_reader && events.consumed.is_none());
+            assert(events.front.publication.is_none() && events.front.word == EMPTY);
+            assert(events.front.after == seen@);
         }
     }
     {

@@ -11,7 +11,7 @@ use crate::queues::sp_access::verus::HeadFloor;
 use crate::queues::verus::bounded_physical::live::{PhysicalWriter, WriterProgress};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::{
-    ClaimedWord, PhysicalInvariant, PhysicalReader, ReaderProgress, install,
+    ClaimedHistory, PhysicalInvariant, PhysicalReader, ReaderProgress, install,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_reuse_view::covers_head_message;
@@ -119,7 +119,7 @@ pub(in crate::queues) proof fn install_physical<T: CompactPointer, R: Objective>
         out.0.constant().window == key,
         out.0.constant().vacancy == ptr::null_mut::<u8>(),
         out.0.constant().payload == compact_payload_word(),
-        out.0.constant().claim_word == (|word: *mut u8| ClaimedWord::Pointer(Ghost(word))),
+        out.0.constant().claim_history == (|point: AtomicPointsTo<*mut u8>| ClaimedHistory::Pointer(Ghost(point))),
         out.0.constant().records == records,
         out.0.constant().vacant == (|_index: usize, _vacant: (), _seen: ThreadView| true),
         out.0.constant().reader == out.1.id(), out.0.constant().initial == out.2@,
@@ -144,7 +144,7 @@ pub(in crate::queues) proof fn install_physical<T: CompactPointer, R: Objective>
     };
     let tracked vacancies = compact_vacancies(slots.len() as usize);
     let tracked (invariant, reader, writer) =
-        install(key, ptr::null_mut::<u8>(), compact_payload_word(), |word: *mut u8| ClaimedWord::Pointer(Ghost(word)), initialized@, namespace, records, |_, _, _| true, vacancies, window, cells, floor, producer_seen@);
+        install(key, ptr::null_mut::<u8>(), compact_payload_word(), |point: AtomicPointsTo<*mut u8>| ClaimedHistory::Pointer(Ghost(point)), initialized@, namespace, records, |_, _, _| true, vacancies, window, cells, floor, producer_seen@);
     (invariant, reader, initialized, writer)
 }
 
