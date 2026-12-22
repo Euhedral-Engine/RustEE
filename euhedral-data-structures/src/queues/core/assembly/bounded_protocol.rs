@@ -46,20 +46,39 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         self.bounded_protocol@.unwrap()
     }
 
-    pub(in crate::queues) open spec fn starts_with_bounded_actors(&self, capacity: u64, actors: BoundedActors<T, S>) -> bool {
+    pub(in crate::queues) open spec fn active_bounded_writer(&self, actors: BoundedActors<T, S>) -> bool {
+        let writer = actors.writer@;
+        let tickets = writer.tickets;
+        let positions = tickets.positions();
         &&& !self.without_bounded_protocol()
         &&& self.retains_first_chunk(actors.binding@.pointer(), actors.binding@.slot_values())
         &&& self.binding_for_slots(actors.binding@.slot_values()).pointer() == actors.binding@.pointer()
         &&& actors.binding@.slot_values().len() == self.ring_layout().slots()
-        &&& actors.key@.matches_core(self) &&& actors.key@.capacity == capacity
+        &&& actors.key@.matches_core(self)
+        &&& 0 < actors.key@.capacity < actors.key@.cells.len()
         &&& S::bounded_slots_match(self.bounded_state(), actors.binding@.slot_values(), actors.key@,
             bounded_slot_namespace(), actors.reader.id(), actors.writer.id(), actors.slots_seen@)
+        &&& self.initial_allocation_view() == Some(actors.allocation_seen@)
+        &&& !writer.reserved &&& writer.pending_refresh.is_none() &&& 2 * writer.end == positions.tail
+        &&& writer.floor == actors.entry.origin()
+        &&& actors.entry.current_for(tickets)
+        &&& writer.seen.contains(writer.floor.seen)
+        &&& tickets.valid() &&& tickets.visible(writer.seen)
+        &&& positions.head == actors.key@.head
+        &&& tickets.tail_word().loc() == actors.key@.tail
+        &&& tickets.epoch_word().loc() == actors.key@.epoch
+        &&& positions.bounded
+        &&& positions.window == 2 * actors.key@.capacity
+        &&& positions.epoch == writer.floor.position + positions.window
+    }
+
+    pub(in crate::queues) open spec fn starts_with_bounded_actors(&self, capacity: u64, actors: BoundedActors<T, S>) -> bool {
+        &&& self.active_bounded_writer(actors)
+        &&& actors.key@.capacity == capacity
         &&& actors.reader@ == (ReaderProgress { ticket: 0, published: 0, claim: None, parked: false, seen: actors.slots_seen@ })
-        &&& actors.writer@.end == 0 &&& !actors.writer@.reserved
-        &&& actors.writer@.floor == actors.entry.origin()
+        &&& actors.writer@.end == 0
         &&& actors.writer@.seen == actors.words_seen@
         &&& initial_producer_state(actors.key@, actors.initial_head, actors.writer@.tickets, actors.entry, actors.words_seen@)
-        &&& self.initial_allocation_view() == Some(actors.allocation_seen@)
         &&& actors.slots_seen@.contains(actors.words_seen@)
         &&& actors.slots_seen@.contains(actors.allocation_seen@)
     }
@@ -78,10 +97,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& self.binding_for_slots(actors.binding@.slot_values()).pointer() == actors.binding@.pointer()
                 &&& actors.binding@.slot_values().len() == self.ring_layout().slots()
                 &&& actors.key@.matches_core(self) &&& actors.key@.capacity == capacity
+                &&& 0 < actors.key@.capacity < actors.key@.cells.len()
                 &&& S::bounded_slots_match(protocol, actors.binding@.slot_values(), actors.key@,
                     namespace, actors.reader.id(), actors.writer.id(), actors.slots_seen@)
                 &&& actors.reader@ == (ReaderProgress { ticket: 0, published: 0, claim: None, parked: false, seen: actors.slots_seen@ })
-                &&& actors.writer@.end == 0 &&& !actors.writer@.reserved
+                &&& actors.writer@.end == 0 &&& !actors.writer@.reserved &&& actors.writer@.pending_refresh.is_none()
                 &&& actors.writer@.floor == actors.entry.origin()
                 &&& actors.writer@.seen == actors.words_seen@
                 &&& initial_producer_state(actors.key@, actors.initial_head, actors.writer@.tickets, actors.entry, actors.words_seen@)

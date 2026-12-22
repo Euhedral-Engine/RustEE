@@ -10,17 +10,13 @@ use crate::queues::core::Core;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::physical::{CompactBoundedState, PublicationParts, packed_item, records};
+use super::physical::{CompactBoundedState, CompactCommit};
 #[cfg(verus_keep_ghost)]
 use crate::queues::role_access::RoleRight;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::PhysicalReader;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::live::{PhysicalWriter, WriterProgress, park_reader};
-#[cfg(verus_keep_ghost)]
-use crate::queues::verus::front_history::FrontMessage;
-#[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
 use vstd::open_atomic_invariant;
@@ -49,7 +45,7 @@ impl<T: CompactPointer> PointerSlot<T> {
             Tracked(writer): Tracked<PhysicalWriter>, Tracked(view): Tracked<&mut ViewSeen>,
             Tracked(role): Tracked<RoleRight>
             -> finished: (Tracked<RoleRight>, Tracked<PhysicalWriter>,
-                Ghost<(FrontMessage<*mut u8>, PublicationParts<T>, AtomicPointsTo<*mut u8>)>)
+                Ghost<CompactCommit<T>>)
         requires
             protocol.matches_core(_core), !writer@.reserved, writer.id() == protocol.writer_id(),
             role.matches(&_core.role_fields().producer_flag()),
@@ -67,12 +63,9 @@ impl<T: CompactPointer> PointerSlot<T> {
             finished.1@@ == (WriterProgress { end: writer@.end + 1, seen: final(view)@, ..writer@ }),
             final(view)@.contains(old(view)@),
             finished.0@ == role,
-            packed_item(finished.2@.1) == value,
-            finished.2@.0.word.addr() != 0,
-            final(view)@.contains(finished.2@.0.message),
-            records(protocol.slot_values(),
+            finished.2@.appends(protocol.slot_values(),
                 (writer@.end % protocol.window_key().cells.len() as int) as usize,
-                finished.2@.1, finished.2@.2, finished.2@.0),
+                value, old(view)@, final(view)@),
         opens_invariants any
         no_unwind
     )]

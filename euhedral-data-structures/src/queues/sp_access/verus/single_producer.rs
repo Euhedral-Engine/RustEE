@@ -44,6 +44,12 @@ impl ProducerTickets {
         Self { tail: parts.0.0, epoch: parts.0.1, positions: parts.1@ }
     }
 
+    pub(in crate::queues::sp_access) proof fn packed_words(parts: ProducerParts)
+        ensures
+            Self::from_parts(parts).tail_word() == parts.0.0,
+            Self::from_parts(parts).epoch_word() == parts.0.1,
+    {}
+
     pub(in crate::queues) proof fn unpack(tracked parts: ProducerParts) -> (tracked tickets: Self)
         ensures tickets == Self::from_parts(parts),
     {

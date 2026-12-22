@@ -237,13 +237,13 @@ pub(in crate::queues) proof fn install<R: Objective, E: Objective, V>(
         out.0.constant() == (PhysicalKey { window: key, vacancy, payload, claim_history, records, vacant, initial: initialized, reader: out.1.id(), writer: out.2.id() }),
         out.0.namespace() == namespace,
         out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, parked: false, seen: initialized }),
-        out.2@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: producer_seen, floor }),
+        out.2@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: producer_seen, floor, pending_refresh: None }),
 {
     let tracked (reader, owner) = GhostVarAuth::new(ReaderProgress {
         ticket: 0, published: 0, claim: None, parked: false, seen: initialized,
     });
     let tracked (writer, writer_owner) = GhostVarAuth::new(WriterProgress {
-        tickets: window.tickets, end: window.end(), reserved: false, seen: producer_seen, floor,
+        tickets: window.tickets, end: window.end(), reserved: false, seen: producer_seen, floor, pending_refresh: None,
     });
     let ghost physical = PhysicalKey {
         window: key, vacancy, payload, claim_history, records, vacant, initial: initialized,
@@ -513,6 +513,13 @@ pub(in crate::queues) proof fn finish_release<R: Objective, E: Objective, V>(
     ensures
         PhysicalInterval::inv(key, out.0), out.1 == reserved.role(),
         out.0.1.0 == parts.1.0, out.0.1.1.1 == parts.1.1.1,
+        ({
+            let index = key.index(Window::from_parts(parts.0).end());
+            let empty = parts.1.0[index].1@.0;
+            &&& prior.hist().get_value(empty) == Some(key.vacancy)
+            &&& empty < release.timestamp
+            &&& sees_latest(parts.1.0[index].0, after, release.timestamp)
+        }),
         ({
             let before = Window::from_parts(parts.0);
             let after = Window::from_parts(out.0.0);
