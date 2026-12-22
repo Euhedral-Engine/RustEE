@@ -356,6 +356,7 @@ impl Epoch {
                 let (epochs, ids) = result.unwrap();
                 &&& epochs@.len() == count
                 &&& ids.wf() && ids.capacity() == count && ids.namespace() == bitmap_ns
+                &&& ids.anchor_budget().is_none()
                 &&& ids.inventory_namespace() == {
                     let after_refs = if refs_ns > ns { refs_ns } else { ns };
                     1 + if bitmap_ns > after_refs { bitmap_ns } else { after_refs }
@@ -443,7 +444,7 @@ impl Epoch {
         }
         let ids = {
             proof_with! { Ghost(bitmap_ns), Tracked(view), Ghost(keys), Tracked(zeroes),
-            Tracked(startup), Tracked(permit), Ghost(inventory_ns) => Tracked(installed) }
+            Tracked(startup), Tracked(permit), Ghost(inventory_ns), Ghost(None) => Tracked(installed) }
             FreeIds::new(count)
         };
         if ids.is_err() {
@@ -531,7 +532,7 @@ impl Epoch {
             self.wf(), !self.permanent(), lease.acquired(self.key(), old(vs)@), lease.idle(),
             self.ref_count().owns_backing(*backing), lease.backing == self.ref_count().key().3,
             backing.namespace() != self.namespace(),
-            ids.wf(), ids.started(*ready), ids.keys().dom().contains(id as nat),
+            ids.wf(), ids.started(*ready), ids.keys().dom().contains(id as nat), ids.anchor_budget().is_none(),
             ids.keys()[id as nat] == self.key(), self.key().index == id, self.key().registry == ids.start_id(),
         ensures
             final(vs)@.contains(old(vs)@),
@@ -585,7 +586,7 @@ impl Epoch {
             self.wf(), !self.permanent(), slot.key() == self.key(), slot.ready(old(vs)@), slot.reset().live(),
             zero.acquired(self.key().refs, old(vs)@),
             zero.retired.is_some(), zero.retired.unwrap().value().associates(slot),
-            ids.wf(), ids.started(*ready), ids.keys().dom().contains(id as nat),
+            ids.wf(), ids.started(*ready), ids.keys().dom().contains(id as nat), ids.anchor_budget().is_none(),
             ids.keys()[id as nat] == self.key(), self.key().index == id, self.key().registry == ids.start_id(),
         ensures final(vs)@.contains(old(vs)@), ids.released(id, released@, old(vs)@, final(vs)@),
             released@.occupation == slot.binding().occupation,
@@ -597,10 +598,11 @@ impl Epoch {
     )]
     fn return_slot(&self, ids: &FreeIds, id: usize) {
         proof_decl! {
+            ids.ordinary_inventory();
             let tracked (bit, vacancy) = slot.for_return(ids, id, ready, zero, vs@);
             let tracked released;
         }
-        proof_with! { Tracked(vs), Tracked(bit), Tracked(Some(vacancy)) => Tracked(released) }
+        proof_with! { Tracked(vs), Tracked(bit), Tracked(Some(vacancy)), Tracked(None) => Tracked(released) }
         ids.release(id);
         proof_decl! { let ghost physical = released.0@; }
         proof_with! { |= Ghost(physical) }

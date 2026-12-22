@@ -23,6 +23,9 @@ use euhedral_weak_memory::atomic_weak::{
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) mod physical;
+
 verus! {
 
 broadcast use group_view_history;
@@ -44,7 +47,7 @@ pub struct PointerSlot<T: CompactPointer> {
 
 #[allow(dead_code, reason = "publication custody erases from native Rust")]
 #[verifier::reject_recursive_types(T)]
-pub(super) tracked struct CompactPublication<T> {
+pub(in crate::queues) tracked struct CompactPublication<T> {
     tracked lease: ViewAt<CompactLease<T>>,
     tracked write: PeekPublication,
 }
@@ -55,6 +58,7 @@ pub(super) tracked struct CompactRead<T> {
     tracked lease: CompactLease<T>,
     tracked write: PeekPublication,
 }
+
 
 impl<T: CompactPointer> CompactPublication<T> {
     pub(super) closed spec fn matches_parts(

@@ -49,6 +49,7 @@ euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs RetainOrigin o
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochPhase objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochPublication objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochZero objective
+euhedral-data-structures/src/pool/banked_lifo/verus/epoch_anchors.rs EpochAnchor objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_retirement.rs EpochRetirement objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs EpochAccess objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word/links.rs EpochBinding objective

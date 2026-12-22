@@ -14,7 +14,7 @@ use euhedral_weak_memory::thread_view::Objective;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::EMPTY;
+use super::{EMPTY, FULL};
 #[cfg(verus_keep_ghost)]
 use crate::collections::vec_support::allocated_capacity;
 #[cfg(verus_keep_ghost)]
@@ -22,6 +22,8 @@ use crate::queues::verus::sp_credit::sees_latest;
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::group_view_history;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::ViewAt;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::group_thread_view_axioms;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
@@ -50,19 +52,58 @@ pub(in crate::queues) closed spec fn initialized_tagged<T>(
 }
 
 
+
+pub(in crate::queues) closed spec fn tagged_vacancy<T>(
+    slots: Seq<TaggedSlot<T>>, index: usize, value: ViewAt<PointsTo<T>>, seen: ThreadView,
+) -> bool {
+    &&& index < slots.len()
+    &&& value.value().id() == slots[index as int].value.id()
+    &&& value.value().is_uninit()
+    &&& seen.contains(value.thread_view())
+}
+
+
+pub(in crate::queues::chunk) proof fn match_tagged_vacancy<T>(
+    slots: Seq<TaggedSlot<T>>, index: usize, value: ViewAt<PointsTo<T>>, floor: ThreadView,
+)
+    requires
+        index < slots.len(),
+        value.value().id() == slots[index as int].value.id(),
+        value.value().is_uninit(), floor.contains(value.thread_view()),
+    ensures tagged_vacancy(slots, index, value, floor),
+{}
+
+/// Recovers the original vacant value permission under its retirement or initialization view.
+pub(in crate::queues::chunk) proof fn take_tagged_vacancy<T>(
+    slots: Seq<TaggedSlot<T>>, index: usize, tracked value: ViewAt<PointsTo<T>>,
+    floor: ThreadView, tracked seen: ViewSeen,
+) -> (tracked permission: PointsTo<T>)
+    requires tagged_vacancy(slots, index, value, floor), seen@.contains(floor),
+    ensures
+        permission == value.value(), permission.is_uninit(),
+        permission.id() == slots[index as int].value.id(),
+{
+    ThreadView::contains_trans(seen@, floor, value.thread_view());
+    value.into_inner(seen)
+}
+
 /// Separates the real atomic histories from the uninitialized value permissions.
-proof fn split_tagged<T>(tracked original: Map<usize, (PointsTo<T>, AtomicPointsTo<u8>, Ghost<(nat, ThreadView)>)>, len: usize)
-    -> (tracked out: (Map<usize, PointsTo<T>>, Cells<u8>))
+proof fn split_tagged<T>(
+    tracked original: Map<usize, (PointsTo<T>, AtomicPointsTo<u8>, Ghost<(nat, ThreadView)>)>,
+    len: usize, tracked seen: ViewSeen,
+) -> (tracked out: (Map<usize, ViewAt<PointsTo<T>>>, Cells<u8>, ViewSeen))
     requires forall |i: usize| #[trigger] original.contains_key(i) <==> i < len,
     ensures
         forall |i: usize| #[trigger] out.0.contains_key(i) <==> i < len,
         forall |i: usize| #[trigger] out.1.contains_key(i) <==> i < len,
-        forall |i: usize| i < len ==> #[trigger] out.0[i] == original[i].0,
+        forall |i: usize| i < len ==> (#[trigger] out.0[i]).value() == original[i].0
+            && out.2@.contains(out.0[i].thread_view()),
+        out.2@.contains(seen@),
         forall |i: usize| i < len ==> #[trigger] out.1[i] == (original[i].1, original[i].2),
     decreases len,
 {
     if len == 0 {
-        (Map::tracked_empty(), Map::tracked_empty())
+        (Map::tracked_empty(), Map::tracked_empty(), seen)
     } else {
         let last = (len - 1) as usize;
         let tracked mut remaining = original;
@@ -71,17 +112,19 @@ proof fn split_tagged<T>(tracked original: Map<usize, (PointsTo<T>, AtomicPoints
             assert(original.contains_key(i) <==> i < len);
         };
         let ghost prefix = remaining;
-        let tracked (mut values, mut histories) = split_tagged(remaining, last);
+        let tracked (mut values, mut histories, prefix_seen) = split_tagged(remaining, last, seen);
+        let tracked (vacant, joined) = ViewAt::new_incl(value, prefix_seen);
         let ghost prior_values = values;
         let ghost prior_histories = histories;
-        values.tracked_insert(last, value);
+        values.tracked_insert(last, vacant);
         histories.tracked_insert(last, (tag, receipt));
-        assert forall |i: usize| i < len implies #[trigger] values[i] == original[i].0 by {
+        assert forall |i: usize| i < len implies (#[trigger] values[i]).value() == original[i].0
+            && joined@.contains(values[i].thread_view()) by {
             if i != last {
                 assert(prefix[i] == original[i]);
-                assert(prior_values[i] == prefix[i].0);
+                assert(prior_values[i].value() == prefix[i].0);
             } else {
-                assert(values[i] == value && value == original[last].0);
+                assert(values[i] == vacant && vacant.value() == original[last].0);
             }
         };
         assert forall |i: usize| i < len implies #[trigger] histories[i] == (original[i].1, original[i].2) by {
@@ -92,7 +135,7 @@ proof fn split_tagged<T>(tracked original: Map<usize, (PointsTo<T>, AtomicPoints
                 assert(histories[i] == (tag, receipt));
             }
         };
-        (values, histories)
+        (values, histories, joined)
     }
 }
 
@@ -102,11 +145,16 @@ impl<T> TaggedSlot<T> {
     }
 }
 
+pub(in crate::queues) open spec fn tagged_payload_word() -> spec_fn(u8) -> bool {
+    |word: u8| word == FULL
+}
+
 /// Installs the original tag histories and returns the original vacant value cells separately.
 pub(in crate::queues) proof fn install_physical<T, R: Objective>(
     slots: Seq<TaggedSlot<T>>, key: BoundedKey, namespace: int,
+    records: spec_fn(usize, R, AtomicPointsTo<u8>, crate::queues::verus::front_history::FrontMessage<u8>) -> bool,
     tracked init: TaggedInitialization<T>, tracked window: Window<R>,
-) -> (tracked out: (PhysicalInvariant<R, u8>, PhysicalReader, ViewSeen, Map<usize, PointsTo<T>>))
+) -> (tracked out: (PhysicalInvariant<R, ViewAt<PointsTo<T>>, u8>, PhysicalReader, ViewSeen))
     requires
         initialized_tagged(slots, init.0, init.1@),
         slots.len() == key.cells.len(), slots.len() <= usize::MAX,
@@ -118,16 +166,19 @@ pub(in crate::queues) proof fn install_physical<T, R: Objective>(
         window.rights == Map::empty(), window.retired == Map::empty(),
     ensures
         out.0.constant().window == key, out.0.constant().vacancy == EMPTY,
+        out.0.constant().payload == tagged_payload_word(),
+        out.0.constant().records == records,
         out.0.constant().reader == out.1.id(), out.0.constant().initial == out.2@,
         out.0.namespace() == namespace,
-        out.1@ == (ReaderProgress { ticket: 0, claimed: false, seen: init.1@ }),
-        out.2@ == init.1@,
-        forall |i: usize| #[trigger] out.3.contains_key(i) <==> i < slots.len(),
-        forall |i: usize| i < slots.len() ==> #[trigger] out.3[i] == init.0[i].0,
+        out.0.constant().vacant == (|i: usize, value: ViewAt<PointsTo<T>>, seen: ThreadView|
+            tagged_vacancy(slots, i, value, seen)),
+        out.1@ == (ReaderProgress { ticket: 0, claimed: false, seen: out.2@ }),
+        out.2@.contains(init.1@),
 {
     let tracked (initial, initialized) = init;
     let ghost original = initial;
-    let tracked (values, histories) = split_tagged(initial, slots.len() as usize);
+    let ghost initial_seen = initialized@;
+    let tracked (values, histories, initialized) = split_tagged(initial, slots.len() as usize, initialized);
     assert forall |i: usize| i < slots.len() implies {
         let (point, ready) = #[trigger] histories[i];
         &&& point.loc() == key.cells[i as int]
@@ -136,10 +187,18 @@ pub(in crate::queues) proof fn install_physical<T, R: Objective>(
         &&& initialized@.contains(ready@.1)
     } by {
         assert(histories[i] == (original[i].1, original[i].2));
+        assert(initial_seen.contains(histories[i].1@.1));
         assert(slots[i as int].bounded_word() == key.cells[i as int]);
     };
-    let tracked (invariant, reader) = install(key, EMPTY, initialized@, namespace, window, histories);
-    (invariant, reader, initialized, values)
+    assert forall |i: usize| i < slots.len() implies
+        tagged_vacancy(slots, i, #[trigger] values[i], initialized@) by {
+        assert(values[i].value() == original[i].0);
+        assert(original.contains_key(i));
+    };
+    let tracked (invariant, reader) = install(key, EMPTY, tagged_payload_word(), initialized@,
+        namespace, records, |i, value, seen| tagged_vacancy(slots, i, value, seen),
+        values, window, histories);
+    (invariant, reader, initialized)
 }
 
 } // verus!

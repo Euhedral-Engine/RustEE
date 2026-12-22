@@ -21,6 +21,19 @@ pub(super) tracked struct ArcAdoption {
 
 impl ArcAdoption {
     pub(super) closed spec fn namespace(&self) -> int { self.invariant.namespace() }
+
+    closed spec fn head(&self) -> CellId { self.invariant.constant().0 }
+
+    proof fn retire(tracked self, head: CellId) -> (tracked phase: Phase)
+        requires self.head() == head, self.namespace() == adoption_namespace(),
+        ensures
+            phase.0.id() == self.invariant.constant().1,
+            phase.0@ == phase.1.is_some(),
+            phase.1 matches Some(adopted) ==> adopted.id() == phase.0.id() && adopted@,
+        opens_invariants [adoption_namespace()]
+    {
+        self.invariant.into_inner()
+    }
 }
 
 type Phase = (GhostVarAuth<bool>, Option<GhostVar<bool>>);
@@ -61,16 +74,43 @@ pub(super) closed spec fn matches_unpublished(
 
 impl<T, S: SlotStorage<T>> Core<T, S> {
     pub(in crate::queues) closed spec fn accepts_adoption(&self, pending: Unpublished) -> bool {
-        &&& matches_unpublished(self.adoption@, self.head_chunk_id(), pending)
-        &&& self.adoption@.namespace() == adoption_namespace()
+        &&& self.adoption@.is_some()
+        &&& matches_unpublished(self.adoption@.unwrap(), self.head_chunk_id(), pending)
+        &&& self.adoption@.unwrap().namespace() == adoption_namespace()
     }
 
     pub(super) proof fn unpublished_here(&self, tracked pending: &Unpublished)
         requires
-            matches_unpublished(self.adoption@, self.head_chunk_id(), *pending),
-            self.adoption@.namespace() == adoption_namespace(),
-        ensures self.accepts_adoption(*pending),
+            self.adoption@.is_some(),
+            matches_unpublished(self.adoption@.unwrap(), self.head_chunk_id(), *pending),
+            self.adoption@.unwrap().namespace() == adoption_namespace(),
+        ensures self.accepts_adoption(*pending), self.has_adoption_phase(),
     {}
+
+    pub(in crate::queues) closed spec fn has_adoption_phase(&self) -> bool {
+        &&& self.adoption@.is_some()
+        &&& self.adoption@.unwrap().head() == self.head_chunk_id()
+        &&& self.adoption@.unwrap().namespace() == adoption_namespace()
+    }
+
+    pub(in crate::queues::core) closed spec fn adoption_retired(&self) -> bool {
+        self.adoption@.is_none()
+    }
+
+    /// Consumes the lifecycle state at the start of the exclusive Core destructor.
+    #[inline(always)]
+    pub(in crate::queues::core) fn retire_arc_adoption(_core: &mut Self)
+        requires old(_core).has_adoption_phase(),
+        ensures final(_core).adoption_retired(),
+        opens_invariants [adoption_namespace()]
+        no_unwind
+    {
+        proof {
+            let ghost head = _core.head_chunk_id();
+            let tracked adoption = _core.adoption.borrow_mut().tracked_take();
+            let tracked _phase = adoption.retire(head);
+        }
+    }
 
     /// Called after the original Core has moved into its owning Arc. Parking both fractions
     /// leaves the terminal phase in the Core and consumes the caller's adoption permission.
@@ -80,7 +120,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         opens_invariants [adoption_namespace()]
         no_unwind
     {
-        open_atomic_invariant!(_owner.adoption.borrow().invariant.inner() => phase => {
+        open_atomic_invariant!(_owner.adoption.borrow().tracked_borrow().invariant.inner() => phase => {
             proof {
                 let tracked Unpublished { permit: mut adopted } = pending;
                 phase.0.agree(&adopted);
