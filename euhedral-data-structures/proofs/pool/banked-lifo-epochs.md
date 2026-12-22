@@ -1,0 +1,72 @@
+# Detached epochs and their charges
+
+The [epoch reference count](../../src/pool/banked_lifo/epoch_count.rs)
+matches its native count to a set of unique charges. A retain requires a
+current epoch pin and a new charge from the same finite budget. Checking
+charge uniqueness under the counter invariant proves that the
+increment has room. A release returns its exact charge, and the last
+decrement also issues the sole zero receipt with the retired
+incarnation's publication. Publication consumes that receipt and
+starts a new incarnation. The backing registry binds each counted
+charge to its record generation or direct epoch membership. The last
+count release proves that the retired generation has no live
+membership. The actor ledger must still account for the bitmap's occupied
+records and epochs at the sampled revision.
+
+The [epoch cursor and suffix](../../src/pool/banked_lifo/epoch.rs) keep
+separate atomic histories with dense timestamps after each reset.
+Reset needs the exclusive field writer and the last count's zero
+receipt. Each reset store records its own fresh `INIT` stamp. The
+count publication checks that both stamps are still the latest field
+messages, records them in the new incarnation's receipt, and takes
+the writer into shared custody. The last decrement returns the
+writer. The inline first epoch starts with verified `INIT` messages
+and keeps its permanent writer. An operation on a counted epoch
+borrows the writer through a pin for its current incarnation. Actual
+RMWs extend the corresponding dense history and their receipts
+identify the word used by a successful CAS. A failed CAS may see
+an earlier message from that incarnation. These checks bind the
+field operations and reset to the epoch incarnation. Counted publication
+creates a fresh admission ledger whose identity and link directory are
+stored with the reset stamps. The first inline epoch has a matching
+ledger. Record publication and both retain paths preserve that exact
+epoch registration.
+
+Once a closed root transfers the chain and admission ledger into the
+cursor, their invariant partitions the pending prefix from the drain
+suffix. A successful cursor CAS consumes one admission and returns the
+owner of the observed first link. The suffix install authenticates its
+walk against the sealed chain. One drain entitlement takes the suffix
+owners. A competing helper acquires the existing cursor publication
+for that same epoch and reset. The [root cleanup](../../src/pool/banked_lifo/cohort_clear.rs)
+uses the adopted cursor receipt to clear the head. Its successful CAS
+releases the old structural reference and retains the caller's raw or
+admitted reference. A counted admission keeps its backing reference
+until completion or promotion to a retained epoch pin. An inline
+admission can carry no counted reference. The detached pop checks the actual cursor loop, exact link ownership,
+and return of its direct charge permit. [Detached pop](../../src/pool/banked_lifo/cohort_detached/pop.rs)
+
+The [record storage](../../src/pool/banked_lifo/custody.rs) retains a
+counted epoch before writing its ID into a record. Each record publication
+keeps that epoch's identity and owns a pin for it. The inline first epoch
+has a permanent identity and needs no count update. Speculative record pins
+and debt exchanges preserve the record's epoch ownership. A continuing pop
+can retain the epoch from its recorded incarnation before releasing its
+admission reference. The retain borrows the pin protected by that live record
+reference and checks the exact epoch key alongside the acquire-release
+count increment. The record's last reference withdraws its original pin.
+Each record ID has a fixed charge in
+the registered catalog. A free record holds it in its bitmap entry with the
+zero receipt and field writer. An inline record keeps the charge. A
+counted record gives it to its epoch pin. Last release finishes epoch
+cleanup and publishes the record charge with the same bitmap return.
+A claimant withdraws all of that custody together. Startup allocates a
+disjoint range of charges for direct epoch pins.
+
+A checked caller follows the tagged cohort mark through readiness, last
+admission, clear, and direct retention. It releases the original record
+reference before the detached pop. Counted cleanup restores the permit
+and releases the exact retained epoch. Repeated callers reuse the retired
+direct charge with the same directory registrations. The enclosing pop
+still needs to associate its available direct charge with the admitted
+actor. Drain callback and guard cleanup also remain to be composed.
