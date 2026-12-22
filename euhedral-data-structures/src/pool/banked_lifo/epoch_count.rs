@@ -120,7 +120,7 @@ impl EpochCount {
     pub(super) closed spec fn namespace(&self) -> int { self.state@.namespace() }
 
     pub(super) open spec fn owns_backing(&self, backing: BackingInvariant) -> bool {
-        backing.constant() == (self.key().1, self.key().3) && backing.namespace() != self.namespace()
+        (backing.constant().0, backing.constant().1) == (self.key().1, self.key().3) && backing.namespace() != self.namespace()
     }
 
     pub(super) proof fn proof_invariant(tracked &self) -> (tracked inv: &Inv)
@@ -160,11 +160,11 @@ impl EpochCount {
     )
         requires
             self.wf(), ledger.instance_id() == self.key().0.refs.1, ledger.value().charges.is_empty(),
-            BackingPred::inv((self.key().1, self.key().3), *backing),
+            BackingPred::inv((self.key().1, self.key().3, backing.0.catalog()), *backing),
             FieldsPred::inv(key, *fields), key.3 == self.key().0, key.5 == self.key().3, !key.6,
         ensures FieldsPred::retirable(*fields),
     {
-        BackingPred::opened((self.key().1, self.key().3), backing);
+        BackingPred::opened((self.key().1, self.key().3, backing.0.catalog()), backing);
         BackingPred::vacant_epoch(backing, self.model.borrow(), ledger, self.key().0);
         FieldsPred::project_retirement(key, *fields);
         if FieldsPred::active(*fields).is_some() && !FieldsPred::retirable(*fields) {
@@ -173,8 +173,8 @@ impl EpochCount {
             let id = pending.support_ids().choose();
             assert(pending.support_ids().contains(id));
             let tracked member = pending.support(key.5, id);
-            backing.0.current_member(member.element(), &backing.1, member);
-            assert(backing.1.value().members.dom().contains(member.element()));
+            backing.0.current_member(member.element(), &backing.1.0, member);
+            assert(backing.1.0.value().members.dom().contains(member.element()));
             assert(false);
         }
     }
@@ -234,7 +234,7 @@ impl EpochCount {
         requires
             self.wf(), EpochPred::inv(self.key(), (before, state.1)),
             self.bitmap_ready(bitmap, *ready),
-            BackingPred::inv((self.key().1, self.key().3), *old(backing)),
+            BackingPred::inv((self.key().1, self.key().3, old(backing).0.catalog()), *old(backing)),
             held.acquired(self.key().0, caller), self.accepts(incoming),
             update.success_order == Ordering::AcqRel,
             update.failure_order.is_none(), update.weak.is_none(),
@@ -242,7 +242,7 @@ impl EpochCount {
                 wrapping_add(word, 1), Ordering::AcqRel, update),
         ensures
             EpochPred::inv(self.key(), result.0),
-            BackingPred::inv((self.key().1, self.key().3), *final(backing)),
+            BackingPred::inv((self.key().1, self.key().3, old(backing).0.catalog()), *final(backing)),
             result.1.0.idle(), result.1.0.backing == self.key().3,
             result.1.0.acquired(self.key().0, current),
             result.1.0.pin.element() == (incoming.element(), held.pin.element().1),
@@ -310,7 +310,7 @@ impl EpochCount {
             }
         }
         assert(EpochPred::inv(self.key(), (point, (ledger, anchor))));
-        BackingPred::opened((self.key().1, self.key().3), backing);
+        BackingPred::opened((self.key().1, self.key().3, backing.0.catalog()), backing);
         let ghost key = ChargeKey {
             epoch: EpochIdentity { key: self.key().0, birth: Some(pin.element().1) },
             pending: held.origin.value().reset.pending.unwrap(),
