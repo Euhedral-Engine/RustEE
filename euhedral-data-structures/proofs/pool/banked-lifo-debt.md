@@ -1,13 +1,15 @@
 # Predecessor debt
 
-A successful push publishes its new root and transfers the former root's
-availability and structural references, plus the caller's pin, into
-the new record's predecessor debt. The push can return after the root
-comparison because the committed debt owns those references. The
-commitment identifies the predecessor's exact publication birth and
-the new record's physical publication. Immutable root samples retain
-that commitment with the head's capacity and registered record and epoch
-directories. [Cohort roots](banked-lifo-root.md)
+When a push extends a counted cohort root, its successful comparison
+publishes the new root and transfers the former root's availability and
+structural references, plus the caller's pin, into the new record's
+predecessor debt. The push can return after the comparison because the
+committed debt owns those references. The commitment identifies the
+predecessor's exact publication birth and the new record's physical
+publication. Immutable root samples retain that commitment with the
+head's capacity and registered record and epoch directories. A push
+into an empty cohort initializes the debt word to `NO_DEBT`. The permanent
+inline predecessor has no counted references. [Cohort roots](banked-lifo-root.md)
 
 A later push, pop removal, or clear can help pay the debt. A raw pin or a
 pending membership keeps the new record live while the helper reads its
@@ -38,14 +40,19 @@ the newest debt stamp, and reuse acquires that view through the bitmap.
 [Ordered settlement trace](../../src/pool/banked_lifo/custody/settlement/trace.rs)
 
 Clear carries this receipt through cursor adoption and its root comparison,
-which follows settlement. If the successful Clear also releases the last
-reference to its own root record, the root release carries a separate exact
-bitmap sample for that occupation. Remove settles before scanning for a
+which follows settlement. On success, Clear drops the root's structural
+reference. All four counted call paths retain a pin or membership until
+after Clear returns. The record release contract supplies the exact bitmap
+sample if its decrement reaches zero, and the Clear receipt preserves that
+conditional evidence separately from predecessor settlement.
+[Clear](../../src/pool/banked_lifo/cohort_clear.rs) |
+[Record release](../../src/pool/banked_lifo/custody/retirement.rs)
+
+Remove settles before scanning for a
 replacement record. An allocation miss, a successful replacement, and a
 lost comparison all carry the same settlement evidence from before that
 scan. When predecessor release reaches zero, the receipt retains the tracked
 bitmap return for that predecessor's exact occupation.
-[Clear](../../src/pool/banked_lifo/cohort_clear.rs) |
 [Remove](../../src/pool/banked_lifo/cohort_remove/operation.rs)
 
 ## Live-record accounting
