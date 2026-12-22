@@ -24,9 +24,11 @@ use super::super::TaggedHead;
 #[cfg(verus_keep_ghost)]
 use super::super::{CohortHeld, cohort_encoding};
 #[cfg(verus_keep_ghost)]
+use super::verus::departure::recover_departure;
+#[cfg(verus_keep_ghost)]
 use super::verus::{advance_cohort, cohort_valid, sampled_availability};
 #[cfg(verus_keep_ghost)]
-use crate::pool::trusted::history::last_of;
+use crate::pool::trusted::history::{contiguous, last_of};
 use core::sync::atomic::Ordering;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::*;
@@ -292,6 +294,12 @@ impl TaggedHead {
                     && evidence@.census.unwrap().at(census.unwrap(), head, self.capacity(),
                         pair.0, evidence@.stored)
             },
+            evidence@.departed.is_some() == (floor.is_some()
+                && floor.unwrap().value().rooted_epoch(self.inline_registration()).is_some()
+                && floor.unwrap().value().rooted_epoch(self.inline_registration())
+                    != evidence@.message.value().rooted_epoch(self.inline_registration())),
+            evidence@.departed.is_some() ==> evidence@.departed.unwrap().witnessed(
+                *floor.unwrap(), evidence@.message, self.inline_registration(), evidence@.before, final(vs)@),
             evidence@.message.instance_id() == self.record_log_id(),
             evidence@.message.key() == evidence@.event.load_timestamp,
             evidence@.stored.instance_id() == self.record_log_id(),
@@ -397,6 +405,12 @@ impl TaggedHead {
                     && evidence@.census.unwrap().at(census.unwrap(), head, self.capacity(),
                         pair.0, evidence@.stored)
             },
+            evidence@.departed.is_some() == (floor.is_some()
+                && floor.unwrap().value().rooted_epoch(self.inline_registration()).is_some()
+                && floor.unwrap().value().rooted_epoch(self.inline_registration())
+                    != evidence@.message.value().rooted_epoch(self.inline_registration())),
+            evidence@.departed.is_some() ==> evidence@.departed.unwrap().witnessed(
+                *floor.unwrap(), evidence@.message, self.inline_registration(), evidence@.before, final(vs)@),
             evidence@.message.instance_id() == self.record_log_id(),
             evidence@.message.key() == evidence@.event.load_timestamp,
             evidence@.stored.instance_id() == self.record_log_id(),
@@ -474,6 +488,23 @@ impl TaggedHead {
                         assert(before.hist().contains_timestamp(lower.key()));
                         assert(before.hist().get(lower.key()) == Some((lower.value().word, lower.value().view)));
                     }
+                    let tracked read = roots.read_message(step.load_timestamp, &held.1);
+                    let ghost inline = self.inline_registration();
+                    let tracked departure = if floor.is_some() {
+                        let tracked lower = floor.tracked_unwrap();
+                        let message = lower.value().rooted_epoch(inline);
+                        if message.is_some() && message != read.value().rooted_epoch(inline) {
+                            let key = self.invariant@.constant();
+                            let last = last_of(before, key.8);
+                            assert(last == step.load_timestamp);
+                            assert(contiguous(before.hist(), key.8, last));
+                            ThreadView::contains_strict_contains(step.store_message_view, step.load_message_view);
+                            assert(vs@.contains(read.value().view));
+                            let tracked departed = recover_departure(roots, &held.1, lower, &read,
+                                inline, before, key.8, vs@);
+                            Some(departed)
+                        } else { None }
+                    } else { None };
                     let ghost preceding = held;
                     let tracked messages = advance_cohort(roots, self.invariant@.constant(),
                         before, &point, &mut held, preceding, word, word, step);
@@ -507,7 +538,7 @@ impl TaggedHead {
                     assert(actors.1.instance_id() == original_actors.1.instance_id());
                     assert(actors.1.value() == original_actors.1.value());
                     evidence = CohortSample {
-                        message: messages.0, stored: messages.1, debt, census, before, after: point, event: step,
+                        message: messages.0, stored: messages.1, debt, census, departed: departure, before, after: point, event: step,
                     };
                     contents = ((tagged, (point, held)), actors);
                 }
