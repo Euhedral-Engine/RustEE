@@ -57,6 +57,7 @@ pub(in crate::pool::banked_lifo) tracked struct CohortCas {
     pub ghost after: AtomicPointsTo<u64>,
     pub ghost event: UpdateData,
     pub tracked roots: Option<(cohort_roots::messages, cohort_roots::messages)>,
+    pub tracked failed: Option<cohort_roots::messages>,
     pub tracked prior_debt: Option<DebtCommitted>,
 }
 
@@ -75,6 +76,7 @@ pub(in crate::pool::banked_lifo) tracked struct CohortRemoval {
 
 pub(in crate::pool::banked_lifo) tracked struct CohortSample {
     pub tracked message: cohort_roots::messages,
+    pub tracked stored: cohort_roots::messages,
     pub tracked debt: Option<DebtCommitted>,
     pub ghost before: AtomicPointsTo<u64>,
     pub ghost after: AtomicPointsTo<u64>,
@@ -1179,6 +1181,14 @@ tokenized_state_machine! {
                 require(message.closure.is_some());
                 assert(pre.state.closure == message.closure ||
                     pre.state.adoptions.dom().contains(message.closure.unwrap().epoch));
+            }
+        }
+
+        property! {
+            agree_message(at: nat, first: CohortMessage, second: CohortMessage) {
+                have messages >= [at => first];
+                have messages >= [at => second];
+                assert(first == second);
             }
         }
 
