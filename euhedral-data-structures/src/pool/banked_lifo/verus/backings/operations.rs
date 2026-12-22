@@ -7,6 +7,7 @@ use super::super::metadata::MetadataKey;
 use super::super::pending::MemberIssue;
 use super::super::refs_model::{ReferenceUnits, ref_model};
 use super::super::rejected_records::{RejectedKey, RejectedRecord, rejected_lanes_match};
+use super::super::slot_actors::RawLane;
 use super::{
     BackingKey, BackingLedger, BackingPred, BackingState, ChargeKey, ChargeRole, ChargeTicket,
     MemberHandle, MemberKey, MemberMode, MemberSupport, MemberTicket, ReleasedBacking, RootHold,
@@ -25,7 +26,7 @@ impl BackingPred {
     }
 
     pub open spec fn rejected_census(state: BackingState) ->
-        (Map<RejectedKey, RejectedRecord>, Map<nat, RejectedKey>)
+        (Map<RejectedKey, RejectedRecord>, Map<nat, RawLane>)
     {
         (state.1.0.value().rejected, state.1.1.1.value())
     }

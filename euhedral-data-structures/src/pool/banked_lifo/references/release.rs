@@ -18,6 +18,8 @@ use crate::pool::banked_lifo::trusted::rejected_records::{
     RejectedHandoff, covers_handoff, project_live_raw_lanes, update_rejected_lanes,
 };
 #[cfg(verus_keep_ghost)]
+use crate::pool::banked_lifo::trusted::slot_actors::RawLane;
+#[cfg(verus_keep_ghost)]
 use crate::pool::banked_lifo::trusted::{
     RawActorRight, SlotActorCatalog, lemma_multiset_empty_len, wrapping_sub,
 };
@@ -207,6 +209,7 @@ impl ReferenceCount {
                         BackingPred::project_rejected_census(registered);
                         let census = BackingPred::rejected_census(registered);
                         let key = (self.id(), held.birth);
+                        let lane = RawLane::of(held.publication.value().binding, held.birth);
                         self.model.borrow().coverage_not_future(&state);
                         if rejected.is_none() {
                             registered.0.no_live_rejected_row(&registered.1.0, self.model.borrow(), &state);
@@ -271,7 +274,7 @@ impl ReferenceCount {
                                 let tracked row = rejected.tracked_unwrap();
                                 let tracked update = self.model.borrow().register_coverage_update(&mut state);
                                 let tracked final_right = charged.tracked_take();
-                                registered.1.1.0.observed_raw_lane(final_right.key(), Some(key), &final_right, &registered.1.1.1);
+                                registered.1.1.0.observed_raw_lane(final_right.key(), Some(lane), &final_right, &registered.1.1.1);
                                 Some(registered.0.apply_coverage(&mut registered.1.0, row, update, Some(final_right)))
                             } else { None };
                             rejected = None;
@@ -289,8 +292,8 @@ impl ReferenceCount {
                             let tracked right = charged.tracked_unwrap();
                             assert(right == old_model.raw[actor.unwrap()]);
                             let tracked catalog = raw.tracked_unwrap();
-                            catalog.observed_raw_lane(actor.unwrap(), Some(key), &right, &registered.1.1.1);
-                            Some(catalog.finish_raw_pin(actor.unwrap(), self.id(), held.birth, right, &mut registered.1.1.1))
+                            catalog.observed_raw_lane(actor.unwrap(), Some(lane), &right, &registered.1.1.1);
+                            Some(catalog.finish_raw_pin(actor.unwrap(), lane, right, &mut registered.1.1.1))
                         } else {
                             None
                         };

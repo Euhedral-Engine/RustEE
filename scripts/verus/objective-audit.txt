@@ -160,6 +160,7 @@ euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/verus/
 euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/verus/values.rs ValueOwner objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs ActorPhase objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs HeadRosterValue objective
+euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs RawLane objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actor_startup.rs InitialHeadActors objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actor_startup.rs RosterStartup objective
 euhedral-data-structures/src/pool/banked_lifo/verus/tagged_actors.rs TaggedActorEdit objective

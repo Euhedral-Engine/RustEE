@@ -386,11 +386,7 @@ pub(super) type ActorPermitMap = vstd::tokens::MapToken<vstd::prelude::nat, Acto
 #[cfg(verus_keep_ghost)]
 pub(in crate::pool) type SlotActorPermits = (
     ActorPermitMap,
-    vstd::tokens::MapToken<
-        vstd::prelude::nat,
-        Option<(vstd::tokens::InstanceId, vstd::prelude::nat)>,
-        RawActorRight,
-    >,
+    vstd::tokens::MapToken<vstd::prelude::nat, Option<slot_actors::RawLane>, RawActorRight>,
 );
 
 #[cfg(verus_keep_ghost)]

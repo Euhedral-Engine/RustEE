@@ -11,7 +11,7 @@ use super::metadata::MetadataBinding;
 use super::refs_model::{
     CoverageUpdate, RawRetainer, RecordDecrement, RejectedBirth, RejectedCoverage, ref_model,
 };
-use super::slot_actors::{RawActorRight, RawLaneCensus, SlotActorCatalog};
+use super::slot_actors::{RawActorRight, RawLane, RawLaneCensus, SlotActorCatalog};
 
 verus! {
 
@@ -89,8 +89,12 @@ impl RejectedRecord {
         self.retiring_actor.is_some() && right.instance_id() == self.catalog && Some(right.key()) == self.retiring_actor
     }
 
+    pub open spec fn lane(self) -> RawLane {
+        RawLane::of(self.binding, self.birth)
+    }
+
     pub open spec fn holds_final_right(self, right: RawActorRight) -> bool {
-        self.owns_actor_right(right) && right.value() == Some((self.binding.key.refs.1, self.birth))
+        self.owns_actor_right(right) && right.value() == Some(self.lane())
     }
 
     pub open spec fn returned_by(self, returned: bitmap_inventory::samples) -> bool {
@@ -104,33 +108,41 @@ impl RejectedRecord {
 }
 
 pub open spec fn rejected_lanes_match(
-    rows: Map<RejectedKey, RejectedRecord>, lanes: Map<nat, RejectedKey>,
+    rows: Map<RejectedKey, RejectedRecord>, lanes: Map<nat, RawLane>,
 ) -> bool {
     forall|key: RejectedKey, actor: nat|
-        rows.dom().contains(key) && #[trigger] rows[key].payers().contains(actor)
-            ==> lanes.get(actor) == Some(key)
+        rows.dom().contains(key) && #[trigger] rows[key].payers().contains(actor) ==> {
+            &&& rows[key].lane().origin == key
+            &&& lanes.get(actor) == Some(rows[key].lane())
+        }
 }
 
 pub(in crate::pool::banked_lifo) proof fn update_rejected_lanes(
-    before: (Map<RejectedKey, RejectedRecord>, Map<nat, RejectedKey>),
-    after: (Map<RejectedKey, RejectedRecord>, Map<nat, RejectedKey>),
+    before: (Map<RejectedKey, RejectedRecord>, Map<nat, RawLane>),
+    after: (Map<RejectedKey, RejectedRecord>, Map<nat, RawLane>),
     key: RejectedKey, actor: Option<nat>,
 )
     requires
         rejected_lanes_match(before.0, before.1),
         after.0.remove(key) == before.0.remove(key),
         if actor.is_some() {
-            &&& before.1.get(actor.unwrap()).is_none() || before.1.get(actor.unwrap()) == Some(key)
+            &&& before.1.dom().contains(actor.unwrap()) ==> before.1[actor.unwrap()].origin == key
             &&& after.1.remove(actor.unwrap()) == before.1.remove(actor.unwrap())
         } else {
             after.1 == before.1
         },
         forall|payer: nat| after.0.dom().contains(key) && #[trigger] after.0[key].payers().contains(payer)
-            ==> after.1.get(payer) == Some(key),
+            ==> {
+                &&& after.0[key].lane().origin == key
+                &&& after.1.get(payer) == Some(after.0[key].lane())
+            },
     ensures rejected_lanes_match(after.0, after.1),
 {
     assert forall|current: RejectedKey, payer: nat| after.0.dom().contains(current)
-        && #[trigger] after.0[current].payers().contains(payer) implies after.1.get(payer) == Some(current) by {
+        && #[trigger] after.0[current].payers().contains(payer) implies {
+            &&& after.0[current].lane().origin == current
+            &&& after.1.get(payer) == Some(after.0[current].lane())
+        } by {
         if current == key {
             assert(after.0[key].payers().contains(payer));
         } else {
@@ -140,7 +152,8 @@ pub(in crate::pool::banked_lifo) proof fn update_rejected_lanes(
             assert(before.0[current] == before.0.remove(key)[current]);
             assert(after.0[current] == after.0.remove(key)[current]);
             assert(before.0[current].payers().contains(payer));
-            assert(before.1.get(payer) == Some(current));
+            assert(before.1.get(payer) == Some(before.0[current].lane()));
+            assert(before.0[current].lane().origin == current);
             if actor.is_some() {
                 let changed = actor.unwrap();
                 assert(payer != changed);
@@ -168,21 +181,21 @@ pub(in crate::pool::banked_lifo) proof fn project_live_raw_lanes(
         actors.subset_of(refs.value().raw.dom()),
     ensures
         forall|actor: nat| #[trigger] actors.contains(actor)
-            ==> lanes.value().get(actor) == Some((model.id(), refs.value().region.first)),
+            ==> lanes.value().get(actor) == Some(RawLane::of(refs.value().publication.unwrap().binding, refs.value().region.first)),
     decreases actors.len(),
 {
+    let lane = Some(RawLane::of(refs.value().publication.unwrap().binding, refs.value().region.first));
     if !actors.is_empty() {
         let actor = actors.choose();
         model.observe_raw_pins(refs);
         assert(refs.value().raw.dom().contains(actor));
         let tracked right = model.guard_raw(actor, refs);
-        let origin = Some((model.id(), refs.value().region.first));
         assert(*right == refs.value().raw[actor]);
-        assert(right.key() == actor && right.value() == origin);
-        catalog.observed_raw_lane(actor, origin, right, lanes);
+        assert(right.key() == actor && right.value() == lane);
+        catalog.observed_raw_lane(actor, lane, right, lanes);
         let remaining = actors.remove(actor);
         project_live_raw_lanes(catalog, lanes, model, refs, remaining);
-        assert forall|payer: nat| #[trigger] actors.contains(payer) implies lanes.value().get(payer) == origin by {
+        assert forall|payer: nat| #[trigger] actors.contains(payer) implies lanes.value().get(payer) == lane by {
             if payer != actor {
                 assert(remaining.contains(payer));
             }
