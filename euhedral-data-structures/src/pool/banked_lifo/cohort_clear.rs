@@ -14,8 +14,6 @@ use super::trusted::active_chain::{EpochRegistration, RootEdit, root_epoch};
 #[cfg(verus_keep_ghost)]
 use super::trusted::backings::RecordSupport;
 #[cfg(verus_keep_ghost)]
-use super::trusted::create_open_invariant_credit;
-#[cfg(verus_keep_ghost)]
 use super::trusted::debt_calls::DebtCommitted;
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_word::{EpochAccess, EpochReset};
@@ -238,7 +236,7 @@ impl BankedLifo {
                 let root = observed.value();
                 let subject = if root.publication.is_some() { Some((root.identity.unwrap(), root.publication.unwrap())) }
                     else { None };
-                &&& cleared@.4.for_head(self, subject, commit, final(vs)@)
+                &&& cleared@.4.for_head(self, id, subject, commit, old(vs)@, final(vs)@)
                 &&& cleared@.2.entered.contains(cleared@.4.finished())
             },
             cleared@.2.witnessed(self, head, expected, id, observed.value(), final(vs)@),
@@ -289,10 +287,8 @@ impl BankedLifo {
         Tracked(records), Tracked(epochs) => Tracked(settled) }
         self.settle_debt(id);
         proof_decl! {
-            let tracked (support, Ghost(trace), discharged) = settled;
+            let tracked (support, settlement) = settled;
             let ghost settled_view = vs@;
-            let tracked credit = create_open_invariant_credit();
-            let tracked settlement = DebtSettlementReceipt::capture(self, trace, discharged, settled_view, credit);
             let tracked live = if id != FIRST_EPOCH { Some(&support) } else { None };
             let tracked epoch_read;
         }

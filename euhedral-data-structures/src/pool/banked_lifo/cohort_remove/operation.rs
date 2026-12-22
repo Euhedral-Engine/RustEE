@@ -2,8 +2,6 @@
 //! Conditional removal from an open cohort.
 
 #[cfg(verus_keep_ghost)]
-use super::super::custody::DebtSettlementReceipt;
-#[cfg(verus_keep_ghost)]
 use super::super::encoding::FIRST_EPOCH;
 #[cfg(verus_keep_ghost)]
 use super::super::free_ids::{CandidateLoan, FreeIds, ceil_words};
@@ -125,7 +123,7 @@ impl BankedLifo {
                 let root = observed.value();
                 let subject = if root.publication.is_some() { Some((root.identity.unwrap(), root.publication.unwrap())) }
                     else { None };
-                &&& receipt@.settlement.for_head(self, subject, commit, final(view)@)
+                &&& receipt@.settlement.for_head(self, id, subject, commit, old(view)@, final(view)@)
                 &&& receipt@.allocation_views.0.contains(receipt@.settlement.finished())
             },
             final(view)@.contains(old(view)@),
@@ -322,9 +320,7 @@ impl BankedLifo {
         proof_with! { Tracked(&mut *view), Tracked(held), Ghost(1u64), Tracked(commit), Tracked(records), Tracked(epochs) => Tracked(settled) }
         self.settle_debt(id);
         proof_decl! {
-            let tracked (support, Ghost(trace), discharged) = settled;
-            let tracked credit = create_open_invariant_credit();
-            let tracked settlement = DebtSettlementReceipt::capture(self, trace, discharged, view@, credit);
+            let tracked (support, settlement) = settled;
             if id == FIRST_EPOCH {
                 mark.element().1.preserve_links(entered, view@);
             } else {
