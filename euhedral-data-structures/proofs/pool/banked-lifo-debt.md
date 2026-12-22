@@ -91,6 +91,15 @@ caller throughout. The raw pin's release receipt identifies its exact
 record occupation and carries a bitmap sample if the decrement is final.
 [Clear after a raw pin](../../src/pool/banked_lifo/cohort_clear_pinned.rs)
 
+A counted retry's charge belongs to its direct membership, while its
+retained epoch lifetime holds the live reference. When the physical
+record read matches the retained epoch index, the proof checks both live
+references against the same epoch count. This identifies the exact
+incarnation and reset. Clear adopts the cursor before the root
+comparison. Whether the comparison succeeds or loses, the adoption
+receipt and the strict cursor timestamp survive the raw pin release and
+support the detached pop.
+
 Outstanding obligations still need a payer from the root's actual
 ownership. After a nonfinal discharge, surviving record references
 supply their own accounting. Complete quota coverage and the outer pop

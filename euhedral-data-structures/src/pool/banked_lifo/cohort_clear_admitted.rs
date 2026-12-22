@@ -68,7 +68,7 @@ impl BankedLifo {
             let tracked cleared;
         }
         proof_with! { Tracked(view), Tracked(ready), Tracked(stamp), Tracked(observed), Tracked(support),
-        Tracked(commit), Ghost(1u64), Ghost(link_ns), Tracked(actor) => Tracked(cleared) }
+        Tracked(commit), Ghost(1u64), Ghost(link_ns), Tracked(actor), Tracked(None) => Tracked(cleared) }
         self.clear(head, expected, id);
         proof_decl! {
             let tracked (support, adopted, root, reset, settlement, actor) = cleared;
@@ -124,7 +124,7 @@ impl BankedLifo {
             let tracked cleared;
         }
         proof_with! { Tracked(view), Tracked(ready), Tracked(stamp), Tracked(observed), Tracked(support),
-        Tracked(commit), Ghost(amount), Ghost(link_ns), Tracked(actor) => Tracked(cleared) }
+        Tracked(commit), Ghost(amount), Ghost(link_ns), Tracked(actor), Tracked(None) => Tracked(cleared) }
         self.clear(head, expected, id);
         proof_decl! {
             let tracked (support, adopted, root, reset, settlement, actor) = cleared;

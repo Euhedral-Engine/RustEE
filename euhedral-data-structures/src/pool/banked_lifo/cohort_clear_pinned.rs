@@ -25,7 +25,7 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 mod proof;
 #[cfg(verus_keep_ghost)]
-use proof::PinnedClear;
+use proof::{PinnedClear, PinnedClearEffects};
 
 #[verus_verify]
 impl BankedLifo {
@@ -33,19 +33,18 @@ impl BankedLifo {
     #[verus_spec(
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(stamp): Tracked<&MarkObservation>, Tracked(pin): Tracked<CohortPin<'_>>,
-            Tracked(actor): Tracked<SlotActor>, Tracked(retry): Tracked<Option<(BackedPop, &'a EpochLifetime)>>,
+            Tracked(actor): Tracked<SlotActor>, Tracked(retry): Tracked<Option<(BackedPop, EpochLifetime)>>,
             Ghost(push_slot): Ghost<Option<u32>>, Ghost(link_ns): Ghost<int>
-            -> outcome: Tracked<PinnedClear<'a>>
+            -> outcome: Tracked<PinnedClear>
         requires self.pinned_clear_input(head, expected, id, ready, stamp, pin, actor, retry, push_slot, link_ns, old(view)@),
         ensures outcome@.witnessed(self, head, expected, id, pin, actor, retry, old(view)@, final(view)@),
         no_unwind
     )]
     #[allow(
         clippy::unused_unit,
-        clippy::needless_lifetimes,
         reason = "the proof returns the retiring reference and restored actor rights"
     )]
-    pub(super) fn clear_pinned<'a>(&'a self, head: &LifoHead, expected: u64, id: usize) {
+    pub(super) fn clear_pinned(&self, head: &LifoHead, expected: u64, id: usize) {
         proof_decl! {
             let ghost entered = view@;
             let tracked sample = pin.sample.tracked_unwrap();
@@ -53,13 +52,14 @@ impl BankedLifo {
             let tracked commit = if sample.debt.is_some() { Some(sample.debt.tracked_borrow()) } else { None };
             let tracked units = if pin.pin.is_some() { pin.pin.tracked_unwrap().units } else { None };
             let tracked held = RecordSupport { raw: units, member: None };
+            let tracked retained = if retry.is_some() { Some(&retry.tracked_borrow().1) } else { None };
             let tracked cleared;
         }
         proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(stamp), Tracked(observed), Tracked(held),
-        Tracked(commit), Ghost(1u64), Ghost(link_ns), Tracked(actor) => Tracked(cleared) }
+        Tracked(commit), Ghost(1u64), Ghost(link_ns), Tracked(actor), Tracked(retained) => Tracked(cleared) }
         self.clear(head, expected, id);
         proof_decl! {
-            let tracked (support, _, root, _, settlement, actor) = cleared;
+            let tracked (support, adopted, root, reset, settlement, actor) = cleared;
             let ghost after_clear = view@;
             let tracked records = ready.borrow_records();
             let tracked epochs = ready.borrow_epochs();
@@ -86,10 +86,11 @@ impl BankedLifo {
                 retry.unwrap().1.forward(entered, view@);
             }
             let tracked idle = if id == FIRST_EPOCH { pin.idle.tracked_unwrap() } else { released.1.tracked_unwrap() };
-            let tracked outcome = PinnedClear {
-                actors: (actor, idle), retry, root, settlement, release: released.0@,
-                vacancy: released.2, after_clear,
+            reset@.cursor.point.get_timestamp_monotonic(view@, after_clear);
+            let tracked effects = PinnedClearEffects {
+                adopted, reset, root, settlement, release: released.0@, vacancy: released.2, after_clear,
             };
+            let tracked outcome = PinnedClear { actors: (actor, idle), retry, effects };
         }
         proof_with! { |= Tracked(outcome) }
         ()

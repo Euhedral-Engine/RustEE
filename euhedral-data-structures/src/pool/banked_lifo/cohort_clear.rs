@@ -16,6 +16,8 @@ use super::trusted::backings::RecordSupport;
 #[cfg(verus_keep_ghost)]
 use super::trusted::debt_calls::DebtCommitted;
 #[cfg(verus_keep_ghost)]
+use super::trusted::epoch_refs::EpochLifetime;
+#[cfg(verus_keep_ghost)]
 use super::trusted::epoch_word::{EpochAccess, EpochReset};
 #[cfg(verus_keep_ghost)]
 use super::trusted::root_records::{
@@ -24,7 +26,9 @@ use super::trusted::root_records::{
 #[cfg(verus_keep_ghost)]
 use super::trusted::tags::MarkObservation;
 #[cfg(verus_keep_ghost)]
-use super::trusted::{ActorPhase, BankedReady, CohortRoots, SlotActor};
+use super::trusted::{
+    ActorPhase, BankedReady, CohortRoots, SlotActor, create_open_invariant_credit,
+};
 #[cfg(verus_keep_ghost)]
 use super::word::{COHORT, UNINITIALIZED};
 use super::{BankedLifo, LifoHead};
@@ -99,6 +103,22 @@ impl BankedLifo {
         }
     }
 
+    pub(in crate::pool::banked_lifo) open spec fn clear_retained_input(
+        &self, head: &LifoHead, origin: EpochRegistration, held: RecordSupport,
+        retained: EpochLifetime, entered: ThreadView,
+    ) -> bool {
+        let identity = retained.identity();
+        &&& retained.seen(entered)
+        &&& identity.index() == origin.identity.index()
+        &&& self.epoch_at(identity.index(), identity)
+        &&& if identity.birth.is_some() {
+            held.raw.is_some()
+        } else {
+            &&& identity.key == head.initial_epoch.key()
+            &&& retained.reset() == head.initial_epoch.access_reset(EpochAccess::Permanent)
+        }
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn clear_output(
         &self, head: &LifoHead, expected: u64, id: usize, observed: &CohortRoots::messages,
         held: RecordSupport, commit: Option<&DebtCommitted>, sponsor: SlotActor, amount: u64,
@@ -149,6 +169,8 @@ impl BankedLifo {
             &&& reset.domain == Some(registration.domain)
             &&& reset.presence == registration.presence && reset.presence == epoch.presence_id()
             &&& reset.cursor.point.loc() == epoch.cursor_loc()
+            &&& reset.cursor.point == registration.cursor_point
+            &&& reset.cursor.last == registration.reset_at
             &&& reset.cursor.last + 1 == cleared.1.value()
             &&& reset.cursor.point.get_timestamp(finished).is_some()
             &&& reset.cursor.point.get_timestamp(finished).unwrap() > reset.cursor.last
@@ -294,11 +316,19 @@ impl BankedLifo {
             Tracked(stamp): Tracked<&MarkObservation>, Tracked(observed): Tracked<&CohortRoots::messages>,
             Tracked(held): Tracked<RecordSupport>, Tracked(commit): Tracked<Option<&DebtCommitted>>,
             Ghost(amount): Ghost<u64>, Ghost(link_ns): Ghost<int>,
-            Tracked(sponsor): Tracked<SlotActor>
+            Tracked(sponsor): Tracked<SlotActor>, Tracked(retained): Tracked<Option<&EpochLifetime>>
             -> cleared: Tracked<(RecordSupport, CohortRoots::adopted, ClearedRoot, Ghost<EpochReset>,
                 DebtSettlementReceipt, SlotActor)>
-        requires self.clear_input(head, expected, id, ready, stamp, observed, held, commit, sponsor, amount, link_ns, old(vs)@),
-        ensures self.clear_output(head, expected, id, observed, held, commit, sponsor, amount, old(vs)@, final(vs)@, cleared@),
+        requires
+            self.clear_input(head, expected, id, ready, stamp, observed, held, commit, sponsor, amount, link_ns, old(vs)@),
+            retained.is_some() ==> self.clear_retained_input(head, observed.value().closure.unwrap().epoch,
+                held, *retained.unwrap(), old(vs)@),
+        ensures
+            self.clear_output(head, expected, id, observed, held, commit, sponsor, amount, old(vs)@, final(vs)@, cleared@),
+            retained.is_some() ==> {
+                &&& retained.unwrap().identity() == cleared@.1.key().identity
+                &&& retained.unwrap().reset() == cleared@.3@
+            },
         no_unwind
     )]
     #[allow(
@@ -396,6 +426,26 @@ impl BankedLifo {
                 let publication = support.snapshot().unwrap().publication.value();
                 assert(EpochRegistration::described_by(publication));
                 assert(origin == EpochRegistration::from_record(publication));
+            }
+            let tracked record_credit = create_open_invariant_credit();
+            let tracked epoch_credit = create_open_invariant_credit();
+            if retained.is_some() {
+                let tracked lifetime = retained.tracked_unwrap();
+                self.project_epoch_identity(epoch_id, lifetime.identity());
+                lifetime.forward(invoked, vs@);
+                if epoch_id != FIRST_EPOCH {
+                    self.project_counted_epoch(epoch_id, lifetime.identity());
+                    let tracked count = *epoch_read.1.tracked_borrow();
+                    let tracked units = support.raw.tracked_borrow();
+                    assert(units.publication.value().epoch == origin.identity);
+                    assert(lifetime.identity().key == epoch.key());
+                    epoch.agree_retained_record_epoch(count, units, lifetime, vs@, amount, record_credit, epoch_credit);
+                } else {
+                    assert(lifetime.identity().birth.is_none() && origin.identity.birth.is_none());
+                    assert(lifetime.identity().key == head.initial_epoch.key() && origin.identity.key == head.initial_epoch.key());
+                }
+                assert(lifetime.identity() == origin.identity);
+                assert(lifetime.reset() == reset);
             }
             let ghost closure = observed.value().closure.unwrap();
             assert(top == closure.tip.0);
