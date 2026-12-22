@@ -10,10 +10,11 @@ pub(in crate::queues) use parts::{BoundedInvariant, WindowParts};
 use crate::queues::chunk::SlotStorage;
 use crate::queues::core::Core;
 use crate::queues::role_access::RoleRight;
-use crate::queues::sp_access::verus::{HeadRight, ProducerTickets};
+use crate::queues::sp_access::verus::{HeadFloor, HeadRight, ProducerTickets};
 use crate::queues::verus::bounded_fifo::occupies;
-use crate::queues::verus::bounded_reuse_view::{SlotRetirement, head_carries};
+use crate::queues::verus::bounded_reuse_view::{SlotRetirement, covers_head_message, head_carries};
 use euhedral_weak_memory::atomic_weak::group_view_history;
+use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::cell::CellId;
 use vstd::prelude::*;
 
@@ -139,6 +140,28 @@ impl<R> Window<R> {
             claim.loc == key.cells[(self.head_ticket() + self.cleared) % key.cells.len() as int]
         }
         &&& forall |i: int| #[trigger] self.retired.contains_key(i) ==> self.valid_retirement(key, i)
+    }
+
+    pub(in crate::queues) open spec fn is_initial(self, key: BoundedKey, floor: HeadFloor, seen: ThreadView) -> bool {
+        &&& self.valid(key)
+        &&& self.head.positions()[self.head.tip()] == self.tickets.positions().tail == 0
+        &&& self.first() == 0 && self.end() == 0
+        &&& self.claim.is_none() && self.reservation().is_none()
+        &&& self.released == 0 && self.cleared == 0
+        &&& self.rights == Map::empty() && self.retired == Map::empty()
+        &&& covers_head_message(self.head, floor)
+        &&& self.tickets.visible(seen) && seen.contains(floor.seen)
+        &&& self.tickets.positions().epoch == floor.position + 2 * key.capacity
+    }
+
+    pub(in crate::queues) proof fn initial_for<S>(
+        tracked self, key: BoundedKey, floor: HeadFloor, seen: ThreadView,
+    ) -> (tracked out: Window<S>)
+        requires self.is_initial(key, floor, seen),
+        ensures out.is_initial(key, floor, seen), out.head == self.head, out.tickets == self.tickets,
+    {
+        let tracked Window { head, tickets, .. } = self;
+        Window::empty(key, head, tickets)
     }
 
     pub(in crate::queues) proof fn empty(

@@ -49,8 +49,8 @@ impl<T> TaggedSlot<T> {
             ({
                 let key = protocol.shared_key().window;
                 let i = old(writer)@.end % key.cells.len() as int;
-                &&& 0 <= i < protocol.binding().slot_values().len()
-                &&& *self == protocol.binding().slot_values()[i]
+                &&& 0 <= i < protocol.slot_values().len()
+                &&& *self == protocol.slot_values()[i]
             }),
         ensures
             final(writer).id() == old(writer).id(),
@@ -60,7 +60,7 @@ impl<T> TaggedSlot<T> {
             final(view)@.contains(old(view)@),
             finished.0@ == role,
             finished.1@.appends(self, value, old(view)@, final(view)@),
-            records(protocol.binding().slot_values(),
+            records(protocol.slot_values(),
                 (old(writer)@.end % protocol.shared_key().window.cells.len() as int) as usize,
                 finished.1@.payload, finished.1@.after, finished.1@.message),
         opens_invariants [protocol.namespace()]
@@ -87,7 +87,7 @@ impl<T> TaggedSlot<T> {
             });
         }};
         proof_decl! {
-            let ghost slots = protocol.binding().slot_values();
+            let ghost slots = protocol.slot_values();
             let tracked mut cell = take_tagged_vacancy(slots, i, vacancy, required, *view);
         }
         {

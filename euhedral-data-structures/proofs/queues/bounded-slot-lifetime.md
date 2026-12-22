@@ -12,6 +12,15 @@ A slot reference borrows the Core, so removing the owning Arc cannot
 end the allocation while the reference is still in use. See the
 [bounded slot loans](../../src/queues/core/assembly/bounded_loan.rs).
 
+The bounded SPSC constructor with handles installs the slot protocol
+while it still owns the Core. The sealed storage code uses the original
+slot permissions for either tagged or compact items. The startup proof
+retains the original full pointer and ties the initial reader and
+writer to the installed protocol. The returned handles share the same
+adopted Core. The [constructor clients](../../tests/unit/queues/bounded_activation.rs)
+check both storage types and the detached startup used by a queue with
+a multi-producer role.
+
 ## Publishing to the rear
 
 The producer's cached head observation establishes room for a specific

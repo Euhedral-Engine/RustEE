@@ -1,14 +1,22 @@
 // verus: proven
 //! Persistent typed slot custody attached to the bounded Core before sharing.
 
-use super::Core;
+use super::{Core, SlotStorage};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::activation::BoundedStart;
+use super::activation::physical::initial_window;
+#[cfg(verus_keep_ghost)]
+use super::activation::{
+    BoundedActors, BoundedHandleStart, BoundedStart, bounded_slot_namespace, initial_producer_state,
+};
 #[cfg(verus_keep_ghost)]
 use super::arc_adoption::Unpublished;
 use crate::queues::chunk::TaggedSlot;
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::sealed::{
+    Sealed, match_slot_start, physical_cells, project_slot_progress,
+};
 use crate::queues::chunk::tagged_payload::TaggedBoundedState;
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::EntryCache;
@@ -24,11 +32,82 @@ use crate::queues::chunk::{CompactPointer, PointerSlot};
 
 verus! {
 
-impl<T> Core<T, TaggedSlot<T>> {
-    pub(in crate::queues) closed spec fn tagged_bounded_protocol(&self) -> TaggedBoundedState<T>
+impl<T, S: SlotStorage<T>> Core<T, S> {
+    pub(in crate::queues) closed spec fn bounded_state(&self) -> S::BoundedProtocol
         recommends !self.without_bounded_protocol(),
     {
         self.bounded_protocol@.unwrap()
+    }
+
+    pub(in crate::queues) open spec fn starts_with_bounded_actors(&self, capacity: u64, actors: BoundedActors<T, S>) -> bool {
+        &&& !self.without_bounded_protocol()
+        &&& self.retains_first_chunk(actors.binding@.pointer(), actors.binding@.slot_values())
+        &&& self.binding_for_slots(actors.binding@.slot_values()).pointer() == actors.binding@.pointer()
+        &&& actors.binding@.slot_values().len() == self.ring_layout().slots()
+        &&& actors.key@.matches_core(self) &&& actors.key@.capacity == capacity
+        &&& S::bounded_slots_match(self.bounded_state(), actors.binding@.slot_values(), actors.key@,
+            bounded_slot_namespace(), actors.reader.id(), actors.writer.id(), actors.slots_seen@)
+        &&& actors.reader@ == (ReaderProgress { ticket: 0, claimed: false, parked: false, seen: actors.slots_seen@ })
+        &&& actors.writer@.end == 0 &&& !actors.writer@.reserved
+        &&& actors.writer@.floor == actors.entry.origin()
+        &&& actors.writer@.seen == actors.words_seen@
+        &&& initial_producer_state(actors.key@, actors.initial_head, actors.writer@.tickets, actors.entry, actors.words_seen@)
+        &&& self.initial_allocation_view() == Some(actors.allocation_seen@)
+    }
+
+    pub(in crate::queues) proof fn build_bounded_protocol(
+        &self, capacity: u64, namespace: int, tracked start: BoundedStart<T, S>,
+    ) -> (tracked result: (S::BoundedProtocol, BoundedActors<T, S>))
+        requires self.starts_bounded(capacity, start), 0 < capacity <= usize::MAX,
+        ensures
+            ({
+                let (protocol, actors) = result;
+                &&& actors.binding@ == start.binding()
+                &&& self.retains_first_chunk(actors.binding@.pointer(), actors.binding@.slot_values())
+                &&& self.retains_slot_values(actors.binding@.slot_values())
+                &&& self.binding_for_slots(actors.binding@.slot_values()).pointer() == actors.binding@.pointer()
+                &&& actors.binding@.slot_values().len() == self.ring_layout().slots()
+                &&& actors.key@.matches_core(self) &&& actors.key@.capacity == capacity
+                &&& S::bounded_slots_match(protocol, actors.binding@.slot_values(), actors.key@,
+                    namespace, actors.reader.id(), actors.writer.id(), actors.slots_seen@)
+                &&& actors.reader@ == (ReaderProgress { ticket: 0, claimed: false, parked: false, seen: actors.slots_seen@ })
+                &&& actors.writer@.end == 0 &&& !actors.writer@.reserved
+                &&& actors.writer@.floor == actors.entry.origin()
+                &&& actors.writer@.seen == actors.words_seen@
+                &&& initial_producer_state(actors.key@, actors.initial_head, actors.writer@.tickets, actors.entry, actors.words_seen@)
+                &&& actors.entry == start.entry_cache()
+                &&& self.initial_allocation_view() == Some(actors.allocation_seen@)
+            }),
+    {
+        let tracked (binding, initialized, window, entry, words_seen, allocation_seen, Ghost(key)) =
+            initial_window::<T, S>(self, capacity, |slot: S| S::physical_cell(slot), start);
+        let ghost values = binding@.slot_values();
+        let ghost cells = physical_cells(values, |slot: S| S::physical_cell(slot));
+        match_slot_start(key, entry.origin(), words_seen@, cells, window);
+        let tracked (protocol, reader, slots_seen, writer) = S::start_bounded_slots(
+            values, key, namespace, entry.origin(), words_seen@, initialized, window);
+        project_slot_progress(reader, slots_seen@, writer, window, entry.origin(), words_seen@);
+        self.bind_original_slots(binding@.pointer(), values);
+        (protocol, BoundedActors {
+            binding, key: Ghost(key), initial_head: window.head, reader, writer, entry, words_seen, allocation_seen, slots_seen,
+        })
+    }
+
+    pub(in crate::queues) open spec fn starts_with_handles(
+        &self, capacity: u64, attach: bool, startup: BoundedHandleStart<T, S>,
+    ) -> bool {
+        match startup {
+            BoundedHandleStart::Attached(actors) => attach && self.starts_with_bounded_actors(capacity, actors),
+            BoundedHandleStart::Detached(start) => !attach && self.without_bounded_protocol() && self.starts_bounded(capacity, start),
+        }
+    }
+}
+
+impl<T> Core<T, TaggedSlot<T>> {
+    pub(in crate::queues) open spec fn tagged_bounded_protocol(&self) -> TaggedBoundedState<T>
+        recommends !self.without_bounded_protocol(),
+    {
+        self.bounded_state()
     }
 
     #[inline(always)]
@@ -101,10 +180,10 @@ impl<T> Core<T, TaggedSlot<T>> {
 verus! {
 
 impl<T: CompactPointer> Core<T, PointerSlot<T>> {
-    pub(in crate::queues) closed spec fn compact_bounded_protocol(&self) -> CompactBoundedState<T>
+    pub(in crate::queues) open spec fn compact_bounded_protocol(&self) -> CompactBoundedState<T>
         recommends !self.without_bounded_protocol(),
     {
-        self.bounded_protocol@.unwrap()
+        self.bounded_state()
     }
 
     #[inline(always)]
@@ -170,6 +249,49 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
             self.retain_pending_adoption(&prior, pending);
         }
         proof_with! { |= Tracked((reader, entry, words, allocation, seen, writer)) }
+        ()
+    }
+}
+
+#[verus_verify]
+impl<T, S: SlotStorage<T>> Core<T, S> {
+    /// Attaches the initial SPSC slot permissions while this Core is still owned.
+    #[inline(always)]
+    #[allow(
+        clippy::unused_unit,
+        reason = "only the constructor proof carries the attached protocol"
+    )]
+    #[verus_spec(
+        with Ghost(capacity): Ghost<u64>, Ghost(attach): Ghost<bool>,
+            Tracked(start): Tracked<BoundedStart<T, S>>, Tracked(pending): Tracked<&Unpublished>
+            -> startup: Tracked<BoundedHandleStart<T, S>>
+        requires
+            old(self).without_bounded_protocol(), old(self).accepts_adoption(*pending),
+            old(self).starts_bounded(capacity, start), 0 < capacity <= usize::MAX,
+        ensures
+            final(self).starts_with_handles(capacity, attach, startup@),
+            final(self).role_fields() == old(self).role_fields(),
+            final(self).ring_layout() == old(self).ring_layout(),
+            final(self).bounded_capacity() == old(self).bounded_capacity(),
+            final(self).entry_cache_id() == old(self).entry_cache_id(),
+            final(self).accepts_adoption(*pending), final(self).has_adoption_phase(),
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::queues) fn prepare_bounded_handles(&mut self) {
+        proof_decl! {
+            let ghost prior = *self;
+            let tracked startup = if attach {
+                let tracked (protocol, actors) = self.build_bounded_protocol(capacity, bounded_slot_namespace(), start);
+                use_type_invariant(&*self);
+                *self.bounded_protocol.borrow_mut() = Some(protocol);
+                BoundedHandleStart::Attached(actors)
+            } else {
+                BoundedHandleStart::Detached(start)
+            };
+            self.retain_pending_adoption(&prior, pending);
+        }
+        proof_with! { |= Tracked(startup) }
         ()
     }
 }

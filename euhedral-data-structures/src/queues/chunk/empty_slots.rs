@@ -3,7 +3,21 @@
 
 pub(in crate::queues) mod sealed {
     use super::super::retirement::sealed::SlotRetirement;
+    #[cfg(verus_keep_ghost)]
+    use crate::queues::sp_access::verus::HeadFloor;
+    #[cfg(verus_keep_ghost)]
+    use crate::queues::verus::bounded_physical::live::{PhysicalWriter, WriterProgress};
+    #[cfg(verus_keep_ghost)]
+    use crate::queues::verus::bounded_physical::{PhysicalReader, ReaderProgress};
+    #[cfg(verus_keep_ghost)]
+    use crate::queues::verus::bounded_spsc::{BoundedKey, Window};
+    #[cfg(verus_keep_ghost)]
+    use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+    #[cfg(verus_keep_ghost)]
+    use vstd::cell::CellId;
     use vstd::prelude::*;
+    #[cfg(verus_keep_ghost)]
+    use vstd::resource::Loc;
 
     verus! {
 
@@ -15,11 +29,86 @@ pub(in crate::queues) mod sealed {
         AllocationKey { _private: () }
     }
 
+    pub open spec fn physical_cells<S>(slots: Seq<S>, cell: spec_fn(S) -> CellId) -> Seq<CellId> {
+        Seq::new(slots.len(), |i: int| cell(slots[i]))
+    }
+
+    #[allow(private_interfaces, reason = "the sealed proof contract uses only queue-local permissions")]
+    pub closed spec fn can_start_slots(
+        key: BoundedKey, floor: HeadFloor, seen: ThreadView, cells: Seq<CellId>, window: Window<()>,
+    ) -> bool {
+        &&& cells == key.cells && cells.len() <= usize::MAX
+        &&& window.is_initial(key, floor, seen)
+    }
+
+    pub(in crate::queues) proof fn match_slot_start(
+        key: BoundedKey, floor: HeadFloor, seen: ThreadView, cells: Seq<CellId>, window: Window<()>,
+    )
+        requires cells == key.cells, cells.len() <= usize::MAX, window.is_initial(key, floor, seen),
+        ensures can_start_slots(key, floor, seen, cells, window),
+    {}
+
+    #[allow(private_interfaces, reason = "the sealed proof contract uses only queue-local permissions")]
+    pub closed spec fn initial_slot_progress(
+        reader: PhysicalReader, initial: ThreadView, writer: PhysicalWriter,
+        window: Window<()>, floor: HeadFloor, seen: ThreadView,
+    ) -> bool {
+        &&& reader@ == (ReaderProgress { ticket: 0, claimed: false, parked: false, seen: initial })
+        &&& writer@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen, floor })
+    }
+
+    pub(in crate::queues) proof fn project_slot_progress(
+        reader: PhysicalReader, initial: ThreadView, writer: PhysicalWriter,
+        window: Window<()>, floor: HeadFloor, seen: ThreadView,
+    )
+        requires initial_slot_progress(reader, initial, writer, window, floor, seen),
+        ensures
+            reader@ == (ReaderProgress { ticket: 0, claimed: false, parked: false, seen: initial }),
+            writer@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen, floor }),
+    {}
+
+    pub(in super::super) proof fn slot_start_parts(
+        key: BoundedKey, floor: HeadFloor, seen: ThreadView, cells: Seq<CellId>, window: Window<()>,
+    )
+        requires can_start_slots(key, floor, seen, cells, window),
+        ensures cells == key.cells, cells.len() <= usize::MAX, window.is_initial(key, floor, seen),
+    {}
+
+    pub(in super::super) proof fn record_slot_progress(
+        reader: PhysicalReader, initial: ThreadView, writer: PhysicalWriter,
+        window: Window<()>, floor: HeadFloor, seen: ThreadView,
+    )
+        requires
+            reader@ == (ReaderProgress { ticket: 0, claimed: false, parked: false, seen: initial }),
+            writer@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen, floor }),
+        ensures initial_slot_progress(reader, initial, writer, window, floor, seen),
+    {}
+
     pub trait Sealed: Sized + SlotRetirement {
         type Initialization;
         type BoundedProtocol;
 
         spec fn slots_initialized(slots: Seq<Self>, initialization: Self::Initialization) -> bool;
+
+        spec fn physical_cell(slot: Self) -> CellId;
+
+        #[allow(private_interfaces, reason = "the sealed proof contract uses only queue-local permissions")]
+        spec fn bounded_slots_match(
+            protocol: Self::BoundedProtocol, slots: Seq<Self>, key: BoundedKey,
+            namespace: int, reader: Loc, writer: Loc, initial: ThreadView,
+        ) -> bool;
+
+        #[allow(private_interfaces, reason = "the sealed proof contract uses only queue-local permissions")]
+        proof fn start_bounded_slots(
+            slots: Seq<Self>, key: BoundedKey, namespace: int, floor: HeadFloor, seen: ThreadView,
+            tracked initialization: Self::Initialization, tracked window: Window<()>,
+        ) -> (tracked out: (Self::BoundedProtocol, PhysicalReader, ViewSeen, PhysicalWriter))
+            requires
+                Self::slots_initialized(slots, initialization),
+                can_start_slots(key, floor, seen, physical_cells(slots, |slot: Self| Self::physical_cell(slot)), window),
+            ensures
+                Self::bounded_slots_match(out.0, slots, key, namespace, out.1.id(), out.3.id(), out.2@),
+                initial_slot_progress(out.1, out.2@, out.3, window, floor, seen);
 
         fn allocate_empty(
             len: usize,
@@ -37,14 +126,63 @@ pub(in crate::queues) mod sealed {
 }
 
 use super::{CompactPointer, PointerSlot, TaggedSlot, compact_allocation, tagged_allocation};
+#[cfg(verus_keep_ghost)]
+use crate::queues::sp_access::verus::HeadFloor;
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::bounded_physical::PhysicalReader;
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::bounded_physical::live::PhysicalWriter;
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::bounded_spsc::{BoundedKey, Window};
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use sealed::{AllocationKey, Sealed};
+#[cfg(verus_keep_ghost)]
+use vstd::cell::CellId;
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::resource::Loc;
 
 verus! {
 
 impl<T> Sealed for TaggedSlot<T> {
     type Initialization = tagged_allocation::TaggedInitialization<T>;
     type BoundedProtocol = super::tagged_payload::TaggedBoundedState<T>;
+
+    closed spec fn physical_cell(slot: Self) -> CellId { slot.bounded_word() }
+
+    #[allow(private_interfaces, reason = "the sealed proof contract uses only queue-local permissions")]
+    closed spec fn bounded_slots_match(
+        protocol: Self::BoundedProtocol, slots: Seq<Self>, key: BoundedKey,
+        namespace: int, reader: Loc, writer: Loc, initial: ThreadView,
+    ) -> bool {
+        &&& protocol.slot_values() == slots
+        &&& protocol.window_key() == key
+        &&& protocol.namespace() == namespace
+        &&& protocol.reader_id() == reader &&& protocol.writer_id() == writer
+        &&& protocol.initial_view() == initial
+        &&& protocol.matches_physical_slots()
+    }
+
+    #[allow(private_interfaces, reason = "the sealed proof contract uses only queue-local permissions")]
+    proof fn start_bounded_slots(
+        slots: Seq<Self>, key: BoundedKey, namespace: int, floor: HeadFloor, seen: ThreadView,
+        tracked initialization: Self::Initialization, tracked window: Window<()>,
+    ) -> (tracked out: (Self::BoundedProtocol, PhysicalReader, ViewSeen, PhysicalWriter)) {
+        let ghost cell = |slot: Self| Self::physical_cell(slot);
+        let ghost cells = sealed::physical_cells(slots, cell);
+        sealed::slot_start_parts(key, floor, seen, cells, window);
+        tagged_initialization_matches(slots, initialization);
+        assert forall |i: usize| i < slots.len() implies
+            #[trigger] slots[i as int].bounded_word() == key.cells[i as int] by {
+            assert(cells[i as int] == cell(slots[i as int]));
+            assert(cell(slots[i as int]) == Self::physical_cell(slots[i as int]));
+            tagged_physical_cell_matches(slots[i as int]);
+        };
+        let tracked out = Self::BoundedProtocol::start_slots(slots, key, namespace, floor, seen, initialization, window);
+        sealed::record_slot_progress(out.1, out.2@, out.3, window, floor, seen);
+        out
+    }
 
     closed spec fn slots_initialized(slots: Seq<Self>, initialization: Self::Initialization) -> bool {
         tagged_allocation::initialized_tagged(slots, initialization.0, initialization.1@)
@@ -65,6 +203,41 @@ impl<T: CompactPointer> Sealed for PointerSlot<T> {
     type Initialization = compact_allocation::CompactInitialization;
     type BoundedProtocol = super::compact_payload::CompactBoundedState<T>;
 
+    closed spec fn physical_cell(slot: Self) -> CellId { slot.bounded_word() }
+
+    #[allow(private_interfaces, reason = "the sealed proof contract uses only queue-local permissions")]
+    closed spec fn bounded_slots_match(
+        protocol: Self::BoundedProtocol, slots: Seq<Self>, key: BoundedKey,
+        namespace: int, reader: Loc, writer: Loc, initial: ThreadView,
+    ) -> bool {
+        &&& protocol.slot_values() == slots
+        &&& protocol.window_key() == key
+        &&& protocol.namespace() == namespace
+        &&& protocol.reader_id() == reader &&& protocol.writer_id() == writer
+        &&& protocol.initial_view() == initial
+        &&& protocol.matches_physical_slots()
+    }
+
+    #[allow(private_interfaces, reason = "the sealed proof contract uses only queue-local permissions")]
+    proof fn start_bounded_slots(
+        slots: Seq<Self>, key: BoundedKey, namespace: int, floor: HeadFloor, seen: ThreadView,
+        tracked initialization: Self::Initialization, tracked window: Window<()>,
+    ) -> (tracked out: (Self::BoundedProtocol, PhysicalReader, ViewSeen, PhysicalWriter)) {
+        let ghost cell = |slot: Self| Self::physical_cell(slot);
+        let ghost cells = sealed::physical_cells(slots, cell);
+        sealed::slot_start_parts(key, floor, seen, cells, window);
+        compact_initialization_matches(slots, initialization);
+        assert forall |i: usize| i < slots.len() implies
+            #[trigger] slots[i as int].bounded_word() == key.cells[i as int] by {
+            assert(cells[i as int] == cell(slots[i as int]));
+            assert(cell(slots[i as int]) == Self::physical_cell(slots[i as int]));
+            compact_physical_cell_matches(slots[i as int]);
+        };
+        let tracked out = Self::BoundedProtocol::start_slots(slots, key, namespace, floor, seen, initialization, window);
+        sealed::record_slot_progress(out.1, out.2@, out.3, window, floor, seen);
+        out
+    }
+
     closed spec fn slots_initialized(slots: Seq<Self>, initialization: Self::Initialization) -> bool {
         compact_allocation::initialized_compact(slots, initialization.0, initialization.1@)
     }
@@ -80,12 +253,42 @@ impl<T: CompactPointer> Sealed for PointerSlot<T> {
     }
 }
 
+pub(in crate::queues) proof fn tagged_bounded_slots_match<T>(
+    protocol: <TaggedSlot<T> as Sealed>::BoundedProtocol, slots: Seq<TaggedSlot<T>>, key: BoundedKey,
+    namespace: int, reader: Loc, writer: Loc, initial: ThreadView,
+)
+    requires TaggedSlot::<T>::bounded_slots_match(protocol, slots, key, namespace, reader, writer, initial),
+    ensures
+        protocol.slot_values() == slots, protocol.window_key() == key, protocol.namespace() == namespace,
+        protocol.reader_id() == reader, protocol.writer_id() == writer, protocol.initial_view() == initial,
+        protocol.matches_physical_slots(),
+{}
+
+pub(in crate::queues) proof fn compact_bounded_slots_match<T: CompactPointer>(
+    protocol: <PointerSlot<T> as Sealed>::BoundedProtocol, slots: Seq<PointerSlot<T>>, key: BoundedKey,
+    namespace: int, reader: Loc, writer: Loc, initial: ThreadView,
+)
+    requires PointerSlot::<T>::bounded_slots_match(protocol, slots, key, namespace, reader, writer, initial),
+    ensures
+        protocol.slot_values() == slots, protocol.window_key() == key, protocol.namespace() == namespace,
+        protocol.reader_id() == reader, protocol.writer_id() == writer, protocol.initial_view() == initial,
+        protocol.matches_physical_slots(),
+{}
+
+proof fn tagged_physical_cell_matches<T>(slot: TaggedSlot<T>)
+    ensures TaggedSlot::<T>::physical_cell(slot) == slot.bounded_word(),
+{}
+
 pub(in crate::queues) proof fn tagged_initialization_matches<T>(
     slots: Seq<TaggedSlot<T>>, initialization: tagged_allocation::TaggedInitialization<T>,
 )
     ensures
         TaggedSlot::<T>::slots_initialized(slots, initialization)
             == tagged_allocation::initialized_tagged(slots, initialization.0, initialization.1@),
+{}
+
+proof fn compact_physical_cell_matches<T: CompactPointer>(slot: PointerSlot<T>)
+    ensures PointerSlot::<T>::physical_cell(slot) == slot.bounded_word(),
 {}
 
 pub(in crate::queues) proof fn compact_initialization_matches<T: CompactPointer>(

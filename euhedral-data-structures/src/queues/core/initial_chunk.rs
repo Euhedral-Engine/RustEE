@@ -43,6 +43,15 @@ impl<T, S: SlotStorage<T>> InitialChunk<T, S> {
         &&& self.tail.get_timestamp(self.tail_view) == Some(self.tail_stamp)
     }
 
+    pub(super) closed spec fn pointer(&self) -> *mut Chunk<T, S> { *self.head.value() }
+
+    pub(super) proof fn bound_pointer(
+        &self, head: CellId, tail: CellId, pointer: *mut Chunk<T, S>, slots: Seq<S>,
+    )
+        requires self.binds(head, tail, pointer, slots),
+        ensures self.pointer() == pointer,
+    {}
+
     pub(super) closed spec fn seen(&self) -> ThreadView { self.visible@ }
 
     pub(super) proof fn head_loan<'a>(
