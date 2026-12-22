@@ -22,6 +22,7 @@ use euhedral_weak_memory::atomic_weak::group_view_history;
 use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
 use vstd::prelude::*;
 
+mod finish;
 mod pop;
 #[cfg(verus_keep_ghost)]
 mod proof;

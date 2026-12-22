@@ -4,5 +4,5 @@
 mod verus;
 
 pub(in crate::pool::banked_lifo) use verus::{
-    CursorStep, DetachedPop, InstalledSuffix, SuffixUpdate,
+    CursorStep, DetachedCheckout, DetachedPop, InstalledSuffix, SuffixUpdate,
 };
