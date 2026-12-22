@@ -52,7 +52,8 @@ during operations. A sampled size can set a visit's budget, while each
 poll determines whether that visit can take another item.
 
 The checked head Release requires a current cursor with no tentative
-advance. At a chunk boundary, both producer modes publish the successor's
+advance. Ordinary head publication and the checked bounded commit share one
+inline Release store. At a chunk boundary, both producer modes publish the successor's
 logical start with a head Release, then read the successor's entry marker
 with Relaxed ordering. An awaiting single-producer successor then gets a
 marker Release. A pre-entered multi-producer successor gets only the

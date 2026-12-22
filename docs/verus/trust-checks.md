@@ -43,6 +43,11 @@ matches the file, direct implementation, and method name. The VIR check
 still covers the entire method body, including every attempt's bounds,
 effects, and return contract.
 
+The queue's inline `QueueWord::release_head_word` performs one Release store.
+The source check permits `#[verifier::atomic]` on that exact leaf and
+requires both head publication paths to call it. Verus checks the body and
+rejects a second atomic operation.
+
 The atomic traversal and callback audit checks the named methods for a
 single loop with the recorded operations directly in its body. An extra
 load can leave a thread view unchanged, so the audit also checks effectful
