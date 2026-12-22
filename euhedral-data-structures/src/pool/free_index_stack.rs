@@ -105,6 +105,11 @@ impl FreeIndexStack {
         &&& self.in_use.wf(namespaces.bitmap, self.link_directory(), self.slot_actor_id())
     }
 
+    /// The stack's storage can be used for a cohort record operation.
+    pub closed spec fn record_operations_ready(&self, startup: FreeIndexStackInitial) -> bool {
+        padded_inner(self.head).record_operations_ready(&self.lifo, startup.lifo)
+    }
+
     /// The physical selector and its history identify this stack.
     pub closed spec fn identity(&self) -> (CellId, InstanceId) {
         padded_inner(self.head).selector_identity()
@@ -267,6 +272,7 @@ impl FreeIndexStack {
         &&& self.identity() == startup.identity()
         &&& BankedLifo::storage_fits(capacity)
         &&& self.lifo.storage_ready(startup.lifo)
+        &&& self.record_operations_ready(startup)
         &&& self.actor_startup(namespace, full, startup, view)
         &&& word_count(capacity as nat) * size_of::<Word>() as nat <= isize::MAX as nat
         &&& view.contains(startup.headed)
@@ -298,6 +304,7 @@ impl FreeIndexStack {
             result.is_ok() ==> {
                 &&& result.unwrap().slots() == capacity && result.unwrap().wf(namespace)
                 &&& result.unwrap().identity() == publication@.1.unwrap().identity()
+                &&& result.unwrap().record_operations_ready(publication@.1.unwrap())
                 &&& publication@.1.unwrap().keeps_initial_slot_actors() == true
                 &&& result.unwrap().actor_startup(namespace, true, publication@.1.unwrap(), publication@.0@)
             },
@@ -335,6 +342,7 @@ impl FreeIndexStack {
             result.is_ok() ==> {
                 &&& result.unwrap().slots() == capacity && result.unwrap().wf(namespace)
                 &&& result.unwrap().identity() == publication@.1.unwrap().identity()
+                &&& result.unwrap().record_operations_ready(publication@.1.unwrap())
                 &&& publication@.1.unwrap().keeps_initial_slot_actors() == false
                 &&& result.unwrap().actor_startup(namespace, false, publication@.1.unwrap(), publication@.0@)
             },
@@ -501,6 +509,8 @@ impl FreeIndexStack {
             assert(startup.head_rosters.pending().is_empty());
             assert(startup.initial_actors.bound(lifo.slot_actor_id(), 0, startup.identity.1,
                 if full { capacity as nat } else { 0nat }));
+            assert(padded_inner(head).record_operations_ready(&lifo, startup.lifo));
+            assert(stack.record_operations_ready(startup));
             assert(stack.actor_startup(namespace, full, startup, initialized@));
             assert(stack.initialized(capacity, full, namespace, initialized@, startup));
             let tracked publication = (initialized, Some(startup), Ghost(storage_requested));

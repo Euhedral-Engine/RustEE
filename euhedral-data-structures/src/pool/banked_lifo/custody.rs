@@ -253,6 +253,22 @@ impl LifoHead {
         witness.expose(lifo.capacity());
     }
 
+    pub(in crate::pool) closed spec fn cohort_namespace(&self) -> int {
+        self.fast.tagged.namespace()
+    }
+
+    pub(super) proof fn project_cohort_namespace(&self)
+        ensures self.cohort_namespace() == self.fast.tagged.namespace(),
+    {}
+
+    pub(in crate::pool) proof fn project_started_cohort_namespace(
+        &self, lifo: &BankedLifo, view: ThreadView, owners: Map<nat, LinkOwner>,
+        link_ns: int, head_ns: (int, int, int), epoch_ns: (int, int), full: bool,
+    )
+        requires self.started(lifo, view, owners, link_ns, head_ns, epoch_ns, full),
+        ensures self.cohort_namespace() == head_ns.0,
+    {}
+
     pub(in crate::pool) closed spec fn started(
         &self, lifo: &BankedLifo, view: ThreadView, owners: Map<nat, LinkOwner>,
         ns: int, head_ns: (int, int, int), epoch_ns: (int, int), full: bool,
@@ -260,6 +276,7 @@ impl LifoHead {
         &&& self.uses(lifo, ns)
         &&& self.fast.tagged.directory() == initial_directory(lifo.links@, owners.dom())
         &&& self.fast.namespaces() === seq![head_ns.0, head_ns.1, head_ns.2]
+        &&& self.cohort_namespace() == head_ns.0
         &&& self.fast.tagged.initial_chain().order == initial_order(lifo.encoding.capacity(), full)
         &&& if full { self.fast.tagged.initial_chain().owners == owners }
             else { self.fast.tagged.initial_chain().owners.dom().is_empty() }

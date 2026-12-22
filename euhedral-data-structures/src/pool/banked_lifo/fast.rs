@@ -87,6 +87,10 @@ impl FastHead {
     pub(super) closed spec fn namespaces(&self) -> Seq<int> {
         seq![self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace()]
     }
+
+    pub(super) proof fn project_cohort_namespace(&self)
+        ensures self.tagged.namespace() == self.namespaces()[0],
+    {}
 }
 
 } // verus!
