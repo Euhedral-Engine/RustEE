@@ -55,8 +55,12 @@ uses the adopted cursor receipt to clear the head. Its successful CAS
 releases the old structural reference and retains the caller's raw or
 admitted reference. A counted admission keeps its backing reference
 until completion or promotion to a retained epoch pin. An inline
-admission can carry no counted reference. The detached pop checks the actual cursor loop, exact link ownership,
-and return of its direct charge permit. [Detached pop](../../src/pool/banked_lifo/cohort_detached/pop.rs)
+admission can carry no counted reference. The detached pop checks the
+cursor loop, exact link ownership, and return of its direct charge
+permit. The terminal checkout carries that same slot into Returning
+and restores the counted permit before releasing its epoch pin.
+[Detached pop](../../src/pool/banked_lifo/cohort_detached/pop.rs)
+[Terminal checkout](../../src/pool/banked_lifo/cohort_detached/finish.rs)
 
 The [record storage](../../src/pool/banked_lifo/custody.rs) retains a
 counted epoch before writing its ID into a record. Each record publication
@@ -81,6 +85,6 @@ record reference before the detached pop. Counted cleanup restores the
 permit and releases the exact retained epoch. A two-call fixture starts
 with an available direct charge and verifies that both calls reuse it
 with the same directory registrations. Release verification covers the
-underlying operations. The enclosing pop still needs to associate the
-charge with the admitted actor. Drain callback and guard cleanup also
-remain to be composed.
+underlying operations. The enclosing retry loops still need to deliver
+the direct lifetime and admitted actor to terminal checkout. Drain
+callback and guard cleanup also remain to be composed.
