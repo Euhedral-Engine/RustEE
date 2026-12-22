@@ -82,15 +82,13 @@ succeeds, the receipt names the consumer whose published prefix was
 discarded and whose claim was released. A busy consumer produces neither
 effect in that call. SinglePool clear also accounts for the occurrences in
 its local buffer and preserves the queue, credential, and capacity for
-later checkouts. Clear and close allow arbitrary invariant effects
-because releasing buffered items or the last queue owner can run
-object destructors. The Phase 5 proofs must connect these observations
-and token transfers to the native slots, cursors, and claims, including the
-remaining ticket rollover issue.
+later checkouts. The queue proof still needs to connect these observations
+and token transfers to the native slots, cursors, and claims under the
+[counter-cycle limits](../queues/multi-producer-resize.md#counter-cycle-scope).
 
 Shared checkout can open the pool's ledger namespace and the queue's
-consumer claim namespace. Clear and close can run item destructors, which
-can open invariants in any namespace.
+consumer claim namespace. During clear or close, releasing buffered items
+or the last queue owner can run destructors that open invariants in any namespace.
 
 The vector capacity contracts preserve the reserved local storage. An
 object checkout and return need no steady allocation in that storage or
