@@ -98,7 +98,7 @@ impl ReaderLease {
     pub(super) proof fn park(tracked self, flag: Loc, stamp: nat) -> (tracked out: ParkedReader)
         requires self.matches(flag, stamp),
         ensures
-            out.0@ == self.head(), out.1 == self.physical(), !out.1@.parked,
+            out.0@ == self.head(), self.stamp() == stamp, out.1 == self.physical(), !out.1@.parked,
             out.1@.at_published_head() == self.at_published_head(), out.1@.seen == self.required_view(),
     {
         (Ghost(self.head), self.reader)

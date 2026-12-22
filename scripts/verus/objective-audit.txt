@@ -24,6 +24,9 @@ euhedral-data-structures/src/pool/recycler/native.rs WeakReturn objective
 euhedral-data-structures/src/pool/return_drop.rs ReturnDisposition objective
 euhedral-data-structures/src/pool/return_drop/native.rs Reset objective
 euhedral-data-structures/src/pool/return_drop/native.rs ResetCall objective
+euhedral-data-structures/src/queues/chunk/bounded_consume/receipt.rs BoundedPollRead objective
+euhedral-data-structures/src/queues/chunk/bounded_consume/receipt/compact.rs CompactPollEvidence objective
+euhedral-data-structures/src/queues/chunk/bounded_consume/receipt/tagged.rs TaggedPollEvidence objective
 euhedral-data-structures/src/queues/chunk/bounded_offer.rs BoundedWrite objective
 euhedral-data-structures/src/queues/chunk/raw_owner.rs ChunkLease contains-negative
 euhedral-data-structures/src/queues/chunk/retirement/packet.rs CompactTerminal objective

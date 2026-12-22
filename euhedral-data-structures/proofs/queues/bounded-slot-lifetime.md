@@ -111,9 +111,12 @@ the live allocation and selects its slot. The public Core caller still
 needs to establish that custody and carry the producer rights through
 admission, publication, and tail commit.
 
-The checked front lookup carries the sampled head into poll. A successful
-poll takes the selected slot's item, writes EMPTY, and releases the exact
-next head. The capacity-one [tagged](../../tests/unit/queues/chunk/tagged_reuse.rs)
+A checked bounded poll takes the enrolled reader from the current consumer
+handle. The Relaxed head sample selects the actual slot for its next ticket.
+An Acquire that observes EMPTY preserves the same reader and front ticket.
+A successful poll takes the original payload, writes EMPTY, and releases the
+exact next head. Both outcomes keep the reader eligible for the existing
+role Release, using the view reached by the operation. The capacity-one [tagged](../../tests/unit/queues/chunk/tagged_reuse.rs)
 and [compact](../../tests/unit/queues/chunk/compact_reuse.rs) clients carry
 that head publication into credit renewal and reuse the original physical
 slot after its EMPTY write. The publication registry starts at ticket zero.
