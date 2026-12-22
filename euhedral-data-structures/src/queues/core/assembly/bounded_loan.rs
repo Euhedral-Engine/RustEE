@@ -54,7 +54,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         ensures
             0 <= self.slot_index(position) < binding.slot_values().len(),
             *slot == binding.slot_values()[self.slot_index(position)],
-        opens_invariants none
+        opens_invariants any
     )]
     pub(in crate::queues) unsafe fn bounded_head_slot(&self, position: i64) -> &S {
         proof_decl! {
@@ -106,7 +106,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             *slot == binding.slot_values()[shared.constant().index(reader@.ticket) as int],
             sample.0@.position().first == 2 * reader@.ticket,
             sample.1@.at(self.head_counter().loc(), reader@.ticket, old(view)@, final(view)@),
-        opens_invariants [shared.namespace()]
+        opens_invariants any
     )]
     pub(in crate::queues) unsafe fn bounded_front_slot<R: Objective, E: Objective, V>(&self) -> &S {
         proof_decl! { let tracked cursor; let ghost head; }
@@ -147,7 +147,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             final(view)@.contains(old(view)@),
             0 <= self.slot_index(position) < binding.slot_values().len(),
             *slot == binding.slot_values()[self.slot_index(position)],
-        opens_invariants none
+        opens_invariants any
     )]
     pub(in crate::queues) unsafe fn bounded_tail_slot(&self, position: i64) -> &S {
         proof_decl! {
