@@ -246,10 +246,12 @@ impl TaggedHead {
     #[inline]
     #[verus_spec(word =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&CohortReady>,
+            Tracked(floor): Tracked<Option<&CohortRoots::messages>>,
             Tracked(recheck): Tracked<Option<(&BackingInvariant, RootDependency<'_>)>>,
             Ghost(expected): Ghost<(u32, usize)>
             -> evidence: Tracked<CohortSample>
         requires self.wf(), ready.instance_id() == self.history_id(),
+            floor.is_some() ==> floor.unwrap().instance_id() == self.record_log_id(),
             recheck.is_some() ==> {
                 let (backing, pin) = recheck.unwrap();
                 let encoding = cohort_encoding(self.capacity());
@@ -273,6 +275,13 @@ impl TaggedHead {
             evidence@.message.key() == evidence@.event.load_timestamp,
             evidence@.stored.instance_id() == self.record_log_id(),
             evidence@.stored.key() == evidence@.event.load_timestamp + 1,
+            floor.is_some() ==> {
+                let preceding = floor.unwrap();
+                &&& preceding.key() <= evidence@.message.key()
+                &&& preceding.key() < evidence@.stored.key()
+                &&& evidence@.before.hist().get(preceding.key())
+                    == Some((preceding.value().word, preceding.value().view))
+            },
             evidence@.stored.value().word == word,
             evidence@.stored.value().identity == evidence@.message.value().identity,
             evidence@.stored.value().publication == evidence@.message.value().publication,
@@ -313,7 +322,7 @@ impl TaggedHead {
     pub(in crate::pool::banked_lifo) fn current(&self) -> u64 {
         proof_decl! { let tracked evidence; }
         let word = {
-            proof_with! { Tracked(vs), Tracked(ready), Tracked(recheck), Ghost(expected) => Tracked(evidence) }
+            proof_with! { Tracked(vs), Tracked(ready), Tracked(floor), Tracked(recheck), Ghost(expected) => Tracked(evidence) }
             self.sample_cohort(Ordering::Acquire)
         };
         proof_with! { |= Tracked(evidence) }
@@ -326,10 +335,12 @@ impl TaggedHead {
     #[verus_verify(rlimit(20))]
     #[verus_spec(word =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&CohortReady>,
+            Tracked(floor): Tracked<Option<&CohortRoots::messages>>,
             Tracked(recheck): Tracked<Option<(&BackingInvariant, RootDependency<'_>)>>,
             Ghost(expected): Ghost<(u32, usize)>
             -> evidence: Tracked<CohortSample>
         requires self.wf(), ready.instance_id() == self.history_id(),
+            floor.is_some() ==> floor.unwrap().instance_id() == self.record_log_id(),
             order == Ordering::Acquire || order == Ordering::AcqRel,
             recheck.is_some() ==> {
                 let (backing, pin) = recheck.unwrap();
@@ -354,6 +365,13 @@ impl TaggedHead {
             evidence@.message.key() == evidence@.event.load_timestamp,
             evidence@.stored.instance_id() == self.record_log_id(),
             evidence@.stored.key() == evidence@.event.load_timestamp + 1,
+            floor.is_some() ==> {
+                let preceding = floor.unwrap();
+                &&& preceding.key() <= evidence@.message.key()
+                &&& preceding.key() < evidence@.stored.key()
+                &&& evidence@.before.hist().get(preceding.key())
+                    == Some((preceding.value().word, preceding.value().view))
+            },
             evidence@.stored.value().word == word,
             evidence@.stored.value().identity == evidence@.message.value().identity,
             evidence@.stored.value().publication == evidence@.message.value().publication,
@@ -407,9 +425,20 @@ impl TaggedHead {
                     assert(before.hist().contains_timestamp(step.load_timestamp));
                     assert(before.hist().value(step.load_timestamp) == word);
                     self.stamp_log.borrow().cohort_is_ready(ready.element(), &held.0.1, ready);
+                    let tracked roots = self.record_roots.borrow();
+                    if floor.is_some() {
+                        let tracked lower = floor.tracked_unwrap();
+                        roots.recorded_message(lower.key(), lower.value(), &held.1, lower);
+                        assert(held.1.value().messages.dom().contains(lower.key()));
+                        assert(before.hist().contains_timestamp(lower.key()));
+                        assert(before.hist().get(lower.key()) == Some((lower.value().word, lower.value().view)));
+                    }
                     let ghost preceding = held;
-                    let tracked messages = advance_cohort(self.record_roots.borrow(), self.invariant@.constant(),
+                    let tracked messages = advance_cohort(roots, self.invariant@.constant(),
                         before, &point, &mut held, preceding, word, word, step);
+                    if floor.is_some() {
+                        assert(floor.unwrap().key() <= step.load_timestamp);
+                    }
                     let tracked debt = self.record_roots.borrow().read_debt(&held.1, &messages.0);
                     let encoding = cohort_encoding(self.capacity());
                     if recheck.is_some() && word == encoding.word(expected.0, expected.1) {

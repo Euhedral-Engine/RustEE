@@ -912,7 +912,7 @@ impl BankedLifo {
         self.prepare_cohort(head, tagged);
         proof_decl! { let ghost before = vs@; let tracked evidence; }
         let word = {
-            proof_with! { Tracked(&mut *vs), Tracked(&ready), Tracked(None), Ghost(arbitrary()) => Tracked(evidence) }
+            proof_with! { Tracked(&mut *vs), Tracked(&ready), Tracked(None), Tracked(None), Ghost(arbitrary()) => Tracked(evidence) }
             head.fast.tagged.current()
         };
         let (available, _id) = self.encoding.unpack(word);
@@ -1653,7 +1653,7 @@ impl BankedLifo {
         if id == FIRST_EPOCH {
             proof_decl! { let tracked sample; let ghost entered = vs@; }
             let observed = {
-                proof_with! { Tracked(vs), Tracked(cohort), Tracked(None), Ghost((available, id)) => Tracked(sample) }
+                proof_with! { Tracked(vs), Tracked(cohort), Tracked(None), Tracked(None), Ghost((available, id)) => Tracked(sample) }
                 head.fast.tagged.current()
             };
             proof_decl! {
@@ -1707,7 +1707,7 @@ impl BankedLifo {
         }
         let observed = {
             proof_with! {
-                Tracked(&mut *vs), Tracked(cohort), Tracked(Some((self.backing.borrow(), dependency))),
+                Tracked(&mut *vs), Tracked(cohort), Tracked(None), Tracked(Some((self.backing.borrow(), dependency))),
                 Ghost((available, id)) => Tracked(sample)
             }
             head.fast.tagged.current()
