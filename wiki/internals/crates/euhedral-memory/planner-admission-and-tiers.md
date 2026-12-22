@@ -24,7 +24,7 @@ Successful admission returns a `Reservation` holding the reserved `Claim`s; subs
 
 ## Zero-Allocation Arenas (`src/arena.rs`)
 
-[`SlotArena`](../../../../euhedral-memory/src/arena.rs) (fixed-size slots -> `SlotLease`) recycles slot indices through a lock-free LIFO `FreeIndexStack`, and [`ScratchArena`](../../../../euhedral-memory/src/arena.rs) (power-of-two size classes -> `ScratchLease`) recycles released blocks lazily per class through a lock-free `SizeClassPool` (zero upfront per-class heap allocations). Both take one planned `Claim` + base address and perform **zero** backend calls in steady state (`BackendCalls` / `Planner::calls` counts cold backend allocations/frees).
+[`SlotArena`](../../../../euhedral-memory/src/arena.rs) (fixed-size slots -> `SlotLease`) recycles slot indices through a lock-free LIFO `FreeIndexStack`, and [`ScratchArena`](../../../../euhedral-memory/src/arena.rs) (power-of-two size classes -> `ScratchLease`) recycles released blocks per class through a preallocated, lock-free `SizeClassPool`. Both take one planned `Claim` + base address and perform **zero** backend calls in steady state (`BackendCalls` / `Planner::calls` counts cold backend allocations/frees).
 
 ## `TierPool`, `Mover`, `MoveFrame`, and the `Moves` Pump Key Frame (`src/tiers.rs`)
 

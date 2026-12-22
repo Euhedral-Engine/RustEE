@@ -1,0 +1,332 @@
+// verus: proven
+//! Transfers of the active bank's permit at the tagged head.
+
+#[cfg(verus_keep_ghost)]
+use super::trusted::metadata::MetadataKey;
+use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::InstanceId;
+
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
+
+use super::gate::{BankGate, BankReader};
+use super::tagged::TaggedHead;
+#[cfg(verus_keep_ghost)]
+use super::tagged::{bank_of, cohort_encoding, in_range, tag, valid_step};
+#[cfg(verus_keep_ghost)]
+use super::trusted::chain::{
+    ChainEdit, ChainEditResult, LinkDirectory, OwnedChain, publication_in, top,
+};
+#[cfg(verus_keep_ghost)]
+use super::trusted::gate_model::Activation;
+#[cfg(verus_keep_ghost)]
+use super::trusted::tags::{DependentRead, MarkObservation, TaggedMutation};
+#[cfg(verus_keep_ghost)]
+use super::word::END;
+use super::word::{COHORT, FROZEN, advance_tag, cursor};
+
+#[cfg(verus_keep_ghost)]
+use super::trusted::active_chain::{EpochRegistration, pristine};
+#[cfg(verus_keep_ghost)]
+use super::trusted::pending::PendingEpoch;
+
+verus! {
+
+broadcast use group_thread_view_axioms;
+
+pub(super) struct FastHead {
+    pub(super) tagged: TaggedHead,
+    pub(super) banks: [BankGate; 2],
+}
+
+impl FastHead {
+    pub(super) open spec fn wf(&self) -> bool {
+        &&& self.tagged.wf()
+        &&& self.banks[0].wf()
+        &&& self.banks[1].wf()
+        &&& self.tagged.banks() == (self.banks[0].id(), self.banks[1].id())
+        &&& forall|bank: int| 0 <= bank < 2 ==>
+            (#[trigger] self.banks[bank].head_identity()) == (self.tagged.loc(), self.tagged.history_id(), bank as u32)
+    }
+
+    pub(super) open spec fn ready_for_pop(
+        &self, reader: &BankReader<'_>, word: u64, stamp: MarkObservation,
+    ) -> bool {
+        &&& reader.wf()
+        &&& tag(word) < FROZEN
+        &&& in_range(word, self.capacity())
+        &&& tag(word) & 1 == reader.bank_id()
+        &&& reader.identity() == self.banks[reader.bank_id() as int].id()
+        &&& reader.namespace() == self.banks[reader.bank_id() as int].namespace()
+        &&& stamp.instance_id() == self.tagged.history_id()
+        &&& stamp.element().1.word == word
+        &&& publication_in(self.tagged.directory(), word as u32, stamp.element().1.successor)
+        &&& stamp.element().1.generation == Some(reader.generation())
+    }
+
+    pub(super) open spec fn capacity(&self) -> u32 {
+        self.tagged.capacity()
+    }
+
+    pub(super) closed spec fn namespaces(&self) -> Seq<int> {
+        seq![self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace()]
+    }
+}
+
+} // verus!
+
+#[verus_verify]
+impl FastHead {
+    #[verus_spec(head =>
+        with Ghost(registry): Ghost<(InstanceId, Map<nat, MetadataKey>)>, Ghost(capacity): Ghost<u32>, Ghost(ns): Ghost<(int, int, int)>,
+            Ghost(directory): Ghost<LinkDirectory>, Ghost(inline): Ghost<EpochRegistration>, Ghost(backing): Ghost<InstanceId>, Ghost(debt): Ghost<InstanceId>, Ghost(epochs): Ghost<Map<nat, MetadataKey>>,
+            Tracked(pending): Tracked<PendingEpoch>, Tracked(chain): Tracked<OwnedChain>, Tracked(initial_view): Tracked<ViewSeen>
+            -> initialized: Tracked<ViewSeen>
+        requires
+            slot < capacity || slot == END,
+            cohort_encoding(capacity).wf(),
+            chain.valid(directory, initial_view@),
+            forall|slot: nat| #[trigger] directory.dom().contains(slot) ==> slot < capacity,
+            inline.registered(pending), pristine(pending), inline.identity.birth.is_none(), pending.covered(backing),
+            inline.domain == (directory, capacity),
+            top(chain.order) == slot,
+        ensures
+            head.wf(), head.tagged.record_registry() == registry.0, head.tagged.registered_records() == registry.1,
+            head.capacity() == capacity, head.tagged.backing_id() == backing, head.tagged.debt_id() == debt,
+            head.tagged.registered_epochs() == epochs,
+            head.namespaces() === seq![ns.0, ns.1, ns.2],
+            head.tagged.directory() == directory, head.tagged.inline_registration() == inline,
+            head.tagged.initial_chain() == chain,
+            initialized@@.contains(initial_view@),
+    )]
+    pub(super) fn new(slot: u32) -> Self {
+        proof_decl! { let tracked started; }
+        let atomic = {
+            proof_with! { Ghost(capacity), Ghost(directory), Tracked(chain), Tracked(initial_view) => Tracked(started) }
+            TaggedHead::start(slot)
+        };
+        proof_decl! {
+            let tracked (head_init, initialized) = started;
+            let ghost identity = (atomic.0.loc(), head_init.identity());
+            let tracked initial;
+            let tracked unused;
+        }
+        let zero = {
+            proof_with! { Ghost(ns.1), Ghost((identity.0, identity.1, 0u32)) => Tracked(initial) }
+            BankGate::new(false)
+        };
+        let one = {
+            proof_with! { Ghost(ns.2), Ghost((identity.0, identity.1, 1u32)) => Tracked(unused) }
+            BankGate::new(true)
+        };
+        proof_decl! {
+            let tracked activation = initial.tracked_unwrap();
+            let tracked models = (zero.model(), one.model());
+        }
+        let tagged = {
+            proof_with! { Ghost(registry), Ghost(ns.0), Ghost(capacity), Ghost(inline), Ghost(backing), Ghost(debt), Ghost(epochs), Tracked(pending), Tracked(head_init), Tracked(models), Tracked(activation) }
+            TaggedHead::finish(atomic)
+        };
+        proof_with! { |= Tracked(initialized) }
+        Self {
+            tagged,
+            banks: [zero, one],
+        }
+    }
+
+    #[inline]
+    #[verus_spec(word =>
+        with Tracked(vs): Tracked<&mut ViewSeen> -> stamp: Tracked<MarkObservation>
+        requires
+            self.wf(),
+            _reader.wf(),
+            _reader.bank_id() < 2,
+            _reader.identity() == self.banks[_reader.bank_id() as int].id(),
+            _reader.head_identity() == self.banks[_reader.bank_id() as int].head_identity(),
+            _reader.retired().is_some() ==> _reader.retired().unwrap().seen(old(vs)@),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            in_range(word, self.capacity()),
+            self.tagged.observes(word, stamp@, final(vs)@),
+            tag(word) < FROZEN && tag(word) & 1 == _reader.bank_id() ==>
+                stamp@.element().1.generation == Some(_reader.generation()),
+        opens_invariants [self.tagged.namespace()]
+        no_unwind
+    )]
+    pub(super) fn load_for_reader(&self, _reader: &BankReader<'_>) -> u64 {
+        proof_decl! {
+            let tracked guard = _reader.read_guard();
+            let tracked receipt;
+        }
+        proof! {
+            let bank = _reader.bank_id() as int;
+            assert(self.banks[bank].head_identity() == (self.tagged.loc(), self.tagged.history_id(), guard.bank));
+            assert(guard.lease.instance_id() == if guard.bank == 0 { self.tagged.banks().0 } else { self.tagged.banks().1 });
+            assert(self.tagged.valid_guard(guard, vs@));
+        }
+        let word = {
+            proof_with! { Tracked(vs), Tracked(Some(guard)) => Tracked(receipt) }
+            self.tagged.load()
+        };
+        proof_decl! { let tracked stamp = receipt.1; }
+        proof_with! { |= Tracked(stamp) }
+        word
+    }
+
+    #[verus_spec(
+        with Tracked(vs): Tracked<&mut ViewSeen>
+        requires self.wf(), tag(frozen) == FROZEN, in_range(frozen, self.capacity()),
+        ensures final(vs)@.contains(old(vs)@),
+        opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace()]
+        no_unwind
+    )]
+    pub(super) fn change_bank(&self, frozen: u64) {
+        let claimed = {
+            proof_with! { Tracked(&mut *vs) }
+            self.activate_bank(frozen, 0)
+        };
+        if claimed {
+            return;
+        }
+        let claimed = {
+            proof_with! { Tracked(&mut *vs) }
+            self.activate_bank(frozen, 1)
+        };
+        if claimed {
+            return;
+        }
+        proof_with! { Tracked(vs) }
+        self.use_fallback(frozen)
+    }
+
+    #[inline]
+    #[verus_spec(
+        with Tracked(vs): Tracked<&mut ViewSeen>
+        requires self.wf(), bank < 2, tag(frozen) == FROZEN, in_range(frozen, self.capacity()),
+        ensures final(vs)@.contains(old(vs)@),
+        opens_invariants [self.tagged.namespace(), self.banks[bank as int].namespace()]
+        no_unwind
+    )]
+    fn activate_bank(&self, frozen: u64, bank: usize) -> bool {
+        let gate = &self.banks[bank];
+        proof_decl! { let tracked reopened; }
+        let opened = {
+            proof_with! { Tracked(&mut *vs) => Tracked(reopened) }
+            gate.try_reopen()
+        };
+        let Ok(_) = opened else { return false };
+        let proposed = cursor(frozen as u32, bank as u32);
+        proof_decl! {
+            let tracked opened = reopened.tracked_unwrap();
+            let tracked permit = Some(opened.activation);
+        }
+        proof! {
+            let proposed_tag = tag(proposed);
+            assert(proposed_tag & 1 == proposed_tag) by (bit_vector)
+                requires proposed_tag <= 1,;
+            assert(bank_of(self.tagged.banks(), proposed) == gate.id());
+            assert(valid_step(self.tagged.banks(), frozen, proposed, permit));
+        }
+        proof_decl! { let tracked receipt; }
+        let result = {
+            proof_with! { Tracked(&mut *vs), Tracked(permit), Tracked(None), Tracked(ChainEdit::Preserve) => Tracked(receipt) }
+            self.tagged.replace(frozen, proposed)
+        };
+        let Err(_) = result else { return true };
+        proof_decl! { let tracked permit = receipt.1.tracked_unwrap(); }
+        {
+            proof_with! { Tracked(vs), Tracked(permit), Tracked(None) }
+            gate.close()
+        }
+        true
+    }
+
+    #[inline]
+    #[verus_spec(
+        with Tracked(vs): Tracked<&mut ViewSeen>
+        requires self.wf(), tag(expected) < COHORT, in_range(expected, self.capacity()),
+        ensures final(vs)@.contains(old(vs)@),
+        opens_invariants [self.tagged.namespace()]
+        no_unwind
+    )]
+    pub(super) fn use_fallback(&self, expected: u64) {
+        let proposed = cursor(expected as u32, COHORT);
+        proof_decl! {
+            let tracked permit: Option<Activation> = None;
+            let tracked _receipt;
+        }
+        let _ = {
+            proof_with! { Tracked(vs), Tracked(permit), Tracked(None), Tracked(ChainEdit::Preserve) => Tracked(_receipt) }
+            self.tagged.replace(expected, proposed)
+        };
+    }
+
+    #[inline]
+    #[verus_spec(changed =>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(dependency): Tracked<Option<DependentRead<'_>>>,
+            Tracked(edit): Tracked<ChainEdit> -> replaced: Tracked<(Option<TaggedMutation>, ChainEditResult)>
+        requires
+            self.wf(), tag(expected) < FROZEN, slot == END || slot < self.capacity(),
+            dependency.is_some() ==> self.tagged.valid_dependency(expected, dependency.unwrap()),
+            edit.valid(self.tagged.directory(), old(vs)@, expected as u32, slot,
+                if dependency.is_some() { dependency.unwrap().observation.element().1.successor } else { None }),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            changed == replaced@.0.is_some(),
+            replaced@.1.describes(edit, changed, expected as u32, self.tagged.directory(),
+                if changed { replaced@.0.unwrap().event.store_message_view } else { final(vs)@ }),
+            changed ==> {
+                let mutation = replaced@.0.unwrap();
+                &&& mutation.during(self.tagged.loc(), self.tagged.history_id(), old(vs)@, final(vs)@)
+                &&& mutation.previous.element().1.word == expected
+                &&& mutation.published.element().1.word as u32 == slot
+                &&& dependency.is_some() ==> mutation.previous.element().1 == dependency.unwrap().observation.element().1
+                &&& (match edit {
+                    ChainEdit::Push(owner) => mutation.published.element().1.successor == Some(owner.publication()),
+                    _ => true,
+                })
+            },
+        opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace()]
+        no_unwind
+    )]
+    pub(super) fn advance(&self, expected: u64, slot: u32) -> bool {
+        let previous = (expected >> 32) as u32;
+        let next = advance_tag(previous);
+        let proposed = cursor(slot, next);
+        proof_decl! { let tracked permit: Option<Activation> = None; let ghost caller = vs@; }
+        proof_decl! { let tracked receipt; }
+        let result = {
+            proof_with! { Tracked(&mut *vs), Tracked(permit), Tracked(dependency), Tracked(edit) => Tracked(receipt) }
+            self.tagged.replace(expected, proposed)
+        };
+        let Ok(_) = result else {
+            proof_decl! { let tracked finished = (None, receipt.3); }
+            return {
+                proof_with! { |= Tracked(finished) }
+                false
+            };
+        };
+        proof_decl! {
+            let tracked mutation = receipt.4.tracked_unwrap();
+            let ghost changed_view = vs@;
+        }
+        if next == FROZEN {
+            let bank = (previous & 1) as usize;
+            proof! {
+                assert(bank < 2) by (bit_vector) requires bank == (previous & 1) as usize,;
+            }
+            let gate = &self.banks[bank];
+            proof_decl! { let tracked permit = receipt.1.tracked_unwrap(); }
+            proof! {
+                assert(bank_of(self.tagged.banks(), expected) == gate.id());
+            }
+            proof_with! { Tracked(vs), Tracked(permit), Tracked(receipt.2) }
+            gate.close()
+        }
+        proof! { mutation.extend(self.tagged.loc(), self.tagged.history_id(), caller, changed_view, caller, vs@); }
+        proof_decl! { let tracked finished = (Some(mutation), receipt.3); }
+        proof_with! { |= Tracked(finished) }
+        true
+    }
+}

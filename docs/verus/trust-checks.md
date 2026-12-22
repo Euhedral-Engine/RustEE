@@ -19,6 +19,39 @@ honest mistakes and proof shortcuts; hiding something on purpose is review's to 
 | plain | No `verus!`, no `verifier::` attribute, no `verus_keep_ghost`, no Verus crate (`vstd` and the like). |
 | any | The label is the exact first line; a misspelled label, or the marker on another line, is refused (rule "label"). |
 
+The source check allows `exec_allows_no_decreases_clause` for three size-class
+pool methods at their exact paths and implementation declarations.
+`Credits::reserve_with_progress` retries the credit CAS in
+`pool/size_class_pool/available_slots/credits.rs`. `AvailableSlots::claim_from_word`
+retries the word CAS and `AvailableSlots::scan_after_miss` repeats the fallback
+sweep in `pool/size_class_pool/available_slots.rs`. Verus checks the executable
+bodies and partial-correctness contracts. The
+[allocator proof](../../euhedral-data-structures/proofs/pool/size-class-pool.md)
+states the remaining manual progress argument.
+
+The banked stack checks the head acquisition loops in
+`FastHead::guard_current` and `FastHead::current_tagged`, plus the
+`pop_tagged`, `push_tagged`, and `detach_tagged` retry loops. The source
+check allows the decreases exception and the proof-only loop attribute
+on those methods in `pool/banked_lifo/banks.rs`. Verus checks the executable
+bodies and their partial-correctness contracts. The
+[banked stack proof](../../euhedral-data-structures/proofs/pool/banked-lifo.md)
+records the remaining progress obligations.
+
+The metadata bitmap uses a checked `FreeIds::claim_word` retry loop. Its
+source exception covers the decreases clause and the proof-only loop
+attribute. The fixed-length initialization and prefix loops use checked
+decreases clauses.
+
+`NextLink::allocate` has one bounded initialization loop in
+`pool/banked_lifo/link.rs`. The source check permits the proof-only loop
+attribute there. The invariant and decreasing number of uninitialized
+links are both checked.
+`Record::allocate` uses the same proof-only loop attribute in
+`pool/banked_lifo/record.rs`. Its decreasing count and invariant cover
+the eagerly initialized records, their bitmap keys, and the zero-count
+receipts passed to the allocator.
+
 The two parking methods in `euhedral-data-structures/src/sync/waiters/wait.rs` may use
 `#[verifier::exec_allows_no_decreases_clause]`. A caller can wait for a condition that never becomes
 true, and the OS can wake it spuriously. Their loop isolation setting lets each exit carry
@@ -93,11 +126,17 @@ reads each crate's log: every function of a proven file was verified, none has a
 external specification, and none was compiled without being verified. It accepts what Verus's own macros write in a
 proven file: the stub `#[verus_spec]` writes beside each verified function, the token methods
 `tokenized_state_machine!` writes in the machine's module, and the `const _` of `objective_tokens!`. A crate whose
-manifest sets `[package.metadata.verus] verify = true` with no log fails. The audit also recognizes inferred
-resolution records for enum moves. For named pool, cleanup, and completion methods, it checks the enum, variant,
-local, and payload type, and requires the verifier's inferred read kind for both reads. The completion journal
-combines ghost event facts, persistent claim receipts, and a map whose keys and values must be objective.
-Verification covers the release build.
+manifest sets `[package.metadata.verus] verify = true` with no log fails. The audit also
+recognizes the pinned verifier's inferred resolution records for enum moves. In the
+named pool, cleanup, and completion methods, these records must test the exact enum variant, resolve its
+matching payload and type, and use the verifier's inferred read kind for both reads.
+In `FastHead::guard_current`, the record must refer to the success payload of
+`attempt: Result<BankReader, u64>`. In `FastHead::pop_tagged`, it must
+refer to the success payload of `current: Result<(u64, BankReader), u64>`.
+In `OwnedChain::apply` and `ChainEditResult::lost`, the record must refer to the first payload of
+`edit` with the exact `Push` or `Pop` type. The completion journal combines ghost event facts, persistent claim receipts,
+and a map whose keys and values must be objective. Verification covers the release build.
+The debug build can add code under `cfg(debug_assertions)`.
 
 `scripts/verus/check_verified.py` checks the output of the verify step itself: it fails unless Verus printed a
 `verification results` line with a nonzero count and no errors for vstd and each crate. The checker also rejects

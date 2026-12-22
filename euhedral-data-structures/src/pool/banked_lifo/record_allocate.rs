@@ -1,0 +1,111 @@
+// verus: proven
+//! Bounded reservations in the record bitmap.
+
+use super::BankedLifo;
+#[cfg(verus_keep_ghost)]
+use super::free_ids::FreeIds;
+#[cfg(verus_keep_ghost)]
+use super::free_ids::{ceil_words, prefix_mask, prefix_mask_bits};
+#[cfg(verus_keep_ghost)]
+use super::trusted::IdStart;
+#[cfg(verus_keep_ghost)]
+use super::trusted::id_model::has_bit;
+#[cfg(verus_keep_ghost)]
+use super::trusted::startup::{RecordAllocation, RecordClaim};
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+use vstd::prelude::*;
+
+verus! {
+
+impl BankedLifo {
+    pub(super) open spec fn witnessed_record_claim(
+        &self, id: usize, bound: usize, claim: RecordClaim, invoked: ThreadView, returned: ThreadView,
+    ) -> bool {
+        let snapshot = claim.revision.value();
+        &&& id < bound
+        &&& self.record_at(id)
+        &&& self.free_records.keys().dom().contains(id as nat)
+        &&& claim.key == self.free_records.keys()[id as nat]
+        &&& claim.key == self.records@[id as int].key()
+        &&& claim.key.budget == (self.backing_budget(), self.epochs@.len() as int)
+        &&& !claim.key.is_epoch && claim.key.index == id && claim.key.registry == self.free_records.start_id()
+        &&& self.free_records.owns(id, claim.bit)
+        &&& returned.contains(claim.bit.release_view)
+        &&& claim.vacancy.ready_at(claim.key, returned)
+        &&& claim.revision.instance_id() == self.free_records.inventory_id()
+        &&& snapshot.valid() && claim.revision.key() == snapshot.revision
+        &&& snapshot.occupied.contains(id as nat) && snapshot.change.is_some()
+        &&& {
+            let change = snapshot.change.unwrap();
+            &&& change.index() == id
+            &&& change.word == id / 64 && change.bit == claim.bit.bit()
+            &&& change.before.loc() == self.free_records.word_at(id).unwrap().0
+            &&& change.word < ceil_words(bound as nat)
+            &&& has_bit(prefix_mask(bound as nat, change.word), change.bit)
+            &&& !change.available && change.acquired(claim.bit, invoked, returned)
+        }
+    }
+}
+
+} // verus!
+
+#[verus_verify]
+impl BankedLifo {
+    #[inline]
+    #[verus_spec(id =>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&IdStart::ready>
+            -> attempt: Tracked<RecordAllocation>
+        requires self.record_allocation_shape(), self.free_records.started(*ready),
+            available <= self.encoding.capacity(),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            {
+                let bound = self.encoding.physical_bound(available) as usize;
+                match id {
+                    Some(id) => {
+                        &&& attempt@.claim.is_some() && attempt@.sweep.is_none()
+                        &&& self.witnessed_record_claim(id, bound, attempt@.claim.unwrap(), old(vs)@, final(vs)@)
+                    },
+                    None => {
+                        &&& attempt@.claim.is_none() && attempt@.sweep.is_some()
+                        &&& self.free_records.missed(bound, ceil_words(bound as nat), attempt@.inspected)
+                        &&& attempt@.inspected.dom() == Set::<nat>::range(0, ceil_words(bound as nat))
+                        &&& self.free_records.completed(bound, attempt@.inspected, attempt@.sweep.unwrap())
+                        &&& FreeIds::scanned_in(attempt@.inspected, old(vs)@, final(vs)@)
+                        &&& attempt@.sweep.unwrap().witnessed(self.free_records.inventory_id(), bound as nat)
+                    },
+                }
+            },
+    )]
+    pub(super) fn try_allocate_record(&self, available: u32) -> Option<usize> {
+        let bound = self.encoding.bound(available);
+        proof_decl! { let tracked scan; }
+        let id = {
+            proof_with! { Tracked(&mut *vs), Tracked(ready) => Tracked(scan) }
+            self.free_records.take_below(bound)
+        };
+        proof_decl! {
+            let tracked attempt = if let Some(index) = id {
+                self.project_record_at(index);
+                let ghost key = self.free_records.keys()[index as nat];
+                let tracked bit = scan.0.tracked_unwrap();
+                let tracked vacancy = scan.2.tracked_unwrap().take_record(key, vs@);
+                let tracked revision = scan.3.tracked_unwrap();
+                let ghost change = revision.value().change.unwrap();
+                assert(change.word == index / 64 && change.bit == bit.bit());
+                assert(change.word < ceil_words(bound as nat)) by (nonlinear_arith)
+                    requires 64 * change.word + change.bit < bound, bound <= 64 * ceil_words(bound as nat);
+                prefix_mask_bits(bound as nat, change.word, change.bit);
+                RecordAllocation {
+                    claim: Some(RecordClaim { key, bit, vacancy, revision }), inspected: scan.1, sweep: None,
+                }
+            } else {
+                self.free_records.missed_domain(bound, ceil_words(bound as nat), scan.1);
+                RecordAllocation { claim: None, inspected: scan.1, sweep: scan.4@ }
+            };
+        }
+        proof_with! { |= Tracked(attempt) }
+        id
+    }
+}

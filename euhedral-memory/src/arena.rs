@@ -68,9 +68,13 @@ impl fmt::Debug for SlotArena {
 
 impl SlotArena {
     /// `count` slots of `slot_bytes` from `base` (an address or an offset into the allocation `claim` accounts for).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the free-index stack cannot be constructed for `count`.
     pub fn new(base: u64, slot_bytes: u64, count: u32, claim: Claim) -> Arc<Self> {
-        let free =
-            FreeIndexStack::new_full(count).expect("SlotArena count must be less than u32::MAX");
+        let free = FreeIndexStack::new_full(count)
+            .unwrap_or_else(|error| panic!("cannot construct SlotArena free slots: {error}"));
         Arc::new(SlotArena {
             base,
             slot_bytes,

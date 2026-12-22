@@ -1,0 +1,518 @@
+// verus: proven
+//! Construction of the shared storage and the empty class heads.
+
+use euhedral_weak_memory::atomic_weak::PAtomicWeakU64;
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+#[cfg(verus_keep_ghost)]
+use vstd::cell::CellId;
+use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::InstanceId;
+
+use super::available_slots::AvailableSlots;
+use super::value_slots::ValueSlots;
+use super::{
+    BankedLifo, CachePadded, LifoHead, MAX_CLASS_ENTRIES, SizeClassPool, SizeClassPoolCapacityError,
+};
+#[cfg(verus_keep_ghost)]
+use super::{CreditCall, CreditRequest};
+#[cfg(verus_keep_ghost)]
+use crate::atomics::verus::padding::padded_inner;
+use crate::pool::banked_lifo::StorageError;
+use native::{HeadOwner, Issuer, Ready};
+#[cfg(verus_keep_ghost)]
+use vstd::modes::tracked_swap;
+#[cfg(verus_keep_ghost)]
+use vstd::set_lib::range_set_properties;
+
+mod native;
+
+verus! {
+
+#[allow(dead_code, reason = "constructor namespaces exist only in proofs")]
+ghost struct StartupNamespaces {
+    records: (int, int, int, int),
+    epochs: (int, int, int),
+    links: int,
+    heads: (int, int, int),
+    inline_epoch: (int, int),
+    credit: int,
+    bitmap: int,
+    debt: int,
+}
+
+/// Namespace for the links shared by the class heads.
+pub open spec fn class_link_namespace(base: int) -> int { base + 7 }
+
+pub(super) open spec fn startup_bitmap_namespace(base: int) -> int { base + 14 }
+
+pub(super) open spec fn startup_debt_namespace(base: int) -> int { base + 15 }
+
+spec fn startup_namespaces(base: int) -> StartupNamespaces {
+    StartupNamespaces {
+        records: (base, base + 1, base + 2, base + 3),
+        epochs: (base + 4, base + 5, base + 16),
+        links: class_link_namespace(base),
+        heads: (base + 8, base + 9, base + 10),
+        inline_epoch: (base + 11, base + 12),
+        credit: base + 13,
+        bitmap: startup_bitmap_namespace(base),
+        debt: startup_debt_namespace(base),
+    }
+}
+
+#[allow(dead_code, reason = "only proofs carry construction custody")]
+pub tracked struct SizeClassPoolInitial {
+    ghost initial_owners: Map<nat, HeadOwner>,
+    tracked banked: Ready,
+    tracked issuer: Issuer,
+    ghost head_views: Seq<ThreadView>,
+}
+
+impl SizeClassPoolInitial {
+    pub closed spec fn credit_calls(self) -> nat {
+        self.issuer.value()
+    }
+
+    pub(super) closed spec fn banked(self) -> Ready {
+        self.banked
+    }
+
+    pub(super) closed spec fn issuer(self) -> Issuer {
+        self.issuer
+    }
+
+    pub(super) proof fn into_parts(tracked self) -> (tracked parts: (Ready, Issuer))
+        ensures parts == (self.banked(), self.issuer()),
+    {
+        (self.banked, self.issuer)
+    }
+}
+
+#[allow(dead_code, reason = "only proofs track the head assembly")]
+tracked struct HeadProgress {
+    tracked owners: Map<nat, HeadOwner>,
+    ghost trace: Seq<(CachePadded<LifoHead>, ThreadView)>,
+}
+
+#[allow(dead_code, reason = "only proofs track the head assembly")]
+struct HeadBuilder<'a> {
+    lifo: &'a BankedLifo,
+    progress: Tracked<HeadProgress>,
+    view: Tracked<ViewSeen>,
+    names: Ghost<StartupNamespaces>,
+}
+
+impl<'a> HeadBuilder<'a> {
+    closed spec fn wf(&self) -> bool {
+        let names = self.names@;
+        &&& self.lifo.head_input(self.progress@.owners, self.view@@, names.links, false)
+        &&& self.lifo.initial_loose_links(self.progress@.owners, self.view@@, false)
+        &&& names.inline_epoch.0 != names.inline_epoch.1
+        &&& self.lifo.backing_namespace() != names.inline_epoch.0
+        &&& self.lifo.backing_namespace() != names.inline_epoch.1
+        &&& forall|i: int| 0 <= i < self.progress@.trace.len() ==> {
+            let entry = #[trigger] self.progress@.trace[i];
+            &&& padded_inner(entry.0).links() == self.lifo.link_directory()
+            &&& padded_inner(entry.0).uses(self.lifo, names.links)
+            &&& padded_inner(entry.0).started(self.lifo, entry.1, self.progress@.owners, names.links, names.heads, names.inline_epoch, false)
+            &&& self.view@@.contains(entry.1)
+        }
+    }
+
+    closed spec fn advanced(&self, before: Self) -> bool {
+        &&& self.wf()
+        &&& self.lifo == before.lifo
+        &&& self.names == before.names
+        &&& self.progress@.owners == before.progress@.owners
+        &&& self.view@@.contains(before.view@@)
+    }
+    closed spec fn step_from(&self, before: Self, result: CachePadded<LifoHead>) -> bool {
+        &&& self.advanced(before)
+        &&& self.progress@.trace == before.progress@.trace.push((result, self.view@@))
+    }
+
+    closed spec fn records_steps<const N: usize>(
+        heads: [CachePadded<LifoHead>; N], steps: Seq<Self>,
+    ) -> bool {
+        &&& steps.len() == N + 1
+        &&& forall|i: int| 0 <= i < N ==>
+            steps[i + 1].step_from(steps[i], #[trigger] heads@[i])
+    }
+
+    proof fn compose_steps<const N: usize>(
+        heads: [CachePadded<LifoHead>; N], steps: Seq<Self>, count: nat,
+    )
+        requires
+            Self::records_steps(heads, steps), count <= N,
+            steps[0].wf(), steps[0].progress@.trace.len() == 0,
+        ensures
+            steps[count as int].advanced(steps[0]),
+            steps[count as int].progress@.trace.len() == count,
+            forall|i: int| 0 <= i < count ==> #[trigger] heads@[i] == steps[count as int].progress@.trace[i].0,
+        decreases count,
+    {
+        if count == 0 {
+            ThreadView::contains_refl(steps[0].view@@);
+        } else {
+            let prev_count = (count - 1) as nat;
+            Self::compose_steps(heads, steps, prev_count);
+            let prior = steps[prev_count as int];
+            let current = steps[count as int];
+            assert(steps[prev_count as int + 1] == current);
+            assert(current.step_from(prior, heads@[prev_count as int]));
+            ThreadView::contains_trans(current.view@@, prior.view@@, steps[0].view@@);
+            assert forall|i: int| 0 <= i < count implies
+                #[trigger] heads@[i] == current.progress@.trace[i].0 by {
+                if i != prev_count {
+                    assert(heads@[i] == prior.progress@.trace[i].0);
+                }
+            }
+        }
+    }
+
+}
+
+impl<const CLASSES: usize> SizeClassPool<CLASSES> {
+    /// The request passes the checks before banked storage construction.
+    pub closed spec fn requests_storage(max_entries: usize) -> bool {
+        &&& 0 < max_entries <= Self::supported_entries()
+        &&& max_entries as nat * size_of::<PAtomicWeakU64>() as nat <= isize::MAX
+        &&& AvailableSlots::layout_fits(max_entries as u32)
+    }
+
+    /// This class was built empty against the shared link directory.
+    pub closed spec fn class_starts_empty(&self, index: nat, base: int, view: ThreadView, startup: SizeClassPoolInitial) -> bool {
+        let names = startup_namespaces(base);
+        let head = self.head_at(index);
+        &&& index < CLASSES
+        &&& head.links() == self.lifo.link_directory()
+        &&& head.started(&self.lifo, startup.head_views[index as int], startup.initial_owners,
+            names.links, names.heads, names.inline_epoch, false)
+        &&& view.contains(startup.head_views[index as int])
+    }
+
+    /// Identity of the physical head for this class.
+    pub closed spec fn class_head_identity(&self, class: nat) -> (CellId, InstanceId)
+        recommends class < CLASSES,
+    {
+        self.head_at(class).selector_identity()
+    }
+
+    /// This class is bound to the pool's shared banked storage and link namespace.
+    pub closed spec fn class_head_ready(&self, class: nat, base: int) -> bool {
+        &&& class < CLASSES
+        &&& self.head_at(class).uses(&self.lifo, class_link_namespace(base))
+    }
+
+    pub closed spec fn heads_ready(&self, base: int) -> bool {
+        forall|class: nat| class < CLASSES ==> #[trigger] self.class_head_ready(class, base)
+    }
+
+    pub proof fn project_class_head(&self, class: nat, base: int)
+        requires self.heads_ready(base), class < CLASSES,
+        ensures self.class_head_ready(class, base),
+    {}
+
+    pub(super) proof fn use_class_head(&self, class: nat, base: int, head: &LifoHead)
+        requires self.class_head_ready(class, base), *head == self.head_at(class),
+        ensures
+            head.uses(&self.lifo, class_link_namespace(base)),
+            head.selector_identity() == self.class_head_identity(class),
+    {}
+
+    /// Identity of the bounded actors shared with the class heads and slot bitmap.
+    pub closed spec fn slot_actor_id(&self) -> vstd::tokens::InstanceId {
+        self.lifo.slot_actor_id()
+    }
+
+    /// Identity of the credit count shared by all classes.
+    pub closed spec fn credit_id(&self) -> InstanceId {
+        self.slots.identity()
+    }
+
+    pub(super) proof fn project_credit_id(&self)
+        ensures self.credit_id() == self.slots.identity(),
+    {}
+
+    /// The startup receipt can issue call rights for this pool.
+    pub closed spec fn can_issue_credit(&self, base: int, startup: SizeClassPoolInitial) -> bool {
+        &&& startup.issuer.instance_id() == self.credit_id()
+        &&& self.slots.well_formed(startup_bitmap_namespace(base))
+        &&& self.lifo.storage_ready(startup.banked)
+    }
+
+    /// Issues a distinct affine right before an operation is dispatched.
+    pub proof fn issue_credit(
+        tracked &self, base: int, tracked startup: &mut SizeClassPoolInitial, request: CreditRequest,
+    ) -> (tracked call: CreditCall)
+        requires self.can_issue_credit(base, *old(startup)),
+        ensures
+            self.can_issue_credit(base, *final(startup)),
+            final(startup).credit_calls() == old(startup).credit_calls() + 1,
+            call.instance_id() == self.credit_id(),
+            call.key() == old(startup).credit_calls(),
+            call.value() == request,
+    {
+        self.slots.issue(&mut startup.issuer, request, startup_bitmap_namespace(base))
+    }
+
+    pub closed spec fn started(&self, max_entries: usize, base: int, view: ThreadView,
+        startup: SizeClassPoolInitial) -> bool {
+        let names = startup_namespaces(base);
+        &&& self.slots() == max_entries
+        &&& self.heads_ready(base)
+        &&& self.lifo.capacity() == max_entries
+        &&& BankedLifo::storage_fits(max_entries as u32)
+        &&& self.lifo.storage_ready(startup.banked)
+        &&& self.lifo.owns_debt_registry()
+        &&& self.lifo.debt_namespace() == names.debt
+        &&& self.slots.link_directory() == self.lifo.link_directory()
+        &&& self.lifo.slot_actor_capacity() == max_entries
+        &&& self.slots.slot_actor_id() == self.slot_actor_id()
+        &&& !self.lifo.has_initial_slot_actors(startup.banked)
+        &&& self.slots.well_formed(names.bitmap)
+        &&& self.slots.credit_ns() == names.credit
+        &&& self.can_issue_credit(base, startup)
+        &&& startup.credit_calls() == 0
+        &&& startup.head_views.len() == CLASSES
+        &&& forall|i: nat| i < CLASSES ==> #[trigger] self.class_starts_empty(i, base, view, startup)
+    }
+
+    pub(super) proof fn startup_custody(&self, max_entries: usize, base: int, view: ThreadView,
+        startup: SizeClassPoolInitial)
+        requires self.started(max_entries, base, view, startup),
+        ensures
+            self.lifo.storage_ready(startup.banked()),
+            self.lifo.owns_debt_registry(),
+            self.lifo.debt_namespace() == startup_debt_namespace(base),
+            self.slots.link_directory() == self.lifo.link_directory(),
+            self.lifo.slot_actor_capacity() == max_entries,
+            self.slots.slot_actor_id() == self.slot_actor_id(),
+            !self.lifo.has_initial_slot_actors(startup.banked()),
+            self.slots.well_formed(startup_bitmap_namespace(base)),
+            startup.issuer().instance_id() == self.slots.identity(),
+            startup.issuer().value() == 0,
+    {
+    }
+
+    pub proof fn started_class(&self, max_entries: usize, base: int, view: ThreadView,
+        startup: SizeClassPoolInitial, index: nat)
+        requires self.started(max_entries, base, view, startup), index < CLASSES,
+        ensures self.class_starts_empty(index, base, view, startup),
+    {
+    }
+}
+
+} // verus!
+
+#[verus_verify]
+impl HeadBuilder<'_> {
+    #[verus_spec(result =>
+        requires old(self).wf(),
+        ensures final(self).step_from(*old(self), result),
+    )]
+    #[inline(always)]
+    fn step(&mut self) -> CachePadded<LifoHead> {
+        proof_decl! {
+            let ghost saved = *self;
+            let ghost names = self.names@;
+            let tracked mut owners = Map::tracked_empty();
+            let tracked mut view = ViewSeen::new();
+            tracked_swap(&mut self.progress.borrow_mut().owners, &mut owners);
+            tracked_swap(self.view.borrow_mut(), &mut view);
+            let tracked built;
+        }
+        let head = {
+            proof_with! { Ghost(names.links), Ghost(names.heads), Ghost(names.inline_epoch),
+            Tracked(owners), Tracked(view) => Tracked(built) }
+            self.lifo.head(false)
+        };
+        let padded = CachePadded::new(head);
+        proof! {
+            let trace = saved.progress@.trace.push((padded, built.1@));
+            assert forall|i: int| 0 <= i < trace.len() implies {
+                let entry = #[trigger] trace[i];
+                &&& padded_inner(entry.0).links() == self.lifo.link_directory()
+                &&& padded_inner(entry.0).uses(self.lifo, names.links)
+                &&& padded_inner(entry.0).started(self.lifo, entry.1, built.0,
+                    names.links, names.heads, names.inline_epoch, false)
+                &&& built.1@.contains(entry.1)
+            } by {
+                if i == saved.progress@.trace.len() {
+                    ThreadView::contains_refl(built.1@);
+                } else {
+                    assert(trace[i] == saved.progress@.trace[i]);
+                    ThreadView::contains_trans(built.1@, saved.view@@, trace[i].1);
+                }
+            }
+            *self.progress.borrow_mut() = HeadProgress { owners: built.0, trace };
+            *self.view.borrow_mut() = built.1;
+        }
+        padded
+    }
+}
+
+#[verus_verify]
+impl<const CLASSES: usize> SizeClassPool<CLASSES> {
+    /// Creates an empty pool capped at the requested total number of stored values.
+    ///
+    /// Allocates storage for all entries at construction. Returns the requested limit on failure.
+    #[verus_spec(result =>
+        with Ghost(base): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
+            -> construction: Tracked<(ViewSeen, Option<SizeClassPoolInitial>, Ghost<bool>)>
+        ensures
+            construction@.0@.contains(initial@),
+            construction@.1.is_some() == result.is_ok(),
+            construction@.2@ == Self::requests_storage(max_entries),
+            (max_entries == 0 || max_entries > Self::supported_entries()) ==> result.is_err() && !construction@.2@,
+            result.is_err() ==> result.unwrap_err().requested == max_entries,
+            result.is_ok() ==> {
+                let pool = result.unwrap();
+                let startup = construction@.1.unwrap();
+                &&& pool.slots() == max_entries
+                &&& pool.heads_ready(base)
+                &&& pool.can_issue_credit(base, startup)
+                &&& startup.credit_calls() == 0
+                &&& pool.started(max_entries, base, construction@.0@, startup)
+            },
+    )]
+    pub fn with_max_entries(max_entries: usize) -> Result<Self, SizeClassPoolCapacityError> {
+        let error = SizeClassPoolCapacityError {
+            requested: max_entries,
+        };
+        if max_entries == 0 || max_entries > MAX_CLASS_ENTRIES {
+            proof! { ThreadView::contains_refl(initial@); }
+            return {
+                proof_with! { |= Tracked((initial, None, Ghost(false))) }
+                Err(error)
+            };
+        }
+        proof_decl! { let tracked construction; }
+        let allocated = {
+            proof_with! { Ghost(base), Tracked(initial) => Tracked(construction) }
+            Self::allocate(max_entries)
+        };
+        if allocated.is_err() {
+            return {
+                proof_with! { |= Tracked(construction) }
+                Err(error)
+            };
+        }
+        proof_with! { |= Tracked(construction) }
+        Ok(allocated.unwrap())
+    }
+
+    #[verus_spec(result =>
+        with Ghost(base): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
+            -> construction: Tracked<(ViewSeen, Option<SizeClassPoolInitial>, Ghost<bool>)>
+        requires 0 < max_entries <= Self::supported_entries(),
+        ensures
+            construction@.0@.contains(initial@),
+            construction@.1.is_some() == result.is_ok(),
+            construction@.2@ == Self::requests_storage(max_entries),
+            result.is_ok() ==> {
+                let pool = result.unwrap();
+                let startup = construction@.1.unwrap();
+                &&& pool.slots() == max_entries
+                &&& pool.heads_ready(base)
+                &&& pool.can_issue_credit(base, startup)
+                &&& startup.credit_calls() == 0
+                &&& pool.started(max_entries, base, construction@.0@, startup)
+            },
+    )]
+    fn allocate(max_entries: usize) -> Result<Self, StorageError> {
+        if !BankedLifo::array_fits::<PAtomicWeakU64>(max_entries)
+            || AvailableSlots::check_layout(max_entries as u32).is_err()
+        {
+            proof! { ThreadView::contains_refl(initial@); }
+            return {
+                proof_with! { |= Tracked((initial, None, Ghost(false))) }
+                Err(StorageError)
+            };
+        }
+        let capacity = max_entries as u32;
+        proof_decl! {
+            let ghost names = startup_namespaces(base);
+            let ghost initial_view = initial@;
+            let tracked built;
+        }
+        let lifo = {
+            proof_with! { Ghost(names.records), Ghost(names.epochs), Ghost(names.links), Ghost(names.debt),
+            Tracked(initial) => Tracked(built) }
+            BankedLifo::new(capacity, false)
+        };
+        if lifo.is_err() {
+            return {
+                proof_decl! { let tracked failure = (built.0, None::<SizeClassPoolInitial>, Ghost(true)); }
+                proof_with! { |= Tracked(failure) }
+                Err(StorageError)
+            };
+        }
+        let lifo = lifo.unwrap();
+        proof_decl! {
+            let tracked (owners, mut ready) = lifo.split_initial(built.1.tracked_unwrap(), built.0@,
+                names.records, names.epochs, names.links, capacity, false);
+            let tracked permits = lifo.take_slot_actors(&mut ready);
+            let tracked catalog = lifo.slot_actor_catalog();
+            range_set_properties(0nat, capacity as nat);
+            let ghost shared_owners = owners;
+            let ghost allocated_view = built.0@;
+            assert(lifo.backing_namespace() == base + 6);
+        }
+        let mut builder = verus_exec_expr! {
+            HeadBuilder { lifo: &lifo, progress: Tracked(HeadProgress { owners, trace: Seq::empty() }),
+                view: Tracked(built.0), names: Ghost(names) }
+        };
+        proof_decl! { let ghost before_heads = builder; }
+        let (heads, _steps) = native::heads::<CLASSES>(&mut builder);
+        proof_decl! {
+            let ghost steps = _steps@;
+            assert(steps[0] == before_heads);
+            HeadBuilder::compose_steps(heads, steps, CLASSES as nat);
+            assert(builder.progress@.owners == shared_owners);
+            let ghost trace = builder.progress@.trace;
+            let tracked owners = builder.progress.get().owners;
+            let tracked headed = builder.view.get();
+            ThreadView::contains_trans(headed@, allocated_view, initial_view);
+            let ghost headed_view = headed@;
+            let tracked slot_start = (owners, headed);
+            let tracked initialized;
+        }
+        let slots = {
+            proof_with! { Ghost(names.credit), Ghost(names.bitmap), Ghost(lifo.link_directory()),
+            Tracked(slot_start), Tracked(catalog), Tracked(permits) => Tracked(initialized) }
+            ValueSlots::allocate(capacity)
+        };
+        proof! { ThreadView::contains_trans(initialized.0@, headed_view, initial_view); }
+        if slots.is_err() {
+            return {
+                proof_decl! { let tracked failure = (initialized.0, None::<SizeClassPoolInitial>, Ghost(true)); }
+                proof_with! { |= Tracked(failure) }
+                Err(StorageError)
+            };
+        }
+        let pool = Self {
+            heads,
+            lifo,
+            slots: slots.unwrap(),
+        };
+        proof_decl! {
+            let tracked startup = SizeClassPoolInitial {
+                initial_owners: shared_owners, banked: ready, issuer: initialized.1.tracked_unwrap(),
+                head_views: trace.map_values(|entry: (CachePadded<LifoHead>, ThreadView)| entry.1),
+            };
+            assert forall|i: nat| i < CLASSES implies #[trigger] pool.class_starts_empty(i, base, initialized.0@, startup) by {
+                assert(heads@[i as int] == trace[i as int].0);
+                ThreadView::contains_trans(initialized.0@, headed_view, trace[i as int].1);
+            }
+            assert forall|i: nat| i < CLASSES implies #[trigger] pool.class_head_ready(i, base) by {
+                assert(heads@[i as int] == trace[i as int].0);
+                assert(padded_inner(trace[i as int].0).uses(&lifo, names.links));
+            }
+            let tracked construction = (initialized.0, Some(startup), Ghost(true));
+        }
+        proof_with! { |= Tracked(construction) }
+        Ok(pool)
+    }
+}
