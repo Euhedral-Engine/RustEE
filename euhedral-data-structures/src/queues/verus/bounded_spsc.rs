@@ -5,7 +5,7 @@ mod cursors;
 mod parts;
 mod slots;
 
-pub(in crate::queues) use parts::BoundedInvariant;
+pub(in crate::queues) use parts::{BoundedInvariant, WindowParts};
 
 use crate::queues::chunk::SlotStorage;
 use crate::queues::core::Core;
