@@ -245,16 +245,16 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         }
         proof_decl! {
             let tracked (startup, consumer, reader) = prepared;
-            let tracked consumer_seen = match &startup {
-                BoundedHandleStart::Attached(actors) => {
-                    let tracked joined = consumer_seen.join(actors.slots_seen);
-                    ThreadView::join_contains(consumer_seen@, actors.slots_seen@);
-                    if let Some(right) = &consumer {
-                        ThreadView::contains_trans(joined@, consumer_seen@, right.required_view());
-                    }
-                    joined
+            let tracked consumer_seen = if startup.attached.is_some() {
+                let tracked actors = startup.attached.tracked_borrow();
+                let tracked joined = consumer_seen.join(actors.slots_seen);
+                ThreadView::join_contains(consumer_seen@, actors.slots_seen@);
+                if let Some(right) = &consumer {
+                    ThreadView::contains_trans(joined@, consumer_seen@, right.required_view());
                 }
-                BoundedHandleStart::Detached(_) => consumer_seen,
+                joined
+            } else {
+                consumer_seen
             };
         }
         let out = {

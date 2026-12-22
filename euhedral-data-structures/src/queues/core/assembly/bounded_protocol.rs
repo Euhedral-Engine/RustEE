@@ -109,24 +109,29 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     pub(in crate::queues) open spec fn reader_matches_start(
         &self, startup: BoundedHandleStart<T, S>, lease: Option<ReaderLease>,
     ) -> bool {
-        match startup {
-            BoundedHandleStart::Attached(actors) => lease matches Some(lease) && {
+        if startup.attached.is_some() {
+            let actors = startup.attached.unwrap();
+            lease matches Some(lease) && {
                 &&& lease.head() == self.head_counter().loc()
                 &&& lease.physical() == actors.reader
                 &&& lease.unclaimed()
                 &&& lease.required_view() == actors.slots_seen@
                 &&& self.reader_enrolled(actors.reader.id())
-            },
-            BoundedHandleStart::Detached(_) => lease.is_none() && self.without_reader_enrollment(),
+            }
+        } else {
+            lease.is_none() && self.without_reader_enrollment()
         }
     }
 
     pub(in crate::queues) open spec fn starts_with_handles(
         &self, capacity: u64, attach: bool, startup: BoundedHandleStart<T, S>,
     ) -> bool {
-        match startup {
-            BoundedHandleStart::Attached(actors) => attach && self.starts_with_bounded_actors(capacity, actors),
-            BoundedHandleStart::Detached(start) => !attach && self.without_bounded_protocol() && self.starts_bounded(capacity, start),
+        if attach {
+            &&& startup.attached.is_some() &&& startup.detached.is_none()
+            &&& self.starts_with_bounded_actors(capacity, startup.attached.unwrap())
+        } else {
+            &&& startup.attached.is_none() &&& startup.detached.is_some()
+            &&& self.without_bounded_protocol() &&& self.starts_bounded(capacity, startup.detached.unwrap())
         }
     }
 }
@@ -331,12 +336,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 let ghost flag = prior.role_fields().consumer_flag();
                 let tracked lease = ReaderLease::bind(prior.head_counter().loc(), flag.id(), right.stamp(), reader);
                 protocol = Some(typed);
-                startup = BoundedHandleStart::Attached(actors);
+                startup = BoundedHandleStart { attached: Some(actors), detached: None };
                 request = Some((right, lease));
                 detached = None;
             } else {
                 protocol = None;
-                startup = BoundedHandleStart::Detached(start);
+                startup = BoundedHandleStart { attached: None, detached: Some(start) };
                 request = None;
                 detached = consumer;
             }
@@ -348,9 +353,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             flag.enroll_initial_held_reader();
         }
         proof_decl! {
-            let tracked (right, reader, receipt) = match enrollment {
-                Some((right, lease, receipt)) => (Some(right), Some(lease), Some(receipt)),
-                None => (detached, None, None),
+            let tracked (right, reader, receipt) = if enrollment.is_some() {
+                let tracked (right, lease, receipt) = enrollment.tracked_unwrap();
+                (Some(right), Some(lease), Some(receipt))
+            } else {
+                (detached, None, None)
             };
             use_type_invariant(&*self);
             *self.bounded_reader_enrollment.borrow_mut() = receipt;
