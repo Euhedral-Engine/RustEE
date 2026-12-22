@@ -22,6 +22,7 @@ mod custody;
 pub(super) use custody::{BankedLifo, LifoHead};
 mod cohort_admission;
 mod cohort_clear;
+mod cohort_clear_admitted;
 mod cohort_detached;
 mod cohort_push;
 mod cohort_remove;
@@ -137,7 +138,7 @@ impl BankedLifo {
             }
             let epoch_id = self.record_epoch(id);
             if available == 1 {
-                self.clear(head, admitted, id);
+                self.clear_admitted_pop(head, admitted, id);
             } else if let Some(top) =
                 self.remove_pinned(head, admitted, available - 1, id, epoch_id)
             {
@@ -197,7 +198,7 @@ impl BankedLifo {
             if !self.claim_drain(head, expected, closed) {
                 continue;
             }
-            self.clear(head, closed, id);
+            self.clear_admitted_drain(head, closed, id);
             let epoch = self.epoch(head, self.record_epoch(id));
             let current = epoch.fetch_or_cursor(u64::from(available) << 32, AcqRel);
             let first = self.install_suffix(epoch, cursor(current as u32, available));

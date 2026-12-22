@@ -47,6 +47,7 @@ proven = [
     "src/pool/banked_lifo/banks.rs",
     "src/pool/banked_lifo/cohort_admission.rs",
     "src/pool/banked_lifo/cohort_clear.rs",
+    "src/pool/banked_lifo/cohort_clear_admitted.rs",
     "src/pool/banked_lifo/cohort_detached.rs",
     "src/pool/banked_lifo/cohort_detached/finish.rs",
     "src/pool/banked_lifo/cohort_detached/pop.rs",

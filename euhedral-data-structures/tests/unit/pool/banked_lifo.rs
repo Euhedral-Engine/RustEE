@@ -254,3 +254,32 @@ fn a_predecessor_stays_reserved_from_its_final_decrement_until_bitmap_return() {
     assert_eq!(lifo.pop(&head), Some(0));
     assert!(lifo.is_empty(&head));
 }
+
+#[test]
+fn clearing_a_counted_drain_releases_its_predecessor() {
+    let lifo = BankedLifo::new(3, false).unwrap();
+    let head = lifo.head(false);
+    stage(&head, cursor(super::END, COHORT));
+    lifo.push(&head, 0);
+    let (_, predecessor) = lifo.encoding.unpack(head.fast.tagged.current());
+    lifo.push(&head, 1);
+    let (available, current) = lifo.encoding.unpack(head.fast.tagged.current());
+    assert_eq!(available, 2);
+    assert_ne!(current, predecessor);
+    assert_eq!(lifo.records[current].debt(), predecessor as u64);
+
+    let first = lifo.detach(&head);
+    assert_eq!(first, 1);
+    assert_eq!(lifo.successor(first), 0);
+    assert_eq!(lifo.successor(0), super::END);
+    assert!(lifo.is_empty(&head));
+    assert_eq!(lifo.records[predecessor].refs.load(Acquire), 0);
+    assert_eq!(lifo.records[current].refs.load(Acquire), 0);
+
+    lifo.push(&head, first);
+    assert_eq!(
+        lifo.encoding.unpack(head.fast.tagged.current()),
+        (1, predecessor)
+    );
+    assert_eq!(lifo.pop(&head), Some(first));
+}

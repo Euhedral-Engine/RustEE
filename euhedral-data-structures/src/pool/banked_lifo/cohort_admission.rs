@@ -197,6 +197,8 @@ impl BankedLifo {
                     &&& following.value().describes(self.encoding, self.free_records.start_id(), (0u32, prior.1))
                     &&& previous.value().tip_describes(self.encoding, (self.link_directory(), self.capacity()), prior)
                     &&& following.value().tip == previous.value().tip
+                    &&& following.value().tip_describes(self.encoding, (self.link_directory(), self.capacity()),
+                        (0u32, prior.1))
                     &&& following.value().publication == previous.value().publication
                     &&& following.value().identity == previous.value().identity
                     &&& following.value().closure_describes(self.encoding, tagged.inline_registration(), (0u32, prior.1))
