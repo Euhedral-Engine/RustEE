@@ -263,8 +263,16 @@ impl BankedLifo {
                 }
             },
     )]
-    #[allow(clippy::needless_lifetimes, reason = "the proof result borrows the proposed counter")]
-    pub(super) fn propose_removal<'a>(&'a self, top: u32, available: u32, epoch: usize) -> Option<usize> {
+    #[allow(
+        clippy::needless_lifetimes,
+        reason = "the proof result borrows the proposed counter"
+    )]
+    pub(super) fn propose_removal<'a>(
+        &'a self,
+        top: u32,
+        available: u32,
+        epoch: usize,
+    ) -> Option<usize> {
         proof_decl! {
             head.project_cohort(self, link_ns);
             self.project_epoch_identity(epoch, origin.identity());

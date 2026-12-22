@@ -142,7 +142,10 @@ impl BankedLifo {
                 &&& *final(owner) == *old(owner) && final(view)@ == receipt@.3@
             },
     )]
-    #[allow(clippy::needless_lifetimes, reason = "the proof result borrows the proposed counter")]
+    #[allow(
+        clippy::needless_lifetimes,
+        reason = "the proof result borrows the proposed counter"
+    )]
     pub(in crate::pool::banked_lifo) fn propose_extension<'a>(
         &'a self,
         head: &LifoHead,

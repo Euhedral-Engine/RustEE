@@ -22,7 +22,11 @@ use euhedral_weak_memory::thread_view::ThreadView;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+pub(super) mod candidate_install;
+pub(super) mod chain_edits;
 pub(super) mod departure;
+pub(super) mod predecessor_debt;
+pub(super) mod reference_support;
 
 use departure::{departure_history, follows_root};
 

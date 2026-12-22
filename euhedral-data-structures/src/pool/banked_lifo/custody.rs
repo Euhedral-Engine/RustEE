@@ -1095,7 +1095,10 @@ impl BankedLifo {
         clippy::unused_unit,
         reason = "the proof attaches the published record to the unit return"
     )]
-    #[allow(clippy::needless_lifetimes, reason = "the proof result borrows the published counter")]
+    #[allow(
+        clippy::needless_lifetimes,
+        reason = "the proof result borrows the published counter"
+    )]
     pub(super) fn write_record<'a>(
         &'a self,
         id: usize,
