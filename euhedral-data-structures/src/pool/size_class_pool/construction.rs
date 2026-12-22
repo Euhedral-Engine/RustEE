@@ -238,6 +238,19 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         &&& self.head_at(class).uses(&self.lifo, class_link_namespace(base))
     }
 
+    /// This class's head can use the pool's record inventory.
+    pub closed spec fn class_record_operations_ready(&self, class: nat, startup: SizeClassPoolInitial) -> bool {
+        &&& class < CLASSES
+        &&& self.head_at(class).record_operations_ready(&self.lifo, startup.banked)
+    }
+
+    pub proof fn started_class_record_operations(
+        &self, max_entries: usize, base: int, view: ThreadView, startup: SizeClassPoolInitial, class: nat,
+    )
+        requires self.started(max_entries, base, view, startup), class < CLASSES,
+        ensures self.class_record_operations_ready(class, startup),
+    {}
+
     pub closed spec fn heads_ready(&self, base: int) -> bool {
         forall|class: nat| class < CLASSES ==> #[trigger] self.class_head_ready(class, base)
     }
@@ -315,6 +328,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         &&& startup.actor_census.namespace() == names.actor_census
         &&& startup.head_rosters.catalog() == self.lifo.slot_actor_id()
         &&& forall|i: nat| i < CLASSES ==> #[trigger] self.class_starts_empty(i, base, view, startup)
+        &&& forall|i: nat| i < CLASSES ==> #[trigger] self.class_record_operations_ready(i, startup)
     }
 
     pub(super) proof fn startup_custody(&self, max_entries: usize, base: int, view: ThreadView,
@@ -597,6 +611,13 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             assert forall|i: nat| i < CLASSES implies #[trigger] pool.class_head_ready(i, base) by {
                 assert(heads@[i as int] == trace[i as int].0);
                 assert(padded_inner(trace[i as int].0).uses(&lifo, names.links));
+            }
+            assert forall|i: nat| i < CLASSES implies #[trigger] pool.class_record_operations_ready(i, startup) by {
+                assert(heads@[i as int] == trace[i as int].0);
+                let head = padded_inner(trace[i as int].0);
+                head.project_started_cohort_namespace(&lifo, trace[i as int].1, shared_owners,
+                    names.links, names.heads, names.inline_epoch, false);
+                assert(head.record_operations_ready(&lifo, startup.banked));
             }
             assert(startup.initial_actors.dom() == Set::<nat>::range(0, CLASSES as nat));
             assert(startup.head_rosters.pending().is_empty());

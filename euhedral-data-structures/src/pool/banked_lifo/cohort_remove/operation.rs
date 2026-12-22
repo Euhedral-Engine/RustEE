@@ -74,15 +74,7 @@ impl BankedLifo {
             old(view)@.contains(observed.value().view),
             tag(mark.element().1.word) == COHORT,
             head.fast.tagged.observes(mark.element().1.word, *mark, old(view)@),
-            self.backing_namespace() != head.fast.tagged.namespace(),
-            self.free_records.inventory_namespace() != head.fast.tagged.namespace(),
-            self.free_records.inventory_namespace() != self.backing_namespace(),
-            forall|index: int| 0 <= index < self.records@.len() ==> {
-                let count = #[trigger] self.records@[index].ref_count();
-                count.namespace() != head.fast.tagged.namespace()
-                    && count.namespace() != self.free_records.inventory_namespace()
-            },
-            self.debt_namespace() != self.backing_namespace(), self.debt_namespace() != head.fast.tagged.namespace(),
+            head.record_operations_ready(self, *ready),
             counter.is_some() == (id != FIRST_EPOCH),
             sponsor.instance_id() == self.slot_actor_id(),
             sponsor.value() == ActorPhase::Admitted(member.0.instance(), MemberId::Pop(member.0.id())),
@@ -301,6 +293,7 @@ impl BankedLifo {
     ) -> Option<u32> {
         proof_decl! {
             head.project_cohort(self, link_ns);
+            head.project_record_operations(self, *ready);
             head.project_inline_backing(self, link_ns);
             self.epoch_allocation_range(*ready);
             let tracked records = ready.borrow_records();
@@ -400,6 +393,7 @@ impl BankedLifo {
             let tracked inventory = self.free_records.inventory();
             let tracked settlement_credit = create_open_invariant_credit();
             self.project_record_at(proposed);
+            self.record_startup_namespaces(*ready, proposed);
             let ghost published = candidate.0.value();
             if epoch != FIRST_EPOCH {
                 self.project_counted_epoch(epoch, published.epoch);
