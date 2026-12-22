@@ -12,7 +12,7 @@ use super::super::super::trusted::active_chain::{
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::backings::{
     BackingInvariant, BackingPred, BackingState, MemberId, MemberKey, MemberMode, RootHold,
-    released_for,
+    positive_units, released_for,
 };
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::chain::{ChainEdit, owns_write};
@@ -54,6 +54,8 @@ use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::*;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+#[cfg(verus_keep_ghost)]
+use vstd::invariant::OpenInvariantCredit;
 use vstd::open_atomic_invariant;
 use vstd::prelude::*;
 
@@ -63,6 +65,61 @@ use super::verus::project_unreserved;
 verus! {
 
 broadcast use group_view_history;
+
+/// Identify the root's live publication with the caller's live reference.
+proof fn validate_root_ref(
+    tracked roots: &CohortRoots::Instance, tracked records: &CohortRoots::state,
+    tracked backing: &BackingState, tracked count: &ReferenceCount, tracked pin: &ReferenceUnits,
+    tracked credit: OpenInvariantCredit, available: u32, amount: u64,
+    root_view: ThreadView, caller: ThreadView, acquired: ThreadView,
+)
+    requires
+        records.instance_id() == roots.id(), records.value().root.is_some(), records.value().publication().is_some(),
+        records.value().budget.is_some(),
+        records.value().budget.unwrap().describes(
+            records.value().publication().unwrap(), records.value().root.unwrap().1,
+            records.value().backing, available, root_view),
+        BackingPred::well_formed(*backing, records.value().backing),
+        count.wf(), count.backing_id() == records.value().backing,
+        records.value().publication().unwrap().binding.key == count.key(),
+        pin.acquired(count, caller, amount), acquired.contains(root_view), acquired.contains(caller),
+    ensures pin.birth == records.value().root.unwrap().1, Some(pin.publication.value()) == records.value().publication(),
+    opens_invariants [count.namespace()]
+{
+    let row = records.value();
+    let publication = row.publication().unwrap();
+    let budget = row.budget.unwrap();
+    let tracked budget = roots.live_budget(budget, records);
+    let tracked (held, Ghost(weight)) = budget.live(backing, publication, row.root.unwrap().1, row.backing, available, root_view);
+    count.agree_live(held, pin, credit, acquired, (root_view, caller), weight, amount);
+}
+
+/// Match a withdrawn member reference to the structural hold of the same root.
+proof fn validate_member_support(
+    inline: EpochRegistration, row: CohortRecords, registry: InstanceId,
+    available: u32, view: ThreadView, unit: Option<ReferenceUnits>, hold: Option<&RootHold>,
+)
+    requires
+        inline.identity.birth.is_none(),
+        unit.is_some() == row.publication().is_some(),
+        if row.publication().is_some() {
+            let publication = row.publication().unwrap();
+            let unit = unit.unwrap();
+            &&& EpochRegistration::described_by(publication)
+            &&& unit.publication.value() == publication && unit.birth == row.root.unwrap().1
+            &&& positive_units(unit, publication.binding.key, unit.birth) && unit.ordinary()
+            &&& row.budget.is_some() && row.budget.unwrap().describes(publication, unit.birth, registry, available, view)
+            &&& hold.is_some() == row.budget.unwrap().hold.is_some()
+            &&& hold.is_some() ==> *hold.unwrap() == row.budget.unwrap().hold.unwrap()
+        } else { hold.is_none() },
+    ensures
+        member_support(root_epoch(inline, row.publication()).identity, root_epoch(inline, row.publication()).pending,
+            registry, unit, hold),
+{
+    if unit.is_some() && hold.is_some() {
+        assert(hold.unwrap().element().birth == unit.unwrap().birth);
+    }
+}
 
 proof fn apply_root_chain(
     key: Key, tracked roots: &CohortRoots::Instance, tracked ledger: &CohortRoots::state,
@@ -553,12 +610,8 @@ impl TaggedHead {
                                 pin = &pinned.1;
                                 amount = 1;
                             }
-                            let tracked budget = self.record_roots.borrow().live_budget(records.value().budget.unwrap(), &records);
-                            let published = records.value().publication().unwrap();
-                            let birth = records.value().root.unwrap().1;
-                            let tracked (held, Ghost(weight)) = budget.live(&registered, published, birth, key.13, previous.0, step.load_message_view);
-                            assert(held.publication.value().binding.key == count.key());
-                            count.agree_live(held, pin, credit, vs@, (step.load_message_view, caller), weight, amount);
+                            validate_root_ref(self.record_roots.borrow(), &records, &registered, count, pin,
+                                credit, previous.0, amount, step.load_message_view, caller, vs@);
                         }
                         let ghost previous_chain = chain.value().unwrap();
                         recover_chain(key, previous_chain, records.value(), expected, previous, step.load_message_view);
@@ -587,23 +640,8 @@ impl TaggedHead {
                             hold = None;
                         }
                         if retained {
-                            let row = records.value();
-                            let epoch = root_epoch(key.9, row.publication());
-                            assert(member_support(epoch.identity, epoch.pending, key.13, member_unit, hold)) by {
-                                if row.publication().is_some() {
-                                    let publication = row.publication().unwrap();
-                                    assert(EpochRegistration::described_by(publication));
-                                    assert(member_unit.unwrap().publication.value() == publication);
-                                    assert(row.budget.unwrap().describes(publication, row.root.unwrap().1, key.13, next.0, step.store_message_view));
-                                    if epoch.identity.birth.is_some() {
-                                        assert(hold.is_some());
-                                        assert(*hold.unwrap() == row.budget.unwrap().hold.unwrap());
-                                        assert(hold.unwrap().element().birth == member_unit.unwrap().birth);
-                                    }
-                                } else {
-                                    assert(epoch.identity.birth.is_none());
-                                }
-                            }
+                            validate_member_support(key.9, records.value(), key.13, next.0,
+                                step.store_message_view, member_unit, hold);
                         }
                         let tracked (updated, effect) = apply_root_chain(key, self.record_roots.borrow(), &records,
                             current_chain, edit, proposal, action, previous, next,
