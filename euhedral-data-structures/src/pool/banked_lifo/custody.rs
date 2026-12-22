@@ -1849,11 +1849,14 @@ impl BankedLifo {
             },
             outcome@.0@.0.is_some() == held.is_some(),
             outcome@.2.is_some() == outcome@.0@.1.is_some(),
-            outcome@.5@.is_some() == (outcome@.0@.0.is_some() && outcome@.0@.0.unwrap().retiring_actor.is_some()),
+            outcome@.5@.is_some() == (outcome@.0@.0.is_some() && outcome@.0@.0.unwrap().retiring_actor().is_some()),
             outcome@.5@.is_some() ==> {
                 let dec = outcome@.0@.0.unwrap();
-                &&& dec.retiring_actor == actor && actor.is_some() && outcome@.0@.1.is_some()
-                &&& outcome@.5@.unwrap().value() == (outcome@.0@.1.unwrap().0.occupation, actor.unwrap())
+                let attribution = outcome@.5@.unwrap();
+                &&& dec.retiring_actor() == actor && actor.is_some() && outcome@.0@.1.is_some()
+                &&& attribution.instance_id() == self.backing_id()
+                &&& attribution.key() == dec.subject.0
+                &&& attribution.value() == (outcome@.0@.1.unwrap().0.occupation, actor.unwrap())
             },
             outcome@.3@.is_some() == (unspent.is_some() && outcome@.0@.0.unwrap().before > refs),
             outcome@.4.is_some() == outcome@.3@.is_some(),
@@ -1906,10 +1909,8 @@ impl BankedLifo {
         debug_assert!(before >= refs);
         proof_decl! {
             let ghost (prior, after, event) = released.1@;
-            let ghost retiring_actor = if released.0.is_some() && released.0.unwrap().0.retiring.is_some() {
-                released.0.unwrap().0.retiring.unwrap().value().retiring_actor
-            } else { None };
-            let ghost decrement = RecordDecrement { subject, retiring_actor, before, prior, after, event, view: vs@ };
+            let ghost zero = if released.0.is_some() { Some(released.0.unwrap().0.receipt) } else { None };
+            let ghost decrement = RecordDecrement { subject, zero, before, prior, after, event, view: vs@ };
         }
         if before == refs {
             proof_decl! { let tracked (zero, mut slot) = released.0.tracked_unwrap(); let ghost seen; }

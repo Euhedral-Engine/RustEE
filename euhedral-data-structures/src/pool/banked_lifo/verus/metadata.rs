@@ -132,6 +132,7 @@ impl MetadataVacancy {
         -> (tracked vacancy: Self)
         ensures
             forall|key: MetadataKey, view: ThreadView| #[trigger] vacancy.ready_at(key, view) == record.ready_at(key, view),
+            vacancy.rejected_birth() == record.zero.rejected_birth(),
             vacancy.retiring_actor() == (if record.zero.retiring.is_some() {
                 record.zero.retiring.unwrap().value().retiring_actor
             } else { None }),
@@ -146,6 +147,7 @@ impl MetadataVacancy {
         -> (tracked vacancy: Self)
         ensures
             forall|key: MetadataKey, view: ThreadView| #[trigger] vacancy.ready_at(key, view) == epoch.ready_at(key, view),
+            vacancy.rejected_birth().is_none(),
             forall|key: MetadataKey, view: ThreadView, id: OccupationId, registry: Option<InstanceId>|
                 #[trigger] vacancy.returnable(key, view, id, registry) == epoch.ready_at(key, view),
     {
@@ -176,6 +178,10 @@ impl MetadataVacancy {
         if self.record.is_some() { self.record.unwrap().zero.retirement_returned } else { None }
     }
 
+    pub(in crate::pool::banked_lifo) closed spec fn rejected_birth(self) -> Option<(InstanceId, nat)> {
+        if self.record.is_some() { self.record.unwrap().zero.rejected_birth() } else { None }
+    }
+
     pub(in crate::pool::banked_lifo) closed spec fn retiring_actor(self) -> Option<nat> {
         if self.record.is_some() && self.record.unwrap().zero.retiring.is_some() {
             self.record.unwrap().zero.retiring.unwrap().value().retiring_actor
@@ -194,8 +200,14 @@ impl MetadataVacancy {
             sample.value().change.is_some() && sample.value().change.unwrap().available,
             sample.value().change.unwrap().index() == id.index,
         ensures
-            ready.ready_at(key, view), ready.returned_rejection().is_some() == self.retiring_actor().is_some(),
-            ready.returned_rejection().is_some() ==> ready.returned_rejection().unwrap().value() == (id, self.retiring_actor().unwrap()),
+            ready.ready_at(key, view), ready.returned_rejection().is_some() == self.rejected_birth().is_some(),
+            ready.returned_rejection().is_some() ==> {
+                let returned = ready.returned_rejection().unwrap();
+                &&& Self::retirement_registry(backing) == Some(returned.instance_id())
+                &&& returned.key() == self.rejected_birth().unwrap()
+                &&& self.retiring_actor().is_some()
+                &&& returned.value() == (id, self.retiring_actor().unwrap())
+            },
         opens_invariants Self::retirement_namespaces(backing),
     {
         if !key.is_epoch {

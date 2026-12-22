@@ -589,9 +589,13 @@ impl Record {
             final(vs)@.contains(old(vs)@),
             ids.released_at_revision(id, returned@.0@, returned@.1, old(vs)@, final(vs)@),
             returned@.0@.occupation == lease.binding().occupation,
-            returned@.2@.is_some() == zero.retiring.is_some(),
-            returned@.2@.is_some() ==> returned@.2@.unwrap().value()
-                == (lease.binding().occupation, zero.retiring.unwrap().value().retiring_actor.unwrap()),
+            returned@.2@.is_some() == zero.rejected_birth().is_some(),
+            returned@.2@.is_some() ==> {
+                let attribution = returned@.2@.unwrap();
+                &&& attribution.instance_id() == backing.constant().1
+                &&& attribution.key() == zero.rejected_birth().unwrap()
+                &&& attribution.value() == (lease.binding().occupation, zero.receipt.value().2.unwrap().2)
+            },
         no_unwind
     )]
     #[allow(
