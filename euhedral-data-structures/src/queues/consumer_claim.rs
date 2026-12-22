@@ -1,13 +1,14 @@
 // verus: proven
-//! Native consumer claims and their exclusive release permission.
+//! Native queue claims and their exclusive role permissions.
 
 use super::consumer_reader::{ParkedReader, PhysicalReader, ReaderEnrollment, ReaderLease};
+use super::{WriterLease, WriterState};
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::{
     AtomicHistory, AtomicPointsTo, PAtomicWeakBool, StoreData, UpdateData,
 };
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
-use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, ViewSeen};
 use vstd::cell::CellId;
 use vstd::invariant::InvariantPredicate;
 use vstd::open_atomic_invariant;
@@ -24,21 +25,24 @@ pub open spec fn claim_namespace() -> int { 0 }
 
 type Latest = (nat, bool, ThreadView, Option<Loc>);
 pub(super) type Claim = GhostVar<Latest>;
-type ClaimAttempt = (bool, Tracked<Option<Claim>>, Ghost<(UpdateData, AtomicHistory<bool>)>, Tracked<Option<ReaderLease>>);
+type ClaimAttempt = (
+    bool, Tracked<Option<Claim>>, Ghost<(UpdateData, AtomicHistory<bool>)>,
+    Tracked<Option<ReaderLease>>, Tracked<Option<WriterLease>>,
+);
 type Enrollment = (GhostVarAuth<Option<Loc>>, Option<ReaderEnrollment>);
 type State = (
     AtomicPointsTo<bool>,
-    ((GhostVarAuth<Latest>, Option<Claim>), (Option<ParkedReader>, Enrollment)),
+    ((GhostVarAuth<Latest>, Option<Claim>), (Option<ParkedReader>, (Enrollment, Option<ViewAt<WriterState>>))),
 );
-type ClaimKey = (CellId, Loc, Option<CellId>, Loc, Option<(nat, ThreadView)>);
+type ClaimKey = (CellId, Loc, Option<CellId>, Loc, Option<(nat, ThreadView)>, Option<CellId>);
 type SharedClaim = ObjectiveInvariant<ClaimKey, State, ClaimPredicate>;
 
 struct ClaimPredicate;
 
 impl InvariantPredicate<ClaimKey, State> for ClaimPredicate {
     closed spec fn inv(key: ClaimKey, state: State) -> bool {
-        let (points, ((authority, available), (reader, (enrolled, pending)))) = state;
-        let (latest, locked, view, reader_id) = authority@;
+        let (points, ((authority, available), (reader, ((enrolled, pending), writer)))) = state;
+        let (latest, locked, view, enrolled_id) = authority@;
         let history = points.hist();
         &&& points.loc() == key.0
         &&& authority.id() == key.1
@@ -49,14 +53,24 @@ impl InvariantPredicate<ClaimKey, State> for ClaimPredicate {
         &&& closed_free_messages(history, latest)
         &&& locked == available.is_none()
         &&& available matches Some(token) ==> token.id() == key.1 && token@ == authority@
-        &&& enrolled.id() == key.3 && enrolled@ == reader_id
-        &&& pending.is_some() == reader_id.is_none()
+        &&& enrolled.id() == key.3 && enrolled@ == enrolled_id
+        &&& pending.is_some() == enrolled_id.is_none()
         &&& pending matches Some(token) ==> token.id() == key.3 && token@.is_none()
-        &&& key.2.is_none() ==> reader_id.is_none()
-        &&& reader.is_some() == (!locked && reader_id.is_some())
+        &&& key.2.is_some() ==> key.5.is_none()
+        &&& key.2.is_none() && key.5.is_none() ==> enrolled_id.is_none()
+        &&& reader.is_some() == (!locked && key.2.is_some() && enrolled_id.is_some())
+        &&& writer.is_some() == (!locked && key.5.is_some() && enrolled_id.is_some())
+        &&& writer matches Some(parked) ==> {
+            &&& parked.value().valid()
+            &&& key.5 == Some(parked.value().head())
+            &&& enrolled_id == Some(parked.value().writer().id())
+            &&& parked.thread_view().contains(parked.value().required_view())
+            &&& (view.contains(parked.thread_view()) ||
+                (key.4 matches Some((at, startup)) && at == latest && startup.contains(parked.thread_view())))
+        }
         &&& reader matches Some((head, returned)) ==> {
             &&& key.2 == Some(head@)
-            &&& reader_id == Some(returned.id())
+            &&& enrolled_id == Some(returned.id())
             &&& !returned@.claimed && !returned@.parked
             &&& (view.contains(returned@.seen) ||
                 (key.4 matches Some((at, startup)) && at == latest && startup.contains(returned@.seen)))
@@ -142,11 +156,12 @@ impl QueueClaim {
     #[verifier::type_invariant]
     closed spec fn wf(&self) -> bool {
         &&& self.key@.0 == self.native.loc()
+        &&& self.reader_role() ==> !self.writer_role()
         &&& self.invariant@ matches Some(shared) ==> shared.constant() == self.key@
             && shared.namespace() == claim_namespace()
         &&& self.initial_free@ matches Some(state) ==> {
             &&& !self.ready()
-            &&& self.reader_role()
+            &&& (self.reader_role() || self.writer_role())
             &&& self.key@.4.is_none()
             &&& ClaimPredicate::inv(self.key@, state)
             &&& !state.1.0.0@.1 && state.1.0.0@.3.is_none()
@@ -170,14 +185,24 @@ impl QueueClaim {
 
     pub(super) open spec fn reader_role(&self) -> bool { self.reader_head().is_some() }
 
+    pub(super) closed spec fn writer_head(&self) -> Option<CellId> { self.key@.5 }
+
+    pub(super) open spec fn writer_role(&self) -> bool { self.writer_head().is_some() }
+
     pub(super) closed spec fn enrollment_id(&self) -> Loc { self.key@.3 }
 
     pub(super) closed spec fn ready(&self) -> bool { self.invariant@.is_some() }
 
-    pub(super) closed spec fn needs_initial_reader(&self) -> bool { self.initial_free@.is_some() }
+    pub(super) closed spec fn needs_initial_reader(&self) -> bool { self.initial_free@.is_some() && self.reader_role() }
+
+    pub(super) closed spec fn needs_initial_writer(&self) -> bool { self.initial_free@.is_some() && self.writer_role() }
 
     pub(super) closed spec fn initial_reader_view(&self) -> Option<ThreadView> {
         if self.key@.4.is_some() { Some(self.key@.4.unwrap().1) } else { None }
+    }
+
+    pub(super) closed spec fn initial_writer_start(&self) -> Option<(nat, ThreadView)> {
+        if self.writer_role() { self.key@.4 } else { None }
     }
 
     pub(super) open spec fn covers_startup(&self, view: ThreadView) -> bool {
@@ -185,20 +210,27 @@ impl QueueClaim {
     }
 
     pub(super) fn new() -> (claim: Self)
-        ensures claim.namespace() == claim_namespace(), !claim.reader_role(), claim.ready(), claim.initial_reader_view().is_none(),
+        ensures claim.namespace() == claim_namespace(), !claim.reader_role(), !claim.writer_role(), claim.ready(), claim.initial_reader_view().is_none(),
     {
-        let (claim, _, _) = Self::initialize(false, Ghost(None), Ghost(false));
+        let (claim, _, _) = Self::initialize(false, Ghost(None), Ghost(None), Ghost(false));
         claim
     }
 
     #[inline(always)]
-    pub(super) fn initialize(held: bool, Ghost(reader_head): Ghost<Option<CellId>>, Ghost(defer_free): Ghost<bool>)
+    pub(super) fn initialize(
+        held: bool, Ghost(reader_head): Ghost<Option<CellId>>, Ghost(writer_head): Ghost<Option<CellId>>,
+        Ghost(defer_free): Ghost<bool>,
+    )
         -> ((claim, initial, view): (Self, Tracked<Option<Claim>>, Tracked<ViewSeen>))
-        requires defer_free ==> !held && reader_head.is_some(),
+        requires
+            reader_head.is_some() ==> writer_head.is_none(),
+            defer_free ==> !held && (reader_head.is_some() || writer_head.is_some()),
         ensures
-            claim.namespace() == claim_namespace(), claim.reader_head() == reader_head,
-            claim.ready() == !defer_free, claim.needs_initial_reader() == defer_free,
-            claim.initial_reader_view().is_none(),
+            claim.namespace() == claim_namespace(), claim.reader_head() == reader_head, claim.writer_head() == writer_head,
+            claim.ready() == !defer_free,
+            claim.needs_initial_reader() == (defer_free && reader_head.is_some()),
+            claim.needs_initial_writer() == (defer_free && writer_head.is_some()),
+            claim.initial_reader_view().is_none(), claim.initial_writer_start().is_none(),
             held == initial@.is_some(),
             held ==> initial@.unwrap().id() == claim.id(),
             held ==> initial@.unwrap()@.1 && initial@.unwrap()@.3.is_none(),
@@ -213,8 +245,8 @@ impl QueueClaim {
             assert(closed_free_messages(points.hist(), at));
         }
         let tracked (enrolled, pending) = GhostVarAuth::new(None);
-        let ghost key = (native.loc(), authority.id(), reader_head, enrolled.id(), None);
-        let tracked state = (points, ((authority, available), (None, (enrolled, Some(pending)))));
+        let ghost key = (native.loc(), authority.id(), reader_head, enrolled.id(), None, writer_head);
+        let tracked state = (points, ((authority, available), (None, ((enrolled, Some(pending)), None))));
         let tracked (invariant, initial_free) = if defer_free {
             (None, Some(state))
         } else {
@@ -231,6 +263,7 @@ impl QueueClaim {
     ) -> (receipt: Tracked<Option<ReaderEnrollment>>)
         requires
             initial.is_some() == old(self).needs_initial_reader(),
+            !old(self).writer_role(),
             initial matches Some(reader) ==> old(self).reader_head() == Some(head)
                 && !reader@.parked && !reader@.claimed,
             initial.is_none() ==> old(self).ready(),
@@ -238,6 +271,7 @@ impl QueueClaim {
             final(self).ready(), !final(self).needs_initial_reader(),
             final(self).loc() == old(self).loc(), final(self).id() == old(self).id(),
             final(self).reader_head() == old(self).reader_head(),
+            final(self).writer_head() == old(self).writer_head(),
             final(self).enrollment_id() == old(self).enrollment_id(),
             initial.is_none() ==> *final(self) == *old(self),
             receipt@.is_some() == initial.is_some(),
@@ -255,7 +289,7 @@ impl QueueClaim {
             if initial.is_some() {
                 let tracked reader = initial.tracked_unwrap();
                 let ghost prior_key = self.key@;
-                let tracked (points, ((mut authority, available), (_, (mut enrolled, pending)))) =
+                let tracked (points, ((mut authority, available), (_, ((mut enrolled, pending), _)))) =
                     self.initial_free.borrow_mut().tracked_take();
                 let ghost stamp = authority@.0;
                 let ghost written = authority@.2;
@@ -264,10 +298,68 @@ impl QueueClaim {
                 let ghost id = Some(reader.id());
                 authority.update(&mut claim, (stamp, false, written, id));
                 enrolled.update(&mut enrollment, id);
-                let ghost key = (prior_key.0, prior_key.1, prior_key.2, prior_key.3, Some((stamp, reader@.seen)));
+                let ghost key = (prior_key.0, prior_key.1, prior_key.2, prior_key.3, Some((stamp, reader@.seen)), prior_key.5);
                 let tracked state = (points, ((authority, Some(claim)), (
-                    Some((Ghost(head), reader)), (enrolled, None),
+                    Some((Ghost(head), reader)), ((enrolled, None), None),
                 )));
+                self.key = Ghost(key);
+                *self.invariant.borrow_mut() = Some(SharedClaim::new(key, state, claim_namespace()));
+                receipt = Some(enrollment);
+            } else {
+                receipt = None;
+            }
+        }
+        Tracked(receipt)
+    }
+
+    /// Installs the writer without changing the initially free native flag.
+    #[inline(always)]
+    #[allow(dead_code, reason = "bounded startup supplies the erased writer owner")]
+    pub(super) fn prepare_free_writer(
+        &mut self, Tracked(initial): Tracked<Option<ViewAt<WriterState>>>,
+    ) -> (receipt: Tracked<Option<ReaderEnrollment>>)
+        requires
+            initial.is_some() == old(self).needs_initial_writer(),
+            initial matches Some(writer) ==> {
+                &&& writer.value().valid()
+                &&& old(self).writer_head() == Some(writer.value().head())
+                &&& writer.thread_view().contains(writer.value().required_view())
+            },
+            initial.is_none() ==> old(self).ready(),
+        ensures
+            final(self).ready(), !final(self).needs_initial_reader(), !final(self).needs_initial_writer(),
+            final(self).loc() == old(self).loc(), final(self).id() == old(self).id(),
+            final(self).reader_head() == old(self).reader_head(),
+            final(self).writer_head() == old(self).writer_head(),
+            final(self).enrollment_id() == old(self).enrollment_id(),
+            initial.is_none() ==> *final(self) == *old(self),
+            receipt@.is_some() == initial.is_some(),
+            initial matches Some(writer) ==> {
+                &&& final(self).initial_writer_start() matches Some((_, startup)) && startup == writer.thread_view()
+                &&& final(self).initial_reader_view() == Some(writer.thread_view())
+                &&& receipt@.unwrap().id() == final(self).enrollment_id()
+                &&& receipt@.unwrap()@ == Some(writer.value().writer().id())
+            },
+        opens_invariants none
+        no_unwind
+    {
+        let tracked receipt;
+        proof {
+            use_type_invariant(&*self);
+            if initial.is_some() {
+                let tracked writer = initial.tracked_unwrap();
+                let ghost prior = self.key@;
+                let tracked (points, ((mut authority, available), (_, ((mut enrolled, pending), _)))) =
+                    self.initial_free.borrow_mut().tracked_take();
+                let ghost stamp = authority@.0;
+                let ghost written = authority@.2;
+                let tracked mut claim = available.tracked_unwrap();
+                let tracked mut enrollment = pending.tracked_unwrap();
+                let ghost id = Some(writer.value().writer().id());
+                authority.update(&mut claim, (stamp, false, written, id));
+                enrolled.update(&mut enrollment, id);
+                let ghost key = (prior.0, prior.1, prior.2, prior.3, Some((stamp, writer.thread_view())), prior.5);
+                let tracked state = (points, ((authority, Some(claim)), (None, ((enrolled, None), Some(writer)))));
                 self.key = Ghost(key);
                 *self.invariant.borrow_mut() = Some(SharedClaim::new(key, state, claim_namespace()));
                 receipt = Some(enrollment);
@@ -280,7 +372,7 @@ impl QueueClaim {
 
     #[inline(always)]
     pub(super) fn try_lock(&self) -> (guard: Option<ConsumerLock<'_>>)
-        requires !self.reader_role(), self.ready(), self.initial_reader_view().is_none(),
+        requires !self.reader_role(), !self.writer_role(), self.ready(), self.initial_reader_view().is_none(),
         ensures guard is Some ==> guard.unwrap().active(),
         opens_invariants [self.namespace()]
         no_unwind
@@ -296,7 +388,7 @@ impl QueueClaim {
 
     #[inline(always)]
     pub(super) fn try_take(&self) -> ((acquired, right): (bool, Tracked<Option<ConsumerRight>>))
-        requires !self.reader_role(), self.ready(), self.initial_reader_view().is_none(),
+        requires !self.reader_role(), !self.writer_role(), self.ready(), self.initial_reader_view().is_none(),
         ensures
             acquired == right@.is_some(),
             acquired ==> belongs_to(right@.unwrap(), self.id()),
@@ -305,7 +397,7 @@ impl QueueClaim {
     {
         proof { use_type_invariant(self); }
         let tracked mut view = ViewSeen::new();
-        let (acquired, Tracked(claim), _, Tracked(_reader)) = self.try_acquire(Tracked(&mut view), Tracked(None), Tracked(None));
+        let (acquired, Tracked(claim), _, Tracked(_reader), Tracked(_writer)) = self.try_acquire(Tracked(&mut view), Tracked(None), Tracked(None));
         let tracked right = if acquired {
             Some((claim.tracked_unwrap(), view))
         } else {
@@ -322,7 +414,7 @@ impl QueueClaim {
     {
         proof { use_type_invariant(self); }
         let tracked (claim, mut view) = right;
-        self.release(Tracked(claim), Tracked(&mut view), Tracked(None));
+        self.release(Tracked(claim), Tracked(&mut view), Tracked(None), Tracked(None));
     }
 
     #[inline(always)]
@@ -341,8 +433,19 @@ impl QueueClaim {
             out.0 ==> out.1@.unwrap().id() == self.id(),
             out.0 ==> out.1@.unwrap()@.0 == out.2@.0.load_timestamp + 1
                 && out.1@.unwrap()@.1 && out.1@.unwrap()@.2 == out.2@.0.store_message_view,
-            out.0 ==> out.1@.unwrap()@.3 == ReaderLease::reader_id(out.3@),
-            out.0 && receipt.is_some() ==> ReaderLease::reader_id(out.3@) == receipt.unwrap()@,
+            out.0 ==> out.1@.unwrap()@.3 ==
+                if self.writer_role() { WriterLease::writer_id(out.4@) } else { ReaderLease::reader_id(out.3@) },
+            out.0 && receipt.is_some() ==> out.1@.unwrap()@.3 == receipt.unwrap()@,
+            (!self.writer_role() || !out.0) ==> out.4@.is_none(),
+            out.4@ matches Some(writer) ==> {
+                &&& writer.matches(self.id(), out.2@.0.load_timestamp + 1)
+                &&& self.writer_head() == Some(writer.progress().head())
+                &&& final(view)@.contains(writer.progress().required_view())
+                &&& !writer.matches(self.id(), out.2@.0.load_timestamp)
+                &&& (out.2@.0.load_message_view.contains(writer.progress().required_view())
+                    || (self.initial_writer_start() matches Some((stamp, startup))
+                        && stamp == out.2@.0.load_timestamp && startup.contains(writer.progress().required_view())))
+            },
             out.0 ==> final(view)@.contains(out.2@.0.store_message_view),
             out.0 ==> final(view)@.contains(out.2@.0.load_message_view),
             out.2@.0.success_order == Ordering::Acquire,
@@ -366,8 +469,9 @@ impl QueueClaim {
         let ghost observation;
         let tracked mut claim = None;
         let tracked mut acquired_reader = None;
+        let tracked mut acquired_writer = None;
         open_atomic_invariant!(self.invariant.borrow().tracked_borrow().inner() => state => {
-            let tracked (mut points, ((mut authority, mut available), (mut reader, enrollment))) = state;
+            let tracked (mut points, ((mut authority, mut available), (mut reader, (enrollment, mut writer)))) = state;
             let ghost before = points.hist();
             let ghost latest = authority@.0;
             let (result, Ghost(update)) = self.native.compare_exchange(
@@ -422,14 +526,33 @@ impl QueueClaim {
                         acquired_reader = Some(lease);
                         reader = None;
                     }
+                    if writer.is_some() {
+                        let tracked parked = writer.tracked_unwrap();
+                        if !update.load_message_view.contains(parked.thread_view()) {
+                            let ghost startup = self.key@.4.unwrap().1;
+                            ThreadView::contains_trans(view@, old(view)@, startup);
+                            ThreadView::contains_trans(view@, startup, parked.thread_view());
+                        }
+                        ThreadView::contains_trans(view@, parked.thread_view(), parked.value().required_view());
+                        if update.load_message_view.contains(parked.thread_view()) {
+                            ThreadView::contains_trans(update.load_message_view, parked.thread_view(), parked.value().required_view());
+                        } else {
+                            let ghost startup = self.key@.4.unwrap().1;
+                            ThreadView::contains_trans(startup, parked.thread_view(), parked.value().required_view());
+                        }
+                        let tracked lease = WriterLease::resume(self.id(), latest + 1, parked, *view);
+                        assert(!lease.matches(self.id(), latest));
+                        acquired_writer = Some(lease);
+                        writer = None;
+                    }
                 } else {
                     assert(result == Err(true));
                     assert(before.get(update.load_timestamp) == Some((true, update.load_message_view)));
                 }
-                state = (points, ((authority, available), (reader, enrollment)));
+                state = (points, ((authority, available), (reader, (enrollment, writer))));
             }
         });
-        (acquired, Tracked(claim), Ghost(observation), Tracked(acquired_reader))
+        (acquired, Tracked(claim), Ghost(observation), Tracked(acquired_reader), Tracked(acquired_writer))
     }
 
     proof fn enroll_held(
@@ -445,7 +568,7 @@ impl QueueClaim {
             final(token)@ == (old(token)@.0, true, old(token)@.2, Some(lease.physical().id())),
             out.1.id() == self.enrollment_id(), out.1@ == Some(lease.physical().id()),
     {
-        let tracked (points, ((mut authority, available), (reader, (mut enrolled, pending)))) = state;
+        let tracked (points, ((mut authority, available), (reader, ((mut enrolled, pending), writer)))) = state;
         authority.agree(token);
         assert(reader.is_none() && available.is_none());
         let tracked mut initialized = pending.tracked_unwrap();
@@ -453,7 +576,7 @@ impl QueueClaim {
         let ghost reader_id = lease.physical().id();
         authority.update(token, (stamp, held, seen, Some(reader_id)));
         enrolled.update(&mut initialized, Some(reader_id));
-        ((points, ((authority, available), (reader, (enrolled, None)))), initialized)
+        ((points, ((authority, available), (reader, ((enrolled, None), writer)))), initialized)
     }
 
     /// Enrolls the initialized reader in an already-held consumer role.
@@ -520,6 +643,40 @@ impl QueueClaim {
         Tracked(enrolled)
     }
 
+    /// Enrolls the original writer before the held producer can release it.
+    #[inline(always)]
+    #[allow(dead_code, reason = "bounded startup enrolls the erased writer")]
+    pub(super) fn enroll_writer(
+        &self, Tracked(token): Tracked<&mut Claim>, Tracked(lease): Tracked<&WriterLease>,
+    ) -> (receipt: Tracked<ReaderEnrollment>)
+        requires
+            self.ready(), self.writer_role(), old(token).id() == self.id(), old(token)@.1, old(token)@.3.is_none(),
+            lease.matches(self.id(), old(token)@.0), self.writer_head() == Some(lease.progress().head()),
+        ensures
+            final(token).id() == old(token).id(),
+            final(token)@ == (old(token)@.0, true, old(token)@.2, Some(lease.progress().writer().id())),
+            receipt@.id() == self.enrollment_id(), receipt@@ == Some(lease.progress().writer().id()),
+        opens_invariants [self.namespace()]
+        no_unwind
+    {
+        proof { use_type_invariant(self); }
+        let tracked receipt;
+        open_atomic_invariant!(self.invariant.borrow().tracked_borrow().inner() => state => {
+            proof {
+                let tracked (points, ((mut authority, available), (reader, ((mut enrolled, pending), writer)))) = state;
+                authority.agree(token);
+                let tracked mut initialized = pending.tracked_unwrap();
+                let ghost (stamp, held, seen, _) = authority@;
+                let ghost id = Some(lease.progress().writer().id());
+                authority.update(token, (stamp, held, seen, id));
+                enrolled.update(&mut initialized, id);
+                state = (points, ((authority, available), (reader, ((enrolled, None), writer))));
+                receipt = initialized;
+            }
+        });
+        Tracked(receipt)
+    }
+
     #[inline(always)]
     #[allow(dead_code, reason = "checked consumer issuance clients authenticate the enrollment")]
     pub(super) fn authenticate_reader(
@@ -534,7 +691,7 @@ impl QueueClaim {
         open_atomic_invariant!(self.invariant.borrow().tracked_borrow().inner() => state => {
             proof {
                 state.1.0.0.agree(token);
-                state.1.1.1.0.agree(receipt);
+                state.1.1.1.0.0.agree(receipt);
             }
         });
     }
@@ -542,12 +699,16 @@ impl QueueClaim {
     #[inline(always)]
     pub(super) fn release(
         &self, Tracked(token): Tracked<Claim>, Tracked(view): Tracked<&mut ViewSeen>,
-        Tracked(reader): Tracked<Option<ReaderLease>>,
+        Tracked(reader): Tracked<Option<ReaderLease>>, Tracked(writer): Tracked<Option<WriterLease>>,
     )
         -> (released: Ghost<StoreData>)
         requires
             self.ready(), token.id() == self.id(), token@.1, old(view)@.contains(token@.2),
             self.reader_role() ==> ReaderLease::reader_id(reader) == token@.3,
+            self.writer_role() ==> WriterLease::writer_id(writer) == token@.3,
+            writer matches Some(lease) ==> self.writer_role() && lease.matches(self.id(), token@.0)
+                && self.writer_head() == Some(lease.progress().head())
+                && old(view)@.contains(lease.progress().required_view()),
             reader matches Some(lease) ==> self.reader_role() && lease.matches(self.id(), token@.0)
                 && lease.unclaimed() && self.reader_head() == Some(lease.head())
                 && old(view)@.contains(lease.required_view()),
@@ -562,7 +723,7 @@ impl QueueClaim {
         proof { use_type_invariant(self); }
         let ghost released;
         open_atomic_invariant!(self.invariant.borrow().tracked_borrow().inner() => state => {
-            let tracked (mut points, ((mut authority, _available), (_previous_reader, enrollment))) = state;
+            let tracked (mut points, ((mut authority, _available), (_previous_reader, (enrollment, _previous_writer)))) = state;
             let tracked mut token = token;
             let ghost before = points.hist();
             let ghost latest = authority@.0;
@@ -573,6 +734,18 @@ impl QueueClaim {
                 assert(authority@.1);
             }
             let ghost incoming = view@;
+            let tracked returned_writer;
+            proof {
+                returned_writer = if writer.is_some() {
+                    let tracked lease = writer.tracked_unwrap();
+                    let tracked (parked, seen) = lease.park(self.id(), latest, *view);
+                    *view = seen;
+                    Some(parked)
+                } else {
+                    None
+                };
+            }
+            let ghost before_release = view@;
             let Ghost(store) = self.native.store(false, Ordering::Release, Tracked(view), Tracked(&mut points));
             proof {
                 assert(latest < store.timestamp);
@@ -599,7 +772,14 @@ impl QueueClaim {
                 } else {
                     None
                 };
-                state = (points, ((authority, Some(token)), (returned, enrollment)));
+                ThreadView::contains_trans(view@, before_release, incoming);
+                if returned_writer.is_some() {
+                    let parked = returned_writer.unwrap();
+                    assert(parked.thread_view() == before_release);
+                    assert(store.message_view.contains(parked.thread_view()));
+                    assert(parked.value().valid());
+                }
+                state = (points, ((authority, Some(token)), (returned, (enrollment, returned_writer))));
             }
         });
         Ghost(released)
