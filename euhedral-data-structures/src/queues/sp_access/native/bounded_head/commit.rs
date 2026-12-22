@@ -65,7 +65,12 @@ impl QueueWord {
                 published: old(reader)@.ticket, seen: final(view)@, ..old(reader)@
             }),
             final(view)@.contains(old(view)@),
+            commit@.0.valid(), commit@.1.valid(),
             commit@.0.word().loc() == self.loc(), commit@.1.word().loc() == self.loc(),
+            sees_latest(commit@.0.word(), old(view)@, commit@.0.tip()),
+            sees_latest(commit@.1.word(), final(view)@, commit@.1.tip()),
+            commit@.1.positions() == commit@.0.positions().insert(
+                commit@.2.timestamp, 2 * old(reader)@.ticket),
             commit@.1.positions()[commit@.1.tip()] == 2 * final(reader)@.published,
             commit@.0.positions()[commit@.0.tip()] == 2 * old(reader)@.published,
             commit@.2.order == Ordering::Release,
