@@ -9,9 +9,9 @@ use super::super::encoding::Encoding;
 use super::active_chain::RootEffect;
 use super::backings::MemberId;
 use super::root_records::CohortAction;
+use super::slot_actor_custody::HeldActors;
 use super::slot_actors::{
-    HeadActorState, HeadActors, RosterInvariant, RosterState, actors_accounted, head_actor_storage,
-    registered_roster,
+    HeadActorState, HeadActors, RosterInvariant, RosterState, actors_accounted, registered_roster,
 };
 use super::tagged_actors::{SlotActors, reserved};
 use super::{ActorPhase, RawActorRight, SlotActor};
@@ -108,10 +108,10 @@ pub(in crate::pool::banked_lifo) proof fn move_cohort_actors(
     action: CohortAction, registration: (InstanceId, nat, InstanceId), selector: InstanceId,
     encoding: Encoding, previous: (u32, usize), next: (u32, usize),
     slot: u32, raw: Option<nat>, head_ns: int, backing_ns: int, root: RootEffect,
-    tracked actors: (head_actor_storage::Instance, head_actor_storage::state),
+    tracked actors: HeldActors,
     tracked edit: CohortActorEdit<'_>, tracked returned: Option<RawActorRight>,
     tracked credit: OpenInvariantCredit,
-) -> (tracked moved: ((head_actor_storage::Instance, head_actor_storage::state), CohortActorEffect))
+) -> (tracked moved: (HeldActors, CohortActorEffect))
     requires
         action.allows(encoding, previous, next),
         edit.accepts(action, registration.0, encoding.capacity(), slot, raw, head_ns, backing_ns),

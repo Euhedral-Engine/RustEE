@@ -345,6 +345,11 @@ pub(super) mod slot_actor_roster;
 pub(super) mod slot_actor_custody;
 
 #[cfg(verus_keep_ghost)]
+pub(super) use slot_actor_custody::HeldActors;
+#[cfg(not(verus_keep_ghost))]
+pub(super) type HeldActors = ();
+
+#[cfg(verus_keep_ghost)]
 #[path = "verus/slot_actors.rs"]
 pub(super) mod slot_actors;
 

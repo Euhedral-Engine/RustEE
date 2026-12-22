@@ -52,3 +52,9 @@ tokenized_state_machine! {
         fn put_inductive(pre: Self, post: Self, roster: HeadActorState) {}
     }
 }
+
+verus! {
+
+pub(in crate::pool::banked_lifo) type HeldActors = (head_actor_storage::Instance, head_actor_storage::state);
+
+} // verus!

@@ -15,8 +15,8 @@ use super::trusted::tags::{
     self, DependentRead, Generations, HeadInit, HeadMark, MarkObservation, ReadGuard, TagHistory,
 };
 use super::trusted::{
-    Activation, ChainStorage, CohortRoots, EpochRegistration, GateModel, LinkDirectory, Published,
-    RootChainStorage, StampLog,
+    Activation, ChainStorage, CohortRoots, EpochRegistration, GateModel, HeldActors, LinkDirectory,
+    Published, RootChainStorage, StampLog,
 };
 #[cfg(verus_keep_ghost)]
 use super::word::END;
@@ -56,7 +56,6 @@ type Design = (Option<Activation>, Recent);
 type TaggedState = (AtomicPointsTo<u64>, ((Design, StampLog::ledger), ChainStorage::state));
 type CohortHeld = ((RootChainStorage::state, StampLog::cohort_started), CohortRoots::state);
 type CohortState = (AtomicPointsTo<u64>, CohortHeld);
-type HeldActors = (head_actor_storage::Instance, head_actor_storage::state);
 type Contents = ((TaggedState, CohortState), HeldActors);
 type Inv = ObjectiveInvariant<Key, Contents, TagPred>;
 
