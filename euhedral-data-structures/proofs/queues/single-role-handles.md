@@ -50,6 +50,22 @@ exclusion of intervening writes. The [native SPSC cases](../../tests/spsc_queue.
 exercise both roles, refusal while held, reacquisition on the same queue
 after an ordered thread handoff, and reacquisition after unwind.
 
+An enrolled bounded consumer role carries its affine physical reader in the
+handle while held and in the same flag invariant while free. Enrollment binds
+one reader identity to that flag. The matching Release returns the reader
+under a view covering its progress. The successful Acquire moves it back into
+the reissued handle under the acquired view and the new claim stamp. The stamp
+of the earlier free write cannot authorize the reissued handle. The
+[role proof client](../../tests/unit/queues/core/actual_arc_role_control.rs)
+uses the flag's enrollment receipt to authenticate that identity after
+checkout.
+
+The public bounded constructor still needs to enroll its initialized reader
+before sharing the Core. Bounded construction without an initial handle needs
+to park that reader in the initially free flag. Exclusive cleanup still needs
+to withdraw the parked reader from the adopted allocation and establish
+visibility of the exact terminal slot records.
+
 ## Handle composition
 
 The [queue module](../../src/queues/queue.rs) groups the public constructors

@@ -1,6 +1,7 @@
 // verus: trusted
 mod chunk;
 mod consumer_claim;
+mod consumer_reader;
 mod core;
 mod core_config;
 mod partition_traversal;

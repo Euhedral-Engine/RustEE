@@ -10,6 +10,7 @@ use super::bounded_reuse_view::{acquire_covers_clear, covers_head_message};
 use super::bounded_spsc::{BoundedKey, RearReservation, Window, WindowParts};
 use super::front_history::{FrontMessage, classify_acquire, front_history, record_publication};
 use super::sp_credit::{published_latest, sees_latest};
+pub(in crate::queues) use crate::queues::consumer_reader::{PhysicalReader, ReaderProgress};
 use crate::queues::role_access::RoleRight;
 use crate::queues::sp_access::verus::HeadFloor;
 use core::sync::atomic::Ordering;
@@ -24,7 +25,6 @@ use vstd::arithmetic::div_mod::lemma_sub_mod_noop;
 use vstd::invariant::InvariantPredicate;
 use vstd::prelude::*;
 use vstd::resource::Loc;
-use vstd::resource::ghost_var::GhostVar;
 use vstd::resource::ghost_var::GhostVarAuth;
 
 verus! {
@@ -35,14 +35,6 @@ pub(in crate::queues) type CellHistory<V> = (AtomicPointsTo<V>, Ghost<(nat, Thre
 pub(in crate::queues) type Cells<V> = Map<usize, CellHistory<V>>;
 pub(in crate::queues) type Publications<V> = Map<usize, (int, FrontMessage<V>)>;
 
-pub(in crate::queues) ghost struct ReaderProgress {
-    pub ticket: int,
-    pub claimed: bool,
-    pub parked: bool,
-    pub seen: ThreadView,
-}
-
-pub(in crate::queues) type PhysicalReader = GhostVar<ReaderProgress>;
 
 #[verifier::reject_recursive_types(V)]
 #[verifier::reject_recursive_types(R)]

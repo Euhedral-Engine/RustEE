@@ -7,7 +7,7 @@ use super::{multi_permits_shared_ownership, single_requires_exclusive_ownership}
 #[cfg(verus_keep_ghost)]
 use crate::queues::core::assembly::arc_adoption::Unpublished;
 #[cfg(verus_keep_ghost)]
-use crate::queues::role_access::RoleRight;
+use crate::queues::{consumer_reader::ReaderLease, role_access::RoleRight};
 use std::marker::PhantomData;
 use std::sync::Arc;
 use vstd::prelude::*;
@@ -48,6 +48,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             consumer matches Some(right) ==> {
                 &&& right.matches(&core.role_fields().consumer_flag())
                 &&& consumer_seen@.contains(right.required_view())
+                &&& right.reader_id().is_none()
             },
         ensures
             *handles.0.arc() == core,
@@ -58,6 +59,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             handles.1.carried() == producer,
             producer.is_some() ==> handles.0.producer_here(&handles.1),
             handles.2.carried() == consumer,
+            handles.2.carried_reader().is_none(),
             consumer.is_some() ==> handles.0.consumer_here(&handles.2),
     )]
     pub(in crate::queues::queue) fn from_core_with_handles(
@@ -72,7 +74,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             queue.producer_handle()
         };
         let consumer = {
-            proof_with! { Tracked(consumer) }
+            proof_with! { Tracked(consumer), Tracked(None) }
             queue.consumer_handle()
         };
         proof! {
@@ -102,14 +104,19 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
 
     #[inline(always)]
     #[verus_spec(handle =>
-        with Tracked(custody): Tracked<Option<RoleRight>>
+        with Tracked(custody): Tracked<Option<RoleRight>>, Tracked(reader): Tracked<Option<ReaderLease>>
         requires
             custody.is_some() == !C::MULTI,
             custody matches Some(right) ==> right.matches(&self.arc().role_fields().consumer_flag()),
-        ensures handle.arc() == self.arc(), handle.carried() == custody,
+            custody matches Some(right) ==> right.reader_id() == ReaderLease::reader_id(reader),
+            reader matches Some(lease) ==> custody matches Some(right) && {
+                &&& lease.matches(self.arc().role_fields().consumer_flag().id(), right.stamp())
+                &&& lease.unclaimed()
+            },
+        ensures handle.arc() == self.arc(), handle.carried() == custody, handle.carried_reader() == reader,
     )]
     fn consumer_handle(&self) -> Consumer<T, C, S> {
-        let handle = verus_exec_expr! { Consumer { core: Arc::clone(&self.core), role: PhantomData, custody: Tracked(custody) } };
+        let handle = verus_exec_expr! { Consumer { core: Arc::clone(&self.core), role: PhantomData, custody: Tracked(custody), reader: Tracked(reader) } };
         proof! {
             self.bind_arc();
             handle.bind_arc();
@@ -135,9 +142,9 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     fn acquire_producer(&self) -> Option<Producer<T, P, S>> {
         proof! { self.bind_arc(); }
         let flag = self.core.role_flags().producer();
-        proof_decl! { let tracked right; let ghost _receipt; }
+        proof_decl! { let tracked right; let ghost _receipt; let tracked _reader; }
         let acquired = {
-            proof_with! { Tracked(view), Tracked(live) => (Tracked(right), Ghost(_receipt)) }
+            proof_with! { Tracked(view), Tracked(live) => (Tracked(right), Ghost(_receipt), Tracked(_reader)) }
             flag.try_take()
         };
         if !acquired {
@@ -172,16 +179,16 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     fn acquire_consumer(&self) -> Option<Consumer<T, C, S>> {
         proof! { self.bind_arc(); }
         let flag = self.core.role_flags().consumer();
-        proof_decl! { let tracked right; let ghost _receipt; }
+        proof_decl! { let tracked right; let ghost _receipt; let tracked reader; }
         let acquired = {
-            proof_with! { Tracked(view), Tracked(live) => (Tracked(right), Ghost(_receipt)) }
+            proof_with! { Tracked(view), Tracked(live) => (Tracked(right), Ghost(_receipt), Tracked(reader)) }
             flag.try_take()
         };
         if !acquired {
             return None;
         }
         let handle = {
-            proof_with! { Tracked(right) }
+            proof_with! { Tracked(right), Tracked(reader) }
             self.consumer_handle()
         };
         proof! {
@@ -223,7 +230,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             C::MULTI ==> result.is_some(),
             result matches Some(handle) ==> {
                 &&& handle.arc() == self.arc()
-                &&& if C::MULTI { handle.carried().is_none() } else {
+                &&& if C::MULTI { handle.carried().is_none() && handle.carried_reader().is_none() } else {
                     self.consumer_here(&handle) && handle.can_use(final(view)@)
                 }
             },
@@ -233,7 +240,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         if C::MULTI {
             proof! { ThreadView::contains_refl(view@); }
             let handle = {
-                proof_with! { Tracked(None) }
+                proof_with! { Tracked(None), Tracked(None) }
                 self.consumer_handle()
             };
             Some(handle)
@@ -259,7 +266,7 @@ impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Multi, S> {
     /// Creates a consumer handle.
     pub fn consumer(&self) -> Consumer<T, Multi, S> {
         proof! { multi_permits_shared_ownership(); }
-        proof_with! { Tracked(None) }
+        proof_with! { Tracked(None), Tracked(None) }
         self.consumer_handle()
     }
 }
@@ -282,9 +289,9 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
 #[verus_verify]
 impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     #[inline]
-    #[verus_spec(handle => ensures handle.arc() == self.arc(), handle.carried().is_none())]
+    #[verus_spec(handle => ensures handle.arc() == self.arc(), handle.carried().is_none(), handle.carried_reader().is_none())]
     pub(in crate::queues::queue) fn clone_handle(&self) -> Self {
-        let handle = verus_exec_expr! { Self { core: Arc::clone(&self.core), role: PhantomData, custody: Tracked(None) } };
+        let handle = verus_exec_expr! { Self { core: Arc::clone(&self.core), role: PhantomData, custody: Tracked(None), reader: Tracked(None) } };
         proof! {
             self.bind_arc();
             handle.bind_arc();
