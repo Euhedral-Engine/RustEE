@@ -2,6 +2,8 @@
 //! Publishing a proposed cohort root from a reserved slot.
 
 #[cfg(verus_keep_ghost)]
+use super::free_ids::CandidateLoan;
+#[cfg(verus_keep_ghost)]
 use super::references::ReferenceCount;
 #[cfg(verus_keep_ghost)]
 use super::trusted::SlotActorCatalog;
@@ -43,14 +45,19 @@ impl BankedLifo {
             Ghost(previous): Ghost<(u32, usize)>, Ghost(following): Ghost<(u32, usize)>,
             Tracked(proposal): Tracked<RootProposal>, Tracked(edit): Tracked<RootEdit>,
             Tracked(pin): Tracked<Option<(&ReferenceCount, ReferenceUnits)>>,
-            Tracked(catalog): Tracked<Option<&SlotActorCatalog>>, Tracked(actors): Tracked<CohortActorEdit<'_>>
+            Tracked(catalog): Tracked<Option<&SlotActorCatalog>>, Tracked(actors): Tracked<CohortActorEdit<'_>>, Tracked(loan): Tracked<CandidateLoan>
             -> receipt: Tracked<(CohortCas, Option<RootProposal>, Option<RootEdit>, Option<ReferenceUnits>,
-                Option<DebtCommitted>, CohortActorEffect)>
+                Option<DebtCommitted>, CohortActorEffect, Option<CandidateLoan>)>
         requires
             head.uses(self, link_ns), self.record_allocation_shape(), self.owns_debt_registry(),
             self.backing_namespace() != head.fast.tagged.namespace(),
             self.debt_namespace() != self.backing_namespace(), self.debt_namespace() != head.fast.tagged.namespace(),
             expected != UNINITIALIZED && next != UNINITIALIZED,
+            actors.actor.is_none(),
+            self.free_records.inventory_namespace() != head.fast.tagged.namespace(),
+            self.free_records.inventory_namespace() != self.backing_namespace(),
+            loan.belongs_to(self.free_records.inventory_id(), self.free_records.proposal_registry()),
+            loan.occupation() == proposal.0.value().binding.occupation,
             self.encoding.valid(previous.0, previous.1) && self.encoding.word(previous.0, previous.1) == expected,
             self.encoding.valid(following.0, following.1) && self.encoding.word(following.0, following.1) == next,
             CohortRecords::proposed_root(self.encoding, previous, following, self.free_records.start_id(),
@@ -63,7 +70,7 @@ impl BankedLifo {
             ({
                 let slot = proposal.0.value().fields.slot;
                 let raw = if pin.is_some() { pin.unwrap().1.raw_actor() } else { None };
-                actors.accepts(CohortAction::Push, self.slot_actor_id(), self.capacity(),
+                actors.with_actor(Some(loan.actor())).accepts(CohortAction::Push, self.slot_actor_id(), self.capacity(),
                     slot.point.hist().value(slot.last), raw, head.fast.tagged.namespace(), self.backing_namespace())
             }),
             pin.is_some() == self.encoding.record_id(previous.1),
@@ -84,6 +91,7 @@ impl BankedLifo {
             },
         ensures
             final(view)@.contains(old(view)@),
+            receipt@.6 == if pushed { None } else { Some(loan) },
             ({
                 let cas = receipt@.0;
                 let tagged = &head.fast.tagged;
@@ -139,12 +147,13 @@ impl BankedLifo {
             head.project_inline_backing(self, link_ns);
             let tracked backing = self.allocator_backing();
             let tracked debts = self.allocator_debts();
+            let tracked inventory = self.free_records.inventory();
             let tracked changed;
         }
         let result = {
             proof_with! { Tracked(view), Tracked(Some(proposal)), Tracked(None), Tracked(None),
             Ghost(previous), Ghost(following), Ghost(CohortAction::Push), Tracked(edit),
-            Tracked(backing), Tracked(debts), Tracked(pin), Tracked(catalog), Tracked(actors) => Tracked(changed) }
+            Tracked(backing), Tracked(debts), Tracked(pin), Tracked(catalog), Tracked(actors), Tracked(Some((inventory, loan))) => Tracked(changed) }
             head.fast.tagged.compare_cohort(expected, next)
         };
         proof_decl! {
@@ -152,7 +161,7 @@ impl BankedLifo {
                 changed.8.project_transition(CohortAction::Push, self.slot_actor_id(), self.capacity(),
                     changed.4.unwrap(), previous.0 as nat);
             }
-            let tracked receipt = (changed.0, changed.1, changed.3, changed.5, changed.6, changed.8);
+            let tracked receipt = (changed.0, changed.1, changed.3, changed.5, changed.6, changed.8, changed.9);
         }
         proof_with! { |= Tracked(receipt) }
         result.is_ok()
