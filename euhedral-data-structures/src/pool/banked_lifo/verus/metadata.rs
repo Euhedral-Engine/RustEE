@@ -14,7 +14,7 @@ use super::IdStart;
 use super::epoch_charges::epoch_charges;
 use super::epoch_refs::EpochZero;
 use super::epoch_word::{EpochReset, EpochWriter};
-use super::id_model::IdLease;
+use super::id_model::{IdLease, OccupationId};
 use super::record_fields::VacantRecord;
 
 verus! {
@@ -42,11 +42,12 @@ pub ghost struct MetadataBinding {
     pub key: MetadataKey,
     pub instance: InstanceId,
     pub bit: u32,
+    pub occupation: OccupationId,
 }
 
 impl MetadataBinding {
     pub(in crate::pool::banked_lifo) open spec fn registered_by(self, ready: IdStart::ready) -> bool {
-        let (capacity, words, keys) = ready.value();
+        let (capacity, words, keys, inventory) = ready.value();
         &&& ready.key() == ()
         &&& ready.instance_id() == self.key.registry
         &&& self.key.index < capacity
@@ -54,6 +55,7 @@ impl MetadataBinding {
         &&& self.key.index / 64 < words.len()
         &&& words[(self.key.index / 64) as int].1 == self.instance
         &&& self.bit == (self.key.index % 64) as u32
+        &&& self.occupation.inventory == inventory && self.occupation.index == self.key.index
     }
 
     pub(in crate::pool::banked_lifo) open spec fn matches(self, ids: &FreeIds, id: usize) -> bool {
@@ -61,6 +63,7 @@ impl MetadataBinding {
         &&& ids.word_at(id).is_some()
         &&& ids.word_at(id).unwrap().1 == self.instance
         &&& self.bit == (id % 64) as u32
+        &&& self.occupation.inventory == ids.inventory_id() && self.occupation.index == id
         &&& ids.keys().dom().contains(id as nat)
         &&& ids.keys()[id as nat] == self.key
     }
@@ -169,7 +172,7 @@ pub tracked struct EpochSlot {
 
 impl EpochSlot {
     pub closed spec fn binding(self) -> MetadataBinding {
-        MetadataBinding { key: self.key, instance: self.bit.instance_id(), bit: self.bit.bit() }
+        MetadataBinding { key: self.key, instance: self.bit.instance_id(), bit: self.bit.bit(), occupation: self.bit.occupation_id() }
     }
 
     pub open spec fn key(self) -> MetadataKey { self.binding().key }
@@ -234,6 +237,7 @@ impl EpochSlot {
         ensures
             slot.key() == key, slot.ready(view), slot.binding().matches(ids, id), slot.reset() == writer@,
             slot.binding().instance == bit.instance_id(), slot.binding().bit == bit.bit(),
+            slot.binding().occupation == bit.occupation_id(),
             slot.binding().registered_by(ready),
     {
         ids.registered_key(id);
@@ -250,6 +254,7 @@ impl EpochSlot {
             ids.wf(), ids.started(*ready), ids.keys().dom().contains(id as nat),
             ids.keys()[id as nat] == self.key(), self.key().index == id, self.key().registry == ids.start_id(),
         ensures ids.owns(id, returned.0), returned.1.ready_at(self.key(), view),
+            returned.0.occupation_id() == self.binding().occupation,
     {
         self.binding().matches_directory(ids, id, &self.registry, ready);
         (self.bit, MetadataVacancy::for_epoch(VacantEpoch { zero, writer: self.writer }))
