@@ -218,9 +218,11 @@ fn the_growing_core_samples_the_original_tail_and_epoch() {
         let tracked words;
         let tracked producer;
         let tracked producer_seen;
+        let tracked slots;
+        let tracked first_owner;
     }
     let core = {
-        proof_with! { => (Tracked(producer), Tracked(producer_seen), _, _, _, _, Tracked(words)) }
+        proof_with! { => (Tracked(producer), Tracked(producer_seen), _, _, Tracked(slots), _, Tracked(words), Tracked(first_owner)) }
         Core::<u64>::new(4, 0, true, false)
     };
     proof_decl! {
@@ -235,6 +237,7 @@ fn the_growing_core_samples_the_original_tail_and_epoch() {
     };
     proof! {
         assert(producer.is_some());
+        assert(core.growing_first_chunk_matches(slots.0@, first_owner));
         assert(producer_seen@.contains(producer.unwrap().required_view()));
         assert(!exhausted);
         assert(tickets.positions().tail == 0 && tickets.positions().epoch == tickets.positions().window);
