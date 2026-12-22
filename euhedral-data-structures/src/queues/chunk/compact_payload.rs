@@ -1,6 +1,7 @@
 // verus: proven
 //! Exact pointer-word publication, access, and retirement for compact slots.
 
+pub(super) mod bounded_release;
 mod native;
 
 pub(in crate::queues) use super::boxed_storage::CompactBoundedState;
@@ -171,6 +172,35 @@ impl<T: CompactPointer> PointerSlot<T> {
     }
 
     #[inline(always)]
+    #[verus_spec(raw =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> staged: Tracked<ViewAt<CompactLease<T>>>
+        ensures
+            staged@.value().pointer() == raw, staged@.value().value() == value,
+            final(view)@ == staged@.thread_view(),
+            staged@.thread_view().contains(staged@.value().initialized_at()),
+            final(view)@.contains(old(view)@),
+            raw.addr() != 0, raw.addr() != LINK_ADDRESS, raw.addr() & 1usize == 0,
+        opens_invariants any
+        no_unwind
+    )]
+    fn stage_payload(value: T) -> *mut u8 {
+        let (raw, _lease, _seen) = native::encode(value);
+        debug_assert!(
+            raw.addr() != 0 && raw.addr() != LINK_ADDRESS && (raw.addr() & 1) == 0,
+            "CompactPointer::into_raw must return a non-null, 2-byte-aligned pointer"
+        );
+        proof_decl! {
+            let ghost raw_address = raw.addr();
+            assert(raw_address != LINK_ADDRESS) by (bit_vector)
+                requires raw_address & 1usize == 0, LINK_ADDRESS == 1;
+            let tracked (owner, ready) = ViewAt::new_incl(_lease.get(), view.join(_seen.get()));
+            *view = ready;
+        }
+        proof_with! { |= Tracked(owner) }
+        raw
+    }
+
+    #[inline(always)]
     #[allow(
         clippy::unused_unit,
         reason = "the proof returns the compact publication"
@@ -195,18 +225,16 @@ impl<T: CompactPointer> PointerSlot<T> {
         no_unwind
     )]
     pub(super) fn publish_payload(&self, value: T) {
-        let (raw, _lease, _seen) = native::encode(value);
-        debug_assert!(
-            raw.addr() != 0 && raw.addr() != LINK_ADDRESS && (raw.addr() & 1) == 0,
-            "CompactPointer::into_raw must return a non-null, 2-byte-aligned pointer"
-        );
         proof_decl! {
             let ghost before = *point;
             let ghost start = view@;
-            let tracked (owner, ready) = ViewAt::new_incl(_lease.get(), view.join(_seen.get()));
-            *view = ready;
+            let tracked owner;
             let tracked write;
         }
+        let raw = {
+            proof_with! { Tracked(view) => Tracked(owner) }
+            Self::stage_payload(value)
+        };
         {
             proof_with! { Tracked(point), Tracked(view) => Tracked(write) }
             self.ptr.publish_value(raw);

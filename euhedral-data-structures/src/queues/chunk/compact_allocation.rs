@@ -6,9 +6,15 @@ use crate::collections::vec_support::{vec_push_reserved, vec_with_capacity};
 #[cfg(verus_keep_ghost)]
 use crate::queues::queue_utils::LINK_ADDRESS;
 #[cfg(verus_keep_ghost)]
+use crate::queues::sp_access::verus::HeadFloor;
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::bounded_physical::live::{PhysicalWriter, WriterProgress};
+#[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::{
     PhysicalInvariant, PhysicalReader, ReaderProgress, install,
 };
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::bounded_reuse_view::covers_head_message;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_spsc::{BoundedKey, Window};
 #[cfg(verus_keep_ghost)]
@@ -93,13 +99,16 @@ proof fn compact_vacancies(len: usize) -> (tracked rights: Map<usize, ()>)
 pub(in crate::queues) proof fn install_physical<T: CompactPointer, R: Objective>(
     slots: Seq<PointerSlot<T>>, key: BoundedKey, namespace: int,
     records: spec_fn(usize, R, AtomicPointsTo<*mut u8>, crate::queues::verus::front_history::FrontMessage<*mut u8>) -> bool,
-    tracked init: CompactInitialization, tracked window: Window<R>,
-) -> (tracked out: (PhysicalInvariant<R, (), *mut u8>, PhysicalReader, ViewSeen))
+    tracked init: CompactInitialization, tracked window: Window<R>, floor: HeadFloor, producer_seen: ThreadView,
+) -> (tracked out: (PhysicalInvariant<R, (), *mut u8>, PhysicalReader, ViewSeen, PhysicalWriter))
     requires
         initialized_compact(slots, init.0, init.1@),
         slots.len() == key.cells.len(), slots.len() <= usize::MAX,
         forall |i: usize| i < slots.len() ==> #[trigger] slots[i as int].bounded_word() == key.cells[i as int],
         window.valid(key), window.first() == 0, window.end() == 0,
+        covers_head_message(window.head, floor), producer_seen.contains(floor.seen),
+        window.tickets.visible(producer_seen),
+        window.tickets.positions().epoch == floor.position + 2 * key.capacity,
         window.claim.is_none(), window.reservation().is_none(),
         window.head_ticket() == 0, window.tail_ticket() == 0,
         window.released == 0, window.cleared == 0,
@@ -112,7 +121,9 @@ pub(in crate::queues) proof fn install_physical<T: CompactPointer, R: Objective>
         out.0.constant().vacant == (|_index: usize, _vacant: (), _seen: ThreadView| true),
         out.0.constant().reader == out.1.id(), out.0.constant().initial == out.2@,
         out.0.namespace() == namespace,
-        out.1@ == (ReaderProgress { ticket: 0, claimed: false, seen: init.1@ }),
+        out.0.constant().writer == out.3.id(),
+        out.3@ == (WriterProgress { tickets: window.tickets, end: 0, seen: producer_seen, floor }),
+        out.1@ == (ReaderProgress { ticket: 0, claimed: false, parked: false, seen: init.1@ }),
         out.2@ == init.1@,
 {
     let tracked (cells, initialized) = init;
@@ -126,9 +137,9 @@ pub(in crate::queues) proof fn install_physical<T: CompactPointer, R: Objective>
         assert(slots[i as int].bounded_word() == key.cells[i as int]);
     };
     let tracked vacancies = compact_vacancies(slots.len() as usize);
-    let tracked (invariant, reader) =
-        install(key, ptr::null_mut::<u8>(), compact_payload_word(), initialized@, namespace, records, |_, _, _| true, vacancies, window, cells);
-    (invariant, reader, initialized)
+    let tracked (invariant, reader, writer) =
+        install(key, ptr::null_mut::<u8>(), compact_payload_word(), initialized@, namespace, records, |_, _, _| true, vacancies, window, cells, floor, producer_seen);
+    (invariant, reader, initialized, writer)
 }
 
 } // verus!

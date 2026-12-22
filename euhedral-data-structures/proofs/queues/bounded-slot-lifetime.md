@@ -1,0 +1,43 @@
+# Bounded slot lifetime and publication
+
+## The original allocation
+
+A bounded queue uses the slot array allocated by its constructor for its
+whole lifetime. Its initial permissions identify that allocation, both
+physical chunk cursors, and each slot's initialized history. Registering
+the owning Arc preserves those identities. The consumer reads the head
+chunk through its owned cursor. The producer reads the tail chunk with
+Relaxed. Both resolve to the original pointer, including its provenance.
+A slot reference borrows the Core, so removing the owning Arc cannot
+end the allocation while the reference is still in use. See the
+[bounded slot loans](../../src/queues/core/assembly/bounded_loan.rs).
+
+## Publishing to the rear
+
+The producer's cached head observation establishes room for a specific
+ticket. Its mapped slot must be vacant in the producer's view. On a
+later turn through that slot, the head Release that passed the previous
+ticket carries the view of the prior EMPTY write. The producer must
+have acquired that head message before it can reuse the slot.
+
+For compact items, the conversion stages custody before the shared
+invariant opens. The pointer Release writes one word at the selected
+slot. Its receipt identifies the physical history entry and the
+original item placed in the FIFO. A consumer Acquire can observe that
+publication or an earlier EMPTY allowed by its view. A reader can
+return its progress permission after finishing any front claim.
+See [rear admission](../../src/queues/verus/bounded_physical/rear.rs)
+and [compact publication](../../src/queues/chunk/compact_payload/bounded_release.rs).
+
+## Checked callers and public dispatch
+
+The [bounded slot proof clients](../../tests/unit/queues/chunk/typed_terminal.rs)
+construct a real Core, attach the original slot permissions, and
+register the owning Arc. They exercise the original slot loans, tagged
+and compact Acquire, and compact publication and reader handback.
+
+Public offer and poll still need to carry these permissions through role
+handoff, actual cursor sampling and commit, and the consumer's take and
+clear. The tagged producer still needs to join its value-cell write to
+the shared Release. Final cleanup needs a completed reader handback and
+a receiving view that covers the retained payloads.
