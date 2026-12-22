@@ -40,6 +40,8 @@ impl<R> Window<R> {
             final(self).head == old(self).head, final(self).tickets == old(self).tickets,
             final(self).first() == old(self).first(), final(self).end() == old(self).end(),
             final(self).rights == old(self).rights, final(self).retired == old(self).retired,
+            final(self).claim == old(self).claim, final(self).cleared == old(self).cleared,
+            final(self).released == old(self).released,
             final(self).end() - key.cells.len() < floor.position / 2,
     {
         assert(self.head.positions()[floor.stamp] % 2 == 0);

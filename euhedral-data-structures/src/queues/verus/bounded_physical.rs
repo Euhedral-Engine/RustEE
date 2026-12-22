@@ -1,0 +1,511 @@
+// verus: proven
+//! Physical slot histories and the consumer's separate visibility floor.
+
+use super::bounded_reuse_view::{acquire_covers_clear, covers_head_message};
+use super::bounded_spsc::{BoundedKey, RearReservation, Window, WindowParts};
+use super::front_history::{FrontMessage, classify_acquire, front_history, record_publication};
+use super::sp_credit::{published_latest, sees_latest};
+use crate::queues::role_access::RoleRight;
+use crate::queues::sp_access::verus::HeadFloor;
+use core::sync::atomic::Ordering;
+use euhedral_weak_memory::atomic_weak::{
+    AtomicPointsTo, LoadData, StoreData, group_view_history, load_acquire, store_relaxed,
+    store_release,
+};
+use euhedral_weak_memory::invariant::ObjectiveInvariant;
+use euhedral_weak_memory::thread_view::{Objective, ThreadView, group_thread_view_axioms};
+use vstd::arithmetic::div_mod::lemma_small_mod;
+use vstd::arithmetic::div_mod::lemma_sub_mod_noop;
+use vstd::invariant::InvariantPredicate;
+use vstd::prelude::*;
+use vstd::resource::Loc;
+use vstd::resource::ghost_var::GhostVar;
+use vstd::resource::ghost_var::GhostVarAuth;
+
+verus! {
+
+broadcast use {group_view_history, group_thread_view_axioms};
+
+pub(in crate::queues) type CellHistory<V> = (AtomicPointsTo<V>, Ghost<(nat, ThreadView)>);
+pub(in crate::queues) type Cells<V> = Map<usize, CellHistory<V>>;
+pub(in crate::queues) type Publications<V> = Map<usize, (int, FrontMessage<V>)>;
+
+pub(in crate::queues) ghost struct ReaderProgress {
+    pub ticket: int,
+    pub claimed: bool,
+    pub seen: ThreadView,
+}
+
+pub(in crate::queues) type PhysicalReader = GhostVar<ReaderProgress>;
+
+pub(in crate::queues) ghost struct PhysicalKey<V> {
+    pub window: BoundedKey,
+    pub vacancy: V,
+    pub initial: ThreadView,
+    pub reader: Loc,
+}
+
+impl<V> PhysicalKey<V> {
+    pub(in crate::queues) open spec fn index(self, ticket: int) -> usize {
+        (ticket % self.window.cells.len() as int) as usize
+    }
+}
+
+pub(in crate::queues) open spec fn current<V>(
+    publication: Publications<V>, index: usize,
+) -> Option<FrontMessage<V>> {
+    if publication.contains_key(index) { Some(publication[index].1) } else { None }
+}
+
+pub(in crate::queues) open spec fn cell_valid<V>(
+    key: PhysicalKey<V>, index: usize, cell: CellHistory<V>,
+    release: Option<FrontMessage<V>>, reader: ThreadView,
+) -> bool {
+    let (point, empty) = cell;
+    &&& index < key.window.cells.len()
+    &&& point.loc() == key.window.cells[index as int]
+    &&& reader.contains(empty@.1)
+    &&& point.get_timestamp(empty@.1) matches Some(seen) && empty@.0 <= seen
+    &&& front_history(point, empty@.0, key.vacancy, release)
+}
+
+pub(in crate::queues) open spec fn agrees_with_window<V, R>(
+    key: PhysicalKey<V>, window: Window<R>, publication: Publications<V>, index: usize,
+) -> bool {
+    let (ticket, message) = publication[index];
+    &&& index == key.index(ticket)
+    &&& if window.first() <= ticket < window.end() {
+        window.rights[ticket].1@ == message.stamp
+    } else {
+        &&& ticket + 1 == window.first()
+        &&& window.claim matches Some(claim)
+            && claim.loc == key.window.cells[index as int] && claim.stamp == message.stamp
+    }
+}
+
+pub(in crate::queues) open spec fn vacancy_origin<R, V>(
+    key: PhysicalKey<V>, window: Window<R>, i: usize, cell: CellHistory<V>,
+) -> bool {
+    if window.retired.contains_key(i as int) {
+        let cleared = window.retired[i as int]@;
+        cleared.clear == cell.1@.0 && cleared.seen == cell.1@.1
+    } else {
+        key.initial.contains(cell.1@.1)
+    }
+}
+
+pub(in crate::queues) open spec fn physical_valid<R, V>(
+    key: PhysicalKey<V>, window: Window<R>, cells: Cells<V>, publication: Publications<V>,
+    reader: ReaderProgress,
+) -> bool {
+    &&& window.valid(key.window)
+    &&& key.window.cells.len() <= usize::MAX
+    &&& reader.ticket == window.first()
+    &&& reader.claimed == window.claim.is_some()
+    &&& reader.seen.contains(key.initial)
+    &&& forall |i: usize| #[trigger] cells.contains_key(i) <==> i < key.window.cells.len()
+    &&& forall |i: usize| i < key.window.cells.len() ==> {
+        let cell = #[trigger] cells[i];
+        &&& cell_valid(key, i, cell, current(publication, i), reader.seen)
+        &&& vacancy_origin(key, window, i, cell)
+    }
+    &&& forall |i: usize| #[trigger] publication.contains_key(i) ==>
+        i < key.window.cells.len() && agrees_with_window(key, window, publication, i)
+    &&& forall |ticket: int| #[trigger] window.rights.contains_key(ticket) ==> {
+        let i = key.index(ticket);
+        &&& publication.contains_key(i)
+        &&& publication[i].0 == ticket
+    }
+    &&& window.claim matches Some(claim) ==> {
+        let i = key.index(window.first() - 1);
+        &&& publication.contains_key(i)
+        &&& publication[i].0 == window.first() - 1
+    }
+}
+
+pub(in crate::queues) type PhysicalParts<R, V> = (
+    WindowParts<R>, (Cells<V>, (Ghost<Publications<V>>, GhostVarAuth<ReaderProgress>)),
+);
+
+pub(in crate::queues) struct PhysicalInterval;
+
+impl<R: Objective, V> InvariantPredicate<PhysicalKey<V>, PhysicalParts<R, V>> for PhysicalInterval {
+    closed spec fn inv(key: PhysicalKey<V>, parts: PhysicalParts<R, V>) -> bool {
+        let (window, (cells, (publication, reader))) = parts;
+        &&& reader.id() == key.reader
+        &&& physical_valid(key, Window::from_parts(window), cells, publication@, reader@)
+    }
+}
+
+pub(in crate::queues) type PhysicalInvariant<R, V> =
+    ObjectiveInvariant<PhysicalKey<V>, PhysicalParts<R, V>, PhysicalInterval>;
+
+pub(in crate::queues) proof fn physical_parts_valid<R: Objective, V>(
+    key: PhysicalKey<V>, parts: PhysicalParts<R, V>,
+)
+    requires PhysicalInterval::inv(key, parts),
+    ensures parts.1.1.1.id() == key.reader,
+        physical_valid(key, Window::from_parts(parts.0), parts.1.0, parts.1.1.0@, parts.1.1.1@),
+{}
+
+pub(in crate::queues) proof fn pack_physical<R: Objective, V>(
+    key: PhysicalKey<V>, tracked window: Window<R>, tracked cells: Cells<V>,
+    publication: Publications<V>, tracked reader: GhostVarAuth<ReaderProgress>,
+) -> (tracked parts: PhysicalParts<R, V>)
+    requires reader.id() == key.reader, physical_valid(key, window, cells, publication, reader@),
+    ensures PhysicalInterval::inv(key, parts),
+        Window::from_parts(parts.0) == window, parts.1.0 == cells,
+        parts.1.1.0@ == publication, parts.1.1.1 == reader,
+{
+    (window.pack(key.window), (cells, (Ghost(publication), reader)))
+}
+
+/// Takes the original initialized histories before either role can use the window.
+pub(in crate::queues) proof fn install<R: Objective, V>(
+    key: BoundedKey, vacancy: V, initialized: ThreadView, namespace: int,
+    tracked window: Window<R>, tracked cells: Cells<V>,
+) -> (tracked out: (PhysicalInvariant<R, V>, PhysicalReader))
+    requires
+        window.valid(key), window.first() == 0, window.end() == 0,
+        window.claim.is_none(), window.reservation().is_none(),
+        window.head_ticket() == 0, window.tail_ticket() == 0,
+        window.released == 0, window.cleared == 0,
+        window.rights == Map::empty(), window.retired == Map::empty(),
+        key.cells.len() <= usize::MAX,
+        forall |i: usize| #[trigger] cells.contains_key(i) <==> i < key.cells.len(),
+        forall |i: usize| i < key.cells.len() ==> {
+            let (point, ready) = #[trigger] cells[i];
+            &&& point.loc() == key.cells[i as int]
+            &&& point.hist().is_singleton(ready@.0, (vacancy, ready@.1))
+            &&& point.get_timestamp(ready@.1) matches Some(seen) && ready@.0 <= seen
+            &&& initialized.contains(ready@.1)
+        },
+    ensures
+        out.0.constant() == (PhysicalKey { window: key, vacancy, initial: initialized, reader: out.1.id() }),
+        out.0.namespace() == namespace,
+        out.1@ == (ReaderProgress { ticket: 0, claimed: false, seen: initialized }),
+{
+    let tracked (reader, owner) = GhostVarAuth::new(ReaderProgress {
+        ticket: 0, claimed: false, seen: initialized,
+    });
+    let ghost physical = PhysicalKey { window: key, vacancy, initial: initialized, reader: owner.id() };
+    let ghost publication = Map::<usize, (int, FrontMessage<V>)>::empty();
+    assert forall |i: usize| i < key.cells.len() implies {
+        let cell = #[trigger] cells[i];
+        &&& cell_valid(physical, i, cell, None, initialized)
+        &&& vacancy_origin(physical, window, i, cell)
+    } by {
+        assert(cells[i].0.hist().get_value(cells[i].1@.0) == Some(vacancy));
+    };
+    let tracked state = pack_physical(physical, window, cells, publication, reader);
+    (ObjectiveInvariant::new(physical, state, namespace), owner)
+}
+
+
+/// Consumes the FIFO right only when the physical Acquire observed its publication.
+pub(in crate::queues) proof fn receive<R: Objective, V>(
+    key: PhysicalKey<V>, tracked parts: PhysicalParts<R, V>, tracked owner: &mut PhysicalReader,
+    before: ThreadView, after: ThreadView, observed: V, read: LoadData,
+) -> (tracked out: (PhysicalParts<R, V>, Option<R>))
+    requires
+        PhysicalInterval::inv(key, parts),
+        old(owner).id() == key.reader, !old(owner)@.claimed,
+        before.contains(old(owner)@.seen),
+        read.order == Ordering::Acquire,
+        load_acquire(parts.1.0[key.index(old(owner)@.ticket)].0, before, after,
+            observed, read.timestamp, read.message_view),
+    ensures
+        PhysicalInterval::inv(key, out.0),
+        final(owner).id() == old(owner).id(),
+        final(owner)@.seen == old(owner)@.seen,
+        out.0.1.0 == parts.1.0, out.0.1.1.0@ == parts.1.1.0@,
+        out.1.is_none() ==> Window::from_parts(out.0.0) == Window::from_parts(parts.0) && final(owner)@ == old(owner)@ && observed == key.vacancy,
+        out.1 matches Some(right) ==> {
+            &&& final(owner)@.ticket == old(owner)@.ticket + 1
+            &&& final(owner)@.claimed
+            &&& right == Window::from_parts(parts.0).rights[old(owner)@.ticket].0
+            &&& Window::from_parts(out.0.0).rights
+                == Window::from_parts(parts.0).rights.remove(old(owner)@.ticket)
+            &&& Window::from_parts(out.0.0).retired == Window::from_parts(parts.0).retired
+        },
+{
+    physical_parts_valid(key, parts);
+    let tracked (window_parts, (cells, (Ghost(publication), mut reader))) = parts;
+    let tracked mut window = Window::unpack(window_parts, key.window);
+    reader.agree(owner);
+    let ghost ticket = owner@.ticket;
+    let ghost index = key.index(ticket);
+    let ghost (point, empty) = cells[index];
+    let ghost snapshot = window;
+    assert(index < key.window.cells.len());
+    assert(cell_valid(key, index, cells[index], current(publication, index), owner@.seen));
+    point.get_timestamp_monotonic(before, empty@.1);
+    classify_acquire(point, before, after, empty@.0, key.vacancy, current(publication, index), observed, read);
+    if read.timestamp == empty@.0 {
+        // Preserve the complete invariant state on an EMPTY observation.
+        let tracked unchanged = (window.pack(key.window), (cells, (Ghost(publication), reader)));
+        (unchanged, None)
+    } else {
+        assert(publication.contains_key(index));
+        assert(agrees_with_window(key, window, publication, index));
+        assert(window.claim.is_none());
+        assert(ticket < window.end());
+        assert(window.rights.contains_key(ticket));
+        let tracked right = window.claim_front(key.window, ticket, &cells.tracked_borrow(index).0,
+            observed, before, after, read);
+        reader.update(owner, ReaderProgress { ticket: ticket + 1, claimed: true, seen: owner@.seen });
+        assert forall |i: usize| #[trigger] publication.contains_key(i) implies
+            agrees_with_window(key, window, publication, i) by {
+            assert(agrees_with_window(key, snapshot, publication, i));
+            if publication[i].0 == ticket {
+                assert(i == index);
+            } else {
+                assert(window.rights[publication[i].0] == snapshot.rights[publication[i].0]);
+            }
+        };
+        assert forall |t: int| #[trigger] window.rights.contains_key(t) implies {
+            publication.contains_key(key.index(t)) && publication[key.index(t)].0 == t
+        } by {
+            assert(snapshot.rights.contains_key(t));
+        };
+        let tracked packed = pack_physical(key, window, cells, publication, reader);
+        (packed, Some(right))
+    }
+}
+
+
+/// Installs the exact EMPTY written after the single claimed ticket.
+pub(in crate::queues) proof fn finish_clear<R: Objective, V>(
+    key: PhysicalKey<V>, tracked parts: PhysicalParts<R, V>, tracked owner: &mut PhysicalReader,
+    prior: AtomicPointsTo<V>, clear: StoreData, start: ThreadView, after: ThreadView,
+) -> (tracked new_parts: PhysicalParts<R, V>)
+    requires
+        old(owner).id() == key.reader, old(owner)@.claimed,
+        parts.1.1.1.id() == key.reader,
+        parts.1.0.contains_key(key.index(old(owner)@.ticket - 1)),
+        physical_valid(key, Window::from_parts(parts.0),
+            parts.1.0.insert(key.index(old(owner)@.ticket - 1),
+                (prior, parts.1.0[key.index(old(owner)@.ticket - 1)].1)),
+            parts.1.1.0@, parts.1.1.1@),
+        start.contains(old(owner)@.seen),
+        clear.order == Ordering::Relaxed,
+        store_relaxed(prior, parts.1.0[key.index(old(owner)@.ticket - 1)].0, start, after,
+            key.vacancy, clear.timestamp, clear.message_view),
+        sees_latest(parts.1.0[key.index(old(owner)@.ticket - 1)].0, after, clear.timestamp),
+    ensures
+        PhysicalInterval::inv(key, new_parts),
+        final(owner).id() == old(owner).id(),
+        final(owner)@ == (ReaderProgress { claimed: false, seen: after, ..old(owner)@ }),
+        new_parts.1.0 == parts.1.0.insert(key.index(old(owner)@.ticket - 1),
+            (parts.1.0[key.index(old(owner)@.ticket - 1)].0, Ghost((clear.timestamp, after)))),
+        new_parts.1.1.0@ == parts.1.1.0@.remove(key.index(old(owner)@.ticket - 1)),
+{
+    let tracked (window_parts, (mut cells, (Ghost(publication), mut reader))) = parts;
+    let tracked mut window = Window::unpack(window_parts, key.window);
+    reader.agree(owner);
+    let ghost snapshot = window;
+    let ghost ticket = owner@.ticket - 1;
+    let ghost index = key.index(ticket);
+    let ghost previous = old(owner)@;
+    let ghost previous_cells = cells.insert(index, (prior, cells[index].1));
+    assert(physical_valid(key, snapshot, previous_cells, publication, previous));
+    assert(index < key.window.cells.len());
+    assert(publication.contains_key(index));
+    assert(publication[index].0 == ticket);
+    assert(agrees_with_window(key, snapshot, publication, index));
+    assert(cell_valid(key, index, previous_cells[index], current(publication, index), previous.seen));
+    let tracked (point, _) = cells.tracked_remove(index);
+    window.clear_front(key.window, &point, prior, key.vacancy, clear, after);
+    cells.tracked_insert(index, (point, Ghost((clear.timestamp, after))));
+    let ghost remaining = publication.remove(index);
+    reader.update(owner, ReaderProgress { claimed: false, seen: after, ..previous });
+    assert forall |i: usize| i < key.window.cells.len() implies {
+        let cell = #[trigger] cells[i];
+        &&& cell_valid(key, i, cell, current(remaining, i), after)
+        &&& vacancy_origin(key, window, i, cell)
+    } by {
+        if i != index {
+            assert(previous_cells[i] == cells[i]);
+            assert(cell_valid(key, i, previous_cells[i], current(publication, i), previous.seen));
+            assert(vacancy_origin(key, snapshot, i, previous_cells[i]));
+        }
+    };
+    assert forall |i: usize| #[trigger] remaining.contains_key(i) implies
+        agrees_with_window(key, window, remaining, i) by {
+        assert(agrees_with_window(key, snapshot, publication, i));
+        assert(publication[i].0 != ticket);
+    };
+    assert forall |t: int| #[trigger] window.rights.contains_key(t) implies {
+        remaining.contains_key(key.index(t)) && remaining[key.index(t)].0 == t
+    } by {
+        assert(snapshot.rights.contains_key(t));
+        assert(publication[key.index(t)].0 == t);
+        assert(key.index(t) != index);
+    };
+    assert(reader@.seen.contains(key.initial));
+    assert forall |i: usize| #[trigger] cells.contains_key(i) <==> i < key.window.cells.len() by {
+        assert(previous_cells.contains_key(i) == cells.contains_key(i));
+    };
+    pack_physical(key, window, cells, remaining, reader)
+}
+
+
+proof fn distinct_slots<V>(key: PhysicalKey<V>, earlier: int, later: int)
+    requires
+        0 < later - earlier < key.window.cells.len(),
+        key.window.cells.len() <= usize::MAX,
+    ensures key.index(earlier) != key.index(later),
+{
+    let len = key.window.cells.len() as int;
+    let gap = (later - earlier) as nat;
+    lemma_sub_mod_noop(later, earlier, len);
+    lemma_small_mod(gap, len as nat);
+    lemma_small_mod(0, len as nat);
+    if earlier % len == later % len {
+        assert(((later % len) - (earlier % len)) % len == 0);
+        assert(false);
+    }
+}
+
+/// Adds the actual Release at the reserved rear while preserving the consumer's view floor.
+pub(in crate::queues) proof fn finish_release<R: Objective, V>(
+    key: PhysicalKey<V>, tracked parts: PhysicalParts<R, V>,
+    tracked reserved: RearReservation, tracked right: R,
+    prior: AtomicPointsTo<V>, word: V, release: StoreData, start: ThreadView, after: ThreadView,
+) -> (tracked out: (PhysicalParts<R, V>, RoleRight))
+    requires
+        parts.1.1.1.id() == key.reader,
+        parts.1.0.contains_key(key.index(Window::from_parts(parts.0).end())),
+        Window::from_parts(parts.0).reservation() == Some(Window::from_parts(parts.0).end()),
+        reserved.matches(key.window, Window::from_parts(parts.0).end()),
+        physical_valid(key, Window::from_parts(parts.0),
+            parts.1.0.insert(key.index(Window::from_parts(parts.0).end()),
+                (prior, parts.1.0[key.index(Window::from_parts(parts.0).end())].1)),
+            parts.1.1.0@, parts.1.1.1@),
+        release.order == Ordering::Release,
+        sees_latest(prior, start, parts.1.0[key.index(Window::from_parts(parts.0).end())].1@.0),
+        store_release(prior, parts.1.0[key.index(Window::from_parts(parts.0).end())].0, start, after,
+            word, release.timestamp, release.message_view),
+    ensures
+        PhysicalInterval::inv(key, out.0), out.1 == reserved.role(),
+        out.0.1.0 == parts.1.0, out.0.1.1.1 == parts.1.1.1,
+        Window::from_parts(out.0.0).rights[Window::from_parts(parts.0).end()] == (right, Ghost(release.timestamp)),
+        out.0.1.1.0@ == parts.1.1.0@.insert(key.index(Window::from_parts(parts.0).end()),
+            (Window::from_parts(parts.0).end(),
+             FrontMessage { stamp: release.timestamp, word, message: release.message_view })),
+{
+    let tracked (window_parts, (cells, (Ghost(publication), reader))) = parts;
+    let tracked mut window = Window::unpack(window_parts, key.window);
+    let ghost snapshot = window;
+    let ghost ticket = window.end();
+    let ghost index = key.index(ticket);
+    let ghost (point, empty) = cells[index];
+    let ghost old_cells = cells.insert(index, (prior, empty));
+    assert(physical_valid(key, snapshot, old_cells, publication, reader@));
+    assert(index < key.window.cells.len());
+    if publication.contains_key(index) {
+        assert(agrees_with_window(key, snapshot, publication, index));
+        let other = publication[index].0;
+        assert(snapshot.head_ticket() <= other < ticket);
+        distinct_slots(key, other, ticket);
+        assert(false);
+    }
+    assert(cell_valid(key, index, old_cells[index], None, reader@.seen));
+    let ghost full = FrontMessage { stamp: release.timestamp, word, message: release.message_view };
+    published_latest(prior, point, start, after, word, empty@.0, release);
+    record_publication(prior, point, empty@.0, key.vacancy, full);
+    let tracked role = window.release_slot(key.window, right, &cells.tracked_borrow(index).0,
+        prior, word, release, reserved);
+    let ghost updated = publication.insert(index, (ticket, full));
+    assert forall |i: usize| i < key.window.cells.len() implies {
+        let cell = #[trigger] cells[i];
+        &&& cell_valid(key, i, cell, current(updated, i), reader@.seen)
+        &&& vacancy_origin(key, window, i, cell)
+    } by {
+        assert(vacancy_origin(key, snapshot, i, old_cells[i]));
+        if i != index {
+            assert(old_cells[i] == cells[i]);
+            assert(cell_valid(key, i, old_cells[i], current(publication, i), reader@.seen));
+        }
+    };
+    assert forall |i: usize| #[trigger] updated.contains_key(i)
+        implies agrees_with_window(key, window, updated, i) by {
+        if i != index {
+            assert(publication.contains_key(i));
+            assert(agrees_with_window(key, snapshot, publication, i));
+            assert(publication[i].0 != ticket);
+        }
+    };
+    assert forall |t: int| #[trigger] window.rights.contains_key(t) implies {
+        updated.contains_key(key.index(t)) && updated[key.index(t)].0 == t
+    } by {
+        if t != ticket {
+            assert(snapshot.rights.contains_key(t));
+            assert(publication[key.index(t)].0 == t);
+            distinct_slots(key, t, ticket);
+        }
+    };
+    assert forall |i: usize| #[trigger] cells.contains_key(i) <==> i < key.window.cells.len() by {
+        assert(old_cells.contains_key(i) == cells.contains_key(i));
+    };
+    if window.claim.is_some() {
+        let claimed = window.first() - 1;
+        let claimed_index = key.index(claimed);
+        assert(snapshot.claim.is_some() && claimed == snapshot.first() - 1);
+        assert(publication.contains_key(claimed_index));
+        assert(publication[claimed_index].0 == claimed);
+        distinct_slots(key, claimed, ticket);
+        assert(updated.contains_key(claimed_index));
+        assert(updated[claimed_index].0 == claimed);
+    }
+    (pack_physical(key, window, cells, updated, reader), role)
+}
+
+
+/// Proves vacancy visibility from the producer's own view and observed credit.
+pub(in crate::queues) proof fn producer_sees_vacancy<R: Objective, V>(
+    key: PhysicalKey<V>, parts: PhysicalParts<R, V>,
+    reservation: RearReservation, floor: Option<HeadFloor>, seen: ThreadView,
+)
+    requires
+        PhysicalInterval::inv(key, parts),
+        reservation.matches(key.window, Window::from_parts(parts.0).end()),
+        Window::from_parts(parts.0).reservation() == Some(Window::from_parts(parts.0).end()),
+        !parts.1.1.0@.contains_key(key.index(Window::from_parts(parts.0).end())),
+        seen.contains(key.initial),
+        ({
+            let window = Window::from_parts(parts.0);
+            let index = key.index(window.end());
+            window.retired.contains_key(index as int) ==> {
+                &&& floor matches Some(origin)
+                    && covers_head_message(window.head, origin)
+                    && seen.contains(origin.seen)
+                    && window.tickets.positions().epoch == origin.position + 2 * key.window.capacity
+                &&& window.retired[index as int]@.ticket == window.end() - key.window.cells.len()
+                &&& 2 * window.end() < window.tickets.positions().epoch
+            }
+        }),
+    ensures ({
+        let cell = parts.1.0[key.index(Window::from_parts(parts.0).end())];
+        sees_latest(cell.0, seen, cell.1@.0)
+    }),
+{
+    physical_parts_valid(key, parts);
+    let window = Window::from_parts(parts.0);
+    let i = key.index(window.end());
+    let (point, receipt) = parts.1.0[i];
+    assert(i < key.window.cells.len());
+    assert(cell_valid(key, i, parts.1.0[i], None, parts.1.1.1@.seen));
+    assert(vacancy_origin(key, window, i, parts.1.0[i]));
+    if window.retired.contains_key(i as int) {
+        let cleared = window.retired[i as int]@;
+        let origin = floor.unwrap();
+        assert(window.valid_retirement(key.window, i as int));
+        acquire_covers_clear(window.head, origin, point, cleared, seen);
+    } else {
+        assert(seen.contains(receipt@.1));
+        point.get_timestamp_monotonic(seen, receipt@.1);
+    }
+}
+
+} // verus!

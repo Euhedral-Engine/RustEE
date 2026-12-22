@@ -36,7 +36,7 @@ impl<R: Objective> Window<R> {
 
     pub(in crate::queues) proof fn unpack(tracked parts: WindowParts<R>, key: BoundedKey)
         -> (tracked window: Self)
-        requires BoundedInterval::inv(key, parts),
+        requires Self::from_parts(parts).valid(key),
         ensures window.valid(key), window == Self::from_parts(parts),
     {
         let tracked ((head, tickets), ((Ghost(phase), rights), retired)) = parts;

@@ -3,6 +3,14 @@
 
 use super::{CompactPointer, PointerSlot, boxed_storage::box_compact_slots};
 use crate::collections::vec_support::{vec_push_reserved, vec_with_capacity};
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::bounded_physical::{
+    PhysicalInvariant, PhysicalReader, ReaderProgress, install,
+};
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::bounded_spsc::{BoundedKey, Window};
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::Objective;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
@@ -22,6 +30,16 @@ verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};
 
+impl<T: CompactPointer> PointerSlot<T> {
+    pub(in crate::queues) closed spec fn bounded_word(&self) -> vstd::cell::CellId {
+        self.ptr.loc()
+    }
+
+    pub(in crate::queues::chunk) proof fn bounded_word_is_tag(&self)
+        ensures self.bounded_word() == self.ptr.loc(),
+    {}
+}
+
 pub(in crate::queues) type CompactInitialization = (Map<usize, (AtomicPointsTo<*mut u8>, Ghost<(nat, ThreadView)>)>, ViewSeen);
 
 pub(in crate::queues) closed spec fn initialized_compact<T: CompactPointer>(
@@ -35,6 +53,44 @@ pub(in crate::queues) closed spec fn initialized_compact<T: CompactPointer>(
         &&& sees_latest(point, ready@.1, ready@.0)
         &&& view.contains(ready@.1)
     }
+}
+
+
+/// Installs the actual pointer-word permissions returned by compact allocation.
+pub(in crate::queues) proof fn install_physical<T: CompactPointer, R: Objective>(
+    slots: Seq<PointerSlot<T>>, key: BoundedKey, namespace: int,
+    tracked init: CompactInitialization, tracked window: Window<R>,
+) -> (tracked out: (PhysicalInvariant<R, *mut u8>, PhysicalReader, ViewSeen))
+    requires
+        initialized_compact(slots, init.0, init.1@),
+        slots.len() == key.cells.len(), slots.len() <= usize::MAX,
+        forall |i: usize| i < slots.len() ==> #[trigger] slots[i as int].bounded_word() == key.cells[i as int],
+        window.valid(key), window.first() == 0, window.end() == 0,
+        window.claim.is_none(), window.reservation().is_none(),
+        window.head_ticket() == 0, window.tail_ticket() == 0,
+        window.released == 0, window.cleared == 0,
+        window.rights == Map::empty(), window.retired == Map::empty(),
+    ensures
+        out.0.constant().window == key,
+        out.0.constant().vacancy == ptr::null_mut::<u8>(),
+        out.0.constant().reader == out.1.id(), out.0.constant().initial == out.2@,
+        out.0.namespace() == namespace,
+        out.1@ == (ReaderProgress { ticket: 0, claimed: false, seen: init.1@ }),
+        out.2@ == init.1@,
+{
+    let tracked (cells, initialized) = init;
+    assert forall |i: usize| i < slots.len() implies {
+        let (point, ready) = #[trigger] cells[i];
+        &&& point.loc() == key.cells[i as int]
+        &&& point.hist().is_singleton(ready@.0, (ptr::null_mut::<u8>(), ready@.1))
+        &&& point.get_timestamp(ready@.1) matches Some(seen) && ready@.0 <= seen
+        &&& initialized@.contains(ready@.1)
+    } by {
+        assert(slots[i as int].bounded_word() == key.cells[i as int]);
+    };
+    let tracked (invariant, reader) =
+        install(key, ptr::null_mut::<u8>(), initialized@, namespace, window, cells);
+    (invariant, reader, initialized)
 }
 
 } // verus!
