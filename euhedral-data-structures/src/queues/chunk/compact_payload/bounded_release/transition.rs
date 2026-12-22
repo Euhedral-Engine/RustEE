@@ -114,6 +114,7 @@ impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, LiveInterval> f
         let window = Window::from_parts(parts.0);
         let index = key.index(self.writer@.end);
         &&& pending.writer == self.writer && pending.owner == self.owner
+        &&& self.writer@.pending_refresh.is_none()
         &&& authority.id() == key.writer && authority@ == self.writer@
         &&& window.end() == self.writer@.end && window.tickets == self.writer@.tickets
         &&& window.tickets.visible(self.writer@.seen)
@@ -146,6 +147,7 @@ impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, LiveInterval> f
         physical_parts_valid(key, state.0);
         state.1.0.agree(&self.writer);
         let ghost progress = self.writer@;
+        assert(progress.pending_refresh.is_none());
         let ghost i = key.index(progress.end);
         let tracked (parts, (authority, parked)) = state;
         let tracked (parts, rear) = reserve_writable(self.core, key, parts, progress.floor, write.2, self.role);
