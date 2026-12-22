@@ -51,6 +51,7 @@ impl<'a, T: CompactPointer> CompactWrite<'a, T> {
         let index = key.index(self.writer@.end);
         &&& key.window.matches_core(self.core)
         &&& self.writer.id() == key.writer
+        &&& !self.writer@.reserved
         &&& self.role.matches(&self.core.role_fields().producer_flag())
         &&& write.2.contains(self.role.required_view())
         &&& write.2.contains(self.writer@.seen)
@@ -128,7 +129,7 @@ impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, LiveInterval> f
         &&& !parts.1.0.contains_key(index) && !parts.1.1.1.1.contains_key(index)
         &&& parts.1.1.1.0.id() == key.reader
         &&& physical_valid(key, window, parts.1.0.insert(index, (point, pending.empty)),
-            parts.1.1.0@, parts.1.1.1.0@, parts.1.1.1.1.insert(index, ()))
+            parts.1.1.0@, parts.1.1.1.0@, parts.1.1.1.1)
         &&& parked.is_some() == parts.1.1.1.0@.parked
         &&& (parked matches Some(reader) ==> reader.id() == key.reader
             && reader@ == parts.1.1.1.0@ && !reader@.claimed)
@@ -185,7 +186,7 @@ impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, LiveInterval> f
         assert(cells.insert(i, (prior, empty)) =~= prior_cells);
         let tracked (next, role) = finish_release(key,
             (words, (cells, (publications, (consumer, vacant)))), rear, recorded,
-            prior, write.1, store, write.2, after, ());
+            prior, write.1, store, write.2, after);
         physical_parts_valid(key, next);
         progress.tickets.tail_word().get_timestamp_monotonic(after, progress.seen);
         progress.tickets.epoch_word().get_timestamp_monotonic(after, progress.seen);

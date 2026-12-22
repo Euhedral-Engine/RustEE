@@ -19,6 +19,7 @@ verus! {
 pub(in crate::queues) ghost struct WriterProgress {
     pub tickets: ProducerTickets,
     pub end: int,
+    pub reserved: bool,
     pub seen: ThreadView,
     pub floor: HeadFloor,
 }
@@ -34,7 +35,7 @@ pub(in crate::queues) struct LiveInterval;
 pub(in crate::queues) open spec fn writer_matches<R>(window: Window<R>, capacity: usize, writer: WriterProgress) -> bool {
     &&& writer.tickets == window.tickets
     &&& writer.end == window.end()
-    &&& window.reservation().is_none()
+    &&& writer.reserved == window.reservation().is_some()
     &&& window.tickets.visible(writer.seen)
     &&& covers_head_message(window.head, writer.floor)
     &&& writer.seen.contains(writer.floor.seen)
@@ -47,6 +48,7 @@ impl<R: Objective, E: Objective, V> InvariantPredicate<PhysicalKey<R, E, V>, Liv
         &&& PhysicalInterval::inv(key, parts)
         &&& writer.id() == key.writer
         &&& writer_matches(Window::from_parts(parts.0), key.window.capacity, writer@)
+        &&& writer@.reserved ==> !parts.1.1.1.1.contains_key(key.index(writer@.end))
         &&& parked.is_some() == parts.1.1.1.0@.parked
         &&& parked matches Some(reader) ==> {
             &&& reader.id() == key.reader
@@ -64,6 +66,7 @@ pub(in crate::queues) proof fn live_parts_valid<R: Objective, E: Objective, V>(
         PhysicalInterval::inv(key, live.0),
         live.1.0.id() == key.writer,
         writer_matches(Window::from_parts(live.0.0), key.window.capacity, live.1.0@),
+        live.1.0@.reserved ==> !live.0.1.1.1.1.contains_key(key.index(live.1.0@.end)),
         live.1.1.is_some() == live.0.1.1.1.0@.parked,
         live.1.1 matches Some(reader) ==> {
             &&& reader.id() == key.reader
@@ -79,6 +82,7 @@ pub(in crate::queues) proof fn assemble<R: Objective, E: Objective, V>(
     requires
         PhysicalInterval::inv(key, parts), writer.id() == key.writer,
         writer_matches(Window::from_parts(parts.0), key.window.capacity, writer@),
+        writer@.reserved ==> !parts.1.1.1.1.contains_key(key.index(writer@.end)),
         parked.is_some() == parts.1.1.1.0@.parked,
         parked matches Some(reader) ==> reader.id() == key.reader
             && reader@ == parts.1.1.1.0@ && !reader@.claimed,

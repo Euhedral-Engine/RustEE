@@ -97,7 +97,7 @@ pub(in crate::queues) proof fn acquire_covers_clear<V>(
         2 * retirement.ticket < floor.position,
         producer.contains(floor.seen),
         slot.loc() == retirement.loc, sees_latest(slot, retirement.seen, retirement.clear),
-    ensures sees_latest(slot, producer, retirement.clear),
+    ensures sees_latest(slot, producer, retirement.clear), producer.contains(retirement.seen),
 {
     assert(head.word().hist().thread_view(floor.stamp).contains(retirement.seen));
     assert(floor.seen.contains(retirement.seen));
