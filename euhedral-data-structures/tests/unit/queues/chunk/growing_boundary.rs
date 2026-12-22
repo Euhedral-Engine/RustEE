@@ -8,6 +8,9 @@ use std::ptr;
 use std::sync::atomic::Ordering;
 use vstd::prelude::*;
 
+mod commit;
+mod follow;
+
 verus! {
 broadcast use {group_view_history, group_thread_view_axioms};
 }
@@ -25,7 +28,7 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
     use crate::queues::queue_utils::{INCREMENT, LINK, rounded_power_of_two};
     use crate::queues::sp_access::{ChunkEntry, QueueWord};
     use crate::queues::verus::sp_credit::{represents, sees_latest};
-    use euhedral_weak_memory::atomic_weak::{load_acquire, store_relaxed};
+    use euhedral_weak_memory::atomic_weak::load_acquire;
     use vstd::arithmetic::power2::pow2;
 
     proof_decl! {
@@ -252,35 +255,9 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
     let followed = {
         let chunk = verus_exec_expr! { unsafe { borrow_raw(old_pointer, Tracked(&owner), Tracked(&seen)) } };
         let slot = verus_exec_expr! { unsafe { chunk.slot_by_index(1) } };
-        proof_decl! {
-            let ghost before_link_read = seen@;
-            let tracked observed;
-            let ghost link_read;
-        }
-        let word = {
-            proof_with! { Tracked(&tag), Tracked(&mut seen), Tracked(Some(&published)) => (Tracked(observed), Ghost(link_read)) }
-            slot.state.observe_link::<Chunk<u64>>()
-        };
-        proof_decl! {
-            assert(load_acquire(tag, before_link_read, seen@, word, link_read.timestamp, link_read.message_view));
-            assert(link_read.timestamp == published.receipt().timestamp);
-            assert(word == LINK);
-            let tracked acquired = observed.tracked_unwrap();
-            let tracked reset_right;
-        }
-        let successor = {
-            proof_with! { Tracked(&next), Tracked(&mut seen), Tracked(staged), Tracked(acquired), Ghost(Some(successor_entry.activation())) => (Tracked(new_owner), Tracked(reset_right)) }
-            chunk.successor().follow()
-        };
-        {
-            proof_with! { Tracked(&mut tag), Tracked(&mut seen) => Ghost(cleared) }
-            slot.state.store(EMPTY, Ordering::Relaxed);
-        }
-        {
-            proof_with! { Tracked(&mut next), Tracked(&mut seen), Tracked(reset_right) => Ghost(reset) }
-            chunk.successor().clear();
-        }
-        successor
+        proof_with! { Tracked(&mut tag), Tracked(&mut next), Tracked(staged), Tracked(&published),
+        Tracked(&mut seen), Ghost(successor_entry.activation()) => (Tracked(new_owner), Ghost(cleared), Ghost(reset)) }
+        follow::follow_and_clear(chunk, slot)
     };
     unsafe {
         proof_with! { Tracked(&mut head_point) }
@@ -332,35 +309,20 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
         assert(tail_point.hist().is_singleton(tail_stamp, (old_pointer, tail_initial_view@)));
     }
     proof_decl! {
-        let ghost prior_epoch = next_tickets.epoch_word();
-        let ghost prior_cursor = tail_point;
-        let ghost before_commit = producer_view@;
         let ghost cursor_write;
-        let ghost epoch_write;
-        let ghost after_cursor;
         tail_point.get_timestamp_monotonic(producer_view@, tail_initial_view@);
         assert(sees_latest(tail_point, producer_view@, tail_stamp));
         next_tickets.tail_word().get_timestamp_monotonic(producer_view@, credit_seen@);
         next_tickets.epoch_word().get_timestamp_monotonic(producer_view@, credit_seen@);
     }
-    let epoch = unsafe {
-        proof_with! { Tracked(&mut tail_point), Tracked(&mut producer_view), Tracked(&mut next_tickets), Tracked(&cache),
-        Tracked(released), Ghost(tail_stamp) => (Ghost(cursor_write), Ghost(epoch_write), Ghost(after_cursor)) }
-        producer.advance_linked_chunk(new_pointer, 2, &config)
-    };
+    {
+        proof_with! { Tracked(&mut tail_point), Tracked(&mut producer_view), Tracked(&mut next_tickets),
+        Tracked(&cache), Tracked(released), Ghost(tail_stamp) => Ghost(cursor_write) }
+        commit::install_successor(&producer, new_pointer, &config);
+    }
     proof! {
-        assert(tail_point.loc() == producer.tail_chunk_loc());
-        assert(sees_latest(tail_point, producer_view@, cursor_write.timestamp));
         assert(tail_point.hist().get_value(cursor_write.timestamp) == Some(followed));
-        assert(store_relaxed(prior_cursor, tail_point, before_commit, after_cursor,
-            followed, cursor_write.timestamp, cursor_write.message_view));
-        assert(store_relaxed(prior_epoch, next_tickets.epoch_word(), after_cursor, producer_view@,
-            epoch, epoch_write.timestamp, epoch_write.message_view));
-        assert(epoch == 4);
-        assert(next_tickets.valid() && next_tickets.visible(producer_view@));
         assert(next_tickets.active() == successor_entry.activation());
-        assert(cache.current_for(next_tickets));
-        assert(cache.floor().is_none() && cache.renewed().is_none());
     }
     proof_decl! {
         let ghost before_join = producer_view@;
