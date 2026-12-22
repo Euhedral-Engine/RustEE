@@ -122,6 +122,7 @@ impl LifoHead {
         &&& lifo.encoding.wf()
         &&& lifo.links@.len() == lifo.capacity() < END
         &&& self.fast.wf()
+        &&& self.fast.tagged.actor_registration().0 == lifo.slot_actor_id()
         &&& self.fast.tagged.record_registry() == lifo.free_records.start_id()
         &&& self.fast.tagged.registered_records() == lifo.free_records.keys()
         &&& self.fast.tagged.registered_epochs() == lifo.free_epochs.keys()
@@ -149,6 +150,7 @@ impl LifoHead {
             self.fast.tagged.wf(), lifo.encoding == cohort_encoding(self.fast.tagged.capacity()),
             lifo.encoding.wf(), self.fast.tagged.directory() == lifo.link_directory(),
             lifo.capacity() == self.fast.tagged.capacity(),
+            self.fast.tagged.actor_registration().0 == lifo.slot_actor_id(),
             self.fast.tagged.record_registry() == lifo.free_records.start_id(),
             self.fast.tagged.registered_records() == lifo.free_records.keys(),
             self.fast.tagged.registered_epochs() == lifo.free_epochs.keys(),
@@ -231,6 +233,10 @@ impl LifoHead {
         } else {
             returned == witness.selector_exit && empty == (witness.tagged as u32 == END)
         }
+    }
+
+    pub(in crate::pool) closed spec fn actor_ordinal(&self) -> nat {
+        self.fast.tagged.actor_registration().1
     }
 
     pub(in crate::pool) closed spec fn selector_identity(&self) -> (CellId, InstanceId) {
@@ -786,7 +792,7 @@ impl BankedLifo {
             Ghost(epoch_ns): Ghost<(int, int)>, Tracked(owners): Tracked<Map<nat, LinkOwner>>,
             Tracked(initial): Tracked<ViewSeen>, Ghost(ordinal): Ghost<nat>, Tracked(rosters): Tracked<&mut RosterStartup>,
             Tracked(actors): Tracked<Option<SlotActorPermits>>
-            -> built: Tracked<(Map<nat, LinkOwner>, ViewSeen, InitialHeadActors)>
+            -> built: Tracked<(Map<nat, LinkOwner>, ViewSeen, Ghost<InitialHeadActors>)>
         requires self.head_input(owners, initial@, link_ns, full), epoch_ns.0 != epoch_ns.1,
             self.slot_actor_capacity() == self.capacity(), old(rosters).catalog() == self.slot_actor_id(),
             old(rosters).unbound(), old(rosters).pending().contains(ordinal), actors.is_some() == full,
@@ -805,9 +811,10 @@ impl BankedLifo {
             head.started(self, built@.1@, owners, link_ns, head_ns, epoch_ns, full),
             final(rosters).unbound(), final(rosters).catalog() == self.slot_actor_id(),
             final(rosters).pending() == old(rosters).pending().remove(ordinal),
-            built@.2.bound(self.slot_actor_id(), ordinal, head.selector_identity().1,
+            head.actor_ordinal() == ordinal,
+            built@.2@.bound(self.slot_actor_id(), ordinal, head.selector_identity().1,
                 if full { self.capacity() as nat } else { 0nat }),
-            built@.2.members() == if full { Set::<nat>::range(0, self.capacity() as nat) } else { Set::<nat>::empty() },
+            built@.2@.members() == if full { Set::<nat>::range(0, self.capacity() as nat) } else { Set::<nat>::empty() },
     )]
     pub(in crate::pool) fn head(&self, full: bool) -> LifoHead {
         let slot = if full && !self.links.is_empty() {

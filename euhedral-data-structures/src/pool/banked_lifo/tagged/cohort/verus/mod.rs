@@ -109,6 +109,21 @@ pub(in crate::pool::banked_lifo::tagged) open spec fn chain_at_pair(
     }
 }
 
+pub(in crate::pool::banked_lifo::tagged) proof fn project_unreserved(
+    key: Key, chain: RootChain, records: CohortRecords, pair: (u32, usize), view: ThreadView,
+)
+    requires cohort_encoding(key.2).wf(), cohort_encoding(key.2).valid(pair.0, pair.1),
+        chain_at_pair(key, chain, records, pair, view),
+    ensures chain.unreserved() == pair.0,
+{
+    let encoding = cohort_encoding(key.2);
+    if pair.1 == encoding.empty_id() {
+        assert(pair.0 == 0);
+    } else {
+        chain.project_unreserved(root_epoch(key.9, records.publication()), pair.0, view);
+    }
+}
+
 pub(in crate::pool::banked_lifo::tagged) proof fn recover_chain(
     key: Key, chain: RootChain, records: CohortRecords, word: u64, pair: (u32, usize), view: ThreadView,
 )
@@ -258,6 +273,7 @@ pub(in crate::pool::banked_lifo::tagged) proof fn advance_cohort(
         step.store_message_view.contains_strict(step.load_message_view),
     ensures
         cohort_valid(key, (*after, *final(held))),
+        final(held).0 == old(held).0,
         observed.0.instance_id() == roots.id() && observed.0.key() == step.load_timestamp,
         observed.1.instance_id() == roots.id() && observed.1.key() == step.load_timestamp + 1,
         observed.0.value() == preceding.1.value().snapshot(current, step.load_message_view),

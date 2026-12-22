@@ -17,8 +17,10 @@ Release verification covers tagged pop and detach, cohort admission,
 root removal and clear, suffix installation, and detached pop. Isolated
 proof callers check repeated last-admission cleanup when the caller has
 an available direct charge, and check pin revalidation mismatches.
-The outer pop loops, actor and metadata
-inventory accounting, and public push, pop, and drain custody still need
-composition. The free-index and size-class bitmap proofs cover their
+The actual head CAS proofs track transfers of slot actors and idle
+raw-pin rights. The actor census still needs to account for occupied
+metadata IDs at the same sampled revision. The outer pop loops and
+public push, pop, and drain custody still need composition. The
+free-index and size-class bitmap proofs cover their
 own checkout and return boundaries.
 [Free-index bitmap](free-index-stack.md) | [Size-class slot ownership](size-class-pool.md)

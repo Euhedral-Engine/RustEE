@@ -333,12 +333,30 @@ pub(super) type InventoryWord = ();
 pub(super) mod quota;
 
 #[cfg(verus_keep_ghost)]
+#[path = "verus/slot_actor_startup.rs"]
+pub(super) mod slot_actor_startup;
+
+#[cfg(verus_keep_ghost)]
+#[path = "verus/slot_actor_roster.rs"]
+pub(super) mod slot_actor_roster;
+
+#[cfg(verus_keep_ghost)]
+#[path = "verus/slot_actor_custody.rs"]
+pub(super) mod slot_actor_custody;
+
+#[cfg(verus_keep_ghost)]
+pub(super) use slot_actor_custody::HeldActors;
+#[cfg(not(verus_keep_ghost))]
+pub(super) type HeldActors = ();
+
+#[cfg(verus_keep_ghost)]
 #[path = "verus/slot_actors.rs"]
 pub(super) mod slot_actors;
 
 #[cfg(verus_keep_ghost)]
 pub(in crate::pool) use slot_actors::{
-    ActorPhase, InitialHeadActors, RawActorRight, RosterStartup, SlotActor, SlotActorCatalog,
+    ActorPhase, InitialHeadActors, RawActorRight, RosterInvariant, RosterStartup, SlotActor,
+    SlotActorCatalog,
 };
 #[cfg(not(verus_keep_ghost))]
 pub(super) type SlotActorCatalog = ();
@@ -362,3 +380,11 @@ pub(super) type HeadPermitMap = vstd::tokens::MapToken<
     slot_actors::HeadRosterValue,
     slot_actors::HeadRoster,
 >;
+
+#[cfg(verus_keep_ghost)]
+#[path = "verus/tagged_actors.rs"]
+pub(super) mod tagged_actors;
+
+#[cfg(verus_keep_ghost)]
+#[path = "verus/cohort_actors.rs"]
+pub(super) mod cohort_actors;

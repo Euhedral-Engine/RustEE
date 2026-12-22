@@ -101,6 +101,7 @@ proof fn finish_handoff(
     ensures
         cohort_valid(key, (point, output.0)),
         output.0.1.value().inline_tip == held.1.value().inline_tip,
+        output.0.0.0.value().unwrap().unreserved() == held.0.0.value().unwrap().unreserved(),
         FieldsPred::inv(field_key, output.1),
         output.1.0.0 == fields.0.0,
         FieldsPred::writer(output.1) == FieldsPred::writer(fields),
@@ -142,6 +143,7 @@ proof fn finish_handoff(
         }
         let rooted = holder.value().unwrap();
         closed_root(key, rooted, records.value(), class_word, root_view, closure);
+        rooted.project_unreserved(closure.epoch, 0, root_view);
         rooted.active.unwrap().chain.publish_top(closure.epoch.domain.0, root_view);
         let tracked old = custody.take(rooted, &mut holder);
         let tracked active = old.active.tracked_unwrap();
@@ -156,6 +158,7 @@ proof fn finish_handoff(
         adopted = roots.adopt(closure.epoch, event.load_timestamp + 1, receipt, &mut records, receipt);
         let tracked updated = RootChain { dormant: None, active: None, detached: Some((closure.epoch, closure.tip)) };
         custody.put(updated, &mut holder, updated);
+        assert(updated.unreserved() == rooted.unreserved());
         assert(chain_at_word(key, updated, records.value(), class_word, root_view));
         assert(records.value() == (CohortRecords { adoptions: records.value().adoptions, ..prior_records }));
         let last = last_of(point, key.8);
@@ -262,7 +265,7 @@ impl TaggedHead {
                 let ghost caller = vs@;
                 let tracked writer = epoch.live_writer(&count_state, access, caller, backing_credit, record_credit);
                 open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                    let tracked (tagged, (root, held)) = contents;
+                    let tracked ((tagged, (root, held)), actors) = contents;
                     open_atomic_invariant!(fields_invariant.inner() => fields => {
                         let ghost before = fields.0.0;
                         proof { FieldsPred::expose_fields(fields_invariant.constant(), fields); }
@@ -291,7 +294,7 @@ impl TaggedHead {
                                 event, caller, vs@,
                             );
                             fields = field_state;
-                            contents = (tagged, (root, updated));
+                            contents = ((tagged, (root, updated)), actors);
                             if exchanged.is_ok() {
                                 assert(event.load_timestamp == reset.cursor.last);
                                 assert(event.load_timestamp + 1 == adopted.value());
