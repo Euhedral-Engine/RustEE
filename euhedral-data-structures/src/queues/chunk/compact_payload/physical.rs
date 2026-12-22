@@ -261,7 +261,7 @@ impl<T: CompactPointer> CompactBoundedState<T> {
             out.0.reader_id() == out.1.id(), out.0.writer_id() == out.3.id(),
             out.0.initial_view() == out.2@, out.0.matches_physical_slots(),
             out.1@ == (ReaderProgress { ticket: 0, claimed: false, parked: false, seen: out.2@ }),
-            out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen, floor }),
+            out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen, floor, pending_refresh: None }),
     {
         assert(key.cells =~= physical_cells(values, |slot: PointerSlot<T>| slot.bounded_word()));
         let tracked concrete = window.initial_for::<PublicationParts<T>>(key, floor, seen);

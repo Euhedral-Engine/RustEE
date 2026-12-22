@@ -308,7 +308,7 @@ impl QueueWord {
         }
         let value = verus_exec_expr! {{
             proof { head.point.get_timestamp_monotonic(view@, origin.seen); }
-            let (value, Ghost(read)) = self.0.load(Ordering::Acquire, Tracked(view), Tracked(&head.point));
+            let (value, Ghost(read)) = read_credit_head!(self, view, &head.point);
             proof {
                 let stamp = read.timestamp;
                 assert(head.logical@.contains_key(stamp));

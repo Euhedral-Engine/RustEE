@@ -227,13 +227,13 @@ pub(in crate::queues) proof fn install<R: Objective, E: Objective, V>(
         out.0.constant() == (PhysicalKey { window: key, vacancy, payload, records, vacant, initial: initialized, reader: out.1.id(), writer: out.2.id() }),
         out.0.namespace() == namespace,
         out.1@ == (ReaderProgress { ticket: 0, claimed: false, parked: false, seen: initialized }),
-        out.2@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: producer_seen, floor }),
+        out.2@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: producer_seen, floor, pending_refresh: None }),
 {
     let tracked (reader, owner) = GhostVarAuth::new(ReaderProgress {
         ticket: 0, claimed: false, parked: false, seen: initialized,
     });
     let tracked (writer, writer_owner) = GhostVarAuth::new(WriterProgress {
-        tickets: window.tickets, end: window.end(), reserved: false, seen: producer_seen, floor,
+        tickets: window.tickets, end: window.end(), reserved: false, seen: producer_seen, floor, pending_refresh: None,
     });
     let ghost physical = PhysicalKey {
         window: key, vacancy, payload, records, vacant, initial: initialized,

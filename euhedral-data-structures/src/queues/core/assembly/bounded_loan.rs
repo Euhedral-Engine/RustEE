@@ -144,6 +144,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             final(writer).id() == old(writer).id(),
             final(writer)@.end == old(writer)@.end, !final(writer)@.reserved,
             final(writer)@.floor == old(writer)@.floor,
+            final(writer)@.pending_refresh.is_none(),
+            final(writer)@.seen.contains(final(writer)@.floor.seen),
             final(writer)@.seen == final(view)@,
             final(view)@.contains(old(view)@),
             final(writer)@.tickets.tail_word().loc() == self.tail_counter().loc(),

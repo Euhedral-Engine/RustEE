@@ -120,6 +120,16 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         ensures self.producer_here(handle) == self.producer_binding(handle),
     {}
 
+    pub(in crate::queues) proof fn bind_checked_producer(&self, handle: &Producer<T, P, S>, seen: ThreadView)
+        requires self.producer_here(handle), handle.can_use(seen),
+        ensures handle.arc() == self.arc(),
+            handle.carried() matches Some(right) && right.matches(&self.arc().role_fields().producer_flag())
+                && seen.contains(right.required_view()),
+    {
+        self.producer_binding_fact(handle);
+        handle.can_use_at(seen);
+    }
+
     pub(super) open spec fn producer_binding(&self, handle: &Producer<T, P, S>) -> bool {
         &&& handle.arc() == self.arc()
         &&& handle.carried() matches Some(right)

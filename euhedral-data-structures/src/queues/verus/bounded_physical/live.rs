@@ -22,6 +22,7 @@ pub(in crate::queues) ghost struct WriterProgress {
     pub reserved: bool,
     pub seen: ThreadView,
     pub floor: HeadFloor,
+    pub pending_refresh: Option<HeadFloor>,
 }
 
 pub(in crate::queues) type PhysicalWriter = GhostVar<WriterProgress>;
@@ -40,6 +41,12 @@ pub(in crate::queues) open spec fn writer_matches<R>(window: Window<R>, capacity
     &&& covers_head_message(window.head, writer.floor)
     &&& writer.seen.contains(writer.floor.seen)
     &&& window.tickets.positions().epoch == writer.floor.position + 2 * capacity
+    &&& writer.pending_refresh matches Some(floor) ==> {
+        &&& !writer.reserved && writer.end == window.tail_ticket()
+        &&& window.tickets.positions().epoch == window.tickets.positions().tail
+        &&& writer.floor.position < floor.position <= window.tickets.positions().tail
+        &&& covers_head_message(window.head, floor)
+    }
 }
 
 impl<R: Objective, E: Objective, V> InvariantPredicate<PhysicalKey<R, E, V>, LiveParts<R, E, V>> for LiveInterval {

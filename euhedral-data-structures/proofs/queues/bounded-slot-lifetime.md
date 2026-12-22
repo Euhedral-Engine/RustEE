@@ -61,19 +61,28 @@ publication. It advances the advertised tail and leaves the FIFO's
 published end fixed. The tagged and compact clients each check both
 operations on the same adopted Core.
 
-The checked first offer starts with the producer returned by the public
-constructor. It reads tail and epoch with Relaxed, in that order, using
-the same load as an ordinary offer. The original word permissions prove
-that the cached epoch grants room. Both storage types then borrow slot zero
-from the original allocation, publish the item, and commit the tail. The
-producer's receipt identifies the original cell, its preceding EMPTY write,
-and the exact tag or pointer write added by the slot Release. For a compact
-slot it retains the full pointer, including provenance, and the logical item.
-The ordered tail write carries the slot publication's view. The
-[public producer clients](../../tests/unit/queues/bounded_activation.rs)
-check these facts and the preserved role and entry cache.
+The checked producer starts from the handle issued by the public
+constructor or a successful checkout of the same Core. Its affine writer
+right identifies the original slot protocol. The caller supplies a view
+covering the writer's latest progress and the allocation's initialization.
+The [producer clients](../../tests/unit/queues/bounded_activation.rs)
+carry that writer through successive tagged and compact offers.
 
-General public dispatch still needs to carry these permissions through role
-handoff, later offers and credit renewal, and the consumer's take and clear.
-Final cleanup needs a completed reader handback and a receiving view that
-covers the retained payloads.
+Each offer reads tail and epoch with Relaxed, in that order. When the
+epoch is exhausted, the head Acquire either confirms the existing floor
+or grants credit from a later head message. The invariant remembers the
+exact message until the Relaxed epoch store records the new floor in the
+cache. A refusal returns the original item and retains the old cache and
+writer progress. No slot is borrowed on that path.
+
+An admitted offer uses the same physical ticket calculation after signed
+counter wrap. Its receipt identifies the selected cell, the preceding
+EMPTY write, and the exact tag or pointer write made by the slot Release.
+For a compact slot it retains the full pointer, including provenance, and
+the logical item. The following tail Release carries the publication view.
+
+The routine public offer shares the checked atomic primitives. Its
+dispatch still needs to carry the writer across calls and across producer
+release and checkout. The checkout proof starts from the original writer
+and an explicit receiving view. Final cleanup needs completed reader
+handback and a view that covers the retained payloads.
