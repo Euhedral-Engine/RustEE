@@ -42,9 +42,9 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 mod proof;
 #[cfg(verus_keep_ghost)]
-pub(in crate::pool::banked_lifo) use proof::census;
-#[cfg(verus_keep_ghost)]
 use census::CensusSource;
+#[cfg(verus_keep_ghost)]
+pub(in crate::pool::banked_lifo) use proof::census;
 
 verus! {
 
