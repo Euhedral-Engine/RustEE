@@ -483,6 +483,13 @@ pub(in crate::queues) proof fn finish_release<R: Objective, E: Objective, V>(
         PhysicalInterval::inv(key, out.0), out.1 == reserved.role(),
         out.0.1.0 == parts.1.0, out.0.1.1.1 == parts.1.1.1,
         ({
+            let index = key.index(Window::from_parts(parts.0).end());
+            let empty = parts.1.0[index].1@.0;
+            &&& prior.hist().get_value(empty) == Some(key.vacancy)
+            &&& empty < release.timestamp
+            &&& sees_latest(parts.1.0[index].0, after, release.timestamp)
+        }),
+        ({
             let before = Window::from_parts(parts.0);
             let after = Window::from_parts(out.0.0);
             &&& after.end() == before.end() + 1 && after.first() == before.first()

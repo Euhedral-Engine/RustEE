@@ -506,9 +506,9 @@ fn releases_the_original_compact_item_into_the_adopted_bounded_allocation<T: Com
         assert(next_writer@.end == 1);
         assert(next_writer@.tickets.positions().tail == 0);
         assert(returned.matches(&core.role_fields().producer_flag()));
-        assert(compact::packed_item(publication.1) == original);
-        assert(publication.0.word.addr() != 0);
-        assert(seen@.contains(publication.0.message));
+        assert(publication.item() == original);
+        assert(publication.history().message.word.addr() != 0);
+        assert(seen@.contains(publication.history().message.message));
     }
     let next = {
         proof_with! { Ghost(0) }
@@ -543,7 +543,7 @@ fn releases_the_original_compact_item_into_the_adopted_bounded_allocation<T: Com
         assert(euhedral_weak_memory::atomic_weak::store_release(
             previous_tickets.tail_word(), tickets.tail_word(), before_commit, seen@,
             next, commit.timestamp, commit.message_view));
-        assert(seen@.contains(publication.0.message));
+        assert(seen@.contains(publication.history().message.message));
     }
     let front = unsafe {
         proof_with! { Ghost(binding), Tracked(&consumer), Tracked(&seen) }

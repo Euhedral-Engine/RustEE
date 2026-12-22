@@ -16,8 +16,9 @@ use crate::queues::verus::bounded_physical::{
 };
 use crate::queues::verus::bounded_spsc::{BoundedKey, Window};
 use crate::queues::verus::front_history::FrontMessage;
+use crate::queues::verus::sp_credit::sees_latest;
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
-use euhedral_weak_memory::atomic_weak::PeekPublication;
+use euhedral_weak_memory::atomic_weak::{PeekPublication, StoreData, store_release};
 use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, ViewSeen};
 use std::ptr;
 use vstd::prelude::*;
@@ -54,20 +55,70 @@ pub(in crate::queues::chunk) closed spec fn records<T: CompactPointer>(
     &&& parts.0.thread_view().contains(parts.0.value().initialized_at())
 }
 
-pub(in crate::queues::chunk) proof fn recorded_release<T: CompactPointer>(
-    slots: Seq<PointerSlot<T>>, index: usize, parts: PublicationParts<T>,
-    point: AtomicPointsTo<*mut u8>, message: FrontMessage<*mut u8>,
-)
-    requires records(slots, index, parts, point, message),
-    ensures
-        point.loc() == slots[index as int].bounded_word(),
-        parts.1@.receipt().order == Ordering::Release,
-        parts.1@.receipt().timestamp == message.stamp,
-        parts.1@.receipt().message_view == message.message,
-{
-    slots[index as int].bounded_word_is_tag();
-    let tracked receipt = super::PeekPublication::from_metadata(parts.1);
-    receipt.recorded_message(point);
+/// Exact pointer-word history of a completed bounded publication.
+pub(in crate::queues) ghost struct CompactHistory {
+    pub message: FrontMessage<*mut u8>,
+    pub before: AtomicPointsTo<*mut u8>,
+    pub after: AtomicPointsTo<*mut u8>,
+    pub empty: nat,
+    pub seen_before: ThreadView,
+    pub release: StoreData,
+}
+
+/// History and private payload record for the same slot publication.
+#[verifier::reject_recursive_types(T)]
+pub(in crate::queues) ghost struct CompactCommit<T> {
+    pub(in crate::queues::chunk) history: CompactHistory,
+    pub(in crate::queues::chunk) payload: PublicationParts<T>,
+}
+
+impl<T: CompactPointer> CompactCommit<T> {
+    pub(in crate::queues) closed spec fn history(self) -> CompactHistory { self.history }
+
+    pub(in crate::queues) closed spec fn item(self) -> T { packed_item(self.payload) }
+
+    pub(in crate::queues) closed spec fn raw(self) -> *mut u8 { self.payload.1@.value() }
+
+    pub(in crate::queues) closed spec fn holds_publication(self, slots: Seq<PointerSlot<T>>, index: usize) -> bool {
+        records(slots, index, self.payload, self.history.after, self.history.message)
+            && self.payload.1@.receipt() == self.history.release
+    }
+
+    pub(in crate::queues) open spec fn appends(
+        self, slots: Seq<PointerSlot<T>>, index: usize, item: T, start: ThreadView, seen: ThreadView,
+    ) -> bool {
+        let history = self.history();
+        &&& index < slots.len()
+        &&& history.before.loc() == slots[index as int].bounded_word()
+        &&& history.after.loc() == slots[index as int].bounded_word()
+        &&& history.before.hist().get_value(history.empty) == Some(ptr::null_mut::<u8>())
+        &&& sees_latest(history.before, history.seen_before, history.empty)
+        &&& history.empty < history.release.timestamp
+        &&& history.seen_before.contains(start)
+        &&& history.release.order == Ordering::Release
+        &&& self.item() == item
+        &&& self.raw() == history.message.word
+        &&& self.raw().addr() != 0 && self.raw().addr() != LINK_ADDRESS
+        &&& history.message.stamp == history.release.timestamp
+        &&& history.message.message == history.release.message_view
+        &&& self.holds_publication(slots, index)
+        &&& sees_latest(history.after, seen, history.release.timestamp)
+        &&& store_release(history.before, history.after, history.seen_before, seen,
+            self.raw(), history.release.timestamp, history.release.message_view)
+    }
+
+    /// Projects the stored record without transferring the slot's lease.
+    pub(in crate::queues::chunk) proof fn bind_record(self, slots: Seq<PointerSlot<T>>, index: usize)
+        requires
+            records(slots, index, self.payload, self.history.after, self.history.message),
+            self.payload.1@.receipt() == self.history.release,
+        ensures
+            self.history() == self.history,
+            self.item() == packed_item(self.payload),
+            self.raw() == self.history.message.word,
+            self.raw().addr() != 0 && self.raw().addr() != LINK_ADDRESS,
+            self.holds_publication(slots, index),
+    {}
 }
 
 impl<T: CompactPointer> CompactPublication<T> {
@@ -109,6 +160,7 @@ impl<T: CompactPointer> CompactPublication<T> {
         requires index < slots.len(), self.matches(&slots[index as int], point),
         ensures
             parts == self.physical_parts(),
+            parts.1@.receipt() == self.receipt(),
             packed_item(parts) == self.item(),
             self.receipt().order == Ordering::Release,
             records(slots, index, parts, point, FrontMessage {

@@ -66,8 +66,12 @@ constructor. It reads tail and epoch with Relaxed, in that order, using
 the same load as an ordinary offer. The original word permissions prove
 that the cached epoch grants room. Both storage types then borrow slot zero
 from the original allocation, publish the item, and commit the tail. The
+producer's receipt identifies the original cell, its preceding EMPTY write,
+and the exact tag or pointer write added by the slot Release. For a compact
+slot it retains the full pointer, including provenance, and the logical item.
+The ordered tail write carries the slot publication's view. The
 [public producer clients](../../tests/unit/queues/bounded_activation.rs)
-check the receipts and the preserved role and entry cache.
+check these facts and the preserved role and entry cache.
 
 General public dispatch still needs to carry these permissions through role
 handoff, later offers and credit renewal, and the consumer's take and clear.

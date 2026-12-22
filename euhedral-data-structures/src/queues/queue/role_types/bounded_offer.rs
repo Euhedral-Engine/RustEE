@@ -32,7 +32,7 @@ impl<T, S: SlotStorage<T>> Producer<T, Single, S> {
     )]
     #[verus_spec(
         with Tracked(actors): Tracked<BoundedActors<T, S>>, Tracked(view): Tracked<&mut ViewSeen>
-            -> out: (Tracked<BoundedActors<T, S>>, Ghost<FirstBoundedWrite<T>>)
+            -> out: (Tracked<BoundedActors<T, S>>, Ghost<FirstBoundedWrite<<S as crate::queues::chunk::bounded_offer::BoundedPublication<T>>::Publication>>)
         requires
             old(self).carried() matches Some(role) && role.matches(&old(self).arc().role_fields().producer_flag())
                 && old(view)@.contains(role.required_view()),

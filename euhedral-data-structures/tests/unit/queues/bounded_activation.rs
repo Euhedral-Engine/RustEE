@@ -231,11 +231,18 @@ fn the_first_tagged_offer_uses_the_original_producer_window(item: u64) {
         use std::sync::atomic::Ordering;
         assert(next.entry.current_for(next.writer@.tickets));
         assert(next.entry.entered(initial.initial_head));
-        assert(write.item == item && write.slot == initial.key@.cells[0]);
+        assert(write.publication.payload.0.value().value() == item);
+        assert(write.publication.before.hist().get_value(write.publication.empty) == Some(crate::queues::chunk::EMPTY));
+        assert(write.publication.before.loc() == initial.key@.cells[0]);
+        assert(write.publication.after.loc() == initial.key@.cells[0]);
+        assert(write.publication.empty < write.publication.release.timestamp);
+        assert(!write.publication.before.hist().contains_timestamp(write.publication.release.timestamp));
+        assert(write.publication.after.hist() == write.publication.before.hist().insert(
+            write.publication.release.timestamp, write.publication.message.word, write.publication.release.message_view));
         assert(write.credit.tail.order == Ordering::Relaxed && write.credit.epoch.order == Ordering::Relaxed);
         assert(write.credit.before == before);
-        assert(write.publication.order == Ordering::Release && write.tail.order == Ordering::Release);
-        assert(write.tail.message_view.contains(write.publication.message_view));
+        assert(write.publication.release.order == Ordering::Release && write.tail.order == Ordering::Release);
+        assert(write.tail.message_view.contains(write.publication.release.message_view));
         assert(next.writer@.tickets.positions().tail == 2);
     }
 }
@@ -268,11 +275,20 @@ fn the_first_compact_offer_uses_the_original_producer_window<T: CompactPointer>(
         use std::sync::atomic::Ordering;
         assert(next.entry.current_for(next.writer@.tickets));
         assert(next.entry.entered(initial.initial_head));
-        assert(write.item == item && write.slot == initial.key@.cells[0]);
+        let ghost history = write.publication.history();
+        assert(write.publication.item() == item);
+        assert(write.publication.raw() == history.message.word);
+        assert(history.before.hist().get_value(history.empty) == Some(std::ptr::null_mut::<u8>()));
+        assert(history.before.loc() == initial.key@.cells[0]);
+        assert(history.after.loc() == initial.key@.cells[0]);
+        assert(history.empty < history.release.timestamp);
+        assert(!history.before.hist().contains_timestamp(history.release.timestamp));
+        assert(history.after.hist() == history.before.hist().insert(
+            history.release.timestamp, history.message.word, history.release.message_view));
         assert(write.credit.tail.order == Ordering::Relaxed && write.credit.epoch.order == Ordering::Relaxed);
         assert(write.credit.before == before);
-        assert(write.publication.order == Ordering::Release && write.tail.order == Ordering::Release);
-        assert(write.tail.message_view.contains(write.publication.message_view));
+        assert(history.release.order == Ordering::Release && write.tail.order == Ordering::Release);
+        assert(write.tail.message_view.contains(history.release.message_view));
         assert(next.writer@.tickets.positions().tail == 2);
     }
 }

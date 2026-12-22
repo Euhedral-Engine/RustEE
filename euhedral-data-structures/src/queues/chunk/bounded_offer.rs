@@ -2,10 +2,8 @@
 //! Typed installation of the first bounded producer item and its tail commit.
 
 use super::boxed_storage::first_offer_types::{
-    CompactRecord, FirstOfferActors, TaggedRecord, TaggedVacancy,
+    CompactCommit, CompactRecord, FirstOfferActors, TaggedCommit, TaggedRecord, TaggedVacancy,
 };
-#[cfg(verus_keep_ghost)]
-use super::compact_payload::physical as compact;
 use super::{CompactPointer, PointerSlot, SlotStorage, TaggedSlot};
 use crate::queues::core::Core;
 #[cfg(verus_keep_ghost)]
@@ -32,17 +30,15 @@ verus! {
 broadcast use group_thread_view_axioms;
 
 #[allow(dead_code, reason = "the receipt fields are read only by verifier clients")]
-pub(in crate::queues) ghost struct FirstBoundedWrite<T> {
-    pub item: T,
-    pub slot: CellId,
-    pub publication: StoreData,
+pub(in crate::queues) ghost struct FirstBoundedWrite<R> {
+    pub publication: R,
     pub tail: StoreData,
     pub before_tail: ThreadView,
     pub credit: FirstOfferCredit,
 }
 
 type FirstOfferOutcome<T, S> =
-    (Tracked<FirstOfferActors<T, S>>, Tracked<RoleRight>, Ghost<FirstBoundedWrite<T>>);
+    (Tracked<FirstOfferActors<T, S>>, Tracked<RoleRight>, Ghost<FirstBoundedWrite<<S as BoundedPublication<T>>::Publication>>);
 
 pub(in crate::queues) open spec fn first_offer_ready<T, S: SlotStorage<T>>(
     core: &Core<T, S>, actors: BoundedActors<T, S>, role: RoleRight, seen: ThreadView,
@@ -55,9 +51,9 @@ pub(in crate::queues) open spec fn first_offer_ready<T, S: SlotStorage<T>>(
     &&& seen.contains(actors.slots_seen@)
 }
 
-pub(in crate::queues) open spec fn first_offer_committed<T, S: SlotStorage<T>>(
+pub(in crate::queues) open spec fn first_offer_committed<T, S: BoundedPublication<T>>(
     core: &Core<T, S>, prior: BoundedActors<T, S>, after: BoundedActors<T, S>, value: T,
-    receipt: FirstBoundedWrite<T>, before: ThreadView, seen: ThreadView,
+    receipt: FirstBoundedWrite<S::Publication>, before: ThreadView, seen: ThreadView,
 ) -> bool {
     &&& after.binding == prior.binding &&& after.key == prior.key
     &&& after.initial_head == prior.initial_head &&& after.reader == prior.reader
@@ -76,17 +72,30 @@ pub(in crate::queues) open spec fn first_offer_committed<T, S: SlotStorage<T>>(
     &&& after.writer@.tickets.positions() == (ProducerPositions {
         tail: 2, tail_stamp: receipt.tail.timestamp, ..prior.writer@.tickets.positions()
     })
-    &&& receipt.item == value &&& receipt.slot == prior.key@.cells[0]
-    &&& receipt.publication.order == Ordering::Release
+    &&& S::publication_appends(prior.binding@.slot_values(), prior.key@.cells[0], value,
+        receipt.credit.after, receipt.before_tail, receipt.publication)
+    &&& S::publication_store(receipt.publication).order == Ordering::Release
     &&& receipt.tail.order == Ordering::Release
     &&& prior.writer@.tickets.positions().tail_stamp < receipt.tail.timestamp
-    &&& receipt.tail.message_view.contains(receipt.publication.message_view)
+    &&& receipt.tail.message_view.contains(S::publication_store(receipt.publication).message_view)
     &&& store_release(prior.writer@.tickets.tail_word(), after.writer@.tickets.tail_word(),
         receipt.before_tail, seen, 2, receipt.tail.timestamp, receipt.tail.message_view)
 }
 
-/// Adapts the checked publication to the concrete native slot representation.
-pub(in crate::queues) trait BoundedOffer<T>: SlotStorage<T> {
+/// Relates the native slot representation to its checked publication receipt.
+pub(in crate::queues) trait BoundedPublication<T>: SlotStorage<T> {
+    type Publication;
+
+    spec fn publication_appends(
+        slots: Seq<Self>, cell: CellId, item: T, start: ThreadView, seen: ThreadView,
+        receipt: Self::Publication,
+    ) -> bool;
+
+    spec fn publication_store(receipt: Self::Publication) -> StoreData;
+}
+
+/// Publishes from the original bounded producer activation.
+pub(in crate::queues) trait BoundedOffer<T>: BoundedPublication<T> {
     /// # Safety
     /// The producer owns the original activation and has yet to publish.
     unsafe fn install_first(
@@ -101,18 +110,52 @@ pub(in crate::queues) trait BoundedOffer<T>: SlotStorage<T> {
         opens_invariants any;
 }
 
+impl<T> BoundedPublication<T> for TaggedSlot<T> {
+    type Publication = TaggedCommit<T>;
+
+    open spec fn publication_appends(
+        slots: Seq<Self>, cell: CellId, item: T, start: ThreadView, seen: ThreadView,
+        receipt: Self::Publication,
+    ) -> bool {
+        &&& 0 < slots.len()
+        &&& slots[0].bounded_word() == cell
+        &&& receipt.appends(&slots[0], item, start, seen)
+    }
+
+    open spec fn publication_store(receipt: Self::Publication) -> StoreData {
+        receipt.release
+    }
+}
+
+impl<T: CompactPointer> BoundedPublication<T> for PointerSlot<T> {
+    type Publication = CompactCommit<T>;
+
+    open spec fn publication_appends(
+        slots: Seq<Self>, cell: CellId, item: T, start: ThreadView, seen: ThreadView,
+        receipt: Self::Publication,
+    ) -> bool {
+        &&& 0 < slots.len()
+        &&& slots[0].bounded_word() == cell
+        &&& receipt.appends(slots, 0, item, start, seen)
+    }
+
+    open spec fn publication_store(receipt: Self::Publication) -> StoreData {
+        receipt.history().release
+    }
+}
+
 } // verus!
 
 #[verus_verify]
 impl<T> BoundedOffer<T> for TaggedSlot<T> {
     #[inline(always)]
     unsafe fn install_first(
-        core: &Core<T, Self>,
+        core: &Core<T, TaggedSlot<T>>,
         value: T,
-        _actors: Tracked<FirstOfferActors<T, Self>>,
+        _actors: Tracked<FirstOfferActors<T, TaggedSlot<T>>>,
         _role: Tracked<RoleRight>,
         _view: Tracked<&mut ViewSeen>,
-    ) -> FirstOfferOutcome<T, Self> {
+    ) -> FirstOfferOutcome<T, TaggedSlot<T>> {
         let _protocol = verus_exec_expr! { core.borrow_tagged_bounded_protocol() };
         proof_decl! {
             let tracked protocol = _protocol.get();
@@ -158,8 +201,7 @@ impl<T> BoundedOffer<T> for TaggedSlot<T> {
             ThreadView::contains_trans(before_tail, after_loan, prior);
             ThreadView::contains_trans(view@, before_tail, prior);
             let ghost receipt = FirstBoundedWrite {
-                item: published.payload.0.value().value(), slot: published.after.loc(),
-                publication: published.release, tail, before_tail, credit,
+                publication: published, tail, before_tail, credit,
             };
         }
         verus_exec_expr! { (Tracked(actors), Tracked(returned), Ghost(receipt)) }
@@ -170,12 +212,12 @@ impl<T> BoundedOffer<T> for TaggedSlot<T> {
 impl<T: CompactPointer> BoundedOffer<T> for PointerSlot<T> {
     #[inline(always)]
     unsafe fn install_first(
-        core: &Core<T, Self>,
+        core: &Core<T, PointerSlot<T>>,
         value: T,
-        _actors: Tracked<FirstOfferActors<T, Self>>,
+        _actors: Tracked<FirstOfferActors<T, PointerSlot<T>>>,
         _role: Tracked<RoleRight>,
         _view: Tracked<&mut ViewSeen>,
-    ) -> FirstOfferOutcome<T, Self> {
+    ) -> FirstOfferOutcome<T, PointerSlot<T>> {
         let _protocol = verus_exec_expr! { core.borrow_compact_bounded_protocol() };
         proof_decl! {
             let tracked protocol = _protocol.get();
@@ -216,8 +258,6 @@ impl<T: CompactPointer> BoundedOffer<T> for PointerSlot<T> {
             slot.publish_bounded_payload(core, value);
         }
         proof_decl! {
-            compact::recorded_release(binding@.slot_values(), 0, published.1, published.2, published.0);
-            let ghost publication = published.1.1@.receipt();
             let ghost before_tail = view@;
             let ghost tail;
         }
@@ -227,7 +267,7 @@ impl<T: CompactPointer> BoundedOffer<T> for PointerSlot<T> {
             core.commit_bounded_tail::<CompactRecord<T>, (), *mut u8>(next);
         }
         proof_decl! {
-            ThreadView::contains_trans(view@, before_tail, publication.message_view);
+            ThreadView::contains_trans(view@, before_tail, published.history().release.message_view);
             ThreadView::contains_trans(before_tail, after_loan, credit.after);
             ThreadView::contains_trans(before_tail, after_loan, prior);
             ThreadView::contains_trans(view@, before_tail, prior);
@@ -235,8 +275,7 @@ impl<T: CompactPointer> BoundedOffer<T> for PointerSlot<T> {
                 binding, key, initial_head, reader, writer: next_writer, entry, words_seen, allocation_seen, slots_seen,
             };
             let ghost receipt = FirstBoundedWrite {
-                item: compact::packed_item(published.1), slot: published.2.loc(),
-                publication, tail, before_tail, credit,
+                publication: published, tail, before_tail, credit,
             };
         }
         verus_exec_expr! { (Tracked(after), Tracked(returned), Ghost(receipt)) }

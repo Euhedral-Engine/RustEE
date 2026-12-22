@@ -1,7 +1,7 @@
 // verus: proven
 //! Compact slot custody before and after one physical Release.
 
-use super::super::physical::{PublicationParts, packed_item, records};
+use super::super::physical::{CompactCommit, CompactHistory, PublicationParts, records};
 use super::super::{CompactLease, CompactPointer, CompactPublication, PointerSlot};
 use crate::queues::core::Core;
 use crate::queues::role_access::RoleRight;
@@ -18,6 +18,7 @@ use crate::queues::verus::sp_credit::sees_latest;
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, PeekPublication, group_view_history};
 use euhedral_weak_memory::invariant::pointer_publication::{PeekWriteTransition, PointerWrite};
 use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, group_thread_view_axioms};
+use std::ptr;
 use vstd::prelude::*;
 
 verus! {
@@ -26,7 +27,6 @@ broadcast use {group_view_history, group_thread_view_axioms};
 
 pub(in crate::queues::chunk) type Key<T> = PhysicalKey<PublicationParts<T>, (), *mut u8>;
 pub(in crate::queues::chunk) type Live<T> = LiveParts<PublicationParts<T>, (), *mut u8>;
-type Receipt<T> = (FrontMessage<*mut u8>, PublicationParts<T>, AtomicPointsTo<*mut u8>);
 
 #[verifier::reject_recursive_types(T)]
 pub(in crate::queues::chunk) tracked struct CompactWrite<'a, T: CompactPointer> {
@@ -65,25 +65,23 @@ impl<'a, T: CompactPointer> CompactWrite<'a, T> {
         &&& write.0 == key.window.cells[index as int]
         &&& write.0 == self.slots[index as int].ptr.loc()
         &&& key.payload == crate::queues::chunk::compact_allocation::compact_payload_word()
-        &&& key.vacancy.addr() == 0
+        &&& key.vacancy == ptr::null_mut::<u8>()
         &&& key.records == (|i: usize, right: PublicationParts<T>, point: AtomicPointsTo<*mut u8>, message: FrontMessage<*mut u8>|
             records(self.slots, i, right, point, message))
     }
 
     pub(super) open spec fn completion_at(
-        self, key: Key<T>, write: PointerWrite, publication: PeekPublication, result: (RoleRight, PhysicalWriter, Ghost<Receipt<T>>), after: ThreadView,
+        self, key: Key<T>, write: PointerWrite, publication: PeekPublication, result: (RoleRight, PhysicalWriter, Ghost<CompactCommit<T>>), after: ThreadView,
     ) -> bool {
         let (role, writer, receipt) = result;
         &&& role == self.role
         &&& writer.id() == self.writer.id()
         &&& writer@ == (WriterProgress { end: self.writer@.end + 1, seen: after, ..self.writer@ })
-        &&& packed_item(receipt@.1) == self.owner.value().value()
-        &&& receipt@.0.word == write.1
-        &&& receipt@.0.word == publication.value()
-        &&& receipt@.0.stamp == publication.timestamp()
-        &&& receipt@.0.message == publication.message_view()
-        &&& records(self.slots, key.index(self.writer@.end), receipt@.1, receipt@.2, receipt@.0)
-        &&& after.contains(write.2) && after.contains(receipt@.0.message)
+        &&& receipt@.appends(self.slots, key.index(self.writer@.end), self.owner.value().value(), write.2, after)
+        &&& receipt@.history().message.word == write.1
+        &&& receipt@.history().message.word == publication.value()
+        &&& receipt@.history().release == publication.receipt()
+        &&& after.contains(write.2)
     }
 
 
@@ -94,7 +92,7 @@ impl<'a, T: CompactPointer> CompactWrite<'a, T> {
 
     pub(super) proof fn project_completion(
         self, key: Key<T>, write: PointerWrite, publication: PeekPublication,
-        result: (RoleRight, PhysicalWriter, Ghost<Receipt<T>>), after: ThreadView,
+        result: (RoleRight, PhysicalWriter, Ghost<CompactCommit<T>>), after: ThreadView,
     )
         requires self.completed(key, write, publication, result, after),
         ensures self.completion_at(key, write, publication, result, after),
@@ -103,7 +101,7 @@ impl<'a, T: CompactPointer> CompactWrite<'a, T> {
 
 impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, LiveInterval> for CompactWrite<'a, T> {
     type Pending = PendingWrite<T>;
-    type Completed = (RoleRight, PhysicalWriter, Ghost<Receipt<T>>);
+    type Completed = (RoleRight, PhysicalWriter, Ghost<CompactCommit<T>>);
 
     closed spec fn ready(self, key: Key<T>, write: PointerWrite) -> bool {
         self.ready_at(key, write)
@@ -179,7 +177,14 @@ impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, LiveInterval> f
         let ghost store = published.receipt();
         let ghost message = FrontMessage { stamp: store.timestamp, word: write.1, message: store.message_view };
         let tracked recorded = published.pack_recorded(request.slots, i, point);
-        let ghost receipt = (message, recorded, point);
+        let ghost receipt = CompactCommit {
+            history: CompactHistory {
+                message, before: prior, after: point, empty: empty@.0, seen_before: write.2, release: store,
+            },
+            payload: recorded,
+        };
+        receipt.bind_record(request.slots, i);
+        request.slots[i as int].bounded_word_is_tag();
         let ghost prior_cells = cells.insert(i, (prior, empty));
         cells.tracked_insert(i, (point, empty));
         assert(cells[i] == (point, empty));
