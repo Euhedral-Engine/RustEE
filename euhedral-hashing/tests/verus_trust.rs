@@ -1172,7 +1172,7 @@ fn detached_pop_checks_only_its_ranked_native_loop() {
             loop {
                 let slot = current as u32;
                 let cut = (current >> 32) as u32;
-                if cut != 0 { self.install_suffix(epoch, current); } else {}
+                if cut != 0 { self.install_suffix(epoch, current); }
                 let next = { self.links[slot as usize].load() };
                 let next_word = cursor(next, cut);
                 let result = { epoch.compare_cursor(current, next_word) };
@@ -1185,8 +1185,11 @@ fn detached_pop_checks_only_its_ranked_native_loop() {
     }";
     assert!(check_retry(path, body).is_empty());
     assert!(names(&check_retry("src/other.rs", body), "build switch"));
+    let empty_loop = format!("{}loop {{}} }} }}", body.split_once("loop {").unwrap().0);
+    assert!(names(&check_retry(path, &empty_loop), "build switch"));
     for (from, to) in [
         ("pop_detached()", "remove()"),
+        ("impl BankedLifo", "impl Other"),
         (
             "cfg_attr(verus_keep_ghost,",
             "cfg_attr(any(verus_keep_ghost),",
@@ -1195,7 +1198,7 @@ fn detached_pop_checks_only_its_ranked_native_loop() {
         ("rank(),))]", "rank(),), inline)]"),
         ("observed.rank()", "0"),
         ("invariant observed.ready(),", "invariant"),
-        ("else {}", "else { return slot; }"),
+        ("if cut != 0", "if cut == 0"),
         (
             "let result = { epoch.compare_cursor(current, next_word) };",
             "let result = Ok(0);",

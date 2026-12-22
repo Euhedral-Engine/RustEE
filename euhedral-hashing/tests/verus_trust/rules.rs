@@ -1338,6 +1338,15 @@ fn allows_detached_pop_loop(
     invariant: usize,
     spec_end: usize,
 ) -> bool {
+    let Some(declaration) = tokens
+        .windows(2)
+        .position(|tokens| tokens[0].text == "fn" && tokens[1].text == "pop_detached")
+    else {
+        return false;
+    };
+    if !implementation_item(tokens, declaration, &["impl", "BankedLifo", "{"]) {
+        return false;
+    }
     let Some(method) = method_body(tokens, "pop_detached") else {
         return false;
     };
@@ -1398,7 +1407,7 @@ fn allows_detached_pop_loop(
     let expected = super::tokens::tokens(
         "let slot = current as u32;
          let cut = (current >> 32) as u32;
-         if cut != 0 { self.install_suffix(epoch, current); } else {}
+         if cut != 0 { self.install_suffix(epoch, current); }
          let next = { self.links[slot as usize].load() };
          let next_word = cursor(next, cut);
          let result = { epoch.compare_cursor(current, next_word) };
