@@ -7,9 +7,12 @@ use euhedral_weak_memory::atomic_weak::{
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::cell::CellId;
 use vstd::prelude::*;
+use vstd::tokens::InstanceId;
 
-use super::super::super::SlotLease;
-use crate::pool::banked_lifo::trusted::{LinkDirectory, LinkOwner, owns_write};
+use super::super::super::{SlotActors, SlotLease};
+use crate::pool::banked_lifo::trusted::{
+    ActorPhase, LinkDirectory, LinkOwner, SlotActorPermits, owns_write,
+};
 
 verus! {
 
@@ -81,23 +84,25 @@ impl ValueOwner {
 pub(in crate::pool::size_class_pool) tracked struct SlotCustody {
     pub tracked word: ValueOwner,
     pub tracked link: LinkOwner,
+    pub tracked actors: SlotActors,
 }
 
 impl SlotCustody {
     pub(in crate::pool::size_class_pool) open spec fn ready(
-        self, location: CellId, directory: LinkDirectory, index: nat, view: ThreadView,
+        self, location: CellId, directory: LinkDirectory, catalog: InstanceId, index: nat, view: ThreadView,
     ) -> bool {
         &&& self.word.valid(location)
         &&& self.word.seen(view)
         &&& owns_write(directory, index, self.link, view)
+        &&& self.actors.matches(catalog, ActorPhase::Outside(index as u32))
     }
 
     pub(in crate::pool::size_class_pool) proof fn seen_after(
-        self, location: CellId, directory: LinkDirectory, index: nat,
+        self, location: CellId, directory: LinkDirectory, catalog: InstanceId, index: nat,
         before: ThreadView, after: ThreadView,
     )
-        requires self.ready(location, directory, index, before), after.contains(before),
-        ensures self.ready(location, directory, index, after),
+        requires self.ready(location, directory, catalog, index, before), after.contains(before),
+        ensures self.ready(location, directory, catalog, index, after),
     {
         self.word.seen_after(before, after);
         self.link.point.get_timestamp_monotonic(after, before);
@@ -112,42 +117,57 @@ pub(in crate::pool::size_class_pool) open spec fn pending_links(
         ==> owns_write(directory, idx, owners[idx], view)
 }
 
+pub(in crate::pool::size_class_pool) open spec fn pending_actors(
+    permits: SlotActorPermits, catalog: InstanceId, from: nat, capacity: nat,
+) -> bool {
+    &&& permits.0.instance_id() == catalog
+    &&& permits.1.instance_id() == catalog
+    &&& forall|idx: nat| #[trigger] permits.0.dom().contains(idx) <==> from <= idx < capacity
+    &&& forall|idx: nat| #[trigger] permits.1.dom().contains(idx) <==> from <= idx < capacity
+    &&& forall|idx: nat| #[trigger] permits.0.dom().contains(idx)
+        ==> permits.0.map()[idx] == ActorPhase::Outside(idx as u32)
+    &&& forall|idx: nat| #[trigger] permits.1.dom().contains(idx)
+        ==> permits.1.map()[idx].is_none()
+}
+
 pub(in crate::pool::size_class_pool) open spec fn locations(values: Seq<PAtomicWeakU64>) -> Seq<CellId> {
     Seq::new(values.len(), |idx: int| values[idx].loc())
 }
 
 pub(in crate::pool::size_class_pool) open spec fn initial_slots(
-    values: Seq<PAtomicWeakU64>, directory: LinkDirectory, owners: Map<nat, SlotCustody>, view: ThreadView,
+    values: Seq<PAtomicWeakU64>, directory: LinkDirectory, catalog: InstanceId, owners: Map<nat, SlotCustody>, view: ThreadView,
 ) -> bool {
     &&& forall|idx: nat| #[trigger] owners.dom().contains(idx) <==> idx < values.len()
     &&& forall|idx: nat| idx < values.len() ==> {
         let owner = #[trigger] owners[idx];
-        &&& owner.ready(values[idx as int].loc(), directory, idx, view)
+        &&& owner.ready(values[idx as int].loc(), directory, catalog, idx, view)
         &&& owner.word.value == 0
+        &&& owner.actors.actor.key() == idx
     }
 }
 
 pub(in crate::pool::size_class_pool) open spec fn pending_slots(
-    locations: Seq<CellId>, directory: LinkDirectory, owners: Map<nat, SlotCustody>, word: nat, view: ThreadView,
+    locations: Seq<CellId>, directory: LinkDirectory, catalog: InstanceId, owners: Map<nat, SlotCustody>, word: nat, view: ThreadView,
 ) -> bool {
     &&& forall|idx: nat| #[trigger] owners.dom().contains(idx) <==> 64 * word <= idx < locations.len()
     &&& forall|idx: nat| #[trigger] owners.dom().contains(idx)
-        ==> owners[idx].ready(locations[idx as int], directory, idx, view)
+        ==> owners[idx].ready(locations[idx as int], directory, catalog, idx, view)
 }
 
 pub(in crate::pool::size_class_pool) proof fn extract_slots(
     locations: Seq<CellId>,
     directory: LinkDirectory,
+    catalog: InstanceId,
     tracked owners: &mut Map<nat, SlotCustody>,
     word: nat,
     view: ThreadView,
 ) -> (tracked local: Map<nat, SlotCustody>)
-    requires pending_slots(locations, directory, *old(owners), word, view),
+    requires pending_slots(locations, directory, catalog, *old(owners), word, view),
     ensures
-        pending_slots(locations, directory, *final(owners), word + 1, view),
+        pending_slots(locations, directory, catalog, *final(owners), word + 1, view),
         forall|idx: nat| #[trigger] local.dom().contains(idx) <==> idx < locations.len() && idx / 64 == word,
         forall|idx: nat| #[trigger] local.dom().contains(idx)
-            ==> local[idx].ready(locations[idx as int], directory, idx, view),
+            ==> local[idx].ready(locations[idx as int], directory, catalog, idx, view),
 {
     let ghost before = *owners;
     let extracted = before.dom().filter(|idx: nat| idx / 64 == word);
@@ -157,7 +177,7 @@ pub(in crate::pool::size_class_pool) proof fn extract_slots(
     let tracked local = owners.tracked_remove_keys(extracted);
     assert forall|idx: nat| #[trigger] owners.dom().contains(idx) <==> 64 * (word + 1) <= idx < locations.len() by {}
     assert forall|idx: nat| #[trigger] owners.dom().contains(idx) implies
-        owners[idx].ready(locations[idx as int], directory, idx, view) by {
+        owners[idx].ready(locations[idx as int], directory, catalog, idx, view) by {
         assert(owners[idx] == before[idx]);
     }
     local

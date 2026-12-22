@@ -34,14 +34,14 @@ pub(super) use trusted::Seen;
 pub(super) mod physical_word;
 
 #[cfg(verus_keep_ghost)]
-pub use model::CreditEvent;
-#[cfg(verus_keep_ghost)]
 pub(super) use model::initial_words;
 #[cfg(verus_keep_ghost)]
 pub(super) use model::{
     AvailabilityState, bit_of, initial_bitmap, initial_bitmap_valid, is_free,
     reserved_has_free_bit, word_of, word_value,
 };
+#[cfg(verus_keep_ghost)]
+pub use model::{CreditEvent, CreditRequest};
 #[cfg(verus_keep_ghost)]
 use reads::ReadHistory;
 pub(super) use trusted::{Availability as SlotState, ViewSeen as SlotView};
@@ -116,7 +116,7 @@ impl Credits {
     pub proof fn issue(
         tracked &self,
         tracked issuer: &mut CreditIssuer,
-        request: Option<nat>,
+        request: CreditRequest,
     ) -> (tracked call: CreditCall)
         requires self.wf(), old(issuer).instance_id() == self.identity(),
         ensures
@@ -165,7 +165,7 @@ impl Credits {
             pending.multiset() == Multiset::singleton(idx),
             pending.instance_id() == self.identity(),
             call.instance_id() == self.identity(),
-            call.value() == Some(idx),
+            call.value() == CreditRequest::Return,
         ensures
             final(vs)@.contains(old(vs)@),
             receipt@.instance_id() == self.identity(),
@@ -261,7 +261,7 @@ impl Credits {
         requires
             self.wf(),
             call.instance_id() == self.identity(),
-            call.value() == None,
+            call.value() == CreditRequest::Reserve,
         ensures
             final(vs)@.contains(old(vs)@),
             (result.0 != 0) == result.1@.is_some(),
@@ -300,7 +300,7 @@ impl Credits {
                 token.is_none(),
                 right == Some(call),
                 call.instance_id() == self.identity(),
-                call.value() == None,
+                call.value() == CreditRequest::Reserve,
                 receipt.is_none(),
                 seen.applies(self.loc(), self.read_id(), vs@),
                 seen.value() == available as u64,

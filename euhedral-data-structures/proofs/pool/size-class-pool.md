@@ -10,11 +10,13 @@ The [accounting model](../../src/pool/size_class_pool/available_slots/credits/ve
 partitions capacity among available credits, unclaimed reservations, pending
 credits, and held slots. The [count proof](../../src/pool/size_class_pool/available_slots/credits.rs)
 connects acquisition and return receipts to a machine-issued call right and
-one read-modify-write. The caller holds the issuer separately from the pool.
-Each count transition consumes one right and advances the machine's timestamp
-to the same new message as the atomic. A zero-to-zero CAS confirms exhaustion in the count's
-modification order. Returning a credit consumes the pending return for the
-same slot. [Class admission](../../src/pool/size_class_pool/available_slots.rs)
+one read-modify-write. The caller can issue distinct reserve and return
+rights from the startup receipt before dispatching operations. A return
+right has no slot until the bitmap release supplies that slot's pending
+credit. Each count transition consumes one right and advances the
+machine's timestamp to the same new message as the atomic. A zero-to-zero
+CAS confirms exhaustion in the count's modification order. Returning a
+credit consumes the pending return for the same slot. [Class admission](../../src/pool/size_class_pool/available_slots.rs)
 checks the class before taking a credit and passes the rejected value back
 unchanged. A valid class without capacity returns the full receipt. Successful
 admission carries both the reservation receipt and ownership of the claimed slot.
@@ -55,8 +57,10 @@ classes start empty and refer to the same link directory. The proof keeps
 the original full map of link permissions outside the heads. Each head
 returns the exact map, including the case with zero classes. The
 constructor then passes the map to the slot bitmap and carries forward the
-covering view. The startup receipt holds the banked metadata readiness and
-the admission issuer at call zero.
+covering view. It takes each slot actor and its idle raw-pin right from
+the shared banked catalog and parks them with the slot. The startup
+receipt holds the remaining banked metadata readiness and the admission
+issuer at call zero.
 
 The class heads remain an inline fixed array. The
 [array initializer](../../src/pool/size_class_pool/construction/native.rs)
@@ -67,6 +71,11 @@ composes the step contracts into the final ownership, view, and array facts.
 The source audit pins the adapter, the checked step, and the predicates that
 connect them.
 
+The constructor also establishes that every selectable class head uses
+the pool's shared banked storage and link namespace. The checked lookup
+binds the class index to its physical head. The head identity can be used
+to associate a later stack receipt with the selected class.
+
 ## Physical values
 
 Every entry has a preallocated Relaxed atomic value word. Construction
@@ -76,18 +85,21 @@ permission for the same index from the empty stack's startup owner map.
 The bitmap's initial messages cover both initialized words. Allocation
 reserves the bitmap before reserving the values.
 
-Claiming a bit transfers both permissions together with the exclusive slot
-lease. The acquire observes the last return's view or, on first use, the
-initialization view. The slot owner writes through the physical word
+Claiming a bit transfers both permissions with the exclusive slot lease.
+The same acquire reserves the actor for that slot and transfers its idle
+raw-pin right. Actor phases name the physical slot while actor keys
+identify the matching raw-pin right. The acquire observes the last return's
+view or, on first use, the initialization view. The slot owner writes through the physical word
 permission and records the new value, timestamp, and publishing thread's
 view. Loading through that same permission in a view that covers the
 write returns exactly the recorded value. No other write can intervene
 while that permission is held. The value write hands the same link
-permission onward separately from the published value lease. Recycling
-requires both permissions for the same index in the same pool directory.
-It puts them back together with the bit and publishes a view that covers
-the last writes, including when draining a detached slot without reading
-its value during unwinding.
+permission, reserved actor, and idle right onward with the published
+value lease. Recycling requires both permissions for the same index in
+the same pool directory, together with a returning actor for that slot
+and its idle right. The release switches the actor to outside and parks
+the custody at the free bit. Its message covers the last writes, including
+when draining a detached slot without reading its value during unwinding.
 
 The [physical value operations](../../src/pool/size_class_pool/value_slots.rs)
 are shared by push, pop, and drain. The remaining

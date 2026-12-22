@@ -10,6 +10,9 @@ use vstd::prelude::*;
 use super::EMPTY_INDEX;
 use super::banked_lifo::{BankedLifo, LifoHead};
 use crate::atomics::CachePadded;
+use crate::atomics::padding::padded_get;
+#[cfg(verus_keep_ghost)]
+use crate::atomics::verus::padding::padded_inner;
 use value_slots::ValueSlots;
 
 mod available_slots;
@@ -18,7 +21,9 @@ mod operations;
 mod value_slots;
 
 #[cfg(verus_keep_ghost)]
-pub use construction::SizeClassPoolInitial;
+pub use available_slots::{CreditCall, CreditRequest};
+#[cfg(verus_keep_ghost)]
+pub use construction::{SizeClassPoolInitial, class_link_namespace};
 
 verus! {
 
@@ -70,6 +75,37 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
 
     pub closed spec fn slots(&self) -> nat {
         self.slots.capacity()
+    }
+
+    spec fn head_at(&self, class: nat) -> LifoHead
+        recommends class < CLASSES,
+    {
+        padded_inner(self.heads@[class as int])
+    }
+
+    #[inline]
+    fn class_head(&self, class: usize) -> (head: &LifoHead)
+        requires class < CLASSES,
+        ensures *head == self.head_at(class as nat),
+        opens_invariants none
+        no_unwind
+    {
+        padded_get(&self.heads[class])
+    }
+
+    #[inline]
+    fn find_class_head(&self, class: usize) -> (head: Option<&LifoHead>)
+        ensures
+            head.is_some() == (class < CLASSES),
+            head.is_some() ==> *head.unwrap() == self.head_at(class as nat),
+        opens_invariants none
+        no_unwind
+    {
+        if class < CLASSES {
+            Some(self.class_head(class))
+        } else {
+            None
+        }
     }
 
     /// Returns the compile-time number of classes.
