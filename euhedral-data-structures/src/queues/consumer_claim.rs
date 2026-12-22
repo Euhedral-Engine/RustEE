@@ -331,6 +331,30 @@ impl QueueClaim {
         (acquired, Tracked(claim), Ghost(receipt), Tracked(acquired_reader))
     }
 
+    proof fn enroll_held(
+        &self, tracked state: State, tracked token: &mut Claim, lease: &ReaderLease,
+    ) -> (tracked out: (State, ReaderEnrollment))
+        requires
+            ClaimPredicate::inv(self.invariant@.constant(), state),
+            self.reader_role(), old(token).id() == self.id(), old(token)@.1, old(token)@.3.is_none(),
+            lease.matches(self.id(), old(token)@.0), lease.unclaimed(), self.reader_head() == Some(lease.head()),
+        ensures
+            ClaimPredicate::inv(self.invariant@.constant(), out.0),
+            final(token).id() == old(token).id(),
+            final(token)@ == (old(token)@.0, true, old(token)@.2, Some(lease.physical().id())),
+            out.1.id() == self.enrollment_id(), out.1@ == Some(lease.physical().id()),
+    {
+        let tracked (points, ((mut authority, available), (reader, (mut enrolled, pending)))) = state;
+        authority.agree(token);
+        assert(reader.is_none() && available.is_none());
+        let tracked mut initialized = pending.tracked_unwrap();
+        let ghost (stamp, held, seen, _) = authority@;
+        let ghost reader_id = lease.physical().id();
+        authority.update(token, (stamp, held, seen, Some(reader_id)));
+        enrolled.update(&mut initialized, Some(reader_id));
+        ((points, ((authority, available), (reader, (enrolled, None)))), initialized)
+    }
+
     /// Enrolls the initialized reader in an already-held consumer role.
     #[inline(always)]
     #[allow(dead_code, reason = "the typed constructor supplies the physical reader")]
@@ -350,19 +374,47 @@ impl QueueClaim {
         let tracked receipt;
         open_atomic_invariant!(self.invariant.borrow().inner() => state => {
             proof {
-                let tracked (points, ((mut authority, available), (reader, (mut enrolled, pending)))) = state;
-                authority.agree(token);
-                assert(reader.is_none() && available.is_none());
-                let tracked mut initialized = pending.tracked_unwrap();
-                let ghost (stamp, held, seen, _) = authority@;
-                let ghost reader_id = lease.physical().id();
-                authority.update(token, (stamp, held, seen, Some(reader_id)));
-                enrolled.update(&mut initialized, Some(reader_id));
-                receipt = initialized;
-                state = (points, ((authority, available), (reader, (enrolled, None))));
+                let tracked (next, enrolled) = self.enroll_held(state, token, lease);
+                state = next;
+                receipt = enrolled;
             }
         });
         Tracked(receipt)
+    }
+
+    /// Enrolls the initial held reader when the constructor has single roles.
+    #[inline(always)]
+    pub(super) fn enroll_initial_held_reader(
+        &self, Tracked(initial): Tracked<Option<(Claim, ReaderLease)>>,
+    ) -> (out: Tracked<Option<(Claim, ReaderLease, ReaderEnrollment)>>)
+        requires initial matches Some((token, lease)) ==> {
+            &&& self.reader_role() &&& token.id() == self.id() &&& token@.1 &&& token@.3.is_none()
+            &&& lease.matches(self.id(), token@.0) &&& lease.unclaimed() &&& self.reader_head() == Some(lease.head())
+        },
+        ensures
+            out@.is_some() == initial.is_some(),
+            initial matches Some((original, previous)) ==> out@ matches Some((token, lease, receipt)) && {
+                &&& token.id() == original.id() &&& lease == previous
+                &&& token@ == (original@.0, true, original@.2, Some(lease.physical().id()))
+                &&& receipt.id() == self.enrollment_id() &&& receipt@ == Some(lease.physical().id())
+            },
+        opens_invariants [self.namespace()]
+        no_unwind
+    {
+        let tracked enrolled;
+        open_atomic_invariant!(self.invariant.borrow().inner() => state => {
+            proof {
+                enrolled = match initial {
+                    Some((mut token, lease)) => {
+                        let tracked (next, receipt) = self.enroll_held(state, &mut token, &lease);
+                        state = next;
+                        Some((token, lease, receipt))
+                    }
+                    None => None,
+                };
+            }
+        });
+        Tracked(enrolled)
     }
 
     #[inline(always)]
