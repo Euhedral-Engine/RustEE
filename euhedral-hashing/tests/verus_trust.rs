@@ -52,6 +52,31 @@ const PLAIN_QUEUE_CALLBACKS_SHA256: &str =
 const CALLBACK_INVOCATIONS: &str =
     "euhedral-data-structures/src/queues/plain_queue/callbacks/invocation.rs";
 
+const COMPACT_POINTER_SOURCE: &str = "euhedral-data-structures/src/queues/chunk.rs";
+const COMPACT_POINTER_CONTRACT_SHA256: &str =
+    "7889505af42d63bc760d3ee648b4192fa7d12fa15ca0292d407b5eadca3f761f";
+
+// The exact public safety contract supports the compact conversion and borrow boundaries.
+fn compact_pointer_contract_is_recorded(source: &str) -> bool {
+    const DECLARATION: &str = "pub unsafe trait CompactPointer: Sized {";
+    let Some((before, after)) = source.split_once(DECLARATION) else {
+        return false;
+    };
+    if after.contains(DECLARATION) {
+        return false;
+    }
+    let Some((_, docs)) = before.rsplit_once("\n\n") else {
+        return false;
+    };
+    let Some(end) = after.find("\n}\n") else {
+        return false;
+    };
+    let start = before.len() - docs.len();
+    let end = before.len() + DECLARATION.len() + end + 2;
+    docs.lines().all(|line| line.starts_with("///"))
+        && sha256(&source.as_bytes()[start..end]) == COMPACT_POINTER_CONTRACT_SHA256
+}
+
 /// What the check finds: the problems, and the file list each crate with labelled files should have.
 struct Checked {
     problems: Vec<String>,
@@ -96,6 +121,15 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             lines.push((
                 1,
                 "callback ownership: audited source differs from its pin".to_owned(),
+            ));
+        }
+        if source.path == COMPACT_POINTER_SOURCE
+            && !compact_pointer_contract_is_recorded(&source.text)
+        {
+            lines.push((
+                1,
+                "compact pointer conversions: the public safety contract differs from its pin"
+                    .to_owned(),
             ));
         }
         if source.path == CALLBACK_INVOCATIONS {
@@ -1089,10 +1123,34 @@ fn compact_slots_borrow_only_their_existing_words() {
             "checked slot tag dispatch: publish_link",
         ),
         (
-            "euhedral-data-structures/src/queues/chunk.rs",
-            "ptr::from_ref(word).cast::<T>()",
-            "ptr::null::<T>()",
-            "compact pointer storage: peek",
+            "euhedral-data-structures/src/queues/chunk/compact_payload/native.rs",
+            "core::ptr::from_ref(word).cast::<T>()",
+            "core::ptr::null::<T>()",
+            "compact pointer native boundary: borrow",
+        ),
+        (
+            "euhedral-data-structures/src/queues/chunk/compact_payload/native.rs",
+            "run_quietly(|| drop(unsafe { T::from_raw(raw) }));",
+            "run_quietly(|| {});",
+            "compact pointer native boundary: discard",
+        ),
+        (
+            "euhedral-data-structures/src/queues/chunk/compact_payload.rs",
+            "PointerTag::new(ptr::null_mut())",
+            "PointerTag::new(ptr::without_provenance_mut(2))",
+            "compact pointer storage: initialize_payload",
+        ),
+        (
+            "euhedral-data-structures/src/queues/chunk/compact_payload.rs",
+            "self.ptr.store(ptr::null_mut(), Ordering::Relaxed);",
+            "self.ptr.store(ptr::null_mut(), Ordering::Release);",
+            "compact pointer storage: take_payload",
+        ),
+        (
+            "euhedral-data-structures/src/queues/chunk/compact_payload.rs",
+            "raw.addr() != 0 && raw.addr() != LINK_ADDRESS {",
+            "raw.addr() != 0 {",
+            "compact pointer storage: drop_payload_if_full",
         ),
         (
             "euhedral-core/src/frames/mod.rs",
@@ -1461,6 +1519,179 @@ fn a_file_list_changes_with_a_trusted_file_or_a_label() {
 }
 
 #[test]
+fn compact_conversion_audit_requires_the_item_visible_in_place_and_at_recovery() {
+    let (_, _, sources) = read_workspace();
+    let declaration = &sources
+        .iter()
+        .find(|source| source.path == COMPACT_POINTER_SOURCE)
+        .unwrap()
+        .text;
+    assert!(compact_pointer_contract_is_recorded(declaration));
+    for weakening in [
+        declaration.replace(
+            "Each conversion preserves the logical item",
+            "Each conversion preserves the pointer",
+        ),
+        declaration.replace("before `from_raw` runs", "after `from_raw` runs"),
+        declaration.replace(
+            "any changes made through permitted shared access",
+            "the state before shared access",
+        ),
+    ] {
+        assert_ne!(weakening, *declaration);
+        assert!(!compact_pointer_contract_is_recorded(&weakening));
+    }
+
+    let path = "euhedral-data-structures/tests/unit/queues/chunk.rs";
+    let implementation = &sources
+        .iter()
+        .find(|source| source.path == path)
+        .unwrap()
+        .text;
+    for (method, original, changed) in [
+        (
+            "into_raw",
+            "let this = std::mem::ManuallyDrop::new(self);",
+            "let this = std::mem::ManuallyDrop::new(self); unsafe { this.ptr.as_ref() }.id.set(0);",
+        ),
+        (
+            "from_raw",
+            "ptr: unsafe { ptr::NonNull::new_unchecked(ptr.cast::<AlignedInner>()) },",
+            "ptr: unsafe { (*ptr.cast::<AlignedInner>()).id.set(0); ptr::NonNull::new_unchecked(ptr.cast::<AlignedInner>()) },",
+        ),
+    ] {
+        assert_eq!(implementation.matches(original).count(), 1);
+        let mutant = implementation.replace(original, changed);
+        assert!(
+            cleanup_effect_problems(path, &tokens(&mutant))
+                .iter()
+                .any(|(_, problem)| problem
+                    .contains(&format!("compact pointer conversions: {method}")))
+        );
+    }
+}
+
+#[test]
+fn tagged_payload_audit_keeps_the_real_storage_and_in_place_drop() {
+    let (_, _, sources) = read_workspace();
+    for (file, before, after, expected) in [
+        (
+            "chunk.rs",
+            "self.publish_payload(value);",
+            "drop(value);",
+            "tagged payload dispatch: publish",
+        ),
+        (
+            "chunk.rs",
+            "self.take_payload()",
+            "panic!()",
+            "tagged payload dispatch: take",
+        ),
+        (
+            "chunk/tagged_payload.rs",
+            "ByteTag::new(EMPTY)",
+            "ByteTag::new(FULL)",
+            "tagged payload storage: initialize_payload",
+        ),
+        (
+            "chunk/tagged_payload.rs",
+            "self.state.store(FULL, Ordering::Release);",
+            "self.state.store(FULL, Ordering::Relaxed);",
+            "tagged payload storage: publish_payload",
+        ),
+        (
+            "chunk/tagged_payload.rs",
+            "self.state.store(EMPTY, Ordering::Relaxed);",
+            "self.state.store(FULL, Ordering::Relaxed);",
+            "tagged payload storage: take_payload",
+        ),
+        (
+            "chunk/tagged_payload.rs",
+            "PhantomData<*mut T>",
+            "PhantomData<T>",
+            "tagged payload storage: keep the invariant zero-sized marker",
+        ),
+        (
+            "chunk/tagged_payload.rs",
+            "unsafe impl<T: Send> Send for TaggedSlot<T>",
+            "unsafe impl<T> Send for TaggedSlot<T>",
+            "tagged payload storage: keep the invariant zero-sized marker",
+        ),
+        (
+            "chunk/tagged_payload.rs",
+            "unsafe impl<T: Send> Send for TaggedSlot<T> {}",
+            "unsafe impl<T: Send> Send for TaggedSlot<T> {} unsafe impl<T> Sync for TaggedSlot<T> {}",
+            "tagged payload storage: do not widen unsafe trait declarations",
+        ),
+        (
+            "chunk/tagged_payload.rs",
+            "*state = EMPTY;",
+            "*state = FULL;",
+            "tagged payload storage: drop_payload_if_full",
+        ),
+        (
+            "chunk/tagged_payload/drop.rs",
+            "run_quietly(|| unsafe { core::ptr::drop_in_place(value) });",
+            "let _ = value;",
+            "tagged payload cleanup: drop_in_place",
+        ),
+    ] {
+        let path = format!("euhedral-data-structures/src/queues/{file}");
+        let source = sources.iter().find(|source| source.path == path).unwrap();
+        assert!(cleanup_effect_problems(&path, &tokens(&source.text)).is_empty());
+        let mutant = if file == "chunk.rs" {
+            let tagged = "impl<T> SlotStorage<T> for TaggedSlot<T> {";
+            let compact = "impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {";
+            let (prefix, payloads) = source.text.split_once(tagged).unwrap();
+            let (tagged_dispatch, compact_dispatch) = payloads.split_once(compact).unwrap();
+            assert_eq!(tagged_dispatch.matches(before).count(), 1, "{file}");
+            assert_eq!(compact_dispatch.matches(before).count(), 1, "{file}");
+            let mutant = format!(
+                "{prefix}{tagged}{}{compact}{compact_dispatch}",
+                tagged_dispatch.replace(before, after),
+            );
+            assert_eq!(mutant.split_once(compact).unwrap().1, compact_dispatch);
+            mutant
+        } else {
+            assert_eq!(source.text.matches(before).count(), 1, "{file}");
+            source.text.replace(before, after)
+        };
+        let violations = cleanup_effect_problems(&path, &tokens(&mutant));
+        assert!(
+            violations
+                .iter()
+                .any(|(_, problem)| problem.contains(expected)),
+            "{file}: {violations:?}"
+        );
+    }
+}
+
+#[test]
+fn the_tagged_objective_guard_belongs_to_the_pinned_native_source() {
+    let (_, _, sources) = read_workspace();
+    let path = "euhedral-data-structures/src/queues/chunk/tagged_payload.rs";
+    let native = "euhedral-data-structures/src/queues/chunk/tagged_payload/drop.rs";
+    let source_at = |path: &str| {
+        &sources
+            .iter()
+            .find(|source| source.path == path)
+            .unwrap()
+            .text
+    };
+    let (_, probe) = source_at(native)
+        .rsplit_once("\n#[cfg(verus_keep_ghost)]\n")
+        .unwrap();
+    let check = |text: &str| proven_problems(path, &tokens(text), false, true, None);
+    assert!(check(source_at(path)).is_empty());
+    let moved = format!("{}\n#[cfg(verus_keep_ghost)]\n{probe}", source_at(path));
+    assert!(
+        check(&moved)
+            .iter()
+            .any(|(_, problem)| problem.contains("Verus-only code"))
+    );
+}
+
+#[test]
 fn queue_cursor_permissions_remain_scoped_to_the_checked_fields() {
     const CURSOR: &str = "euhedral-data-structures/src/queues/core/storage.rs";
     const FOREIGN: &str = "euhedral-data-structures/src/queues/core/foreign.rs";
@@ -1483,6 +1714,22 @@ fn queue_cursor_permissions_remain_scoped_to_the_checked_fields() {
             .iter()
             .any(|(_, problem)| problem.contains("vstd name"))
     );
+
+    const TAGGED: &str = "euhedral-data-structures/src/queues/chunk/tagged_payload.rs";
+    for use_clause in [
+        "use vstd::cell::pcell_maybe_uninit::PCell;",
+        "use vstd::cell::pcell_maybe_uninit::PointsTo;",
+    ] {
+        let imported = tokens(use_clause);
+        assert!(proven_problems(TAGGED, &imported, false, true, None).is_empty());
+        for elsewhere in [CURSOR, FOREIGN] {
+            assert!(
+                proven_problems(elsewhere, &imported, false, true, None)
+                    .iter()
+                    .any(|(_, problem)| problem.contains("vstd name"))
+            );
+        }
+    }
 
     let (_, _, sources) = read_workspace();
     let cursor = sources.iter().find(|source| source.path == CURSOR).unwrap();

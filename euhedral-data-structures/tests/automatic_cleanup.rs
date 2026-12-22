@@ -322,6 +322,16 @@ mod large_items {
         queue
     }
 
+    fn tagged_packets(record: Record) -> SpscQueue<Packet<PACKET_SIZE>> {
+        let (queue, mut producer, mut consumer) = SpscQueue::bounded_with_handles(4);
+        for id in [2, 5, 0, 1] {
+            assert!(producer.offer(Packet::new(id, &record)).is_ok());
+        }
+        drop(consumer.poll().unwrap());
+        assert!(producer.offer(Packet::new(3, &record)).is_ok());
+        queue
+    }
+
     fn check_completed(record: &Record) {
         let mut events = record.lock().unwrap();
         events.sort_unstable();
@@ -378,6 +388,7 @@ mod large_items {
     fn large_items_are_destroyed_on_a_worker_stack_during_normal_drop_and_unwind() {
         check_drop_on_worker(pooled_packets);
         check_drop_on_worker(queued_packets);
+        check_drop_on_worker(tagged_packets);
     }
 
     #[test]
