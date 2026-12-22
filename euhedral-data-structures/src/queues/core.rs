@@ -210,12 +210,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         // SAFETY: this queue has one active producer, which owns this entry cache.
         let waiting_for_entry = unsafe { self.producer.waiting() };
         if *waiting_for_entry {
-            let chunk = self.producer.read_chunk();
             // SAFETY: this producer cannot retire the tail chunk before linking its successor.
             // Entry orders the following head sample after this activation's boundary store.
-            unsafe { &*chunk }
-                .consumer_entered
-                .observe(waiting_for_entry);
+            unsafe { self.producer.observe_tail_entry(waiting_for_entry) };
         }
         // SAFETY: a clear cache means the initial chunk or an acquired entry.
         if !*waiting_for_entry && let Some(epoch) = unsafe { self.sp_refresh_credit(tail) } {

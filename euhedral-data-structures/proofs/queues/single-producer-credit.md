@@ -15,9 +15,11 @@ seen the consumer enter the chunk.
   Release at the logical start carried by that marker, then releases
   the marker. This can happen before the producer grants the new epoch
   or while the producer holds a later successor. The consumer uses
-  the marker right and its own head right. The producer's Acquire
-  that observes `true` reads the current activation's release and
-  carries the boundary publication into its view.
+  the marker right and its own head right. The producer
+  first [selects the live tail chunk](../../src/queues/core/storage/entry.rs)
+  with the existing Relaxed cursor load. An Acquire of the marker's
+  reset leaves the producer waiting. An Acquire of `true` reads the
+  same activation's Release and records that exact boundary in the cache.
 - The [credit proof](../../src/queues/verus/sp_credit.rs) uses the
   boundary head for the first renewal and the accepted head sample
   for subsequent renewals. A coherent sample at exhaustion lies within
