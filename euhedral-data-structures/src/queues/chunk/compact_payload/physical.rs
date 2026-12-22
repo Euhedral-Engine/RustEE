@@ -146,6 +146,8 @@ impl<T: CompactPointer> CompactPublication<T> {
         ensures
             published.physical_parts() == parts,
             published.matches(&slots[index as int], point),
+            parts.1@.value() == message.word,
+            parts.1@.timestamp() == message.stamp, parts.1@.message_view() == message.message,
             published.receipt().timestamp == message.stamp,
             published.required_view() == message.message,
             published.item() == packed_item(parts),
@@ -216,6 +218,7 @@ impl<T: CompactPointer> CompactBoundedState<T> {
         &&& key.window.cells == physical_cells(self.slot_values(), |slot: PointerSlot<T>| slot.bounded_word())
         &&& key.vacancy == ptr::null_mut::<u8>()
         &&& key.payload == crate::queues::chunk::compact_allocation::compact_payload_word()
+        &&& key.claim_history == (|point: AtomicPointsTo<*mut u8>| crate::queues::consumer_reader::ClaimedHistory::Pointer(Ghost(point)))
     }
 
     pub(in crate::queues) open spec fn matches_core(&self, core: &Core<T, PointerSlot<T>>) -> bool {
@@ -237,6 +240,7 @@ impl<T: CompactPointer> CompactBoundedState<T> {
                 |slot: PointerSlot<T>| slot.bounded_word()),
             shared.constant().vacancy == ptr::null_mut::<u8>(),
             shared.constant().payload == crate::queues::chunk::compact_allocation::compact_payload_word(),
+            shared.constant().claim_history == (|point: AtomicPointsTo<*mut u8>| crate::queues::consumer_reader::ClaimedHistory::Pointer(Ghost(point))),
             shared.constant().reader == self.reader_id(),
             shared.constant().writer == self.writer_id(),
             shared.constant().initial == self.initial_view(),
@@ -261,7 +265,7 @@ impl<T: CompactPointer> CompactBoundedState<T> {
             out.0.reader_id() == out.1.id(), out.0.writer_id() == out.3.id(),
             out.0.initial_view() == out.2@, out.0.matches_physical_slots(),
             out.2@.contains(seen@), out.2@.contains(allocation_seen@),
-            out.1@ == (ReaderProgress { ticket: 0, published: 0, claimed: false, parked: false, seen: out.2@ }),
+            out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, parked: false, seen: out.2@ }),
             out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: seen@, floor, pending_refresh: None }),
     {
         assert(key.cells =~= physical_cells(values, |slot: PointerSlot<T>| slot.bounded_word()));
@@ -290,7 +294,7 @@ impl<T: CompactPointer> CompactBoundedState<T> {
             out.6@.tickets.valid(), out.6@.tickets.visible(out.3@),
             out.6@.tickets.positions().tail == 0,
             out.6@.tickets.positions().epoch == 2 * capacity,
-            out.1@ == (ReaderProgress { ticket: 0, published: 0, claimed: false, parked: false, seen: out.5@ }),
+            out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, parked: false, seen: out.5@ }),
             core.initial_allocation_view() == Some(out.4@),
             out.2 == start.entry_cache(),
     {

@@ -102,7 +102,7 @@ fn the_bounded_tagged_handles_share_the_installed_original_slots() {
         assert(consumer.carried_reader().unwrap().physical() == actors.reader);
         assert(consumer.carried_reader().unwrap().head() == core.head_counter().loc());
         assert(consumer.can_release(consumer_seen@));
-        assert(!actors.reader@.parked && !actors.reader@.claimed && actors.reader@.ticket == 0);
+        assert(!actors.reader@.parked && !actors.reader@.claimed() && actors.reader@.ticket == 0);
         let ghost tickets = actors.writer@.tickets;
         let ghost origin = actors.entry.origin();
         assert(tickets.valid() && tickets.visible(actors.words_seen@));
@@ -156,7 +156,7 @@ fn the_bounded_compact_handles_share_the_installed_original_slots<T: CompactPoin
         assert(consumer.carried_reader().unwrap().physical() == actors.reader);
         assert(consumer.carried_reader().unwrap().head() == core.head_counter().loc());
         assert(consumer.can_release(consumer_seen@));
-        assert(!actors.reader@.parked && !actors.reader@.claimed && actors.reader@.ticket == 0);
+        assert(!actors.reader@.parked && !actors.reader@.claimed() && actors.reader@.ticket == 0);
         let ghost tickets = actors.writer@.tickets;
         let ghost origin = actors.entry.origin();
         assert(tickets.valid() && tickets.visible(actors.words_seen@));

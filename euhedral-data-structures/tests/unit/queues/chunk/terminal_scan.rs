@@ -26,7 +26,7 @@ fn cleanup_tagged_chunk<T>(
     requires
         old(chunk).terminal_empty(),
         old(chunk).slot_values() == binding.slot_values(), tagged_key(binding.slot_values(), key),
-        PhysicalInterval::inv(key, parts), reader.id() == key.reader, !reader@.claimed,
+        PhysicalInterval::inv(key, parts), reader.id() == key.reader, !reader@.claimed(),
         Window::from_parts(parts.0).reservation().is_none(),
         view@.contains(key.initial), view@.contains(reader@.seen),
         forall |i: usize| #[trigger] parts.1.1.0@.contains_key(i)
@@ -52,7 +52,7 @@ fn cleanup_compact_chunk<T: CompactPointer>(
     requires
         old(chunk).terminal_empty(),
         old(chunk).slot_values() == binding.slot_values(), compact_key(binding.slot_values(), key),
-        PhysicalInterval::inv(key, parts), reader.id() == key.reader, !reader@.claimed,
+        PhysicalInterval::inv(key, parts), reader.id() == key.reader, !reader@.claimed(),
         Window::from_parts(parts.0).reservation().is_none(),
         view@.contains(key.initial), view@.contains(reader@.seen),
         forall |i: usize| #[trigger] parts.1.1.0@.contains_key(i)

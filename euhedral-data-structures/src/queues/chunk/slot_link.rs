@@ -4,6 +4,7 @@ use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::{PAtomicWeakPtr, PAtomicWeakU8};
 use vstd::prelude::*;
 
+mod bounded_consumer;
 mod tagged_release;
 
 #[cfg(verus_keep_ghost)]
@@ -183,7 +184,7 @@ impl ByteTag {
             Tracked(reader): Tracked<&PhysicalReader>, Tracked(view): Tracked<&mut ViewSeen>
             -> receipt: Ghost<FrontRead<u8>>
         requires
-            reader.id() == shared.constant().reader, !reader@.claimed, !reader@.parked,
+            reader.id() == shared.constant().reader, !reader@.claimed(), !reader@.parked,
             old(view)@.contains(reader@.seen),
             shared.constant().index(reader@.ticket) < shared.constant().window.cells.len(),
             self.loc() == shared.constant().window.cells[shared.constant().index(reader@.ticket) as int],
@@ -443,7 +444,7 @@ impl PointerTag {
             Tracked(reader): Tracked<&PhysicalReader>, Tracked(view): Tracked<&mut ViewSeen>
             -> receipt: Ghost<FrontRead<*mut u8>>
         requires
-            reader.id() == shared.constant().reader, !reader@.claimed, !reader@.parked,
+            reader.id() == shared.constant().reader, !reader@.claimed(), !reader@.parked,
             old(view)@.contains(reader@.seen),
             shared.constant().index(reader@.ticket) < shared.constant().window.cells.len(),
             self.loc() == shared.constant().window.cells[shared.constant().index(reader@.ticket) as int],

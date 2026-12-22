@@ -111,6 +111,7 @@ use euhedral_weak_memory::thread_view::ViewAt;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::cell::pcell_maybe_uninit::PointsTo;
 
+mod bounded_poll;
 mod bounded_release;
 
 #[cfg(verus_keep_ghost)]

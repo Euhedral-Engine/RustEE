@@ -2,20 +2,27 @@
 //! Live producer progress and the consumer's affine handback.
 
 use super::{
-    PhysicalInterval, PhysicalInvariant, PhysicalKey, PhysicalParts, PhysicalReader, pack_physical,
-    physical_parts_valid,
+    PhysicalInterval, PhysicalInvariant, PhysicalKey, PhysicalParts, PhysicalReader, cell_valid,
+    current, distinct_slots, finish_clear, pack_physical, physical_parts_valid, receive,
 };
 use crate::queues::sp_access::verus::{HeadFloor, ProducerTickets};
 use crate::queues::verus::bounded_reuse_view::covers_head_message;
 use crate::queues::verus::bounded_spsc::Window;
+use crate::queues::verus::front_history::{FrontRead, classify_acquire};
 use crate::queues::verus::sp_credit::sees_latest;
-use euhedral_weak_memory::thread_view::{Objective, ThreadView};
+use core::sync::atomic::Ordering;
+use euhedral_weak_memory::atomic_weak::{
+    AtomicPointsTo, LoadData, StoreData, group_view_history, load_acquire, store_relaxed,
+};
+use euhedral_weak_memory::thread_view::{Objective, ThreadView, group_thread_view_axioms};
 use vstd::invariant::InvariantPredicate;
 use vstd::prelude::*;
 use vstd::resource::ghost_var::GhostVar;
 use vstd::resource::ghost_var::GhostVarAuth;
 
 verus! {
+
+broadcast use {group_view_history, group_thread_view_axioms};
 
 pub(in crate::queues) ghost struct WriterProgress {
     pub tickets: ProducerTickets,
@@ -70,7 +77,7 @@ impl<R: Objective, E: Objective, V> InvariantPredicate<PhysicalKey<R, E, V>, Liv
         &&& parked matches Some(reader) ==> {
             &&& reader.id() == key.reader
             &&& reader@ == parts.1.1.1.0@
-            &&& !reader@.claimed
+            &&& !reader@.claimed()
         }
     }
 }
@@ -89,7 +96,7 @@ pub(in crate::queues) proof fn live_parts_valid<R: Objective, E: Objective, V>(
         live.1.1 matches Some(reader) ==> {
             &&& reader.id() == key.reader
             &&& reader@ == live.0.1.1.1.0@
-            &&& !reader@.claimed
+            &&& !reader@.claimed()
         },
 {}
 
@@ -104,17 +111,144 @@ pub(in crate::queues) proof fn assemble<R: Objective, E: Objective, V>(
         writer@.reserved ==> !parts.1.1.1.1.contains_key(key.index(writer@.end)),
         parked.is_some() == parts.1.1.1.0@.parked,
         parked matches Some(reader) ==> reader.id() == key.reader
-            && reader@ == parts.1.1.1.0@ && !reader@.claimed,
+            && reader@ == parts.1.1.1.0@ && !reader@.claimed(),
     ensures LiveInterval::inv(key, live), live == (parts, (writer, parked)),
 {
     (parts, (writer, parked))
+}
+
+/// Transfers the observed front only when this Acquire selected its publication.
+pub(in crate::queues) proof fn receive_live<R: Objective, E: Objective, V>(
+    key: PhysicalKey<R, E, V>, tracked live: LiveParts<R, E, V>,
+    tracked reader: &mut PhysicalReader, before: ThreadView, after: ThreadView,
+    observed: V, read: LoadData,
+) -> (tracked out: (LiveParts<R, E, V>, Option<R>, Ghost<FrontRead<V>>))
+    requires
+        LiveInterval::inv(key, live),
+        old(reader).id() == key.reader, old(reader)@.at_published_head(), !old(reader)@.parked,
+        before.contains(old(reader)@.seen), read.order == Ordering::Acquire,
+        load_acquire(live.0.1.0[key.index(old(reader)@.ticket)].0,
+            before, after, observed, read.timestamp, read.message_view),
+    ensures
+        LiveInterval::inv(key, out.0), out.0.1.0 == live.1.0,
+        final(reader).id() == old(reader).id(), !final(reader)@.parked,
+        final(reader)@.published == old(reader)@.published,
+        final(reader)@.seen == old(reader)@.seen,
+        out.2@.at(key.window.cells[key.index(old(reader)@.ticket) as int],
+            old(reader)@.ticket, key.index(old(reader)@.ticket), key.vacancy, before, after),
+        out.2@.point == live.0.1.0[key.index(old(reader)@.ticket)].0,
+        out.2@.word == observed, out.2@.read == read,
+        observed == key.vacancy || (key.payload)(observed),
+        out.1.is_none() == out.2@.publication.is_none(),
+        out.1.is_none() ==> final(reader)@ == old(reader)@,
+        out.1.is_some() ==> {
+            &&& final(reader)@.ticket == old(reader)@.ticket + 1
+            &&& final(reader)@.claim == Some(super::FrontClaim {
+                slot: out.2@.point.loc(), stamp: read.timestamp, history: (key.claim_history)(out.2@.point),
+            })
+            &&& (key.records)(out.2@.index, out.1.unwrap(), out.2@.point, out.2@.publication.unwrap())
+        },
+{
+    live_parts_valid(key, live);
+    physical_parts_valid(key, live.0);
+    let tracked (parts, (writer, parked)) = live;
+    parts.1.1.1.0.agree(reader);
+    let index = key.index(reader@.ticket);
+    let cell = parts.1.0[index];
+    let full = current(parts.1.1.0@, index);
+    assert(cell_valid(key, index, cell, full, reader@.seen));
+    cell.0.get_timestamp_monotonic(before, cell.1@.1);
+    classify_acquire(cell.0, before, after, cell.1@.0, key.vacancy, full, observed, read);
+    let receipt = FrontRead {
+        point: cell.0, ticket: reader@.ticket, index, word: observed,
+        before, after, read, empty: cell.1@.0, current: full,
+        publication: if read.timestamp == cell.1@.0 { None } else { full },
+    };
+    let tracked (next, right) = receive(key, parts, reader, before, after, observed, read);
+    physical_parts_valid(key, next);
+    next.1.1.1.0.agree(reader);
+    let tracked live = assemble(key, next, writer, parked);
+    (live, right, Ghost(receipt))
+}
+
+/// Returns the exact active claim from the same reader and its current physical cell.
+pub(in crate::queues) proof fn claimed_front<R: Objective, E: Objective, V>(
+    key: PhysicalKey<R, E, V>, tracked live: &LiveParts<R, E, V>, tracked reader: &PhysicalReader,
+) -> (full: super::FrontMessage<V>)
+    requires
+        LiveInterval::inv(key, *live), reader.id() == key.reader, reader@.claimed(),
+    ensures live.0.1.1.1.0@ == reader@, ({
+        let index = key.index(reader@.ticket - 1);
+        let point = live.0.1.0[index].0;
+        &&& index < key.window.cells.len()
+        &&& live.0.1.0.contains_key(index)
+        &&& point.loc() == key.window.cells[index as int]
+        &&& reader@.claim.unwrap().slot == point.loc()
+        &&& reader@.claim.unwrap().stamp == full.stamp
+        &&& reader@.claim.unwrap().history == (key.claim_history)(point)
+        &&& point.hist().is_max_timestamp(full.stamp)
+        &&& point.hist().get(full.stamp) == Some((full.word, full.message))
+    }),
+{
+    live_parts_valid(key, *live);
+    physical_parts_valid(key, live.0);
+    live.0.1.1.1.0.agree(reader);
+    let index = key.index(reader@.ticket - 1);
+    assert(live.0.1.1.0@.contains_key(index));
+    assert(cell_valid(key, index, live.0.1.0[index], current(live.0.1.1.0@, index), reader@.seen));
+    live.0.1.1.0@[index].1
+}
+
+/// Installs the store while retaining the producer's exact reservation and authority.
+pub(in crate::queues) proof fn finish_clear_live<R: Objective, E: Objective, V>(
+    key: PhysicalKey<R, E, V>, prior: LiveParts<R, E, V>, tracked changed: LiveParts<R, E, V>,
+    tracked reader: &mut PhysicalReader, clear: StoreData, start: ThreadView, after: ThreadView,
+    tracked emptied: E,
+) -> (tracked out: LiveParts<R, E, V>)
+    requires
+        LiveInterval::inv(key, prior), old(reader).id() == key.reader,
+        old(reader)@.claimed(), !old(reader)@.parked,
+        prior.0.1.1.1.0@ == old(reader)@,
+        changed.1 == prior.1, changed.0.0 == prior.0.0, changed.0.1.1 == prior.0.1.1,
+        ({
+            let i = key.index(old(reader)@.ticket - 1);
+            let before = prior.0.1.0[i].0;
+            let next = changed.0.1.0[i].0;
+            &&& changed.0.1.0 == prior.0.1.0.insert(i, (next, prior.0.1.0[i].1))
+            &&& (key.vacant)(i, emptied, after)
+            &&& store_relaxed(before, next, start, after, key.vacancy, clear.timestamp, clear.message_view)
+            &&& sees_latest(next, after, clear.timestamp)
+        }),
+        start.contains(old(reader)@.seen), after.contains(start), clear.order == Ordering::Relaxed,
+    ensures
+        LiveInterval::inv(key, out), out.1 == prior.1,
+        final(reader).id() == old(reader).id(),
+        final(reader)@ == (super::ReaderProgress { claim: None, seen: after, ..old(reader)@ }),
+{
+    live_parts_valid(key, prior);
+    physical_parts_valid(key, prior.0);
+    let tracked (parts, (writer, parked)) = changed;
+    let ticket = reader@.ticket - 1;
+    let i = key.index(ticket);
+    let window = Window::from_parts(prior.0.0);
+    assert(prior.0.1.0.contains_key(i));
+    assert(parts.1.0.insert(i, prior.0.1.0[i]) =~= prior.0.1.0);
+    if writer@.reserved {
+        assert(window.head_ticket() <= ticket < window.end());
+        distinct_slots(key, ticket, window.end());
+    }
+    let tracked next = finish_clear(key, parts, reader, prior.0.1.0[i].0, clear, start, after, emptied);
+    physical_parts_valid(key, next);
+    next.1.1.1.0.agree(reader);
+    window.head.word().get_timestamp_monotonic(after, old(reader)@.seen);
+    assemble(key, next, writer, parked)
 }
 
 /// Parks the original unclaimed consumer fragment in an opened protocol.
 pub(in crate::queues) proof fn park_reader<R: Objective, E: Objective, V>(
     key: PhysicalKey<R, E, V>, tracked live: LiveParts<R, E, V>, tracked mut reader: PhysicalReader,
 ) -> (tracked next: LiveParts<R, E, V>)
-    requires LiveInterval::inv(key, live), reader.id() == key.reader, !reader@.claimed, !reader@.parked,
+    requires LiveInterval::inv(key, live), reader.id() == key.reader, !reader@.claimed(), !reader@.parked,
     ensures
         LiveInterval::inv(key, next),
         next.1.1 matches Some(parked) && parked.id() == reader.id()
