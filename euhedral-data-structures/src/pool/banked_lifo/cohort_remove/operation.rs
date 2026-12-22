@@ -120,6 +120,8 @@ impl BankedLifo {
         ensures
             final(view)@.contains(old(view)@),
             receipt@.actor.is_some() != receipt@.candidate_loan.is_some(),
+            receipt@.candidate_loan.is_some() == (slot.is_none() && receipt@.comparison.is_some()
+                && receipt@.release.is_some() && receipt@.release.unwrap().1.is_none()),
             receipt@.candidate_loan.is_some() ==> {
                 let loan = receipt@.candidate_loan.unwrap();
                 &&& slot.is_none()
