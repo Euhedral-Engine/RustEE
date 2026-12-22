@@ -13,7 +13,7 @@ use crate::pool::banked_lifo::trusted::debt_calls::{
 };
 use crate::pool::banked_lifo::trusted::id_model::OccupationId;
 use crate::pool::banked_lifo::trusted::inventory::{Revision, bitmap_inventory};
-use crate::pool::banked_lifo::trusted::root_records::exact_debt;
+use crate::pool::banked_lifo::trusted::root_records::{CohortMessage, exact_debt};
 use crate::pool::banked_lifo::trusted::slot_actors::{ParkedActors, SlotActorCatalog};
 
 verus! {
@@ -31,6 +31,8 @@ pub(in crate::pool::banked_lifo) tracked struct PredecessorCensus {
 impl PredecessorCensus {
     pub(in crate::pool::banked_lifo) closed spec fn ledger(self) -> DebtLedger { self.ledger }
 
+    pub(in crate::pool::banked_lifo) closed spec fn root(self) -> CohortRoots::messages { self.root }
+
     pub(in crate::pool::banked_lifo) closed spec fn revision(self) -> Revision { Revision::of(self.records) }
 
     pub(in crate::pool::banked_lifo) open spec fn occupation(self, key: DebtKey) -> Option<OccupationId> {
@@ -47,6 +49,17 @@ impl PredecessorCensus {
         &&& !self.ledger().paid.dom().contains(key)
         &&& occupation.is_some()
         &&& self.revision().has_occupation(occupation.unwrap())
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn root_outstanding(self, root: CohortMessage) -> Option<(DebtKey, OccupationId)> {
+        if root == self.root().value() && root.debt.is_some() && root.identity.is_some()
+            && self.live_outstanding(root.identity.unwrap())
+        {
+            let key = root.identity.unwrap();
+            Some((key, self.occupation(key).unwrap()))
+        } else {
+            None
+        }
     }
 
     pub(in crate::pool::banked_lifo) open spec fn live_payment(self, key: DebtKey) -> bool {
@@ -121,7 +134,7 @@ impl PredecessorCensus {
     )
         requires self.at(root, records, registry),
         ensures
-            self.revision() == Revision::of(records),
+            self.root() == root, self.revision() == Revision::of(records),
             self.ledger().registered(registry.0),
             root.value().debt.is_some() ==> {
                 &&& root.value().identity.is_some()

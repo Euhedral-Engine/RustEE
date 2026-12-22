@@ -319,11 +319,10 @@ impl BankedLifo {
             };
             let tracked settled;
         }
-        proof_with! { Tracked(&mut *view), Tracked(held), Ghost(1u64), Tracked(commit), Tracked(records), Tracked(epochs), Tracked(Some(sponsor)) => Tracked(settled) }
+        proof_with! { Tracked(&mut *view), Tracked(held), Ghost(1u64), Tracked(commit), Tracked(records), Tracked(epochs), Tracked(sponsor) => Tracked(settled) }
         self.settle_debt(id);
         proof_decl! {
-            let tracked (support, settlement, returned_actor) = settled;
-            let tracked paying_actor = returned_actor.tracked_unwrap();
+            let tracked (support, settlement, paying_actor) = settled;
             if id == FIRST_EPOCH {
                 mark.element().1.preserve_links(entered, view@);
             } else {

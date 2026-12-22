@@ -349,7 +349,7 @@ impl BankedLifo {
             let tracked settled;
         }
         proof_with! { Tracked(&mut *vs), Tracked(held), Ghost(amount), Tracked(commit),
-        Tracked(records), Tracked(epochs), Tracked(Some(sponsor)) => Tracked(settled) }
+        Tracked(records), Tracked(epochs), Tracked(sponsor) => Tracked(settled) }
         self.settle_debt(id);
         proof_decl! {
             let tracked (support, settlement, returned_actor) = settled;
@@ -503,8 +503,7 @@ impl BankedLifo {
                 implies selected.cursor_published(reader, vs@) by {
             }
 
-            let tracked actor = returned_actor.tracked_unwrap();
-            let tracked cleared = (support, keep, root, Ghost(reset), settlement, actor);
+            let tracked cleared = (support, keep, root, Ghost(reset), settlement, returned_actor);
         }
         proof_with! { |= Tracked(cleared) }
         ()
