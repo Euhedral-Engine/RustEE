@@ -91,5 +91,17 @@ authority for the queue and transfers it only on successful role
 acquisition. It passes the read or renewal stamps for the batch and
 commits the number of slots already published.
 
+The [bounded interval](../../src/queues/verus/bounded_spsc.rs) tracks
+slot custody separately from the advertised cursors. A producer
+reservation carries the producer role until the selected slot is
+published. A consumer claim removes the right to the exact acquired
+item and retains the other cells' retirement records. Each head Release
+that advances beyond a retired ticket carries the view of that slot's
+EMPTY store. The corresponding producer Acquire covers that clear when
+bounded credit reaches the next turn of the same cell. The [head visibility proof](../../src/queues/verus/bounded_reuse_view.rs)
+uses the exact native Acquire receipt for its sampled head message.
+The bounded activation supplies the original allocation and each slot's
+initial history for shared dispatch.
+
 The [FIFO tests](../../tests/spsc_queue.rs) exercise stalled consumers,
 fill and offer, producer handoff, and chunk reuse.
