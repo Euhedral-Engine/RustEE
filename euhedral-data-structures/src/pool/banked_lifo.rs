@@ -23,6 +23,7 @@ pub(super) use custody::{BankedLifo, LifoHead};
 mod cohort_admission;
 mod cohort_clear;
 mod cohort_clear_admitted;
+mod cohort_clear_pinned;
 mod cohort_detached;
 mod cohort_push;
 mod cohort_remove;
@@ -98,8 +99,7 @@ impl BankedLifo {
                 continue;
             }
             if available == 0 {
-                self.clear(head, expected, id);
-                self.release_record(id, 1);
+                self.clear_pinned(head, expected, id);
                 continue;
             }
             self.settle_debt(id);
@@ -162,8 +162,7 @@ impl BankedLifo {
                 break;
             }
             if available == 0 {
-                self.clear(head, expected, id);
-                self.release_record(id, 1);
+                self.clear_pinned(head, expected, id);
                 break;
             }
             if let Some(top) = self.remove_pinned(head, expected, available, id, epoch_id) {

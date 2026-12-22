@@ -3,10 +3,14 @@
 
 use crate::pool::banked_lifo::epoch::Epoch;
 use crate::pool::banked_lifo::epoch_count::{EpochPred, State as CountState};
+use crate::pool::banked_lifo::references::ReferenceCount;
 use crate::pool::banked_lifo::trusted::backings::BackingPred;
 use crate::pool::banked_lifo::trusted::chain::LinkDirectory;
-use crate::pool::banked_lifo::trusted::epoch_refs::{EpochIdentity, EpochPublication};
+use crate::pool::banked_lifo::trusted::epoch_refs::{
+    EpochIdentity, EpochLifetime, EpochPublication,
+};
 use crate::pool::banked_lifo::trusted::epoch_word::{EpochAccess, EpochReset, EpochWriter};
+use crate::pool::banked_lifo::trusted::refs_model::ReferenceUnits;
 use euhedral_weak_memory::atomic_weak::group_view_history;
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use vstd::invariant::InvariantPredicate;
@@ -116,6 +120,34 @@ impl Epoch {
         ensures self.cursor_published(access, after),
     {
         self.access_reset(access).cursor.point.get_timestamp_monotonic(after, before);
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn agree_retained_record_epoch(
+        tracked &self, tracked count: &ReferenceCount, tracked units: &ReferenceUnits,
+        tracked retained: &EpochLifetime, view: ThreadView, amount: u64,
+        tracked record_credit: OpenInvariantCredit, tracked epoch_credit: OpenInvariantCredit,
+    )
+        requires
+            self.wf(), count.wf(), count.namespace() != self.ref_count().namespace(),
+            units.acquired(count, view, amount), units.publication.value().epoch.key == self.key(),
+            units.publication.value().epoch.birth.is_some(),
+            retained.seen(view), retained.identity().birth.is_some(), retained.identity().key == self.key(),
+        ensures
+            retained.identity() == units.publication.value().epoch,
+            retained.reset() == units.publication.value().epoch_reset,
+        opens_invariants [count.namespace(), self.ref_count().namespace()]
+    {
+        let tracked retained_pin = retained.borrow_pin(view);
+        let tracked reference = count.proof_invariant();
+        let tracked epochs = self.refs.proof_invariant();
+        open_atomic_invariant_in_proof!(record_credit => reference.inner() => record => {
+            let tracked lease = count.live_record(&record, units, view, amount);
+            let tracked lifetime = lease.borrow_epoch(view);
+            let tracked record_pin = lifetime.borrow_pin(view);
+            open_atomic_invariant_in_proof!(epoch_credit => epochs.inner() => state => {
+                self.refs.agree_live_pins(&state, record_pin, retained_pin, view);
+            });
+        });
     }
 
     pub(in crate::pool::banked_lifo) proof fn live_writer<'a>(

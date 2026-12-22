@@ -283,3 +283,42 @@ fn clearing_a_counted_drain_releases_its_predecessor() {
     );
     assert_eq!(lifo.pop(&head), Some(first));
 }
+
+#[test]
+fn pushing_past_a_closed_cohort_releases_its_predecessor() {
+    let lifo = BankedLifo::new(3, false).unwrap();
+    let head = lifo.head(false);
+    stage(&head, cursor(super::END, COHORT));
+    lifo.push(&head, 0);
+    let (_, predecessor) = lifo.encoding.unpack(head.fast.tagged.current());
+    lifo.push(&head, 1);
+    let active = head.fast.tagged.current();
+    let (available, current) = lifo.encoding.unpack(active);
+    let closed = lifo.encoding.pack(0, current);
+    assert_eq!(available, 2);
+    assert_eq!(lifo.records[current].debt(), predecessor as u64);
+    assert!(lifo.claim_drain(&head, active, closed));
+
+    lifo.push(&head, 2);
+    assert_eq!(
+        lifo.encoding.unpack(head.fast.tagged.current()),
+        (1, predecessor)
+    );
+    assert_eq!(
+        lifo.records[current].refs.load(Acquire),
+        u64::from(available)
+    );
+
+    let epoch = lifo.epoch(&head, lifo.record_epoch(current));
+    let sealed = epoch.fetch_or_cursor(
+        u64::from(available) << 32,
+        std::sync::atomic::Ordering::AcqRel,
+    );
+    let drained = lifo.install_suffix(epoch, cursor(sealed as u32, available));
+    lifo.release_record(current, u64::from(available));
+    assert_eq!(drained, 1);
+    assert_eq!(lifo.successor(drained), 0);
+    assert_eq!(lifo.successor(0), super::END);
+    assert_eq!(lifo.pop(&head), Some(2));
+    assert_eq!(lifo.pop(&head), None);
+}
