@@ -2,6 +2,7 @@
 //! Native allocation of empty slots in either representation.
 
 pub(in crate::queues) mod sealed {
+    use super::super::retirement::sealed::SlotRetirement;
     use vstd::prelude::*;
 
     verus! {
@@ -14,7 +15,7 @@ pub(in crate::queues) mod sealed {
         AllocationKey { _private: () }
     }
 
-    pub trait Sealed: Sized {
+    pub trait Sealed: Sized + SlotRetirement {
         type Initialization;
         type BoundedProtocol;
 

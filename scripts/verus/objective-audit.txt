@@ -25,6 +25,8 @@ euhedral-data-structures/src/pool/return_drop.rs ReturnDisposition objective
 euhedral-data-structures/src/pool/return_drop/native.rs Reset objective
 euhedral-data-structures/src/pool/return_drop/native.rs ResetCall objective
 euhedral-data-structures/src/queues/chunk/raw_owner.rs ChunkLease contains-negative
+euhedral-data-structures/src/queues/chunk/retirement/packet.rs CompactTerminal objective
+euhedral-data-structures/src/queues/chunk/retirement/packet.rs TaggedTerminal objective
 euhedral-data-structures/src/queues/core/assembly/activation.rs BoundedStart contains-negative
 euhedral-data-structures/src/queues/core/assembly/activation.rs InitialQueueWords contains-negative
 euhedral-data-structures/src/queues/core/assembly/arc_adoption.rs ArcAdoption objective
