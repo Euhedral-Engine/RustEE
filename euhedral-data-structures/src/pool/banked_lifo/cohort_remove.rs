@@ -30,7 +30,7 @@ use super::trusted::epoch_refs::RetainOrigin;
 #[cfg(verus_keep_ghost)]
 use super::trusted::id_model::IdRelease;
 #[cfg(verus_keep_ghost)]
-use super::trusted::inventory::WordObservation;
+use super::trusted::inventory::{WordObservation, bitmap_inventory};
 #[cfg(verus_keep_ghost)]
 use super::trusted::link_model::SeenLink;
 #[cfg(verus_keep_ghost)]
@@ -105,7 +105,8 @@ impl BankedLifo {
     #[verus_spec(
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(proposal): Tracked<RootProposal>
-            -> receipt: Ghost<(RecordDecrement, Option<(IdRelease, ThreadView)>, Option<RawRetainer>)>
+            -> receipt: Tracked<(Ghost<(RecordDecrement, Option<(IdRelease, ThreadView)>)>,
+                Option<bitmap_inventory::samples>, Ghost<Option<RawRetainer>>)>
         requires
             self.record_at(id), id < self.records@.len(), self.epoch_storage_started(*ready),
             self.free_records.started(ready.record_registration().0),
@@ -116,19 +117,20 @@ impl BankedLifo {
             self.epoch_at(proposal.0.value().epoch.index(), proposal.0.value().epoch),
         ensures
             final(view)@.contains(old(view)@),
-            receipt@.0.subject == ((proposal.0.instance_id(), proposal.0.key()), proposal.0.value()),
-            receipt@.0.witnessed(self.records@[id as int].ref_count(), (available as u64 + 1) as u64, old(view)@),
-            final(view)@.contains(receipt@.0.view),
-            receipt@.1.is_some() == (receipt@.0.before == available as u64 + 1),
-            receipt@.2.is_some() == receipt@.1.is_none(),
-            receipt@.2.is_some() ==> receipt@.2.unwrap().witnessed(
-                receipt@.0, (self.slot_actor_id(), self.capacity()), available as u64 + 1),
-            if receipt@.1.is_some() {
-                let (bit, returned) = receipt@.1.unwrap();
-                &&& returned.contains(receipt@.0.view)
+            receipt@.0@.0.subject == ((proposal.0.instance_id(), proposal.0.key()), proposal.0.value()),
+            receipt@.0@.0.witnessed(self.records@[id as int].ref_count(), (available as u64 + 1) as u64, old(view)@),
+            final(view)@.contains(receipt@.0@.0.view),
+            receipt@.0@.1.is_some() == (receipt@.0@.0.before == available as u64 + 1),
+            receipt@.1.is_some() == receipt@.0@.1.is_some(),
+            receipt@.2@.is_some() == receipt@.1.is_none(),
+            receipt@.2@.is_some() ==> receipt@.2@.unwrap().witnessed(
+                receipt@.0@.0, (self.slot_actor_id(), self.capacity()), available as u64 + 1),
+            if receipt@.0@.1.is_some() {
+                let (bit, returned) = receipt@.0@.1.unwrap();
+                &&& returned.contains(receipt@.0@.0.view)
                 &&& bit.occupation == proposal.0.value().binding.occupation
-                &&& self.free_records.released(id, bit, returned, final(view)@)
-            } else { final(view)@ == receipt@.0.view },
+                &&& self.free_records.released_at_revision(id, bit, receipt@.1.unwrap(), returned, final(view)@)
+            } else { final(view)@ == receipt@.0@.0.view },
         no_unwind
     )]
     #[allow(
@@ -158,8 +160,8 @@ impl BankedLifo {
             Tracked(view), Tracked(Some(retired.0)), Tracked(records), Tracked(epochs), Ghost(None), Tracked(Some(&retired.1)) => Tracked(released)
         }
         self.release_record(id, amount);
-        proof_decl! { let ghost receipt = (released.0@.0.unwrap(), released.0@.1, released.2@); }
-        proof_with! { |= Ghost(receipt) }
+        proof_decl! { let tracked receipt = (Ghost((released.0@.0.unwrap(), released.0@.1)), released.2, released.3); }
+        proof_with! { |= Tracked(receipt) }
         ()
     }
 }
@@ -398,7 +400,8 @@ impl BankedLifo {
         let refs = available as u64 + 2;
         proof_with! { Tracked(view), Tracked(remaining), Tracked(records), Tracked(epochs), Ghost(actor), Tracked(None) => Tracked(released) }
         self.release_record(id, refs);
-        proof_with! { |= Tracked((released.0, released.1)) }
+        proof_decl! { let tracked returned = (released.0, released.1); }
+        proof_with! { |= Tracked(returned) }
         ()
     }
 }

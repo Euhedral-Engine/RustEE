@@ -12,7 +12,9 @@ use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, UpdateData, update_fail,
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::prelude::*;
 
+mod finish;
 mod pop;
+pub(in crate::pool::banked_lifo) use finish::DetachedCheckout;
 pub(in crate::pool::banked_lifo) use pop::{CursorStep, DetachedPop};
 
 verus! {

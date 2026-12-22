@@ -262,6 +262,20 @@ impl FreeIds {
         &&& release.witnessed(cell.unwrap().0, cell.unwrap().1, (index % 64) as u32, invoked, returned)
     }
 
+    pub(super) open spec fn released_at_revision(
+        &self, index: usize, release: IdRelease, receipt: bitmap_inventory::samples,
+        invoked: ThreadView, returned: ThreadView,
+    ) -> bool {
+        let snapshot = receipt.value();
+        let change = snapshot.change.unwrap();
+        &&& self.released(index, release, invoked, returned)
+        &&& receipt.instance_id() == self.inventory_id() && receipt.key() == snapshot.revision
+        &&& snapshot.valid() && snapshot.changed_birth == Some(release.occupation.birth)
+        &&& snapshot.change.is_some() && change.available && change.index() == index
+        &&& change.event == release.event && change.before == release.before && change.after == release.after
+        &&& change.entered == invoked && change.returned == returned
+    }
+
     pub(super) closed spec fn missed(
         &self, bound: usize, inspected: nat, checks: Map<nat, WordObservation>,
     ) -> bool {
@@ -995,6 +1009,7 @@ impl FreeIds {
         ensures
             final(vs)@.contains(old(vs)@),
             self.released(index, released@.0@, old(vs)@, final(vs)@),
+            self.released_at_revision(index, released@.0@, released@.1, old(vs)@, final(vs)@),
             self.accepts_charge(released@.2),
             released@.2.is_some() == number.is_some(),
             number.is_some() ==> released@.2.unwrap().element() == number.unwrap().value(),
