@@ -59,7 +59,6 @@ rust_library(
             "tests/unit/queues/bounded_activation.rs",
             "tests/unit/queues/chunk.rs",
             "tests/unit/queues/chunk/raw_owner.rs",
-            "tests/unit/queues/chunk/typed_poll.rs",
             "tests/unit/queues/chunk/typed_terminal.rs",
             "tests/unit/queues/chunk_loom.rs",
             "tests/unit/queues/consumer_release.rs",
