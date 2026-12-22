@@ -245,14 +245,21 @@ impl<T, S: SlotStorage<T>> Chunk<T, S> {
     pub(crate) fn with_consumer_entry(len: usize, entered: bool) -> Box<Self> {
         Self::assemble(empty_slots::boxed_empty::<S>(len), entered)
     }
+
+    #[inline(always)]
+    fn drop_slots(&mut self) {
+        let mut remaining = &mut *self.slots;
+        while let Some((slot, tail)) = remaining.split_first_mut() {
+            // SAFETY: The mutable slice gives exclusive ownership of this slot.
+            unsafe { slot.drop_if_full() };
+            remaining = tail;
+        }
+    }
 }
 
 impl<T, S: SlotStorage<T>> Drop for Chunk<T, S> {
     fn drop(&mut self) {
-        for slot in self.slots.iter_mut() {
-            // SAFETY: `Chunk::drop` holds `&mut self`, giving exclusive ownership of every slot.
-            unsafe { slot.drop_if_full() };
-        }
+        self.drop_slots();
     }
 }
 
