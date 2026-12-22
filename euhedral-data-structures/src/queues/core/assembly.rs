@@ -6,6 +6,7 @@ pub(in crate::queues) mod activation;
 pub(in crate::queues) mod arc_adoption;
 mod bounded_loan;
 mod bounded_protocol;
+mod bounded_retirement;
 use super::initial_chunk::InitialChunk;
 use super::{
     CachePadded, Chunk, ChunkPool, Config, ConsumerState, ProducerState, QueueClaim, QueueWord,

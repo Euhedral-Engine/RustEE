@@ -72,6 +72,26 @@ impl<T, S: SlotStorage<T>> InitialChunk<T, S> {
         (&self.allocation, &self.tail, Ghost(self.tail_stamp))
     }
 
+    pub(super) proof fn into_retirement(
+        tracked self, head: CellId, tail: CellId, pointer: *mut Chunk<T, S>, slots: Seq<S>,
+    ) -> (tracked out: (ChunkLease<T, S>, PointsTo<*mut Chunk<T, S>>, AtomicPointsTo<*mut Chunk<T, S>>))
+        requires self.binds(head, tail, pointer, slots),
+        ensures
+            out.0.binds(pointer), out.0.chunk_value().slot_values() == slots,
+            self.seen().contains(out.0.initialized_at()),
+            out.1.id() == head, *out.1.value() == pointer,
+            out.2.loc() == out.0.chunk_value().successor_location(),
+            forall |stamp: nat| #[trigger] out.2.hist().contains_timestamp(stamp)
+                ==> out.2.hist().value(stamp) == ptr::null_mut::<Chunk<T, S>>(),
+    {
+        assert forall |stamp: nat| #[trigger] self.next.hist().contains_timestamp(stamp)
+            implies self.next.hist().value(stamp) == ptr::null_mut::<Chunk<T, S>>() by {
+            broadcast use euhedral_weak_memory::atomic_weak::group_view_history;
+            assert(stamp == self.next_stamp);
+        };
+        (self.allocation, self.head, self.next)
+    }
+
     pub(super) proof fn new(
         tracked allocation: ChunkLease<T, S>,
         tracked visible: ViewSeen,

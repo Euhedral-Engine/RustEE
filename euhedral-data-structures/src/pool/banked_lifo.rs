@@ -178,9 +178,7 @@ impl BankedLifo {
             }
             self.release_record(id, 1);
         }
-        let top = self.pop_detached(head, epoch_id);
-        self.release_epoch(epoch_id);
-        Some(top)
+        Some(self.finish_detached_pop(head, epoch_id))
     }
 
     pub(super) fn detach(&self, head: &LifoHead) -> u32 {
