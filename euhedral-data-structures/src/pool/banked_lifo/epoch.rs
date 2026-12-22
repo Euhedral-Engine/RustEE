@@ -488,6 +488,7 @@ impl Epoch {
             published@.0.origin.value().binding.unwrap().registered_by(*ready),
             published@.0.origin.value().binding.unwrap().instance == bit.instance_id(),
             published@.0.origin.value().binding.unwrap().bit == bit.bit(),
+            published@.0.origin.value().binding.unwrap().occupation == bit.occupation_id(),
             published@.2@.witnessed(self.key(), vacancy.zero.zero.value(), old(vs)@, final(vs)@),
             published@.0.point == published@.2@.after,
             published@.0.pin.element().1 == published@.2@.event.timestamp,
@@ -535,6 +536,7 @@ impl Epoch {
         ensures
             final(vs)@.contains(old(vs)@),
             retired@.origin() == lease.origin,
+            EpochRetirement::returned_occupation(retired@.origin(), retired@.returned_slot()),
             retired@.charge().element() == lease.pin.element().0, self.ref_count().accepts(retired@.charge()),
             retired@.witnessed(self.key().refs.0, ids, id, old(vs)@, final(vs)@),
         no_unwind
@@ -586,6 +588,7 @@ impl Epoch {
             ids.wf(), ids.started(*ready), ids.keys().dom().contains(id as nat),
             ids.keys()[id as nat] == self.key(), self.key().index == id, self.key().registry == ids.start_id(),
         ensures final(vs)@.contains(old(vs)@), ids.released(id, released@, old(vs)@, final(vs)@),
+            released@.occupation == slot.binding().occupation,
         no_unwind
     )]
     #[allow(

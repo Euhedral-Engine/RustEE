@@ -15,7 +15,7 @@ use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(verus_keep_ghost)]
 use vstd::cell::CellId;
 #[cfg(verus_keep_ghost)]
-use vstd::cell::pcell::PointsTo;
+pub(super) use vstd::cell::pcell::PointsTo;
 
 verus! {
 
@@ -48,6 +48,16 @@ impl<C> ProducerState<C> {
 
 #[verus_verify]
 impl<C> ConsumerState<C> {
+    #[inline(always)]
+    #[verus_spec(word =>
+        ensures *word == self.head_word(),
+        opens_invariants none
+        no_unwind
+    )]
+    pub(super) fn head_word_ref(&self) -> &QueueWord {
+        &self.head
+    }
+
     #[inline(always)]
     #[verus_spec(state =>
         with -> pointer: Tracked<PointsTo<*mut C>>
@@ -97,6 +107,16 @@ impl<C> ConsumerState<C> {
 
 #[verus_verify]
 impl<C> ProducerState<C> {
+    #[inline(always)]
+    #[verus_spec(word =>
+        ensures *word == self.epoch_word(),
+        opens_invariants none
+        no_unwind
+    )]
+    pub(super) fn epoch_word_ref(&self) -> &QueueWord {
+        &self.epoch
+    }
+
     #[inline(always)]
     #[verus_spec(state =>
         with -> initial: (

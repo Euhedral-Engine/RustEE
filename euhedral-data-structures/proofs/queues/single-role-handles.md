@@ -19,30 +19,39 @@ uses the same transitions for its operation-scoped guard.
 
 [Queue configuration](../../src/queues/core_config.rs) checks bounded and
 unbounded capacity, the producer's initial window, and the consumer batch
-cap. [Native queue construction](../../src/queues/queue.rs) selects the
-initial role flags before sharing the core. The queue proof still needs to
-connect the initial and reissued rights to the public handles through the
-shared core.
+cap. The [shared Core constructor](../../src/queues/core/assembly.rs) builds
+the first chunk, recycler, and role flags. The
+[public constructors](../../src/queues/queue/construction.rs) put the
+initialized Core in one Arc and clone it for the two handles. Each single
+handle carries its matching initial or acquired right in an erased tracked
+field. Authority remains with the handle across moves and borrows. The proof
+binds the role to the exact flag location and claim identity in the shared
+Core. The native handles keep the same Arc allocation. The allocation proofs check
+each representation's initialized entries, while the generic slot factory
+hands Core the exact slot count. Retaining those slot permissions and the
+cursor and recycler rights for queue operations is a separate obligation.
 
-[Owned state](../sync/owned.md) expresses this requirement as local
-`ViewSeen` evidence covering the view of the previous owner. A verified
-transfer can carry the same right in `ViewAt` and recover it after a
-matching acquire gives the receiver the required view. Lifecycle lock and
-standard thread contracts establish different properties and supply no
-such view evidence for this proof.
+[Owned state](../sync/owned.md) expresses the transfer requirement as local
+`ViewSeen` evidence covering the previous owner's view. The proof of a moved
+handle's readiness uses the receiver's view from a matching Acquire. The
+receiver must have that view before using or releasing the role. Native
+`Send` provides Rust ownership transfer. Verification requires separate
+evidence of the memory ordering.
 
-The pinned [automatic Drop dispatch](../../src/queues/queue/role_drop.rs)
-relies on Rust running a dropped handle's destructor and dispatching to
-the corresponding single-role release on normal exit or unwind. Checked
-release still requires the exact role right and current-thread view. The
-[native SPSC cases](../../tests/spsc_queue.rs) exercise both roles, refusal
-while held, release after live handles move between threads, and
-reacquisition after an unwind.
+The pinned [automatic Drop dispatch](../../src/queues/queue/role_types/role_drop.rs)
+relies on Rust running the destructor and dispatching to the matching checked
+release on normal exit or unwind. Release consumes the actual handle's role
+right and uses its flag's Release store. One strong checkout succeeds when
+it reads that role's matching latest free Release. An unconditional
+reacquisition proof still needs evidence of the automatic Drop write and
+exclusion of intervening writes. The [native SPSC cases](../../tests/spsc_queue.rs)
+exercise both roles, refusal while held, reacquisition on the same queue
+after an ordered thread handoff, and reacquisition after unwind.
 
 ## Handle composition
 
-The [queue module](../../src/queues/queue.rs) owns construction and shared
-types. It combines the [single-role adapters](../../src/queues/queue/spsc.rs)
+The [queue module](../../src/queues/queue.rs) groups the public constructors
+and shared handle types. It combines the [single-role adapters](../../src/queues/queue/spsc.rs)
 and [multi-role adapters](../../src/queues/queue/mpmc.rs) independently for
 each side. SPSC uses two single roles, MPSC uses a multi producer and a
 single consumer, SPMC uses a single producer and a multi consumer, and
@@ -50,9 +59,9 @@ MPMC uses two multi roles. Compact-pointer queues use the same adapters.
 The [shared core](../../src/queues/core.rs) links chunks and publishes slots
 for every combination.
 
-The wrapper proofs still need to tie each handle and operation to the
-same core. Single-producer calls need the exclusive producer right and
-view covering the current tail and epoch. Multi-producer calls need a
+Queue operations still need to use the tracked rights carried by their
+handles. Single-producer calls need the exclusive producer right and view
+covering the current tail and epoch. Multi-producer calls need a
 valid reservation and the matching chunk and slot rights. Single-consumer
 calls need the exclusive consumer right and a view covering the current
 head. A multi-consumer call needs the same access for the lifetime of its

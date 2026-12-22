@@ -1,25 +1,11 @@
 //! Single-producer and single-consumer handle operations.
 
-use super::{Consumer, Producer, Queue, Role, Single, Sink, SlotStorage};
+use super::{Consumer, Producer, Single, Sink, SlotStorage};
 
 impl<T, S: SlotStorage<T>> Sink<T> for Producer<T, Single, S> {
     #[inline]
     fn push(&mut self, item: T) -> Result<(), T> {
         self.offer(item)
-    }
-}
-
-impl<T, C: Role, S: SlotStorage<T>> Queue<T, Single, C, S> {
-    /// Takes the single producer if no live handle owns it.
-    pub fn try_producer(&self) -> Option<Producer<T, Single, S>> {
-        self.try_issue_producer()
-    }
-}
-
-impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Single, S> {
-    /// Takes the single consumer if no live handle owns it.
-    pub fn try_consumer(&self) -> Option<Consumer<T, Single, S>> {
-        self.try_issue_consumer()
     }
 }
 

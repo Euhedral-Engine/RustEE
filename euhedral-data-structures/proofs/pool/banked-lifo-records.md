@@ -32,6 +32,12 @@ allocation before any claim is enabled. Starting the allocator consumes
 that permit and publishes its exact word and metadata-key directories.
 Each record's immutable key includes its index and this startup identity.
 A claim and count publication carry the matching directory witness.
+The claim also issues an exclusive occupation identified by the bitmap
+inventory, slot index, and claim revision. The record or epoch keeps
+that occupation until the bit becomes available again. The same Release
+RMW consumes the occupation and records its claim revision in the
+inventory. A sweep snapshot identifies the live occupations at its
+observed revision.
 
 The field writer's linear handle agrees with the physical histories.
 Publication binds to the fresh final stamp of each of the four stores.

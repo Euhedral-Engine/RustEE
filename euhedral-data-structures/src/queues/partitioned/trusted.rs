@@ -8,8 +8,6 @@ use super::super::partition_traversal::PartitionEvent;
 use super::super::queue::consumer_claims::attempted_claims;
 use super::super::queue::consumer_claims::{ClearObservation, clear_all, singleton};
 #[cfg(verus_keep_ghost)]
-use super::super::queue::sealed::Sealed as QueueSealed;
-#[cfg(verus_keep_ghost)]
 use super::drains::callbacks_ready;
 #[cfg(verus_keep_ghost)]
 use super::layout::DispatchIssuer;
@@ -81,43 +79,9 @@ impl<H, T> DispatchHistory<H, T> {
 
 #[cfg(verus_keep_ghost)]
 #[verifier::external_trait_specification]
-pub trait ExQueueSealed {
-    type ExternalTraitSpecificationFor: QueueSealed;
-}
-
-#[cfg(verus_keep_ghost)]
-#[verifier::external_trait_specification]
-pub trait ExSlotSealed {
-    type ExternalTraitSpecificationFor: SlotSealed;
-}
-
-#[cfg(verus_keep_ghost)]
-#[verifier::external_trait_specification]
-pub trait ExRole: QueueSealed {
-    type ExternalTraitSpecificationFor: Role;
-}
-
-#[cfg(verus_keep_ghost)]
-#[verifier::external_trait_specification]
 pub trait ExSlotStorage<T>: SlotSealed + Sized {
     type ExternalTraitSpecificationFor: SlotStorage<T>;
 }
-
-#[cfg(verus_keep_ghost)]
-#[verifier::external_type_specification]
-pub struct ExSingle(Single);
-
-#[cfg(verus_keep_ghost)]
-#[verifier::external_type_specification]
-pub struct ExMulti(Multi);
-
-#[cfg(verus_keep_ghost)]
-#[verifier::external_type_specification]
-#[verifier::external_body]
-#[verifier::reject_recursive_types(T)]
-#[verifier::reject_recursive_types(C)]
-#[verifier::reject_recursive_types(S)]
-pub struct ExConsumer<T, C: Role, S: SlotStorage<T>>(Consumer<T, C, S>);
 
 #[verifier::reject_recursive_types(C)]
 pub tracked struct CallbackHistory<C> {
@@ -325,14 +289,6 @@ pub(super) fn poll_multi<T, S: SlotStorage<T>>(
     (result, Ghost((*consumer, result)))
 }
 
-#[cfg(verus_keep_ghost)]
-#[verifier::external_type_specification]
-#[verifier::external_body]
-#[verifier::reject_recursive_types(T)]
-#[verifier::reject_recursive_types(P)]
-#[verifier::reject_recursive_types(S)]
-pub struct ExProducer<T, P: Role, S: SlotStorage<T>>(Producer<T, P, S>);
-
 #[verifier::external_body]
 #[inline]
 pub(super) fn partition_seed<H, T>(
@@ -393,15 +349,6 @@ pub(super) fn offer_multi<T, S: SlotStorage<T>>(
     proof { history.append(Dispatch::Offer(selected, supplied, result)); }
     (result, Ghost((selected, supplied, result)))
 }
-
-#[cfg(verus_keep_ghost)]
-#[verifier::external_type_specification]
-#[verifier::external_body]
-#[verifier::reject_recursive_types(T)]
-#[verifier::reject_recursive_types(P)]
-#[verifier::reject_recursive_types(C)]
-#[verifier::reject_recursive_types(S)]
-pub struct ExQueue<T, P: Role, C: Role, S: SlotStorage<T>>(Queue<T, P, C, S>);
 
 pub uninterp spec fn producer_queue<T, P: Role, C: Role, S: SlotStorage<T>>(
     producer: Producer<T, P, S>,

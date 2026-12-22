@@ -50,8 +50,10 @@ Box recovery. Between those atomic steps, the staged tail and the
 read-but-unreleased head have distinct states. A full or disabled return
 drops its input box before any raw conversion. Checked push and pop
 callers receive proof receipts for the logical ticket and exact cell lease.
-The receipts tie the input and recovered Box values to that lease. The
-invariant's fixed payload predicate holds for every staged or published box.
+The receipts tie the input and recovered Box values to that lease.
+[Bounded FIFO custody](../../src/queues/verus/bounded_fifo.rs) moves the
+lease into the vacant rear ticket and returns the exact right at the front.
+The invariant's fixed payload predicate holds for every staged or published box.
 Callers establish it on return and receive it with a recovered box.
 
 Verus checks these operations on the native atomic path. The native path

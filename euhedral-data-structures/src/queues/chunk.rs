@@ -10,15 +10,18 @@ use access::{Cell, Cursor};
 #[cfg(loom)]
 use loom_access::{Cell, Cursor};
 
+mod assembly;
+mod boxed_storage;
+mod compact_allocation;
 mod compact_payload;
+mod empty_slots;
 mod reuse;
 mod ring;
 mod slot_link;
 pub(super) mod successor;
+pub(super) mod tagged_allocation;
 mod tagged_payload;
 
-use crate::atomics::CachePadded;
-use std::marker::PhantomData;
 use std::ptr;
 #[cfg(not(loom))]
 use std::sync::atomic::AtomicUsize;
@@ -26,6 +29,7 @@ use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 
 use super::sp_access::ChunkEntry;
 
+pub(crate) use assembly::{Chunk, ChunkPool};
 pub use compact_payload::PointerSlot;
 use reuse::ring_length;
 use ring::Ring;
@@ -97,9 +101,7 @@ pub unsafe trait CompactPointer: Sized {
     unsafe fn from_raw(ptr: *mut u8) -> Self;
 }
 
-pub(super) mod sealed {
-    pub trait Sealed {}
-}
+pub(super) use empty_slots::sealed;
 
 /// Slot representation used by ring-buffer chunks.
 ///
@@ -154,8 +156,6 @@ pub trait SlotStorage<T>: sealed::Sealed + Sized {
     unsafe fn drop_if_full(&mut self);
 }
 
-impl<T> sealed::Sealed for TaggedSlot<T> {}
-
 impl<T> SlotStorage<T> for TaggedSlot<T> {
     #[inline]
     fn new_empty() -> Self {
@@ -197,8 +197,6 @@ impl<T> SlotStorage<T> for TaggedSlot<T> {
         self.drop_payload_if_full();
     }
 }
-
-impl<T: CompactPointer> sealed::Sealed for PointerSlot<T> {}
 
 impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {
     #[inline]
@@ -242,27 +240,9 @@ impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {
     }
 }
 
-pub(crate) struct Chunk<T, S: SlotStorage<T> = TaggedSlot<T>> {
-    pub(crate) slots: Box<[S]>,
-    /// The chunk that continues this one; set before the `LINK` slot is published.
-    pub(super) next: ChunkNext<Chunk<T, S>>,
-    /// False while a single-producer successor awaits consumer entry.
-    pub(crate) consumer_entered: ChunkEntry,
-    _marker: PhantomData<T>,
-}
-
 impl<T, S: SlotStorage<T>> Chunk<T, S> {
-    pub(crate) fn new(len: usize) -> Box<Self> {
-        Self::with_consumer_entry(len, true)
-    }
-
     pub(crate) fn with_consumer_entry(len: usize, entered: bool) -> Box<Self> {
-        Box::new(Self {
-            slots: (0..len).map(|_| S::new_empty()).collect(),
-            next: ChunkNext::new(),
-            consumer_entered: ChunkEntry::new(entered),
-            _marker: PhantomData,
-        })
+        Self::assemble(S::boxed_empty(len), entered)
     }
 }
 
@@ -275,39 +255,7 @@ impl<T, S: SlotStorage<T>> Drop for Chunk<T, S> {
     }
 }
 
-/// Retired chunks waiting to be reused: a wait-free single-producer single-consumer ring of chunk pointers
-/// (`ChunkAllocator` upstream).
-///
-/// The consumer of the queue retires chunks into it ([`push`](Self::push)) and the producer that grows the queue takes
-/// them out ([`pop`](Self::pop)); each side is one thread at a time (a multi-consumer queue serializes its consumers,
-/// and a multi-producer queue lets one resizing producer at a time allocate), and the hand-over between threads
-/// carries the ring's indexes with it. Neither side waits or takes a lock: a full ring frees the chunk, an empty one
-/// allocates a fresh chunk.
-///
-/// The internal ring capacity is rounded up to a power of two so indexing uses a bitmask instead of
-/// integer division, while `max` remains the logical occupancy cap.
-pub(crate) struct ChunkPool<T, S: SlotStorage<T> = TaggedSlot<T>> {
-    max: usize,
-    ring_mask: usize,
-    /// The ring, in an allocation of its own (as upstream's allocator is its own queue), so that its padded indexes
-    /// do not widen the queue's shared block.
-    ring: Box<Ring<Chunk<T, S>>>,
-}
-
 impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
-    pub(crate) fn new(max: usize) -> Self {
-        let ring_len = ring_length(max).expect("max pooled chunks exceeds power-of-two capacity");
-        Self {
-            max,
-            ring_mask: ring_len.saturating_sub(1),
-            ring: Box::new(Ring {
-                head: CachePadded::new(Cursor::new(0)),
-                tail: CachePadded::new(Cursor::new(0)),
-                cells: (0..ring_len).map(|_| Cell::new()).collect(),
-            }),
-        }
-    }
-
     #[inline]
     pub(crate) fn max(&self) -> usize {
         self.max

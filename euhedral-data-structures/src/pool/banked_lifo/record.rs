@@ -444,6 +444,7 @@ impl Record {
             published@.3.value() == published@.2.value(),
             published@.2.value().binding.matches(ids, id),
             published@.2.value().binding.key == self.key(),
+            published@.2.value().binding.occupation == bit.occupation_id(),
             published@.2.value().fields == published@.1@.1,
             published@.2.value().epoch == lifetime.identity(),
             published@.2.value().epoch_reset == lifetime.reset(),
@@ -578,6 +579,7 @@ impl Record {
         ensures
             final(vs)@.contains(old(vs)@),
             ids.released(id, returned@, old(vs)@, final(vs)@),
+            returned@.occupation == lease.binding().occupation,
         no_unwind
     )]
     #[allow(
