@@ -67,6 +67,13 @@ word and shared inventory invariants. Callers invoke the enclosing scan and
 return outside open invariants because the standard library specifications
 for indexing and trailing-zero counting leave their invariant masks open.
 
+A [cohort head sample](../../src/pool/banked_lifo/tagged/cohort/sample.rs)
+records the actual root history message, the head's actor roster, and both
+bitmap revisions. Its receipt is issued in the root's atomic observation.
+The bounded sweep carries the corresponding bitmap revision into its first
+word confirmation. Equal revisions identify the same occupied IDs and the
+same occupation birth for each ID.
+
 A sweep that stays at one revision proves that every ID in the requested
 prefix was occupied at that revision. A sweep that spans revisions
 identifies the earlier and later observations and the physical bit
@@ -83,12 +90,15 @@ The zero-availability row searches below 2*N. Its requester needs an
 unused position, or both positions unused when the structural record is
 present. Epoch charges occupy 2*N record positions and N direct
 positions. A requester holding its unused direct charge leaves room
-below 3*N. The caller supplies the injective accounting for the same
-revision. A sweep that observes a revision change can still miss.
+below 3*N. The epoch bitmap inventory supplies an injective assignment of
+occupied IDs to charges at a sampled revision. A sweep that observes a
+revision change can still miss.
 
 Immutable record and epoch registrations survive direct-charge withdrawal
 and return. A stable occupied sweep can only rule out allocation failure
-once the caller supplies the actor accounting for that exact revision.
-A sweep that crosses a revision carries evidence of a physical
-transition. The caller still needs to connect these cases to its retry.
+once the caller supplies the accounting for that exact revision. Record
+allocation needs the actor assignments. Epoch allocation needs to apply
+the charge assignment and the requester's held direct charge at the
+sweep's revision. A sweep that crosses a revision carries evidence of a
+physical transition. The enclosing retry loops still need these proofs.
 [Startup registrations](../../src/pool/banked_lifo/verus/startup.rs)
