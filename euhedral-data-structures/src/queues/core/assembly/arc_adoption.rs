@@ -114,6 +114,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         no_unwind
     {
         proof {
+            use_type_invariant(&*_core);
             let ghost head = _core.head_chunk_id();
             let tracked adoption = _core.adoption.borrow_mut().tracked_take();
             let tracked _phase = adoption.retire(head);
