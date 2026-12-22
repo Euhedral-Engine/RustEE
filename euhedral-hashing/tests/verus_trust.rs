@@ -1428,6 +1428,24 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
         ),
         (
             "core.rs",
+            "unsafe { self.producer.observe_tail_entry(waiting_for_entry) };",
+            "",
+            "chunk successor dispatch: sp_make_room",
+        ),
+        (
+            "core/storage/entry.rs",
+            "unsafe fn observe_tail_entry(",
+            "fn observe_tail_entry(",
+            "producer entry: observe_tail_entry must be unsafe",
+        ),
+        (
+            "core/storage/entry.rs",
+            "chunk.entry_marker().observe(waiting);",
+            "*waiting = false;",
+            "producer entry: observe_tail_entry",
+        ),
+        (
+            "core.rs",
             "ChunkEntry::wait_for_entry(waiting_for_entry);",
             "",
             "chunk successor dispatch: sp_make_room",

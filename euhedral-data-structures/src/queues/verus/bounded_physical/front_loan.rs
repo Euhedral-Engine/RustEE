@@ -1,6 +1,8 @@
 // verus: proven
 //! The claimed front's word permission can be lent without lending the producer's cells.
 
+pub(in crate::queues) mod shared;
+
 use super::live::{LiveInterval, LiveParts, claimed_front, live_parts_valid};
 use super::{CellHistory, PhysicalKey, PhysicalReader, distinct_slots, physical_parts_valid};
 use crate::queues::consumer_reader::FrontClaim;

@@ -456,6 +456,7 @@ mod front_loan;
 mod growing_boundary;
 mod payload_clearance;
 mod publication_registry;
+mod shared_front;
 mod terminal_scan;
 
 mod tagged_reuse;
