@@ -1266,6 +1266,9 @@ impl ZeroReferenceCount {
     {
         if self.retiring.is_some() {
             let tracked row = self.retiring.tracked_take();
+            backing.0.current_rejected(row.key(), row.value(), &row, &backing.1);
+            let tracked live = backing.0.borrow_retiring_raw(row.key(), &backing.1);
+            assert(row.value().holds_final_right(*live));
             let tracked inventory_return = sample.clone();
             let tracked (Tracked(pin), Tracked(returned)) = backing.0.release_rejected(row.key(), row.value(), inventory_return,
                 &mut backing.1, row, inventory_return);
