@@ -1904,6 +1904,20 @@ fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
         ),
         (
             CHUNK,
+            "fn drop_slots(&mut self)",
+            "async fn drop_slots(&mut self)",
+            "chunk slot scan: drop_slots",
+        ),
+        (
+            CHUNK,
+            "remaining = tail;",
+            "macro_rules! proof_decl { ($($tt:tt)*) => { $($tt)* }; }
+             proof_decl! { break; }
+             remaining = tail;",
+            "chunk slot scan: drop_slots",
+        ),
+        (
+            CHUNK,
             "remaining = tail;",
             "break;",
             "chunk slot scan: drop_slots",

@@ -1111,28 +1111,26 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             ));
         }
 
-        let chunk =
-            unique_item_body(tokens, "impl<T, S: SlotStorage<T>> Chunk<T, S> {").unwrap_or(&[]);
-        problems.extend(required_effects(
-            chunk,
-            &[(
-                "with_consumer_entry",
-                "Self::assemble(empty_slots::boxed_empty::<S>(len), entered)",
-            )],
-            "chunk successor initialization",
-        ));
-        problems.extend(required_effects(
-            chunk,
-            &[(
-                "drop_slots",
-                "let mut remaining = &mut *self.slots;
+        if !one_pool_item(
+            tokens,
+            "impl<T, S: SlotStorage<T>> Chunk<T, S> {",
+            "pub(crate) fn with_consumer_entry(len: usize, entered: bool) -> Box<Self> {
+                 Self::assemble(empty_slots::boxed_empty::<S>(len), entered)
+             }
+             #[inline(always)]
+             fn drop_slots(&mut self) {
+                 let mut remaining = &mut *self.slots;
                  while let Some((slot, tail)) = remaining.split_first_mut() {
                      unsafe { slot.drop_if_full() };
                      remaining = tail;
-                 }",
-            )],
-            "chunk slot scan",
-        ));
+                 }
+             } }",
+        ) {
+            problems.push((
+                1,
+                "chunk slot scan: drop_slots must run the recorded synchronous scan".to_owned(),
+            ));
+        }
         for (head, state, link, clear) in [
             (
                 "impl<T> SlotStorage<T> for TaggedSlot<T> {",
