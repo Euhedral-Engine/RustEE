@@ -150,8 +150,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         if exhausted && unsafe { self.sp_make_room(tail) }.is_none() {
             return Err(item);
         }
-        let chunk = unsafe { &*self.producer.read_chunk() };
-        unsafe { self.slot_at(chunk, tail).publish(item) };
+        unsafe { self.producer_tail_slot(tail).publish(item) };
         self.tail.sp_publish_tail(sp_next_ticket(tail));
         Ok(())
     }

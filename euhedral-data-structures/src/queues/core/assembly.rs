@@ -11,6 +11,7 @@ mod bounded_protocol;
 mod bounded_refresh;
 mod bounded_retirement;
 mod producer_credit;
+mod producer_slot;
 use super::initial_chunk::InitialChunk;
 use super::{
     CachePadded, Chunk, ChunkPool, Config, ConsumerState, ProducerState, QueueClaim, QueueWord,
