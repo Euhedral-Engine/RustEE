@@ -10,118 +10,22 @@ use super::activation::BoundedActors;
 #[cfg(verus_keep_ghost)]
 use crate::queues::role_access::RoleRight;
 #[cfg(verus_keep_ghost)]
-use crate::queues::sp_access::verus::{CreditRenewal, EntryCache, HeadRight, ProducerPositions};
-#[cfg(verus_keep_ghost)]
-use crate::queues::verus::bounded_physical::{PhysicalInvariant, live::WriterProgress};
-#[cfg(verus_keep_ghost)]
-use crate::queues::verus::bounded_reuse_view::covers_head_message;
+use crate::queues::verus::bounded_physical::PhysicalInvariant;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::represents;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::{LoadData, load_acquire, load_relaxed, store_relaxed};
-#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
+
 #[cfg(verus_keep_ghost)]
-use std::sync::atomic::Ordering;
+mod receipt;
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) use receipt::{
+    BoundedAdmission, bounded_offer_ready, same_bounded_activation,
+};
 
 verus! {
-
 broadcast use group_thread_view_axioms;
-
-pub(in crate::queues) open spec fn bounded_offer_ready<T, S: SlotStorage<T>>(
-    core: &Core<T, S>, actors: BoundedActors<T, S>, role: RoleRight, seen: ThreadView,
-) -> bool {
-    &&& core.active_bounded_writer(actors)
-    &&& role.matches(&core.role_fields().producer_flag())
-    &&& seen.contains(role.required_view())
-    &&& seen.contains(actors.writer@.seen)
-    &&& seen.contains(actors.allocation_seen@)
-    &&& seen.contains(actors.slots_seen@)
 }
-
-pub(in crate::queues) open spec fn same_bounded_activation<T, S: SlotStorage<T>>(
-    prior: BoundedActors<T, S>, after: BoundedActors<T, S>,
-) -> bool {
-    &&& after.binding == prior.binding &&& after.key == prior.key
-    &&& after.initial_head == prior.initial_head &&& after.reader == prior.reader
-    &&& after.allocation_seen == prior.allocation_seen
-    &&& after.slots_seen == prior.slots_seen &&& after.words_seen == prior.words_seen
-    &&& after.writer.id() == prior.writer.id()
-    &&& after.entry.owner() == prior.entry.owner() &&& after.entry.marker() == prior.entry.marker()
-    &&& after.entry.floor() == prior.entry.floor() &&& after.entry.start() == prior.entry.start()
-}
-
-#[allow(dead_code, reason = "the offer admission receipt is erased")]
-pub(in crate::queues) ghost struct BoundedAdmission {
-    pub wire_tail: i64,
-    pub tail: LoadData,
-    pub epoch: LoadData,
-    pub before: ThreadView,
-    pub between: ThreadView,
-    pub sampled: ThreadView,
-    pub after: ThreadView,
-    pub renewal: Option<(HeadRight, CreditRenewal, Option<i64>)>,
-    pub writer: WriterProgress,
-    pub entry: EntryCache,
-}
-
-impl BoundedAdmission {
-    pub(in crate::queues) open spec fn admits(self) -> bool {
-        self.writer.tickets.positions().tail < self.writer.tickets.positions().epoch
-    }
-
-    pub(in crate::queues) open spec fn matches<T, S: SlotStorage<T>>(
-        self, prior: BoundedActors<T, S>, before: ThreadView, seen: ThreadView,
-    ) -> bool {
-        let tickets = prior.writer@.tickets;
-        let positions = tickets.positions();
-        &&& self.before == before &&& seen.contains(self.after)
-        &&& self.tail.order == Ordering::Relaxed &&& self.epoch.order == Ordering::Relaxed
-        &&& self.tail.timestamp == positions.tail_stamp &&& self.epoch.timestamp == positions.epoch_stamp
-        &&& represents(self.wire_tail, positions.tail)
-        &&& load_relaxed(tickets.tail_word(), before, self.between, self.wire_tail,
-            self.tail.timestamp, self.tail.message_view)
-        &&& load_relaxed(tickets.epoch_word(), self.between, self.sampled,
-            tickets.epoch_word().hist().value(self.epoch.timestamp), self.epoch.timestamp, self.epoch.message_view)
-        &&& self.renewal.is_some() == (positions.tail == positions.epoch)
-        &&& self.writer.end == prior.writer@.end
-        &&& !self.writer.reserved &&& self.writer.pending_refresh.is_none()
-        &&& self.writer.tickets.valid() &&& self.writer.tickets.visible(self.after)
-        &&& self.writer.tickets.tail_word() == tickets.tail_word()
-        &&& self.writer.tickets.epoch_word().loc() == tickets.epoch_word().loc()
-        &&& self.entry.current_for(self.writer.tickets) &&& self.entry.origin() == self.writer.floor
-        &&& self.entry.start() == prior.entry.start() &&& self.entry.floor() == prior.entry.floor()
-        &&& self.entry.owner() == prior.entry.owner() &&& self.entry.marker() == prior.entry.marker()
-        &&& self.after.contains(self.writer.seen)
-        &&& if let Some((head, refresh, epoch)) = self.renewal {
-            &&& head.valid() &&& head.word().loc() == prior.key@.head
-            &&& covers_head_message(head, refresh.floor)
-            &&& refresh.read.order == Ordering::Acquire &&& refresh.read.timestamp == refresh.floor.stamp
-            &&& load_acquire(head.word(), self.sampled, refresh.floor.seen, refresh.sampled,
-                refresh.read.timestamp, refresh.read.message_view)
-            &&& self.after.contains(refresh.floor.seen)
-            &&& epoch.is_some() == refresh.epoch_write.is_some()
-            &&& if let Some(wire) = epoch {
-                let write = refresh.epoch_write.unwrap();
-                &&& self.admits() &&& self.writer.floor == refresh.floor &&& self.writer.seen == self.after
-                &&& self.writer.tickets.positions() == (ProducerPositions {
-                    epoch: refresh.floor.position + positions.window, epoch_stamp: write.timestamp, ..positions
-                })
-                &&& write.order == Ordering::Relaxed &&& positions.epoch_stamp < write.timestamp
-                &&& store_relaxed(tickets.epoch_word(), self.writer.tickets.epoch_word(), refresh.floor.seen,
-                    self.after, wire, write.timestamp, write.message_view)
-            } else {
-                &&& !self.admits() &&& refresh.floor.position == prior.writer@.floor.position
-                &&& self.writer == prior.writer@ &&& self.entry == prior.entry
-            }
-        } else {
-            &&& self.admits() &&& self.after == self.sampled
-            &&& self.writer == prior.writer@ &&& self.entry == prior.entry
-        }
-    }
-}
-
-} // verus!
 
 #[verus_verify]
 impl<T, S: SlotStorage<T>> Core<T, S> {
@@ -135,6 +39,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         dead_code,
         clippy::extra_unused_type_parameters,
         reason = "the shared slot rights and the observation history are erased"
+    )]
+    #[allow(
+        clippy::question_mark,
+        reason = "refusal returns the erased receipt alongside the native None"
     )]
     #[verus_spec(out =>
         with Tracked(shared): Tracked<&PhysicalInvariant<R, E, V>>,
@@ -150,7 +58,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             checked@.matches(*old(actors), old(view)@, final(view)@),
             final(actors).writer@ == checked@.writer, final(actors).entry == checked@.entry,
             final(view)@.contains(old(view)@),
-            out.is_some() == checked@.admits(),
+            out.is_some() == checked@.has_credit(),
             out matches Some((slot, next)) ==> {
                 let index = old(actors).writer@.end % old(actors).key@.cells.len() as int;
                 &&& 0 <= index < old(actors).binding@.slot_values().len()
@@ -161,14 +69,14 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             },
         opens_invariants any
     )]
-    pub(in crate::queues) unsafe fn admit_bounded_offer<R: Objective, E: Objective, V>(
+    pub(in crate::queues) unsafe fn prepare_bounded_offer<R: Objective, E: Objective, V>(
         &self,
     ) -> Option<(&S, i64)> {
         proof_decl! {
             let ghost before = view@;
             let ghost prior = *actors;
             let ghost loads;
-            let ghost renewal;
+            let ghost mut renewal = None;
         }
         let (tail, exhausted) = {
             proof_with! { Tracked(shared), Tracked(&actors.writer), Tracked(&mut *view), Tracked(&actors.entry) => Ghost(loads) }
@@ -199,9 +107,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     None
                 };
             }
-        } else {
-            proof! {
-                renewal = None;
+        }
+        proof! {
+            if !exhausted {
                 ThreadView::contains_trans(view@, before, actors.writer@.seen);
             }
         }
@@ -214,7 +122,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 sampled, after, renewal, writer: actors.writer@, entry: actors.entry,
             };
             assert(checked.matches(prior, before, after));
-            assert(checked.admits());
+            assert(checked.has_credit());
             assert(2 * prior.writer@.end == prior.writer@.tickets.positions().tail);
             self.index_at_ticket(tail, prior.writer@.end, _shift@);
         }

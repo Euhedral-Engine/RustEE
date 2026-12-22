@@ -1,28 +1,29 @@
 // verus: proven
 //! Publishes the admitted rear item, or hands the original item back.
 
-use super::boxed_storage::first_offer_types::{
-    CompactCommit, CompactRecord, FirstOfferActors, TaggedCommit, TaggedRecord, TaggedVacancy,
+use super::boxed_storage::bounded_offer_types::{
+    BoundedAdmission, BoundedOfferActors, CompactCommit, CompactRecord, TaggedCommit, TaggedRecord,
+    TaggedVacancy,
 };
 use super::{CompactPointer, PointerSlot, SlotStorage, TaggedSlot};
 use crate::queues::core::Core;
 use crate::queues::role_access::RoleRight;
-use euhedral_weak_memory::thread_view::ViewSeen;
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use crate::queues::core::assembly::activation::BoundedActors;
-use crate::queues::core::assembly::bounded_admission::BoundedAdmission;
 #[cfg(verus_keep_ghost)]
 use crate::queues::core::assembly::bounded_admission::{
     bounded_offer_ready, same_bounded_activation,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::ProducerPositions;
+use euhedral_weak_memory::atomic_weak::StoreData;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::{StoreData, store_release};
+use euhedral_weak_memory::atomic_weak::store_release;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
+use euhedral_weak_memory::thread_view::group_thread_view_axioms;
 #[cfg(verus_keep_ghost)]
 use std::sync::atomic::Ordering;
 #[cfg(verus_keep_ghost)]
@@ -41,7 +42,7 @@ pub(in crate::queues) ghost struct BoundedWrite<R> {
     pub next: i64,
 }
 
-type OfferOutcome<T, S> = (Result<(), T>, Tracked<FirstOfferActors<T, S>>, Tracked<RoleRight>,
+type OfferOutcome<T, S> = (Result<(), T>, Tracked<BoundedOfferActors<T, S>>, Tracked<RoleRight>,
     Ghost<(BoundedAdmission, Option<BoundedWrite<<S as BoundedPublication<T>>::Publication>>)>);
 
 pub(in crate::queues) open spec fn bounded_offer_finished<T, S: BoundedPublication<T>>(
@@ -54,7 +55,7 @@ pub(in crate::queues) open spec fn bounded_offer_finished<T, S: BoundedPublicati
     &&& after.entry == credit.entry
     &&& seen.contains(before)
     &&& credit.matches(prior, before, seen)
-    &&& credit.admits() == written.is_some()
+    &&& credit.has_credit() == written.is_some()
     &&& if let Some(receipt) = written {
         let index = prior.writer@.end % prior.key@.cells.len() as int;
         let released = S::publication_store(receipt.publication);
@@ -102,7 +103,7 @@ pub(in crate::queues) trait BoundedOffer<T>: BoundedPublication<T> {
     /// The producer owns the matching stationary bounded SPSC activation.
     unsafe fn install_bounded(
         core: &Core<T, Self>, value: T,
-        Tracked(actors): Tracked<FirstOfferActors<T, Self>>, Tracked(role): Tracked<RoleRight>,
+        Tracked(actors): Tracked<BoundedOfferActors<T, Self>>, Tracked(role): Tracked<RoleRight>,
         Tracked(view): Tracked<&mut ViewSeen>,
     ) -> (out: OfferOutcome<T, Self>)
         requires bounded_offer_ready(core, actors, role, old(view)@),
@@ -154,7 +155,7 @@ impl<T> BoundedOffer<T> for TaggedSlot<T> {
     unsafe fn install_bounded(
         core: &Core<T, TaggedSlot<T>>,
         value: T,
-        _actors: Tracked<FirstOfferActors<T, TaggedSlot<T>>>,
+        _actors: Tracked<BoundedOfferActors<T, TaggedSlot<T>>>,
         _role: Tracked<RoleRight>,
         _view: Tracked<&mut ViewSeen>,
     ) -> OfferOutcome<T, TaggedSlot<T>> {
@@ -174,11 +175,11 @@ impl<T> BoundedOffer<T> for TaggedSlot<T> {
             let ghost credit;
         }
         // SAFETY: This role owns the original stationary producer activation.
-        let admitted = unsafe {
+        let selection = unsafe {
             proof_with! { Tracked(shared), Tracked(&mut actors), Tracked(&role), Tracked(&mut *view) => Ghost(credit) }
-            core.admit_bounded_offer::<TaggedRecord<T>, TaggedVacancy<T>, u8>()
+            core.prepare_bounded_offer::<TaggedRecord<T>, TaggedVacancy<T>, u8>()
         };
-        let Some((slot, next)) = admitted else {
+        let Some((slot, next)) = selection else {
             return verus_exec_expr! { (Err(value), Tracked(actors), Tracked(role), Ghost((credit, None))) };
         };
         proof_decl! {
@@ -215,7 +216,7 @@ impl<T: CompactPointer> BoundedOffer<T> for PointerSlot<T> {
     unsafe fn install_bounded(
         core: &Core<T, PointerSlot<T>>,
         value: T,
-        _actors: Tracked<FirstOfferActors<T, PointerSlot<T>>>,
+        _actors: Tracked<BoundedOfferActors<T, PointerSlot<T>>>,
         _role: Tracked<RoleRight>,
         _view: Tracked<&mut ViewSeen>,
     ) -> OfferOutcome<T, PointerSlot<T>> {
@@ -235,11 +236,11 @@ impl<T: CompactPointer> BoundedOffer<T> for PointerSlot<T> {
             let ghost credit;
         }
         // SAFETY: This role owns the original stationary producer activation.
-        let admitted = unsafe {
+        let selection = unsafe {
             proof_with! { Tracked(shared), Tracked(&mut actors), Tracked(&role), Tracked(&mut *view) => Ghost(credit) }
-            core.admit_bounded_offer::<CompactRecord<T>, (), *mut u8>()
+            core.prepare_bounded_offer::<CompactRecord<T>, (), *mut u8>()
         };
-        let Some((slot, next)) = admitted else {
+        let Some((slot, next)) = selection else {
             return verus_exec_expr! { (Err(value), Tracked(actors), Tracked(role), Ghost((credit, None))) };
         };
         proof_decl! {
