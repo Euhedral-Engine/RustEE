@@ -238,6 +238,7 @@ pub(super) fn proven_problems(
                 && !at.checked_sub(2).is_some_and(|start| {
                     allows_waiter_loop(path, tokens, start)
                         || chunk_teardown_loop_start(path, tokens, start).is_some()
+                        || queue_allocation_loop_start(path, tokens, start).is_some()
                 })
             {
                 add(
@@ -254,6 +255,7 @@ pub(super) fn proven_problems(
                 && !at.checked_sub(4).is_some_and(|start| {
                     allows_waiter_loop(path, tokens, start)
                         || chunk_teardown_loop_start(path, tokens, start).is_some()
+                        || queue_allocation_loop_start(path, tokens, start).is_some()
                 })
             {
                 add(
@@ -271,12 +273,19 @@ pub(super) fn proven_problems(
                     "vstd::cell::pcell_maybe_uninit::PCell"
                         | "vstd::cell::pcell_maybe_uninit::PointsTo"
                 );
+            let tagged_initial_permission = path
+                == "euhedral-data-structures/src/queues/chunk/tagged_allocation.rs"
+                && name == "vstd::cell::pcell_maybe_uninit::PointsTo";
             let cursor_cell = path == "euhedral-data-structures/src/queues/core/storage.rs"
                 && matches!(
                     name.as_str(),
                     "vstd::cell::pcell::PCell" | "vstd::cell::pcell::PointsTo"
                 );
-            if !ALLOWED_VSTD.contains(&name.as_str()) && !is_tagged_cell && !cursor_cell {
+            if !ALLOWED_VSTD.contains(&name.as_str())
+                && !is_tagged_cell
+                && !tagged_initial_permission
+                && !cursor_cell
+            {
                 add(
                     at,
                     "vstd name",
@@ -1013,11 +1022,16 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
              use access::{Cell, Cursor};
              #[cfg(loom)]
              use loom_access::{Cell, Cursor};
+             mod assembly;
+             mod boxed_storage;
+             mod compact_allocation;
              mod compact_payload;
+             mod empty_slots;
              mod reuse;
              mod ring;
              mod slot_link;
              pub(super) mod successor;
+             pub(super) mod tagged_allocation;
              mod tagged_payload;",
         );
         if !tokens.get(..dispatch.len()).is_some_and(|prefix| {
@@ -1068,11 +1082,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             chunk,
             &[(
                 "with_consumer_entry",
-                "Box::new(Self {
-                    slots: (0..len).map(|_| S::new_empty()).collect(),
-                    next: ChunkNext::new(), consumer_entered: ChunkEntry::new(entered),
-                    _marker: PhantomData,
-                })",
+                "Self::assemble(S::boxed_empty(len), entered)",
             )],
             "chunk successor initialization",
         ));
@@ -1314,37 +1324,56 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             "chunk successor dispatch",
         ));
     }
+    if file == "queues/chunk/boxed_storage.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[
+                ("box_tagged_slots", "slots.into_boxed_slice()"),
+                ("box_compact_slots", "slots.into_boxed_slice()"),
+                ("box_recycler_cells", "cells.into_boxed_slice()"),
+            ],
+            "queue boxed ownership and order",
+        ));
+    }
+    let slot_allocator = match file {
+        "queues/chunk/tagged_allocation.rs" => Some(("allocate_tagged", "TaggedSlot")),
+        "queues/chunk/compact_allocation.rs" => Some(("allocate_compact", "PointerSlot")),
+        _ => None,
+    };
+    if let Some((method, slot)) = slot_allocator {
+        let native = native_queue_ring_tokens(path, tokens);
+        let initialize = format!(
+            "let mut slots = vec_with_capacity(len);
+             let mut index = 0;
+             while index < len {{
+                 let slot = {{ {slot}::initialize_payload() }};
+                 vec_push_reserved(&mut slots, slot);
+                 index += 1;
+             }}
+             slots"
+        );
+        problems.extend(required_effects(
+            &native,
+            &[(method, &initialize)],
+            "queue slot initialization",
+        ));
+    }
     if file == "queues/chunk/ring.rs" {
-        let mut native = Vec::new();
-        let mut at = 0;
-        while at < tokens.len() {
-            let proof_block = tokens.get(at..at + 5).is_some_and(|prefix| {
-                prefix.iter().map(|token| token.text.as_str()).eq([
-                    "verus_exec_expr",
-                    "!",
-                    "{",
-                    "proof",
-                    "{",
-                ])
-            });
-            if proof_block {
-                let proof_end = close_of(tokens, at + 4);
-                let macro_end = close_of(tokens, at + 2);
-                if proof_end + 1 == macro_end {
-                    at = macro_end + 1;
-                    continue;
-                }
-            }
-            if let Some(loop_start) = chunk_teardown_loop_start(path, tokens, at) {
-                at = loop_start;
-                continue;
-            }
-            native.push(tokens[at].clone());
-            at += 1;
-        }
+        let native = native_queue_ring_tokens(path, tokens);
         problems.extend(required_effects(
             &native,
             &[
+                (
+                    "allocate_cells",
+                    "let mut cells = vec_with_capacity(length);
+                     let mut index = 0;
+                     while index < length {
+                         let cell = { Cell::new() };
+                         vec_push_reserved(&mut cells, cell);
+                         index += 1;
+                     }
+                     cells",
+                ),
                 (
                     "len",
                     "let tail = { padded_get(&self.tail).observe::<T>() };
@@ -1829,6 +1858,88 @@ fn allows_waiter_loop(path: &str, tokens: &[Token], start: usize) -> bool {
         return false;
     }
     implementation_item(tokens, start, &["impl", "Waiters", "{"])
+}
+
+/// Remove the proof statements and audited loop contract attributes from native ring and slot bodies.
+fn native_queue_ring_tokens(path: &str, tokens: &[Token]) -> Vec<Token> {
+    let mut native = Vec::new();
+    let mut at = 0;
+    while at < tokens.len() {
+        let proof_block = tokens.get(at..at + 5).is_some_and(|prefix| {
+            prefix.iter().map(|token| token.text.as_str()).eq([
+                "verus_exec_expr",
+                "!",
+                "{",
+                "proof",
+                "{",
+            ])
+        });
+        if proof_block {
+            let proof_end = close_of(tokens, at + 4);
+            let macro_end = close_of(tokens, at + 2);
+            if proof_end + 1 == macro_end {
+                at = macro_end + 1;
+                continue;
+            }
+        }
+        if let Some(loop_start) = chunk_teardown_loop_start(path, tokens, at)
+            .or_else(|| queue_allocation_loop_start(path, tokens, at))
+        {
+            at = loop_start;
+            continue;
+        }
+        native.push(tokens[at].clone());
+        at += 1;
+    }
+    native
+}
+
+/// Only the three checked initialization loops may attach a ghost-only loop contract.
+fn queue_allocation_loop_start(path: &str, tokens: &[Token], start: usize) -> Option<usize> {
+    const PREFIX: &[&str] = &[
+        "#",
+        "[",
+        "cfg_attr",
+        "(",
+        "verus_keep_ghost",
+        ",",
+        "verus_spec",
+        "(",
+        "invariant",
+    ];
+    let (method, length) = match path {
+        "euhedral-data-structures/src/queues/chunk/ring.rs" => ("allocate_cells", "length"),
+        "euhedral-data-structures/src/queues/chunk/tagged_allocation.rs" => {
+            ("allocate_tagged", "len")
+        }
+        "euhedral-data-structures/src/queues/chunk/compact_allocation.rs" => {
+            ("allocate_compact", "len")
+        }
+        _ => return None,
+    };
+    let matches = |at, expected: &[&str]| {
+        tokens.get(at..at + expected.len()).is_some_and(|part| {
+            part.iter()
+                .map(|token| token.text.as_str())
+                .eq(expected.iter().copied())
+        })
+    };
+    if !matches(start, PREFIX) {
+        return None;
+    }
+    let end = close_of(tokens, start + PREFIX.len() - 2);
+    let measure = ["decreases", length, "-", "index"];
+    let measure_start = end.checked_sub(measure.len())?;
+    if measure_start < start + PREFIX.len()
+        || !matches(measure_start, &measure)
+        || !matches(end, &[")", ")", "]", "while", "index", "<", length, "{"])
+    {
+        return None;
+    }
+    method_body(tokens, method)?
+        .iter()
+        .any(|token| std::ptr::eq(token, &tokens[start]))
+        .then_some(end + 3)
 }
 
 /// The invariant attribute leaves the Rust teardown loop active in every build.
