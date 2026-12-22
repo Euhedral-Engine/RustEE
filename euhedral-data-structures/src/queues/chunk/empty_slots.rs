@@ -311,7 +311,9 @@ pub(in crate::queues) proof fn tagged_parking_id<T>(protocol: <TaggedSlot<T> as 
 pub(in crate::queues) proof fn compact_parking_id<T: CompactPointer>(
     protocol: <PointerSlot<T> as Sealed>::BoundedProtocol,
 )
-    ensures PointerSlot::<T>::parking_id(protocol) == Some(protocol.parking_identity()),
+    ensures
+        PointerSlot::<T>::parking_id(protocol) == Some(protocol.parking_identity()),
+        PointerSlot::<T>::parking_start_available(protocol) == protocol.has_parking_start(),
 {}
 
 pub(in crate::queues::chunk) proof fn tagged_physical_cell_matches<T>(slot: TaggedSlot<T>)

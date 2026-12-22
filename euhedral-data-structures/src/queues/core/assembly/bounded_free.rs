@@ -28,6 +28,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let actors = startup.attached.unwrap();
             &&& self.reader_enrolled(actors.reader.id())
             &&& self.reader_parking_id() == S::parking_id(self.bounded_state())
+            &&& S::parking_start_available(self.bounded_state())
             &&& self.writer_enrolled(actors.writer.id())
             &&& self.role_fields().producer_flag().writer_head() == Some(actors.key@.head)
             &&& self.role_fields().consumer_flag().initial_reader_view() == Some(actors.slots_seen@)

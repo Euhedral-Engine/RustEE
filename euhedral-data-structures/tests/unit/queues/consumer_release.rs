@@ -16,6 +16,8 @@ use core::sync::atomic::Ordering;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ThreadView;
 use euhedral_weak_memory::thread_view::ViewSeen;
+#[cfg(verus_keep_ghost)]
+use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::resource::Loc;
@@ -174,6 +176,88 @@ fn the_issued_tagged_reader_acquires_its_actual_bounded_front() {
 }
 
 #[verus_verify]
+#[verus_spec(with Tracked(credit): Tracked<OpenInvariantCredit>)]
+fn the_issued_compact_reader_acquires_its_actual_bounded_front<T: CompactPointer>() {
+    proof! { assert(3 < MAX_SIZE) by (compute); }
+    proof_decl! { let tracked startup; }
+    let queue = {
+        proof_with! { => Tracked(startup) }
+        PointerSpscQueue::<T>::bounded(3)
+    };
+    proof_decl! {
+        let tracked mut view = queue.bounded_checkout_view(3, &startup);
+        let ghost startup_view = view@;
+    }
+    let acquired = {
+        proof_with! { Tracked(&mut view), Tracked(None) }
+        queue.try_consumer()
+    };
+    if acquired.is_some() {
+        let handle = acquired.unwrap();
+        proof! {
+            single_requires_exclusive_ownership();
+            queue.consumer_binding_fact(&handle);
+            queue.bound_free_start_at_core(3, &startup);
+            handle.bind_arc();
+        }
+        let _installed = verus_exec_expr! { handle.core.borrow_compact_bounded_protocol() };
+        proof_decl! {
+            handle.bind_custody();
+            handle.bind_reader_enrollment();
+            handle.can_release_at(view@);
+            let ghost actors = startup.attached.unwrap();
+            let ghost core = &*handle.arc();
+            let ghost protocol = core.compact_bounded_protocol();
+            crate::queues::chunk::empty_slots::compact_bounded_slots_match(
+                protocol, actors.binding@.slot_values(), actors.key@,
+                crate::queues::core::assembly::activation::bounded_slot_namespace(),
+                actors.reader.id(), actors.writer.id(), actors.slots_seen@);
+            core.bind_original_slots(actors.binding@.pointer(), actors.binding@.slot_values());
+            assert(core.retains_slot_values(protocol.slot_values()));
+            crate::queues::chunk::empty_slots::compact_parking_id(protocol);
+            let tracked role = handle.custody.borrow().tracked_borrow();
+            let tracked lease = handle.reader.borrow().tracked_borrow();
+            let tracked reader = lease.borrow_physical(core.role_fields().consumer_flag().id(), role.stamp());
+            if lease.parking_receipt().is_some() {
+                let tracked receipt = lease.borrow_parking_receipt();
+                assert(Some(receipt.id()) == core.reader_parking_id());
+                assert(receipt.matches_reader(*reader, core.role_fields().consumer_flag().id()));
+                let ghost mark = receipt.mark().unwrap();
+                assert(mark.reader == actors.reader.id());
+                assert(reader@.claim == Some(mark.claim));
+                assert(reader@.seen == mark.seen && view@.contains(mark.seen));
+                _installed.get().agrees_with_idle_start(credit, receipt);
+                assert(false);
+            }
+            assert(reader@.at_published_head());
+            assert(queue.consumer_checkout_ready(startup_view));
+            assert(startup_view.contains(actors.slots_seen@));
+            ThreadView::contains_trans(view@, startup_view, actors.slots_seen@);
+            ThreadView::contains_trans(view@, actors.slots_seen@, actors.allocation_seen@);
+            let ghost before_read = view@;
+            let ghost sample;
+        }
+        // SAFETY: Checkout supplies the sole reader of this stationary bounded Core.
+        let state = unsafe {
+            proof_with! { Tracked(role), Tracked(reader), Tracked(&mut view) => Ghost(sample) }
+            handle.core.observe_compact_bounded_front()
+        };
+        proof! {
+            ThreadView::contains_trans(view@, before_read, lease.required_view());
+            ThreadView::contains_trans(view@, before_read, role.required_view());
+            handle.can_release_at(view@);
+            assert(handle.can_release(view@));
+            assert(sample.head.read.order == Ordering::Relaxed && sample.slot.read.order == Ordering::Acquire);
+            assert(sample.head.head.word().loc() == core.head_counter().loc());
+            assert(sample.head.after == sample.slot.before);
+            assert(sample.slot.publication matches Some(full) ==> full.word == sample.slot.word
+                && full.stamp == sample.slot.read.timestamp && full.message == sample.slot.read.message_view);
+            assert(state == crate::queues::queue_utils::EMPTY || state == crate::queues::queue_utils::FULL);
+        }
+    }
+}
+
+#[verus_verify]
 fn the_initial_compact_reader_acquires_its_actual_bounded_front<T: CompactPointer>() {
     proof! { assert(3 < MAX_SIZE) by (compute); }
     proof_decl! { let tracked startup; let tracked _producer_view; let tracked mut view; }
@@ -207,7 +291,7 @@ fn the_initial_compact_reader_acquires_its_actual_bounded_front<T: CompactPointe
             let ghost before_read = view@;
             let ghost sample;
         }
-        // SAFETY: Checkout supplies the sole reader of this stationary bounded Core.
+        // SAFETY: The constructor supplies the sole reader of this stationary bounded Core.
         let state = unsafe {
             proof_with! { Tracked(role), Tracked(reader), Tracked(&mut view) => Ghost(sample) }
             handle.core.observe_compact_bounded_front()

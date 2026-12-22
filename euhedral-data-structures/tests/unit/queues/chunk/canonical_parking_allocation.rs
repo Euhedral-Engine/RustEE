@@ -57,3 +57,75 @@ fn compact_parking_tracks_its_original_allocation<T: CompactPointer>() {
         let tracked _parking = left.borrow_parking(&*left_owner);
     }
 }
+
+#[verus_verify]
+fn the_held_compact_constructor_transfers_its_idle_receipt_once<T: CompactPointer>() {
+    proof! { assert(1 < MAX_SIZE) by (compute); }
+    proof_decl! {
+        let tracked producer;
+        let tracked consumer;
+        let tracked start;
+        let tracked pending;
+        let tracked prepared;
+    }
+    let mut core = {
+        proof_with! { Ghost(true) => (Tracked(producer), _, Tracked(consumer), _, Tracked(start), Tracked(pending)) }
+        Core::<T, PointerSlot<T>>::bounded(1, true, true)
+    };
+    {
+        proof_with! { Ghost(1), Ghost(true), Tracked(start), Tracked(&pending), Tracked(consumer), Tracked(producer) => Tracked(prepared) }
+        core.prepare_bounded_handles();
+    }
+    proof_decl! {
+        let ghost actors = prepared.0.attached.unwrap();
+        let ghost enrolled = core.reader_parking_id();
+        crate::queues::chunk::empty_slots::compact_parking_id(core.compact_bounded_protocol());
+        let tracked idle;
+    }
+    {
+        proof_with! { Ghost(actors), Tracked(&pending) => Tracked(idle) }
+        core.take_initial_compact_parking();
+    }
+    proof! {
+        assert(enrolled == Some(idle.id()));
+        assert(idle.mark().is_none());
+        assert(!core.compact_bounded_protocol().has_parking_start());
+    }
+    let owner = Arc::new(core);
+    verus_exec_expr! { Core::register_arc(&owner, Tracked(pending)) };
+}
+
+#[verus_verify]
+fn the_free_compact_constructor_transfers_its_idle_receipt_once<T: CompactPointer>() {
+    proof! { assert(1 < MAX_SIZE) by (compute); }
+    proof_decl! {
+        let tracked start;
+        let tracked pending;
+        let tracked prepared;
+    }
+    let mut core = {
+        proof_with! { Ghost(true), Ghost(true) => (_, _, _, _, Tracked(start), Tracked(pending)) }
+        Core::<T, PointerSlot<T>>::bounded_with_role_start(1, false, false)
+    };
+    {
+        proof_with! { Ghost(1), Ghost(true), Tracked(start), Tracked(&pending) => Tracked(prepared) }
+        core.prepare_bounded_free();
+    }
+    proof_decl! {
+        let ghost actors = prepared.attached.unwrap();
+        let ghost enrolled = core.reader_parking_id();
+        crate::queues::chunk::empty_slots::compact_parking_id(core.compact_bounded_protocol());
+        let tracked idle;
+    }
+    {
+        proof_with! { Ghost(actors), Tracked(&pending) => Tracked(idle) }
+        core.take_initial_compact_parking();
+    }
+    proof! {
+        assert(enrolled == Some(idle.id()));
+        assert(idle.mark().is_none());
+        assert(!core.compact_bounded_protocol().has_parking_start());
+    }
+    let owner = Arc::new(core);
+    verus_exec_expr! { Core::register_arc(&owner, Tracked(pending)) };
+}

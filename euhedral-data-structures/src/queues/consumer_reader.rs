@@ -115,7 +115,7 @@ impl ReaderLease {
     pub(in crate::queues) proof fn borrow_physical(tracked &self, flag: Loc, stamp: nat)
         -> (tracked reader: &PhysicalReader)
         requires self.matches(flag, stamp),
-        ensures *reader == self.physical(), reader@.seen == self.required_view(), !reader@.parked,
+        ensures *reader == self.physical(), reader@.seen == self.required_view(), !reader@.parked, self.flag() == flag,
     {
         &self.reader
     }
@@ -148,6 +148,13 @@ impl ReaderLease {
 
     pub(in crate::queues) closed spec fn parking_receipt(&self) -> Option<ParkingReceipt> {
         self.parking
+    }
+
+    pub(in crate::queues) proof fn borrow_parking_receipt(tracked &self) -> (tracked receipt: &ParkingReceipt)
+        requires self.parking_receipt().is_some(),
+        ensures *receipt == self.parking_receipt().unwrap(),
+    {
+        self.parking.tracked_borrow()
     }
 
     pub(in crate::queues) open spec fn ready_to_return(&self) -> bool {

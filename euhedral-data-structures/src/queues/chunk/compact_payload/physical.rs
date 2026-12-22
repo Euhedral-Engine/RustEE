@@ -1,7 +1,9 @@
 // verus: proven
 //! Objective custody of the physical compact slot publication.
 
-use super::parked_front::canonical::{CompactParking, initialize, parking_namespace};
+use super::parked_front::canonical::{
+    CompactParking, agree_receipts, initialize, parking_namespace,
+};
 use super::parking_receipt::ParkingReceipt;
 use super::{
     CompactLease, CompactPointer, CompactPublication, LINK_ADDRESS, Ordering, PointerSlot,
@@ -24,6 +26,7 @@ use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use euhedral_weak_memory::atomic_weak::{PeekPublication, StoreData, store_release};
 use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, ViewSeen};
 use std::ptr;
+use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
 use vstd::resource::Loc;
 
@@ -296,11 +299,23 @@ impl<T: CompactPointer> CompactBoundedState<T> {
         self.parking_start.is_some()
     }
 
+    pub(in crate::queues) proof fn agrees_with_idle_start(
+        tracked &self, tracked credit: OpenInvariantCredit, tracked receipt: &ParkingReceipt,
+    )
+        requires self.has_parking_start(), self.matches_physical_slots(), receipt.id() == self.parking_identity(),
+        ensures receipt.mark().is_none(),
+        opens_invariants [parking_namespace()]
+    {
+        let tracked idle = self.parking_start.tracked_borrow();
+        agree_receipts(&self.parking, credit, idle, receipt);
+    }
+
     pub(in crate::queues) proof fn take_parking_start(tracked &mut self)
         -> (tracked ready: ParkingReceipt)
         requires old(self).has_parking_start(), old(self).matches_physical_slots(),
         ensures
             ready.id() == final(self).parking_identity(), ready.mark().is_none(),
+            final(self).parking_identity() == old(self).parking_identity(),
             !final(self).has_parking_start(), final(self).matches_physical_slots(),
             final(self).slot_values() == old(self).slot_values(),
             final(self).window_key() == old(self).window_key(),

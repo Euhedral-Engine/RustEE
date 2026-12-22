@@ -564,6 +564,7 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
             old(self).accepts_adoption(*pending), !old(self).without_bounded_protocol(),
             old(self).starts_with_bounded_actors(actors.key@.capacity as u64, actors),
             old(self).compact_bounded_protocol().has_parking_start(),
+            old(self).reader_parking_id() == Some(old(self).compact_bounded_protocol().parking_identity()),
         ensures
             final(self).accepts_adoption(*pending),
             final(self).starts_with_bounded_actors(actors.key@.capacity as u64, actors),
@@ -572,6 +573,8 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
             final(self).reader_parking_id() == old(self).reader_parking_id(),
             final(self).writer_enrolled(actors.writer.id()) == old(self).writer_enrolled(actors.writer.id()),
             start@.id() == final(self).compact_bounded_protocol().parking_identity(),
+            start@.id() == old(self).compact_bounded_protocol().parking_identity(),
+            old(self).reader_parking_id() == Some(start@.id()),
             start@.mark().is_none(), !final(self).compact_bounded_protocol().has_parking_start(),
         opens_invariants none
         no_unwind

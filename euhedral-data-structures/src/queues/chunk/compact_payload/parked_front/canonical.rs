@@ -36,7 +36,7 @@ impl<T: CompactPointer> InvariantPredicate<Key<T>, State<T>> for ParkingPredicat
 pub(in crate::queues::chunk) type CompactParking<T> =
     ObjectiveInvariant<Key<T>, State<T>, ParkingPredicate>;
 
-pub(in crate::queues::chunk) open spec fn parking_namespace() -> int { 17 }
+pub(in crate::queues) open spec fn parking_namespace() -> int { 17 }
 
 pub(in crate::queues::chunk) proof fn initialize<T: CompactPointer>(
     key: Physical<T>, slots: Seq<PointerSlot<T>>,
@@ -59,6 +59,20 @@ pub(super) open spec fn parking_mark<T: CompactPointer>(front: ParkedCompactFron
         claim: front.front,
         seen: front.required_view(),
     }
+}
+
+pub(in crate::queues::chunk) proof fn agree_receipts<T: CompactPointer>(
+    tracked parking: &CompactParking<T>, tracked credit: OpenInvariantCredit,
+    tracked first: &ParkingReceipt, tracked second: &ParkingReceipt,
+)
+    requires first.id() == parking.constant().1, second.id() == parking.constant().1,
+    ensures first.mark() == second.mark(),
+    opens_invariants [parking.namespace()]
+{
+    open_atomic_invariant_in_proof!(credit => parking.inner() => state => {
+        first.agree(&state.0);
+        second.agree(&state.0);
+    });
 }
 
 pub(super) proof fn store<T: CompactPointer>(
