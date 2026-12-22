@@ -23,6 +23,7 @@ pub open spec fn claim_namespace() -> int { 0 }
 
 type Latest = (nat, bool, ThreadView);
 pub(super) type Claim = GhostVar<Latest>;
+type ClaimAttempt = (bool, Tracked<Option<Claim>>, Ghost<(UpdateData, AtomicHistory<bool>)>);
 type State = (AtomicPointsTo<bool>, (GhostVarAuth<Latest>, Option<Claim>));
 
 struct ClaimPredicate;
@@ -214,7 +215,7 @@ impl QueueClaim {
     #[allow(clippy::redundant_pattern_matching, reason = "is_ok is not an atomic operation in Verus")]
     pub(super) fn try_acquire(
         &self, Tracked(view): Tracked<&mut ViewSeen>, Tracked(live): Tracked<Option<&Claim>>,
-    ) -> (out: (bool, Tracked<Option<Claim>>, Ghost<(UpdateData, AtomicHistory<bool>)>))
+    ) -> (out: ClaimAttempt)
         requires live matches Some(token) ==> token.id() == self.id() && token@.1,
         ensures
             live.is_some() ==> !out.0,
