@@ -63,14 +63,14 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
     #[inline]
     pub(super) fn publish(&self, class: usize, idx: u32, value: u64) {
         self.slots.write(idx, value);
-        self.lifo.push(&self.heads[class], idx);
+        self.lifo.push(self.class_head(class), idx);
     }
 
     /// Pops one value from `class` in LIFO order, or returns `None` if `class >= CLASSES` or the
     /// class is empty.
     #[inline]
     pub fn pop(&self, class: usize) -> Option<u64> {
-        let head = self.heads.get(class)?;
+        let head = self.find_class_head(class)?;
         let idx = self.lifo.pop(head)?;
         let value = self.slots.read(idx);
         self.slots.release(idx);
@@ -82,7 +82,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
     /// Does nothing if `class >= CLASSES` or the class is empty. If `f` panics, any remaining
     /// detached entries are still recycled before unwinding.
     pub fn drain_class(&self, class: usize, mut f: impl FnMut(u64)) {
-        let Some(head) = self.heads.get(class) else {
+        let Some(head) = self.find_class_head(class) else {
             return;
         };
         let mut guard = DrainGuard {

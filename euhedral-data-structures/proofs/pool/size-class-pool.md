@@ -69,6 +69,11 @@ composes the step contracts into the final ownership, view, and array facts.
 The source audit pins the adapter, the checked step, and the predicates that
 connect them.
 
+The constructor also establishes that every selectable class head uses
+the pool's shared banked storage and link namespace. The checked lookup
+binds the class index to its physical head. The head identity can be used
+to associate a later stack receipt with the selected class.
+
 ## Physical values
 
 Every entry has a preallocated Relaxed atomic value word. Construction

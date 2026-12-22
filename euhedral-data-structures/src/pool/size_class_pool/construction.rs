@@ -3,7 +3,11 @@
 
 use euhedral_weak_memory::atomic_weak::PAtomicWeakU64;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+#[cfg(verus_keep_ghost)]
+use vstd::cell::CellId;
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::InstanceId;
 
 use super::available_slots::AvailableSlots;
 use super::value_slots::ValueSlots;
@@ -35,6 +39,9 @@ ghost struct StartupNamespaces {
     debt: int,
 }
 
+/// Namespace for the links shared by the class heads.
+pub open spec fn class_link_namespace(base: int) -> int { base + 7 }
+
 pub(super) open spec fn startup_bitmap_namespace(base: int) -> int { base + 14 }
 
 pub(super) open spec fn startup_debt_namespace(base: int) -> int { base + 15 }
@@ -43,7 +50,7 @@ spec fn startup_namespaces(base: int) -> StartupNamespaces {
     StartupNamespaces {
         records: (base, base + 1, base + 2, base + 3),
         epochs: (base + 4, base + 5, base + 16),
-        links: base + 7,
+        links: class_link_namespace(base),
         heads: (base + 8, base + 9, base + 10),
         inline_epoch: (base + 11, base + 12),
         credit: base + 13,
@@ -105,6 +112,7 @@ impl<'a> HeadBuilder<'a> {
         &&& forall|i: int| 0 <= i < self.progress@.trace.len() ==> {
             let entry = #[trigger] self.progress@.trace[i];
             &&& padded_inner(entry.0).links() == self.lifo.link_directory()
+            &&& padded_inner(entry.0).uses(self.lifo, names.links)
             &&& padded_inner(entry.0).started(self.lifo, entry.1, self.progress@.owners, names.links, names.heads, names.inline_epoch, false)
             &&& self.view@@.contains(entry.1)
         }
@@ -174,13 +182,42 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
     /// This class was built empty against the shared link directory.
     pub closed spec fn class_starts_empty(&self, index: nat, base: int, view: ThreadView, startup: SizeClassPoolInitial) -> bool {
         let names = startup_namespaces(base);
-        let head = padded_inner(self.heads@[index as int]);
+        let head = self.head_at(index);
         &&& index < CLASSES
         &&& head.links() == self.lifo.link_directory()
         &&& head.started(&self.lifo, startup.head_views[index as int], startup.initial_owners,
             names.links, names.heads, names.inline_epoch, false)
         &&& view.contains(startup.head_views[index as int])
     }
+
+    /// Identity of the physical head for this class.
+    pub closed spec fn class_head_identity(&self, class: nat) -> (CellId, InstanceId)
+        recommends class < CLASSES,
+    {
+        self.head_at(class).selector_identity()
+    }
+
+    /// This class is bound to the pool's shared banked storage and link namespace.
+    pub closed spec fn class_head_ready(&self, class: nat, base: int) -> bool {
+        &&& class < CLASSES
+        &&& self.head_at(class).uses(&self.lifo, class_link_namespace(base))
+    }
+
+    pub closed spec fn heads_ready(&self, base: int) -> bool {
+        forall|class: nat| class < CLASSES ==> #[trigger] self.class_head_ready(class, base)
+    }
+
+    pub proof fn project_class_head(&self, class: nat, base: int)
+        requires self.heads_ready(base), class < CLASSES,
+        ensures self.class_head_ready(class, base),
+    {}
+
+    pub(super) proof fn use_class_head(&self, class: nat, base: int, head: &LifoHead)
+        requires self.class_head_ready(class, base), *head == self.head_at(class),
+        ensures
+            head.uses(&self.lifo, class_link_namespace(base)),
+            head.selector_identity() == self.class_head_identity(class),
+    {}
 
     /// Identity of the bounded actors shared with the class heads and slot bitmap.
     pub closed spec fn slot_actor_id(&self) -> vstd::tokens::InstanceId {
@@ -191,6 +228,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         startup: SizeClassPoolInitial) -> bool {
         let names = startup_namespaces(base);
         &&& self.slots() == max_entries
+        &&& self.heads_ready(base)
         &&& self.lifo.capacity() == max_entries
         &&& BankedLifo::storage_fits(max_entries as u32)
         &&& self.lifo.storage_ready(startup.banked)
@@ -263,6 +301,7 @@ impl HeadBuilder<'_> {
             assert forall|i: int| 0 <= i < trace.len() implies {
                 let entry = #[trigger] trace[i];
                 &&& padded_inner(entry.0).links() == self.lifo.link_directory()
+                &&& padded_inner(entry.0).uses(self.lifo, names.links)
                 &&& padded_inner(entry.0).started(self.lifo, entry.1, built.0,
                     names.links, names.heads, names.inline_epoch, false)
                 &&& built.1@.contains(entry.1)
@@ -299,6 +338,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 let pool = result.unwrap();
                 let startup = construction@.1.unwrap();
                 &&& pool.slots() == max_entries
+                &&& pool.heads_ready(base)
                 &&& startup.credit_calls() == 0
                 &&& pool.started(max_entries, base, construction@.0@, startup)
             },
@@ -341,6 +381,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 let pool = result.unwrap();
                 let startup = construction@.1.unwrap();
                 &&& pool.slots() == max_entries
+                &&& pool.heads_ready(base)
                 &&& startup.credit_calls() == 0
                 &&& pool.started(max_entries, base, construction@.0@, startup)
             },
@@ -429,6 +470,10 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             assert forall|i: nat| i < CLASSES implies #[trigger] pool.class_starts_empty(i, base, initialized.0@, startup) by {
                 assert(heads@[i as int] == trace[i as int].0);
                 ThreadView::contains_trans(initialized.0@, headed_view, trace[i as int].1);
+            }
+            assert forall|i: nat| i < CLASSES implies #[trigger] pool.class_head_ready(i, base) by {
+                assert(heads@[i as int] == trace[i as int].0);
+                assert(padded_inner(trace[i as int].0).uses(&lifo, names.links));
             }
             let tracked construction = (initialized.0, Some(startup), Ghost(true));
         }
