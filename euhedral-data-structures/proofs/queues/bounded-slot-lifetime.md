@@ -42,35 +42,15 @@ uninitialized value cell. The tag and its EMPTY history stay available
 to the consumer during the value write. The producer's FULL Release
 then installs ownership of the initialized item in the FIFO. Its receipt
 identifies the exact append after the prior EMPTY, the existing tag, and
-the view carried by the new FULL write. Teardown requires the reservation to have finished so all slot permissions are
-back in the invariant.
+the view carried by the new FULL write. Teardown requires the producer to finish
+the reservation and return every slot permission to the invariant.
 
 See [rear admission](../../src/queues/verus/bounded_physical/rear.rs)
 and the [tagged](../../src/queues/chunk/tagged_payload/bounded_release.rs)
 and [compact](../../src/queues/chunk/compact_payload/bounded_release.rs)
 publication paths.
 
-## Observing the front
-
-The bounded reader's initial view covers the head word, the original chunk
-allocation, and the slot histories. The reader tracks the advertised head
-separately from completed physical slot operations. The role flag returns
-the reader to the next consumer only at the advertised position, with an
-unclaimed front. The flag's Release carries its current view.
-
-The [bounded front reader](../../src/queues/chunk/bounded_read.rs) uses
-the reader's advertised position to sample the actual head word with
-Relaxed. The signed sample selects the same physical slot as the logical
-ticket, including across counter rollover. The subsequent slot Acquire can
-observe EMPTY or the matching FULL publication. Both reads carry their
-original word, physical location, timestamp, and before and after views.
-A FULL receipt pairs the original tag byte or compact pointer with the
-exact publication message. EMPTY leaves reader and slot custody intact.
-The native adapters require exclusive access to the stationary consumer
-cursor for the duration of the read. The same-Core [checkout clients](../../tests/unit/queues/consumer_release.rs)
-exercise this path for both storage types.
-
-## Checked callers and public dispatch
+## From an offer to the advertised tail
 
 The [bounded slot proof clients](../../tests/unit/queues/chunk/typed_terminal.rs)
 construct a real Core, attach the original slot permissions, and
@@ -111,33 +91,5 @@ the live allocation and selects its slot. The public Core caller still
 needs to establish that custody and carry the producer rights through
 admission, publication, and tail commit.
 
-A checked bounded poll takes the enrolled reader from the current consumer
-handle. The Relaxed head sample selects the actual slot for its next ticket.
-An Acquire that observes EMPTY preserves the same reader and front ticket.
-A successful poll takes the original payload, writes EMPTY, and releases the
-exact next head. Both outcomes keep the reader eligible for the existing
-role Release, using the view reached by the operation. The capacity-one [tagged](../../tests/unit/queues/chunk/tagged_reuse.rs)
-and [compact](../../tests/unit/queues/chunk/compact_reuse.rs) clients carry
-that head publication into credit renewal and reuse the original physical
-slot after its EMPTY write. The publication registry starts at ticket zero.
-Each typed Release issues exactly the next FIFO ticket and advances the
-registry and the window end together by one. Each successful claim removes
-the original record for its front ticket, carrying its exact payload and
-Release stamp. Ordered [tagged](../../tests/unit/queues/consumer_poll/tagged_fifo.rs)
-and [compact](../../tests/unit/queues/consumer_poll/compact_fifo.rs) handle
-clients prove that the first offer succeeds and the ensuing poll returns that
-item. They compare the original enqueue with the claimed ticket, then return
-the reader under the reached view. The compact client also proves the exact
-acquired and reloaded pointer and carries that read into the EMPTY write.
-The [compact front loan clients](../../tests/unit/queues/chunk/front_loan.rs)
-retain the original FIFO claim while lending the word permission for a shared
-borrow. Every ticket the producer can reach maps to a different physical
-slot. With the original publication visible in the receiving thread,
-the client peeks twice and takes the same item through the native slot
-methods. An EMPTY Acquire leaves the entire slot protocol intact.
-
-Public poll and peek still need this custody through the Core slot loop.
-Peek also needs to preserve the readable permission across the returned
-reference's lifetime and carry its receiving view through role handback.
-Final cleanup needs the returned reader and visibility of any retained
-front payload on the same allocation.
+The [bounded consumer](bounded-consumer.md) checks the front slot. It can
+observe EMPTY even after a producer has reserved that position.

@@ -267,6 +267,7 @@ euhedral-data-structures/src/queues/chunk/slot_link/tagged_release/receipt.rs Ta
 euhedral-data-structures/src/queues/chunk/compact_payload/bounded_release/transition.rs CompactWrite objective
 euhedral-data-structures/src/queues/chunk/compact_payload/bounded_release/transition.rs PendingWrite objective
 euhedral-data-structures/src/queues/chunk/compact_payload.rs CompactRead contains-negative
+euhedral-data-structures/src/queues/chunk/compact_payload/parked_front.rs ParkedCompactFront objective
 euhedral-data-structures/src/queues/chunk/compact_payload/physical.rs CompactBoundedState objective
 euhedral-data-structures/src/queues/chunk/compact_payload/physical.rs CompactCommit objective
 euhedral-data-structures/src/queues/chunk/compact_payload/physical.rs CompactHistory objective

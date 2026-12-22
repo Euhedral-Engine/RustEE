@@ -35,6 +35,7 @@ which functions Verus verified.
 - [Chunk reuse](queues/chunk-reuse.md)
 - [Slot payload ownership](queues/slot-payload-ownership.md)
 - [Bounded slot lifetime and publication](queues/bounded-slot-lifetime.md)
+- [Bounded poll, peek and slot reuse](queues/bounded-consumer.md)
 - [Single-role queue handles](queues/single-role-handles.md)
 - [Bounded producer ownership](queues/bounded-producer-ownership.md)
 - [Single-producer queue credit](queues/single-producer-credit.md)

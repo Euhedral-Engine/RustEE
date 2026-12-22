@@ -29,6 +29,8 @@ use euhedral_weak_memory::atomic_weak::{
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 
 #[cfg(verus_keep_ghost)]
+pub(super) mod parked_front;
+#[cfg(verus_keep_ghost)]
 pub(in crate::queues) mod physical;
 
 verus! {

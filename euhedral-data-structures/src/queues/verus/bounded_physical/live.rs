@@ -3,8 +3,9 @@
 
 use super::publications::{ActivePublications, active_matches, record_claimed, snapshot};
 use super::{
-    PhysicalInterval, PhysicalInvariant, PhysicalKey, PhysicalParts, PhysicalReader, cell_valid,
-    current, distinct_slots, finish_clear, pack_physical, physical_parts_valid, receive,
+    PhysicalInterval, PhysicalInvariant, PhysicalKey, PhysicalParts, PhysicalReader,
+    advance_claim_view, cell_valid, current, distinct_slots, finish_clear, pack_physical,
+    physical_parts_valid, receive,
 };
 use crate::queues::sp_access::verus::{HeadFloor, ProducerTickets};
 use crate::queues::verus::bounded_reuse_view::covers_head_message;
@@ -16,7 +17,9 @@ use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::{
     AtomicPointsTo, LoadData, StoreData, group_view_history, load_acquire, store_relaxed,
 };
-use euhedral_weak_memory::thread_view::{Objective, ThreadView, group_thread_view_axioms};
+use euhedral_weak_memory::thread_view::{
+    Objective, ThreadView, ViewSeen, group_thread_view_axioms,
+};
 use vstd::invariant::InvariantPredicate;
 use vstd::prelude::*;
 use vstd::resource::ghost_var::GhostVar;
@@ -281,6 +284,34 @@ pub(in crate::queues) proof fn finish_clear_live<R: Objective, E: Objective, V>(
     window.head.word().get_timestamp_monotonic(after, old(reader)@.seen);
     assemble(key, next, writer, parked, journal)
 }
+
+
+/// Raises the claimed reader's covering view while keeping the advertised head fixed.
+pub(in crate::queues) proof fn retain_front_view<R: Objective, E: Objective, V>(
+    key: PhysicalKey<R, E, V>, tracked live: LiveParts<R, E, V>,
+    tracked reader: &mut PhysicalReader, tracked seen: &ViewSeen,
+) -> (tracked next: LiveParts<R, E, V>)
+    requires
+        LiveInterval::inv(key, live), old(reader).id() == key.reader,
+        old(reader)@.claimed(), seen@.contains(old(reader)@.seen),
+    ensures
+        LiveInterval::inv(key, next),
+        next.0.0 == live.0.0, next.0.1.0 == live.0.1.0,
+        next.0.1.1.0 == live.0.1.1.0, next.0.1.1.1.1 == live.0.1.1.1.1,
+        next.1 == live.1,
+        final(reader).id() == old(reader).id(),
+        final(reader)@ == (super::ReaderProgress { seen: seen@, ..old(reader)@ }),
+{
+    live_parts_valid(key, live);
+    physical_parts_valid(key, live.0);
+    let tracked (parts, (writer, (parked, journal))) = live;
+    parts.1.1.1.0.agree(reader);
+    let window = Window::from_parts(parts.0);
+    let tracked next = advance_claim_view(key, parts, reader, seen);
+    window.head.word().get_timestamp_monotonic(seen@, old(reader)@.seen);
+    assemble(key, next, writer, parked, journal)
+}
+
 
 /// Parks the original unclaimed consumer fragment in an opened protocol.
 pub(in crate::queues) proof fn park_reader<R: Objective, E: Objective, V>(

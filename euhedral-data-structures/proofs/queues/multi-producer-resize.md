@@ -35,6 +35,16 @@ The epoch CAS returns the actual read event and the successful write event.
 A matching read within the bound denotes the sampled logical epoch, even
 if its write stamp differs.
 
+A [renewal carried across one resize install](../../src/queues/sp_access/verus/history/epoch.rs)
+keeps its original observation. If that observation covers the
+preceding install, consecutive stamps rule out inserting its CAS write
+before any write in the old suffix. A delayed success can insert at the
+old tip's successor. When the observed head is at or below the frozen
+tail, its grant fits below or at the resize grant. Equal grants keep
+both real stamps, leaving the resize install at the tip. The
+[checked caller](../../tests/unit/queues/core/multi_producer_epoch.rs)
+also covers failure when the CAS reads the installed epoch.
+
 ## Observed head distance
 
 For an epoch renewal that succeeds, let `E` be the logical position of
@@ -96,8 +106,9 @@ producer's view.
 The queue-level proof still needs to establish these properties.
 
 - **Coherence across words.** The observed epoch and head must justify credit
-  at the sampled tail. A delayed renewal that can insert into a timestamp gap
-  must fit below later grants. A resize installs credit at or above prior epoch
+  at the sampled tail. Across intervening installs, the caller must connect
+  its observed head to the relevant frozen tail or learn the install's view.
+  A resize installs credit at or above prior epoch
   positions and must see the preceding install. CAS writes are consecutive
   after that install, so the next install follows the whole suffix, including
   renewals outside the resizer's view.

@@ -195,6 +195,7 @@ proven = [
     "src/queues/chunk/compact_payload/bounded_poll.rs",
     "src/queues/chunk/compact_payload/bounded_release.rs",
     "src/queues/chunk/compact_payload/bounded_release/transition.rs",
+    "src/queues/chunk/compact_payload/parked_front.rs",
     "src/queues/chunk/compact_payload/physical.rs",
     "src/queues/chunk/empty_slots.rs",
     "src/queues/chunk/raw_owner.rs",
@@ -342,6 +343,7 @@ proven = [
     "tests/unit/queues/chunk/compact_reuse.rs",
     "tests/unit/queues/chunk/front_loan.rs",
     "tests/unit/queues/chunk/growing_boundary.rs",
+    "tests/unit/queues/chunk/parked_compact_front.rs",
     "tests/unit/queues/chunk/payload_clearance.rs",
     "tests/unit/queues/chunk/publication_registry.rs",
     "tests/unit/queues/chunk/shared_front.rs",
@@ -354,6 +356,7 @@ proven = [
     "tests/unit/queues/consumer_poll/tagged_fifo.rs",
     "tests/unit/queues/consumer_release.rs",
     "tests/unit/queues/core/actual_arc_role_control.rs",
+    "tests/unit/queues/core/multi_producer_epoch.rs",
     "tests/unit/queues/core/raw_chunk_retirement.rs",
 ]
 
