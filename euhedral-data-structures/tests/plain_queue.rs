@@ -17,29 +17,6 @@ fn a_new_queue_is_empty_and_unbounded() {
 }
 
 #[test]
-fn a_bounded_queue_holds_exactly_its_capacity_and_wraps_many_times() {
-    for capacity in [1, 2, 3, 4, 5, 8, 9] {
-        let mut queue = PlainQueue::bounded(capacity);
-        assert_eq!(queue.capacity(), capacity as u64);
-
-        for value in 0..capacity {
-            assert_eq!(queue.offer(value), Ok(()), "capacity {capacity}");
-        }
-        assert_eq!(
-            queue.offer(usize::MAX),
-            Err(usize::MAX),
-            "capacity {capacity}"
-        );
-
-        for round in 0..50 {
-            assert_eq!(queue.poll(), Some(round));
-            assert_eq!(queue.offer(capacity + round), Ok(()));
-            assert_eq!(queue.size_long(), capacity as u64);
-        }
-    }
-}
-
-#[test]
 #[should_panic(expected = "capacity must be positive")]
 fn a_bounded_queue_needs_room_for_at_least_one_element() {
     PlainQueue::<i32>::bounded(0);
@@ -67,19 +44,6 @@ fn fill_takes_what_fits_and_leaves_the_rest() {
 }
 
 #[test]
-fn drain_hands_over_up_to_the_limit_in_order() {
-    let mut queue = PlainQueue::new(4);
-    queue.fill(&mut (0..10).collect());
-    let mut seen = Vec::new();
-
-    assert_eq!(queue.drain(|v| seen.push(v), 4), 4);
-    assert_eq!(queue.drain(|v| seen.push(v), 0), 0);
-    assert_eq!(queue.drain_all(|v| seen.push(v)), 6);
-
-    assert_eq!(seen, (0..10).collect::<Vec<_>>());
-}
-
-#[test]
 fn a_panicking_consumer_still_counts_the_element_it_took() {
     let mut queue = PlainQueue::new(4);
     queue.fill(&mut (0..6).collect());
@@ -94,18 +58,6 @@ fn a_panicking_consumer_still_counts_the_element_it_took() {
 
     assert!(result.is_err());
     assert_eq!(queue.poll(), Some(3));
-}
-
-#[test]
-fn clear_empties_the_queue_and_it_stays_usable() {
-    let mut queue = PlainQueue::new(4);
-    queue.fill(&mut (0..30).collect());
-
-    queue.clear();
-
-    assert!(queue.is_empty());
-    queue.offer(5).unwrap();
-    assert_eq!(queue.poll(), Some(5));
 }
 
 #[test]

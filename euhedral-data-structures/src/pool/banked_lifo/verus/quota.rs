@@ -1,0 +1,267 @@
+// verus: proven
+//! Record and epoch counts for an authenticated bitmap revision.
+
+use vstd::prelude::*;
+use vstd::set_lib::range_set_properties;
+
+use super::super::BankedLifo;
+use super::super::free_ids::{FreeIds, ceil_words};
+use super::epoch_charges::epoch_charges;
+use super::inventory::{Revision, SweepResult, WordObservation, bitmap_inventory};
+
+verus! {
+
+broadcast use range_set_properties;
+
+pub(in crate::pool::banked_lifo) open spec fn record_positions(actors: Set<nat>) -> Set<(nat, nat)> {
+    actors.map(|actor: nat| (actor, 0nat)) + actors.map(|actor: nat| (actor, 1nat))
+}
+
+proof fn subset_count<T>(smaller: Set<T>, larger: Set<T>)
+    requires smaller.subset_of(larger),
+    ensures smaller.len() <= larger.len(),
+{
+    let membership = |element: T| smaller.contains(element);
+    larger.lemma_len_filter(membership);
+    assert(larger.filter(membership) =~= smaller);
+}
+
+proof fn count_remaining<T>(all: Set<T>, excluded: Set<T>)
+    requires excluded.subset_of(all),
+    ensures all.difference(excluded).len() + excluded.len() == all.len(),
+    decreases excluded.len(),
+{
+    if excluded.is_empty() {
+        assert(all.difference(excluded) =~= all);
+    } else {
+        let element = excluded.choose();
+        let remaining = all.remove(element);
+        let excluded_tail = excluded.remove(element);
+        count_remaining(remaining, excluded_tail);
+        assert(remaining.difference(excluded_tail) =~= all.difference(excluded));
+    }
+}
+
+proof fn count_record_positions(actors: Set<nat>)
+    ensures record_positions(actors).len() == 2 * actors.len(),
+    decreases actors.len(),
+{
+    if actors.is_empty() {
+        assert(record_positions(actors) =~= Set::<(nat, nat)>::empty());
+    } else {
+        let actor = actors.choose();
+        let remaining = actors.remove(actor);
+        let positions = record_positions(remaining);
+        count_record_positions(remaining);
+        assert(!positions.contains((actor, 0nat)) && !positions.contains((actor, 1nat)));
+        assert(record_positions(actors) =~= positions.insert((actor, 0nat)).insert((actor, 1nat)));
+    }
+}
+
+proof fn record_position_present(actors: Set<nat>, position: (nat, nat))
+    requires actors.contains(position.0), position.1 < 2,
+    ensures record_positions(actors).contains(position),
+{
+    if position.1 == 0 {
+        let first = |actor: nat| (actor, 0nat);
+        actors.lemma_map_contains(first, position);
+        assert(first(position.0) == position);
+    } else {
+        let second = |actor: nat| (actor, 1nat);
+        actors.lemma_map_contains(second, position);
+        assert(second(position.0) == position);
+    }
+}
+
+pub(in crate::pool::banked_lifo) open spec fn record_accounts(
+    occupied: Set<nat>, structural: Option<nat>, accounts: Map<nat, (nat, nat)>,
+) -> bool {
+    &&& accounts.is_injective()
+    &&& if structural.is_some() {
+        &&& occupied.contains(structural.unwrap())
+        &&& accounts.dom() == occupied.remove(structural.unwrap())
+    } else {
+        accounts.dom() == occupied
+    }
+}
+
+proof fn count_records(
+    occupied: Set<nat>, structural: Option<nat>, accounts: Map<nat, (nat, nat)>,
+    positions: Set<(nat, nat)>,
+)
+    requires record_accounts(occupied, structural, accounts), accounts.values().subset_of(positions),
+    ensures occupied.len() <= positions.len() + if structural.is_some() { 1nat } else { 0nat },
+{
+    accounts.lemma_injective_values_len();
+    subset_count(accounts.values(), positions);
+}
+
+pub(in crate::pool::banked_lifo) open spec fn occupied_prefix(
+    occupied: Set<nat>, cutoff: nat,
+) -> Set<nat> {
+    occupied.intersect(Set::<nat>::range(0, cutoff))
+}
+
+proof fn prefix_has_room(occupied: Set<nat>, cutoff: nat)
+    requires occupied.len() < cutoff,
+    ensures
+        occupied_prefix(occupied, cutoff).len() < cutoff,
+        exists|id: nat| id < cutoff && !#[trigger] occupied.contains(id),
+{
+    subset_count(occupied_prefix(occupied, cutoff), occupied);
+    if forall|id: nat| id < cutoff ==> #[trigger] occupied.contains(id) {
+        let prefix = Set::<nat>::range(0, cutoff);
+        assert(prefix.subset_of(occupied));
+        subset_count(prefix, occupied);
+        assert(prefix.len() == cutoff);
+    }
+}
+
+pub(in crate::pool::banked_lifo) open spec fn authenticated(
+    ids: &FreeIds, sample: bitmap_inventory::samples,
+) -> bool {
+    &&& sample.instance_id() == ids.inventory_id()
+    &&& sample.key() == sample.value().revision
+    &&& sample.value().valid()
+}
+
+/// Gets the physical first sample underlying a completed, unchanged revision.
+pub(in crate::pool::banked_lifo) proof fn stable_sample(
+    ids: &FreeIds, bound: usize, tracked checks: &Map<nat, WordObservation>, sweep: SweepResult,
+) -> (tracked sample: bitmap_inventory::samples)
+    requires
+        ids.wf(), 0 < bound <= ids.capacity(),
+        ids.missed(bound, ceil_words(bound as nat), *checks), ids.completed(bound, *checks, sweep),
+        sweep.later.is_none(),
+    ensures authenticated(ids, sample), Revision::of(sample) == sweep.first,
+{
+    assert(ceil_words(bound as nat) > 0);
+    ids.missed_word(bound, ceil_words(bound as nat), *checks, 0);
+    let tracked first = checks.tracked_borrow(0);
+    first.snapshot.clone()
+}
+
+impl BankedLifo {
+    pub(in crate::pool::banked_lifo) open spec fn quota_layout_facts(&self, capacity: u32) -> bool {
+        let size = capacity as nat;
+        &&& self.encoding.wf() && self.encoding.capacity() == capacity
+        &&& self.records@.len() == 2 * size
+        &&& self.epochs@.len() == 3 * size
+        &&& self.free_records.wf() && self.free_records.capacity() == self.records@.len()
+        &&& self.free_epochs.wf() && self.free_epochs.capacity() == self.epochs@.len()
+    }
+
+    pub(in crate::pool) closed spec fn quota_layout(&self, capacity: u32) -> bool {
+        self.quota_layout_facts(capacity)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn project_quota_layout(&self, capacity: u32)
+        ensures self.quota_layout(capacity) == self.quota_layout_facts(capacity),
+    {
+    }
+
+    /// Counts the records for a positive availability row at the sampled revision.
+    pub(in crate::pool::banked_lifo) proof fn record_prefix_has_room(
+        &self, available: u32, tracked sample: &bitmap_inventory::samples,
+        excluded: Set<nat>, structural: Option<nat>, accounts: Map<nat, (nat, nat)>,
+    )
+        requires
+            self.quota_layout(self.encoding.capacity()), 0 < available <= self.encoding.capacity(),
+            authenticated(&self.free_records, *sample),
+            excluded.subset_of(Set::<nat>::range(0, self.encoding.capacity() as nat)),
+            excluded.len() == available,
+            record_accounts(sample.value().occupied, structural, accounts),
+            accounts.values().subset_of(record_positions(
+                Set::<nat>::range(0, self.encoding.capacity() as nat).difference(excluded))),
+        ensures
+            sample.value().occupied.len() <= 2 * (self.encoding.capacity() - available) + 1,
+            occupied_prefix(sample.value().occupied, self.encoding.physical_bound(available) as nat).len()
+                < self.encoding.physical_bound(available),
+            exists|id: nat| id < self.encoding.physical_bound(available)
+                && !#[trigger] sample.value().occupied.contains(id),
+    {
+        let size = self.encoding.capacity() as nat;
+        let slots = Set::<nat>::range(0, size);
+        let actors = slots.difference(excluded);
+        count_remaining(slots, excluded);
+        count_record_positions(actors);
+        count_records(sample.value().occupied, structural, accounts, record_positions(actors));
+        prefix_has_room(sample.value().occupied, self.encoding.physical_bound(available) as nat);
+    }
+
+    /// Counts the records for the zero row with the requester's position still unused.
+    pub(in crate::pool::banked_lifo) proof fn record_zero_row_has_room(
+        &self, tracked sample: &bitmap_inventory::samples, requester: (nat, nat),
+        structural: Option<nat>, accounts: Map<nat, (nat, nat)>,
+    )
+        requires
+            self.quota_layout(self.encoding.capacity()),
+            authenticated(&self.free_records, *sample),
+            requester.0 < self.encoding.capacity() && requester.1 < 2,
+            record_accounts(sample.value().occupied, structural, accounts),
+            accounts.values().subset_of(record_positions(Set::<nat>::range(0, self.encoding.capacity() as nat))),
+            !accounts.values().contains(requester),
+            structural.is_some() ==> !accounts.values().contains((requester.0, (1 - requester.1) as nat)),
+        ensures
+            sample.value().occupied.len() < 2 * self.encoding.capacity(),
+            occupied_prefix(sample.value().occupied, self.encoding.physical_bound(0) as nat).len()
+                < self.encoding.physical_bound(0),
+            exists|id: nat| id < self.encoding.physical_bound(0)
+                && !#[trigger] sample.value().occupied.contains(id),
+    {
+        let slots = Set::<nat>::range(0, self.encoding.capacity() as nat);
+        let positions = record_positions(slots);
+        count_record_positions(slots);
+        assert(slots.contains(requester.0));
+        record_position_present(slots, requester);
+        let available_positions = positions.remove(requester);
+        if structural.is_some() {
+            let other = (requester.0, (1 - requester.1) as nat);
+            record_position_present(slots, other);
+            assert(available_positions.contains(other));
+            count_records(sample.value().occupied, structural, accounts, available_positions.remove(other));
+        } else {
+            count_records(sample.value().occupied, structural, accounts, available_positions);
+        }
+        prefix_has_room(sample.value().occupied, self.encoding.physical_bound(0) as nat);
+    }
+
+    /// Counts epochs while the requester still holds its direct charge.
+    pub(in crate::pool::banked_lifo) proof fn epoch_prefix_has_room(
+        &self, tracked sample: &bitmap_inventory::samples, requester: nat,
+        tracked direct: &epoch_charges::slots, charges: Map<nat, nat>,
+    )
+        requires
+            self.quota_layout(self.encoding.capacity()),
+            authenticated(&self.free_epochs, *sample),
+            requester < self.encoding.capacity(),
+            direct.instance_id() == self.backing_budget(),
+            direct.element() == 2 * self.encoding.capacity() + requester,
+            charges.dom() == sample.value().occupied && charges.is_injective(),
+            charges.values().subset_of(Set::<nat>::range(0, self.epochs@.len())),
+            !charges.values().contains(direct.element() as nat),
+        ensures
+            sample.value().occupied.len() < self.epochs@.len() == 3 * self.encoding.capacity(),
+            charges.values().intersect(Set::<nat>::range(0, (2 * self.encoding.capacity()) as nat)).len()
+                <= 2 * self.encoding.capacity(),
+            charges.values().intersect(Set::<nat>::range(
+                (2 * self.encoding.capacity()) as nat, self.epochs@.len())).len() < self.encoding.capacity(),
+            occupied_prefix(sample.value().occupied, self.epochs@.len()).len() < self.epochs@.len(),
+            exists|id: nat| id < self.epochs@.len() && !#[trigger] sample.value().occupied.contains(id),
+    {
+        let size = self.encoding.capacity() as nat;
+        let record_positions = Set::<nat>::range(0, (2 * size) as nat);
+        let direct_positions = Set::<nat>::range((2 * size) as nat, self.epochs@.len());
+        let positions = Set::<nat>::range(0, self.epochs@.len());
+        let reserved = direct.element() as nat;
+        assert(direct_positions.contains(reserved) && positions.contains(reserved));
+        assert(record_positions.len() == 2 * size && direct_positions.len() == size);
+        subset_count(charges.values().intersect(record_positions), record_positions);
+        subset_count(charges.values().intersect(direct_positions), direct_positions.remove(reserved));
+        charges.lemma_injective_values_len();
+        subset_count(charges.values(), positions.remove(reserved));
+        prefix_has_room(sample.value().occupied, self.epochs@.len());
+    }
+}
+
+} // verus!

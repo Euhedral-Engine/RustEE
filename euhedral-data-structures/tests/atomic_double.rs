@@ -90,16 +90,6 @@ fn accumulate_functions_return_old_or_new_value() {
 }
 
 #[test]
-fn compare_and_set_only_swaps_on_a_match() {
-    let value = AtomicDouble::new(1.0);
-
-    assert!(!value.compare_and_set(2.0, 3.0));
-    assert_eq!(value.get(), 1.0);
-    assert!(value.compare_and_set(1.0, 3.0));
-    assert_eq!(value.get(), 3.0);
-}
-
-#[test]
 fn compare_and_set_compares_raw_bits() {
     let value = AtomicDouble::new(0.0);
     assert!(

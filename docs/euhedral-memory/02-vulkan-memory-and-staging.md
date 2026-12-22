@@ -82,7 +82,7 @@ flowchart TB
     CapCheck -->|"no or pool full"| Overflow["overflow MpscQueue::offer(class_idx, addr, class) (lock-free)"]
 ```
 
-- **Steady-state reuse:** Pooled `alloc` hits and pooled `free` calls are lock-free through `SizeClassPool` and the unbounded overflow `MpscQueue`.
+- **Steady-state reuse:** Cache entry storage is allocated at construction. Pooled `alloc` hits and pooled `free` calls are lock-free through `SizeClassPool` and the unbounded overflow `MpscQueue`.
 - **Cold reclamation:** `trim()` locks `LifecycleMutex`, drains `SizeClassPool`, `cold_free`, and the overflow queue, destroys any pooled slab whose returned bytes equal its carved bytes (unregistering it from `BufferTable` before freeing Vulkan handles), and re-inserts surviving blocks. `Drop` unregisters and destroys all pooled and dedicated slabs directly.
 - **Host I/O compatibility:** Because `VulkanPinnedHost` returns persistently mapped host virtual addresses in `Block::addr`, callers can wrap its allocations directly in `HostAllocation` and `IoMemory`.
 

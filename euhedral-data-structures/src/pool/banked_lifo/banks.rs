@@ -1,0 +1,663 @@
+// verus: proven
+//! Guarded fast-head access and rollover.
+
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
+
+use super::fast::FastHead;
+use super::gate::BankReader;
+use super::link::NextLink;
+#[cfg(verus_keep_ghost)]
+use super::link::valid_successor;
+#[cfg(verus_keep_ghost)]
+use super::tagged::{bank_of, in_range, tag};
+#[cfg(verus_keep_ghost)]
+use super::trusted::chain::{ChainEdit, ChainEditResult, OwnedChain, owns_write, top};
+#[cfg(verus_keep_ghost)]
+use super::trusted::link_model::{LinkOwner, SeenLink, TaggedPop};
+#[cfg(verus_keep_ghost)]
+use super::trusted::tags::{DependentRead, LatestSample, MarkObservation, TaggedMutation};
+use super::word::{CLOSED, COHORT, END, FROZEN, MAX_READERS, low_index};
+
+verus! {
+
+broadcast use group_thread_view_axioms;
+
+impl FastHead {
+    pub(super) open spec fn uses_link(&self, link: &NextLink, index: u32) -> bool {
+        &&& link.wf()
+        &&& link.capacity() == self.capacity()
+        &&& self.tagged.directory().dom().contains(index as nat)
+        &&& self.tagged.directory()[index as nat] == (link.loc(), link.history_id())
+    }
+
+    pub(super) open spec fn uses_links(&self, links: Seq<NextLink>, ns: int) -> bool {
+        &&& links.len() == self.capacity()
+        &&& forall|i: int| 0 <= i < links.len() ==> {
+            let link = #[trigger] links[i];
+            &&& link.wf()
+            &&& link.namespace() == ns
+            &&& link.capacity() == self.capacity()
+            &&& self.tagged.directory().dom().contains(i as nat)
+            &&& self.tagged.directory()[i as nat] == (link.loc(), link.history_id())
+        }
+    }
+}
+
+} // verus!
+
+#[verus_verify]
+impl FastHead {
+    #[verus_spec(out =>
+        with Tracked(vs): Tracked<&mut ViewSeen> -> receipt: Tracked<MarkObservation>
+        requires self.wf(),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            match out {
+                Ok((word, reader)) => self.ready_for_pop(&reader, word, receipt@)
+                    && self.tagged.observes(word, receipt@, final(vs)@),
+                Err(word) => in_range(word, self.capacity()) && tag(word) == COHORT
+                    && self.tagged.observes(word, receipt@, final(vs)@),
+            },
+        opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace()]
+        no_unwind
+    )]
+    #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
+    pub(super) fn guard_current(&self) -> Result<(u64, BankReader<'_>), u64> {
+        proof_decl! {
+            let ghost initial = vs@;
+            let tracked loaded;
+        }
+        let mut expected = {
+            proof_with! { Tracked(&mut *vs), Tracked(None) => Tracked(loaded) }
+            self.tagged.load()
+        };
+        proof_decl! { let tracked mut selector = loaded.1; let ghost mut selector_view = vs@; }
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant self.wf(), in_range(expected, self.capacity()),
+                initial == old(vs)@, vs@.contains(initial), vs@.contains(selector_view),
+                self.tagged.observes(expected, selector, selector_view),
+        ))]
+        'attempt: loop {
+            proof! { assert((expected >> 32) <= u32::MAX as u64) by (bit_vector); }
+            let current_tag = (expected >> 32) as u32;
+            if current_tag == COHORT {
+                proof! { selector.element().1.preserve_links(selector_view, vs@); }
+                return {
+                    proof_with! { |= Tracked(selector) }
+                    Err(expected)
+                };
+            }
+            if current_tag == FROZEN {
+                proof_with! { Tracked(&mut *vs) }
+                self.change_bank(expected);
+                proof_decl! { let tracked observed; }
+                expected = {
+                    proof_with! { Tracked(&mut *vs) => Tracked(observed) }
+                    self.tagged.sample()
+                };
+                proof! { selector = observed.stamp; selector_view = vs@; }
+                continue;
+            }
+            let bank = current_tag & 1;
+            proof! { assert(bank < 2) by (bit_vector) requires bank == current_tag & 1,; }
+            let gate = &self.banks[bank as usize];
+            let mut state = {
+                proof_with! { Tracked(&mut *vs) }
+                gate.load()
+            };
+            #[cfg_attr(verus_keep_ghost, verus_spec(
+                invariant
+                    self.wf(),
+                    initial == old(vs)@,
+                    vs@.contains(initial),
+                    in_range(expected, self.capacity()),
+                    current_tag == tag(expected) && current_tag < FROZEN,
+                    bank == current_tag & 1,
+                    bank < 2,
+                    *gate == self.banks[bank as int],
+                    self.tagged.observes(expected, selector, selector_view),
+                    vs@.contains(selector_view),
+            ))]
+            loop {
+                if state & CLOSED != 0 {
+                    proof_decl! { let tracked observed; }
+                    expected = {
+                        proof_with! { Tracked(&mut *vs) => Tracked(observed) }
+                        self.tagged.sample()
+                    };
+                    proof! { selector = observed.stamp; selector_view = vs@; }
+                    continue 'attempt;
+                }
+                if state == MAX_READERS {
+                    proof_with! { Tracked(&mut *vs) }
+                    self.use_fallback(expected);
+                    proof_decl! { let tracked observed; }
+                    expected = {
+                        proof_with! { Tracked(&mut *vs) => Tracked(observed) }
+                        self.tagged.sample()
+                    };
+                    proof! { selector = observed.stamp; selector_view = vs@; }
+                    continue 'attempt;
+                }
+                proof! {
+                    assert(state < MAX_READERS) by (bit_vector)
+                        requires state & 0x8000_0000_0000_0000u64 == 0,
+                            state != 0x7fff_ffff_ffff_ffffu64,;
+                }
+                let attempt = {
+                    proof_with! { Tracked(&mut *vs) }
+                    gate.try_enter(state)
+                };
+                match attempt {
+                    Ok(reader) => {
+                        // The first load chose a bank. This load chooses the head to dereference.
+                        proof_decl! { let tracked stamp; }
+                        let fresh = {
+                            proof_with! { Tracked(&mut *vs) => Tracked(stamp) }
+                            self.load_for_reader(&reader)
+                        };
+                        proof! { assert((fresh >> 32) <= u32::MAX as u64) by (bit_vector); }
+                        let fresh_tag = (fresh >> 32) as u32;
+                        if fresh_tag < FROZEN && fresh_tag & 1 == bank {
+                            proof! { assert(self.ready_for_pop(&reader, fresh, stamp)); }
+                            return {
+                                proof_with! { |= Tracked(stamp) }
+                                Ok((fresh, reader))
+                            };
+                        }
+                        proof_with! { Tracked(&mut *vs) }
+                        reader.release();
+                        proof_decl! { let tracked observed; }
+                        expected = {
+                            proof_with! { Tracked(&mut *vs) => Tracked(observed) }
+                            self.tagged.sample()
+                        };
+                        proof! { selector = observed.stamp; selector_view = vs@; }
+                        continue 'attempt;
+                    }
+                    Err(actual) => state = actual,
+                }
+            }
+        }
+    }
+
+    #[verus_spec(out =>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Ghost(links_ns): Ghost<int>
+            -> outcome: Tracked<(Option<TaggedPop>, Option<LatestSample>, Option<MarkObservation>)>
+        requires
+            self.wf(),
+            self.uses_links(links@, links_ns),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            match out {
+                Ok(Some(slot)) => {
+                    &&& outcome@.0.is_some()
+                    &&& outcome@.1.is_none()
+                    &&& outcome@.2.is_none()
+                    &&& slot < self.capacity()
+                    &&& outcome@.0.unwrap().slot == slot
+                    &&& {
+                        let pop = outcome@.0.unwrap();
+                        &&& pop.mutation.during(self.tagged.loc(), self.tagged.history_id(), old(vs)@, final(vs)@)
+                        &&& pop.mutation.previous.element().1.word as u32 == slot
+                        &&& pop.mutation.published.element().1.word as u32 == pop.seen.receipt.element().1
+                    }
+                    &&& valid_successor(outcome@.0.unwrap().seen.receipt.element().1, self.capacity())
+                    &&& outcome@.0.unwrap().seen.point.loc() == links@[slot as int].loc()
+                    &&& outcome@.0.unwrap().seen.receipt.instance_id() == links@[slot as int].history_id()
+                    &&& outcome@.0.unwrap().seen.witnessed()
+                    &&& outcome@.0.unwrap().effect.owner.is_some()
+                    &&& {
+                        let owner = outcome@.0.unwrap().effect.owner.unwrap();
+                        let seen = outcome@.0.unwrap().seen;
+                        &&& owns_write(self.tagged.directory(), slot as nat, owner, final(vs)@)
+                        &&& owner.publication().id == links@[slot as int].history_id()
+                        &&& owner.publication().point.loc() == links@[slot as int].loc()
+                        &&& owner.write.value().at == seen.load.timestamp
+                        &&& owner.write.value().successor == seen.receipt.element().1
+                    }
+                },
+                Ok(None) => {
+                    let empty = outcome@.1.unwrap();
+                    let word = empty.stamp.element().1.word;
+                    &&& outcome@.0.is_none()
+                    &&& outcome@.1.is_some()
+                    &&& outcome@.2.is_none()
+                    &&& word as u32 == END
+                    &&& tag(word) < FROZEN
+                    &&& empty.during(self.tagged.loc(), self.tagged.history_id(), word, old(vs)@, final(vs)@)
+                },
+                Err(cohort) => {
+                    &&& outcome@.0.is_none()
+                    &&& outcome@.1.is_none()
+                    &&& outcome@.2.is_some()
+                    &&& in_range(cohort, self.capacity())
+                    &&& tag(cohort) == COHORT
+                    &&& self.tagged.observes(cohort, outcome@.2.unwrap(), final(vs)@)
+                },
+            },
+        opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace(), links_ns]
+        no_unwind
+    )]
+    #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
+    pub(super) fn pop_tagged(&self, links: &[NextLink]) -> Result<Option<u32>, u64> {
+        proof_decl! { let ghost initial = vs@; }
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                self.wf(),
+                initial == old(vs)@,
+                vs@.contains(initial),
+                self.uses_links(links@, links_ns),
+        ))]
+        loop {
+            proof_decl! { let tracked admission; }
+            let current = {
+                proof_with! { Tracked(&mut *vs) => Tracked(admission) }
+                self.guard_current()
+            };
+            let (word, reader) = match current {
+                Ok(current) => current,
+                Err(cohort) => {
+                    return {
+                        proof_with! { |= Tracked((None, None, Some(admission))) }
+                        Err(cohort)
+                    };
+                }
+            };
+            proof! {
+                let bank = tag(word) & 1;
+                assert(bank < 2) by (bit_vector) requires bank == tag(word) & 1,;
+                assert(reader.namespace() == self.banks[0].namespace() || reader.namespace() == self.banks[1].namespace());
+            }
+            let slot = low_index(word);
+            if slot == END {
+                proof_decl! {
+                    let ghost before = vs@;
+                    let tracked sample;
+                }
+                let confirmed = {
+                    proof_with! { Tracked(&mut *vs) => Tracked(sample) }
+                    self.tagged.sample()
+                };
+                proof_decl! { let ghost after = vs@; }
+                proof_with! { Tracked(&mut *vs) }
+                reader.release();
+                if confirmed == word {
+                    proof! {
+                        sample.bound_to_invocation(self.tagged.loc(), self.tagged.history_id(), confirmed,
+                            initial, before, after, vs@);
+                    }
+                    return {
+                        proof_with! { |= Tracked((None, Some(sample), None)) }
+                        Ok(None)
+                    };
+                }
+                continue;
+            }
+            let link = &links[slot as usize];
+            proof_decl! {
+                let tracked observed;
+                let ghost read_view = vs@;
+            }
+            let next = {
+                proof_with! { Tracked(&mut *vs) => Tracked(observed) }
+                link.load()
+            };
+            proof_decl! {
+                let tracked stamp = admission;
+                let tracked copied = observed.duplicate();
+                let tracked changed_at;
+            }
+            proof! {
+                let publication = stamp.element().1.successor.unwrap();
+                publication.point.get_timestamp_loc(observed.point, read_view);
+            }
+            proof_decl! { let ghost before_change = vs@; }
+            let changed = {
+                proof_with! { Tracked(&mut *vs), Tracked(stamp), Tracked(copied), Ghost(read_view) => Tracked(changed_at) }
+                self.replace_guarded(&reader, word, next)
+            };
+            proof_decl! { let ghost after_change = vs@; }
+            proof_with! { Tracked(&mut *vs) }
+            reader.release();
+            if changed {
+                proof_decl! {
+                    let tracked effect = changed_at.1;
+                    let ghost owner = effect.owner.unwrap();
+                    let tracked mutation = changed_at.0.tracked_unwrap();
+                    mutation.extend(self.tagged.loc(), self.tagged.history_id(), before_change, after_change, initial, vs@);
+                    owner.publication().preserve(mutation.event.store_message_view, vs@);
+                    let tracked replaced = Some(TaggedPop { slot, mutation, seen: observed, effect });
+                }
+                return {
+                    proof_with! { |= Tracked((replaced, None, None)) }
+                    Ok(Some(slot))
+                };
+            }
+        }
+    }
+
+    #[verus_spec(changed =>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(stamp): Tracked<MarkObservation>,
+            Tracked(seen): Tracked<SeenLink>, Ghost(read_view): Ghost<ThreadView>
+            -> result: Tracked<(Option<TaggedMutation>, ChainEditResult)>
+        requires
+            self.wf(), self.ready_for_pop(_reader, expected, stamp),
+            slot == END || slot < self.capacity(),
+            ChainEdit::Pop(seen, read_view).valid(self.tagged.directory(), old(vs)@, expected as u32, slot,
+                stamp.element().1.successor),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            changed == result@.0.is_some(),
+            changed ==> {
+                let mutation = result@.0.unwrap();
+                &&& mutation.during(self.tagged.loc(), self.tagged.history_id(), old(vs)@, final(vs)@)
+                &&& mutation.previous.element().1 == stamp.element().1
+                &&& mutation.published.element().1.word as u32 == slot
+            },
+            result@.1.describes(ChainEdit::Pop(seen, read_view), changed, expected as u32,
+                self.tagged.directory(), if changed { result@.0.unwrap().event.store_message_view } else { final(vs)@ }),
+        opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace()]
+        no_unwind
+    )]
+    pub(super) fn replace_guarded(
+        &self,
+        _reader: &BankReader<'_>,
+        expected: u64,
+        slot: u32,
+    ) -> bool {
+        proof_decl! {
+            let tracked dependency = DependentRead { lease: _reader.lease(), observation: stamp };
+            let tracked edit = ChainEdit::Pop(seen, read_view);
+            let tracked result;
+        }
+        proof! {
+            let bank = tag(expected) & 1;
+            assert(bank < 2) by (bit_vector) requires bank == tag(expected) & 1,;
+            assert(bank_of(self.tagged.banks(), expected) == dependency.lease.instance_id());
+        }
+        let changed = {
+            proof_with! { Tracked(vs), Tracked(Some(dependency)), Tracked(edit) => Tracked(result) }
+            self.advance(expected, slot)
+        };
+        proof_with! { |= Tracked(result) }
+        changed
+    }
+
+    #[verus_spec(out =>
+        with Tracked(vs): Tracked<&mut ViewSeen> -> receipt: Tracked<MarkObservation>
+        requires self.wf(),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            match out {
+                Ok(word) => tag(word) < FROZEN && in_range(word, self.capacity()),
+                Err(word) => tag(word) == COHORT && in_range(word, self.capacity()),
+            },
+            self.tagged.observes(if out.is_ok() { out.unwrap() } else { out.unwrap_err() }, receipt@, final(vs)@),
+        opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace()]
+        no_unwind
+    )]
+    #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
+    fn current_tagged(&self) -> Result<u64, u64> {
+        proof_decl! {
+            let ghost initial = vs@;
+            let tracked loaded;
+        }
+        let mut word = {
+            proof_with! { Tracked(&mut *vs), Tracked(None) => Tracked(loaded) }
+            self.tagged.load()
+        };
+        proof_decl! { let tracked mut selector = loaded.1; }
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                self.wf(),
+                initial == old(vs)@,
+                vs@.contains(initial),
+                in_range(word, self.capacity()), self.tagged.observes(word, selector, vs@),
+        ))]
+        loop {
+            proof! { assert((word >> 32) <= u32::MAX as u64) by (bit_vector); }
+            let tag = (word >> 32) as u32;
+            if tag == COHORT {
+                return {
+                    proof_with! { |= Tracked(selector) }
+                    Err(word)
+                };
+            }
+            if tag != FROZEN {
+                return {
+                    proof_with! { |= Tracked(selector) }
+                    Ok(word)
+                };
+            }
+            proof_with! { Tracked(&mut *vs) }
+            self.change_bank(word);
+            proof_decl! { let tracked sample; }
+            word = {
+                proof_with! { Tracked(&mut *vs) => Tracked(sample) }
+                self.tagged.sample()
+            };
+            proof! { selector = sample.stamp; }
+        }
+    }
+
+    #[verus_spec(out =>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(input_owner): Tracked<LinkOwner>
+            -> returned: Tracked<(Option<LinkOwner>, Option<MarkObservation>, Option<TaggedMutation>)>
+        requires
+            self.wf(),
+            slot < self.capacity(),
+            self.uses_link(node, slot),
+            node.current_write_seen(input_owner, old(vs)@),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            out.is_err() == returned@.0.is_some(),
+            out.is_err() == returned@.1.is_some(),
+            out.is_ok() == returned@.2.is_some(),
+            match out {
+                Ok(()) => {
+                    let mutation = returned@.2.unwrap();
+                    let publication = mutation.published.element().1.successor.unwrap();
+                    &&& mutation.during(self.tagged.loc(), self.tagged.history_id(), old(vs)@, final(vs)@)
+                    &&& mutation.published.element().1.word as u32 == slot
+                    &&& mutation.published.element().1.successor.is_some()
+                    &&& publication.id == node.history_id()
+                    &&& publication.point.loc() == node.loc()
+                    &&& publication.write.successor == mutation.previous.element().1.word as u32
+                    &&& publication.write.at > input_owner.write.value().at
+                },
+                Err(word) => {
+                    &&& tag(word) == COHORT
+                    &&& in_range(word, self.capacity())
+                    &&& self.tagged.observes(word, returned@.1.unwrap(), final(vs)@)
+                    &&& node.current_write_seen(returned@.0.unwrap(), final(vs)@)
+                },
+            },
+        opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace(), node.namespace()]
+        no_unwind
+    )]
+    #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
+    pub(super) fn push_tagged(&self, node: &NextLink, slot: u32) -> Result<(), u64> {
+        proof_decl! {
+            let ghost initial = vs@;
+            let ghost initial_write = input_owner.write.value().at;
+            let tracked mut owner = input_owner;
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                self.wf(),
+                initial == old(vs)@,
+                vs@.contains(initial),
+                slot < self.capacity(),
+                self.uses_link(node, slot),
+                node.current_write_seen(owner, vs@),
+                initial_write == input_owner.write.value().at,
+                owner.write.value().at >= initial_write,
+        ))]
+        loop {
+            proof_decl! { let ghost earlier = vs@; }
+            proof_decl! { let tracked receipt; }
+            let current = {
+                proof_with! { Tracked(&mut *vs) => Tracked(receipt) }
+                self.current_tagged()
+            };
+            proof! { owner.publication().preserve(earlier, vs@); }
+            let word = match current {
+                Ok(word) => word,
+                Err(cohort) => {
+                    proof_decl! { let tracked remaining = Some(owner); }
+                    return {
+                        proof_with! { |= Tracked((remaining, Some(receipt), None)) }
+                        Err(cohort)
+                    };
+                }
+            };
+            let predecessor = low_index(word);
+            proof_decl! { let ghost _write; }
+            proof_with! { Tracked(&mut *vs), Tracked(&mut owner) => Ghost(_write) }
+            node.store(predecessor);
+            proof_decl! {
+                let ghost last_write_view = vs@;
+                let ghost written = owner.publication();
+                let tracked edit = ChainEdit::Push(owner);
+                let tracked edited;
+            }
+            let placed = {
+                proof_with! { Tracked(&mut *vs), Tracked(None), Tracked(edit) => Tracked(edited) }
+                self.advance(word, slot)
+            };
+            if placed {
+                proof_decl! { let tracked mutation = edited.0.tracked_unwrap(); }
+                proof! {
+                    mutation.extend(self.tagged.loc(), self.tagged.history_id(), last_write_view, vs@, initial, vs@);
+                    assert(mutation.published.element().1.successor == Some(written));
+                    assert(mutation.published.element().1.word as u32 == slot);
+                    assert(written.id == node.history_id());
+                    assert(written.point.loc() == node.loc());
+                    assert(written.write.successor == mutation.previous.element().1.word as u32);
+                    assert(written.write.at > input_owner.write.value().at);
+                    assert(mutation.during(self.tagged.loc(), self.tagged.history_id(), old(vs)@, vs@));
+                }
+                return {
+                    proof_with! { |= Tracked((None, None, Some(mutation))) }
+                    Ok(())
+                };
+            }
+            proof! {
+                owner = edited.1.owner.tracked_unwrap();
+                owner.publication().preserve(last_write_view, vs@);
+            }
+        }
+    }
+
+    #[verus_spec(out =>
+        with Tracked(vs): Tracked<&mut ViewSeen> -> outcome: Tracked<(Option<OwnedChain>, Option<LatestSample>, Option<MarkObservation>, Option<TaggedMutation>)>
+        requires self.wf(),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            match out {
+                Ok(slot) => {
+                    &&& (slot < self.capacity() || slot == END)
+                    &&& outcome@.0.is_some() == (slot != END)
+                    &&& outcome@.1.is_some() == (slot == END)
+                    &&& outcome@.2.is_none()
+                    &&& outcome@.3.is_some() == (slot != END)
+                    &&& outcome@.0.is_some() ==> {
+                        let chain = outcome@.0.unwrap();
+                        let mutation = outcome@.3.unwrap();
+                        &&& chain.valid(self.tagged.directory(), final(vs)@)
+                        &&& top(chain.order) == slot
+                        &&& mutation.during(self.tagged.loc(), self.tagged.history_id(), old(vs)@, final(vs)@)
+                        &&& mutation.previous.element().1.word as u32 == slot
+                        &&& mutation.published.element().1.word as u32 == END
+                    }
+                    &&& outcome@.1.is_some() ==> {
+                        let empty = outcome@.1.unwrap();
+                        let word = empty.stamp.element().1.word;
+                        &&& word as u32 == END
+                        &&& tag(word) < FROZEN
+                        &&& empty.during(self.tagged.loc(), self.tagged.history_id(), word, old(vs)@, final(vs)@)
+                    }
+                },
+                Err(word) => {
+                    &&& outcome@.0.is_none()
+                    &&& outcome@.1.is_none()
+                    &&& outcome@.2.is_some()
+                    &&& outcome@.3.is_none()
+                    &&& tag(word) == COHORT
+                    &&& in_range(word, self.capacity())
+                    &&& self.tagged.observes(word, outcome@.2.unwrap(), final(vs)@)
+                },
+            },
+        opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace()]
+        no_unwind
+    )]
+    #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
+    pub(super) fn detach_tagged(&self) -> Result<u32, u64> {
+        proof_decl! { let ghost initial = vs@; }
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant self.wf(), initial == old(vs)@, vs@.contains(initial),
+        ))]
+        loop {
+            proof_decl! { let tracked receipt; }
+            let current = {
+                proof_with! { Tracked(&mut *vs) => Tracked(receipt) }
+                self.current_tagged()
+            };
+            let word = match current {
+                Ok(word) => word,
+                Err(cohort) => {
+                    return {
+                        proof_with! { |= Tracked((None, None, Some(receipt), None)) }
+                        Err(cohort)
+                    };
+                }
+            };
+            let slot = low_index(word);
+            if slot == END {
+                proof_decl! {
+                    let ghost before = vs@;
+                    let tracked sample;
+                }
+                let confirmed = {
+                    proof_with! { Tracked(&mut *vs) => Tracked(sample) }
+                    self.tagged.sample()
+                };
+                if confirmed == word {
+                    proof! {
+                        sample.bound_to_invocation(self.tagged.loc(), self.tagged.history_id(), confirmed,
+                            initial, before, vs@, vs@);
+                    }
+                    return {
+                        proof_with! { |= Tracked((None, Some(sample), None, None)) }
+                        Ok(END)
+                    };
+                }
+                continue;
+            }
+            proof_decl! { let tracked edited; let ghost prior = vs@; }
+            let detached = {
+                proof_with! { Tracked(&mut *vs), Tracked(None), Tracked(ChainEdit::Detach) => Tracked(edited) }
+                self.advance(word, END)
+            };
+            if detached {
+                proof_decl! {
+                    let tracked chain = edited.1.chain.tracked_unwrap();
+                    let tracked removed = Some(chain);
+                    let tracked mutation = edited.0.tracked_unwrap();
+                }
+                proof! {
+                    mutation.extend(self.tagged.loc(), self.tagged.history_id(), prior, vs@, initial, vs@);
+                    removed.unwrap().preserve_view(self.tagged.directory(), mutation.event.store_message_view, vs@);
+                }
+                return {
+                    proof_with! { |= Tracked((removed, None, None, Some(mutation))) }
+                    Ok(slot)
+                };
+            }
+        }
+    }
+}

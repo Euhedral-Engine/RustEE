@@ -1,0 +1,177 @@
+use super::{
+    BankedLifo, CLOSED, COHORT, FIRST_EPOCH, FROZEN, LAST_STAMP, LifoHead, UNINITIALIZED, cursor,
+};
+use std::sync::atomic::Ordering::Acquire;
+
+#[test]
+fn a_paused_guarded_bank_allows_other_bank_then_cohort_progress() {
+    let lifo = BankedLifo::new(4, true).unwrap();
+    let head = lifo.head(true);
+    stage(&head, cursor(0, LAST_STAMP << 1));
+    let (stale, paused_first) = head.fast.guard_current().ok().unwrap();
+    let stale_next = lifo.successor(0);
+    assert_eq!(lifo.pop(&head), Some(0));
+    lifo.push(&head, 0);
+    assert_eq!((head.fast.tagged.load() >> 32) as u32 & 1, 1);
+    assert_ne!(head.fast.banks[0].load(), CLOSED);
+    assert_eq!(head.fast.tagged.read_cohort(), UNINITIALIZED);
+
+    stage(&head, cursor(0, (LAST_STAMP << 1) | 1));
+    let (_, paused_second) = head.fast.guard_current().ok().unwrap();
+    assert_eq!(lifo.pop(&head), Some(0));
+    lifo.push(&head, 0);
+    assert_eq!((head.fast.tagged.load() >> 32) as u32, COHORT);
+    assert!(!head.fast.replace_guarded(&paused_first, stale, stale_next));
+    for expected in 0..4 {
+        assert_eq!(lifo.pop(&head), Some(expected));
+    }
+    assert!(lifo.is_empty(&head));
+    drop(paused_second);
+    drop(paused_first);
+}
+
+#[test]
+fn quiescent_banks_reuse_across_multiple_stamp_ranges() {
+    let lifo = BankedLifo::new(2, true).unwrap();
+    let head = lifo.head(true);
+    for _ in 0..6 {
+        let bank = (head.fast.tagged.load() >> 32) as u32 & 1;
+        stage(&head, cursor(0, (LAST_STAMP << 1) | bank));
+        let slot = lifo.pop(&head).unwrap();
+        assert_eq!(slot, 0);
+        lifo.push(&head, slot);
+    }
+    assert_eq!(head.fast.tagged.read_cohort(), UNINITIALIZED);
+    assert_eq!(lifo.detach(&head), 0);
+    assert_eq!(lifo.successor(0), 1);
+    assert!(lifo.is_empty(&head));
+}
+
+#[test]
+fn a_paused_freezer_leaves_the_other_bank_and_then_the_cohort_available() {
+    let lifo = BankedLifo::new(4, true).unwrap();
+    let head = lifo.head(true);
+    stage(&head, cursor(1, FROZEN));
+
+    lifo.push(&head, 0);
+    assert_eq!((head.fast.tagged.load() >> 32) as u32 & 1, 1);
+    assert_eq!(head.fast.banks[0].load(), 0);
+    stage(&head, cursor(0, (LAST_STAMP << 1) | 1));
+    let (_, paused) = head.fast.guard_current().ok().unwrap();
+    assert_eq!(lifo.detach(&head), 0);
+    assert!(lifo.is_empty(&head));
+    for slot in (0..4).rev() {
+        lifo.push(&head, slot);
+    }
+    assert_eq!((head.fast.tagged.load() >> 32) as u32, COHORT);
+    head.fast.banks[0].close();
+    drop(paused);
+
+    assert_eq!(lifo.detach(&head), 0);
+    lifo.push(&head, 0);
+    assert_eq!(lifo.pop(&head), Some(0));
+    for slot in 1..3 {
+        assert_eq!(lifo.successor(slot), slot + 1);
+    }
+    assert!(lifo.is_empty(&head));
+}
+
+#[test]
+fn the_head_encoding_preserves_the_largest_logical_capacity() {
+    use super::encoding::Encoding;
+
+    let capacity = u32::MAX - 1;
+    let encoding = Encoding::new(capacity);
+    for available in [capacity, capacity - 1, capacity / 2, 1, 0] {
+        let bound = encoding.bound(available);
+        for id in [0, bound - 1, FIRST_EPOCH] {
+            let word = encoding.pack(available, id);
+            assert_ne!(word, UNINITIALIZED);
+            assert_eq!(encoding.unpack(word), (available, id));
+        }
+    }
+    let empty = capacity as usize * 2;
+    assert_eq!(encoding.unpack(encoding.pack(0, empty)), (0, empty));
+}
+
+#[test]
+fn released_drain_slots_can_be_reused_while_admitted_pops_keep_the_prefix() {
+    let lifo = BankedLifo::new(4, true).unwrap();
+    let head = lifo.head(true);
+    stage(&head, cursor(0, COHORT));
+    lifo.prepare_cohort(&head, head.fast.tagged.load());
+    for available in [4, 3] {
+        assert!(BankedLifo::replace(
+            &head,
+            lifo.encoding.pack(available, FIRST_EPOCH),
+            lifo.encoding.pack(available - 1, FIRST_EPOCH),
+        ));
+    }
+
+    let drained = lifo.detach(&head);
+    assert_eq!(drained, 2);
+    let next = lifo.successor(drained);
+    assert_eq!(next, 3);
+    assert_eq!(lifo.successor(next), super::END);
+    lifo.push(&head, drained);
+    lifo.push(&head, next);
+
+    assert_eq!(lifo.pop_detached(&head, FIRST_EPOCH), 0);
+    assert_eq!(lifo.pop_detached(&head, FIRST_EPOCH), 1);
+    assert_eq!(lifo.pop(&head), Some(3));
+    assert_eq!(lifo.pop(&head), Some(2));
+    assert_eq!(lifo.pop(&head), None);
+}
+
+#[test]
+fn canceling_a_proposal_leaves_the_predecessor_owned_by_the_stack() {
+    let lifo = BankedLifo::new(3, false).unwrap();
+    let head = lifo.head(false);
+    stage(&head, cursor(super::END, COHORT));
+    assert_eq!(lifo.pop(&head), None);
+    lifo.push(&head, 0);
+    let expected = head.fast.tagged.current();
+    let (_, predecessor) = lifo.encoding.unpack(expected);
+    assert!(lifo.pin(&head, expected, predecessor));
+    let candidate = lifo
+        .free_records
+        .take_below(lifo.encoding.bound(2))
+        .unwrap();
+    lifo.write_record(candidate, 1, lifo.record_epoch(predecessor), 2, predecessor);
+    let candidate_refs = &lifo.records[candidate].refs;
+    assert_eq!(candidate_refs.try_pin(3), Ok(3));
+
+    lifo.push(&head, 2);
+    assert!(!BankedLifo::replace(
+        &head,
+        expected,
+        lifo.encoding.pack(2, candidate)
+    ));
+    lifo.release_record(candidate, 3);
+    lifo.release_record(predecessor, 1);
+
+    assert_eq!(lifo.pop(&head), Some(2));
+    assert_eq!(lifo.pop(&head), Some(0));
+    assert_eq!(candidate_refs.load(Acquire), 1);
+    lifo.release_record(candidate, 1);
+    for record in &lifo.records {
+        assert_eq!(record.refs.load(Acquire), 0);
+    }
+    let capacity = lifo.epochs.len();
+    let claimed = (0..capacity)
+        .map(|_| lifo.free_epochs.take_below(capacity).unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(claimed, (0..capacity).collect());
+    for id in claimed {
+        lifo.free_epochs.release(id);
+    }
+}
+
+fn stage(head: &LifoHead, word: u64) {
+    assert!(
+        head.fast
+            .tagged
+            .replace(head.fast.tagged.sample(), word)
+            .is_ok()
+    );
+}
