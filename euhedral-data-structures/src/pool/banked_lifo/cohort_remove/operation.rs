@@ -429,7 +429,8 @@ impl BankedLifo {
         let changed = {
             proof_with! { Tracked(&mut *view), Tracked(Some(candidate)), Tracked(dependency), Tracked(member_counter),
             Ghost((available, id)), Ghost((available, proposed)), Ghost(CohortAction::Remove),
-            Tracked(edit), Tracked(backing), Tracked(debts), Tracked(None), Tracked(None), Tracked(CohortActorEdit::unchanged()), Tracked(None) => Tracked(compared) }
+            Tracked(edit), Tracked(backing), Tracked(debts), Tracked(None), Tracked(None), Tracked(CohortActorEdit::unchanged()),
+            Tracked(Some((inventory, loan))) => Tracked(compared) }
             head.fast.tagged.compare_cohort(expected, replacement)
         };
         proof_decl! { let ghost after_cas = view@; let ghost pair = Some((before_cas, after_cas)); }
@@ -449,7 +450,7 @@ impl BankedLifo {
                 let ghost owner = effect.owner.unwrap();
                 owner.point.get_timestamp_monotonic(view@, after_cas);
                 let tracked result = CohortRemoval {
-                    actor: Some(loan.installed(inventory, settlement_credit, &head.fast.tagged, compared.0, before_cas, after_cas)), transferred_candidate: None, retired_candidate: None, retainer: None, owner: effect.owner, retry: None, epoch_permit: permit, raw_permit: released.1,
+                    actor: compared.10, transferred_candidate: None, retired_candidate: None, retainer: None, owner: effect.owner, retry: None, epoch_permit: permit, raw_permit: released.1,
                     comparison: Some(compared.0), allocation, missed_words: None, allocation_views, proposed: proposed_origin, compared: pair,
                     release: if released.0@.0.is_some() { Some((released.0@.0.unwrap(), released.0@.1)) } else { None },
                 };
@@ -457,7 +458,11 @@ impl BankedLifo {
             proof_with! { |= Tracked(result) }
             Some(top)
         } else {
-            proof_decl! { let tracked rejected = compared.1.tracked_unwrap(); let tracked released; }
+            proof_decl! {
+                let tracked rejected = compared.1.tracked_unwrap();
+                let tracked loan = compared.9.tracked_unwrap();
+                let tracked released;
+            }
             proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(rejected) => Tracked(released) }
             self.release_proposed_record(proposed, available);
             proof_decl! {
