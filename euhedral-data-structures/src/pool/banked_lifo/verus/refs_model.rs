@@ -1316,6 +1316,7 @@ impl ZeroReferenceCount {
             final(backing).0 == old(backing).0,
     {
         if self.retiring.is_some() {
+            let census = BackingPred::rejected_census(*backing);
             let tracked row = self.retiring.tracked_take();
             backing.0.current_rejected(row.key(), row.value(), &backing.1.0, &row);
             let tracked live = backing.0.borrow_retiring_raw(row.key(), &backing.1.0);
@@ -1327,6 +1328,9 @@ impl ZeroReferenceCount {
             let birth = row.value().birth;
             backing.1.1.0.observed_raw_lane(pin.key(), Some((key.refs.1, birth)), &pin, &backing.1.1.1);
             let tracked idle = backing.1.1.0.finish_raw_pin(pin.key(), key.refs.1, birth, pin, &mut backing.1.1.1);
+            super::rejected_records::update_rejected_lanes(
+                census, BackingPred::rejected_census(*backing), row.key(), Some(idle.key()),
+            );
             self.retirement_returned = Some(returned);
             Some(idle)
         } else { None }
