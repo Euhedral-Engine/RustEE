@@ -42,6 +42,7 @@ pub use tagged_payload::TaggedSlot;
 pub(crate) use super::queue_utils::{EMPTY, FULL, LINK};
 use super::queue_utils::{LINK_ADDRESS, compact_slot_state};
 
+pub(super) mod bounded_offer;
 mod bounded_read;
 
 #[cfg(not(loom))]

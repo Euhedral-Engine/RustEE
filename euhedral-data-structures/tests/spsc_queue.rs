@@ -366,6 +366,26 @@ fn a_rejected_offer_hands_the_element_back() {
 }
 
 #[test]
+fn a_reacquired_bounded_producer_can_retry_the_original_item_after_a_poll() {
+    let (queue, mut producer, mut consumer) = SpscQueue::bounded_with_handles(1);
+    producer.offer(Box::new(1)).unwrap();
+    let item = Box::new(2);
+    let original = std::ptr::from_ref(item.as_ref());
+    let rejected = producer.offer(item).unwrap_err();
+    assert_eq!(std::ptr::from_ref(rejected.as_ref()), original);
+
+    drop(producer);
+    assert_eq!(consumer.poll().as_deref(), Some(&1));
+    let mut producer = queue.try_producer().unwrap();
+    producer.offer(rejected).unwrap();
+
+    let received = consumer.poll().unwrap();
+    assert_eq!(*received, 2);
+    assert_eq!(std::ptr::from_ref(received.as_ref()), original);
+    assert!(consumer.poll().is_none());
+}
+
+#[test]
 #[should_panic(expected = "capacity must be positive")]
 fn a_bounded_queue_needs_room_for_at_least_one_element() {
     SpscQueue::<i32>::bounded(0);

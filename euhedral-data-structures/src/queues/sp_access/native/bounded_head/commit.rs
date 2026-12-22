@@ -19,7 +19,7 @@ use crate::queues::verus::bounded_physical::{
     physical_parts_valid,
 };
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::bounded_reuse_view::covers_head_message;
+use crate::queues::verus::bounded_reuse_view::retain_acquired_head;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_spsc::Window;
 #[cfg(verus_keep_ghost)]
@@ -136,9 +136,10 @@ impl QueueWord {
                         agrees_with_window(key, window, cells, publication, i) by {
                         assert(agrees_with_window(key, prior, cells, publication, i));
                     };
-                    let ghost floor = writer@.floor;
-                    assert(covers_head_message(prior.head, floor));
-                    assert(covers_head_message(window.head, floor));
+                    retain_acquired_head(prior.head, window.head, writer@.floor, value, position, write);
+                    if let Some(pending) = writer@.pending_refresh {
+                        retain_acquired_head(prior.head, window.head, pending, value, position, write);
+                    }
                     assert(writer_matches(window, key.window.capacity, writer@));
                     let tracked parts = pack_physical(key, window, cells, publication, authority, vacant);
                     live = assemble(key, parts, writer, parked);

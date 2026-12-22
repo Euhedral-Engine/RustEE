@@ -54,7 +54,7 @@ pub(in crate::queues) mod sealed {
         window: Window<()>, floor: HeadFloor, seen: ThreadView,
     ) -> bool {
         &&& reader@ == (ReaderProgress { ticket: 0, published: 0, claimed: false, parked: false, seen: initial })
-        &&& writer@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen, floor })
+        &&& writer@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen, floor, pending_refresh: None })
     }
 
     pub(in crate::queues) proof fn project_slot_progress(
@@ -64,7 +64,7 @@ pub(in crate::queues) mod sealed {
         requires initial_slot_progress(reader, initial, writer, window, floor, seen),
         ensures
             reader@ == (ReaderProgress { ticket: 0, published: 0, claimed: false, parked: false, seen: initial }),
-            writer@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen, floor }),
+            writer@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen, floor, pending_refresh: None }),
     {}
 
     pub(in super::super) proof fn slot_start_parts(
@@ -80,7 +80,7 @@ pub(in crate::queues) mod sealed {
     )
         requires
             reader@ == (ReaderProgress { ticket: 0, published: 0, claimed: false, parked: false, seen: initial }),
-            writer@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen, floor }),
+            writer@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen, floor, pending_refresh: None }),
         ensures initial_slot_progress(reader, initial, writer, window, floor, seen),
     {}
 

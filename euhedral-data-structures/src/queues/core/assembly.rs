@@ -4,10 +4,13 @@
 #[cfg(verus_keep_ghost)]
 pub(in crate::queues) mod activation;
 pub(in crate::queues) mod arc_adoption;
+pub(in crate::queues) mod bounded_admission;
 mod bounded_free;
 mod bounded_loan;
 mod bounded_protocol;
+mod bounded_refresh;
 mod bounded_retirement;
+mod producer_credit;
 use super::initial_chunk::InitialChunk;
 use super::{
     CachePadded, Chunk, ChunkPool, Config, ConsumerState, ProducerState, QueueClaim, QueueWord,
@@ -603,6 +606,22 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     )]
     pub(super) fn ring_config(&self) -> &RingLayout {
         crate::atomics::padding::padded_get(&self.config).ring()
+    }
+
+    #[inline(always)]
+    #[allow(
+        dead_code,
+        reason = "shared proof clients read the native bounded credit width"
+    )]
+    #[verus_spec(window =>
+        requires self.bounded_capacity().is_some(),
+        ensures window as int == 2 * self.bounded_capacity().unwrap(),
+        opens_invariants none
+        no_unwind
+    )]
+    fn bounded_offer_window(&self) -> i64 {
+        let config = crate::atomics::padding::padded_get(&self.config);
+        config.window()
     }
 
     #[inline(always)]

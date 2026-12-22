@@ -92,7 +92,11 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         ensures
             self.arc().starts_with_handles(capacity, !P::MULTI && !C::MULTI, *startup),
             self.arc().reader_matches_start(*startup, consumer.carried_reader()),
-            !P::MULTI ==> producer.arc() == self.arc(),
+            !P::MULTI ==> {
+                &&& producer.arc() == self.arc()
+                &&& producer.carried() matches Some(right)
+                &&& right.matches(&self.arc().role_fields().producer_flag())
+            },
             !C::MULTI ==> consumer.arc() == self.arc(),
     {
         self.producer_binding_fact(producer);

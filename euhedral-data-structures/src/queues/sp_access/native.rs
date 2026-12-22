@@ -1,7 +1,29 @@
 // verus: proven
 //! Queue atomic layouts, initialization, and shared access primitives.
 
+// The ordinary and invariant-backed producer reads execute this same Relaxed load.
+macro_rules! read_credit_word {
+    ($word:expr, $view:expr, $point:expr) => {
+        verus_exec_expr! { ($word).0.load(Ordering::Relaxed, Tracked($view), Tracked($point)) }
+    };
+}
+
+// Both refresh paths execute the same Acquire of the consumer head.
+macro_rules! read_credit_head {
+    ($word:expr, $view:expr, $point:expr) => {
+        verus_exec_expr! { ($word).0.load(Ordering::Acquire, Tracked($view), Tracked($point)) }
+    };
+}
+
+// Commit the epoch with the same native Relaxed store in either ownership scope.
+macro_rules! write_credit_epoch {
+    ($word:expr, $value:expr, $view:expr, $point:expr) => {
+        verus_exec_expr! { ($word).0.store($value, Ordering::Relaxed, Tracked($view), Tracked($point)) }
+    };
+}
+
 mod bounded_head;
+mod bounded_refresh;
 mod bounded_tail;
 mod consumer;
 mod entry;
@@ -231,9 +253,7 @@ impl QueueWord {
         no_unwind
     )]
     fn load_latest_relaxed(&self) -> i64 {
-        let (value, _read) = verus_exec_expr! {
-            self.0.load(Ordering::Relaxed, Tracked(view), Tracked(point))
-        };
+        let (value, _read) = read_credit_word!(self, view, point);
         proof! { assert(point.hist().contains_timestamp(_read@.timestamp)); }
         proof_with! { |= _read }
         value
@@ -257,9 +277,7 @@ impl QueueWord {
         reason = "Verus returns the write receipt with unit"
     )]
     pub(in crate::queues) fn store_relaxed(&self, value: i64) {
-        let _write = verus_exec_expr! {
-            self.0.store(value, Ordering::Relaxed, Tracked(view), Tracked(point))
-        };
+        let _write = write_credit_epoch!(self, value, view, point);
         proof_with! { |= _write }
         ()
     }
