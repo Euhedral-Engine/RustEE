@@ -187,7 +187,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         &self.mc_lock
     }
 
-    /// The element count at rest, or a counter-based estimate while items are added or removed.
+    /// The element count at rest within the counter range, or an estimate during concurrent changes.
     #[inline]
     pub(crate) fn size_long(&self) -> u64 {
         // Head first, so a later tail sample includes prior reservations.

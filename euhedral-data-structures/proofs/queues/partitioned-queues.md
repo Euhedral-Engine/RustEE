@@ -58,7 +58,8 @@ polls and peeks can move to another partition after a miss while preserving
 FIFO in each partition.
 
 Queue-wide size is a saturating sum of sampled partition sizes. At rest it
-counts items up to that limit. During concurrent activity, the samples can
+counts items up to that limit when each partition is within its
+[idle-size bounds](sizing-and-indexing.md#idle-queue-size). During concurrent activity, the samples can
 come from different times, and a nonzero sample can include an unpublished
 reservation. The emptiness report checks whether each size estimate is zero.
 The proof records those observations. Readiness decisions in poll, peek and

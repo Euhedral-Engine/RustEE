@@ -173,7 +173,9 @@ impl<E: Entry + Send + 'static> Sequencer<E> {
         }
     }
 
-    /// The number of entries in the order at rest, or an estimate during offers and drains.
+    /// The observed number of entries in the order, saturating at `usize::MAX`.
+    /// The underlying [queue size](euhedral_data_structures::queues::Queue::size_long) is exact
+    /// within its idle-size bounds and an estimate during offers and drains.
     pub fn len(&self) -> usize {
         usize::try_from(self.producer.size_long()).unwrap_or(usize::MAX)
     }

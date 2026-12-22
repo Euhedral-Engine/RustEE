@@ -40,7 +40,8 @@ poll can return empty, and a drain can stop, at a reservation the producer
 has yet to publish. None of these operations pass that slot to a later
 item in the same queue. A single producer can publish its slots before
 committing the tail. A multi-producer claim advances the tail before the
-producer publishes the slots. Size is exact at rest and an estimate
+producer publishes the slots. At rest, size is exact within its
+[idle bounds](sizing-and-indexing.md#idle-queue-size) and an estimate
 during operations. A sampled size can set a visit's budget, while each
 poll determines whether that visit can take another item.
 

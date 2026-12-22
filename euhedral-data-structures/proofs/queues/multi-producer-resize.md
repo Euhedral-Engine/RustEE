@@ -72,9 +72,17 @@ For a ring of 1024 slots the window is 2046 counter units. Let `P = 2^64`.
 After `k` resizes with `k * 2046 = P - 16` and a final fill, both tail and
 epoch are logically `P + 2030` while head is still zero. The unsigned check
 evaluates to 2030 and permits another eight item positions in the already
-full chunk. The retained slot arrays alone occupy about 10 EB with one-byte
-tags for zero-sized items or 74 EB with eight-byte slots, before objects
-and chunk metadata.
+full chunk. The `k + 1` retained slot arrays are separate allocations.
+With one-byte slots for zero-sized items with byte alignment, the arrays
+alone require about 9.23 EB. With two or more bytes per slot they exceed
+the entire 64-bit address space. Eight-byte slots alone would require
+about 73.86 EB. Ordinary 64-bit user address spaces are much smaller
+than this even for one-byte slots. [Linux x86 address space](https://docs.kernel.org/arch/x86/x86_64/5level-paging.html#user-space-and-large-virtual-address-space)
+
+The same storage constraints apply to the earlier
+[idle-size cutoff](sizing-and-indexing.md#idle-queue-size). They address a
+persistently undrained backlog. An old observed head can include already
+retired positions that no longer occupy that storage.
 
 Live storage can bound the gap from the actual consumer position. The
 producer uses an observed head write, which can predate retirements.

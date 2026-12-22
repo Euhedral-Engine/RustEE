@@ -215,7 +215,9 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         Some(self.consumer_handle())
     }
 
-    /// The element count at rest, or an estimate while items are being added or removed.
+    /// Returns the element count at rest for bounded queues and for unbounded queues with
+    /// `2 * backlog < 2^64 - W`, where `W` is twice the rounded chunk size minus two.
+    /// During additions or removals the count is an estimate.
     /// A single producer can publish items before updating the tail. Multiple producers can
     /// advance the tail before publishing items.
     /// During a drain or transfer, completed progress becomes visible as the consumer crosses
@@ -305,7 +307,7 @@ pub struct Producer<T, P: Role, S: SlotStorage<T> = TaggedSlot<T>> {
 }
 
 impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
-    /// The queue's [size estimate](Queue::size_long), exact at rest.
+    /// The queue's [size estimate and idle-size bounds](Queue::size_long).
     #[inline]
     pub fn size_long(&self) -> u64 {
         self.core.size_long()
@@ -372,7 +374,7 @@ pub struct Consumer<T, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
 }
 
 impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
-    /// The queue's [size estimate](Queue::size_long), exact at rest.
+    /// The queue's [size estimate and idle-size bounds](Queue::size_long).
     #[inline]
     pub fn size_long(&self) -> u64 {
         self.core.size_long()

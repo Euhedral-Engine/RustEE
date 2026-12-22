@@ -56,10 +56,13 @@ Drain stops at that position and leaves later items queued. A `Multi` consumer c
 `None` or stop draining when another consumer is active. `with_max_consume_batch` caps how many
 elements one consumer takes at a time.
 
-`size_long` is exact at rest and is an estimate while a thread is adding or removing items.
+`size_long` is exact at rest for bounded queues and for unbounded queues with
+`2 * backlog < 2^64 - W`, where `W` is the chunk's credit window in counter units.
+It is an estimate while a thread is adding or removing items.
 A single producer can publish items before updating the tail. Multiple producers claim tail
 positions before publishing the items in them. The size estimate can lag published single-producer
 items or include multi-producer positions whose items are unavailable.
+[Idle queue size](proofs/queues/sizing-and-indexing.md#idle-queue-size)
 
 ### Plain queue
 

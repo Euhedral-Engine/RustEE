@@ -717,7 +717,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
     }
 
     /// Sums the partition size estimates, saturating at `u64::MAX`.
-    /// The count is exact at rest up to that limit. Concurrent visits sample each partition separately.
+    /// The count is exact at rest up to that limit when each partition is within its
+    /// [idle-size bounds](Queue::size_long). Concurrent visits sample each partition separately.
     #[verus_spec(total =>
         with -> observations: Ghost<Seq<(Queue<T, P, C, S>, u64)>>
         ensures sampled_total(self.configured(), observations@, total),
