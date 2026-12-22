@@ -38,3 +38,31 @@ release still requires the exact role right and current-thread view. The
 [native SPSC cases](../../tests/spsc_queue.rs) exercise both roles, refusal
 while held, release after live handles move between threads, and
 reacquisition after an unwind.
+
+## Handle composition
+
+The [queue module](../../src/queues/queue.rs) owns construction and shared
+types. It combines the [single-role adapters](../../src/queues/queue/spsc.rs)
+and [multi-role adapters](../../src/queues/queue/mpmc.rs) independently for
+each side. SPSC uses two single roles, MPSC uses a multi producer and a
+single consumer, SPMC uses a single producer and a multi consumer, and
+MPMC uses two multi roles. Compact-pointer queues use the same adapters.
+The [shared core](../../src/queues/core.rs) links chunks and publishes slots
+for every combination.
+
+The wrapper proofs still need to tie each handle and operation to the
+same core. Single-producer calls need the exclusive producer right and
+view covering the current tail and epoch. Multi-producer calls need a
+valid reservation and the matching chunk and slot rights. Single-consumer
+calls need the exclusive consumer right and a view covering the current
+head. A multi-consumer call needs the same access for the lifetime of its
+successful claim and must release the matching right on exit. Fill and
+transfer also need the exact accepted prefix, the custody of each
+published item, and preservation of the refused item and remaining order.
+
+The [producer credit](single-producer-credit.md),
+[multi-producer reservations](multi-producer-resize.md),
+[consumer claims and head steps](concurrent-consumers.md), and
+[prefix fill](vector-prefix-fill.md) provide checked pieces of those
+contracts. Composing them with the actual wrapper dispatch and shared
+chunk and slot ownership remains a queue-level proof obligation.
