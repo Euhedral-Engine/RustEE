@@ -93,8 +93,8 @@ impl ByteTag {
             ({
                 let key = protocol.shared_key().window;
                 let i = old(writer)@.end % key.cells.len() as int;
-                &&& 0 <= i < protocol.binding().slot_values().len()
-                &&& *_slot == protocol.binding().slot_values()[i]
+                &&& 0 <= i < protocol.slot_values().len()
+                &&& *_slot == protocol.slot_values()[i]
                 &&& self.loc() == _slot.bounded_word()
                 &&& staged.value().id() == _slot.value.id()
             }),
@@ -106,7 +106,7 @@ impl ByteTag {
             final(view)@.contains(old(view)@),
             completed.0@ == rear.role(),
             completed.1@.appends(_slot, staged.value().value(), old(view)@, final(view)@),
-            tagged_records(protocol.binding().slot_values(),
+            tagged_records(protocol.slot_values(),
                 (old(writer)@.end % protocol.shared_key().window.cells.len() as int) as usize,
                 completed.1@.payload, completed.1@.after, completed.1@.message),
         opens_invariants [protocol.namespace()]
@@ -144,7 +144,7 @@ impl ByteTag {
                     let tracked seal = TaggedRelease { location: self.loc(), word: FULL, receipt: release };
                     let tracked published = PublishedValue::from_tag_release(_slot, point, staged, seal);
                     let ghost message = FrontMessage { stamp: release.timestamp, word: FULL, message: release.message_view };
-                    let ghost slots = protocol.binding().slot_values();
+                    let ghost slots = protocol.slot_values();
                     let tracked right = published.pack_recorded(slots, i, point);
                     published_latest(prior, point, before, view@, FULL, empty@.0, release);
                     written = TaggedCommit {

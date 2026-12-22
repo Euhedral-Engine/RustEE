@@ -124,6 +124,29 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         &&& self.bounded_chunk@.unwrap().binds(self.head_chunk_id(), self.tail_chunk_loc(), pointer, slots)
     }
 
+    pub(in crate::queues) closed spec fn binding_for_slots(&self, slots: Seq<S>) -> FirstChunkBinding<T, S> {
+        FirstChunkBinding {
+            head_cell: self.head_chunk_id(),
+            chunk: self.bounded_chunk@.unwrap().pointer(),
+            slots,
+        }
+    }
+
+    pub(in crate::queues) open spec fn retains_slot_values(&self, slots: Seq<S>) -> bool {
+        let binding = self.binding_for_slots(slots);
+        &&& binding.slot_values() == slots
+        &&& self.retains_first_chunk(binding.pointer(), slots)
+    }
+
+    pub(in crate::queues) proof fn bind_original_slots(&self, pointer: *mut Chunk<T, S>, slots: Seq<S>)
+        requires self.retains_first_chunk(pointer, slots),
+        ensures
+            self.retains_slot_values(slots),
+            self.binding_for_slots(slots).pointer() == pointer,
+    {
+        self.bounded_chunk@.unwrap().bound_pointer(self.head_chunk_id(), self.tail_chunk_loc(), pointer, slots);
+    }
+
     pub(in crate::queues) closed spec fn starts_bounded(
         &self, capacity: u64, start: BoundedStart<T, S>,
     ) -> bool {
@@ -149,6 +172,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         requires self.starts_bounded(capacity, start),
         ensures
             self.owns_first_chunk_slots(parts.0),
+            parts.0.0@ == start.binding(),
             self.retains_first_chunk(parts.0.0@.pointer(), parts.0.0@.slot_values()),
             self.initial_allocation_view() == Some(parts.5@),
             self.bounded_capacity() == Some(capacity),
@@ -166,6 +190,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             parts.1.positions().epoch == parts.1.positions().window,
             parts.1.visible(parts.4@),
             parts.3.current_for(parts.1), parts.3.entered(parts.2),
+            parts.3.start() == 0, parts.3.floor() == Some(parts.3.origin()),
             parts.3.origin().position == 0,
             crate::queues::verus::bounded_reuse_view::covers_head_message(parts.2, parts.3.origin()),
             parts.4@.contains(parts.3.origin().seen),

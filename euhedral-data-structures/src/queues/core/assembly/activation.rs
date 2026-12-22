@@ -1,7 +1,13 @@
 // verus: proven
 //! Bounded activation receives the original queue-word and slot permissions.
 
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) mod handles;
 pub(in crate::queues) mod physical;
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) use handles::{
+    BoundedActors, BoundedHandleStart, bounded_slot_namespace, initial_producer_state,
+};
 
 use super::{Config, FirstChunkSlots, QueueWord};
 use crate::queues::chunk::SlotStorage;
@@ -38,6 +44,8 @@ impl InitialQueueWords {
         &&& self.producer.visible(self.seen@)
         &&& self.entry.current_for(self.producer)
         &&& self.entry.entered(self.head)
+        &&& self.entry.start() == 0
+        &&& self.entry.floor() == Some(self.entry.origin())
         &&& self.entry.origin().position == 0
         &&& covers_head_message(self.head, self.entry.origin())
         &&& self.seen@.contains(self.entry.origin().seen)
@@ -55,10 +63,14 @@ pub tracked struct BoundedStart<T, S: SlotStorage<T>> {
 }
 
 impl<T, S: SlotStorage<T>> BoundedStart<T, S> {
+    pub(in crate::queues) closed spec fn binding(&self) -> super::FirstChunkBinding<T, S> {
+        self.slots.0@
+    }
+
     pub(in crate::queues) closed spec fn entry_cache(&self) -> EntryCache { self.words.entry }
 
     pub(super) proof fn entry_is_original(&self)
-        ensures self.entry_cache() == self.words.entry,
+        ensures self.entry_cache() == self.words.entry, self.binding() == self.slots.0@,
     {}
 }
 

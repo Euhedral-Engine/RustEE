@@ -40,6 +40,8 @@ use super::trusted::refs_model::{
     RawRetainer, RecordDecrement, ReferenceUnits, carries_raw, carries_raw_join,
 };
 #[cfg(verus_keep_ghost)]
+use super::trusted::rejected_records::{RejectedHandoff, covers_handoff};
+#[cfg(verus_keep_ghost)]
 use super::trusted::root_records::RootProposal;
 #[cfg(verus_keep_ghost)]
 use super::trusted::startup::RecordAllocation;
@@ -106,7 +108,7 @@ impl BankedLifo {
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(proposal): Tracked<RootProposal>
             -> receipt: Tracked<(Ghost<(RecordDecrement, Option<(IdRelease, ThreadView)>)>,
-                Option<bitmap_inventory::samples>, Ghost<Option<RawRetainer>>)>
+                Option<bitmap_inventory::samples>, Ghost<Option<RawRetainer>>, Option<RejectedHandoff>)>
         requires
             self.record_at(id), id < self.records@.len(), self.epoch_storage_started(*ready),
             self.free_records.started(ready.record_registration().0),
@@ -123,8 +125,13 @@ impl BankedLifo {
             receipt@.0@.1.is_some() == (receipt@.0@.0.before == available as u64 + 1),
             receipt@.1.is_some() == receipt@.0@.1.is_some(),
             receipt@.2@.is_some() == receipt@.1.is_none(),
-            receipt@.2@.is_some() ==> receipt@.2@.unwrap().witnessed(
-                receipt@.0@.0, (self.slot_actor_id(), self.capacity()), (available + 1) as u64),
+            receipt@.3.is_some() == receipt@.2@.is_some(),
+            receipt@.2@.is_some() ==> {
+                let dec = receipt@.0@.0;
+                let retained = receipt@.2@.unwrap();
+                &&& retained.witnessed(dec, (self.slot_actor_id(), self.capacity()), (available + 1) as u64)
+                &&& covers_handoff(receipt@.3.unwrap(), self.backing_id(), dec, retained)
+            },
             if receipt@.0@.1.is_some() {
                 let (bit, returned) = receipt@.0@.1.unwrap();
                 &&& returned.contains(receipt@.0@.0.view)
@@ -160,7 +167,7 @@ impl BankedLifo {
             Tracked(view), Tracked(Some(retired.0)), Tracked(records), Tracked(epochs), Ghost(None), Tracked(Some(retired.1)) => Tracked(released)
         }
         self.release_record(id, amount);
-        proof_decl! { let tracked receipt = (Ghost((released.0@.0.unwrap(), released.0@.1)), released.2, released.3); }
+        proof_decl! { let tracked receipt = (Ghost((released.0@.0.unwrap(), released.0@.1)), released.2, released.3, released.4); }
         proof_with! { |= Tracked(receipt) }
         ()
     }

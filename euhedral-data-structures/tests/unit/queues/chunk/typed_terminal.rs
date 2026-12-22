@@ -291,7 +291,7 @@ fn acquires_the_head_slot_in_the_original_bounded_allocation() {
         let tracked role = role.tracked_unwrap();
         let tracked protocol = protocol.get();
         let tracked invariant = protocol.borrow_slots(core);
-        let ghost binding = protocol.binding();
+        let ghost binding = core.binding_for_slots(protocol.slot_values());
         let tracked mut seen = role_seen.join(allocation).join(slot_view);
         let ghost key = invariant.constant();
         reveal_with_fuel(vstd::arithmetic::power::pow, 4);
@@ -348,7 +348,7 @@ fn acquires_the_pointer_word_from_the_adopted_bounded_allocation<T: CompactPoint
         let tracked role = role.tracked_unwrap();
         let tracked protocol = protocol.get();
         let tracked invariant = protocol.borrow_slots(core);
-        let ghost binding = protocol.binding();
+        let ghost binding = core.binding_for_slots(protocol.slot_values());
         let tracked mut seen = role_seen.join(allocation).join(slot_view);
         let ghost key = invariant.constant();
         reveal_with_fuel(vstd::arithmetic::power::pow, 4);
@@ -480,7 +480,7 @@ fn releases_the_original_compact_item_into_the_adopted_bounded_allocation<T: Com
         let tracked consumer = consumer.tracked_unwrap();
         let tracked protocol = protocol.get();
         let tracked invariant = protocol.borrow_slots(core);
-        let ghost binding = protocol.binding();
+        let ghost binding = core.binding_for_slots(protocol.slot_values());
         let tracked mut seen = producer_seen.join(consumer_seen).join(words).join(allocation).join(slot_view);
         let ghost key = invariant.constant();
         reveal_with_fuel(vstd::arithmetic::power::pow, 4);
@@ -603,7 +603,7 @@ fn releases_the_original_tagged_item_into_the_adopted_bounded_allocation(item: u
         let tracked consumer = consumer.tracked_unwrap();
         let tracked protocol = protocol.get();
         let tracked invariant = protocol.borrow_slots(core);
-        let ghost binding = protocol.binding();
+        let ghost binding = core.binding_for_slots(protocol.slot_values());
         let tracked mut seen = producer_seen.join(consumer_seen).join(words).join(allocation).join(slot_view);
         let ghost key = invariant.constant();
         reveal_with_fuel(vstd::arithmetic::power::pow, 4);

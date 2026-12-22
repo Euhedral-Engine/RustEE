@@ -11,12 +11,16 @@ use vstd::tokens::InstanceId;
 
 use super::super::free_ids::FreeIds;
 use super::IdStart;
+use super::backings::{BackingInvariant, BackingPred};
 use super::epoch_anchors::EpochAnchorNumber;
 use super::epoch_charges::epoch_charges;
 use super::epoch_refs::EpochZero;
 use super::epoch_word::{EpochReset, EpochWriter};
 use super::id_model::{IdLease, OccupationId, registered_anchor};
+use super::inventory::bitmap_inventory;
 use super::record_fields::VacantRecord;
+use vstd::invariant::OpenInvariantCredit;
+use vstd::open_atomic_invariant_in_proof;
 
 verus! {
 
@@ -115,16 +119,31 @@ pub tracked struct MetadataVacancy {
 }
 
 impl MetadataVacancy {
+    pub(in crate::pool::banked_lifo) open spec fn retirement_registry(backing: Option<&BackingInvariant>) -> Option<InstanceId> {
+        if backing.is_some() { Some(backing.unwrap().constant().1) } else { None }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn retirement_namespaces(backing: Option<&BackingInvariant>) -> ISet<int> {
+        if backing.is_some() { iset![backing.unwrap().namespace()] } else { ISet::empty() }
+    }
+
     pub(in crate::pool::banked_lifo) proof fn for_record(tracked record: VacantRecord)
         -> (tracked vacancy: Self)
-        ensures forall|key: MetadataKey, view: ThreadView| #[trigger] vacancy.ready_at(key, view) == record.ready_at(key, view),
+        ensures
+            forall|key: MetadataKey, view: ThreadView| #[trigger] vacancy.ready_at(key, view) == record.ready_at(key, view),
+            forall|key: MetadataKey, view: ThreadView, id: OccupationId, registry: Option<InstanceId>|
+                #[trigger] vacancy.returnable(key, view, id, registry) ==
+                    (record.returning_at(key, view) && record.zero.can_return(id, registry)),
     {
         Self { record: Some(record), epoch: None }
     }
 
     pub(in crate::pool::banked_lifo) proof fn for_epoch(tracked epoch: VacantEpoch)
         -> (tracked vacancy: Self)
-        ensures forall|key: MetadataKey, view: ThreadView| #[trigger] vacancy.ready_at(key, view) == epoch.ready_at(key, view),
+        ensures
+            forall|key: MetadataKey, view: ThreadView| #[trigger] vacancy.ready_at(key, view) == epoch.ready_at(key, view),
+            forall|key: MetadataKey, view: ThreadView, id: OccupationId, registry: Option<InstanceId>|
+                #[trigger] vacancy.returnable(key, view, id, registry) == epoch.ready_at(key, view),
     {
         Self { record: None, epoch: Some(epoch) }
     }
@@ -135,6 +154,48 @@ impl MetadataVacancy {
         } else {
             self.epoch.is_none() && self.record.is_some() && self.record.unwrap().ready_at(key, view)
         }
+    }
+
+    pub(in crate::pool::banked_lifo) closed spec fn returnable(
+        self, key: MetadataKey, view: ThreadView, id: OccupationId, registry: Option<InstanceId>,
+    ) -> bool {
+        if key.is_epoch {
+            self.ready_at(key, view)
+        } else {
+            &&& self.epoch.is_none() && self.record.is_some()
+            &&& self.record.unwrap().returning_at(key, view)
+            &&& self.record.unwrap().zero.can_return(id, registry)
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn finish_return(
+        tracked mut self, key: MetadataKey, view: ThreadView, id: OccupationId,
+        tracked sample: &bitmap_inventory::samples, tracked backing: Option<&BackingInvariant>,
+        tracked credit: OpenInvariantCredit,
+    ) -> (tracked ready: Self)
+        requires
+            self.returnable(key, view, id, Self::retirement_registry(backing)),
+            sample.instance_id() == id.inventory, sample.value().valid(),
+            sample.value().changed_birth == Some(id.birth),
+            sample.value().change.is_some() && sample.value().change.unwrap().available,
+            sample.value().change.unwrap().index() == id.index,
+        ensures ready.ready_at(key, view),
+        opens_invariants Self::retirement_namespaces(backing),
+    {
+        if !key.is_epoch {
+            let tracked mut record = self.record.tracked_take();
+            if record.zero.retiring.is_some() {
+                let tracked registry = backing.tracked_unwrap();
+                open_atomic_invariant_in_proof!(credit => registry.inner() => state => {
+                    BackingPred::opened(registry.constant(), &state);
+                    record.zero.complete_bitmap_return(id, sample, &mut state);
+                });
+            } else {
+                record.zero.empty_retirement_ready();
+            }
+            self.record = Some(record);
+        }
+        self
     }
 
     pub(in crate::pool::banked_lifo) proof fn take_record(

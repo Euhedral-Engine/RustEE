@@ -99,6 +99,8 @@ impl QueueWord {
             sees_latest(initial.1@.word(), initial.3@@, initial.1@.tip()),
             initial.2@.current_for(initial.0@),
             initial.2@.entered(initial.1@),
+            initial.2@.start() == 0,
+            initial.2@.floor() == Some(initial.2@.origin()),
             initial.2@.origin().position == 0,
             initial.2@.origin().stamp == initial.1@.tip(),
             initial.3@@.contains(initial.2@.origin().seen),

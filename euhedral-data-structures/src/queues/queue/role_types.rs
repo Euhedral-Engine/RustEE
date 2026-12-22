@@ -44,7 +44,7 @@ pub(in crate::queues) proof fn single_requires_exclusive_ownership()
     ensures !Single::MULTI,
 {}
 
-proof fn multi_permits_shared_ownership()
+pub(in crate::queues) proof fn multi_permits_shared_ownership()
     ensures Multi::MULTI,
 {}
 
