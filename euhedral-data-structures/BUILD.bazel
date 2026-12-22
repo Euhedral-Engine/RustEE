@@ -60,6 +60,7 @@ rust_library(
             "tests/unit/queues/chunk.rs",
             "tests/unit/queues/chunk/raw_owner.rs",
             "tests/unit/queues/chunk/typed_terminal.rs",
+            "tests/unit/queues/chunk/typed_terminal/poll.rs",
             "tests/unit/queues/chunk_loom.rs",
             "tests/unit/queues/consumer_release.rs",
             "tests/unit/queues/core.rs",

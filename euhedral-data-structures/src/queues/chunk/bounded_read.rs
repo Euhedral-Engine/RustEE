@@ -73,7 +73,7 @@ impl<T> Core<T, TaggedSlot<T>> {
             let ghost head;
         }
         // SAFETY: The caller owns the consumer cursor of the stationary bounded allocation.
-        let slot = unsafe {
+        let (slot, _) = unsafe {
             proof_with! {
                 Ghost(binding), Tracked(shared), Tracked(role), Tracked(reader), Tracked(view)
                     => (_, Ghost(head))
@@ -148,7 +148,7 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
             let ghost head;
         }
         // SAFETY: The caller owns the consumer cursor of the stationary bounded allocation.
-        let slot = unsafe {
+        let (slot, _) = unsafe {
             proof_with! {
                 Ghost(binding), Tracked(shared), Tracked(role), Tracked(reader), Tracked(view)
                     => (_, Ghost(head))
