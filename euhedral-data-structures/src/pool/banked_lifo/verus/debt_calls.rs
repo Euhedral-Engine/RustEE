@@ -457,6 +457,7 @@ tokenized_state_machine! {
         property! {
             settled_seal(key: DebtKey, done: DebtPaymentDone) {
                 have discharged >= [key => done];
+                assert(pre.state.discharged.get(key) == Some(done));
                 guard seals >= [key => pre.state.seals[key]];
                 assert(pre.state.seals[key].done() == done);
                 assert(pre.state.seals[key].bitmap_sample() == done.bitmap_receipt());
@@ -645,6 +646,15 @@ impl DebtCustody {
         ensures paid_matches(commit.key(), commit.value(), *paid),
     {
         state.0.payment(commit.key(), commit.value(), state.1.value().paid[commit.key()], &state.1, commit)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn confirm_discharge(
+        tracked state: &DebtState, tracked receipt: &DebtDischarged,
+    )
+        requires state.0.id() == state.1.instance_id(), receipt.instance_id() == state.0.id(),
+        ensures state.1.value().discharged.get(receipt.key()) == Some(receipt.value()),
+    {
+        let tracked _ = state.0.settled_seal(receipt.key(), receipt.value(), &state.1, receipt);
     }
 
     pub(in crate::pool::banked_lifo) proof fn settled_bitmap(
