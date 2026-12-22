@@ -2,6 +2,8 @@
 //! Removing an adopted root and releasing its structural reference.
 
 #[cfg(verus_keep_ghost)]
+use super::custody::DebtSettlementReceipt;
+#[cfg(verus_keep_ghost)]
 use super::encoding::FIRST_EPOCH;
 #[cfg(verus_keep_ghost)]
 use super::epoch::Epoch;
@@ -136,7 +138,11 @@ impl BankedLifo {
             Tracked(debts), Tracked(None), Tracked(None), Tracked(CohortActorEdit::unchanged()), Tracked(None) => Tracked(receipt) }
             head.fast.tagged.compare_cohort(expected, next)
         };
-        proof_decl! { let ghost compared = vs@; let ghost mut released = None; }
+        proof_decl! {
+            let ghost compared = vs@;
+            let ghost mut released = None;
+            let tracked mut vacancy_sample = None;
+        }
         if exchanged.is_ok() {
             proof_decl! {
                 let tracked units = receipt.2;
@@ -156,10 +162,11 @@ impl BankedLifo {
             proof! {
                 if returned.0@.0.is_some() {
                     released = Some((returned.0@.0.unwrap(), returned.0@.1));
+                    vacancy_sample = returned.2;
                 }
             }
         }
-        proof_decl! { let tracked output = ClearedRoot { cas: receipt.0, entered, compared, released }; }
+        proof_decl! { let tracked output = ClearedRoot { cas: receipt.0, vacancy_sample, entered, compared, released }; }
         proof_with! { |= Tracked(output) }
         ()
     }
@@ -168,7 +175,8 @@ impl BankedLifo {
             Tracked(stamp): Tracked<&MarkObservation>, Tracked(observed): Tracked<&CohortRoots::messages>,
             Tracked(held): Tracked<RecordSupport>, Tracked(commit): Tracked<Option<&DebtCommitted>>,
             Ghost(amount): Ghost<u64>, Ghost(link_ns): Ghost<int>
-            -> cleared: Tracked<(RecordSupport, CohortRoots::adopted, ClearedRoot, Ghost<EpochReset>)>
+            -> cleared: Tracked<(RecordSupport, CohortRoots::adopted, ClearedRoot, Ghost<EpochReset>,
+                DebtSettlementReceipt)>
         requires
             head.uses(self, link_ns), self.record_allocation_shape(),
             self.epoch_storage_started(*ready), self.free_records.started(ready.record_registration().0),
@@ -229,6 +237,13 @@ impl BankedLifo {
             cleared@.1.key() == observed.value().closure.unwrap().epoch,
             cleared@.1.value() == observed.value().closure.unwrap().epoch.reset_at + 1,
             cleared@.2.entered.contains(old(vs)@),
+            {
+                let root = observed.value();
+                let subject = if root.publication.is_some() { Some((root.identity.unwrap(), root.publication.unwrap())) }
+                    else { None };
+                &&& cleared@.4.for_head(self, id, subject, commit, old(vs)@, final(vs)@)
+                &&& cleared@.2.entered.contains(cleared@.4.finished())
+            },
             cleared@.2.witnessed(self, head, expected, id, observed.value(), final(vs)@),
             {
                 let registration = cleared@.1.key();
@@ -277,7 +292,7 @@ impl BankedLifo {
         Tracked(records), Tracked(epochs) => Tracked(settled) }
         self.settle_debt(id);
         proof_decl! {
-            let tracked support = settled.0;
+            let tracked (support, settlement) = settled;
             let ghost settled_view = vs@;
             let tracked live = if id != FIRST_EPOCH { Some(&support) } else { None };
             let tracked epoch_read;
@@ -408,7 +423,7 @@ impl BankedLifo {
                 implies selected.cursor_published(reader, vs@) by {
             }
 
-            let tracked cleared = (support, keep, root, Ghost(reset));
+            let tracked cleared = (support, keep, root, Ghost(reset), settlement);
         }
         proof_with! { |= Tracked(cleared) }
         ()
