@@ -72,9 +72,13 @@ idle side rights and the view that covers their initialization. The
 narrow native boundary. Its audited contract preserves the initialized
 cells in order.
 
-After following a LINK, the consumer clears the old slot and its
-successor pointer. It installs the successor as the head, publishes
-entry, then returns the predecessor to the pool. The
+The [cold consumer handoff](../../src/queues/core/assembly/growing_handoff.rs)
+borrows the original predecessor while following its acquired LINK.
+The [sealed slot clear](../../src/queues/chunk/link_clear.rs) checks the
+same physical slot and appends a Relaxed EMPTY write to its history.
+The consumer then clears the successor pointer, installs the successor
+as head, and publishes entry. All predecessor borrows end before the
+consumer returns the original allocation to the pool. The
 [return operation](../../src/queues/chunk/assembly/recycling.rs) recovers
 the predecessor from its allocation right and checks the recorded null
 reset against the successor read. If the ring has room, it stages the
@@ -91,9 +95,12 @@ consumer role or multi-consumer claim must carry the return right. The
 producer role or resize claim must carry the allocation right. The
 [current Core constructor](../../src/queues/core/assembly.rs) discards the
 recycler's initial rights and uses an unrestricted payload predicate.
-Verified dispatch still needs to retain those rights through returns,
-allocations, and final cleanup. It must carry the slots' empty
-permissions and the successor's null history from return to allocation.
+The live growing caller must show that all other predecessor slots are
+vacant and that every tagged payload cell is uninitialized. It must carry
+those rights, the selected slot's EMPTY history, and the successor's
+null history through the recycler predicate when returning a chunk and
+recover those rights on allocation. The return and allocation roles must
+retain their side rights through handoff and final cleanup.
 
 Exclusive teardown consumes both idle rights and takes the exact head and
 tail snapshot while preserving the physical ring. Its wrapping distance is

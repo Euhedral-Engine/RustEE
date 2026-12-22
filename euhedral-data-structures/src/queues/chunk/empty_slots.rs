@@ -4,6 +4,7 @@
 pub(in crate::queues) mod sealed {
     #[cfg(verus_keep_ghost)]
     use super::super::compact_payload::ParkingReceipt;
+    use super::super::link_clear::LinkClearance;
     use super::super::retirement::sealed::SlotRetirement;
     #[cfg(verus_keep_ghost)]
     use crate::queues::sp_access::verus::HeadFloor;
@@ -96,7 +97,7 @@ pub(in crate::queues) mod sealed {
             (idle matches Some(receipt) ==> receipt.mark().is_none() && Some(receipt.id()) == id),
     {}
 
-    pub trait Sealed: Sized + SlotRetirement {
+    pub trait Sealed: Sized + SlotRetirement + LinkClearance {
         type Initialization;
         type BoundedProtocol;
 

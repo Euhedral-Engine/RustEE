@@ -238,6 +238,16 @@ impl<T, A> LinkPublication<T, A> {
         &&& self.release@.order == Ordering::Release
         &&& self.release@.message_view.contains(self.successor@.cell.stored_at())
     }
+
+    pub(in crate::queues) proof fn expose_record(&self, point: AtomicPointsTo<A>)
+        requires self.recorded_by(point),
+        ensures
+            point.loc() == self.successor().slot,
+            point.hist().get(self.receipt().timestamp) == Some((self.marker(), self.receipt().message_view)),
+            self.receipt().order == Ordering::Release,
+            self.receipt().message_view.contains(self.successor().cell.stored_at()),
+    {}
+
 }
 
 pub(in crate::queues) tracked struct LinkHandoff<T> {

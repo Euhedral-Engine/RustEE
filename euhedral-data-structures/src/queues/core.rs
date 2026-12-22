@@ -492,31 +492,6 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             }
         }
     }
-
-    /// Follows a `LINK` slot to the next chunk and retires the finished chunk.
-    ///
-    /// # Safety
-    ///
-    /// `chunk_ptr` must be the current `head_chunk`, its slot at `head` must be `LINK`, and the
-    /// caller must be the sole consumer.
-    #[cold]
-    #[inline(never)]
-    unsafe fn sc_advance_chunk(&self, chunk_ptr: *mut Chunk<T, S>, head: i64) {
-        let next = {
-            let chunk = unsafe { &*chunk_ptr };
-            // `next` was stored before the slot was published as LINK.
-            let next = chunk.next.follow();
-            unsafe { self.slot_at(chunk, head).clear_link() };
-            chunk.next.clear();
-            next
-        };
-        // SAFETY: only this consumer can change the head chunk.
-        unsafe { self.consumer.advance_chunk_boundary(next, head) };
-        // SAFETY: the sole consumer now holds the successor as its head chunk.
-        unsafe { self.consumer.publish_successor_entry(next) };
-        // SAFETY: All slots have been cleared and the consumer has left this chunk.
-        unsafe { self.shared.pool.return_retired(chunk_ptr) };
-    }
 }
 
 impl Drop for ConsumerLock<'_> {

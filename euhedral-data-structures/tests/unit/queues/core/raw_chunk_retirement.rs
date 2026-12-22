@@ -1,8 +1,16 @@
 // verus: proven
-use super::chunk::Chunk;
-use super::chunk::raw_owner::DetachedChunk;
+use super::chunk::raw_owner::{ChunkLease, DetachedChunk};
+use super::chunk::successor::verus::{LinkHandoff, LinkPublication, StagedSuccessor};
+use super::chunk::{Chunk, TaggedSlot};
+use super::core::Core;
+use super::core::assembly::HeadChunkPointsTo;
+use super::sp_access::verus::{EntryRight, HeadCursor, HeadRight};
+use super::verus::chunk_window::{RingInvariant, SideRight};
+use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, load_relaxed, store_release};
 use euhedral_weak_memory::thread_view::ThreadView;
+use euhedral_weak_memory::thread_view::ViewSeen;
 use std::ptr;
+use std::sync::atomic::Ordering;
 use vstd::prelude::*;
 
 #[verus_verify]
@@ -42,4 +50,62 @@ fn the_matching_allocation_returns_to_the_box(len: usize) -> Box<Chunk<u64>> {
         assert(successor == ptr::null_mut::<Chunk<u64>>());
     }
     recovered
+}
+
+#[verus_verify]
+#[verus_spec(
+    with Tracked(predecessor): Tracked<ChunkLease<u64>>,
+        Tracked(tag): Tracked<&mut AtomicPointsTo<u8>>,
+        Tracked(next): Tracked<&mut AtomicPointsTo<*mut Chunk<u64>>>,
+        Tracked(staged): Tracked<StagedSuccessor<u64, TaggedSlot<u64>>>,
+        Tracked(link): Tracked<LinkHandoff<Chunk<u64>>>,
+        Tracked(publication): Tracked<&LinkPublication<Chunk<u64>, u8>>,
+        Tracked(pointer): Tracked<&mut HeadChunkPointsTo<*mut Chunk<u64>>>,
+        Tracked(right): Tracked<&mut HeadRight>, Tracked(cursor): Tracked<&mut HeadCursor>,
+        Tracked(entry): Tracked<&mut EntryRight>, Tracked(seen): Tracked<&mut ViewSeen>,
+        Tracked(ring): Tracked<&RingInvariant<Chunk<u64>>>, Tracked(returner): Tracked<&mut SideRight>
+    requires
+        core.growing_handoff_ready(chunk, head, predecessor, *old(tag), *old(next), staged, link,
+            *publication, *old(pointer), *old(right), *old(cursor), *old(entry), old(seen)@, *ring, *old(returner)),
+        core.growing_recycler().max_spec() == 1,
+        old(returner)@.position == 0, old(returner)@.peer_position == 0,
+        !old(entry).initial_entered(),
+    ensures final(returner)@.position == 1,
+)]
+unsafe fn the_first_return_stages_the_predecessor_in_the_capacity_one_recycler(
+    core: &Core<u64>,
+    chunk: *mut Chunk<u64>,
+    head: i64,
+) {
+    proof_decl! {
+        let ghost original = predecessor.chunk_value();
+        let ghost before = seen@;
+        let ghost prior_entry = *entry;
+        let ghost events;
+        let ghost transfer;
+    }
+    // SAFETY: The caller supplies the sole consumer's predecessor and vacant remainder.
+    unsafe {
+        proof_with! { Tracked(predecessor), Tracked(tag), Tracked(next), Tracked(staged), Tracked(link),
+        Tracked(publication), Tracked(pointer), Tracked(right), Tracked(cursor), Tracked(entry),
+        Tracked(seen), Tracked(ring), Tracked(returner) => (_, Ghost(events), Ghost(transfer)) }
+        core.sc_advance_chunk(chunk, head);
+    }
+    proof_decl! {
+        assert(transfer matches Some((ticket, lease)) && ticket == 0
+            && lease.lease.value() == original && lease.lease.pointer().addr() != 0
+            && ring.constant().index(ticket) < ring.constant().cells.len()
+            && lease.loc() == ring.constant().cells[ring.constant().index(ticket) as int]);
+        assert(events.followed.before() == before);
+        assert(events.entry.read.order == Ordering::Relaxed);
+        assert(events.entry.read.timestamp == prior_entry.reset());
+        assert(load_relaxed(prior_entry.word(), events.boundary.floor().seen, events.entry.after_read,
+            false, events.entry.read.timestamp, events.entry.read.message_view));
+        assert(entry.entry().unwrap().floor == events.boundary.floor());
+        assert(events.entry.write matches Some(write) && write.timestamp == entry.latest()
+            && write.order == Ordering::Release && write.timestamp > prior_entry.reset()
+            && store_release(prior_entry.word(), entry.word(), events.entry.after_read, events.after_entry,
+                true, write.timestamp, write.message_view));
+        assert(seen@.contains(events.after_entry));
+    }
 }

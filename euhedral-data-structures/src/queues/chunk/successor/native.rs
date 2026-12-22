@@ -359,6 +359,7 @@ impl<T, S: SlotStorage<T>> ChunkNext<Chunk<T, S>> {
             taken.0@.binds(result),
             taken.1@.write() == staged.write(),
             taken.0@.allocation_identity() == taken.1@.write().cell.lease,
+            taken.1@.write().cell.lease.pointer() == result,
             taken.1@.matches(*point),
             taken.1@.link_receipt() == link.receipt(),
             taken.1@.link_receipt().order == Ordering::Acquire,

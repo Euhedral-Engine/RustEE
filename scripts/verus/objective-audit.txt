@@ -298,6 +298,7 @@ euhedral-data-structures/src/queues/chunk/successor/verus/mod.rs ReleasedSuccess
 euhedral-data-structures/src/queues/chunk/successor/verus/mod.rs StagedLink objective
 euhedral-data-structures/src/queues/chunk/successor/verus/mod.rs StagedSuccessor objective
 euhedral-data-structures/src/queues/chunk/successor/verus/mod.rs SuccessorRead objective
+euhedral-data-structures/src/queues/core/assembly/growing_handoff/receipts.rs HandoffEvents objective
 euhedral-data-structures/src/queues/verus/chunk_access.rs SuccessorWrite objective
 euhedral-data-structures/src/queues/verus/chunk_history.rs CursorHistory objective
 euhedral-data-structures/src/queues/verus/chunk_history.rs CursorObservation objective
