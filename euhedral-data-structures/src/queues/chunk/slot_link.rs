@@ -417,4 +417,69 @@ impl PointerTag {
         proof_with! { |= (Tracked(handoff), Ghost(read)) }
         result
     }
+
+    /// The native pointer Acquire, using the live bounded window's exact cell history.
+    #[inline(always)]
+    #[allow(
+        dead_code,
+        clippy::extra_unused_type_parameters,
+        reason = "bounded proof clients supply the erased live physical invariant"
+    )]
+    #[verus_spec(observed =>
+        with Tracked(shared): Tracked<&PhysicalInvariant<R, E, *mut u8>>,
+            Tracked(reader): Tracked<&PhysicalReader>, Tracked(view): Tracked<&mut ViewSeen>
+            -> receipt: (Ghost<LoadData>, Ghost<Option<FrontMessage<*mut u8>>>)
+        requires
+            reader.id() == shared.constant().reader, !reader@.claimed,
+            old(view)@.contains(reader@.seen),
+            shared.constant().index(reader@.ticket) < shared.constant().window.cells.len(),
+            self.loc() == shared.constant().window.cells[shared.constant().index(reader@.ticket) as int],
+        ensures
+            receipt.0@.order == Ordering::Acquire,
+            observed == shared.constant().vacancy || (shared.constant().payload)(observed),
+            receipt.1@ matches Some(full) ==> {
+                &&& observed == full.word
+                &&& observed != shared.constant().vacancy
+                &&& receipt.0@.timestamp == full.stamp && receipt.0@.message_view == full.message
+                &&& final(view)@.contains(full.message)
+            },
+            receipt.1@.is_none() ==> observed == shared.constant().vacancy,
+            final(view)@.contains(old(view)@),
+        opens_invariants [shared.namespace()]
+        no_unwind
+    )]
+    pub(super) fn observe_bounded<R: Objective, E: Objective>(&self) -> *mut u8 {
+        proof_decl! { let ghost receipt; let ghost published; }
+        let result = verus_exec_expr! {{
+            let value;
+            open_atomic_invariant!(shared.inner() => state => {
+                let ghost key = shared.constant();
+                let ghost index = key.index(reader@.ticket);
+                let ghost before = view@;
+                proof {
+                    physical_parts_valid(key, state);
+                    state.1.1.1.0.agree(reader);
+                    assert(index < key.window.cells.len());
+                }
+                let ghost front = current(state.1.1.0@, index);
+                let tracked (point, vacancy) = state.1.0.tracked_borrow(index);
+                proof {
+                    assert(cell_valid(key, index, state.1.0[index], front, reader@.seen));
+                    point.get_timestamp_monotonic(view@, vacancy@.1);
+                }
+                let (raw, Ghost(load)) =
+                    self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point));
+                value = raw;
+                proof {
+                    read_has_no_other_state(key, *point, before, view@, raw, load);
+                    classify_acquire(*point, before, view@, vacancy@.0, key.vacancy, front, raw, load);
+                    receipt = load;
+                    published = if load.timestamp == vacancy@.0 { None } else { front };
+                }
+            });
+            value
+        }};
+        proof_with! { |= (Ghost(receipt), Ghost(published)) }
+        result
+    }
 }

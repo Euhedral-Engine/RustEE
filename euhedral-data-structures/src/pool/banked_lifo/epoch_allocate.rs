@@ -1,6 +1,9 @@
 // verus: proven
 //! One bounded claim and publication of a reusable counted epoch.
 
+#[cfg(verus_keep_ghost)]
+mod proof;
+
 use super::BankedLifo;
 #[cfg(verus_keep_ghost)]
 use super::free_ids::{FreeIds, ceil_words};

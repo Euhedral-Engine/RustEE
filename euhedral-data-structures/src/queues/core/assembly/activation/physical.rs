@@ -51,6 +51,7 @@ proof fn initial_window<T, S: SlotStorage<T>, R: Objective>(
         out.2.rights == Map::empty(), out.2.retired == Map::empty(),
         out.2.tickets.visible(out.4@),
         out.3.current_for(out.2.tickets), out.3.entered(out.2.head),
+        out.3 == start.entry_cache(),
         core.initial_allocation_view() == Some(out.5@),
 {
     let tracked (slots, producer, head, entry, words_seen, allocation_seen) =
@@ -88,6 +89,7 @@ pub(in crate::queues) proof fn activate_compact<T: CompactPointer, R: Objective>
         out.1.namespace() == namespace,
         out.2@ == (ReaderProgress { ticket: 0, claimed: false, seen: out.6@ }),
         core.initial_allocation_view() == Some(out.5@),
+        out.3 == start.entry_cache(),
 {
     let tracked (binding, initialized, window, entry, words_seen, allocation_seen, key) =
         initial_window::<T, PointerSlot<T>, R>(core, capacity, |slot: PointerSlot<T>| slot.bounded_word(), start);
@@ -121,6 +123,7 @@ pub(in crate::queues) proof fn activate_tagged<T, R: Objective>(
         out.1.namespace() == namespace,
         out.2@ == (ReaderProgress { ticket: 0, claimed: false, seen: out.6@ }),
         core.initial_allocation_view() == Some(out.5@),
+        out.3 == start.entry_cache(),
 {
     let tracked (binding, initialized, window, entry, words_seen, allocation_seen, key) =
         initial_window::<T, TaggedSlot<T>, R>(core, capacity, |slot: TaggedSlot<T>| slot.bounded_word(), start);
