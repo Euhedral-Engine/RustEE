@@ -123,10 +123,17 @@ cannot be present at the later sample, even if the same index has been
 reserved again.
 [Bitmap occupation history](../../src/pool/banked_lifo/free_ids/verus/inventory/history.rs)
 
-A nonfinal decrement leaves references to the predecessor. The later
-sample still needs an account from the surviving owners. An actor
-returned to the Remove caller is distinct from actors in payment custody
-while the caller holds it. Global position exclusivity, total quota
-coverage, and the public pop retry, inline, and epoch-mismatch paths
-remain open.
+A nonfinal decrement can leave a raw pin or an earlier admitted member
+holding the predecessor. The later cohort sample matches the recorded
+payment to the exact live bitmap occupation. It can charge a raw
+position when the sampled lane still names the same record incarnation.
+A caller can also lend a live counted membership, its admitted actor,
+and the actor's idle raw right. That right excludes a raw pin in the
+same second position at this sample.
+[Surviving references](../../src/pool/banked_lifo/tagged/cohort/sample/proof/verus/survivors.rs)
+
+An actor returned to the Remove caller is distinct from actors in
+payment custody while the caller holds it. Complete coverage of
+surviving members, global position exclusivity, total quota, and the
+public pop retry, inline, and epoch-mismatch paths remain open.
 [Snapshot records and reference counts](banked-lifo-records.md)

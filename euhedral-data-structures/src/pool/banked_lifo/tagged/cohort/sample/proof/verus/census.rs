@@ -18,7 +18,7 @@ use crate::pool::banked_lifo::trusted::proposal_custody::{InstalledOccupation, P
 use crate::pool::banked_lifo::trusted::rejected_records::{
     RejectedKey, RejectedRecord, rejected_lanes_match,
 };
-use crate::pool::banked_lifo::trusted::root_records::exact_debt;
+use crate::pool::banked_lifo::trusted::root_records::{PublicationKey, exact_debt};
 use crate::pool::banked_lifo::trusted::slot_actor_roster::{
     HeadActorState, RosterInvariant, registered_roster,
 };
@@ -30,6 +30,7 @@ pub(in crate::pool::banked_lifo) use super::outstanding::{
 };
 use super::predecessors::PredecessorCensus;
 use super::raw_lanes::RawLaneSnapshot;
+pub(in crate::pool::banked_lifo) use super::survivors::{MemberPosition, MemberSurvivor};
 
 verus! {
 
@@ -40,6 +41,7 @@ pub(in crate::pool::banked_lifo) tracked struct CensusSource<'a> {
     pub tracked backing: &'a BackingInvariant,
     pub tracked debts: &'a DebtInvariant,
     pub tracked sponsor: Option<OutstandingSponsor<'a>>,
+    pub tracked survivor: Option<MemberSurvivor<'a>>,
 }
 
 pub(in crate::pool::banked_lifo) tracked struct CohortCensus {
@@ -51,6 +53,7 @@ pub(in crate::pool::banked_lifo) tracked struct CohortCensus {
     tracked proposals: ProposalSample,
     tracked predecessors: PredecessorCensus,
     ghost outstanding: Option<OutstandingPosition>,
+    ghost member: Option<MemberPosition>,
 }
 
 impl CensusSource<'_> {
@@ -59,8 +62,9 @@ impl CensusSource<'_> {
             self.backing.namespace(), self.debts.namespace()]
     }
 
-    pub(in crate::pool::banked_lifo) open spec fn sponsor_visible(self, entered: ThreadView) -> bool {
-        self.sponsor.is_some() ==> entered.contains(self.sponsor.unwrap().view())
+    pub(in crate::pool::banked_lifo) open spec fn authority_visible(self, entered: ThreadView) -> bool {
+        &&& self.sponsor.is_some() ==> entered.contains(self.sponsor.unwrap().view())
+        &&& self.survivor.is_some() ==> entered.contains(self.survivor.unwrap().view())
     }
 
     pub(in crate::pool::banked_lifo) open spec fn registered(
@@ -81,6 +85,7 @@ impl CensusSource<'_> {
         &&& record_ns != epoch_ns && record_ns != roster_ns && epoch_ns != roster_ns
         &&& head_ns != record_ns && head_ns != epoch_ns && head_ns != roster_ns
         &&& self.sponsor.is_some() ==> self.sponsor.unwrap().registered(records, backing, catalog)
+        &&& self.survivor.is_some() ==> self.survivor.unwrap().registered(records, backing, catalog)
         &&& self.debts.constant() == (records, debts)
         &&& self.debts.namespace() != head_ns
         &&& self.debts.namespace() != roster_ns && self.debts.namespace() != self.backing.namespace()
@@ -105,6 +110,8 @@ impl CensusSource<'_> {
             self.roster.namespace() != self.records.inventory_namespace(),
             self.roster.namespace() != self.epochs.inventory_namespace(),
             self.sponsor.is_some() ==> self.sponsor.unwrap().registered(
+                self.records.start_id(), self.backing.constant().1, head.0),
+            self.survivor.is_some() ==> self.survivor.unwrap().registered(
                 self.records.start_id(), self.backing.constant().1, head.0),
             held.0.id() == head.0 && held.0.capacity() == capacity,
             registered_roster(held.0, head.1, head.2, held.1, held.2),
@@ -131,8 +138,12 @@ impl CensusSource<'_> {
                 } else {
                     None
                 };
+                let member = if self.survivor.is_some() {
+                    self.survivor.tracked_borrow().project(predecessors, self.records.start_id(),
+                        self.backing.constant().1, &held.0, &current.1, &backing.1.1.1)
+                } else { None };
                 let tracked actors = RawLaneSnapshot::read(anchor, &held.0, &backing, &current.1);
-                sampled = CohortCensus { epochs, head, root, actors, available: held.1.dom(), proposals, predecessors, outstanding };
+                sampled = CohortCensus { epochs, head, root, actors, available: held.1.dom(), proposals, predecessors, outstanding, member };
             });
             assert(sampled.parked() == current.1.value());
             assert(sampled.available == held.1.dom());
@@ -191,6 +202,8 @@ impl CohortCensus {
 
     pub(in crate::pool::banked_lifo) closed spec fn proposals(self) -> Map<(nat, nat), OccupationId> { self.proposals.positions() }
 
+    pub(in crate::pool::banked_lifo) closed spec fn live_raw_lanes(self) -> Map<nat, PublicationKey> { self.actors.live() }
+
     pub(in crate::pool::banked_lifo) closed spec fn raw_lanes(self) -> Map<nat, RejectedKey> { self.actors.lanes() }
 
     pub(in crate::pool::banked_lifo) closed spec fn rejected(self) -> Map<RejectedKey, RejectedRecord> { self.actors.rejected() }
@@ -204,6 +217,35 @@ impl CohortCensus {
     }
 
     pub(in crate::pool::banked_lifo) closed spec fn predecessors(self) -> PredecessorCensus { self.predecessors }
+
+    pub(in crate::pool::banked_lifo) closed spec fn member_remainder_position(self) -> Option<MemberPosition> {
+        self.member
+    }
+
+    pub(in crate::pool::banked_lifo) closed spec fn member_remainder_at(
+        self, authority: Option<MemberSurvivor<'_>>, capacity: u32,
+    ) -> bool {
+        self.member_remainder_projection(authority, capacity)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn project_member_authority(
+        self, authority: Option<MemberSurvivor<'_>>, capacity: u32,
+    )
+        requires self.member_remainder_at(authority, capacity),
+        ensures self.member_remainder_projection(authority, capacity),
+    {}
+
+    pub(in crate::pool::banked_lifo) open spec fn member_remainder_projection(
+        self, authority: Option<MemberSurvivor<'_>>, capacity: u32,
+    ) -> bool {
+        let position = self.member_remainder_position();
+        &&& position == if authority.is_some() { authority.unwrap().position(self.predecessors()) } else { None }
+        &&& position.is_some() ==> {
+            let actor = position.unwrap().actor;
+            &&& actor < capacity && !self.parked().dom().contains(actor)
+            &&& !self.live_raw_lanes().dom().contains(actor)
+        }
+    }
 
     pub(in crate::pool::banked_lifo) closed spec fn outstanding_position(self) -> Option<OutstandingPosition> {
         self.outstanding
@@ -287,6 +329,7 @@ impl CohortCensus {
         &&& self.predecessors().at(root, self.records(), source.debts.constant())
         &&& self.predecessors().payers_at(head.0, capacity, self.parked())
         &&& self.outstanding_at(source.sponsor, capacity)
+        &&& self.member_remainder_at(source.survivor, capacity)
         &&& self.records().instance_id() == source.records.inventory_id()
         &&& self.records().key() == self.records().value().revision && self.records().value().valid()
         &&& self.records().value().registered_claims(source.records.capacity() as nat, source.records.locations())
@@ -303,6 +346,8 @@ impl CohortCensus {
         &&& forall|key: RejectedKey| #[trigger] self.rejected().dom().contains(key)
             ==> self.rejected()[key].valid(key) && self.rejected()[key].catalog == head.0
                 && self.rejected()[key].binding.key.budget.0 == source.backing.constant().0
+        &&& self.live_raw_lanes().dom().disjoint(self.parked().dom())
+        &&& self.live_raw_lanes().dom().subset_of(Set::<nat>::range(0, capacity as nat))
         &&& self.raw_lanes().dom().disjoint(self.available())
         &&& self.raw_lanes().dom().subset_of(Set::<nat>::range(0, capacity as nat))
     }

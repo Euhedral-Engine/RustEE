@@ -279,6 +279,66 @@ fn popping_a_full_counted_cohort_pays_its_predecessor_debt() {
 }
 
 #[test]
+fn paying_predecessor_debt_leaves_an_earlier_raw_pin_live() {
+    let lifo = BankedLifo::new(4, false).unwrap();
+    let head = lifo.head(false);
+    stage(&head, cursor(super::END, COHORT));
+    lifo.push(&head, 0);
+    lifo.push(&head, 1);
+    let expected = head.fast.tagged.current();
+    let (_, predecessor) = lifo.encoding.unpack(expected);
+    assert!(lifo.pin(&head, expected, predecessor));
+
+    lifo.push(&head, 3);
+    let (_, current) = lifo.encoding.unpack(head.fast.tagged.current());
+    assert_ne!(current, predecessor);
+    assert_eq!(lifo.records[current].debt(), predecessor as u64);
+    assert_eq!(lifo.pop(&head), Some(3));
+    assert_eq!(lifo.records[current].debt(), NO_DEBT as u64);
+    assert_eq!(lifo.records[predecessor].refs.load(Acquire), 1);
+
+    lifo.release_record(predecessor, 1);
+    assert_eq!(lifo.records[predecessor].refs.load(Acquire), 0);
+    assert_eq!(lifo.pop(&head), Some(1));
+    assert_eq!(lifo.pop(&head), Some(0));
+    assert!(lifo.is_empty(&head));
+}
+
+#[test]
+fn paying_predecessor_debt_leaves_the_earlier_admitted_reference_live() {
+    let lifo = BankedLifo::new(3, false).unwrap();
+    let head = lifo.head(false);
+    stage(&head, cursor(super::END, COHORT));
+    lifo.push(&head, 0);
+    lifo.push(&head, 1);
+    let expected = head.fast.tagged.current();
+    let (available, predecessor) = lifo.encoding.unpack(expected);
+    assert_eq!(available, 2);
+    assert!(lifo.claim_pop(&head, expected, lifo.encoding.pack(1, predecessor)));
+
+    lifo.push(&head, 2);
+    let (available, current) = lifo.encoding.unpack(head.fast.tagged.current());
+    assert_eq!(available, 2);
+    assert_ne!(current, predecessor);
+    assert_eq!(lifo.records[current].debt(), predecessor as u64);
+    assert_eq!(lifo.pop(&head), Some(2));
+    assert_eq!(lifo.records[current].debt(), NO_DEBT as u64);
+    assert_eq!(lifo.records[predecessor].refs.load(Acquire), 1);
+
+    let epoch = lifo.record_epoch(predecessor);
+    lifo.retain_epoch_from_record(predecessor, epoch);
+    lifo.release_record(predecessor, 1);
+    assert_eq!(lifo.records[predecessor].refs.load(Acquire), 0);
+    let mut remaining = [
+        lifo.pop(&head).unwrap(),
+        lifo.finish_detached_pop(&head, epoch),
+    ];
+    remaining.sort_unstable();
+    assert_eq!(remaining, [0, 1]);
+    assert!(lifo.is_empty(&head));
+}
+
+#[test]
 fn clearing_a_counted_drain_releases_its_predecessor() {
     let lifo = BankedLifo::new(3, false).unwrap();
     let head = lifo.head(false);
