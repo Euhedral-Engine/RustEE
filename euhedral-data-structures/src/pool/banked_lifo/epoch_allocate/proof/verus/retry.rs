@@ -1,0 +1,80 @@
+// verus: proven
+//! Progress after an unsuccessful bounded epoch scan.
+
+use crate::pool::banked_lifo::BankedLifo;
+use crate::pool::banked_lifo::free_ids::{FreeIds, ceil_words};
+use crate::pool::banked_lifo::trusted::epoch_charges::epoch_charges;
+use crate::pool::banked_lifo::trusted::inventory::{Revision, WordObservation, bitmap_inventory};
+use crate::pool::banked_lifo::trusted::startup::{BankedReady, EpochAllocation};
+use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
+use vstd::prelude::*;
+
+verus! {
+
+broadcast use group_thread_view_axioms;
+
+impl BankedLifo {
+    pub(in crate::pool::banked_lifo) proof fn resume_epoch_scan(
+        &self, tracked ready: &BankedReady, tracked missed: EpochAllocation,
+        prior: Option<bitmap_inventory::samples>, entered: ThreadView, returned: ThreadView,
+    ) -> (tracked retry: (epoch_charges::slots, bitmap_inventory::samples,
+        Ghost<(WordObservation, WordObservation)>))
+        requires
+            self.epoch_storage_started(*ready), self.quota_layout(self.capacity()),
+            missed.charge.is_some(), missed.started.is_none(),
+            missed.charge.unwrap().instance_id() == self.backing_budget(),
+            self.records@.len() <= missed.charge.unwrap().element() < self.epochs@.len(),
+            missed.sweep.is_some() && missed.sweep.unwrap().later.is_some(),
+            self.free_epochs.missed(self.epochs@.len() as usize,
+                ceil_words(self.epochs@.len() as usize as nat), missed.inspected),
+            self.free_epochs.completed(self.epochs@.len() as usize, missed.inspected, missed.sweep.unwrap()),
+            missed.sweep.unwrap().witnessed(self.free_epochs.inventory_id(), self.epochs@.len()),
+            FreeIds::scanned_in(missed.inspected, entered, returned),
+            prior.is_some() ==> FreeIds::follows_floor(prior.unwrap(), missed.sweep.unwrap().first),
+        ensures
+            retry.0 == missed.charge.unwrap(),
+            retry.1.instance_id() == self.free_epochs.inventory_id(),
+            retry.1.key() == retry.1.value().revision,
+            retry.1.value().valid(),
+            prior.is_some() ==> prior.unwrap().key() < retry.1.key(),
+            {
+                let (first, last) = retry.2@;
+                let bound = self.epochs@.len();
+                let word = (ceil_words(bound) - 1) as nat;
+                let directory = self.free_epochs.directory().1;
+                &&& 0 < word < directory.len()
+                &&& first == missed.inspected[0nat] && last == missed.inspected[word]
+                &&& first.witnessed(self.free_epochs.inventory_id(), bound, self.free_epochs.locations(),
+                    0, directory[0].0, directory[0].1)
+                &&& last.witnessed(self.free_epochs.inventory_id(), bound, self.free_epochs.locations(),
+                    word, directory[word as int].0, directory[word as int].1)
+                &&& first.entered.contains(entered) && returned.contains(last.returned)
+                &&& last.entered.contains(first.returned)
+                &&& first.snapshot.key() < retry.1.key()
+                &&& retry.1 == last.snapshot
+                &&& first.observed() == missed.sweep.unwrap().first
+                &&& Revision::of(retry.1) == missed.sweep.unwrap().later.unwrap()
+                &&& retry.1.value().change.is_some()
+                &&& retry.1.value().change.unwrap().valid()
+                &&& self.free_epochs.registered_change(retry.1.value().change.unwrap())
+            },
+    {
+        self.epoch_allocation_range(*ready);
+        let bound = self.epochs@.len() as usize;
+        let length = ceil_words(bound as nat);
+        let last_word = (length - 1) as nat;
+        assert(0 < length);
+        self.free_epochs.missed_word(bound, length, missed.inspected, 0);
+        self.free_epochs.missed_word(bound, length, missed.inspected, last_word);
+        let tracked first = missed.inspected.tracked_borrow(0);
+        let tracked last = missed.inspected.tracked_borrow(last_word);
+        let sweep = missed.sweep.unwrap();
+        assert(first.observed() == sweep.first && last.observed() == sweep.later.unwrap());
+        assert(first.snapshot.key() < last.snapshot.key());
+        assert(last_word > 0);
+        let tracked floor = last.snapshot.clone();
+        (missed.charge.tracked_unwrap(), floor, Ghost((*first, *last)))
+    }
+}
+
+} // verus!
