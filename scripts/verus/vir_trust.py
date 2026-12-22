@@ -527,10 +527,10 @@ def read_proven(root):
     return found, sourced
 
 
-def function_paths(items, crate, proven_paths):
-    """The crate function paths, their source files, and the Exec or Proof bodies from proven files."""
+def function_paths(items, crate):
+    """The crate function paths, their source files, and metadata for Exec and Proof functions."""
     paths, files = set(), set()
-    bodies = set()
+    records = []
     for item in items:
         function = spanned(item, "Function")
         if function is None:
@@ -542,13 +542,32 @@ def function_paths(items, crate, proven_paths):
             files.add(file)
             # Verus retains the relative #[path] spelling in mounted source spans.
             source = posixpath.normpath(file)
-            if source in proven_paths and field(function, ":mode") in ("Exec", "Proof"):
+            if field(function, ":mode") in ("Exec", "Proof"):
                 body = field(function, ":body")
-                if isinstance(body, list) and body:
-                    owning_module = field(function, ":owning_module")
-                    owner_name = module_name(owning_module) if isinstance(owning_module, str) else None
-                    bodies.add((source, module_name(path), owner_name))
-    return paths, files, bodies
+                owning_module = field(function, ":owning_module")
+                owner_name = module_name(owning_module) if isinstance(owning_module, str) else None
+                records.append((source, module_name(path), owner_name, isinstance(body, list) and bool(body)))
+    return paths, files, records
+
+
+def check_client(file, records):
+    """Require the client span, function name, and owning module to agree."""
+    problems = []
+    found_body = False
+    prefix = file.module + "::"
+    for source, path, owner_name, has_body in records:
+        if source != file.path and owner_name != file.module and not path.startswith(prefix):
+            continue
+        if source != file.path or owner_name != file.module or path.rpartition("::")[0] != file.module:
+            problems.append(
+                f"{file.path}: VIR function `{path}` has source `{source}` and owner {owner_name!r}, "
+                f"expected a function in `{file.module}` from this file"
+            )
+            continue
+        found_body |= has_body
+    if not found_body:
+        problems.append(f"{file.path}: no Exec or Proof function body in its module `{file.module}`")
+    return problems
 
 
 def owner(files, module, sourced):
@@ -589,22 +608,23 @@ def check(logs, proven, crates=(), sourced=None):
         if previous != crate:
             problems.append(f"{crate}: VIR log has the same contents as {previous}")
         items = parse(text)
-        by_item = {}
         crate_files = proven.get(crate, [])
-        crate_uses(items, crate, by_item, audited_modules=(file.module for file in crate_files))
-        functions, files, bodies = function_paths(items, crate, {file.path for file in crate_files})
-        if crate in crates and not bodies:
+        functions, files, records = function_paths(items, crate)
+        proven_paths = {file.path for file in crate_files}
+        if crate in crates and not any(has_body and source in proven_paths for source, _, _, has_body in records):
             problems.append(f"{crate}: no Exec or Proof function body from a proven file in its VIR log")
         if not functions:
             problems.append(f"{crate}: the VIR log holds none of the crate's functions")
+        client_problems = [
+            problem for file in crate_files if file.requires_body for problem in check_client(file, records)
+        ]
+        if not functions or client_problems:
+            problems.extend(client_problems)
             continue
+        by_item = {}
+        crate_uses(items, crate, by_item, audited_modules=(file.module for file in crate_files))
         for file in crate_files:
             if file.requires_body:
-                if not any(
-                    source == file.path and owner_name == file.module and path.rpartition("::")[0] == file.module
-                    for source, path, owner_name in bodies
-                ):
-                    problems.append(f"{file.path}: no Exec or Proof function body in its module `{file.module}`")
                 continue
             if file.defines_fn and file.path not in files:
                 problems.append(f"{file.path}: proven, but Verus checked none of its functions")

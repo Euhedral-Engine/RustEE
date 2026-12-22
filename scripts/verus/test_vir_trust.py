@@ -89,16 +89,27 @@ class MountedProofClients(unittest.TestCase):
         path = "c/" + self.CLIENT
         module = "c::t%queues::t%actual_arc_role_control"
         for mode in ("Exec", "Proof"):
-            for name, owner, body in (
-                (module + "::client", "", "(Block)"),
-                (module + "::client", ":owning_module c::t%queues::t%different",
-                 "(Block (> AssertAssume :is_assume true :expr (False) :msg None))"),
-                (module + "::t%nested::client", f":owning_module {module}", "(Block)"),
+            honest = (
+                f'(@ "{path}:1:1: 1:21 (#0)" (Function :name (Fun :path {module}::_VERUS_VERIFIED_client) '
+                f':owning_module {module} :mode {mode} :body (Block)))\n'
+            )
+            self.assertEqual(vir_trust.check({"c": honest}, proven, {"c"}, sourced), [])
+            assume = "(Block (> AssertAssume :is_assume true :expr (False) :msg None))"
+            for source, name, owner in (
+                (path, module + "::client", ""),
+                (path, module + "::client", ":owning_module c::t%queues::t%different"),
+                (path, module + "::t%nested::client", f":owning_module {module}"),
+                ("c/src/queues/mod.rs", module + "::client", f":owning_module {module}"),
+                ("c/src/queues/mod.rs", module + "::client", ":owning_module c::t%queues"),
+                ("c/src/queues/mod.rs", "c::t%queues::other", f":owning_module {module}"),
             ):
-                with self.subTest(mode=mode, name=name, owner=owner):
-                    log = f'(@ "{path}:1:1: 1:21 (#0)" (Function :name (Fun :path {name}) {owner} :mode {mode} :body {body}))'
-                    problems = vir_trust.check({"c": log}, proven, {"c"}, sourced)
-                    self.assertIn(f"{path}: no Exec or Proof function body in its module `{self.MODULE}`", problems)
+                with self.subTest(mode=mode, source=source, name=name, owner=owner):
+                    log = (
+                        f'(@ "{source}:1:1: 1:21 (#0)" (Function :name (Fun :path {name}) '
+                        f'{owner} :mode {mode} :body {assume}))'
+                    )
+                    problems = vir_trust.check({"c": honest + log}, proven, {"c"}, sourced)
+                    self.assertTrue(any(problem.startswith(f"{path}: VIR function") for problem in problems), problems)
 
     def test_unmounted_inactive_mismatched_and_ambiguous_clients_are_rejected(self):
         for declaration, problem in (
