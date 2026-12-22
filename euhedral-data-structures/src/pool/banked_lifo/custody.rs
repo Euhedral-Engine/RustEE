@@ -1047,6 +1047,11 @@ impl BankedLifo {
             retained@.reset() == origin.reset(), retained@.idle(), origin.seen(self.backing_id(), final(vs)@),
             retained@.backing() == if id == FIRST_EPOCH { None } else { Some(self.backing_id()) },
             retained@.charge() == if charge.is_some() { Some(charge.unwrap().element()) } else { None },
+            match *origin {
+                RetainOrigin::Record(source, _, _) =>
+                    retained@.charge().is_some() && retained@.charge().unwrap() != source.key().index as int,
+                RetainOrigin::Lifetime(_) => true,
+            },
         no_unwind
     )]
     #[allow(
@@ -1215,6 +1220,10 @@ impl BankedLifo {
             published@.0.describes(published@.2.value(), published@.2.key(), self.backing_id(), available, final(vs)@),
             published@.2.value().epoch == origin.identity(),
             published@.2.value().epoch_reset == origin.reset(),
+            match *origin {
+                RetainOrigin::Record(source, _, _) => id != source.key().index,
+                RetainOrigin::Lifetime(_) => true,
+            },
             published@.2.value().epoch_backing == if epoch == FIRST_EPOCH { None } else { Some(self.backing_id()) },
             published@.2.value().fields == published@.1@.1,
             published@.1@.0.current(published@.1@.1),
