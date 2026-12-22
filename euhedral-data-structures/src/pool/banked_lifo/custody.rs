@@ -1812,7 +1812,7 @@ impl BankedLifo {
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<Option<ReferenceUnits>>,
             Tracked(records): Tracked<&IdStart::ready>, Tracked(epochs): Tracked<&IdStart::ready>, Ghost(actor): Ghost<Option<nat>>,
-            Tracked(unspent): Tracked<Option<&EscrowRight>>
+            Tracked(unspent): Tracked<Option<EscrowRight>>
             -> outcome: Tracked<(Ghost<(Option<RecordDecrement>, Option<(IdRelease, ThreadView)>)>,
                 Option<RawActorRight>, Option<bitmap_inventory::samples>, Ghost<Option<RawRetainer>>)>
         requires

@@ -767,7 +767,7 @@ impl ReferenceCount {
     #[verus_spec(before =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<ReferenceUnits>, Tracked(backing): Tracked<&BackingInvariant>,
             Tracked(raw): Tracked<Option<&SlotActorCatalog>>, Ghost(actor): Ghost<Option<nat>>,
-            Tracked(unspent): Tracked<Option<&EscrowRight>>
+            Tracked(unspent): Tracked<Option<EscrowRight>>
             -> receipt: Tracked<(Option<(ZeroReferenceCount, RecordLease)>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>,
                 Option<RawActorRight>, Ghost<Option<RawRetainer>>)>
         requires self.wf(), held.acquired(self, old(vs)@, amount), carries_raw(held.token.multiset(), actor),
@@ -864,7 +864,7 @@ impl ReferenceCount {
                         self.log.borrow().append(event.load_timestamp + 1, next, event.store_message_view, &mut writes);
                         let old_model = state.value();
                         if unspent.is_some() {
-                            let tracked right = unspent.tracked_unwrap();
+                            let tracked right = unspent.tracked_borrow();
                             self.model.borrow().observe_unspent_escrow(held.birth, &state, right);
                             assert(old_model.birth_count == amount);
                             assert(!old_model.escrowed);
@@ -930,6 +930,8 @@ impl ReferenceCount {
                             None
                         };
                         if unspent.is_some() && word > amount {
+                            assert(state.value().raw == old_model.raw);
+                            self.model.borrow().reject(held.birth, &mut state, unspent.tracked_unwrap());
                             assert(state.value().raw == old_model.raw);
                             let raw_actor = state.value().raw.dom().choose();
                             let subject = ((held.publication.instance_id(), held.birth), held.publication.value());

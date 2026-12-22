@@ -62,6 +62,7 @@ pub ghost struct RefState {
     pub raw: Map<nat, RawActorRight>,
     pub raw_units: Map<nat, RefUnit>,
     pub escrowed: bool,
+    pub rejected: bool,
 }
 
 impl RefState {
@@ -680,6 +681,14 @@ tokenized_state_machine! {
         }
 
         #[invariant]
+        pub fn rejected_is_raw_only(&self) -> bool {
+            self.state.rejected ==> {
+                &&& 0 < self.state.count <= self.state.raw.dom().len()
+                &&& !self.escrow_rights.dom().contains(self.state.region.first)
+            }
+        }
+
+        #[invariant]
         pub fn zero_ownership(&self) -> bool {
             &&& self.zero.is_some() == (self.state.count == 0)
             &&& self.zero.is_some() ==> self.zero.unwrap() == (self.state.region.first, self.state.start_view)
@@ -691,7 +700,7 @@ tokenized_state_machine! {
                 init slot_catalog = slot_catalog;
                 init record = record;
                 init state = RefState { region: RefRegion { first, last: first }, count: 0, start_view: view, lease: None, publication: None, units: Multiset::empty(), taking_debt: None, attempts: Map::empty(),
-                    birth_count: 0, raw: Map::empty(), raw_units: Map::empty(), escrowed: false };
+                    birth_count: 0, raw: Map::empty(), raw_units: Map::empty(), escrowed: false, rejected: false };
                 init escrow_rights = Map::empty();
                 init raw_rights = Map::empty();
                 init zero = Some((first, view));
@@ -722,7 +731,7 @@ tokenized_state_machine! {
                 update state = RefState {
                     region: RefRegion { first: at, last: at }, count, start_view: message,
                     lease: Some(lease), publication: Some(made), units: introduced, taking_debt: None, attempts: pre.state.attempts,
-                    birth_count: count, raw: Map::empty(), raw_units: Map::empty(), escrowed: false,
+                    birth_count: count, raw: Map::empty(), raw_units: Map::empty(), escrowed: false, rejected: false,
                 };
             }
         }
@@ -752,6 +761,18 @@ tokenized_state_machine! {
                 assert(pre.state.count <= pre.state.birth_count + pre.state.raw.dom().len());
             }
         }
+
+        transition! {
+            reject(birth: nat) {
+                require(pre.state.region.first == birth);
+                require(0 < pre.state.count <= pre.state.raw.dom().len());
+                remove escrow_rights -= [birth => ()];
+                update state = RefState { rejected: true, ..pre.state };
+            }
+        }
+
+        #[inductive(reject)]
+        fn reject_inductive(pre: Self, post: Self, birth: nat) {}
 
         property! {
             observe_raw_pins() {
@@ -835,7 +856,7 @@ tokenized_state_machine! {
                 update state = RefState {
                     region, count: 0, start_view: message, lease: None, publication: None,
                     units: Multiset::empty(), taking_debt: None, attempts: pre.state.attempts,
-                    birth_count: 0, raw: Map::empty(), raw_units: Map::empty(), escrowed: false,
+                    birth_count: 0, raw: Map::empty(), raw_units: Map::empty(), escrowed: false, rejected: false,
                 };
             }
         }
@@ -1007,6 +1028,11 @@ tokenized_state_machine! {
 
         #[inductive(release_some)]
         fn release_some_inductive(pre: Self, post: Self, held: Multiset<RefUnit>, region: RefRegion, actor: Option<nat>) {
+            if pre.state.rejected && actor.is_some() {
+                let id = actor.unwrap();
+                assert(post.state.raw.dom() == pre.state.raw.dom().remove(id));
+                assert(post.state.raw.dom().insert(id) =~= pre.state.raw.dom());
+            }
             assert(post.state.raw_units.dom() =~= post.state.raw.dom());
             assert(post.raw_rights =~= post.state.raw);
             assert forall|other: nat| #[trigger] post.state.raw.dom().contains(other) implies {
@@ -1107,6 +1133,7 @@ impl RawRetainer {
             state.value().publication == Some(decrement.subject.1),
             decrement.subject.1.initial_references() == amount < decrement.before,
             state.value().count == decrement.before - amount,
+            state.value().rejected,
             state.value().raw.dom().contains(actor),
         ensures receipt.witnessed(decrement, model.slot_catalog(), amount),
     {
