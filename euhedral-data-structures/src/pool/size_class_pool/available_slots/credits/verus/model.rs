@@ -15,6 +15,12 @@ use vstd::set_lib::range_set_properties;
 
 verus! {
 
+/// The count edge a caller's affine authorization may be used on.
+pub ghost enum CreditRequest {
+    Reserve,
+    Return,
+}
+
 pub ghost struct CreditEvent {
     pub before: nat,
     pub returned_slot: Option<nat>,
@@ -177,7 +183,7 @@ tokenized_state_machine! {
             pub issued: nat,
 
             #[sharding(map)]
-            pub calls: Map<nat, Option<nat>>,
+            pub calls: Map<nat, CreditRequest>,
 
             #[sharding(map)]
             pub stamps: Map<nat, WordStamps>,
@@ -253,7 +259,7 @@ tokenized_state_machine! {
         }
 
         transition! {
-            issue(request: Option<nat>) {
+            issue(request: CreditRequest) {
                 add calls += [pre.issued => request];
                 update issued = pre.issued + 1;
             }
@@ -263,7 +269,7 @@ tokenized_state_machine! {
             reserve(call: nat, timestamp: nat) {
                 require timestamp == pre.last_credit + 1;
                 update last_credit = timestamp;
-                remove calls -= [call => None];
+                remove calls -= [call => CreditRequest::Reserve];
                 require pre.available > 0;
                 update available = (pre.available - 1) as nat;
                 add reserved += (1);
@@ -275,7 +281,7 @@ tokenized_state_machine! {
             refuse(call: nat, timestamp: nat) {
                 require timestamp == pre.last_credit + 1;
                 update last_credit = timestamp;
-                remove calls -= [call => None];
+                remove calls -= [call => CreditRequest::Reserve];
                 require pre.available == 0;
                 add events (union)= set { (call, timestamp, CreditEvent::admission(0)) };
             }
@@ -311,7 +317,7 @@ tokenized_state_machine! {
             credit_return(idx: nat, call: nat, timestamp: nat) {
                 require timestamp == pre.last_credit + 1;
                 update last_credit = timestamp;
-                remove calls -= [call => Some(idx)];
+                remove calls -= [call => CreditRequest::Return];
                 remove pending_credit -= (Multiset::singleton(idx));
                 update available = pre.available + 1;
                 add events (union)= set { (call, timestamp, CreditEvent { before: pre.available, returned_slot: Some(idx) }) };
@@ -371,7 +377,7 @@ tokenized_state_machine! {
         }
 
         #[inductive(issue)]
-        fn issue_inductive(pre: Self, post: Self, request: Option<nat>) {}
+        fn issue_inductive(pre: Self, post: Self, request: CreditRequest) {}
 
         #[inductive(reserve)]
         fn reserve_inductive(pre: Self, post: Self, call: nat, timestamp: nat) {}

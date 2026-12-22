@@ -15,6 +15,8 @@ use super::{
     BankedLifo, CachePadded, LifoHead, MAX_CLASS_ENTRIES, SizeClassPool, SizeClassPoolCapacityError,
 };
 #[cfg(verus_keep_ghost)]
+use super::{CreditCall, CreditRequest};
+#[cfg(verus_keep_ghost)]
 use crate::atomics::verus::padding::padded_inner;
 use crate::pool::banked_lifo::StorageError;
 use native::{HeadOwner, Issuer, Ready};
@@ -224,6 +226,33 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         self.lifo.slot_actor_id()
     }
 
+    /// Identity of the credit count shared by all classes.
+    pub closed spec fn credit_id(&self) -> InstanceId {
+        self.slots.identity()
+    }
+
+    /// The startup receipt can issue call rights for this pool.
+    pub closed spec fn can_issue_credit(&self, base: int, startup: SizeClassPoolInitial) -> bool {
+        &&& startup.issuer.instance_id() == self.credit_id()
+        &&& self.slots.well_formed(startup_bitmap_namespace(base))
+        &&& self.lifo.storage_ready(startup.banked)
+    }
+
+    /// Issues a distinct affine right before an operation is dispatched.
+    pub proof fn issue_credit(
+        tracked &self, base: int, tracked startup: &mut SizeClassPoolInitial, request: CreditRequest,
+    ) -> (tracked call: CreditCall)
+        requires self.can_issue_credit(base, *old(startup)),
+        ensures
+            self.can_issue_credit(base, *final(startup)),
+            final(startup).credit_calls() == old(startup).credit_calls() + 1,
+            call.instance_id() == self.credit_id(),
+            call.key() == old(startup).credit_calls(),
+            call.value() == request,
+    {
+        self.slots.issue(&mut startup.issuer, request, startup_bitmap_namespace(base))
+    }
+
     pub closed spec fn started(&self, max_entries: usize, base: int, view: ThreadView,
         startup: SizeClassPoolInitial) -> bool {
         let names = startup_namespaces(base);
@@ -240,7 +269,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         &&& !self.lifo.has_initial_slot_actors(startup.banked)
         &&& self.slots.well_formed(names.bitmap)
         &&& self.slots.credit_ns() == names.credit
-        &&& startup.issuer.instance_id() == self.slots.identity()
+        &&& self.can_issue_credit(base, startup)
         &&& startup.credit_calls() == 0
         &&& startup.head_views.len() == CLASSES
         &&& forall|i: nat| i < CLASSES ==> #[trigger] self.class_starts_empty(i, base, view, startup)
@@ -339,6 +368,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 let startup = construction@.1.unwrap();
                 &&& pool.slots() == max_entries
                 &&& pool.heads_ready(base)
+                &&& pool.can_issue_credit(base, startup)
                 &&& startup.credit_calls() == 0
                 &&& pool.started(max_entries, base, construction@.0@, startup)
             },
@@ -382,6 +412,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 let startup = construction@.1.unwrap();
                 &&& pool.slots() == max_entries
                 &&& pool.heads_ready(base)
+                &&& pool.can_issue_credit(base, startup)
                 &&& startup.credit_calls() == 0
                 &&& pool.started(max_entries, base, construction@.0@, startup)
             },

@@ -5,8 +5,12 @@
 use super::super::banked_lifo::trusted::{ActorPhase, SlotActorCatalog, owns_write};
 use super::super::banked_lifo::{BankedLifo, StorageError};
 use bits::low_bits;
+pub use credits::CreditCall;
 #[cfg(verus_keep_ghost)]
 pub(super) use credits::CreditIssuer;
+pub(super) use credits::CreditReceipt;
+#[cfg(verus_keep_ghost)]
+pub use credits::CreditRequest;
 use credits::Credits;
 pub(super) use credits::LinkDirectory;
 #[cfg(verus_keep_ghost)]
@@ -24,7 +28,6 @@ use credits::{
     AvailabilityState, bit_of, initial_bitmap, initial_bitmap_valid, is_free,
     reserved_has_free_bit, word_of, word_value,
 };
-pub(super) use credits::{CreditCall, CreditReceipt};
 use credits::{Seen, SlotState, SlotView};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::group_view_history;
@@ -77,7 +80,7 @@ impl AvailableSlots {
     pub proof fn issue(
         tracked &self,
         tracked issuer: &mut CreditIssuer,
-        request: Option<nat>,
+        request: CreditRequest,
         bitmap_ns: int,
     ) -> (tracked call: CreditCall)
         requires self.wf(bitmap_ns), old(issuer).instance_id() == self.identity(),
@@ -184,7 +187,7 @@ impl AvailableSlots {
         requires
             self.wf(bitmap_ns),
             call.instance_id() == self.identity(),
-            call.value() == None,
+            call.value() == CreditRequest::Reserve,
         ensures
             final(vs)@.contains(old(vs)@),
             result is Err ==> result->Err_0 == value,
@@ -381,7 +384,7 @@ impl AvailableSlots {
             owns_write(self.link_directory(), idx as nat, link, vs@),
             actors.matches(self.slot_actor_id(), ActorPhase::Returning(idx)),
             call.instance_id() == self.identity(),
-            call.value() == Some(idx as nat),
+            call.value() == CreditRequest::Return,
         ensures
             final(vs)@.contains(old(vs)@),
             returned@.receipt.instance_id() == self.identity(),
@@ -481,7 +484,7 @@ impl AvailableSlots {
         requires
             self.wf(ns),
             call.instance_id() == self.identity(),
-            call.value() == None,
+            call.value() == CreditRequest::Reserve,
         ensures
             final(vs)@.contains(old(vs)@),
             out.0 is Some <==> out.1@.0 is Some,

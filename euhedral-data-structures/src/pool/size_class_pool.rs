@@ -21,6 +21,8 @@ mod operations;
 mod value_slots;
 
 #[cfg(verus_keep_ghost)]
+pub use available_slots::{CreditCall, CreditRequest};
+#[cfg(verus_keep_ghost)]
 pub use construction::{SizeClassPoolInitial, class_link_namespace};
 
 verus! {

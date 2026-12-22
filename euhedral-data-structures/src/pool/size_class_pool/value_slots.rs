@@ -17,8 +17,8 @@ use super::available_slots::values::{
 };
 #[cfg(verus_keep_ghost)]
 pub(super) use super::available_slots::{
-    CreditCall, CreditIssuer, LinkDirectory, LinkOwner, PushAdmission, SlotActors, SlotCheckout,
-    SlotLease, SlotReturn,
+    CreditCall, CreditIssuer, CreditRequest, LinkDirectory, LinkOwner, PushAdmission, SlotActors,
+    SlotCheckout, SlotLease, SlotReturn,
 };
 use crate::pool::banked_lifo::StorageError;
 #[cfg(verus_keep_ghost)]
@@ -125,7 +125,7 @@ impl ValueSlots {
     }
 
     pub(super) proof fn issue(
-        tracked &self, tracked issuer: &mut CreditIssuer, request: Option<nat>, bitmap_ns: int,
+        tracked &self, tracked issuer: &mut CreditIssuer, request: CreditRequest, bitmap_ns: int,
     ) -> (tracked call: CreditCall)
         requires self.well_formed(bitmap_ns), old(issuer).instance_id() == self.identity(),
         ensures final(issuer).instance_id() == self.identity(),
@@ -279,7 +279,7 @@ impl ValueSlots {
         with Tracked(vs): Tracked<&mut ViewSeen>, Ghost(bitmap_ns): Ghost<int>, Tracked(call): Tracked<CreditCall>
             -> admission_witness: Tracked<PushAdmission>
         requires self.well_formed(bitmap_ns),
-            call.instance_id() == self.identity(), call.value().is_none(),
+            call.instance_id() == self.identity(), call.value() == CreditRequest::Reserve,
         ensures
             final(vs)@.contains(old(vs)@),
             result is Err ==> result->Err_0 == value,
@@ -385,7 +385,7 @@ impl ValueSlots {
             lease.value_owner().seen(old(vs)@), old(vs)@.contains(lease.released_view()),
             self.owns_link(idx, link, old(vs)@),
             actors.matches(self.slot_actor_id(), ActorPhase::Returning(idx)),
-            call.instance_id() == self.identity(), call.value() == Some(idx as nat),
+            call.instance_id() == self.identity(), call.value() == CreditRequest::Return,
         ensures
             returned@.receipt.instance_id() == self.identity(),
             returned@.receipt.element().0 == call.key(),

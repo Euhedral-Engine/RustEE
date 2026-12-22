@@ -10,11 +10,13 @@ The [accounting model](../../src/pool/size_class_pool/available_slots/credits/ve
 partitions capacity among available credits, unclaimed reservations, pending
 credits, and held slots. The [count proof](../../src/pool/size_class_pool/available_slots/credits.rs)
 connects acquisition and return receipts to a machine-issued call right and
-one read-modify-write. The caller holds the issuer separately from the pool.
-Each count transition consumes one right and advances the machine's timestamp
-to the same new message as the atomic. A zero-to-zero CAS confirms exhaustion in the count's
-modification order. Returning a credit consumes the pending return for the
-same slot. [Class admission](../../src/pool/size_class_pool/available_slots.rs)
+one read-modify-write. The caller can issue distinct reserve and return
+rights from the startup receipt before dispatching operations. A return
+right has no slot until the bitmap release supplies that slot's pending
+credit. Each count transition consumes one right and advances the
+machine's timestamp to the same new message as the atomic. A zero-to-zero
+CAS confirms exhaustion in the count's modification order. Returning a
+credit consumes the pending return for the same slot. [Class admission](../../src/pool/size_class_pool/available_slots.rs)
 checks the class before taking a credit and passes the rejected value back
 unchanged. A valid class without capacity returns the full receipt. Successful
 admission carries both the reservation receipt and ownership of the claimed slot.
