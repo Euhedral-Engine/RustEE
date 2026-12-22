@@ -510,6 +510,7 @@ impl TaggedHead {
                     let ghost preceding = held;
                     let tracked messages = advance_cohort(roots, self.invariant@.constant(),
                         before, &point, &mut held, preceding, word, word, step);
+                    assert(messages.1.value().debt == messages.0.value().debt) by {};
                     if floor.is_some() {
                         assert(floor.unwrap().key() <= step.load_timestamp);
                     }
