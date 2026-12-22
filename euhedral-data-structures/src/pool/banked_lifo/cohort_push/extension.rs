@@ -11,6 +11,8 @@ use super::super::references::ReferenceCount;
 #[cfg(verus_keep_ghost)]
 use super::super::tagged::tag;
 #[cfg(verus_keep_ghost)]
+use super::super::trusted::active_chain::{EpochRegistration, root_epoch};
+#[cfg(verus_keep_ghost)]
 use super::super::trusted::backings::RecordSupport;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::chain::owns_write;
@@ -19,7 +21,9 @@ use super::super::trusted::epoch_refs::RetainOrigin;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::inventory::bitmap_inventory;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::root_records::{CohortAction, CohortRecords, RootProposal};
+use super::super::trusted::root_records::{
+    CohortAction, CohortRecords, RootProposal, registered_epoch,
+};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::startup::{BankedReady, RecordAllocation};
 #[cfg(verus_keep_ghost)]
@@ -69,6 +73,8 @@ impl BankedLifo {
                 &&& head.fast.tagged.observes(mark.element().1.word, *mark, old(view)@)
                 &&& source.snapshot().is_none()
                 &&& origin.identity() == head.fast.tagged.inline_registration().identity
+                &&& Some(origin.reset()) == head.fast.tagged.inline_registration().inline_reset
+                &&& head.initial_epoch.initial_seen(old(view)@)
                 &&& origin.record_namespace().is_none()
             } else {
                 let record = self.records@[previous as int];
@@ -78,6 +84,8 @@ impl BankedLifo {
                 &&& source.snapshot().is_some() && source.for_registry(self.backing_id())
                 &&& source.snapshot().unwrap().acquired(record.ref_count(), old(view)@, 1)
                 &&& Some(source.snapshot().unwrap().publication.value()) == observed.value().publication
+                &&& registered_epoch(source.snapshot().unwrap().publication.value(), self.free_epochs.keys(),
+                    head.fast.tagged.inline_registration())
                 &&& Some((source.snapshot().unwrap().publication.instance_id(), source.snapshot().unwrap().birth)) == observed.value().identity
                 &&& origin.identity() == source.snapshot().unwrap().publication.value().epoch
                 &&& origin.reset() == source.snapshot().unwrap().publication.value().epoch_reset
@@ -115,6 +123,10 @@ impl BankedLifo {
                 &&& proposal.0.value().view == final(view)@
                 &&& proposal.0.value().fields.slot.point.hist().get_value(proposal.0.value().fields.slot.last) == Some(slot)
                 &&& proposal.0.value().epoch == origin.identity() && proposal.0.value().epoch_reset == origin.reset()
+                &&& EpochRegistration::described_by(proposal.0.value())
+                &&& EpochRegistration::from_record(proposal.0.value())
+                    == root_epoch(head.fast.tagged.inline_registration(), observed.value().publication)
+                &&& registered_epoch(proposal.0.value(), self.free_epochs.keys(), head.fast.tagged.inline_registration())
                 &&& CohortRecords::proposed_root(self.encoding, (available, previous), ((available + 1) as u32, index),
                     self.free_records.start_id(), CohortAction::Push, Some(proposal), final(view)@, self.backing_id())
             } else {
@@ -145,6 +157,10 @@ impl BankedLifo {
             self.project_epoch_identity(origin.identity().index(), origin.identity());
             self.epoch_allocation_range(*ready);
             let ghost entered = view@;
+            if previous == FIRST_EPOCH {
+                let ghost inline = head.initial_epoch.inline_publication(entered);
+                assert(inline.reset == origin.reset());
+            }
             let tracked records = ready.borrow_records();
             let tracked epochs = ready.borrow_epochs();
             let tracked attempt;

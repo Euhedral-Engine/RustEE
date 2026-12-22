@@ -16,7 +16,7 @@ use super::super::trusted::refs_model::ReferenceUnits;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::rejected_records::covers_handoff;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::root_records::{RootProposal, debt_on_head};
+use super::super::trusted::root_records::{RootProposal, candidate_key, debt_on_head};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::startup::BankedReady;
 #[cfg(verus_keep_ghost)]
@@ -76,6 +76,10 @@ impl BankedLifo {
                 &&& CandidateLoan::installation_witness(
                     loan.occupation(), &head.fast.tagged, settled@.comparison, old(view)@, settled@.compared)
                 &&& settled@.comparison.roots.unwrap().1.value().publication == Some(proposal.0.value())
+                &&& settled@.comparison.roots.unwrap().1.value().identity == Some(candidate_key(proposal.0))
+                &&& settled@.comparison.roots.unwrap().1.value().tip.1 == Some(edit.owner.unwrap().publication())
+                &&& settled@.comparison.before.hist().is_max_timestamp(settled@.comparison.event.load_timestamp)
+                &&& settled@.comparison.after.hist().is_max_timestamp(settled@.comparison.event.load_timestamp + 1)
                 &&& settled@.retry.is_none() && settled@.raw.is_none()
                 &&& settled@.idle.is_none() && settled@.actor.is_none()
                 &&& settled@.revision.is_none() && settled@.retainer.is_none() && settled@.handoff.is_none()
@@ -110,6 +114,8 @@ impl BankedLifo {
                 &&& dec.witnessed(self.records@[id as int].ref_count(), (available as u64 + 1) as u64, settled@.compared)
                 &&& final(view)@.contains(dec.view)
                 &&& returned.is_some() == settled@.revision.is_some()
+                &&& returned.is_some() == (dec.before == available as u64 + 1)
+                &&& returned.is_some() == dec.zero.is_some()
                 &&& settled@.retainer.is_some() == returned.is_none()
                 &&& settled@.handoff.is_some() == returned.is_none()
                 &&& if returned.is_some() {
