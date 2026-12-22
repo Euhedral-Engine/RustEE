@@ -110,3 +110,19 @@ transfers each pair to the detached chain exactly once. The drain guard
 holds each pair until it is returned, including if the callback unwinds.
 These obligations also apply when the head changes representation while
 an operation is delayed.
+
+## Drain return rights
+
+The caller uses the startup issuer to preissue a batch of independent
+return rights. The batch holds one right for each call ID between its
+cursor and its end. An empty path can return the whole batch unchanged.
+A single-slot caller can use its existing return call as a one-entry batch.
+[Return rights](../../src/pool/size_class_pool/proof/verus/mod.rs)
+
+The checked slot return takes the next right along with the slot's
+published value, link owner, returning actor, and idle raw-pin right.
+It runs the existing bitmap release and credit update, then returns the
+receipt for that slot and call ID with the untouched suffix of rights.
+The detached-chain walk and its unwind guard supply the slot custody
+when those operations are composed with this return.
+[Slot return proof](../../src/pool/size_class_pool/return_slot.rs)

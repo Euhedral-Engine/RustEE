@@ -73,7 +73,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         let head = self.find_class_head(class)?;
         let idx = self.lifo.pop(head)?;
         let value = self.slots.read(idx);
-        self.slots.release(idx);
+        self.return_next_slot(idx);
         Some(value)
     }
 

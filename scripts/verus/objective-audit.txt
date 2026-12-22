@@ -368,3 +368,4 @@ vstd/tokens.rs SetToken objective
 euhedral-data-structures/src/pool/size_class_pool/construction.rs HeadProgress objective
 euhedral-data-structures/src/pool/size_class_pool/construction.rs SizeClassPoolInitial objective
 euhedral-data-structures/src/pool/size_class_pool/construction.rs StartupNamespaces objective
+euhedral-data-structures/src/pool/size_class_pool/proof/verus/mod.rs ReturnRights objective

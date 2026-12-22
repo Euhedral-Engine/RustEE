@@ -231,6 +231,10 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         self.slots.identity()
     }
 
+    pub(super) proof fn project_credit_id(&self)
+        ensures self.credit_id() == self.slots.identity(),
+    {}
+
     /// The startup receipt can issue call rights for this pool.
     pub closed spec fn can_issue_credit(&self, base: int, startup: SizeClassPoolInitial) -> bool {
         &&& startup.issuer.instance_id() == self.credit_id()
