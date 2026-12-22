@@ -14,7 +14,7 @@ mod assembly;
 mod boxed_storage;
 mod compact_allocation;
 mod compact_payload;
-mod empty_slots;
+pub(super) mod empty_slots;
 mod reuse;
 mod ring;
 mod slot_link;
@@ -242,7 +242,7 @@ impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {
 
 impl<T, S: SlotStorage<T>> Chunk<T, S> {
     pub(crate) fn with_consumer_entry(len: usize, entered: bool) -> Box<Self> {
-        Self::assemble(S::boxed_empty(len), entered)
+        Self::assemble(empty_slots::boxed_empty::<S>(len), entered)
     }
 }
 
