@@ -57,6 +57,21 @@ impl<T, S: SlotStorage<T>> InitialChunk<T, S> {
         (&self.allocation, &self.head)
     }
 
+    pub(super) proof fn tail_loan<'a>(
+        tracked &'a self, head: CellId, tail: CellId, pointer: *mut Chunk<T, S>, slots: Seq<S>,
+    ) -> (tracked out: (&'a ChunkLease<T, S>, &'a AtomicPointsTo<*mut Chunk<T, S>>, Ghost<nat>))
+        requires self.binds(head, tail, pointer, slots),
+        ensures
+            out.0.binds(pointer), out.0.chunk_value().slot_values() == slots,
+            self.seen().contains(out.0.initialized_at()), out.1.loc() == tail,
+            out.1.hist().contains_timestamp(out.2@), out.1.hist().value(out.2@) == pointer,
+            forall |stamp: nat| #[trigger] out.1.hist().contains_timestamp(stamp) ==> stamp == out.2@,
+    {
+        assert forall |stamp: nat| #[trigger] self.tail.hist().contains_timestamp(stamp)
+            implies stamp == self.tail_stamp by {};
+        (&self.allocation, &self.tail, Ghost(self.tail_stamp))
+    }
+
     pub(super) proof fn new(
         tracked allocation: ChunkLease<T, S>,
         tracked visible: ViewSeen,

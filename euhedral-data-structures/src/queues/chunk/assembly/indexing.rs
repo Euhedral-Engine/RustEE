@@ -18,4 +18,18 @@ impl<T, S: SlotStorage<T>> Chunk<T, S> {
         // SAFETY: The caller proved this index is in the slot array.
         unsafe { self.slots.get_unchecked(index) }
     }
+
+    #[inline(always)]
+    #[allow(
+        dead_code,
+        reason = "the checked terminal client borrows the original slice"
+    )]
+    #[verus_spec(slots =>
+        ensures slots@ == old(self).slot_values(), final(slots)@ == final(self).slot_values(),
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::queues::chunk) fn terminal_slots(&mut self) -> &mut [S] {
+        &mut self.slots
+    }
 }

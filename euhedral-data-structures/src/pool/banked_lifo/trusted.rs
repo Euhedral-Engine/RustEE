@@ -62,6 +62,7 @@ pub(super) mod WordIds {
     pub type Instance = ();
     pub type free = ();
     pub type stamps = ();
+    pub type writes = ();
 }
 #[cfg(verus_keep_ghost)]
 #[path = "verus/id_start.rs"]

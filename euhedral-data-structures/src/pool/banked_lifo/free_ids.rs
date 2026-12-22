@@ -27,7 +27,12 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::set_lib::range_set_properties;
 
+#[cfg(verus_keep_ghost)]
+mod proof;
 mod word;
+
+#[cfg(verus_keep_ghost)]
+use proof::verus::progress::WordConflict;
 
 use super::trusted::MetadataKey;
 pub(super) use word::FreeWord;
@@ -811,12 +816,23 @@ impl FreeIds {
             Tracked(inventory): Tracked<&Inventory>, Tracked(prior): Tracked<Option<&bitmap_inventory::samples>>,
             Tracked(charge): Tracked<Option<epoch_charges::slots>>
             -> held: Tracked<(Option<IdLease>, Option<WordObservation>, Option<MetadataVacancy>,
-                Option<bitmap_inventory::samples>, Option<epoch_charges::slots>, Option<EpochAnchorNumber>)>
+                Option<bitmap_inventory::samples>, Option<epoch_charges::slots>, Option<EpochAnchorNumber>,
+                Ghost<(nat, nat, Option<WordConflict>)>)>
         requires word.wf(), word.matches_inventory(inventory), inventory.accepts_charge(charge),
             ready.instance_id() == word.start_id(),
             prior.is_some() ==> prior.unwrap().instance_id() == inventory.id(),
         ensures
             final(vs)@.contains(old(vs)@),
+            {
+                let (initial, retries, last) = held@.6@;
+                &&& last.is_some() == (retries > 0)
+                &&& last.is_some() ==> {
+                    let conflict = last.unwrap();
+                    &&& conflict.point.loc() == word.loc()
+                    &&& conflict.changed()
+                    &&& initial + retries <= conflict.at
+                }
+            },
             match out {
                 Some(bit) => {
                     &&& bit < 64
@@ -866,17 +882,31 @@ impl FreeIds {
     fn claim_word(word: &FreeWord, mask: u64) -> Option<u32> {
         proof_decl! {
             let ghost initial = vs@;
-            let ghost _initial_read;
+            let tracked read;
             let tracked mut pending_charge = charge;
         }
         let mut current = {
-            proof_with! { Tracked(&mut *vs) => Ghost(_initial_read) }
+            proof_with! { Tracked(&mut *vs) => Tracked(read) }
             word.read()
         };
+        proof_decl! {
+            let ghost first = read.1.at();
+            let tracked mut previous = read.1;
+            let ghost mut retries = 0nat;
+            let ghost mut last: Option<WordConflict> = None;
+        }
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant word.wf(), word.matches_inventory(inventory), initial == old(vs)@, vs@.contains(initial),
                 ready.instance_id() == word.start_id(),
                 inventory.accepts_charge(charge), pending_charge == charge,
+                previous.witnessed(word.identity(), word.loc()), previous.bits() == current,
+                first <= previous.at(), vs@.contains(previous.view),
+                last.is_some() == (retries > 0),
+                last.is_some() ==> {
+                    &&& last.unwrap().point.loc() == word.loc()
+                    &&& last.unwrap().changed()
+                    &&& first + retries <= last.unwrap().at <= previous.at()
+                },
                 prior.is_some() ==> prior.unwrap().instance_id() == inventory.id(),
         ))]
         loop {
@@ -884,7 +914,7 @@ impl FreeIds {
             if options == 0 {
                 proof_decl! { let tracked seen; let ghost entered = vs@; }
                 current = {
-                    proof_with! { Tracked(&mut *vs), Tracked(inventory), Tracked(prior), Tracked(pending_charge) => Tracked(seen) }
+                    proof_with! { Tracked(&mut *vs), Tracked(inventory), Tracked(prior), Tracked(pending_charge), Tracked(&previous) => Tracked(seen) }
                     word.sample()
                 };
                 proof! { pending_charge = seen.4; }
@@ -896,11 +926,19 @@ impl FreeIds {
                                 word_sample: seen.0, snapshot: seen.2, charges: seen.3@, entered, returned: vs@,
                                 before: atomic.0, after: atomic.1, event: atomic.2,
                             };
-                            let tracked held = (None, Some(missed), None, None, pending_charge, None);
+                            let tracked held = (None, Some(missed), None, None, pending_charge, None,
+                                Ghost((first, retries, last)));
                         }
                         proof_with! { |= Tracked(held) }
                         None
                     };
+                }
+                proof! {
+                    assert(previous.bits() & mask == 0 && seen.5.bits() & mask != 0);
+                    let conflict = word.read_progress(&previous, &seen.5, entered);
+                    retries = retries + 1;
+                    last = Some(conflict);
+                    previous = seen.5;
                 }
                 continue;
             }
@@ -914,7 +952,7 @@ impl FreeIds {
             proof_decl! { let ghost entered = vs@; }
             let attempt = {
                 proof_with! { Tracked(&mut *vs), Tracked(ready), Tracked(inventory),
-                Tracked(pending_charge) => Tracked(claim) }
+                Tracked(pending_charge), Tracked(&previous) => Tracked(claim) }
                 word.claim(current, bit)
             };
             match attempt {
@@ -925,13 +963,19 @@ impl FreeIds {
                             let change = claim.3.unwrap().value().change.unwrap();
                             assert(change.acquired(lease.unwrap(), entered, vs@));
                         }
-                        proof_decl! { let tracked held = (lease, None, zero, claim.3, claim.4, claim.5); }
+                        proof_decl! { let tracked held = (lease, None, zero, claim.3, claim.4, claim.5, Ghost((first, retries, last))); }
                         proof_with! { |= Tracked(held) }
                         Some(bit)
                     };
                 }
                 Err(actual) => {
-                    proof! { pending_charge = claim.4; }
+                    proof! {
+                        pending_charge = claim.4;
+                        let conflict = word.read_progress(&previous, &claim.6, entered);
+                        retries = retries + 1;
+                        last = Some(conflict);
+                        previous = claim.6;
+                    }
                     current = actual;
                 }
             }
