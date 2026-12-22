@@ -72,13 +72,16 @@ idle side rights and the view that covers their initialization. The
 narrow native boundary. Its audited contract preserves the initialized
 cells in order.
 
-The [queue callers](../../src/queues/core.rs) supply exclusive operation
-rights, preserve each side's view across a handoff, and supply a uniquely
-owned retired chunk with empty slots and a null successor. The consumer
-role or multi-consumer claim supplies the return right. The producer role
-or resize claim supplies the allocation right. The remaining dispatch
-proof must retain the constructor's rights and carry them with those roles
-through returns, allocations, and final cleanup.
+The [queue callers](../../src/queues/core.rs) must supply exclusive
+operation rights and preserve each side's view across a handoff. The
+consumer role or multi-consumer claim must carry the return right. The
+producer role or resize claim must carry the allocation right. The
+[current Core constructor](../../src/queues/core/assembly.rs) discards the
+recycler's initial rights and uses an unrestricted payload predicate.
+Verified dispatch still needs to retain those rights through returns,
+allocations, and final cleanup. It must also establish that each returned
+chunk is uniquely owned, with empty slots and a null successor, and
+preserve those facts until the allocator recovers it.
 
 Exclusive teardown consumes both idle rights and takes the exact head and
 tail snapshot while preserving the physical ring. Its wrapping distance is
