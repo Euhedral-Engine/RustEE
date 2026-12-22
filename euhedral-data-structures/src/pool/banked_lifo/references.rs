@@ -46,7 +46,7 @@ use super::trusted::refs_model::{
 #[cfg(verus_keep_ghost)]
 use super::trusted::root_records::{RootBudget, RootPinSource, RootZeroProgress};
 #[cfg(verus_keep_ghost)]
-use super::trusted::rejected_records::{RejectedRecord, RejectedRow};
+use super::trusted::rejected_records::RejectedRow;
 #[cfg(verus_keep_ghost)]
 use super::trusted::wrapping_sub;
 use super::trusted::{CountLog, CountWrites, MetadataKey, RefModel};
@@ -130,6 +130,7 @@ pub(super) open spec fn rejected_state(key: Key, state: State) -> bool {
         &&& row.instance_id() == backing
         &&& row.key() == (record.refs.1, phase.first)
         &&& row.value().binding == model.value().publication.unwrap().binding
+        &&& row.value().at <= phase.last
         &&& row.value().raw == Some(model.value().raw_units.dom())
     }
 }
@@ -743,8 +744,8 @@ impl ReferenceCount {
                         if rejected.is_some() {
                             let tracked row = rejected.tracked_unwrap();
                             model.observe_rejected_raw(&state);
-                            let next = RejectedRecord { binding: row.value().binding, raw: Some(state.value().raw_units.dom()) };
-                            rejected = Some(registered.0.update_rejected_raw(row.key(), row.value(), next, &mut registered.1, row));
+                            let tracked update = model.register_coverage_update(&mut state);
+                            rejected = Some(registered.0.apply_coverage(&mut registered.1, row, update));
                         }
                         model.bounded_count(&state);
                         preserve_history_bound(before, point, event.load_timestamp + 1, next, event.store_message_view,
@@ -957,8 +958,8 @@ impl ReferenceCount {
                             }
                             let tracked retiring = if rejected.is_some() {
                                 let tracked row = rejected.tracked_unwrap();
-                                let next = RejectedRecord { binding: row.value().binding, raw: None };
-                                Some(registered.0.update_rejected_raw(row.key(), row.value(), next, &mut registered.1, row))
+                                let tracked update = self.model.borrow().register_coverage_update(&mut state);
+                                Some(registered.0.apply_coverage(&mut registered.1, row, update))
                             } else { None };
                             rejected = None;
                             zero = Some((ZeroReferenceCount::from_count(receipt, point, retiring), lease));
@@ -994,8 +995,8 @@ impl ReferenceCount {
                             if rejected.is_some() {
                                 let tracked row = rejected.tracked_unwrap();
                                 self.model.borrow().observe_rejected_raw(&state);
-                                let next = RejectedRecord { binding: row.value().binding, raw: Some(state.value().raw_units.dom()) };
-                                rejected = Some(registered.0.update_rejected_raw(row.key(), row.value(), next, &mut registered.1, row));
+                                let tracked update = self.model.borrow().register_coverage_update(&mut state);
+                                rejected = Some(registered.0.apply_coverage(&mut registered.1, row, update));
                             }
                         }
                         evidence = (before, point, event);

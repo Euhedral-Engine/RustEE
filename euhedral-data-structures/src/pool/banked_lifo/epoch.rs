@@ -621,7 +621,7 @@ impl Epoch {
             let tracked (bit, vacancy) = slot.for_return(ids, id, ready, zero, vs@);
             let tracked released;
         }
-        proof_with! { Tracked(vs), Tracked(bit), Tracked(Some(vacancy)), Tracked(Some(number)) => Tracked(released) }
+        proof_with! { Tracked(vs), Tracked(bit), Tracked(Some(vacancy)), Tracked(Some(number)), Tracked(None) => Tracked(released) }
         ids.release(id);
         proof_decl! {
             let tracked charge = released.2.tracked_unwrap();

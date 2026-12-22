@@ -572,7 +572,7 @@ impl Record {
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(zero): Tracked<ZeroReferenceCount>,
             Tracked(lease): Tracked<RecordLease>, Tracked(ready): Tracked<&IdStart::ready>,
-            Tracked(retired): Tracked<Option<EpochRetirement>>
+            Tracked(retired): Tracked<Option<EpochRetirement>>, Tracked(backing): Tracked<&BackingInvariant>
             -> returned: Tracked<(Ghost<IdRelease>, bitmap_inventory::samples)>
         requires
             self.wf(), ids.wf(), ids.started(*ready), ids.anchor_budget().is_none(),
@@ -580,7 +580,8 @@ impl Record {
             ids.keys().dom().contains(id as nat), ids.keys()[id as nat] == self.key(),
             lease.registered(), lease.key() == self.key(), lease.writer_matches(),
             zero.ready(self.ref_count(), old(vs)@), lease.fields().seen(old(vs)@),
-            lease.can_return_epoch(retired),
+            lease.can_return_epoch(retired), backing.namespace() != ids.namespace(),
+            zero.can_return(lease.binding().occupation, Some(backing.constant().1)),
         ensures
             final(vs)@.contains(old(vs)@),
             ids.released_at_revision(id, returned@.0@, returned@.1, old(vs)@, final(vs)@),
@@ -601,7 +602,7 @@ impl Record {
         proof_decl! {
             let tracked vacancy = MetadataVacancy::for_record(vacant);
         }
-        proof_with! { Tracked(vs), Tracked(bit), Tracked(Some(vacancy)), Tracked(None) => Tracked(released) }
+        proof_with! { Tracked(vs), Tracked(bit), Tracked(Some(vacancy)), Tracked(None), Tracked(Some(backing)) => Tracked(released) }
         ids.release(id);
         proof_decl! { let tracked returned = (released.0, released.1); }
         proof_with! { |= Tracked(returned) }

@@ -1205,7 +1205,8 @@ impl ZeroReferenceCount {
     {
         if self.retiring.is_some() {
             let tracked row = self.retiring.tracked_take();
-            let tracked _birth = backing.0.release_rejected(row.key(), row.value(), &mut backing.1, row);
+            let tracked inventory_return = sample.clone();
+            backing.0.release_rejected(row.key(), row.value(), inventory_return, &mut backing.1, row, inventory_return);
             self.retirement_returned = true;
         }
     }

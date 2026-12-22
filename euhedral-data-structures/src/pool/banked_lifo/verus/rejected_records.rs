@@ -8,7 +8,7 @@ use super::UniqueKeyValueToken;
 use super::backings::backings;
 use super::inventory::bitmap_inventory;
 use super::metadata::MetadataBinding;
-use super::refs_model::{RejectedBirth, RejectedCoverage, ref_model};
+use super::refs_model::{CoverageUpdate, RejectedBirth, RejectedCoverage, ref_model};
 
 verus! {
 
@@ -25,6 +25,10 @@ pub type RejectedKey = (InstanceId, nat);
 pub type RejectedRow = backings::rejected_rows;
 
 impl RejectedRecord {
+    pub open spec fn from_update(update: RejectedCoverage) -> Self {
+        Self { binding: update.binding, birth: update.birth, at: update.at, raw: update.raw }
+    }
+
     pub open spec fn valid(self, key: RejectedKey) -> bool {
         &&& self.binding.key.refs.1 == key.0 && self.birth == key.1
         &&& !self.binding.key.is_epoch
@@ -50,6 +54,23 @@ impl RejectedRecord {
 }
 
 impl backings::Instance {
+    pub(in crate::pool::banked_lifo) proof fn apply_coverage(
+        tracked &self, tracked state: &mut backings::state, tracked row: RejectedRow, tracked update: CoverageUpdate,
+    ) -> (tracked next: RejectedRow)
+        requires
+            old(state).instance_id() == self.id(), row.instance_id() == self.id(),
+            row.value().raw.is_some() && row.value().binding == update.value().binding,
+            row.key() == (update.instance_id(), update.value().birth),
+            row.value().at < update.value().at && update.key() == update.value().at,
+            RejectedRecord::from_update(update.value()).valid(row.key()),
+        ensures
+            final(state).instance_id() == self.id(), next.instance_id() == self.id(),
+            next.key() == row.key() && next.value() == RejectedRecord::from_update(update.value()),
+    {
+        self.update_rejected_raw(row.key(), row.value(), RejectedRecord::from_update(update.value()), update,
+            state, row, update)
+    }
+
     pub(in crate::pool::banked_lifo) proof fn hand_off(
         tracked &self, tracked current: &mut backings::state,
         tracked mut birth: RejectedBirth,

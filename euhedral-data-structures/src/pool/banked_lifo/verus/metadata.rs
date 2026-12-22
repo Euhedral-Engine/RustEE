@@ -19,7 +19,7 @@ use super::id_model::{IdLease, OccupationId, registered_anchor};
 use super::record_fields::VacantRecord;
 use super::backings::{BackingInvariant, BackingPred};
 use super::inventory::bitmap_inventory;
-use vstd::invariant::open_atomic_invariant_in_proof;
+use vstd::open_atomic_invariant_in_proof;
 use vstd::invariant::OpenInvariantCredit;
 
 verus! {
@@ -119,6 +119,14 @@ pub tracked struct MetadataVacancy {
 }
 
 impl MetadataVacancy {
+    pub(in crate::pool::banked_lifo) open spec fn retirement_registry(backing: Option<&BackingInvariant>) -> Option<InstanceId> {
+        if backing.is_some() { Some(backing.unwrap().constant().1) } else { None }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn retirement_namespaces(backing: Option<&BackingInvariant>) -> ISet<int> {
+        if backing.is_some() { iset![backing.unwrap().namespace()] } else { ISet::empty() }
+    }
+
     pub(in crate::pool::banked_lifo) proof fn for_record(tracked record: VacantRecord)
         -> (tracked vacancy: Self)
         ensures
@@ -166,13 +174,13 @@ impl MetadataVacancy {
         tracked credit: OpenInvariantCredit,
     ) -> (tracked ready: Self)
         requires
-            self.returnable(key, view, id, backing.map(|b: &BackingInvariant| b.constant().1)),
+            self.returnable(key, view, id, Self::retirement_registry(backing)),
             sample.instance_id() == id.inventory, sample.value().valid(),
             sample.value().changed_birth == Some(id.birth),
             sample.value().change.is_some() && sample.value().change.unwrap().available,
             sample.value().change.unwrap().index() == id.index,
         ensures ready.ready_at(key, view),
-        opens_invariants if backing.is_some() { iset![backing.unwrap().namespace()] } else { ISet::empty() },
+        opens_invariants Self::retirement_namespaces(backing),
     {
         if !key.is_epoch {
             let tracked mut record = self.record.tracked_take();

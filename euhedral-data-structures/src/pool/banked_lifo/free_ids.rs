@@ -6,6 +6,8 @@ use super::trusted::axiom_u64_trailing_zeros;
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_anchors::EpochAnchorNumber;
 #[cfg(verus_keep_ghost)]
+use super::trusted::backings::BackingInvariant;
+#[cfg(verus_keep_ghost)]
 use super::trusted::epoch_charges::epoch_charges;
 #[cfg(verus_keep_ghost)]
 use super::trusted::id_model::{IdLease, IdRelease, has_bit, registered_anchor};
@@ -1002,10 +1004,14 @@ impl FreeIds {
 
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(token): Tracked<IdLease>,
-            Tracked(zero): Tracked<Option<MetadataVacancy>>, Tracked(number): Tracked<Option<EpochAnchorNumber>>
-            -> released: Tracked<(Ghost<IdRelease>, bitmap_inventory::samples, Option<epoch_charges::slots>)>
-        requires self.wf(), self.owns(index, token), self.returns_zero(index as nat, zero, old(vs)@),
-            self.owns_number(token, number),
+            Tracked(zero): Tracked<Option<MetadataVacancy>>, Tracked(number): Tracked<Option<EpochAnchorNumber>>,
+            Tracked(backing): Tracked<Option<&BackingInvariant>>
+            -> released: Tracked<(Ghost<IdRelease>, bitmap_inventory::samples, Option<epoch_charges::slots>, Ghost<Option<MetadataVacancy>>)>
+        requires self.wf(), self.owns(index, token), self.owns_number(token, number),
+            zero.is_some() == self.keys().dom().contains(index as nat),
+            zero.is_some() ==> zero.unwrap().returnable(self.keys()[index as nat], old(vs)@,
+                token.occupation_id(), MetadataVacancy::retirement_registry(backing)),
+            backing.is_some() ==> backing.unwrap().namespace() != self.namespace(),
         ensures
             final(vs)@.contains(old(vs)@),
             self.released(index, released@.0@, old(vs)@, final(vs)@),
@@ -1013,7 +1019,7 @@ impl FreeIds {
             self.accepts_charge(released@.2),
             released@.2.is_some() == number.is_some(),
             number.is_some() ==> released@.2.unwrap().element() == number.unwrap().value(),
-            self.returns_zero(index as nat, zero, released@.0@.event.store_message_view),
+            self.returns_zero(index as nat, released@.3@, released@.0@.event.store_message_view),
             released@.1.instance_id() == self.inventory_id() && released@.1.value().valid(),
             released@.1.key() == released@.1.value().revision,
             released@.1.value().change.is_some(),
@@ -1048,7 +1054,7 @@ impl FreeIds {
         }
         proof_decl! { let tracked released; }
         let before = {
-            proof_with! { Tracked(vs), Tracked(token), Tracked(zero), Tracked(self.inventory.borrow()), Tracked(number) => Tracked(released) }
+            proof_with! { Tracked(vs), Tracked(token), Tracked(zero), Tracked(self.inventory.borrow()), Tracked(number), Tracked(backing) => Tracked(released) }
             word.release(bit)
         };
         proof! {

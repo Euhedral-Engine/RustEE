@@ -450,6 +450,7 @@ impl BankedLifo {
         &&& self.slot_actor_capacity() == self.capacity()
         &&& self.records@[id as int].ref_count().epoch_ids() == self.free_epochs.start_id()
         &&& self.records@[id as int].ref_count().namespace() != self.backing_namespace()
+        &&& self.free_records.namespace() != self.backing_namespace()
         &&& self.records@[id as int].ref_count().namespace() < self.free_epochs.inventory_namespace()
         &&& self.records@[id as int].key().registry == self.free_records.start_id()
     }
@@ -468,6 +469,7 @@ impl BankedLifo {
             self.free_records.wf(), self.free_records.anchor_budget().is_none(),
             self.free_records.capacity() == self.records@.len(),
             self.backing_namespace() != ns.1, self.slot_actor_capacity() == self.capacity(),
+            self.free_records.namespace() != self.backing_namespace(),
             ns.1 < self.free_epochs.inventory_namespace(),
             super::record::directory(self.records@, self.free_records.keys(), ns.0, ns.1, ns.2,
                 (self.backing_budget(), self.epochs@.len() as int), self.backing_id(), (self.slot_actor_id(), self.capacity()), self.free_epochs.start_id()),
@@ -489,6 +491,7 @@ impl BankedLifo {
             self.records@[id as int].key().index == id,
             self.records@[id as int].ref_count().backing_id() == self.backing_id(),
             self.records@[id as int].ref_count().namespace() != self.backing_namespace(),
+            self.free_records.namespace() != self.backing_namespace(),
             self.records@[id as int].ref_count().namespace() < self.free_epochs.inventory_namespace(),
             self.records@[id as int].ref_count().slot_catalog() == (self.slot_actor_id(), self.capacity()),
             self.slot_actor_capacity() == self.capacity(),
@@ -1909,7 +1912,7 @@ impl BankedLifo {
                 slot.fields().forward(decrement.view, entered);
                 zero.forward(record.key().refs, decrement.view, entered);
             }
-            proof_with! { Tracked(vs), Tracked(zero), Tracked(slot), Tracked(records), Tracked(retired) => Tracked(returned) }
+            proof_with! { Tracked(vs), Tracked(zero), Tracked(slot), Tracked(records), Tracked(retired), Tracked(self.backing.borrow()) => Tracked(returned) }
             record.return_slot(&self.free_records, id);
             proof_decl! {
                 let tracked result = (Ghost((Some(decrement), Some((returned.0@, entered)))), released.2, Some(returned.1), released.3);

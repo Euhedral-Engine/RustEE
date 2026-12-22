@@ -25,7 +25,8 @@ pub(in crate::pool) open spec fn backing_namespace(
     records: (int, int, int, int), epochs: (int, int, int),
 ) -> int {
     let epoch_max = if epochs.0 > epochs.1 { epochs.0 } else { epochs.1 };
-    if records.1 > epoch_max { records.1 + 1 } else { epoch_max + 1 }
+    let record_max = if records.1 > records.3 { records.1 } else { records.3 };
+    1 + if record_max > epoch_max { record_max } else { epoch_max }
 }
 
 pub(in crate::pool::banked_lifo) open spec fn epoch_inventory_namespace(
