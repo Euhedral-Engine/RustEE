@@ -148,6 +148,7 @@ pub(in crate::queues) proof fn receive_live<R: Objective, E: Objective, V>(
             before, after, observed, read.timestamp, read.message_view),
     ensures
         LiveInterval::inv(key, out.0), out.0.1.0 == live.1.0,
+        out.0.0.1.0 == live.0.1.0,
         final(reader).id() == old(reader).id(), !final(reader)@.parked,
         final(reader)@.published == old(reader)@.published,
         final(reader)@.seen == old(reader)@.seen,
@@ -166,7 +167,7 @@ pub(in crate::queues) proof fn receive_live<R: Objective, E: Objective, V>(
             &&& claim.record().cell == out.2@.point.loc()
             &&& claim.record().payload == out.1.unwrap()
         },
-        out.1.is_none() ==> final(reader)@ == old(reader)@ && out.0.1.1.1 == live.1.1.1,
+        out.1.is_none() ==> final(reader)@ == old(reader)@ && out.0 == live,
         out.1.is_some() ==> {
             &&& final(reader)@.ticket == old(reader)@.ticket + 1
             &&& final(reader)@.claim == Some(super::FrontClaim {

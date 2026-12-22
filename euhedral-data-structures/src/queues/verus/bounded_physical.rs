@@ -1,6 +1,7 @@
 // verus: proven
 //! Physical slot histories and the consumer's separate visibility floor.
 
+pub(in crate::queues) mod front_loan;
 pub(in crate::queues) mod live;
 pub(in crate::queues) mod publications;
 pub(in crate::queues) mod rear;
@@ -304,7 +305,7 @@ pub(in crate::queues) proof fn receive<R: Objective, E: Objective, V>(
             &&& next.head == prior.head && next.tickets == prior.tickets
             &&& next.end() == prior.end() && next.reservation() == prior.reservation()
         }),
-        out.1.is_none() ==> Window::from_parts(out.0.0) == Window::from_parts(parts.0) && final(owner)@ == old(owner)@ && observed == key.vacancy,
+        out.1.is_none() ==> out.0 == parts && final(owner)@ == old(owner)@ && observed == key.vacancy,
         out.1 matches Some(right) ==> {
             &&& final(owner)@.ticket == old(owner)@.ticket + 1
             &&& final(owner)@.claim == Some(FrontClaim {
@@ -322,23 +323,23 @@ pub(in crate::queues) proof fn receive<R: Objective, E: Objective, V>(
         },
 {
     physical_parts_valid(key, parts);
-    let tracked (window_parts, (cells, (Ghost(publication), (mut reader, vacant)))) = parts;
-    let tracked mut window = Window::unpack(window_parts, key.window);
-    reader.agree(owner);
+    parts.1.1.1.0.agree(owner);
     let ghost ticket = owner@.ticket;
     let ghost index = key.index(ticket);
-    let ghost (point, empty) = cells[index];
-    let ghost snapshot = window;
+    let ghost (point, empty) = parts.1.0[index];
+    let ghost publication = parts.1.1.0@;
     assert(index < key.window.cells.len());
-    assert(cell_valid(key, index, cells[index], current(publication, index), owner@.seen));
+    assert(cell_valid(key, index, parts.1.0[index], current(publication, index), owner@.seen));
     point.get_timestamp_monotonic(before, empty@.1);
     read_has_no_other_state(key, point, before, after, observed, read);
     classify_acquire(point, before, after, empty@.0, key.vacancy, current(publication, index), observed, read);
     if read.timestamp == empty@.0 {
         // Preserve the complete invariant state on an EMPTY observation.
-        let tracked unchanged = (window.pack(key.window), (cells, (Ghost(publication), (reader, vacant))));
-        (unchanged, None)
+        (parts, None)
     } else {
+        let tracked (window_parts, (cells, (_, (mut reader, vacant)))) = parts;
+        let tracked mut window = Window::unpack(window_parts, key.window);
+        let ghost snapshot = window;
         assert(publication.contains_key(index));
         assert(agrees_with_window(key, window, cells, publication, index));
         assert(window.claim.is_none());
