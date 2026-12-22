@@ -39,14 +39,16 @@ use super::trusted::link_model::{describes_links, matches_publication};
 use super::trusted::refs_model::carries_raw;
 #[cfg(verus_keep_ghost)]
 use super::trusted::root_records::{
-    CohortPin, RootBudget, RootDependency, debt_on_head, exact_debt, has_predecessor,
-    registered_epoch, registered_publication,
+    CohortPin, CohortSample, RootBudget, RootDependency, RootPinSource, debt_on_head, exact_debt,
+    has_predecessor, registered_epoch, registered_publication,
 };
 #[cfg(verus_keep_ghost)]
 use super::trusted::tags::{CohortAvailability, CohortReady, MarkObservation};
 use super::trusted::{BackingInvariant, DebtInvariant, SlotActorCatalog};
 #[cfg(verus_keep_ghost)]
 use super::trusted::{LinkDirectory, LinkOwner, owns_write};
+#[cfg(verus_keep_ghost)]
+use super::word::UNINITIALIZED;
 use super::word::{COHORT, END};
 #[cfg(verus_keep_ghost)]
 use core::sync::atomic::Ordering;
@@ -1532,7 +1534,8 @@ impl BankedLifo {
 
     #[verus_spec(pinned =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
-            Tracked(cohort): Tracked<&CohortReady>, Tracked(actor): Tracked<&SlotActor>,
+            Tracked(cohort): Tracked<&CohortReady>, Tracked(initial): Tracked<&CohortSample>,
+            Tracked(actor): Tracked<&SlotActor>,
             Tracked(raw): Tracked<RawActorRight>, Ghost(link_ns): Ghost<int>, Ghost(available): Ghost<u32>
             -> outcome: Tracked<CohortPin<'a>>
         requires
@@ -1547,6 +1550,12 @@ impl BankedLifo {
                 &&& self.record_at(id)
                 &&& self.backing_namespace() != head.fast.tagged.namespace()
                 &&& self.records@[id as int].ref_count().namespace() != head.fast.tagged.namespace()
+                &&& initial.stored.instance_id() == head.fast.tagged.record_log_id()
+                &&& initial.stored.value().word == expected && expected != UNINITIALIZED
+                &&& initial.stored.value().identity.is_some()
+                &&& initial.stored.value().publication.is_some()
+                &&& initial.stored.value().publication.unwrap().binding.key == self.records@[id as int].key()
+                &&& old(vs)@.contains(initial.stored.value().publication.unwrap().view)
             },
         ensures
             final(vs)@.contains(old(vs)@),
@@ -1560,6 +1569,12 @@ impl BankedLifo {
                     &&& carries_raw(units.token.multiset(), Some(actor.key()))
                     &&& units.epoch_registered(self.free_epochs.start_id())
                 }
+            },
+            outcome@.zero.is_some() == (outcome@.raw.is_some() && outcome@.raw.unwrap().units.is_none()),
+            outcome@.zero.is_some() ==> {
+                let evidence = outcome@.zero.unwrap();
+                &&& evidence.conflicts(*initial, self.records@[id as int].ref_count(), head.fast.tagged.cohort_loc())
+                &&& evidence.zero == outcome@.raw.unwrap().terminal
             },
             outcome@.pin.is_some() == (pinned && id != FIRST_EPOCH),
             outcome@.pin.is_some() ==> {
@@ -1642,7 +1657,7 @@ impl BankedLifo {
                 head.fast.tagged.current()
             };
             proof_decl! {
-                let tracked outcome = CohortPin { pin: None, sample: Some(sample), sampled: Some((entered, vs@)), idle: Some(raw), raw: None, released: None };
+                let tracked outcome = CohortPin { pin: None, sample: Some(sample), sampled: Some((entered, vs@)), idle: Some(raw), raw: None, released: None, zero: None };
             }
             return {
                 proof_with! { |= Tracked(outcome) }
@@ -1651,20 +1666,23 @@ impl BankedLifo {
         }
         proof_decl! {
             self.project_record_at(id);
+            let tracked source = RootPinSource {
+                head: &head.fast.tagged, initial, backing: self.allocator_backing(), pair: (available, id),
+            };
             let tracked acquired;
         }
         let acquired_pin = {
-            proof_with! { Tracked(&mut *vs), Tracked(actor), Tracked(raw) => Tracked(acquired) }
+            proof_with! { Tracked(&mut *vs), Tracked(actor), Tracked(raw), Tracked(&source) => Tracked(acquired) }
             self.try_pin_record(id)
         };
         proof_decl! {
-            let tracked (pin, idle) = acquired;
+            let tracked (pin, idle, zero) = acquired;
             let ghost attempted = pin;
         }
         if !acquired_pin {
             return {
                 proof_decl! {
-                    let tracked outcome = CohortPin { pin: None, sample: None, sampled: None, idle, raw: Some(attempted), released: None };
+                    let tracked outcome = CohortPin { pin: None, sample: None, sampled: None, idle, raw: Some(attempted), released: None, zero };
                 }
                 proof_with! { |= Tracked(outcome) }
                 false
@@ -1699,7 +1717,7 @@ impl BankedLifo {
             return {
                 proof_decl! {
                     let tracked outcome = CohortPin { pin: Some(pin), sample: Some(sample), sampled, idle: None,
-                        raw: Some(attempted), released: None };
+                        raw: Some(attempted), released: None, zero: None };
                 }
                 proof_with! { |= Tracked(outcome) }
                 true
@@ -1718,7 +1736,7 @@ impl BankedLifo {
         self.release_record(id, 1);
         proof_decl! {
             let tracked outcome = CohortPin { pin: None, sample: Some(sample), sampled, idle: released.1,
-                raw: Some(attempted), released: Some((released.0@.0.unwrap(), released.0@.1)) };
+                raw: Some(attempted), released: Some((released.0@.0.unwrap(), released.0@.1)), zero: None };
         }
         proof_with! { |= Tracked(outcome) }
         false

@@ -2,18 +2,22 @@
 //! Physical cohort observations and live record revalidation.
 
 #[cfg(verus_keep_ghost)]
+use super::super::super::references::{ReferenceCount, reference_state};
+#[cfg(verus_keep_ghost)]
 use super::super::super::trusted::backings::{BackingInvariant, BackingPred};
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::create_open_invariant_credit;
 #[cfg(verus_keep_ghost)]
+use super::super::super::trusted::refs_history::PinUpdate;
+#[cfg(verus_keep_ghost)]
 use super::super::super::trusted::root_records::{
-    CohortCas, CohortSample, RootDependency, debt_on_head, exact_debt, registered_epoch,
-    registered_publication,
+    CohortCas, CohortSample, RootDependency, RootPinSource, RootZeroProgress, debt_on_head,
+    exact_debt, registered_epoch, registered_publication,
 };
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::tags::CohortReady;
 #[cfg(verus_keep_ghost)]
-use super::super::super::trusted::{CohortRoots, EpochRegistration};
+use super::super::super::trusted::{CohortRoots, CountWrites, EpochRegistration, RefModel};
 #[cfg(verus_keep_ghost)]
 use super::super::super::word::UNINITIALIZED;
 use super::super::TaggedHead;
@@ -90,6 +94,62 @@ impl TaggedHead {
                 read.key(), sample.stored.value(), read.value(), &sample.stored, read,
             );
         }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn zero_requires_root_change(
+        tracked &self, tracked source: &RootPinSource, zero: PinUpdate,
+        tracked count: &ReferenceCount, tracked ledger: &RefModel::state, tracked writes: &CountWrites,
+        tracked root_credit: OpenInvariantCredit, tracked backing_credit: OpenInvariantCredit,
+    ) -> (tracked evidence: RootZeroProgress)
+        requires
+            source.head == self, source.ready(count, zero.entered), zero.sampled(count.loc(), 0),
+            reference_state((count.key(), count.backing_id(), count.history_id(), count.slot_catalog(), count.epoch_ids()),
+                (zero.before, (*ledger, *writes))),
+        ensures evidence.zero == zero,
+            evidence.conflicts(*source.initial, count, self.cohort_loc()),
+        opens_invariants [self.namespace(), source.backing.namespace()]
+    {
+        let tracked initial = source.initial;
+        let tracked backing = source.backing;
+        let pair = source.pair;
+        let tracked evidence;
+        let tracked invariant = self.invariant.borrow();
+        let tracked roots = self.record_roots.borrow();
+        open_atomic_invariant_in_proof!(root_credit => invariant.inner() => contents => {
+            let tracked (_, (point, (_, records))) = &contents;
+            let key = invariant.constant();
+            let last = last_of(*point, key.8);
+            let word = point.hist().value(last);
+            let published_view = point.hist().thread_view(last);
+            let row = records.value();
+            assert(point.hist().contains_timestamp(last));
+            assert(row.messages.dom().contains(last));
+            roots.recorded_message(initial.stored.key(), initial.stored.value(), records, &initial.stored);
+            assert(point.hist().contains_timestamp(initial.stored.key()));
+            let tracked later = roots.read_message(last, records);
+            assert(initial.stored.key() <= last);
+            if later.value().word == initial.stored.value().word
+                && later.value().identity == initial.stored.value().identity
+                && later.value().publication == initial.stored.value().publication {
+                let encoding = cohort_encoding(self.capacity());
+                let publication = row.publication().unwrap();
+                let birth = row.root.unwrap().1;
+                row.recover_budget(encoding, word, pair, published_view);
+                let tracked budget = roots.live_budget(row.budget.unwrap(), records);
+                open_atomic_invariant_in_proof!(backing_credit => backing.inner() => registered => {
+                    BackingPred::opened(backing.constant(), &registered);
+                    let tracked (live, Ghost(amount)) =
+                        budget.live(&registered, publication, birth, self.backing_id(), pair.0, published_view);
+                    count.exclude_visible_live_zero(ledger, writes, live, amount, published_view,
+                        zero.before, zero.after, zero.event, zero.entered, zero.returned);
+                });
+            }
+            if initial.stored.key() == last {
+                roots.agree_message(last, initial.stored.value(), later.value(), &initial.stored, &later);
+            }
+            evidence = RootZeroProgress { later, root: *point, zero };
+        });
+        evidence
     }
 
     proof fn confirm_sample_pin(
@@ -214,6 +274,8 @@ impl TaggedHead {
             evidence@.stored.instance_id() == self.record_log_id(),
             evidence@.stored.key() == evidence@.event.load_timestamp + 1,
             evidence@.stored.value().word == word,
+            evidence@.stored.value().identity == evidence@.message.value().identity,
+            evidence@.stored.value().publication == evidence@.message.value().publication,
             evidence@.stored.value().view == evidence@.event.store_message_view,
             evidence@.after.get_timestamp(final(vs)@).is_some(),
             evidence@.after.get_timestamp(final(vs)@).unwrap() >= evidence@.stored.key(),
@@ -293,6 +355,8 @@ impl TaggedHead {
             evidence@.stored.instance_id() == self.record_log_id(),
             evidence@.stored.key() == evidence@.event.load_timestamp + 1,
             evidence@.stored.value().word == word,
+            evidence@.stored.value().identity == evidence@.message.value().identity,
+            evidence@.stored.value().publication == evidence@.message.value().publication,
             evidence@.stored.value().view == evidence@.event.store_message_view,
             evidence@.after.get_timestamp(final(vs)@).is_some(),
             evidence@.after.get_timestamp(final(vs)@).unwrap() >= evidence@.stored.key(),

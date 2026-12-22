@@ -11,6 +11,8 @@ use super::trusted::refs_history::{PinLoad, PinUpdate, RawRecordPin};
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_model::carries_raw;
 #[cfg(verus_keep_ghost)]
+use super::trusted::root_records::{RootPinSource, RootZeroProgress};
+#[cfg(verus_keep_ghost)]
 use super::trusted::{RawActorRight, SlotActor, UniqueKeyValueToken};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{group_view_history, load_relaxed};
@@ -29,9 +31,11 @@ impl BankedLifo {
     #[inline]
     #[verus_spec(pinned =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(actor): Tracked<&SlotActor>,
-            Tracked(raw): Tracked<RawActorRight> -> result: Tracked<(RawRecordPin<'a>, Option<RawActorRight>)>
+            Tracked(raw): Tracked<RawActorRight>, Tracked(source): Tracked<&RootPinSource>
+                -> result: Tracked<(RawRecordPin<'a>, Option<RawActorRight>, Option<RootZeroProgress>)>
         requires
-            self.record_at(id), actor.instance_id() == self.slot_actor_id(), actor.value().can_pin(),
+            self.record_at(id), source.ready(self.records@[id as int].ref_count(), old(vs)@),
+            actor.instance_id() == self.slot_actor_id(), actor.value().can_pin(),
             raw.instance_id() == self.slot_actor_id(), raw.key() == actor.key(), raw.value().is_none(),
         ensures
             final(vs)@.contains(old(vs)@), id < self.records@.len(),
@@ -39,6 +43,12 @@ impl BankedLifo {
             result@.0.key.index == id && result@.0.key.registry == self.free_records.start_id(),
             result@.0.units.is_some() == pinned,
             result@.1 == if pinned { None } else { Some(raw) },
+            result@.2.is_some() == !pinned,
+            !pinned ==> {
+                let evidence = result@.2.unwrap();
+                &&& evidence.conflicts(*source.initial, result@.0.count, source.head.cohort_loc())
+                &&& evidence.zero == result@.0.terminal
+            },
             pinned ==> carries_raw(result@.0.units.unwrap().token.multiset(), Some(actor.key())),
             pinned ==> result@.0.units.unwrap().epoch_registered(self.free_epochs.start_id()),
         no_unwind
@@ -76,6 +86,7 @@ impl BankedLifo {
                 right == original, original == raw, right.instance_id() == catalog.id(),
                 right.key() == actor.key(), right.value().is_none(),
                 invoked == old(vs)@, vs@.contains(initial.returned),
+                source.ready(refs, invoked), vs@.contains(invoked),
                 initial.point.loc() == refs.loc() && initial.event.order == Relaxed,
                 initial.count <= pin_limit(refs.slot_catalog().1),
                 load_relaxed(initial.point, invoked, initial.returned, initial.count, initial.event.timestamp,
@@ -87,9 +98,13 @@ impl BankedLifo {
         loop {
             // A read-only zero can be stale. Confirm zero in modification order.
             if count == 0 {
-                proof_decl! { let ghost entered = vs@; let tracked sampled; }
+                proof_decl! {
+                    source.forward(refs, invoked, vs@);
+                    let ghost entered = vs@;
+                    let tracked sampled;
+                }
                 count = {
-                    proof_with! { Tracked(&mut *vs) => Tracked(sampled) }
+                    proof_with! { Tracked(&mut *vs), Tracked(source) => Tracked(sampled) }
                     refs.sample()
                 };
                 proof_decl! {
@@ -104,7 +119,7 @@ impl BankedLifo {
                             let tracked receipt = RawRecordPin {
                                 count: refs, key: refs.key(), initial, terminal: step, read: observed, units: None,
                             };
-                            let tracked result = (receipt, Some(right));
+                            let tracked result = (receipt, Some(right), sampled.2);
                         }
                         proof_with! { |= Tracked(result) }
                         false
@@ -127,7 +142,7 @@ impl BankedLifo {
                             let tracked receipt = RawRecordPin {
                                 count: refs, key: refs.key(), initial, terminal, read: attempted.2, units: attempted.0,
                             };
-                            let tracked result = (receipt, attempted.3);
+                            let tracked result = (receipt, attempted.3, None);
                         }
                         proof_with! { |= Tracked(result) }
                         true
