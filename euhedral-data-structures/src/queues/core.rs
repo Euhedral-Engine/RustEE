@@ -439,7 +439,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 let used = mp_used(tail, head);
                 if used >= self.config.window() as u64 {
                     if self.config.is_bounded() {
-                        if used > self.config.window() as u64 {
+                        if !self.tail.mp_bounded_full(used, self.config.window()) {
                             // Another producer advanced tail before the consumer passed this sample.
                             continue;
                         }

@@ -48,6 +48,24 @@ window, the CAS grants `H + window`, strictly above `E`. If the physical
 history permits only a failed CAS, there is no new grant and the head
 distance condition is unnecessary.
 
+## Bounded refusal
+
+Let `T` and `H` be the logical positions of the actual tail and head
+writes read by the producer. The bounded check returns full when the
+unsigned distance equals the configured window `W`. To exclude a head
+that has advanced almost a full cycle past the sampled tail, the check
+requires `H - T < P - W`, where `P = 2^64` counter units. The condition
+uses the tail write even when the epoch sample has the same bits.
+
+The checked comparison establishes `T - H >= W` and a residue of `W`
+modulo `P`. If the backward distance is below `P`, then `T - H = W`.
+An observed distance above `W` retries. Refusal performs no CAS, so the
+two CAS recurrence bounds cannot establish this read-distance condition.
+The whole-queue proof also needs to bound the backward distance and
+show that the two observations witness a full state during the call.
+
+## Storage and head visibility
+
 Unbounded queues have no configured item cap. With no consumer progress,
 each resize can advance the logical epoch by a whole chunk window.
 For a ring of 1024 slots the window is 2046 counter units. Let `P = 2^64`.

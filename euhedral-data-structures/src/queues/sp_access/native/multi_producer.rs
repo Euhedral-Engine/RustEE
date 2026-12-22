@@ -16,7 +16,8 @@ use crate::queues::queue_utils::{INCREMENT, RESIZING};
 use crate::queues::verus::sp_credit::{TICKET_PERIOD, exact_wrapping_credit, represents};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::ticket_period::{
-    exact_observed_head_distance, reservation_count, unsigned_ticket_distance,
+    bounded_full_distance, exact_observed_head_distance, reservation_count,
+    unsigned_ticket_distance,
 };
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{
@@ -24,7 +25,7 @@ use euhedral_weak_memory::atomic_weak::{
     update_success,
 };
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::ViewSeen;
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 #[cfg(verus_keep_ghost)]
 use vstd::wrapping::i64_specs::wrapping_add;
 #[cfg(verus_keep_ghost)]
@@ -100,6 +101,47 @@ impl QueueWord {
         }
         proof_with! { |= (Ghost(evidence), _read) }
         value
+    }
+
+    /// Tests the bounded refusal after the observed distance reaches the configured window.
+    #[inline(always)]
+    #[verus_spec(full =>
+        with Ghost(tail_read): Ghost<TicketEvidence>, Ghost(head_read): Ghost<TicketEvidence>,
+            Ghost(tail_word): Ghost<AtomicPointsTo<i64>>, Ghost(history): Ghost<MpTailHistory>,
+            Ghost(head): Ghost<HeadRight>, Ghost(seen): Ghost<ThreadView>,
+            Ghost(words): Ghost<MpQueueWords>, Ghost(positions): Ghost<(int, int)>
+        requires
+            self.loc() == tail_word.loc(), self.loc() == words.tail(), head.word().loc() == words.head(),
+            words.bounded(), 0 < window, window == words.window(),
+            history.valid(tail_word), head.valid(),
+            tail_read.recorded(tail_word, seen), head_read.recorded(head.word(), seen),
+            history.positions()[tail_read.observation().stamp] == positions.0,
+            head.positions()[head_read.observation().stamp] == positions.1,
+            used == unsigned_ticket_distance(tail_read.observation().ticket, head_read.observation().ticket),
+            used >= window as u64,
+            used == window as u64 ==> positions.1 - positions.0 < TICKET_PERIOD - window,
+        ensures
+            full == (used == window as u64),
+            full ==> window <= positions.0 - positions.1,
+            full ==> (positions.0 - positions.1) % TICKET_PERIOD == window,
+            full && positions.0 - positions.1 < TICKET_PERIOD ==> positions.0 - positions.1 == window,
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::queues) fn mp_bounded_full(&self, used: u64, window: i64) -> bool {
+        let full = used <= window as u64;
+        proof! {
+            if full {
+                history.represents_observed(tail_word, tail_read, seen);
+                assert(head.word().hist().contains_timestamp(head_read.observation().stamp));
+                assert(head.positions().contains_key(head_read.observation().stamp));
+                bounded_full_distance(
+                    tail_read.observation().ticket, head_read.observation().ticket,
+                    window, positions.0, positions.1,
+                );
+            }
+        }
+        full
     }
 
     /// The epoch CAS preserves the observed logical epoch across matching writes.

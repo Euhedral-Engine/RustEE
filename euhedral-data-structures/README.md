@@ -43,8 +43,10 @@ Multi-producer reservation and resize proofs require the counter to advance less
 from each tail or epoch write actually observed to a compare-and-exchange that depends on it. A full
 cycle spans `2^63` item positions. At a successful epoch renewal, the logical epoch must be at or ahead
 of the observed head by less than one full cycle. The distance includes consumer progress the producer
-has yet to observe. Unbounded queues have no configured item cap. These proof conditions have no
-runtime enforcement, and safe-API behavior outside them remains unresolved.
+has yet to observe. The bounded full check also requires the observed head to be less than
+`2^63 - capacity` item positions ahead of the observed tail. Unbounded queues have no configured
+item cap. These proof conditions have no runtime enforcement, and safe-API behavior outside them
+remains unresolved.
 [Multi-producer proof scope](proofs/queues/multi-producer-resize.md#counter-cycle-scope)
 
 A consumer can `poll` one element, `peek` at it, `drain` up to a limit into a closure, `drain_while`

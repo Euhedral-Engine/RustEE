@@ -22,6 +22,7 @@ pub(in crate::queues) ghost struct MpQueueWords {
     epoch: CellId,
     head: CellId,
     window: i64,
+    bounded: bool,
 }
 
 impl MpQueueWords {
@@ -32,6 +33,8 @@ impl MpQueueWords {
     pub(in crate::queues) closed spec fn head(self) -> CellId { self.head }
 
     pub(in crate::queues) closed spec fn window(self) -> i64 { self.window }
+
+    pub(in crate::queues) closed spec fn bounded(self) -> bool { self.bounded }
 }
 
 /// One successful tail update's claim on a logical ticket interval.
@@ -60,6 +63,7 @@ impl ProducerTickets {
             words.0 == self.tail_word(), words.1 == self.epoch_word(),
             words.2@.tail() == words.0.loc(), words.2@.epoch() == words.1.loc(),
             words.2@.head() == self.positions().head, words.2@.window() == self.positions().window,
+            words.2@.bounded() == self.positions().bounded,
             0 < words.2@.window(), words.2@.window() % 2 == 0,
             words.3.valid(words.0), words.3.tip() == self.positions().tail_stamp,
             words.3.positions() == Map::empty().insert(self.positions().tail_stamp, self.positions().tail),
@@ -70,6 +74,7 @@ impl ProducerTickets {
         broadcast use ticket_fields;
         let words = MpQueueWords {
             tail: self.tail.loc(), epoch: self.epoch.loc(), head: self.positions.head, window: self.positions.window,
+            bounded: self.positions.bounded,
         };
         let tracked tail = MpTailHistory::singleton(self.tail, self.positions.tail_stamp, self.positions.tail);
         let tracked epoch = MpEpochHistory::singleton(self.epoch, self.positions.epoch_stamp, self.positions.epoch);

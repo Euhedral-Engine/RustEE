@@ -48,6 +48,16 @@ impl MpTailHistory {
         &&& self.positions()[self.tip()] - self.positions()[stamp] < TICKET_PERIOD
     }
 
+    pub(in crate::queues::sp_access) proof fn represents_observed(
+        self, point: AtomicPointsTo<i64>, receipt: TicketEvidence, seen: ThreadView,
+    )
+        requires self.valid(point), receipt.recorded(point, seen),
+        ensures represents(receipt.observation().ticket, self.positions()[receipt.observation().stamp]),
+    {
+        assert(point.hist().contains_timestamp(receipt.observation().stamp));
+        assert(self.positions().contains_key(receipt.observation().stamp));
+    }
+
     pub(in crate::queues::sp_access::verus) proof fn singleton(point: AtomicPointsTo<i64>, stamp: nat, position: int) -> (tracked history: Self)
         requires
             point.hist().is_singleton(stamp, (point.hist().value(stamp), point.hist().thread_view(stamp))),

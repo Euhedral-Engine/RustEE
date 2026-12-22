@@ -102,6 +102,9 @@ pub type PointerMpmcQueue<T> = Queue<T, Multi, Multi, PointerSlot<T>>;
 /// of the observed head by strictly less than one full cycle. That distance includes any head
 /// progress the producer has yet to observe.
 ///
+/// For a bounded full check, the observed head must be less than `2^63 - capacity` item positions
+/// ahead of the observed tail.
+///
 /// Unbounded queues have no configured item cap. The counter conditions have no runtime
 /// enforcement. Safe-API behavior outside them remains unresolved.
 ///
