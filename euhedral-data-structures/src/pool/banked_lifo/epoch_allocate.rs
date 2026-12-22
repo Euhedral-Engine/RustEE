@@ -55,12 +55,12 @@ impl BankedLifo {
     pub(super) fn try_allocate_epoch(&self) -> Option<usize> {
         proof_decl! {
             self.epoch_allocation_range(*ready);
-            self.free_epochs.ordinary_inventory();
+            self.free_epochs.charged_inventory((self.backing_budget(), self.epochs@.len() as int), charge);
             let tracked epochs = ready.borrow_epochs();
             let tracked scanned;
         }
         let id = {
-            proof_with! { Tracked(&mut *vs), Tracked(epochs), Tracked(floor), Tracked(None) => Tracked(scanned) }
+            proof_with! { Tracked(&mut *vs), Tracked(epochs), Tracked(floor), Tracked(Some(charge)) => Tracked(scanned) }
             self.free_epochs.take_below(self.epochs.len())
         };
         if let Some(index) = id {
@@ -71,11 +71,12 @@ impl BankedLifo {
                 let tracked backing = self.allocator_backing();
                 let tracked bit = scanned.0.tracked_unwrap();
                 let ghost selected = bit;
+                let tracked number = scanned.6.tracked_unwrap();
                 let tracked vacant = scanned.2.tracked_unwrap().take_epoch(epoch.key(), claimed);
                 let ghost vacancy = vacant;
                 let tracked published;
             }
-            proof_with! { Tracked(&mut *vs), Tracked(vacant), Tracked(bit), Tracked(epochs), Tracked(charge),
+            proof_with! { Tracked(&mut *vs), Tracked(vacant), Tracked(bit), Tracked(epochs), Tracked(number),
             Ghost(&self.free_epochs), Ghost(index), Ghost((self.link_directory(), self.capacity())),
             Tracked(backing) => Tracked(published) }
             epoch.start();
@@ -95,7 +96,7 @@ impl BankedLifo {
         }
         proof_decl! {
             let tracked attempt = EpochAllocation {
-                started: None, charge: Some(charge), inspected: scanned.1, sweep: scanned.4@,
+                started: None, charge: scanned.5, inspected: scanned.1, sweep: scanned.4@,
             };
         }
         proof_with! { |= Tracked(attempt) }

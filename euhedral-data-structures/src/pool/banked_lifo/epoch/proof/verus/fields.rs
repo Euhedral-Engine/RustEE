@@ -541,6 +541,8 @@ impl FieldsPred {
         ensures
             Self::inv(key, *final(fields)), final(slot).ready(later),
             final(slot).binding() == old(slot).binding(),
+            final(slot).bit_lease() == old(slot).bit_lease(),
+            final(slot).anchor_registration() == old(slot).anchor_registration(),
             final(slot).reset() == reset.published(pending, Some(birth), domain),
             final(slot).reset().initialized(), final(slot).reset().seen(later),
             reset.cursor.last == epoch_last(final(fields).0.0),

@@ -137,6 +137,16 @@ impl FreeIds {
             self.owns(id, bit) ==> self.owns_number(bit, None),
     {}
 
+    pub(super) proof fn project_number(&self, bit: IdLease, number: EpochAnchorNumber)
+        requires self.owns_number(bit, Some(number)),
+        ensures
+            self.anchor_budget().is_some(), bit.anchor.is_some(),
+            number.instance_id() == self.anchor_budget().unwrap().2,
+            number.instance_id() == bit.anchor.unwrap().instance_id(),
+            number.key() == bit.anchor.unwrap().key() == bit.occupation_id().index,
+            bit.anchor.unwrap().value() == bit.occupation_id().birth,
+    {}
+
     pub(super) proof fn project_charge(&self, charge: epoch_charges::slots)
         requires self.accepts_charge(Some(charge)),
         ensures
