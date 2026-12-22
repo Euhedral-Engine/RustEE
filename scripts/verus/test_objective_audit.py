@@ -93,7 +93,8 @@ const _: fn() = || {
                 pinned.parent.mkdir(parents=True, exist_ok=True)
                 name = objective_audit.qualified_name(key)
                 rust_name = name.replace("euhedral_data_structures", "crate")
-                check = self.check.replace("crate::queue::Claim", rust_name).replace("let _ = <", "let _ =\n        <")
+                check = self.check.replace("crate::queue::Claim<u64, Slot<u64>>", f"{rust_name}<u64>")
+                check = check.replace("let _ = <", "let _ =\n        <")
                 pinned.write_text("fn containing_item() {\n}\n" + check)
                 self.assertEqual(objective_audit.local_inherited_exclusions({key}), {name})
 
@@ -102,6 +103,7 @@ const _: fn() = || {
                     "#[cfg(any())]\n" + check,
                     check.replace("fn check() {}", "fn check() { std::process::abort(); }"),
                     check.replace(rust_name, "crate::wrong::Type"),
+                    check.replace("<u64>", "<ViewSeen>"),
                 ]:
                     pinned.write_text("fn containing_item() {\n}\n" + mutation)
                     self.assertEqual(objective_audit.local_inherited_exclusions({key}), set())

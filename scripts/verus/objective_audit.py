@@ -166,12 +166,17 @@ def local_inherited_exclusions(found):
         check = LOCAL_CHECK.fullmatch(block)
         if check:
             crate = file.split("/", 1)[0].replace("-", "_")
-            names = exclusion_paths(
+            probes = re.findall(
+                r"\blet\s+_\s*=\s*<(crate::[\w:]+)(<[\w\s:,<>]+>)?\s+as\s+AmbiguousIfObjective<_>>::check\s*;",
                 check["probes"],
-                r"\blet\s+_\s*=\s*<(crate::[\w:]+)(?:<[\w\s:,<>]+>)?\s+as\s+AmbiguousIfObjective<_>>::check\s*;",
-                crate,
             )
-            if names <= defined and (file in QUEUE_PROBE_SOURCES or len(names) == 1):
+            if file in QUEUE_PROBE_SOURCES:
+                if any(re.sub(r"\s+", "", witness) != "<u64>" for _, witness in probes):
+                    continue
+            elif len(probes) != 1:
+                continue
+            names = {crate + "::" + name.removeprefix("crate::") for name, _ in probes}
+            if names <= defined:
                 checked.update(names)
     return checked
 
