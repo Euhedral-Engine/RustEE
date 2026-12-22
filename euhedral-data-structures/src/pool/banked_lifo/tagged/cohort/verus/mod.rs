@@ -22,6 +22,10 @@ use euhedral_weak_memory::thread_view::ThreadView;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+pub(super) mod departure;
+
+use departure::{departure_history, follows_root};
+
 verus! {
 
 broadcast use group_view_history;
@@ -34,10 +38,6 @@ pub(in crate::pool::banked_lifo::tagged) open spec fn observed_message(
     &&& records.messages[at].view == point.hist().thread_view(at)
     &&& records.messages[at].describes_debt(point.loc())
 }
-
-pub(super) mod departure;
-
-use departure::{departure_history, follows_root};
 
 pub(in crate::pool::banked_lifo::tagged) open spec fn cohort_record_history(
     point: AtomicPointsTo<u64>, records: CohortRecords, last: nat, inline: EpochRegistration,
