@@ -7,7 +7,8 @@ index on push and hands it back on pop or drain. An unpublished push holds
 the slot out of circulation until publication.
 
 - [Tagged head and rollover](banked-lifo-tagged.md)
-- [Cohort roots and predecessor debt](banked-lifo-root.md)
+- [Cohort roots](banked-lifo-root.md)
+- [Predecessor debt](banked-lifo-debt.md)
 - [Snapshot records and reference counts](banked-lifo-records.md)
 - [Detached epochs and their charges](banked-lifo-epochs.md)
 - [Metadata storage and availability](banked-lifo-storage.md)
