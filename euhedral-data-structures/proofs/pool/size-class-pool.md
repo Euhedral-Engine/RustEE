@@ -71,10 +71,11 @@ composes the step contracts into the final ownership, view, and array facts.
 The source audit pins the adapter, the checked step, and the predicates that
 connect them.
 
-The constructor also establishes that every selectable class head uses
+The constructor binds one actor-roster right to each physical head in
+class index order. Every roster starts empty, and its selector refers to
 the pool's shared banked storage and link namespace. The checked lookup
-binds the class index to its physical head. The head identity can be used
-to associate a later stack receipt with the selected class.
+binds a class index to that selector. The startup receipt retains the
+shared actor census for the head operations.
 
 ## Physical values
 

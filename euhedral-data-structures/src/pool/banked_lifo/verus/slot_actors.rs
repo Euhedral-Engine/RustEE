@@ -253,7 +253,13 @@ tokenized_state_machine! {
         }
 
         #[inductive(new)]
-        fn new_inductive(post: Self, capacity: u32, head_count: nat) {}
+        fn new_inductive(post: Self, capacity: u32, head_count: nat) {
+            assert(post.parked.values().is_empty());
+            assert forall|head: nat| #[trigger] post.heads.dom().contains(head) implies {
+                &&& post.heads[head] == HeadRosterValue::unbound()
+                &&& members_of(post.parked, head).is_empty()
+            } by { assert(members_of(post.parked, head) =~= Set::<nat>::empty()); }
+        }
 
         #[inductive(reserve)]
         fn reserve_inductive(pre: Self, post: Self, actor: nat, slot: u32) {
@@ -270,7 +276,12 @@ tokenized_state_machine! {
             assert(post.actors.dom() =~= pre.actors.dom());
             assert(post.heads.dom() =~= pre.heads.dom());
             assert(!pre.parked.dom().contains(actor));
-            certify_roster_change(pre, post, head, selector, Set::empty(), Some(actor));
+            let removed = Set::<nat>::empty();
+            assert(pre.parked.remove_keys(removed) =~= pre.parked);
+            assert(pre.heads[head].members.difference(removed) =~= pre.heads[head].members);
+            assert(pre.heads[head].members == members);
+            assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, members.insert(actor))));
+            certify_roster_change(pre, post, head, selector, removed, Some(actor));
         }
 
         #[inductive(cancel)]
@@ -283,7 +294,12 @@ tokenized_state_machine! {
             assert(post.actors.dom() =~= pre.actors.dom());
             assert(post.heads.dom() =~= pre.heads.dom());
             assert(pre.parked[actor] == head);
-            certify_roster_change(pre, post, head, selector, Set::empty().insert(actor), None);
+            let removed = set![actor];
+            assert(post.parked =~= pre.parked.remove_keys(removed));
+            assert(pre.heads[head].members.difference(removed) =~= pre.heads[head].members.remove(actor));
+            assert(pre.heads[head].members == members);
+            assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, members.remove(actor))));
+            certify_roster_change(pre, post, head, selector, removed, None);
         }
 
         #[inductive(grant_batch)]
@@ -298,6 +314,9 @@ tokenized_state_machine! {
                     post.actors[id] == pre.actors[id] && post.parked.get(id) == pre.parked.get(id)
                 }
             } by {}
+            assert(pre.heads[head].members == ids);
+            assert(pre.heads[head].members.difference(ids) =~= Set::<nat>::empty());
+            assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, Set::empty())));
             certify_roster_change(pre, post, head, selector, ids, None);
         }
 
@@ -306,7 +325,12 @@ tokenized_state_machine! {
             assert(post.actors.dom() =~= pre.actors.dom());
             assert(post.heads.dom() =~= pre.heads.dom());
             assert(pre.parked[actor] == head);
-            certify_roster_change(pre, post, head, selector, Set::empty().insert(actor), None);
+            let removed = set![actor];
+            assert(post.parked =~= pre.parked.remove_keys(removed));
+            assert(pre.heads[head].members.difference(removed) =~= pre.heads[head].members.remove(actor));
+            assert(pre.heads[head].members == members);
+            assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, members.remove(actor))));
+            certify_roster_change(pre, post, head, selector, removed, None);
         }
 
         #[inductive(checkout)]
