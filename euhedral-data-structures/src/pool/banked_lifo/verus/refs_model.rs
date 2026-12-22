@@ -42,7 +42,8 @@ euhedral_weak_memory::objective_tokens!(ref_model {
     zero,
     root_candidates,
     debt_drafts,
-    escrow_rights
+    escrow_rights,
+    rejections
 });
 
 verus! {
@@ -569,6 +570,8 @@ tokenized_state_machine! {
             pub debt_drafts: Map<nat, RecordPublication>,
             #[sharding(map)]
             pub escrow_rights: Map<nat, ()>,
+            #[sharding(map)]
+            pub rejections: Map<nat, MetadataBinding>,
             #[sharding(storage_map)]
             pub raw_rights: Map<nat, RawActorRight>,
             #[sharding(storage_map)]
@@ -678,6 +681,8 @@ tokenized_state_machine! {
         pub fn unused_escrow(&self) -> bool {
             &&& forall|at: nat| #[trigger] self.escrow_rights.dom().contains(at) ==> at <= self.state.region.first
             &&& self.escrow_rights.dom().contains(self.state.region.first) ==> !self.state.escrowed
+            &&& forall|birth: nat| #[trigger] self.rejections.dom().contains(birth) ==>
+                birth <= self.state.region.first && !self.escrow_rights.dom().contains(birth)
         }
 
         #[invariant]
@@ -702,6 +707,7 @@ tokenized_state_machine! {
                 init state = RefState { region: RefRegion { first, last: first }, count: 0, start_view: view, lease: None, publication: None, units: Multiset::empty(), taking_debt: None, attempts: Map::empty(),
                     birth_count: 0, raw: Map::empty(), raw_units: Map::empty(), escrowed: false, rejected: false };
                 init escrow_rights = Map::empty();
+                init rejections = Map::empty();
                 init raw_rights = Map::empty();
                 init zero = Some((first, view));
                 init refs = Multiset::empty();
@@ -767,6 +773,7 @@ tokenized_state_machine! {
                 require(pre.state.region.first == birth);
                 require(0 < pre.state.count <= pre.state.raw.dom().len());
                 remove escrow_rights -= [birth => ()];
+                add rejections += [birth => pre.state.publication.unwrap().binding];
                 update state = RefState { rejected: true, ..pre.state };
             }
         }
@@ -790,6 +797,13 @@ tokenized_state_machine! {
                 assert(unit.birth == pre.state.region.first) by {
                     assert(pre.refs.count(unit) == 1);
                 };
+            }
+        }
+
+        property! {
+            observe_rejected_raw() {
+                require(pre.state.rejected);
+                assert(!pre.state.raw_units.dom().is_empty());
             }
         }
 
@@ -1111,6 +1125,7 @@ impl ZeroReferenceCount {
 pub(in crate::pool::banked_lifo) type RootPublication = ref_model::root_candidates;
 pub(in crate::pool::banked_lifo) type DebtDraft = ref_model::debt_drafts;
 pub(in crate::pool::banked_lifo) type EscrowRight = ref_model::escrow_rights;
+pub type RejectedBirth = ref_model::rejections;
 
 /// A raw actor's reference remaining at the rejected candidate's decrement.
 pub(in crate::pool::banked_lifo) ghost struct RawRetainer {
