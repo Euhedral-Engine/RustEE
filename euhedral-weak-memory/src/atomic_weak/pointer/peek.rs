@@ -26,9 +26,11 @@ pub tracked struct PeekPublication {
 impl PeekPublication {
     pub closed spec fn value(&self) -> *mut u8 { self.value }
 
-    pub closed spec fn timestamp(&self) -> nat { self.release.timestamp }
+    pub closed spec fn receipt(&self) -> StoreData { self.release }
 
-    pub closed spec fn message_view(&self) -> ThreadView { self.release.message_view }
+    pub open spec fn timestamp(&self) -> nat { self.receipt().timestamp }
+
+    pub open spec fn message_view(&self) -> ThreadView { self.receipt().message_view }
 
     pub closed spec fn recorded_by(&self, point: AtomicPointsTo<*mut u8>) -> bool {
         &&& self.location == point.loc()
@@ -38,7 +40,11 @@ impl PeekPublication {
 
     pub proof fn recorded_message(tracked &self, point: AtomicPointsTo<*mut u8>)
         requires self.recorded_by(point)
-        ensures point.hist().get(self.timestamp()) == Some((self.value(), self.message_view())),
+        ensures
+            point.hist().get(self.timestamp()) == Some((self.value(), self.message_view())),
+            self.receipt().order == Ordering::Release,
+            self.receipt().timestamp == self.timestamp(),
+            self.receipt().message_view == self.message_view(),
     {
     }
 }

@@ -34,7 +34,26 @@ pub(in crate::queues) tracked struct ProducerTickets {
     pub(in crate::queues::sp_access) ghost positions: ProducerPositions,
 }
 
+pub(in crate::queues) type ProducerParts = ((AtomicPointsTo<i64>, AtomicPointsTo<i64>), Ghost<ProducerPositions>);
+
 impl ProducerTickets {
+    pub(in crate::queues) closed spec fn from_parts(parts: ProducerParts) -> Self {
+        Self { tail: parts.0.0, epoch: parts.0.1, positions: parts.1@ }
+    }
+
+    pub(in crate::queues) proof fn unpack(tracked parts: ProducerParts) -> (tracked tickets: Self)
+        ensures tickets == Self::from_parts(parts),
+    {
+        let tracked ((tail, epoch), Ghost(positions)) = parts;
+        Self { tail, epoch, positions }
+    }
+
+    pub(in crate::queues) proof fn pack(tracked self) -> (tracked parts: ProducerParts)
+        ensures Self::from_parts(parts) == self,
+    {
+        ((self.tail, self.epoch), Ghost(self.positions))
+    }
+
     pub(in crate::queues) closed spec fn tail_word(self) -> AtomicPointsTo<i64> {
         self.tail
     }
