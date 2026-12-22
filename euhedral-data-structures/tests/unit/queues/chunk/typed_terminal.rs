@@ -490,7 +490,7 @@ fn releases_the_original_compact_item_into_the_adopted_bounded_allocation<T: Com
         assert(key.index(writer@.end) == 0) by (compute);
         assert(core.slot_index(0) == 0) by (compute);
         let tracked returned;
-        let tracked next_writer;
+        let tracked mut next_writer;
         let ghost publication;
     }
     let slot = unsafe {
@@ -507,6 +507,27 @@ fn releases_the_original_compact_item_into_the_adopted_bounded_allocation<T: Com
         assert(returned.matches(&core.role_fields().producer_flag()));
         assert(compact::packed_item(publication.1) == original);
         assert(publication.0.word.addr() != 0);
+        assert(seen@.contains(publication.0.message));
+    }
+    let next = {
+        proof_with! { Ghost(0) }
+        crate::queues::queue_utils::sp_next_ticket(0)
+    };
+    proof_decl! {
+        assert(crate::queues::queue_utils::INCREMENT == 2) by (compute);
+        assert(crate::queues::verus::sp_credit::represents(next, 2));
+        let ghost commit;
+    }
+    {
+        proof_with! {
+            Tracked(invariant), Tracked(&mut next_writer), Tracked(&mut seen), Tracked(&returned) => Ghost(commit)
+        }
+        core.commit_bounded_tail::<compact::PublicationParts<T>, (), *mut u8>(next);
+    }
+    proof! {
+        assert(commit.order == Ordering::Release);
+        assert(next_writer@.end == 1);
+        assert(next_writer@.tickets.positions().tail == 2);
         assert(seen@.contains(publication.0.message));
     }
     let front = unsafe {

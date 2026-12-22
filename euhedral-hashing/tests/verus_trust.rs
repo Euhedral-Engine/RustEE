@@ -1271,6 +1271,37 @@ fn sealed_link_evidence_uses_release_and_acquire_for_both_tags() {
 }
 
 #[test]
+fn the_bounded_tail_is_published_once_with_release() {
+    let (_, _, sources) = read_workspace();
+    let path = "euhedral-data-structures/src/queues/sp_access/native/bounded_tail.rs";
+    let source = &sources
+        .iter()
+        .find(|source| source.path == path)
+        .unwrap()
+        .text;
+    let release =
+        "(self.0).store(value, Ordering::Release, Tracked(view), Tracked(&mut window.tickets.tail))";
+    assert!(cleanup_effect_problems(path, &tokens(source)).is_empty());
+    assert_eq!(source.matches(release).count(), 1);
+    for mutant in [
+        source.replacen(
+            "(self.0).store(value, Ordering::Release",
+            "(self.0).store(value, Ordering::Relaxed",
+            1,
+        ),
+        source.replacen(release, &format!("{release}; {release}"), 1),
+    ] {
+        let problems = cleanup_effect_problems(path, &tokens(&mutant));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0]
+                .1
+                .contains("bounded tail must publish once with Release")
+        );
+    }
+}
+
+#[test]
 fn a_producer_can_acquire_the_head_view_from_a_resize_epoch() {
     let (_, _, sources) = read_workspace();
     for (file, access, weakened, operation) in [

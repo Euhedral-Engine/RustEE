@@ -100,6 +100,7 @@ proven = [
     "src/queues/role_access.rs",
     "src/queues/sp_access.rs",
     "src/queues/sp_access/native.rs",
+    "src/queues/sp_access/native/bounded_tail.rs",
     "src/queues/sp_access/native/consumer.rs",
     "src/queues/sp_access/native/entry.rs",
     "src/queues/sp_access/native/multi_producer.rs",

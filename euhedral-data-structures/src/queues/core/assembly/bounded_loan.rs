@@ -11,7 +11,14 @@ use super::FirstChunkBinding;
 #[cfg(verus_keep_ghost)]
 use crate::queues::role_access::RoleRight;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::group_view_history;
+use crate::queues::verus::bounded_physical::PhysicalInvariant;
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::bounded_physical::live::PhysicalWriter;
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::sp_credit::represents;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::{StoreData, group_view_history, store_release};
+use euhedral_weak_memory::thread_view::Objective;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
 
@@ -102,5 +109,52 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         let chunk =
             verus_exec_expr! { unsafe { borrow_raw(pointer, Tracked(lease), Tracked(&*view)) } };
         unsafe { self.slot_at(chunk, position) }
+    }
+
+    /// Commits the tail after the corresponding slot Release.
+    #[inline(always)]
+    #[allow(
+        dead_code,
+        clippy::extra_unused_type_parameters,
+        clippy::unused_unit,
+        reason = "the bounded protocol supplies erased slot rights and records the real tail Release"
+    )]
+    #[verus_spec(
+        with Tracked(shared): Tracked<&PhysicalInvariant<R, E, V>>,
+            Tracked(writer): Tracked<&mut PhysicalWriter>, Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(role): Tracked<&RoleRight> -> receipt: Ghost<StoreData>
+        requires
+            shared.constant().window.matches_core(self),
+            old(writer).id() == shared.constant().writer,
+            role.matches(&self.role_fields().producer_flag()),
+            old(view)@.contains(role.required_view()),
+            old(view)@.contains(old(writer)@.seen),
+            old(writer)@.end == old(writer)@.tickets.positions().tail / 2 + 1,
+            old(writer)@.tickets.positions().tail + 2 <= old(writer)@.tickets.positions().epoch,
+            represents(value, old(writer)@.tickets.positions().tail + 2),
+        ensures
+            final(writer).id() == old(writer).id(),
+            final(writer)@.end == old(writer)@.end,
+            final(writer)@.floor == old(writer)@.floor,
+            final(writer)@.seen == final(view)@,
+            final(view)@.contains(old(view)@),
+            final(writer)@.tickets.positions().tail == old(writer)@.tickets.positions().tail + 2,
+            final(writer)@.tickets.positions().epoch == old(writer)@.tickets.positions().epoch,
+            final(writer)@.tickets.epoch_word() == old(writer)@.tickets.epoch_word(),
+            final(writer)@.tickets.positions().tail_stamp == receipt@.timestamp,
+            receipt@.order == std::sync::atomic::Ordering::Release,
+            store_release(old(writer)@.tickets.tail_word(), final(writer)@.tickets.tail_word(),
+                old(view)@, final(view)@, value, receipt@.timestamp, receipt@.message_view),
+        opens_invariants [shared.namespace()]
+        no_unwind
+    )]
+    pub(in crate::queues) fn commit_bounded_tail<R: Objective, E: Objective, V>(&self, value: i64) {
+        proof_decl! { let ghost receipt; }
+        {
+            proof_with! { Tracked(shared), Tracked(writer), Tracked(view) => Ghost(receipt) }
+            padded_get(&self.tail).sp_publish_bounded_tail::<R, E, V>(value);
+        }
+        proof_with! { |= Ghost(receipt) }
+        ()
     }
 }
