@@ -273,6 +273,11 @@ impl DebtLedger {
         &&& self.paid.dom().subset_of(self.origins.dom())
         &&& self.paying.dom().subset_of(self.paid.dom())
         &&& self.discharged.dom().subset_of(self.paid.dom())
+        &&& forall|key: DebtKey| #[trigger] self.discharged.dom().contains(key) ==> {
+            &&& self.origins.get(key).is_some()
+            &&& self.origins[key].units == Some(self.discharged[key].units())
+            &&& self.discharged[key].key() == key
+        }
         &&& self.paying.dom().disjoint(self.discharged.dom())
         &&& forall|first: DebtKey, second: DebtKey| first != second
             && #[trigger] self.paying.dom().contains(first) && #[trigger] self.paying.dom().contains(second)
