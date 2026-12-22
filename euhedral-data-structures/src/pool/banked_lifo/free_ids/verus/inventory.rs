@@ -38,6 +38,9 @@ euhedral_weak_memory::objective_tokens!(bitmap_inventory {
     proposal_claims
 });
 
+use super::proposal_custody::{ProposalCustody, ProposalState};
+use super::slot_actors::{ParkedActors, SlotActorCatalog};
+
 verus! {
 
 broadcast use group_view_history;
@@ -490,19 +493,28 @@ tokenized_state_machine! {
 verus! {
 
 type AnchorBudget = (InstanceId, int, InstanceId);
-type InventoryKey = (InstanceId, nat, Seq<CellId>, Option<AnchorBudget>);
-type InventoryState = (bitmap_inventory::current, Option<EpochAnchors>);
+type ProposalRegistry = (InstanceId, InstanceId, InstanceId);
+type InventoryKey = (InstanceId, nat, Seq<CellId>, Option<AnchorBudget>, Option<ProposalRegistry>);
+type InventoryState = (bitmap_inventory::current, (Option<EpochAnchors>, Option<ProposalState>));
 
 struct InventoryPred;
 
 impl InvariantPredicate<InventoryKey, InventoryState> for InventoryPred {
     open spec fn inv(key: InventoryKey, state: InventoryState) -> bool {
         let current = state.0;
-        let anchors = state.1;
+        let (anchors, proposals) = state.1;
         &&& current.instance_id() == key.0
         &&& current.value().registered_claims(key.1, key.2)
         &&& current.value().change.is_some() ==>
             current.value().change.unwrap().registered(key.1, key.2)
+        &&& proposals.is_some() == key.4.is_some()
+        &&& proposals.is_some() ==> {
+            let ledger = proposals.unwrap();
+            let registration = key.4.unwrap();
+            &&& ProposalCustody::wf(ledger)
+            &&& ProposalCustody::registry(ledger) == (key.0, registration.0, registration.1)
+            &&& ProposalCustody::id(ledger) == registration.2
+        }
         &&& anchors.is_some() == key.3.is_some()
         &&& anchors.is_some() ==> {
             let ledger = anchors.unwrap();
@@ -674,6 +686,8 @@ impl Inventory {
         self.invariant.constant().3
     }
 
+    pub closed spec fn proposal_registry(&self) -> Option<ProposalRegistry> { self.invariant.constant().4 }
+
     pub open spec fn accepts_charge(&self, charge: Option<epoch_charges::slots>) -> bool {
         &&& charge.is_some() == self.anchor_budget().is_some()
         &&& charge.is_some() ==> {
@@ -699,7 +713,7 @@ impl Inventory {
     }
 
     pub closed spec fn valid(&self) -> bool {
-        &&& self.invariant.constant() == (self.id(), self.capacity(), self.locations(), self.anchor_budget())
+        &&& self.invariant.constant() == (self.id(), self.capacity(), self.locations(), self.anchor_budget(), self.proposal_registry())
         &&& self.genesis.instance_id() == self.id()
         &&& self.genesis.key() == 0 && self.genesis.value() == InventorySnapshot::initial()
     }
@@ -739,17 +753,23 @@ impl Inventory {
     pub proof fn new(
         tracked machine: bitmap_inventory::Instance, tracked current: bitmap_inventory::current,
         tracked genesis: bitmap_inventory::samples, locations: Seq<CellId>, namespace: int,
-        anchor_budget: Option<(InstanceId, int)>,
+        anchor_budget: Option<(InstanceId, int)>, sponsors: Option<(InstanceId, InstanceId)>,
     ) -> (tracked inventory: Self)
         requires
             current.instance_id() == machine.id(), current.value() == InventorySnapshot::initial(),
             genesis.instance_id() == machine.id(), genesis.key() == 0,
             genesis.value() == InventorySnapshot::initial(),
             anchor_budget.is_some() ==> anchor_budget.unwrap().1 >= 0,
+            anchor_budget.is_some() != sponsors.is_some(),
         ensures
             inventory.valid(), inventory.id() == machine.id(), inventory.capacity() == machine.capacity(),
             inventory.namespace() == namespace, inventory.locations() == locations,
             inventory.anchor_budget().is_some() == anchor_budget.is_some(),
+            inventory.proposal_registry().is_some() == sponsors.is_some(),
+            sponsors.is_some() ==> {
+                let registration = inventory.proposal_registry().unwrap();
+                (registration.0, registration.1) == sponsors.unwrap()
+            },
             anchor_budget.is_some() ==> {
                 let registered = inventory.anchor_budget().unwrap();
                 (registered.0, registered.1) == anchor_budget.unwrap()
@@ -767,8 +787,17 @@ impl Inventory {
             let model = anchors.unwrap().0;
             Some((model.budget(), model.limit(), model.id()))
         } else { None };
+        let tracked proposals = if sponsors.is_some() {
+            let (catalog, backing) = sponsors.unwrap();
+            Some(ProposalCustody::new(machine.id(), catalog, backing))
+        } else { None };
+        let sponsor_registry = if proposals.is_some() {
+            let (catalog, backing) = sponsors.unwrap();
+            Some((catalog, backing, ProposalCustody::id(proposals.unwrap())))
+        } else { None };
         let tracked invariant = ObjectiveInvariant::new(
-            (machine.id(), machine.capacity(), locations, anchor_budget), (current, anchors), namespace);
+            (machine.id(), machine.capacity(), locations, anchor_budget, sponsor_registry),
+            (current, (anchors, proposals)), namespace);
         Self { machine, invariant, genesis }
     }
 
@@ -790,6 +819,35 @@ impl Inventory {
             assert(sample.value() == state.0.value());
         });
         sample
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn sample_proposals(
+        tracked &self, tracked credit: OpenInvariantCredit,
+        tracked catalog: &SlotActorCatalog, tracked parked: &ParkedActors,
+    ) -> (tracked observed: (bitmap_inventory::samples, Ghost<Map<(nat, nat), OccupationId>>))
+        requires
+            self.valid(), self.proposal_registry().is_some(),
+            self.proposal_registry().unwrap().0 == catalog.id(), parked.instance_id() == catalog.id(),
+        ensures
+            observed.0.instance_id() == self.id(),
+            observed.0.key() == observed.0.value().revision,
+            observed.0.value().valid(),
+            observed.0.value().registered_claims(self.capacity(), self.locations()),
+            forall|position: (nat, nat)| #[trigger] observed.1@.dom().contains(position) ==> {
+                &&& position.1 == 0 && position.0 < catalog.capacity()
+                &&& !parked.value().dom().contains(position.0)
+                &&& Revision::of(observed.0).has_occupation(observed.1@[position])
+            },
+        opens_invariants [self.namespace()]
+    {
+        let tracked observed;
+        open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
+            let tracked sample = self.machine.sample_current(&state.0);
+            let tracked proposals = state.1.1.tracked_borrow();
+            let positioned = ProposalCustody::sampled_positions(proposals, catalog, parked, &sample);
+            observed = (sample, Ghost(positioned));
+        });
+        observed
     }
 
     pub proof fn reserve(
@@ -902,9 +960,9 @@ impl Inventory {
                 self.machine.reserve(change, word, &mut state.0);
             self.machine.word_agrees(word.key(), word.value(), &word, &state.0);
             let occupation = OccupationId { inventory: self.id(), index: bit.key(), birth: bit.value() };
-            let tracked mut anchors = state.1.tracked_take();
+            let tracked mut anchors = state.1.0.tracked_take();
             let tracked (lease, number) = epoch_anchors::claim(&mut anchors, &prior, &observed, occupation, charge);
-            state.1 = Some(anchors);
+            state.1.0 = Some(anchors);
             result = (word, observed, bit, census, lease, number);
         });
         result
@@ -946,9 +1004,9 @@ impl Inventory {
             let tracked (Tracked(word), Tracked(observed)) =
                 self.machine.retire(change, occupation.value(), word, occupation, census, &mut state.0);
             self.machine.word_agrees(word.key(), word.value(), &word, &state.0);
-            let tracked mut anchors = state.1.tracked_take();
+            let tracked mut anchors = state.1.0.tracked_take();
             let tracked charge = epoch_anchors::retire(&mut anchors, &prior, &observed, id, lease, number);
-            state.1 = Some(anchors);
+            state.1.0 = Some(anchors);
             result = (word, observed, charge);
         });
         result
@@ -970,7 +1028,7 @@ impl Inventory {
         let tracked result;
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
             let tracked sample = self.machine.sample_current(&state.0);
-            let tracked anchors = state.1.tracked_borrow();
+            let tracked anchors = state.1.0.tracked_borrow();
             let charges = epoch_anchors::charge_map(anchors, &sample, requester);
             result = (sample, Ghost(charges));
         });
@@ -986,7 +1044,7 @@ impl Inventory {
         opens_invariants [self.namespace()]
     {
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
-            let tracked anchors = state.1.tracked_borrow();
+            let tracked anchors = state.1.0.tracked_borrow();
             epoch_anchors::distinguish(anchors, bit.anchor.tracked_borrow(), number, incoming);
         });
     }
@@ -1005,9 +1063,9 @@ impl Inventory {
     {
         let tracked result;
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
-            let tracked mut anchors = state.1.tracked_take();
+            let tracked mut anchors = state.1.0.tracked_take();
             result = epoch_anchors::transfer(&mut anchors, bit.anchor.tracked_borrow(), number, replacement);
-            state.1 = Some(anchors);
+            state.1.0 = Some(anchors);
         });
         result
     }
@@ -1050,7 +1108,7 @@ impl Inventory {
             let tracked (Tracked(word), Tracked(observed)) = self.machine.observe(word.key(), sample, word, &state.0);
             let tracked (charges, requester) = if requester.is_some() {
                 let tracked mut direct = requester.tracked_unwrap();
-                let tracked anchors = state.1.tracked_borrow();
+                let tracked anchors = state.1.0.tracked_borrow();
                 let assignments = epoch_anchors::charge_map(anchors, &observed, &mut direct);
                 let evidence = ChargeSample {
                     revision: Revision::of(observed), word: sample, budget: direct.instance_id(),

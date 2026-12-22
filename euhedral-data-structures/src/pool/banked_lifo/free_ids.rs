@@ -122,6 +122,10 @@ impl FreeIds {
         self.inventory@.accepts_charge(charge)
     }
 
+    pub(super) closed spec fn proposal_registry(&self) -> Option<(InstanceId, InstanceId, InstanceId)> {
+        self.inventory@.proposal_registry()
+    }
+
     pub(super) closed spec fn owns_anchor(&self, bit: IdLease) -> bool {
         self.inventory@.owns_anchor(bit)
     }
@@ -186,6 +190,7 @@ impl FreeIds {
             inventory.valid(), inventory.id() == self.inventory_id(),
             inventory.capacity() == self.capacity(), inventory.locations() == self.locations(),
             inventory.namespace() == self.inventory_namespace(), inventory.anchor_budget() == self.anchor_budget(),
+            inventory.proposal_registry() == self.proposal_registry(),
     {
         self.inventory.borrow()
     }
@@ -555,11 +560,12 @@ impl FreeIds {
         with Ghost(ns): Ghost<int>, Tracked(initial): Tracked<ViewSeen>, Ghost(keys): Ghost<Map<nat, MetadataKey>>,
             Tracked(zeroes): Tracked<Map<nat, MetadataVacancy>>, Tracked(startup): Tracked<IdStart::Instance>,
             Tracked(start): Tracked<IdStart::unstarted>, Ghost(inventory_ns): Ghost<int>,
-            Ghost(anchor_budget): Ghost<Option<(InstanceId, int)>>
+            Ghost(anchor_budget): Ghost<Option<(InstanceId, int)>>, Ghost(sponsors): Ghost<Option<(InstanceId, InstanceId)>>
             -> installed: Tracked<(ViewSeen, Option<IdStart::unstarted>)>
         requires
             pending_zeroes(keys, zeroes, 0, capacity, initial@),
             anchor_budget.is_some() ==> anchor_budget.unwrap().1 >= 0,
+            anchor_budget.is_some() != sponsors.is_some(),
             start.instance_id() == startup.id(), registered_keys(keys, startup.id(), capacity), inventory_ns != ns,
         ensures
             installed@.0@.contains(initial@),
@@ -571,6 +577,11 @@ impl FreeIds {
                 &&& ids.start_id() == startup.id() && installed@.1 == Some(start)
                 &&& ids.inventory_namespace() == inventory_ns
                 &&& ids.anchor_budget().is_some() == anchor_budget.is_some()
+                &&& ids.proposal_registry().is_some() == sponsors.is_some()
+                &&& sponsors.is_some() ==> {
+                    let registration = ids.proposal_registry().unwrap();
+                    (registration.0, registration.1) == sponsors.unwrap()
+                }
                 &&& anchor_budget.is_some() ==> {
                     let registered = ids.anchor_budget().unwrap();
                     (registered.0, registered.1) == anchor_budget.unwrap()
@@ -600,6 +611,7 @@ impl FreeIds {
                 current.instance_id() == machine.id(), current.value() == InventorySnapshot::initial(),
                 genesis.instance_id() == machine.id(), genesis.key() == 0, genesis.value() == InventorySnapshot::initial(),
                 inventory_ns != ns, anchor_budget.is_some() ==> anchor_budget.unwrap().1 >= 0,
+                anchor_budget.is_some() != sponsors.is_some(),
                 forall|word: nat| #[trigger] shards.dom().contains(word) <==> index <= word < length,
                 forall|word: nat| #[trigger] shards.dom().contains(word) ==> {
                     &&& shards[word].key() == word && shards[word].instance_id() == machine.id()
@@ -639,7 +651,7 @@ impl FreeIds {
         }
         proof_decl! {
             let tracked inventory = Inventory::new(machine, current, genesis,
-                words@.map_values(|word: FreeWord| word.loc()), inventory_ns, anchor_budget);
+                words@.map_values(|word: FreeWord| word.loc()), inventory_ns, anchor_budget, sponsors);
         }
         let ids = verus_exec_expr! { Self { words, capacity: Ghost(capacity), ns: Ghost(ns), keys: Ghost(keys), startup: Tracked(startup), inventory: Tracked(inventory) } };
         proof_with! { |= Tracked((view, Some(start))) }

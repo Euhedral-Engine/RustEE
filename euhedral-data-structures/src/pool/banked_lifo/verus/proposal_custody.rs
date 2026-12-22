@@ -138,10 +138,9 @@ tokenized_state_machine! {
 
 verus! {
 
-pub(in crate::pool::banked_lifo) tracked struct ProposalCustody {
-    tracked book: record_proposals::Instance,
-    tracked live: record_proposals::live,
-}
+pub type ProposalState = (record_proposals::Instance, record_proposals::live);
+
+pub struct ProposalCustody;
 
 pub(in crate::pool::banked_lifo) tracked struct SponsoredProposal {
     tracked ticket: record_proposals::tickets,
@@ -154,85 +153,87 @@ impl SponsoredProposal {
 }
 
 impl ProposalCustody {
-    pub(in crate::pool::banked_lifo) closed spec fn registry(self) -> (InstanceId, InstanceId, InstanceId) {
-        (self.book.inventory(), self.book.catalog(), self.book.backing())
+    pub closed spec fn registry(state: ProposalState) -> (InstanceId, InstanceId, InstanceId) {
+        (state.0.inventory(), state.0.catalog(), state.0.backing())
     }
 
-    pub(in crate::pool::banked_lifo) closed spec fn active(self) -> Map<nat, (OccupationId, (SlotActor, bitmap_inventory::proposal_claims))> {
-        self.live.value()
+    pub(in crate::pool::banked_lifo) closed spec fn active(state: ProposalState) -> Map<nat, (OccupationId, (SlotActor, bitmap_inventory::proposal_claims))> {
+        state.1.value()
     }
 
-    pub(in crate::pool::banked_lifo) closed spec fn wf(self) -> bool { self.live.instance_id() == self.book.id() }
+    pub closed spec fn id(state: ProposalState) -> InstanceId { state.0.id() }
 
-    pub(in crate::pool::banked_lifo) closed spec fn owns(self, proposal: SponsoredProposal) -> bool {
-        proposal.ticket.instance_id() == self.book.id()
+    pub closed spec fn wf(state: ProposalState) -> bool { state.1.instance_id() == state.0.id() }
+
+    pub(in crate::pool::banked_lifo) closed spec fn owns(state: ProposalState, proposal: SponsoredProposal) -> bool {
+        proposal.ticket.instance_id() == state.0.id()
     }
 
-    pub(in crate::pool::banked_lifo) proof fn observe(tracked &self, tracked proposal: &SponsoredProposal)
-        requires self.wf(), self.owns(*proposal),
+    pub(in crate::pool::banked_lifo) proof fn observe(tracked state: &ProposalState, tracked proposal: &SponsoredProposal)
+        requires Self::wf(*state), Self::owns(*state, *proposal),
         ensures
-            self.active().dom().contains(proposal.actor().key()),
-            self.active()[proposal.actor().key()].0 == proposal.occupation(),
-            self.active()[proposal.actor().key()].1.0 == proposal.actor(),
+            Self::active(*state).dom().contains(proposal.actor().key()),
+            Self::active(*state)[proposal.actor().key()].0 == proposal.occupation(),
+            Self::active(*state)[proposal.actor().key()].1.0 == proposal.actor(),
     {
-        self.book.current_ticket(proposal.ticket.key(), proposal.ticket.value(), &self.live, &proposal.ticket);
+        state.0.current_ticket(proposal.ticket.key(), proposal.ticket.value(), &state.1, &proposal.ticket);
     }
 
     pub(in crate::pool::banked_lifo) proof fn new(inventory: InstanceId, catalog: InstanceId, backing: InstanceId)
-        -> (tracked ledger: Self)
-        ensures ledger.wf(), ledger.active().is_empty(), ledger.registry() == (inventory, catalog, backing),
+        -> (tracked ledger: ProposalState)
+        ensures Self::wf(ledger), Self::active(ledger).is_empty(), Self::registry(ledger) == (inventory, catalog, backing),
     {
         let tracked (Tracked(book), Tracked(live), _) = record_proposals::Instance::start(inventory, catalog, backing, Map::tracked_empty());
-        Self { book, live }
+        (book, live)
     }
 
     pub(in crate::pool::banked_lifo) proof fn lodge(
-        tracked &mut self, occupation: OccupationId, tracked mut actor: SlotActor,
+        tracked state: &mut ProposalState, occupation: OccupationId, tracked mut actor: SlotActor,
         tracked mut authority: bitmap_inventory::proposal_claims,
     ) -> (tracked proposal: SponsoredProposal)
         requires
-            old(self).wf(), actor.value().can_sponsor_record(),
-            occupation.inventory == old(self).registry().0 && actor.instance_id() == old(self).registry().1,
+            Self::wf(*old(state)), actor.value().can_sponsor_record(),
+            occupation.inventory == Self::registry(*old(state)).0 && actor.instance_id() == Self::registry(*old(state)).1,
             authority.instance_id() == occupation.inventory && authority.key() == occupation.birth,
             authority.value() == (occupation.index, actor.instance_id(), actor.key()),
         ensures
-            final(self).wf(), final(self).registry() == old(self).registry(),
-            final(self).active() == old(self).active().insert(actor.key(), (occupation, (actor, authority))),
-            final(self).owns(proposal), proposal.occupation() == occupation, proposal.actor() == actor,
+            Self::wf(*final(state)), Self::registry(*final(state)) == Self::registry(*old(state)),
+            Self::active(*final(state)) == Self::active(*old(state)).insert(actor.key(), (occupation, (actor, authority))),
+            Self::owns(*final(state), proposal), proposal.occupation() == occupation, proposal.actor() == actor,
     {
         let id = actor.key();
-        if self.live.value().dom().contains(id) {
-            let tracked earlier = self.book.sponsor_at(id, &self.live);
+        if state.1.value().dom().contains(id) {
+            let tracked earlier = state.0.sponsor_at(id, &state.1);
             actor.unique(&earlier.0);
             assert(false);
         }
-        if exists|other: nat| self.live.value().dom().contains(other) && #[trigger] self.live.value()[other].0.birth == occupation.birth {
-            let other = choose|other: nat| self.live.value().dom().contains(other) && #[trigger] self.live.value()[other].0.birth == occupation.birth;
-            let tracked earlier = self.book.sponsor_at(other, &self.live);
+        if exists|other: nat| state.1.value().dom().contains(other) && #[trigger] state.1.value()[other].0.birth == occupation.birth {
+            let other = choose|other: nat| state.1.value().dom().contains(other) && #[trigger] state.1.value()[other].0.birth == occupation.birth;
+            let tracked earlier = state.0.sponsor_at(other, &state.1);
             authority.unique(&earlier.1);
             assert(false);
         }
         let tracked sponsor = (actor, authority);
-        let tracked ticket = self.book.lodge(occupation, sponsor, &mut self.live, sponsor);
+        let tracked ticket = state.0.lodge(occupation, sponsor, &mut state.1, sponsor);
         SponsoredProposal { ticket }
     }
 
     proof fn sponsor_scope(
-        tracked &self, tracked catalog: &SlotActorCatalog, tracked parked: &ParkedActors, ids: Set<nat>,
+        tracked state: &ProposalState, tracked catalog: &SlotActorCatalog, tracked parked: &ParkedActors, ids: Set<nat>,
     )
         requires
-            self.wf(), self.registry().1 == catalog.id(), parked.instance_id() == catalog.id(),
-            ids.subset_of(self.active().dom()),
+            Self::wf(*state), Self::registry(*state).1 == catalog.id(), parked.instance_id() == catalog.id(),
+            ids.subset_of(Self::active(*state).dom()),
         ensures forall|actor: nat| #[trigger] ids.contains(actor) ==>
             actor < catalog.capacity() && !parked.value().dom().contains(actor),
         decreases ids.len(),
     {
         if !ids.is_empty() {
             let id = ids.choose();
-            let tracked sponsor = self.book.sponsor_at(id, &self.live);
+            let tracked sponsor = state.0.sponsor_at(id, &state.1);
             catalog.candidate_unparked(id, sponsor.0.value(), &sponsor.0, parked);
             let remaining = ids.remove(id);
-            self.sponsor_scope(catalog, parked, remaining);
+            Self::sponsor_scope(state, catalog, parked, remaining);
             assert forall|actor: nat| #[trigger] ids.contains(actor) && actor != id
                 implies actor < catalog.capacity() && !parked.value().dom().contains(actor) by {
                 assert(remaining.contains(actor));
@@ -241,25 +242,25 @@ impl ProposalCustody {
     }
 
     pub(in crate::pool::banked_lifo) proof fn sampled_positions(
-        tracked &self, tracked catalog: &SlotActorCatalog, tracked parked: &ParkedActors,
+        tracked state: &ProposalState, tracked catalog: &SlotActorCatalog, tracked parked: &ParkedActors,
         tracked sample: &bitmap_inventory::samples,
     ) -> (positions: Map<(nat, nat), OccupationId>)
         requires
-            self.wf(), self.registry().1 == catalog.id(), parked.instance_id() == catalog.id(),
-            sample.instance_id() == self.registry().0,
+            Self::wf(*state), Self::registry(*state).1 == catalog.id(), parked.instance_id() == catalog.id(),
+            sample.instance_id() == Self::registry(*state).0,
         ensures
             forall|position: (nat, nat)| #[trigger] positions.dom().contains(position) <==>
-                position.1 == 0 && self.active().dom().contains(position.0)
-                    && Revision::of(*sample).has_occupation(self.active()[position.0].0),
+                position.1 == 0 && Self::active(*state).dom().contains(position.0)
+                    && Revision::of(*sample).has_occupation(Self::active(*state)[position.0].0),
             forall|position: (nat, nat)| #[trigger] positions.dom().contains(position) ==> {
                 &&& position.0 < catalog.capacity()
                 &&& !parked.value().dom().contains(position.0)
-                &&& positions[position] == self.active()[position.0].0
+                &&& positions[position] == Self::active(*state)[position.0].0
                 &&& Revision::of(*sample).has_occupation(positions[position])
             },
     {
-        let active = self.active();
-        self.sponsor_scope(catalog, parked, active.dom());
+        let active = Self::active(*state);
+        Self::sponsor_scope(state, catalog, parked, active.dom());
         let billable = active.dom().filter(|actor: nat| Revision::of(*sample).has_occupation(active[actor].0));
         let first = |actor: nat| (actor, 0nat);
         let positions = Map::new(billable.map(first), |position: (nat, nat)| active[position.0].0);
@@ -279,65 +280,65 @@ impl ProposalCustody {
         positions
     }
 
-    proof fn collect(tracked &mut self, tracked proposal: SponsoredProposal) -> (tracked actor: SlotActor)
-        requires old(self).wf(), old(self).owns(proposal),
+    proof fn collect(tracked state: &mut ProposalState, tracked proposal: SponsoredProposal) -> (tracked actor: SlotActor)
+        requires Self::wf(*old(state)), Self::owns(*old(state), proposal),
         ensures
-            final(self).wf(), final(self).registry() == old(self).registry(),
-            final(self).active() == old(self).active().remove(proposal.actor().key()),
+            Self::wf(*final(state)), Self::registry(*final(state)) == Self::registry(*old(state)),
+            Self::active(*final(state)) == Self::active(*old(state)).remove(proposal.actor().key()),
             actor == proposal.actor(),
     {
         let id = proposal.ticket.key();
         let owner = proposal.ticket.value();
-        self.book.current_ticket(id, owner, &self.live, &proposal.ticket);
-        let tracked (actor, _) = self.book.collect(id, owner, &mut self.live, proposal.ticket);
+        state.0.current_ticket(id, owner, &state.1, &proposal.ticket);
+        let tracked (actor, _) = state.0.collect(id, owner, &mut state.1, proposal.ticket);
         actor
     }
 
     pub(in crate::pool::banked_lifo) proof fn install(
-        tracked &mut self, tracked proposal: SponsoredProposal, head: &TaggedHead,
+        tracked state: &mut ProposalState, tracked proposal: SponsoredProposal, head: &TaggedHead,
         cas: CohortCas, entered: ThreadView, returned: ThreadView,
     ) -> (tracked actor: SlotActor)
         requires
-            old(self).wf(), old(self).owns(proposal),
+            Self::wf(*old(state)), Self::owns(*old(state), proposal),
             CandidateLoan::installed_occupation(proposal.occupation(), head, cas, entered, returned),
         ensures
-            final(self).wf(), final(self).registry() == old(self).registry(),
-            final(self).active() == old(self).active().remove(proposal.actor().key()),
+            Self::wf(*final(state)), Self::registry(*final(state)) == Self::registry(*old(state)),
+            Self::active(*final(state)) == Self::active(*old(state)).remove(proposal.actor().key()),
             actor == proposal.actor(),
     {
-        self.collect(proposal)
+        Self::collect(state, proposal)
     }
 
     pub(in crate::pool::banked_lifo) proof fn transfer_rejected(
-        tracked &mut self, tracked proposal: SponsoredProposal,
+        tracked state: &mut ProposalState, tracked proposal: SponsoredProposal,
         tracked handoff: &RejectedHandoff, decrement: RecordDecrement, retained: RawRetainer,
     ) -> (tracked actor: SlotActor)
         requires
-            old(self).wf(), old(self).owns(proposal),
-            covers_handoff(*handoff, old(self).registry().2, decrement, retained),
+            Self::wf(*old(state)), Self::owns(*old(state), proposal),
+            covers_handoff(*handoff, Self::registry(*old(state)).2, decrement, retained),
             decrement.subject.1.binding.occupation == proposal.occupation(),
         ensures
-            final(self).wf(), final(self).registry() == old(self).registry(),
-            final(self).active() == old(self).active().remove(proposal.actor().key()),
+            Self::wf(*final(state)), Self::registry(*final(state)) == Self::registry(*old(state)),
+            Self::active(*final(state)) == Self::active(*old(state)).remove(proposal.actor().key()),
             actor == proposal.actor(),
     {
-        self.collect(proposal)
+        Self::collect(state, proposal)
     }
 
     pub(in crate::pool::banked_lifo) proof fn retire(
-        tracked &mut self, tracked proposal: SponsoredProposal, ids: &FreeIds,
+        tracked state: &mut ProposalState, tracked proposal: SponsoredProposal, ids: &FreeIds,
         release: IdRelease, tracked revision: &bitmap_inventory::samples, entered: ThreadView, returned: ThreadView,
     ) -> (tracked actor: SlotActor)
         requires
-            old(self).wf(), old(self).owns(proposal),
+            Self::wf(*old(state)), Self::owns(*old(state), proposal),
             release.occupation == proposal.occupation(),
             ids.released_at_revision(proposal.occupation().index as usize, release, *revision, entered, returned),
         ensures
-            final(self).wf(), final(self).registry() == old(self).registry(),
-            final(self).active() == old(self).active().remove(proposal.actor().key()),
+            Self::wf(*final(state)), Self::registry(*final(state)) == Self::registry(*old(state)),
+            Self::active(*final(state)) == Self::active(*old(state)).remove(proposal.actor().key()),
             actor == proposal.actor(),
     {
-        self.collect(proposal)
+        Self::collect(state, proposal)
     }
 }
 
