@@ -36,7 +36,7 @@ impl CandidateLoan {
         matches!(actor.value(), ActorPhase::Reserved(_) | ActorPhase::Admitted(_, MemberId::Pop(_)))
     }
 
-    pub(in crate::pool::banked_lifo::free_ids::word) open spec fn sponsor_origin(actor: Option<SlotActor>) -> Option<(InstanceId, nat)> {
+    pub(in crate::pool::banked_lifo::free_ids) open spec fn sponsor_origin(actor: Option<SlotActor>) -> Option<(InstanceId, nat)> {
         if actor.is_some() {
             let sponsor = actor.unwrap();
             Some((sponsor.instance_id(), sponsor.key()))
