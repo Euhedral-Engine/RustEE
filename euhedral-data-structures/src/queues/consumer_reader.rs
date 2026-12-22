@@ -151,7 +151,8 @@ impl ReaderLease {
         -> (tracked out: (Ghost<CellId>, PhysicalReader, Option<ParkingReceipt>))
         requires self.matches(flag, stamp), self.at_published_head(), self.ready_to_return(),
         ensures
-            out.0@ == self.head(), self.stamp() == stamp, out.1 == self.physical(), !out.1@.parked,
+            out.0@ == self.head(), self.flag() == flag, self.stamp() == stamp,
+            out.1 == self.physical(), !out.1@.parked,
             out.1@.at_published_head(), out.1@.seen == self.required_view(),
             out.2 == self.parking_receipt(),
             out.2 matches Some(idle) ==> idle.mark().is_none() && Some(idle.id()) == self.parking_id(),

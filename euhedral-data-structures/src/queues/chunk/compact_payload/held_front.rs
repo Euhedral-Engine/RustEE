@@ -5,12 +5,15 @@ use super::CompactRead;
 use super::physical::{PublicationParts, packed_item};
 use super::{CompactPointer, PointerSlot};
 use crate::queues::consumer_reader::ClaimedHistory;
+use crate::queues::core::Core;
 use crate::queues::verus::bounded_physical::PhysicalReader;
 use crate::queues::verus::bounded_physical::front_loan::FrontWordLoan;
+use crate::queues::verus::front_history::FrontRead;
 use crate::queues::verus::publication_registry::ClaimedPublication;
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::prelude::*;
+use vstd::tokens::InstanceId;
 
 verus! {
 
@@ -60,8 +63,76 @@ impl<T: CompactPointer> HeldCompactFront<T> {
             crate::queues::verus::sp_credit::sees_latest(word.cell().0, view, readable.stamp()),
             view.contains(readable.required_view()),
         ensures held.matches(slot, reader), held.visible(view), held.item() == readable.item(),
+            held.registry() == claim.registry(),
+            held.point() == word.cell().0, held.message() == claim.record().message,
+            held.ticket() == claim.record().ticket,
     {
         Self { word, readable, claim }
+    }
+
+    pub(in crate::queues) closed spec fn registry(self) -> InstanceId { self.claim.registry() }
+
+    pub(in crate::queues) closed spec fn at_core(self, core: &Core<T, PointerSlot<T>>, reader: PhysicalReader) -> bool {
+        &&& !core.without_bounded_protocol()
+        &&& {
+            let protocol = core.compact_bounded_protocol();
+            let index = (reader@.published % protocol.window_key().cells.len() as int) as usize;
+            &&& protocol.matches_core(core)
+            &&& reader.id() == protocol.reader_id()
+            &&& index < protocol.slot_values().len()
+            &&& self.matches(&protocol.slot_values()[index as int], reader)
+            &&& self.registry() == protocol.registry_id()
+        }
+    }
+
+    pub(in crate::queues) proof fn project_core(
+        self, core: &Core<T, PointerSlot<T>>, reader: PhysicalReader,
+    )
+        requires self.at_core(core, reader),
+        ensures ({
+            let protocol = core.compact_bounded_protocol();
+            let index = (reader@.published % protocol.window_key().cells.len() as int) as usize;
+            &&& protocol.matches_core(core)
+            &&& reader.id() == protocol.reader_id()
+            &&& index < protocol.slot_values().len()
+            &&& self.matches(&protocol.slot_values()[index as int], reader)
+            &&& self.registry() == protocol.registry_id()
+        }),
+    {}
+
+    pub(super) proof fn bind_core(
+        self, core: &Core<T, PointerSlot<T>>, reader: PhysicalReader, slot: &PointerSlot<T>,
+        read: FrontRead<*mut u8>,
+    )
+        requires
+            !core.without_bounded_protocol(), core.compact_bounded_protocol().matches_core(core),
+            reader.id() == core.compact_bounded_protocol().reader_id(), self.matches(slot, reader),
+            self.observed(read),
+            ({
+                let protocol = core.compact_bounded_protocol();
+                let index = (reader@.published % protocol.window_key().cells.len() as int) as usize;
+                &&& index < protocol.slot_values().len()
+                &&& *slot == protocol.slot_values()[index as int]
+                &&& self.registry() == protocol.registry_id()
+            }),
+        ensures self.at_core(core, reader),
+    {}
+
+    pub(in crate::queues) closed spec fn observed(self, read: FrontRead<*mut u8>) -> bool {
+        &&& self.point() == read.point
+        &&& self.ticket() == read.ticket
+        &&& read.publication == Some(self.message())
+    }
+
+    pub(super) proof fn bind_read(self, read: FrontRead<*mut u8>)
+        requires self.point() == read.point, self.ticket() == read.ticket, read.publication == Some(self.message()),
+        ensures self.observed(read),
+    {}
+
+    pub(super) closed spec fn ticket(self) -> int { self.claim.record().ticket }
+
+    pub(super) closed spec fn message(self) -> crate::queues::verus::front_history::FrontMessage<*mut u8> {
+        self.claim.record().message
     }
 
     pub(in crate::queues) closed spec fn item(self) -> T { self.readable.item() }

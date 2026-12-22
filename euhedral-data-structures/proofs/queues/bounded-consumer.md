@@ -82,11 +82,17 @@ The native borrow returns a reference to the enqueued item. The client
 finishes using the reference and restores the word before returning.
 [Advertised head read](../../src/queues/core/assembly/bounded_loan.rs).
 
-The checked first compact peek uses the actual single consumer's Arc
-and reader. A successful Acquire moves the claimed word and readable
-permission into that consumer's erased custody. The reference
-borrows the receiver and its retained word together. A racing vacancy
-preserves the reader and role, and another checkout refuses while the
+The checked first compact peek records the Relaxed advertised-head read
+and the selected slot's Acquire, including the view carried from one
+to the other. An EMPTY result identifies the actual vacancy observed.
+A receiving view that covers an ordered publication rules out that
+miss. Both outcomes preserve the advertised head, reader identity,
+role stamp, and idle parking receipt.
+
+On a hit, the claimed word and readable permission move into the
+consumer's erased custody. The claim belongs to the installed
+registry for the original slot. The reference borrows the receiver
+and its retained word together. Another checkout refuses while the
 consumer holds the role.
 [Receiver borrow](../../src/queues/queue/role_types/bounded_peek.rs),
 [busy checkout client](../../tests/unit/queues/consumer_peek.rs).

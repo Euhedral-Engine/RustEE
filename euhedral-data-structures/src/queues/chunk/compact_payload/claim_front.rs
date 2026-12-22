@@ -15,6 +15,8 @@ use crate::queues::verus::bounded_physical::PhysicalReader;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::front_loan::withdraw_current;
 #[cfg(verus_keep_ghost)]
+use crate::queues::verus::front_history::BoundedFrontRead;
+#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 #[cfg(verus_keep_ghost)]
 use vstd::invariant::OpenInvariantCredit;
@@ -34,7 +36,7 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
     #[verus_spec(slot =>
         with Tracked(role): Tracked<&RoleRight>, Tracked(reader): Tracked<&mut PhysicalReader>,
             Tracked(view): Tracked<&mut ViewSeen>, Tracked(credit): Tracked<OpenInvariantCredit>
-            -> front: Tracked<Option<HeldCompactFront<T>>>
+            -> out: (Tracked<Option<HeldCompactFront<T>>>, Ghost<BoundedFrontRead<*mut u8>>)
         requires
             !self.without_bounded_protocol(), self.compact_bounded_protocol().matches_core(self),
             old(reader).id() == self.compact_bounded_protocol().reader_id(),
@@ -46,13 +48,18 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
             final(reader).id() == old(reader).id(), final(view)@.contains(old(view)@),
             final(reader)@.published == old(reader)@.published,
             final(reader)@.seen == old(reader)@.seen, !final(reader)@.parked,
-            slot.is_some() == front@.is_some(),
+            out.1@.at(self.compact_bounded_protocol().window_key(), old(reader)@.ticket,
+                core::ptr::null_mut::<u8>(), old(reader)@.seen, old(view)@, final(view)@),
+            slot.is_some() == out.0@.is_some(),
+            slot.is_some() == out.1@.slot.publication.is_some(),
             slot.is_none() ==> final(reader)@ == old(reader)@,
             slot matches Some(slot) ==> {
                 &&& final(reader)@.ticket == old(reader)@.ticket + 1
                 &&& final(reader)@.loaned()
-                &&& front@.unwrap().matches(slot, *final(reader))
-                &&& front@.unwrap().visible(final(view)@)
+                &&& out.0@.unwrap().matches(slot, *final(reader))
+                &&& out.0@.unwrap().visible(final(view)@)
+                &&& out.0@.unwrap().at_core(self, *final(reader))
+                &&& out.0@.unwrap().observed(out.1@.slot)
             },
         opens_invariants any
     )]
@@ -64,10 +71,11 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
             let ghost binding = self.binding_for_slots(protocol.slot_values());
             let ghost index = shared.constant().index(reader@.ticket);
             let ghost start = view@;
+            let ghost head;
         }
         // SAFETY: The original chunk is stationary while this consumer holds its cursor.
         let (slot, _) = unsafe {
-            proof_with! { Ghost(binding), Tracked(shared), Tracked(role), Tracked(&*reader), Tracked(&mut *view) => (_, _) }
+            proof_with! { Ghost(binding), Tracked(shared), Tracked(role), Tracked(&*reader), Tracked(&mut *view) => (_, Ghost(head)) }
             self.bounded_front_slot::<CompactReadParts<T>, (), *mut u8>()
         };
         proof_decl! {
@@ -100,11 +108,14 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
                 assert(word.cell().0 == acquire.point);
                 // Reconstruct the exact first receipt from the same history.
                 assert(word.message() == acquire.publication.unwrap());
-                front = Some(HeldCompactFront::pack(word, readable, claim, slot, *reader, view@));
+                let tracked captured = HeldCompactFront::pack(word, readable, claim, slot, *reader, view@);
+                captured.bind_read(acquire);
+                captured.bind_core(self, *reader, slot, acquire);
+                front = Some(captured);
             }
             Some(slot)
         };
-        proof_with! { |= Tracked(front) }
+        proof_with! { |= (Tracked(front), Ghost(BoundedFrontRead { head, slot: acquire })) }
         slot
     }
 }
