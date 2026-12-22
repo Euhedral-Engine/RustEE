@@ -1,6 +1,7 @@
 // verus: proven
 //! Physical slot histories and the consumer's separate visibility floor.
 
+mod cell_custody;
 pub(in crate::queues) mod front_loan;
 pub(in crate::queues) mod initialization;
 pub(in crate::queues) mod live;
@@ -8,6 +9,9 @@ pub(in crate::queues) mod publications;
 pub(in crate::queues) mod rear;
 pub(in crate::queues) mod terminal;
 
+pub(in crate::queues) use self::cell_custody::{
+    LoanedCell, all_cells, frame_insert, frame_replace, loan_floor, loan_matches,
+};
 use self::live::{LiveInterval, LiveParts};
 use super::bounded_reuse_view::{acquire_covers_clear, covers_head_message};
 use super::bounded_spsc::{BoundedKey, RearReservation, Window, WindowParts};
@@ -171,58 +175,6 @@ pub(in crate::queues) open spec fn physical_valid<R: Objective, E: Objective, V>
             stamp: claim.stamp,
             history: (key.claim_history)(cells[i].0),
         })
-    }
-}
-
-pub(in crate::queues) type LoanedCell<V> = Option<(usize, CellHistory<V>)>;
-
-/// Only the tracked map owns the slot histories that operations can borrow.
-pub(in crate::queues) open spec fn all_cells<V>(owned: Cells<V>, loan: LoanedCell<V>) -> Cells<V> {
-    match loan {
-        Some((index, cell)) => owned.insert(index, cell),
-        None => owned,
-    }
-}
-
-pub(in crate::queues) proof fn frame_insert<V>(
-    owned: Cells<V>, loan: LoanedCell<V>, index: usize, cell: CellHistory<V>,
-)
-    requires loan matches Some((front, _)) ==> front != index,
-    ensures all_cells(owned.insert(index, cell), loan) == all_cells(owned, loan).insert(index, cell),
-{
-    assert(all_cells(owned.insert(index, cell), loan) =~= all_cells(owned, loan).insert(index, cell));
-}
-
-/// A rear store changes its own row without changing the borrowed front snapshot.
-pub(in crate::queues) proof fn frame_replace<V>(
-    owned: Cells<V>, loan: LoanedCell<V>, index: usize, before: CellHistory<V>, after: CellHistory<V>,
-)
-    requires loan matches Some((front, _)) ==> front != index,
-    ensures
-        all_cells(owned.insert(index, before), loan) == all_cells(owned, loan).insert(index, before),
-        all_cells(owned.insert(index, after), loan).insert(index, before)
-            == all_cells(owned.insert(index, before), loan),
-{
-    frame_insert(owned, loan, index, before);
-    frame_insert(owned, loan, index, after);
-    let complete = all_cells(owned, loan);
-    assert(complete.insert(index, after).insert(index, before) =~= complete.insert(index, before));
-}
-
-pub(in crate::queues) open spec fn loan_floor<V>(loan: LoanedCell<V>) -> Option<(nat, ThreadView)> {
-    match loan {
-        Some((_, cell)) => Some(cell.1@),
-        None => None,
-    }
-}
-
-pub(in crate::queues) open spec fn loan_matches<R, E, V>(
-    key: PhysicalKey<R, E, V>, window: Window<R>, owned: Cells<V>, loan: LoanedCell<V>,
-) -> bool {
-    loan matches Some((index, _)) ==> {
-        &&& window.claim.is_some()
-        &&& index == key.index(window.first() - 1)
-        &&& !owned.contains_key(index)
     }
 }
 

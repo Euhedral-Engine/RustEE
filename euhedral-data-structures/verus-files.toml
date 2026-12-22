@@ -280,6 +280,7 @@ proven = [
     "src/queues/vec_prefix.rs",
     "src/queues/verus/bounded_fifo.rs",
     "src/queues/verus/bounded_physical.rs",
+    "src/queues/verus/bounded_physical/cell_custody.rs",
     "src/queues/verus/bounded_physical/front_loan.rs",
     "src/queues/verus/bounded_physical/front_loan/shared.rs",
     "src/queues/verus/bounded_physical/initialization.rs",
