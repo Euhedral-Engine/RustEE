@@ -151,6 +151,7 @@ impl<R> Window<R> {
         &&& self.rights == Map::empty() && self.retired == Map::empty()
         &&& covers_head_message(self.head, floor)
         &&& self.tickets.visible(seen) && seen.contains(floor.seen)
+        &&& super::sp_credit::sees_latest(self.head.word(), seen, self.head.tip())
         &&& self.tickets.positions().epoch == floor.position + 2 * key.capacity
     }
 

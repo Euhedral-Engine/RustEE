@@ -55,7 +55,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             },
             reader matches Some(lease) ==> consumer matches Some(right) && {
                 &&& lease.matches(core.role_fields().consumer_flag().id(), right.stamp())
-                &&& lease.head() == core.head_counter().loc() &&& lease.unclaimed()
+                &&& lease.head() == core.head_counter().loc() &&& lease.at_published_head()
                 &&& consumer_seen@.contains(lease.required_view())
                 &&& core.reader_enrolled(lease.physical().id())
             },
@@ -127,7 +127,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             reader matches Some(lease) ==> custody matches Some(right) && {
                 &&& lease.matches(self.arc().role_fields().consumer_flag().id(), right.stamp())
                 &&& lease.head() == self.arc().head_counter().loc()
-                &&& lease.unclaimed()
+                &&& lease.at_published_head()
             },
         ensures handle.arc() == self.arc(), handle.carried() == custody, handle.carried_reader() == reader,
     )]

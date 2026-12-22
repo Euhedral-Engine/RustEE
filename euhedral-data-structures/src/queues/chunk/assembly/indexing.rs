@@ -12,6 +12,7 @@ impl<T, S: SlotStorage<T>> Chunk<T, S> {
     #[verus_spec(slot =>
         requires index < self.slot_values().len(),
         ensures *slot == self.slot_values()[index as int],
+        opens_invariants none
     )]
     pub(in crate::queues) unsafe fn slot_by_index(&self, index: usize) -> &S {
         debug_assert!(index < self.slots.len());

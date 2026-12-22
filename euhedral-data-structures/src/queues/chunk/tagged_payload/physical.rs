@@ -159,6 +159,7 @@ impl<T> TaggedBoundedState<T> {
         ensures
             core.retains_slot_values(self.slot_values()),
             shared.constant() == self.shared_key(),
+            shared.constant().window == self.window_key(),
             shared.namespace() == self.namespace(),
             shared.constant().window.matches_core(core),
             shared.constant().window.cells == physical_cells(self.slot_values(),
@@ -177,26 +178,27 @@ impl<T> TaggedBoundedState<T> {
     }
 
     pub(in crate::queues::chunk) proof fn start_slots(
-        values: Seq<TaggedSlot<T>>, key: BoundedKey, namespace: int, floor: HeadFloor, seen: ThreadView,
-        tracked init: TaggedInitialization<T>, tracked window: Window<()>,
+        values: Seq<TaggedSlot<T>>, key: BoundedKey, namespace: int, floor: HeadFloor, tracked seen: ViewSeen,
+        tracked allocation_seen: ViewSeen, tracked init: TaggedInitialization<T>, tracked window: Window<()>,
     ) -> (tracked out: (Self, PhysicalReader, ViewSeen, PhysicalWriter))
         requires
             tagged_allocation::initialized_tagged(values, init.0, init.1@),
             values.len() == key.cells.len(), values.len() <= usize::MAX,
             forall |i: usize| i < values.len() ==> #[trigger] values[i as int].bounded_word() == key.cells[i as int],
-            window.is_initial(key, floor, seen),
+            window.is_initial(key, floor, seen@),
         ensures
             out.0.slot_values() == values, out.0.window_key() == key, out.0.namespace() == namespace,
             out.0.reader_id() == out.1.id(), out.0.writer_id() == out.3.id(),
             out.0.initial_view() == out.2@, out.0.matches_physical_slots(),
-            out.1@ == (ReaderProgress { ticket: 0, claimed: false, parked: false, seen: out.2@ }),
-            out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen, floor }),
+            out.2@.contains(seen@), out.2@.contains(allocation_seen@),
+            out.1@ == (ReaderProgress { ticket: 0, published: 0, claimed: false, parked: false, seen: out.2@ }),
+            out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: seen@, floor }),
     {
         assert(key.cells =~= physical_cells(values, |slot: TaggedSlot<T>| slot.bounded_word()));
-        let tracked concrete = window.initial_for::<PublicationParts<T>>(key, floor, seen);
+        let tracked concrete = window.initial_for::<PublicationParts<T>>(key, floor, seen@);
         let tracked (slots, reader, initial, writer) = tagged_allocation::install_physical(
             values, key, namespace, |i, data, point, message| records(values, i, data, point, message),
-            init, concrete, floor, seen);
+            init, concrete, floor, seen, allocation_seen);
         assert(slots.constant().records == (|i: usize, right: PublicationParts<T>,
             point: AtomicPointsTo<u8>, message: FrontMessage<u8>| records(values, i, right, point, message)));
         assert(slots.constant().vacant == (|i: usize, right: Vacancy<T>, view: ThreadView| tagged_vacancy(values, i, right, view)));
@@ -218,7 +220,7 @@ impl<T> TaggedBoundedState<T> {
             out.6@.tickets.valid(), out.6@.tickets.visible(out.3@),
             out.6@.tickets.positions().tail == 0,
             out.6@.tickets.positions().epoch == 2 * capacity,
-            out.1@ == (ReaderProgress { ticket: 0, claimed: false, parked: false, seen: out.5@ }),
+            out.1@ == (ReaderProgress { ticket: 0, published: 0, claimed: false, parked: false, seen: out.5@ }),
             core.initial_allocation_view() == Some(out.4@),
             out.2 == start.entry_cache(),
     {

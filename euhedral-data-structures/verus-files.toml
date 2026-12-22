@@ -166,6 +166,7 @@ proven = [
     "src/queues/chunk/assembly.rs",
     "src/queues/chunk/assembly/indexing.rs",
     "src/queues/chunk/assembly/retirement.rs",
+    "src/queues/chunk/bounded_read.rs",
     "src/queues/chunk/compact_allocation.rs",
     "src/queues/chunk/compact_payload.rs",
     "src/queues/chunk/compact_payload/bounded_release.rs",
@@ -222,6 +223,7 @@ proven = [
     "src/queues/role_access.rs",
     "src/queues/sp_access.rs",
     "src/queues/sp_access/native.rs",
+    "src/queues/sp_access/native/bounded_head.rs",
     "src/queues/sp_access/native/bounded_tail.rs",
     "src/queues/sp_access/native/consumer.rs",
     "src/queues/sp_access/native/entry.rs",
@@ -326,7 +328,7 @@ proven = [
 "src/pool/size_class_pool/available_slots/credits/trusted.rs" = "e3f9cd9961cab1d8151a834b5ce3e1a20b69f5fb99b4a20511bf0c4080a8d146"
 "src/pool/size_class_pool/construction/native.rs" = "5dc613a1dbe3452d6bb275c8a8873fa5cba201a237940567f3ccf99a29d4ef48"
 "src/pool/trusted.rs" = "b1a37b4658b1eae0f508df1d62f6a8fefc605b7223688835d149a0867000707e"
-"src/queues/chunk/boxed_storage.rs" = "23b703ebe7da07d26f527f2e72c79b2735abad66843313d27e866f88e09a64da"
+"src/queues/chunk/boxed_storage.rs" = "33c2175b4b9cc6aa9fffa800ba2812a99363ece7354f98ada4fe5939c50e23a9"
 "src/queues/chunk/compact_payload/native.rs" = "1990d4c9373ac952fd6fd0268c1809976bcb4b33baa059b433b63cfa1976c321"
 "src/queues/chunk/raw_owner/native.rs" = "3384068594c0b2fc0758dfef67532df4dd165d41b297def53ac80eb75bc74e38"
 "src/queues/chunk/tagged_payload/drop.rs" = "988614314e4033c8d1a98546cb7d9706e04f9546c991b7143ae6aeab067b8f29"

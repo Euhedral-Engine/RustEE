@@ -8,7 +8,7 @@ mod multi_producer;
 mod single_producer;
 
 pub(in crate::queues) use consumer::{
-    BoundaryHead, ConsumerPosition, HeadCursor, HeadFloor, HeadParts, HeadRight,
+    BoundaryHead, ConsumerPosition, HeadCursor, HeadFloor, HeadParts, HeadRight, HeadSample,
 };
 pub(in crate::queues) use entry::{EntryCache, EntryPublication, EntryRight, EntryWrite};
 pub(in crate::queues) use history::{

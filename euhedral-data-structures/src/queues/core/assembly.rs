@@ -192,6 +192,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             parts.1.valid(), parts.2.valid(),
             parts.2.word().loc() == self.head_counter().loc(),
             parts.2.positions()[parts.2.tip()] == 0,
+            crate::queues::verus::sp_credit::sees_latest(parts.2.word(), parts.4@, parts.2.tip()),
             parts.1.tail_word().loc() == self.tail_counter().loc(),
             parts.1.epoch_word().loc() == self.epoch_counter().loc(),
             parts.1.positions().head == self.head_counter().loc(),

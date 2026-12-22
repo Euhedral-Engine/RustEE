@@ -7,7 +7,7 @@ use crate::queues::core::Core;
 use crate::queues::role_access::RoleRight;
 use crate::queues::verus::bounded_physical::live::{
     LiveInterval, LiveParts, PhysicalWriter, WriterProgress, assemble, live_parts_valid,
-    writer_matches,
+    reader_matches_head, writer_matches,
 };
 use crate::queues::verus::bounded_physical::{
     PhysicalKey, finish_release, physical_parts_valid, physical_valid, rear::reserve_writable,
@@ -128,6 +128,7 @@ impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, LiveInterval> f
         &&& sees_latest(point, write.2, pending.empty@.0)
         &&& !parts.1.0.contains_key(index) && !parts.1.1.1.1.contains_key(index)
         &&& parts.1.1.1.0.id() == key.reader
+        &&& reader_matches_head(window, parts.1.1.1.0@)
         &&& physical_valid(key, window, parts.1.0.insert(index, (point, pending.empty)),
             parts.1.1.0@, parts.1.1.1.0@, parts.1.1.1.1)
         &&& parked.is_some() == parts.1.1.1.0@.parked

@@ -24,7 +24,7 @@ use crate::queues::verus::bounded_physical::{
     read_has_no_other_state,
 };
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::front_history::{FrontMessage, classify_acquire};
+use crate::queues::verus::front_history::{FrontRead, classify_acquire};
 use euhedral_weak_memory::atomic_weak::PeekPublication;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{
@@ -181,28 +181,23 @@ impl ByteTag {
     #[verus_spec(observed =>
         with Tracked(shared): Tracked<&PhysicalInvariant<R, E, u8>>,
             Tracked(reader): Tracked<&PhysicalReader>, Tracked(view): Tracked<&mut ViewSeen>
-            -> receipt: (Ghost<LoadData>, Ghost<Option<FrontMessage<u8>>>)
+            -> receipt: Ghost<FrontRead<u8>>
         requires
             reader.id() == shared.constant().reader, !reader@.claimed, !reader@.parked,
             old(view)@.contains(reader@.seen),
             shared.constant().index(reader@.ticket) < shared.constant().window.cells.len(),
             self.loc() == shared.constant().window.cells[shared.constant().index(reader@.ticket) as int],
         ensures
-            receipt.0@.order == Ordering::Acquire,
+            receipt@.at(self.loc(), reader@.ticket, shared.constant().index(reader@.ticket),
+                shared.constant().vacancy, old(view)@, final(view)@),
+            receipt@.word == observed,
             observed == shared.constant().vacancy || (shared.constant().payload)(observed),
-            receipt.1@ matches Some(full) ==> {
-                &&& observed == full.word
-                &&& observed != shared.constant().vacancy
-                &&& receipt.0@.timestamp == full.stamp && receipt.0@.message_view == full.message
-                &&& final(view)@.contains(full.message)
-            },
-            receipt.1@.is_none() ==> observed == shared.constant().vacancy,
             final(view)@.contains(old(view)@),
         opens_invariants [shared.namespace()]
         no_unwind
     )]
     pub(super) fn observe_bounded<R: Objective, E: Objective>(&self) -> u8 {
-        proof_decl! { let ghost receipt; let ghost published; }
+        proof_decl! { let ghost receipt; }
         let result = verus_exec_expr! {{
             let value;
             open_atomic_invariant!(shared.inner() => live => {
@@ -228,13 +223,16 @@ impl ByteTag {
                 proof {
                     read_has_no_other_state(key, *point, before, view@, raw, load);
                     classify_acquire(*point, before, view@, vacancy@.0, key.vacancy, front, raw, load);
-                    receipt = load;
-                    published = if load.timestamp == vacancy@.0 { None } else { front };
+                    receipt = FrontRead {
+                        point: *point, ticket: reader@.ticket, index, word: raw, before, after: view@,
+                        read: load, empty: vacancy@.0, current: front,
+                        publication: if load.timestamp == vacancy@.0 { None } else { front },
+                    };
                 }
             });
             value
         }};
-        proof_with! { |= (Ghost(receipt), Ghost(published)) }
+        proof_with! { |= Ghost(receipt) }
         result
     }
 }
@@ -443,28 +441,23 @@ impl PointerTag {
     #[verus_spec(observed =>
         with Tracked(shared): Tracked<&PhysicalInvariant<R, E, *mut u8>>,
             Tracked(reader): Tracked<&PhysicalReader>, Tracked(view): Tracked<&mut ViewSeen>
-            -> receipt: (Ghost<LoadData>, Ghost<Option<FrontMessage<*mut u8>>>)
+            -> receipt: Ghost<FrontRead<*mut u8>>
         requires
             reader.id() == shared.constant().reader, !reader@.claimed, !reader@.parked,
             old(view)@.contains(reader@.seen),
             shared.constant().index(reader@.ticket) < shared.constant().window.cells.len(),
             self.loc() == shared.constant().window.cells[shared.constant().index(reader@.ticket) as int],
         ensures
-            receipt.0@.order == Ordering::Acquire,
+            receipt@.at(self.loc(), reader@.ticket, shared.constant().index(reader@.ticket),
+                shared.constant().vacancy, old(view)@, final(view)@),
+            receipt@.word == observed,
             observed == shared.constant().vacancy || (shared.constant().payload)(observed),
-            receipt.1@ matches Some(full) ==> {
-                &&& observed == full.word
-                &&& observed != shared.constant().vacancy
-                &&& receipt.0@.timestamp == full.stamp && receipt.0@.message_view == full.message
-                &&& final(view)@.contains(full.message)
-            },
-            receipt.1@.is_none() ==> observed == shared.constant().vacancy,
             final(view)@.contains(old(view)@),
         opens_invariants [shared.namespace()]
         no_unwind
     )]
     pub(super) fn observe_bounded<R: Objective, E: Objective>(&self) -> *mut u8 {
-        proof_decl! { let ghost receipt; let ghost published; }
+        proof_decl! { let ghost receipt; }
         let result = verus_exec_expr! {{
             let value;
             open_atomic_invariant!(shared.inner() => live => {
@@ -490,13 +483,16 @@ impl PointerTag {
                 proof {
                     read_has_no_other_state(key, *point, before, view@, raw, load);
                     classify_acquire(*point, before, view@, vacancy@.0, key.vacancy, front, raw, load);
-                    receipt = load;
-                    published = if load.timestamp == vacancy@.0 { None } else { front };
+                    receipt = FrontRead {
+                        point: *point, ticket: reader@.ticket, index, word: raw, before, after: view@,
+                        read: load, empty: vacancy@.0, current: front,
+                        publication: if load.timestamp == vacancy@.0 { None } else { front },
+                    };
                 }
             });
             value
         }};
-        proof_with! { |= (Ghost(receipt), Ghost(published)) }
+        proof_with! { |= Ghost(receipt) }
         result
     }
 }

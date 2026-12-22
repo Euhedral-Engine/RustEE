@@ -56,6 +56,7 @@ pub(super) fn compact_slot_state(address: usize) -> (state: u8)
         (state == LINK) <==> address == LINK_ADDRESS,
         (state == FULL) <==> address != 0 && address != LINK_ADDRESS,
         address != 0 && address & 1 == 0 ==> state == FULL,
+    opens_invariants none
 {
     if address == 0 {
         EMPTY
@@ -164,6 +165,15 @@ impl RingLayout {
         self.len
     }
 
+    #[inline(always)]
+    pub(in crate::queues) fn slots_are_power_of_two(&self)
+        ensures exists |shift: nat| shift <= 30 && self.slots() == #[trigger] pow2(shift),
+        opens_invariants none
+        no_unwind
+    {
+        proof { use_type_invariant(self); }
+    }
+
     pub(crate) closed spec fn counter_mask(&self) -> u64 {
         self.mask
     }
@@ -218,6 +228,7 @@ impl RingLayout {
         ensures
             index < self.slots(),
             index as int == (position as int / 2) % self.slots() as int,
+        opens_invariants none
     {
         let bits = position as u64;
         proof { use_type_invariant(self); }
@@ -253,6 +264,7 @@ fn ring_index(position: u64, mask: u64) -> (slot: usize)
     ensures
         forall|shift: nat| shift <= 30 && mask as int == 2 * (#[trigger] pow2(shift) - 1)
             ==> slot < pow2(shift) && slot as nat == (position as nat / 2) % pow2(shift),
+    opens_invariants none
 {
     let wrapped = (position & mask) >> SHIFT;
     proof {
