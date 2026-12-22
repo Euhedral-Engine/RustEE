@@ -163,15 +163,17 @@ pub(in crate::queues) open spec fn tagged_payload_word() -> spec_fn(u8) -> bool 
 pub(in crate::queues) proof fn install_physical<T, R: Objective>(
     slots: Seq<TaggedSlot<T>>, key: BoundedKey, namespace: int,
     records: spec_fn(usize, R, AtomicPointsTo<u8>, crate::queues::verus::front_history::FrontMessage<u8>) -> bool,
-    tracked init: TaggedInitialization<T>, tracked window: Window<R>, floor: HeadFloor, producer_seen: ThreadView,
+    tracked init: TaggedInitialization<T>, tracked window: Window<R>, floor: HeadFloor, tracked producer_seen: ViewSeen,
+    tracked allocation_seen: ViewSeen,
 ) -> (tracked out: (PhysicalInvariant<R, ViewAt<PointsTo<T>>, u8>, PhysicalReader, ViewSeen, PhysicalWriter))
     requires
         initialized_tagged(slots, init.0, init.1@),
         slots.len() == key.cells.len(), slots.len() <= usize::MAX,
         forall |i: usize| i < slots.len() ==> #[trigger] slots[i as int].bounded_word() == key.cells[i as int],
         window.valid(key), window.first() == 0, window.end() == 0,
-        covers_head_message(window.head, floor), producer_seen.contains(floor.seen),
-        window.tickets.visible(producer_seen),
+        covers_head_message(window.head, floor), producer_seen@.contains(floor.seen),
+        window.tickets.visible(producer_seen@),
+        sees_latest(window.head.word(), producer_seen@, window.head.tip()),
         window.tickets.positions().epoch == floor.position + 2 * key.capacity,
         window.claim.is_none(), window.reservation().is_none(),
         window.head_ticket() == 0, window.tail_ticket() == 0,
@@ -184,13 +186,16 @@ pub(in crate::queues) proof fn install_physical<T, R: Objective>(
         out.0.constant().reader == out.1.id(), out.0.constant().initial == out.2@,
         out.0.namespace() == namespace,
         out.0.constant().writer == out.3.id(),
-        out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: producer_seen, floor }),
+        out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: producer_seen@, floor }),
         out.0.constant().vacant == (|i: usize, value: ViewAt<PointsTo<T>>, seen: ThreadView|
             tagged_vacancy(slots, i, value, seen)),
-        out.1@ == (ReaderProgress { ticket: 0, claimed: false, parked: false, seen: out.2@ }),
+        out.1@ == (ReaderProgress { ticket: 0, published: 0, claimed: false, parked: false, seen: out.2@ }),
         out.2@.contains(init.1@),
+        out.2@.contains(producer_seen@), out.2@.contains(allocation_seen@),
 {
-    let tracked (initial, initialized) = init;
+    let tracked (initial, slot_seen) = init;
+    let tracked initialized = slot_seen.join(producer_seen).join(allocation_seen);
+    window.head.word().get_timestamp_monotonic(initialized@, producer_seen@);
     let ghost original = initial;
     let ghost initial_seen = initialized@;
     let tracked (values, histories, initialized) = split_tagged(initial, slots.len() as usize, initialized);
@@ -212,7 +217,7 @@ pub(in crate::queues) proof fn install_physical<T, R: Objective>(
     };
     let tracked (invariant, reader, writer) = install(key, EMPTY, tagged_payload_word(), initialized@,
         namespace, records, |i, value, seen| tagged_vacancy(slots, i, value, seen),
-        values, window, histories, floor, producer_seen);
+        values, window, histories, floor, producer_seen@);
     (invariant, reader, initialized, writer)
 }
 

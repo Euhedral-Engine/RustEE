@@ -57,7 +57,7 @@ impl InvariantPredicate<ClaimKey, State> for ClaimPredicate {
         &&& reader matches Some((head, returned)) ==> {
             &&& key.2 == Some(head@)
             &&& reader_id == Some(returned.id())
-            &&& !returned@.claimed && !returned@.parked
+            &&& returned@.at_published_head() && !returned@.parked
             &&& (view.contains(returned@.seen) ||
                 (key.4 matches Some((at, startup)) && at == latest && startup.contains(returned@.seen)))
         }
@@ -232,7 +232,7 @@ impl QueueClaim {
         requires
             initial.is_some() == old(self).needs_initial_reader(),
             initial matches Some(reader) ==> old(self).reader_head() == Some(head)
-                && !reader@.parked && !reader@.claimed,
+                && !reader@.parked && reader@.at_published_head(),
             initial.is_none() ==> old(self).ready(),
         ensures
             final(self).ready(), !final(self).needs_initial_reader(),
@@ -353,7 +353,7 @@ impl QueueClaim {
             out.3@ matches Some(reader) ==> {
                 &&& reader.matches(self.id(), out.2@.0.load_timestamp + 1)
                 &&& !reader.matches(self.id(), out.2@.0.load_timestamp)
-                &&& reader.unclaimed()
+                &&& reader.at_published_head()
                 &&& self.reader_head() == Some(reader.head())
                 &&& final(view)@.contains(reader.required_view())
             },
@@ -438,7 +438,7 @@ impl QueueClaim {
         requires
             ClaimPredicate::inv(self.key@, state),
             self.reader_role(), old(token).id() == self.id(), old(token)@.1, old(token)@.3.is_none(),
-            lease.matches(self.id(), old(token)@.0), lease.unclaimed(), self.reader_head() == Some(lease.head()),
+            lease.matches(self.id(), old(token)@.0), lease.at_published_head(), self.reader_head() == Some(lease.head()),
         ensures
             ClaimPredicate::inv(self.key@, out.0),
             final(token).id() == old(token).id(),
@@ -464,7 +464,7 @@ impl QueueClaim {
     ) -> (receipt: Tracked<ReaderEnrollment>)
         requires
             self.ready(), self.reader_role(), old(token).id() == self.id(), old(token)@.1, old(token)@.3.is_none(),
-            lease.matches(self.id(), old(token)@.0), lease.unclaimed(), self.reader_head() == Some(lease.head()),
+            lease.matches(self.id(), old(token)@.0), lease.at_published_head(), self.reader_head() == Some(lease.head()),
         ensures
             final(token).id() == old(token).id(),
             final(token)@ == (old(token)@.0, true, old(token)@.2, Some(lease.physical().id())),
@@ -491,7 +491,7 @@ impl QueueClaim {
     ) -> (out: Tracked<Option<(Claim, ReaderLease, ReaderEnrollment)>>)
         requires self.ready(), initial matches Some((token, lease)) ==> {
             &&& self.reader_role() &&& token.id() == self.id() &&& token@.1 &&& token@.3.is_none()
-            &&& lease.matches(self.id(), token@.0) &&& lease.unclaimed() &&& self.reader_head() == Some(lease.head())
+            &&& lease.matches(self.id(), token@.0) &&& lease.at_published_head() &&& self.reader_head() == Some(lease.head())
         },
         ensures
             out@.is_some() == initial.is_some(),
@@ -549,7 +549,7 @@ impl QueueClaim {
             self.ready(), token.id() == self.id(), token@.1, old(view)@.contains(token@.2),
             self.reader_role() ==> ReaderLease::reader_id(reader) == token@.3,
             reader matches Some(lease) ==> self.reader_role() && lease.matches(self.id(), token@.0)
-                && lease.unclaimed() && self.reader_head() == Some(lease.head())
+                && lease.at_published_head() && self.reader_head() == Some(lease.head())
                 && old(view)@.contains(lease.required_view()),
         ensures
             released@.order == Ordering::Release,
