@@ -129,7 +129,7 @@ pub(in crate::queues) proof fn prepare_physical<T: CompactPointer, R: Objective>
         out.0.key().writer == out.3.id(),
         out.0.key().registry == Some(out.4.id()),
         out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: producer_seen@, floor, pending_refresh: None }),
-        out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, parked: false, seen: out.2@ }),
+        out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: out.2@ }),
         out.2@.contains(init.1@),
         out.2@.contains(producer_seen@), out.2@.contains(allocation_seen@),
 {

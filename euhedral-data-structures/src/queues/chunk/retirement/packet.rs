@@ -123,7 +123,7 @@ pub(in crate::queues::chunk) proof fn prepare_complete<R: Objective, E: Objectiv
     ensures terminal_valid(key, state, seen), remaining_from(key, state, 0),
 {
     physical_parts_valid(key, parts);
-    parts.1.1.1.0.agree(&reader);
+    parts.1.1.1.0.0.agree(&reader);
     let ghost prior = Window::from_parts(parts.0);
     let ghost publication = parts.1.1.0@;
     let tracked state = prepare_terminal(key, parts, reader, seen);

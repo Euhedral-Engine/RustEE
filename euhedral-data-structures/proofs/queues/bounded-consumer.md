@@ -54,18 +54,30 @@ producer window can select that slot. With the original publication visible in t
 the client peeks twice and takes the same item through the native slot
 methods. An EMPTY Acquire leaves the entire slot protocol intact.
 
-The [shared slot proof](../../src/queues/verus/bounded_physical/front_loan/shared.rs)
-lets a reader borrow the pointer word without holding the queue invariant
-open during the borrow. It removes the permission for one slot and records
-its index and history. The rest of the queue retains its permissions.
-Returning the word requires the same reader and the matching record.
-A record from another queue cannot restore it.
+The compact Core's physical invariant lends the exact word permission
+for the claimed slot. Its tracked map loses that row until the reader
+returns it. The invariant records the slot index and the exact history
+alongside the reader's authority. The loan exposes a shared borrow of the
+word history. The reader returns the permission before clearing the slot
+or handing back its role. Restoration puts the row back while preserving
+any producer progress made during the loan.
+[Physical invariant](../../src/queues/verus/bounded_physical.rs),
+[front loan](../../src/queues/verus/bounded_physical/front_loan.rs).
 
-The [shared peek client](../../tests/unit/queues/chunk/shared_front.rs)
-starts with a claimed front, the reader enrolled in the owning Arc, and
-the slot in the original allocation. It checks that the native reference
-points to the item from the original enqueue. The reference's last use
-precedes the return of the word permission.
+The producer still takes its rear permission from the tracked map.
+Admission distinguishes the rear from the claimed front. Both Release
+paths preserve the withdrawn row's recorded history while updating the
+rear slot.
+[Rear admission](../../src/queues/verus/bounded_physical/rear.rs),
+[tagged publication](../../src/queues/chunk/slot_link/tagged_release.rs),
+[compact publication](../../src/queues/chunk/compact_payload/bounded_release/transition.rs).
+
+The [checked Arc client](../../tests/unit/queues/chunk/shared_front.rs)
+starts with a claimed front and the reader enrolled in the same Core.
+It borrows the original slot's word from that Core's invariant and
+checks that the native reference points to the item from the original
+enqueue. Its last use of the reference precedes restoration of the
+word permission.
 
 ## Public calls and cleanup
 
@@ -80,18 +92,13 @@ The [public poll](../../src/queues/queue/spsc.rs) calls `Core::sc_poll`.
 The bounded clients exercise `poll_bounded_checked`. The public loop
 still needs to carry the same slot custody through its native poll path.
 
-The public peek result must borrow the consumer for the lifetime of the
-returned `&T`. The checked shared peek client ends its local borrow before
-returning the word loan. The public path must keep both that loan and
-the readable permission in the consumer's custody until the receiver
-borrow ends. A repeated peek still samples the advertised head and
-acquires the same slot.
+The [public peek](../../src/queues/queue/spsc.rs) calls `Core::sc_peek`.
+Its returned `&T` must borrow the consumer for the lifetime of the
+reference. The checked Arc client ends its borrow inside the call.
+The public path still needs to retain the word loan and readable
+permission in the receiver until the caller finishes borrowing it. A
+repeated peek must sample the advertised head and acquire the same
+slot. Poll and role handback need the word restored before they proceed.
 
-The public peek proof still needs to install the shared front invariant
-from the compact Core's owned initial slot state before Arc adoption.
-The reader must take the corresponding front custody. Producer admission
-and publication must use that same invariant and prove they preserve the
-withdrawn front while its slot lies outside the producer window. The
-consumer must return the loan after the borrow and before clearing the
-slot or returning its role. Final cleanup separately needs the returned
-reader and visibility of the remaining items in the same allocation.
+Final cleanup requires the returned reader and visibility of the
+remaining items in the same allocation.

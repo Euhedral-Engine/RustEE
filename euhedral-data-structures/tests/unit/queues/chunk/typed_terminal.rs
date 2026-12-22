@@ -98,7 +98,7 @@ proof fn prepare_pair<R: Objective, E: Objective, V>(
     let ghost stamped = FrontMessage { stamp: release.timestamp, word: message, message: release.message_view };
     record_publication(before, first, empty_first.0, vacancy, stamped);
     let tracked _role = window.release_slot(key, full, &first, before, message, release, reservation);
-    let tracked (authority, reader) = GhostVarAuth::new(ReaderProgress { ticket: 0, published: 0, claim: None, parked: false, seen });
+    let tracked (authority, reader) = GhostVarAuth::new(ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen });
     let ghost physical = PhysicalKey {
         window: key, vacancy, payload, claim_history: |_point: AtomicPointsTo<V>| arbitrary::<crate::queues::consumer_reader::ClaimedHistory>(),
         records, vacant, initial: seen, reader: reader.id(), writer: reader.id(),
@@ -122,7 +122,7 @@ proof fn prepare_pair<R: Objective, E: Objective, V>(
         second.0.hist().value(stamp) == vacancy by {
         assert(stamp == second.1@.0);
     };
-    let tracked parts = pack_physical(physical, window, cells, publications, authority, vacancies);
+    let tracked parts = pack_physical(physical, window, cells, publications, authority, vacancies, None);
     let tracked terminal = prepare_terminal(physical, parts, reader, seen);
     (Ghost(physical), terminal)
 }

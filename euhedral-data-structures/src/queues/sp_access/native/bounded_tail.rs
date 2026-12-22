@@ -171,7 +171,7 @@ impl QueueWord {
                     state.1.0.agree(writer);
                 }
                 let tracked (parts, (mut authority, (parked, journal))) = state;
-                let tracked (words, (cells, (Ghost(publication), (reader, vacant)))) = parts;
+                let tracked (words, (cells, (Ghost(publication), ((reader, Ghost(loan)), vacant)))) = parts;
                 let tracked mut window = Window::unpack(words, key.window);
                 let ghost prior = window;
                 let ghost progress = writer@;
@@ -187,7 +187,7 @@ impl QueueWord {
                 proof {
                     window.tickets.record_tail(prior.tickets, seen, view@, value, 1, write);
                     window.commit_tail(key.window, prior.tickets, write, value, 1);
-                    let tracked parts = pack_physical(key, window, cells, publication, reader, vacant);
+                    let tracked parts = pack_physical(key, window, cells, publication, reader, vacant, loan);
                     authority.update(writer, WriterProgress {
                         tickets: window.tickets, seen: view@, ..progress
                     });

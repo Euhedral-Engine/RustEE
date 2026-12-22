@@ -71,7 +71,7 @@ impl QueueWord {
                 proof {
                     live_parts_valid(key, live);
                     physical_parts_valid(key, live.0);
-                    live.0.1.1.1.0.agree(reader);
+                    live.0.1.1.1.0.0.agree(reader);
                     let ghost window = Window::from_parts(live.0.0);
                     Window::original_head(live.0.0);
                     assert(right == window.head);

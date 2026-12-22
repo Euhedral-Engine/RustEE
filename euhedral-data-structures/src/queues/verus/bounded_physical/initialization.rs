@@ -77,11 +77,11 @@ pub(in crate::queues) proof fn prepare<R: Objective, E: Objective, V>(
     ensures
         out.0.ready(),
         out.0.key() == (PhysicalKey { window: key, vacancy, payload, claim_history, records, vacant, initial: initialized, reader: out.1.id(), writer: out.2.id(), registry: Some(out.3.id()) }),
-        out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, parked: false, seen: initialized }),
+        out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: initialized }),
         out.2@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: producer_seen, floor, pending_refresh: None }),
 {
     let tracked (reader, owner) = GhostVarAuth::new(ReaderProgress {
-        ticket: 0, published: 0, claim: None, parked: false, seen: initialized,
+        ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: initialized,
     });
     let tracked (writer, writer_owner) = GhostVarAuth::new(WriterProgress {
         tickets: window.tickets, end: window.end(), reserved: false, seen: producer_seen, floor, pending_refresh: None,
@@ -108,7 +108,7 @@ pub(in crate::queues) proof fn prepare<R: Objective, E: Objective, V>(
             assert(stamp == initial);
         };
     };
-    let tracked state = pack_physical(physical, window, cells, publication, reader, vacancies);
+    let tracked state = pack_physical(physical, window, cells, publication, reader, vacancies, None);
     let tracked live = assemble(physical, state, writer, None, journal);
     (InitializedWindow { key: physical, live }, owner, writer_owner, publication_instance)
 }

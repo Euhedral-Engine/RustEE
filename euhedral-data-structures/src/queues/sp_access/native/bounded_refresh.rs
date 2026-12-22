@@ -98,7 +98,7 @@ impl QueueWord {
                     live.1.0.agree(writer);
                 }
                 let tracked (parts, (mut authority, (parked, journal))) = live;
-                let tracked (words, (cells, (Ghost(publication), (reader_authority, vacant)))) = parts;
+                let tracked (words, (cells, (Ghost(publication), ((reader_authority, Ghost(loan)), vacant)))) = parts;
                 let tracked window = Window::unpack(words, key.window);
                 let tracked head = &window.head;
                 let ghost prior = writer@;
@@ -127,7 +127,7 @@ impl QueueWord {
                         head: self.loc(), stamp: read.timestamp, position: head.positions()[read.timestamp], seen: view@,
                     };
                     after_head_acquire(*head, floor, before, actual, read);
-                    let tracked next = pack_physical(key, window, cells, publication, reader_authority, vacant);
+                    let tracked next = pack_physical(key, window, cells, publication, reader_authority, vacant, loan);
                     if floor.position > prior.floor.position {
                         authority.update(writer, WriterProgress {
                             pending_refresh: Some(floor), ..prior
@@ -212,7 +212,7 @@ impl QueueWord {
                     live.1.0.agree(writer);
                 }
                 let tracked (parts, (mut authority, (parked, journal))) = live;
-                let tracked (words, (cells, (Ghost(publication), (reader, vacant)))) = parts;
+                let tracked (words, (cells, (Ghost(publication), ((reader, Ghost(loan)), vacant)))) = parts;
                 let tracked mut window = Window::unpack(words, key.window);
                 let ghost prior = writer@;
                 let ghost start = view@;
@@ -240,7 +240,7 @@ impl QueueWord {
                     assert(window.tickets.valid());
                     assert(window.tickets.visible(view@));
                     assert(window.valid(key.window));
-                    let tracked parts = pack_physical(key, window, cells, publication, reader, vacant);
+                    let tracked parts = pack_physical(key, window, cells, publication, reader, vacant, loan);
                     authority.update(writer, WriterProgress {
                         tickets: window.tickets, seen: view@, floor, pending_refresh: None, ..prior
                     });

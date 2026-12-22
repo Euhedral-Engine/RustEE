@@ -20,6 +20,7 @@ pub(in crate::queues) ghost struct ReaderProgress {
     pub ticket: int,
     pub published: int,
     pub claim: Option<FrontClaim>,
+    pub loan_floor: Option<(nat, ThreadView)>,
     pub parked: bool,
     pub seen: ThreadView,
 }
@@ -43,8 +44,12 @@ impl ReaderProgress {
         self.claim.is_some()
     }
 
+    pub(in crate::queues) open spec fn loaned(self) -> bool {
+        self.loan_floor.is_some()
+    }
+
     pub(in crate::queues) open spec fn at_published_head(self) -> bool {
-        !self.claimed() && self.ticket == self.published
+        !self.claimed() && !self.loaned() && self.ticket == self.published
     }
 }
 
@@ -79,6 +84,7 @@ impl ReaderEnrollment {
 pub(super) open spec fn parked_reader_matches(parked: ParkedReader, flag: Loc, parking_id: Option<Loc>) -> bool {
     let (reader, receipt) = parked.1;
     &&& !reader@.parked
+    &&& !reader@.loaned()
     &&& parked.0.1 matches Some(idle) ==> idle@.is_none() && Some(idle.id()) == parking_id && receipt.is_none()
     &&& if receipt.is_some() {
         &&& receipt.unwrap().value().matches_reader(reader, flag)
@@ -181,7 +187,8 @@ impl ReaderLease {
     }
 
     pub(in crate::queues) open spec fn ready_to_return(&self) -> bool {
-        self.valid_for_flag(self.flag())
+        &&& !self.physical()@.loaned()
+        &&& self.valid_for_flag(self.flag())
     }
 
     pub(in crate::queues) closed spec fn flag(&self) -> Loc { self.flag }
@@ -204,7 +211,7 @@ impl ReaderLease {
         tracked self, tracked receipt: ParkingReceipt,
     ) -> (tracked lease: Self)
         requires
-            self.parking_receipt().is_none(),
+            self.parking_receipt().is_none(), !self.physical()@.loaned(),
             receipt.matches_reader(self.physical(), self.flag()), Some(receipt.id()) == self.parking_id(),
             receipt.mark().unwrap().stamp == self.stamp(),
         ensures
