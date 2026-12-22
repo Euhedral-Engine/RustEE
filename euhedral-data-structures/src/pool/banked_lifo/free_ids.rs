@@ -119,10 +119,34 @@ impl FreeIds {
         self.inventory@.owns_number(bit, number)
     }
 
+    pub(super) proof fn agree_anchor_number(
+        &self, inventory: &Inventory, bit: IdLease, number: Option<EpochAnchorNumber>,
+    )
+        requires inventory.id() == self.inventory_id(), inventory.anchor_budget() == self.anchor_budget(),
+        ensures self.owns_number(bit, number) == inventory.owns_number(bit, number),
+    {}
+
     pub(super) proof fn ordinary_inventory(&self)
         requires self.wf(), self.anchor_budget().is_none(),
         ensures self.accepts_charge(None), forall|id: usize, bit: IdLease| #[trigger]
             self.owns(id, bit) ==> self.owns_number(bit, None),
+    {}
+
+    pub(super) proof fn project_number(&self, bit: IdLease, number: EpochAnchorNumber)
+        requires self.owns_number(bit, Some(number)),
+        ensures
+            self.anchor_budget().is_some(), bit.anchor.is_some(),
+            number.instance_id() == self.anchor_budget().unwrap().2,
+            number.instance_id() == bit.anchor.unwrap().instance_id(),
+            number.key() == bit.anchor.unwrap().key() == bit.occupation_id().index,
+            bit.anchor.unwrap().value() == bit.occupation_id().birth,
+    {}
+
+    pub(super) proof fn project_charge(&self, charge: epoch_charges::slots)
+        requires self.accepts_charge(Some(charge)),
+        ensures
+            self.anchor_budget().is_some(), charge.instance_id() == self.anchor_budget().unwrap().0,
+            0 <= charge.element() < self.anchor_budget().unwrap().1,
     {}
 
     pub(super) proof fn charged_inventory(&self, budget: (InstanceId, int), charge: epoch_charges::slots)
@@ -154,7 +178,8 @@ impl FreeIds {
     pub(super) closed spec fn start_id(&self) -> InstanceId { self.startup@.id() }
 
     pub(super) closed spec fn directory(&self) -> IdDirectory {
-        (self.capacity(), self.words@.map_values(|word: FreeWord| (word.loc(), word.identity())), self.keys(), self.inventory_id())
+        (self.capacity(), self.words@.map_values(|word: FreeWord| (word.loc(), word.identity())),
+            self.keys(), self.inventory_id(), self.anchor_budget())
     }
 
     pub(super) open spec fn started(&self, ready: IdStart::ready) -> bool {
@@ -162,6 +187,7 @@ impl FreeIds {
         &&& ready.key() == ()
         &&& ready.value() == self.directory()
         &&& ready.value().0 == self.capacity() && ready.value().2 == self.keys() && ready.value().3 == self.inventory_id()
+        &&& ready.value().4 == self.anchor_budget()
     }
 
     pub(super) proof fn start(tracked &self, tracked permit: IdStart::unstarted) -> (tracked ready: IdStart::ready)

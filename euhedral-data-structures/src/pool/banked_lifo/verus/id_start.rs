@@ -10,7 +10,8 @@ use super::metadata::MetadataKey;
 
 verus! {
 
-pub type IdDirectory = (usize, Seq<(CellId, InstanceId)>, Map<nat, MetadataKey>, InstanceId);
+pub type IdDirectory = (usize, Seq<(CellId, InstanceId)>, Map<nat, MetadataKey>, InstanceId,
+    Option<(InstanceId, int, InstanceId)>);
 
 } // verus!
 

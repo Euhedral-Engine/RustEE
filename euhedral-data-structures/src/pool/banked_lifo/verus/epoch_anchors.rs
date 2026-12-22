@@ -4,7 +4,9 @@
 use verus_state_machines_macros::tokenized_state_machine;
 use vstd::prelude::*;
 use vstd::set_lib::range_set_properties;
-use vstd::tokens::{InstanceId, UniqueElementToken};
+use vstd::tokens::InstanceId;
+
+use super::UniqueElementToken;
 
 use super::epoch_charges::epoch_charges;
 use super::id_model::OccupationId;
@@ -243,6 +245,22 @@ pub(in crate::pool::banked_lifo) proof fn unused_charge(
         charge.unique(&held.charge);
         assert(false);
     }
+}
+
+pub(in crate::pool::banked_lifo) proof fn distinguish(
+    tracked state: &EpochAnchors, tracked lease: &EpochAnchorLease, tracked number: &EpochAnchorNumber,
+    tracked incoming: &mut epoch_charges::slots,
+)
+    requires
+        state.1.instance_id() == state.0.id(), lease.instance_id() == state.0.id(),
+        number.instance_id() == lease.instance_id() && number.key() == lease.key(),
+        accepts_anchor(*old(incoming), state.0.budget(), state.0.limit()),
+    ensures *final(incoming) == *old(incoming), final(incoming).element() != number.value(),
+{
+    state.0.registered(lease.key(), lease.value(), number.value(), &state.1, lease, number);
+    let anchor = state.1.value()[lease.key()];
+    let tracked held = state.0.read(lease.key(), anchor, &state.1);
+    incoming.unique(&held.charge);
 }
 
 pub(in crate::pool::banked_lifo) proof fn claim(

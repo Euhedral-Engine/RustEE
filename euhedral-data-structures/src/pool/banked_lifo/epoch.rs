@@ -45,9 +45,9 @@ use super::trusted::metadata::{EpochSlot, MetadataVacancy, VacantEpoch};
 use super::trusted::pending::PendingEpoch;
 #[cfg(verus_keep_ghost)]
 use super::trusted::record_fields::FieldStamp;
-use super::trusted::{EpochFieldKey as FieldKey, EpochFields as Fields, EpochWriter};
 #[cfg(verus_keep_ghost)]
-use super::trusted::{EpochReset, IdStart, MetadataKey};
+use super::trusted::{EpochAnchorNumber, EpochReset, IdStart, MetadataKey};
+use super::trusted::{EpochFieldKey as FieldKey, EpochFields as Fields, EpochWriter};
 use super::word::INIT;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
@@ -346,9 +346,10 @@ impl Epoch {
 
     #[verus_spec(result =>
         with Ghost(ns): Ghost<int>, Ghost(refs_ns): Ghost<int>, Ghost(budget): Ghost<InstanceId>, Ghost(bitmap_ns): Ghost<int>, Ghost(backing): Ghost<InstanceId>, Tracked(initial): Tracked<ViewSeen>,
-            Tracked(startup): Tracked<IdStart::Instance>, Tracked(permit): Tracked<IdStart::unstarted>
+            Tracked(startup): Tracked<IdStart::Instance>, Tracked(permit): Tracked<IdStart::unstarted>,
+            Ghost(inventory_ns): Ghost<int>
             -> installed: Tracked<(ViewSeen, Option<IdStart::unstarted>)>
-        requires ns != refs_ns, permit.instance_id() == startup.id(),
+        requires ns != refs_ns, permit.instance_id() == startup.id(), inventory_ns != bitmap_ns,
         ensures
             installed@.0@.contains(initial@),
             installed@.1.is_some() == result.is_ok(),
@@ -356,11 +357,9 @@ impl Epoch {
                 let (epochs, ids) = result.unwrap();
                 &&& epochs@.len() == count
                 &&& ids.wf() && ids.capacity() == count && ids.namespace() == bitmap_ns
-                &&& ids.anchor_budget().is_none()
-                &&& ids.inventory_namespace() == {
-                    let after_refs = if refs_ns > ns { refs_ns } else { ns };
-                    1 + if bitmap_ns > after_refs { bitmap_ns } else { after_refs }
-                }
+                &&& ids.anchor_budget().is_some()
+                &&& (ids.anchor_budget().unwrap().0, ids.anchor_budget().unwrap().1) == (budget, count as int)
+                &&& ids.inventory_namespace() == inventory_ns
                 &&& directory(epochs@, ids.keys(), ns, refs_ns, budget, count as int, backing)
                 &&& installed@.1.unwrap().instance_id() == ids.start_id()
                 &&& ids.start_id() == startup.id()
@@ -383,7 +382,7 @@ impl Epoch {
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
                 index <= count, epochs@.len() == index, directory(epochs@, keys, ns, refs_ns, budget, count as int, backing),
-                ns != refs_ns,
+                ns != refs_ns, inventory_ns != bitmap_ns,
                 super::free_ids::pending_zeroes(keys, zeroes, 0, count, view@),
                 view@.contains(initial@),
                 super::free_ids::registered_keys(keys, startup.id(), count), permit.instance_id() == startup.id(),
@@ -437,14 +436,10 @@ impl Epoch {
             }
             index += 1;
         }
-        proof_decl! {
-            let ghost after_refs = if refs_ns > ns { refs_ns } else { ns };
-            let ghost inventory_ns = 1 + if bitmap_ns > after_refs { bitmap_ns } else { after_refs };
-            let tracked installed;
-        }
+        proof_decl! { let tracked installed; }
         let ids = {
             proof_with! { Ghost(bitmap_ns), Tracked(view), Ghost(keys), Tracked(zeroes),
-            Tracked(startup), Tracked(permit), Ghost(inventory_ns), Ghost(None) => Tracked(installed) }
+            Tracked(startup), Tracked(permit), Ghost(inventory_ns), Ghost(Some((budget, count as int))) => Tracked(installed) }
             FreeIds::new(count)
         };
         if ids.is_err() {
@@ -462,18 +457,21 @@ impl Epoch {
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(vacancy): Tracked<VacantEpoch>,
             Tracked(bit): Tracked<IdLease>, Tracked(ready): Tracked<&IdStart::ready>,
-            Tracked(charge): Tracked<epoch_charges::slots>, Ghost(ids): Ghost<&FreeIds>, Ghost(id): Ghost<usize>,
+            Tracked(number): Tracked<EpochAnchorNumber>, Ghost(ids): Ghost<&FreeIds>, Ghost(id): Ghost<usize>,
             Ghost(domain): Ghost<(LinkDirectory, u32)>, Tracked(backing): Tracked<&BackingInvariant>
             -> published: Tracked<(EpochLease, PendingEpoch, Ghost<EpochStartPublication>)>
         requires
             self.wf(), self.ref_count().owns_backing(*backing), backing.namespace() != self.namespace(), self.vacant(vacancy.zero, vacancy.writer, old(vs)@), vacancy.ready_at(self.key(), old(vs)@),
             ids.wf(), ids.started(*ready), ids.owns(id, bit), ids.keys().dom().contains(id as nat),
-            ids.keys()[id as nat] == self.key(), self.key().is_epoch, self.ref_count().accepts(charge),
+            ids.keys()[id as nat] == self.key(), self.key().is_epoch,
+            ids.owns_number(bit, Some(number)), 0 <= number.value() < self.ref_count().key().2,
+            ids.anchor_budget().is_some(),
+            (ids.anchor_budget().unwrap().0, ids.anchor_budget().unwrap().1) == self.key().budget,
         ensures
             final(vs)@.contains(old(vs)@),
             published@.0.acquired(self.key(), final(vs)@), published@.0.idle(),
             published@.0.backing == self.ref_count().key().3,
-            published@.0.pin.element().0 == charge.element(),
+            published@.0.pin.element().0 == number.value(),
             published@.0.written() == final(vs)@,
             published@.0.origin.value().reset.initialized(),
             published@.0.origin.value().reset.cursor.last > vacancy.writer@.cursor.last,
@@ -509,10 +507,12 @@ impl Epoch {
         proof_with! { Tracked(&mut *vs), Tracked(&zero), Tracked(&mut writer), Tracked(backing) => Ghost(reset) }
         self.reset();
         proof_decl! {
+            ids.project_number(bit, number);
+            self.ref_count().expose_budget();
             let tracked slot = EpochSlot::claim(ids, id, bit, writer, ready.clone(), self.key(), vs@);
             let ghost entered = vs@;
         }
-        proof_with! { Tracked(vs), Tracked(zero), Tracked(charge), Tracked(slot),
+        proof_with! { Tracked(vs), Tracked(zero), Tracked(number), Tracked(slot),
         Tracked(self.fields.borrow()), Tracked(backing), Ghost(reset), Ghost(domain) => Tracked(counts) }
         self.refs.publish();
         proof_decl! {
@@ -532,8 +532,12 @@ impl Epoch {
             self.wf(), !self.permanent(), lease.acquired(self.key(), old(vs)@), lease.idle(),
             self.ref_count().owns_backing(*backing), lease.backing == self.ref_count().key().3,
             backing.namespace() != self.namespace(),
-            ids.wf(), ids.started(*ready), ids.keys().dom().contains(id as nat), ids.anchor_budget().is_none(),
+            ids.wf(), ids.started(*ready), ids.keys().dom().contains(id as nat),
             ids.keys()[id as nat] == self.key(), self.key().index == id, self.key().registry == ids.start_id(),
+            ids.anchor_budget().is_some(),
+            (ids.anchor_budget().unwrap().0, ids.anchor_budget().unwrap().1) == self.key().budget,
+            ids.inventory_namespace() != self.ref_count().namespace(), ids.inventory_namespace() != self.namespace(),
+            ids.inventory_namespace() != backing.namespace(),
         ensures
             final(vs)@.contains(old(vs)@),
             retired@.origin() == lease.origin,
@@ -548,29 +552,36 @@ impl Epoch {
     )]
     pub(super) fn release_pin(&self, ids: &FreeIds, id: usize) {
         proof_decl! {
+            self.ref_count().expose_budget();
+            let tracked bitmap = ids.inventory();
             let tracked origin = lease.origin.clone();
             let tracked dropped;
+            let tracked recovered;
             let ghost entered = vs@;
             let ghost mut returned = None;
         }
         let before = {
-            proof_with! { Tracked(&mut *vs), Tracked(lease), Tracked(backing), Tracked(self.fields.borrow()) => Tracked(dropped) }
+            proof_with! { Tracked(&mut *vs), Tracked(lease), Tracked(backing), Tracked(self.fields.borrow()),
+            Tracked(bitmap), Tracked(ready) => Tracked(dropped) }
             self.refs.release()
         };
         debug_assert!(before > 0);
         if before == 1 {
             proof_decl! {
-                let tracked (zero, slot) = dropped.1.tracked_unwrap();
+                let tracked (zero, slot, number) = dropped.1.tracked_unwrap();
+                ids.agree_anchor_number(bitmap, slot.bit_lease(), Some(number));
                 let ghost cleaned = vs@;
-                let ghost released;
+                let tracked released;
             }
-            proof_with! { Tracked(&mut *vs), Tracked(zero), Tracked(slot), Tracked(ready) => Ghost(released) }
+            proof_with! { Tracked(&mut *vs), Tracked(zero), Tracked(slot), Tracked(ready), Tracked(number) => Tracked(released) }
             self.return_slot(ids, id);
-            proof! { returned = Some((released, cleaned)); }
+            proof! { returned = Some((released.0@, cleaned)); recovered = released.1; }
+        } else {
+            proof! { recovered = dropped.0.tracked_unwrap(); }
         }
         proof_decl! {
             let tracked retired = EpochRetirement::new(
-                self, self.fields.borrow(), dropped.0, origin, ids, id, entered, vs@, before, dropped.2@, returned,
+                self, self.fields.borrow(), recovered, origin, ids, id, entered, vs@, before, dropped.2@, returned,
             );
         }
         proof_with! { |= Tracked(retired) }
@@ -580,16 +591,20 @@ impl Epoch {
     #[inline]
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(zero): Tracked<EpochZero>,
-            Tracked(slot): Tracked<EpochSlot>, Tracked(ready): Tracked<&IdStart::ready>
-            -> released: Ghost<IdRelease>
+            Tracked(slot): Tracked<EpochSlot>, Tracked(ready): Tracked<&IdStart::ready>,
+            Tracked(number): Tracked<EpochAnchorNumber>
+            -> released: Tracked<(Ghost<IdRelease>, epoch_charges::slots)>
         requires
             self.wf(), !self.permanent(), slot.key() == self.key(), slot.ready(old(vs)@), slot.reset().live(),
             zero.acquired(self.key().refs, old(vs)@),
             zero.retired.is_some(), zero.retired.unwrap().value().associates(slot),
-            ids.wf(), ids.started(*ready), ids.keys().dom().contains(id as nat), ids.anchor_budget().is_none(),
+            ids.wf(), ids.started(*ready), ids.keys().dom().contains(id as nat), ids.owns_number(slot.bit_lease(), Some(number)),
+            ids.anchor_budget().is_some(),
+            (ids.anchor_budget().unwrap().0, ids.anchor_budget().unwrap().1) == self.key().budget,
             ids.keys()[id as nat] == self.key(), self.key().index == id, self.key().registry == ids.start_id(),
-        ensures final(vs)@.contains(old(vs)@), ids.released(id, released@, old(vs)@, final(vs)@),
-            released@.occupation == slot.binding().occupation,
+        ensures final(vs)@.contains(old(vs)@), ids.released(id, released@.0@, old(vs)@, final(vs)@),
+            released@.0@.occupation == slot.binding().occupation,
+            released@.1.element() == number.value(), self.ref_count().accepts(released@.1),
         no_unwind
     )]
     #[allow(
@@ -598,14 +613,17 @@ impl Epoch {
     )]
     fn return_slot(&self, ids: &FreeIds, id: usize) {
         proof_decl! {
-            ids.ordinary_inventory();
             let tracked (bit, vacancy) = slot.for_return(ids, id, ready, zero, vs@);
             let tracked released;
         }
-        proof_with! { Tracked(vs), Tracked(bit), Tracked(Some(vacancy)), Tracked(None) => Tracked(released) }
+        proof_with! { Tracked(vs), Tracked(bit), Tracked(Some(vacancy)), Tracked(Some(number)) => Tracked(released) }
         ids.release(id);
-        proof_decl! { let ghost physical = released.0@; }
-        proof_with! { |= Ghost(physical) }
+        proof_decl! {
+            let tracked charge = released.2.tracked_unwrap();
+            ids.project_charge(charge);
+            let tracked returned = (released.0, charge);
+        }
+        proof_with! { |= Tracked(returned) }
         ()
     }
 
@@ -639,7 +657,7 @@ impl Epoch {
                     open_atomic_invariant!(self.fields.borrow().inner() => state => {
                         proof {
                             self.refs.vacant_state(&count, zero);
-                            self.refs.prove_retirable(&count.1, &registered, self.fields@.constant(), &state);
+                            self.refs.prove_retirable(&count.1.0, &registered, self.fields@.constant(), &state);
                         }
                         let ghost departing = state;
                         let tracked ((mut cursor, other), (mut authority, (events, (mut live, _)))) = state;

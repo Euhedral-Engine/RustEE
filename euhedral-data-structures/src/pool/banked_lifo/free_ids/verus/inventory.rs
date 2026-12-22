@@ -532,6 +532,7 @@ impl Inventory {
     }
 
     pub(in crate::pool::banked_lifo) open spec fn owns_anchor(&self, bit: IdLease) -> bool {
+        &&& bit.occupation_id().inventory == self.id()
         &&& bit.anchor.is_some() == self.anchor_budget().is_some()
         &&& bit.anchor.is_some() ==> {
             let anchor = bit.anchor.unwrap();
@@ -808,6 +809,20 @@ impl Inventory {
             result = (sample, Ghost(charges));
         });
         result
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn distinguish_epoch_charge(
+        tracked &self, tracked credit: OpenInvariantCredit, tracked bit: &IdLease,
+        tracked number: &EpochAnchorNumber, tracked incoming: &mut epoch_charges::slots,
+    )
+        requires self.valid(), self.owns_number(*bit, Some(*number)), self.accepts_charge(Some(*old(incoming))),
+        ensures *final(incoming) == *old(incoming), final(incoming).element() != number.value(),
+        opens_invariants [self.namespace()]
+    {
+        open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
+            let tracked anchors = state.1.tracked_borrow();
+            epoch_anchors::distinguish(anchors, bit.anchor.tracked_borrow(), number, incoming);
+        });
     }
 
     pub(in crate::pool::banked_lifo) proof fn exchange_epoch_anchor(
