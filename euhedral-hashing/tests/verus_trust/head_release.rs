@@ -79,6 +79,8 @@ fn the_checked_head_store_is_scoped_to_its_exact_single_release_leaf() {
             1,
         ),
         source.replacen(store, &store.replace("Release", "Relaxed"), 1),
+        source.replacen(store, &store.replace(".store(", ".swap("), 1),
+        source.replacen(store, &store.replace("self.0", "self.1"), 1),
         source.replacen(store, "Ghost(write)", 1),
         source.replacen(store, &format!("{store}; {store}"), 1),
         source.replacen(store, &format!("let _position = self.loc(); {store}"), 1),
@@ -107,7 +109,14 @@ fn the_checked_head_store_is_scoped_to_its_exact_single_release_leaf() {
     for mutant in [
         source.replacen(publish, "Ghost(write)", 1),
         source.replacen(publish, &format!("{publish}; {publish}"), 1),
+        source.replacen(publish, &format!("{store}; {publish}"), 1),
+        source.replacen(
+            publish,
+            &format!("self.0.load(Ordering::Relaxed, Tracked(view), Tracked(point)); {publish}"),
+            1,
+        ),
     ] {
+        assert_ne!(mutant, source, "the caller control must change the source");
         assert!(
             cleanup_effect_problems(SOURCE, &tokens(&mutant))
                 .iter()

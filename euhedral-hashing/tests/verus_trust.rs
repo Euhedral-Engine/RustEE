@@ -1755,7 +1755,18 @@ fn the_bounded_head_is_published_once_with_release() {
     for mutant in [
         source.replacen(release, "Ghost(write)", 1),
         source.replacen(release, &format!("{release}; {release}"), 1),
+        source.replacen(
+            release,
+            &format!("self.0.store(value, Ordering::Release, Tracked(view), Tracked(&mut window.head.point)); {release}"),
+            1,
+        ),
+        source.replacen(
+            release,
+            &format!("self.0.load(Ordering::Relaxed, Tracked(view), Tracked(&window.head.point)); {release}"),
+            1,
+        ),
     ] {
+        assert_ne!(&mutant, source, "the caller control must change the source");
         let problems = cleanup_effect_problems(path, &tokens(&mutant));
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert_eq!(problems[0].1, "bounded head must publish once with Release");
