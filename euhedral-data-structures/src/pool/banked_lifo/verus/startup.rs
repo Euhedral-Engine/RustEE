@@ -16,7 +16,7 @@ use super::inventory::{SweepResult, WordObservation, bitmap_inventory};
 use super::metadata::{MetadataKey, VacantEpoch};
 use super::pending::PendingEpoch;
 use super::record_fields::VacantRecord;
-use super::slot_actors::{RosterStartup, fresh_permits};
+use super::slot_actors::{RosterInvariant, RosterStartup, fresh_permits};
 use euhedral_weak_memory::thread_view::ThreadView;
 
 verus! {
@@ -99,6 +99,15 @@ impl BankedLifo {
         &&& startup.unbound()
         &&& startup.pending() == Set::<nat>::range(0, self.slot_head_count())
         &&& startup.parked().is_empty()
+    }
+
+    pub(in crate::pool) proof fn activate_actor_census(
+        tracked &self, tracked startup: RosterStartup, namespace: int,
+    ) -> (tracked authority: RosterInvariant)
+        requires startup.unbound(), startup.catalog() == self.slot_actor_id(), startup.pending().is_empty(),
+        ensures authority.constant() == (self.slot_actor_id(), self.slot_actor_capacity()), authority.namespace() == namespace,
+    {
+        startup.finalize(self.slot_actors.borrow().clone(), namespace)
     }
 
     pub(in crate::pool) proof fn take_head_startup(&self, tracked ready: &mut BankedReady)
