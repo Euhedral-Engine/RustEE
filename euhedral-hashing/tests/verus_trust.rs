@@ -1830,6 +1830,7 @@ fn queue_raw_chunk_ownership_uses_one_box_conversion_and_a_shared_borrow() {
 fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
     const HANDLE_ASSEMBLY: &str =
         "euhedral-data-structures/src/queues/queue/role_types/handle_assembly.rs";
+    const CHUNK: &str = "euhedral-data-structures/src/queues/chunk.rs";
     const CORE: &str = "euhedral-data-structures/src/queues/core.rs";
     const RECOVERY: &str = "euhedral-data-structures/src/queues/chunk/raw_owner.rs";
     let (_, _, sources) = read_workspace();
@@ -1888,6 +1889,42 @@ fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
             "use std::sync::Arc;",
             "use std::sync::Arc; fn retire(owner: Arc<Core>) { <Arc<_>>::into_inner(owner); }",
             "queue owning Arc must retain its Core",
+        ),
+        (
+            CHUNK,
+            "self.drop_slots();",
+            "",
+            "chunk slot scan belongs to Chunk::drop",
+        ),
+        (
+            CHUNK,
+            "self.drop_slots();",
+            "self.drop_slots(); self.drop_slots();",
+            "chunk slot scan belongs to Chunk::drop",
+        ),
+        (
+            CHUNK,
+            "fn drop_slots(&mut self)",
+            "async fn drop_slots(&mut self)",
+            "chunk slot scan: drop_slots",
+        ),
+        (
+            CHUNK,
+            "remaining = tail;",
+            "proof_decl! { break; } remaining = tail;",
+            "chunk slot scan: drop_slots",
+        ),
+        (
+            CHUNK,
+            "remaining = tail;",
+            "break;",
+            "chunk slot scan: drop_slots",
+        ),
+        (
+            CHUNK,
+            "unsafe { slot.drop_if_full() };",
+            "unsafe { slot.drop_if_full() }; unsafe { slot.drop_if_full() };",
+            "chunk slot scan: drop_slots",
         ),
         (
             CORE,
