@@ -147,6 +147,17 @@ pub(in crate::pool::banked_lifo) proof fn rejected_positions(
     positions
 }
 
+pub(in crate::pool::banked_lifo) open spec fn covers_occupations(
+    sample: Revision, structural: Option<nat>, positions: Map<(nat, nat), OccupationId>,
+) -> bool {
+    &&& structural.is_some() ==> sample.snapshot.occupied.contains(structural.unwrap())
+    &&& forall|id: nat| sample.snapshot.occupied.contains(id) && Some(id) != structural ==>
+        exists|payer: (nat, nat)| #[trigger] positions.dom().contains(payer)
+            && positions[payer] == (OccupationId {
+                inventory: sample.inventory, index: id, birth: sample.snapshot.occupations[id],
+            })
+}
+
 /// Choose one payer for each billed occupation at this sampled revision.
 pub(in crate::pool::banked_lifo) proof fn account_live_positions(
     tracked sample: &bitmap_inventory::samples, structural: Option<nat>,
@@ -154,12 +165,7 @@ pub(in crate::pool::banked_lifo) proof fn account_live_positions(
 ) -> (accounts: Map<nat, (nat, nat)>)
     requires
         sample.value().valid(),
-        structural.is_some() ==> sample.value().occupied.contains(structural.unwrap()),
-        forall|id: nat| sample.value().occupied.contains(id) && Some(id) != structural ==>
-            exists|payer: (nat, nat)| #[trigger] positions.dom().contains(payer)
-                && positions[payer] == (OccupationId {
-                    inventory: sample.instance_id(), index: id, birth: sample.value().occupations[id],
-                }),
+        covers_occupations(Revision::of(*sample), structural, positions),
     ensures
         record_accounts(sample.value().occupied, structural, accounts),
         accounts.values().subset_of(positions.dom()),
@@ -274,6 +280,41 @@ impl BankedLifo {
     pub(in crate::pool::banked_lifo) proof fn project_quota_layout(&self, capacity: u32)
         ensures self.quota_layout(capacity) == self.quota_layout_facts(capacity),
     {
+    }
+
+    /// A stable bounded miss contradicts the quota at the same bitmap revision
+    /// when the head's checked positions cover the live occupations.
+    pub(in crate::pool::banked_lifo) proof fn no_stable_record_miss(
+        &self, available: u32, tracked census: &CohortCensus,
+        source: CensusSource<'_>, head: (InstanceId, nat, InstanceId), root: CohortRoots::messages,
+        excluded: Set<nat>, structural: Option<nat>, positions: Map<(nat, nat), OccupationId>,
+        tracked checks: &Map<nat, WordObservation>, sweep: SweepResult,
+    )
+        requires
+            self.quota_layout(self.capacity()), 0 < available <= self.capacity(),
+            source.records == &self.free_records,
+            census.at(source, head, self.capacity(), census.available().len() as u32, root),
+            census.available().subset_of(excluded) && excluded.len() == available,
+            excluded.subset_of(Set::<nat>::range(0, self.capacity() as nat)),
+            positions.dom().subset_of(record_positions(
+                Set::<nat>::range(0, self.capacity() as nat).difference(excluded))),
+            covers_occupations(Revision::of(census.records()), structural, positions),
+            Revision::of(census.records()) == sweep.first && sweep.later.is_none(),
+            {
+                let bound = self.encoding.physical_bound(available) as usize;
+                &&& self.free_records.missed(bound, ceil_words(bound as nat), *checks)
+                &&& self.free_records.completed(bound, *checks, sweep)
+                &&& sweep.witnessed(self.free_records.inventory_id(), bound as nat)
+            },
+        ensures false,
+    {
+        self.project_quota_layout(self.capacity());
+        let bound = self.encoding.physical_bound(available) as usize;
+        let tracked sample = stable_sample(&self.free_records, bound, checks, sweep);
+        let accounts = account_live_positions(&sample, structural, positions);
+        self.record_prefix_has_room(available, &sample, excluded, structural, accounts);
+        let vacant = choose|id: nat| id < bound && !#[trigger] sample.value().occupied.contains(id);
+        assert(sweep.first.snapshot.occupied.contains(vacant));
     }
 
     /// Counts the records for a positive availability row at the sampled revision.
