@@ -43,6 +43,17 @@ impl<T, S: SlotStorage<T>> ChunkLease<T, S> {
     pub(in crate::queues) closed spec fn chunk_value(&self) -> Chunk<T, S> { self.lease.value() }
 
     pub(in crate::queues) closed spec fn initialized_at(&self) -> ThreadView { self.lease.initialized_at() }
+
+    pub(in crate::queues) closed spec fn allocation_identity(&self) -> BoxLease<Chunk<T, S>> {
+        self.lease
+    }
+
+    pub(in crate::queues::chunk) proof fn expose_allocation_identity(&self)
+        ensures
+            self.allocation_identity().pointer() == self.pointer(),
+            self.allocation_identity().initialized_at() == self.initialized_at(),
+            self.allocation_identity().value() == self.chunk_value(),
+    {}
 }
 
 #[verifier::reject_recursive_types(T)]

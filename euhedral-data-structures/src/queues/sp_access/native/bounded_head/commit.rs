@@ -3,6 +3,7 @@
 
 use super::QueueWord;
 use euhedral_weak_memory::thread_view::Objective;
+#[cfg(verus_keep_ghost)]
 use std::sync::atomic::Ordering;
 use vstd::open_atomic_invariant;
 use vstd::prelude::*;
@@ -110,7 +111,7 @@ impl QueueWord {
                     assert(sees_latest(prior.head.word(), before, prior.head.tip()));
                     assert(self.0.loc() == window.head.point.loc());
                 }
-                let Ghost(write) = (self.0).store(value, Ordering::Release, Tracked(view), Tracked(&mut window.head.point));
+                let Ghost(write) = self.release_head_word(value, Tracked(view), Tracked(&mut window.head.point));
                 proof {
                     window.head.record_head_release(prior.head, value, position, before, view@, write);
                     let ghost after_head = window.head;

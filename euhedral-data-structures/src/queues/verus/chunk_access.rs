@@ -37,8 +37,6 @@ impl<T> CellLease<T> {
     }
 }
 
-pub(in crate::queues) type EntryMarker<T> = spec_fn(T) -> CellId;
-
 pub(in crate::queues) open spec fn successor_activation(entry: Option<&EntryRight>) -> Option<(CellId, nat)> {
     match entry { Some(right) => Some(right.activation()), None => None }
 }

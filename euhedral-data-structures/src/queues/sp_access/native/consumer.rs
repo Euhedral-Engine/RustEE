@@ -3,6 +3,8 @@
 
 use super::QueueWord;
 use crate::queues::queue_utils::INCREMENT;
+use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, StoreData};
+use euhedral_weak_memory::thread_view::ViewSeen;
 use std::sync::atomic::Ordering;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
@@ -19,14 +21,34 @@ use crate::queues::verus::sp_credit::{
 };
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{
-    LoadData, StoreData, group_view_history, load_relaxed, store_release,
+    LoadData, group_view_history, load_relaxed, store_release,
 };
-#[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::ViewSeen;
 
 verus! {
 broadcast use {group_view_history, head_fields, consumer_fields};
 }
+
+verus! {
+
+impl QueueWord {
+    #[verifier::atomic]
+    #[inline(always)]
+    pub(super) fn release_head_word(
+        &self, value: i64, Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(point): Tracked<&mut AtomicPointsTo<i64>>,
+    ) -> (write: Ghost<StoreData>)
+        requires self.0.loc() == old(point).loc(),
+        ensures write@.order == Ordering::Release,
+            store_release(*old(point), *final(point), old(view)@, final(view)@, value,
+                write@.timestamp, write@.message_view),
+        opens_invariants none
+        no_unwind
+    {
+        self.0.store(value, Ordering::Release, Tracked(view), Tracked(point))
+    }
+}
+
+} // verus!
 
 #[verus_verify]
 impl QueueWord {
@@ -245,7 +267,7 @@ impl QueueWord {
         verus_exec_expr! {{
             let ghost prior = *right;
             let ghost before = view@;
-            let Ghost(write) = self.0.store(value, Ordering::Release, Tracked(view), Tracked(&mut right.point));
+            let Ghost(write) = self.release_head_word(value, Tracked(view), Tracked(&mut right.point));
             proof {
                 right.record_head_release(prior, value, position, before, view@, write);
                 let floor = HeadFloor { head: self.loc(), stamp: write.timestamp, position, seen: view@ };

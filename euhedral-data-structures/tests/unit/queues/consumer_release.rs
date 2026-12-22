@@ -1,6 +1,8 @@
 // verus: proven
 //! Checked checkout and release through the actual public consumer handle.
 
+mod consumer_poll;
+
 #[cfg(verus_keep_ghost)]
 use crate::queues::consumer_reader::ReaderLease;
 #[cfg(verus_keep_ghost)]
