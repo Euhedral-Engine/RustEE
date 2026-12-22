@@ -71,6 +71,7 @@ euhedral-data-structures/src/pool/banked_lifo/free_ids/verus/inventory.rs Invent
 euhedral-data-structures/src/pool/banked_lifo/free_ids/verus/inventory.rs InventorySnapshot objective
 euhedral-data-structures/src/pool/banked_lifo/free_ids/verus/inventory.rs Revision objective
 euhedral-data-structures/src/pool/banked_lifo/free_ids/verus/inventory.rs SweepResult objective
+euhedral-data-structures/src/pool/banked_lifo/free_ids/verus/inventory.rs ChargeSample objective
 euhedral-data-structures/src/pool/banked_lifo/free_ids/verus/inventory.rs WordObservation objective
 euhedral-data-structures/src/pool/banked_lifo/verus/ids.rs OccupationId objective
 euhedral-data-structures/src/pool/banked_lifo/verus/ids.rs IdLease objective
