@@ -54,6 +54,8 @@ proven = [
     "src/pool/banked_lifo/cohort_push.rs",
     "src/pool/banked_lifo/cohort_push/extension.rs",
     "src/pool/banked_lifo/cohort_push/settlement.rs",
+    "src/pool/banked_lifo/cohort_push/settlement/proof.rs",
+    "src/pool/banked_lifo/cohort_push/settlement/proof/verus.rs",
     "src/pool/banked_lifo/cohort_remove.rs",
     "src/pool/banked_lifo/cohort_remove/operation.rs",
     "src/pool/banked_lifo/custody.rs",

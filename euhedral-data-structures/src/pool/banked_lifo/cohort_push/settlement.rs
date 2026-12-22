@@ -12,21 +12,15 @@ use super::super::trusted::cohort_actors::CohortActorEdit;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::create_open_invariant_credit;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::debt_calls::DebtCommitted;
+use super::super::trusted::refs_model::ReferenceUnits;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::id_model::IdRelease;
+use super::super::trusted::rejected_records::covers_handoff;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::inventory::bitmap_inventory;
-#[cfg(verus_keep_ghost)]
-use super::super::trusted::refs_model::{RawRetainer, RecordDecrement, ReferenceUnits};
-#[cfg(verus_keep_ghost)]
-use super::super::trusted::rejected_records::{RejectedHandoff, covers_handoff};
-#[cfg(verus_keep_ghost)]
-use super::super::trusted::root_records::{CohortCas, RootProposal, debt_on_head};
+use super::super::trusted::root_records::{RootProposal, debt_on_head};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::startup::BankedReady;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::{RawActorRight, SlotActor, SlotActorCatalog};
+use super::super::trusted::{SlotActor, SlotActorCatalog};
 use super::super::{BankedLifo, LifoHead};
 #[cfg(verus_keep_ghost)]
 use core::sync::atomic::Ordering::{AcqRel, Acquire};
@@ -36,23 +30,14 @@ use euhedral_weak_memory::atomic_weak::{group_view_history, update_fail};
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+mod proof;
+#[cfg(verus_keep_ghost)]
+pub(super) use proof::PushSettlement;
+
 verus! {
 
 broadcast use group_view_history;
-
-pub(in crate::pool::banked_lifo) tracked struct PushSettlement {
-    pub tracked comparison: CohortCas,
-    pub ghost compared: ThreadView,
-    pub tracked retry: Option<RootEdit>,
-    pub tracked raw: Option<ReferenceUnits>,
-    pub tracked idle: Option<RawActorRight>,
-    pub tracked actor: Option<SlotActor>,
-    pub tracked debt: Option<DebtCommitted>,
-    pub ghost release: Option<(RecordDecrement, Option<(IdRelease, ThreadView)>)>,
-    pub tracked revision: Option<bitmap_inventory::samples>,
-    pub ghost retainer: Option<RawRetainer>,
-    pub tracked handoff: Option<RejectedHandoff>,
-}
 
 } // verus!
 
