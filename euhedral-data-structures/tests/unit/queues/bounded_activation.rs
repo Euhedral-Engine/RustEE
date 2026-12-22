@@ -403,7 +403,8 @@ fn a_producer_checkout_can_continue_with_the_original_bounded_writer(
         proof_with! { Tracked(&mut *view), Tracked(None) }
         queue.try_producer()
     };
-    if let Some(mut producer) = acquired {
+    if acquired.is_some() {
+        let mut producer = acquired.unwrap();
         proof_decl! {
             queue.bind_checked_producer(&producer, view@);
             ThreadView::contains_trans(view@, before, actors.writer@.seen);
