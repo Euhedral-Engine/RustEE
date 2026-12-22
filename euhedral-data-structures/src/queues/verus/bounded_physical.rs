@@ -1,6 +1,7 @@
 // verus: proven
 //! Physical slot histories and the consumer's separate visibility floor.
 
+pub(in crate::queues) mod rear;
 pub(in crate::queues) mod terminal;
 
 use super::bounded_reuse_view::{acquire_covers_clear, covers_head_message};
@@ -589,7 +590,7 @@ pub(in crate::queues) proof fn producer_sees_vacancy<R: Objective, E: Objective,
                     && covers_head_message(window.head, origin)
                     && seen.contains(origin.seen)
                     && window.tickets.positions().epoch == origin.position + 2 * key.window.capacity
-                &&& window.retired[index as int]@.ticket == window.end() - key.window.cells.len()
+                &&& window.retired[index as int]@.ticket <= window.end() - key.window.cells.len()
                 &&& 2 * window.end() < window.tickets.positions().epoch
             }
         }),
