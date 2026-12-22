@@ -2,12 +2,12 @@
 //! Consumer traversal and vacancy receipts for the ordered growth fixture.
 
 use crate::queues::chunk::raw_owner::ChunkLease;
-use crate::queues::chunk::successor::verus::{LinkPublication, StagedSuccessor};
+use crate::queues::chunk::successor::verus::{LinkPublication, StagedSuccessor, SuccessorRead};
 use crate::queues::chunk::{Chunk, EMPTY, TaggedSlot};
 use crate::queues::queue_utils::LINK;
 use crate::queues::verus::sp_credit::sees_latest;
 use euhedral_weak_memory::atomic_weak::{
-    AtomicPointsTo, StoreData, group_view_history, load_acquire,
+    AtomicPointsTo, StoreData, group_view_history, load_acquire, store_relaxed,
 };
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use std::sync::atomic::Ordering;
@@ -25,7 +25,8 @@ broadcast use group_view_history;
         Tracked(staged): Tracked<StagedSuccessor<u64, TaggedSlot<u64>>>,
         Tracked(publication): Tracked<&LinkPublication<Chunk<u64>, u8>>,
         Tracked(seen): Tracked<&mut ViewSeen>, Ghost(activation): Ghost<(CellId, nat)>
-        -> traversal: (Tracked<ChunkLease<u64>>, Ghost<StoreData>, Ghost<StoreData>)
+        -> traversal: (Tracked<ChunkLease<u64>>, Ghost<StoreData>, Ghost<StoreData>,
+            Ghost<(SuccessorRead<Chunk<u64>>, ThreadView, ThreadView)>)
     requires
         chunk.successor_location() == old(next).loc(),
         slot.state.loc() == old(tag).loc(),
@@ -44,6 +45,16 @@ broadcast use group_view_history;
         final(next).loc() == old(next).loc(), traversal.2@.order == Ordering::Relaxed,
         final(next).hist().is_max_timestamp(traversal.2@.timestamp),
         final(next).hist().get_value(traversal.2@.timestamp) == Some(std::ptr::null_mut::<Chunk<u64>>()),
+        traversal.3@.0.write() == staged.write(),
+        traversal.3@.0.matches(*old(next)),
+        traversal.3@.0.followed_link(publication),
+        traversal.0@.allocation_identity() == traversal.3@.0.write().cell.lease,
+        traversal.3@.0.write().cell.lease.pointer() == successor,
+        traversal.3@.0.receipt().timestamp < traversal.2@.timestamp,
+        traversal.3@.1.contains(traversal.3@.0.after()),
+        final(seen)@ == traversal.3@.2,
+        store_relaxed(*old(next), *final(next), traversal.3@.1, traversal.3@.2,
+            std::ptr::null_mut::<Chunk<u64>>(), traversal.2@.timestamp, traversal.2@.message_view),
     opens_invariants none
     no_unwind
 )]
@@ -72,6 +83,7 @@ pub(super) fn follow_and_clear(chunk: &Chunk<u64>, slot: &TaggedSlot<u64>) -> *m
         chunk.successor().follow()
     };
     proof_decl! {
+        let ghost followed = reset_right;
         let ghost followed_view = seen@;
     }
     {
@@ -84,10 +96,12 @@ pub(super) fn follow_and_clear(chunk: &Chunk<u64>, slot: &TaggedSlot<u64>) -> *m
         chunk.successor().clear();
     }
     proof! {
+        owner.expose_allocation_identity();
         assert(tag.hist().get_value(cleared.timestamp) == Some(EMPTY));
         ThreadView::contains_trans(seen@, after_clear, followed_view);
         ThreadView::contains_trans(seen@, followed_view, owner.initialized_at());
     }
-    proof_with! { |= (Tracked(owner), Ghost(cleared), Ghost(reset)) }
+    proof_decl! { let ghost after_reset = seen@; }
+    proof_with! { |= (Tracked(owner), Ghost(cleared), Ghost(reset), Ghost((followed, after_clear, after_reset))) }
     successor
 }

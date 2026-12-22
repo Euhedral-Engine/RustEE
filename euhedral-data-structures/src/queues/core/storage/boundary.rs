@@ -8,17 +8,17 @@ use super::PointsTo;
 use crate::queues::chunk::raw_owner::ChunkLease;
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::successor::verus::SuccessorRead;
-use crate::queues::chunk::{Chunk, SlotStorage};
+use crate::queues::chunk::{Chunk, SlotStorage, raw_owner::borrow_raw};
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::{
-    BoundaryHead, ConsumerPosition, EntryRight, HeadCursor, HeadRight,
+    BoundaryHead, ConsumerPosition, EntryPublication, EntryRight, HeadCursor, HeadRight,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::sees_latest;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::{StoreData, store_release};
+use euhedral_weak_memory::atomic_weak::{StoreData, load_relaxed, store_release};
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::ViewSeen;
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 #[cfg(verus_keep_ghost)]
 use std::sync::atomic::Ordering;
 use vstd::prelude::*;
@@ -85,6 +85,85 @@ impl<T, S: SlotStorage<T>> ConsumerState<Chunk<T, S>> {
             self.head.publish_boundary(head);
         }
         proof_with! { |= (Tracked(boundary), Ghost(write)) }
+        ()
+    }
+
+    /// Announces entry after installing the followed successor as the current head chunk.
+    ///
+    /// # Safety
+    ///
+    /// The caller holds the sole consumer role and has installed this live successor in the
+    /// head cursor. The allocation must remain live and permit shared access for the call.
+    #[inline(always)]
+    #[allow(clippy::unused_unit, reason = "the proof returns the entry receipt")]
+    #[verus_spec(
+        with Tracked(pointer): Tracked<&PointsTo<*mut Chunk<T, S>>>,
+            Tracked(lease): Tracked<&ChunkLease<T, S>>,
+            Tracked(right): Tracked<&mut EntryRight>, Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(boundary): Tracked<BoundaryHead> -> event: Ghost<EntryPublication>
+        requires
+            pointer.id() == self.head_chunk_id(), *pointer.value() == next,
+            lease.binds(next), old(view)@.contains(lease.initialized_at()),
+            old(right).valid(), old(right).entry().is_none(),
+            lease.chunk_value().entry_location() == old(right).activation().0,
+            old(right).activation() == boundary.activation(),
+            old(right).start() == boundary.floor().position,
+            boundary.floor().head == self.head_word().loc(),
+            old(right).owner().is_some() ==> old(right).owner() == Some(boundary.floor().head),
+            old(view)@.contains(old(right).reset_seen()),
+            old(view)@.contains(boundary.floor().seen),
+        ensures
+            final(right).valid(),
+            final(right).activation() == old(right).activation(),
+            final(right).owner() == old(right).owner(),
+            final(right).start() == old(right).start(),
+            final(right).reset_seen() == old(right).reset_seen(),
+            final(right).initial_entered() == old(right).initial_entered(),
+            final(view)@.contains(old(view)@),
+            event@.read.order == Ordering::Relaxed,
+            event@.read.timestamp == old(right).reset(),
+            load_relaxed(old(right).word(), old(view)@, event@.after_read, old(right).initial_entered(),
+                event@.read.timestamp, event@.read.message_view),
+            if old(right).initial_entered() {
+                &&& *final(right) == *old(right)
+                &&& event@.write.is_none()
+                &&& final(view)@ == event@.after_read
+            } else {
+                &&& final(right).entry().is_some()
+                &&& final(right).entry().unwrap().floor == boundary.floor()
+                &&& event@.write.is_some()
+                &&& event@.write.unwrap().order == Ordering::Release
+                &&& event@.write.unwrap().timestamp == final(right).latest()
+                &&& event@.write.unwrap().message_view.contains(boundary.floor().seen)
+                &&& store_release(old(right).word(), final(right).word(), event@.after_read,
+                    final(view)@, true, event@.write.unwrap().timestamp, event@.write.unwrap().message_view)
+            },
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::queues) unsafe fn publish_successor_entry(&self, next: *mut Chunk<T, S>) {
+        // SAFETY: The installed head cursor keeps the matched successor allocation live.
+        let chunk =
+            verus_exec_expr! { unsafe { borrow_raw(next, Tracked(lease), Tracked(&*view)) } };
+        proof_decl! {
+            let ghost event;
+            let ghost entered = right.initial_entered();
+            let ghost before = view@;
+            let ghost floor = boundary.floor();
+        }
+        {
+            proof_with! { Tracked(right), Tracked(view), Tracked(boundary) => Ghost(event) }
+            chunk.entry_marker().publish();
+        }
+        proof_decl! {
+            if !entered {
+                let ghost released = event.write.unwrap().message_view;
+                ThreadView::contains_strict_contains(released, event.after_read);
+                ThreadView::contains_trans(released, event.after_read, before);
+                ThreadView::contains_trans(released, before, floor.seen);
+            }
+        }
+        proof_with! { |= Ghost(event) }
         ()
     }
 }

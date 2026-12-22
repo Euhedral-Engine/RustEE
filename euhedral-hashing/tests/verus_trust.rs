@@ -1417,6 +1417,40 @@ fn chunk_reuse_audit_checks_each_native_dispatch_path() {
 }
 
 #[test]
+fn multi_consumer_operations_keep_the_lock_through_the_callback() {
+    let (_, _, sources) = read_workspace();
+    for (file, original, replacement, diagnostic) in [
+        (
+            "core.rs",
+            "};\n        use_lock()",
+            "};\n        drop(_lock);\n        use_lock()",
+            "queue consumer lock scope: with_consumer_lock",
+        ),
+        (
+            "core.rs",
+            "self.release();",
+            "let _ = self;",
+            "queue consumer lock scope: Drop must release",
+        ),
+        (
+            "queue/mpmc.rs",
+            "self.core.with_consumer_lock(false, || {",
+            "self.core.with_consumer_lock(true, || {",
+            "queue consumer lock scope: drain_while",
+        ),
+    ] {
+        let path = format!("euhedral-data-structures/src/queues/{file}");
+        let actual = sources.iter().find(|source| source.path == path).unwrap();
+        assert!(cleanup_effect_problems(&actual.path, &tokens(&actual.text)).is_empty());
+        assert_eq!(actual.text.matches(original).count(), 1, "{file}");
+        let mutant = actual.text.replacen(original, replacement, 1);
+        let problems = cleanup_effect_problems(&actual.path, &tokens(&mutant));
+        assert_eq!(problems.len(), 1, "{file}: {problems:?}");
+        assert!(problems[0].1.contains(diagnostic), "{file}: {problems:?}");
+    }
+}
+
+#[test]
 fn chunk_rotation_uses_the_published_successor_before_recycling() {
     let (_, _, sources) = read_workspace();
     for (file, original, replacement, diagnostic) in [
@@ -1439,6 +1473,24 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
             "consumer boundary: advance_chunk_boundary must be unsafe",
         ),
         (
+            "core/storage/boundary.rs",
+            "unsafe fn publish_successor_entry(",
+            "fn publish_successor_entry(",
+            "consumer boundary: publish_successor_entry must be unsafe",
+        ),
+        (
+            "core/storage/boundary.rs",
+            "chunk.entry_marker().publish();",
+            "",
+            "consumer boundary: publish_successor_entry",
+        ),
+        (
+            "core.rs",
+            "unsafe { self.consumer.publish_successor_entry(next) };",
+            "unsafe { &*next }.consumer_entered.publish();",
+            "chunk successor dispatch: sc_advance_chunk",
+        ),
+        (
             "core/storage.rs",
             "mod boundary;",
             "#[path = \"storage/elsewhere.rs\"] mod boundary;",
@@ -1455,6 +1507,36 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
             "unsafe { self.consumer.advance_chunk_boundary(next, head) };",
             "unsafe { self.consumer.write_chunk(next) }; self.consumer.head.publish_boundary(head);",
             "chunk successor dispatch: sc_advance_chunk",
+        ),
+        (
+            "core.rs",
+            "unsafe { self.shared.pool.return_retired(chunk_ptr) };",
+            "self.shared.pool.push(unsafe { Box::from_raw(chunk_ptr) });",
+            "chunk successor dispatch: sc_advance_chunk",
+        ),
+        (
+            "chunk/assembly.rs",
+            "mod recycling;",
+            "#[path = \"recycling_elsewhere.rs\"] pub(super) mod recycling;",
+            "chunk reuse must use its audited return module",
+        ),
+        (
+            "chunk/assembly/recycling.rs",
+            "unsafe fn return_retired(",
+            "fn return_retired(",
+            "chunk reuse: return_retired must be unsafe",
+        ),
+        (
+            "chunk/assembly/recycling.rs",
+            "self.push(chunk);",
+            "drop(chunk);",
+            "chunk reuse return: return_retired",
+        ),
+        (
+            "chunk/assembly/recycling.rs",
+            "self.ring.push(self.max, self.ring_mask, chunk);",
+            "self.ring.push(self.ring_mask, self.max, chunk);",
+            "chunk reuse return: push",
         ),
         (
             "core.rs",
