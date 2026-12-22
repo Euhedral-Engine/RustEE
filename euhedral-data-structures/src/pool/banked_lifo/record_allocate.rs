@@ -11,6 +11,8 @@ use super::trusted::IdStart;
 #[cfg(verus_keep_ghost)]
 use super::trusted::id_model::has_bit;
 #[cfg(verus_keep_ghost)]
+use super::trusted::inventory::bitmap_inventory;
+#[cfg(verus_keep_ghost)]
 use super::trusted::startup::{RecordAllocation, RecordClaim};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
@@ -56,10 +58,13 @@ impl BankedLifo {
 impl BankedLifo {
     #[inline]
     #[verus_spec(id =>
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&IdStart::ready>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&IdStart::ready>,
+            Tracked(floor): Tracked<Option<&bitmap_inventory::samples>>
             -> attempt: Tracked<RecordAllocation>
         requires self.record_allocation_shape(), self.free_records.started(*ready),
             available <= self.encoding.capacity(),
+            floor.is_some() ==> self.encoding.physical_bound(available) > 0
+                && floor.unwrap().instance_id() == self.free_records.inventory_id(),
         ensures
             final(vs)@.contains(old(vs)@),
             {
@@ -76,6 +81,7 @@ impl BankedLifo {
                         &&& self.free_records.completed(bound, attempt@.inspected, attempt@.sweep.unwrap())
                         &&& FreeIds::scanned_in(attempt@.inspected, old(vs)@, final(vs)@)
                         &&& attempt@.sweep.unwrap().witnessed(self.free_records.inventory_id(), bound as nat)
+                        &&& floor.is_some() ==> FreeIds::follows_floor(*floor.unwrap(), attempt@.sweep.unwrap().first)
                     },
                 }
             },
@@ -84,7 +90,7 @@ impl BankedLifo {
         let bound = self.encoding.bound(available);
         proof_decl! { let tracked scan; }
         let id = {
-            proof_with! { Tracked(&mut *vs), Tracked(ready) => Tracked(scan) }
+            proof_with! { Tracked(&mut *vs), Tracked(ready), Tracked(floor) => Tracked(scan) }
             self.free_records.take_below(bound)
         };
         proof_decl! {
