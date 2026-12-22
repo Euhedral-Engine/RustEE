@@ -3,7 +3,9 @@
 
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::group_view_history;
-use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, UpdateData, update_success};
+use euhedral_weak_memory::atomic_weak::{
+    AtomicHistory, AtomicPointsTo, UpdateData, update_success,
+};
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use verus_state_machines_macros::tokenized_state_machine;
 use vstd::cell::CellId;
@@ -20,7 +22,8 @@ euhedral_weak_memory::objective_tokens!(word_ids {
     free,
     leased,
     samples,
-    stamps
+    stamps,
+    writes
 });
 
 verus! {
@@ -153,6 +156,8 @@ tokenized_state_machine! {
             pub stamps: IdStamps,
             #[sharding(persistent_set)]
             pub samples: Set<(nat, u64)>,
+            #[sharding(variable)]
+            pub writes: AtomicHistory<u64>,
         }
 
         #[invariant]
@@ -163,13 +168,20 @@ tokenized_state_machine! {
                 <==> has_bit(self.allowed, bit) && !self.leased.contains(bit))
         }
 
+        #[invariant]
+        pub fn samples_match_history(&self) -> bool {
+            forall|sample: (nat, u64)| #[trigger] self.samples.contains(sample) ==>
+                self.writes.get_value(sample.0) == Some(sample.1)
+        }
+
         init! {
-            new(bits: u64, first: nat) {
+            new(bits: u64, first: nat, view: ThreadView) {
                 init allowed = bits;
                 init free = bits;
                 init leased = Set::empty();
                 init stamps = Seq::new(64, |_: int| first);
                 init samples = Set::empty();
+                init writes = AtomicHistory(Map::empty().insert(first, (bits, view)));
             }
         }
 
@@ -190,8 +202,15 @@ tokenized_state_machine! {
         }
 
         transition! {
+            record_write(at: nat, bits: u64, view: ThreadView) {
+                require(!pre.writes.contains_timestamp(at));
+                update writes = pre.writes.insert(at, bits, view);
+            }
+        }
+
+        transition! {
             record_sample(at: nat, bits: u64) {
-                require(pre.free == bits);
+                require(pre.writes.get_value(at) == Some(bits));
                 add samples (union)= set { (at, bits) };
             }
         }
@@ -203,8 +222,15 @@ tokenized_state_machine! {
             }
         }
 
+        property! {
+            sample_in_history(observation: (nat, u64)) {
+                have samples >= set { observation };
+                assert(pre.writes.get_value(observation.0) == Some(observation.1));
+            }
+        }
+
         #[inductive(new)]
-        fn new_inductive(post: Self, bits: u64, first: nat) {}
+        fn new_inductive(post: Self, bits: u64, first: nat, view: ThreadView) {}
 
         #[inductive(claim)]
         fn claim_inductive(pre: Self, post: Self, bit: u32) {
@@ -216,6 +242,9 @@ tokenized_state_machine! {
             assert(bit < 64 && has_bit(pre.allowed, bit));
             toggle_bit(pre.free, bit, true);
         }
+
+        #[inductive(record_write)]
+        fn record_write_inductive(pre: Self, post: Self, at: nat, bits: u64, view: ThreadView) {}
 
         #[inductive(record_sample)]
         fn record_sample_inductive(pre: Self, post: Self, at: nat, bits: u64) {}
