@@ -44,6 +44,8 @@ use super::super::TaggedHead;
 #[cfg(verus_keep_ghost)]
 use super::super::{Key, cohort_encoding};
 #[cfg(verus_keep_ghost)]
+use super::verus::departure::follows_root;
+#[cfg(verus_keep_ghost)]
 use super::verus::{advance_cohort, chain_at_pair, observed_message, recover_chain};
 #[cfg(verus_keep_ghost)]
 use crate::pool::trusted::history::{advance, last_of};
@@ -475,6 +477,12 @@ impl TaggedHead {
                     &&& update_success(evidence@.0.before, evidence@.0.after, old(vs)@, final(vs)@,
                         expected, new, Ordering::AcqRel, evidence@.0.event)
                     &&& cohort_encoding(self.capacity()).valid_word(word)
+                    &&& action == CohortAction::Clear ==> {
+                        let (prior, following) = evidence@.0.roots.unwrap();
+                        let departing = root_epoch(self.inline_registration(), prior.value().publication);
+                        &&& edit.adopted.unwrap().key() == departing
+                        &&& departing.cursor_visible(following.value().view)
+                    }
                 },
                 Err(actual) => actual != expected && evidence@.0.before == evidence@.0.after
                     && (actual == UNINITIALIZED || cohort_encoding(self.capacity()).valid_word(actual))
@@ -564,6 +572,10 @@ impl TaggedHead {
                             let tracked adopted = edit.adopted.tracked_borrow();
                             self.record_roots.borrow().observed_adoption(adopted.key(), adopted.value(), &records, adopted);
                             assert(records.value().adoptions.dom().contains(epoch));
+                            let seen = root_epoch(key.9, edit.observed.unwrap().value().publication);
+                            assert(seen == epoch);
+                            epoch.forward_cursor(caller, step.store_message_view);
+
                         }
                         let retained = previous.1 == next.1;
                         let tracked member_unit = if retained {
@@ -681,6 +693,8 @@ impl TaggedHead {
                         preceding.1.value().describe_snapshot(encoding, registry, previous, step.load_message_view);
                         records.value().describe_snapshot(encoding, registry, next, step.store_message_view);
                         let tracked mut held = ((chain, started), records);
+                        assert(follows_root(preceding.1.value().snapshot(expected, step.load_message_view),
+                            following.snapshot(new, step.store_message_view), key.9));
                         let tracked roots = advance_cohort(self.record_roots.borrow(), key,
                             before, &point, &mut held, preceding, expected, new, step);
                         roots.0.value().decode_closure(encoding, key.9, previous);

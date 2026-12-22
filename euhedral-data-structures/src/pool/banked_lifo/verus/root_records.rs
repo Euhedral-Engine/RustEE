@@ -14,7 +14,7 @@ use vstd::tokens::InstanceId;
 use super::super::encoding::{Encoding, FIRST_EPOCH};
 use super::super::references::ReferenceCount;
 use super::super::tagged::census::CohortCensus;
-use super::super::tagged::{TaggedHead, cohort_encoding};
+use super::super::tagged::{EpochDeparture, TaggedHead, cohort_encoding};
 use super::super::word::{END, UNINITIALIZED};
 use super::super::{BankedLifo, LifoHead};
 use super::active_chain::{EpochRegistration, root_epoch};
@@ -85,6 +85,7 @@ pub(in crate::pool::banked_lifo) tracked struct CohortSample {
     pub tracked stored: cohort_roots::messages,
     pub tracked debt: Option<DebtCommitted>,
     pub tracked census: Option<CohortCensus>,
+    pub tracked departed: Option<EpochDeparture>,
     pub ghost before: AtomicPointsTo<u64>,
     pub ghost after: AtomicPointsTo<u64>,
     pub ghost event: UpdateData,
@@ -122,6 +123,8 @@ impl ClearedRoot {
             &&& prior.value().publication == observed.publication
             &&& prior.value().view == self.cas.event.load_message_view
             &&& following.value().view == self.cas.event.store_message_view
+            &&& root_epoch(head.fast.tagged.inline_registration(), prior.value().publication)
+                .cursor_visible(following.value().view)
             &&& following.value().word == successor
             &&& following.value().identity.is_none() && following.value().publication.is_none()
             &&& self.released.is_some() == (id != FIRST_EPOCH)

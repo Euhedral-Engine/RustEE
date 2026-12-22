@@ -47,7 +47,12 @@ fn split_scan_tagged<T>(
         ensures remaining_from(key, pending, original.len() as int),
         decreases remaining@.len(),
     {
-        let Some((slot, tail)) = remaining.split_first_mut() else { break; };
+        if remaining.is_empty() {
+            break;
+        }
+        let split = remaining.split_at_mut(1);
+        let slot = &mut split.0[0];
+        let tail = split.1;
         proof {
             assert(0 <= index < original.len() <= usize::MAX);
             assert((index as usize) as int == index);
@@ -94,7 +99,12 @@ fn split_scan_compact<T: CompactPointer>(
         ensures remaining_from(key, pending, original.len() as int),
         decreases remaining@.len(),
     {
-        let Some((slot, tail)) = remaining.split_first_mut() else { break; };
+        if remaining.is_empty() {
+            break;
+        }
+        let split = remaining.split_at_mut(1);
+        let slot = &mut split.0[0];
+        let tail = split.1;
         proof {
             assert(0 <= index < original.len() <= usize::MAX);
             assert((index as usize) as int == index);

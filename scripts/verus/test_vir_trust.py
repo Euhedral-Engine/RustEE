@@ -61,6 +61,86 @@ class MountedProofClients(unittest.TestCase):
         path.write_text(text)
         return path
 
+    def client_record(self, source, module):
+        return (
+            f'(@ "c/src/queues/../../{source}:1:1: 1:21 (#0)" (Function :name (Fun :path {module}::client) '
+            f':owning_module {module} :mode Proof :body (Block)))\n'
+        )
+
+    def nested_clients(self):
+        child = "tests/unit/queues/core/scan.rs"
+        grandchild = "tests/unit/queues/core/scan/packet.rs"
+        self.write("verus-files.toml", f'proven = ["{self.CLIENT}", "{child}", "{grandchild}"]\n')
+        self.write(self.CLIENT, "mod scan; proof fn client() {}")
+        self.write(child, "mod packet; proof fn client() {}")
+        self.write(grandchild, "proof fn client() {}")
+        proven, sourced = vir_trust.read_proven(self.root)
+        records = [
+            self.client_record(self.CLIENT, self.MODULE),
+            self.client_record(child, self.MODULE + "::scan"),
+            self.client_record(grandchild, self.MODULE + "::scan::packet"),
+        ]
+        return proven, sourced, records
+
+    def test_each_nested_client_supplies_only_its_own_body(self):
+        proven, sourced, records = self.nested_clients()
+        self.assertEqual(vir_trust.check({"c": "".join(records)}, proven, {"c"}, sourced), [])
+        for index, client in enumerate(proven["c"]):
+            for missing in ("", records[index].replace(":body (Block)", ":body None")):
+                with self.subTest(client=client.path, missing=missing):
+                    incomplete = records.copy()
+                    incomplete[index] = missing
+                    self.assertEqual(
+                        vir_trust.check({"c": "".join(incomplete)}, proven, {"c"}, sourced),
+                        [f"{client.path}: no Exec or Proof function body in its module `{client.module}`"],
+                    )
+
+    def test_nested_clients_reject_unlisted_and_inconsistent_records_even_beside_valid_bodies(self):
+        proven, sourced, records = self.nested_clients()
+        packet = records[-1]
+        for wrong in (
+            packet.replace("scan/packet.rs", "scan.rs"),
+            packet.replace("::packet::client", "::client"),
+            packet.replace("::packet::client", "::packet::"),
+            packet.replace("::packet :mode", " :mode"),
+            packet.replace("packet", "unknown"),
+        ):
+            with self.subTest(wrong=wrong):
+                problems = vir_trust.check({"c": "".join(records) + wrong}, proven, {"c"}, sourced)
+                self.assertTrue(any(": VIR function" in problem for problem in problems), problems)
+        unlisted = {"c": proven["c"][:-1]}
+        problems = vir_trust.check({"c": "".join(records)}, unlisted, {"c"}, sourced)
+        self.assertTrue(any(": VIR function" in problem for problem in problems), problems)
+
+    def test_a_mounted_stub_needs_its_own_verified_twin_body(self):
+        flat = (*vir_trust.read_proven(self.root), [self.client_record(self.CLIENT, self.MODULE)])
+        for proven, sourced, records in (flat, self.nested_clients()):
+            file = proven["c"][-1]
+            for mode in ("Exec", "Proof"):
+                record = records[-1].replace(":mode Proof", f":mode {mode}")
+                stub = record.replace("::client)", "::extra)").replace(
+                    ":body (Block)", ":attrs (FunctionAttrs :is_external_body true) :body None"
+                )
+                twin = record.replace("::client)", "::_VERUS_VERIFIED_extra)")
+                log = "".join(records) + stub
+                with self.subTest(client=file.path, mode=mode):
+                    self.assertEqual(vir_trust.check({"c": log + twin}, proven, {"c"}, sourced), [])
+                for invalid in (
+                    "",
+                    twin.replace(":body (Block)", ":body None"),
+                    twin.replace(":body (Block)", ":body ()"),
+                    twin.replace(f":mode {mode}", ":mode Spec"),
+                    twin.replace(f":mode {mode}", ":mode Spec").replace("queues/core/", "unknown/").replace(
+                        f":owning_module {file.module}", ":owning_module c::other"
+                    ),
+                    twin.replace("queues/core/", "unknown/"),
+                    twin.replace(f":owning_module {file.module}", ":owning_module c::other"),
+                    twin.replace("_VERUS_VERIFIED_extra", "_VERUS_VERIFIED_other"),
+                ):
+                    with self.subTest(client=file.path, mode=mode, invalid=invalid):
+                        problems = vir_trust.check({"c": log + invalid}, proven, {"c"}, sourced)
+                        self.assertTrue(any(problem.startswith(file.path + ":") for problem in problems), problems)
+
     def test_the_active_mount_supplies_the_client_source_and_vir_module(self):
         proven, sourced = vir_trust.read_proven(self.root)
         client, = proven["c"]
@@ -68,10 +148,7 @@ class MountedProofClients(unittest.TestCase):
         self.assertIn(self.MODULE, sourced["c"])
         path = "c/" + self.CLIENT
         span = f"c/src/queues/../../{self.CLIENT}"
-        body = (
-            f'(@ "{span}:1:1: 1:21 (#0)" (Function :name (Fun :path {self.MODULE}::client) '
-            f':owning_module {self.MODULE} :mode Proof :body (Block)))'
-        )
+        body = self.client_record(self.CLIENT, self.MODULE)
         self.assertEqual(vir_trust.check({"c": body}, proven, {"c"}, sourced), [])
         for wrong in (
             "",

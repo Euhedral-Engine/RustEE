@@ -176,7 +176,7 @@ impl TaggedHead {
                         records.value().preserve_after_message(prior, encoding, self.record_registry(),
                             word, step.store_message_view);
                         assert(prior.messages == preceding.messages);
-                        append_cohort_record(before, point, preceding, records.value(), last, word, step);
+                        append_cohort_record(before, point, preceding, records.value(), last, word, step, self.inline_registration());
                         let tracked dormant = self.rooted_chain.borrow().take(held.value().unwrap(), &mut held);
                         let tracked initialized = dormant.initialize(chain, self.inline_registration(), length, step.store_message_view);
                         self.rooted_chain.borrow().put(initialized, &mut held, initialized);
@@ -187,7 +187,7 @@ impl TaggedHead {
                         let now = records.value();
                         assert(last_of(point, key.8) == last + 1);
                         assert(chain_at_word(key, held.value().unwrap(), now, word, step.store_message_view));
-                        assert(cohort_record_history(point, now, last + 1));
+                        assert(cohort_record_history(point, now, last + 1, self.inline_registration()));
                         assert(now.registered(key.10.1));
                         assert(now.matches_word(encoding, key.10.0, word));
                         assert(now.budget_matches(encoding, word, step.store_message_view));
