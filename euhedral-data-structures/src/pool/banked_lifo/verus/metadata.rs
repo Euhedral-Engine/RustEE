@@ -134,7 +134,7 @@ impl MetadataVacancy {
         ensures
             forall|key: MetadataKey, view: ThreadView| #[trigger] vacancy.ready_at(key, view) == record.ready_at(key, view),
             vacancy.rejected_birth() == record.zero.rejected_birth(),
-            forall|right: RawActorRight| #[trigger] vacancy.holds_final_right(right) == record.zero.holds_final_right(right),
+            forall|right: RawActorRight| #[trigger] vacancy.idle_final_right(right) == record.zero.idle_final_right(right),
             vacancy.retiring_actor() == (if record.zero.retiring.is_some() {
                 record.zero.retiring.unwrap().value().retiring_actor
             } else { None }),
@@ -190,8 +190,8 @@ impl MetadataVacancy {
         } else { None }
     }
 
-    pub(in crate::pool::banked_lifo) closed spec fn holds_final_right(self, right: RawActorRight) -> bool {
-        self.record.is_some() && self.record.unwrap().zero.holds_final_right(right)
+    pub(in crate::pool::banked_lifo) closed spec fn idle_final_right(self, right: RawActorRight) -> bool {
+        self.record.is_some() && self.record.unwrap().zero.idle_final_right(right)
     }
 
     pub(in crate::pool::banked_lifo) proof fn finish_return(
@@ -208,7 +208,7 @@ impl MetadataVacancy {
         ensures
             outcome.0.ready_at(key, view), outcome.0.returned_rejection().is_some() == self.rejected_birth().is_some(),
             outcome.1.is_some() == self.rejected_birth().is_some(),
-            outcome.1.is_some() ==> self.holds_final_right(outcome.1.unwrap()),
+            outcome.1.is_some() ==> self.idle_final_right(outcome.1.unwrap()),
             outcome.0.returned_rejection().is_some() ==> {
                 let returned = outcome.0.returned_rejection().unwrap();
                 &&& Self::retirement_registry(backing) == Some(returned.instance_id())

@@ -1218,8 +1218,9 @@ impl ZeroReferenceCount {
         } else { None }
     }
 
-    pub(in crate::pool::banked_lifo) open spec fn holds_final_right(self, right: RawActorRight) -> bool {
-        self.retiring.is_some() && self.retiring.unwrap().value().holds_final_right(right)
+    pub(in crate::pool::banked_lifo) open spec fn idle_final_right(self, right: RawActorRight) -> bool {
+        &&& self.retiring.is_some() && self.retiring.unwrap().value().owns_actor_right(right)
+        &&& right.value().is_none()
     }
 
     pub(in crate::pool::banked_lifo) closed spec fn bitmap_ready(self) -> bool {
@@ -1285,7 +1286,10 @@ impl ZeroReferenceCount {
             final(self).retirement_returned.is_some() == old(self).retiring.is_some(),
             final(self).retirement_returned.is_some() == old(self).receipt.value().2.is_some(),
             pin.is_some() == old(self).rejected_birth().is_some(),
-            pin.is_some() ==> old(self).holds_final_right(pin.unwrap()),
+            pin.is_some() ==> old(self).idle_final_right(pin.unwrap()),
+            final(backing).2.1.value() == if pin.is_some() {
+                old(backing).2.1.value().remove(pin.unwrap().key())
+            } else { old(backing).2.1.value() },
             final(self).retirement_returned.is_some() ==> {
                 let returned = final(self).retirement_returned.unwrap();
                 &&& returned.instance_id() == old(backing).0.id()
@@ -1303,8 +1307,12 @@ impl ZeroReferenceCount {
             let tracked inventory_return = sample.clone();
             let tracked (Tracked(pin), Tracked(returned)) = backing.0.release_rejected(row.key(), row.value(), inventory_return,
                 &mut backing.1, row, inventory_return);
+            let key = row.value().binding.key;
+            let birth = row.value().birth;
+            backing.2.0.observed_raw_lane(pin.key(), key.writer, birth, &pin, &backing.2.1);
+            let tracked idle = backing.2.0.finish_raw_pin(pin.key(), key.writer, birth, pin, &mut backing.2.1);
             self.retirement_returned = Some(returned);
-            Some(pin)
+            Some(idle)
         } else { None }
     }
 

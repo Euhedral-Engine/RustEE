@@ -64,10 +64,12 @@ impl RejectedRecord {
         &&& self.at == update.at && self.raw == update.raw && self.retiring_actor == update.retiring_actor
     }
 
+    pub open spec fn owns_actor_right(self, right: RawActorRight) -> bool {
+        self.retiring_actor.is_some() && right.instance_id() == self.catalog && Some(right.key()) == self.retiring_actor
+    }
+
     pub open spec fn holds_final_right(self, right: RawActorRight) -> bool {
-        &&& self.retiring_actor.is_some()
-        &&& right.instance_id() == self.catalog && Some(right.key()) == self.retiring_actor
-        &&& right.value() == Some((self.binding.key.writer, self.birth))
+        self.owns_actor_right(right) && right.value() == Some((self.binding.key.writer, self.birth))
     }
 
     pub open spec fn returned_by(self, returned: bitmap_inventory::samples) -> bool {
@@ -125,7 +127,7 @@ impl backings::Instance {
     ) -> (tracked outcome: (RejectedRow, RejectedHandoff))
         requires
             old(current).instance_id() == self.id(),
-            model.id() == birth.instance_id() && refs.instance_id() == model.id(),
+            model.id() == birth.instance_id() && refs.instance_id() == model.id(), self.catalog() == model.slot_catalog().0,
             refs.value().rejected && refs.value().region.first == birth.key(),
             refs.value().publication.is_some() && refs.value().publication.unwrap().binding == birth.value().binding,
             birth.value().birth == birth.key(), birth.value().at == refs.value().region.last,

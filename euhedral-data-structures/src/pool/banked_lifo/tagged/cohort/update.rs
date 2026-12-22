@@ -256,7 +256,8 @@ impl TaggedHead {
                     slot.point.hist().value(slot.last)
                 } else { 0u32 },
                 if push_pin.is_some() { push_pin.unwrap().1.raw_actor() } else { None }, self.namespace(), backing.namespace()),
-            push_pin.is_some() ==> catalog.unwrap().id() == self.actor_registration().0,
+            push_pin.is_some() ==> catalog.unwrap().id() == self.actor_registration().0
+                && backing.constant().2 == catalog.unwrap().id(),
             edit.fresh.is_some() ==> edit.fresh.unwrap().covered(self.backing_id()),
             edit.ticket.is_some() ==> {
                 let (pop, handle) = edit.ticket.unwrap();
@@ -629,7 +630,8 @@ impl TaggedHead {
                                 bundle.forward_for(count.key(), step.store_message_view, vs@, amount);
                                 let tracked right = escrow.tracked_unwrap();
                                 let tracked catalog = catalog.tracked_unwrap();
-                                let tracked settled = count.escrow_current_unit(units, right, catalog, escrow_credit, vs@);
+                                let tracked settled = count.escrow_current_unit(units, right, catalog, escrow_credit, vs@,
+                                    &mut registered.2.1);
                                 ready_actor = Some(settled.1);
                                 pin = Some(settled.0);
                             } else {

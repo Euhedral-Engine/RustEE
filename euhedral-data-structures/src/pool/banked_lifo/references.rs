@@ -48,6 +48,8 @@ use super::trusted::rejected_records::{RejectedHandoff, covers_handoff};
 #[cfg(verus_keep_ghost)]
 use super::trusted::root_records::{RootBudget, RootPinSource, RootZeroProgress};
 #[cfg(verus_keep_ghost)]
+use super::trusted::slot_actors::RawLaneCensus;
+#[cfg(verus_keep_ghost)]
 use super::trusted::wrapping_sub;
 use super::trusted::{CountLog, CountWrites, MetadataKey, RefModel, RejectedRow};
 #[cfg(verus_keep_ghost)]
@@ -335,23 +337,27 @@ impl ReferenceCount {
     pub(in crate::pool::banked_lifo) proof fn escrow_current_unit(
         tracked &self, tracked held: ReferenceUnits, tracked right: EscrowRight,
         tracked catalog: &SlotActorCatalog, tracked credit: OpenInvariantCredit, view: ThreadView,
+        tracked lanes: &mut RawLaneCensus,
     ) -> (tracked result: (ReferenceUnits, RawActorRight))
         requires
             self.wf(), held.acquired(self, view, 1), held.raw_actor().is_some(),
             carries_raw(held.token.multiset(), held.raw_actor()),
             right.instance_id() == self.id() && right.key() == held.birth,
             (catalog.id(), catalog.capacity()) == self.slot_catalog(),
+            old(lanes).instance_id() == catalog.id(),
         ensures
             result.0.acquired(self, view, 1), result.0.ordinary(),
             result.0.birth == held.birth && result.0.publication == held.publication,
             result.1.instance_id() == catalog.id() && result.1.key() == held.raw_actor().unwrap(),
             result.1.value().is_none(),
+            final(lanes).instance_id() == catalog.id(),
+            final(lanes).value() == old(lanes).value().remove(held.raw_actor().unwrap()),
         opens_invariants [self.namespace()]
     {
         let tracked invariant = self.proof_invariant();
         let tracked result;
         open_atomic_invariant_in_proof!(credit => invariant.inner() => reference => {
-            result = self.escrow_unit(&mut reference, held, right, catalog, view);
+            result = self.escrow_unit(&mut reference, held, right, catalog, view, lanes);
         });
         result
     }
@@ -359,6 +365,7 @@ impl ReferenceCount {
     pub(super) proof fn escrow_unit(
         tracked &self, tracked reference: &mut State, tracked mut held: ReferenceUnits,
         tracked right: EscrowRight, tracked catalog: &SlotActorCatalog, view: ThreadView,
+        tracked lanes: &mut RawLaneCensus,
     ) -> (tracked result: (ReferenceUnits, RawActorRight))
         requires
             self.wf(), RefPred::inv((self.key(), self.backing_id(), self.history_id(), self.slot_catalog(), self.epoch_ids()), *old(reference)),
@@ -366,6 +373,7 @@ impl ReferenceCount {
             carries_raw(held.token.multiset(), held.raw_actor()),
             right.instance_id() == self.id() && right.key() == held.birth,
             (catalog.id(), catalog.capacity()) == self.slot_catalog(),
+            old(lanes).instance_id() == catalog.id(),
         ensures
             RefPred::inv((self.key(), self.backing_id(), self.history_id(), self.slot_catalog(), self.epoch_ids()), *final(reference)),
             final(reference).0 == old(reference).0,
@@ -373,6 +381,8 @@ impl ReferenceCount {
             result.0.birth == held.birth && result.0.publication == held.publication,
             result.1.instance_id() == catalog.id() && result.1.key() == held.raw_actor().unwrap(),
             result.1.value().is_none(),
+            final(lanes).instance_id() == catalog.id(),
+            final(lanes).value() == old(lanes).value().remove(held.raw_actor().unwrap()),
     {
         let tracked (point, (ledger, (_, rejected))) = reference;
         let old = ledger.value();
@@ -405,7 +415,7 @@ impl ReferenceCount {
             assert(ledger.value().units.count(kept) > 0);
             assert(debt.seen(kept.view));
         }
-        let tracked ready = catalog.finish_raw_pin(actor, self.key().writer, held.birth, charged);
+        let tracked ready = catalog.finish_raw_pin(actor, self.key().writer, held.birth, charged, lanes);
         (held, ready)
     }
 
@@ -456,7 +466,7 @@ impl ReferenceCount {
             lease.fields().seen(old(vs)@), lease.fields().first_debt == lease.fields().debt.last,
             lease.owns_epoch(old(vs)@), lease.epoch().unwrap().idle(),
             lease.epoch_identity().birth.is_some() ==> lease.epoch_identity().key.registry == self.epoch_ids(),
-            backing.namespace() != self.namespace(), backing.constant() == (self.key().budget.0, self.backing_id()),
+            backing.namespace() != self.namespace(), (backing.constant().0, backing.constant().1) == (self.key().budget.0, self.backing_id()),
             lease.epoch_identity().birth.is_some() == lease.epoch().unwrap().backing().is_some(),
             lease.epoch().unwrap().backing().is_some() ==> {
                 &&& lease.epoch().unwrap().backing() == Some(backing.constant().1)
@@ -694,7 +704,7 @@ impl ReferenceCount {
         requires
             self.wf(), 0 < expected <= pin_limit(self.slot_catalog().1),
             backing.namespace() != self.namespace(),
-            backing.constant() == (self.key().budget.0, self.backing_id()),
+            backing.constant() == (self.key().budget.0, self.backing_id(), self.slot_catalog().0),
             (catalog.id(), catalog.capacity()) == self.slot_catalog(),
             actor.instance_id() == catalog.id(), actor.value().can_pin(),
             raw.instance_id() == catalog.id(), raw.key() == actor.key(), raw.value().is_none(),
@@ -767,7 +777,8 @@ impl ReferenceCount {
                             raw.unique(duplicate);
                             assert(false);
                         }
-                        let tracked charged = catalog.start_raw_pin(id, actor.value(), self.key().writer, region.first, actor, raw);
+                        let tracked charged = catalog.start_raw_pin(id, actor.value(), self.key().writer, region.first,
+                            actor, raw, &mut registered.2.1);
                         let tracked (Tracked(unit), Tracked(publication)) = model.take(region, charged, &mut state, charged);
                         if rejected.is_some() {
                             let tracked row = rejected.tracked_unwrap();
@@ -842,7 +853,7 @@ impl ReferenceCount {
             },
             raw.is_some() ==> (raw.unwrap().id(), raw.unwrap().capacity()) == self.slot_catalog(),
             backing.namespace() != self.namespace(),
-            backing.constant() == (self.key().budget.0, self.backing_id()),
+            backing.constant() == (self.key().budget.0, self.backing_id(), self.slot_catalog().0),
         ensures ({
             let (prior, after, event) = receipt@.1@;
             &&& final(vs)@.contains(old(vs)@)
@@ -1020,7 +1031,7 @@ impl ReferenceCount {
                             let tracked right = charged.tracked_unwrap();
                             assert(right == old_model.raw[actor.unwrap()]);
                             let tracked catalog = raw.tracked_unwrap();
-                            Some(catalog.finish_raw_pin(actor.unwrap(), self.key().writer, held.birth, right))
+                            Some(catalog.finish_raw_pin(actor.unwrap(), self.key().writer, held.birth, right, &mut registered.2.1))
                         } else {
                             None
                         };

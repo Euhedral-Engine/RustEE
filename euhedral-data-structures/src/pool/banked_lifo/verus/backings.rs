@@ -19,7 +19,7 @@ use super::refs_model::{
     CoverageUpdate, RecordPublication, ReferenceUnits, RejectedBirth, RejectedCoverage, ref_model,
 };
 use super::rejected_records::{RejectedKey, RejectedRecord};
-use super::slot_actors::RawActorRight;
+use super::slot_actors::{RawActorRight, RawLaneCensus, SlotActorCatalog};
 
 euhedral_weak_memory::objective_tokens!(backings {
     Instance,
@@ -257,29 +257,34 @@ pub open spec fn released_for(released: ReleasedBacking, handle: MemberHandle) -
     }
 }
 
-pub type BackingState = (backings::Instance, backings::state);
+pub type BackingState = (backings::Instance, backings::state, (SlotActorCatalog, RawLaneCensus));
+pub type BackingKey = (InstanceId, InstanceId, InstanceId);
 
 pub struct BackingPred;
 
-pub type BackingInvariant = ObjectiveInvariant<(InstanceId, InstanceId), BackingState, BackingPred>;
+pub type BackingInvariant = ObjectiveInvariant<BackingKey, BackingState, BackingPred>;
 
-impl InvariantPredicate<(InstanceId, InstanceId), BackingState> for BackingPred {
-    open spec fn inv(key: (InstanceId, InstanceId), state: BackingState) -> bool {
+impl InvariantPredicate<BackingKey, BackingState> for BackingPred {
+    open spec fn inv(key: BackingKey, state: BackingState) -> bool {
         &&& Self::well_formed(state, key.1)
         &&& state.0.budget() == key.0
+        &&& state.0.catalog() == key.2
     }
 }
 
 impl BackingPred {
-    pub(in crate::pool::banked_lifo) proof fn initialize(budget: InstanceId, namespace: int) -> (tracked registry: BackingInvariant)
-        ensures registry.constant().0 == budget, registry.namespace() == namespace,
+    pub(in crate::pool::banked_lifo) proof fn initialize(
+        budget: InstanceId, namespace: int, tracked catalog: SlotActorCatalog, tracked raw: RawLaneCensus,
+    ) -> (tracked registry: BackingInvariant)
+        requires raw.instance_id() == catalog.id(), raw.value().is_empty(),
+        ensures registry.constant().0 == budget, registry.constant().2 == catalog.id(), registry.namespace() == namespace,
     {
         let tracked (Tracked(instance), Tracked(ledger), _, _, _, _, _, _, _) =
-            backings::Instance::new(budget, Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(),
+            backings::Instance::new(budget, catalog.id(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(),
                 Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(),
                 Map::tracked_empty());
         let ghost id = instance.id();
-        ObjectiveInvariant::new((budget, id), (instance, ledger), namespace)
+        ObjectiveInvariant::new((budget, id, catalog.id()), (instance, ledger, (catalog, raw)), namespace)
     }
 }
 
@@ -290,6 +295,8 @@ tokenized_state_machine! {
         fields {
             #[sharding(constant)]
             pub budget: InstanceId,
+            #[sharding(constant)]
+            pub catalog: InstanceId,
             #[sharding(variable)]
             pub state: BackingLedger,
             #[sharding(map)]
@@ -371,8 +378,9 @@ tokenized_state_machine! {
         }
 
         init! {
-            new(budget: InstanceId) {
+            new(budget: InstanceId, catalog: InstanceId) {
                 init budget = budget;
+                init catalog = catalog;
                 init state = BackingLedger { rights: Map::empty(), roles: Map::empty(), members: Map::empty(), issues: Map::empty(), roots: Map::empty(), editing: None, rejected: Map::empty(),
                     rejected_origins: Map::empty(), rejected_edits: Map::empty(), retiring_raw: Map::empty(),
                     retired_rejections: Map::empty() };
@@ -411,7 +419,7 @@ tokenized_state_machine! {
                 &&& self.state.rejected_origins[key].value().binding == row.binding
                 &&& self.state.rejected_origins[key].value().catalog == row.catalog
                 &&& self.state.rejected_origins[key].value().at <= row.at
-                &&& row.valid(key) && row.binding.key.budget.0 == self.budget
+                &&& row.valid(key) && row.binding.key.budget.0 == self.budget && row.catalog == self.catalog
             }
             &&& forall|key: RejectedKey| #[trigger] self.state.rejected_origins.dom().contains(key) ==> {
                 let birth = self.state.rejected_origins[key];
@@ -442,7 +450,7 @@ tokenized_state_machine! {
 
         transition! {
             transfer_rejected(key: RejectedKey, row: RejectedRecord, birth: RejectedBirth) {
-                require(row.valid(key) && row.raw.is_some() && row.binding.key.budget.0 == pre.budget);
+                require(row.valid(key) && row.raw.is_some() && row.binding.key.budget.0 == pre.budget && row.catalog == pre.catalog);
                 require(birth.instance_id() == key.0 && birth.key() == key.1 && row.describes(birth.value()));
                 require(!pre.state.rejected_origins.dom().contains(key));
                 update state = BackingLedger {
@@ -508,7 +516,7 @@ tokenized_state_machine! {
         property! {
             current_rejected(key: RejectedKey, row: RejectedRecord) {
                 have rejected_rows >= [key => row];
-                assert(pre.state.rejected.get(key) == Some(row));
+                assert(pre.state.rejected.get(key) == Some(row) && row.catalog == pre.catalog);
             }
         }
 
@@ -846,6 +854,7 @@ verus! {
 impl BackingPred {
     pub open spec fn well_formed(state: BackingState, registry: InstanceId) -> bool {
         &&& state.0.id() == registry && state.1.instance_id() == registry
+        &&& state.2.0.id() == state.0.catalog() && state.2.1.instance_id() == state.0.catalog()
         &&& state.1.value().editing.is_none()
         &&& forall|member: MemberKey| #[trigger] state.1.value().members.dom().contains(member) ==> {
             let support = state.1.value().members[member];
@@ -853,9 +862,9 @@ impl BackingPred {
         }
     }
 
-    pub(in crate::pool::banked_lifo) proof fn opened(key: (InstanceId, InstanceId), tracked state: &BackingState)
+    pub(in crate::pool::banked_lifo) proof fn opened(key: BackingKey, tracked state: &BackingState)
         requires Self::inv(key, *state),
-        ensures Self::well_formed(*state, key.1), state.0.budget() == key.0,
+        ensures Self::well_formed(*state, key.1), state.0.budget() == key.0, state.0.catalog() == key.2,
     {}
 
     pub(in crate::pool::banked_lifo) proof fn register(

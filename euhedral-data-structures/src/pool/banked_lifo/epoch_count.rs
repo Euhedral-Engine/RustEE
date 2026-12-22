@@ -120,7 +120,7 @@ impl EpochCount {
     pub(super) closed spec fn namespace(&self) -> int { self.state@.namespace() }
 
     pub(super) open spec fn owns_backing(&self, backing: BackingInvariant) -> bool {
-        backing.constant() == (self.key().1, self.key().3) && backing.namespace() != self.namespace()
+        (backing.constant().0, backing.constant().1) == (self.key().1, self.key().3) && backing.namespace() != self.namespace()
     }
 
     pub(super) proof fn proof_invariant(tracked &self) -> (tracked inv: &Inv)

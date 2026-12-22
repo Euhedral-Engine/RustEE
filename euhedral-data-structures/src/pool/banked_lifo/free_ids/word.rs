@@ -20,8 +20,6 @@ use crate::pool::trusted::history::{advance, contiguous, last_is_unique, last_of
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::IdStart;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::{RawActorRight, SlotActor};
-#[cfg(verus_keep_ghost)]
 use super::super::trusted::backings::BackingInvariant;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::epoch_anchors::EpochAnchorNumber;
@@ -42,6 +40,8 @@ use super::super::trusted::metadata::MetadataVacancy;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::{Inventory, create_open_invariant_credit};
 use super::super::trusted::{InventoryWord, MetadataKey, WordIds, ZeroStorage};
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::{RawActorRight, SlotActor};
 #[cfg(verus_keep_ghost)]
 use super::proof::verus::progress::{ObservedWord, WordConflict};
 #[cfg(verus_keep_ghost)]
@@ -576,7 +576,7 @@ impl FreeWord {
             number.is_some() ==> released@.2.unwrap().element() == number.unwrap().value(),
             released@.0@.occupation == lease.occupation_id(),
             released@.4.is_some() == (zero.is_some() && zero.unwrap().rejected_birth().is_some()),
-            released@.4.is_some() ==> zero.unwrap().holds_final_right(released@.4.unwrap()),
+            released@.4.is_some() ==> zero.unwrap().idle_final_right(released@.4.unwrap()),
             zero.is_some() ==> {
                 let vacancy = zero.unwrap();
                 let returned = released@.3@.unwrap().returned_rejection();

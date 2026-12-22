@@ -1052,7 +1052,7 @@ impl FreeIds {
             released@.1.value().change.unwrap().index() == index,
             released@.0@.occupation == token.occupation_id(),
             released@.4.is_some() == (zero.is_some() && zero.unwrap().rejected_birth().is_some()),
-            released@.4.is_some() ==> zero.unwrap().holds_final_right(released@.4.unwrap()),
+            released@.4.is_some() ==> zero.unwrap().idle_final_right(released@.4.unwrap()),
             zero.is_some() ==> {
                 let vacancy = zero.unwrap();
                 let returned = released@.3@.unwrap().returned_rejection();

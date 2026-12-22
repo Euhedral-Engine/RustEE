@@ -11,6 +11,7 @@ euhedral_weak_memory::objective_tokens!(slot_actors {
     Instance,
     actors,
     raw_rights,
+    raw_lanes,
     parked,
     heads
 });
@@ -75,6 +76,8 @@ tokenized_state_machine! {
             pub head_count: nat,
             #[sharding(map)]
             pub heads: Map<nat, HeadRosterValue>,
+            #[sharding(variable)]
+            pub raw_lanes: Map<nat, (InstanceId, nat)>,
         }
 
         #[invariant]
@@ -89,6 +92,15 @@ tokenized_state_machine! {
             &&& self.raw_rights.dom() == self.actors.dom()
             &&& forall|actor: nat| #[trigger] self.raw_rights.dom().contains(actor) ==>
                 self.raw_rights[actor].is_some() ==> self.actors[actor].can_hold_pin()
+        }
+
+        #[invariant]
+        pub fn raw_lanes_match(&self) -> bool {
+            &&& self.raw_lanes.dom().subset_of(self.raw_rights.dom())
+            &&& forall|actor: nat| #[trigger] self.raw_rights.dom().contains(actor) ==> {
+                &&& self.raw_lanes.dom().contains(actor) == self.raw_rights[actor].is_some()
+                &&& self.raw_lanes.dom().contains(actor) ==> Some(self.raw_lanes[actor]) == self.raw_rights[actor]
+            }
         }
 
         #[invariant]
@@ -120,6 +132,7 @@ tokenized_state_machine! {
                 init parked = Map::empty();
                 init actors = Map::new(Set::<nat>::range(0, capacity as nat), |actor: nat| ActorPhase::Outside(actor as u32));
                 init raw_rights = Map::new(Set::<nat>::range(0, capacity as nat), |actor: nat| None);
+                init raw_lanes = Map::empty();
             }
         }
 
@@ -223,6 +236,7 @@ tokenized_state_machine! {
                 require(phase.can_pin());
                 remove raw_rights -= [actor => None];
                 add raw_rights += [actor => Some((record, birth))];
+                update raw_lanes = pre.raw_lanes.insert(actor, (record, birth));
             }
         }
 
@@ -230,6 +244,14 @@ tokenized_state_machine! {
             finish_raw_pin(actor: nat, record: InstanceId, birth: nat) {
                 remove raw_rights -= [actor => Some((record, birth))];
                 add raw_rights += [actor => None];
+                update raw_lanes = pre.raw_lanes.remove(actor);
+            }
+        }
+
+        property! {
+            observed_raw_lane(actor: nat, record: InstanceId, birth: nat) {
+                have raw_rights >= [actor => Some((record, birth))];
+                assert(pre.raw_lanes.get(actor) == Some((record, birth)));
             }
         }
 
@@ -366,6 +388,7 @@ verus! {
 
 pub(in crate::pool) type SlotActor = slot_actors::actors;
 pub(in crate::pool) type RawActorRight = slot_actors::raw_rights;
+pub(in crate::pool::banked_lifo) type RawLaneCensus = slot_actors::raw_lanes;
 pub(in crate::pool) type SlotActorCatalog = slot_actors::Instance;
 
 pub(in crate::pool::banked_lifo) type HeadActors = Map<nat, (SlotActor, RawActorRight)>;
