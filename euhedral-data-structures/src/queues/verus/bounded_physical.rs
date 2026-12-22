@@ -5,9 +5,9 @@ pub(in crate::queues) mod live;
 pub(in crate::queues) mod rear;
 pub(in crate::queues) mod terminal;
 
+use self::live::{LiveInterval, LiveParts, PhysicalWriter, WriterProgress};
 use super::bounded_reuse_view::{acquire_covers_clear, covers_head_message};
 use super::bounded_spsc::{BoundedKey, RearReservation, Window, WindowParts};
-use self::live::{LiveInterval, LiveParts, PhysicalWriter, WriterProgress};
 use super::front_history::{FrontMessage, classify_acquire, front_history, record_publication};
 use super::sp_credit::{published_latest, sees_latest};
 use crate::queues::role_access::RoleRight;

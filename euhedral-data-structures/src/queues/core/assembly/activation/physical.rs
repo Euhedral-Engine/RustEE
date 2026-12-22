@@ -11,8 +11,8 @@ use crate::queues::chunk::{
 use crate::queues::queue_utils::EMPTY;
 use crate::queues::sp_access::verus::EntryCache;
 use crate::queues::verus::bounded_physical::live::PhysicalWriter;
-use crate::queues::verus::bounded_reuse_view::covers_head_message;
 use crate::queues::verus::bounded_physical::{PhysicalInvariant, PhysicalReader, ReaderProgress};
+use crate::queues::verus::bounded_reuse_view::covers_head_message;
 use crate::queues::verus::bounded_spsc::{BoundedKey, Window};
 use crate::queues::verus::front_history::FrontMessage;
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
