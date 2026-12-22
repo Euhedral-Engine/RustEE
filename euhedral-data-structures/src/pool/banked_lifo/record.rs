@@ -196,7 +196,8 @@ pub(super) proof fn directory_entry(
     ensures
         keys.dom().contains(id as nat), keys[id as nat] == records[id as int].key(),
         records[id as int].wf(), records[id as int].key().budget == budget,
-        records[id as int].ref_count().namespace() == ns.1,
+        records[id as int].namespace() == ns.0, records[id as int].ref_count().namespace() == ns.1,
+        records[id as int].debt_namespace() == ns.2,
         records[id as int].ref_count().backing_id() == backing,
         records[id as int].ref_count().slot_catalog() == catalog, records[id as int].ref_count().epoch_ids() == epoch_ids,
 {
