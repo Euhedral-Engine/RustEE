@@ -18,7 +18,7 @@ use super::super::super::trusted::backings::{
 use super::super::super::trusted::chain::{ChainEdit, owns_write};
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::cohort_actors::{
-    CohortActorEdit, CohortActorEffect, apply_cohort_actors,
+    CohortActorEdit, CohortActorEffect, move_cohort_actors,
 };
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::create_open_invariant_credit;
@@ -513,7 +513,7 @@ impl TaggedHead {
             let result;
             open_atomic_invariant!(backing.inner() => registered => {
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked ((tagged, (mut point, ((mut chain, started), mut records))), mut actors) = contents;
+                let tracked ((tagged, (mut point, ((mut chain, started), mut records))), actors) = contents;
                 let ghost before = point;
                 let ghost caller = vs@;
                 let (word, Ghost(step)) = self.cohort.compare_exchange(
@@ -681,29 +681,11 @@ impl TaggedHead {
                         assert(chain_at_pair(key, updated, following, next, step.store_message_view));
                         project_unreserved(key, updated, following, next, step.store_message_view);
                         let ghost recovered_right = ready_actor;
-                        let tracked actor_effect;
-                        if actor_edit.authority.is_some() {
-                            let tracked authority = actor_edit.authority.tracked_unwrap();
-                            let tracked incoming = if action == CohortAction::Push {
-                                let tracked actor = actor_edit.actor.tracked_unwrap();
-                                let tracked idle = if ready_actor.is_some() { ready_actor.tracked_unwrap() }
-                                    else { actor_edit.idle.tracked_unwrap() };
-                                Some((actor, idle))
-                            } else { None };
-                            let tracked (storage, mut roster) = actors;
-                            assert(roster.value().unwrap().1.dom().len() == previous.0);
-                            let tracked held = storage.take(roster.value().unwrap(), &mut roster);
-                            let tracked applied;
-                            open_atomic_invariant_in_proof!(actor_credit => authority.inner() => ledger => {
-                                applied = apply_cohort_actors(action, key.16.1, key.4, tip.0, effect, held, &mut ledger, incoming);
-                            });
-                            let tracked (next_actors, effect) = applied;
-                            storage.put(next_actors, &mut roster, next_actors);
-                            actors = (storage, roster);
-                            actor_effect = effect;
-                        } else {
-                            actor_effect = CohortActorEffect::unchanged(actor_edit);
-                        }
+                        let raw_actor = if push_pin.is_some() { push_pin.unwrap().1.raw_actor() } else { None };
+                        let tracked (actors, actor_effect) = move_cohort_actors(
+                            action, key.16, key.4, encoding, previous, next, tip.0, raw_actor,
+                            self.namespace(), backing.namespace(), effect, actors, actor_edit, ready_actor, actor_credit,
+                        );
 
                         if retired.is_some() {
                             let units = retired.unwrap();

@@ -1,13 +1,17 @@
 // verus: proven
 //! Actor ownership for a successful cohort availability change.
 
+use vstd::invariant::OpenInvariantCredit;
+use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 
 use super::active_chain::RootEffect;
 use super::backings::MemberId;
+use super::super::encoding::Encoding;
 use super::root_records::CohortAction;
 use super::slot_actors::{
-    HeadActorState, HeadActors, RosterInvariant, RosterState, actors_accounted, registered_roster,
+    HeadActorState, HeadActors, RosterInvariant, RosterState, actors_accounted, head_actor_storage,
+    registered_roster,
 };
 use super::tagged_actors::{SlotActors, reserved};
 use super::{ActorPhase, RawActorRight, SlotActor};
@@ -84,6 +88,67 @@ impl CohortActorEffect {
             &&& actors.dom().len() == available
             &&& actors_accounted(catalog, capacity, ActorPhase::Admitted(root.drain.unwrap().0.instance(), MemberId::Drain), actors)
         }
+    }
+}
+
+pub(in crate::pool::banked_lifo) proof fn move_cohort_actors(
+    action: CohortAction, registration: (InstanceId, nat, InstanceId), selector: InstanceId,
+    encoding: Encoding, previous: (u32, usize), next: (u32, usize),
+    slot: u32, raw: Option<nat>, head_ns: int, backing_ns: int, root: RootEffect,
+    tracked actors: (head_actor_storage::Instance, head_actor_storage::state),
+    tracked edit: CohortActorEdit<'_>, tracked returned: Option<RawActorRight>,
+    tracked credit: OpenInvariantCredit,
+) -> (tracked moved: ((head_actor_storage::Instance, head_actor_storage::state), CohortActorEffect))
+    requires
+        action.allows(encoding, previous, next),
+        edit.accepts(action, registration.0, encoding.capacity(), slot, raw, head_ns, backing_ns),
+        actors.0.id() == registration.2 && actors.1.instance_id() == registration.2,
+        actors.1.value().is_some(),
+        ({
+            let held = actors.1.value().unwrap();
+            &&& held.0.id() == registration.0 && held.0.capacity() == encoding.capacity()
+            &&& registered_roster(held.0, registration.1, selector, held.1, held.2)
+            &&& held.1.dom().len() == previous.0
+        }),
+        action == CohortAction::Admit ==> root.pop.is_some(),
+        action == CohortAction::Drain ==> root.drain.is_some(),
+        returned.is_some() == raw.is_some(),
+        returned.is_some() ==> {
+            let right = returned.unwrap();
+            &&& right.instance_id() == registration.0 && right.key() == raw.unwrap()
+            &&& right.value().is_none()
+        },
+    ensures
+        moved.0.0 == actors.0 && moved.0.1.instance_id() == registration.2,
+        moved.0.1.value().is_some(),
+        ({
+            let held = moved.0.1.value().unwrap();
+            &&& held.0.id() == registration.0 && held.0.capacity() == encoding.capacity()
+            &&& registered_roster(held.0, registration.1, selector, held.1, held.2)
+            &&& held.1.dom().len() == next.0
+        }),
+        moved.1.describes(action, registration.0, encoding.capacity(), root, previous.0 as nat),
+    opens_invariants edit.namespaces()
+{
+    if edit.authority.is_some() {
+        let tracked authority = edit.authority.tracked_unwrap();
+        let tracked incoming = if action == CohortAction::Push {
+            let tracked actor = edit.actor.tracked_unwrap();
+            let tracked idle = if returned.is_some() { returned.tracked_unwrap() }
+                else { edit.idle.tracked_unwrap() };
+            Some((actor, idle))
+        } else { None };
+        let tracked (storage, mut roster) = actors;
+        let tracked held = storage.take(roster.value().unwrap(), &mut roster);
+        let tracked applied;
+        open_atomic_invariant_in_proof!(credit => authority.inner() => ledger => {
+            applied = apply_cohort_actors(action, registration.1, selector, slot, root, held, &mut ledger, incoming);
+        });
+        let tracked (now, effects) = applied;
+        storage.put(now, &mut roster, now);
+        ((storage, roster), effects)
+    } else {
+        (actors, CohortActorEffect::unchanged(edit))
     }
 }
 
