@@ -15,6 +15,7 @@ use crate::queues::verus::bounded_spsc::{BoundedKey, Window};
 use crate::queues::verus::front_history::FrontMessage;
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use euhedral_weak_memory::thread_view::{Objective, ThreadView, ViewAt, ViewSeen};
+use std::ptr;
 use vstd::cell::CellId;
 use vstd::cell::pcell_maybe_uninit::PointsTo;
 use vstd::prelude::*;
@@ -78,7 +79,9 @@ pub(in crate::queues) proof fn activate_compact<T: CompactPointer, R: Objective>
         out.1.constant().window.cells == physical_cells(out.0@.slot_values(),
             |slot: PointerSlot<T>| slot.bounded_word()),
         out.1.constant().reader == out.2.id(), out.1.constant().initial == out.6@,
+        out.1.constant().vacancy == ptr::null_mut::<u8>(),
         out.1.constant().vacancy.addr() == 0,
+        out.1.constant().vacant == (|_index: usize, _vacant: (), _seen: ThreadView| true),
         out.1.constant().payload == compact_allocation::compact_payload_word(),
         out.1.constant().records == (|i: usize, data: R, point: AtomicPointsTo<*mut u8>, message: FrontMessage<*mut u8>|
             records(out.0@.slot_values(), i, data, point, message)),

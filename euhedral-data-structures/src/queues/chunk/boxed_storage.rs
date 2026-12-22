@@ -31,3 +31,7 @@ pub(super) fn box_recycler_cells<T>(cells: Vec<Cell<T>>) -> (boxed: Box<[Cell<T>
 }
 
 } // verus!
+
+#[cfg(verus_keep_ghost)]
+#[path = "../../../tests/unit/queues/chunk/typed_terminal.rs"]
+mod typed_terminal;
