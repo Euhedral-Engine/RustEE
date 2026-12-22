@@ -32,7 +32,7 @@ tokenized_state_machine! {
             #[sharding(variable)]
             pub live: Map<nat, (OccupationId, SlotActor)>,
             #[sharding(map)]
-            pub tickets: Map<nat, OccupationId>,
+            pub tickets: Map<nat, (OccupationId, SlotActor)>,
             #[sharding(storage_map)]
             pub sponsors: Map<nat, (SlotActor, bitmap_inventory::proposal_claims)>,
         }
@@ -45,7 +45,7 @@ tokenized_state_machine! {
                 let (occupation, actor) = self.live[id];
                 let (stored, authority) = self.sponsors[id];
                 &&& occupation.inventory == self.inventory
-                &&& self.tickets[id] == occupation
+                &&& self.tickets[id] == (occupation, actor)
                 &&& actor == stored && actor.key() == id && actor.instance_id() == self.catalog
                 &&& CandidateLoan::accepts(actor)
                 &&& authority.instance_id() == self.inventory && authority.key() == occupation.birth
@@ -73,7 +73,7 @@ tokenized_state_machine! {
                 require(authority.instance_id() == pre.inventory && authority.key() == occupation.birth);
                 require(authority.value() == (occupation.index, pre.catalog, id));
                 require(!pre.live.dom().contains(id));
-                add tickets += [id => occupation];
+                add tickets += [id => (occupation, actor)];
                 deposit sponsors += [id => sponsor];
                 update live = pre.live.insert(id, (occupation, actor));
             }
@@ -88,10 +88,18 @@ tokenized_state_machine! {
             }
         }
 
+        property! {
+            current_ticket(id: nat, owner: (OccupationId, SlotActor)) {
+                have tickets >= [id => owner];
+                assert(pre.live.get(id) == Some(owner));
+                assert(owner.1.key() == id);
+            }
+        }
+
         transition! {
-            collect(id: nat, occupation: OccupationId) {
-                remove tickets -= [id => occupation];
-                assert(pre.live.dom().contains(id) && pre.live[id].0 == occupation);
+            collect(id: nat, owner: (OccupationId, SlotActor)) {
+                remove tickets -= [id => owner];
+                assert(pre.live.get(id) == Some(owner));
                 withdraw sponsors -= [id => pre.sponsors[id]];
                 update live = pre.live.remove(id);
             }
@@ -108,7 +116,7 @@ tokenized_state_machine! {
         }
 
         #[inductive(collect)]
-        fn collect_inductive(pre: Self, post: Self, id: nat, occupation: OccupationId) {
+        fn collect_inductive(pre: Self, post: Self, id: nat, owner: (OccupationId, SlotActor)) {
             assert(post.sponsors.dom() =~= post.live.dom());
             assert(post.tickets.dom() =~= post.live.dom());
         }
@@ -124,13 +132,12 @@ pub(in crate::pool::banked_lifo) tracked struct ProposalCustody {
 
 pub(in crate::pool::banked_lifo) tracked struct SponsoredProposal {
     tracked ticket: record_proposals::tickets,
-    ghost actor: SlotActor,
 }
 
 impl SponsoredProposal {
-    pub(in crate::pool::banked_lifo) closed spec fn occupation(self) -> OccupationId { self.ticket.value() }
+    pub(in crate::pool::banked_lifo) closed spec fn occupation(self) -> OccupationId { self.ticket.value().0 }
 
-    pub(in crate::pool::banked_lifo) closed spec fn actor(self) -> SlotActor { self.actor }
+    pub(in crate::pool::banked_lifo) closed spec fn actor(self) -> SlotActor { self.ticket.value().1 }
 }
 
 impl ProposalCustody {
@@ -142,10 +149,15 @@ impl ProposalCustody {
 
     pub(in crate::pool::banked_lifo) closed spec fn wf(self) -> bool { self.live.instance_id() == self.book.id() }
 
-    pub(in crate::pool::banked_lifo) closed spec fn holds(self, proposal: SponsoredProposal) -> bool {
-        &&& proposal.ticket.instance_id() == self.book.id()
-        &&& proposal.ticket.key() == proposal.actor.key()
-        &&& self.live.value().get(proposal.ticket.key()) == Some((proposal.occupation(), proposal.actor()))
+    pub(in crate::pool::banked_lifo) closed spec fn owns(self, proposal: SponsoredProposal) -> bool {
+        proposal.ticket.instance_id() == self.book.id()
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn observe(tracked &self, tracked proposal: &SponsoredProposal)
+        requires self.wf(), self.owns(*proposal),
+        ensures self.active().get(proposal.actor().key()) == Some((proposal.occupation(), proposal.actor())),
+    {
+        self.book.current_ticket(proposal.ticket.key(), proposal.ticket.value(), &self.live, &proposal.ticket);
     }
 
     pub(in crate::pool::banked_lifo) proof fn new(inventory: InstanceId, catalog: InstanceId, backing: InstanceId)
@@ -168,7 +180,7 @@ impl ProposalCustody {
         ensures
             final(self).wf(), final(self).registry() == old(self).registry(),
             final(self).active() == old(self).active().insert(actor.key(), (occupation, actor)),
-            final(self).holds(proposal), proposal.occupation() == occupation, proposal.actor() == actor,
+            final(self).owns(proposal), proposal.occupation() == occupation, proposal.actor() == actor,
     {
         let id = actor.key();
         if self.live.value().dom().contains(id) {
@@ -176,22 +188,22 @@ impl ProposalCustody {
             actor.unique(&earlier.0);
             assert(false);
         }
-        let original = actor;
         let tracked sponsor = (actor, authority);
         let tracked ticket = self.book.lodge(occupation, sponsor, &mut self.live, sponsor);
-        SponsoredProposal { ticket, actor: original }
+        SponsoredProposal { ticket }
     }
 
     proof fn collect(tracked &mut self, tracked proposal: SponsoredProposal) -> (tracked actor: SlotActor)
-        requires old(self).wf(), old(self).holds(proposal),
+        requires old(self).wf(), old(self).owns(proposal),
         ensures
             final(self).wf(), final(self).registry() == old(self).registry(),
             final(self).active() == old(self).active().remove(proposal.actor().key()),
             actor == proposal.actor(),
     {
         let id = proposal.ticket.key();
-        let occupation = proposal.occupation();
-        let tracked (actor, _) = self.book.collect(id, occupation, &mut self.live, proposal.ticket);
+        let owner = proposal.ticket.value();
+        self.book.current_ticket(id, owner, &self.live, &proposal.ticket);
+        let tracked (actor, _) = self.book.collect(id, owner, &mut self.live, proposal.ticket);
         actor
     }
 
@@ -200,7 +212,7 @@ impl ProposalCustody {
         cas: CohortCas, entered: ThreadView, returned: ThreadView,
     ) -> (tracked actor: SlotActor)
         requires
-            old(self).wf(), old(self).holds(proposal),
+            old(self).wf(), old(self).owns(proposal),
             CandidateLoan::installed_occupation(proposal.occupation(), head, cas, entered, returned),
         ensures
             final(self).wf(), final(self).registry() == old(self).registry(),
@@ -215,7 +227,7 @@ impl ProposalCustody {
         tracked handoff: &RejectedHandoff, decrement: RecordDecrement, retained: RawRetainer,
     ) -> (tracked actor: SlotActor)
         requires
-            old(self).wf(), old(self).holds(proposal),
+            old(self).wf(), old(self).owns(proposal),
             covers_handoff(*handoff, old(self).registry().2, decrement, retained),
             decrement.subject.1.binding.occupation == proposal.occupation(),
         ensures
@@ -231,7 +243,7 @@ impl ProposalCustody {
         release: IdRelease, tracked revision: &bitmap_inventory::samples, entered: ThreadView, returned: ThreadView,
     ) -> (tracked actor: SlotActor)
         requires
-            old(self).wf(), old(self).holds(proposal),
+            old(self).wf(), old(self).owns(proposal),
             release.occupation == proposal.occupation(),
             ids.released_at_revision(proposal.occupation().index as usize, release, *revision, entered, returned),
         ensures
