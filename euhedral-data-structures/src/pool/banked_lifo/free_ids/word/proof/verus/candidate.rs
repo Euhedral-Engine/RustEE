@@ -36,7 +36,23 @@ impl CandidateLoan {
         matches!(actor.value(), ActorPhase::Reserved(_) | ActorPhase::Admitted(_, MemberId::Pop(_)))
     }
 
-    pub(in crate::pool::banked_lifo) proof fn reserve(
+    pub(in crate::pool::banked_lifo::free_ids) open spec fn sponsor_origin(actor: Option<SlotActor>) -> Option<(InstanceId, nat)> {
+        if actor.is_some() {
+            let sponsor = actor.unwrap();
+            Some((sponsor.instance_id(), sponsor.key()))
+        } else { None }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn issued(
+        self, actor: SlotActor, bit: IdLease, revision: bitmap_inventory::samples,
+    ) -> bool {
+        &&& self.actor() == actor && self.claim() == revision
+        &&& self.occupation() == bit.occupation_id()
+        &&& revision.value().change.is_some()
+        &&& revision.value().change.unwrap().record_sponsor == Some((actor.instance_id(), actor.key()))
+    }
+
+    pub(in crate::pool::banked_lifo::free_ids::word) proof fn reserve(
         tracked actor: SlotActor, bit: IdLease, tracked sampled: bitmap_inventory::samples,
     ) -> (tracked loan: Self)
         requires
@@ -44,9 +60,9 @@ impl CandidateLoan {
             sampled.instance_id() == bit.occupation_id().inventory,
             sampled.key() == bit.occupation_id().birth,
             sampled.value().valid(), sampled.value().occupations.get(bit.occupation_id().index) == Some(sampled.key()),
-        ensures
-            loan.actor() == actor && loan.claim() == sampled,
-            loan.occupation() == bit.occupation_id(),
+            sampled.value().change.is_some(),
+            sampled.value().change.unwrap().record_sponsor == Some((actor.instance_id(), actor.key())),
+        ensures loan.issued(actor, bit, sampled),
     {
         Self { actor, occupation: bit.occupation_id(), claim: sampled }
     }
