@@ -10,20 +10,26 @@ use super::{LINK, LINK_ADDRESS};
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::successor::verus::{LinkHandoff, LinkPublication, StagedSuccessor};
 #[cfg(verus_keep_ghost)]
+use crate::queues::verus::bounded_physical::live::live_parts_valid;
+#[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::{
     PhysicalInvariant, PhysicalReader, cell_valid, current, physical_parts_valid,
     read_has_no_other_state,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::front_history::{FrontMessage, classify_acquire};
+use euhedral_weak_memory::atomic_weak::PeekPublication;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{
-    AtomicPointsTo, LoadData, PeekPublication, StoreData, load_acquire, load_relaxed,
-    store_relaxed, store_release,
+    AtomicPointsTo, LoadData, StoreData, load_acquire, load_relaxed, store_relaxed, store_release,
 };
-use euhedral_weak_memory::thread_view::Objective;
+use euhedral_weak_memory::invariant::ObjectiveInvariant;
+use euhedral_weak_memory::invariant::pointer_publication::PeekWriteTransition;
+use vstd::invariant::InvariantPredicate;
+
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
+use euhedral_weak_memory::thread_view::group_thread_view_axioms;
+use euhedral_weak_memory::thread_view::{Objective, ViewSeen};
 #[cfg(verus_keep_ghost)]
 use vstd::cell::CellId;
 use vstd::open_atomic_invariant;
@@ -170,7 +176,7 @@ impl ByteTag {
             Tracked(reader): Tracked<&PhysicalReader>, Tracked(view): Tracked<&mut ViewSeen>
             -> receipt: (Ghost<LoadData>, Ghost<Option<FrontMessage<u8>>>)
         requires
-            reader.id() == shared.constant().reader, !reader@.claimed,
+            reader.id() == shared.constant().reader, !reader@.claimed, !reader@.parked,
             old(view)@.contains(reader@.seen),
             shared.constant().index(reader@.ticket) < shared.constant().window.cells.len(),
             self.loc() == shared.constant().window.cells[shared.constant().index(reader@.ticket) as int],
@@ -192,12 +198,14 @@ impl ByteTag {
         proof_decl! { let ghost receipt; let ghost published; }
         let result = verus_exec_expr! {{
             let value;
-            open_atomic_invariant!(shared.inner() => state => {
+            open_atomic_invariant!(shared.inner() => live => {
+                let tracked state = &live.0;
                 let ghost key = shared.constant();
                 let ghost index = key.index(reader@.ticket);
                 let ghost before = view@;
                 proof {
-                    physical_parts_valid(key, state);
+                    live_parts_valid(key, live);
+                    physical_parts_valid(key, *state);
                     state.1.1.1.0.agree(reader);
                     assert(index < key.window.cells.len());
                 }
@@ -430,7 +438,7 @@ impl PointerTag {
             Tracked(reader): Tracked<&PhysicalReader>, Tracked(view): Tracked<&mut ViewSeen>
             -> receipt: (Ghost<LoadData>, Ghost<Option<FrontMessage<*mut u8>>>)
         requires
-            reader.id() == shared.constant().reader, !reader@.claimed,
+            reader.id() == shared.constant().reader, !reader@.claimed, !reader@.parked,
             old(view)@.contains(reader@.seen),
             shared.constant().index(reader@.ticket) < shared.constant().window.cells.len(),
             self.loc() == shared.constant().window.cells[shared.constant().index(reader@.ticket) as int],
@@ -452,12 +460,14 @@ impl PointerTag {
         proof_decl! { let ghost receipt; let ghost published; }
         let result = verus_exec_expr! {{
             let value;
-            open_atomic_invariant!(shared.inner() => state => {
+            open_atomic_invariant!(shared.inner() => live => {
+                let tracked state = &live.0;
                 let ghost key = shared.constant();
                 let ghost index = key.index(reader@.ticket);
                 let ghost before = view@;
                 proof {
-                    physical_parts_valid(key, state);
+                    live_parts_valid(key, live);
+                    physical_parts_valid(key, *state);
                     state.1.1.1.0.agree(reader);
                     assert(index < key.window.cells.len());
                 }
@@ -483,3 +493,23 @@ impl PointerTag {
         result
     }
 }
+
+verus! {
+
+impl PointerTag {
+    #[inline(always)]
+    pub(super) fn release_for_peek_in<K, S: Objective, P: InvariantPredicate<K, S>, R: PeekWriteTransition<K, S, P>>(
+        &self, value: *mut u8, Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(invariant): Tracked<&ObjectiveInvariant<K, S, P>>, Tracked(request): Tracked<R>,
+    ) -> (out: (Tracked<R::Completed>, Ghost<PeekPublication>))
+        requires request.ready(invariant.constant(), (self.loc(), value, old(view)@)),
+        ensures
+            request.completed(invariant.constant(), (self.loc(), value, old(view)@), out.1@, out.0@, final(view)@),
+        opens_invariants [invariant.namespace()]
+        no_unwind
+    {
+        self.atomic.store_for_peek_in::<K, S, P, R>(value, Tracked(view), Tracked(invariant), Tracked(request))
+    }
+}
+
+} // verus!

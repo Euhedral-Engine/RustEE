@@ -161,6 +161,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             parts.1.visible(parts.4@),
             parts.3.current_for(parts.1), parts.3.entered(parts.2),
             parts.3.origin().position == 0,
+            crate::queues::verus::bounded_reuse_view::covers_head_message(parts.2, parts.3.origin()),
+            parts.4@.contains(parts.3.origin().seen),
             parts.3 == start.entry_cache(),
     {
         start.entry_is_original();
@@ -385,6 +387,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             Self::assemble(config, pool, first, tickets, roles, (claim, allocated))
         };
         proof_decl! {
+            assert(head.word().hist().get(head.tip()) == Some((0, entry_cache.origin().seen)));
+            euhedral_weak_memory::thread_view::ThreadView::contains_refl(entry_cache.origin().seen);
             let tracked initial_words = InitialQueueWords { producer: credits, head, entry: entry_cache, seen: words_seen };
             let tracked producer = _producer.0.get();
             let tracked producer_seen = _producer.1.get();

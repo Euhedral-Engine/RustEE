@@ -2,6 +2,8 @@
 //! An atomic invariant that only objective values may enter, and a one-thread cell whose invariant is in a namespace the
 //! caller chooses.
 
+pub mod pointer_publication;
+
 use crate::thread_view::Objective;
 use vstd::cell::CellId;
 use vstd::cell::pcell::{PCell, PointsTo};

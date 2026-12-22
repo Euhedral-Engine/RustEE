@@ -1,0 +1,198 @@
+// verus: proven
+//! Compact slot custody before and after one physical Release.
+
+use super::super::physical::{PublicationParts, packed_item, records};
+use super::super::{CompactLease, CompactPointer, CompactPublication, PointerSlot};
+use crate::queues::core::Core;
+use crate::queues::role_access::RoleRight;
+use crate::queues::verus::bounded_physical::live::{
+    LiveInterval, LiveParts, PhysicalWriter, WriterProgress, assemble, live_parts_valid,
+    writer_matches,
+};
+use crate::queues::verus::bounded_physical::{
+    PhysicalKey, finish_release, physical_parts_valid, physical_valid, rear::reserve_writable,
+};
+use crate::queues::verus::bounded_spsc::{RearReservation, Window};
+use crate::queues::verus::front_history::FrontMessage;
+use crate::queues::verus::sp_credit::sees_latest;
+use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, PeekPublication, group_view_history};
+use euhedral_weak_memory::invariant::pointer_publication::{PeekWriteTransition, PointerWrite};
+use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, group_thread_view_axioms};
+use vstd::prelude::*;
+
+verus! {
+
+broadcast use {group_view_history, group_thread_view_axioms};
+
+pub(in crate::queues::chunk) type Key<T> = PhysicalKey<PublicationParts<T>, (), *mut u8>;
+pub(in crate::queues::chunk) type Live<T> = LiveParts<PublicationParts<T>, (), *mut u8>;
+type Receipt<T> = (FrontMessage<*mut u8>, PublicationParts<T>, AtomicPointsTo<*mut u8>);
+
+#[verifier::reject_recursive_types(T)]
+pub(in crate::queues::chunk) tracked struct CompactWrite<'a, T: CompactPointer> {
+    pub(super) ghost core: &'a Core<T, PointerSlot<T>>,
+    pub(super) ghost slots: Seq<PointerSlot<T>>,
+    pub(super) tracked writer: PhysicalWriter,
+    pub(super) tracked role: RoleRight,
+    pub(super) tracked owner: ViewAt<CompactLease<T>>,
+}
+
+#[verifier::reject_recursive_types(T)]
+pub(in crate::queues::chunk) tracked struct PendingWrite<T> {
+    tracked state: Live<T>,
+    tracked rear: RearReservation,
+    tracked writer: PhysicalWriter,
+    tracked owner: ViewAt<CompactLease<T>>,
+    tracked empty: Ghost<(nat, ThreadView)>,
+}
+
+impl<'a, T: CompactPointer> CompactWrite<'a, T> {
+    pub(super) open spec fn ready_at(self, key: Key<T>, write: PointerWrite) -> bool {
+        let index = key.index(self.writer@.end);
+        &&& key.window.matches_core(self.core)
+        &&& self.writer.id() == key.writer
+        &&& self.role.matches(&self.core.role_fields().producer_flag())
+        &&& write.2.contains(self.role.required_view())
+        &&& write.2.contains(self.writer@.seen)
+        &&& write.2.contains(key.initial)
+        &&& write.2 == self.owner.thread_view()
+        &&& write.2.contains(self.owner.value().initialized_at())
+        &&& write.1 == self.owner.value().pointer()
+        &&& write.1.addr() != 0 && write.1.addr() != crate::queues::queue_utils::LINK_ADDRESS
+        &&& 2 * self.writer@.end < self.writer@.tickets.positions().epoch
+        &&& index < self.slots.len()
+        &&& write.0 == key.window.cells[index as int]
+        &&& write.0 == self.slots[index as int].ptr.loc()
+        &&& key.payload == crate::queues::chunk::compact_allocation::compact_payload_word()
+        &&& key.vacancy.addr() == 0
+        &&& key.records == (|i: usize, right: PublicationParts<T>, point: AtomicPointsTo<*mut u8>, message: FrontMessage<*mut u8>|
+            records(self.slots, i, right, point, message))
+    }
+
+    pub(super) open spec fn completion_at(
+        self, key: Key<T>, write: PointerWrite, publication: PeekPublication, result: (RoleRight, PhysicalWriter, Ghost<Receipt<T>>), after: ThreadView,
+    ) -> bool {
+        let (role, writer, receipt) = result;
+        &&& role == self.role
+        &&& writer.id() == self.writer.id()
+        &&& writer@ == (WriterProgress { end: self.writer@.end + 1, seen: after, ..self.writer@ })
+        &&& packed_item(receipt@.1) == self.owner.value().value()
+        &&& receipt@.0.word == write.1
+        &&& receipt@.0.word == publication.value()
+        &&& receipt@.0.stamp == publication.timestamp()
+        &&& receipt@.0.message == publication.message_view()
+        &&& records(self.slots, key.index(self.writer@.end), receipt@.1, receipt@.2, receipt@.0)
+        &&& after.contains(write.2) && after.contains(receipt@.0.message)
+    }
+
+
+    pub(super) proof fn prove_ready(self, key: Key<T>, write: PointerWrite)
+        requires self.ready_at(key, write),
+        ensures self.ready(key, write),
+    {}
+
+    pub(super) proof fn project_completion(
+        self, key: Key<T>, write: PointerWrite, publication: PeekPublication,
+        result: (RoleRight, PhysicalWriter, Ghost<Receipt<T>>), after: ThreadView,
+    )
+        requires self.completed(key, write, publication, result, after),
+        ensures self.completion_at(key, write, publication, result, after),
+    {}
+}
+
+impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, LiveInterval> for CompactWrite<'a, T> {
+    type Pending = PendingWrite<T>;
+    type Completed = (RoleRight, PhysicalWriter, Ghost<Receipt<T>>);
+
+    closed spec fn ready(self, key: Key<T>, write: PointerWrite) -> bool {
+        self.ready_at(key, write)
+    }
+
+    closed spec fn holds_point(
+        self, key: Key<T>, write: PointerWrite, point: AtomicPointsTo<*mut u8>, pending: PendingWrite<T>,
+    ) -> bool {
+        let (parts, (authority, parked)) = pending.state;
+        let window = Window::from_parts(parts.0);
+        let index = key.index(self.writer@.end);
+        &&& pending.writer == self.writer && pending.owner == self.owner
+        &&& authority.id() == key.writer && authority@ == self.writer@
+        &&& window.end() == self.writer@.end && window.tickets == self.writer@.tickets
+        &&& window.tickets.visible(self.writer@.seen)
+        &&& self.writer@.seen.contains(self.writer@.floor.seen)
+        &&& window.tickets.positions().epoch == self.writer@.floor.position + 2 * key.window.capacity
+        &&& crate::queues::verus::bounded_reuse_view::covers_head_message(window.head, self.writer@.floor)
+        &&& window.reservation() == Some(window.end())
+        &&& pending.rear.matches(key.window, window.end()) && pending.rear.role() == self.role
+        &&& point.loc() == write.0
+        &&& sees_latest(point, write.2, pending.empty@.0)
+        &&& !parts.1.0.contains_key(index) && !parts.1.1.1.1.contains_key(index)
+        &&& parts.1.1.1.0.id() == key.reader
+        &&& physical_valid(key, window, parts.1.0.insert(index, (point, pending.empty)),
+            parts.1.1.0@, parts.1.1.1.0@, parts.1.1.1.1.insert(index, ()))
+        &&& parked.is_some() == parts.1.1.1.0@.parked
+        &&& (parked matches Some(reader) ==> reader.id() == key.reader
+            && reader@ == parts.1.1.1.0@ && !reader@.claimed)
+    }
+
+    closed spec fn completed(
+        self, key: Key<T>, write: PointerWrite, publication: PeekPublication, result: Self::Completed, after: ThreadView,
+    ) -> bool {
+        self.completion_at(key, write, publication, result, after)
+    }
+
+    proof fn prepare(tracked self, key: Key<T>, write: PointerWrite, tracked state: Live<T>)
+        -> (tracked out: (AtomicPointsTo<*mut u8>, PendingWrite<T>))
+    {
+        live_parts_valid(key, state);
+        physical_parts_valid(key, state.0);
+        state.1.0.agree(&self.writer);
+        let ghost progress = self.writer@;
+        let ghost i = key.index(progress.end);
+        let tracked (parts, (authority, parked)) = state;
+        let tracked (parts, rear) = reserve_writable(self.core, key, parts, progress.floor, write.2, self.role);
+        physical_parts_valid(key, parts);
+        let tracked (words, (mut cells, (publication, (consumer, mut vacant)))) = parts;
+        let tracked (point, empty) = cells.tracked_remove(i);
+        let tracked _vacancy = vacant.tracked_remove(i);
+        assert(parts.1.0 == cells.insert(i, (point, empty)));
+        assert(parts.1.1.1.1 == vacant.insert(i, ()));
+        let tracked pending = PendingWrite {
+            state: ((words, (cells, (publication, (consumer, vacant)))), (authority, parked)),
+            rear, writer: self.writer, owner: self.owner, empty,
+        };
+        (point, pending)
+    }
+
+    proof fn finish(
+        request: Self, key: Key<T>, write: PointerWrite, prior: AtomicPointsTo<*mut u8>, after: ThreadView,
+        tracked point: AtomicPointsTo<*mut u8>, tracked publication: PeekPublication, tracked pending: PendingWrite<T>,
+    ) -> (tracked out: (Live<T>, Self::Completed))
+    {
+        let tracked PendingWrite { state, rear, mut writer, owner, empty } = pending;
+        let tracked (parts, (mut authority, parked)) = state;
+        let tracked (words, (mut cells, (publications, (consumer, vacant)))) = parts;
+        let ghost progress = writer@;
+        let ghost i = key.index(progress.end);
+        publication.recorded_message(point);
+        let tracked published = CompactPublication { lease: owner, write: publication };
+        let ghost store = published.receipt();
+        let ghost message = FrontMessage { stamp: store.timestamp, word: write.1, message: store.message_view };
+        let tracked recorded = published.pack_recorded(request.slots, i, point);
+        let ghost receipt = (message, recorded, point);
+        let ghost prior_cells = cells.insert(i, (prior, empty));
+        cells.tracked_insert(i, (point, empty));
+        assert(cells[i] == (point, empty));
+        assert(cells.insert(i, (prior, empty)) =~= prior_cells);
+        let tracked (next, role) = finish_release(key,
+            (words, (cells, (publications, (consumer, vacant)))), rear, recorded,
+            prior, write.1, store, write.2, after, ());
+        physical_parts_valid(key, next);
+        progress.tickets.tail_word().get_timestamp_monotonic(after, progress.seen);
+        progress.tickets.epoch_word().get_timestamp_monotonic(after, progress.seen);
+        authority.update(&mut writer, WriterProgress { end: progress.end + 1, seen: after, ..progress });
+        assert(writer_matches(Window::from_parts(next.0), key.window.capacity, writer@));
+        (assemble(key, next, authority, parked), (role, writer, Ghost(receipt)))
+    }
+}
+
+} // verus!

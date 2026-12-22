@@ -1,11 +1,13 @@
 // verus: proven
 //! Physical slot histories and the consumer's separate visibility floor.
 
+pub(in crate::queues) mod live;
 pub(in crate::queues) mod rear;
 pub(in crate::queues) mod terminal;
 
 use super::bounded_reuse_view::{acquire_covers_clear, covers_head_message};
 use super::bounded_spsc::{BoundedKey, RearReservation, Window, WindowParts};
+use self::live::{LiveInterval, LiveParts, PhysicalWriter, WriterProgress};
 use super::front_history::{FrontMessage, classify_acquire, front_history, record_publication};
 use super::sp_credit::{published_latest, sees_latest};
 use crate::queues::role_access::RoleRight;
@@ -36,6 +38,7 @@ pub(in crate::queues) type Publications<V> = Map<usize, (int, FrontMessage<V>)>;
 pub(in crate::queues) ghost struct ReaderProgress {
     pub ticket: int,
     pub claimed: bool,
+    pub parked: bool,
     pub seen: ThreadView,
 }
 
@@ -52,6 +55,7 @@ pub(in crate::queues) ghost struct PhysicalKey<R, E, V> {
     pub vacant: spec_fn(usize, E, ThreadView) -> bool,
     pub initial: ThreadView,
     pub reader: Loc,
+    pub writer: Loc,
 }
 
 impl<R, E, V> PhysicalKey<R, E, V> {
@@ -174,7 +178,7 @@ impl<R: Objective, E: Objective, V> InvariantPredicate<PhysicalKey<R, E, V>, Phy
 }
 
 pub(in crate::queues) type PhysicalInvariant<R, E, V> =
-    ObjectiveInvariant<PhysicalKey<R, E, V>, PhysicalParts<R, E, V>, PhysicalInterval>;
+    ObjectiveInvariant<PhysicalKey<R, E, V>, LiveParts<R, E, V>, LiveInterval>;
 
 pub(in crate::queues) proof fn physical_parts_valid<R: Objective, E: Objective, V>(
     key: PhysicalKey<R, E, V>, parts: PhysicalParts<R, E, V>,
@@ -201,10 +205,13 @@ pub(in crate::queues) proof fn install<R: Objective, E: Objective, V>(
     key: BoundedKey, vacancy: V, payload: spec_fn(V) -> bool, initialized: ThreadView, namespace: int,
     records: spec_fn(usize, R, AtomicPointsTo<V>, FrontMessage<V>) -> bool,
     vacant: spec_fn(usize, E, ThreadView) -> bool, tracked vacancies: Map<usize, E>,
-    tracked window: Window<R>, tracked cells: Cells<V>,
-) -> (tracked out: (PhysicalInvariant<R, E, V>, PhysicalReader))
+    tracked window: Window<R>, tracked cells: Cells<V>, floor: HeadFloor, producer_seen: ThreadView,
+) -> (tracked out: (PhysicalInvariant<R, E, V>, PhysicalReader, PhysicalWriter))
     requires
         window.valid(key), window.first() == 0, window.end() == 0,
+        covers_head_message(window.head, floor), producer_seen.contains(floor.seen),
+        window.tickets.visible(producer_seen),
+        window.tickets.positions().epoch == floor.position + 2 * key.capacity,
         window.claim.is_none(), window.reservation().is_none(),
         window.head_ticket() == 0, window.tail_ticket() == 0,
         window.released == 0, window.cleared == 0,
@@ -221,14 +228,21 @@ pub(in crate::queues) proof fn install<R: Objective, E: Objective, V>(
             &&& initialized.contains(ready@.1)
         },
     ensures
-        out.0.constant() == (PhysicalKey { window: key, vacancy, payload, records, vacant, initial: initialized, reader: out.1.id() }),
+        out.0.constant() == (PhysicalKey { window: key, vacancy, payload, records, vacant, initial: initialized, reader: out.1.id(), writer: out.2.id() }),
         out.0.namespace() == namespace,
-        out.1@ == (ReaderProgress { ticket: 0, claimed: false, seen: initialized }),
+        out.1@ == (ReaderProgress { ticket: 0, claimed: false, parked: false, seen: initialized }),
+        out.2@ == (WriterProgress { tickets: window.tickets, end: 0, seen: producer_seen, floor }),
 {
     let tracked (reader, owner) = GhostVarAuth::new(ReaderProgress {
-        ticket: 0, claimed: false, seen: initialized,
+        ticket: 0, claimed: false, parked: false, seen: initialized,
     });
-    let ghost physical = PhysicalKey { window: key, vacancy, payload, records, vacant, initial: initialized, reader: owner.id() };
+    let tracked (writer, writer_owner) = GhostVarAuth::new(WriterProgress {
+        tickets: window.tickets, end: window.end(), seen: producer_seen, floor,
+    });
+    let ghost physical = PhysicalKey {
+        window: key, vacancy, payload, records, vacant, initial: initialized,
+        reader: owner.id(), writer: writer_owner.id(),
+    };
     let ghost publication = Map::<usize, (int, FrontMessage<V>)>::empty();
     assert forall |i: usize| i < key.cells.len() implies {
         let cell = #[trigger] cells[i];
@@ -246,7 +260,8 @@ pub(in crate::queues) proof fn install<R: Objective, E: Objective, V>(
         };
     };
     let tracked state = pack_physical(physical, window, cells, publication, reader, vacancies);
-    (ObjectiveInvariant::new(physical, state, namespace), owner)
+    let tracked live = live::assemble(physical, state, writer, None);
+    (ObjectiveInvariant::new(physical, live, namespace), owner, writer_owner)
 }
 
 
@@ -307,7 +322,7 @@ pub(in crate::queues) proof fn receive<R: Objective, E: Objective, V>(
         assert(window.rights.contains_key(ticket));
         let tracked right = window.claim_front(key.window, ticket, &cells.tracked_borrow(index).0,
             observed, before, after, read);
-        reader.update(owner, ReaderProgress { ticket: ticket + 1, claimed: true, seen: owner@.seen });
+        reader.update(owner, ReaderProgress { ticket: ticket + 1, claimed: true, parked: false, seen: owner@.seen });
         assert forall |i: usize| #[trigger] publication.contains_key(i) implies
             agrees_with_window(key, window, cells, publication, i) by {
             assert(agrees_with_window(key, snapshot, cells, publication, i));
@@ -472,6 +487,14 @@ pub(in crate::queues) proof fn finish_release<R: Objective, E: Objective, V>(
     ensures
         PhysicalInterval::inv(key, out.0), out.1 == reserved.role(),
         out.0.1.0 == parts.1.0, out.0.1.1.1 == parts.1.1.1,
+        ({
+            let before = Window::from_parts(parts.0);
+            let after = Window::from_parts(out.0.0);
+            &&& after.end() == before.end() + 1 && after.first() == before.first()
+            &&& after.head == before.head && after.tickets == before.tickets
+            &&& after.retired == before.retired && after.claim == before.claim
+            &&& after.reservation().is_none()
+        }),
         Window::from_parts(out.0.0).rights[Window::from_parts(parts.0).end()] == (right, Ghost(release.timestamp)),
         out.0.1.1.0@ == parts.1.1.0@.insert(key.index(Window::from_parts(parts.0).end()),
             (Window::from_parts(parts.0).end(),

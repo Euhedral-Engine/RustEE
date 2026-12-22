@@ -4,6 +4,7 @@
 proven = [
     "src/atomic_weak/pointer/peek.rs",
     "src/invariant.rs",
+    "src/invariant/pointer_publication.rs",
     "src/thread_view/verus/proofs.rs",
 ]
 
