@@ -143,6 +143,24 @@ impl<T, S: SlotStorage<T>> DetachedChunk<T, S> {
 
 verus! {
 
+/// Borrows the allocation identified by an already-observed live pointer.
+///
+/// # Safety
+/// The pointer must retain its original provenance, and initialization must happen before the
+/// borrow. The allocation must remain owned and the shared reference valid throughout the loan.
+#[inline(always)]
+pub(in crate::queues) unsafe fn borrow_raw<'a, T, S: SlotStorage<T>>(
+    pointer: *mut Chunk<T, S>, Tracked(custody): Tracked<&'a ChunkLease<T, S>>,
+    Tracked(view): Tracked<&ViewSeen>,
+) -> (chunk: &'a Chunk<T, S>)
+    requires custody.binds(pointer), view@.contains(custody.initialized_at()),
+    ensures *chunk == custody.chunk_value(),
+    opens_invariants none
+    no_unwind
+{
+    ptr_ref(pointer, Tracked(&custody.points))
+}
+
 /// Restores the uniquely owned box after all readers have finished.
 ///
 /// # Safety

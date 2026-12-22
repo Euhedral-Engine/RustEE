@@ -45,6 +45,18 @@ impl<T, S: SlotStorage<T>> InitialChunk<T, S> {
 
     pub(super) closed spec fn seen(&self) -> ThreadView { self.visible@ }
 
+    pub(super) proof fn head_loan<'a>(
+        tracked &'a self, head: CellId, tail: CellId, pointer: *mut Chunk<T, S>, slots: Seq<S>,
+    ) -> (tracked out: (&'a ChunkLease<T, S>, &'a PointsTo<*mut Chunk<T, S>>))
+        requires self.binds(head, tail, pointer, slots),
+        ensures
+            out.0.binds(pointer), out.0.chunk_value().slot_values() == slots,
+            self.seen().contains(out.0.initialized_at()),
+            out.1.id() == head, *out.1.value() == pointer,
+    {
+        (&self.allocation, &self.head)
+    }
+
     pub(super) proof fn new(
         tracked allocation: ChunkLease<T, S>,
         tracked visible: ViewSeen,

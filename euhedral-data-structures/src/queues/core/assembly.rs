@@ -4,6 +4,7 @@
 #[cfg(verus_keep_ghost)]
 pub(in crate::queues) mod activation;
 pub(in crate::queues) mod arc_adoption;
+mod bounded_loan;
 use super::initial_chunk::InitialChunk;
 use super::{
     CachePadded, Chunk, ChunkPool, Config, ConsumerState, ProducerState, QueueClaim, QueueWord,

@@ -11,6 +11,7 @@ use vstd::tokens::InstanceId;
 
 use super::super::free_ids::FreeIds;
 use super::IdStart;
+use super::epoch_anchors::EpochAnchorNumber;
 use super::epoch_charges::epoch_charges;
 use super::epoch_refs::EpochZero;
 use super::epoch_word::{EpochReset, EpochWriter};
@@ -192,11 +193,32 @@ impl EpochSlot {
 
     pub closed spec fn reset(self) -> EpochReset { self.writer@ }
 
+    pub(in crate::pool::banked_lifo) closed spec fn bit_lease(self) -> IdLease { self.bit }
+
+    pub(in crate::pool::banked_lifo) closed spec fn anchor_registration(self) -> Option<(InstanceId, int, InstanceId)> {
+        self.registry.value().4
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn matches_number(self, number: EpochAnchorNumber) -> bool {
+        let bit = self.bit_lease().anchor.unwrap();
+        &&& self.anchor_registration().is_some() && self.bit_lease().anchor.is_some()
+        &&& number.instance_id() == self.anchor_registration().unwrap().2
+        &&& number.instance_id() == bit.instance_id()
+        &&& number.key() == bit.key() && bit.key() == self.binding().occupation.index
+        &&& bit.value() == self.binding().occupation.birth
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn borrow_bit(tracked &self) -> (tracked bit: &IdLease)
+        ensures *bit == self.bit_lease(), bit.occupation_id() == self.binding().occupation,
+    {
+        &self.bit
+    }
+
     pub(in crate::pool::banked_lifo) proof fn registered(
         tracked &self, view: ThreadView,
     ) -> (tracked ready: IdStart::ready)
         requires self.ready(view),
-        ensures self.binding().registered_by(ready),
+        ensures self.binding().registered_by(ready), ready.value().4 == self.anchor_registration(),
     {
         self.registry.clone()
     }
@@ -224,6 +246,8 @@ impl EpochSlot {
             old(authority).id() == old(self).key().writer,
         ensures
             final(self).ready(later), final(self).binding() == old(self).binding(),
+            final(self).bit_lease() == old(self).bit_lease(),
+            final(self).anchor_registration() == old(self).anchor_registration(),
             final(self).reset() == old(self).reset().published(pending, Some(birth), domain),
             final(self).reset().initialized(), final(self).reset().seen(later),
             final(authority).id() == old(authority).id(), final(authority)@ == final(self).reset(),
@@ -243,8 +267,8 @@ impl EpochSlot {
         ensures
             slot.key() == key, slot.ready(view), slot.binding().matches(ids, id), slot.reset() == writer@,
             slot.binding().instance == bit.instance_id(), slot.binding().bit == bit.bit(),
-            slot.binding().occupation == bit.occupation_id(),
-            slot.binding().registered_by(ready),
+            slot.binding().occupation == bit.occupation_id(), slot.bit_lease() == bit,
+            slot.binding().registered_by(ready), slot.anchor_registration() == ids.anchor_budget(),
     {
         ids.registered_key(id);
         ids.registered_word(id, ready);
@@ -261,7 +285,7 @@ impl EpochSlot {
             ids.wf(), ids.started(*ready), ids.keys().dom().contains(id as nat),
             ids.keys()[id as nat] == self.key(), self.key().index == id, self.key().registry == ids.start_id(),
         ensures ids.owns(id, returned.0), returned.1.ready_at(self.key(), view),
-            returned.0.occupation_id() == self.binding().occupation,
+            returned.0.occupation_id() == self.binding().occupation, returned.0 == self.bit_lease(),
     {
         self.binding().matches_directory(ids, id, &self.registry, ready);
         ids.anchor_agrees(self.bit);

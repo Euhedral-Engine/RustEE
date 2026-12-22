@@ -185,6 +185,7 @@ impl BankedLifo {
                 &&& epoch != FIRST_EPOCH
                 &&& origin.record_namespace().unwrap() != self.backing_namespace()
                 &&& origin.record_namespace().unwrap() != self.epochs@[epoch as int].ref_count().namespace()
+                &&& origin.record_namespace().unwrap() != self.free_epochs.inventory_namespace()
             },
         ensures
             final(view)@.contains(old(view)@), origin.seen(self.backing_id(), final(view)@),
@@ -290,9 +291,10 @@ impl BankedLifo {
                 self.project_counted_epoch(epoch, origin.identity());
                 self.confirm_counted_epoch_at(*ready, origin.identity());
             }
+            let tracked epochs = ready.borrow_epochs();
             let tracked published;
         }
-        proof_with! { Tracked(view), Tracked(claim.vacancy), Tracked(records), Tracked(claim.bit), Tracked(origin) => Tracked(published) }
+        proof_with! { Tracked(view), Tracked(claim.vacancy), Tracked(records), Tracked(claim.bit), Tracked(origin), Tracked(Some(epochs)) => Tracked(published) }
         self.write_record(proposed, next, epoch, available, NO_DEBT);
         proof_decl! {
             let tracked outcome = (seen, Some((published.2, published.0, published.3)),

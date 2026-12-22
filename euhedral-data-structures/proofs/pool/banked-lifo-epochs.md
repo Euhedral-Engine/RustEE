@@ -4,14 +4,26 @@ The [epoch reference count](../../src/pool/banked_lifo/epoch_count.rs)
 matches its native count to a set of unique charges. A retain requires a
 current epoch pin and a new charge from the same finite budget. Checking
 charge uniqueness under the counter invariant proves that the
-increment has room. A release returns its exact charge, and the last
-decrement also issues the sole zero receipt with the retired
-incarnation's publication. Publication consumes that receipt and
-starts a new incarnation. The backing registry binds each counted
-charge to its record generation or direct epoch membership. The last
-count release proves that the retired generation has no live
-membership. The actor ledger must still account for the bitmap's occupied
-records and epochs at the sampled revision.
+increment has room. The backing registry binds each counted charge to
+its record generation or direct epoch membership. The last decrement
+proves that the retired generation has no live membership and issues the
+sole zero receipt for that incarnation.
+
+The [epoch bitmap charge ledger](../../src/pool/banked_lifo/verus/epoch_anchors.rs)
+holds one charge for each occupied epoch ID. Claiming the bitmap bit
+places the charge in the inventory before count publication. The claim
+returns a number witness tied to that exact occupation. Count publication
+uses the witness to start the first pin. Later retains account for their
+own charges in the count ledger and check uniqueness against the charge
+held in the inventory.
+
+If a nonfinal decrement releases the pin whose charge is in the inventory,
+it exchanges that charge for the charge of another live pin. A final
+decrement transfers its number witness with the zero receipt and keeps
+the charge in the inventory. The bitmap return recovers the exact charge
+while making the ID available. The inventory uses the same occupation
+birth across claim, charge exchange, and return. A paused operation before
+count publication or after the last decrement still accounts for the ID.
 
 The [epoch cursor and suffix](../../src/pool/banked_lifo/epoch.rs) keep
 separate atomic histories with dense timestamps after each reset.
