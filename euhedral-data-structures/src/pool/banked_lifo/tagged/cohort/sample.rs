@@ -262,7 +262,7 @@ impl TaggedHead {
             census.is_some() ==> {
                 &&& recheck.is_none()
                 &&& census.unwrap().registered(self.record_registry(), self.registered_epochs(),
-                    self.actor_registration().0, self.capacity(), self.namespace(), self.backing_id())
+                    self.actor_registration().0, self.capacity(), self.namespace(), self.backing_id(), self.debt_id())
             },
             recheck.is_some() ==> {
                 let (backing, pin) = recheck.unwrap();
@@ -372,7 +372,7 @@ impl TaggedHead {
             census.is_some() ==> {
                 &&& recheck.is_none()
                 &&& census.unwrap().registered(self.record_registry(), self.registered_epochs(),
-                    self.actor_registration().0, self.capacity(), self.namespace(), self.backing_id())
+                    self.actor_registration().0, self.capacity(), self.namespace(), self.backing_id(), self.debt_id())
             },
             order == Ordering::Acquire || order == Ordering::AcqRel,
             recheck.is_some() ==> {
@@ -462,6 +462,7 @@ impl TaggedHead {
         let word = verus_exec_expr! {{
             let tracked backing_credit = create_open_invariant_credit();
             let tracked census_backing_credit = create_open_invariant_credit();
+            let tracked debt_credit = create_open_invariant_credit();
             let tracked pin_credit = create_open_invariant_credit();
             let tracked actor_credit = create_open_invariant_credit();
             let tracked record_credit = create_open_invariant_credit();
@@ -527,8 +528,9 @@ impl TaggedHead {
                         let head = (self.actor_registration().0, self.actor_registration().1, self.history_id());
                         let tracked (storage, mut roster) = actors;
                         let tracked available = storage.take(roster.value().unwrap(), &mut roster);
+                        let tracked commit = if debt.is_some() { Some(debt.tracked_borrow()) } else { None };
                         let tracked sampled = source.sample(&available, head, self.capacity(), pair.0, messages.2,
-                            actor_credit, record_credit, epoch_credit, census_backing_credit);
+                            commit, debt_credit, actor_credit, record_credit, epoch_credit, census_backing_credit);
                         storage.put(available, &mut roster, available);
                         actors = (storage, roster);
                         Some(sampled)
