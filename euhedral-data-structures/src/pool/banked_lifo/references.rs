@@ -58,7 +58,7 @@ use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_
 
 mod release;
 #[cfg(verus_keep_ghost)]
-pub(super) use release::{DebtCountRelease, PredecessorPayment};
+pub(super) use release::{DebtCountRelease, MemberDecrement, PredecessorPayment};
 
 verus! {
 

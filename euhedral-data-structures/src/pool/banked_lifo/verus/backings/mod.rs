@@ -19,6 +19,7 @@ use super::rejected_records::{RejectedKey, RejectedRecord};
 use super::slot_actors::{
     EnrolledActors, RawActorRight, RawLaneCensus, SlotActor, SlotActorCatalog,
 };
+use crate::pool::banked_lifo::references::MemberDecrement;
 
 euhedral_weak_memory::objective_tokens!(backings {
     Instance,
@@ -276,6 +277,16 @@ impl UnitRow {
         &&& self.departing.is_some() ==> self.departing.unwrap().value().departing()
     }
 
+    pub open spec fn key(self) -> MemberKey {
+        if self.release.is_some() { self.release.unwrap().key() } else { self.departing.unwrap().key() }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn included_in(self, held: ReferenceUnits) -> bool {
+        &&& self.well_formed() && self.unit().is_some()
+        &&& same_record_units(self.unit().unwrap(), held)
+        &&& self.unit().unwrap().token.multiset().subset_of(held.token.multiset())
+    }
+
     pub open spec fn registry(self) -> InstanceId {
         if self.release.is_some() { self.release.unwrap().instance_id() } else { self.departing.unwrap().instance_id() }
     }
@@ -291,6 +302,16 @@ impl UnitRow {
     {
         if right.is_some() { Some(Self { release: right, departing: None }) } else { None }
     }
+}
+
+pub type MemberReceipt = (MemberDecrement, Option<bitmap_inventory::samples>);
+
+pub open spec fn accounts_for(
+    receipt: MemberReceipt, key: MemberKey, units: ReferenceUnits, departing: bool,
+) -> bool {
+    &&& receipt.0.covers(key, units, departing)
+    &&& receipt.0.decrement().zero.is_some() == receipt.1.is_some()
+    &&& receipt.1.is_some() ==> units.occupation().returned_by(receipt.1.unwrap())
 }
 
 /// The row after its unit is accounted for.
@@ -423,7 +444,7 @@ impl BackingPred {
         let tracked (Tracked(instance), Tracked(ledger), _, _, _, _, _, _, _, _, _, _) =
             backings::Instance::new(budget, catalog.id(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(),
                 Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(),
-                Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty());
+                Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty());
         let ghost id = instance.id();
         let tracked state = (instance, (ledger, ((catalog, enrolled), raw)));
         Self::seal_rejected_census(state);
@@ -464,6 +485,8 @@ tokenized_state_machine! {
             pub stored_issues: Map<MemberKey, MemberIssue>,
             #[sharding(storage_map)]
             pub stored_roots: Map<RootKey, ReferenceUnits>,
+            #[sharding(storage_map)]
+            pub receipts: Map<MemberKey, MemberReceipt>,
             #[sharding(map)]
             pub rejected_rows: Map<RejectedKey, RejectedRecord>,
             #[sharding(persistent_map)]
@@ -558,6 +581,7 @@ tokenized_state_machine! {
                 init stored_members = Map::empty();
                 init stored_issues = Map::empty();
                 init stored_roots = Map::empty();
+                init receipts = Map::empty();
                 init rejected_rows = Map::empty();
                 init rejected_handoffs = Map::empty();
                 init rejected_births = Map::empty();
@@ -584,6 +608,15 @@ tokenized_state_machine! {
                 let joined = self.state.spent[key];
                 &&& joined.0.instance_id() == key.pending && joined.0.element() == key.member
                 &&& joined.1.id() == key.pending
+            }
+        }
+
+        #[invariant]
+        pub fn retired_members(&self) -> bool {
+            forall|key: MemberKey| #[trigger] self.receipts.dom().contains(key) ==> {
+                &&& self.state.unit_of(key).is_none()
+                &&& self.state.members.dom().contains(key) || self.state.released.dom().contains(key)
+                    || self.state.spent.dom().contains(key)
             }
         }
 
@@ -914,8 +947,11 @@ tokenized_state_machine! {
         }
 
         transition! {
-            settle(key: MemberKey, record: Option<ReferenceUnits>) {
+            settle(key: MemberKey, record: Option<ReferenceUnits>, evidence: Map<MemberKey, MemberReceipt>) {
+                require(evidence.dom() == if record.is_some() { Set::empty().insert(key) } else { Set::empty() });
+                require(record.is_some() ==> accounts_for(evidence[key], key, record.unwrap(), false));
                 remove releases -= [key => record];
+                deposit receipts += (evidence);
                 require pre.state.spent.dom().contains(key);
                 add settled (union)= set { key };
                 update state = BackingLedger { released: pre.state.released.remove(key), ..pre.state };
@@ -975,9 +1011,11 @@ tokenized_state_machine! {
 
         /// The departing unit is released: the row counts nothing from here.
         transition! {
-            depart(key: MemberKey, unit: ReferenceUnits, charge: Option<ChargeKey>) {
+            depart(key: MemberKey, unit: ReferenceUnits, charge: Option<ChargeKey>, receipt: MemberReceipt) {
+                require(accounts_for(receipt, key, unit, true));
                 require(pre.state.editing.is_none());
                 remove handles -= [key => MemberMode::Departing(unit, charge)];
+                deposit receipts += [key => receipt];
                 add handles += [key => MemberMode::Direct(charge)];
                 update state = BackingLedger { departing: pre.state.departing.remove(key), ..pre.state };
             }
@@ -1181,7 +1219,12 @@ tokenized_state_machine! {
         fn join_spent_inductive(pre: Self, post: Self, key: MemberKey, spent: MemberSpent, model: PendingModel) {}
 
         #[inductive(settle)]
-        fn settle_inductive(pre: Self, post: Self, key: MemberKey, record: Option<ReferenceUnits>) {}
+        fn settle_inductive(pre: Self, post: Self, key: MemberKey, record: Option<ReferenceUnits>, evidence: Map<MemberKey, MemberReceipt>) {
+            if record.is_some() {
+                assert(pre.state.unit_of(key) == record);
+                assert(!pre.receipts.dom().contains(key));
+            }
+        }
 
         #[inductive(enroll)]
         fn enroll_inductive(pre: Self, post: Self, key: MemberKey) {}
@@ -1190,7 +1233,7 @@ tokenized_state_machine! {
         fn remove_member_inductive(pre: Self, post: Self, key: MemberKey, mode: MemberMode) {}
 
         #[inductive(depart)]
-        fn depart_inductive(pre: Self, post: Self, key: MemberKey, unit: ReferenceUnits, charge: Option<ChargeKey>) {
+        fn depart_inductive(pre: Self, post: Self, key: MemberKey, unit: ReferenceUnits, charge: Option<ChargeKey>, receipt: MemberReceipt) {
             assert(post.handles.dom() =~= pre.handles.dom());
         }
 
