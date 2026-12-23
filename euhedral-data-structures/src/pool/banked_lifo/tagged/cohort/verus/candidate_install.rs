@@ -15,7 +15,8 @@ use crate::pool::banked_lifo::trusted::slot_actor_custody::HeldActors;
 use crate::pool::banked_lifo::trusted::slot_actors::registered_roster;
 use crate::pool::banked_lifo::trusted::{CohortRoots, Inventory, RawActorRight, SlotActor};
 use euhedral_weak_memory::thread_view::ThreadView;
-use vstd::invariant::{InvariantPredicate, OpenInvariantCredit};
+use vstd::invariant::InvariantPredicate;
+use vstd::invariant::OpenInvariantCredit;
 use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 
