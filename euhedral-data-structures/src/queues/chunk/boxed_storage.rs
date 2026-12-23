@@ -10,9 +10,29 @@ pub(in crate::queues) use super::tagged_payload::physical::TaggedBoundedState;
 pub(in crate::queues) type TaggedBoundedState<T> = core::marker::PhantomData<fn() -> T>;
 
 #[cfg(verus_keep_ghost)]
+pub(in crate::queues) use super::tagged_payload::physical::TaggedQuiescent;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type TaggedQuiescent<T> = core::marker::PhantomData<fn() -> T>;
+
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) use super::tagged_payload::physical::TaggedOffer;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type TaggedOffer<T> = core::marker::PhantomData<fn() -> T>;
+
+#[cfg(verus_keep_ghost)]
 pub(in crate::queues) use super::compact_payload::physical::CompactBoundedState;
 #[cfg(not(verus_keep_ghost))]
 pub(in crate::queues) type CompactBoundedState<T> = core::marker::PhantomData<fn() -> T>;
+
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) use super::compact_payload::physical::CompactQuiescent;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type CompactQuiescent<T> = core::marker::PhantomData<fn() -> T>;
+
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) use super::compact_payload::physical::CompactOffer;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type CompactOffer<T> = core::marker::PhantomData<fn() -> T>;
 
 #[cfg(verus_keep_ghost)]
 pub(super) use super::assembly::vacancy::packet::VacantChunk;
@@ -28,11 +48,17 @@ pub(in crate::queues) type ReceiverFront<S> = core::marker::PhantomData<fn() -> 
 
 // The native slot observer uses erased witnesses for its selected physical row.
 #[cfg(verus_keep_ghost)]
-pub(in crate::queues) use super::front_selection::proof::{SelectionInvariant, SlotObservation};
+pub(in crate::queues) use super::front_selection::proof::{
+    PriorFront, RetainedPoint, SelectionInvariant, SlotObservation,
+};
 #[cfg(not(verus_keep_ghost))]
 pub(in crate::queues) type SelectionInvariant<S> = core::marker::PhantomData<fn() -> S>;
 #[cfg(not(verus_keep_ghost))]
 pub(in crate::queues) type SlotObservation<S> = core::marker::PhantomData<fn() -> S>;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type RetainedPoint<'a, S> = core::marker::PhantomData<fn() -> &'a S>;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type PriorFront<S> = core::marker::PhantomData<fn() -> S>;
 
 // The compact receiver's front loan exists only in the proof.
 #[cfg(verus_keep_ghost)]
@@ -195,4 +221,5 @@ const _: fn() = || {
     impl<T: Objective> AmbiguousIfObjective<u8> for T {}
 
     let _ = <crate::queues::chunk::compact_payload::held_front::HeldCompactFront<u64> as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::chunk::compact_payload::held_front::RestoredCompactFront<u64> as AmbiguousIfObjective<_>>::check;
 };

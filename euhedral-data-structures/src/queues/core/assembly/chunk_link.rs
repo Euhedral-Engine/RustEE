@@ -1,12 +1,13 @@
 // verus: proven
 //! Ending a chunk at one vacant slot and continuing in its successor.
 
-use super::{Chunk, Core, SlotStorage};
+use super::growth::Growing;
+use super::{Chunk, SlotStorage};
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::raw_owner::ChunkLease;
 use crate::queues::chunk::raw_owner::borrow_raw;
 #[cfg(verus_keep_ghost)]
-use crate::queues::chunk::successor::verus::{LinkPublication, ReleasedSuccessor, StagedSuccessor};
+use crate::queues::chunk::successor::verus::{LinkPublication, StagedSuccessor};
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::EntryRight;
 #[cfg(verus_keep_ghost)]
@@ -85,7 +86,7 @@ pub(in crate::queues) proof fn slot_right_seen<M>(
 } // verus!
 
 #[verus_verify]
-impl<T, S: SlotStorage<T>> Core<T, S> {
+impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
     /// Ends `prev` at the slot for `position` and continues in `next`.
     ///
     /// # Safety
@@ -101,12 +102,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             Tracked(view): Tracked<&mut ViewSeen>, Tracked(entry): Tracked<Option<&EntryRight>>,
             Tracked(slot): Tracked<&mut SlotRight<T, S>>, Ghost(empty): Ghost<nat>, Ghost(vacant): Ghost<nat>
             -> linked: (Tracked<StagedSuccessor<T, S>>,
-                Tracked<LinkPublication<Chunk<T, S>, S::MarkerWord>>,
-                Tracked<Option<ReleasedSuccessor<Chunk<T, S>>>>)
+                Tracked<LinkPublication<Chunk<T, S>, S::MarkerWord>>)
         requires
-            prior.binds(prev), self.backed_by(&prior.chunk_value()),
+            prior.binds(prev), self.target().backed_by(&prior.chunk_value()),
             old(view)@.contains(prior.initialized_at()),
-            old(slot).vacant_at(prior.chunk_value(), self.slot_index(position), vacant),
+            old(slot).vacant_at(prior.chunk_value(), self.target().slot_index(position), vacant),
             sees_latest(old(slot).tag, old(view)@, vacant),
             old(view)@.contains(old(slot).tag.hist().thread_view(vacant)),
             old(successor).loc() == prior.chunk_value().successor_location(),
@@ -132,7 +132,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             linked.1@.recorded_by(final(slot).tag),
             S::is_link(linked.1@.marker()),
             linked.1@.successor().slot
-                == S::physical_cell(prior.chunk_value().slot_values()[self.slot_index(position)]),
+                == S::physical_cell(prior.chunk_value().slot_values()[self.target().slot_index(position)]),
             sees_latest(final(slot).tag, final(view)@, linked.1@.receipt().timestamp),
             vacant < linked.1@.receipt().timestamp,
             linked.1@.receipt().message_view.contains(old(view)@),
@@ -140,7 +140,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 linked.1@.receipt().timestamp, linked.1@.receipt().message_view),
         opens_invariants any
     )]
-    pub(in crate::queues) unsafe fn link(
+    pub(in crate::queues::core) unsafe fn link(
         &self,
         prev: *mut Chunk<T, S>,
         next: *mut Chunk<T, S>,
@@ -155,28 +155,27 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         // SAFETY: The caller's lease matches the old chunk, which stays live through the link.
         let chunk =
             verus_exec_expr! { unsafe { borrow_raw(prev, Tracked(prior), Tracked(&*view)) } };
-        // SAFETY: The caller owns this slot of the old chunk's own ring layout.
-        let slot_word = unsafe { self.slot_at(chunk, position) };
-        proof_decl! { S::physical_is_link_word(*slot_word); }
         {
             proof_with! { Tracked(&mut *successor), Tracked(&mut *view), Tracked(next_lease), Tracked(ready), Tracked(entry),
-            Ghost(slot_word.link_location()), Ghost(empty) => (Tracked(staged), Tracked(staged_link), Ghost(stored)) }
+            Ghost(slot.tag.loc()), Ghost(empty) => (Tracked(staged), Tracked(staged_link), Ghost(stored)) }
             // Published by the release store on the slot just below.
             chunk.successor().stage(next);
         }
+        // SAFETY: The caller owns this slot of the old chunk's own ring layout.
+        let slot_word = unsafe { self.core().slot_at(chunk, position) };
+        proof_decl! { S::physical_is_link_word(*slot_word); }
         proof_decl! { slot.tag.get_timestamp_monotonic(view@, before); }
         // SAFETY: The caller owns this slot, which is vacant.
         #[allow(unused_variables, reason = "the receipts are read only by the proof")]
-        let (published, freed) = verus_exec_expr! { unsafe {
+        let (published, _freed) = verus_exec_expr! { unsafe {
             slot_word.publish_linked::<Chunk<T, S>>(
                 Tracked(&mut slot.tag), Tracked(&mut *view), Tracked(staged_link), Tracked(&*successor), Ghost(vacant),
             )
         } };
         proof_decl! {
             let tracked publication = published.get();
-            let tracked released = freed.get();
         }
-        proof_with! { |= (Tracked(staged), Tracked(publication), Tracked(released)) }
+        proof_with! { |= (Tracked(staged), Tracked(publication)) }
         ()
     }
 }

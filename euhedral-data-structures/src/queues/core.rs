@@ -1,12 +1,13 @@
 //! The chunked ring-buffer queue behind every queue flavour (`BaseConcurrentQueue` upstream).
 //!
 //! Elements live in power-of-two ring chunks. Counters advance by [`INCREMENT`] per element and wrap
-//! onto a chunk through `chunk_mask`. A producer may write up to `epoch`; when the ring is full an
-//! unbounded queue links a fresh chunk by publishing a `LINK` slot, and the consumer follows it.
+//! onto a chunk through `chunk_mask`. At `epoch`, an unbounded producer that sees no usable slot
+//! can publish a `LINK` to the next chunk. The consumer follows that link.
 //!
 //! Every method is `unsafe` because it relies on a role contract that the handles in `queue.rs`
 //! enforce: one single-producer (`sp_*`) caller at a time, one single-consumer (`sc_*`) caller at a time.
 
+use self::assembly::growth::Growing;
 use super::chunk::{Chunk, ChunkPool, SlotStorage, TaggedSlot};
 use super::consumer_claim::{ConsumerLock, QueueClaim};
 use super::core_config::Config;
@@ -24,6 +25,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 pub(super) mod assembly;
 mod indexing;
 pub(super) mod initial_chunk;
+#[path = "../../tests/unit/queues/core/linked_handoff.rs"]
+mod linked_handoff;
 mod storage;
 pub(crate) use assembly::Core;
 pub(super) use storage::{ConsumerState, ProducerState};
@@ -42,12 +45,41 @@ const _: () = {
 unsafe impl<T: Send, S: SlotStorage<T>> Send for Core<T, S> {}
 unsafe impl<T: Send, S: SlotStorage<T>> Sync for Core<T, S> {}
 
-impl<T, S: SlotStorage<T>> Core<T, S> {
+impl<T, S: SlotStorage<T>> Growing<'_, T, S> {
+    /// # Safety
+    ///
+    /// The sole producer must own the entry cache and have exhausted the tail chunk.
     #[inline]
-    pub(crate) fn capacity(&self) -> u64 {
-        self.config.capacity()
+    unsafe fn sp_grow(self, tail: i64, waiting_for_entry: &mut bool) -> i64 {
+        let core = self.core();
+        let old = core.producer.read_chunk();
+        let next = self.allocate_chunk::<false>();
+        ChunkEntry::wait_for_entry(waiting_for_entry);
+        unsafe { self.link(old, next, tail) };
+        // SAFETY: This producer just published the successor at its exhausted tail.
+        unsafe { core.producer.advance_linked_chunk(next, tail, &core.config) }
     }
 
+    /// Installs a new tail chunk after the caller sets the resizing flag for `tail`.
+    /// Producers that observe the flag wait. `old` must be the chunk for the frozen tail.
+    #[cold]
+    #[inline(never)]
+    unsafe fn mp_resize(self, old: *mut Chunk<T, S>, tail: i64) -> *mut Chunk<T, S> {
+        let core = self.core();
+        let next = self.allocate_chunk::<true>();
+        core.producer.write_chunk(next);
+        core.producer
+            .epoch
+            .mp_install_epoch(tail, core.config.window());
+        unsafe { self.link(old, next, tail) };
+        // Clears the flag and takes the first slot of `next` for this producer. The release makes the
+        // new chunk, epoch and link visible to the producers waiting on the flag.
+        core.tail.mp_finish_resize();
+        next
+    }
+}
+
+impl<T, S: SlotStorage<T>> Core<T, S> {
     pub(crate) fn max_pooled_chunks(&self) -> usize {
         self.shared.pool.max()
     }
@@ -112,7 +144,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 
     // ----- Single producer -----
 
-    /// Appends `item`, or hands it back if a bounded queue is full.
+    /// Appends `item`, or returns it when a bounded queue has no visible space.
     ///
     /// # Safety
     ///
@@ -131,7 +163,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         Ok(())
     }
 
-    /// Moves items from the front of `items` until the queue is full, returning how many.
+    /// Moves the available prefix and leaves any unaccepted suffix in order.
     ///
     /// # Safety
     ///
@@ -175,10 +207,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     ///
     /// The sole producer has exhausted the current chunk's epoch at `tail`.
     unsafe fn sp_make_room(&self, tail: i64) -> Option<i64> {
-        if self.config.is_bounded() {
+        let Some(growing) = self.growing() else {
             // SAFETY: a bounded queue stays in its initial chunk.
             return unsafe { self.sp_refresh_credit(tail) };
-        }
+        };
 
         // SAFETY: this queue has one active producer, which owns this entry cache.
         let waiting_for_entry = unsafe { self.producer.waiting() };
@@ -192,12 +224,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             return Some(epoch);
         }
 
-        let old = self.producer.read_chunk();
-        let next = self.allocate_chunk::<false>();
-        ChunkEntry::wait_for_entry(waiting_for_entry);
-        unsafe { self.link(old, next, tail) };
-        // SAFETY: This producer just published the successor at its exhausted tail.
-        Some(unsafe { self.producer.advance_linked_chunk(next, tail, &self.config) })
+        Some(unsafe { growing.sp_grow(tail, waiting_for_entry) })
     }
 
     /// # Safety
@@ -212,7 +239,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 
     // ----- Multiple producers -----
 
-    /// Appends `item`, or hands it back if a bounded queue is full.
+    /// Appends `item`, or returns it when a bounded queue has no visible space.
     ///
     /// # Safety
     ///
@@ -229,7 +256,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         }
     }
 
-    /// Moves items from the front of `items` until the queue is full, returning how many.
+    /// Moves the available prefix and leaves any unaccepted suffix in order.
     ///
     /// # Safety
     ///
@@ -265,8 +292,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     }
 
     /// Claims between one slot and `wanted` counter units of room at the tail, never more than the
-    /// current epoch allows. Starts a new chunk when the ring is full and the queue is unbounded; that
-    /// producer claims the first slot of the new chunk.
+    /// current epoch allows. An unbounded producer that sees no room can start a new chunk
+    /// and claim its first slot.
     #[inline]
     unsafe fn mp_reserve<const SINGLE: bool>(&self, wanted: i64) -> Reservation<T, S> {
         loop {
@@ -287,15 +314,15 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 let head = self.consumer.head.mp_observe();
                 let used = mp_used(tail, head);
                 if used >= self.config.window() as u64 {
-                    if self.config.is_bounded() {
+                    let Some(growing) = self.growing() else {
                         if !self.tail.mp_bounded_full(used, self.config.window()) {
                             // Another producer advanced tail before the consumer passed this sample.
                             continue;
                         }
                         return Reservation::Full;
-                    }
-                    if self.tail.mp_freeze(tail).is_ok() {
-                        let chunk = unsafe { self.mp_resize(chunk, tail) };
+                    };
+                    if growing.core().tail.mp_freeze(tail).is_ok() {
+                        let chunk = unsafe { growing.mp_resize(chunk, tail) };
                         return Reservation::Reserved {
                             chunk,
                             tail,
@@ -327,23 +354,6 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 return Reservation::Reserved { chunk, tail, count };
             }
         }
-    }
-
-    /// Installs a new tail chunk after the caller sets the resizing flag for `tail`.
-    /// Producers that observe the flag wait. `old` must be the chunk for the frozen tail.
-    #[cold]
-    #[inline(never)]
-    unsafe fn mp_resize(&self, old: *mut Chunk<T, S>, tail: i64) -> *mut Chunk<T, S> {
-        let next = self.allocate_chunk::<true>();
-        self.producer.write_chunk(next);
-        self.producer
-            .epoch
-            .mp_install_epoch(tail, self.config.window());
-        unsafe { self.link(old, next, tail) };
-        // Clears the flag and takes the first slot of `next` for this producer. The release makes the
-        // new chunk, epoch and link visible to the producers waiting on the flag.
-        self.tail.mp_finish_resize();
-        next
     }
 
     // ----- Single consumer -----
@@ -467,7 +477,7 @@ enum Reservation<T, S: SlotStorage<T>> {
         tail: i64,
         count: i64,
     },
-    /// A bounded queue is full.
+    /// The producer observed no room in a bounded queue.
     Full,
 }
 

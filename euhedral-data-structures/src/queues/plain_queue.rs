@@ -3,6 +3,8 @@ use super::queue::Sink;
 use super::queue_utils::RingLayout;
 #[cfg(verus_keep_ghost)]
 use super::queue_utils::rounded_slots;
+#[cfg(verus_keep_ghost)]
+use crate::cleanup::caught_panic;
 use crate::cleanup::{PanicPayload, discard_panic, resume};
 use vstd::prelude::*;
 
@@ -245,13 +247,14 @@ impl<T> QueueState<T> {
     }
 
     #[inline]
-    fn discard_front(&mut self) -> Result<(), PanicPayload>
+    fn discard_front(&mut self) -> (result: Result<(), PanicPayload>)
         requires old(self).valid(), old(self).contents().len() > 0,
         ensures
             final(self).valid(),
             final(self)._slots@ == old(self)._slots@,
             final(self).rings().len() <= old(self).rings().len(),
             final(self).contents() == old(self).contents().skip(1),
+            result matches Err(payload) ==> caught_panic(payload),
         no_unwind
     {
         let ghost before = *self;

@@ -31,9 +31,10 @@ use vstd::prelude::*;
 mod commit;
 mod compact_link;
 mod follow;
-mod linked_handoff;
 mod producer_progress;
 mod recycler_view;
+mod refusal;
+mod slot_custody;
 
 verus! {
 broadcast use {group_view_history, group_thread_view_axioms};
@@ -440,14 +441,16 @@ fn enter_and_return_predecessor(
         assert(sees_latest(entry.word(), marker_after, entry.latest()));
         later_vacancy(original_chunk, vacancy, entry_view, view@);
         let ghost inserted;
+        let tracked dropped;
     }
     unsafe {
         proof_with! { Tracked(original), Tracked(vacancy), Tracked(ring), Tracked(side), Tracked(view),
-        Ghost(false), Ghost(2), Ghost(consumer.head_word().loc()) => Ghost(inserted) }
+        Ghost(false), Ghost(2), Ghost(consumer.head_word().loc()) => (Ghost(inserted), Tracked(dropped)) }
         recycler.return_retired(old_pointer);
     }
     proof! {
         assert(side@.position == 1);
+        assert(dropped.is_none());
         assert(inserted.unwrap().1.lease.value().same_cells(&original_chunk));
         assert(inserted.unwrap().1.lease.value().recycle_ready());
     }

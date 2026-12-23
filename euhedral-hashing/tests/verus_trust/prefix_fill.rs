@@ -1,8 +1,7 @@
 //! Source pins for reservation, prefix consumption, and the callback dispatch.
 
 use super::read_workspace;
-use super::rules::{close_of, unique_item_body};
-use super::sha256::sha256;
+use super::rules::{method_sha, unique_item_body};
 use super::tokens::{Token, tokens};
 
 pub(super) fn prefix_fill_source_problems(
@@ -25,7 +24,7 @@ pub(super) fn prefix_fill_source_problems(
             (
                 tokens,
                 "mp_reserve",
-                "4f93df9bec4b546b1c4d1c719793d5c0eeaff26ee0ea3b8d0b95c2f0cbc17de4",
+                "e999441c2d1ec5320c681d08af7a3ad704ee76a5edae10059632c35de16ab9cd",
             ),
         ],
         "euhedral-data-structures/src/queues/vec_prefix.rs" => &[(
@@ -54,7 +53,7 @@ pub(super) fn prefix_fill_source_problems(
     methods
         .iter()
         .filter_map(|(tokens, method, pin)| {
-            if native_method_sha(&lines, tokens, method).as_deref() == Some(*pin) {
+            if method_sha(&lines, tokens, method, None).as_deref() == Some(*pin) {
                 None
             } else {
                 Some((
@@ -64,21 +63,6 @@ pub(super) fn prefix_fill_source_problems(
             }
         })
         .collect()
-}
-
-fn native_method_sha(lines: &[&str], tokens: &[Token], method: &str) -> Option<String> {
-    let mut declarations = tokens
-        .windows(2)
-        .enumerate()
-        .filter(|(_, pair)| pair[0].text == "fn" && pair[1].text == method);
-    let (head, _) = declarations.next()?;
-    if declarations.next().is_some() {
-        return None;
-    }
-    let open = (head + 2..tokens.len()).find(|&at| tokens[at].text == "{")?;
-    let end = tokens.get(close_of(tokens, open))?.line;
-    let source = lines.get(tokens[head].line - 1..end)?.join("\n");
-    Some(sha256(source.as_bytes()))
 }
 
 #[test]
@@ -95,6 +79,24 @@ fn queue_fill_uses_the_reserved_prefix_and_publishes_each_item() {
             "core.rs",
             "count: INCREMENT,",
             "count: 2 * INCREMENT,",
+            "mp_reserve",
+        ),
+        (
+            "core.rs",
+            "\n                    let Some(growing) = self.growing() else {",
+            "\n                    let growing = self.growing().unwrap(); if false {",
+            "mp_reserve",
+        ),
+        (
+            "core.rs",
+            "if growing.core().tail.mp_freeze(tail).is_ok() {",
+            "if !self.config.is_bounded() { return Reservation::Full; } if growing.core().tail.mp_freeze(tail).is_ok() {",
+            "mp_reserve",
+        ),
+        (
+            "core.rs",
+            "let tail = self.tail.mp_observe();",
+            "let _ = self.shared.pool.pop(); let tail = self.tail.mp_observe();",
             "mp_reserve",
         ),
         (

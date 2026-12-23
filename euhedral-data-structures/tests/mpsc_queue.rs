@@ -94,6 +94,7 @@ fn a_bounded_queue_holds_exactly_its_capacity() {
             Err(usize::MAX),
             "capacity {capacity}"
         );
+        assert_eq!(queue.chunks_allocated(), 0);
         assert_eq!(queue.size_long(), capacity as u64);
     }
 }

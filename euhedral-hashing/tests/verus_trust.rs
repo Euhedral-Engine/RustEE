@@ -19,6 +19,8 @@ mod labels;
 mod lists;
 #[path = "verus_trust/prefix_fill.rs"]
 mod prefix_fill;
+#[path = "verus_trust/role_checkout.rs"]
+mod role_checkout;
 #[path = "verus_trust/rules.rs"]
 mod rules;
 #[path = "verus_trust/sha256.rs"]
@@ -219,6 +221,7 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             }
         }
     }
+    problems.extend(role_checkout::problems(sources, &tokenized));
     let labelled_members: BTreeSet<String> = labelled.keys().cloned().collect();
     problems.extend(crate_problems(root_manifest, manifests, &labelled_members));
     let lists = labelled
@@ -319,12 +322,13 @@ fn synchronization_user_dispatch_allows_arbitrary_invariant_effects_and_unwind()
             &[
                 "register",
                 "fire",
-                "check_delivery",
-                "deliver",
+                "register_call",
+                "fire_call",
                 "finish_registration",
                 "finish_fire",
             ],
         ),
+        ("sync/completion_hook/progress.rs", &["deliver"]),
     ];
     for &(path, names) in functions {
         let parsed = tokens(&fs::read_to_string(source.join(path)).unwrap());
@@ -723,6 +727,65 @@ fn a_proven_file_takes_nothing_unchecked() {
     ));
     let allowed = "#[verifier::type_invariant]\nspec fn inv(&self) -> bool { true }\n// assume(false) in a comment\n";
     assert_eq!(proven_file(allowed), Vec::<String>::new());
+}
+
+#[test]
+fn only_the_bounded_link_follower_may_require_false() {
+    assert!(names(
+        &proven_file("#[verus_spec(requires false)]\nfn f() {}\n"),
+        "unreachable scope"
+    ));
+    for hidden in [
+        "#[verus_spec(requires x > 0, false)]\nfn f() {}\n",
+        "#[verus_spec(requires (false))]\nfn f() {}\n",
+        "#[verus_spec(requires x > 0,\n    ((false)),\n  ensures true)]\nfn f() {}\n",
+        "#[verus_spec(requires ({ x }), false)]\nfn f() {}\n",
+        "#[verus_spec(requires a matches Some(x) ==> { x > 0 }, false)]\nfn f() {}\n",
+        "#[verus_spec(requires if c { a } else { b }, false)]\nfn f() {}\n",
+        "#[verus_spec(requires &&& a\n    &&& false)]\nfn f() {}\n",
+        "#[verus_spec(requires a && false)]\nfn f() {}\n",
+        "#[verus_spec(requires a && (b &&& (false)))]\nfn f() {}\n",
+        "#[verus_spec(requires !true)]\nfn f() {}\n",
+        "#[verus_spec(requires &&& a ==> b\n    &&& false)]\nfn f() {}\n",
+        "#[verus_spec(requires &&& false\n    &&& a || b)]\nfn f() {}\n",
+        "fn f() requires x > 0, false, { body }\n",
+        "#[verus_spec(requires ({ let k = 1; &&& a\n    &&& false }), b)]\nfn f() {}\n",
+        "#[verus_spec(requires a, ({ let k = 1; false }))]\nfn f() {}\n",
+    ] {
+        assert!(names(&proven_file(hidden), "unreachable scope"), "{hidden}");
+    }
+    for honest in [
+        "#[verus_spec(requires x > 0, !false)]\nfn f() {}\n",
+        "#[verus_spec(requires f::<A, false, B>(x))]\nfn f() {}\n",
+        "#[verus_spec(requires a ==> false)]\nfn f() {}\n",
+        "#[verus_spec(requires a ==> b && false)]\nfn f() {}\n",
+        "#[verus_spec(requires a || false)]\nfn f() {}\n",
+        "#[verus_spec(requires &&& a\n    &&& b ==> c && false)]\nfn f() {}\n",
+        "#[verus_spec(requires a == false, b)]\nfn f() {}\n",
+        "fn f() requires x > 0, { false }\n",
+        "fn f() requires x > 0 { false }\n",
+        "#[verus_spec(requires ({ let k = 1; false; a }))]\nfn f() {}\n",
+        "#[verus_spec(requires ({ let k = 1; &&& a\n    &&& b ==> false }))]\nfn f() {}\n",
+    ] {
+        assert_eq!(proven_file(honest), Vec::<String>::new(), "{honest}");
+    }
+    let path = "euhedral-data-structures/src/queues/core/assembly/slot_selection.rs";
+    let check_scope = |body: &str| {
+        check(
+            "",
+            &[("euhedral-data-structures".to_owned(), MANIFEST.to_owned())],
+            &[Source {
+                path: path.to_owned(),
+                member: "euhedral-data-structures".to_owned(),
+                text: format!("{PROVEN}{body}"),
+            }],
+        )
+        .problems
+    };
+    let follower = "#[verus_spec(requires false, opens_invariants any)]\nunsafe fn follow_selected_link() {}\n";
+    assert!(!names(&check_scope(follower), "unreachable scope"));
+    let other = follower.replace("follow_selected_link", "sc_slot");
+    assert!(names(&check_scope(&other), "unreachable scope"));
 }
 
 #[test]
@@ -1143,8 +1206,8 @@ fn object_pool_return_audit_requires_the_automatic_cleanup_policy() {
                     (false, Ghost(ReturnDisposition::DiscardedQuietly(dropped)))
                 } else {
                     let ghost item = rejected;
-                    drop_value(rejected);
-                    (false, Ghost(ReturnDisposition::Discarded(item)))
+                    let Tracked(dropped) = drop_value(rejected);
+                    (false, Ghost(ReturnDisposition::Discarded(item, dropped)))
                 }
             }
         }
@@ -1158,6 +1221,10 @@ fn object_pool_return_audit_requires_the_automatic_cleanup_policy() {
             "finish_return(result, true)",
         ),
         cleanup.replace("drop_and_record(rejected);", "drop_value(rejected);"),
+        cleanup.replace(
+            "let Tracked(dropped) = drop_value(rejected);",
+            "let Tracked(dropped) = Tracked::assume_new();",
+        ),
     ] {
         assert_eq!(check(&changed).len(), 1);
     }
@@ -1220,9 +1287,10 @@ fn automatic_cleanup_audit_requires_the_original_payload_and_one_secondary_dispo
         result.map_err(PanicPayload)
     }
     fn catch_drop<T>(value: T) -> Result<(), PanicPayload> {
-        catch_unwind(AssertUnwindSafe(move || drop(value))).map_err(PanicPayload)
+        let result = catch_unwind(AssertUnwindSafe(move || drop(value))).map_err(PanicPayload);
+        (result, Tracked::assume_new())
     }
-    fn drop_value<T>(value: T) { drop(value); }
+    fn drop_value<T>(value: T) { drop(value); Tracked::assume_new() }
     fn resume(payload: PanicPayload) -> ! { resume_unwind(payload.0) }
     fn forget_secondary(payload: PanicPayload) { forget(payload); }
     fn run_quietly(cleanup: impl FnOnce()) {
@@ -1279,6 +1347,12 @@ fn chunk_reuse_audit_checks_each_native_dispatch_path() {
             "mod access;",
             "#[cfg(any())] mod access;",
             "checked native access and Loom instrumentation",
+        ),
+        (
+            "chunk/ring.rs",
+            "let _dropped = drop_value(chunk);",
+            "std::mem::forget(chunk);",
+            "chunk reuse ring: push",
         ),
         (
             "chunk/ring.rs",
@@ -1515,6 +1589,12 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
             "queue core must use its audited growing handoff module",
         ),
         (
+            "chunk.rs",
+            "const LINK_PTR: *mut u8 = ptr::without_provenance_mut(LINK_ADDRESS);",
+            "const LINK_PTR: *mut u8 = ptr::without_provenance_mut(2);",
+            "compact LINK must retain its original sentinel",
+        ),
+        (
             "core/assembly/growing_handoff.rs",
             "unsafe fn sc_advance_chunk(",
             "fn sc_advance_chunk(",
@@ -1618,6 +1698,114 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
         ),
         (
             "core.rs",
+            "Some(unsafe { growing.sp_grow(tail, waiting_for_entry) })",
+            "None",
+            "chunk successor dispatch: sp_make_room",
+        ),
+        (
+            "core.rs",
+            "let (tail, exhausted) = self.sp_sample_offer_credit();",
+            "let _ = self.shared.pool.pop(); let (tail, exhausted) = self.sp_sample_offer_credit();",
+            "chunk successor dispatch: sp_offer",
+        ),
+        (
+            "core.rs",
+            "match unsafe { self.mp_reserve::<true>(INCREMENT) }",
+            "let _ = self.shared.pool.pop(); match unsafe { self.mp_reserve::<true>(INCREMENT) }",
+            "chunk successor dispatch: mp_offer",
+        ),
+        (
+            "core.rs",
+            "\n        let Some(growing) = self.growing() else {",
+            "\n        let growing = self.growing().unwrap(); if false {",
+            "chunk successor dispatch: sp_make_room",
+        ),
+        (
+            "core/assembly/growth.rs",
+            "(&'a Core<T, S>);",
+            "(pub(in crate::queues::core) &'a Core<T, S>);",
+            "bounded offer dispatch: the growth receiver must keep its core private",
+        ),
+        (
+            "queue/spsc.rs",
+            "pub fn offer(",
+            "#[cfg(any())] pub fn offer(",
+            "bounded offer dispatch: expected an unconditional producer method",
+        ),
+        (
+            "queue/spsc.rs",
+            "unsafe { self.core.sp_offer(item) }",
+            "unsafe { self.core.mp_offer(item) }",
+            "bounded offer dispatch: offer",
+        ),
+        (
+            "queue/mpmc.rs",
+            "unsafe { self.core.mp_offer(item) }",
+            "unsafe { self.core.sp_offer(item) }",
+            "bounded offer dispatch: offer",
+        ),
+        (
+            "core/assembly/chunk_allocation.rs",
+            "chunk.entry_marker().reset();",
+            "drop(chunk);",
+            "chunk successor dispatch: allocate_chunk",
+        ),
+        (
+            "core/assembly/chunk_allocation.rs",
+            "Growing<'a, T, S> {",
+            "Core<T, S> {",
+            "bounded offer dispatch: allocate_chunk requires the growth receiver",
+        ),
+        (
+            "core/assembly/chunk_link.rs",
+            "Growing<'a, T, S> {",
+            "Core<T, S> {",
+            "bounded offer dispatch: link requires the growth receiver",
+        ),
+        (
+            "core/assembly.rs",
+            "mod chunk_allocation;",
+            "#[cfg(any())] mod chunk_allocation;",
+            "chunk successor dispatch: expected unconditional",
+        ),
+        (
+            "core.rs",
+            "unsafe fn sp_grow(",
+            "fn allocate_chunk() {} unsafe fn sp_grow(",
+            "bounded offer dispatch: duplicate allocate_chunk",
+        ),
+        (
+            "chunk/assembly.rs",
+            "#[inline(never)]",
+            "#[inline(always)]",
+            "fresh chunk assembly: keep allocation out of the inline budget",
+        ),
+        (
+            "chunk/assembly.rs",
+            "Self::assemble(slots, entered)",
+            "Self::assemble(slots, true)",
+            "fresh chunk assembly: with_consumer_entry",
+        ),
+        (
+            "chunk/link_clear.rs",
+            "ptr::null_mut::<u8>().with_addr(LINK_ADDRESS)",
+            "ptr::null_mut::<u8>()",
+            "chunk LINK publication: publish_linked",
+        ),
+        (
+            "chunk/link_clear.rs",
+            "self.state.publish_link::<C>();",
+            "self.state.clear_link();",
+            "chunk LINK publication: publish_linked",
+        ),
+        (
+            "core/assembly/chunk_link.rs",
+            "chunk.successor().stage(next);",
+            "chunk.successor().stage(std::ptr::null_mut());",
+            "chunk successor dispatch: link",
+        ),
+        (
+            "core.rs",
             "unsafe { self.producer.observe_tail_entry(waiting_for_entry) };",
             "",
             "chunk successor dispatch: sp_make_room",
@@ -1638,13 +1826,13 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
             "core.rs",
             "ChunkEntry::wait_for_entry(waiting_for_entry);",
             "",
-            "chunk successor dispatch: sp_make_room",
+            "chunk successor dispatch: sp_grow",
         ),
         (
             "core.rs",
-            "Some(unsafe { self.producer.advance_linked_chunk(next, tail, &self.config) })",
-            "Some(unsafe { self.producer.advance_linked_chunk(old, tail, &self.config) })",
-            "chunk successor dispatch: sp_make_room",
+            "unsafe { core.producer.advance_linked_chunk(next, tail, &core.config) }",
+            "unsafe { core.producer.advance_linked_chunk(old, tail, &core.config) }",
+            "chunk successor dispatch: sp_grow",
         ),
         (
             "core/storage.rs",
@@ -1679,8 +1867,14 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
         (
             "core.rs",
             "unsafe { self.link(old, next, tail) };\n        // Clears",
-            "self.tail.mp_finish_resize();\n        unsafe { self.link(old, next, tail) };\n        // Clears",
+            "core.tail.mp_finish_resize();\n        unsafe { self.link(old, next, tail) };\n        // Clears",
             "chunk successor dispatch: mp_resize",
+        ),
+        (
+            "chunk.rs",
+            "self.state.publish_link::<Chunk<T, Self>>();",
+            "self.state.store(LINK, Ordering::Relaxed)",
+            "chunk LINK handoff: link",
         ),
         (
             "chunk/successor/native.rs",
@@ -2403,6 +2597,18 @@ fn the_public_slot_dispatch_preserves_its_single_acquire() {
             "{ self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point)); self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point)) }",
             "bounded slot state must read its selected word once with Acquire",
         ),
+        (
+            "chunk/slot_link/bounded_consumer.rs",
+            "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point))",
+            "{ core::sync::atomic::fence(Ordering::SeqCst); self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point)) }",
+            "bounded slot state must read its selected word once with Acquire",
+        ),
+        (
+            "chunk/slot_link/bounded_consumer.rs",
+            "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point))",
+            "{ self.atomic.fetch_add(0, Ordering::Acquire); self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point)) }",
+            "bounded slot state must read its selected word once with Acquire",
+        ),
     ];
     for (file, original, replacement, diagnostic) in cases {
         let path = format!("euhedral-data-structures/src/queues/{file}");
@@ -2813,7 +3019,13 @@ fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
         ),
         (
             HANDLE_ASSEMBLY,
-            "verus_exec_expr! { Core::register_arc(&queue.core, Tracked(pending)) };",
+            "checkout: verus_exec_expr! { Tracked(Some(access)) },",
+            "checkout: verus_exec_expr! { Tracked(None) },",
+            "queue owning Arc construction",
+        ),
+        (
+            HANDLE_ASSEMBLY,
+            "let _published = verus_exec_expr! { Core::register_arc(&queue.core, Tracked(pending)) };",
             "",
             "queue owning Arc construction",
         ),
@@ -2910,8 +3122,8 @@ fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
         ),
         (
             LEAF,
-            "slot.drop_payload_if_full();\n    verus_exec_expr! { Tracked(CompactTerminal",
-            "verus_exec_expr! { Tracked(CompactTerminal",
+            "slot.drop_payload_if_full();\n    verus_exec_expr! { (Tracked(CompactTerminal",
+            "verus_exec_expr! { (Tracked(CompactTerminal",
             "chunk slot scan must invoke the native leaf",
         ),
         (

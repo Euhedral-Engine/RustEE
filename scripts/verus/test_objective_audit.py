@@ -82,8 +82,8 @@ const _: fn() = || {
         self.assertTrue(self.check_is_active(self.declaration + self.check))
 
     def test_queue_probes_must_be_active_in_the_pinned_files(self):
-        for location, key in objective_audit.QUEUE_PROBE_SOURCES.items():
-            with self.subTest(location=location), tempfile.TemporaryDirectory() as directory, patch.object(
+        for key, location in objective_audit.QUEUE_PROBE_SOURCES.items():
+            with self.subTest(location=location, key=key), tempfile.TemporaryDirectory() as directory, patch.object(
                 objective_audit, "ROOT", pathlib.Path(directory)
             ):
                 source = objective_audit.ROOT / key[0]

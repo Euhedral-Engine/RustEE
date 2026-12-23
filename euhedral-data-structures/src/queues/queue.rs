@@ -18,7 +18,8 @@ pub use role_types::{Consumer, Multi, Producer, Queue, Role, Single};
 
 /// Somewhere a [`Consumer`] can move elements to: a queue's producer, or a collection.
 pub trait Sink<T> {
-    /// Takes `item`, or hands it back if the sink is full.
+    /// Takes `item`, or hands it back on refusal.
+    /// A bounded queue may refuse when its producer sees no free slot.
     fn push(&mut self, item: T) -> Result<(), T>;
 }
 
@@ -75,12 +76,6 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         self.size_long() == 0
     }
 
-    /// `u64::MAX` for an unbounded queue.
-    #[inline]
-    pub fn capacity(&self) -> u64 {
-        self.core.capacity()
-    }
-
     pub fn max_pooled_chunks(&self) -> usize {
         self.core.max_pooled_chunks()
     }
@@ -107,11 +102,6 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
     pub fn is_empty(&self) -> bool {
         self.size_long() == 0
     }
-
-    #[inline]
-    pub fn capacity(&self) -> u64 {
-        self.core.capacity()
-    }
 }
 
 impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
@@ -124,11 +114,6 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.size_long() == 0
-    }
-
-    #[inline]
-    pub fn capacity(&self) -> u64 {
-        self.core.capacity()
     }
 }
 
@@ -163,3 +148,7 @@ impl QueuedBatch {
         item
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/queues/queue.rs"]
+mod tests;

@@ -2,6 +2,7 @@
 //! Stores operation receipts that hold no thread-local permissions.
 
 use super::ProtocolKey;
+use super::progress::Runs;
 use super::registration::{DrainRelease, FireTrace, RecheckTrace};
 use crate::sync::claim_cell::{FailedRead, RecordedSite, ReleasedMessage};
 use euhedral_weak_memory::atomic_weak::full_fence::Event;
@@ -161,12 +162,14 @@ pub(super) proof fn copy_call(tracked saved: &SavedCall) -> (tracked call: Trace
 pub(super) tracked struct CompletedCalls {
     pub ghost issued: nat,
     pub ghost active: Set<nat>,
+    pub ghost completed: Set<nat>,
     pub ghost callbacks: Set<nat>,
     pub ghost outcomes: Map<nat, bool>,
     pub ghost matched_operation: bool,
     pub ghost first_operation: Option<nat>,
     pub tracked fired: Option<FireTrace>,
     pub tracked registrar: Option<RecheckTrace>,
+    pub tracked run: Option<Runs>,
 }
 
 } // verus!

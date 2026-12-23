@@ -5,6 +5,8 @@ use super::SlotStorage;
 #[cfg(verus_keep_ghost)]
 use super::{Core, PhysicalReader};
 #[cfg(verus_keep_ghost)]
+use crate::queues::chunk::ReceiverFront;
+#[cfg(verus_keep_ghost)]
 use crate::queues::consumer_reader::ReaderProgress;
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::HeadSample;
@@ -30,7 +32,7 @@ use types::BoundedPollRead;
 pub(in crate::queues) use types::ObservedItem;
 
 #[cfg(verus_keep_ghost)]
-pub(in crate::queues::chunk) use compact::retain_compact_enqueue;
+pub(in crate::queues::chunk) use compact::{compact_offer, retain_compact_enqueue};
 #[cfg(verus_keep_ghost)]
 pub(in crate::queues) use compact::{
     compact_peek_agrees_with_enqueue, compact_poll_reload, compact_registry_matches_core,
@@ -82,6 +84,14 @@ pub(in crate::queues) trait BoundedRead<T>: SlotStorage<T> {
     spec fn vacancy() -> Self::Word;
 
     spec fn result_matches(core: &Core<T, Self>, item: Option<T>, evidence: Self::Evidence) -> bool;
+
+    /// A held front of this reader that the next poll consumes: it is the exact front the reader
+    /// has claimed and it is visible to the polling thread. No front of a storage without
+    /// a peek is ready.
+    spec fn held_ready(core: &Core<T, Self>, front: ReceiverFront<Self>, reader: PhysicalReader, view: ThreadView) -> bool;
+
+    /// The item the poll returns when it consumes the held front.
+    spec fn held_item(front: ReceiverFront<Self>) -> Option<T>;
 }
 
 // All effects on the reader are accounted for by the native front observation and,

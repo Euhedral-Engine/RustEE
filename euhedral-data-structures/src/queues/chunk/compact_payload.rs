@@ -3,6 +3,7 @@
 
 mod bounded_poll;
 pub(super) mod bounded_release;
+mod bounded_teardown;
 mod claim_front;
 #[cfg(verus_keep_ghost)]
 pub(super) mod held_front;
@@ -14,6 +15,8 @@ pub(in crate::queues) use super::boxed_storage::CompactBoundedState;
 pub(in crate::queues) use held_front::HeldCompactFront;
 
 use super::{CompactPointer, Ordering, PointerTag};
+#[cfg(verus_keep_ghost)]
+use crate::cleanup::Dropped;
 use core::marker::PhantomData;
 use core::ptr;
 use euhedral_weak_memory::atomic_weak::PeekPublication;
@@ -29,7 +32,7 @@ use crate::queues::verus::sp_credit::{published_latest, sees_latest};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{
     AtomicPointsTo, LoadData, StoreData, group_view_history, load_relaxed, store_insert_history,
-    store_relaxed,
+    store_relaxed, store_release,
 };
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
@@ -110,6 +113,7 @@ impl<T: CompactPointer> CompactPublication<T> {
     }
 
     pub(super) closed spec fn item(&self) -> T { self.lease.value().value() }
+    pub(super) closed spec fn staged_view(&self) -> ThreadView { self.lease.thread_view() }
     pub(super) closed spec fn raw(&self) -> *mut u8 { self.write.value() }
     pub(super) closed spec fn receipt(&self) -> StoreData { self.write.receipt() }
     pub(super) open spec fn stamp(&self) -> nat { self.receipt().timestamp }
@@ -223,6 +227,9 @@ impl<T: CompactPointer> PointerSlot<T> {
             old(point).hist().value(empty).addr() == 0,
         ensures self.ptr.loc() == final(point).loc(),
             published@.matches(self, *final(point)), published@.item() == value,
+            published@.staged_view().contains(old(view)@),
+            store_release(*old(point), *final(point),
+                published@.staged_view(), final(view)@, published@.raw(), published@.stamp(), published@.required_view()),
             published@.receipt().order == Ordering::Release,
             published@.receipt().timestamp == published@.stamp(),
             published@.receipt().message_view == published@.required_view(),
@@ -347,16 +354,24 @@ impl<T: CompactPointer> PointerSlot<T> {
     #[verus_spec(
         with Tracked(point): Tracked<AtomicPointsTo<*mut u8>>, Tracked(readable): Tracked<Option<CompactRead<T>>>,
             Tracked(view): Tracked<ViewSeen>, Ghost(tip): Ghost<nat>
+            -> dropped: Tracked<Option<Dropped<T>>>
         requires old(self).ptr.loc() == point.loc(), point.hist().is_max_timestamp(tip),
             readable.is_some() == (point.hist().value(tip).addr() != 0
                 && point.hist().value(tip).addr() != LINK_ADDRESS),
             readable matches Some(full) ==> full.matches(old(self), point)
                 && full.stamp() == tip && view@.contains(full.required_view()),
+        ensures
+            dropped@.is_some() == readable.is_some(),
+            readable matches Some(full) ==> dropped@ matches Some(item) && item.value() == full.item(),
         opens_invariants any
         no_unwind
     )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "Verus returns a proof receipt alongside this unit"
+    )]
     pub(super) fn drop_payload_if_full(&mut self) {
-        proof_decl! { let ghost snapshot = point; }
+        proof_decl! { let ghost snapshot = point; let tracked mut dropped = None; }
         let word = {
             proof_with! { Tracked(point), Ghost(tip) }
             self.ptr.word_for_drop()
@@ -367,7 +382,10 @@ impl<T: CompactPointer> PointerSlot<T> {
             proof_decl! { let tracked full = readable.tracked_unwrap(); }
             proof! { full.write.recorded_message(snapshot); }
             // SAFETY: The exclusive latest FULL word supplies the matching still-owned lease.
-            verus_exec_expr! { unsafe { native::discard::<T>(raw, Tracked(full.lease), Tracked(&view)) } };
+            let _discarded = verus_exec_expr! { unsafe { native::discard::<T>(raw, Tracked(full.lease), Tracked(&view)) } };
+            proof_decl! { dropped = Some(_discarded.get()); }
         }
+        proof_with! { |= Tracked(dropped) }
+        ()
     }
 }

@@ -26,7 +26,7 @@ use crate::queues::verus::bounded_physical::{
     physical_parts_valid,
 };
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::front_history::FrontRead;
+use crate::queues::verus::front_history::{FrontRead, record_front_reacquire};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::{published_latest, sees_latest};
 #[cfg(verus_keep_ghost)]
@@ -131,18 +131,35 @@ impl PointerTag {
     )]
     #[verus_spec(result =>
         with Tracked(shared): Tracked<&PhysicalInvariant<R, E, *mut u8>>,
-            Tracked(reader): Tracked<&mut PhysicalReader>, Tracked(view): Tracked<&mut ViewSeen>
+            Tracked(reader): Tracked<&mut PhysicalReader>, Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(retained): Tracked<Option<&AtomicPointsTo<*mut u8>>>,
+            Ghost(previous): Ghost<Option<FrontRead<*mut u8>>>
             -> out: (Tracked<Option<R>>, Ghost<FrontRead<*mut u8>>, Tracked<Option<ClaimedPublication<R, *mut u8>>>)
         requires
-            old(reader).id() == shared.constant().reader, old(reader)@.at_published_head(),
-            !old(reader)@.parked, old(view)@.contains(old(reader)@.seen),
-            shared.constant().index(old(reader)@.ticket) < shared.constant().window.cells.len(),
-            self.loc() == shared.constant().window.cells[shared.constant().index(old(reader)@.ticket) as int],
+            old(reader).id() == shared.constant().reader, !old(reader)@.parked,
+            old(view)@.contains(old(reader)@.seen),
+            shared.constant().index(old(reader)@.published) < shared.constant().window.cells.len(),
+            self.loc() == shared.constant().window.cells[shared.constant().index(old(reader)@.published) as int],
+            previous.is_some() == retained.is_some(),
+            if let Some(prior) = previous {
+                &&& old(reader)@.loaned()
+                &&& old(reader)@.claim == Some(FrontClaim {
+                    slot: self.loc(), stamp: prior.read.timestamp, history: (shared.constant().claim_history)(prior.point),
+                })
+                &&& prior.at(self.loc(), old(reader)@.published, shared.constant().index(old(reader)@.published),
+                    shared.constant().vacancy, prior.before, prior.after)
+                &&& prior.publication.is_some() &&& prior.follows_vacancy_floor(old(reader)@.seen)
+                &&& *retained.unwrap() == prior.point &&& old(view)@.contains(prior.after)
+                &&& (shared.constant().payload)(prior.word)
+            } else {
+                old(reader)@.at_published_head()
+            },
         ensures
-            out.1@.at(self.loc(), old(reader)@.ticket, shared.constant().index(old(reader)@.ticket),
+            out.1@.at(self.loc(), old(reader)@.published, shared.constant().index(old(reader)@.published),
                 shared.constant().vacancy, old(view)@, final(view)@),
             out.1@.follows_vacancy_floor(old(reader)@.seen),
-            out.1@.word == result, out.0@.is_none() == out.1@.publication.is_none(),
+            out.1@.word == result,
+            previous.is_none() ==> out.0@.is_none() == out.1@.publication.is_none(),
             out.0@.is_none() == out.2@.is_none(),
             out.2@ matches Some(claim) ==> {
                 &&& Some(claim.registry()) == shared.constant().registry
@@ -154,7 +171,15 @@ impl PointerTag {
             result == shared.constant().vacancy || (shared.constant().payload)(result),
             final(reader).id() == old(reader).id(),
             final(reader)@.published == old(reader)@.published,
-            final(reader)@.seen == old(reader)@.seen, !final(reader)@.loaned(), !final(reader)@.parked,
+            final(reader)@.seen == old(reader)@.seen, !final(reader)@.parked,
+            final(reader)@.loaned() == old(reader)@.loaned(),
+            previous matches Some(prior) ==> {
+                &&& out.0@.is_none()
+                &&& out.1@.point == prior.point
+                &&& out.1@.publication == prior.publication
+                &&& out.1@.read.timestamp == prior.read.timestamp
+                &&& out.1@.read.message_view == prior.read.message_view
+            },
             final(view)@.contains(old(view)@),
             out.0@.is_none() ==> final(reader)@ == old(reader)@,
             out.0@.is_some() ==> {
@@ -173,26 +198,38 @@ impl PointerTag {
             let observed;
             open_atomic_invariant!(shared.inner() => live => {
                 let ghost key = shared.constant();
-                let ghost index = key.index(reader@.ticket);
+                let ghost index = key.index(reader@.published);
                 let ghost before = view@;
                 proof {
                     live_parts_valid(key, live);
                     physical_parts_valid(key, live.0);
                     live.0.1.1.1.0.0.agree(reader);
-                    assert(live.0.1.1.1.0.1@.is_none());
-                    assert(live.0.1.0.contains_key(index));
-                    assert(live.0.1.0[index].0.loc() == key.window.cells[index as int]);
+                    if previous.is_none() {
+                        assert(live.0.1.1.1.0.1@.is_none());
+                        assert(live.0.1.0.contains_key(index));
+                        assert(live.0.1.0[index].0.loc() == key.window.cells[index as int]);
+                    }
                 }
-                let tracked (point, _) = live.0.1.0.tracked_borrow(index);
+                let tracked point = if retained.is_some() {
+                    retained.tracked_unwrap()
+                } else {
+                    &live.0.1.0.tracked_borrow(index).0
+                };
                 let (raw, Ghost(read)) = self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point));
                 observed = raw;
                 proof {
-                    let tracked (next, transferred, Ghost(load), claim) =
-                        receive_live(key, live, reader, before, view@, raw, read);
-                    live = next;
-                    owned = transferred;
-                    receipt = load;
-                    claimed = claim;
+                    if let Some(prior) = previous {
+                        receipt = record_front_reacquire(prior, key.vacancy, before, view@, raw, read);
+                        owned = None;
+                        claimed = None;
+                    } else {
+                        let tracked (next, transferred, Ghost(load), claim) =
+                            receive_live(key, live, reader, before, view@, raw, read);
+                        live = next;
+                        owned = transferred;
+                        receipt = load;
+                        claimed = claim;
+                    }
                 }
             });
             observed

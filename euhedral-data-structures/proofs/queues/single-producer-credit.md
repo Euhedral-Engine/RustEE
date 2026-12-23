@@ -4,6 +4,17 @@ Each active chunk grants one window from its starting position. After
 exhausting that window, the producer can renew its credit once it has
 seen the consumer enter the chunk.
 
+An unbounded producer can grow when its observations give it no usable
+slot. The [native offer and fill paths](../../src/queues/core.rs) make
+this decision at credit exhaustion. If the consumer's entry into the
+current chunk is still unobserved after checking the marker, the producer
+links a successor without sampling the head. Otherwise it samples the
+head and grows only if that sample grants no credit. Space can already
+exist or open before linking. Neither path requires a second check.
+The [source audit](../../../euhedral-hashing/tests/verus_trust/rules.rs)
+checks these branches. The [stalled consumer test](../../tests/spsc_queue.rs)
+exercises repeated growth before entry and credit reuse afterward.
+
 ## Verified guarantees
 
 - The [native marker accesses](../../src/queues/sp_access/native/entry.rs) bind the
@@ -18,17 +29,19 @@ seen the consumer enter the chunk.
   the marker right and its own head right. The producer
   first [selects the live tail chunk](../../src/queues/core/storage/entry.rs)
   with the existing Relaxed cursor load. An Acquire of the marker's
-  reset leaves the producer waiting. An Acquire of `true` reads the
+  reset leaves entry unconfirmed. An Acquire of `true` reads the
   same activation's Release and records that exact boundary in the cache.
 - The [credit proof](../../src/queues/verus/sp_credit.rs) uses the
   boundary head for the first renewal and the accepted head sample
   for subsequent renewals. A coherent sample at exhaustion lies within
-  one window of the tail. The signed wrapping subtraction gives the
-  exact available credit for that sample across ticket wrap. A
-  renewal returns the exact result of the credit calculation for its
-  Acquire sample. A positive result publishes the calculated epoch and
-  keeps the accepted sample as its next origin. A refusal leaves the
-  epoch and cached origin intact.
+  one window of the tail. The specification uses signed wrapping
+  subtraction to calculate available credit. The native check grants
+  credit when the unsigned distance from head to tail is less than
+  the window. The [equivalence proof](../../src/queues/verus/ticket_period.rs)
+  covers ticket wrap for every nonnegative window. A renewal uses
+  the exact credit for its Acquire sample. A positive result publishes
+  the calculated epoch and keeps the accepted sample as its next
+  origin. A refusal leaves the epoch and cached origin intact.
 - Initialization binds the producer's tail and epoch histories to the
   queue's head and configured window. The producer reads the latest
   tail and epoch writes when its view covers both timestamps. A

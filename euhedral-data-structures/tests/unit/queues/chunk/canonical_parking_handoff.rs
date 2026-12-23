@@ -4,11 +4,11 @@
 use crate::queues::chunk::compact_payload::parked_front::ParkedCompactFront;
 use crate::queues::chunk::compact_payload::physical::{PublicationParts, packed_item};
 use crate::queues::chunk::{CompactPointer, PointerSlot};
+use crate::queues::consumer_claim::Checkout;
 use crate::queues::consumer_reader::ReaderLease;
 use crate::queues::core::Core;
 use crate::queues::role_access::RoleRight;
 use crate::queues::verus::publication_registry::EnqueuedPublication;
-use crate::queues::verus::sp_credit::sees_latest;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use std::sync::Arc;
 use vstd::invariant::OpenInvariantCredit;
@@ -18,9 +18,11 @@ use vstd::prelude::*;
 #[verus_spec(
     with Tracked(view): Tracked<&mut ViewSeen>, Tracked(take): Tracked<OpenInvariantCredit>,
         Tracked(repack): Tracked<(OpenInvariantCredit, OpenInvariantCredit)>,
+        Tracked(access): Tracked<&Checkout>,
         Tracked(right): Tracked<RoleRight>, Tracked(lease): Tracked<ReaderLease>,
         Tracked(enqueued): Tracked<&EnqueuedPublication<PublicationParts<T>, *mut u8>>
     requires
+        access.id() == owner.role_fields().consumer_flag().checkout_id(), access@.is_none(),
         !owner.without_bounded_protocol(),
         owner.compact_bounded_protocol().matches_core(&**owner),
         owner.reader_enrolled(owner.compact_bounded_protocol().reader_id()),
@@ -45,9 +47,10 @@ fn the_real_checkout_recovers_the_matching_parked_publication<T: CompactPointer>
     proof_decl! {
         let ghost before_release = view@;
         let ghost _release;
+        let tracked _flag_released;
     }
     {
-        proof_with! { Tracked(right), Tracked(&mut *view), Tracked(Some(lease)), Tracked(None) => Ghost(_release) }
+        proof_with! { Tracked(right), Tracked(&mut *view), Tracked(Some(lease)), Tracked(None), Tracked(&mut None) => (Ghost(_release), Tracked(_flag_released)) }
         flag.release()
     }
     proof_decl! {
@@ -58,9 +61,10 @@ fn the_real_checkout_recovers_the_matching_parked_publication<T: CompactPointer>
         let ghost observed;
         let tracked lease;
         let tracked _writer;
+        let tracked _refusal;
     }
     let acquired = {
-        proof_with! { Tracked(&mut *view), Tracked(None), enrollment => (Tracked(right), Ghost(observed), Tracked(lease), Tracked(_writer)) }
+        proof_with! { Tracked(&mut *view), Tracked(None), enrollment, Tracked(Some(access)), Tracked(&mut None) => (Tracked(right), Ghost(observed), Tracked(lease), Tracked(_writer), Tracked(_refusal)) }
         flag.try_take()
     };
 
@@ -72,25 +76,20 @@ fn the_real_checkout_recovers_the_matching_parked_publication<T: CompactPointer>
             let tracked returned = if lease.parking_receipt().is_some() && lease.parking_receipt().unwrap().mark().is_some() {
                 let ghost prior = lease.parking_receipt().unwrap();
                 let tracked (Ghost(head), mut reader, mut receipt) = lease.into_reissued(flag.id(), fresh.stamp());
-                let ghost claim = reader@.claim.unwrap();
                 assert(observed.0.load_message_view.contains(reader@.seen));
-                let tracked (publication, readable, Ghost(point)) =
+                let tracked restored =
                     ParkedCompactFront::resume_current(&**owner, state, take, &reader, &mut receipt, &fresh, *view);
-                let ghost index = state.shared_key().index(publication.record().ticket);
-                let ghost slot = state.slot_values()[index as int];
-                assert(readable.matches(&slot, point));
-                assert(readable.stamp() == claim.stamp);
-                assert(sees_latest(point, view@, readable.stamp()));
-                if publication.registry() == enqueued.registry() && publication.record().ticket == enqueued.record().ticket {
-                    publication.agrees_with(enqueued);
-                    assert(readable.item() == packed_item(enqueued.record().payload));
-                    assert(readable.raw() == enqueued.record().message.word);
-                    assert(readable.stamp() == enqueued.record().message.stamp);
+                if restored.registry() == enqueued.registry() && restored.ticket() == enqueued.record().ticket {
+                    let ghost index = state.shared_key().index(reader@.published);
+                    let ghost slot = state.slot_values()[index as int];
+                    restored.agrees_with(&slot, state, reader, enqueued);
+                    assert(restored.item() == packed_item(enqueued.record().payload));
+                    assert(restored.payload() == enqueued.record().payload);
                 }
                 let tracked (view_credit, park_credit) = repack;
                 let ghost before_park = view@;
-                *view = ParkedCompactFront::park_current(&**owner, point, state, view_credit, park_credit,
-                    &mut reader, &mut receipt, &fresh, *view, publication, readable);
+                *view = ParkedCompactFront::park_current(&**owner, state, view_credit, park_credit,
+                    &mut reader, &mut receipt, &fresh, *view, restored);
                 ThreadView::contains_trans(view@, before_park, fresh.required_view());
                 ThreadView::contains_refl(view@);
                 let tracked lease = ReaderLease::bind(head, flag.id(), fresh.stamp(), Some(prior.id()), reader);
@@ -105,8 +104,9 @@ fn the_real_checkout_recovers_the_matching_parked_publication<T: CompactPointer>
             assert(flag.reader_head() == Some(returned.head()));
             assert(view@.contains(returned.required_view()));
             let ghost _released;
+            let tracked _flag_released;
         }
-        proof_with! { Tracked(fresh), Tracked(&mut *view), Tracked(Some(returned)), Tracked(None) => Ghost(_released) }
+        proof_with! { Tracked(fresh), Tracked(&mut *view), Tracked(Some(returned)), Tracked(None), Tracked(&mut None) => (Ghost(_released), Tracked(_flag_released)) }
         flag.release();
     }
 }

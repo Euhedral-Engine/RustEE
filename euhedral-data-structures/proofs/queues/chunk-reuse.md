@@ -116,16 +116,16 @@ says only that the pool's predicate equals `live_accepts` for some kind: the
 consumer does not know the producer type, and a caller cannot pick the kind,
 because the equation has to hold for the pool it already holds. If the consumer
 path later needs the kind itself, it must be carried in the recycler custody,
-not read from that existential. The
-consumer builds the packet when it retires the predecessor, and the pop hands the
+not read from that existential. The consumer builds the packet when it retires the predecessor, and the pop hands the
 chunk out with the view it was sealed at, so the allocator can recover the
 packet for that exact chunk. Allocation itself is proven (see below); the
 resize caller is not composed yet, and the growing slot loop that calls the
-allocator and `Core::link` in production is not built. The return and
+allocator and `Growing::link` in production is not built. The return and
 allocation roles must retain their side rights through handoff and final
 cleanup.
 
-The linked handoff fixture (`growing_boundary/linked_handoff.rs`) runs one
+The linked handoff fixture (`core/linked_handoff.rs`) uses the unbounded
+receiver returned by `Core::growing`. For a drained predecessor it runs one
 single-producer allocation and link, one consumer acquire of the LINK word,
 and, if that acquire reads LINK, the consumer's `sc_advance_chunk`. The
 producer and consumer keep separate views. The consumer already sees the
@@ -164,6 +164,10 @@ permits fresh allocation. A full or disabled recycler drops a refused
 chunk. No particular retired chunk has to come back. Both allocation
 paths produce a live lease and a vacant packet for the queue's slot count.
 
+The same constant that selects the allocator path selects the recycler
+predicate. Single-producer growth uses the resetting form. Multi-producer
+resize uses the already-entered form.
+
 A single producer presents its exhausted tickets and borrows a claim on
 the active marker's location and reset stamp. An invariant holds the active
 entry right. On either allocation path, opening the invariant compares
@@ -189,31 +193,20 @@ in `chunk/empty_slots.rs`; the entries are checked by `tagged_entry_vacant` and
 
 ### Linking at a vacant slot
 
-`Core::link` (`core/assembly/chunk_link.rs`) is proven. It takes the chunk's
-lease, the fresh chunk's lease, the old chunk's successor word at its empty
-history, the view, the entry right for a single-producer restage, and one
-`SlotRight`. The slot right is the link cell (the payload permission), the
-link-word permission with the stamp of its latest empty write, and the
-`Initialization` remainder that satisfies `slots_vacant_but` at that slot's
-index; `vacant_at(chunk, index, stamp)` states it. It returns the staged
-successor, the LINK publication and the released-successor receipt. The slot
-reached is `slot_index(position)`, and the receipt's successor write names the
-slot's physical cell, so the receipt names chunk, slot and position.
+`Growing::link` takes the predecessor and successor leases, the empty
+successor word, and a right to the vacant link slot. For single-producer
+growth it also takes the successor's entry right. It stages the successor,
+then publishes LINK through the tagged byte or the compact pointer sentinel.
+The publication names the physical cell selected by `slot_index(position)`.
+Ring positions can map to the same cell. The publication alone does not
+identify a unique logical position.
 
-`S::link` is gone from the slot trait; `S::publish_linked` (tagged: the byte
-tag's `publish_link`; compact: the pointer tag's `publish_link` with the
-marker `null_mut().with_addr(LINK_ADDRESS)`) is the proven dispatch. The
-receipt types have plain stand-ins in `boxed_storage.rs`.
+The checked call returns the staged successor and LINK publication. Its
+staged link has no producer cursor source. The call neither binds that cursor
+nor establishes a released-successor receipt for advancing the producer.
 
-From item "One right per slot": `Sealed::slot_parts` turns one `VacantSlot` into
-its cell, link word and stamp; `slot_right` builds the `SlotRight` from a
-remainder and a vacant slot, and `slot_right_seen` carries the latest-write and
-message-view facts to any later view. The entries of a vacant chunk now record
-that the view they are seen under contains the message view of the latest empty
-write, which `Core::link` needs and `complete_vacancy` now requires.
-
-OPEN: no proven or trusted code mints a `SlotRight` for the live tail slot.
-`sp_make_room` stays native and unproven. The supplier is the growing slot loop
-for a single-producer queue (its ledger cuts the right from the chunk's
-`Initialization` with `take_slot` or `assemble_but`) and the producer link for a
-multi-producer queue.
+The slot right includes the vacancy of every other slot. The checked
+handoff therefore covers a drained predecessor. A producer can also link
+while earlier payloads remain unread. Covering that case requires the
+live slot ledger to keep each unread payload's permission and collect
+the remaining vacancies as the consumer reaches the link.

@@ -328,8 +328,8 @@ impl<N: Linked> TakeAllStack<N> {
         {
             // SAFETY: the caller owns this node's link and keeps the node valid.
             unsafe {
-                let (lease, seen) = raw::incoming_link(node);
-                checked::push(&self.head, node, lease, seen).0
+                let (lease, seen, fresh) = raw::incoming_link(node);
+                checked::push(&self.head, node, lease, seen, fresh).0
             }
         }
         #[cfg(loom)]

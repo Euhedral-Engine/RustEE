@@ -2,12 +2,14 @@
 //! Acquires and returns the exclusive token at the native claim flag.
 
 use super::IsThread;
-use super::SlotToken;
 #[cfg(verus_keep_ghost)]
 use super::ownership::{
     ClaimOwnership, ReleaseData, append_message, claim_history, initialized, released_claim,
     successful_claim,
 };
+#[cfg(verus_keep_ghost)]
+use super::slot_occupancy::SlotSide;
+use super::{SlotToken, Visit};
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::PAtomicWeakBool;
 #[cfg(verus_keep_ghost)]
@@ -26,6 +28,8 @@ use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::cell::CellId;
 #[cfg(verus_keep_ghost)]
 use vstd::invariant::OpenInvariantCredit;
+#[cfg(verus_keep_ghost)]
+use vstd::modes::tracked_swap;
 use vstd::open_atomic_invariant;
 #[cfg(verus_keep_ghost)]
 use vstd::open_atomic_invariant_in_proof;
@@ -108,6 +112,13 @@ impl<T> ClaimFlag<T> {
 
     pub closed spec fn occupant_owner(&self) -> Option<InstanceId> {
         self.inv@.constant().6
+    }
+
+    /// What a claim leaves in the slot and its release takes back: a visit, where the slot has an
+    /// occupant owner.
+    pub open spec fn lends(&self, visit: Option<SlotToken>) -> bool {
+        &&& visit.is_some() == self.occupant_owner().is_some()
+        &&& visit.is_some() ==> visit.unwrap().holds_visit(self.occupant_owner().unwrap())
     }
 
     pub closed spec fn payload_identity(&self, value: T) -> Option<nat> {
@@ -245,7 +256,8 @@ impl<T> ClaimFlag<T> {
         Ghost(identity): Ghost<spec_fn(T) -> Option<nat>>,
     ) -> (flag: Self)
         requires predicate(*payload.value()), release(*payload.value(), None),
-            occupancy.is_some() ==> occupancy.unwrap().value() == identity(*payload.value()),
+            occupancy.is_some() ==> occupancy.unwrap().holds_slot(occupancy.unwrap().instance_id())
+                && occupancy.unwrap().value() == identity(*payload.value()),
         ensures
             flag.wf(),
             flag.namespace() == namespace,
@@ -299,10 +311,13 @@ impl<T> ClaimFlag<T> {
         &self,
         order: &mut LocalOrder,
         Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(visit): Tracked<&mut Visit>,
     ) -> ((claimed, token, attempt, thread, failed, occupancy): ClaimResult<T>)
         requires
             self.wf(),
+            self.lends(old(visit)@),
         ensures
+            final(visit)@ == if claimed { None } else { old(visit)@ },
             final(view)@.contains(old(view)@),
             claimed == token@.is_some(),
             !claimed == failed@.is_some(),
@@ -313,7 +328,7 @@ impl<T> ClaimFlag<T> {
                 &&& self.valid(*token@.unwrap().1.value())
                 &&& occupancy@.is_some() == self.occupant_owner().is_some()
                 &&& occupancy@.is_some() ==> {
-                    &&& Some(occupancy@.unwrap().instance_id()) == self.occupant_owner()
+                    &&& occupancy@.unwrap().holds_slot(self.occupant_owner().unwrap())
                     &&& occupancy@.unwrap().value() == self.payload_identity(*token@.unwrap().1.value())
                 }
                 &&& final(view)@.contains(token@.unwrap().0.value().1)
@@ -368,8 +383,8 @@ impl<T> ClaimFlag<T> {
                         let tracked acquired = frozen.into_inner(*view);
                         token = Some((held, acquired));
                         last_site = None;
-                        occupancy = in_slot;
-                        in_slot = None;
+                        tracked_swap(&mut in_slot, visit.borrow_mut());
+                        tracked_swap(&mut occupancy, visit.borrow_mut());
                         self.instance@.atomic().get_timestamp_loc(points_to, view@);
                     }
                     claimed = true;
@@ -394,41 +409,42 @@ impl<T> ClaimFlag<T> {
         &self,
         order: &mut LocalOrder,
         Tracked(view): Tracked<&mut ViewSeen>,
-        Tracked(held): Tracked<ClaimToken>,
-        Tracked(payload): Tracked<PayloadPointsTo<T>>,
+        Tracked(custody): Tracked<(ClaimToken, PayloadPointsTo<T>)>,
         Ghost(owner): Ghost<ReleaseOwner>,
-        resources: (Tracked<Option<ReleaseSite>>, Tracked<Option<SlotToken>>),
+        Tracked(site): Tracked<Option<ReleaseSite>>,
+        Tracked(occupancy): Tracked<&mut Visit>,
     ) -> ((unlock, thread, message, recorded): FlagRelease)
         requires
             self.wf(),
-            self.owns(held),
-            payload.id() == self.payload(),
-            self.valid(*payload.value()),
-            self.valid_release(*payload.value(), Some(owner)),
-            self.valid_site(owner, resources.0@),
-            resources.1@.is_some() == self.occupant_owner().is_some(),
-            resources.1@.is_some() ==> {
-                &&& Some(resources.1@.unwrap().instance_id()) == self.occupant_owner()
-                &&& resources.1@.unwrap().value() == self.payload_identity(*payload.value())
+            self.owns(custody.0),
+            custody.1.id() == self.payload(),
+            self.valid(*custody.1.value()),
+            self.valid_release(*custody.1.value(), Some(owner)),
+            self.valid_site(owner, site),
+            old(occupancy)@.is_some() == self.occupant_owner().is_some(),
+            old(occupancy)@.is_some() ==> {
+                &&& old(occupancy)@.unwrap().holds_slot(self.occupant_owner().unwrap())
+                &&& old(occupancy)@.unwrap().value() == self.payload_identity(*custody.1.value())
             },
             self.timestamp(old(view)@).is_some(),
-            held.value().0 <= self.timestamp(old(view)@).unwrap(),
-            old(view)@.contains(held.value().1),
+            custody.0.value().0 <= self.timestamp(old(view)@).unwrap(),
+            old(view)@.contains(custody.0.value().1),
         ensures
             final(view)@.contains(old(view)@),
             self.witnesses_release(message@, unlock@),
-            held.value().0 < message@.element().stamp,
+            custody.0.value().0 < message@.element().stamp,
             message@.element().owner == owner,
-            recorded@.is_some() == resources.0@.is_some(),
+            self.lends(final(occupancy)@),
+            recorded@.is_some() == site.is_some(),
             recorded@.is_some() ==> {
                 &&& Some(recorded@.unwrap().instance_id()) == self.registry()
                 &&& recorded@.unwrap().element() == (owner.operation, Some(message@.element()))
             },
-            message@.element().acquired == held.value(),
+            message@.element().acquired == custody.0.value(),
             message@.element().view == final(view)@,
             match unlock@.kind() {
                 EventKind::Write { location, timestamp, seq_cst } =>
-                    location == self.loc() && held.value().0 < timestamp && !seq_cst
+                    location == self.loc() && custody.0.value().0 < timestamp && !seq_cst
                     && self.timestamp(final(view)@).is_some() && timestamp <= self.timestamp(final(view)@).unwrap(),
                 _ => false,
             },
@@ -443,8 +459,8 @@ impl<T> ClaimFlag<T> {
         opens_invariants [self.namespace()]
         no_unwind
     {
-        let (Tracked(site), Tracked(occupancy)) = resources;
         broadcast use group_view_history;
+        let tracked (held, payload) = custody;
         let tracked (frozen, publish_at) = ViewAt::new_incl(payload, *view);
         proof { *view = publish_at; }
         let unlock;
@@ -452,7 +468,7 @@ impl<T> ClaimFlag<T> {
         let tracked message;
         let tracked recorded;
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
-            let tracked (mut points_to, (mut current, _)) = state;
+            let tracked (mut points_to, (mut current, (_, mut in_slot))) = state;
             let ghost before = points_to.hist();
             let ghost claim = held.value();
             proof {
@@ -473,7 +489,8 @@ impl<T> ClaimFlag<T> {
                 } else {
                     None
                 };
-                state = (points_to, (current, ((Some(frozen), recorded), occupancy)));
+                tracked_swap(&mut in_slot, occupancy.borrow_mut());
+                state = (points_to, (current, ((Some(frozen), recorded), in_slot)));
             }
             unlock = observed;
             thread = witness;

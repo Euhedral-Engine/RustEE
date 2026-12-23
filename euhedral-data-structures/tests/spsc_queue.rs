@@ -314,9 +314,12 @@ fn a_bounded_queue_holds_exactly_its_capacity() {
         &[1, 2, 3, 4, 5, 7, 8, 9, 100]
     };
     for &capacity in capacities {
-        let (queue, mut producer, _) = SpscQueue::bounded_with_handles(capacity);
+        let (queue, mut producer, consumer) = SpscQueue::bounded_with_handles(capacity);
 
         assert_eq!(queue.capacity(), capacity as u64);
+        assert_eq!(producer.capacity(), capacity as u64);
+        assert_eq!(consumer.capacity(), capacity as u64);
+        drop(consumer);
         for value in 0..capacity {
             assert_eq!(producer.offer(value), Ok(()), "capacity {capacity}");
         }
@@ -325,6 +328,7 @@ fn a_bounded_queue_holds_exactly_its_capacity() {
             Err(usize::MAX),
             "capacity {capacity}"
         );
+        assert_eq!(queue.chunks_allocated(), 0);
         assert_eq!(queue.size_long(), capacity as u64);
     }
 }
@@ -734,6 +738,8 @@ fn a_queue_created_without_handles_starts_with_both_roles_free() {
             .expect("initial consumer role must be free");
         assert!(queue.try_producer().is_none());
         assert!(queue.try_consumer().is_none());
+        assert_eq!(producer.capacity(), queue.capacity());
+        assert_eq!(consumer.capacity(), queue.capacity());
         producer.offer(1).unwrap();
         assert_eq!(consumer.poll(), Some(1));
     }

@@ -3,7 +3,7 @@
 
 #[cfg(verus_keep_ghost)]
 use crate::sync::claim_cell::ReleaseOwner;
-use crate::sync::claim_cell::{FailedRead, RecordedSite, ReleaseSite, ReleasedMessage};
+use crate::sync::claim_cell::{FailedRead, RecordedSite, ReleaseSite, ReleasedMessage, Visit};
 use crate::sync::{ClaimCell, ClaimGuard};
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::PAtomicWeakBool;
@@ -23,24 +23,27 @@ use vstd::open_atomic_invariant;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::Phase;
-#[cfg(verus_keep_ghost)]
 use super::ProtocolKey;
 #[cfg(verus_keep_ghost)]
 use super::fired_history::fire_history;
-use super::progress::{Pending, Progress};
-use super::{FireInvariant, IsThread, ProgressSeed};
+use super::progress::{Call, Pending, Progress};
+#[cfg(verus_keep_ghost)]
+use super::{CallState, Phase};
+use super::{FireInvariant, FirstClaim, IsThread, ProgressSeed};
 
 verus! {
 
 type RecheckResult = (
     bool, Ghost<Event>, Ghost<Event>, Ghost<Event>, Tracked<IsThread>, Tracked<ViewSeen>, Tracked<ReleasedMessage>, Tracked<RecordedSite>,
+    Tracked<Option<FirstClaim>>,
 );
 type FireAttempt<'a, T> = (
     bool, Option<ClaimGuard<'a, T>>, Ghost<Event>, Ghost<Option<Event>>, Tracked<Option<FailedRead>>, Tracked<ViewSeen>, Tracked<Pending>, Tracked<RecordedSite>,
+    Tracked<FirstClaim>,
 );
 type RetryResult<'a, T> = (
     bool, Option<ClaimGuard<'a, T>>, Ghost<Event>, Ghost<Event>, Ghost<Event>, Ghost<Option<Event>>, Tracked<Option<FailedRead>>, Tracked<ViewSeen>, Tracked<Pending>, Tracked<ReleasedMessage>, Tracked<RecordedSite>,
+    Tracked<Option<FirstClaim>>,
 );
 
 pub(super) struct FiredFlag {
@@ -57,6 +60,7 @@ impl FiredFlag {
         &&& self.ledger().namespace() == self.namespace()
         &&& self.ledger().key().initial == self.initial()
         &&& self.ledger().key().publication == self.inv@.constant().0
+        &&& self.inv@.constant().2 == self.ledger().id()
     }
 
     #[inline]
@@ -122,7 +126,7 @@ impl FiredFlag {
         seed: Tracked<ProgressSeed>,
         Ghost(namespace): Ghost<int>,
     ) -> (flag: Self)
-        requires _slot.wf(), forall|key: ProtocolKey| #[trigger] seed@.wf(key),
+        requires _slot.intact(), forall|key: ProtocolKey| #[trigger] seed@.wf(key),
         ensures
             flag.wf(),
             flag.namespace() == namespace,
@@ -140,12 +144,17 @@ impl FiredFlag {
                 implies t == initial by {
                 assert(history.get(t).is_some());
             }
+            assert forall|t: nat| #[trigger] history.contains_timestamp(t) implies t == initial by {
+                assert(history.get(t).is_some());
+            }
         }
         let ghost key = ProtocolKey {
             publication: points_to, initial, slot: _slot.location(), slot_instance: _slot.proof_instance(),
         };
-        let tracked inv = FireInvariant::new((points_to, initial), points_to, namespace);
-        let progress = Progress::new(seed, Ghost(namespace), Ghost(key));
+        let (progress, Tracked(gate)) = Progress::new(seed, Ghost(namespace), Ghost(key));
+        let tracked inv = FireInvariant::new(
+            (points_to, initial, progress.id()), (points_to, (Some(gate), None)), namespace,
+        );
         FiredFlag { atomic, progress, inv: Tracked(inv) }
     }
 
@@ -154,9 +163,15 @@ impl FiredFlag {
         &self,
         local: &mut LocalOrder,
         Tracked(view): Tracked<&mut ViewSeen>,
-    ) -> ((already, publication, thread): (bool, Ghost<Event>, Tracked<IsThread>))
-        requires self.wf(),
+        Tracked(ticket): Tracked<&Pending>,
+    ) -> ((already, publication, thread, claim): (bool, Ghost<Event>, Tracked<IsThread>, Tracked<FirstClaim>))
+        requires
+            self.wf(),
+            self.ledger().owns(*ticket),
+            ticket.element().1 == Phase::Publishing,
         ensures
+            claim@.instance_id() == self.ledger().id(),
+            !already ==> claim@.value() == ticket.element().0,
             publication@.occurred(),
             publication@.thread() == thread@@,
             final(local).last() == Some(publication@),
@@ -181,10 +196,11 @@ impl FiredFlag {
         let already;
         let publication;
         let thread;
-        open_atomic_invariant!(self.inv.borrow().inner() => points_to => {
-            let ghost before = points_to.hist();
+        let tracked claim;
+        open_atomic_invariant!(self.inv.borrow().inner() => state => {
+            let ghost before = state.0.hist();
             let (previous, Ghost(update), written, witness) = self.atomic.swap_sc_event(
-                true, local, Tracked(view), Tracked(&mut points_to),
+                true, local, Tracked(view), Tracked(&mut state.0),
             );
             proof {
                 let ghost source = update.load_timestamp;
@@ -192,13 +208,14 @@ impl FiredFlag {
                 assert(before.get_value(source) == Some(previous));
                 assert(before.get(source).is_some());
                 assert(before.contains_timestamp(source));
+                assert(!before.contains_timestamp(source + 1));
                 if previous {
                     assert(self.initial() < source);
                 } else {
                     assert(source == self.initial());
                 }
-                self.inv@.constant().0.get_timestamp_loc(points_to, view@);
-                let ghost after = points_to.hist();
+                self.inv@.constant().0.get_timestamp_loc(state.0, view@);
+                let ghost after = state.0.hist();
                 assert forall|t: nat| #[trigger] after.contains_timestamp(t)
                     implies self.initial() <= t by {
                     if t != source + 1 {
@@ -210,12 +227,22 @@ impl FiredFlag {
                     assert(t != source + 1);
                     assert(before.get_value(t) == Some(false));
                 }
+                if previous {
+                    assert(state.1.0.is_none());
+                    claim = *state.1.1.tracked_borrow();
+                } else {
+                    assert(state.1.1.is_none());
+                    let tracked gate = state.1.0.tracked_take();
+                    claim = self.tracked_ledger().claim_first(ticket, gate);
+                    state.1.1 = Some(claim);
+                    assert(after.contains_timestamp(self.initial() + 1));
+                }
             }
             already = previous;
             publication = written;
             thread = witness;
         });
-        (already, publication, thread)
+        (already, publication, thread, Tracked(claim))
     }
 
     #[inline]
@@ -223,9 +250,11 @@ impl FiredFlag {
         &self,
         local: &mut LocalOrder,
         Tracked(view): Tracked<&mut ViewSeen>,
-    ) -> ((fired, read, thread): (bool, Ghost<Event>, Tracked<IsThread>))
+    ) -> ((fired, read, thread, claim): (bool, Ghost<Event>, Tracked<IsThread>, Tracked<Option<FirstClaim>>))
         requires self.wf(),
         ensures
+            claim@.is_some() == fired,
+            fired ==> claim@.unwrap().instance_id() == self.ledger().id(),
             read@.occurred(),
             final(view)@.contains(old(view)@),
             read@.thread() == thread@@,
@@ -248,29 +277,33 @@ impl FiredFlag {
         let fired;
         let read;
         let thread;
-        open_atomic_invariant!(self.inv.borrow().inner() => points_to => {
+        let tracked claim;
+        open_atomic_invariant!(self.inv.borrow().inner() => state => {
             let ghost before = view@;
             let (value, Ghost(load), observed, witness) = self.atomic.load_sc_event(
-                local, Tracked(view), Tracked(&points_to),
+                local, Tracked(view), Tracked(&state.0),
             );
             proof {
-                self.inv@.constant().0.get_timestamp_loc(points_to, before);
-                let ghost history = points_to.hist();
+                self.inv@.constant().0.get_timestamp_loc(state.0, before);
+                let ghost history = state.0.hist();
                 assert(fire_history(history, self.initial()));
                 assert(history.get_value(load.timestamp) == Some(value));
                 assert(history.get(load.timestamp).is_some());
                 assert(history.contains_timestamp(load.timestamp));
                 if value {
                     assert(self.initial() < load.timestamp);
+                    assert(state.1.0.is_none());
+                    claim = Some(*state.1.1.tracked_borrow());
                 } else {
                     assert(load.timestamp == self.initial());
+                    claim = None;
                 }
             }
             fired = value;
             read = observed;
             thread = witness;
         });
-        (fired, read, thread)
+        (fired, read, thread, Tracked(claim))
     }
 
     #[inline]
@@ -280,7 +313,8 @@ impl FiredFlag {
         local: &mut LocalOrder,
         Tracked(initial_view): Tracked<ViewSeen>,
         Tracked(site): Tracked<ReleaseSite>,
-    ) -> ((fired, unlock, fence, read, witness, view, message, recorded): RecheckResult)
+        visit: Tracked<&mut Visit>,
+    ) -> ((fired, unlock, fence, read, witness, view, message, recorded, claim): RecheckResult)
         requires
             self.wf(),
             slot.active(),
@@ -290,6 +324,9 @@ impl FiredFlag {
             slot.cell().valid_site(ReleaseOwner::registration(site.site.element()), Some(site)),
             slot.cell().valid_release(*slot.payload_value(), Some(ReleaseOwner::registration(site.site.element()))),
         ensures
+            claim@.is_some() == fired,
+            fired ==> claim@.unwrap().instance_id() == self.ledger().id(),
+            slot.cell().lends(final(visit@)@),
             slot.cell().witnesses_release(message@, unlock@),
             message@.element().owner == ReleaseOwner::registration(site.site.element()),
             Some(recorded@.instance_id()) == slot.cell().registry(),
@@ -326,7 +363,7 @@ impl FiredFlag {
         let ghost claim_view = slot.claim_view();
         let ghost owner = ReleaseOwner::registration(site.site.element());
         let (unlock, fence, _fencing, Tracked(mut view), message, Tracked(recorded)) =
-            slot.release_seq_cst_with_view(local, Tracked(initial_view), Ghost(owner), Tracked(Some(site)));
+            slot.release_seq_cst_with_view(local, Tracked(initial_view), Ghost(owner), Tracked(Some(site)), visit);
         let ghost released_at = view@;
         proof {
             if self.timestamp(claim_view).is_some() {
@@ -334,12 +371,12 @@ impl FiredFlag {
                 self.timestamp_monotone(claim_view, released_at);
             }
         }
-        let (fired, read, _rechecking) = self.recheck(local, Tracked(&mut view));
+        let (fired, read, _rechecking, Tracked(claim)) = self.recheck(local, Tracked(&mut view));
         proof {
             _fencing.get().agrees(_rechecking.get());
             cell.timestamp_monotone(released_at, view@);
         }
-        (fired, unlock, fence, read, _rechecking, Tracked(view), message, Tracked(recorded.tracked_unwrap()))
+        (fired, unlock, fence, read, _rechecking, Tracked(view), message, Tracked(recorded.tracked_unwrap()), Tracked(claim))
     }
 
     #[inline]
@@ -347,19 +384,32 @@ impl FiredFlag {
         &self,
         slot: &'a ClaimCell<T>,
         local: &mut LocalOrder,
-    ) -> ((already, guard, publication, attempted, failed, final_view, ticket, recorded): FireAttempt<'a, T>)
+        Tracked(call): Tracked<&mut Call>,
+    ) -> ((already, guard, publication, attempted, failed, final_view, ticket, recorded, claim): FireAttempt<'a, T>)
         requires
             self.wf(),
-            slot.wf(),
+            slot.intact(),
+            slot.occupant_owner() == Some(self.ledger().occupant_owner()),
+            self.ledger().call_is(*old(call), CallState::idle()),
         ensures
+            self.ledger().call_is(*final(call), CallState::busy(ticket@.element().0)),
+            claim@.instance_id() == self.ledger().id(),
+            !already ==> claim@.value() == ticket@.element().0,
             self.ledger().owns(ticket@),
             ticket@.callbacks().is_empty(),
+            ticket@.ran().is_empty(),
+            ticket@.visit@.is_some() == guard.is_none(),
             recorded@.instance_id() == self.ledger().registry(),
             recorded@.element() == (ticket@.element().0, None),
             ticket@.element().1 == if already { Phase::Publishing } else { Phase::Claiming },
             publication@.occurred(),
             publication@.execution() == euhedral_weak_memory::atomic_weak::full_fence::execution(),
             already ==> guard.is_none() && attempted@.is_none() && failed@.is_none(),
+            already ==> match publication@.kind() {
+                EventKind::Write { location, timestamp, seq_cst } =>
+                    location == self.loc() && seq_cst && self.initial() + 1 < timestamp,
+                _ => false,
+            },
             !already ==> {
                 &&& attempted@.is_some()
                 &&& attempted@.unwrap().occurred()
@@ -388,16 +438,19 @@ impl FiredFlag {
         no_unwind
     {
         broadcast use group_view_history;
-        let (ticket, recorded) = self.progress().begin_fire();
+        let (ticket, recorded) = self.progress().begin_fire(Tracked(call));
         let tracked mut view = ViewSeen::new();
-        let (already, publication, _publisher) = self.publish(local, Tracked(&mut view));
+        let (already, publication, _publisher, claim) = self.publish(local, Tracked(&mut view), Tracked(ticket.borrow()));
         if already {
-            return (already, None, publication, Ghost(None), Tracked(None), Tracked(view), ticket, recorded);
+            return (already, None, publication, Ghost(None), Tracked(None), Tracked(view), ticket, recorded, claim);
         }
-        let ticket = self.progress().advance(ticket, Ghost(Phase::Claiming));
+        let Tracked(mut ticket) = self.progress().advance(ticket, Ghost(Phase::Claiming));
         let ghost published_view = view@;
-        let (guard, _claim, _claimer, failed) = slot.try_claim_event(local, Tracked(&mut view));
+        let ghost entered = ticket;
+        proof { self.ledger().visit_custody(entered, entered.visit); }
+        let (guard, _claim, _claimer, failed) = slot.try_claim_visiting(local, Tracked(&mut view), Tracked(&mut ticket.visit));
         proof {
+            self.ledger().visit_custody(entered, ticket.visit);
             _publisher.get().agrees(_claimer.get());
             if guard.is_some() {
                 let acquired = guard.unwrap().claim_view();
@@ -405,7 +458,7 @@ impl FiredFlag {
                 self.inv@.constant().0.get_timestamp_monotonic(acquired, published_view);
             }
         }
-        (already, guard, publication, Ghost(Some(_claim@)), failed, Tracked(view), ticket, recorded)
+        (already, guard, publication, Ghost(Some(_claim@)), failed, Tracked(view), Tracked(ticket), recorded, claim)
     }
 
     #[inline]
@@ -415,31 +468,36 @@ impl FiredFlag {
         guard: ClaimGuard<'a, T>,
         local: &mut LocalOrder,
         Tracked(initial_view): Tracked<ViewSeen>,
-        ticket: Tracked<Pending>,
+        Tracked(ticket): Tracked<Pending>,
         site: Tracked<ReleaseSite>,
-    ) -> ((fired, claimed, unlock, fence, read, retry, failed, final_view, pending, message, recorded): RetryResult<'a, T>)
+    ) -> ((fired, claimed, unlock, fence, read, retry, failed, final_view, pending, message, recorded, fire_claim): RetryResult<'a, T>)
         requires
             self.wf(),
-            slot.wf(),
+            slot.intact(),
+            slot.occupant_owner() == Some(self.ledger().occupant_owner()),
             guard.active(),
             guard.custody_matches(),
             guard.ready(initial_view@),
             guard.cell() == slot,
             slot.valid(*guard.payload_value()),
-            site@.site.element() == ticket@.element().0,
-            slot.valid_site(ReleaseOwner::registration(ticket@.element().0), Some(site@)),
-            slot.valid_release(*guard.payload_value(), Some(ReleaseOwner::registration(ticket@.element().0))),
-            self.ledger().owns(ticket@),
-            ticket@.element().1 == Phase::Rechecking,
+            site@.site.element() == ticket.element().0,
+            slot.valid_site(ReleaseOwner::registration(ticket.element().0), Some(site@)),
+            slot.valid_release(*guard.payload_value(), Some(ReleaseOwner::registration(ticket.element().0))),
+            self.ledger().owns(ticket),
+            ticket.element().1 == Phase::Rechecking,
         ensures
+            fire_claim@.is_some() == fired,
+            fired ==> fire_claim@.unwrap().instance_id() == self.ledger().id(),
             self.ledger().owns(pending@),
-            pending@.element().0 == ticket@.element().0,
-            pending@.callbacks() == ticket@.callbacks(),
+            pending@.element().0 == ticket.element().0,
+            pending@.callbacks() == ticket.callbacks(),
+            pending@.ran() == ticket.ran(),
+            pending@.visit@.is_some() == claimed.is_none(),
             pending@.element().1 == if fired { Phase::Retrying } else { Phase::Rechecking },
             slot.witnesses_release(message@, unlock@),
-            message@.element().owner == ReleaseOwner::registration(ticket@.element().0),
+            message@.element().owner == ReleaseOwner::registration(ticket.element().0),
             Some(recorded@.instance_id()) == slot.registry(),
-            recorded@.element() == (ticket@.element().0, Some(message@.element())),
+            recorded@.element() == (ticket.element().0, Some(message@.element())),
             message@.element().acquired == (guard.claim_timestamp(), guard.claim_view()),
             unlock@.occurred(),
             fence@.occurred(),
@@ -497,16 +555,22 @@ impl FiredFlag {
                 self.timestamp_monotone(guard.claim_view(), initial_view@);
             }
         }
-        let (fired, unlock, fence, read, _rechecking, Tracked(mut view), message, recorded) = self.recheck_after_releasing(
-            guard, local, Tracked(initial_view), site,
+        let tracked mut ticket = ticket;
+        let ghost holding = ticket;
+        let (fired, unlock, fence, read, _rechecking, Tracked(mut view), message, recorded, Tracked(fire_claim)) = self.recheck_after_releasing(
+            guard, local, Tracked(initial_view), site, Tracked(&mut ticket.visit),
         );
+        proof { self.ledger().visit_custody(holding, ticket.visit); }
         if !fired {
-            return (fired, None, unlock, fence, read, Ghost(None), Tracked(None), Tracked(view), ticket, message, recorded);
+            return (fired, None, unlock, fence, read, Ghost(None), Tracked(None), Tracked(view), Tracked(ticket), message, recorded, Tracked(fire_claim));
         }
-        let ticket = self.progress().advance(ticket, Ghost(Phase::Retrying));
+        let Tracked(mut ticket) = self.progress().advance(Tracked(ticket), Ghost(Phase::Retrying));
         let ghost retry_view = view@;
-        let (claimed, _attempt, _claiming, failed) = slot.try_claim_event(local, Tracked(&mut view));
+        let ghost entered = ticket;
+        proof { self.ledger().visit_custody(entered, entered.visit); }
+        let (claimed, _attempt, _claiming, failed) = slot.try_claim_visiting(local, Tracked(&mut view), Tracked(&mut ticket.visit));
         proof {
+            self.ledger().visit_custody(entered, ticket.visit);
             _rechecking.get().agrees(_claiming.get());
             assert(sequenced_before(read@, _attempt@));
             assert(_attempt@.execution() == fence@.execution());
@@ -520,7 +584,7 @@ impl FiredFlag {
                 }
             }
         }
-        (fired, claimed, unlock, fence, read, Ghost(Some(_attempt@)), failed, Tracked(view), ticket, message, recorded)
+        (fired, claimed, unlock, fence, read, Ghost(Some(_attempt@)), failed, Tracked(view), Tracked(ticket), message, recorded, Tracked(fire_claim))
     }
 
     #[inline]
@@ -531,8 +595,8 @@ impl FiredFlag {
     {
         let tracked mut view = ViewSeen::new();
         let fired;
-        open_atomic_invariant!(self.inv.borrow().inner() => points_to => {
-            let (value, _) = self.atomic.load(Ordering::Relaxed, Tracked(&mut view), Tracked(&points_to));
+        open_atomic_invariant!(self.inv.borrow().inner() => state => {
+            let (value, _) = self.atomic.load(Ordering::Relaxed, Tracked(&mut view), Tracked(&state.0));
             fired = value;
         });
         fired

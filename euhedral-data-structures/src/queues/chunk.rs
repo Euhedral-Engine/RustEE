@@ -26,6 +26,10 @@ pub(super) mod successor;
 pub(super) mod tagged_allocation;
 pub(super) mod tagged_payload;
 
+#[path = "../../tests/unit/queues/chunk/growing_boundary/linked_handoff.rs"]
+pub(super) mod linked_handoff;
+
+use std::ptr;
 #[cfg(not(loom))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
@@ -67,6 +71,12 @@ const _: () = assert!(size_of::<ByteTag>() == size_of::<AtomicU8>());
 const _: () = assert!(align_of::<ByteTag>() == align_of::<AtomicU8>());
 const _: () = assert!(size_of::<PointerTag>() == size_of::<AtomicPtr<u8>>());
 const _: () = assert!(align_of::<PointerTag>() == align_of::<AtomicPtr<u8>>());
+
+/// Sentinel pointer stored in a [`PointerSlot`] to mark a `LINK` transition to `Chunk::next`.
+///
+/// Uses strict provenance (`without_provenance_mut(1)`); any valid [`CompactPointer`] is non-null
+/// and at least 2-byte aligned, so it can never collide with `null_mut()` (`EMPTY`) or `LINK_PTR`.
+const LINK_PTR: *mut u8 = ptr::without_provenance_mut(LINK_ADDRESS);
 
 /// A pointer-sized owned type that can be stored directly inside a single-word (8-byte on 64-bit)
 /// [`PointerSlot`].
@@ -119,6 +129,8 @@ pub trait SlotStorage<T>: sealed::Sealed + Sized {
     #[doc(hidden)]
     fn new_empty() -> Self;
 
+    /// Observes the slot through the same single Acquire a consumer uses. Only the slot protocol
+    /// tests call it; consumers select through `Core::sc_slot`.
     #[doc(hidden)]
     fn state(&self) -> u8;
 
@@ -127,6 +139,12 @@ pub trait SlotStorage<T>: sealed::Sealed + Sized {
     /// The caller must own this slot: it reserved the position and the slot is `EMPTY`.
     #[doc(hidden)]
     unsafe fn publish(&self, value: T);
+
+    /// # Safety
+    ///
+    /// The caller must own this slot, as for `publish`, and has already stored `Chunk::next`.
+    #[doc(hidden)]
+    unsafe fn link(&self);
 
     /// # Safety
     ///
@@ -174,6 +192,11 @@ impl<T> SlotStorage<T> for TaggedSlot<T> {
     }
 
     #[inline]
+    unsafe fn link(&self) {
+        self.state.publish_link::<Chunk<T, Self>>();
+    }
+
+    #[inline]
     unsafe fn peek(&self) -> &T {
         self.peek_payload()
     }
@@ -208,6 +231,11 @@ impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {
     #[inline]
     unsafe fn publish(&self, value: T) {
         self.publish_payload(value);
+    }
+
+    #[inline]
+    unsafe fn link(&self) {
+        self.ptr.publish_link::<Chunk<T, Self>>(LINK_PTR);
     }
 
     #[inline]

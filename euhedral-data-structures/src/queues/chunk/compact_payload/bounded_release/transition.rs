@@ -9,6 +9,9 @@ use crate::queues::verus::bounded_physical::live::{
     LiveInterval, LiveParts, PhysicalWriter, WriterProgress, assemble, live_parts_valid,
     reader_matches_head, writer_matches,
 };
+use crate::queues::verus::bounded_physical::parked::{
+    parked_mark_id, parked_reader, parked_well_formed,
+};
 use crate::queues::verus::bounded_physical::publications::{active_matches, record_released};
 use crate::queues::verus::bounded_physical::{
     PhysicalKey, all_cells, distinct_slots, finish_release, frame_insert, frame_replace,
@@ -140,6 +143,8 @@ impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, LiveInterval> f
         &&& sees_latest(point, write.2, pending.empty@.0)
         &&& !parts.1.0.contains_key(index) && !parts.1.1.1.1.contains_key(index)
         &&& parts.1.1.1.0.0.id() == key.reader
+        &&& forall |j: usize| #[trigger] parts.1.1.0@.contains_key(j)
+            ==> self.writer@.seen.contains(parts.1.1.0@[j].1.message)
         &&& reader_matches_head(window, parts.1.1.1.0.0@)
         &&& pending.registry == self.registry
         &&& key.registry == Some(pending.registry.id())
@@ -149,8 +154,9 @@ impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, LiveInterval> f
         &&& (parts.1.1.1.0.1@ matches Some((front, _)) ==> front != index)
         &&& physical_valid(key, window, all_cells(parts.1.0, parts.1.1.1.0.1@).insert(index, (point, pending.empty)),
             parts.1.1.0@, parts.1.1.1.0.0@, parts.1.1.1.1)
-        &&& parked.is_some() == parts.1.1.1.0.0@.parked
-        &&& (parked matches Some(reader) ==> reader.id() == key.reader
+        &&& parked_well_formed(parked) && parked_mark_id(parked) == key.parking
+        &&& parked_reader(parked).is_some() == parts.1.1.1.0.0@.parked
+        &&& (parked_reader(parked) matches Some(reader) ==> reader.id() == key.reader
             && reader@ == parts.1.1.1.0.0@ && !reader@.claimed())
     }
 
@@ -233,6 +239,15 @@ impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, LiveInterval> f
         progress.tickets.epoch_word().get_timestamp_monotonic(after, progress.seen);
         authority.update(&mut writer, WriterProgress { end: progress.end + 1, seen: after, ..progress });
         assert(writer_matches(Window::from_parts(next.0), key.window.capacity, writer@));
+        assert(after.contains(write.2));
+        assert forall |j: usize| #[trigger] next.1.1.0@.contains_key(j)
+            implies writer@.seen.contains(next.1.1.0@[j].1.message) by {
+            if j != i {
+                assert(publications@.contains_key(j));
+                ThreadView::contains_trans(write.2, progress.seen, publications@[j].1.message);
+                ThreadView::contains_trans(after, write.2, publications@[j].1.message);
+            }
+        }
         (assemble(key, next, authority, parked, journal), (role, writer, Ghost(receipt), enqueued))
     }
 }

@@ -1,14 +1,7 @@
 use super::*;
 use std::cell::Cell;
-use std::ptr;
 use std::sync::Arc;
 use std::thread;
-
-/// Publishes the `LINK` marker the way the producer does.
-fn link_slot<T: CompactPointer>(slot: &PointerSlot<T>) {
-    slot.ptr
-        .publish_link::<Chunk<T, PointerSlot<T>>>(ptr::without_provenance_mut(1));
-}
 
 fn marked(len: usize, mark: usize) -> Box<Chunk<u32>> {
     let chunk = Chunk::<u32>::new(len);
@@ -204,7 +197,7 @@ fn pointer_slot_is_8_bytes_and_handles_empty_link_full_transitions_and_drop() {
     assert_eq!(drops.load(Ordering::Acquire), 1);
 
     // EMPTY -> LINK -> clear_link -> EMPTY
-    link_slot(&slot);
+    unsafe { slot.link() };
     assert_eq!(slot.state(), LINK);
     unsafe { slot.clear_link() };
     assert_eq!(slot.state(), EMPTY);
@@ -213,7 +206,7 @@ fn pointer_slot_is_8_bytes_and_handles_empty_link_full_transitions_and_drop() {
     let chunk = Chunk::<AlignedItem, PointerSlot<AlignedItem>>::new(4);
     unsafe {
         chunk.slots[0].publish(AlignedItem::new(1, drops.clone()));
-        link_slot(&chunk.slots[1]);
+        chunk.slots[1].link();
         // slot 2 stays EMPTY
         chunk.slots[3].publish(AlignedItem::new(3, drops.clone()));
     }
@@ -256,6 +249,134 @@ fn a_compact_slot_drops_the_repeatedly_peeked_owner_once_after_a_panic() {
     assert_eq!(slot.state(), EMPTY);
     drop(taken);
     assert_eq!(drops.load(Ordering::Acquire), 2);
+}
+
+#[test]
+fn peek_poll_and_drain_stop_at_an_unpublished_front_and_resume_in_order() {
+    use crate::queues::queue_utils::INCREMENT;
+    use crate::queues::{Consumer, Multi, Queue, Role, Single};
+    use std::sync::atomic::AtomicUsize;
+
+    enum First {
+        Peek,
+        Poll,
+        Drain,
+        PeekAfterPublication,
+    }
+
+    fn check<C: Role, S: SlotStorage<AlignedItem>>(
+        peek: impl Fn(&mut Consumer<AlignedItem, C, S>) -> Option<u64>,
+        poll: impl Fn(&mut Consumer<AlignedItem, C, S>) -> Option<AlignedItem>,
+        drain: impl Fn(&mut Consumer<AlignedItem, C, S>, &mut Vec<u64>) -> u64,
+    ) {
+        for with_prefix in [false, true] {
+            for (_, first, mut consumer) in [
+                Queue::<AlignedItem, Multi, C, S>::bounded_with_handles(3),
+                // A single usable slot puts each item in a separate chunk.
+                Queue::new_with_handles(2),
+            ] {
+                let drops = Arc::new(AtomicUsize::new(0));
+                let item = |id| AlignedItem::new(id, drops.clone());
+                let second = first.clone();
+                let mut received = Vec::new();
+                if with_prefix {
+                    assert!(first.offer(item(0)).is_ok());
+                }
+                first.publish_after(item(1), || {
+                    assert!(second.offer(item(2)).is_ok());
+                    if with_prefix {
+                        assert_eq!(drain(&mut consumer, &mut received), 1);
+                        assert_eq!(received, [0]);
+                        received.clear();
+                    }
+                    assert_eq!(peek(&mut consumer), None);
+                    assert!(poll(&mut consumer).is_none());
+                    assert_eq!(drain(&mut consumer, &mut received), 0);
+                    assert!(received.is_empty());
+                });
+
+                assert_eq!(peek(&mut consumer), Some(1));
+                assert_eq!(peek(&mut consumer), Some(1));
+                assert_eq!(drops.load(Ordering::Relaxed), usize::from(with_prefix));
+                if with_prefix {
+                    assert_eq!(drain(&mut consumer, &mut received), 2);
+                    assert_eq!(received, [1, 2]);
+                } else {
+                    assert_eq!(poll(&mut consumer).unwrap().id(), 1);
+                    assert_eq!(peek(&mut consumer), Some(2));
+                    assert_eq!(poll(&mut consumer).unwrap().id(), 2);
+                }
+                assert_eq!(peek(&mut consumer), None);
+                assert!(poll(&mut consumer).is_none());
+                assert_eq!(drops.load(Ordering::Relaxed), usize::from(with_prefix) + 2);
+            }
+        }
+
+        for pool in [0, 1] {
+            for first in [
+                First::Peek,
+                First::Poll,
+                First::Drain,
+                First::PeekAfterPublication,
+            ] {
+                let (_, producer, mut consumer) =
+                    Queue::<AlignedItem, Multi, C, S>::with_pool_and_handles(2, pool);
+                let drops = Arc::new(AtomicUsize::new(0));
+                let item = |id| AlignedItem::new(id, drops.clone());
+                // SAFETY: This thread owns every handle and samples only between consumer calls.
+                let assert_front =
+                    |head, state| unsafe { producer.assert_linked_front(head, state) };
+                let mut received = Vec::new();
+
+                // Reserving the second item forces a link before the first item leaves the queue.
+                assert!(producer.offer(item(0)).is_ok());
+                producer.publish_after(item(1), || {
+                    assert_eq!(poll(&mut consumer).unwrap().id(), 0);
+                    assert_front(INCREMENT, LINK);
+                    match first {
+                        First::Peek => assert_eq!(peek(&mut consumer), None),
+                        First::Poll => assert!(poll(&mut consumer).is_none()),
+                        First::Drain => {
+                            assert_eq!(drain(&mut consumer, &mut received), 0);
+                            assert!(received.is_empty());
+                        }
+                        First::PeekAfterPublication => return,
+                    }
+                    assert_front(INCREMENT, EMPTY);
+                });
+
+                assert_eq!(peek(&mut consumer), Some(1));
+                assert_front(INCREMENT, FULL);
+                assert_eq!(peek(&mut consumer), Some(1));
+                assert_eq!(drops.load(Ordering::Relaxed), 1);
+                if matches!(first, First::Drain) {
+                    assert_eq!(drain(&mut consumer, &mut received), 1);
+                    assert_eq!(received, [1]);
+                } else {
+                    assert_eq!(poll(&mut consumer).unwrap().id(), 1);
+                }
+                assert_front(2 * INCREMENT, EMPTY);
+                assert!(poll(&mut consumer).is_none());
+                assert_eq!(drops.load(Ordering::Relaxed), 2);
+            }
+        }
+    }
+
+    fn both_consumer_roles<S: SlotStorage<AlignedItem>>() {
+        check::<Single, S>(
+            |c| c.peek().map(AlignedItem::id),
+            |c| c.poll(),
+            |c, out| c.drain(|item| out.push(item.id()), 3),
+        );
+        check::<Multi, S>(
+            |c| c.peek_with(AlignedItem::id),
+            |c| c.poll(),
+            |c, out| c.drain(|item| out.push(item.id()), 3),
+        );
+    }
+
+    both_consumer_roles::<TaggedSlot<AlignedItem>>();
+    both_consumer_roles::<PointerSlot<AlignedItem>>();
 }
 
 #[test]
@@ -464,4 +585,74 @@ fn terminal_custody_preserves_the_original_chunk_layout() {
     assert_layout::<AlignedItem, PointerSlot<AlignedItem>>();
     retain_send::<NativeChunk<u64, TaggedSlot<u64>>>();
     retain_send::<Chunk<u64, TaggedSlot<u64>>>();
+}
+
+#[test]
+fn a_one_item_bounded_pointer_queue_drops_the_peeked_front_once() {
+    use crate::queues::PointerSpscQueue;
+    use std::sync::atomic::AtomicUsize;
+
+    let (queue, mut producer, mut consumer) =
+        PointerSpscQueue::<AlignedItem>::bounded_with_handles(1);
+    let count = Arc::new(AtomicUsize::new(0));
+    assert!(producer.offer(AlignedItem::new(0, count.clone())).is_ok());
+    assert_eq!(consumer.peek().expect("front").id(), 0);
+    drop(consumer);
+    drop(producer);
+    assert_eq!(count.load(Ordering::Acquire), 0);
+    drop(queue);
+    assert_eq!(count.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn bounded_pointer_queue_drops_the_last_slot_and_each_wrapped_item_once() {
+    use crate::queues::PointerSpscQueue;
+    use crate::queues::queue_utils::{RingLayout, sp_next_ticket};
+    use std::sync::atomic::AtomicUsize;
+
+    for capacity in [2, 4] {
+        let (queue, mut producer, mut consumer) =
+            PointerSpscQueue::<AlignedItem>::bounded_with_handles(capacity);
+        let ring = RingLayout::new(queue.capacity() + 1);
+        let mut head = 0;
+        let mut first_slot = None;
+        for id in 0..ring.len() - 1 {
+            let item = AlignedItem::new(id as u64, Arc::new(AtomicUsize::new(0)));
+            assert!(producer.offer(item).is_ok());
+            if id == 0 {
+                first_slot = Some(ptr::from_ref(consumer.peek().expect("first slot")).addr());
+            }
+            assert_eq!(consumer.poll().expect("offered item").id(), id as u64);
+            head = sp_next_ticket(head);
+        }
+        assert_eq!(ring.index(head), ring.len() - 1);
+        assert_eq!(ring.index(sp_next_ticket(head)), 0);
+        let counts: Vec<_> = (0..capacity)
+            .map(|_| Arc::new(AtomicUsize::new(0)))
+            .collect();
+        for (id, drops) in counts.iter().enumerate() {
+            assert!(
+                producer
+                    .offer(AlignedItem::new(id as u64, drops.clone()))
+                    .is_ok()
+            );
+        }
+        let front = consumer.peek().expect("last slot");
+        let slot_size = size_of::<PointerSlot<AlignedItem>>();
+        assert_eq!(
+            ptr::from_ref(front).addr(),
+            first_slot.expect("slot zero") + (ring.len() - 1) * slot_size
+        );
+        assert_eq!(front.id(), 0);
+        assert_eq!(consumer.peek().expect("same front").id(), 0);
+        drop(consumer);
+        drop(producer);
+        for count in &counts {
+            assert_eq!(count.load(Ordering::Acquire), 0);
+        }
+        drop(queue);
+        for count in &counts {
+            assert_eq!(count.load(Ordering::Acquire), 1);
+        }
+    }
 }

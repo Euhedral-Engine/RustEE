@@ -6,6 +6,8 @@ use super::reuse::{cell_index, has_room, observed_count};
 use super::{Cell, Cursor};
 use crate::atomics::padding::{CachePadded, padded_get};
 use crate::box_lease;
+#[cfg(verus_keep_ghost)]
+use crate::cleanup::Dropped;
 use crate::cleanup::drop_value;
 #[cfg(verus_keep_ghost)]
 use crate::collections::vec_support::allocated_capacity;
@@ -338,7 +340,7 @@ impl<T> Ring<T> {
     #[verus_spec(
         with Tracked(invariant): Tracked<&RingInvariant<T>>,
             Tracked(owner): Tracked<&mut SideRight>, Tracked(view): Tracked<&mut ViewSeen>
-            -> transfer: Ghost<Option<(int, CellLease<T>)>>
+            -> out: (Ghost<Option<(int, CellLease<T>)>>, Tracked<Option<Dropped<Box<T>>>>)
         requires
             self.matches(invariant.constant(), max, mask),
             (invariant.constant().accepts)(*chunk),
@@ -350,65 +352,65 @@ impl<T> Ring<T> {
             final(owner).id() == old(owner).id(), !final(owner)@.pending,
             final(owner)@.position == old(owner)@.position
                 + if max > 0 && old(owner)@.position - final(owner)@.peer_position < max { 1int } else { 0int },
-            transfer@.is_some() <==> final(owner)@.position == old(owner)@.position + 1,
+            out.0@.is_some() <==> final(owner)@.position == old(owner)@.position + 1,
             old(owner)@.peer_position <= final(owner)@.peer_position,
-            transfer@ matches Some((ticket, lease)) ==> {
+            out.0@ matches Some((ticket, lease)) ==> {
                 &&& ticket == old(owner)@.position
                 &&& invariant.constant().index(ticket) < invariant.constant().cells.len()
                 &&& lease.loc() == invariant.constant().cells[invariant.constant().index(ticket) as int]
                 &&& lease.lease.value() == *chunk
                 &&& lease.lease.pointer().addr() != 0
             },
+            out.1@.is_some() <==> out.0@.is_none(),
+            out.1@ matches Some(item) ==> *item.value() == *chunk,
             final(view)@.contains(final(owner)@.view),
             final(view)@.contains(old(view)@),
         opens_invariants any
     )]
     pub(super) fn push(&self, max: usize, mask: usize, chunk: Box<T>) {
         proof_decl! { let ghost initial = view@; }
-        if max == 0 {
-            verus_exec_expr! { proof { ThreadView::contains_refl(view@); } }
-            return {
-                proof_with! { |= Ghost(None) }
-                ()
+        if max > 0 {
+            let tail_cursor = padded_get(&self.tail);
+            let tail = {
+                proof_with! { Tracked(invariant), Tracked(&mut *owner), Tracked(&mut *view), Ghost(SampleFrom::OwnTail) }
+                tail_cursor.sample::<T>(Ordering::Relaxed)
             };
-        }
-        let tail_cursor = padded_get(&self.tail);
-        let tail = {
-            proof_with! { Tracked(invariant), Tracked(&mut *owner), Tracked(&mut *view), Ghost(SampleFrom::OwnTail) }
-            tail_cursor.sample::<T>(Ordering::Relaxed)
-        };
-        let head = {
-            proof_with! { Tracked(invariant), Tracked(&mut *owner), Tracked(&mut *view), Ghost(SampleFrom::PeerHead) }
-            padded_get(&self.head).sample::<T>(Ordering::Acquire)
-        };
-        if !has_room(max, tail, head) {
+            let head = {
+                proof_with! { Tracked(invariant), Tracked(&mut *owner), Tracked(&mut *view), Ghost(SampleFrom::PeerHead) }
+                padded_get(&self.head).sample::<T>(Ordering::Acquire)
+            };
             verus_exec_expr! { proof { wrapping_distance(owner@.peer_position, owner@.position); } }
-            return {
-                proof_with! { |= Ghost(None) }
-                ()
-            };
+            if has_room(max, tail, head) {
+                let index = cell_index(tail, mask);
+                verus_exec_expr! { proof {
+                    invariant.constant().index_in_range(owner@.position);
+                    assert(index == invariant.constant().index(owner@.position));
+                    assert(self.cells@[index as int].loc() == invariant.constant().cells[index as int]);
+                } }
+                let cell = &self.cells[index];
+                proof_decl! { invariant.constant().keep_payload_view(*chunk, initial, view@); }
+                let (raw, _lease, _ready) = box_lease::into_raw(chunk);
+                proof_decl! { let ghost staged; let ghost ticket = owner@.position; }
+                {
+                    proof_with! { Tracked(invariant), Tracked(&mut *owner), Tracked(&mut *view), _lease, _ready, Ghost(index) => Ghost(staged) }
+                    cell.stage(raw);
+                }
+                verus_exec_expr! { proof { wrapping_successor(owner@.position); } }
+                {
+                    proof_with! { Tracked(invariant), Tracked(owner), Tracked(view), Ghost(false) }
+                    tail_cursor.publish::<T>(tail.wrapping_add(1));
+                }
+                return {
+                    proof_with! { |= (Ghost(Some((ticket, staged))), Tracked(None)) }
+                    ()
+                };
+            }
+        } else {
+            verus_exec_expr! { proof { ThreadView::contains_refl(view@); } }
         }
-        let index = cell_index(tail, mask);
-        verus_exec_expr! { proof {
-            wrapping_distance(owner@.peer_position, owner@.position);
-            invariant.constant().index_in_range(owner@.position);
-            assert(index == invariant.constant().index(owner@.position));
-            assert(self.cells@[index as int].loc() == invariant.constant().cells[index as int]);
-        } }
-        let cell = &self.cells[index];
-        proof_decl! { invariant.constant().keep_payload_view(*chunk, initial, view@); }
-        let (raw, _lease, _ready) = box_lease::into_raw(chunk);
-        proof_decl! { let ghost staged; let ghost ticket = owner@.position; }
-        {
-            proof_with! { Tracked(invariant), Tracked(&mut *owner), Tracked(&mut *view), _lease, _ready, Ghost(index) => Ghost(staged) }
-            cell.stage(raw);
-        }
-        verus_exec_expr! { proof { wrapping_successor(owner@.position); } }
-        {
-            proof_with! { Tracked(invariant), Tracked(owner), Tracked(view), Ghost(false) }
-            tail_cursor.publish::<T>(tail.wrapping_add(1));
-        }
-        proof_with! { |= Ghost(Some((ticket, staged))) }
+        let _dropped = drop_value(chunk);
+        proof_decl! { let tracked refused = Some(_dropped.get()); }
+        proof_with! { |= (Ghost(None), Tracked(refused)) }
         ()
     }
 
@@ -500,7 +502,7 @@ impl<T> Ring<T> {
         with Tracked(invariant): Tracked<RingInvariant<T>>,
             Tracked(taker): Tracked<SideRight>, Tracked(returner): Tracked<SideRight>,
             Tracked(view): Tracked<&mut ViewSeen>
-            -> disposed: Tracked<Window<T>>
+            -> out: (Tracked<Window<T>>, Tracked<Map<int, Dropped<Box<T>>>>, Ghost<Window<T>>)
         requires
             old(self).matches(invariant.constant(), invariant.constant().max, mask),
             taker.id() == invariant.constant().head_owner,
@@ -509,11 +511,21 @@ impl<T> Ring<T> {
             old(view)@.contains(taker@.view),
             old(view)@.contains(returner@.view),
         ensures
-            *final(self) == *old(self), final(view)@.contains(old(view)@), disposed@.leased.is_empty(),
+            *final(self) == *old(self), final(view)@.contains(old(view)@), out.0@.leased.is_empty(),
+            out.2@.valid(invariant.constant()), out.0@.cells == out.2@.cells,
+            out.2@.first() == taker@.position, out.2@.end() == returner@.position,
+            forall|t: int| #[trigger] out.1@.contains_key(t)
+                <==> taker@.position <= t < returner@.position,
+            forall|t: int| #[trigger] out.1@.contains_key(t)
+                ==> out.2@.leased.contains_key(t)
+                    && *out.1@[t].value() == out.2@.leased[t].0.value().value(),
         opens_invariants any
     )]
     pub(super) fn destroy(&mut self, mask: usize) {
-        proof_decl! { let ghost key = invariant.constant(); let tracked detached; }
+        proof_decl! {
+            let ghost key = invariant.constant(); let tracked detached;
+            let ghost taker_position = taker@.position; let ghost returner_position = returner@.position;
+        }
         let (head, tail) = {
             proof_with! { Tracked(invariant), Tracked(taker), Tracked(returner), Tracked(&mut *view) => Tracked(detached) }
             self.prepare_teardown(mask)
@@ -523,6 +535,7 @@ impl<T> Ring<T> {
             let ghost snapshot = detached;
             let ghost initial = view@;
             let ghost mut ticket = snapshot.first();
+            let tracked mut receipts = Map::<int, Dropped<Box<T>>>::tracked_empty();
         }
         let mut at = head;
         #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -539,6 +552,10 @@ impl<T> Ring<T> {
                 detached.cells == snapshot.cells,
                 forall|t: int| #[trigger] detached.leased.contains_key(t) <==> ticket <= t < snapshot.end(),
                 forall|t: int| #[trigger] detached.leased.contains_key(t) ==> detached.leased[t] == snapshot.leased[t],
+                forall|t: int| #[trigger] receipts.contains_key(t) <==> snapshot.first() <= t < ticket,
+                forall|t: int| #[trigger] receipts.contains_key(t)
+                    ==> snapshot.leased.contains_key(t)
+                        && *receipts[t].value() == snapshot.leased[t].0.value().value(),
             decreases snapshot.end() - ticket
         ))]
         while at != tail {
@@ -562,6 +579,7 @@ impl<T> Ring<T> {
                 let tracked (sealed, write) = detached.leased.tracked_remove(ticket);
                 let tracked physical = detached.cells.tracked_borrow(index);
                 let ghost recovered;
+                let tracked receipt;
             }
             verus_exec_expr! { proof {
                 assert((sealed, write) == entry);
@@ -571,10 +589,12 @@ impl<T> Ring<T> {
                 assert(physical.0.hist().is_max_timestamp(write@.1));
             } }
             {
-                proof_with! { Tracked(&physical.0), Tracked(&mut *view), Tracked(sealed), Ghost(write@.1) => Ghost(recovered) }
+                proof_with! { Tracked(&physical.0), Tracked(&mut *view), Tracked(sealed), Ghost(write@.1) => (Ghost(recovered), Tracked(receipt)) }
                 self.destroy_entry(index);
             }
             verus_exec_expr! { proof {
+                assert(sealed == snapshot.leased[ticket].0);
+                receipts.tracked_insert(ticket, receipt);
                 assert(recovered == snapshot.lease(ticket).lease.pointer());
                 wrapping_successor(ticket);
                 ticket = ticket + 1;
@@ -585,7 +605,11 @@ impl<T> Ring<T> {
             wrapping_distance(ticket, snapshot.end());
             assert(ticket == snapshot.end());
         } }
-        proof_with! { |= Tracked(detached) }
+        verus_exec_expr! { proof {
+            assert(taker_position == snapshot.first());
+            assert(returner_position == snapshot.end());
+        } }
+        proof_with! { |= (Tracked(detached), Tracked(receipts), Ghost(snapshot)) }
         ()
     }
 
@@ -660,7 +684,8 @@ impl<T> Ring<T> {
     #[verus_spec(
         with Tracked(point): Tracked<&AtomicPointsTo<*mut T>>,
             Tracked(view): Tracked<&mut ViewSeen>, Tracked(sealed): Tracked<ViewAt<BoxLease<T>>>,
-            Ghost(stamp): Ghost<nat> -> recovered: Ghost<*mut T>
+            Ghost(stamp): Ghost<nat>
+            -> out: (Ghost<*mut T>, Tracked<Dropped<Box<T>>>)
         requires
             index < self.cells@.len(),
             self.cells@[index as int].loc() == point.loc(),
@@ -670,7 +695,9 @@ impl<T> Ring<T> {
             old(view)@.contains(sealed.thread_view()),
             old(view)@.contains(sealed.value().initialized_at()),
             sealed.value().pointer().addr() != 0,
-        ensures recovered@ == sealed.value().pointer(), final(view)@.contains(old(view)@),
+        ensures
+            out.0@ == sealed.value().pointer(), final(view)@.contains(old(view)@),
+            *out.1@.value() == sealed.value().value(),
         opens_invariants any
     )]
     pub(super) fn destroy_entry(&self, index: usize) {
@@ -680,11 +707,11 @@ impl<T> Ring<T> {
             self.cells[index].read_detached()
         };
         // SAFETY: exclusive teardown owns this cell's original boxed allocation.
-        drop_value(unsafe {
+        let _dropped = drop_value(unsafe {
             proof_with! { Tracked(held), Tracked(*view) }
             Cell::recover(raw)
         });
-        proof_with! { |= Ghost(raw) }
+        proof_with! { |= (Ghost(raw), _dropped) }
         ()
     }
 }

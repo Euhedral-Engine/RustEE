@@ -1,7 +1,8 @@
 // verus: proven
 //! The chunk a growing queue links next: a retired one proved vacant, or a fresh one.
 
-use super::{Chunk, Core, SlotStorage};
+use super::growth::Growing;
+use super::{Chunk, SlotStorage};
 use crate::atomics::padding::padded_get;
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::raw_owner::ChunkLease;
@@ -24,7 +25,7 @@ use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
 
 #[verus_verify]
-impl<T, S: SlotStorage<T>> Core<T, S> {
+impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
     /// A chunk to link after the current one, with the proof that every slot is vacant.
     ///
     /// A single-producer queue (`!CONSUMER_ENTERED`) resets the entry marker of a reused chunk for the
@@ -37,21 +38,21 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             Tracked(take): Tracked<&mut SideRight>, Tracked(view): Tracked<&mut ViewSeen>,
             Tracked(tickets): Tracked<&mut Option<ProducerTickets>>,
             Tracked(active): Tracked<Option<(&MarkerInvariant, &ActiveClaim, OpenInvariantCredit)>>,
-            Ghost(mp): Ghost<bool>, Ghost(start): Ghost<int>
+            Ghost(start): Ghost<int>
             -> allocated: (Tracked<ChunkLease<T, S>>, Tracked<VacantChunk<T, S>>)
         requires
-            self.growing_recycler().ring_matches(*ring),
+            self.target().growing_recycler().ring_matches(*ring),
             ring.constant().accepts
-                == live_accepts::<T, S>(mp, self.ring_layout().slots(), self.head_counter().loc()),
+                == live_accepts::<T, S>(CONSUMER_ENTERED, self.target().ring_layout().slots(), self.target().head_counter().loc()),
             ring.constant().required_view == live_required_view::<T, S>(),
             old(take).id() == ring.constant().head_owner, !old(take)@.pending,
             old(view)@.contains(old(take)@.view),
-            CONSUMER_ENTERED ==> mp && old(tickets).is_none(),
+            CONSUMER_ENTERED ==> old(tickets).is_none(),
             !CONSUMER_ENTERED ==> {
                 &&& old(tickets).is_some()
                 &&& old(tickets).unwrap().ready_to_stage(start)
                 &&& old(tickets).unwrap().visible(old(view)@)
-                &&& old(tickets).unwrap().positions().head == self.head_counter().loc()
+                &&& old(tickets).unwrap().positions().head == self.target().head_counter().loc()
                 &&& active matches Some((marker, claim, _))
                 &&& claim.of(*marker)
                 &&& marker.constant().activation == old(tickets).unwrap().active()
@@ -59,7 +60,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         ensures
             pointer.addr() != 0,
             allocated.0@.binds(pointer),
-            allocated.0@.chunk_value().slot_values().len() == self.ring_layout().slots(),
+            allocated.0@.chunk_value().slot_values().len() == self.target().ring_layout().slots(),
             final(view)@.contains(allocated.0@.initialized_at()),
             final(view)@.contains(old(view)@),
             final(view)@.contains(final(take)@.view),
@@ -77,21 +78,22 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& allocated.1@.3.owner() == Some(old(tickets).unwrap().positions().head)
             },
     )]
-    pub(in crate::queues) fn allocate_chunk<const CONSUMER_ENTERED: bool>(
+    pub(in crate::queues::core) fn allocate_chunk<const CONSUMER_ENTERED: bool>(
         &self,
     ) -> *mut Chunk<T, S> {
+        let core = self.core();
         proof_decl! {
-            let ghost len = self.ring_layout().slots();
-            let ghost head = self.head_counter().loc();
+            let ghost len = core.ring_layout().slots();
+            let ghost head = core.head_counter().loc();
             let ghost before = view@;
             let ghost transfer;
             let tracked mut packet;
             let tracked fresh_view;
-            self.expose_growing_recycler();
+            core.expose_growing_recycler();
         }
         let popped = {
-            proof_with! { Tracked(ring), Tracked(&mut *take), Tracked(&mut *view), Ghost(mp), Ghost(len), Ghost(head) => Ghost(transfer) }
-            padded_get(&self.shared).pool.pop()
+            proof_with! { Tracked(ring), Tracked(&mut *take), Tracked(&mut *view), Ghost(CONSUMER_ENTERED), Ghost(len), Ghost(head) => Ghost(transfer) }
+            padded_get(&core.shared).pool.pop()
         };
         proof_decl! {
             let ghost after_pop = view@;
@@ -104,7 +106,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         let chunk = if popped.is_some() {
             let mut chunk = popped.unwrap();
             {
-                proof_with! { Tracked(&*view), Ghost(mp), Ghost(len), Ghost(head) => Tracked(packet) }
+                proof_with! { Tracked(&*view), Ghost(CONSUMER_ENTERED), Ghost(len), Ghost(head) => Tracked(packet) }
                 chunk.recover_vacancy();
             }
             proof_decl! {
@@ -142,12 +144,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             }
             chunk
         } else {
-            padded_get(&self.shared)
+            padded_get(&core.shared)
                 .chunks_allocated
                 .fetch_add(1, Ordering::Relaxed);
             let fresh = {
                 proof_with! { Tracked(&mut *tickets), Ghost(start) => (Tracked(packet), Tracked(fresh_view)) }
-                Chunk::with_consumer_entry(self.ring_config().len(), CONSUMER_ENTERED)
+                Chunk::with_consumer_entry(core.ring_config().len(), CONSUMER_ENTERED)
             };
             proof_decl! {
                 if !CONSUMER_ENTERED {

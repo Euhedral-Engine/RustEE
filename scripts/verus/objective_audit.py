@@ -30,24 +30,14 @@ VSTD_VERSION = re.search(r'vstd = "=([^"]+)"', (ROOT / "euhedral-weak-memory" / 
 ITEM = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(tracked|ghost)\s+)?(struct|enum)\s+(\w+)")
 SKIP_DIRS = {"target", "probes", ".git", "node_modules"}
 
-# Keep these Rustc-only probes in the already-pinned queue files.
+# Several types may share one pinned source for their Rustc-only probes.
+QUEUE_CHUNK = "euhedral-data-structures/src/queues/chunk"
 QUEUE_PROBE_SOURCES = {
-    "euhedral-data-structures/src/queues/chunk/boxed_storage.rs": (
-        "euhedral-data-structures/src/queues/chunk/compact_payload/held_front.rs",
-        "HeldCompactFront",
-    ),
-    "euhedral-data-structures/src/queues/chunk/raw_owner/native.rs": (
-        "euhedral-data-structures/src/queues/chunk/raw_owner.rs",
-        "ChunkLease",
-    ),
-    "euhedral-data-structures/src/queues/chunk/compact_payload/native.rs": (
-        "euhedral-data-structures/src/queues/chunk/compact_payload.rs",
-        "CompactRead",
-    ),
-    "euhedral-data-structures/src/queues/chunk/tagged_payload/drop.rs": (
-        "euhedral-data-structures/src/queues/chunk/tagged_payload.rs",
-        "ReadableValue",
-    ),
+    (f"{QUEUE_CHUNK}/compact_payload/held_front.rs", "HeldCompactFront"): f"{QUEUE_CHUNK}/boxed_storage.rs",
+    (f"{QUEUE_CHUNK}/compact_payload/held_front.rs", "RestoredCompactFront"): f"{QUEUE_CHUNK}/boxed_storage.rs",
+    (f"{QUEUE_CHUNK}/raw_owner.rs", "ChunkLease"): f"{QUEUE_CHUNK}/raw_owner/native.rs",
+    (f"{QUEUE_CHUNK}/compact_payload.rs", "CompactRead"): f"{QUEUE_CHUNK}/compact_payload/native.rs",
+    (f"{QUEUE_CHUNK}/tagged_payload.rs", "ReadableValue"): f"{QUEUE_CHUNK}/tagged_payload/drop.rs",
 }
 
 CORE_STORAGE_PROBE = "euhedral-data-structures/src/queues/mod.rs"
@@ -172,7 +162,7 @@ def local_inherited_exclusions(found):
         file, _ = key
         if not file.startswith("vstd/"):
             paths.setdefault(file, set()).add(qualified_name(key))
-    for file, key in QUEUE_PROBE_SOURCES.items():
+    for key, file in QUEUE_PROBE_SOURCES.items():
         if key in found and (ROOT / file).is_file():
             paths.setdefault(file, set()).add(qualified_name(key))
 
@@ -198,7 +188,7 @@ def local_inherited_exclusions(found):
                 r"\blet\s+_\s*=\s*<(crate::[\w:]+)(<[\w\s:,<>]+>)?\s+as\s+AmbiguousIfObjective<_>>::check\s*;",
                 check["probes"],
             )
-            if file in QUEUE_PROBE_SOURCES:
+            if file in QUEUE_PROBE_SOURCES.values():
                 if any(re.sub(r"\s+", "", witness) != "<u64>" for _, witness in probes):
                     continue
             elif file == CORE_STORAGE_PROBE:

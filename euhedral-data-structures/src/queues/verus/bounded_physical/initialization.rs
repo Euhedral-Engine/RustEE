@@ -2,6 +2,7 @@
 //! The original slot and cursor rights before the queue invariant is installed.
 
 use super::live::{LiveInterval, LiveParts, PhysicalWriter, WriterProgress, assemble};
+use super::parked::{parked_mark_id, parked_new};
 use super::{
     Cells, ClaimedHistory, PhysicalInvariant, PhysicalKey, PhysicalReader, ReaderProgress,
     cell_valid, pack_physical, vacancy_origin,
@@ -76,7 +77,7 @@ pub(in crate::queues) proof fn prepare<R: Objective, E: Objective, V>(
         },
     ensures
         out.0.ready(),
-        out.0.key() == (PhysicalKey { window: key, vacancy, payload, claim_history, records, vacant, initial: initialized, reader: out.1.id(), writer: out.2.id(), registry: Some(out.3.id()) }),
+        out.0.key() == (PhysicalKey { window: key, vacancy, payload, claim_history, records, vacant, initial: initialized, reader: out.1.id(), writer: out.2.id(), parking: out.0.key().parking, registry: Some(out.3.id()) }),
         out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: initialized }),
         out.2@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: producer_seen, floor, pending_refresh: None }),
 {
@@ -88,9 +89,10 @@ pub(in crate::queues) proof fn prepare<R: Objective, E: Objective, V>(
     });
     let tracked (publication_instance, publication_registry) = empty_registry();
     let tracked journal = (publication_registry, Map::tracked_empty());
+    let tracked slot = parked_new();
     let ghost physical = PhysicalKey {
         window: key, vacancy, payload, claim_history, records, vacant, initial: initialized,
-        reader: owner.id(), writer: writer_owner.id(), registry: Some(publication_instance.id()),
+        reader: owner.id(), writer: writer_owner.id(), parking: parked_mark_id(slot), registry: Some(publication_instance.id()),
     };
     let ghost publication = Map::<usize, (int, FrontMessage<V>)>::empty();
     assert forall |i: usize| i < key.cells.len() implies {
@@ -109,7 +111,7 @@ pub(in crate::queues) proof fn prepare<R: Objective, E: Objective, V>(
         };
     };
     let tracked state = pack_physical(physical, window, cells, publication, reader, vacancies, None);
-    let tracked live = assemble(physical, state, writer, None, journal);
+    let tracked live = assemble(physical, state, writer, slot, journal);
     (InitializedWindow { key: physical, live }, owner, writer_owner, publication_instance)
 }
 

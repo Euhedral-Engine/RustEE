@@ -41,6 +41,12 @@ impl<V> FrontWordLoan<V> {
         &&& self.claim.stamp == self.message.stamp
     }
 
+    /// A loan follows the reader's identity and progress, not the identity of its value.
+    pub(in crate::queues) proof fn matches_same_progress(self, before: PhysicalReader, after: PhysicalReader)
+        requires self.matches(before), before.id() == after.id(), before@ == after@,
+        ensures self.matches(after),
+    {}
+
     pub(in crate::queues) proof fn borrow_point<'a>(tracked &'a self) -> (tracked point: &'a AtomicPointsTo<V>)
         ensures *point == self.cell().0,
     {

@@ -50,6 +50,18 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         self.bounded_protocol@.unwrap()
     }
 
+    /// The erased protocol of either representation, for the proof steps that hand a front back.
+    #[inline(always)]
+    pub(in crate::queues) fn borrow_bounded_protocol(&self) -> (protocol: Tracked<&Option<S::BoundedProtocol>>)
+        ensures
+            protocol@.is_some() == !self.without_bounded_protocol(),
+            protocol@ matches Some(state) ==> *state == self.bounded_state(),
+        opens_invariants none
+        no_unwind
+    {
+        Tracked(self.bounded_protocol.borrow())
+    }
+
     pub(in crate::queues) open spec fn bounded_writer_activation(&self, actors: BoundedActors<T, S>) -> bool {
         let writer = actors.writer@;
         let tickets = writer.tickets;
@@ -142,6 +154,25 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         } else {
             None
         }
+    }
+
+    /// Moves the bounded protocol out of the exclusively owned Core; the rest of the Core is unchanged.
+    #[inline(always)]
+    #[allow(dead_code, reason = "the checked bounded destructor dispatch is composed separately")]
+    pub(in crate::queues) fn take_bounded_protocol(&mut self) -> (protocol: Tracked<S::BoundedProtocol>)
+        requires !old(self).without_bounded_protocol(),
+        ensures
+            protocol@ == old(self).bounded_state(),
+            forall |pointer: *mut crate::queues::chunk::Chunk<T, S>, slots: Seq<S>| #[trigger] final(self).retains_first_chunk(pointer, slots)
+                == old(self).retains_first_chunk(pointer, slots),
+            final(self).initial_allocation_view() == old(self).initial_allocation_view(),
+            final(self).head_chunk_id() == old(self).head_chunk_id(),
+            final(self).tail_chunk_loc() == old(self).tail_chunk_loc(),
+        opens_invariants none
+        no_unwind
+    {
+        proof { use_type_invariant(&*self); }
+        Tracked(self.bounded_protocol.borrow_mut().tracked_take())
     }
 
     pub(super) proof fn expose_bounded_state(&self)

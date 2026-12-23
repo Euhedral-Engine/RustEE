@@ -103,6 +103,39 @@ pub(in crate::queues) open spec fn unsigned_ticket_distance(ticket: i64, head: i
     wrapping_sub(ticket, head) as u64
 }
 
+/// Unsigned used capacity leaves positive room exactly when the signed wrapped grant fits.
+pub(in crate::queues) proof fn credit_within_window(head: i64, tail: i64, window: i64)
+    requires 0 <= window,
+    ensures ({
+        let room = wrapping_sub(wrapping_add(head, window), tail);
+        (unsigned_ticket_distance(tail, head) < window as u64) <==> (0 < room <= window)
+    }),
+{
+    let next = wrapping_add(head, window);
+    let room = wrapping_sub(next, tail) as int;
+    let used = unsigned_ticket_distance(tail, head) as int;
+    let difference = tail as int - head as int;
+    let add_turn = if head as int + window as int > i64::MAX { 1int } else { 0int };
+    let distance = next as int - tail as int;
+    let sub_turn = if distance > i64::MAX { 1int } else if distance < i64::MIN { -1int } else { 0int };
+    assert(head as int + window as int == next as int + add_turn * TICKET_PERIOD);
+    assert(distance == room + sub_turn * TICKET_PERIOD);
+    lemma_fundamental_div_mod_converse_mod(0, TICKET_PERIOD, 0, 0);
+    observed_ticket_residue(tail, head, tail as int, head as int);
+    lemma_fundamental_div_mod(difference, TICKET_PERIOD);
+    let turns = add_turn + sub_turn + difference / TICKET_PERIOD;
+    assert(window as int - used - room == turns * TICKET_PERIOD);
+    if used < window || 0 < room <= window {
+        assert(-TICKET_PERIOD < window as int - used - room < TICKET_PERIOD);
+        if turns > 0 {
+            assert(turns * TICKET_PERIOD >= TICKET_PERIOD);
+        } else if turns < 0 {
+            assert(turns * TICKET_PERIOD <= -TICKET_PERIOD);
+        }
+        assert(room == window as int - used);
+    }
+}
+
 /// The unsigned native distance recovers an observed head within one epoch period.
 pub(in crate::queues) proof fn exact_observed_head_distance(
     epoch: i64, head: i64, logical_epoch: int, logical_head: int,

@@ -4,7 +4,9 @@ An intrusive push owns its node's link until its release compare-and-exchange
 publishes that node. A failed exchange gives the next observed head and leaves
 the link with the push. If the push discovers a seal, it restores the original
 link before handing back the node. Per-node link ownership excludes aliasing
-among in-flight offers and admitted nodes.
+among in-flight offers and admitted nodes. Each push receives one reservation
+right with its incoming link and spends it on its single offer, so one lease
+cannot be offered twice.
 
 The winning acquire-release compare-and-exchange closes the stack and acquires
 all the link permissions in the admitted chain. Each intervening pointer

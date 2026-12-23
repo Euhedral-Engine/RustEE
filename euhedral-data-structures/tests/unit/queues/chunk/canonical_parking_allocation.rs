@@ -17,7 +17,7 @@ fn compact_parking_tracks_its_original_allocation<T: CompactPointer>() {
         let tracked left_pending;
     }
     let mut left = {
-        proof_with! { Ghost(false) => (_, _, Tracked(left_role), Tracked(left_view), Tracked(left_start), Tracked(left_pending)) }
+        proof_with! { Ghost(false) => (_, _, Tracked(left_role), Tracked(left_view), Tracked(left_start), Tracked(left_pending), _) }
         Core::<T, PointerSlot<T>>::bounded(1, false, true)
     };
     proof_decl! { let tracked left_packet; }
@@ -33,7 +33,7 @@ fn compact_parking_tracks_its_original_allocation<T: CompactPointer>() {
         let tracked right_pending;
     }
     let mut right = {
-        proof_with! { Ghost(false) => (_, _, _, _, Tracked(right_start), Tracked(right_pending)) }
+        proof_with! { Ghost(false) => (_, _, _, _, Tracked(right_start), Tracked(right_pending), _) }
         Core::<T, PointerSlot<T>>::bounded(2, false, true)
     };
     {
@@ -69,7 +69,7 @@ fn the_held_compact_constructor_transfers_its_idle_receipt_once<T: CompactPointe
         let tracked prepared;
     }
     let mut core = {
-        proof_with! { Ghost(true) => (Tracked(producer), _, Tracked(consumer), _, Tracked(start), Tracked(pending)) }
+        proof_with! { Ghost(true) => (Tracked(producer), _, Tracked(consumer), _, Tracked(start), Tracked(pending), _) }
         Core::<T, PointerSlot<T>>::bounded(1, true, true)
     };
     {
@@ -98,7 +98,7 @@ fn the_free_compact_constructor_transfers_its_idle_receipt_once<T: CompactPointe
         let tracked prepared;
     }
     let mut core = {
-        proof_with! { Ghost(true), Ghost(true) => (_, _, _, _, Tracked(start), Tracked(pending)) }
+        proof_with! { Ghost(true), Ghost(true) => (_, _, _, _, Tracked(start), Tracked(pending), _) }
         Core::<T, PointerSlot<T>>::bounded_with_role_start(1, false, false)
     };
     {

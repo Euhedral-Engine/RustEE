@@ -20,7 +20,7 @@ use std::ptr;
 verus! {
 
 impl<T, S: SlotStorage<T>> Core<T, S> {
-    pub(in crate::queues::core) closed spec fn allocation_retired(&self) -> bool { self.bounded_chunk@.is_none() }
+    pub(in crate::queues) closed spec fn allocation_retired(&self) -> bool { self.bounded_chunk@.is_none() }
 }
 
 broadcast use {group_thread_view_axioms, group_view_history};
@@ -45,12 +45,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             old(self).initial_allocation_view() matches Some(initial) && old(view)@.contains(initial),
         ensures
             owned.slot_values() == binding.slot_values(),
+            owned.terminal_empty(),
             final(self).allocation_retired(),
             final(view)@.contains(old(view)@),
         opens_invariants none
         no_unwind
     )]
-    pub(in crate::queues::core) unsafe fn reclaim_bounded_first(&mut self) -> Box<Chunk<T, S>> {
+    pub(in crate::queues) unsafe fn reclaim_bounded_first(&mut self) -> Box<Chunk<T, S>> {
         proof_decl! {
             use_type_invariant(&*self);
             let ghost head = self.head_chunk_id();

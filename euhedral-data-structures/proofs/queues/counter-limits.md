@@ -51,8 +51,11 @@ The checked comparison establishes `T - H >= W` and a residue of `W`
 modulo `P`. If the backward distance is below `P`, then `T - H = W`.
 An observed distance above `W` retries. Refusal performs no CAS, so the
 two CAS recurrence bounds cannot establish this read-distance condition.
-The whole-queue proof also needs to bound the backward distance and
-show that the two observations witness a full state during the call.
+The whole-queue proof still needs to bound the backward distance. The
+producer may refuse when its observations show no free slot. A consumer
+can be publishing newly freed space or can advance after the sample.
+The observations need not witness a simultaneous full state during the
+call. They do not establish when a previous head advance becomes visible.
 
 ## Storage and head visibility
 

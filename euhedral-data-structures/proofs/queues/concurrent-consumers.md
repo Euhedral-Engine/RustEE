@@ -13,6 +13,12 @@ prefix before discarding any items and releases precisely the acquired
 claims on refusal or unwind. The [partition adapter](../../src/queues/queue/consumer_claims/trusted.rs)
 still ties those rights to the native queue and invokes its discard.
 
+The public single-queue clear states what it observed: one claim attempt on
+that queue with the result it returned, and, when the claim was taken, the
+queue in both its acquired and its released claims. A refused clear lists no
+acquired or released claim. A clear that returns without trying the claim does
+not verify.
+
 A multi-consumer clear drains the available FIFO prefix of each claimed
 queue. A single consumer repeats its drain until one takes no items.
 An unpublished front item can end either clear with later items still
@@ -41,10 +47,22 @@ the slot on normal acceptance. The cursor proof checks
 that a rollback of the tentative advance restores the ticket and preserves
 the completed count.
 
-A slot Acquire determines whether the current item is available. Peek and
-poll can return empty, and a drain can stop, at a reservation the producer
-has yet to publish. None of these operations pass that slot to a later
-item in the same queue. A single producer can publish its slots before
+A slot Acquire determines whether the current item is available. The
+consumer leaves a published front queued on `peek` or `peek_with` and
+removes it on `poll`. A drain takes the published prefix up to its limit.
+If an earlier reservation is still unpublished, none of these operations
+can reach a later item. Drain publishes the head at chunk crossings and
+when a batch ends, so a callback can run before producers see the space
+it freed.
+
+Following a LINK changes chunks and retries the same logical position.
+The [native schedules](../../tests/unit/queues/chunk.rs) let peek, poll
+and drain each cross first while the successor's first item is unpublished.
+They also check that consumers stop at a gap even if a later item is ready.
+Both slot representations run with and without pooling.
+The checked head steps do not prove the growing selection loop.
+
+A single producer can publish its slots before
 committing the tail. A multi-producer claim advances the tail before the
 producer publishes the slots. At rest, size is exact within its
 [idle bounds](sizing-and-indexing.md#idle-queue-size) and an estimate
