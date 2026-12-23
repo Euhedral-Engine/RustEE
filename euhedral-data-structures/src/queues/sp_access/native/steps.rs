@@ -11,8 +11,8 @@ use vstd::prelude::*;
 use super::super::verus::{
     ChunkGenerations, HeadRight, MpEpochHistory, MpQueueWords, MpTailHistory, ResizeClaim,
     ResizeSample, TailReservation, TicketEvidence, TicketObservation, claim_ticket_unfrozen,
-    claim_won, epoch_tip_bound, finish_won, freeze_ticket_frozen, freeze_won, install_won,
-    producer_state, producer_state_valid, renewal_won, state_later, tail_loaded,
+    claim_won, epoch_loaded, epoch_tip_bound, finish_won, freeze_ticket_frozen, freeze_won,
+    install_won, producer_state, producer_state_valid, renewal_won, state_later, tail_loaded,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::core_config::Config;
@@ -84,6 +84,59 @@ impl QueueWord {
             progress.represents_observed(*tail, evidence, view@);
             progress.positions_cover(*tail);
             tail_loaded(*progress, *tail, *epochs, *epoch, *head, window, before, view@, evidence);
+        }
+        proof_with! { |= Ghost(evidence) }
+        value
+    }
+
+    /// Load the epoch word after an unfrozen tail load: the credit lies in the tail's window.
+    #[inline(always)]
+    #[allow(dead_code, reason = "called by the producer loop once it is ported")]
+    #[verus_spec(value =>
+        with Tracked(tail): Tracked<&AtomicPointsTo<i64>>, Tracked(epoch): Tracked<&AtomicPointsTo<i64>>,
+            Tracked(progress): Tracked<&MpTailHistory>, Tracked(epochs): Tracked<&MpEpochHistory>,
+            Tracked(head): Tracked<&HeadRight>, Tracked(view): Tracked<&mut ViewSeen>,
+            Ghost(tail_read): Ghost<TicketEvidence>, Ghost(window): Ghost<int>
+            -> read: Ghost<TicketEvidence>
+        requires
+            self.loc() == epoch.loc(),
+            producer_state(*progress, *tail, *epochs, *epoch, *head, window, old(view)@),
+            tail_read.recorded(*tail, old(view)@),
+            tail_read.observation().ticket & RESIZING == 0,
+        ensures
+            final(view)@.contains(old(view)@),
+            producer_state(*progress, *tail, *epochs, *epoch, *head, window, final(view)@),
+            read@.recorded(*epoch, final(view)@),
+            read@.observation().ticket == value,
+            epochs.before_recurrence(read@.observation().stamp),
+            epochs.positions().contains_key(read@.observation().stamp),
+            represents(value, epochs.positions()[read@.observation().stamp]),
+            progress.positions()[tail_read.observation().stamp] % 2 == 0,
+            epochs.positions()[read@.observation().stamp] % 2 == 0,
+            progress.positions()[tail_read.observation().stamp]
+                <= epochs.positions()[read@.observation().stamp],
+            tail.hist().is_max_timestamp(tail_read.observation().stamp)
+                ==> epochs.positions()[read@.observation().stamp]
+                    <= progress.positions()[tail_read.observation().stamp] + window,
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::queues) fn mp_load_epoch(&self) -> i64 {
+        proof_decl! {
+            let ghost before = view@;
+            let ghost evidence;
+            let ghost load;
+        }
+        let value = {
+            proof_with! { Tracked(&*epoch), Tracked(&mut *view) => (Ghost(evidence), Ghost(load)) }
+            self.mp_observe()
+        };
+        proof! {
+            producer_state_valid(*progress, *tail, *epochs, *epoch, *head, window, before);
+            epochs.represents_observed(*epoch, evidence, view@);
+            epochs.positions_cover(*epoch);
+            epoch_loaded(*progress, *tail, *epochs, *epoch, *head, window, before, view@,
+                tail_read, evidence, load);
         }
         proof_with! { |= Ghost(evidence) }
         value
