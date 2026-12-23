@@ -152,12 +152,13 @@ pub(super) fn constructed_return(capacity: u32, full: bool, idx: u32) -> Option<
         proof_with! { Ghost(namespace), Tracked(initial) => Tracked(state) }
         FreeIndexStack::new_empty(capacity)
     };
-    let Ok(stack) = built else {
+    if built.is_err() {
         return {
             proof_with! { |= Ghost(None) }
             None
         };
-    };
+    }
+    let stack = built.unwrap();
     proof_decl! {
         let tracked (mut view, startup, _) = state;
         let tracked start = startup.tracked_unwrap();
