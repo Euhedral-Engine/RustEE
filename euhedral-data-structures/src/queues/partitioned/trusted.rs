@@ -79,29 +79,39 @@ impl<H, T> DispatchHistory<H, T> {
 impl<T, S: SlotStorage<T>> DispatchHistory<Consumer<T, Multi, S>, T> {
     /// Records a clear of `consumer`, which the receipt of its claim backs.
     pub(super) proof fn append_clear(
-        tracked &mut self, consumer: Consumer<T, Multi, S>, cleared: bool, tracked receipt: &ClearReceipt<T, S>,
+        tracked &mut self, consumer: Consumer<T, Multi, S>, cleared: bool, tracked receipt: &mut ClearReceipt<T, S>,
     )
-        requires receipt.backs(consumer, cleared),
+        requires
+            old(self).handles().contains(consumer),
+            old(receipt).pending((old(self).identity(), old(self).events().len(), false)),
+            old(receipt).backs(consumer, cleared),
         ensures
             final(self).matches(old(self).identity(), old(self).handles()),
             final(self).events() == old(self).events().push(Dispatch::Clear(consumer, cleared)),
+            final(receipt).backs(consumer, cleared),
+            forall|target| !(#[trigger] final(receipt).pending(target)),
     {
+        receipt.record((self.identity(), self.events().len(), false));
         self.append(Dispatch::Clear(consumer, cleared));
     }
 
     /// Records a clear of every handle, which the receipt of its claims backs.
     pub(super) proof fn append_clear_all(
         tracked &mut self, cleared: bool, observed: ClearObservation<Consumer<T, Multi, S>>,
-        tracked receipt: &ClearReceipt<T, S>,
+        tracked receipt: &mut ClearReceipt<T, S>,
     )
         requires
             clear_observed(old(self).handles(), cleared, observed),
-            receipt.backs_all(old(self).handles(), cleared, observed),
+            old(receipt).pending((old(self).identity(), old(self).events().len(), true)),
+            old(receipt).backs_all(old(self).handles(), cleared, observed),
         ensures
             final(self).matches(old(self).identity(), old(self).handles()),
             final(self).events() == old(self).events().push(
                 Dispatch::ClearAll(observed.0, observed.1, observed.2, cleared)),
+            final(receipt).backs_all(old(self).handles(), cleared, observed),
+            forall|target| !(#[trigger] final(receipt).pending(target)),
     {
+        receipt.record((self.identity(), self.events().len(), true));
         self.append(Dispatch::ClearAll(observed.0, observed.1, observed.2, cleared));
     }
 }

@@ -438,6 +438,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         requires belongs_to(right, self.arc().claim_flag()),
         ensures
             released@.flag() == self.arc().claim_flag(), released@.cell() == self.arc().claim_cell(),
+            released@.acquired() == right.0@.0,
             released@.store().timestamp > right.0@.0,
             released@.store().order == Ordering::Release,
             released@.store().message_view.contains(right.1@),

@@ -599,8 +599,9 @@ fn clear_partition_set<T, S: SlotStorage<T>>(
         clear_observed(consumers@, cleared, observation@),
         receipt@.backs_all(consumers@, cleared, observation@),
 {
-    let (cleared, Ghost(actions), Tracked(receipt)) = clear_all(consumers);
-    proof { history.append_clear_all(cleared, actions, &receipt); }
+    let ghost target = (history.identity(), history.events().len(), true);
+    let (cleared, Ghost(actions), Tracked(mut receipt)) = clear_all(consumers, Ghost(Some(target)));
+    proof { history.append_clear_all(cleared, actions, &mut receipt); }
     (cleared, Ghost(actions), Tracked(receipt))
 }
 
@@ -621,8 +622,9 @@ fn clear_multi<T, S: SlotStorage<T>>(
         observation@ == *consumer,
         receipt@.backs(*consumer, cleared),
 {
-    let (cleared, _observed, Tracked(receipt)) = consumer.clear_single_evidence();
-    proof { history.append_clear(*consumer, cleared, &receipt); }
+    let ghost target = (history.identity(), history.events().len(), false);
+    let (cleared, _observed, Tracked(mut receipt)) = consumer.clear_single_for(Ghost(Some(target)));
+    proof { history.append_clear(*consumer, cleared, &mut receipt); }
     (cleared, Ghost(*consumer), Tracked(receipt))
 }
 

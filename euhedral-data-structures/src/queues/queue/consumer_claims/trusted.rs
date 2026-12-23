@@ -25,6 +25,7 @@ impl<T, S: SlotStorage<T>> Claim<T, S> {
     pub(super) closed spec fn released_by(&self, receipt: FlagReleased) -> bool {
         &&& receipt.flag() == self._consumer.arc().claim_flag()
         &&& receipt.cell() == self._consumer.arc().claim_cell()
+        &&& receipt.acquired() == self._right.0@.0
         &&& receipt.store().timestamp > self._right.0@.0
         &&& receipt.store().order == Ordering::Release
         &&& receipt.store().message_view.contains(self._right.1@)

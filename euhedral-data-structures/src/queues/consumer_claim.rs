@@ -473,6 +473,7 @@ impl QueueClaim {
         requires belongs_to(right, self.id()), self.ready(),
         ensures
             released@.flag() == self.id(), released@.cell() == self.loc(),
+            released@.acquired() == right.0@.0,
             released@.store().timestamp > right.0@.0,
             released@.store().order == Ordering::Release,
             released@.store().message_view.contains(right.1@),
@@ -867,6 +868,7 @@ impl QueueClaim {
             released.0@.timestamp > token@.0,
             final(view)@ == released.0@.message_view,
             released.1@.flag() == self.id(), released.1@.cell() == self.loc(), released.1@.role() == token@.3,
+            released.1@.acquired() == token@.0,
             released.1@.store() == released.0@, released.1@.history() == self.release_history(),
             released.1@.parked() == ReaderLease::returned_mark(reader),
             final(view)@.contains(old(view)@),
@@ -954,7 +956,7 @@ impl QueueClaim {
                     checkout.update(exclusive.tracked_borrow_mut(), Some((store.timestamp, view@)));
                 }
                 let tracked entry = log.publish((store.timestamp, Ghost(parked_mark)), &mut tip);
-                receipt = FlagReleased::mint(&authority, token@.3, points_before, points, before_release, view@, store, &log, entry);
+                receipt = FlagReleased::mint(&authority, token@.3, latest, points_before, points, before_release, view@, store, &log, entry);
                 state = ((points, (log, (tip, checkout))), ((authority, Some(token)), (returned_reader, (enrollment, returned_writer))));
             }
         });
