@@ -294,6 +294,7 @@ impl QueueWord {
                     &&& observed.1@.load_timestamp == tail_read.observation().stamp
                     &&& old(tail).hist().is_max_timestamp(observed.1@.load_timestamp)
                     &&& final(tail).hist().is_max_timestamp(observed.1@.load_timestamp + 1)
+                    &&& old(progress).tip() == observed.1@.load_timestamp
                     &&& final(progress).tip() == observed.1@.load_timestamp + 1
                     &&& final(progress).positions() == old(progress).positions().insert(final(progress).tip(), positions.0 + count)
                     &&& 0 < count <= wanted && positions.0 + count <= positions.1

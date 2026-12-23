@@ -71,6 +71,7 @@ rust_library(
             "tests/unit/queues/core.rs",
             "tests/unit/queues/core/actual_arc_role_control.rs",
             "tests/unit/queues/core/linked_handoff.rs",
+            "tests/unit/queues/core/mp_custody.rs",
             "tests/unit/queues/core/raw_chunk_retirement.rs",
             "tests/unit/queues/core/storage.rs",
             "tests/unit/queues/plain_queue.rs",

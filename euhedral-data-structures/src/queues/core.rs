@@ -59,24 +59,6 @@ impl<T, S: SlotStorage<T>> Growing<'_, T, S> {
         // SAFETY: This producer just published the successor at its exhausted tail.
         unsafe { core.producer.advance_linked_chunk(next, tail, &core.config) }
     }
-
-    /// Installs a new tail chunk after the caller sets the resizing flag for `tail`.
-    /// Producers that observe the flag wait. `old` must be the chunk for the frozen tail.
-    #[cold]
-    #[inline(never)]
-    unsafe fn mp_resize(self, old: *mut Chunk<T, S>, tail: i64) -> *mut Chunk<T, S> {
-        let core = self.core();
-        let next = self.allocate_chunk::<true>();
-        core.producer.write_chunk(next);
-        core.producer
-            .epoch
-            .mp_install_epoch(tail, core.config.window());
-        unsafe { self.link(old, next, tail) };
-        // Clears the flag and takes the first slot of `next` for this producer. The release makes the
-        // new chunk, epoch and link visible to the producers waiting on the flag.
-        core.tail.mp_finish_resize();
-        next
-    }
 }
 
 impl<T, S: SlotStorage<T>> Core<T, S> {
