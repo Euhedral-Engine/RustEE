@@ -88,6 +88,12 @@ impl ValueSlots {
         self.admission.credit_ns()
     }
 
+    /// A published value belongs to an index inside the storage.
+    pub(super) proof fn published_in_range(&self, idx: u32, value: PublishedValue)
+        requires self.published(idx, value),
+        ensures idx < self.capacity(),
+    {}
+
     /// Gives the return path the exact lease after acquiring a published value.
     pub(super) proof fn lease_for_return(
         &self, idx: u32, tracked value: PublishedValue, view: ThreadView,
