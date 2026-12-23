@@ -266,11 +266,6 @@ impl<T, S: SlotStorage<T>> Drop for Chunk<T, S> {
 }
 
 impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
-    #[inline]
-    pub(crate) fn max(&self) -> usize {
-        self.max
-    }
-
     /// Idle chunks at rest, or a bounded estimate during concurrent reuse.
     pub(crate) fn len(&self) -> usize {
         self.ring.len(self.max)

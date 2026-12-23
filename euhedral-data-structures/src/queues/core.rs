@@ -62,10 +62,6 @@ impl<T, S: SlotStorage<T>> Growing<'_, T, S> {
 }
 
 impl<T, S: SlotStorage<T>> Core<T, S> {
-    pub(crate) fn max_pooled_chunks(&self) -> usize {
-        self.shared.pool.max()
-    }
-
     pub(crate) fn pooled_chunks(&self) -> usize {
         self.shared.pool.len()
     }
@@ -99,10 +95,6 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             return unavailable;
         };
         use_lock()
-    }
-
-    pub(super) fn consumer_claim(&self) -> &QueueClaim {
-        &self.mc_lock
     }
 
     /// The element count at rest within the counter range, or an estimate during concurrent changes.

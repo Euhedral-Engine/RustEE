@@ -117,6 +117,30 @@ pub struct Consumer<T, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
 impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     pub(in crate::queues) closed spec fn arc(&self) -> Arc<Core<T, S>> { self.core }
 
+    pub closed spec fn issued_producer(&self, handle: &Producer<T, P, S>) -> bool {
+        &&& handle.arc() == self.arc()
+        &&& if P::MULTI { handle.carried().is_none() } else { self.producer_here(handle) }
+    }
+
+    pub(in crate::queues) proof fn producer_origin(&self, handle: &Producer<T, P, S>)
+        ensures self.issued_producer(handle) == (
+            handle.arc() == self.arc() &&
+            (if P::MULTI { handle.carried().is_none() } else { self.producer_here(handle) })
+        ),
+    {}
+
+    pub closed spec fn issued_consumer(&self, handle: &Consumer<T, C, S>) -> bool {
+        &&& handle.arc() == self.arc()
+        &&& if C::MULTI { handle.carried().is_none() } else { self.consumer_here(handle) }
+    }
+
+    pub(in crate::queues) proof fn consumer_origin(&self, handle: &Consumer<T, C, S>)
+        ensures self.issued_consumer(handle) == (
+            handle.arc() == self.arc() &&
+            (if C::MULTI { handle.carried().is_none() } else { self.consumer_here(handle) })
+        ),
+    {}
+
     pub closed spec fn requested_bounded_capacity(&self) -> Option<u64> {
         self.arc().bounded_capacity()
     }
@@ -401,6 +425,16 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         no_unwind
     {
         self.core.try_take_claim()
+    }
+
+    /// Releases the multi-consumer claim taken from this queue.
+    #[inline(always)]
+    pub(in crate::queues) fn release_claim_right(&self, Tracked(right): Tracked<ConsumerRight>)
+        requires belongs_to(right, self.arc().claim_flag()),
+        opens_invariants [claim_namespace()]
+        no_unwind
+    {
+        self.core.release_claim_right(Tracked(right))
     }
 
 
