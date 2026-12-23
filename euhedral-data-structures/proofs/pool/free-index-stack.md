@@ -62,10 +62,13 @@ empty result carries the latest empty head sample.
 
 A [checked client](../../tests/unit/pool/free_index_stack/dispatch.rs)
 composes bitmap return with tagged push and tagged pop with bitmap
-checkout using the constructor's actor census. It stops at the cohort
-marker. The [public mutation paths](../../src/pool/free_index_stack/stack.rs)
-still need a proof that carries those resources through the fallback
-loops and returns the exact result on both paths.
+checkout using the constructor's actor census. On rollover, both paths
+prepare the cohort from the exact observed marker. Preparation keeps
+the stamp and any push reservation visible in the resulting view and
+returns readiness for that selector history. The
+[public mutation paths](../../src/pool/free_index_stack/stack.rs) still
+need a proof that carries those resources through the fallback loops
+and returns the exact result on both paths.
 
 The existing native integration tests exercise construction, word
 boundaries, duplicate and invalid returns, LIFO order, and concurrent
