@@ -162,6 +162,15 @@ pub(in crate::queues) mod sealed {
             reader: PhysicalReader, view: ThreadView,
         ) -> bool;
 
+        /// A later view of the same thread still sees the held front.
+        #[allow(private_interfaces, reason = "the sealed proof contract uses only queue-local permissions")]
+        proof fn park_ready_later(
+            protocol: Self::BoundedProtocol, front: <Self::BoundedProtocol as FrontStorage<Self>>::Loan,
+            reader: PhysicalReader, earlier: ThreadView, later: ThreadView,
+        )
+            requires Self::park_ready(protocol, front, reader, earlier), later.contains(earlier),
+            ensures Self::park_ready(protocol, front, reader, later);
+
         /// Gives a held front back for good: the reader is parked with the front at the flag and stamp
         /// of its role, so the next holder of the role takes the same front again. It needs one
         /// credit for each invariant it opens.
@@ -292,6 +301,10 @@ impl<T> Sealed for TaggedSlot<T> {
         _protocol: Self::BoundedProtocol, _front: (), _reader: PhysicalReader, _view: ThreadView,
     ) -> bool { false }
 
+    proof fn park_ready_later(
+        protocol: Self::BoundedProtocol, front: (), reader: PhysicalReader, earlier: ThreadView, later: ThreadView,
+    ) {}
+
     #[allow(private_interfaces, reason = "the sealed proof contract uses only queue-local permissions")]
     proof fn park_held(
         tracked protocol: &Self::BoundedProtocol,
@@ -381,6 +394,13 @@ impl<T: CompactPointer> Sealed for PointerSlot<T> {
         protocol: Self::BoundedProtocol, front: HeldCompactFront<T>, reader: PhysicalReader, view: ThreadView,
     ) -> bool {
         front.held_ready_at(&protocol, reader, view)
+    }
+
+    proof fn park_ready_later(
+        protocol: Self::BoundedProtocol, front: HeldCompactFront<T>, reader: PhysicalReader,
+        earlier: ThreadView, later: ThreadView,
+    ) {
+        front.held_ready_later(&protocol, reader, earlier, later);
     }
 
     #[allow(private_interfaces, reason = "the sealed proof contract uses only queue-local permissions")]

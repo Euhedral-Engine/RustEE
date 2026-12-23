@@ -73,14 +73,18 @@ handle ensure it: the bounded constructors, bounded offer, bounded poll, the bou
 the compact slot type, and the checked resume of a parked front. The unbounded constructors and
 the partitioned checkouts have no `droppable` contract yet.
 
-A consumer handle that holds a peeked front is droppable when the front is ready to park: the
-reader is lent to the front, its idle parking receipt is the one of this queue, and the front is
-the exact claimed one, visible to the dropping thread. `release_claim` then hands the front back
-first. A ghost hook of the sealed slot storage, `park_held`, restores the front to the shared
-custody and parks the claimed reader with it at the flag and stamp of the role, so that the
-next holder of the role takes the same front again. The hook needs the bounded protocol and not
-the Core. It creates its credits inside `release_claim`, which now opens any invariant, and it
-adds no instruction. The tagged slot type has no front, so its hook is empty.
+A consumer stays droppable under any later view that includes the original
+one. For a peeked compact front, the reader is lent to the front, the
+idle parking receipt belongs to this queue, and the claimed front is
+visible to the dropping thread. Before clearing the flag, `release_claim`
+gives `park_held` the credits to restore the word, retain the reader's
+view and park the typed publication. These proof steps use the bounded
+protocol and add no native instructions.
+
+The flag records the parking mark at the Release store's timestamp.
+The successful checkout that reads that store takes the matching marked
+reader. The [handoff proof](bounded-consumer.md#public-calls-and-cleanup)
+follows it through the checked resume and poll.
 
 The peek of the tagged slot type has no proof at the handle yet. Its front type is `()`, the
 ready predicate of the tagged storage is false, and the empty hook is right only as long as no

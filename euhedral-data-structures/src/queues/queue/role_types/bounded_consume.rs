@@ -99,8 +99,9 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
         item
     }
 
-    /// Takes back the front a previous holder parked: the handle a checkout returns carries a marked
-    /// receipt, and the lease it keeps afterwards holds that front like a peeked one. A handle with
+    /// Takes back the front a previous holder parked: the handle a checkout returns may carry a
+    /// marked receipt (`carries_ready_reader` says it matches the reader and the flag), and the
+    /// lease it keeps afterwards holds that front like a peeked one. A handle with
     /// no marked receipt is left as it is.
     ///
     /// # Safety
@@ -127,8 +128,11 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                 &&& S::matches_reader(&*final(self).arc(), next.physical())
                 &&& next.matches(old(self).arc().role_fields().consumer_flag().id(), old(self).carried().unwrap().stamp())
                 &&& next.head() == prior.head() &&& next.parking_id() == prior.parking_id()
+                &&& next.stamp() == prior.stamp() &&& next.physical()@.seen == prior.physical()@.seen
                 &&& next.physical().id() == prior.physical().id()
                 &&& next.physical()@.published == prior.physical()@.published
+                &&& next.physical()@.ticket == prior.physical()@.ticket
+                &&& next.physical()@.claim == prior.physical()@.claim
                 &&& if prior.parking_receipt() matches Some(receipt) && receipt.mark().is_some() {
                     &&& final(self).held_front() matches Some(front)
                         && S::held_ready(&*final(self).arc(), front, next.physical(), view@)

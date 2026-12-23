@@ -2,6 +2,9 @@
 //! Receipts of the claim flag's atomic steps. Only the steps' own contracts can mint one.
 
 #[cfg(verus_keep_ghost)]
+use crate::queues::chunk::compact_payload::ParkingMark;
+use crate::queues::{ReleaseHistory, ReleaseObservation};
+#[cfg(verus_keep_ghost)]
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::{AtomicHistory, StoreData, UpdateData};
 #[cfg(verus_keep_ghost)]
@@ -13,6 +16,10 @@ use vstd::prelude::*;
 use vstd::resource::Loc;
 #[cfg(verus_keep_ghost)]
 use vstd::resource::ghost_var::GhostVarAuth;
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::ElementToken;
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::InstanceId;
 
 verus! {
 
@@ -23,6 +30,8 @@ pub(in crate::queues) tracked struct FlagReleased {
     ghost role: Option<Loc>,
     ghost cell: CellId,
     ghost store: StoreData,
+    tracked history: ReleaseHistory,
+    tracked entry: ReleaseObservation,
 }
 
 impl FlagReleased {
@@ -34,20 +43,39 @@ impl FlagReleased {
 
     pub(in crate::queues) closed spec fn store(&self) -> StoreData { self.store }
 
+    /// The mark of the parking receipt the release left in the flag, when it left a marked one.
+    pub(in crate::queues) closed spec fn parked(&self) -> Option<ParkingMark> { self.entry.element().1@ }
+
+    pub(in crate::queues) closed spec fn history(&self) -> InstanceId { self.history.id() }
+
+    #[verifier::type_invariant]
+    spec fn recorded(&self) -> bool {
+        self.entry.instance_id() == self.history() && self.entry.element().0 == self.store().timestamp
+    }
+
+    pub(in crate::queues) proof fn agrees(tracked &self, tracked read: &ReleaseObservation)
+        requires read.instance_id() == self.history(), read.element().0 == self.store().timestamp,
+        ensures read.element().1@ == self.parked(),
+    {
+        use_type_invariant(self);
+        self.history.agrees(self.entry.element(), read.element(), &self.entry, read);
+    }
+
     /// Minted while the invariant is open, from the points-to before and after the release store.
     pub(super) proof fn mint<V>(
         tracked authority: &GhostVarAuth<V>, role: Option<Loc>,
         before: AtomicPointsTo<bool>, after: AtomicPointsTo<bool>, old_view: ThreadView, new_view: ThreadView,
-        store: StoreData,
+        store: StoreData, tracked history: &ReleaseHistory, tracked entry: ReleaseObservation,
     ) -> (tracked receipt: Self)
         requires
+            entry.instance_id() == history.id(), entry.element().0 == store.timestamp,
             store.order == Ordering::Release,
             store_release(before, after, old_view, new_view, false, store.timestamp, store.message_view),
         ensures
             receipt.flag() == authority.id(), receipt.role() == role, receipt.cell() == after.loc(),
-            receipt.store() == store,
+            receipt.store() == store, receipt.history() == history.id(), receipt.parked() == entry.element().1@,
     {
-        Self { flag: authority.id(), role, cell: after.loc(), store }
+        Self { flag: authority.id(), role, cell: after.loc(), store, history: history.clone(), entry }
     }
 }
 

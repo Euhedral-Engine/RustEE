@@ -334,7 +334,9 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
     }
 
     pub(in crate::queues) open spec fn ready_reader_facts(&self) -> bool {
-        self.carried_reader() matches Some(lease) ==> {
+        &&& self.carried() matches Some(right)
+            && right.checked_out(&self.arc().role_fields().consumer_flag(), self.carried_reader())
+        &&& self.carried_reader() matches Some(lease) ==> {
             &&& lease.ready_to_return()
             &&& lease.parking_receipt() matches Some(receipt) ==> receipt.mark().is_some()
                 ==> receipt.matches_reader(lease.physical(), self.arc().role_fields().consumer_flag().id())
@@ -364,6 +366,26 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
     pub(in crate::queues) proof fn held_releasable_is(&self, view: ThreadView)
         ensures self.held_releasable(view) == self.held_facts(view),
     {}
+
+    /// A thread that peeks, does other work and drops: the handle stays droppable under any
+    /// later view of the same thread.
+    pub(in crate::queues) proof fn droppable_later(&self, earlier: ThreadView, later: ThreadView)
+        requires self.droppable(earlier), later.contains(earlier),
+        ensures self.droppable(later),
+    {
+        broadcast use euhedral_weak_memory::thread_view::group_thread_view_axioms;
+        self.can_release_at(earlier);
+        self.held_releasable_is(earlier);
+        if self.can_release(earlier) {
+            self.can_release_at(later);
+        } else {
+            if let Some(front) = self.held_front() {
+                S::park_ready_later(
+                    self.arc().bounded_state(), front, self.carried_reader().unwrap().physical(), earlier, later);
+            }
+            self.held_releasable_is(later);
+        }
+    }
 
     pub(in crate::queues) open spec fn held_facts(&self, view: ThreadView) -> bool {
         &&& self.role_bound() &&& self.accessible_at(view)

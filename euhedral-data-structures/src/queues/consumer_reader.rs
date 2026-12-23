@@ -245,25 +245,33 @@ impl ReaderLease {
             ),
     {}
 
-    /// A lease handed back with a parked front: ready to return at the flag and stamp.
+    /// A lease handed back with a parked front: ready to return at the flag and stamp, holding a
+    /// marked receipt that names its reader's claimed front and the stamp it was parked at.
     pub closed spec fn parked_ready(&self, flag: Loc, stamp: nat) -> bool {
         &&& self.matches(flag, stamp)
         &&& self.ready_to_return()
-        &&& self.parking_receipt().is_some()
+        &&& self.parking_receipt() matches Some(receipt) && receipt.matches_reader(self.physical(), flag)
+            && receipt.mark().unwrap().stamp == stamp
     }
 
     pub(in crate::queues) proof fn parked_ready_is(&self, flag: Loc, stamp: nat)
         ensures
-            self.parked_ready(flag, stamp)
-                == (self.matches(flag, stamp) && self.ready_to_return() && self.parking_receipt().is_some()),
+            self.parked_ready(flag, stamp) == (
+                self.matches(flag, stamp) && self.ready_to_return()
+                && (self.parking_receipt() matches Some(receipt) && receipt.matches_reader(self.physical(), flag)
+                    && receipt.mark().unwrap().stamp == stamp)
+            ),
     {}
 
-    /// The same lease after parking: head, stamp, parking identity and reader unchanged.
+    /// The same lease after parking: head, stamp, parking identity, reader, its published ticket
+    /// and its claim unchanged.
     pub closed spec fn same_lease(&self, other: &ReaderLease) -> bool {
         &&& self.head() == other.head()
         &&& self.stamp() == other.stamp()
         &&& self.parking_id() == other.parking_id()
         &&& self.physical().id() == other.physical().id()
+        &&& self.physical()@.published == other.physical()@.published
+        &&& self.physical()@.claim == other.physical()@.claim
     }
 
     pub(in crate::queues) proof fn same_lease_is(&self, other: &ReaderLease)
@@ -271,6 +279,8 @@ impl ReaderLease {
             self.same_lease(other) == (
                 self.head() == other.head() && self.stamp() == other.stamp()
                 && self.parking_id() == other.parking_id() && self.physical().id() == other.physical().id()
+                && self.physical()@.published == other.physical()@.published
+                && self.physical()@.claim == other.physical()@.claim
             ),
     {}
 

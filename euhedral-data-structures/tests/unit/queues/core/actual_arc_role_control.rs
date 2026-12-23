@@ -99,7 +99,7 @@ fn a_fresh_free_flag_hands_its_reader_to_a_covered_receiver() {
         flag.prepare_free_reader(Ghost(head), Ghost(None), Tracked(Some(reader)))
     };
     proof_decl! { let tracked enrollment = enrollment.get().tracked_unwrap(); }
-    let (acquired, _role, _, _lease, _writer, _) = verus_exec_expr! {
+    let (acquired, _role, _, _lease, _writer, _, _) = verus_exec_expr! {
         flag.try_acquire(Tracked(&mut view), Tracked(None), Tracked(Some(&enrollment)))
     };
     if acquired {
@@ -144,7 +144,7 @@ fn an_acquired_producer_role_receives_the_enrolled_writer_view() {
     proof_decl! {
         let tracked mut acquired_view = ViewSeen::new();
     }
-    let (acquired, _right, observed, _reader, received, _) = verus_exec_expr! {
+    let (acquired, _right, observed, _reader, received, _, _) = verus_exec_expr! {
         flag.try_acquire(Tracked(&mut acquired_view), Tracked(None), Tracked(Some(&enrollment)))
     };
     if acquired {
@@ -192,7 +192,7 @@ fn an_initially_free_producer_flag_uses_the_explicit_startup_view() {
         ThreadView::contains_refl(receiving@);
         assert(flag.covers_startup(receiving@));
     }
-    let (acquired, _role, observed, _reader, writer, _) = verus_exec_expr! {
+    let (acquired, _role, observed, _reader, writer, _, _) = verus_exec_expr! {
         flag.try_acquire(Tracked(&mut receiving), Tracked(None), Tracked(Some(&enrollment)))
     };
     if acquired {

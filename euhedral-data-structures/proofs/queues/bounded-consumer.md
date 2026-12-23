@@ -101,21 +101,30 @@ consumer holds the role.
 
 For a compact bounded SPSC queue, `bounded_with_handles` attaches the
 slot protocol and moves its idle parking receipt into the initial reader
-before Arc adoption. Attachment requires two single roles. Release
-returns the idle receipt with the reader. A marked receipt carries the
-view of the original compact publication through the flag's Release
-and the next successful Acquire.
+before Arc adoption. Attachment requires two single roles.
 
-Returning the reader parks it in the queue's protocol. The slot's parked
-state holds the reader, and an authority for the mark `(reader id, parked
-progress)` that is created with the protocol and never replaced. Parking
-hands the caller a `ParkedReceipt`, taken from the idle token. The
-`return_compact_bounded_reader` and `return_tagged_bounded_reader` ensures
-state `receipt.records(parking id, reader id, parked progress)`. A receipt
-agrees with the authority, so it can be neither stale nor invented, and
-`unpark_reader` takes it back to return the reader with its progress. The
-claim side is still open: the flag's invariant does not yet store the receipt
-on release, so a winning claim cannot take it out and unpark the reader.
+On release with a held front, the checked drop body restores the word,
+retains the reader's view and stores the typed publication. Each transition
+opens and closes its own invariant before the next step. The flag's Release
+then returns the reader with a marked parking receipt. Its history records
+one mark per free write, including an empty mark for an idle reader.
+
+The [handoff client](../../tests/unit/queues/consumer_peek.rs) uses any
+valid capacity. It offers and peeks the first item, runs the checked
+release body and calls `try_consumer`. A successful
+checkout whose Acquire read that Release owns the same reader, ticket and
+claim under a fresh role stamp. With `resume_front_checked`, the next
+checked poll returns that original enqueue's item and advances the reader
+once. A later checkout after another release can see a different front.
+
+A separate path parks a whole reader without an outstanding claim in
+the physical slot protocol. Both `return_compact_bounded_reader` and
+`return_tagged_bounded_reader` issue a `ParkedReceipt` bound to that
+protocol's parking identity, reader and full parked progress.
+`unpark_reader` consumes this receipt and restores the same progress
+with the parked bit cleared. The claim flag does not carry that receipt.
+Its compact front receipt tracks the claimed item while the flag itself
+holds the reader.
 
 The [public poll](../../src/queues/queue/spsc.rs) calls `Core::sc_poll`.
 The bounded clients exercise `poll_bounded_checked`.
@@ -159,9 +168,7 @@ selection, and closes the lease again with the same reader progress, parking
 receipt and held front; the item it returns is the held front's item. The lease
 keeps `held_idle_valid`: its reader is loaned and any parking receipt is idle.
 
-The held arm of the compact poll is still reached only with no held front, and
-the consumer's own drop does not yet restore the word of a front it still holds. The growing
-slot loop is not covered.
+The growing slot loop is not covered.
 
 The slot loop's contract needs the slot's key to match the protocol and the
 window cells to equal the link-location view of the slots.

@@ -125,6 +125,16 @@ impl<T: CompactPointer> HeldCompactFront<T> {
         &&& self.visible(view)
     }
 
+    /// A later view of the dropping thread still sees the front ready to give back.
+    pub(in crate::queues) proof fn held_ready_later(
+        self, protocol: &CompactBoundedState<T>, reader: PhysicalReader, earlier: ThreadView, later: ThreadView,
+    )
+        requires self.held_ready_at(protocol, reader, earlier), later.contains(earlier),
+        ensures self.held_ready_at(protocol, reader, later),
+    {
+        self.visible_later(earlier, later);
+    }
+
     pub(in crate::queues) proof fn held_ready_from_core(
         self, core: &Core<T, PointerSlot<T>>, reader: PhysicalReader, view: ThreadView,
     )

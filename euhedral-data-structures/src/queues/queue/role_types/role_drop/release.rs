@@ -89,6 +89,14 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
             released.0@.message_view == final(view)@,
             released.1@.flag() == old(self).arc().role_fields().consumer_flag().id(),
             released.1@.store() == released.0@,
+            released.1@.history() == old(self).arc().role_fields().consumer_flag().release_history(),
+            old(self).held_front().is_some() ==> (released.1@.parked() matches Some(mark) && {
+                let prior = old(self).carried_reader().unwrap().physical();
+                &&& mark.stamp == old(self).carried().unwrap().stamp()
+                &&& mark.flag == old(self).arc().role_fields().consumer_flag().id()
+                &&& mark.reader == prior.id() &&& mark.ticket == prior@.published
+                &&& prior@.claim == Some(mark.claim)
+            }),
             final(view)@.contains(old(view)@),
         opens_invariants any
         no_unwind

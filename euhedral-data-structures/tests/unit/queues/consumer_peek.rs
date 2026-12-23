@@ -19,6 +19,7 @@ use crate::queues::{CompactPointer, Consumer, PointerSlot, PointerSpscQueue, Sin
 use euhedral_weak_memory::atomic_weak::store_release;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
 use vstd::invariant::OpenInvariantCredit;
+use vstd::invariant::create_open_invariant_credit;
 use vstd::prelude::*;
 
 #[verus_verify]
@@ -128,19 +129,24 @@ fn a_busy_checkout_preserves_the_actual_compact_front<T: CompactPointer>(
 }
 
 #[verus_verify]
-#[verus_spec(with Tracked(credit): Tracked<OpenInvariantCredit>)]
-fn the_ordered_compact_handle_peek_borrows_the_offered_value<T: CompactPointer>(item: T) {
-    proof! { assert(1 < MAX_SIZE) by (compute); }
+#[verus_spec(
+    with Tracked(credit): Tracked<OpenInvariantCredit>
+    requires 1 <= capacity < MAX_SIZE,
+)]
+fn the_next_consumer_polls_the_peeked_publication_after_release<T: CompactPointer>(
+    item: T,
+    capacity: usize,
+) {
     proof_decl! { let tracked mut sending; let tracked receiving; let tracked start; }
     let (queue, mut producer, mut consumer) = {
         proof_with! { => (Tracked(sending), Tracked(receiving), Tracked(start)) }
-        PointerSpscQueue::<T>::bounded_with_handles(1)
+        PointerSpscQueue::<T>::bounded_with_handles(capacity)
     };
     proof_decl! {
         single_requires_exclusive_ownership();
         producer.can_release_at(sending@);
         consumer.can_release_at(receiving@);
-        queue.bound_handle_start_at_core(1, &start, &producer, &consumer);
+        queue.bound_handle_start_at_core(capacity as u64, &start, &producer, &consumer);
         let ghost actors = start.attached.unwrap();
         let ghost core = &*consumer.arc();
         crate::queues::chunk::empty_slots::compact_parking_id::<T>(core.compact_bounded_protocol());
@@ -221,6 +227,81 @@ fn the_ordered_compact_handle_peek_borrows_the_offered_value<T: CompactPointer>(
         assert(front.point.loc() == sent.cell);
         assert(front.read.timestamp == history.release.timestamp);
         assert(front.read.message_view == sent.message.message && front.word == sent.message.word);
+    }
+    proof_decl! {
+        let ghost released;
+        let tracked receipt;
+        let ghost before = view@;
+        let ghost prior = consumer.carried_reader().unwrap();
+    }
+    {
+        proof_with! { Tracked(&mut view) => (Ghost(released), Tracked(receipt)) }
+        consumer.release_claim()
+    }
+    proof_decl! {
+        assert(consumer.carried().is_none() && consumer.carried_reader().is_none());
+        assert(consumer.held_front().is_none());
+        assert(receipt.parked().unwrap().ticket == observed.slot.ticket);
+        let ghost after = view@;
+    }
+    let taken = {
+        proof_with! { Tracked(&mut view), Tracked(None) }
+        queue.try_consumer()
+    };
+    if taken.is_some() {
+        let mut next = taken.unwrap();
+        proof_decl! {
+            queue.consumer_binding_fact(&next);
+            next.can_release_at(view@);
+            next.bind_reader_enrollment();
+            next.carries_ready_reader_is();
+            next.bind_custody();
+            let ghost lease = next.carried_reader().unwrap();
+            let ghost immediate = next.carried().unwrap().stamp() == released.timestamp + 1;
+            if immediate {
+                let tracked right = next.custody.borrow().tracked_borrow();
+                right.received_release(&core.role_fields().consumer_flag(), next.carried_reader(), &receipt);
+                assert(lease.physical().id() == prior.physical().id());
+                assert(lease.physical()@.claim == prior.physical()@.claim);
+                assert(lease.physical()@.published == observed.slot.ticket);
+            }
+            let tracked take = create_open_invariant_credit();
+            let tracked reissue = create_open_invariant_credit();
+        }
+        // SAFETY: Checkout transfers this stationary core's sole enrolled reader.
+        unsafe {
+            proof_with! { Tracked(&view), Tracked(take), Tracked(reissue) }
+            next.resume_front_checked()
+        }
+        proof_decl! {
+            assert(immediate ==> next.held_front().is_some());
+            assert(immediate ==> next.carried_reader().unwrap().physical()@.claim == prior.physical()@.claim);
+            let ghost ready = next.held_front();
+            let tracked consume = if ready.is_some() { Some(create_open_invariant_credit()) } else { None };
+            let tracked evidence;
+            ThreadView::contains_trans(view@, after, before);
+            ThreadView::contains_trans(view@, before, actors.allocation_seen@);
+        }
+        // SAFETY: Resume returned the same reader, with any parked front now on loan.
+        let result = unsafe {
+            proof_with! { Tracked(&mut view), Tracked(consume) => Tracked(evidence) }
+            next.poll_bounded_checked()
+        };
+        proof! {
+            if immediate {
+                let ghost claim = PointerSlot::<T>::claimed(evidence).unwrap();
+                let ghost sent = PointerSlot::<T>::enqueued(enqueued);
+                compact_registry_matches_core(core);
+                assert(claim.registry == sent.registry && claim.ticket == sent.ticket);
+                PointerSlot::<T>::agree_with_enqueue(&evidence, &enqueued);
+                assert(result == borrowed_value && result == Some(item));
+                assert(ready.unwrap().item() == item);
+                assert(claim.cell == observed.slot.point.loc());
+                assert(claim.message.stamp == observed.slot.read.timestamp);
+                assert(next.carried_reader().unwrap().physical()@.published == sent.ticket + 1);
+            }
+            assert(next.held_front().is_none() && next.droppable(view@));
+        }
     }
 }
 
@@ -319,6 +400,17 @@ fn the_held_compact_front_is_polled_once_after_two_peeks<T: CompactPointer>(item
             consumer.peek_again_bounded()
         };
     }
+    let _held = verus_exec_expr! { consumer.borrow_held_compact_front() };
+    proof! {
+        let tracked held = _held.get();
+        compact_registry_matches_core(core);
+        assert(first.slot.ticket == sent.ticket && second.slot.ticket == sent.ticket);
+        compact_peek_agrees_with_enqueue(held, &enqueued, first.slot);
+        compact_peek_agrees_with_enqueue(held, &enqueued, second.slot);
+        assert(second.slot.word == first.slot.word && second.slot.read.timestamp == first.slot.read.timestamp);
+        assert(second.slot.point.loc() == first.slot.point.loc() && second.slot.index == first.slot.index);
+        assert(held.item() == item && borrowed_value == Some(item));
+    }
     proof_decl! {
         let ghost view_second = view@;
         let tracked polled_evidence;
@@ -331,6 +423,7 @@ fn the_held_compact_front_is_polled_once_after_two_peeks<T: CompactPointer>(item
     };
     proof_decl! {
         assert(polled == PointerSlot::<T>::held_item(held_at_poll.unwrap()));
+        assert(polled == Some(item));
         assert(consumer.held_front().is_none() && consumer.release_bound());
         let ghost first_poll = PointerSlot::<T>::observation(polled_evidence);
         let tracked next_evidence;
