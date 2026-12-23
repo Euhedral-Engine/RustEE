@@ -2,16 +2,20 @@
 //! The chunk the allocator returns and the link a producer publishes reach the consumer's chunk
 //! advance.
 //!
-//! The producer half is the real `allocate_chunk` and `Core::link`; the consumer half observes the
-//! LINK the producer stored and calls the real `sc_advance_chunk`. The producer's and consumer's
-//! thread views are one view here, so the consumer sees everything the producer did; weaker
-//! consumer views are not modeled.
+//! The producer half is the real `allocate_chunk` and `Core::link`, run on the producer's view; the
+//! consumer half observes the LINK the producer stored and calls the real `sc_advance_chunk`, on the
+//! consumer's own view. The consumer's view grows only through its own head sample, the LINK
+//! acquire (whose message carries the producer's view) and the ring; it never shares the producer's.
 //!
-//! Inputs the fixture does not build, each stated as a requirement:
-//! - the old chunk's lease, successor word and the vacant slot's right (`SlotRight`), whose supplier
-//!   is the growing slot loop (single producer) or the producer link (multi producer);
-//! - the old chunk's own entry right, which the allocator takes as the active marker;
-//! - the consumer's head word, cursor and pointer, and the recycler's two side rights.
+//! Inputs the fixture does not build, each stated as a requirement and named with its owner:
+//! - the old chunk's lease, successor word and the vacant slot's right (`SlotRight`), which belong to
+//!   the slot ledger (supplier: the growing slot loop for a single producer, the producer link for
+//!   a multi producer); this fixture still holds them across the link, which the ledger will end;
+//! - the producer's tickets and the ring's take side (the producer);
+//! - the old chunk's own entry right, the consumer's head word, cursor and pointer, and the ring's
+//!   return side (the consumer);
+//! - that the active entry marker is not the marker of any chunk the ring accepts (the producer's
+//!   current chunk is not retired).
 
 use crate::queues::chunk::Chunk;
 use crate::queues::chunk::TaggedSlot;
@@ -39,7 +43,7 @@ broadcast use {group_view_history, group_thread_view_axioms};
 #[verus_spec(
     with Tracked(ring): Tracked<&RingInvariant<Chunk<u64>>>, Tracked(take): Tracked<&mut SideRight>,
         Tracked(view): Tracked<&mut ViewSeen>, Tracked(tickets): Tracked<&mut Option<ProducerTickets>>,
-        Tracked(active): Tracked<Option<EntryRight>>,
+        Tracked(own_entry): Tracked<EntryRight>, Tracked(cview): Tracked<&mut ViewSeen>,
         Tracked(prior): Tracked<ChunkLease<u64>>, Tracked(slot): Tracked<SlotRight<u64, TaggedSlot<u64>>>,
         Tracked(successor): Tracked<AtomicPointsTo<*mut Chunk<u64>>>,
         Ghost(empty): Ghost<nat>, Ghost(vacant): Ghost<nat>, Ghost(start): Ghost<int>,
@@ -56,16 +60,20 @@ broadcast use {group_view_history, group_thread_view_axioms};
         old(tickets).is_some(), old(tickets).unwrap().ready_to_stage(start),
         old(tickets).unwrap().visible(old(view)@),
         old(tickets).unwrap().positions().head == core.head_counter().loc(),
-        active is Some, active.unwrap().valid(), active.unwrap().activation() == old(tickets).unwrap().active(),
-        active.unwrap().owner().is_none() || active.unwrap().owner() == Some(core.head_counter().loc()),
-        active.unwrap().word().loc() == prior.chunk_value().entry_location(),
-        old(view)@.contains(active.unwrap().reset_seen()),
-        sees_latest(active.unwrap().word(), old(view)@, active.unwrap().latest()),
+        forall |c: Chunk<u64>| #[trigger] (ring.constant().accepts)(c)
+            ==> c.entry_location() != old(tickets).unwrap().active().0,
+        own_entry.valid(),
+        own_entry.owner().is_none() || own_entry.owner() == Some(core.head_counter().loc()),
+        own_entry.word().loc() == prior.chunk_value().entry_location(),
+        old(cview)@.contains(own_entry.reset_seen()),
+        sees_latest(own_entry.word(), old(cview)@, own_entry.latest()),
+        old(cview)@.contains(prior.initialized_at()),
         prior.binds(chunk), core.backed_by(&prior.chunk_value()),
         old(view)@.contains(prior.initialized_at()),
         prior.chunk_value().terminal_empty(), prior.chunk_value().recycle_view().is_none(),
         slot.vacant_at(prior.chunk_value(), core.slot_index(head), vacant),
         sees_latest(slot.tag, old(view)@, vacant),
+        sees_latest(slot.tag, old(cview)@, vacant),
         old(view)@.contains(slot.tag.hist().thread_view(vacant)),
         old(view)@.contains(TaggedSlot::<u64>::vacancy_view(slot.rest)),
         successor.loc() == prior.chunk_value().successor_location(),
@@ -76,9 +84,9 @@ broadcast use {group_view_history, group_thread_view_axioms};
         core.head_counter().loc() == old(right).word().loc(),
         old(cursor).current_for(*old(right)), old(cursor).at(head), !old(cursor).position().pending,
         old(cursor).position().logical() == start,
-        sees_latest(old(right).word(), old(view)@, old(right).tip()),
+        sees_latest(old(right).word(), old(cview)@, old(right).tip()),
         old(returner).id() == ring.constant().tail_owner, !old(returner)@.pending,
-        old(view)@.contains(old(returner)@.view),
+        old(cview)@.contains(old(returner)@.view),
 )]
 unsafe fn the_allocated_and_linked_chunk_is_advanced(
     core: &Core<u64>,
@@ -92,12 +100,11 @@ unsafe fn the_allocated_and_linked_chunk_is_advanced(
     }
     let next = {
         proof_with! { Tracked(ring), Tracked(&mut *take), Tracked(&mut *view), Tracked(&mut *tickets),
-        Tracked(&active), Ghost(false), Ghost(start) => (Tracked(lease), Tracked(vac)) }
+        Ghost(false), Ghost(start) => (Tracked(lease), Tracked(vac)) }
         core.allocate_chunk::<false>()
     };
     proof_decl! {
         let tracked (full, fresh_next, fresh_stamp, entry) = vac;
-        let tracked own_entry = active.tracked_unwrap();
         let tracked ready = view.weaken(lease.initialized_at());
         let tracked mut successor = successor;
         let tracked mut entry = entry;
@@ -126,31 +133,38 @@ unsafe fn the_allocated_and_linked_chunk_is_advanced(
     }
     // SAFETY: The caller's lease matches the old chunk, which stays live through the advance.
     let old_chunk =
-        verus_exec_expr! { unsafe { borrow_raw(chunk, Tracked(&prior), Tracked(&*view)) } };
+        verus_exec_expr! { unsafe { borrow_raw(chunk, Tracked(&prior), Tracked(&*cview)) } };
     // SAFETY: The sole consumer owns the slot at its head.
     let slot_word = unsafe { core.slot_at(old_chunk, head) };
     proof_decl! {
         expose_tagged_link_words(slot_word, LINK);
         let tracked observed;
         let ghost link_read;
-        let ghost before_read = view@;
+        let ghost before_read = cview@;
     }
     let word = {
-        proof_with! { Tracked(&tag), Tracked(&mut *view), Tracked(Some(&publication)) =>
+        proof_with! { Tracked(&tag), Tracked(&mut *cview), Tracked(Some(&publication)) =>
         (Tracked(observed), Ghost(link_read)) }
         slot_word.state.observe_link::<Chunk<u64>>()
     };
     proof_decl! {
-        assert(load_acquire(tag, before_read, view@, word, link_read.timestamp, link_read.message_view));
-        assert(link_read.timestamp == publication.receipt().timestamp);
-        let tracked link = observed.tracked_unwrap();
+        assert(load_acquire(tag, before_read, cview@, word, link_read.timestamp, link_read.message_view));
     }
-    // SAFETY: The sole consumer owns the cursor and the predecessor, whose slot at `head` acquired LINK.
-    unsafe {
-        proof_with! { Tracked(prior), Tracked(tag), Tracked(successor), Tracked(rest), Tracked(cell),
-        Tracked(own_entry), Tracked(staged), Tracked(link), Tracked(&publication), Tracked(pointer),
-        Tracked(right), Tracked(cursor), Tracked(&mut entry), Tracked(&mut *view), Tracked(ring),
-        Tracked(returner) => (_, _, _) }
-        core.sc_advance_chunk(chunk, head);
+    // The consumer's spin ends at the read that returns LINK. The vacancy it already saw is the
+    // only other write at or after its view, and that is not LINK.
+    if word == LINK {
+        proof_decl! {
+            tag.get_timestamp_monotonic(cview@, before_read);
+            assert(link_read.timestamp == publication.receipt().timestamp);
+            let tracked link = observed.tracked_unwrap();
+        }
+        // SAFETY: The sole consumer owns the cursor and the predecessor, whose slot at `head` acquired LINK.
+        unsafe {
+            proof_with! { Tracked(prior), Tracked(tag), Tracked(successor), Tracked(rest), Tracked(cell),
+            Tracked(own_entry), Tracked(staged), Tracked(link), Tracked(&publication), Tracked(pointer),
+            Tracked(right), Tracked(cursor), Tracked(&mut entry), Tracked(&mut *cview), Tracked(ring),
+            Tracked(returner) => (_, _, _) }
+            core.sc_advance_chunk(chunk, head);
+        }
     }
 }

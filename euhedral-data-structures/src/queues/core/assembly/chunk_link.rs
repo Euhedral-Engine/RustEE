@@ -15,6 +15,8 @@ use crate::queues::verus::chunk_access::successor_activation;
 use crate::queues::verus::sp_credit::sees_latest;
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 #[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::store_insert_history;
+#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
 #[cfg(verus_keep_ghost)]
 use std::ptr;
@@ -134,6 +136,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             sees_latest(final(slot).tag, final(view)@, linked.1@.receipt().timestamp),
             vacant < linked.1@.receipt().timestamp,
             linked.1@.receipt().message_view.contains(old(view)@),
+            store_insert_history(old(slot).tag, final(slot).tag, linked.1@.marker(),
+                linked.1@.receipt().timestamp, linked.1@.receipt().message_view),
         opens_invariants any
     )]
     pub(in crate::queues) unsafe fn link(
