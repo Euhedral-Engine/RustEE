@@ -56,6 +56,7 @@ impl BankedLifo {
         requires
             head.uses(self, link_ns), self.record_allocation_shape(), self.epoch_storage_started(*ready),
             self.free_records.started(ready.record_registration().0),
+            self.free_records.inventory_namespace() != self.backing_namespace(),
             0 < available < self.capacity(), self.encoding.valid(available, previous),
             previous != self.encoding.empty_id(), slot < self.capacity(), slot < self.links@.len(),
             *node == self.links@[slot as int],

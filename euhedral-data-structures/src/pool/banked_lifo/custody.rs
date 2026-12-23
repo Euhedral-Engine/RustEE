@@ -483,6 +483,7 @@ impl BankedLifo {
     pub(super) open spec fn record_allocation_shape(&self) -> bool {
         &&& self.encoding.wf() && self.record_proposals_registered()
         &&& self.backing_catalog() == self.slot_actor_id()
+        &&& self.free_records.namespace() != self.backing_namespace()
         &&& self.records@.len() == 2 * (self.encoding.capacity() as int)
         &&& self.free_records.wf() && self.free_records.anchor_budget().is_none()
         &&& self.free_records.capacity() == self.records@.len()

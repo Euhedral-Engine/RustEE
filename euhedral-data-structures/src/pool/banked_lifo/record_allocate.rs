@@ -66,6 +66,7 @@ impl BankedLifo {
             Tracked(floor): Tracked<Option<&bitmap_inventory::samples>>, Tracked(actor): Tracked<SlotActor>
             -> attempt: Tracked<(RecordAllocation, Option<CandidateLoan>, Option<SlotActor>)>
         requires self.record_allocation_shape(), self.free_records.started(*ready),
+            self.free_records.inventory_namespace() != self.backing_namespace(),
             available <= self.encoding.capacity(),
             actor.instance_id() == self.slot_actor_id(), CandidateLoan::accepts(actor),
             floor.is_some() ==> self.encoding.physical_bound(available) > 0
@@ -97,9 +98,13 @@ impl BankedLifo {
     )]
     pub(super) fn try_allocate_record(&self, available: u32) -> Option<usize> {
         let bound = self.encoding.bound(available);
-        proof_decl! { self.free_records.ordinary_inventory(); let tracked scan; }
+        proof_decl! {
+            self.free_records.ordinary_inventory();
+            let tracked backing = self.allocator_backing();
+            let tracked scan;
+        }
         let id = {
-            proof_with! { Tracked(&mut *vs), Tracked(ready), Tracked(floor), Tracked(None), Tracked(Some(actor)) => Tracked(scan) }
+            proof_with! { Tracked(&mut *vs), Tracked(ready), Tracked(floor), Tracked(None), Tracked(Some(actor)), Tracked(Some(backing)) => Tracked(scan) }
             self.free_records.take_below(bound)
         };
         proof_decl! {
