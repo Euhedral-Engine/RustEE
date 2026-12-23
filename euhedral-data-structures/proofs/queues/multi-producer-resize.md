@@ -171,12 +171,30 @@ The queue-level proof still needs to establish these properties.
   renewal's `current` has a position at or above the sampled head, and the
   distance is within one period under the same no-wrap form, stated on the
   view floor of the head (`head_no_wrap`). That is the forall the renewal
-  requires. It holds only for the latest write, because a consumer may pass an
-  old tail sample. It also needs the view to have seen the last install.
+  requires, and `renewal_premises` derives it, together with the fit of the
+  renewal above every later epoch write, from one fact: the renewer's view has
+  seen the latest install (`sees_install`).
+  The install is carried by the open stretch, the unfrozen tail writes with no
+  frozen write above them. The message view of each of them has seen the latest
+  install (a conjunct of `coherent`). A claim or freeze reads its immediate
+  predecessor with Acquire-Release, so the new write takes over that view. The
+  install is a Release store by the thread that holds the frozen tail, and the
+  finishing Release `fetch_add` publishes that view, so the write that reopens
+  the tail carries it. Hence a producer that wins a claim or a freeze sees the
+  latest install, which is what the resize needs of its freezer. The first
+  state holds when the initial tail write's view has seen the initial epoch
+  write (`coherent_initial`); construction must supply that.
+  A renewer whose tail sample lies outside the open stretch is not covered. A
+  delayed epoch CAS can land in a stamp gap below the latest install, and its
+  `sees_install` does not follow from the state. The renewing step takes
+  `sees_install` as a premise, and the loop must establish it for the renewer.
   OPEN, consumer side: when the consumer publishes a head, its storing view
   contains an unfrozen tail write whose logical position is at least the new
   head (the premise of `head_append_keeps`). The consumer proof has not
   discharged it yet.
+  The renewed epoch is above the tail position the renewer read and at most a
+  window above it (`renewal_above_tail`), which is the credit bound the claim
+  needs.
   The no-wrap premise is stated on the view floor, in the form the histories
   already use: a stamp the view can still load is within one ticket period of
   the latest write (`before_recurrence`). A successful claim cannot supply it,
