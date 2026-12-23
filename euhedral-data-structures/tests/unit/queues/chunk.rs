@@ -458,3 +458,73 @@ fn terminal_custody_preserves_the_original_chunk_layout() {
     retain_send::<NativeChunk<u64, TaggedSlot<u64>>>();
     retain_send::<Chunk<u64, TaggedSlot<u64>>>();
 }
+
+#[test]
+fn a_one_item_bounded_pointer_queue_drops_the_peeked_front_once() {
+    use crate::queues::PointerSpscQueue;
+    use std::sync::atomic::AtomicUsize;
+
+    let (queue, mut producer, mut consumer) =
+        PointerSpscQueue::<AlignedItem>::bounded_with_handles(1);
+    let count = Arc::new(AtomicUsize::new(0));
+    assert!(producer.offer(AlignedItem::new(0, count.clone())).is_ok());
+    assert_eq!(consumer.peek().expect("front").id(), 0);
+    drop(consumer);
+    drop(producer);
+    assert_eq!(count.load(Ordering::Acquire), 0);
+    drop(queue);
+    assert_eq!(count.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn bounded_pointer_queue_drops_the_last_slot_and_each_wrapped_item_once() {
+    use crate::queues::PointerSpscQueue;
+    use crate::queues::queue_utils::{RingLayout, sp_next_ticket};
+    use std::sync::atomic::AtomicUsize;
+
+    for capacity in [2, 4] {
+        let (queue, mut producer, mut consumer) =
+            PointerSpscQueue::<AlignedItem>::bounded_with_handles(capacity);
+        let ring = RingLayout::new(queue.capacity() + 1);
+        let mut head = 0;
+        let mut first_slot = None;
+        for id in 0..ring.len() - 1 {
+            let item = AlignedItem::new(id as u64, Arc::new(AtomicUsize::new(0)));
+            assert!(producer.offer(item).is_ok());
+            if id == 0 {
+                first_slot = Some(ptr::from_ref(consumer.peek().expect("first slot")).addr());
+            }
+            assert_eq!(consumer.poll().expect("offered item").id(), id as u64);
+            head = sp_next_ticket(head);
+        }
+        assert_eq!(ring.index(head), ring.len() - 1);
+        assert_eq!(ring.index(sp_next_ticket(head)), 0);
+        let counts: Vec<_> = (0..capacity)
+            .map(|_| Arc::new(AtomicUsize::new(0)))
+            .collect();
+        for (id, drops) in counts.iter().enumerate() {
+            assert!(
+                producer
+                    .offer(AlignedItem::new(id as u64, drops.clone()))
+                    .is_ok()
+            );
+        }
+        let front = consumer.peek().expect("last slot");
+        let slot_size = size_of::<PointerSlot<AlignedItem>>();
+        assert_eq!(
+            ptr::from_ref(front).addr(),
+            first_slot.expect("slot zero") + (ring.len() - 1) * slot_size
+        );
+        assert_eq!(front.id(), 0);
+        assert_eq!(consumer.peek().expect("same front").id(), 0);
+        drop(consumer);
+        drop(producer);
+        for count in &counts {
+            assert_eq!(count.load(Ordering::Acquire), 0);
+        }
+        drop(queue);
+        for count in &counts {
+            assert_eq!(count.load(Ordering::Acquire), 1);
+        }
+    }
+}

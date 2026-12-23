@@ -10,11 +10,15 @@ use super::workspace::Source;
 const ROOT: &str = "euhedral-data-structures/src/queues/";
 const CLAIM: &str = "consumer_claim.rs";
 const RECEIPT: &str = "consumer_claim/receipt.rs";
+const TEARDOWN: &str = "consumer_claim/teardown.rs";
 const ROLES: &str = "role_access.rs";
 const HANDLES: &str = "queue/role_types/handle_assembly.rs";
 
 // A helper anywhere in this module could construct a refusal from its private fields.
 const RECEIPT_SHA: &str = "cac95bcf8c71add2e1b7236feb733123f7b5054cc2865043271255a5dbd39923";
+
+// Withdrawal opens the private flag invariant. As a sibling of receipt it can also see both mint methods.
+const TEARDOWN_SHA: &str = "3536df4cee9c5869978c5e66e085b08225f24add903ca5c6888be79b51c13dc3";
 
 const MOUNTS: &[(&str, &[&str])] = &[
     (
@@ -30,7 +34,10 @@ const MOUNTS: &[(&str, &[&str])] = &[
     ("queue/role_types.rs", &["mod handle_assembly;"]),
     ("core.rs", &["pub(super) mod assembly;"]),
     ("core/assembly.rs", &["mod bounded_protocol;"]),
-    (CLAIM, &["mod receipt;"]),
+    (
+        CLAIM,
+        &["mod receipt;", "pub(in crate::queues) mod teardown;"],
+    ),
 ];
 
 // Keep the proof bindings in the pins so a second receipt cannot replace the CAS observation.
@@ -176,9 +183,15 @@ pub(super) fn problems(sources: &[Source], tokenized: &[Vec<Token>]) -> Vec<Stri
             "private receipt construction differs from the audited source",
         );
     }
-    // Only this parent and its single child can call the two pub(super) constructors.
+    if !files
+        .get(TEARDOWN)
+        .is_some_and(|(source, _)| sha256(source.as_bytes()) == TEARDOWN_SHA)
+    {
+        report(TEARDOWN, "role withdrawal differs from the audited source");
+    }
+    // Only this parent and its two pinned children can call the pub(super) constructors.
     if !files.get(CLAIM).is_some_and(|(_, words)| {
-        occurs_once(words, "mod")
+        words.iter().filter(|word| word.text == "mod").count() == 2
             && words.iter().filter(|word| word.text == "mint").count() == 2
             && occurs_once(words, "FlagReleased::mint(")
             && occurs_once(words, "FlagRefused::mint(")
@@ -288,6 +301,30 @@ fn both_single_roles_forward_one_strong_checkout_and_its_refusal() {
             "let tracked (checkout, access)",
             "let tracked extra = FlagRefused::mint(&authority, points, points, view@, view@, fake); let tracked (checkout, access)",
             "one mint site",
+        ),
+        (
+            CLAIM,
+            "mod receipt;",
+            "mod receipt; mod extra;",
+            "one mint site",
+        ),
+        (
+            CLAIM,
+            "pub(in crate::queues) mod teardown;",
+            "#[cfg(any())] pub(in crate::queues) mod teardown;",
+            "expected unconditional",
+        ),
+        (
+            CLAIM,
+            "pub(in crate::queues) mod teardown;",
+            "#[path = \"alternate.rs\"] pub(in crate::queues) mod teardown;",
+            "expected unconditional",
+        ),
+        (
+            TEARDOWN,
+            "let tracked roles;",
+            "let tracked extra = FlagRefused::mint(&authority, points, points, view@, view@, fake); let tracked roles;",
+            "role withdrawal",
         ),
         (
             RECEIPT,

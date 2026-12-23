@@ -441,14 +441,16 @@ fn enter_and_return_predecessor(
         assert(sees_latest(entry.word(), marker_after, entry.latest()));
         later_vacancy(original_chunk, vacancy, entry_view, view@);
         let ghost inserted;
+        let tracked dropped;
     }
     unsafe {
         proof_with! { Tracked(original), Tracked(vacancy), Tracked(ring), Tracked(side), Tracked(view),
-        Ghost(2), Ghost(consumer.head_word().loc()) => Ghost(inserted) }
+        Ghost(2), Ghost(consumer.head_word().loc()) => (Ghost(inserted), Tracked(dropped)) }
         recycler.return_retired(old_pointer);
     }
     proof! {
         assert(side@.position == 1);
+        assert(dropped.is_none());
         assert(inserted.unwrap().1.lease.value().same_cells(&original_chunk));
         assert(inserted.unwrap().1.lease.value().recycle_ready());
     }

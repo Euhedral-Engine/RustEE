@@ -58,16 +58,59 @@ and proves that its Relaxed successor read returns null. The recovered Box
 contains the original slot sequence. The caller must already hold a view
 covering initialization.
 
+## Bounded teardown
+
+The exclusive owner withdraws the two free roles before recovering the
+original allocation. The writer must have finished its reservation. The
+consumer supplies its physical reader with no outstanding word loan.
+Together their views cover the initialization of the slots, prior clears
+and every remaining publication's Release view.
+
+An idle reader leaves every item in the publication window. After a compact
+peek, the claimed front sits one ticket before that window. Its slot still
+holds the published word, but the reader has moved the only readable lease
+into the queue's parking slot. The consumer flag carries a receipt for that
+slot. Teardown checks the receipt against the reader, flag and parking
+identity and recovers the claim and lease. The claim identifies the
+original enqueue in the registry. The lease stays under the destructor's
+receiving view until the scan reaches its slot.
+
 The [bounded scan clients](../../tests/unit/queues/chunk/terminal_scan.rs)
-consume the exact terminal permissions for the recovered slot sequence. Their
-single pass checks tagged and compact disposal in place, visits every slot,
-and accounts for each current publication or vacancy without unwinding.
-Automatic Core destruction still needs to transfer the actual quiescent slot
-state and its matching unclaimed reader to that scan. Final visibility must
-cover the recovered allocation's initialization, the reader's clear history,
-and each remaining publication's recorded Release view. The receiving view
-belongs to the same adopted allocation and is used only during destruction.
-Each link in a growing queue needs its own allocation custody.
+check the terminal permissions for the recovered slot sequence. Every slot
+has a word permission and either a vacancy or a publication. At the claimed
+ticket the scan checks the exact word history, timestamp and publication
+view and uses the held lease. It takes all other payload rights from the
+window. Each step removes one slot and its right. After the final slot
+there are no remaining rights or held lease.
+
+The scan returns a map from ticket to `Dropped` receipt. Its domain runs
+from the published consumer head to the producer end, excluding the end.
+The compact client passes an accepted enqueue for the claimed ticket
+through `teardown_bounded` and checks the receipt's value against that
+enqueue. A receipt records a destructor invocation even if the destructor
+panicked and cleanup caught the panic. The bounded ring likewise accounts
+for each remaining lease and returns a drop receipt for a refused box.
+
+## Connection to automatic destruction
+
+`RoleFlags::withdraw_free_roles` takes the flag invariants apart and returns
+the roles with their enrollment identities. Each role keeps its handback
+view private. The checked client assumes `visible_in` for both roles.
+Withdrawal alone does not establish that the destructor sees those views.
+`teardown_bounded` uses those roles to install the terminal permissions in
+the original first chunk. The checked client scans the chunk explicitly
+and returns the empty allocation. The native `Drop for Core` path still
+needs a verified connection to role withdrawal, the scan and final
+deallocation.
+
+The caller must establish that both flags are free and their roles belong
+to the protocol. A parked compact claim also needs the flag and parking
+identities. The caller's view must cover the last writes to both flags,
+startup views where present, and the initial allocation. The proof does
+not derive those facts from the last `Arc` release and acquire fence.
+Tagged teardown accepts an unclaimed reader. Multi-role queues without
+enrolled single roles do not use this bounded protocol. Each link in a
+growing queue needs its own allocation custody.
 
 The [compiled regressions](../../tests/automatic_cleanup.rs) check exact
 destructor calls across chunks, partitions, and the object pool's separate

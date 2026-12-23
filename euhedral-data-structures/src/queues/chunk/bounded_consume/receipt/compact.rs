@@ -7,6 +7,8 @@ use crate::queues::chunk::boxed_storage::CompactReadParts;
 use crate::queues::chunk::boxed_storage::bounded_poll_types::{
     CompactEnqueueEvidence, CompactPollEvidence,
 };
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::compact_payload::physical::CompactOffer;
 use crate::queues::chunk::{CompactPointer, PointerSlot, ReceiverFront};
 use crate::queues::consumer_reader::ReaderLease;
 use vstd::invariant::OpenInvariantCredit;
@@ -102,6 +104,19 @@ pub(in crate::queues::chunk) proof fn retain_compact_enqueue<T: CompactPointer>(
         }),
 {
     CompactEnqueueEvidence { witness }
+}
+
+/// The accepted offer a producer's evidence stands for: the item it pushed is the one the queue's
+/// destructor drops at the evidence's ticket while the queue still holds it.
+pub(in crate::queues::chunk) proof fn compact_offer<T: CompactPointer>(
+    tracked evidence: CompactEnqueueEvidence<T>,
+) -> (tracked offer: CompactOffer<T>)
+    ensures
+        offer.registry() == PointerSlot::<T>::enqueued(evidence).registry,
+        offer.ticket() == PointerSlot::<T>::enqueued(evidence).ticket,
+        offer.item() == PointerSlot::<T>::enqueued(evidence).item,
+{
+    CompactOffer::new(evidence.witness)
 }
 
 impl<T: CompactPointer> BoundedRead<T> for PointerSlot<T> {

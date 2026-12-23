@@ -2,24 +2,37 @@
 //! Objective custody of the physical tagged slot publication.
 
 use super::{FULL, Ordering, PublishedValue, StoreData, TaggedSlot};
+use crate::queues::chunk::retirement::packet::TaggedTerminal;
+use crate::queues::chunk::retirement::packet::{prepare_complete, tagged_key};
+use crate::queues::chunk::retirement::sealed::SlotRetirement;
+use crate::queues::chunk::retirement::slots::pack_tagged;
 use crate::queues::chunk::tagged_allocation::{self, TaggedInitialization, tagged_vacancy};
 use crate::queues::core::Core;
 use crate::queues::core::assembly::activation::BoundedStart;
 use crate::queues::core::assembly::activation::physical::physical_cells;
 use crate::queues::sp_access::verus::EntryCache;
 use crate::queues::sp_access::verus::HeadFloor;
-use crate::queues::verus::bounded_physical::live::{PhysicalWriter, WriterProgress};
+use crate::queues::verus::bounded_physical::live::{
+    PhysicalWriter, WriterProgress, live_parts_valid, unpark_reader,
+};
+use crate::queues::verus::bounded_physical::parked::ParkedReceipt;
+use crate::queues::verus::bounded_physical::physical_parts_valid;
+use crate::queues::verus::bounded_physical::publications::{ActivePublications, active_matches};
+use crate::queues::verus::bounded_physical::{PhysicalInterval, PhysicalParts};
 use crate::queues::verus::bounded_physical::{
     PhysicalInvariant, PhysicalKey, PhysicalReader, ReaderProgress,
 };
 use crate::queues::verus::bounded_spsc::{BoundedKey, Window};
 use crate::queues::verus::front_history::FrontMessage;
 use crate::queues::verus::publication_registry::PublicationInstance;
+use crate::queues::verus::publication_registry::{EnqueuedPublication, stored_agrees_with};
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, ViewSeen};
 use vstd::cell::CellId;
 use vstd::cell::pcell_maybe_uninit::PointsTo;
+use vstd::invariant::InvariantPredicate;
 use vstd::prelude::*;
+use vstd::tokens::InstanceId;
 
 verus! {
 
@@ -144,6 +157,8 @@ impl<T> TaggedBoundedState<T> {
         &&& key.vacant == (|i: usize, right: Vacancy<T>, seen: ThreadView| tagged_vacancy(data, i, right, seen))
     }
 
+    pub(in crate::queues) closed spec fn registry_id(&self) -> InstanceId { self.registry.id() }
+
     pub(in crate::queues) closed spec fn window_key(&self) -> BoundedKey {
         self.shared_key().window
     }
@@ -162,6 +177,61 @@ impl<T> TaggedBoundedState<T> {
         &&& key.vacancy == crate::queues::queue_utils::EMPTY
         &&& key.payload == crate::queues::chunk::tagged_allocation::tagged_payload_word()
         &&& key.claim_history == (|point: AtomicPointsTo<u8>| crate::queues::consumer_reader::ClaimedHistory::Tag(Ghost(point)))
+    }
+
+    /// Takes the slot state out of the shared invariant at quiescence. The reader is the parked one, taken back
+    /// for the holder of its parking receipt, or else the unparked one the caller withdrew from the consumer flag;
+    /// exactly one of the two is given.
+    pub(in crate::queues::chunk) proof fn quiesce(
+        tracked self, tracked writer: PhysicalWriter, tracked reader: Option<PhysicalReader>,
+        tracked receipt: Option<ParkedReceipt>,
+    ) -> (tracked out: TaggedQuiescent<T>)
+        requires
+            self.matches_physical_slots(),
+            writer.id() == self.writer_id(),
+            !writer@.reserved,
+            reader matches Some(r) ==> r.id() == self.reader_id() && !r@.claimed() && !r@.parked,
+            receipt matches Some(c) ==> {
+                &&& reader.is_none()
+                &&& c.id() == self.reader_parking_id()
+                &&& c.mark() matches Some(m) && m.reader == self.reader_id() && !m.progress.claimed()
+            },
+            receipt.is_none() ==> reader.is_some(),
+        ensures
+            out.valid(),
+            out.slot_values() == self.slot_values(),
+            out.registry_id() == self.registry_id(),
+            out.key() == self.shared_key(),
+            out.writer_seen() == writer@.seen,
+            out.reader_seen() == (match receipt {
+                Some(c) => c.mark().unwrap().progress.seen,
+                None => reader.unwrap()@.seen,
+            }),
+            out.end() == writer@.end,
+            out.first() == (match receipt {
+                Some(c) => c.mark().unwrap().progress.ticket,
+                None => reader.unwrap()@.ticket,
+            }),
+        opens_invariants [self.namespace()]
+    {
+        let ghost key = self.shared_key();
+        let ghost values = self.values;
+        let tracked live = self.slots.into_inner();
+        live_parts_valid(key, live);
+        let tracked (live, reader) = if receipt.is_some() {
+            let tracked (live, parked) = unpark_reader(key, live, receipt.tracked_unwrap());
+            (live, Some(parked))
+        } else {
+            (live, reader)
+        };
+        live_parts_valid(key, live);
+        let tracked (parts, (authority, (_parked, journal))) = live;
+        authority.agree(&writer);
+        physical_parts_valid(key, parts);
+        assert(reader.is_some());
+        parts.1.1.1.0.0.agree(reader.tracked_borrow());
+        let ghost writer_seen = writer@.seen;
+        TaggedQuiescent { key, values, writer_seen, parts, reader, journal }
     }
 
     pub(in crate::queues::chunk) proof fn publication_instance(tracked &self)
@@ -266,6 +336,150 @@ pub(in crate::queues) proof fn check_initial_activation<T>(
     let tracked (state, ..) = TaggedBoundedState::activate(core, capacity, 0, start);
     assert(state.matches_core(core));
     assert(state.has_typed_custody());
+}
+
+} // verus!
+
+verus! {
+
+/// The slot state of a quiescent bounded queue: every cell a publication or a vacancy, with no reservation.
+/// A publication the queue accepted, as the registry recorded it.
+#[verifier::reject_recursive_types(T)]
+pub tracked struct TaggedOffer<T> {
+    tracked publication: EnqueuedPublication<PublicationParts<T>, u8>,
+}
+
+impl<T> TaggedOffer<T> {
+    /// Wraps the publication a producer was handed when its push was accepted.
+    pub(in crate::queues::chunk) proof fn new(tracked publication: EnqueuedPublication<PublicationParts<T>, u8>)
+        -> (tracked out: Self)
+        ensures
+            out.registry() == publication.registry(), out.ticket() == publication.record().ticket,
+            out.item() == publication.record().payload.0.value().value(),
+    {
+        Self { publication }
+    }
+
+    pub(in crate::queues) closed spec fn registry(&self) -> InstanceId { self.publication.registry() }
+
+    pub(in crate::queues) closed spec fn ticket(&self) -> int { self.publication.record().ticket }
+
+    pub(in crate::queues) closed spec fn item(&self) -> T { self.publication.record().payload.0.value().value() }
+}
+
+#[verifier::reject_recursive_types(T)]
+pub tracked struct TaggedQuiescent<T> {
+    ghost key: PhysicalKey<PublicationParts<T>, Vacancy<T>, u8>,
+    ghost values: Seq<TaggedSlot<T>>,
+    ghost writer_seen: ThreadView,
+    tracked parts: PhysicalParts<PublicationParts<T>, Vacancy<T>, u8>,
+    tracked reader: Option<PhysicalReader>,
+    tracked journal: ActivePublications<PublicationParts<T>, u8>,
+}
+
+impl<T> TaggedQuiescent<T> {
+    pub(in crate::queues::chunk) closed spec fn slot_values(&self) -> Seq<TaggedSlot<T>> { self.values }
+
+    pub(in crate::queues::chunk) closed spec fn key(&self) -> PhysicalKey<PublicationParts<T>, Vacancy<T>, u8> { self.key }
+
+    /// The view of the producer's last publication, which covers the Release view of every remaining publication.
+    pub(in crate::queues::chunk) closed spec fn writer_seen(&self) -> ThreadView { self.writer_seen }
+
+    /// The view the reader carries, present exactly when the state is valid.
+    pub(in crate::queues::chunk) closed spec fn reader_seen(&self) -> ThreadView {
+        self.reader.unwrap()@.seen
+    }
+
+    pub(in crate::queues::chunk) closed spec fn first(&self) -> int { Window::from_parts(self.parts.0).first() }
+
+    pub(in crate::queues::chunk) closed spec fn end(&self) -> int { Window::from_parts(self.parts.0).end() }
+
+    /// The item of every remaining publication, by ticket: the payload each right of the window holds.
+    pub(in crate::queues::chunk) closed spec fn items(&self) -> Map<int, T> {
+        let rights = Window::from_parts(self.parts.0).rights;
+        Map::new(rights.dom(), |t: int| rights[t].0.0.value().value())
+    }
+
+    /// The registry the publications of this queue were offered under.
+    pub(in crate::queues::chunk) closed spec fn registry_id(&self) -> InstanceId { self.key.registry.unwrap() }
+
+    /// A publication offered under this registry at a ticket still in the queue is the item kept for that ticket.
+    pub(in crate::queues::chunk) proof fn offered_is_item(tracked &self, tracked offer: &TaggedOffer<T>)
+        requires
+            self.valid(), offer.registry() == self.registry_id(),
+            self.first() <= offer.ticket() < self.end(),
+        ensures
+            self.items().contains_key(offer.ticket()),
+            self.items()[offer.ticket()] == offer.item(),
+    {
+        let ghost t = offer.ticket();
+        physical_parts_valid(self.key, self.parts);
+        let ghost window = Window::from_parts(self.parts.0);
+        assert(window.rights.contains_key(t));
+        let tracked stored = self.journal.1.tracked_borrow(t);
+        assert(stored.1@.ticket == t);
+        stored_agrees_with(stored, &offer.publication);
+    }
+
+    pub(in crate::queues::chunk) closed spec fn valid(&self) -> bool {
+        &&& tagged_key(self.values, self.key)
+        &&& PhysicalInterval::inv(self.key, self.parts)
+        &&& Window::from_parts(self.parts.0).reservation().is_none()
+        &&& self.reader matches Some(r) && r.id() == self.key.reader && !r@.claimed()
+            && r@.seen.contains(self.key.initial)
+        &&& self.key.registry is Some
+        &&& active_matches(self.key, Window::from_parts(self.parts.0), self.parts.1.1.0@, self.journal,
+            self.key.registry.unwrap())
+        &&& forall |i: usize| #[trigger] self.parts.1.1.0@.contains_key(i)
+            ==> self.writer_seen.contains(self.parts.1.1.0@[i].1.message)
+    }
+
+    /// The final receiving view covers the allocation's initialization, the reader's clear history and the Release
+    /// view of every remaining publication, and the reader is present.
+    pub(in crate::queues::chunk) closed spec fn covered_by(&self, seen: ThreadView) -> bool {
+        &&& self.reader matches Some(r) && seen.contains(r@.seen)
+        &&& seen.contains(self.key.initial)
+        &&& forall |i: usize| #[trigger] self.parts.1.1.0@.contains_key(i)
+            ==> seen.contains(self.parts.1.1.0@[i].1.message)
+    }
+
+    /// A view that covers the producer's last publication and the reader's view covers all of the above.
+    pub(in crate::queues::chunk) proof fn covered_from_views(&self, seen: ThreadView)
+        requires self.valid(), seen.contains(self.writer_seen()), seen.contains(self.reader_seen()),
+        ensures self.covered_by(seen),
+    {
+        assert forall |i: usize| #[trigger] self.parts.1.1.0@.contains_key(i)
+            implies seen.contains(self.parts.1.1.0@[i].1.message) by {
+            ThreadView::contains_trans(seen, self.writer_seen, self.parts.1.1.0@[i].1.message);
+        }
+        ThreadView::contains_trans(seen, self.reader.unwrap()@.seen, self.key.initial);
+    }
+
+    /// The remaining publications are exactly the tickets of the window.
+    pub(in crate::queues::chunk) proof fn items_cover_window(&self)
+        requires self.valid(),
+        ensures forall |t: int| #[trigger] self.items().contains_key(t) <==> self.first() <= t < self.end(),
+    {
+        physical_parts_valid(self.key, self.parts);
+    }
+
+    /// The terminal packet the scan consumes, built from the quiescent state and the final view.
+    pub(in crate::queues::chunk) proof fn into_terminal(tracked self, seen: ThreadView) -> (tracked out: TaggedTerminal<T>)
+        requires self.valid(), self.covered_by(seen),
+        ensures
+            TaggedSlot::<T>::suffix(self.slot_values(), out, 0, seen),
+            TaggedSlot::<T>::items(out) == self.items(),
+    {
+        let ghost items = self.items();
+        let tracked TaggedQuiescent { key, values, writer_seen, parts, reader, journal } = self;
+        let ghost rights = Window::from_parts(parts.0).rights;
+        let tracked state = prepare_complete(key, parts, reader.tracked_unwrap(), seen);
+        assert(key.window.cells.len() == values.len());
+        assert(key.window.cells.len() <= usize::MAX);
+        let tracked out = pack_tagged(values, key, state, seen);
+        assert(TaggedSlot::<T>::items(out) =~= items);
+        out
+    }
 }
 
 } // verus!

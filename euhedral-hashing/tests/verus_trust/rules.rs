@@ -1118,8 +1118,11 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         .iter()
         .filter(|token| token.text == "install_terminal")
         .count();
-    let expected_terminal_install_sites =
-        usize::from(file == "queues/chunk/assembly/retirement.rs");
+    let expected_terminal_install_sites = usize::from(
+        file == "queues/chunk/assembly/retirement.rs"
+            || file == "queues/chunk/tagged_payload/bounded_teardown.rs"
+            || file == "queues/chunk/compact_payload/bounded_teardown.rs",
+    );
     if terminal_install_sites != expected_terminal_install_sites {
         problems.push((
             1,
@@ -1542,7 +1545,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 ("recover", "unsafe { T::from_raw(raw) }"),
                 (
                     "discard",
-                    "run_quietly(|| drop(unsafe { T::from_raw(raw) }));",
+                    "run_quietly(|| drop(unsafe { T::from_raw(raw) })); Tracked::assume_new()",
                 ),
             ],
             "compact pointer native boundary",
@@ -1552,7 +1555,11 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         && !one_pool_item(
             tokens,
             "pub(in crate::queues::chunk) fn drop_slots(&mut self) {",
-            "proof_decl! { let tracked (state, view) = self.terminal.borrow_mut().tracked_take(); }
+            "proof_decl! {
+            let tracked (state, view) = self.terminal.borrow_mut().tracked_take();
+            let ghost all = S::items(state);
+            let tracked mut acc = Map::<int, Dropped<S::Item>>::tracked_empty();
+        }
         verus_exec_expr! {{
             let mut remaining: &mut [S] = &mut self.slots;
             let ghost original = remaining@;
@@ -1563,6 +1570,10 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                     remaining@ == original.subrange(index, original.len() as int),
                     0 <= index <= original.len() <= usize::MAX, remaining@.len() + index == original.len(),
                     S::suffix(original, pending, index, view@),
+                    acc.dom().disjoint(S::items(pending).dom()),
+                    acc.dom().union(S::items(pending).dom()) == all.dom(),
+                    forall |t: int| #[trigger] acc.contains_key(t) ==> acc[t].value() == all[t],
+                    forall |t: int| #[trigger] S::items(pending).contains_key(t) ==> S::items(pending)[t] == all[t],
                 ensures S::suffix(original, pending, original.len() as int, view@),
                 decreases remaining@.len(),
             {
@@ -1578,16 +1589,23 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                     assert(*slot == original[(index as usize) as int]);
                     assert(tail@ =~= original.subrange(index + 1, original.len() as int));
                 }
-                let _rest = S::drop_terminal(slot, sealed::key(), Ghost(original), Ghost(index as usize),
+                let ghost before = pending;
+                let _out = S::drop_terminal(slot, sealed::key(), Ghost(original), Ghost(index as usize),
                     Tracked(pending), Tracked(view));
                 remaining = tail;
                 proof {
-                    pending = _rest.get();
+                    pending = _out.0.get();
+                    let tracked item = _out.1.get();
+                    if let Some(ticket) = S::slot_ticket(before, index) {
+                        acc.tracked_insert(ticket, item.tracked_unwrap());
+                    }
                     index = index + 1;
                 }
             }
             proof { S::finish(original, pending, view@); }
         }}
+        proof_with! { |= Tracked(acc) }
+        ()
     }",
         )
     {
@@ -1619,8 +1637,8 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             }
         }
         problems.extend(required_effects(tokens, &[
-            ("drop_tagged_terminal", "slot.drop_payload_if_full(); verus_exec_expr! { Tracked(TaggedTerminal { key, state: rest }) }"),
-            ("drop_compact_terminal", "slot.drop_payload_if_full(); verus_exec_expr! { Tracked(CompactTerminal { key, state: rest }) }"),
+            ("drop_tagged_terminal", "slot.drop_payload_if_full(); verus_exec_expr! { (Tracked(TaggedTerminal { key, state: rest }), Tracked(dropped)) }"),
+            ("drop_compact_terminal", "slot.drop_payload_if_full(); verus_exec_expr! { (Tracked(CompactTerminal { key, state: rest, held: rest_held }), Tracked(dropped)) }"),
         ], "chunk slot scan must invoke the native leaf"));
     }
     if file == "queues/chunk/tagged_payload.rs" {
@@ -1663,7 +1681,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                     }
                     value"),
                 ("drop_payload_if_full", "let state = { self.state.word_for_drop() };
-                    if *state == FULL { *state = EMPTY; unsafe { self.value.drop_in_place() }; }"),
+                    if *state == FULL { *state = EMPTY; unsafe { self.value.drop_in_place() }; } ()"),
             ],
             "tagged payload storage",
         ));
@@ -1675,7 +1693,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 "drop_in_place",
                 "let value = verus_exec_expr! {
                 self.cell.borrow_mut(Tracked(&mut permission))
-            }; run_quietly(|| unsafe { core::ptr::drop_in_place(value) });",
+            }; run_quietly(|| unsafe { core::ptr::drop_in_place(value) }); ()",
             )],
             "tagged payload cleanup",
         ));
@@ -2463,16 +2481,20 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 ),
                 (
                     "push",
-                    "if max == 0 { return { () }; }
-                     let tail_cursor = padded_get(&self.tail);
-                     let tail = { tail_cursor.sample::<T>(Ordering::Relaxed) };
-                     let head = { padded_get(&self.head).sample::<T>(Ordering::Acquire) };
-                     if !has_room(max, tail, head) { return { () }; }
-                     let index = cell_index(tail, mask);
-                     let cell = &self.cells[index];
-                     let (raw, _lease, _ready) = box_lease::into_raw(chunk);
-                     { cell.stage(raw); }
-                     { tail_cursor.publish::<T>(tail.wrapping_add(1)); } ()",
+                    "if max > 0 {
+                         let tail_cursor = padded_get(&self.tail);
+                         let tail = { tail_cursor.sample::<T>(Ordering::Relaxed) };
+                         let head = { padded_get(&self.head).sample::<T>(Ordering::Acquire) };
+                         if has_room(max, tail, head) {
+                             let index = cell_index(tail, mask);
+                             let cell = &self.cells[index];
+                             let (raw, _lease, _ready) = box_lease::into_raw(chunk);
+                             { cell.stage(raw); }
+                             { tail_cursor.publish::<T>(tail.wrapping_add(1)); }
+                             return { () };
+                         }
+                     } else { }
+                     let _dropped = drop_value(chunk); ()",
                 ),
                 (
                     "pop",
@@ -2505,7 +2527,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 (
                     "destroy_entry",
                     "let raw = { self.cells[index].read_detached() };
-                     drop_value(unsafe { Cell::recover(raw) }); ()",
+                     let _dropped = drop_value(unsafe { Cell::recover(raw) }); ()",
                 ),
             ],
             "chunk reuse ring",
@@ -2737,8 +2759,8 @@ fn compact_payload_effects(tokens: &[Token]) -> Vec<(usize, String)> {
                 if raw.addr() != 0 && raw.addr() != LINK_ADDRESS {
                     *word = ptr::null_mut();
                     proof! { full.write.recorded_message(snapshot); }
-                    verus_exec_expr! { unsafe { native::discard::<T>(raw, Tracked(full.lease), Tracked(&view)) } };
-                }"),
+                    let _discarded = verus_exec_expr! { unsafe { native::discard::<T>(raw, Tracked(full.lease), Tracked(&view)) } };
+                } ()"),
         ],
         "compact pointer storage",
     )

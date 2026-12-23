@@ -6,6 +6,8 @@ use super::HeadChunkPointsTo;
 use super::{Chunk, Core, SlotStorage};
 use crate::atomics::padding::padded_get;
 #[cfg(verus_keep_ghost)]
+use crate::cleanup::Dropped;
+#[cfg(verus_keep_ghost)]
 use crate::queues::chunk::raw_owner::ChunkLease;
 use crate::queues::chunk::raw_owner::borrow_raw;
 #[cfg(verus_keep_ghost)]
@@ -67,7 +69,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             Tracked(entry): Tracked<&mut EntryRight>, Tracked(view): Tracked<&mut ViewSeen>,
             Tracked(ring): Tracked<&RingInvariant<Chunk<T, S>>>, Tracked(return_side): Tracked<&mut SideRight>
             -> handoff: (Tracked<ChunkLease<T, S>>, Ghost<HandoffEvents<Chunk<T, S>>>,
-                Ghost<Option<(int, CellLease<Chunk<T, S>>)>>)
+                Ghost<Option<(int, CellLease<Chunk<T, S>>)>>, Tracked<Option<Dropped<Box<Chunk<T, S>>>>>)
         requires self.growing_handoff_ready(chunk_ptr, head, predecessor, tag, next_word, rest, cell,
             own_entry, staged, link, *publication, *old(pointer), *old(right), *old(cursor),
             *old(entry), old(view)@, *ring, *old(return_side)),
@@ -105,6 +107,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             },
             returned_predecessor(*ring, self.growing_recycler().max_spec(), predecessor.chunk_value(),
                 *old(return_side), *final(return_side), handoff.2@, final(view)@),
+            handoff.3@.is_some() == handoff.2@.is_none(),
+            handoff.3@ matches Some(item) ==> {
+                &&& item.value().installed_on(&predecessor.chunk_value())
+                &&& item.value().same_cells(&predecessor.chunk_value())
+                &&& item.value().recycle_ready_for(self.ring_layout().slots(), self.head_counter().loc())
+            },
             final(view)@.contains(handoff.0@.initialized_at()), final(view)@.contains(old(view)@),
 
         opens_invariants any
@@ -167,6 +175,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let ghost head_write;
             let ghost entry_write;
             let ghost transfer;
+            let tracked dropped;
         }
         // SAFETY: The sole consumer installs the live successor before publishing its boundary.
         unsafe {
@@ -207,7 +216,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         // SAFETY: No reference to the detached predecessor survives into the recycler.
         unsafe {
             proof_with! { Tracked(predecessor), Tracked(vacancy), Tracked(ring), Tracked(return_side),
-            Tracked(view), Ghost(self.ring_layout().slots()), Ghost(self.head_counter().loc()) => Ghost(transfer) }
+            Tracked(view), Ghost(self.ring_layout().slots()), Ghost(self.head_counter().loc()) => (Ghost(transfer), Tracked(dropped)) }
             padded_get(&self.shared).pool.return_retired(chunk_ptr);
         }
         proof_decl! {
@@ -219,7 +228,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         proof_with! { |= (Tracked(successor), Ghost(HandoffEvents {
             followed: follow_receipt, tag_clear, before_reset, reset, after_reset,
             boundary: boundary_receipt, head: head_write, entry: entry_write, after_entry: before_return,
-        }), Ghost(transfer)) }
+        }), Ghost(transfer), Tracked(dropped)) }
         ()
     }
 }

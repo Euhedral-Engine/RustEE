@@ -46,6 +46,24 @@ verus! {
 impl<T, S: SlotStorage<T>> Chunk<T, S> {
     pub(in crate::queues) closed spec fn slot_values(&self) -> Seq<S> { self.slots@ }
 
+    /// The item of every publication left in the terminal packet, by ticket.
+    pub(in crate::queues) closed spec fn terminal_items(&self) -> Map<int, S::Item> {
+        match self.terminal@ {
+            Some((state, view)) => S::items(state),
+            None => Map::empty(),
+        }
+    }
+
+    /// A boxed slice never holds more slots than a `usize` counts.
+    #[inline(always)]
+    pub(in crate::queues) fn slot_count_fits(&self)
+        ensures self.slot_values().len() <= usize::MAX,
+        opens_invariants none
+        no_unwind
+    {
+        let _count = self.slots.len();
+    }
+
     pub(in crate::queues) closed spec fn recycle_view(&self) -> Option<ThreadView> {
         match self.recycled@ {
             Some(sealed) => Some(sealed.thread_view()),
@@ -57,7 +75,7 @@ impl<T, S: SlotStorage<T>> Chunk<T, S> {
         self.terminal@.is_none()
     }
 
-    pub(in crate::queues::chunk) closed spec fn terminal_ready(&self) -> bool {
+    pub(in crate::queues) closed spec fn terminal_ready(&self) -> bool {
         &&& self.slot_values().len() <= usize::MAX
         &&& self.terminal@ matches Some((state, view)) && S::suffix(self.slot_values(), state, 0, view@)
     }

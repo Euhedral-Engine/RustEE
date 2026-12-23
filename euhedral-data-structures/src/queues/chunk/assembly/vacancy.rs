@@ -47,6 +47,11 @@ impl<T, S: SlotStorage<T>> Chunk<T, S> {
         self.recycled@ matches Some(sealed) && sealed.value() == packet
     }
 
+    /// Installing a vacancy changes only the erased recycling packet.
+    pub(in crate::queues) closed spec fn installed_on(&self, original: &Self) -> bool {
+        *self == (Self { recycled: self.recycled, ..*original })
+    }
+
     /// The same cells: this is what a restaged or recovered box keeps of its original.
     pub(in crate::queues) open spec fn same_cells(&self, other: &Self) -> bool {
         &&& self.slot_values() == other.slot_values()
@@ -89,7 +94,7 @@ impl<T, S: SlotStorage<T>> Chunk<T, S> {
             vacant_chunk(*old(self), packet, old(seen)@),
             old(self).slot_values().len() == len, entry_owned_by(packet, head),
         ensures
-            final(self).same_cells(old(self)),
+            final(self).same_cells(old(self)), final(self).installed_on(old(self)),
             final(self).recycle_ready(), final(self).holds_vacancy(packet),
             final(self).recycle_ready_for(len, head),
             final(self).recycle_view() == Some(final(seen)@),

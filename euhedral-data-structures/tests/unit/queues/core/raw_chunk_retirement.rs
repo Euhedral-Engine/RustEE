@@ -87,16 +87,18 @@ unsafe fn the_first_return_stages_the_predecessor_in_the_capacity_one_recycler(
         let ghost prior_entry = *entry;
         let ghost events;
         let ghost transfer;
+        let tracked dropped;
     }
     // SAFETY: The caller supplies the sole consumer's predecessor and vacant remainder.
     unsafe {
         proof_with! { Tracked(predecessor), Tracked(tag), Tracked(next), Tracked(rest), Tracked(cell), Tracked(own_entry),
         Tracked(staged), Tracked(link),
         Tracked(publication), Tracked(pointer), Tracked(right), Tracked(cursor), Tracked(entry),
-        Tracked(seen), Tracked(ring), Tracked(returner) => (_, Ghost(events), Ghost(transfer)) }
+        Tracked(seen), Tracked(ring), Tracked(returner) => (_, Ghost(events), Ghost(transfer), Tracked(dropped)) }
         core.sc_advance_chunk(chunk, head);
     }
     proof_decl! {
+        assert(dropped.is_none());
         assert(transfer matches Some((ticket, lease)) && ticket == 0
             && lease.lease.value().same_cells(&original) && lease.lease.value().recycle_ready() && lease.lease.pointer().addr() != 0
             && ring.constant().index(ticket) < ring.constant().cells.len()

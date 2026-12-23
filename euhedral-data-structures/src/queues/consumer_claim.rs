@@ -29,6 +29,8 @@ use vstd::tokens::InstanceId;
 #[cfg(verus_keep_ghost)]
 use vstd::tokens::ValueToken;
 
+pub(in crate::queues) mod teardown;
+
 verus! {
 
 broadcast use {euhedral_weak_memory::atomic_weak::group_view_history, euhedral_weak_memory::thread_view::group_thread_view_axioms};

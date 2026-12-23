@@ -1350,6 +1350,12 @@ fn chunk_reuse_audit_checks_each_native_dispatch_path() {
         ),
         (
             "chunk/ring.rs",
+            "let _dropped = drop_value(chunk);",
+            "std::mem::forget(chunk);",
+            "chunk reuse ring: push",
+        ),
+        (
+            "chunk/ring.rs",
             "cell.stage(raw)",
             "cell.stage(std::ptr::null_mut())",
             "chunk reuse ring: push",
@@ -3056,8 +3062,8 @@ fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
         ),
         (
             LEAF,
-            "slot.drop_payload_if_full();\n    verus_exec_expr! { Tracked(CompactTerminal",
-            "verus_exec_expr! { Tracked(CompactTerminal",
+            "slot.drop_payload_if_full();\n    verus_exec_expr! { (Tracked(CompactTerminal",
+            "verus_exec_expr! { (Tracked(CompactTerminal",
             "chunk slot scan must invoke the native leaf",
         ),
         (

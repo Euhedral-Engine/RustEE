@@ -286,7 +286,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 Tracked(predecessor), Tracked(tag), Tracked(next), Tracked(rest), Tracked(cell),
                 Tracked(own_entry), Tracked(staged), Tracked(link),
                 Tracked(publication), Tracked(pointer), Tracked(right), Tracked(cursor),
-                Tracked(entry), Tracked(view), Tracked(ring), Tracked(returned) => (_, _, _)
+                Tracked(entry), Tracked(view), Tracked(ring), Tracked(returned) => (_, _, _, _)
             }
             self.sc_advance_chunk(chunk_ptr, head);
         }
