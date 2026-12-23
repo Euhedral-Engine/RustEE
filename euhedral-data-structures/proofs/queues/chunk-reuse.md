@@ -119,8 +119,9 @@ path later needs the kind itself, it must be carried in the recycler custody,
 not read from that existential. The
 consumer builds the packet when it retires the predecessor, and the pop hands the
 chunk out with the view it was sealed at, so the allocator can recover the
-packet for that exact chunk. The allocating caller that restages a recovered
-or new chunk, and the resize caller, are not composed yet. The return and
+packet for that exact chunk. Allocation itself is proven (see below); the
+resize caller is not composed yet, and the growing slot loop that calls the
+allocator and `Core::link` in production is not built. The return and
 allocation roles must retain their side rights through handoff and final
 cleanup.
 
@@ -131,14 +132,19 @@ advance's whole readiness comes from those calls: the staged successor, the
 publication, the link handoff, the tag and successor words after the link, the
 vacant remainder and link cell, and the successor chunk's entry right (the one
 the allocator returned and `Core::link` named as the activation). The fixture
-runs the producer and consumer on one thread view, so the consumer sees all the
-producer did; a weaker consumer view is not modeled.
+runs the producer and the consumer on two views. The consumer's view grows only
+through its own head sample, the LINK acquire (whose message carries the
+producer's view) and the ring; it never shares the producer's. The consumer
+advances only on the read that returns LINK: it already sees the vacancy stamp,
+and the link adds the one write after it, so that read is the release.
 
 Inputs the fixture takes, each stated as a requirement: the old chunk's lease,
-successor word and `SlotRight` (see the supplier below); the old chunk's own
-entry right, which the allocator takes as the active marker; the consumer's
-head word, cursor, head chunk pointer and its view of the head word; the
-recycler ring and its two side rights; the producer tickets. The queue-naming
+successor word and `SlotRight` (see the supplier below; the fixture still holds
+them across the link, which the slot ledger will end); the old chunk's own
+entry right and the consumer's head word, cursor, head chunk pointer and view
+of the head word; the recycler ring and its two side rights; the producer
+tickets; and that no chunk the ring accepts has the active entry marker. The
+allocator takes only that last fact, not the active marker's right. The queue-naming
 premises (head chunk id, head counter location, ring slot count) are
 requirements on those inputs, not a built queue. The raw chunk retirement
 fixture still takes the whole readiness as its own requirement. The native
@@ -165,13 +171,13 @@ packet: the recycled path from the pool's proven handoff, the fresh path from
 initialization. The entered form leaves the entry marker as it is and requires
 an empty ticket state (every multi-producer chunk keeps that entry state). The
 other form restages the marker: it requires the producer's staged tickets and
-the active entry right, whose activation names the ticket state's current
-marker, and it derives that the recycled marker is a different word from the
-active one by holding both rights exclusively (the right-separation check keeps
-the first right's value). The unproven single-producer caller must supply the
-ticket state with `positions().head` at the head counter's word, and that active
-right. The weak-memory right-separation check now also ensures that the
-checked right is unchanged; it was already a ghost-only check.
+that no chunk the ring accepts has the ticket state's active marker, so the
+recycled marker differs from the active one. No right to the active marker
+crosses the call, because the consumer may be entering that chunk while the
+producer allocates. The unproven single-producer caller must supply the ticket
+state with `positions().head` at the head counter's word. The weak-memory
+right-separation check also ensures that the checked right is unchanged; the
+allocator no longer calls it.
 
 ### One right per slot
 
