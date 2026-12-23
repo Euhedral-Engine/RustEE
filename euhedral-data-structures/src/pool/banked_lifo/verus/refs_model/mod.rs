@@ -1155,6 +1155,12 @@ pub tracked struct ReferenceUnits {
 }
 
 impl ReferenceUnits {
+    pub closed spec fn occupation(self) -> OccupationId { self.publication.value().binding.occupation }
+
+    pub(in crate::pool::banked_lifo) proof fn project_occupation(self)
+        ensures self.occupation() == self.publication.value().binding.occupation,
+    {}
+
     pub(in crate::pool::banked_lifo) open spec fn ordinary(self) -> bool {
         carries_raw(self.token.multiset(), None)
     }

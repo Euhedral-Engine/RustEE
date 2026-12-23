@@ -209,7 +209,7 @@ impl BankedLifo {
         }
         let links = linked.unwrap();
         proof_decl! {
-            let tracked debts = DebtCustody::initialize(free_records.start_id(), debt_ns);
+            let tracked debts = DebtCustody::initialize(free_records.start_id(), backing.constant().1, debt_ns);
         }
         let lifo = verus_exec_expr! { Self {
             encoding,

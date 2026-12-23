@@ -890,7 +890,7 @@ impl Record {
             self.ref_count().backing_id() == backing.constant().1,
             access.snapshot().unwrap().acquired(self.ref_count(), old(vs)@, amount),
             backing.namespace() != self.namespace() && backing.namespace() != self.ref_count().namespace(),
-            backing.namespace() != custody.namespace(),
+            backing.namespace() != custody.namespace(), backing.constant().1 == custody.constant().2,
             actor.is_some() ==> actor.unwrap().instance_id() == backing.constant().2
                 && actor.unwrap().value().can_pay_debt(),
             attempt.instance_id() == self.debt_source(),
@@ -1069,7 +1069,7 @@ impl Record {
                         let tracked (Tracked(replacement), Tracked(receipt)) =
                             model.finish_debt(lease, unit, vs@, result, &mut ledger, removed, lease);
                         if value != NO_DEBT as u64 {
-                            let tracked (checkout, ready_actor) = DebtCustody::withdraw(&mut debts, commit, receipt.clone(), actor);
+                            let tracked (checkout, ready_actor) = DebtCustody::withdraw(&mut debts, &mut registered, commit, receipt.clone(), actor);
                             available_actor = ready_actor;
                             if checkout.is_some() {
                                 let tracked held = checkout.tracked_borrow().borrow_units();
