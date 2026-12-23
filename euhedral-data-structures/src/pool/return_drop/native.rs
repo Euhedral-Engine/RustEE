@@ -2,6 +2,8 @@
 //! Native reset and unwind state.
 
 use crate::cleanup::PanicPayload;
+#[cfg(verus_keep_ghost)]
+use crate::cleanup::caught_panic;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::thread::panicking;
 
@@ -31,6 +33,7 @@ pub(in crate::pool) fn catch_reset<T>(value: &mut T, reset: &Reset<T>)
         observed@.output == *final(value),
         result matches Err(payload) ==> observed@.failure == Some(payload),
         result.is_ok() ==> observed@.failure.is_none(),
+        result matches Err(payload) ==> caught_panic(payload),
     no_unwind
 {
     let ghost input = *value;

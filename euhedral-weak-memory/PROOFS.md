@@ -3,8 +3,8 @@
 Two threads can read the same atomic value and still have different guarantees about
 other writes. A thread's *view* records which writes it has seen. If an acquire load
 reads a value published by a release store, the reader gains the view published with
-that value. A relaxed load alone gives no such guarantee. Fence synchronization
-is outside the proof API.
+that value. A relaxed load alone gives no such guarantee. The full-fence API proves
+two local publication and retry consequences of the RC11 SC order.
 
 [Verus](https://github.com/verus-lang/verus) checks callers against these rules. The
 rules themselves need manual review.
@@ -57,11 +57,26 @@ event keeps its ordering, reads-from edge, and place in modification order. The
 gpfsl `AtomicSeen_CON_XCHG_aux_int` rule describes an exchange loop with a
 preliminary load. The native update relies on the event correspondence and the
 primitive's value semantics, including wrapping arithmetic modulo `2^width`
-and min/max comparisons with the type's signedness.
+and bitwise operations.
 
 A spurious weak compare-exchange failure, including one that reads the expected
 value, is a load under the failure ordering. It follows the AT-READ-SN or
 AT-READ-SN-ACQ rule (Dang, Figure 10.3).
+
+The [pointer bridge](src/atomic_weak/pointer.rs) applies the same history rules
+to native pointer loads, relaxed and release stores, weak compare-and-exchange,
+and swaps.
+The history records the full pointer read and the full pointer written. Rust's
+compare-and-exchange compares addresses. A success establishes address equality
+with the expected pointer, while the returned pointer has the provenance of
+the actual read. The operation supplies neither pointee ownership nor evidence
+that equal addresses belong to the same allocation.
+The history authority represents its value type through a proof-only marker.
+It can be shared with a native invariant even if that type is a raw pointer.
+Sharing the authority transfers no access to the pointee.
+Exclusive teardown reads through the real `AtomicPtr::get_mut`, consumes that
+cell's history authority, and returns its last pointer and observed message
+view. Rust's exclusive handoff orders the earlier accesses before that read.
 
 **Target assumption.** The model relies on RC11's requirement that program order and
 reads-from together are acyclic (Dang, Definition 2.14). On AArch64, rustc and LLVM
@@ -80,6 +95,52 @@ The [audit list](../scripts/verus/objective-audit.txt) records the classificatio
 that reviewers have approved. It matches direct exclusions by qualified type name.
 Verus builds also compile a Rust trait check for each inherited exclusion.
 
+## Full-fence event binding
+
+The [Boolean event wrappers](src/atomic_weak/full_fence.rs) record
+the actual native operation and retain its release/acquire history contract.
+The publication is an SC store, the write half of an SC swap, or the write
+half of a successful SC strong compare-exchange. A failed SC strong compare-exchange gives the failure read
+and leaves the history intact. It uses SC as its failure ordering. The unlock
+is a release store, the fence is `fence(Ordering::SeqCst)`, and the recheck
+is an SC load. The fence preserves the thread's current view lower bound.
+The fence step in the PLDI 2025 artifact
+(`gpfsl/base_logic/base_lifting.v`, `iwp_sc_fence` and `iwp_sc_fence'`) supports
+that monotonicity.
+The event API supplies no additional view synchronization.
+[Verifying General-Purpose RCU for Reclamation in Relaxed Memory Separation Logic](https://doi.org/10.1145/3729246)
+
+The event binding assumes a single RC11 execution supplies both the access
+histories and event receipts. A receipt's `CellId` identifies a live atomic
+allocation period. Its timestamp identifies the write or the exact
+reads-from source in that period. Timestamps within the same period strictly
+embed modification order. A successful compare-exchange uses the existing
+fresh successor timestamp for the write and the same reads-from source as
+its read half in the graph. As with ordinary atomics, the Rust-to-RC11
+binding and the target's implementation of the orderings need manual review.
+An ordinary acquire/release specification receipt gives its recorded
+ordering and history effect. Only the event wrappers certify an occurrence.
+
+Each wrapper records the actual executing thread and returns its fresh
+`IsThread` witness. `LocalOrder` retains the previous completed event.
+A wrapper certifies program order from that event only when both recorded
+thread identities match. Its private, zero-sized executable handle
+inherits the negative `Send`, `Sync`, and `Objective` traits of
+`IsThread`. Verus rejects moving the handle into tracked storage, including
+`ViewAt`. Past event facts can be shared. They grant no local authority.
+The client proves matching identities using vstd's same-thread witness rule.
+
+The [Rocq proof](proofs/rc11/README.md) checks the two timestamp implications
+used by the [Verus fence rules](src/atomic_weak/full_fence/verus/proofs.rs). Both require
+matching execution and allocation identities and actual program-order
+edges. A failure must read an older claim modification for the publication
+result to apply. The result is a lower bound on the recheck's reads-from
+timestamp. Any value or guard interpretation, later overwrites, participation
+in the protocol, or progress still needs a client proof. The scope of the
+binding covers Boolean atomics and the two fence consequences. The pointer
+wrappers use the same event binding for sequentially consistent loads and
+swaps, with the swap's write at the successor of its actual read source.
+
 ## What the probes test
 
 The [probe cases](probes/cases/) are small programs with an expected outcome on the
@@ -93,6 +154,12 @@ that the model describes every behavior of the hardware.
   history with no gaps, which a plain store can break. Other cases check acquire
   and relaxed loads and try to derive a contradiction from ordinary operations,
   including `SeqCst`.
+- [Full fences](probes/cases/atomic_weak/full_fence/). A publisher and
+  claimer each open objective invariants around their native accesses.
+  Rejection cases cover a missing fence, a release publication, a relaxed
+  failure, unrelated executions or allocations, and treating a failed CAS
+  as a publication. Cursor cases check local ordering, tracked storage, and
+  cross-thread transfer.
 - [Invariants](probes/cases/invariant/). The wrapper rejects a thread's view and a
   raw cell permission. Callers can open the invariant through `inner()` but cannot
   access its private field directly.
@@ -109,6 +176,12 @@ on your path, run the following checks.
 python3 -I scripts/verus/probes.py
 python3 -I scripts/verus/objective_audit.py
 cargo test -p euhedral-hashing --test verus_trust
+```
+
+The same positive full-fence clients also compile with ordinary Rust.
+
+```sh
+cargo build --locked --release --manifest-path euhedral-weak-memory/probes/Cargo.toml --examples
 ```
 
 The runner uses `--no-cheating` except when a state machine must verify. In those cases,

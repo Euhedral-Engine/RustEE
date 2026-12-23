@@ -320,25 +320,29 @@ impl DownstreamSlot {
         true
     }
 
-    /// Completes the slot, then runs the callback: for a source with nothing left to release. Returns what
-    /// [`complete`](Self::complete) does.
+    /// Completes the slot and fires the completion notification for a source with nothing left to
+    /// release. Returns what [`complete`](Self::complete) does.
     pub fn complete_and_fire(&self) -> bool {
         let completed = self.complete();
         self.fire_completion();
         completed
     }
 
-    /// Runs the callback of [`on_complete`](Self::on_complete), once. The source calls it when its own release
-    /// has finished. A panic from the callback is logged and goes no further.
+    /// Fires the completion notification after the source finishes releasing what it holds. A callback
+    /// panic on this path is caught and logged. An overlapping registration can run the stored callback
+    /// after this call returns.
     pub fn fire_completion(&self) {
         contain_completion_panic(|| {
             self.hook.fire();
         });
     }
 
-    /// Runs `callback` once the source calls [`fire_completion`](Self::fire_completion), at once if it already
-    /// has. Hands the callback back when one is registered or another registration is in progress. Thread safe;
-    /// the callback runs on the firing thread and must not wait.
+    /// Registers a callback for [`fire_completion`](Self::fire_completion). The firing thread or an
+    /// overlapping registering thread can run a stored callback. After firing, the registering thread
+    /// runs its own callback during registration.
+    ///
+    /// On normal return, a refusal hands back the supplied callback unrun. The callback must handle
+    /// its own panics and must not wait.
     pub fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
         self.hook.register(callback)
     }

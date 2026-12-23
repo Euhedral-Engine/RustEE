@@ -24,6 +24,26 @@ impl<T> OwnedPermission<T> {
         self.held.thread_view()
     }
 
+    pub(in crate::sync) proof fn freeze(tracked self) -> (tracked held: ViewAt<FracGhost<T>>)
+        ensures
+            held.value().id() == self.id(),
+            held.value().frac() == self.fraction(),
+            held.value()@ == self.value(),
+            held.thread_view() == self.thread_view(),
+    {
+        self.held
+    }
+
+    pub(in crate::sync) proof fn from_frozen(tracked held: ViewAt<FracGhost<T>>) -> (tracked permission: Self)
+        ensures
+            permission.id() == held.value().id(),
+            permission.fraction() == held.value().frac(),
+            permission.value() == held.value()@,
+            permission.thread_view() == held.thread_view(),
+    {
+        Self { held }
+    }
+
     pub(in crate::sync::owned) proof fn acquire(tracked self, tracked seen: ViewSeen)
         -> (tracked held: FracGhost<T>)
         requires seen@.contains(self.thread_view()),
@@ -61,6 +81,9 @@ impl<T> OwnedPermission<T> {
             right.fraction() == self.fraction() / 2real,
             after@.contains(left.thread_view()),
             after@.contains(right.thread_view()),
+            left.thread_view().contains(seen@),
+            right.thread_view().contains(seen@),
+            after@.contains(seen@),
     {
         broadcast use euhedral_weak_memory::thread_view::group_thread_view_axioms;
 

@@ -7,12 +7,16 @@
 // ordering arguments and distinguish strong and weak compare-exchange; `from_mut`, `get_mut`, `into_inner`, `store_mut` and
 // `truncate_history` are removed, because no rule of the Rocq development (gpfsl) has the premise they would need.
 pub use weak_atomic_types::*;
+#[path = "atomic_weak/full_fence.rs"]
+pub mod full_fence;
+#[path = "atomic_weak/pointer.rs"]
+mod pointer;
+pub use pointer::PAtomicWeakPtr;
 
 mod weak_atomic_types {
 
     use core::sync::atomic::{
-        AtomicBool, AtomicI8, AtomicI16, AtomicI32, AtomicIsize, AtomicPtr, AtomicU8, AtomicU16,
-        AtomicU32, AtomicUsize, Ordering,
+        AtomicBool, AtomicI32, AtomicIsize, AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering,
     };
 
     #[cfg(target_has_atomic = "64")]
@@ -177,7 +181,8 @@ mod weak_atomic_types {
     #[verifier::accept_recursive_types(T)]
     pub tracked struct AtomicPointsTo<T> {
         no_copy: NoCopy,
-        unused: T,
+        // The history exposes T only to specifications. The token owns no value or pointee.
+        unused: Ghost<T>,
     }
 
     #[cfg(verus_keep_ghost)]
@@ -798,7 +803,6 @@ mod weak_atomic_types {
             {
                 return (self.ato.swap(v, order), Ghost::assume_new());
             }
-
             }
         };
     }
@@ -907,103 +911,6 @@ mod weak_atomic_types {
             {
                 return (self.ato.fetch_or(n, order), Ghost::assume_new());
             }
-
-            #[inline(always)]
-            #[verifier::external_body]
-            #[verifier::atomic]
-            pub fn fetch_xor(
-                &self,
-                n: $value_ty,
-                order: Ordering,
-                Tracked(vs): Tracked<&mut ViewSeen>,
-                Tracked(pt): Tracked<&mut AtomicPointsTo<$value_ty>>,
-            ) -> ((v, up): ($value_ty, Ghost<UpdateData>))
-                requires
-                    self.loc() == old(pt).loc(),
-                    order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
-                ensures
-                    up@.success_order == order,
-                    up@.failure_order.is_none(),
-                    up@.weak.is_none(),
-                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, v, v ^ n, order, up@)
-                opens_invariants none
-                no_unwind
-            {
-                return (self.ato.fetch_xor(n, order), Ghost::assume_new());
-            }
-
-            #[inline(always)]
-            #[verifier::external_body]
-            #[verifier::atomic]
-            pub fn fetch_nand(
-                &self,
-                n: $value_ty,
-                order: Ordering,
-                Tracked(vs): Tracked<&mut ViewSeen>,
-                Tracked(pt): Tracked<&mut AtomicPointsTo<$value_ty>>,
-            ) -> ((v, up): ($value_ty, Ghost<UpdateData>))
-                requires
-                    self.loc() == old(pt).loc(),
-                    order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
-                ensures
-                    up@.success_order == order,
-                    up@.failure_order.is_none(),
-                    up@.weak.is_none(),
-                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, v, !(v & n), order, up@)
-                opens_invariants none
-                no_unwind
-            {
-                return (self.ato.fetch_nand(n, order), Ghost::assume_new());
-            }
-
-            #[inline(always)]
-            #[verifier::external_body]
-            #[verifier::atomic]
-            pub fn fetch_max(
-                &self,
-                n: $value_ty,
-                order: Ordering,
-                Tracked(vs): Tracked<&mut ViewSeen>,
-                Tracked(pt): Tracked<&mut AtomicPointsTo<$value_ty>>,
-            ) -> ((v, up): ($value_ty, Ghost<UpdateData>))
-                requires
-                    self.loc() == old(pt).loc(),
-                    order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
-                ensures
-                    up@.success_order == order,
-                    up@.failure_order.is_none(),
-                    up@.weak.is_none(),
-                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, v, if v > n { v } else { n }, order, up@)
-                opens_invariants none
-                no_unwind
-            {
-                return (self.ato.fetch_max(n, order), Ghost::assume_new());
-            }
-
-            #[inline(always)]
-            #[verifier::external_body]
-            #[verifier::atomic]
-            pub fn fetch_min(
-                &self,
-                n: $value_ty,
-                order: Ordering,
-                Tracked(vs): Tracked<&mut ViewSeen>,
-                Tracked(pt): Tracked<&mut AtomicPointsTo<$value_ty>>,
-            ) -> ((v, up): ($value_ty, Ghost<UpdateData>))
-                requires
-                    self.loc() == old(pt).loc(),
-                    order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
-                ensures
-                    up@.success_order == order,
-                    up@.failure_order.is_none(),
-                    up@.weak.is_none(),
-                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, v, if v < n { v } else { n }, order, up@)
-                opens_invariants none
-                no_unwind
-            {
-                return (self.ato.fetch_min(n, order), Ghost::assume_new());
-            }
-
             }
         };
     }
@@ -1060,66 +967,12 @@ mod weak_atomic_types {
                 return (self.ato.fetch_or(n, order), Ghost::assume_new());
             }
 
-            #[inline(always)]
-            #[verifier::external_body]
-            #[verifier::atomic]
-            pub fn fetch_xor(
-                &self,
-                n: $value_ty,
-                order: Ordering,
-                Tracked(vs): Tracked<&mut ViewSeen>,
-                Tracked(pt): Tracked<&mut AtomicPointsTo<$value_ty>>,
-            ) -> ((v, up): ($value_ty, Ghost<UpdateData>))
-                requires
-                    self.loc() == old(pt).loc(),
-                    order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
-                ensures
-                    up@.success_order == order,
-                    up@.failure_order.is_none(),
-                    up@.weak.is_none(),
-                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, v, (v && !n) || (!v && n), order, up@)
-                opens_invariants none
-                no_unwind
-            {
-                return (self.ato.fetch_xor(n, order), Ghost::assume_new());
-            }
-
-            #[inline(always)]
-            #[verifier::external_body]
-            #[verifier::atomic]
-            pub fn fetch_nand(
-                &self,
-                n: $value_ty,
-                order: Ordering,
-                Tracked(vs): Tracked<&mut ViewSeen>,
-                Tracked(pt): Tracked<&mut AtomicPointsTo<$value_ty>>,
-            ) -> ((v, up): ($value_ty, Ghost<UpdateData>))
-                requires
-                    self.loc() == old(pt).loc(),
-                    order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
-                ensures
-                    up@.success_order == order,
-                    up@.failure_order.is_none(),
-                    up@.weak.is_none(),
-                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, v, !(v && n), order, up@)
-                opens_invariants none
-                no_unwind
-            {
-                return (self.ato.fetch_nand(n, order), Ghost::assume_new());
-            }
-
             }
         };
     }
 
     #[cfg(target_has_atomic_primitive_alignment = "8")]
     make_bool_atomic!(PAtomicWeakBool, AtomicBool, bool);
-
-    #[cfg(target_has_atomic_primitive_alignment = "8")]
-    make_unsigned_integer_atomic!(PAtomicWeakU8, AtomicU8, u8, u8_specs);
-
-    #[cfg(target_has_atomic_primitive_alignment = "16")]
-    make_unsigned_integer_atomic!(PAtomicWeakU16, AtomicU16, u16, u16_specs);
 
     #[cfg(target_has_atomic_primitive_alignment = "32")]
     make_unsigned_integer_atomic!(PAtomicWeakU32, AtomicU32, u32, u32_specs);
@@ -1131,22 +984,9 @@ mod weak_atomic_types {
     #[cfg(target_has_atomic_primitive_alignment = "ptr")]
     make_unsigned_integer_atomic!(PAtomicWeakUsize, AtomicUsize, usize, usize_specs);
 
-    #[cfg(target_has_atomic_primitive_alignment = "8")]
-    make_signed_integer_atomic!(PAtomicWeakI8, AtomicI8, i8, i8_specs);
-
-    #[cfg(target_has_atomic_primitive_alignment = "16")]
-    make_signed_integer_atomic!(PAtomicWeakI16, AtomicI16, i16, i16_specs);
-
-    #[cfg(target_has_atomic_primitive_alignment = "32")]
-    make_signed_integer_atomic!(PAtomicWeakI32, AtomicI32, i32, i32_specs);
-
     #[cfg(target_has_atomic = "64")]
     #[cfg(target_has_atomic_primitive_alignment = "64")]
     make_signed_integer_atomic!(PAtomicWeakI64, AtomicI64, i64,i64_specs);
 
-    #[cfg(target_has_atomic_primitive_alignment = "ptr")]
-    make_signed_integer_atomic!(PAtomicWeakIsize, AtomicIsize, isize, isize_specs);
-
-    // TODO - AtomicPtr
     } // verus!
 }

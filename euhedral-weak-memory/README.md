@@ -7,8 +7,9 @@ ordering and nothing else: every proof object is erased.
 It adds to the `vstd` crate and does not replace it:
 
 - `thread_view`, `atomic_weak`: a thread's view of memory and the `PAtomicWeak*` atomics, which take and give views.
-  A `SeqCst` access is specified as the matching release/acquire ordering, so it proves only what that ordering
-  proves.
+  The ordinary `SeqCst` access rules use the matching release/acquire ordering.
+  The full-fence proof API also checks Boolean publication and retry protocols
+  that use actual SC accesses and fences.
 - `invariant`: `ObjectiveInvariant`, an atomic invariant that only values that do not depend on one thread's view can
   enter, opened with vstd's `open_atomic_invariant!` on its `inner()`.
 - `objective`: `objective_tokens!` marks the tokens of a tokenized state machine as such values, after checking that

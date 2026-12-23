@@ -59,7 +59,14 @@ STUB = "_VERUS_VERIFIED_"
 INFERRED_SPEC_READ = ["UnfinalizedReadKind", ":preliminary_kind", ["ReadKind", "Spec"], ":id", "18446744073709551615"]
 # Each row pins the method's VIR impl and the origin of its enum scrutinee.
 # None is a verifier-created temporary. A string is a named Rust local.
-POOL_ENUM_MOVES = {
+SCOPED_ENUM_MOVES = {
+    "euhedral_data_structures::sync::completion_hook::registration": {
+        "impl&%2::register_call": (("hook_claim", "decision"),),
+        "begin": (("slot_claim", "claim"),),
+        "finish": (("slot_claim", "claim"),),
+        "prepare_fire": (("slot_claim", "claim"),),
+        "finish_registration": (("registration_refusal", "outcome"),),
+    },
     "euhedral_data_structures::pool::banked_lifo::trusted::chain": {
         "impl&%5::apply": (("chain_push", "edit"), ("chain_pop", "edit")),
         "impl&%4::lost": (("chain_push", "edit"), ("chain_pop", "edit")),
@@ -88,8 +95,8 @@ POOL_ENUM_MOVES = {
         "finish_return": (("result_value", "result"),),
     },
     "euhedral_data_structures::cleanup": {
-        "drop_and_record": (("result_panic", None),),
-        "discard_panic_and_record": (("result_panic", None),),
+        "drop_and_record": (("result_panic", "result"),),
+        "discard_panic_and_record": (("result_panic", "result"),),
         "clear_remaining": (("result_panic", "result"),),
         "discard_remaining": (("result_panic", "result"),),
     },
@@ -123,7 +130,17 @@ CHAIN_MOVES = {
     "chain_push": ('"Push"', ["Typ", "Datatype", ["Dt", "Path", LINK_MODEL + "::t%LinkOwner"], [], []]),
     "chain_pop": ('"Pop"', ["Typ", "Datatype", ["Dt", "Path", LINK_MODEL + "::t%SeenLink"], [], []]),
 }
-POOL_ENUM_PAYLOAD = {
+ENTRY = ["Dt", "Path", "euhedral_data_structures::t%sync::t%completion_hook::t%progress::t%Entry"]
+OFFERED_ENTRY = ["Typ", "Datatype", ENTRY, [POOL_PARAM], []]
+SLOT_CLAIM = [
+    "Typ", "Datatype", ["Dt", "Path", "euhedral_data_structures::t%sync::t%claim_cell::t%ClaimGuard"],
+    [["Typ", "Datatype", ["Dt", "Path", "core::t%option::t%Option"], [OFFERED_ENTRY], []]], [],
+]
+SCOPED_ENUM_PAYLOAD = {
+    "slot_claim": ('"Some"', SLOT_CLAIM),
+    "hook_claim": ('"Held"', SLOT_CLAIM),
+    "slot_callback": ('"Some"', OFFERED_ENTRY),
+    "registration_refusal": ('"Err"', OFFERED_ENTRY),
     **CHAIN_MOVES,
     "bank_reader": ('"Ok"', BANK_READER),
     "guarded_head": ('"Ok"', GUARDED_HEAD),
@@ -218,7 +235,7 @@ def view_constructors(items):
     return found
 
 
-def is_resolved_enum_temporary(expr, pool_moves=()):
+def is_resolved_enum_temporary(expr, scoped_moves=()):
     """Recognize the pinned verifier's inferred resolution of an enum payload."""
     match expr:
         case ["@@", _, [">", "Logical", ["LogicalOp", "Implies"],
@@ -229,18 +246,21 @@ def is_resolved_enum_temporary(expr, pool_moves=()):
             pass
         case _:
             return False
-    move_kinds = {move for move, _ in pool_moves}
+    move_kinds = {move for move, _ in scoped_moves}
     guarded_result = next((GUARDED_RESULT[move] for move in move_kinds if move in GUARDED_RESULT), None)
     chain_payload = next(
         (CHAIN_MOVES[move][1] for move in move_kinds if move in CHAIN_MOVES and CHAIN_MOVES[move][0] == variant),
         None,
     )
+    registration = "euhedral_data_structures::t%sync::t%completion_hook::t%registration::t%Registration"
     match datatype, variant:
+        case ["Dt", "Path", name], '"Held"' if "hook_claim" in move_kinds and name == registration:
+            arity = 1
         case ["Dt", "Path", "core::t%option::t%Option"], '"Some"':
             arity = 1
         case ["Dt", "Path", "core::t%ops::t%control_flow::t%ControlFlow"], '"Continue"':
             arity = 2
-        case ["Dt", "Path", "core::t%result::t%Result"], '"Err"' if pool_moves:
+        case ["Dt", "Path", "core::t%result::t%Result"], '"Err"' if scoped_moves:
             arity = 2
         case ["Dt", "Path", "core::t%result::t%Result"], '"Ok"' if guarded_result is not None:
             arity = 2
@@ -248,7 +268,7 @@ def is_resolved_enum_temporary(expr, pool_moves=()):
             arity = 0
         case _:
             return False
-    # The ordinary path requires a verifier-created temporary. The scoped pool move path also
+    # The ordinary path requires a verifier-created temporary. The scoped move path also
     # matches the named enum locals, but still requires both synthesized reads below.
     match scrutinee_read:
         case ["@@", _, [">", "ReadPlace", ["@@", _, scrutinee,
@@ -258,7 +278,7 @@ def is_resolved_enum_temporary(expr, pool_moves=()):
                 case ["Place", "Local", ["VarIdent", '"tmp"', ["VarIdentDisambiguate", "ResInfTemp", number]]]:
                     local = None
                 case ["Place", "Local", ["VarIdent", name, ["VarIdentDisambiguate", "RustcId", number]]] if (
-                    any(expected is not None and name == f'"{expected}"' for _, expected in pool_moves)
+                    any(expected is not None and name == f'"{expected}"' for _, expected in scoped_moves)
                 ):
                     local = name[1:-1]
                 case _:
@@ -272,19 +292,23 @@ def is_resolved_enum_temporary(expr, pool_moves=()):
             if variant == '"Ok"' and type_arguments != [guarded_result, U64]:
                 return False
             expected_payload = chain_payload if arity == 0 else type_arguments[0 if variant == '"Ok"' else -1]
+            if variant == '"Held"':
+                if type_arguments != [POOL_PARAM]:
+                    return False
+                expected_payload = SLOT_CLAIM
         case _:
             return False
     match payload_read:
         case ["@@", _, [">", "ReadPlace", ["@@", _, ["Place", "Field", field_op, ["@@", _, base, base_type]],
                                           payload_type], payload_kind], read_type]:
             old_form = (
-                not any(POOL_ENUM_PAYLOAD[move][0] == variant for move in move_kinds)
+                not any(SCOPED_ENUM_PAYLOAD[move][0] == variant for move in move_kinds)
                 and variant != '"Err"' and local is None and isinstance(payload_type, list)
                 and len(payload_type) == 3 and payload_type[:2] == ["Typ", "MutRef"]
             )
             allowed_type = old_form or any(
-                local == expected and POOL_ENUM_PAYLOAD[move] == (variant, payload_type)
-                for move, expected in pool_moves
+                local == expected and SCOPED_ENUM_PAYLOAD[move] == (variant, payload_type)
+                for move, expected in scoped_moves
             )
             return (
                 allowed_type and base == scrutinee and base_type == scrutinee_type
@@ -297,12 +321,12 @@ def is_resolved_enum_temporary(expr, pool_moves=()):
             return False
 
 
-def is_has_resolved(assumption, pool_moves=()):
+def is_has_resolved(assumption, scoped_moves=()):
     """Whether an `AssertAssume` form is Verus's own assumption that a moved value is resolved."""
     if len(assumption) != 8 or field(assumption, ":msg") != "None":
         return False
     expr = field(assumption, ":expr")
-    if is_resolved_enum_temporary(expr, pool_moves):
+    if is_resolved_enum_temporary(expr, scoped_moves):
         return True
     match expr:
         case ["@@", _, [">", "UnaryOpr", ["UnaryOpr", "HasResolved", resolved_type],
@@ -319,11 +343,11 @@ def uses_in_body(function, views):
     found = {}
     module = field(function, ":owning_module")
     path = fun_path(field(function, ":name"))
-    pool_moves = ()
+    scoped_moves = ()
     if isinstance(module, str) and path is not None:
         owner = module_name(module)
         if module_name(path).startswith(owner + "::"):
-            pool_moves = POOL_ENUM_MOVES.get(owner, {}).get(within(path, module), ())
+            scoped_moves = SCOPED_ENUM_MOVES.get(owner, {}).get(within(path, module), ())
 
     def add(pattern):
         found[pattern] = found.get(pattern, 0) + 1
@@ -332,7 +356,7 @@ def uses_in_body(function, views):
         if not isinstance(node, list) or len(node) < 2:
             continue
         if node[0] == ">" and node[1] == "AssertAssume" and field(node, ":is_assume") == "true":
-            if not is_has_resolved(node, pool_moves):
+            if not is_has_resolved(node, scoped_moves):
                 add("assume")
         if node[0] == ">" and node[1] == "Call":
             target = field(node, ":target")

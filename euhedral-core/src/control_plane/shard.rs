@@ -307,9 +307,8 @@ impl ControlPlaneShard {
         self.release_tick_view(view);
     }
 
-    /// Releases `tick_view` with a `SeqCst` Dekker re-check on `pending_clones` so a cold
-    /// `stop()` or `publish_clones()` publication that raced with the tick is drained before
-    /// returning.
+    /// Releases `tick_view` and rechecks `pending_clones` for a racing `stop()` publication.
+    /// An ordinary clone update may wait until the next tick.
     fn release_tick_view<'a>(&'a self, mut view: ClaimGuard<'a, Box<[(usize, ObjectClone)]>>) {
         loop {
             if let Some(next) = self.pending_clones.take() {

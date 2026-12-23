@@ -66,10 +66,13 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::open_atomic_invariant_in_proof",
     "vstd::predicate::Predicate",
     "vstd::prelude::*",
+    "vstd::raw_ptr::Provenance",
+    "vstd::raw_ptr::ptrs_mut_eq_sized",
     "vstd::resource::Loc",
     "vstd::resource::frac::FracGhost",
     "vstd::resource::ghost_var::GhostVar",
     "vstd::resource::ghost_var::GhostVarAuth",
+    "vstd::seq_lib::group_seq_properties",
     "vstd::seq_lib::lemma_seq_contains_after_push",
     "vstd::seq_lib::lemma_seq_take_contains",
     "vstd::seq_lib::lemma_seq_take_index",
@@ -84,10 +87,12 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::std_specs::iter::IteratorSpec",
     "vstd::std_specs::iter::IteratorSpecImpl",
     "vstd::std_specs::vec::axiom_spec_len",
+    "vstd::thread::IsThread",
     "vstd::tokens::ElementToken",
     "vstd::tokens::UniqueValueToken",
     "vstd::tokens::ValueToken",
     "vstd::tokens::InstanceId",
+    "vstd::tokens::UniqueElementToken",
     "vstd::wrapping::i64_specs::wrapping_add",
     "vstd::wrapping::i64_specs::wrapping_sub",
     "vstd::wrapping::u64_specs::wrapping_mul",
@@ -686,8 +691,8 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
                             (false, Ghost(ReturnDisposition::DiscardedQuietly(dropped)))
                         } else {
                             let ghost item = rejected;
-                            drop_value(rejected);
-                            (false, Ghost(ReturnDisposition::Discarded(item)))
+                            let Tracked(dropped) = drop_value(rejected);
+                            (false, Ghost(ReturnDisposition::Discarded(item, dropped)))
                         }
                     }
                 }",
@@ -916,12 +921,13 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             (
                 "drop_and_record",
                 "let ghost original = value;
-                match catch_drop(value) {
-                    Ok(()) => Ghost(QuietDrop { value: original, caught: None, disposal: None }),
+                let (result, Tracked(dropped)) = catch_drop(value);
+                match result {
+                    Ok(()) => Ghost(QuietDrop { value: original, caught: None, disposal: None, dropped }),
                     Err(payload) => {
                         let ghost caught = payload;
                         let Ghost(disposal) = discard_panic_and_record(payload);
-                        Ghost(QuietDrop { value: original, caught: Some(caught), disposal: Some(disposal) })
+                        Ghost(QuietDrop { value: original, caught: Some(caught), disposal: Some(disposal), dropped })
                     }
                 }",
             ),
@@ -932,11 +938,12 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             (
                 "discard_panic_and_record",
                 "let ghost input = payload;
-                if let Err(secondary) = catch_drop(payload) {
+                let (result, Tracked(dropped)) = catch_drop(payload);
+                if let Err(secondary) = result {
                     let ghost forgotten = secondary;
                     forget_secondary(secondary);
-                    Ghost(PanicDisposal { input, secondary: Some(forgotten) })
-                } else { Ghost(PanicDisposal { input, secondary: None }) }",
+                    Ghost(PanicDisposal { input, secondary: Some(forgotten), dropped })
+                } else { Ghost(PanicDisposal { input, secondary: None, dropped }) }",
             ),
             (
                 "discard_vec",
@@ -950,10 +957,11 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 "clear_remaining",
                 "loop decreases remaining(*drain).len(), {
                     let (dropped, result) = drop_vec_next(drain);
-                    if let Err(panic) = result { discard_remaining(drain); resume(panic); }
+                    if let Err(panic) = result { discard_remaining(drain); resume_cleared(drain, panic); }
                     if !dropped { return; }
                 }",
             ),
+            ("resume_cleared", "resume(panic)"),
             (
                 "discard_remaining",
                 "loop decreases remaining(*drain).len(), {
@@ -977,9 +985,10 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 result.map_err(PanicPayload)"),
             (
                 "catch_drop",
-                "catch_unwind(AssertUnwindSafe(move || drop(value))).map_err(PanicPayload)",
+                "let result = catch_unwind(AssertUnwindSafe(move || drop(value))).map_err(PanicPayload);
+                (result, Tracked::assume_new())",
             ),
-            ("drop_value", "drop(value);"),
+            ("drop_value", "drop(value); Tracked::assume_new()"),
             ("resume", "resume_unwind(payload.0)"),
             ("forget_secondary", "forget(payload);"),
             (
@@ -1180,6 +1189,10 @@ fn allows_atomic_cas_retry(path: &str, tokens: &[Token], start: usize) -> bool {
             is_declared(&["pub", "(", "crate", ")", "fn"])
                 && matches!(name(5), Some("add_with" | "transform" | "combine"))
                 && implementation_item(tokens, start, &["impl", "AtomicDouble", "{"])
+        }
+        "euhedral-data-structures/src/sync/take_all/checked.rs" => {
+            (is_declared(&["pub", "(", "super", ")", "unsafe", "fn"]) && name(6) == Some("push"))
+                || (is_declared(&["pub", "(", "super", ")", "fn"]) && name(5) == Some("seal"))
         }
         "euhedral-data-structures/src/pool/size_class_pool/available_slots/credits.rs" => {
             is_declared(&["pub", "(", "super", ")", "fn"])
@@ -1809,6 +1822,34 @@ fn close_of(tokens: &[Token], open: usize) -> usize {
         }
     }
     tokens.len().saturating_sub(1)
+}
+
+/// Requires an explicit unrestricted mask and allows unwind at a user-code dispatch site.
+pub(super) fn has_unrestricted_mask(tokens: &[Token], name: &str) -> bool {
+    let mut declarations = tokens
+        .windows(2)
+        .enumerate()
+        .filter(|(_, pair)| pair[0].text == "fn" && pair[1].text == name);
+    let Some((start, _)) = declarations.next() else {
+        return false;
+    };
+    if declarations.next().is_some() {
+        return false;
+    }
+
+    let mut at = start + 2;
+    while let Some(token) = tokens.get(at) {
+        match token.text.as_str() {
+            "opens_invariants" => {
+                return tokens.get(at + 1).is_some_and(|t| t.text == "any")
+                    && tokens.get(at + 2).is_some_and(|t| t.text == "{");
+            }
+            "no_unwind" | "fn" | "}" | ";" => return false,
+            "(" | "[" | "{" => at = close_of(tokens, at) + 1,
+            _ => at += 1,
+        }
+    }
+    false
 }
 
 /// The token ranges inside `tokenized_state_machine!(..)`, whose transitions the macro turns into proof code.

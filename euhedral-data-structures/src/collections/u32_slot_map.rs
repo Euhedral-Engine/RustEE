@@ -569,6 +569,7 @@ impl Clone for U32SlotMap {
     fn clone(&self) -> (cloned: Self)
         ensures
             cloned.well_formed() == self.well_formed(),
+            cloned.entries() == self.entries(),
             cloned.entries_in_slot_order() == self.entries_in_slot_order(),
             cloned.entry_count() == self.entry_count(),
             cloned.entry_limit() == self.entry_limit(),

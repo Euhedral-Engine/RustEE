@@ -81,6 +81,75 @@ class VirTrust(unittest.TestCase):
             with self.subTest(forged=forged):
                 self.assertFalse(vir_trust.is_has_resolved(vir_trust.parse(forged)[0]))
 
+    def test_scoped_moves_accept_only_the_inferred_enum_read_of_the_same_payload(self):
+        entry = "(Dt Path euhedral_data_structures::t%sync::t%completion_hook::t%progress::t%Entry)"
+        offered = f'(Typ Datatype {entry} ((Typ TypParam "T")) ())'
+        registration = "euhedral_data_structures::t%sync::t%completion_hook::t%registration::t%Registration"
+        claim = ('(Typ Datatype (Dt Path euhedral_data_structures::t%sync::t%claim_cell::t%ClaimGuard) '
+                 f'((Typ Datatype (Dt Path core::t%option::t%Option) ({offered}) ())) ())')
+        cases = (
+            ("option::t%Option", "Some", '"claim"', claim,
+             "euhedral_data_structures::sync::completion_hook::registration", "begin"),
+            (registration, "Held", '"decision"', claim,
+             "euhedral_data_structures::sync::completion_hook::registration", "impl&%2::register_call"),
+            ("result::t%Result", "Err", '"outcome"', offered,
+             "euhedral_data_structures::sync::completion_hook::registration", "finish_registration"),
+            ("option::t%Option", "Some", '"item"', '(Typ TypParam "T")',
+             "euhedral_data_structures::pool::object", "impl&%7::_VERUS_VERIFIED_get_or_create"),
+            ("result::t%Result", "Err", '"result"', '(Typ TypParam "T")',
+             "euhedral_data_structures::pool::return_drop", "finish_return"),
+        )
+        read = "(UnfinalizedReadKind :preliminary_kind (ReadKind Spec) :id 18446744073709551615)"
+        for kind, variant, local, payload, module, method in cases:
+            if variant == "Held":
+                datatype = f"(Dt Path {kind})"
+                args = '(Typ TypParam "T")'
+            else:
+                datatype = f"(Dt Path core::t%{kind})"
+                args = payload if variant == "Some" else f"(Typ Datatype (Dt Tuple 0) () ()) {payload}"
+            enum_type = f"(Typ Datatype {datatype} ({args}) ())"
+            place = f'(@@ "span" (Place Local (VarIdent {local} (VarIdentDisambiguate RustcId 12))) {enum_type})'
+            field = f'(FieldOpr :datatype {datatype} :variant "{variant}" :field "0" :get_variant false :check (VariantCheck None))'
+            tested = f'(@@ "span" (> ReadPlace {place} {read}) {enum_type})'
+            projected = f'(@@ "span" (> ReadPlace (@@ "span" (Place Field {field} {place}) {payload}) {read}) {payload})'
+            guard = (f'(@@ "span" (> UnaryOpr (UnaryOpr IsVariant :datatype {datatype} :variant "{variant}") '
+                     f'{tested}) (Typ Bool))')
+            resolution = f'(@@ "span" (> UnaryOpr (UnaryOpr HasResolved {payload}) {projected}) (Typ Bool))'
+            assumption = (f'(> AssertAssume :is_assume true :expr (@@ "span" (> Logical (LogicalOp Implies) '
+                          f'{guard} {resolution}) (Typ Bool)) :msg None)')
+
+            def uses(body, owner=module, name=method):
+                raw = (f"(Function :name (Fun :path {owner}::{name}) :owning_module {owner}"
+                       f" :body {body})")
+                return vir_trust.uses_in_body(vir_trust.parse(raw)[0], set())
+
+            self.assertEqual(uses(assumption), {})
+            self.assertEqual(uses(assumption, owner=MODULE), {"assume": 1})
+            self.assertEqual(uses(assumption, name="unreviewed"), {"assume": 1})
+            if variant == "Err":
+                wrong_ok = assumption.replace("(Typ Datatype (Dt Tuple 0) () ())", "(Typ Int (IntRange USize))")
+                self.assertEqual(uses(wrong_ok), {"assume": 1})
+            elif local == '"item"':
+                self.assertEqual(uses(assumption, name="impl&%9::_VERUS_VERIFIED_take_with_reset"), {"assume": 1})
+            elif local == '"claim"':
+                self.assertEqual(uses(assumption, name="finish"), {})
+                self.assertEqual(uses(assumption, name="prepare_fire"), {})
+                self.assertEqual(uses(assumption.replace(local, '"item"')), {"assume": 1})
+            for forged in (
+                assumption.replace("RustcId 12", "RustcId untrusted"),
+                assumption.replace(projected, projected.replace("RustcId 12", "RustcId 13")),
+                assumption.replace(projected, projected.replace(read, read.replace("18446744073709551615", "4"))),
+                assumption.replace(read, "(ReadKind Spec)"),
+                assumption.replace(payload, "(Typ MutRef T)"),
+                assumption.replace(payload, "(Typ Int (IntRange USize))"),
+                assumption.replace(field, field.replace('"0"', '"1"')),
+                assumption.replace(f'"{variant}"', '"Other"'),
+                assumption.replace("(LogicalOp Implies)", "(LogicalOp And)"),
+                assumption.replace(":msg None", ':msg "written by the caller"'),
+            ):
+                with self.subTest(forged=forged):
+                    self.assertEqual(uses(forged), {"assume": 1})
+
     def test_tagged_chain_move_resolves_only_its_actual_payload(self):
         module = "euhedral_data_structures::pool::banked_lifo::trusted::chain"
         datatype = f"(Dt Path {vir_trust.CHAIN_EDIT})"
@@ -145,7 +214,7 @@ class VirTrust(unittest.TestCase):
              "euhedral_data_structures::queues::plain_queue", "impl&%1::clear_items"),
             ("option::t%Option", "Some", '"tmp"', '(Typ TypParam "T")',
              "euhedral_data_structures::pool::object", "impl&%7::_VERUS_VERIFIED_take"),
-            ("result::t%Result", "Err", '"tmp"',
+            ("result::t%Result", "Err", '"result"',
              "(Typ Datatype (Dt Path euhedral_data_structures::t%cleanup::t%native::t%PanicPayload) () ())",
              "euhedral_data_structures::cleanup", "drop_and_record"),
         )
