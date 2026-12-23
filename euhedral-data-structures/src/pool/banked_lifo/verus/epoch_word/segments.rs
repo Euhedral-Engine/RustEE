@@ -432,6 +432,7 @@ impl EpochSegments {
         requires
             self.pending.covered(registry), BackingPred::well_formed(*old(backing), registry),
             handle.instance_id() == registry, handle.key() == self.pending.support_key(MemberId::Pop(pop.id())),
+            !handle.value().departing(),
             self.valid(before, suffix, reset), self.pending.owns_pop(pop),
             observed.binding.instance_id() == self.binding.pending,
             observed.word == before.hist().value(event.load_timestamp),
@@ -480,6 +481,7 @@ impl EpochSegments {
         requires
             self.pending.covered(registry), BackingPred::well_formed(*old(backing), registry),
             handle.instance_id() == registry, handle.key() == self.pending.support_key(MemberId::Pop(pop.id())),
+            !handle.value().departing(),
             self.links.valid(self.binding), self.binding.bounded(),
             Self::accounts_for(self.binding, self.links, self.pending),
             self.notices.valid(self.binding, self.pending, self.seal, self.links.installed()),
@@ -816,6 +818,8 @@ impl EpochSegments {
         pending.observe_drain(&ticket);
         assert(links.suffix_custody().is_some());
         assert(ticket.cut() == binding.cut);
+        // Only a Pop can trade its reference for a direct epoch pin.
+        backing.0.current_handle(handle.key(), handle.value(), &backing.1.0, &handle);
         let tracked member = pending.withdraw_support(registry, MemberId::Drain);
         let tracked (issue, completed) = BackingPred::complete(backing, member, handle);
         let tracked spent = pending.take_suffix(ticket, issue);

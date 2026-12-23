@@ -125,7 +125,7 @@ impl Epoch {
             observed.ready(self, *access, read_view), observed.word == expected, old(vs)@.contains(read_view),
             pop.0.epoch() == self.access_identity(*access), Some(pop.0.instance()) == self.access_pending_id(*access),
             Some(pop.0.domain()) == self.access_domain(*access),
-            pop.1.instance_id() == backing.constant().1,
+            pop.1.instance_id() == backing.constant().1, !pop.1.value().departing(),
             pop.1.key() == (MemberKey { epoch: pop.0.epoch(), pending: pop.0.instance(), member: MemberId::Pop(pop.0.id()) }),
             installed.is_some() == ((expected >> 32) as u32 > 0),
             installed.is_some() ==> installed.unwrap().instance_id() == observed.binding.instance_id(),

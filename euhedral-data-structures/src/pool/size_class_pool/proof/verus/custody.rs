@@ -427,7 +427,7 @@ impl PairChain {
         let tracked rest = Self { pairs, order, view: self.view };
         assert(chain_values(rest) =~= chain_values(self).drop_first()) by {
             assert forall|k: int| 0 <= k < order.len() implies
-                chain_values(rest)[k] == chain_values(self).drop_first()[k] by {
+                #[trigger] chain_values(rest)[k] == chain_values(self).drop_first()[k] by {
                 assert(order[k] == self.order[k + 1]);
                 assert(self.order[k + 1] != slot);
             }
