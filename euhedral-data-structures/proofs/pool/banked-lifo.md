@@ -14,7 +14,7 @@ the slot out of circulation until publication.
 - [Metadata storage and availability](banked-lifo-storage.md)
 - [Cohort admission](cohort-admission.md) and [cohort removal](cohort-removal.md)
 
-Release verification covers tagged pop and detach, cohort admission,
+Release verification covers tagged push, pop, and detach, cohort admission,
 root removal and clear, suffix installation, and detached pop.
 The actual head CAS proofs track transfers of slot actors and idle
 raw-pin rights. The actor census still needs to account for occupied

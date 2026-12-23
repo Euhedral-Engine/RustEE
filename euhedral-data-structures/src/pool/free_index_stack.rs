@@ -100,6 +100,7 @@ impl FreeIndexStack {
         &&& self.lifo.capacity() == self.slots()
         &&& self.lifo.slot_actor_capacity() == self.slots()
         &&& head.uses(&self.lifo, namespaces.links)
+        &&& head.cohort_namespace() == namespaces.head.0
         &&& self.lifo.debt_namespace() == namespaces.debt
         &&& head.links() == self.link_directory()
         &&& self.in_use.wf(namespaces.bitmap, self.link_directory(), self.slot_actor_id())
@@ -504,6 +505,7 @@ impl FreeIndexStack {
                 initial_actors: headed.2@, full, head_rosters, actor_census, bitmap_owners: installed,
             };
             startup.project_receipt();
+            padded_inner(head).project_started_cohort_namespace(&lifo, head_view, original, ns.links, ns.head, ns.inline_epoch, full);
             let ghost stack = Self { head, lifo, in_use };
             assert(startup.head_rosters.catalog() == lifo.slot_actor_id());
             assert(startup.head_rosters.pending().is_empty());
@@ -931,6 +933,37 @@ impl FreeIndexStack {
         empty
     }
 
+    /// Publish the exact removed slot to the return bitmap before handing it to the caller.
+    #[inline]
+    #[verus_spec(result =>
+        with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<&mut ViewSeen>, Tracked(held): Tracked<Option<SlotCustody>>
+            -> receipt: Ghost<Option<WordMutation>>
+        requires self.wf(namespace), removed.is_some() == held.is_some(),
+            removed.is_some() ==> self.lifo.holds_slot(removed.unwrap(), held.unwrap(),
+                ActorPhase::Returning(removed.unwrap()), old(view)@),
+        ensures result == removed, final(view)@.contains(old(view)@),
+            receipt@.is_some() == result.is_some(),
+            result.is_none() ==> final(view)@ == old(view)@,
+            result.is_some() ==> {
+                &&& self.witnessed_checkout(result.unwrap(), old(view)@, final(view)@, receipt@.unwrap())
+                &&& owns_write(self.link_directory(), result.unwrap() as nat, held.unwrap().0, receipt@.unwrap().event.store_message_view)
+            },
+        no_unwind
+    )]
+    fn finish_checkout(&self, removed: Option<u32>) -> Option<u32> {
+        if let Some(idx) = removed {
+            proof_decl! { let ghost mutation; }
+            proof_with! { Ghost(namespace), Tracked(view), Tracked(held.tracked_unwrap()) => Ghost(mutation) }
+            self.check_out(idx);
+            return {
+                proof_with! { |= Ghost(Some(mutation)) }
+                Some(idx)
+            };
+        }
+        proof_with! { |= Ghost(None) }
+        None
+    }
+
     #[inline]
     #[verus_spec(
         with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<&mut ViewSeen>, Tracked(owner): Tracked<SlotCustody>
@@ -969,6 +1002,7 @@ impl FreeIndexStack {
         ensures final(view)@.contains(old(view)@),
             evidence@.0.is_some() == returned_bit,
             returned_bit ==> {
+                &&& self.lifo.holds_slot(idx, evidence@.0.unwrap(), ActorPhase::Reserved(idx), final(view)@)
                 &&& slot_custody(evidence@.0.unwrap(), self.link_directory(), self.slot_actor_id(), idx as nat,
                     ActorPhase::Reserved(idx), final(view)@)
                 &&& owns_write(self.link_directory(), idx as nat, evidence@.0.unwrap().0,

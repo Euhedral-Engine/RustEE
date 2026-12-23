@@ -51,11 +51,20 @@ cohort word when the selector chose the cohort path. It binds the
 observed words, Acquire order, and timestamps to this invocation. The
 result reflects the selected observation under concurrent updates.
 
-The [public mutation paths](../../src/pool/free_index_stack/stack.rs)
-use the checked bitmap adapters. Verification of the full operations
-depends on linked pop supplying the link owner, returning actor, and
-idle raw-pin right for checkout. Linked push consumes the reserved
-custody acquired by bitmap return.
+The [shared tagged operations](../../src/pool/banked_lifo/dispatch.rs)
+bind the physical head and link directory to that same stack. A successful
+push publishes the reserved slot above the previous top. Rollover hands
+back the slot's updated link owner, the same reserved actor, and the same
+idle raw-pin right. A successful pop returns the owner of the exact slot
+it removed and installs its successor. An empty result carries the
+latest empty head sample.
+
+A [checked client](../../tests/unit/pool/free_index_stack/dispatch.rs)
+composes bitmap return with tagged push and tagged pop with bitmap
+checkout using the constructor's actor census. It stops at the cohort
+marker. The [public mutation paths](../../src/pool/free_index_stack/stack.rs)
+still need a proof that carries those resources through the fallback
+loops and returns the exact result on both paths.
 
 The existing native integration tests exercise construction, word
 boundaries, duplicate and invalid returns, LIFO order, and concurrent

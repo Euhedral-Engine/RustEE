@@ -12,8 +12,9 @@ use vstd::set_lib::range_set_properties;
 use vstd::tokens::InstanceId;
 use vstd::tokens::UniqueValueToken;
 
+pub(in crate::pool) use crate::pool::banked_lifo::dispatch::{SlotCustody, slot_custody};
 use crate::pool::banked_lifo::trusted::{
-    ActorPhase, LinkDirectory, LinkOwner, RawActorRight, SlotActor, SlotActorPermits, owns_write,
+    ActorPhase, LinkDirectory, LinkOwner, SlotActorPermits, owns_write,
 };
 
 euhedral_weak_memory::objective_tokens!(bitmap_owners { Instance, resident });
@@ -74,7 +75,6 @@ verus! {
 
 broadcast use group_view_history;
 
-pub(in crate::pool) type SlotCustody = (LinkOwner, SlotActor, RawActorRight);
 pub(in crate::pool) type Owners = Map<u32, SlotCustody>;
 pub(in crate::pool) type Key = (CellId, nat, nat, u32, LinkDirectory, InstanceId, WordInitialization, InstanceId);
 pub(in crate::pool) type State = (AtomicPointsTo<u64>, bitmap_owners::resident);
@@ -111,18 +111,6 @@ pub(in crate::pool) open spec fn index(word: nat, bit: u32) -> nat {
 
 pub(in crate::pool) open spec fn set_bit(bits: u64, bit: u32) -> bool {
     (bits >> bit) & 1 == 1
-}
-
-pub(in crate::pool) open spec fn slot_custody(
-    owner: SlotCustody, directory: LinkDirectory, catalog: InstanceId, slot: nat, phase: ActorPhase,
-    view: ThreadView,
-) -> bool {
-    &&& owns_write(directory, slot, owner.0, view)
-    &&& owner.1.instance_id() == catalog
-    &&& owner.1.value() == phase
-    &&& owner.2.instance_id() == catalog
-    &&& owner.2.key() == owner.1.key()
-    &&& owner.2.value().is_none()
 }
 
 pub(in crate::pool) open spec fn outside(
