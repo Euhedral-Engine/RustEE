@@ -62,7 +62,12 @@ counts items up to that limit when each partition is within its
 [idle-size bounds](sizing-and-indexing.md#idle-queue-size). During concurrent activity, the samples can
 come from different times, and a nonzero sample can include an unpublished
 reservation. The emptiness report checks whether each size estimate is zero.
-The proof records those observations. Readiness decisions in poll, peek and
+The sampled queue and value pairs are ghost values that the verified loop
+builds from what the concurrent queue's sampling functions return, but a
+verified body can build such a pair itself, so the proof does not yet rule out
+a size or emptiness answer that never read a partition. Making the samples
+unforgeable needs the sampling functions to return a sample that only they can
+create, and the queue's size loads are native code outside the proof. Readiness decisions in poll, peek and
 drain come from the selected consumer's actual operation.
 
 Single-consumer clear records a clear of every configured partition in order.
@@ -86,6 +91,15 @@ drain must return a count at most its budget and leave consumers in the
 same slots. The concurrent queue still owns FIFO within
 each partition, each delivery's identity, the callback's observed result and
 state, and role release.
+A single-role queue-wide checkout takes each partition's role in order and
+drops the acquired prefix on the first refusal. The proof does not yet show
+that a refusal came from a taken flag: the checkout wrappers in the concurrent
+dependency return only the handle, and the queue's issue operation that does
+return a refusal receipt requires the flag to be ready and the caller's view
+to cover its startup. Nothing proven about a queue built by the dependency
+gives either fact, and the queue-wide operation holds no view. A multi-consumer
+clear takes a claim with a native acquisition that likewise leaves out the
+preconditions of the claim's take and returns no evidence of a refusal.
 Those operations and partial acquisition rollback remain covered by the
 [partitioned queue tests](../../tests/partitioned_queues.rs) pending the concurrent
 queue proofs.
