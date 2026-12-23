@@ -1156,13 +1156,18 @@ class Gitea(unittest.TestCase):
         # `ci-ok` waits for the job on both forges, so a proof Verus rejects reds the check that is required. The proof
         # covers the release build, so the one pass verifies with the release profile.
         for doc in (GITEA, GITHUB):
-            verify = [s["run"] for s in steps(doc, "verus") if "cargo verus verify" in s.get("run", "")]
+            verify = [s["run"] for s in steps(doc, "verus") if "cargo-verus verus verify" in s.get("run", "")]
             self.assertEqual(len(verify), 1)
             self.assertIn("--release", verify[0])
             self.assertIn("-p euhedral-data-structures", verify[0])
             # A run that only compiles exits 0: the step also fails unless the output shows each crate verified.
             self.assertIn("set -o pipefail", verify[0])
             self.assertIn("scripts/verus/check_verified.py", verify[0])
+            self.assertIn("scripts/verus/route_vir.py", verify[0])
+            self.assertIn(
+                '/usr/bin/python3 -I scripts/verus/vir_trust.py "$RUNNER_TEMP/verus-out/vir"',
+                [s.get("run") for s in steps(doc, "verus")],
+            )
             for crate in ("vstd", "euhedral-weak-memory", "euhedral-data-structures"):
                 self.assertIn(crate, verify[0].splitlines()[-1])
             self.assertIn("verus", doc["jobs"]["ci-ok"]["needs"])
@@ -1176,18 +1181,17 @@ class Gitea(unittest.TestCase):
         self.assertIn("CI_RUSTUP", step["run"])
 
     def test_every_verus_run_checks_the_release_build(self):
-        # Only the release build is proven, so every `cargo verus` line of the job, the logged runs and the probe suites
-        # included, builds with the release profile; a debug run would check other code than the one that ships.
+        # The verification and probe suites build the release code that ships.
         for doc in (GITEA, GITHUB):
             lines = [
                 line
                 for s in steps(doc, "verus")
                 for line in s.get("run", "").splitlines()
-                if "cargo verus" in line
+                if "cargo verus" in line or "cargo-verus verus" in line
             ]
-            self.assertEqual(len(lines), 3)
-            for line in lines:
-                self.assertIn("--release", line.split(" -- ")[0], line)
+            self.assertEqual(len(lines), 1)
+            self.assertIn("--release", lines[0].split(" -- ")[0])
+            self.assertIn("-- --log vir", lines[0])
         sys.path.insert(0, os.path.join(ROOT, "scripts", "verus"))
         import probes
 

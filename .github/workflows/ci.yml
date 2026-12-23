@@ -118,6 +118,7 @@ jobs:
           /usr/bin/python3 -I scripts/verus/test_objective_audit.py
           /usr/bin/python3 -I scripts/verus/test_probes.py
           /usr/bin/python3 -I scripts/verus/test_check_verified.py
+          /usr/bin/python3 -I scripts/verus/test_route_vir.py
 
       # A failed job stops the rest of the run at once: the run's other jobs are cancelled and `ci-ok` reports it as failed.
       - name: Cancel the run (github)
@@ -401,8 +402,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
 
-  # The proofs of euhedral-weak-memory and euhedral-data-structures (the closable count so far), checked by Verus, and the probes that check the weak-memory layer's hand-written rules grant no more than the hardware does (proven code has none). It runs when that crate is affected,
-  # and so on any change to the CI, the Rust pin or the Verus version, which affect every crate.
+  # Verify both crates in one release build. Check the verification counts and audit
+  # each crate's VIR from that build. Separate probes exercise the weak-memory rules.
   verus:
     needs: changes
     if: needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_data_structures == 'true'
@@ -445,25 +446,21 @@ jobs:
       # crates or in a macro they call, is not checked).
       # A run that only compiles the crates exits 0 and verifies nothing, so the step also fails unless the output shows
       # Verus verified vstd and each crate, with no errors and a nonzero count.
+      # Call cargo-verus directly because Cargo sets CARGO when launching a subcommand.
       - name: Verify euhedral-weak-memory and euhedral-data-structures
         run: |
           set -o pipefail
-          mkdir -p "$RUNNER_TEMP/verus-out"
-          cargo verus verify --locked --release -p euhedral-weak-memory -p euhedral-data-structures --features verus 2>&1 | tee "$RUNNER_TEMP/verus-out/verify.log"
-          /usr/bin/python3 -I scripts/verus/check_verified.py "$RUNNER_TEMP/verus-out/verify.log" vstd euhedral-weak-memory euhedral-data-structures
-
-      # Verus's VIR log of each crate: its code after macro expansion and name resolution, as Verus checked it. Each crate
-      # is verified alone, as Verus writes every crate's log to the same file name.
-      - name: Log what Verus checked
-        run: |
-          rm -rf "$RUNNER_TEMP/vir"
-          cargo verus focus --locked --release -p euhedral-weak-memory -- --log vir --log-dir "$RUNNER_TEMP/vir/euhedral_weak_memory"
-          cargo verus focus --locked --release -p euhedral-data-structures --features verus -- --log vir --log-dir "$RUNNER_TEMP/vir/euhedral_data_structures"
+          work="$RUNNER_TEMP/verus-out"
+          mkdir "$work"
+          REAL_CARGO="$(command -v cargo)" CARGO="$PWD/scripts/verus/route_vir.py" \
+            VIR_OUTPUT="$work/vir" CARGO_TARGET_DIR="$work/target" \
+            cargo-verus verus verify --locked --release -p euhedral-weak-memory -p euhedral-data-structures --features verus -- --log vir 2>&1 | tee "$work/verify.log"
+          /usr/bin/python3 -I scripts/verus/check_verified.py "$work/verify.log" vstd euhedral-weak-memory euhedral-data-structures
 
       # Verus verified every function of every proven file (each crate's verus-files.toml): none has an unchecked body,
       # an assume or an external specification, and none was left unverified; a missing or empty log fails.
       - name: Check Verus verified every proven file
-        run: /usr/bin/python3 -I scripts/verus/vir_trust.py "$RUNNER_TEMP/vir"
+        run: /usr/bin/python3 -I scripts/verus/vir_trust.py "$RUNNER_TEMP/verus-out/vir"
 
       # Each probe case must come out as its first line says: the must-fail cases are rejected for their reason. They check
       # that the weak-memory layer's hand-written rules grant no more than the hardware does.

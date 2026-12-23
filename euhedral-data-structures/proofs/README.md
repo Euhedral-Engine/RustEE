@@ -71,10 +71,5 @@ to exercise Rust destructor dispatch.
 
 ## Running the checks
 
-Install the [pinned Verus release](../../scripts/ci/verus-version) and run these
-commands from the workspace root.
-
-```sh
-cargo verus verify --locked --release -p euhedral-weak-memory -p euhedral-data-structures --features verus
-cargo test -p euhedral-hashing --test verus_trust
-```
+[Run the release verification and audits](verification.md) to check the
+proof counts, inspect the functions Verus checked, and run the probes.
