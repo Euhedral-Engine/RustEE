@@ -58,7 +58,7 @@ use super::verus::{chain_at_pair, observed_message, recover_chain};
 use crate::pool::trusted::history::{advance, last_of};
 use core::sync::atomic::Ordering;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::*;
+use euhedral_weak_memory::atomic_weak::{update_fail, update_success};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::open_atomic_invariant;
@@ -66,12 +66,6 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use super::verus::project_unreserved;
-
-verus! {
-
-broadcast use group_view_history;
-
-} // verus!
 
 impl TaggedHead {
     #[inline]
@@ -395,7 +389,13 @@ impl TaggedHead {
                         let ghost preceding = ((chain, started), records);
                         records.value().recover_match(encoding, registry, expected, previous);
                         ThreadView::contains_strict_contains(step.store_message_view, step.load_message_view);
-                        assert(step.store_message_view.contains(caller));
+                        ThreadView::contains_strict_contains(vs@, step.intermediate_thread_view);
+                        ThreadView::contains_trans(vs@, step.intermediate_thread_view, caller);
+                        assert(vs@ == step.store_message_view) by {
+                            if vs@ != step.store_message_view {
+                                ThreadView::contains_anti_sym(vs@, step.store_message_view);
+                            }
+                        }
                         records.value().recover_budget(encoding, expected, previous, step.load_message_view);
                         if proposal.is_some() {
                             let (right, budget, _) = proposal.unwrap();
@@ -465,6 +465,10 @@ impl TaggedHead {
                         let following = records.value();
                         assert(following.inline_tip == preceding.1.value().inline_tip);
                         assert(following.current_tip() == tip);
+                        let prior = preceding.1.value().snapshot(expected, step.load_message_view);
+                        if prior.debt.is_some() {
+                            ThreadView::contains_trans(step.store_message_view, step.load_message_view, prior.debt.unwrap().view);
+                        }
                         assert(following.snapshot(new, step.store_message_view).describes_debt(key.7));
                         if next.1 != encoding.empty_id() {
                             let epoch = root_epoch(key.9, following.publication());
@@ -474,16 +478,6 @@ impl TaggedHead {
                         }
                         assert(chain_at_pair(key, updated, following, next, step.store_message_view));
                         let ghost recovered_right = ready_actor;
-                        if retired.is_some() {
-                            let units = retired.unwrap();
-                            let amount = previous.0 as u64 + 1;
-                            assert(vs@.contains(step.store_message_view));
-                            units.forward_for(units.publication.value().binding.key, step.store_message_view, vs@, amount as u64);
-                        }
-                        if effect.owner.is_some() {
-                            let owner = effect.owner.unwrap();
-                            owner.point.get_timestamp_monotonic(vs@, step.store_message_view);
-                        }
                         let tracked mut held = ((chain, started), records);
                         assert(follows_root(preceding.1.value().snapshot(expected, step.load_message_view),
                             following.snapshot(new, step.store_message_view), key.9));
