@@ -279,9 +279,21 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         padded_inner(self.config).ring_layout()
     }
 
-    pub(in crate::queues) closed spec fn bounded_capacity(&self) -> Option<u64> {
+    pub(crate) closed spec fn bounded_capacity(&self) -> Option<u64> {
         let config = padded_inner(self.config);
         if config.bounded_mode() { Some(config.configured_capacity()) } else { None }
+    }
+
+    #[inline]
+    pub(crate) fn capacity(&self) -> (capacity: u64)
+        ensures capacity == match self.bounded_capacity() {
+            Some(requested) => requested,
+            None => u64::MAX,
+        },
+        opens_invariants none
+        no_unwind
+    {
+        padded_get(&self.config).capacity()
     }
 
     pub(in crate::queues) closed spec fn ring_slots(&self) -> usize {
@@ -341,6 +353,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         with -> roles: (Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<FirstChunkSlots<T, S>>, Tracked<Unpublished>, Tracked<InitialQueueWords>, Tracked<InitialChunk<T, S>>, Tracked<(EntryRight, PointsTo<bool>)>, Tracked<RecyclerStart<T, S>>, Tracked<Checkout>)
         requires capacity_fits(max_pooled_chunks),
         ensures
+            core.bounded_capacity().is_none(),
             initialized_for(&core.role_fields().producer_flag(), (roles.0, roles.1), producer_held),
             initialized_for(&core.role_fields().consumer_flag(), (roles.2, roles.3), consumer_held),
             core.role_fields().consumer_flag().ready(),

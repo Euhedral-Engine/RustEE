@@ -1,9 +1,12 @@
 // verus: proven
-//! Role checkout using the queue's public construction contracts.
+//! Capacity and role checkout through the public queue contracts.
 
-use crate::queues::queue_utils::MAX_SIZE;
-use crate::queues::{MpscQueue, Multi, SpmcQueue, SpscQueue};
+use crate::queues::queue_utils::{MAX_SIZE, rounded_power_of_two};
+use crate::queues::{MpmcQueue, MpscQueue, Multi, Queue, Role, SlotStorage, SpmcQueue, SpscQueue};
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+use vstd::arithmetic::power2::lemma_pow2_pos;
+use vstd::arithmetic::power2::lemma_pow2_unfold;
+use vstd::arithmetic::power2::pow2;
 use vstd::prelude::*;
 
 #[verus_verify]
@@ -22,6 +25,10 @@ fn a_bounded_spsc_consumer_can_check_out_using_its_startup_view() {
     proof! {
         assert(consumer matches Some(handle) ==> queue.consumer_here(&handle)
             && handle.can_use(view@));
+    }
+    if let Some(handle) = consumer.as_ref() {
+        let reported = handle.capacity();
+        proof! { assert(reported == 3); }
     }
 }
 
@@ -68,6 +75,8 @@ fn a_bounded_spsc_producer_can_check_out_again_after_joining_its_startup_view() 
     };
     proof! { assert(queue.producer_checkout_ready(view@)); }
     if let Some(handle) = first.as_ref() {
+        let reported = handle.capacity();
+        proof! { assert(reported == 3); }
         let second = {
             proof_with! { Tracked(&mut view), Tracked(Some(handle)) }
             queue.try_producer()
@@ -98,5 +107,74 @@ fn a_bounded_spmc_producer_can_check_out_from_an_arbitrary_view() {
     proof! {
         assert(producer matches Some(handle) ==> queue.producer_here(&handle) && handle.can_use(view@));
         assert(queue.producer_checkout_ready(view@));
+    }
+}
+
+#[verus_verify]
+fn a_three_item_bound_is_reported_on_a_four_slot_ring<T, P: Role, C: Role, S: SlotStorage<T>>() {
+    proof! {
+        assert(3 < MAX_SIZE) by (compute);
+        assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
+        lemma_pow2_unfold(1);
+        lemma_pow2_unfold(2);
+        rounded_power_of_two(4, 2);
+    }
+    let (queue, producer, consumer) = {
+        proof_with! { => (_, _, _) }
+        Queue::<T, P, C, S>::bounded_with_handles(3)
+    };
+    let bound = queue.capacity();
+    let producer_limit = producer.capacity();
+    let consumer_limit = consumer.capacity();
+    proof! {
+        assert(queue.configured_ring_slots() == 4);
+        assert(bound == 3 && producer_limit == 3 && consumer_limit == 3);
+    }
+}
+
+#[verus_verify]
+fn handles_issued_later_report_the_original_bound() {
+    proof! { assert(3 < MAX_SIZE) by (compute); }
+    let queue = {
+        proof_with! { => _ }
+        MpmcQueue::<u64>::bounded(3)
+    };
+    let bound = queue.capacity();
+    let producer_limit = queue.producer().capacity();
+    let consumer_limit = queue.consumer().capacity();
+    proof! { assert(bound == 3 && producer_limit == 3 && consumer_limit == 3); }
+}
+
+#[verus_verify]
+fn unbounded_queues_and_handles_report_the_sentinel<T, P: Role, C: Role, S: SlotStorage<T>>() {
+    let queue = Queue::<T, P, C, S>::new(3);
+    let bound = queue.capacity();
+    proof! { assert(bound == u64::MAX); }
+    let (queue, producer, consumer) = {
+        proof_with! { => (_, _) }
+        Queue::<T, P, C, S>::new_with_handles(3)
+    };
+    let bound = queue.capacity();
+    let producer_limit = producer.capacity();
+    let consumer_limit = consumer.capacity();
+    proof! {
+        assert(bound == u64::MAX);
+        assert(producer_limit == bound && consumer_limit == bound);
+    }
+
+    proof! { lemma_pow2_pos((usize::BITS - 1) as nat); }
+    let pooled = Queue::<T, P, C, S>::with_pool(3, 1);
+    let bound = pooled.capacity();
+    proof! { assert(bound == u64::MAX); }
+    let (pooled, producer, consumer) = {
+        proof_with! { => (_, _) }
+        Queue::<T, P, C, S>::with_pool_and_handles(3, 1)
+    };
+    let bound = pooled.capacity();
+    let producer_limit = producer.capacity();
+    let consumer_limit = consumer.capacity();
+    proof! {
+        assert(bound == u64::MAX);
+        assert(producer_limit == bound && consumer_limit == bound);
     }
 }

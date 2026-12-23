@@ -30,6 +30,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         ensures
             queue.shared_checkout(),
             *queue.arc() == core,
+            queue.requested_bounded_capacity() == core.bounded_capacity(),
             forall |view: ThreadView| #[trigger] queue.producer_checkout_ready(view)
                 <==> core.role_fields().producer_flag().covers_startup(view),
             forall |view: ThreadView| #[trigger] queue.consumer_checkout_ready(view)
@@ -84,6 +85,9 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             },
         ensures
             *handles.0.arc() == core,
+            handles.0.requested_bounded_capacity() == core.bounded_capacity(),
+            handles.1.requested_bounded_capacity() == core.bounded_capacity(),
+            handles.2.requested_bounded_capacity() == core.bounded_capacity(),
             forall |view: ThreadView| #[trigger] handles.0.producer_checkout_ready(view)
                 <==> core.role_fields().producer_flag().covers_startup(view),
             forall |view: ThreadView| #[trigger] handles.0.consumer_checkout_ready(view)
@@ -140,7 +144,9 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
                 &&& lease.matches(self.arc().role_fields().producer_flag().id(), right.stamp())
                 &&& self.arc().role_fields().producer_flag().writer_head() == Some(lease.progress().head())
             },
-        ensures handle.arc() == self.arc(), handle.carried() == custody, handle.carried_writer() == writer,
+        ensures
+            handle.requested_bounded_capacity() == self.requested_bounded_capacity(),
+            handle.arc() == self.arc(), handle.carried() == custody, handle.carried_writer() == writer,
             custody.is_some() ==> handle.release_bound(),
     )]
     fn producer_handle(&self) -> Producer<T, P, S> {
@@ -170,7 +176,9 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
                 &&& lease.parking_receipt() matches Some(receipt) ==> receipt.mark().is_some()
                     ==> receipt.matches_reader(lease.physical(), self.arc().role_fields().consumer_flag().id())
             },
-        ensures handle.arc() == self.arc(), handle.carried() == custody, handle.carried_reader() == reader, handle.held_front().is_none(),
+        ensures
+            handle.requested_bounded_capacity() == self.requested_bounded_capacity(),
+            handle.arc() == self.arc(), handle.carried() == custody, handle.carried_reader() == reader, handle.held_front().is_none(),
     )]
     fn consumer_handle(&self) -> Consumer<T, C, S> {
         let handle = verus_exec_expr! { Consumer { core: Arc::clone(&self.core), role: PhantomData, custody: Tracked(custody), reader: Tracked(reader), front: Tracked(None) } };
@@ -189,6 +197,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             !P::MULTI, self.producer_checkout_ready(old(view)@),
             live matches Some(right) ==> right.matches(&self.arc().role_fields().producer_flag()),
         ensures
+            result matches Some(handle) ==> handle.requested_bounded_capacity() == self.requested_bounded_capacity(),
             live.is_some() ==> result.is_none(),
             result.is_some() ==> refused@.is_none(),
             result.is_none() ==> (refused@ matches Some(refusal)
@@ -244,6 +253,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             *old(exclusive) matches Some(pass) ==> self.reserved_checkout(pass, old(view)@),
             live matches Some(right) ==> right.matches(&self.arc().role_fields().consumer_flag()),
         ensures
+            result matches Some(handle) ==> handle.requested_bounded_capacity() == self.requested_bounded_capacity(),
             final(exclusive).is_some() == old(exclusive).is_some(),
             *old(exclusive) matches Some(pass) ==> (result matches Some(handle)
                 && self.took_reservation(pass, final(exclusive).unwrap(), &handle)),
@@ -316,6 +326,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             -> refused: Tracked<Option<FlagRefused>>
         requires !P::MULTI ==> self.producer_checkout_ready(old(view)@),
         ensures
+            result matches Some(handle) ==> handle.requested_bounded_capacity() == self.requested_bounded_capacity(),
             P::MULTI ==> result.is_some(),
             result.is_some() ==> refused@.is_none(),
             result.is_none() ==> (refused@ matches Some(refusal)
@@ -353,6 +364,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             -> refused: Tracked<Option<FlagRefused>>
         requires !C::MULTI ==> self.consumer_checkout_ready(old(view)@),
         ensures
+            result matches Some(handle) ==> handle.requested_bounded_capacity() == self.requested_bounded_capacity(),
             C::MULTI ==> result.is_some(),
             result.is_some() ==> refused@.is_none(),
             result.is_none() ==> (refused@ matches Some(refusal)
@@ -390,6 +402,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
 #[verus_verify]
 impl<T, C: Role, S: SlotStorage<T>> Queue<T, Multi, C, S> {
     /// Creates a producer handle.
+    #[verus_spec(handle => ensures handle.requested_bounded_capacity() == self.requested_bounded_capacity())]
     pub fn producer(&self) -> Producer<T, Multi, S> {
         proof! { multi_permits_shared_ownership(); }
         proof_with! { Tracked(None), Tracked(None) }
@@ -400,6 +413,7 @@ impl<T, C: Role, S: SlotStorage<T>> Queue<T, Multi, C, S> {
 #[verus_verify]
 impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Multi, S> {
     /// Creates a consumer handle.
+    #[verus_spec(handle => ensures handle.requested_bounded_capacity() == self.requested_bounded_capacity())]
     pub fn consumer(&self) -> Consumer<T, Multi, S> {
         proof! { multi_permits_shared_ownership(); }
         proof_with! { Tracked(None), Tracked(None) }
@@ -410,7 +424,8 @@ impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Multi, S> {
 #[verus_verify]
 impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
     #[inline]
-    #[verus_spec(handle => ensures handle.arc() == self.arc(), handle.carried().is_none())]
+    #[verus_spec(handle => ensures handle.requested_bounded_capacity() == self.requested_bounded_capacity(),
+        handle.arc() == self.arc(), handle.carried().is_none())]
     pub(in crate::queues::queue) fn clone_handle(&self) -> Self {
         let handle = verus_exec_expr! { Self { core: Arc::clone(&self.core), role: PhantomData, custody: Tracked(None), writer: Tracked(None) } };
         proof! {
@@ -425,7 +440,8 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
 #[verus_verify]
 impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     #[inline]
-    #[verus_spec(handle => ensures handle.arc() == self.arc(), handle.carried().is_none(), handle.carried_reader().is_none())]
+    #[verus_spec(handle => ensures handle.requested_bounded_capacity() == self.requested_bounded_capacity(),
+        handle.arc() == self.arc(), handle.carried().is_none(), handle.carried_reader().is_none())]
     pub(in crate::queues::queue) fn clone_handle(&self) -> Self {
         let handle = verus_exec_expr! { Self { core: Arc::clone(&self.core), role: PhantomData, custody: Tracked(None), reader: Tracked(None), front: Tracked(None) } };
         proof! {
@@ -445,6 +461,7 @@ impl<T, C: Role, S: SlotStorage<T>> Queue<T, Single, C, S> {
         requires self.producer_checkout_ready(old(view)@),
             live matches Some(handle) ==> self.producer_here(handle),
         ensures
+            result matches Some(handle) ==> handle.requested_bounded_capacity() == self.requested_bounded_capacity(),
             live.is_some() ==> result.is_none(),
             result matches Some(handle) ==> self.producer_here(&handle)
                 && handle.can_release(final(view)@) && handle.can_use(final(view)@) && handle.carries_enrolled_writer(),
@@ -485,6 +502,7 @@ impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Single, S> {
             *old(exclusive) matches Some(pass) ==> self.reserved_checkout(pass, old(view)@),
             live matches Some(handle) ==> self.consumer_here(handle),
         ensures
+            result matches Some(handle) ==> handle.requested_bounded_capacity() == self.requested_bounded_capacity(),
             final(exclusive).is_some() == old(exclusive).is_some(),
             *old(exclusive) matches Some(pass) ==> (result matches Some(handle)
                 && self.took_reservation(pass, final(exclusive).unwrap(), &handle)),

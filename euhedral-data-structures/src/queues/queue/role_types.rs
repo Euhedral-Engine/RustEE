@@ -117,9 +117,27 @@ pub struct Consumer<T, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
 impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     pub(in crate::queues) closed spec fn arc(&self) -> Arc<Core<T, S>> { self.core }
 
+    pub closed spec fn requested_bounded_capacity(&self) -> Option<u64> {
+        self.arc().bounded_capacity()
+    }
+
+    /// The requested bound, or `u64::MAX` for an unbounded queue.
+    #[inline]
+    pub fn capacity(&self) -> (capacity: u64)
+        ensures capacity == match self.requested_bounded_capacity() {
+            Some(requested) => requested,
+            None => u64::MAX,
+        },
+        opens_invariants none
+        no_unwind
+    {
+        self.core.capacity()
+    }
+
     pub(super) proof fn bind_arc(&self)
         ensures
             self.arc() == self.core,
+            self.requested_bounded_capacity() == self.arc().bounded_capacity(),
             forall |view: ThreadView| #[trigger] self.producer_checkout_ready(view)
                 <==> self.producer_checkout_covered(view),
             forall |view: ThreadView| #[trigger] self.consumer_checkout_ready(view)
@@ -259,8 +277,27 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
 impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
     pub(in crate::queues) closed spec fn arc(&self) -> Arc<Core<T, S>> { self.core }
 
+    pub closed spec fn requested_bounded_capacity(&self) -> Option<u64> {
+        self.arc().bounded_capacity()
+    }
+
+    /// The requested bound, or `u64::MAX` for an unbounded queue.
+    #[inline]
+    pub fn capacity(&self) -> (capacity: u64)
+        ensures capacity == match self.requested_bounded_capacity() {
+            Some(requested) => requested,
+            None => u64::MAX,
+        },
+        opens_invariants none
+        no_unwind
+    {
+        self.core.capacity()
+    }
+
     proof fn bind_arc(&self)
-        ensures self.arc() == self.core,
+        ensures
+            self.arc() == self.core,
+            self.requested_bounded_capacity() == self.arc().bounded_capacity(),
     {}
 
 
@@ -328,8 +365,27 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
 impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
     pub(in crate::queues) closed spec fn arc(&self) -> Arc<Core<T, S>> { self.core }
 
+    pub closed spec fn requested_bounded_capacity(&self) -> Option<u64> {
+        self.arc().bounded_capacity()
+    }
+
+    /// The requested bound, or `u64::MAX` for an unbounded queue.
+    #[inline]
+    pub fn capacity(&self) -> (capacity: u64)
+        ensures capacity == match self.requested_bounded_capacity() {
+            Some(requested) => requested,
+            None => u64::MAX,
+        },
+        opens_invariants none
+        no_unwind
+    {
+        self.core.capacity()
+    }
+
     proof fn bind_arc(&self)
-        ensures self.arc() == self.core,
+        ensures
+            self.arc() == self.core,
+            self.requested_bounded_capacity() == self.arc().bounded_capacity(),
     {}
 
     /// Takes the queue's multi-consumer claim, or returns the refusal of the claim flag.

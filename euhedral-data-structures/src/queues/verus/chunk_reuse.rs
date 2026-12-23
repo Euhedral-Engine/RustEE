@@ -32,7 +32,7 @@ pub(in crate::queues) open spec fn counter(position: int) -> usize {
     (position % word_modulus()) as usize
 }
 
-pub(in crate::queues) open spec fn capacity_fits(max: usize) -> bool {
+pub open spec fn capacity_fits(max: usize) -> bool {
     max <= pow2((usize::BITS - 1) as nat)
 }
 
