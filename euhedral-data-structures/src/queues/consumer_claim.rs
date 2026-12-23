@@ -21,6 +21,8 @@ use vstd::resource::Loc;
 use vstd::resource::ghost_var::GhostVar;
 use vstd::resource::ghost_var::GhostVarAuth;
 
+mod teardown;
+
 verus! {
 
 broadcast use {euhedral_weak_memory::atomic_weak::group_view_history, euhedral_weak_memory::thread_view::group_thread_view_axioms};
