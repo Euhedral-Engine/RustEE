@@ -248,13 +248,18 @@ The queue-level proof still needs to establish these properties.
   generation. It takes the vacant cell and its
   [share of the allocation](../../src/queues/verus/growing_physical/shares.rs).
   The [checked MP schedule](../../tests/unit/queues/core/mp_custody.rs)
-  starts from the real two-slot tagged allocation and queue words.
+  calls `Core::new` for a two-slot tagged queue. [Startup](../../src/queues/core/assembly/activation.rs)
+  consumes the initial counters and chunk cursors once. It returns
+  the generation ledger, original allocation, cursors and consumer
+  head. The caller retains the slot, entry and recycler permissions.
   A successful tail CAS grants the first position. A stale CAS fails.
   The tail freezes and the producer pointer changes while the first
   claimant still holds its slot. The winning ticket and the same share
-  authorize a raw borrow before and after that change. The second
-  borrow precedes LINK publication and reopening in this schedule.
-  [Retirement at LINK](chunk-reuse.md) is a separate consumer proof.
+  authorize a raw borrow before and after that change. The winner
+  publishes through the original slot. On observing FULL the reader
+  recovers that share and identifies the original mark, cell and value.
+  This schedule stops short of LINK publication, reopening and
+  [retirement](chunk-reuse.md).
 
 ## Premises of the reservation loop
 
@@ -274,11 +279,11 @@ The [reservation loop](../../src/queues/core.rs) still needs to supply
 the resize inputs and confer the slot rights at each winning update,
 including the first grant in the successor. Staging currently transfers
 the whole successor lease. Concurrent producer access needs the slot
-shares before the consumer follows LINK. The shared publication proof
-must also return the writer's share through the slot's Release message
-after its last borrow. Public unbounded offer success on normal return
-and FIFO by reservation across chunks remain open. No termination or
-global fullness premise is needed for those guarantees.
+shares before the consumer follows LINK. The loop must connect each
+successful reservation to the matching publication and reader.
+Public unbounded offer success on normal return and FIFO by reservation
+across chunks remain open. No termination or global fullness premise
+is needed for those guarantees.
 
 An uncommitted trial used stand-ins for
 allocation and LINK and assumed two counter bounds. It provides no
@@ -286,11 +291,11 @@ verification of the native loop.
 
 | Premise | Supplied by | State |
 | --- | --- | --- |
-| `producer_state` at the first iteration | `producer_state_start` (`sp_access/verus/multi_producer/producer_state.rs`) from the `new_tickets` ensures (`sp_access/native.rs`) | checked in the generation schedule with the actual head, tail and epoch words. The handoff from `Core` assembly to the loop remains open |
+| `producer_state` at the first iteration | `Core::start_mp` applies `producer_state_start` to the original `new_tickets` results | checked from `Core::new`. Public construction and handle delivery to the loop remain open |
 | Window is even, positive and at most `2 * (MAX_SIZE - 1)` | `Config::valid_credit_window` (`queues/core_config.rs`), stated by the loop as an invariant | open at the caller of `mp_reserve` |
 | `0 < slots()` and `ledger.slots() == ring_slots()` | `slots_are_power_of_two` (`queues/queue_utils.rs`) and the construction of the ledger | open at the caller of `mp_reserve` |
-| Ledger valid for the tail and chunk words, base view contained in the loop view, nothing staged | construction of the ledger in `Core` assembly (`core/assembly.rs`) | open |
-| Words located at the `Core` counters (`tail_counter`, `epoch_counter`, `head_counter`, `tail_chunk_loc`) | `Core` assembly (`core/assembly.rs`) | open |
+| Ledger valid for the tail and chunk words, base view contained in the loop view, nothing staged | `Core::start_mp` | checked at startup. Preserving the state through the loop remains open |
+| Words located at the `Core` counters (`tail_counter`, `epoch_counter`, `head_counter`, `tail_chunk_loc`) | `Core::start_mp` | checked for the initial histories and generation |
 | `wanted` positive and even, equal to `INCREMENT` for one consumer | callers of `mp_reserve` (`core.rs`) | open |
 | Resize head distance: frozen tail plus window minus the observed head is below one period (`counter-limits.md`, "Observed head distance at a resize") | no function: `head_no_wrap` bounds the head against the epoch tip, and the resize installs above it, so it needs a whole-queue bound on tail minus head | open, assumed in the trial |
 | Bounded refusal: observed head minus observed tail is below one period minus the window (`counter-limits.md`, "Bounded refusal") | no function: the check needs the same whole-queue bound | open, assumed in the trial; premise of `mp_refuse_full` |
