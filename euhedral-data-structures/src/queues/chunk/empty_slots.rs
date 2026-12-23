@@ -15,6 +15,8 @@ pub(in crate::queues) mod sealed {
     #[cfg(verus_keep_ghost)]
     use crate::queues::verus::bounded_spsc::{BoundedKey, Window};
     #[cfg(verus_keep_ghost)]
+    use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
+    #[cfg(verus_keep_ghost)]
     use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
     #[cfg(verus_keep_ghost)]
     use vstd::cell::CellId;
@@ -115,6 +117,33 @@ pub(in crate::queues) mod sealed {
             requires Self::slots_initialized(slots, initial),
             ensures Self::slots_vacant(slots, initial);
 
+        /// The payload permission a slot keeps beside its link word.
+        type LinkCell;
+
+        /// Every slot but the one at `index` is vacant; that slot is absent.
+        spec fn slots_vacant_but(slots: Seq<Self>, rest: Self::Initialization, index: usize) -> bool;
+
+        /// The payload of the slot at `index` is uninitialized.
+        spec fn link_cell_vacant(slots: Seq<Self>, index: usize, cell: Self::LinkCell) -> bool;
+
+        /// Clearing the link word of the one missing slot completes the vacancy of every slot.
+        proof fn complete_vacancy(
+            slots: Seq<Self>, tracked rest: Self::Initialization, index: usize,
+            tracked cell: Self::LinkCell, tracked tag: AtomicPointsTo<Self::MarkerWord>,
+            stamp: nat, tracked seen: ViewSeen,
+        ) -> (tracked full: Self::Initialization)
+            requires
+                Self::slots_vacant_but(slots, rest, index), index < slots.len(),
+                Self::link_cell_vacant(slots, index, cell),
+                tag.loc() == slots[index as int].link_location(),
+                tag.hist().get_value(stamp) == Some(Self::link_vacancy()),
+                tag.hist().is_max_timestamp(stamp), tag.get_timestamp(seen@).is_some(),
+                stamp <= tag.get_timestamp(seen@).unwrap(),
+            ensures
+                Self::slots_vacant(slots, full),
+                Self::vacancy_view(full).contains(Self::vacancy_view(rest)),
+                Self::vacancy_view(full).contains(seen@);
+
         spec fn physical_cell(slot: Self) -> CellId;
 
         spec fn parking_start_available(protocol: Self::BoundedProtocol) -> bool;
@@ -181,8 +210,12 @@ use crate::queues::verus::bounded_physical::live::PhysicalWriter;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_spsc::{BoundedKey, Window};
 #[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
+#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use sealed::{AllocationKey, Sealed};
+#[cfg(verus_keep_ghost)]
+use std::ptr;
 #[cfg(verus_keep_ghost)]
 use vstd::cell::CellId;
 use vstd::prelude::*;
@@ -270,6 +303,24 @@ impl<T> Sealed for TaggedSlot<T> {
         tagged_allocation::initial_tagged_vacancies(slots, initial);
     }
 
+    type LinkCell = tagged_allocation::LinkPayload<T>;
+
+    closed spec fn slots_vacant_but(slots: Seq<Self>, rest: Self::Initialization, index: usize) -> bool {
+        tagged_allocation::vacant_tagged_but(slots, rest, index)
+    }
+
+    closed spec fn link_cell_vacant(slots: Seq<Self>, index: usize, cell: Self::LinkCell) -> bool {
+        cell.id() == slots[index as int].value.id() && cell.is_uninit()
+    }
+
+    proof fn complete_vacancy(
+        slots: Seq<Self>, tracked rest: Self::Initialization, index: usize,
+        tracked cell: Self::LinkCell, tracked tag: AtomicPointsTo<u8>, stamp: nat, tracked seen: ViewSeen,
+    ) -> (tracked full: Self::Initialization) {
+        super::link_clear::expose_tagged_link_words(&slots[index as int], 0u8);
+        tagged_allocation::complete_tagged_vacancy(slots, rest, index, cell, tag, stamp, seen)
+    }
+
     fn allocate_empty(
         len: usize,
         _key: AllocationKey,
@@ -354,6 +405,24 @@ impl<T: CompactPointer> Sealed for PointerSlot<T> {
 
     proof fn initial_vacancies(slots: Seq<Self>, initial: Self::Initialization) {
         compact_allocation::initial_compact_vacancies(slots, initial);
+    }
+
+    type LinkCell = ();
+
+    closed spec fn slots_vacant_but(slots: Seq<Self>, rest: Self::Initialization, index: usize) -> bool {
+        compact_allocation::vacant_compact_but(slots, rest, index)
+    }
+
+    closed spec fn link_cell_vacant(slots: Seq<Self>, index: usize, cell: Self::LinkCell) -> bool {
+        true
+    }
+
+    proof fn complete_vacancy(
+        slots: Seq<Self>, tracked rest: Self::Initialization, index: usize,
+        tracked cell: Self::LinkCell, tracked tag: AtomicPointsTo<*mut u8>, stamp: nat, tracked seen: ViewSeen,
+    ) -> (tracked full: Self::Initialization) {
+        super::link_clear::expose_compact_link_words(&slots[index as int], ptr::null_mut());
+        compact_allocation::complete_compact_vacancy(slots, rest, index, tag, stamp, seen)
     }
 
     fn allocate_empty(
