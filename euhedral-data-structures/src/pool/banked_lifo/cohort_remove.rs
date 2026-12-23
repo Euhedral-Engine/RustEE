@@ -387,7 +387,7 @@ impl BankedLifo {
             right.is_some() ==> {
                 &&& right.unwrap().instance_id() == self.backing_id()
                 &&& right.unwrap().value().is_some() ==> {
-                    &&& retired.is_some()
+                    &&& retired.is_some() && operation == right.unwrap().value()
                     &&& same_record_units(right.unwrap().value().unwrap(), retired.unwrap())
                 }
             },

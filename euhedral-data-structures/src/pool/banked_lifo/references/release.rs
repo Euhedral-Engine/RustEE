@@ -5,7 +5,7 @@ use super::ReferenceCount;
 #[cfg(verus_keep_ghost)]
 use super::pin_limit;
 #[cfg(verus_keep_ghost)]
-use crate::pool::banked_lifo::trusted::backings::{BackingInvariant, BackingPred};
+use crate::pool::banked_lifo::trusted::backings::{BackingInvariant, BackingPred, UnitRow};
 #[cfg(verus_keep_ghost)]
 use crate::pool::banked_lifo::trusted::refs_history::{apply_ref_update, preserve_history_bound};
 #[cfg(verus_keep_ghost)]
@@ -38,7 +38,9 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 mod proof;
 #[cfg(verus_keep_ghost)]
-pub(in crate::pool::banked_lifo) use proof::{DebtCountRelease, PredecessorPayment};
+pub(in crate::pool::banked_lifo) use proof::{
+    DebtCountRelease, MemberDecrement, PredecessorPayment,
+};
 
 verus! {
 
@@ -58,11 +60,13 @@ impl ReferenceCount {
     #[verus_spec(before =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ordinary): Tracked<Option<ReferenceUnits>>, Tracked(backing): Tracked<&BackingInvariant>,
             Tracked(raw): Tracked<Option<&SlotActorCatalog>>, Ghost(actor): Ghost<Option<nat>>,
-            Tracked(unspent): Tracked<Option<EscrowRight>>, Tracked(checkout): Tracked<Option<PredecessorPayment>>
+            Tracked(unspent): Tracked<Option<EscrowRight>>, Tracked(checkout): Tracked<Option<PredecessorPayment>>,
+            Tracked(member): Tracked<Option<&UnitRow>>
             -> receipt: Tracked<(Option<(ZeroReferenceCount, RecordLease)>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>,
-                Option<RawActorRight>, Ghost<Option<RawRetainer>>, Option<RejectedHandoff>, Option<DebtCountRelease>, Option<CleanBirth>)>
+                Option<RawActorRight>, Ghost<Option<RawRetainer>>, Option<RejectedHandoff>, Option<DebtCountRelease>, Option<CleanBirth>, Option<MemberDecrement>)>
         requires self.wf(),
             ordinary.is_some() != checkout.is_some(),
+            member.is_some() ==> ordinary.is_some() && member.unwrap().included_in(ordinary.unwrap()),
             {
                 let held = count_release_units(ordinary, checkout);
                 &&& held.acquired(self, old(vs)@, amount)
@@ -84,6 +88,15 @@ impl ReferenceCount {
         ensures ({
             let (prior, after, event) = receipt@.1@;
             let held = count_release_units(ordinary, checkout);
+            &&& receipt@.7.is_some() == member.is_some()
+            &&& member.is_some() ==> {
+                let row = *member.unwrap();
+                let sealed = receipt@.7.unwrap();
+                let zero = if receipt@.0.is_some() { Some(receipt@.0.unwrap().0.receipt) } else { None };
+                let subject = ((held.publication.instance_id(), held.birth), held.publication.value());
+                &&& sealed.covers(row.key(), row.unit().unwrap(), row.departing.is_some())
+                &&& sealed.decrement() == (RecordDecrement { subject, zero, before, prior, after, event, view: final(vs)@ })
+            }
             &&& receipt@.5.is_some() == checkout.is_some()
             &&& receipt@.5.is_some() ==> {
                 let count = receipt@.5.unwrap();
@@ -172,6 +185,7 @@ impl ReferenceCount {
             let ghost retained;
             let tracked handoff;
             let tracked count_release;
+            let tracked member_release;
             let tracked clean;
             let tracked (held, payment) = if checkout.is_some() {
                 let tracked (units, obligation) = checkout.tracked_unwrap().release_parts();
@@ -351,6 +365,14 @@ impl ReferenceCount {
                         }
                         update_rejected_lanes(census, next_census, key, cleared);
                         BackingPred::seal_rejected_census(registered);
+                        member_release = if member.is_some() {
+                            let ghost subject = ((held.publication.instance_id(), held.birth), held.publication.value());
+                            let ghost zero_message = if zero.is_some() { Some(zero.unwrap().0.receipt) } else { None };
+                            let ghost decrement = RecordDecrement {
+                                subject, zero: zero_message, before: word, prior: before, after: point, event, view: vs@,
+                            };
+                            Some(MemberDecrement::capture(member.tracked_unwrap(), held, decrement, self, amount, caller))
+                        } else { None };
                         count_release = if payment.is_some() {
                             let tracked paying = payment.tracked_unwrap();
                             let ghost subject = ((held.publication.instance_id(), held.birth), held.publication.value());
@@ -367,7 +389,7 @@ impl ReferenceCount {
             });
             value
         }};
-        proof_with! { |= Tracked((zero, Ghost(evidence), returned, Ghost(retained), handoff, count_release, clean)) }
+        proof_with! { |= Tracked((zero, Ghost(evidence), returned, Ghost(retained), handoff, count_release, clean, member_release)) }
         value
     }
 }

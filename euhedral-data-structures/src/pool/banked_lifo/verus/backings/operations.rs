@@ -13,10 +13,11 @@ use super::super::rejected_records::{
 use super::super::slot_actors::{ActorPhase, RawActorRight, RawLane, SlotActor, SlotActorCatalog};
 use super::{
     BackingKey, BackingLedger, BackingPred, BackingState, ChargeKey, ChargeRole, ChargeTicket,
-    CompletedBacking, MemberHandle, MemberId, MemberKey, MemberMode, MemberSupport, MemberTicket,
-    ReleaseRight, ReleasedBacking, RootHold, RootKey, SettledBacking, SettledRow, UnitRow,
-    positive_units, released_for, same_member_units, same_record_units,
+    CompletedBacking, MemberHandle, MemberId, MemberKey, MemberMode, MemberReceipt, MemberSupport,
+    MemberTicket, ReleaseRight, ReleasedBacking, RootHold, RootKey, SettledBacking, SettledRow,
+    UnitRow, accounts_for, positive_units, released_for, same_member_units,
 };
+use crate::pool::banked_lifo::references::MemberDecrement;
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::invariant::InvariantPredicate;
 use vstd::prelude::*;
@@ -579,9 +580,12 @@ impl BackingPred {
 
     /// Settles a completed row and yields the persistent proof; the callers below say when that is allowed.
     proof fn settle_row(
-        tracked state: &mut BackingState, tracked right: ReleaseRight,
+        tracked state: &mut BackingState, tracked right: ReleaseRight, tracked receipt: Option<MemberReceipt>,
     ) -> (tracked settled: SettledBacking)
-        requires Self::well_formed(*old(state), right.instance_id()), right.instance_id() == old(state).0.id(),
+        requires
+            Self::well_formed(*old(state), right.instance_id()), right.instance_id() == old(state).0.id(),
+            receipt.is_some() == right.value().is_some(),
+            receipt.is_some() ==> accounts_for(receipt.unwrap(), right.key(), right.value().unwrap(), false),
         ensures
             Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
             settled.instance_id() == old(state).0.id(), settled.element() == right.key(),
@@ -592,20 +596,28 @@ impl BackingPred {
         let key = right.key();
         let ghost record = right.value();
         state.0.released_row(key, record, &state.1.0, &right);
-        state.0.settle(key, record, &mut state.1.0, right)
+        let tracked mut evidence = Map::tracked_empty();
+        if receipt.is_some() {
+            evidence.tracked_insert(key, receipt.tracked_unwrap());
+            assert(evidence.dom() =~= set![key]);
+        }
+        state.0.settle(key, record, evidence, &mut state.1.0, right, evidence)
     }
 
     /// Settles the row whose unit was released: a completed row ends, a departing one counts nothing.
-    proof fn settle_unit(tracked state: &mut BackingState, tracked row: UnitRow) -> (tracked settled: SettledRow)
+    proof fn settle_unit(
+        tracked state: &mut BackingState, tracked row: UnitRow, tracked receipt: MemberReceipt,
+    ) -> (tracked settled: SettledRow)
         requires
             Self::well_formed(*old(state), row.registry()), row.registry() == old(state).0.id(), row.well_formed(),
+            row.unit().is_some(), accounts_for(receipt, row.key(), row.unit().unwrap(), row.departing.is_some()),
         ensures
             Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
             settled.settles(row), final(state).1.1.0.1.value() == old(state).1.1.0.1.value(),
     {
         if row.release.is_some() {
             let tracked right = row.release.tracked_unwrap();
-            let tracked settled = Self::settle_row(state, right);
+            let tracked settled = Self::settle_row(state, right, Some(receipt));
             SettledRow { settled: Some(settled), direct: None }
         } else {
             let tracked member = row.departing.tracked_unwrap();
@@ -615,40 +627,41 @@ impl BackingPred {
                 MemberMode::Departing(unit, charge) => (unit, charge),
                 _ => proof_from_false(),
             };
-            let tracked direct = state.0.depart(member.key(), unit, charge, &mut state.1.0, member);
+            let tracked direct = state.0.depart(member.key(), unit, charge, receipt, &mut state.1.0, member, receipt);
             SettledRow { settled: None, direct: Some(direct) }
         }
     }
 
-    /// A decrement that leaves units behind accounts for the row's unit: the rest are held, and
-    /// counted, elsewhere. `held` is the units the decrement consumed.
+    /// The count still has live units, so the release has no bitmap return.
     pub(in crate::pool::banked_lifo) proof fn settle_decremented(
-        tracked state: &mut BackingState, tracked row: UnitRow, held: ReferenceUnits, before: u64, refs: u64,
+        tracked state: &mut BackingState, tracked row: UnitRow, tracked count: MemberDecrement,
     ) -> (tracked settled: SettledRow)
         requires
             Self::well_formed(*old(state), row.registry()), row.registry() == old(state).0.id(), row.well_formed(),
-            row.unit().is_some(), same_record_units(row.unit().unwrap(), held),
-            before > refs,
+            row.unit().is_some(), count.covers(row.key(), row.unit().unwrap(), row.departing.is_some()),
+            count.decrement().zero.is_none(),
         ensures
             Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
             settled.settles(row),
     {
-        Self::settle_unit(state, row)
+        Self::settle_unit(state, row, (count, None))
     }
 
-    /// A final decrement accounts for the row's unit once the record's slot is returned, which the
-    /// bitmap receipt shows.
+    /// The final decrement keeps the member counted until the bitmap frees its occupation.
     pub(in crate::pool::banked_lifo) proof fn settle_returned(
-        tracked state: &mut BackingState, tracked row: UnitRow, held: ReferenceUnits, tracked returned: &bitmap_inventory::samples,
+        tracked state: &mut BackingState, tracked row: UnitRow, tracked count: MemberDecrement,
+        tracked returned: &bitmap_inventory::samples,
     ) -> (tracked settled: SettledRow)
         requires
             Self::well_formed(*old(state), row.registry()), row.registry() == old(state).0.id(), row.well_formed(),
-            row.unit().is_some(), same_record_units(row.unit().unwrap(), held),
+            row.unit().is_some(), count.covers(row.key(), row.unit().unwrap(), row.departing.is_some()),
+            count.decrement().zero.is_some(),
+            row.unit().unwrap().occupation().returned_by(*returned),
         ensures
             Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
             settled.settles(row),
     {
-        Self::settle_unit(state, row)
+        Self::settle_unit(state, row, (count, Some(returned.clone())))
     }
 
     /// A row without a record holds no unit, so nothing charges it and it may settle at once.
@@ -665,7 +678,7 @@ impl BackingPred {
             final(state).1.0.value().released == old(state).1.0.value().released.remove(right.key()),
             final(state).1.1.0.1.value() == old(state).1.1.0.1.value(),
     {
-        Self::settle_row(state, right)
+        Self::settle_row(state, right, None)
     }
 
     /// A grant that only adds enrolled actors keeps every cover.
