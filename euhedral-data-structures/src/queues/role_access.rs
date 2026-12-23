@@ -304,6 +304,10 @@ impl RoleFlags {
         ensures
             withdrawn(old(self).producer_claim(), final(self).producer_claim(), producer, roles.0@),
             withdrawn(old(self).consumer_claim(), final(self).consumer_claim(), consumer, roles.1@),
+            final(self).producer_flag().reader_head() == old(self).producer_flag().reader_head(),
+            final(self).producer_flag().writer_head() == old(self).producer_flag().writer_head(),
+            final(self).consumer_flag().reader_head() == old(self).consumer_flag().reader_head(),
+            final(self).consumer_flag().writer_head() == old(self).consumer_flag().writer_head(),
         opens_invariants [claim_namespace()]
         no_unwind
     {
