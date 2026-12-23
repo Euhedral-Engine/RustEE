@@ -3411,8 +3411,42 @@ const DETACHED_POP: &str = "euhedral-data-structures/src/pool/banked_lifo/cohort
 const SIZE_CLASS_SETTLE: &str = "euhedral-data-structures/src/pool/size_class_pool/settle.rs";
 const RECORD_PIN: &str = "euhedral-data-structures/src/pool/banked_lifo/pin.rs";
 const METADATA_BITMAP: &str = "euhedral-data-structures/src/pool/banked_lifo/free_ids.rs";
+pub(super) const EPOCH_ALLOCATION: &str =
+    "euhedral-data-structures/src/pool/banked_lifo/epoch_allocate.rs";
+
+/// Only the native allocation retry may omit a termination bound. Keep the inner scan bounded.
+fn epoch_retry(tokens: &[Token]) -> Option<(usize, std::ops::Range<usize>)> {
+    let implementation = super::tokens::tokens("#[verus_verify] impl BankedLifo {");
+    let owner = unconditional_item_start(tokens, &implementation)? + implementation.len() - 1;
+    let head = super::tokens::tokens(
+        "#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] pub(super) fn new_epoch(&self) -> usize {",
+    );
+    let attribute = unique_item_start(tokens, &head)?;
+    let (_, open, end) = method_bounds(tokens, "new_epoch", None)?;
+    let body = tokens.get(open + 1..end)?;
+    let retry = super::tokens::tokens(
+        "held = reservation; floor = Some(revision); misses = misses.push(progress@); } }",
+    );
+    let resume = unique_item_start(body, &retry)?;
+    (resume + retry.len() == body.len()
+        && owner < attribute
+        && end < close_of(tokens, owner)
+        && open == attribute + head.len() - 1
+        && !body
+            .iter()
+            .any(|token| matches!(token.text.as_str(), "continue" | "while"))
+        && unique_item_start(body, &super::tokens::tokens("self.try_allocate_epoch()")).is_some()
+        && unique_item_start(body, &super::tokens::tokens("self.resume_epoch_scan(")).is_some()
+        && implementation_item(tokens, attribute, &["impl", "BankedLifo", "{"])
+        && body.iter().filter(|token| token.text == "cfg_attr").count() == 1
+        && body.iter().filter(|token| token.text == "loop").count() == 1)
+        .then_some((attribute, open + 1..end))
+}
 
 fn allows_pool_retry_attribute(path: &str, tokens: &[Token], start: usize) -> bool {
+    if path == EPOCH_ALLOCATION {
+        return epoch_retry(tokens).is_some_and(|(attribute, _)| start == attribute);
+    }
     let owner = match path {
         "euhedral-data-structures/src/pool/banked_lifo/banks.rs" => "FastHead",
         METADATA_BITMAP => "FreeIds",
@@ -3485,6 +3519,10 @@ fn allows_pool_loop_invariant(path: &str, tokens: &[Token], start: usize) -> boo
         .take(10)
         .map(|token| token.text.as_str())
         .collect();
+    if path == EPOCH_ALLOCATION {
+        return suffix.starts_with(&[")", ")", "]", "loop", "{"])
+            && epoch_retry(tokens).is_some_and(|(_, body)| body.contains(&start));
+    }
     let methods: &[&str] = match path {
         "euhedral-data-structures/src/pool/banked_lifo/banks.rs"
             if suffix.starts_with(&[")", ")", "]", "loop", "{"])
