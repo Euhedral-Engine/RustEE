@@ -16,13 +16,13 @@ verus! {
 broadcast use group_thread_view_axioms;
 
 #[allow(dead_code, reason = "the progress is only inspected in proofs")]
-pub(in crate::queues) ghost struct ReaderProgress {
-    pub ticket: int,
-    pub published: int,
-    pub claim: Option<FrontClaim>,
-    pub loan_floor: Option<(nat, ThreadView)>,
-    pub parked: bool,
-    pub seen: ThreadView,
+pub ghost struct ReaderProgress {
+    pub(in crate::queues) ticket: int,
+    pub(in crate::queues) published: int,
+    pub(in crate::queues) claim: Option<FrontClaim>,
+    pub(in crate::queues) loan_floor: Option<(nat, ThreadView)>,
+    pub(in crate::queues) parked: bool,
+    pub(in crate::queues) seen: ThreadView,
 }
 
 /// The exact history observed by the sole consumer before it empties the slot.
@@ -58,7 +58,7 @@ impl ReaderProgress {
     }
 }
 
-pub(in crate::queues) type PhysicalReader = GhostVar<ReaderProgress>;
+pub type PhysicalReader = GhostVar<ReaderProgress>;
 pub(super) type IdleParking = GhostVar<Option<ParkingMark>>;
 pub(super) type ParkedReader = (
     (Ghost<CellId>, Option<IdleParking>),
