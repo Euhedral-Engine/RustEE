@@ -25,7 +25,7 @@ pub ghost enum ActorPhase {
     Outside(u32),
     Reserved(u32),
     Available(nat),
-    Admitted(InstanceId, MemberId),
+    Admitted(MemberKey),
     Detached(nat, InstanceId, nat),
     Returning(u32),
 }
@@ -59,19 +59,23 @@ impl HeadRosterValue {
 
 impl ActorPhase {
     pub open spec fn for_member(member: MemberKey) -> Self {
-        Self::Admitted(member.pending, member.member)
+        Self::Admitted(member)
     }
 
     pub open spec fn can_pin(self) -> bool {
-        matches!(self, Self::Reserved(_) | Self::Admitted(_, _))
+        matches!(self, Self::Reserved(_) | Self::Admitted(_))
     }
 
     pub open spec fn can_sponsor_record(self) -> bool {
-        matches!(self, Self::Reserved(_) | Self::Admitted(_, MemberId::Pop(_)))
+        match self {
+            Self::Reserved(_) => true,
+            Self::Admitted(member) => matches!(member.member, MemberId::Pop(_)),
+            _ => false,
+        }
     }
 
     pub open spec fn can_pay_debt(self) -> bool {
-        matches!(self, Self::Reserved(_) | Self::Admitted(_, _) | Self::Detached(_, _, _))
+        matches!(self, Self::Reserved(_) | Self::Admitted(_) | Self::Detached(_, _, _))
     }
 
     pub open spec fn can_hold_pin(self) -> bool {
@@ -81,7 +85,7 @@ impl ActorPhase {
     pub open spec fn in_range(self, capacity: u32) -> bool {
         match self {
             Self::Outside(slot) | Self::Reserved(slot) | Self::Returning(slot) => slot < capacity,
-            Self::Available(_) | Self::Admitted(_, _) | Self::Detached(_, _, _) => true,
+            Self::Available(_) | Self::Admitted(_) | Self::Detached(_, _, _) => true,
         }
     }
 }
@@ -148,7 +152,7 @@ tokenized_state_machine! {
             &&& self.admitted.dom().subset_of(self.actors.dom())
             &&& forall|id: nat| #[trigger] self.actors.dom().contains(id) ==> {
                 &&& self.admitted.dom().contains(id) == match self.actors[id] {
-                    ActorPhase::Admitted(_, _) => true,
+                    ActorPhase::Admitted(_) => true,
                     _ => false,
                 }
                 &&& self.admitted.dom().contains(id) ==> self.actors[id] == ActorPhase::for_member(self.admitted[id])
@@ -261,9 +265,9 @@ tokenized_state_machine! {
         }
 
         transition! {
-            checkout(actor: nat, pending: InstanceId, member: MemberId, slot: u32) {
+            checkout(actor: nat, member: MemberKey, slot: u32) {
                 require(slot < pre.capacity);
-                remove actors -= [actor => ActorPhase::Admitted(pending, member)];
+                remove actors -= [actor => ActorPhase::for_member(member)];
                 add actors += [actor => ActorPhase::Returning(slot)];
                 update admitted = pre.admitted.remove(actor);
             }
@@ -323,6 +327,13 @@ tokenized_state_machine! {
             admitted_scope() {
                 assert(pre.admitted.dom().subset_of(Set::<nat>::range(0, pre.capacity as nat)));
                 assert(pre.admitted.dom().disjoint(pre.parked.dom()));
+            }
+        }
+
+        property! {
+            admitted_at(actor: nat, member: MemberKey) {
+                have actors >= [actor => ActorPhase::for_member(member)];
+                assert(pre.admitted.get(actor) == Some(member));
             }
         }
 
@@ -476,7 +487,7 @@ tokenized_state_machine! {
         }
 
         #[inductive(checkout)]
-        fn checkout_inductive(pre: Self, post: Self, actor: nat, pending: InstanceId, member: MemberId, slot: u32) {
+        fn checkout_inductive(pre: Self, post: Self, actor: nat, member: MemberKey, slot: u32) {
             assert(post.actors.dom() =~= pre.actors.dom());
         }
 

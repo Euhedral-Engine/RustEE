@@ -66,7 +66,7 @@ impl BankedLifo {
                 &&& pop.1.value() == MemberMode::Direct(Some(lifetime.pin().unwrap().charge_key()))
             },
             actors.0.instance_id() == self.slot_actor_id(),
-            actors.0.value() == ActorPhase::Admitted(pop.0.instance(), MemberId::Pop(pop.0.id())),
+            actors.0.value() == ActorPhase::for_member(pop.1.key()),
             actors.1.instance_id() == self.slot_actor_id(),
             actors.1.key() == actors.0.key() && actors.1.value().is_none(),
         ensures
@@ -123,7 +123,7 @@ impl BankedLifo {
             open_atomic_invariant_in_proof!(credit => backing.inner() => registered => {
                 BackingPred::opened(backing.constant(), &registered);
                 BackingPred::project_rejected_census(registered);
-                returning = catalog.checkout(actor.key(), pop.0.instance(), MemberId::Pop(pop.0.id()), slot, actor,
+                returning = catalog.checkout(actor.key(), pop.1.key(), slot, actor,
                     &mut registered.1.1.0.1);
                 BackingPred::seal_rejected_census(registered);
             });

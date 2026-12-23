@@ -62,7 +62,7 @@ impl<'a> OutstandingSponsor<'a> {
         let key = member.key();
         &&& root.closure.is_some()
         &&& key.epoch == closure.epoch.identity && key.pending == closure.epoch.pending
-        &&& actor.value() == ActorPhase::Admitted(key.pending, key.member)
+        &&& actor.value() == ActorPhase::for_member(key)
         &&& match key.member {
             MemberId::Pop(_) => closure.cut == 0 && amount == 1,
             MemberId::Drain => closure.cut > 0 && amount == closure.cut as u64,

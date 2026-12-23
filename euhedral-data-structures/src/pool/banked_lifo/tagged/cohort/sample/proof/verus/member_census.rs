@@ -3,11 +3,14 @@
 
 use vstd::prelude::*;
 
-use crate::pool::banked_lifo::trusted::backings::{BackingPred, BackingState, MemberKey};
+use crate::pool::banked_lifo::trusted::backings::{BackingPred, BackingState, MemberKey, MemberSupport};
 use crate::pool::banked_lifo::trusted::id_model::OccupationId;
 use crate::pool::banked_lifo::trusted::inventory::{Revision, bitmap_inventory};
 use crate::pool::banked_lifo::trusted::root_records::PublicationKey;
+use crate::pool::banked_lifo::trusted::refs_model::ReferenceUnits;
 use crate::pool::banked_lifo::trusted::slot_actors::{ParkedActors, RawLane, SlotActorCatalog};
+
+use super::census::CohortCensus;
 
 verus! {
 
@@ -20,6 +23,7 @@ pub(in crate::pool::banked_lifo) ghost struct CountedMember {
 pub(in crate::pool::banked_lifo) ghost struct MemberCensus {
     members: Map<nat, CountedMember>,
     admitted: Map<nat, MemberKey>,
+    ledger: Map<MemberKey, MemberSupport>,
     records: bitmap_inventory::samples,
 }
 
@@ -28,6 +32,17 @@ impl MemberCensus {
 
     pub(in crate::pool::banked_lifo) closed spec fn admitted(self) -> Map<nat, MemberKey> { self.admitted }
 
+    /// The ledger record of an admitted actor whose occupation is live in the sample.
+    pub(in crate::pool::banked_lifo) closed spec fn live_record(self, actor: nat) -> Option<ReferenceUnits> {
+        if self.admitted.dom().contains(actor) {
+            let key = self.admitted[actor];
+            if self.ledger.dom().contains(key) && self.ledger[key].record.is_some()
+                && Revision::of(self.records).has_occupation(self.ledger[key].record.unwrap().occupation())
+            { self.ledger[key].record } else { None }
+        } else { None }
+    }
+
+    /// `members` is exactly the admitted actors with a live ledger record, named by that record.
     pub(in crate::pool::banked_lifo) closed spec fn projects(
         self, records: bitmap_inventory::samples, capacity: u32, parked: Map<nat, nat>,
     ) -> bool {
@@ -35,9 +50,13 @@ impl MemberCensus {
         &&& self.admitted.dom().disjoint(parked.dom())
         &&& self.admitted.dom().subset_of(Set::<nat>::range(0, capacity as nat))
         &&& self.members.dom().subset_of(self.admitted.dom())
+        &&& forall|actor: nat| #[trigger] self.members.dom().contains(actor) <==> self.live_record(actor).is_some()
         &&& forall|actor: nat| #[trigger] self.members.dom().contains(actor) ==> {
             let counted = self.members[actor];
+            let units = self.live_record(actor).unwrap();
             &&& counted.member == self.admitted[actor]
+            &&& counted.publication == (units.publication.instance_id(), units.birth)
+            &&& counted.occupation == units.occupation()
             &&& Revision::of(records).has_occupation(counted.occupation)
         }
     }
@@ -73,7 +92,11 @@ impl MemberCensus {
             &&& members[actor].member == admitted[actor]
             &&& revision.has_occupation(members[actor].occupation)
         } by { assert(live.contains(actor)); }
-        Self { members, admitted, records: *records }
+        let sample = Self { members, admitted, ledger: support, records: *records };
+        assert forall|actor: nat| #[trigger] sample.members.dom().contains(actor) <==> sample.live_record(actor).is_some() by {
+            if admitted.dom().contains(actor) { assert(live.contains(actor) == sample.live_record(actor).is_some()); }
+        }
+        sample
     }
 
     /// The member can share its second position only with a raw lane for the same occupation.
@@ -99,6 +122,26 @@ impl MemberCensus {
             raw.dom().contains(actor) ==> raw[actor].occupation == self.second_position(raw, actor).unwrap(),
     {
         assert(self.members().dom().contains(actor));
+    }
+}
+
+impl CohortCensus {
+    /// The position the member shares with its raw lane, from this sample's own records and lanes.
+    pub(in crate::pool::banked_lifo) open spec fn second_position(self, actor: nat) -> Option<OccupationId> {
+        self.memberships().second_position(self.raw_lanes(), actor)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn project_second_position(self, capacity: u32, actor: nat)
+        requires
+            self.memberships().projects(self.records(), capacity, self.parked()),
+            self.second_position(actor).is_some(),
+        ensures
+            self.memberships().admitted().get(actor) == Some(self.memberships().members()[actor].member),
+            actor < capacity && !self.parked().dom().contains(actor),
+            Revision::of(self.records()).has_occupation(self.second_position(actor).unwrap()),
+            self.raw_lanes().dom().contains(actor) ==> self.raw_lanes()[actor].occupation == self.second_position(actor).unwrap(),
+    {
+        self.memberships().project_second_position(self.records(), capacity, self.parked(), self.raw_lanes(), actor);
     }
 }
 

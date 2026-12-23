@@ -69,7 +69,7 @@ impl BankedLifo {
         &&& sponsor.value().can_pay_debt()
         &&& if held.member.is_some() {
             let member = held.member.unwrap().key();
-            sponsor.value() == ActorPhase::Admitted(member.pending, member.member)
+            sponsor.value() == ActorPhase::for_member(member)
         } else {
             &&& amount == 1 && sponsor.value().can_pin()
             &&& held.raw.is_some() ==> held.raw.unwrap().raw_actor() == Some(sponsor.key())
