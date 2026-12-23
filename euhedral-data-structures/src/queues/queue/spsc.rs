@@ -10,15 +10,22 @@ impl<T, S: SlotStorage<T>> Sink<T> for Producer<T, Single, S> {
 }
 
 impl<T, S: SlotStorage<T>> Producer<T, Single, S> {
-    /// Appends `item`, or returns it if a bounded queue is full.
+    /// Appends `item`. If the producer sees no free slot, a bounded queue may return
+    /// `Err(item)` with the original item unchanged. A consumer may still be publishing
+    /// free space or may free it after the check.
+    /// On an unbounded queue, a normal return is always `Ok(())`. If the producer sees no
+    /// usable slot, the queue may grow even if space exists or opens before linking.
     #[inline]
     pub fn offer(&mut self, item: T) -> Result<(), T> {
         // SAFETY: this is the only live single-producer handle, and `&mut self` excludes concurrent use.
         unsafe { self.core.sp_offer(item) }
     }
 
-    /// Moves items from the front of `items` into the queue and returns how many it took. Items it
-    /// could not take (a bounded queue filled up) stay in `items`, in order.
+    /// Moves a prefix of `items` into the queue and returns the number moved.
+    /// A bounded queue may stop when the producer sees no free slot, leaving the remaining
+    /// items in order. A consumer may still be publishing free space or may free it later.
+    /// An unbounded queue may grow when the producer sees no usable slot. On normal
+    /// return it takes all the items and returns the original length.
     #[inline]
     pub fn fill(&mut self, items: &mut Vec<T>) -> usize {
         // SAFETY: as for `offer`.
@@ -28,13 +35,16 @@ impl<T, S: SlotStorage<T>> Producer<T, Single, S> {
 
 impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
     /// Removes and returns the first item if it has been published.
+    /// Returns `None` at an unpublished front even if a later item is ready.
     #[inline]
     pub fn poll(&mut self) -> Option<T> {
         // SAFETY: this is the only live single-consumer handle, and `&mut self` excludes concurrent use.
         unsafe { self.core.sc_poll() }
     }
 
-    /// Borrows the first item if it has been published. The borrow ends before the next poll or drain.
+    /// Borrows the first item if it has been published, leaving it queued.
+    /// Returns `None` at an unpublished front even if a later item is ready.
+    /// The borrow ends before the next poll or drain.
     #[inline]
     pub fn peek(&mut self) -> Option<&T> {
         // SAFETY: as for `poll`; the returned borrow keeps `&mut self` alive, so nothing can consume it.
@@ -43,6 +53,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
 
     /// Hands up to `limit` elements to `consume` in FIFO order and returns how many.
     /// Stops at the first unavailable item.
+    /// Publishes progress at chunk crossings and when each batch ends.
     #[inline]
     pub fn drain(&mut self, mut consume: impl FnMut(T), limit: u64) -> u64 {
         // SAFETY: as for `poll`.

@@ -47,10 +47,21 @@ the slot on normal acceptance. The cursor proof checks
 that a rollback of the tentative advance restores the ticket and preserves
 the completed count.
 
-A slot Acquire determines whether the current item is available. Peek and
-poll can return empty, and a drain can stop, at a reservation the producer
-has yet to publish. None of these operations pass that slot to a later
-item in the same queue. A single producer can publish its slots before
+A slot Acquire determines whether the current item is available. The
+consumer leaves a published front queued on `peek` or `peek_with` and
+removes it on `poll`. A drain takes the published prefix up to its limit.
+If an earlier reservation is still unpublished, none of these operations
+can reach a later item. Drain publishes the head at chunk crossings and
+when a batch ends, so a callback can run before producers see the space
+it freed.
+
+A [native test](../../tests/unit/queues/chunk.rs) holds the first reservation
+open while another producer publishes the next item. It checks the public
+calls before and after publication, including a drain with a ready prefix,
+on both slot representations and across a chunk link. These executions
+exercise the public wrappers and callbacks beyond the checked head steps.
+
+A single producer can publish its slots before
 committing the tail. A multi-producer claim advances the tail before the
 producer publishes the slots. At rest, size is exact within its
 [idle bounds](sizing-and-indexing.md#idle-queue-size) and an estimate

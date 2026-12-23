@@ -18,7 +18,8 @@ pub use role_types::{Consumer, Multi, Producer, Queue, Role, Single};
 
 /// Somewhere a [`Consumer`] can move elements to: a queue's producer, or a collection.
 pub trait Sink<T> {
-    /// Takes `item`, or hands it back if the sink is full.
+    /// Takes `item`, or hands it back on refusal.
+    /// A bounded queue may refuse when its producer sees no free slot.
     fn push(&mut self, item: T) -> Result<(), T>;
 }
 
@@ -147,3 +148,7 @@ impl QueuedBatch {
         item
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/queues/queue.rs"]
+mod tests;

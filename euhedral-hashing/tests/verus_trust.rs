@@ -1698,6 +1698,12 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
         ),
         (
             "core.rs",
+            "Some(unsafe { growing.sp_grow(tail, waiting_for_entry) })",
+            "None",
+            "chunk successor dispatch: sp_make_room",
+        ),
+        (
+            "core.rs",
             "let (tail, exhausted) = self.sp_sample_offer_credit();",
             "let _ = self.shared.pool.pop(); let (tail, exhausted) = self.sp_sample_offer_credit();",
             "chunk successor dispatch: sp_offer",

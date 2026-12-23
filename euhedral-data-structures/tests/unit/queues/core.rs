@@ -1,5 +1,6 @@
 use super::*;
 use crate::queues::chunk::{EMPTY, FULL};
+use crate::queues::{Multi, Producer};
 use std::cell::{Cell, RefCell};
 use std::mem::{align_of, offset_of, size_of};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -149,6 +150,20 @@ fn drain_takes_only_the_available_prefix_up_to_its_limit_across_ticket_wrap() {
             assert_eq!(received, [1, 2, 3][..expected as usize]);
             assert_eq!(core.size_long(), 3 - expected);
         }
+    }
+}
+
+impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
+    pub(in crate::queues) fn publish_after(&self, item: T, while_reserved: impl FnOnce()) {
+        let core = self.reservation_core();
+        // SAFETY: The handle permits concurrent producers. This call alone owns the reserved slot.
+        let reservation = unsafe { core.mp_reserve::<true>(INCREMENT) };
+        let Reservation::Reserved { chunk, tail, .. } = reservation else {
+            panic!("expected room for the first item");
+        };
+        while_reserved();
+        // SAFETY: The consumer cannot pass this reservation before its producer publishes it.
+        unsafe { core.slot_at(&*chunk, tail).publish(item) };
     }
 }
 

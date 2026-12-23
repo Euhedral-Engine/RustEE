@@ -81,7 +81,7 @@ Capacity reporting alone does not establish admission, offer or size.
 The Rust `Clone` and `with_max_consume_batch` wrappers have
 [native coverage](../../tests/multi_consumer_queues.rs) only.
 
-A bounded `offer` uses the existing slots. The
+Bounded `offer` and `fill` use the existing slots. The
 [checked growth decision](../../src/queues/core/assembly/growth.rs)
 returns `None` exactly when the core is bounded. Otherwise it returns a
 private receiver for that same unbounded core. Acquiring a fresh or pooled
@@ -89,14 +89,32 @@ chunk, linking it and installing it as the producer's new chunk require
 that receiver.
 
 The [offer dispatch audit](../../../euhedral-hashing/tests/verus_trust/rules.rs)
-checks the plain Rust calls from both public offers into the core. A single
-producer with exhausted credit returns from the bounded branch after the
-credit check. The [multi-producer reservation](../../../euhedral-hashing/tests/verus_trust/prefix_fill.rs)
+checks the plain Rust entry points and the single-producer growth branch.
+When the single producer exhausts its bounded credit, it attempts a
+[credit refresh](single-producer-credit.md). If that returns `None`,
+`offer` returns the original item in `Err`. The unbounded path either
+renews credit or installs a successor. The [multi-producer reservation](../../../euhedral-hashing/tests/verus_trust/prefix_fill.rs)
 retries or reports full on the bounded branch before any freeze or resize.
-Both paths publish into the current chunk on ordinary success. These source
-checks rely on review for name resolution and the provenance of raw chunk
-pointers. Verus checks the growth decision and receiver invariant. It does
-not verify the full offer bodies, admission limits or FIFO through these calls.
+Only that full result returns the original item in `Err`. On the unbounded
+path a producer retries or obtains a reservation, including the first slot
+of a successor after resize.
+
+On a bounded queue both producer roles may refuse when they see no free
+slot. Consumer progress may still be unpublished or may follow the
+producer's sample. A later release does not invalidate that refusal.
+The [bounded comparison](counter-limits.md#bounded-refusal) concerns
+the observed positions. A normally returning unbounded `offer`
+always accepts the item. The [fill loops](vector-prefix-fill.md) use
+the same room decisions. These are normal-return properties, with no
+termination guarantee.
+
+Verus checks the growth decision and receiver invariant. The separate
+[bounded SPSC proof](../../src/queues/queue/role_types/bounded_offer.rs)
+establishes [the original item on refusal](../../src/queues/chunk/bounded_offer.rs)
+under its writer and slot ownership requirements. The public calls use
+the plain dispatch above. Source checks rely on review for name resolution
+and raw chunk provenance. Verus does not check the complete public methods,
+their admission limits or their FIFO behavior.
 
 [Owned state](../sync/owned.md) expresses the transfer requirement as local
 `ViewSeen` evidence covering the previous owner's view. The proof of a moved

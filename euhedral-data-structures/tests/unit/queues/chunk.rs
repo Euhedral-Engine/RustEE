@@ -252,6 +252,77 @@ fn a_compact_slot_drops_the_repeatedly_peeked_owner_once_after_a_panic() {
 }
 
 #[test]
+fn peek_poll_and_drain_stop_at_an_unpublished_front_and_resume_in_order() {
+    use crate::queues::{Consumer, Multi, Queue, Role, Single};
+    use std::sync::atomic::AtomicUsize;
+
+    fn check<C: Role, S: SlotStorage<AlignedItem>>(
+        peek: impl Fn(&mut Consumer<AlignedItem, C, S>) -> Option<u64>,
+        poll: impl Fn(&mut Consumer<AlignedItem, C, S>) -> Option<AlignedItem>,
+        drain: impl Fn(&mut Consumer<AlignedItem, C, S>, &mut Vec<u64>) -> u64,
+    ) {
+        for with_prefix in [false, true] {
+            for (_, first, mut consumer) in [
+                Queue::<AlignedItem, Multi, C, S>::bounded_with_handles(3),
+                // A single usable slot puts each item in a separate chunk.
+                Queue::new_with_handles(2),
+            ] {
+                let drops = Arc::new(AtomicUsize::new(0));
+                let item = |id| AlignedItem::new(id, drops.clone());
+                let second = first.clone();
+                let mut received = Vec::new();
+                if with_prefix {
+                    assert!(first.offer(item(0)).is_ok());
+                }
+                first.publish_after(item(1), || {
+                    assert!(second.offer(item(2)).is_ok());
+                    if with_prefix {
+                        assert_eq!(drain(&mut consumer, &mut received), 1);
+                        assert_eq!(received, [0]);
+                        received.clear();
+                    }
+                    assert_eq!(peek(&mut consumer), None);
+                    assert!(poll(&mut consumer).is_none());
+                    assert_eq!(drain(&mut consumer, &mut received), 0);
+                    assert!(received.is_empty());
+                });
+
+                assert_eq!(peek(&mut consumer), Some(1));
+                assert_eq!(peek(&mut consumer), Some(1));
+                assert_eq!(drops.load(Ordering::Relaxed), usize::from(with_prefix));
+                if with_prefix {
+                    assert_eq!(drain(&mut consumer, &mut received), 2);
+                    assert_eq!(received, [1, 2]);
+                } else {
+                    assert_eq!(poll(&mut consumer).unwrap().id(), 1);
+                    assert_eq!(peek(&mut consumer), Some(2));
+                    assert_eq!(poll(&mut consumer).unwrap().id(), 2);
+                }
+                assert_eq!(peek(&mut consumer), None);
+                assert!(poll(&mut consumer).is_none());
+                assert_eq!(drops.load(Ordering::Relaxed), usize::from(with_prefix) + 2);
+            }
+        }
+    }
+
+    fn both_consumer_roles<S: SlotStorage<AlignedItem>>() {
+        check::<Single, S>(
+            |c| c.peek().map(AlignedItem::id),
+            |c| c.poll(),
+            |c, out| c.drain(|item| out.push(item.id()), 3),
+        );
+        check::<Multi, S>(
+            |c| c.peek_with(AlignedItem::id),
+            |c| c.poll(),
+            |c, out| c.drain(|item| out.push(item.id()), 3),
+        );
+    }
+
+    both_consumer_roles::<TaggedSlot<AlignedItem>>();
+    both_consumer_roles::<PointerSlot<AlignedItem>>();
+}
+
+#[test]
 fn pointer_queues_preserve_order_across_chunks_and_drop_remaining() {
     use crate::queues::{PartitionedPointerMpscQueue, PointerMpscQueue};
     use std::sync::atomic::AtomicUsize;
