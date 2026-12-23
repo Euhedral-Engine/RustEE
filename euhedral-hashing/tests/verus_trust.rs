@@ -1695,16 +1695,28 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
             "chunk LINK handoff: link",
         ),
         (
-            "chunk.rs",
-            "compact_slot_state(self.ptr.observe_link::<Chunk<T, Self>>().addr())",
-            "compact_slot_state(self.ptr.load(Ordering::Relaxed).addr())",
-            "chunk LINK handoff: state",
-        ),
-        (
             "chunk/successor/native.rs",
             "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point))",
             "self.atomic.load(Ordering::Relaxed, Tracked(view), Tracked(point))",
             "chunk successor follow",
+        ),
+        (
+            "core/assembly/slot_selection.rs",
+            "front_selection::observe(slot)",
+            "let _extra = front_selection::observe(slot); front_selection::observe(slot)",
+            "chunk successor dispatch: observe_head_slot",
+        ),
+        (
+            "core/assembly/slot_selection.rs",
+            "self.sc_advance_chunk(chunk_ptr, head);",
+            "return None;",
+            "chunk successor dispatch: follow_selected_link",
+        ),
+        (
+            "chunk/front_selection.rs",
+            "slot.ptr.claim_bounded::<CompactReadParts<T>, ()>()",
+            "slot.ptr.claim_bounded::<CompactReadParts<T>, ()>(); slot.ptr.claim_bounded::<CompactReadParts<T>, ()>()",
+            "checked slot state: select_front",
         ),
     ] {
         let path = format!("euhedral-data-structures/src/queues/{file}");
@@ -2379,6 +2391,45 @@ fn a_proven_file_only_verus_compiles_holds_spec_and_proof_code_only() {
         "{problems:?}"
     );
     assert_eq!(problems.len(), 2, "{problems:?}");
+}
+
+#[test]
+fn the_public_slot_dispatch_preserves_its_single_acquire() {
+    let (_, _, sources) = read_workspace();
+    let cases = [
+        (
+            "chunk.rs",
+            "front_selection::observe(self)",
+            "proof_decl! { return EMPTY; } front_selection::observe(self)",
+            "chunk LINK handoff: state",
+        ),
+        (
+            "chunk/slot_link/bounded_consumer.rs",
+            "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point))",
+            "self.atomic.load(Ordering::Relaxed, Tracked(view), Tracked(point))",
+            "bounded slot state must read its selected word once with Acquire",
+        ),
+        (
+            "chunk/slot_link/bounded_consumer.rs",
+            "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point))",
+            "{ self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point)); self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point)) }",
+            "bounded slot state must read its selected word once with Acquire",
+        ),
+    ];
+    for (file, original, replacement, diagnostic) in cases {
+        let path = format!("euhedral-data-structures/src/queues/{file}");
+        let source = sources.iter().find(|source| source.path == path).unwrap();
+        assert!(cleanup_effect_problems(&path, &tokens(&source.text)).is_empty());
+        let sites = source.text.match_indices(original).collect::<Vec<_>>();
+        assert_eq!(sites.len(), 2);
+        for (position, _) in sites {
+            let mut mutant = source.text.clone();
+            mutant.replace_range(position..position + original.len(), replacement);
+            let problems = cleanup_effect_problems(&path, &tokens(&mutant));
+            assert_eq!(problems.len(), 1, "{file}: {problems:?}");
+            assert!(problems[0].1.contains(diagnostic), "{file}: {problems:?}");
+        }
+    }
 }
 
 #[test]

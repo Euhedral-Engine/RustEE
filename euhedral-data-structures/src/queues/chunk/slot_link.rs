@@ -179,6 +179,10 @@ impl ByteTag {
         clippy::extra_unused_type_parameters,
         reason = "LINK custody erases from native code"
     )]
+    #[allow(
+        dead_code,
+        reason = "checked growing and slot proof callers inspect this observation"
+    )]
     pub(super) fn observe_link<T>(&self) -> u8 {
         proof_decl! { let tracked handoff; let ghost read; }
         let result = {
@@ -449,6 +453,10 @@ impl PointerTag {
     #[allow(
         clippy::extra_unused_type_parameters,
         reason = "LINK custody erases from native code"
+    )]
+    #[allow(
+        dead_code,
+        reason = "checked growing and slot proof callers inspect this observation"
     )]
     pub(super) fn observe_link<T>(&self) -> *mut u8 {
         proof_decl! { let tracked handoff; let ghost read; }

@@ -103,7 +103,8 @@ pub(in crate::queues) mod sealed {
         type Loan;
     }
 
-    pub trait Sealed: Sized + SlotRetirement + LinkClearance {
+    #[allow(private_bounds, reason = "the slot selection adapter is internal to the sealed queue protocol")]
+    pub trait Sealed: Sized + SlotRetirement + LinkClearance + super::super::front_selection::FrontSelection {
         type Initialization;
         type BoundedProtocol: FrontStorage<Self>;
 
