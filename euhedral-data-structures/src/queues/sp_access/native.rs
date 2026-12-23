@@ -39,6 +39,7 @@ mod entry;
 mod multi_producer;
 mod resize;
 mod shared_claim;
+mod shared_sample;
 mod single_producer;
 mod steps;
 
