@@ -13,7 +13,8 @@ impl<T, S: SlotStorage<T>> Producer<T, Single, S> {
     /// Appends `item`. If the producer sees no free slot, a bounded queue may return
     /// `Err(item)` with the original item unchanged. A consumer may still be publishing
     /// free space or may free it after the check.
-    /// On an unbounded queue, a normal return is always `Ok(())`.
+    /// On an unbounded queue, a normal return is always `Ok(())`. If the producer sees no
+    /// usable slot, the queue may grow even if space exists or opens before linking.
     #[inline]
     pub fn offer(&mut self, item: T) -> Result<(), T> {
         // SAFETY: this is the only live single-producer handle, and `&mut self` excludes concurrent use.
@@ -23,7 +24,8 @@ impl<T, S: SlotStorage<T>> Producer<T, Single, S> {
     /// Moves a prefix of `items` into the queue and returns the number moved.
     /// A bounded queue may stop when the producer sees no free slot, leaving the remaining
     /// items in order. A consumer may still be publishing free space or may free it later.
-    /// On an unbounded queue, a normal return leaves `items` empty and returns its original length.
+    /// An unbounded queue may grow when the producer sees no usable slot. On normal
+    /// return it takes all the items and returns the original length.
     #[inline]
     pub fn fill(&mut self, items: &mut Vec<T>) -> usize {
         // SAFETY: as for `offer`.

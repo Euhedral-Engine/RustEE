@@ -1,8 +1,8 @@
 //! The chunked ring-buffer queue behind every queue flavour (`BaseConcurrentQueue` upstream).
 //!
 //! Elements live in power-of-two ring chunks. Counters advance by [`INCREMENT`] per element and wrap
-//! onto a chunk through `chunk_mask`. A producer may write up to `epoch`; when the ring is full an
-//! unbounded queue links a fresh chunk by publishing a `LINK` slot, and the consumer follows it.
+//! onto a chunk through `chunk_mask`. At `epoch`, an unbounded producer that sees no usable slot
+//! can publish a `LINK` to the next chunk. The consumer follows that link.
 //!
 //! Every method is `unsafe` because it relies on a role contract that the handles in `queue.rs`
 //! enforce: one single-producer (`sp_*`) caller at a time, one single-consumer (`sc_*`) caller at a time.
@@ -317,8 +317,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     }
 
     /// Claims between one slot and `wanted` counter units of room at the tail, never more than the
-    /// current epoch allows. Starts a new chunk when the ring is full and the queue is unbounded; that
-    /// producer claims the first slot of the new chunk.
+    /// current epoch allows. An unbounded producer that sees no room can start a new chunk
+    /// and claim its first slot.
     #[inline]
     unsafe fn mp_reserve<const SINGLE: bool>(&self, wanted: i64) -> Reservation<T, S> {
         loop {
@@ -502,7 +502,7 @@ enum Reservation<T, S: SlotStorage<T>> {
         tail: i64,
         count: i64,
     },
-    /// A bounded queue is full.
+    /// The producer observed no room in a bounded queue.
     Full,
 }
 

@@ -57,8 +57,8 @@ check both cases against the actual atomic operations.
 
 The producer acquires the tail and epoch before attempting a reservation.
 The tail sample carries the message of the write it read. When the
-sampled epoch is exhausted and the head has freed room, the producer can
-acquire the head and advance the epoch with a strong AcqRel CAS. Its
+sampled epoch is exhausted, the producer acquires the head. If that
+sample shows room, it can advance the epoch with a strong AcqRel CAS. Its
 successful update carries that head sample and records the new limit.
 Both the sampled epoch and a successful renewal provide evidence tied
 to the physical queue words assigned at initialization. Reservation
@@ -80,8 +80,14 @@ with that unready slot and the consumer keeps its chunk live.
 
 ## Resize publication
 
-The [native queue core](../../src/queues/core.rs) freezes an exhausted
-tail with a strong AcqRel compare-and-exchange that sets its low bit.
+When the sampled epoch equals the tail and the observed distance reaches
+or exceeds the window, an unbounded producer may attempt to grow. The
+[native reservation loop](../../src/queues/core.rs) shared by `offer`
+and `fill` checks the sampled tail with a strong AcqRel compare-and-exchange
+that sets its low bit. It does not recheck the head. Space may already
+exist or open before the successor is linked. The [source audit](../../../euhedral-hashing/tests/verus_trust/prefix_fill.rs)
+checks this decision. The [resize race test](../../tests/unit/queues/core.rs)
+drains the original chunk between the full observation and the freeze.
 The checked access returns the exact read and write event on success.
 Success establishes that the sampled epoch and tail have the same
 logical position. Failure returns the value and event of a Relaxed
@@ -131,11 +137,12 @@ predecessor words, and calls the same
 That update stores the new head pointer and then releases the boundary
 head. The [entry operation](../../src/queues/core/storage/boundary.rs)
 uses the matching boundary and successor allocation. It reads the
-marker and leaves a marker that is already set unchanged. A growing
-single producer instead waits for the consumer's entry Release. The
-[single-producer schedule](../../tests/unit/queues/chunk/growing_boundary.rs)
-follows that path and returns the predecessor before the producer
-updates its chunk cursor. The [old-slot check](../../tests/unit/queues/chunk/multi_producer_head/pre_crossing.rs)
+marker and leaves a marker that is already set unchanged. A single
+producer needs the consumer's entry Release to renew credit in that
+successor. It can [grow again](single-producer-credit.md) before entry.
+In the [checked entry schedule](../../tests/unit/queues/chunk/growing_boundary.rs)
+the consumer returns the predecessor before the producer updates its
+chunk cursor. The [old-slot check](../../tests/unit/queues/chunk/multi_producer_head/pre_crossing.rs)
 shows why a current-generation EMPTY or LINK at the frozen boundary
 prevents a FULL observation from advancing past it. A head publication
 after taking an earlier item preserves the bound. The full queue still
