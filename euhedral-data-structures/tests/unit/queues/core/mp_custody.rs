@@ -6,13 +6,12 @@ use crate::queues::chunk::Chunk;
 use crate::queues::chunk::empty_slots::tagged_initialization_matches;
 use crate::queues::chunk::linked_handoff::claimed;
 use crate::queues::chunk::raw_owner::{DetachedChunk, borrow_raw};
-use crate::queues::core::Core;
 use crate::queues::queue_utils::{FULL, INCREMENT, RESIZING, rounded_power_of_two};
 use crate::queues::sp_access::verus::{ResizeSample, producer_state_valid};
-use crate::queues::verus::chunk_reuse::capacity_limit;
 use crate::queues::verus::growing_physical::life::PosState;
 use crate::queues::verus::growing_physical::shares::guarded_key;
 use crate::queues::verus::sp_credit::{represents, sees_latest};
+use crate::queues::{MpmcQueue, Multi};
 use euhedral_weak_memory::atomic_weak::group_view_history;
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use vstd::arithmetic::power2::lemma_pow2_unfold;
@@ -25,19 +24,31 @@ broadcast use {group_view_history, group_thread_view_axioms};
 
 #[verus_verify]
 fn a_winning_reservation_borrows_the_sampled_generations_chunk(independent: bool) {
+    proof_decl! { let tracked start; }
+    let queue = {
+        proof_with! { => Tracked(start) }
+        MpmcQueue::<u64>::new(2)
+    };
+    let writer = queue.producer();
+    let reader = queue.consumer();
     proof_decl! {
-        capacity_limit();
-        let tracked first;
-        let tracked cursors;
-        let tracked permissions;
-        let tracked initial_entry;
-        let tracked recycler;
+        Multi::permits_shared_ownership();
+        queue.bind_growing(0, start);
+        queue.producer_origin(&writer);
+        queue.consumer_origin(&reader);
+        assert(writer.arc() == reader.arc() && writer.arc() == queue.arc());
     }
     let core = {
-        proof_with! { Ghost(true) => (_, _, _, _, Tracked(first), _, Tracked(permissions),
-        Tracked(cursors), Tracked(initial_entry), Tracked(recycler), _) }
-        Core::<u64>::new(2, 0, false, false)
+        proof_with! { Ghost(0), Tracked(&start) }
+        writer.growing_core()
     };
+    proof_decl! {
+        let tracked first = start.slots;
+        let tracked cursors = start.owner;
+        let tracked permissions = start.words;
+        let tracked initial_entry = start.entry;
+        let tracked recycler = start.recycler;
+    }
     let tail_word = core.tail_word();
     let head_word = core.head_word();
     let producer = core.producer_cursor();

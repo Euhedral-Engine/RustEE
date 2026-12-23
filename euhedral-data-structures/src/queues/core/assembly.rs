@@ -49,6 +49,8 @@ use recycler::RecyclerStart;
 #[cfg(verus_keep_ghost)]
 use std::ptr;
 use std::sync::atomic::AtomicUsize;
+#[cfg(verus_keep_ghost)]
+use std::sync::atomic::Ordering;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
@@ -58,7 +60,7 @@ use super::storage::PointsTo;
 use crate::atomics::padding::padded_get;
 #[cfg(verus_keep_ghost)]
 use crate::atomics::verus::padding::padded_inner;
-use crate::queues::consumer_claim::{ConsumerRight, FlagRefused};
+use crate::queues::consumer_claim::{ConsumerRight, FlagRefused, FlagReleased};
 #[cfg(verus_keep_ghost)]
 use crate::queues::consumer_claim::{belongs_to, claim_namespace};
 #[cfg(verus_keep_ghost)]
@@ -154,6 +156,14 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// The atomic cell of the multi-consumer claim flag.
     pub(in crate::queues) closed spec fn claim_cell(&self) -> CellId { padded_inner(self.mc_lock).loc() }
 
+    /// The most retired chunks the growing recycler keeps.
+    pub(in crate::queues) fn max_pooled_chunks(&self) -> (max: usize)
+        ensures max == self.growing_recycler().max_spec(),
+    {
+        proof { self.expose_growing_recycler(); }
+        padded_get(&self.shared).pool.max()
+    }
+
     /// Takes the multi-consumer claim, or returns the refusal of the claim flag's load.
     #[inline(always)]
     pub(in crate::queues) fn try_take_claim(&self)
@@ -170,6 +180,24 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         padded_get(&self.mc_lock).try_take()
     }
 
+    /// Releases the multi-consumer claim taken from this core.
+    #[inline(always)]
+    pub(in crate::queues) fn release_claim_right(&self, Tracked(right): Tracked<ConsumerRight>)
+        -> (released: Tracked<FlagReleased>)
+        requires belongs_to(right, self.claim_flag()),
+        ensures
+            released@.flag() == self.claim_flag(), released@.cell() == self.claim_cell(),
+            released@.acquired() == right.0@.0,
+            released@.store().timestamp > right.0@.0,
+            released@.store().order == Ordering::Release,
+            released@.store().message_view.contains(right.1@),
+        opens_invariants [claim_namespace()]
+        no_unwind
+    {
+        proof { use_type_invariant(self); }
+        padded_get(&self.mc_lock).release_right(Tracked(right))
+    }
+
     pub(in crate::queues) closed spec fn configuration(&self) -> Config { padded_inner(self.config) }
 
     pub(in crate::queues) closed spec fn without_bounded_protocol(&self) -> bool {
@@ -182,6 +210,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         &&& !self.configuration().bounded_mode()
         &&& first.head_cell == self.head_chunk_id()
         &&& owner.binds(self.head_chunk_id(), self.tail_chunk_loc(), first.pointer(), first.slot_values())
+    }
+
+    pub(in crate::queues) proof fn first_owner_head(&self, first: FirstChunkBinding<T, S>, owner: InitialChunk<T, S>)
+        requires self.growing_first_chunk_matches(first, owner),
+        ensures owner.head_cell() == self.head_chunk_id(),
+    {
+        owner.bound_head(self.head_chunk_id(), self.tail_chunk_loc(), first.pointer(), first.slot_values());
     }
 
     pub(in crate::queues) closed spec fn retains_first_chunk(

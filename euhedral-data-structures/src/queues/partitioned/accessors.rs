@@ -1,15 +1,13 @@
 // verus: proven
+use super::super::queue::consumer_claims::{ClearObservation, ClearReceipt, clear_all};
 #[cfg(verus_keep_ghost)]
-use super::super::queue::consumer_claims::{ClearObservation, attempted_claims};
+use super::super::queue::consumer_claims::{attempted_claims, clear_observed};
 use super::drains::PartitionedConsumer;
 #[cfg(verus_keep_ghost)]
 use super::drains::current;
 #[cfg(verus_keep_ghost)]
 use super::trusted::Dispatch;
-use super::trusted::{
-    DispatchHistory, clear_multi, clear_partition_set, clear_single, peek_multi, peek_multi_once,
-    peek_single,
-};
+use super::trusted::{DispatchHistory, clear_single, peek_multi, peek_multi_once, peek_single};
 use super::{Consumer, Multi, Role, Single, SlotStorage};
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
@@ -550,83 +548,181 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
     }
 
     /// Drains the available FIFO prefix of each partition or returns false if a claim is refused.
+    /// The receipt backs the result: the finished drain of every partition, or the refusal of
+    /// the claim flag of the partition the attempts stopped at.
     #[verus_spec(result =>
         with Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>
-        -> observed: Ghost<ClearObservation<Consumer<T, Multi, S>>>
+        -> evidence: (Ghost<ClearObservation<Consumer<T, Multi, S>>>, Tracked<ClearReceipt<T, S>>)
         requires old(history).matches(self.dispatch_identity(), self.consumer_partitions()),
         ensures
             final(history).matches(self.dispatch_identity(), self.consumer_partitions()),
             final(history).events() == old(history).events().push(
-                Dispatch::ClearAll(observed@.0, observed@.1, observed@.2, result)),
-            result ==> attempted_claims(self.consumer_partitions(), self.consumer_partitions().len() as usize, observed@.0),
-            result ==> observed@.1 == self.consumer_partitions() && observed@.2 == self.consumer_partitions(),
-            !result ==> observed@.1.len() == 0,
-            !result ==> observed@.2 == self.consumer_partitions().take(observed@.0.len() as int - 1),
-            !result ==> 0 < observed@.0.len() <= self.consumer_partitions().len(),
-            !result ==> attempted_claims(self.consumer_partitions(), (observed@.0.len() - 1) as usize, observed@.0),
+                Dispatch::ClearAll(evidence.0@.0, evidence.0@.1, evidence.0@.2, result)),
+            result ==> attempted_claims(self.consumer_partitions(), self.consumer_partitions().len() as usize, evidence.0@.0),
+            result ==> evidence.0@.1 == self.consumer_partitions() && evidence.0@.2 == self.consumer_partitions(),
+            !result ==> evidence.0@.1.len() == 0,
+            !result ==> evidence.0@.2 == self.consumer_partitions().take(evidence.0@.0.len() as int - 1),
+            !result ==> 0 < evidence.0@.0.len() <= self.consumer_partitions().len(),
+            !result ==> attempted_claims(self.consumer_partitions(), (evidence.0@.0.len() - 1) as usize, evidence.0@.0),
+            evidence.1@.backs_all(self.consumer_partitions(), result, evidence.0@),
     )]
     pub fn clear(&self) -> bool {
         proof! { self.consumer_view(); }
-        let (result, _observed) = verus_exec_expr!(clear_partition_set(
+        let (result, _observed, _receipt) = verus_exec_expr!(clear_partition_set(
             self.consumers.as_slice(),
             Tracked(history)
         ));
-        proof_with! { |= _observed }
+        proof_with! { |= (_observed, _receipt) }
         result
     }
 }
 
-macro_rules! partition_clear {
-    ($role:ty, $recv:ty, $initial:ident, $after:ident, $clear:ident, $can_contend:literal $(, $borrow:tt)?) => {
-        verus! {
-        impl<T, S: SlotStorage<T>> PartitionedConsumer<T, $role, S> {
-            #[inline]
-            fn clear_selected(self: $recv, partition: usize,
-                Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, $role, S>, T>>,
-            ) -> ((cleared, observation): (bool, Ghost<Option<Consumer<T, $role, S>>>))
-                requires old(history).matches($initial(self).dispatch_identity(), $initial(self).consumer_partitions()),
-                ensures
-                    $after(self).dispatch_identity() == $initial(self).dispatch_identity(),
-                    final(history).matches(old(history).identity(), old(history).handles()),
-                    final(history).events() == old(history).events() + clear_effect(observation@, cleared),
-                    selected_clear($initial(self).consumer_partitions(), partition, observation@, cleared, $can_contend),
-                    $after(self).consumer_partitions() == $initial(self).consumer_partitions(),
-            {
-                proof { self.consumer_view(); }
-                if partition >= self.consumers.len() {
-                    return (false, Ghost(None));
-                }
-                proof { assert(self.consumer_partitions().contains(self.consumers@[partition as int])); }
-                let (cleared, Ghost(selected)) = $clear(&$($borrow)? self.consumers[partition], Tracked(&mut *history));
-                proof { self.consumer_view(); }
-                (cleared, Ghost(Some(selected)))
-            }
-        }
-        } // verus!
+type SetCleared<T, S> = (
+    bool,
+    Ghost<ClearObservation<Consumer<T, Multi, S>>>,
+    Tracked<ClearReceipt<T, S>>,
+);
 
-        #[verus_verify]
-        impl<T, S: SlotStorage<T>> PartitionedConsumer<T, $role, S> {
-            /// Drains the partition's available FIFO prefix, or returns false if absent or busy.
-            #[verus_spec(cleared =>
-                with Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, $role, S>, T>>
-                -> observation: Ghost<Option<Consumer<T, $role, S>>>
-                requires old(history).matches($initial(self).dispatch_identity(), $initial(self).consumer_partitions()),
-                ensures
-                    $after(self).dispatch_identity() == $initial(self).dispatch_identity(),
-                    final(history).matches(old(history).identity(), old(history).handles()),
-                    final(history).events() == old(history).events() + clear_effect(observation@, cleared),
-                    selected_clear($initial(self).consumer_partitions(), partition, observation@, cleared, $can_contend),
-                    $after(self).consumer_partitions() == $initial(self).consumer_partitions(),
-            )]
-            #[inline]
-            pub fn clear_partition(self: $recv, partition: usize) -> bool {
-                let (cleared, _observation) = verus_exec_expr!(self.clear_selected(partition, Tracked(history)));
-                proof_with! { |= _observation }
-                cleared
-            }
-        }
-    };
+verus! {
+
+/// Clears every partition in turn and records the clear in the history.
+#[inline]
+fn clear_partition_set<T, S: SlotStorage<T>>(
+    consumers: &[Consumer<T, Multi, S>],
+    Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
+) -> ((cleared, observation, receipt): SetCleared<T, S>)
+    requires old(history).handles() == consumers@,
+    ensures
+        final(history).matches(old(history).identity(), old(history).handles()),
+        final(history).events() == old(history).events().push(
+            Dispatch::ClearAll(observation@.0, observation@.1, observation@.2, cleared)),
+        clear_observed(consumers@, cleared, observation@),
+        receipt@.backs_all(consumers@, cleared, observation@),
+{
+    let ghost target = (history.identity(), history.events().len(), true);
+    let (cleared, Ghost(actions), Tracked(mut receipt)) = clear_all(consumers, Ghost(Some(target)));
+    proof { history.append_clear_all(cleared, actions, &mut receipt); }
+    (cleared, Ghost(actions), Tracked(receipt))
 }
 
-partition_clear!(Single, &mut Self, old, final, clear_single, false, mut);
-partition_clear!(Multi, &Self, current, current, clear_multi, true);
+type SelectedClear<T, S> = (bool, Ghost<Option<Consumer<T, Multi, S>>>, Tracked<Option<ClearReceipt<T, S>>>);
+type SingleSelected<T, S> = (bool, Ghost<Option<Consumer<T, Single, S>>>);
+type SingleCleared<T, S> = (bool, Ghost<Consumer<T, Multi, S>>, Tracked<ClearReceipt<T, S>>);
+
+/// Clears one consumer and records the clear in the history.
+#[inline]
+fn clear_multi<T, S: SlotStorage<T>>(
+    consumer: &Consumer<T, Multi, S>,
+    Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
+) -> ((cleared, observation, receipt): SingleCleared<T, S>)
+    requires old(history).handles().contains(*consumer),
+    ensures
+        final(history).matches(old(history).identity(), old(history).handles()),
+        final(history).events() == old(history).events().push(Dispatch::Clear(*consumer, cleared)),
+        observation@ == *consumer,
+        receipt@.backs(*consumer, cleared),
+{
+    let ghost target = (history.identity(), history.events().len(), false);
+    let (cleared, _observed, Tracked(mut receipt)) = consumer.clear_single_for(Ghost(Some(target)));
+    proof { history.append_clear(*consumer, cleared, &mut receipt); }
+    (cleared, Ghost(*consumer), Tracked(receipt))
+}
+
+impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
+    #[inline]
+    fn clear_selected(&self, partition: usize,
+        Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
+    ) -> ((cleared, observation, receipt): SelectedClear<T, S>)
+        requires old(history).matches(current(self).dispatch_identity(), current(self).consumer_partitions()),
+        ensures
+            final(history).matches(old(history).identity(), old(history).handles()),
+            final(history).events() == old(history).events() + clear_effect(observation@, cleared),
+            selected_clear(current(self).consumer_partitions(), partition, observation@, cleared, true),
+            observation@ matches Some(selected) ==> receipt@ matches Some(backing) && backing.backs(selected, cleared),
+    {
+        proof { self.consumer_view(); }
+        if partition >= self.consumers.len() {
+            return (false, Ghost(None), Tracked(None));
+        }
+        proof { assert(self.consumer_partitions().contains(self.consumers@[partition as int])); }
+        let (cleared, Ghost(selected), Tracked(receipt)) = clear_multi(&self.consumers[partition], Tracked(&mut *history));
+        proof { self.consumer_view(); }
+        (cleared, Ghost(Some(selected)), Tracked(Some(receipt)))
+    }
+}
+
+} // verus!
+
+#[verus_verify]
+impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
+    /// Drains the partition's available FIFO prefix, or returns false if absent or busy. The
+    /// receipt of a present partition backs the result with the partition's own claim.
+    #[verus_spec(cleared =>
+        with Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>
+        -> evidence: (Ghost<Option<Consumer<T, Multi, S>>>, Tracked<Option<ClearReceipt<T, S>>>)
+        requires old(history).matches(current(self).dispatch_identity(), current(self).consumer_partitions()),
+        ensures
+            final(history).matches(old(history).identity(), old(history).handles()),
+            final(history).events() == old(history).events() + clear_effect(evidence.0@, cleared),
+            selected_clear(current(self).consumer_partitions(), partition, evidence.0@, cleared, true),
+            evidence.0@ matches Some(selected) ==> evidence.1@ matches Some(backing) && backing.backs(selected, cleared),
+    )]
+    #[inline]
+    pub fn clear_partition(&self, partition: usize) -> bool {
+        let (cleared, _observation, _receipt) =
+            verus_exec_expr!(self.clear_selected(partition, Tracked(history)));
+        proof_with! { |= (_observation, _receipt) }
+        cleared
+    }
+}
+
+verus! {
+
+impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
+    #[inline]
+    fn clear_selected(&mut self, partition: usize,
+        Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
+    ) -> ((cleared, observation): SingleSelected<T, S>)
+        requires old(history).matches(old(self).dispatch_identity(), old(self).consumer_partitions()),
+        ensures
+            final(self).dispatch_identity() == old(self).dispatch_identity(),
+            final(history).matches(old(history).identity(), old(history).handles()),
+            final(history).events() == old(history).events() + clear_effect(observation@, cleared),
+            selected_clear(old(self).consumer_partitions(), partition, observation@, cleared, false),
+            final(self).consumer_partitions() == old(self).consumer_partitions(),
+    {
+        proof { self.consumer_view(); }
+        if partition >= self.consumers.len() {
+            return (false, Ghost(None));
+        }
+        proof { assert(self.consumer_partitions().contains(self.consumers@[partition as int])); }
+        let (cleared, Ghost(selected)) = clear_single(&mut self.consumers[partition], Tracked(&mut *history));
+        proof { self.consumer_view(); }
+        (cleared, Ghost(Some(selected)))
+    }
+}
+
+} // verus!
+
+#[verus_verify]
+impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
+    /// Drains the partition's available FIFO prefix, or returns false if absent or busy.
+    #[verus_spec(cleared =>
+        with Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>
+        -> observation: Ghost<Option<Consumer<T, Single, S>>>
+        requires old(history).matches(old(self).dispatch_identity(), old(self).consumer_partitions()),
+        ensures
+            final(self).dispatch_identity() == old(self).dispatch_identity(),
+            final(history).matches(old(history).identity(), old(history).handles()),
+            final(history).events() == old(history).events() + clear_effect(observation@, cleared),
+            selected_clear(old(self).consumer_partitions(), partition, observation@, cleared, false),
+            final(self).consumer_partitions() == old(self).consumer_partitions(),
+    )]
+    #[inline]
+    pub fn clear_partition(&mut self, partition: usize) -> bool {
+        let (cleared, _observation) =
+            verus_exec_expr!(self.clear_selected(partition, Tracked(history)));
+        proof_with! { |= _observation }
+        cleared
+    }
+}

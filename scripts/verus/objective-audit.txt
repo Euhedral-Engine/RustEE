@@ -245,6 +245,7 @@ euhedral-data-structures/src/queues/chunk/retirement/packet.rs CompactTerminal o
 euhedral-data-structures/src/queues/chunk/retirement/packet.rs CompactHeld objective
 euhedral-data-structures/src/queues/chunk/retirement/packet.rs TaggedTerminal objective
 euhedral-data-structures/src/queues/core/assembly/activation.rs BoundedStart contains-negative
+euhedral-data-structures/src/queues/core/assembly/activation.rs GrowingStart contains-negative
 euhedral-data-structures/src/queues/core/assembly/activation.rs InitialQueueWords contains-negative
 euhedral-data-structures/src/queues/core/assembly/activation/handles.rs BoundedActors contains-negative
 euhedral-data-structures/src/queues/core/assembly/activation/handles.rs BoundedHandleStart contains-negative
@@ -255,9 +256,9 @@ euhedral-data-structures/src/queues/core/assembly.rs FirstChunkBinding objective
 euhedral-data-structures/src/queues/core/assembly/chunk_link.rs SlotRight contains-negative
 euhedral-data-structures/src/queues/core/initial_chunk.rs InitialChunk contains-negative
 euhedral-data-structures/src/queues/partitioned/layout.rs DispatchIssuer objective
+euhedral-data-structures/src/queues/partitioned/layout.rs PartitionRefusal objective
 euhedral-data-structures/src/queues/partitioned/trusted.rs CallbackHistory objective
 euhedral-data-structures/src/queues/partitioned/trusted.rs CallbackReceipt objective
-euhedral-data-structures/src/queues/partitioned/trusted.rs ClearPermit objective
 euhedral-data-structures/src/queues/partitioned/trusted.rs Dispatch objective
 euhedral-data-structures/src/queues/partitioned/trusted.rs DispatchHistory objective
 euhedral-data-structures/src/queues/plain_queue/callbacks/invocation.rs Deliveries objective

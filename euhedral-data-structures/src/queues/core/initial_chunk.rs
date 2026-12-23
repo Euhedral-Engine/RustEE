@@ -49,6 +49,24 @@ impl<T, S: SlotStorage<T>> InitialChunk<T, S> {
 
     pub(super) closed spec fn pointer(&self) -> *mut Chunk<T, S> { *self.head.value() }
 
+    pub(in crate::queues) closed spec fn head_cell(&self) -> CellId { self.head.id() }
+
+    pub(super) proof fn bound_head(
+        &self, head: CellId, tail: CellId, pointer: *mut Chunk<T, S>, slots: Seq<S>,
+    )
+        requires self.binds(head, tail, pointer, slots),
+        ensures self.head_cell() == head,
+    {}
+
+    /// Two custodies held at once belong to different queues.
+    pub(in crate::queues) proof fn distinct_head(tracked &mut self, tracked other: &Self)
+        ensures
+            *final(self) == *old(self),
+            final(self).head_cell() != other.head_cell(),
+    {
+        self.head.is_exclusive(&other.head);
+    }
+
     pub(super) proof fn bound_pointer(
         &self, head: CellId, tail: CellId, pointer: *mut Chunk<T, S>, slots: Seq<S>,
     )

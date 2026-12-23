@@ -10,15 +10,19 @@ mod role_drop;
 use super::{Core, SlotStorage, TaggedSlot};
 use crate::queues::WriterLease;
 use crate::queues::chunk::ReceiverFront;
-use crate::queues::consumer_claim::{Checkout, ConsumerRight, FlagRefused};
+use crate::queues::consumer_claim::{Checkout, ConsumerRight, FlagRefused, FlagReleased};
 #[cfg(verus_keep_ghost)]
 use crate::queues::consumer_claim::{belongs_to, claim_namespace};
 use crate::queues::consumer_reader::ReaderLease;
+#[cfg(verus_keep_ghost)]
+use crate::queues::core::assembly::activation::GrowingStart;
 use crate::queues::role_access::RoleRight;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ThreadView;
 use std::marker::PhantomData;
 use std::sync::Arc;
+#[cfg(verus_keep_ghost)]
+use std::sync::atomic::Ordering;
 use vstd::prelude::*;
 
 pub(super) mod sealed {
@@ -116,6 +120,30 @@ pub struct Consumer<T, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
 
 impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     pub(in crate::queues) closed spec fn arc(&self) -> Arc<Core<T, S>> { self.core }
+
+    pub closed spec fn issued_producer(&self, handle: &Producer<T, P, S>) -> bool {
+        &&& handle.arc() == self.arc()
+        &&& if P::MULTI { handle.carried().is_none() } else { self.producer_here(handle) }
+    }
+
+    pub(in crate::queues) proof fn producer_origin(&self, handle: &Producer<T, P, S>)
+        ensures self.issued_producer(handle) == (
+            handle.arc() == self.arc() &&
+            (if P::MULTI { handle.carried().is_none() } else { self.producer_here(handle) })
+        ),
+    {}
+
+    pub closed spec fn issued_consumer(&self, handle: &Consumer<T, C, S>) -> bool {
+        &&& handle.arc() == self.arc()
+        &&& if C::MULTI { handle.carried().is_none() } else { self.consumer_here(handle) }
+    }
+
+    pub(in crate::queues) proof fn consumer_origin(&self, handle: &Consumer<T, C, S>)
+        ensures self.issued_consumer(handle) == (
+            handle.arc() == self.arc() &&
+            (if C::MULTI { handle.carried().is_none() } else { self.consumer_here(handle) })
+        ),
+    {}
 
     pub closed spec fn requested_bounded_capacity(&self) -> Option<u64> {
         self.arc().bounded_capacity()
@@ -403,6 +431,23 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         self.core.try_take_claim()
     }
 
+    /// Releases the multi-consumer claim taken from this queue.
+    #[inline(always)]
+    pub(in crate::queues) fn release_claim_right(&self, Tracked(right): Tracked<ConsumerRight>)
+        -> (released: Tracked<FlagReleased>)
+        requires belongs_to(right, self.arc().claim_flag()),
+        ensures
+            released@.flag() == self.arc().claim_flag(), released@.cell() == self.arc().claim_cell(),
+            released@.acquired() == right.0@.0,
+            released@.store().timestamp > right.0@.0,
+            released@.store().order == Ordering::Release,
+            released@.store().message_view.contains(right.1@),
+        opens_invariants [claim_namespace()]
+        no_unwind
+    {
+        self.core.release_claim_right(Tracked(right))
+    }
+
 
     pub(in crate::queues) closed spec fn carried(&self) -> Option<RoleRight> { self.custody@ }
 
@@ -545,3 +590,22 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
 }
 
 } // verus!
+
+#[verus_verify]
+impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
+    /// Borrows the actual writer's core under its original growing startup.
+    #[inline(always)]
+    #[allow(
+        dead_code,
+        reason = "verified callers carry the original growing permissions"
+    )]
+    #[verus_spec(core =>
+        with Ghost(max): Ghost<usize>, Tracked(start): Tracked<&GrowingStart<T, S>>
+        requires self.arc().starts_growing(true, max, *start),
+        ensures *core == *self.arc(), core.starts_growing(true, max, *start),
+    )]
+    pub(in crate::queues) fn growing_core(&self) -> &Core<T, S> {
+        proof! { self.bind_arc(); }
+        &self.core
+    }
+}
