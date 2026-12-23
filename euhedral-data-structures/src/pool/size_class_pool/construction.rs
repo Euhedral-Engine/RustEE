@@ -238,6 +238,19 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         &&& self.head_at(class).uses(&self.lifo, class_link_namespace(base))
     }
 
+    /// A started pool's class heads walk the links its slots own, on one actor census.
+    pub(super) proof fn started_class_walk(
+        &self, max_entries: usize, base: int, view: ThreadView, startup: SizeClassPoolInitial, class: nat,
+    )
+        requires self.started(max_entries, base, view, startup), class < CLASSES,
+        ensures
+            self.walks_class(class, base),
+            self.slots.slot_actor_id() == self.lifo.slot_actor_id(),
+    {
+        assert(self.class_starts_empty(class, base, view, startup));
+        assert(self.class_head_ready(class, base));
+    }
+
     /// This class's head can use the pool's record inventory.
     pub closed spec fn class_record_operations_ready(&self, class: nat, startup: SizeClassPoolInitial) -> bool {
         &&& class < CLASSES
