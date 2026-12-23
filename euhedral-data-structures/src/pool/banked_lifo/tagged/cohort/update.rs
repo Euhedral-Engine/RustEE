@@ -18,9 +18,7 @@ use super::super::super::trusted::backings::{BackingInvariant, MemberId, MemberK
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::chain::owns_write;
 #[cfg(verus_keep_ghost)]
-use super::super::super::trusted::cohort_actors::{
-    CohortActorEdit, CohortActorEffect, move_cohort_actors,
-};
+use super::super::super::trusted::cohort_actors::{CohortActorEdit, CohortActorEffect};
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::create_open_invariant_credit;
 #[cfg(verus_keep_ghost)]
@@ -43,19 +41,19 @@ use super::super::TaggedHead;
 #[cfg(verus_keep_ghost)]
 use super::super::cohort_encoding;
 #[cfg(verus_keep_ghost)]
-use super::verus::candidate_install::{project_compared_root, settle_candidate_actor};
+use super::verus::candidate_install::settle_compared_actors;
 #[cfg(verus_keep_ghost)]
-use super::verus::chain_edits::apply_root_chain;
+use super::verus::chain_edits::apply_comparison_chain;
+#[cfg(verus_keep_ghost)]
+use super::verus::comparison_history::publish_comparison;
 #[cfg(verus_keep_ghost)]
 use super::verus::departure::follows_root;
 #[cfg(verus_keep_ghost)]
 use super::verus::predecessor_debt::settle_predecessor;
 #[cfg(verus_keep_ghost)]
-use super::verus::reference_support::{
-    previous_reference, validate_member_support, validate_root_ref,
-};
+use super::verus::reference_support::validate_previous_root;
 #[cfg(verus_keep_ghost)]
-use super::verus::{advance_cohort, chain_at_pair, observed_message, recover_chain};
+use super::verus::{chain_at_pair, observed_message, recover_chain};
 #[cfg(verus_keep_ghost)]
 use crate::pool::trusted::history::{advance, last_of};
 use core::sync::atomic::Ordering;
@@ -93,13 +91,14 @@ impl TaggedHead {
         requires
             self.wf(), expected != UNINITIALIZED, new != UNINITIALIZED,
             backing.constant().1 == self.backing_id(), backing.namespace() != self.namespace(),
-            debts.constant() == (self.record_registry(), self.debt_id()),
+            (debts.constant().0, debts.constant().1) == (self.record_registry(), self.debt_id()),
             debts.namespace() != self.namespace() && debts.namespace() != backing.namespace(),
             actor_edit.actor.is_none(),
             proposal_loan.is_some() == matches!(action, CohortAction::Push | CohortAction::Remove),
             proposal_loan.is_some() ==> {
                 let (inventory, candidate, count) = proposal_loan.unwrap();
                 &&& inventory.valid() && candidate.belongs_to(inventory.id(), inventory.proposal_registry())
+                &&& inventory.proposal_registry().unwrap().1 == backing.constant().1
                 &&& proposal.is_some()
                 &&& candidate.occupation() == proposal.unwrap().0.value().binding.occupation
                 &&& count.wf() && count.key() == proposal.unwrap().0.value().binding.key
@@ -401,11 +400,9 @@ impl TaggedHead {
                             budget.forward(right.value(), right.key(), key.13, next.0, caller, step.store_message_view);
                         }
                         if dependency.is_some() || member_counter.is_some() || push_pin.is_some() {
-                            let tracked (count, pin, Ghost(amount)) = previous_reference(
-                                &dependency, &member_counter, &edit, &push_pin, &registered, self.backing_id(),
-                            );
-                            validate_root_ref(self.record_roots.borrow(), &records, &registered, count, pin,
-                                credit, previous.0, amount, step.load_message_view, caller, vs@);
+                            validate_previous_root(self.record_roots.borrow(), &records, &registered,
+                                &dependency, &member_counter, &edit, &push_pin, credit,
+                                previous.0, step.load_message_view, caller, vs@);
                         }
                         let ghost previous_chain = chain.value().unwrap();
                         recover_chain(key, previous_chain, records.value(), expected, previous, step.load_message_view);
@@ -421,25 +418,9 @@ impl TaggedHead {
                             epoch.forward_cursor(caller, step.store_message_view);
 
                         }
-                        let retained = previous.1 == next.1;
-                        let tracked member_unit = if retained {
-                            self.record_roots.borrow().withdraw_members(&mut records, encoding, previous,
-                                (previous.0 - next.0) as u32, step.load_message_view, step.store_message_view)
-                        } else { None };
-                        let tracked hold;
-                        if retained && member_unit.is_some() {
-                            let tracked current = self.record_roots.borrow().live_budget(records.value().budget.unwrap(), &records);
-                            hold = if current.hold.is_some() { Some(current.hold.tracked_borrow()) } else { None };
-                        } else {
-                            hold = None;
-                        }
-                        if retained {
-                            validate_member_support(key.9, records.value(), key.13, next.0,
-                                step.store_message_view, member_unit, hold);
-                        }
-                        let tracked (updated, effect) = apply_root_chain(key, self.record_roots.borrow(), &records,
+                        let tracked (updated, effect) = apply_comparison_chain(key, self.record_roots.borrow(), &mut records,
                             current_chain, edit, proposal, action, previous, next,
-                            step.load_message_view, caller, step.store_message_view, &mut registered, member_unit, hold);
+                            step.load_message_view, caller, step.store_message_view, &mut registered);
                         let ghost tip = updated.tip();
                         self.rooted_chain.borrow().put(updated, &mut chain, updated);
                         let tracked (mut retired, draft, escrow) = self.record_roots.borrow().edit_root(&mut records, encoding, registry,
@@ -479,8 +460,6 @@ impl TaggedHead {
                             let closure = RootClosure { epoch, tip, cut, view };
                             self.record_roots.borrow().close(closure, &mut records);
                         }
-                        records.value().record_match(encoding, registry, new, next);
-                        records.value().record_budget(encoding, new, next, step.store_message_view);
                         let following = records.value();
                         assert(following.inline_tip == preceding.1.value().inline_tip);
                         assert(following.current_tip() == tip);
@@ -492,7 +471,6 @@ impl TaggedHead {
                             assert(!following.adoptions.dom().contains(epoch));
                         }
                         assert(chain_at_pair(key, updated, following, next, step.store_message_view));
-                        project_unreserved(key, updated, following, next, step.store_message_view);
                         let ghost recovered_right = ready_actor;
                         if retired.is_some() {
                             let units = retired.unwrap();
@@ -507,27 +485,18 @@ impl TaggedHead {
                         let tracked mut held = ((chain, started), records);
                         assert(follows_root(preceding.1.value().snapshot(expected, step.load_message_view),
                             following.snapshot(new, step.store_message_view), key.9));
-                        let tracked roots = advance_cohort(self.record_roots.borrow(), key,
-                            before, &point, &mut held, preceding, expected, new, step);
-                        project_compared_root(key, roots.0.value(), previous);
-                        project_compared_root(key, roots.1.value(), next);
-                        assert(roots.1.value().publication == held.1.value().publication());
-                        let tracked prior_debt = self.record_roots.borrow().read_debt(&held.1, &roots.0);
+                        let tracked comparison = publish_comparison(self.record_roots.borrow(), key,
+                            before, &point, &mut held, preceding, previous, next, expected, new, step);
                         let raw_actor = if push_pin.is_some() { push_pin.unwrap().1.raw_actor() } else { None };
-                        let tracked comparison = CohortCas {
-                            before, after: point, event: step, roots: Some((roots.0, roots.1)), failed: None, prior_debt,
-                        };
                         if proposal_loan.is_some() && expected == new {
                             encoding.same_word(previous, next);
                             assert(false);
                         }
-                        let tracked (actor_edit, installed) = settle_candidate_actor(
-                            proposal_loan, actor_edit, self.record_roots.borrow(), &held.1, &registered,
-                            proposal_credit, candidate_count_credit, self, comparison, caller, vs@, action, next.0,
-                        );
-                        let tracked (actors, actor_effect) = move_cohort_actors(
-                            action, key.16, key.4, encoding, previous, next, tip.0, raw_actor,
-                            self.namespace(), backing.namespace(), effect, actors, actor_edit, ready_actor, actor_credit,
+                        let tracked (actors, actor_effect, installed) = settle_compared_actors(
+                            proposal_loan, actor_edit, self.record_roots.borrow(), &held.1, &mut registered,
+                            proposal_credit, candidate_count_credit, self, comparison, caller, vs@, action,
+                            key, previous, next, tip.0, raw_actor, backing.constant(), backing.namespace(),
+                            effect, actors, ready_actor, actor_credit,
                         );
 
                         assert(actors.1.value().unwrap().1.dom().len() == next.0);

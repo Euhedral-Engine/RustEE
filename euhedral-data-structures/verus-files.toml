@@ -93,6 +93,7 @@ proven = [
     "src/pool/banked_lifo/free_ids/proof.rs",
     "src/pool/banked_lifo/free_ids/proof/verus/mod.rs",
     "src/pool/banked_lifo/free_ids/proof/verus/progress.rs",
+    "src/pool/banked_lifo/free_ids/verus/inventory/epoch_operations.rs",
     "src/pool/banked_lifo/free_ids/verus/inventory/history.rs",
     "src/pool/banked_lifo/free_ids/verus/inventory/mod.rs",
     "src/pool/banked_lifo/free_ids/verus/inventory/proposal_operations.rs",
@@ -115,8 +116,10 @@ proven = [
     "src/pool/banked_lifo/tagged/cohort/sample.rs",
     "src/pool/banked_lifo/tagged/cohort/sample/proof.rs",
     "src/pool/banked_lifo/tagged/cohort/sample/proof/verus/census.rs",
+    "src/pool/banked_lifo/tagged/cohort/sample/proof/verus/first_positions.rs",
     "src/pool/banked_lifo/tagged/cohort/sample/proof/verus/mod.rs",
     "src/pool/banked_lifo/tagged/cohort/sample/proof/verus/outstanding.rs",
+    "src/pool/banked_lifo/tagged/cohort/sample/proof/verus/payment_history.rs",
     "src/pool/banked_lifo/tagged/cohort/sample/proof/verus/predecessors.rs",
     "src/pool/banked_lifo/tagged/cohort/sample/proof/verus/raw_lanes.rs",
     "src/pool/banked_lifo/tagged/cohort/sample/proof/verus/survivors.rs",
@@ -124,12 +127,14 @@ proven = [
     "src/pool/banked_lifo/tagged/cohort/update.rs",
     "src/pool/banked_lifo/tagged/cohort/verus/candidate_install.rs",
     "src/pool/banked_lifo/tagged/cohort/verus/chain_edits.rs",
+    "src/pool/banked_lifo/tagged/cohort/verus/comparison_history.rs",
     "src/pool/banked_lifo/tagged/cohort/verus/departure.rs",
     "src/pool/banked_lifo/tagged/cohort/verus/mod.rs",
     "src/pool/banked_lifo/tagged/cohort/verus/predecessor_debt.rs",
     "src/pool/banked_lifo/tagged/cohort/verus/reference_support.rs",
     "src/pool/banked_lifo/tagged/selector.rs",
     "src/pool/banked_lifo/verus/active_chain.rs",
+    "src/pool/banked_lifo/verus/backings/first_positions.rs",
     "src/pool/banked_lifo/verus/backings/mod.rs",
     "src/pool/banked_lifo/verus/backings/operations.rs",
     "src/pool/banked_lifo/verus/chain.rs",
@@ -158,9 +163,11 @@ proven = [
     "src/pool/banked_lifo/verus/refs_history.rs",
     "src/pool/banked_lifo/verus/refs_model/mod.rs",
     "src/pool/banked_lifo/verus/refs_model/publication.rs",
+    "src/pool/banked_lifo/verus/refs_model/units.rs",
     "src/pool/banked_lifo/verus/rejected_records.rs",
     "src/pool/banked_lifo/verus/root_records/mod.rs",
     "src/pool/banked_lifo/verus/root_records/receipts.rs",
+    "src/pool/banked_lifo/verus/root_records/transactions.rs",
     "src/pool/banked_lifo/verus/slot_actor_custody.rs",
     "src/pool/banked_lifo/verus/slot_actor_roster.rs",
     "src/pool/banked_lifo/verus/slot_actor_startup.rs",
@@ -260,6 +267,7 @@ proven = [
     "src/queues/core/assembly/growing_handoff/receipts.rs",
     "src/queues/core/assembly/producer_credit.rs",
     "src/queues/core/assembly/producer_slot.rs",
+    "src/queues/core/assembly/recycler.rs",
     "src/queues/core/assembly/slot_selection.rs",
     "src/queues/core/indexing.rs",
     "src/queues/core/initial_chunk.rs",
@@ -385,6 +393,7 @@ proven = [
     "tests/unit/queues/chunk/growing_boundary/compact_link.rs",
     "tests/unit/queues/chunk/growing_boundary/follow.rs",
     "tests/unit/queues/chunk/growing_boundary/producer_progress.rs",
+    "tests/unit/queues/chunk/growing_boundary/recycler_view.rs",
     "tests/unit/queues/chunk/multi_producer_head.rs",
     "tests/unit/queues/chunk/multi_producer_head/pre_crossing.rs",
     "tests/unit/queues/chunk/multi_producer_head/publication.rs",
@@ -425,7 +434,7 @@ proven = [
 "src/collections/verus/u32_slot_map_support.rs" = "f57199b813533e35a551f4f0b996763c8407ab987347168a0981b4d4a1f4115d"
 "src/lib.rs" = "c1f789c2c00d53945d40a9169e1d910df37def8614d20a046644646651b512d8"
 "src/pool/banked_lifo/gate/guard_drop.rs" = "d8d3819b3c1685f52a40e8417ad10b24236c037f2f666d509714d46975de31cc"
-"src/pool/banked_lifo/trusted.rs" = "2362b87e4d92a2799b54372bddd1f944ee7485e0a0d22adcc71d0db37ccb5084"
+"src/pool/banked_lifo/trusted.rs" = "194cf7fff1afe4db78f23d21fa681e278e1aa60cced0af7de4d5c669e9415198"
 "src/pool/queue_boundary.rs" = "9fd60207d186cc7f97a22d57c0b764348023a4a3a76cd729dc86376175417163"
 "src/pool/recycler/native.rs" = "1af736b763b2fe22cb5a5c79edbb73bed609147eefa7f4553dee1f97af82b98d"
 "src/pool/return_drop/native.rs" = "81e19cc2416152ce83a751fae2485bb4643f149252e553fe80446c75470b63ba"

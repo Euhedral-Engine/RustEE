@@ -32,6 +32,7 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
             -> transfer: Ghost<Option<(int, CellLease<Chunk<T, S>>)>>
         requires
             self.ring_matches(*invariant), (invariant.constant().accepts)(*chunk),
+            (invariant.constant().covers_payload(*chunk, old(view)@)),
             old(owner).id() == invariant.constant().tail_owner, !old(owner)@.pending,
             old(view)@.contains(old(owner)@.view),
         ensures
@@ -90,6 +91,7 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
             reset_views.0.contains(followed.after()),
             old(view)@.contains(reset_views.1), sees_latest(*next, old(view)@, reset.timestamp),
             self.ring_matches(*invariant), (invariant.constant().accepts)(custody.chunk_value()),
+            (invariant.constant().covers_payload(custody.chunk_value(), old(view)@)),
             old(owner).id() == invariant.constant().tail_owner, !old(owner)@.pending,
             old(view)@.contains(old(owner)@.view),
         ensures

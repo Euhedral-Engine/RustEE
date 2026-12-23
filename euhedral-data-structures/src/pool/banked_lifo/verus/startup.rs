@@ -261,7 +261,7 @@ impl BankedLifo {
 
     pub(in crate::pool) closed spec fn storage_ready(&self, ready: BankedReady) -> bool {
         &&& self.record_storage_started(ready)
-        &&& self.debt_custody@.constant().0 == self.free_records.start_id()
+        &&& self.owns_debt_registry()
         &&& self.epoch_storage_started(ready)
         &&& ready.charges.set() == Set::<int>::range(self.records@.len() as int, self.epochs@.len() as int)
     }
@@ -434,7 +434,7 @@ impl BankedLifo {
         &&& self.free_records.wf() && self.free_records.capacity() == record_count
         &&& self.free_records.anchor_budget().is_none()
         &&& self.record_proposals_registered()
-        &&& self.debt_custody@.constant().0 == self.free_records.start_id()
+        &&& self.owns_debt_registry()
         &&& self.free_epochs.wf() && self.free_epochs.capacity() == epoch_count
         &&& self.free_epochs.anchor_budget().is_some()
         &&& (self.free_epochs.anchor_budget().unwrap().0, self.free_epochs.anchor_budget().unwrap().1)

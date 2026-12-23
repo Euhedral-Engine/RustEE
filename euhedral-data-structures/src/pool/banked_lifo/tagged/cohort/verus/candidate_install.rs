@@ -5,11 +5,17 @@ use super::{Key, cohort_encoding};
 use crate::pool::banked_lifo::free_ids::CandidateLoan;
 use crate::pool::banked_lifo::references::ReferenceCount;
 use crate::pool::banked_lifo::tagged::TaggedHead;
-use crate::pool::banked_lifo::trusted::backings::{BackingPred, BackingState};
-use crate::pool::banked_lifo::trusted::cohort_actors::CohortActorEdit;
+use crate::pool::banked_lifo::trusted::active_chain::RootEffect;
+use crate::pool::banked_lifo::trusted::backings::{BackingKey, BackingPred, BackingState};
+use crate::pool::banked_lifo::trusted::cohort_actors::{
+    CohortActorEdit, CohortActorEffect, move_cohort_actors,
+};
 use crate::pool::banked_lifo::trusted::root_records::{CohortAction, CohortCas, CohortMessage};
-use crate::pool::banked_lifo::trusted::{CohortRoots, Inventory, SlotActor};
+use crate::pool::banked_lifo::trusted::slot_actor_custody::HeldActors;
+use crate::pool::banked_lifo::trusted::slot_actors::registered_roster;
+use crate::pool::banked_lifo::trusted::{CohortRoots, Inventory, RawActorRight, SlotActor};
 use euhedral_weak_memory::thread_view::ThreadView;
+use vstd::invariant::InvariantPredicate;
 use vstd::invariant::OpenInvariantCredit;
 use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
@@ -36,16 +42,38 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn project_compared_root(
     message.decode_tip(encoding, key.9.domain, pair);
 }
 
-/// Settles the bitmap loan inside the comparison that installs the candidate.
-pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_candidate_actor<'a>(
-    tracked loan: Option<(&Inventory, CandidateLoan, &ReferenceCount)>, tracked mut edit: CohortActorEdit<'a>,
+/// Settles a winning proposal and applies the comparison's actor transition.
+pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_compared_actors(
+    tracked loan: Option<(&Inventory, CandidateLoan, &ReferenceCount)>, tracked edit: CohortActorEdit<'_>,
     tracked roots: &CohortRoots::Instance, tracked records: &CohortRoots::state,
-    tracked backing: &BackingState, tracked census_credit: OpenInvariantCredit,
+    tracked backing: &mut BackingState, tracked census_credit: OpenInvariantCredit,
     tracked count_credit: OpenInvariantCredit, head: &TaggedHead, cas: CohortCas,
-    entered: ThreadView, returned: ThreadView, action: CohortAction, available: u32,
-) -> (tracked settled: (CohortActorEdit<'a>, Option<SlotActor>))
+    entered: ThreadView, returned: ThreadView, action: CohortAction,
+    key: Key, previous: (u32, usize), next: (u32, usize), slot: u32,
+    raw: Option<nat>, backing_key: BackingKey, backing_ns: int, effect: RootEffect,
+    tracked actors: HeldActors, tracked ready_actor: Option<RawActorRight>,
+    tracked actor_credit: OpenInvariantCredit,
+) -> (tracked moved: (HeldActors, CohortActorEffect, Option<SlotActor>))
     requires
-        edit.actor.is_none(),
+        edit.actor.is_none(), BackingPred::inv(backing_key, *old(backing)),
+        action.allows(cohort_encoding(key.2), previous, next),
+        edit.with_actor(if action == CohortAction::Push { Some(loan.unwrap().1.actor()) } else { None })
+            .accepts(action, key.16.0, key.2, slot, raw, head.namespace(), backing_ns),
+        actors.0.id() == key.16.2 && actors.1.instance_id() == key.16.2,
+        actors.1.value().is_some(),
+        {
+            let held = actors.1.value().unwrap();
+            &&& held.0.id() == key.16.0 && held.0.capacity() == key.2
+            &&& registered_roster(held.0, key.16.1, key.4, held.1, held.2)
+            &&& held.1.dom().len() == previous.0
+        },
+        action == CohortAction::Admit ==> effect.pop.is_some(),
+        action == CohortAction::Drain ==> effect.drain.is_some(),
+        ready_actor.is_some() == raw.is_some(),
+        ready_actor.is_some() ==> {
+            let right = ready_actor.unwrap();
+            &&& right.instance_id() == key.16.0 && right.key() == raw.unwrap() && right.value().is_none()
+        },
         loan.is_some() == matches!(action, CohortAction::Push | CohortAction::Remove),
         loan.is_some() ==> {
             let (inventory, candidate, count) = loan.unwrap();
@@ -57,40 +85,56 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_candidate_actor
             &&& count.key() == published.binding.key && count.backing_id() == record.backing
             &&& records.instance_id() == roots.id() && record.root.is_some()
             &&& record.publication().is_some() && record.budget.is_some()
-            &&& record.budget.unwrap().describes(published, record.root.unwrap().1, record.backing, available, committed)
-            &&& BackingPred::well_formed(*backing, record.backing) && returned.contains(committed)
+            &&& record.budget.unwrap().describes(published, record.root.unwrap().1, record.backing, next.0, committed)
+            &&& BackingPred::well_formed(*old(backing), record.backing) && returned.contains(committed)
+            &&& inventory.proposal_registry().unwrap().1 == record.backing
             &&& published.binding.occupation == candidate.occupation()
             &&& CandidateLoan::installed_occupation(candidate.occupation(), head, cas, entered, returned)
         },
     ensures
-        settled.0 == edit.with_actor(if action == CohortAction::Push { Some(loan.unwrap().1.actor()) } else { None }),
-        settled.1 == if action == CohortAction::Remove { Some(loan.unwrap().1.actor()) } else { None },
+        BackingPred::inv(backing_key, *final(backing)),
+        moved.0.0 == actors.0 && moved.0.1.instance_id() == key.16.2,
+        moved.0.1.value().is_some(),
+        {
+            let held = moved.0.1.value().unwrap();
+            &&& held.0.id() == key.16.0 && held.0.capacity() == key.2
+            &&& registered_roster(held.0, key.16.1, key.4, held.1, held.2)
+            &&& held.1.dom().len() == next.0
+        },
+        moved.1.for_transition(action, key.16.0, key.2, effect, previous.0 as nat),
+        moved.2 == if action == CohortAction::Remove { Some(loan.unwrap().1.actor()) } else { None },
         loan.is_some() ==> CandidateLoan::installation_witness(loan.unwrap().1.occupation(), head, cas, entered, returned),
-    opens_invariants if loan.is_some() { iset![loan.unwrap().0.namespace(), loan.unwrap().2.namespace()] } else { iset![] }
+    opens_invariants edit.namespaces().union(
+        if loan.is_some() { iset![loan.unwrap().0.namespace(), loan.unwrap().2.namespace()] } else { iset![] })
 {
-    if loan.is_some() {
+    let tracked actor = if loan.is_some() {
         let tracked (inventory, candidate, count) = loan.tracked_unwrap();
         let row = records.value();
         let published = row.publication().unwrap();
         let birth = row.root.unwrap().1;
         let committed = cas.event.store_message_view;
         let tracked budget = roots.live_budget(row.budget.unwrap(), records);
-        let tracked (live, Ghost(amount)) = budget.live(backing, published, birth, row.backing, available, committed);
+        let tracked (live, Ghost(amount)) = budget.live(backing, published, birth, row.backing, next.0, committed);
         live.forward_for(count.key(), committed, returned, amount);
         let tracked invariant = count.proof_invariant();
         let tracked actor;
         open_atomic_invariant_in_proof!(count_credit => invariant.inner() => state => {
             let tracked lease = count.live_record(&state, live, returned, amount);
             let tracked occupation = lease.borrow_census();
-            actor = candidate.installed(inventory, census_credit, occupation, head, cas, entered, returned);
+            actor = candidate.installed(inventory, census_credit, backing, occupation, head, cas, entered, returned);
         });
-        if action == CohortAction::Push {
-            edit.actor = Some(actor);
-        } else {
-            return (edit, Some(actor));
-        }
-    }
-    (edit, None)
+        Some(actor)
+    } else { None };
+    let tracked mut edit = edit;
+    let tracked installed = if action == CohortAction::Push {
+        edit.actor = actor;
+        None
+    } else {
+        actor
+    };
+    let tracked (actors, moved) = move_cohort_actors(action, key.16, key.4, cohort_encoding(key.2), previous, next,
+        slot, raw, head.namespace(), backing_ns, effect, actors, edit, ready_actor, actor_credit);
+    (actors, moved, installed)
 }
 
 } // verus!

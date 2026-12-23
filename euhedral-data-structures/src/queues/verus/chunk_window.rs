@@ -23,6 +23,7 @@ broadcast use group_thread_view_axioms;
 
 /// The most recent observation of the other cursor and a view that covers it.
 pub(in crate::queues) ghost struct Side {
+    pub(in crate::queues) allocating: bool,
     pub(in crate::queues) position: int,
     pub(in crate::queues) peer_sample: nat,
     pub(in crate::queues) peer_position: int,
@@ -52,6 +53,7 @@ pub(in crate::queues) type SideRight = GhostVar<Side>;
 pub(in crate::queues) type IdleRights<'a> = Option<(&'a SideRight, &'a SideRight)>;
 
 pub(in crate::queues) type PayloadPredicate<T> = spec_fn(T) -> bool;
+pub(in crate::queues) type PayloadView<T> = spec_fn(T) -> Option<ThreadView>;
 
 #[verifier::reject_recursive_types(T)]
 pub(in crate::queues) ghost struct RingKey<T> {
@@ -64,9 +66,19 @@ pub(in crate::queues) ghost struct RingKey<T> {
     pub(in crate::queues) shift: nat,
     pub(in crate::queues) mask: usize,
     pub(in crate::queues) accepts: PayloadPredicate<T>,
+    pub(in crate::queues) required_view: PayloadView<T>,
 }
 
 impl<T> RingKey<T> {
+    pub(in crate::queues) open spec fn covers_payload(&self, value: T, view: ThreadView) -> bool {
+        (self.required_view)(value) matches Some(required) ==> view.contains(required)
+    }
+
+    pub(in crate::queues) proof fn keep_payload_view(&self, value: T, before: ThreadView, after: ThreadView)
+        requires self.covers_payload(value, before), after.contains(before),
+        ensures self.covers_payload(value, after),
+    {}
+
     pub(in crate::queues) open spec fn observes_idle(&self, rights: IdleRights, view: ThreadView) -> bool {
         rights matches Some((head, tail)) ==> {
             &&& head.id() == self.head_owner
@@ -141,6 +153,7 @@ pub(in crate::queues) open spec fn live_entry<T>(
     &&& PhysicalCell { point, last }.owns(lease)
     &&& lease.stored_at().contains(sealed.thread_view())
     &&& (key.accepts)(lease.lease.value())
+    &&& key.covers_payload(lease.lease.value(), lease.stored_at())
 }
 
 pub(in crate::queues) open spec fn live_leases<T>(
@@ -245,6 +258,8 @@ impl<T> Window<T> {
         &&& self.tail.loc() == key.tail
         &&& self.taker.id() == key.head_owner
         &&& self.returner.id() == key.tail_owner
+        &&& key.head_owner != key.tail_owner
+        &&& taking.allocating && !returning.allocating
         &&& head <= tail
         &&& taking.position == head
         &&& returning.position == tail
@@ -284,6 +299,7 @@ impl<T> Window<T> {
             self.cell(key.index(ticket)).owns(self.lease(ticket)),
             self.lease(ticket).stored_at().contains(self.leased[ticket].0.thread_view()),
             (key.accepts)(self.lease(ticket).lease.value()),
+            key.covers_payload(self.lease(ticket).lease.value(), self.lease(ticket).stored_at()),
     {
         assert(self.leased.contains_key(ticket));
         assert(live_entry(key, self.cells, self.leased, ticket));
@@ -310,7 +326,7 @@ impl<T> Window<T> {
         ensures
             final(self).valid(key), final(owner).id() == key.tail_owner,
             final(owner)@ == (Side { position: old(owner)@.position, peer_sample: sample,
-                peer_position: old(self).head.position(sample), view, pending: old(owner)@.pending }),
+                peer_position: old(self).head.position(sample), view, ..old(owner)@ }),
             final(self).head == old(self).head, final(self).tail == old(self).tail,
             final(self).cells == old(self).cells, final(self).leased == old(self).leased,
     {
@@ -340,7 +356,7 @@ impl<T> Window<T> {
         ensures
             final(self).valid(key), final(owner).id() == key.head_owner,
             final(owner)@ == (Side { position: old(owner)@.position, peer_sample: sample,
-                peer_position: old(self).tail.position(sample), view, pending: old(owner)@.pending }),
+                peer_position: old(self).tail.position(sample), view, ..old(owner)@ }),
             final(self).head == old(self).head, final(self).tail == old(self).tail,
             final(self).cells == old(self).cells, final(self).leased == old(self).leased,
     {
@@ -370,6 +386,7 @@ impl<T> Window<T> {
             lease.1@.2 == view,
             view.contains(lease.0.thread_view()),
             (key.accepts)(lease.0.value().value()),
+            key.covers_payload(lease.0.value().value(), view),
             view.contains(prior.returner@.view),
         ensures
             final(self).valid(key),
@@ -585,13 +602,14 @@ pub(in crate::queues) proof fn open_empty_ring<T>(
         initial_cells(key, cells, initial_view),
     ensures
         result.0.constant() == (RingKey { head_owner: result.1.id(), tail_owner: result.2.id(), ..key }),
-        result.0.namespace() == ns,
-        result.1@ == (Side { position: 0, peer_sample: tail.stamp(), peer_position: 0,
+        result.0.namespace() == ns, result.1.id() != result.2.id(),
+        result.1@ == (Side { allocating: true, position: 0, peer_sample: tail.stamp(), peer_position: 0,
             pending: false, view: initial_view }),
-        result.2@ == (Side { position: 0, peer_sample: head.stamp(), peer_position: 0,
+        result.2@ == (Side { allocating: false, position: 0, peer_sample: head.stamp(), peer_position: 0,
             pending: false, view: initial_view }),
 {
     let tracked (taker, take) = GhostVarAuth::new(Side {
+        allocating: true,
         position: 0,
         peer_sample: tail.stamp(),
         peer_position: 0,
@@ -599,6 +617,7 @@ pub(in crate::queues) proof fn open_empty_ring<T>(
         view: initial_view,
     });
     let tracked (returner, recycle) = GhostVarAuth::new(Side {
+        allocating: false,
         position: 0,
         peer_sample: head.stamp(),
         peer_position: 0,
@@ -608,6 +627,10 @@ pub(in crate::queues) proof fn open_empty_ring<T>(
     head.point.get_timestamp_monotonic(initial_view, head.message(head.stamp()));
     tail.point.get_timestamp_monotonic(initial_view, tail.message(tail.stamp()));
     let ghost key = RingKey { head_owner: take.id(), tail_owner: recycle.id(), ..key };
+    if take.id() == recycle.id() {
+        taker.agree(&recycle);
+        assert(false);
+    }
     let tracked state = Window { head, tail, taker, returner, cells, leased: Map::tracked_empty() };
     assert forall |ticket: int| #[trigger] state.leased.contains_key(ticket)
         <==> state.first() <= ticket < state.end() by {};

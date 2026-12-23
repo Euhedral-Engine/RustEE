@@ -2,7 +2,9 @@
 //! Proof state of the physical cohort sampler.
 
 pub(in crate::pool::banked_lifo) mod census;
+mod first_positions;
 pub(in crate::pool::banked_lifo) mod outstanding;
+mod payment_history;
 mod predecessors;
 mod raw_lanes;
 mod survivors;

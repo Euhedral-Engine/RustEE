@@ -48,6 +48,8 @@ euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtOrigin obj
 euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtResult objective
 euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtSettlement objective
 euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs BackingLedger objective
+euhedral-data-structures/src/pool/banked_lifo/verus/backings/first_positions.rs FirstPositionKind objective
+euhedral-data-structures/src/pool/banked_lifo/verus/backings/first_positions.rs FirstPosition objective
 euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs ChargeKey objective
 euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs ChargeRole objective
 euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs MemberId objective
@@ -160,6 +162,7 @@ euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/verus/
 euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/verus/values.rs ValueOwner objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs ActorPhase objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs HeadRosterValue objective
+euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs RawLane objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actor_startup.rs InitialHeadActors objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actor_startup.rs RosterStartup objective
 euhedral-data-structures/src/pool/banked_lifo/verus/tagged_actors.rs TaggedActorEdit objective
@@ -167,6 +170,7 @@ euhedral-data-structures/src/pool/banked_lifo/verus/tagged_actors.rs TaggedActor
 euhedral-data-structures/src/pool/banked_lifo/verus/cohort_actors.rs CohortActorEdit objective
 euhedral-data-structures/src/pool/banked_lifo/verus/cohort_actors.rs CohortActorEffect objective
 euhedral-data-structures/src/pool/banked_lifo/free_ids/word/proof/verus/candidate.rs CandidateLoan objective
+euhedral-data-structures/src/pool/banked_lifo/tagged/cohort/sample/proof/verus/payment_history.rs PaymentHistory objective
 euhedral-data-structures/src/pool/banked_lifo/tagged/cohort/sample/proof/verus/survivors.rs MemberPosition objective
 euhedral-data-structures/src/pool/banked_lifo/tagged/cohort/sample/proof/verus/survivors.rs MemberSurvivor objective
 euhedral-data-structures/src/pool/banked_lifo/tagged/cohort/sample/proof/verus/outstanding.rs OutstandingLane objective

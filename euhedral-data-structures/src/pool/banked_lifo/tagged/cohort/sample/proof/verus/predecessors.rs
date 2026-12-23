@@ -8,8 +8,9 @@ use vstd::tokens::InstanceId;
 
 use crate::pool::banked_lifo::tagged::cohort::verus::CensusAnchor;
 use crate::pool::banked_lifo::trusted::CohortRoots;
+use crate::pool::banked_lifo::trusted::backings::{BackingState, FirstPosition, FirstPositionKind};
 use crate::pool::banked_lifo::trusted::debt_calls::{
-    DebtCommitted, DebtCustody, DebtInvariant, DebtKey, DebtLedger,
+    DebtCommitted, DebtCustody, DebtDischarged, DebtInvariant, DebtKey, DebtLedger,
 };
 use crate::pool::banked_lifo::trusted::id_model::OccupationId;
 use crate::pool::banked_lifo::trusted::inventory::{Revision, bitmap_inventory};
@@ -23,10 +24,11 @@ pub(in crate::pool::banked_lifo) tracked struct PredecessorCensus {
     ghost root: CohortRoots::messages,
     ghost records: bitmap_inventory::samples,
     ghost ledger: DebtLedger,
-    ghost registry: (InstanceId, InstanceId),
+    ghost registry: (InstanceId, InstanceId, InstanceId),
     ghost catalog: InstanceId,
     ghost capacity: u32,
     ghost parked: Map<nat, nat>,
+    ghost positions: Map<nat, FirstPosition>,
 }
 
 impl PredecessorCensus {
@@ -82,14 +84,22 @@ impl PredecessorCensus {
         &&& self.revision().has_occupation(occupation.unwrap())
     }
 
+    pub(in crate::pool::banked_lifo) closed spec fn first_positions(self) -> Map<nat, FirstPosition> { self.positions }
+
     pub(in crate::pool::banked_lifo) closed spec fn payers_at(
         self, catalog: InstanceId, capacity: u32, parked: Map<nat, nat>,
     ) -> bool {
         &&& (self.catalog, self.capacity, self.parked) == (catalog, capacity, parked)
         &&& forall|key: DebtKey| #[trigger] self.ledger().paying.dom().contains(key) ==> {
             let actor = self.ledger().paying[key].actor;
-            actor.is_some() && actor.unwrap().instance_id() == catalog
-                ==> actor.unwrap().key() < capacity && !parked.dom().contains(actor.unwrap().key())
+            actor.is_some() && actor.unwrap().instance_id() == catalog ==> {
+                let id = actor.unwrap().key();
+                &&& id < capacity && !parked.dom().contains(id)
+                &&& self.first_positions().get(id) == Some(FirstPosition {
+                    occupation: self.ledger().paying[key].units.publication.value().binding.occupation,
+                    kind: FirstPositionKind::Payment(key), actor: actor.unwrap(),
+                })
+            }
         }
     }
 
@@ -117,6 +127,10 @@ impl PredecessorCensus {
                 &&& self.payment_position(key).unwrap().0.0 < capacity
                 &&& !parked.dom().contains(self.payment_position(key).unwrap().0.0)
                 &&& Some(self.payment_position(key).unwrap().1) == self.occupation(key)
+                &&& self.first_positions().get(self.payment_position(key).unwrap().0.0) == Some(FirstPosition {
+                    occupation: self.ledger().paying[key].units.publication.value().binding.occupation,
+                    kind: FirstPositionKind::Payment(key), actor: self.ledger().paying[key].actor.unwrap(),
+                })
             },
     {}
 
@@ -131,7 +145,7 @@ impl PredecessorCensus {
 
     pub(in crate::pool::banked_lifo) closed spec fn at(
         self, root: CohortRoots::messages, records: bitmap_inventory::samples,
-        registry: (InstanceId, InstanceId),
+        registry: (InstanceId, InstanceId, InstanceId),
     ) -> bool {
         &&& self.root == root && self.records == records && self.registry == registry
         &&& self.ledger().registered(registry.0)
@@ -143,7 +157,7 @@ impl PredecessorCensus {
 
     pub(in crate::pool::banked_lifo) proof fn project(
         self, root: CohortRoots::messages, records: bitmap_inventory::samples,
-        registry: (InstanceId, InstanceId),
+        registry: (InstanceId, InstanceId, InstanceId),
     )
         requires self.at(root, records, registry),
         ensures
@@ -158,29 +172,52 @@ impl PredecessorCensus {
     pub(super) proof fn read(
         tracked anchor: &CensusAnchor, tracked records: &bitmap_inventory::samples,
         tracked debts: &DebtInvariant, tracked current: Option<&DebtCommitted>,
+        tracked history: Option<(&DebtCommitted, Option<&DebtDischarged>)>,
+        tracked backing: &BackingState,
         tracked catalog: &SlotActorCatalog, tracked parked: &ParkedActors, tracked credit: OpenInvariantCredit,
     ) -> (tracked snapshot: Self)
         requires
             exact_debt(if current.is_some() { Some(*current.unwrap()) } else { None },
                 anchor.root().value(), debts.constant().1),
             parked.instance_id() == catalog.id(),
+            backing.0.id() == debts.constant().2 && backing.1.0.instance_id() == backing.0.id(),
+            history.is_some() ==> {
+                let (origin, paid) = history.unwrap();
+                &&& origin.instance_id() == debts.constant().1
+                &&& paid.is_some() ==> paid.unwrap().instance_id() == debts.constant().1
+            },
         ensures
             snapshot.at(anchor.root(), *records, debts.constant()),
             snapshot.payers_at(catalog.id(), catalog.capacity(), parked.value()),
+            snapshot.first_positions() == backing.1.0.value().first_positions,
+            history.is_some() ==> {
+                let (origin, paid) = history.unwrap();
+                &&& snapshot.ledger().origins.get(origin.key()) == Some(origin.value())
+                &&& paid.is_some() ==>
+                    snapshot.ledger().discharged.get(paid.unwrap().key()) == Some(paid.unwrap().value())
+            },
         opens_invariants [debts.namespace()]
     {
         let root = anchor.root();
         let ghost ledger;
         open_atomic_invariant_in_proof!(credit => debts.inner() => state => {
             DebtCustody::project_ledger(&state);
-            DebtCustody::unparked_payers(&state, catalog, parked, state.1.value().paying.dom());
+            DebtCustody::unparked_payers(&state, backing, catalog, parked, state.1.value().paying.dom());
             if current.is_some() {
                 DebtCustody::confirm(&state, current.tracked_unwrap());
+            }
+            if history.is_some() {
+                let tracked (origin, paid) = history.tracked_unwrap();
+                DebtCustody::confirm(&state, origin);
+                if paid.is_some() {
+                    DebtCustody::confirm_discharge(&state, paid.tracked_unwrap());
+                }
             }
             ledger = state.1.value();
         });
         Self { root, records: *records, ledger, registry: debts.constant(),
-            catalog: catalog.id(), capacity: catalog.capacity(), parked: parked.value() }
+            catalog: catalog.id(), capacity: catalog.capacity(), parked: parked.value(),
+            positions: backing.1.0.value().first_positions }
     }
 }
 

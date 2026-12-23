@@ -351,6 +351,7 @@ impl<T> Cell<T> {
         requires
             raw == lease.pointer(), raw.addr() != 0,
             (invariant.constant().accepts)(lease.value()),
+            (invariant.constant().covers_payload(lease.value(), old(view)@)),
             ready@ == lease.initialized_at(),
             index < invariant.constant().cells.len(),
             index == invariant.constant().index(old(owner)@.position),
@@ -381,6 +382,7 @@ impl<T> Cell<T> {
                 let ghost prior = window;
                 let tracked sealed;
                 let ghost original = lease;
+                let ghost entered = view@;
                 proof {
                     window.returner.agree(owner);
                     window.allocated_cell(key, index);
@@ -414,6 +416,7 @@ impl<T> Cell<T> {
                     };
                     cell.1 = Ghost((write.timestamp, view@));
                     let ghost metadata = (self.loc(), write.timestamp, view@);
+                    key.keep_payload_view(original.value(), entered, view@);
                     staged = CellLease { lease: original, write: Ghost(metadata) };
                     window.stage(prior, key, owner, index, view@, (sealed, Ghost(metadata)));
                     state = window.pack(key);
@@ -446,6 +449,8 @@ impl<T> Cell<T> {
             final(view)@.contains(old(view)@),
             removed.0@ == removed.1@.lease,
             (invariant.constant().accepts)(removed.0@.value()),
+            (invariant.constant().covers_payload(removed.0@.value(), removed.1@.stored_at())),
+            final(view)@.contains(removed.1@.stored_at()),
             removed.1@.loc() == self.loc(),
             result == removed.0@.pointer(), result.addr() != 0,
             final(view)@.contains(removed.0@.initialized_at()),

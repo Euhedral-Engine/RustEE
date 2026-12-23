@@ -662,15 +662,19 @@ impl FreeIds {
     #[verus_spec(out =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&IdStart::ready>,
             Tracked(floor): Tracked<Option<&bitmap_inventory::samples>>, Tracked(charge): Tracked<Option<epoch_charges::slots>>,
-            Tracked(sponsor): Tracked<Option<SlotActor>>
+            Tracked(sponsor): Tracked<Option<SlotActor>>, Tracked(backing): Tracked<Option<&BackingInvariant>>
             -> scanned: Tracked<(Option<IdLease>, Map<nat, WordObservation>, Option<MetadataVacancy>,
                 Option<bitmap_inventory::samples>, Ghost<Option<SweepResult>>, Option<epoch_charges::slots>,
                 Option<EpochAnchorNumber>, Option<CandidateLoan>, Option<SlotActor>)>
         requires self.wf(), bound <= self.capacity(), self.started(*ready), self.accepts_charge(charge),
-            sponsor.is_some() == charge.is_none(),
+            sponsor.is_some() == charge.is_none(), backing.is_some() == sponsor.is_some(),
             sponsor.is_some() ==> {
                     &&& CandidateLoan::accepts(sponsor.unwrap()) && self.proposal_registry().is_some()
                     &&& self.proposal_registry().unwrap().0 == sponsor.unwrap().instance_id()
+                    &&& backing.unwrap().constant().1 == self.proposal_registry().unwrap().1
+                    &&& backing.unwrap().constant().2 == sponsor.unwrap().instance_id()
+                    &&& backing.unwrap().namespace() != self.namespace()
+                    &&& backing.unwrap().namespace() != self.inventory_namespace()
                 },
             floor.is_some() ==> bound > 0 && floor.unwrap().instance_id() == self.inventory_id(),
         ensures
@@ -737,10 +741,14 @@ impl FreeIds {
                 length <= self.words@.len(), index <= length,
                 words@ == self.words@.subrange(0, length as int), self.missed(bound, index as nat, inspected),
                 self.started(*ready), self.accepts_charge(charge), pending_charge == charge,
-                pending_sponsor == sponsor, sponsor.is_some() == charge.is_none(),
+                pending_sponsor == sponsor, sponsor.is_some() == charge.is_none(), backing.is_some() == sponsor.is_some(),
                 sponsor.is_some() ==> {
                     &&& CandidateLoan::accepts(sponsor.unwrap()) && self.proposal_registry().is_some()
                     &&& self.proposal_registry().unwrap().0 == sponsor.unwrap().instance_id()
+                    &&& backing.unwrap().constant().1 == self.proposal_registry().unwrap().1
+                    &&& backing.unwrap().constant().2 == sponsor.unwrap().instance_id()
+                    &&& backing.unwrap().namespace() != self.namespace()
+                    &&& backing.unwrap().namespace() != self.inventory_namespace()
                 },
                 initial == old(vs)@, vs@.contains(initial),
                 Self::scanned_in(inspected, initial, vs@),
@@ -773,7 +781,7 @@ impl FreeIds {
             }
             let selected = {
                 proof_with! { Tracked(&mut *vs), Tracked(ready), Tracked(self.inventory.borrow()),
-                Tracked(previous), Tracked(pending_charge), Tracked(pending_sponsor) => Tracked(attempt) }
+                Tracked(previous), Tracked(pending_charge), Tracked(pending_sponsor), Tracked(backing) => Tracked(attempt) }
                 Self::claim_word(word, mask)
             };
             proof! {
@@ -868,15 +876,20 @@ impl FreeIds {
     #[verus_spec(out =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&IdStart::ready>,
             Tracked(inventory): Tracked<&Inventory>, Tracked(prior): Tracked<Option<&bitmap_inventory::samples>>,
-            Tracked(charge): Tracked<Option<epoch_charges::slots>>, Tracked(sponsor): Tracked<Option<SlotActor>>
+            Tracked(charge): Tracked<Option<epoch_charges::slots>>, Tracked(sponsor): Tracked<Option<SlotActor>>,
+            Tracked(backing): Tracked<Option<&BackingInvariant>>
             -> held: Tracked<(Option<IdLease>, Option<WordObservation>, Option<MetadataVacancy>,
                 Option<bitmap_inventory::samples>, Option<epoch_charges::slots>, Option<EpochAnchorNumber>,
                 Ghost<(nat, nat, Option<WordConflict>)>, Option<CandidateLoan>, Option<SlotActor>)>
         requires word.wf(), word.matches_inventory(inventory), inventory.accepts_charge(charge),
-            sponsor.is_some() == charge.is_none(),
+            sponsor.is_some() == charge.is_none(), backing.is_some() == sponsor.is_some(),
             sponsor.is_some() ==> {
                     &&& CandidateLoan::accepts(sponsor.unwrap()) && inventory.proposal_registry().is_some()
                     &&& inventory.proposal_registry().unwrap().0 == sponsor.unwrap().instance_id()
+                    &&& backing.unwrap().constant().1 == inventory.proposal_registry().unwrap().1
+                    &&& backing.unwrap().constant().2 == sponsor.unwrap().instance_id()
+                    &&& backing.unwrap().namespace() != word.namespace()
+                    &&& backing.unwrap().namespace() != inventory.namespace()
                 },
             ready.instance_id() == word.start_id(),
             prior.is_some() ==> prior.unwrap().instance_id() == inventory.id(),
@@ -963,10 +976,14 @@ impl FreeIds {
             invariant word.wf(), word.matches_inventory(inventory), initial == old(vs)@, vs@.contains(initial),
                 ready.instance_id() == word.start_id(),
                 inventory.accepts_charge(charge), pending_charge == charge,
-                pending_sponsor == sponsor, sponsor.is_some() == charge.is_none(),
+                pending_sponsor == sponsor, sponsor.is_some() == charge.is_none(), backing.is_some() == sponsor.is_some(),
                 sponsor.is_some() ==> {
                     &&& CandidateLoan::accepts(sponsor.unwrap()) && inventory.proposal_registry().is_some()
                     &&& inventory.proposal_registry().unwrap().0 == sponsor.unwrap().instance_id()
+                    &&& backing.unwrap().constant().1 == inventory.proposal_registry().unwrap().1
+                    &&& backing.unwrap().constant().2 == sponsor.unwrap().instance_id()
+                    &&& backing.unwrap().namespace() != word.namespace()
+                    &&& backing.unwrap().namespace() != inventory.namespace()
                 },
                 previous.witnessed(word.identity(), word.loc()), previous.bits() == current,
                 first <= previous.at(), vs@.contains(previous.view),
@@ -1023,7 +1040,7 @@ impl FreeIds {
             proof_decl! { let ghost entered = vs@; }
             let attempt = {
                 proof_with! { Tracked(&mut *vs), Tracked(ready), Tracked(inventory),
-                Tracked(pending_charge), Tracked(&previous), Tracked(pending_sponsor) => Tracked(claim) }
+                Tracked(pending_charge), Tracked(&previous), Tracked(pending_sponsor), Tracked(backing) => Tracked(claim) }
                 word.claim(current, bit)
             };
             match attempt {

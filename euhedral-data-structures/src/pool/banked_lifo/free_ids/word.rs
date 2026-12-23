@@ -20,7 +20,7 @@ use crate::pool::trusted::history::{advance, contiguous, last_is_unique, last_of
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::IdStart;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::backings::BackingInvariant;
+use super::super::trusted::backings::{BackingInvariant, BackingPred};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::epoch_anchors::EpochAnchorNumber;
 #[cfg(verus_keep_ghost)]
@@ -48,6 +48,8 @@ use super::proof::verus::progress::{ObservedWord, WordConflict};
 use super::{ceil_words, prefix_mask, prefix_mask_bits};
 #[cfg(verus_keep_ghost)]
 pub(in crate::pool::banked_lifo) use proof::CandidateLoan;
+#[cfg(verus_keep_ghost)]
+use vstd::open_atomic_invariant_in_proof;
 
 #[cfg(verus_keep_ghost)]
 mod proof;
@@ -370,17 +372,22 @@ impl FreeWord {
     #[verus_spec(out =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&IdStart::ready>,
             Tracked(inventory): Tracked<&Inventory>, Tracked(charge): Tracked<Option<epoch_charges::slots>>,
-            Tracked(previous_read): Tracked<&ObservedWord>, Tracked(sponsor): Tracked<Option<SlotActor>>
+            Tracked(previous_read): Tracked<&ObservedWord>, Tracked(sponsor): Tracked<Option<SlotActor>>,
+            Tracked(backing): Tracked<Option<&BackingInvariant>>
             -> receipt: Tracked<(
                 Option<IdLease>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>,
                 Option<MetadataVacancy>, Option<bitmap_inventory::samples>, Option<epoch_charges::slots>,
                 Option<EpochAnchorNumber>, ObservedWord, Option<CandidateLoan>, Option<SlotActor>,
             )>
         requires self.wf(), self.matches_inventory(inventory), inventory.accepts_charge(charge),
-            sponsor.is_some() == charge.is_none(),
+            sponsor.is_some() == charge.is_none(), backing.is_some() == sponsor.is_some(),
             sponsor.is_some() ==> {
                 &&& CandidateLoan::accepts(sponsor.unwrap()) && inventory.proposal_registry().is_some()
                 &&& inventory.proposal_registry().unwrap().0 == sponsor.unwrap().instance_id()
+                &&& backing.unwrap().constant().1 == inventory.proposal_registry().unwrap().1
+                &&& backing.unwrap().constant().2 == sponsor.unwrap().instance_id()
+                &&& backing.unwrap().namespace() != self.namespace()
+                &&& backing.unwrap().namespace() != inventory.namespace()
             },
             bit < 64, has_bit(expected, bit), ready.instance_id() == self.start_id(),
             previous_read.witnessed(self.identity(), self.loc()),
@@ -435,7 +442,7 @@ impl FreeWord {
                     && load_timestamp_in_view(receipt@.6.point, old(vs)@, receipt@.6.view, receipt@.6.at())
                     && update_fail(receipt@.1@.0, receipt@.1@.1, old(vs)@, final(vs)@, actual, Ordering::Relaxed, receipt@.1@.2),
             },
-        opens_invariants [self.namespace(), inventory.namespace()]
+        opens_invariants iset![self.namespace(), inventory.namespace()].union(MetadataVacancy::retirement_namespaces(backing))
         no_unwind
     )]
     pub(super) fn claim(&self, expected: u64, bit: u32) -> Result<u64, u64> {
@@ -453,6 +460,7 @@ impl FreeWord {
         }
         let result = verus_exec_expr! {{
             let tracked credit = create_open_invariant_credit();
+            let tracked backing_credit = create_open_invariant_credit();
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => state => {
                 let tracked (mut point, (mut free, (stamps, (mut ready, (bitmap, mut writes))))) = state;
@@ -491,7 +499,13 @@ impl FreeWord {
                                 inventory.reserve_epoch(credit, bitmap, change, charge.tracked_unwrap());
                             (bitmap, observed, occupation, census, Some(anchor), Some(number), None)
                         } else {
-                            let tracked (bitmap, observed, occupation, census, proposal) = inventory.reserve(credit, bitmap, change, sponsor.tracked_unwrap());
+                            let tracked backing = *backing.tracked_borrow();
+                            let tracked reserved;
+                            open_atomic_invariant_in_proof!(backing_credit => backing.inner() => registered => {
+                                BackingPred::opened(backing.constant(), &registered);
+                                reserved = inventory.reserve(credit, bitmap, change, sponsor.tracked_unwrap(), &mut registered);
+                            });
+                            let tracked (bitmap, observed, occupation, census, proposal) = reserved;
                             (bitmap, observed, occupation, census, None, None, Some(proposal))
                         };
                         retained_charge = None;

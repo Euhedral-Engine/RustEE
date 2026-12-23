@@ -123,13 +123,44 @@ cannot be present at the later sample, even if the same index has been
 reserved again.
 [Bitmap occupation history](../../src/pool/banked_lifo/free_ids/verus/inventory/history.rs)
 
+Debt checkout places the actual paying actor in shared backing custody.
+Its ticket names the predecessor's exact bitmap occupation and debt key.
+The cohort sample can charge that first position while the occupation is
+live. If the final decrement has returned the bitmap slot, the position
+stays booked until discharge, and that birth is no longer billable.
+Discharge consumes the ticket and returns the original actor.
+[First-position custody](../../src/pool/banked_lifo/verus/backings/first_positions.rs)
+
+The successful record bitmap reservation books a proposal in the same
+backing position. Installation spends its ticket at the winning root
+comparison. Rejection or retirement spends it when the record's release
+evidence returns the original actor. A returned bitmap slot can stop
+contributing to the census before its proposal ticket is collected. The
+cohort RMW checks both ticket kinds against the same backing snapshot,
+so a proposal and a checked-out payment cannot charge the same position.
+[Proposal custody](../../src/pool/banked_lifo/verus/proposal_custody.rs)
+
+A later cohort RMW can confirm which actor paid an earlier predecessor.
+The caller lends the committed debt and the discharge receipt from
+settlement. The sampled ledger checks the same debt key and records
+that the actor's payment position has ended. After a final decrement,
+the receipt's bitmap sample also establishes a lower bound on this
+RMW's bitmap revision, so the proof can rule out the paid birth at its
+old index even after reuse.
+[Historical payment](../../src/pool/banked_lifo/tagged/cohort/sample/proof/verus/payment_history.rs)
+
 A nonfinal decrement can leave a raw pin or an earlier admitted member
 holding the predecessor. The later cohort sample matches the recorded
 payment to the exact live bitmap occupation. It can charge a raw
-position when the sampled lane still names the same record incarnation.
+position when the sampled lane names the same publication and bitmap
+occupation. The raw pin records the occupation when acquired. Its lane
+remains charged until the reference is released or converted to ordinary
+ownership. A final rejected release keeps the lane charged until the
+bitmap return. Rejected records and surviving raw pins draw their charge
+from that same lane, so one second position identifies one occupation.
 A caller can also lend a live counted membership, its admitted actor,
-and the actor's idle raw right. That right excludes a raw pin in the
-same second position at this sample.
+and the actor's idle raw right. This excludes both raw-backed charges in
+that member's second position at the sample.
 [Surviving references](../../src/pool/banked_lifo/tagged/cohort/sample/proof/verus/survivors.rs)
 
 An actor returned to the Remove caller is distinct from actors in

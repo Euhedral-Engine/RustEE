@@ -16,7 +16,7 @@ use super::refs_model::{
     CoverageUpdate, RecordPublication, ReferenceUnits, RejectedBirth, RejectedCoverage,
 };
 use super::rejected_records::{RejectedKey, RejectedRecord};
-use super::slot_actors::{RawActorRight, RawLaneCensus, SlotActorCatalog};
+use super::slot_actors::{RawActorRight, RawLaneCensus, SlotActor, SlotActorCatalog};
 
 euhedral_weak_memory::objective_tokens!(backings {
     Instance,
@@ -27,10 +27,16 @@ euhedral_weak_memory::objective_tokens!(backings {
     roots,
     rejected_rows,
     rejected_retirements,
-    rejected_handoffs
+    rejected_handoffs,
+    first_tickets
 });
 
+mod first_positions;
 mod operations;
+
+pub(in crate::pool::banked_lifo) use first_positions::{
+    FirstPosition, FirstPositionKind, FirstPositionTicket,
+};
 
 verus! {
 
@@ -183,6 +189,7 @@ pub ghost struct BackingLedger {
     pub rejected_edits: Map<(RejectedKey, nat), CoverageUpdate>,
     pub retiring_raw: Map<RejectedKey, RawActorRight>,
     pub retired_rejections: Map<RejectedKey, (bitmap_inventory::samples, nat)>,
+    pub first_positions: Map<nat, FirstPosition>,
 }
 
 impl BackingLedger {
@@ -278,10 +285,10 @@ impl BackingPred {
         requires raw.instance_id() == catalog.id(), raw.value().is_empty(),
         ensures registry.constant().0 == budget, registry.constant().2 == catalog.id(), registry.namespace() == namespace,
     {
-        let tracked (Tracked(instance), Tracked(ledger), _, _, _, _, _, _, _) =
+        let tracked (Tracked(instance), Tracked(ledger), _, _, _, _, _, _, _, _) =
             backings::Instance::new(budget, catalog.id(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(),
                 Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(),
-                Map::tracked_empty());
+                Map::tracked_empty(), Map::tracked_empty());
         let ghost id = instance.id();
         let tracked state = (instance, (ledger, (catalog, raw)));
         Self::seal_rejected_census(state);
@@ -330,6 +337,10 @@ tokenized_state_machine! {
             pub rejected_raw_rights: Map<RejectedKey, RawActorRight>,
             #[sharding(persistent_map)]
             pub rejected_retirements: Map<RejectedKey, (OccupationId, nat)>,
+            #[sharding(map)]
+            pub first_tickets: Map<nat, FirstPosition>,
+            #[sharding(storage_map)]
+            pub first_actors: Map<nat, SlotActor>,
         }
 
         #[invariant]
@@ -384,7 +395,7 @@ tokenized_state_machine! {
                 init catalog = catalog;
                 init state = BackingLedger { rights: Map::empty(), roles: Map::empty(), members: Map::empty(), issues: Map::empty(), roots: Map::empty(), editing: None, rejected: Map::empty(),
                     rejected_origins: Map::empty(), rejected_edits: Map::empty(), retiring_raw: Map::empty(),
-                    retired_rejections: Map::empty() };
+                    retired_rejections: Map::empty(), first_positions: Map::empty() };
                 init charges = Map::empty();
                 init members = Set::empty();
                 init handles = Map::empty();
@@ -400,7 +411,67 @@ tokenized_state_machine! {
                 init rejected_returns = Map::empty();
                 init rejected_raw_rights = Map::empty();
                 init rejected_retirements = Map::empty();
+                init first_tickets = Map::empty();
+                init first_actors = Map::empty();
             }
+        }
+
+        #[invariant]
+        pub fn first_positions_match(&self) -> bool {
+            &&& self.state.first_positions == self.first_tickets
+            &&& self.first_actors.dom() == self.first_tickets.dom()
+            &&& forall|id: nat| #[trigger] self.first_tickets.dom().contains(id) ==> {
+                let position = self.first_tickets[id];
+                &&& self.first_actors[id] == position.actor
+                &&& position.actor.key() == id && position.actor.instance_id() == self.catalog
+                &&& position.permits()
+            }
+        }
+
+        transition! {
+            lodge_first(id: nat, position: FirstPosition) {
+                require(!pre.state.first_positions.dom().contains(id));
+                require(position.actor.key() == id && position.actor.instance_id() == pre.catalog);
+                require(position.permits());
+                add first_tickets += [id => position];
+                deposit first_actors += [id => position.actor];
+                update state = BackingLedger { first_positions: pre.state.first_positions.insert(id, position), ..pre.state };
+            }
+        }
+
+        transition! {
+            collect_first(id: nat, position: FirstPosition) {
+                remove first_tickets -= [id => position];
+                withdraw first_actors -= [id => position.actor];
+                assert(position.actor.key() == id && position.actor.instance_id() == pre.catalog);
+                update state = BackingLedger { first_positions: pre.state.first_positions.remove(id), ..pre.state };
+            }
+        }
+
+        property! {
+            borrow_first_actor(id: nat) {
+                require(pre.state.first_positions.dom().contains(id));
+                let position = pre.state.first_positions[id];
+                guard first_actors >= [id => position.actor];
+                assert(position.actor.key() == id && position.actor.instance_id() == pre.catalog);
+            }
+        }
+
+        property! {
+            check_first_ticket(id: nat, position: FirstPosition) {
+                have first_tickets >= [id => position];
+                assert(pre.state.first_positions.get(id) == Some(position));
+            }
+        }
+
+        #[inductive(lodge_first)]
+        fn lodge_first_inductive(pre: Self, post: Self, id: nat, position: FirstPosition) {
+            assert(post.first_actors.dom() =~= post.first_tickets.dom());
+        }
+
+        #[inductive(collect_first)]
+        fn collect_first_inductive(pre: Self, post: Self, id: nat, position: FirstPosition) {
+            assert(post.first_actors.dom() =~= post.first_tickets.dom());
         }
 
         #[invariant]

@@ -91,7 +91,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         padded_inner(self.shared).pool
     }
 
-    pub(super) proof fn expose_growing_recycler(&self)
+    pub(in crate::queues::core::assembly) proof fn expose_growing_recycler(&self)
         ensures self.growing_recycler() == padded_inner(self.shared).pool,
     {}
 
@@ -131,6 +131,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         &&& sees_latest(right.word(), view, right.tip())
         &&& self.growing_recycler().ring_matches(ring)
         &&& (ring.constant().accepts)(predecessor.chunk_value())
+        &&& ring.constant().covers_payload(predecessor.chunk_value(), view)
         &&& return_side.id() == ring.constant().tail_owner
         &&& !return_side@.pending
         &&& view.contains(return_side@.view)

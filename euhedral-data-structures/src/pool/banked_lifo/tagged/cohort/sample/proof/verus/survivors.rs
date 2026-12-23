@@ -5,7 +5,7 @@ use crate::pool::banked_lifo::trusted::debt_calls::DebtKey;
 use crate::pool::banked_lifo::trusted::id_model::OccupationId;
 use crate::pool::banked_lifo::trusted::root_records::RootDependency;
 use crate::pool::banked_lifo::trusted::slot_actors::{
-    ParkedActors, RawLaneCensus, SlotActorCatalog,
+    ParkedActors, RawLane, RawLaneCensus, SlotActorCatalog,
 };
 use crate::pool::banked_lifo::trusted::{ActorPhase, CohortRoots, RawActorRight, SlotActor};
 use euhedral_weak_memory::thread_view::ThreadView;
@@ -129,8 +129,9 @@ impl CohortCensus {
         let remainder = self.predecessors().live_remainder(key);
         if remainder.is_some() {
             let (origin, publication) = remainder.unwrap();
-            if self.live_raw_lanes().get(actor) == Some(origin) {
-                Some(((actor, 1nat), publication.binding.occupation))
+            let occupation = publication.binding.occupation;
+            if self.raw_lanes().get(actor) == Some(RawLane { origin, occupation }) {
+                Some(((actor, 1nat), occupation))
             } else { None }
         } else { None }
     }
@@ -144,6 +145,7 @@ impl CohortCensus {
             let member = self.member_remainder_position().unwrap();
             &&& Some(member.occupation) == self.predecessors().occupation(member.debt)
             &&& member.actor < capacity && !self.parked().dom().contains(member.actor)
+            &&& !self.raw_lanes().dom().contains(member.actor)
         },
     {
         let predecessors = self.predecessors();
@@ -166,9 +168,17 @@ impl CohortCensus {
         self.project_member_authority(source.survivor, capacity);
         if self.member_remainder_position().is_some() {
             let member = self.member_remainder_position().unwrap();
-            assert(!self.live_raw_lanes().dom().contains(member.actor));
+            assert(!self.raw_lanes().dom().contains(member.actor));
         }
     }
+
+    /// Two records can share a raw charge only if they name the same bitmap occupation.
+    pub(in crate::pool::banked_lifo) proof fn same_raw_remainder_position(
+        self, first: DebtKey, second: DebtKey, actor: nat,
+    )
+        requires self.raw_remainder_position(first, actor).is_some(), self.raw_remainder_position(second, actor).is_some(),
+        ensures self.raw_remainder_position(first, actor) == self.raw_remainder_position(second, actor),
+    {}
 
     pub(in crate::pool::banked_lifo) proof fn project_raw_remainder(
         self, source: CensusSource<'_>, head: (InstanceId, nat, InstanceId),
@@ -180,12 +190,13 @@ impl CohortCensus {
             &&& position.0 == (actor, 1nat)
             &&& actor < capacity && !self.parked().dom().contains(actor)
             &&& Some(position.1) == self.predecessors().occupation(key)
+            &&& self.raw_lanes()[actor].occupation == position.1
         },
     {
         let predecessors = self.predecessors();
         predecessors.project(root, self.records(), source.debts.constant());
         if self.raw_remainder_position(key, actor).is_some() {
-            assert(self.live_raw_lanes().dom().contains(actor));
+            assert(self.raw_lanes().dom().contains(actor));
             assert(predecessors.ledger().discharged.dom().contains(key));
         }
     }

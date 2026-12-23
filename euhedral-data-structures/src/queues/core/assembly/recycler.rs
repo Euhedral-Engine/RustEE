@@ -1,0 +1,36 @@
+// verus: proven
+//! Startup custody for both sides of the real chunk recycler.
+
+use super::{Chunk, Core, SlotStorage};
+use crate::queues::verus::chunk_window::{RingInvariant, SideRight};
+use euhedral_weak_memory::thread_view::ViewSeen;
+use vstd::prelude::*;
+
+verus! {
+
+pub(in crate::queues) type RecyclerStart<T, S> = (
+    RingInvariant<Chunk<T, S>>, SideRight, SideRight, ViewSeen,
+);
+
+impl<T, S: SlotStorage<T>> Core<T, S> {
+    pub(in crate::queues) open spec fn starts_recycler(
+        &self, max: usize, start: RecyclerStart<T, S>,
+    ) -> bool {
+        let (ring, take, give, seen) = start;
+        &&& self.growing_recycler().ring_matches(ring)
+        &&& self.growing_recycler().max_spec() == max
+        &&& ring.constant().accepts == (|_: Chunk<T, S>| true)
+        &&& ring.constant().required_view == (|_: Chunk<T, S>| None)
+        &&& ring.namespace() == 1
+        &&& ring.constant().head_owner == take.id()
+        &&& ring.constant().tail_owner == give.id()
+        &&& ring.constant().head_owner != ring.constant().tail_owner
+        &&& take@.allocating && !give@.allocating
+        &&& take@.position == 0 && give@.position == 0
+        &&& take@.peer_position == 0 && give@.peer_position == 0
+        &&& !take@.pending && !give@.pending
+        &&& take@.view == seen@ && give@.view == seen@
+    }
+}
+
+} // verus!

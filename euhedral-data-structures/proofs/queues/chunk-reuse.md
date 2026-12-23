@@ -54,7 +54,9 @@ The receipts tie the input and recovered Box values to that lease.
 [Bounded FIFO custody](../../src/queues/verus/bounded_fifo.rs) moves the
 lease into the vacant rear ticket and returns the exact right at the front.
 The invariant's fixed payload predicate holds for every staged or published box.
-Callers establish it on return and receive it with a recovered box.
+A return also covers any view required by that payload. The ring retains that
+floor at its exact cell write. An allocator that acquires the published tail
+imports the floor before taking the matching box.
 
 Verus checks these operations on the native atomic path. The native path
 uses the same relaxed cell accesses and release/acquire cursor accesses as
@@ -93,8 +95,10 @@ The [queue callers](../../src/queues/core.rs) must supply exclusive
 operation rights and preserve each side's view across a handoff. The
 consumer role or multi-consumer claim must carry the return right. The
 producer role or resize claim must carry the allocation right. The
-[current Core constructor](../../src/queues/core/assembly.rs) discards the
-recycler's initial rights and uses an unrestricted payload predicate.
+[Core constructor](../../src/queues/core/assembly.rs) returns the original ring,
+its two distinct idle rights, and their initialization view to checked callers.
+Public growing queue construction still needs to assign those rights to their
+roles. Its recycler currently uses an unrestricted payload predicate.
 The live growing caller must show that all other predecessor slots are
 vacant and that every tagged payload cell is uninitialized. It must carry
 those rights, the selected slot's EMPTY history, and the successor's

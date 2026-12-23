@@ -100,8 +100,8 @@ pub(in crate::pool::banked_lifo) open spec fn sampled_rejection(census: CohortCe
 pub(in crate::pool::banked_lifo) open spec fn sampled_rejected_payer(census: CohortCensus, actor: nat) -> bool {
     let lanes = census.raw_lanes();
     &&& lanes.dom().contains(actor)
-    &&& sampled_rejection(census, lanes[actor])
-    &&& census.rejected()[lanes[actor]].payers().contains(actor)
+    &&& sampled_rejection(census, lanes[actor].origin)
+    &&& census.rejected()[lanes[actor].origin].payers().contains(actor)
 }
 
 pub(in crate::pool::banked_lifo) proof fn rejected_positions(
@@ -114,13 +114,14 @@ pub(in crate::pool::banked_lifo) proof fn rejected_positions(
         forall|payer: (nat, nat)| #[trigger] positions.dom().contains(payer)
             <==> payer.1 == 1 && sampled_rejected_payer(*census, payer.0),
         forall|payer: (nat, nat)| positions.dom().contains(payer) ==> {
-            let key = census.raw_lanes()[payer.0];
+            let key = census.raw_lanes()[payer.0].origin;
             &&& #[trigger] positions[payer] == census.rejected()[key].binding.occupation
+            &&& positions[payer] == census.raw_lanes()[payer.0].occupation
             &&& Revision::of(census.records()).has_occupation(positions[payer])
         },
         forall|key: RejectedKey| #[trigger] sampled_rejection(*census, key) ==>
             exists|actor: nat| #[trigger] positions.dom().contains((actor, 1nat))
-                && census.raw_lanes().get(actor) == Some(key)
+                && census.raw_lanes().get(actor) == Some(census.rejected()[key].lane())
                 && census.rejected()[key].payers().contains(actor)
                 && positions[(actor, 1nat)] == census.rejected()[key].binding.occupation,
 {
@@ -128,7 +129,7 @@ pub(in crate::pool::banked_lifo) proof fn rejected_positions(
     let billable = lanes.dom().filter(|actor: nat| sampled_rejected_payer(*census, actor));
     let second = |actor: nat| (actor, 1nat);
     let positions = Map::new(billable.map(second), |payer: (nat, nat)| {
-        census.rejected()[lanes[payer.0]].binding.occupation
+        census.rejected()[lanes[payer.0].origin].binding.occupation
     });
     assert forall|payer: (nat, nat)| #[trigger] positions.dom().contains(payer)
         <==> payer.1 == 1 && sampled_rejected_payer(*census, payer.0) by {
@@ -145,23 +146,27 @@ pub(in crate::pool::banked_lifo) proof fn rejected_positions(
     let allowed = Set::<nat>::range(0, capacity as nat).difference(census.available());
     assert forall|payer: (nat, nat)| #[trigger] positions.dom().contains(payer) implies {
         &&& record_positions(allowed).contains(payer)
-        &&& positions[payer] == census.rejected()[lanes[payer.0]].binding.occupation
+        &&& positions[payer] == census.rejected()[lanes[payer.0].origin].binding.occupation
+        &&& positions[payer] == lanes[payer.0].occupation
         &&& Revision::of(census.records()).has_occupation(positions[payer])
     } by {
         let actor = payer.0;
         assert(sampled_rejected_payer(*census, actor));
+        let key = lanes[actor].origin;
+        assert(census.rejected()[key].payers().contains(actor));
+        assert(lanes[actor] == census.rejected()[key].lane());
         assert(allowed.contains(actor));
         record_position_present(allowed, payer);
-        assert(positions[payer] == census.rejected()[lanes[actor]].binding.occupation);
+        assert(positions[payer] == census.rejected()[lanes[actor].origin].binding.occupation);
     }
     assert forall|key: RejectedKey| #[trigger] sampled_rejection(*census, key) implies
         exists|actor: nat| #[trigger] positions.dom().contains((actor, 1nat))
-            && lanes.get(actor) == Some(key) && census.rejected()[key].payers().contains(actor)
+            && lanes.get(actor) == Some(census.rejected()[key].lane()) && census.rejected()[key].payers().contains(actor)
             && positions[(actor, 1nat)] == census.rejected()[key].binding.occupation by {
         let row = census.rejected()[key];
         assert(row.valid(key));
         let actor = row.payer(key);
-        assert(lanes.get(actor) == Some(key));
+        assert(lanes.get(actor) == Some(census.rejected()[key].lane()));
         assert(sampled_rejected_payer(*census, actor));
         let payer = second(actor);
         assert(positions.dom().contains(payer));
@@ -170,7 +175,27 @@ pub(in crate::pool::banked_lifo) proof fn rejected_positions(
     positions
 }
 
-/// The paying helper's proposal position is occupied until it finishes settling the predecessor.
+/// A rejected record and a surviving raw reference use the same canonical second position.
+pub(in crate::pool::banked_lifo) proof fn rejected_charge_matches_raw_remainder(
+    tracked census: &CohortCensus, source: CensusSource<'_>, head: (InstanceId, nat, InstanceId),
+    capacity: u32, available: u32, root: CohortRoots::messages, debt: DebtKey, actor: nat,
+)
+    requires
+        census.at(source, head, capacity, available, root),
+        sampled_rejected_payer(*census, actor),
+        census.raw_remainder_position(debt, actor).is_some(),
+    ensures
+        census.raw_remainder_position(debt, actor) == Some(((actor, 1nat),
+            census.rejected()[census.raw_lanes()[actor].origin].binding.occupation)),
+{
+    let charges = rejected_positions(census, source, head, capacity, available, root);
+    let position = (actor, 1nat);
+    assert(charges.dom().contains(position));
+    census.project_raw_remainder(source, head, capacity, available, root, debt, actor);
+    assert(charges[position] == census.raw_remainder_position(debt, actor).unwrap().1);
+}
+
+/// The paying helper holds its first position through predecessor settlement.
 pub(in crate::pool::banked_lifo) proof fn live_payment_position(
     tracked census: &CohortCensus, source: CensusSource<'_>, head: (InstanceId, nat, InstanceId),
     capacity: u32, available: u32, root: CohortRoots::messages, key: DebtKey,
@@ -182,7 +207,9 @@ pub(in crate::pool::banked_lifo) proof fn live_payment_position(
         record_positions(Set::<nat>::range(0, capacity as nat).difference(census.available()))
             .contains(census.predecessors().payment_position(key).unwrap().0),
         Revision::of(census.records()).has_occupation(census.predecessors().payment_position(key).unwrap().1),
+        !census.proposals().dom().contains(census.predecessors().payment_position(key).unwrap().0),
 {
+    census.payment_position_excludes_proposal(source, head, capacity, available, root, key);
     let predecessors = census.predecessors();
     predecessors.project(root, census.records(), source.debts.constant());
     predecessors.project_payment_position(key, head.0, capacity, census.parked());
