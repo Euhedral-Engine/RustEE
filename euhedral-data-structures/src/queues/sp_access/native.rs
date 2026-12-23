@@ -32,6 +32,9 @@ mod resize;
 mod single_producer;
 mod steps;
 
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) use steps::won_ledger;
+
 use std::sync::atomic::Ordering;
 
 use euhedral_weak_memory::atomic_weak::{PAtomicWeakBool, PAtomicWeakI64};

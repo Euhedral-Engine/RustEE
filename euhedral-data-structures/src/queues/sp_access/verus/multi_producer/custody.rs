@@ -321,6 +321,8 @@ impl<T, S: SlotStorage<T>> ChunkGenerations<T, S> {
             final(self).chunk() == old(self).chunk(),
             final(self).tip() == old(self).tip(),
             final(self).staged() == Some(write.timestamp),
+            final(self).holds(write.timestamp),
+            final(self).lease(write.timestamp) == lease,
             old(self).generation_at(old(self).tip()) < write.timestamp,
             final(self).generation_at(final(self).tip()) == old(self).generation_at(old(self).tip()),
     {

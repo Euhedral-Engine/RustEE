@@ -11,8 +11,9 @@ use vstd::prelude::*;
 use super::super::verus::{
     ChunkGenerations, HeadRight, MpEpochHistory, MpQueueWords, MpTailHistory, ResizeClaim,
     ResizeSample, TailReservation, TicketEvidence, TicketObservation, claim_ticket_unfrozen,
-    claim_won, epoch_loaded, epoch_tip_bound, finish_won, freeze_ticket_frozen, freeze_won,
-    install_won, producer_state, producer_state_valid, renewal_won, state_later, tail_loaded,
+    claim_won, epoch_loaded, epoch_position_bound, epoch_tip_bound, finish_won,
+    freeze_ticket_frozen, freeze_won, install_won, producer_state, producer_state_valid,
+    renewal_won, state_later, tail_loaded,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::core_config::Config;
@@ -187,11 +188,24 @@ impl QueueWord {
                 &&& renewed.0@.unwrap().recorded(*final(epoch), final(view)@)
                 &&& renewed.0@.unwrap().observation().ticket == result.0
                 &&& renewed.0@.unwrap().observation().word == words.epoch()
+                &&& final(epoch).loc() == old(epoch).loc()
+                &&& final(epochs).positions().contains_key(renewed.0@.unwrap().observation().stamp)
+                &&& represents(result.0, final(epochs).positions()[renewed.0@.unwrap().observation().stamp])
+                &&& final(epochs).positions()[renewed.0@.unwrap().observation().stamp] % 2 == 0
+                &&& tail.hist().is_max_timestamp(tail_read.observation().stamp) ==> {
+                    &&& progress.positions().contains_key(tail_read.observation().stamp)
+                    &&& final(epochs).positions()[renewed.0@.unwrap().observation().stamp]
+                        <= progress.positions()[tail_read.observation().stamp] + window
+                }
                 &&& producer_state(*progress, *tail, *final(epochs), *final(epoch), *head,
                     window, final(view)@)
             },
-            result.1.is_err() ==> producer_state(*progress, *tail, *final(epochs),
-                *final(epoch), *head, window, final(view)@),
+            result.1.is_err() ==> {
+                &&& *final(epoch) == *old(epoch)
+                &&& *final(epochs) == *old(epochs)
+                &&& producer_state(*progress, *tail, *final(epochs), *final(epoch), *head,
+                    window, final(view)@)
+            },
         opens_invariants none
         no_unwind
     )]
@@ -221,6 +235,13 @@ impl QueueWord {
             if result.is_ok() {
                 renewal_won(*progress, *tail, epochs_before, epoch_before, *head, window, *epochs,
                     *epoch, before, view@, current, next, event, head_read, renewal.unwrap());
+                epochs.positions_cover(*epoch);
+                epochs.represents_observed(*epoch, renewal.unwrap(), view@);
+                producer_state_valid(*progress, *tail, *epochs, *epoch, *head, window, view@);
+                if tail.hist().is_max_timestamp(tail_read.observation().stamp) {
+                    epoch_position_bound(*progress, *tail, *epochs, *epoch, *head, window, view@,
+                        renewal.unwrap().observation().stamp, tail_read.observation().stamp);
+                }
             } else {
                 state_later(*progress, *tail, epochs_before, epoch_before, *head, window, before,
                     view@);
@@ -285,9 +306,14 @@ impl QueueWord {
                     &&& producer_state(*final(progress), *final(tail), *epochs, *epoch, *head,
                         window, final(view)@)
                 },
-                Err(_) => producer_state(*final(progress), *final(tail), *epochs, *epoch, *head,
-                    window, final(view)@),
+                Err(_) => {
+                    &&& *final(progress) == *old(progress)
+                    &&& *final(tail) == *old(tail)
+                    &&& producer_state(*final(progress), *final(tail), *epochs, *epoch, *head,
+                        window, final(view)@)
+                },
             },
+            final(tail).loc() == old(tail).loc(),
         opens_invariants none
         no_unwind
     )]
@@ -369,6 +395,7 @@ impl QueueWord {
                     &&& claim.sample() == sample
                     &&& claim.head() == words.head()
                     &&& claim.freeze() == frozen.1@
+                    &&& frozen.1@.load_timestamp == sample.tail_stamp
                     &&& claim.installed().is_none()
                     &&& claim.linked().is_none()
                     &&& claim.frozen(*final(tail), final(view)@)
@@ -381,9 +408,14 @@ impl QueueWord {
                     &&& producer_state(*final(progress), *final(tail), *epochs, *epoch, *head,
                         window, final(view)@)
                 },
-                Err(_) => producer_state(*final(progress), *final(tail), *epochs, *epoch, *head,
-                    window, final(view)@),
+                Err(_) => {
+                    &&& *final(progress) == *old(progress)
+                    &&& *final(tail) == *old(tail)
+                    &&& producer_state(*final(progress), *final(tail), *epochs, *epoch, *head,
+                        window, final(view)@)
+                },
             },
+            final(tail).loc() == old(tail).loc(),
         opens_invariants none
         no_unwind
     )]
@@ -456,7 +488,9 @@ impl QueueWord {
             final(claim).installed() == Some((write@, final(view)@)),
             final(claim).frozen(*tail, final(view)@),
             final(view)@.contains(old(view)@),
+            final(epochs).positions().contains_key(write@.timestamp),
             final(epochs).positions()[write@.timestamp] == old(claim).sample().logical_tail + window,
+            final(epoch).loc() == old(epoch).loc(),
             sees_latest(*final(epoch), final(view)@, write@.timestamp),
             write@.message_view.contains(old(view)@),
             producer_state(*progress, *tail, *final(epochs), *final(epoch), *head, state_window,
@@ -527,6 +561,10 @@ impl QueueWord {
             final(view)@.contains(old(view)@),
             previous == claim.sample().ticket | RESIZING,
             exchange@.load_timestamp == claim.freeze().load_timestamp + 1,
+            previous & RESIZING != 0,
+            final(tail).loc() == old(tail).loc(),
+            update_success(*old(tail), *final(tail), old(view)@, final(view)@, previous,
+                wrapping_add(previous, RESIZING), Ordering::Release, exchange@),
             final(progress).positions() == old(progress).positions().insert(final(progress).tip(),
                 claim.sample().logical_tail + INCREMENT),
             producer_state(*final(progress), *final(tail), *epochs, *epoch, *head, window,
@@ -545,6 +583,7 @@ impl QueueWord {
             producer_state_valid(*progress, *tail, *epochs, *epoch, *head, window, before);
             reveal(INCREMENT);
             assert(INCREMENT == 2) by (compute_only);
+            freeze_ticket_frozen(claim.sample().ticket);
         }
         let previous = {
             proof_with! { Tracked(claim), Tracked(&mut *tail), Tracked(&mut *progress),

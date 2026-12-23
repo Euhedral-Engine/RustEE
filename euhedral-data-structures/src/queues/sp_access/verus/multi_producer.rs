@@ -27,9 +27,9 @@ pub(in crate::queues) use head_cover::{
     head_no_wrap, renewal_distance,
 };
 pub(in crate::queues) use producer_state::{
-    claim_ticket_unfrozen, claim_won, epoch_loaded, epoch_tip_bound, finish_won,
-    freeze_ticket_frozen, freeze_won, install_won, producer_state, producer_state_valid,
-    renewal_won, state_later, tail_loaded,
+    claim_ticket_unfrozen, claim_won, epoch_loaded, epoch_position_bound, epoch_tip_bound,
+    finish_won, freeze_ticket_frozen, freeze_won, install_won, producer_state,
+    producer_state_valid, renewal_won, state_later, tail_loaded,
 };
 
 use super::{MpEpochHistory, MpTailHistory, ProducerTickets, ticket_fields};

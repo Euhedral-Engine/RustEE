@@ -73,6 +73,27 @@ pub(in crate::queues) proof fn epoch_tip_bound(
     coherent_epoch_bounds(tails, tail, epochs, epoch, window, epochs.tip());
 }
 
+/// An epoch position is even, and at most one window above the tail position of the latest
+/// tail write.
+pub(in crate::queues) proof fn epoch_position_bound(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
+    epoch: AtomicPointsTo<i64>, head: HeadRight, window: int, view: ThreadView, e: nat,
+    tail_stamp: nat,
+)
+    requires
+        producer_state(tails, tail, epochs, epoch, head, window, view),
+        epochs.positions().contains_key(e), tail.hist().is_max_timestamp(tail_stamp),
+    ensures
+        epochs.positions()[e] % 2 == 0,
+        tails.positions().contains_key(tail_stamp),
+        epochs.positions()[e] <= tails.positions()[tail_stamp] + window,
+{
+    tails.positions_cover(tail);
+    assert(tails.tip() == tail_stamp);
+    assert(tails.positions().contains_key(tails.tip()));
+    coherent_epoch_bounds(tails, tail, epochs, epoch, window, e);
+}
+
 /// An even claim leaves the resizing bit of an unfrozen ticket clear.
 pub(in crate::queues) proof fn claim_ticket_unfrozen(current: i64, count: i64)
     requires current & RESIZING == 0, count % 2 == 0,
