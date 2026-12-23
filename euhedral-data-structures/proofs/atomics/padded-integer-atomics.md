@@ -25,7 +25,9 @@ mask for power-of-two lengths and the Euclidean remainder after signed
 callback or atomic mutation. Verified callers establish bounds and use
 nonempty arrays for raw mapping.
 
-Every integer physical slot starts at zero. A fill visits each logical
+Every integer physical slot starts at zero. The receipt of each load on a word or a slot
+holds the word's history, which records the initial value at the word's first timestamp, so a
+caller can relate a load to the initial value. A fill visits each logical
 element once in order, and a distinct padding namespace prevents the
 fill from writing padding. The slot methods borrow from fixed storage
 and the atomic operations themselves allocate no memory. A caller's
