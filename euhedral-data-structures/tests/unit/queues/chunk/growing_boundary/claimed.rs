@@ -52,7 +52,8 @@ pub(in crate::queues) proof fn first_life(
         final(seen)@.contains(old(seen)@),
         out.2.resource() == owner, out.0.valid(), out.0.key == guarded_key(out.1@, owner, out.2.id()),
         out.1@.slots() == 2, out.1@.first == 0, out.1@.initial == final(seen)@,
-        out.1@.cells[0] == TaggedSlot::<u64>::physical_cell(owner.chunk_value().slot_values()[0]),
+        forall |i: int| 0 <= i < 2 ==> #[trigger] out.1@.cells[i]
+            == TaggedSlot::<u64>::physical_cell(owner.chunk_value().slot_values()[i]),
         out.0.end == 0, out.0.consumed == 0, out.0.frozen.is_none(),
         out.1@ == initial_key(owner.chunk_value().slot_values(), final(seen)@, out.0.key.registry, out.3.id()),
         out.3.id() == out.0.key.reader, out.3@.floor == final(seen)@, out.3@.hold == Hold::Free, out.3@.consumed == 0,
@@ -62,8 +63,10 @@ pub(in crate::queues) proof fn first_life(
     let ghost slots = owner.chunk_value().slot_values();
     project_initial_tag(slots, initial, 0);
     let tracked (life, reader, consumer) = begin_tagged_life(slots, initial, seen, owner, 0);
-    tagged_physical_cell_matches(slots[0]);
-    slots[0].bounded_word_is_tag();
+    assert forall |i: int| 0 <= i < 2 implies #[trigger] TaggedSlot::<u64>::physical_cell(slots[i]) == slots[i].state.loc() by {
+        tagged_physical_cell_matches(slots[i]);
+        slots[i].bounded_word_is_tag();
+    };
     ThreadView::contains_trans(seen@, old(seen)@, initial.1@);
     life.points[0].get_timestamp_monotonic(seen@, initial.1@);
     (life, Ghost(tagged_key(slots, 0, seen@, life.key.registry, reader.id())), consumer, reader)

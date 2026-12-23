@@ -634,3 +634,27 @@ impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Single, S> {
         received
     }
 }
+
+verus! {
+
+impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
+    pub closed spec fn shares_producer(&self, other: &Self) -> bool {
+        self.arc() == other.arc() && other.carried().is_none()
+    }
+
+    pub(in crate::queues) proof fn shared_origin(&self, other: &Self)
+        requires self.shares_producer(other),
+        ensures self.arc() == other.arc(), other.carried().is_none(),
+    {}
+}
+
+} // verus!
+
+#[verus_verify]
+impl<T, S: SlotStorage<T>> Clone for Producer<T, Multi, S> {
+    #[verus_spec(handle => ensures self.shares_producer(&handle),
+        handle.requested_bounded_capacity() == self.requested_bounded_capacity())]
+    fn clone(&self) -> Self {
+        self.clone_handle()
+    }
+}

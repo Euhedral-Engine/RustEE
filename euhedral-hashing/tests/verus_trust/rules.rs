@@ -1331,6 +1331,14 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
     if file == "queues/sp_access/native.rs" {
         for (name, body) in [
             (
+                "claim_tail_word",
+                "($word:expr, $current:expr, $next:expr, $view:expr, $point:expr) => {
+                    verus_exec_expr! {
+                        ($word).0.compare_exchange($current, $next, Ordering::AcqRel, Ordering::Relaxed, Tracked($view), Tracked($point))
+                    }
+                }; }",
+            ),
+            (
                 "read_credit_head",
                 "($word:expr, $view:expr, $point:expr) => {
                     verus_exec_expr! { ($word).0.load(Ordering::Acquire, Tracked($view), Tracked($point)) }
@@ -1353,6 +1361,16 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             "store_relaxed",
             "write_credit_epoch",
             "write_credit_epoch!(self, value, view, point)",
+        )],
+        "queues/sp_access/native/multi_producer.rs" => &[(
+            "mp_claim",
+            "claim_tail_word",
+            "let (result, _operation) = claim_tail_word!(self, current, next, &mut *view, &mut *tail);",
+        )],
+        "queues/sp_access/native/shared_claim.rs" => &[(
+            "mp_claim_shared",
+            "claim_tail_word",
+            "let (status, _event) = claim_tail_word!(self, current, next, &mut *view, &mut tail); result = status;",
         )],
         "queues/sp_access/native/single_producer.rs" => &[(
             "refresh",
@@ -3006,10 +3024,16 @@ fn unconditional_credit_macro(tokens: &[Token], name: &str, body: &str) -> bool 
 
 fn one_credit_effect(tokens: &[Token], method: &str, name: &str, effect: &str) -> bool {
     let expected = super::tokens::tokens(effect);
+    if name == "claim_tail_word" && tokens.iter().filter(|token| token.text == name).count() != 1 {
+        return false;
+    }
     method_body(tokens, method).is_some_and(|body| {
         body.windows(2)
             .filter(|pair| {
-                (matches!(pair[0].text.as_str(), "load" | "store") && pair[1].text == "(")
+                (matches!(
+                    pair[0].text.as_str(),
+                    "load" | "store" | "compare_exchange" | "compare_exchange_weak"
+                ) && pair[1].text == "(")
                     || (pair[0].text == name && pair[1].text == "!")
             })
             .count()

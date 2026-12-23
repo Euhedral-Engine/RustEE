@@ -29,6 +29,8 @@ use euhedral_weak_memory::thread_view::{Objective, ViewSeen};
 
 #[cfg(verus_keep_ghost)]
 pub(super) mod proof;
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) use proof::Marker;
 
 verus! {
 

@@ -24,7 +24,7 @@ pub(super) fn prefix_fill_source_problems(
             (
                 tokens,
                 "mp_reserve",
-                "e999441c2d1ec5320c681d08af7a3ad704ee76a5edae10059632c35de16ab9cd",
+                "d3eb872a09942593a1a56000f87685006638f53aaab04a3132279a2b7e413298",
             ),
         ],
         "euhedral-data-structures/src/queues/vec_prefix.rs" => &[(
@@ -95,6 +95,12 @@ fn queue_fill_uses_the_reserved_prefix_and_publishes_each_item() {
         ),
         (
             "core.rs",
+            ".mp_claim_shared::<T, S, SINGLE>(tail, count)",
+            ".mp_claim::<SINGLE>(tail, count)",
+            "mp_reserve",
+        ),
+        (
+            "core.rs",
             "let tail = self.tail.mp_observe();",
             "let _ = self.shared.pool.pop(); let tail = self.tail.mp_observe();",
             "mp_reserve",
@@ -132,5 +138,52 @@ fn queue_fill_uses_the_reserved_prefix_and_publishes_each_item() {
         let problems = prefix_fill_source_problems(&path, &mutant, &tokens(&mutant));
         assert_eq!(problems.len(), 1, "{path}: {problems:?}");
         assert!(problems[0].1.contains(method), "{path}: {problems:?}");
+    }
+}
+
+#[test]
+fn the_shared_and_local_reservations_issue_one_strong_tail_update() {
+    use super::rules::cleanup_effect_problems;
+    use super::workspace::workspace;
+    use std::fs;
+
+    let dir = "euhedral-data-structures/src/queues/sp_access";
+    let path = format!("{dir}/native.rs");
+    let source = fs::read_to_string(workspace().join(&path)).unwrap();
+    let update = "($word).0.compare_exchange($current, $next, Ordering::AcqRel, Ordering::Relaxed, Tracked($view), Tracked($point))";
+    assert_eq!(source.matches(update).count(), 1);
+    assert!(cleanup_effect_problems(&path, &tokens(&source)).is_empty());
+    for alternative in [
+        "($word).0.load(Ordering::Acquire, Tracked($view), Tracked($point))".to_owned(),
+        update.replace("AcqRel", "Relaxed"),
+        update.replace("compare_exchange", "compare_exchange_weak"),
+        update.replace("$next", "$current"),
+        format!("{update}; {update}"),
+    ] {
+        let changed = source.replace(update, &alternative);
+        assert!(
+            cleanup_effect_problems(&path, &tokens(&changed))
+                .iter()
+                .any(|(_, message)| message.contains("claim_tail_word"))
+        );
+    }
+    for file in ["multi_producer", "shared_claim"] {
+        let path = format!("{dir}/native/{file}.rs");
+        let source = fs::read_to_string(workspace().join(&path)).unwrap();
+        assert!(cleanup_effect_problems(&path, &tokens(&source)).is_empty());
+        for changed in [
+            source.replace("claim_tail_word!", "other!"),
+            source.replace(
+                "claim_tail_word!",
+                "other.compare_exchange(); claim_tail_word!",
+            ),
+            format!("macro_rules! claim_tail_word {{ () => {{}} }} {source}"),
+        ] {
+            assert!(
+                cleanup_effect_problems(&path, &tokens(&changed))
+                    .iter()
+                    .any(|(_, message)| message.contains("claim_tail_word"))
+            );
+        }
     }
 }
