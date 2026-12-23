@@ -102,4 +102,8 @@ const _: fn() = || {
         u64,
         crate::queues::chunk::TaggedSlot<u64>,
     > as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::sp_access::verus::multi_producer::custody::ChunkGenerations<
+        u64,
+        crate::queues::chunk::TaggedSlot<u64>,
+    > as AmbiguousIfObjective<_>>::check;
 };

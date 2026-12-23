@@ -4,7 +4,7 @@
 mod consumer;
 mod entry;
 mod history;
-mod multi_producer;
+pub(in crate::queues) mod multi_producer;
 mod single_producer;
 mod specifications;
 

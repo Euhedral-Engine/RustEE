@@ -134,6 +134,7 @@ const _: fn() = || {
                 ("euhedral-data-structures/src/queues/core/assembly/activation/handles.rs", "BoundedHandleStart"),
                 ("euhedral-data-structures/src/queues/core/assembly/chunk_link.rs", "SlotRight"),
                 ("euhedral-data-structures/src/queues/core/initial_chunk.rs", "InitialChunk"),
+                ("euhedral-data-structures/src/queues/sp_access/verus/multi_producer/custody.rs", "ChunkGenerations"),
             }
             for file, _ in found:
                 declared = root / file
@@ -151,6 +152,9 @@ const _: fn() = || {
             self.assertEqual(objective_audit.local_inherited_exclusions(found), set())
 
             check.write_text(candidate.replace("SlotRight<u64,", "SlotRight<u128,"))
+            self.assertEqual(objective_audit.local_inherited_exclusions(found), set())
+
+            check.write_text(candidate.replace("ChunkGenerations<u64,", "ChunkGenerations<u128,"))
             self.assertEqual(objective_audit.local_inherited_exclusions(found), set())
 
     def test_rejects_disabled_ambiguity_checks(self):

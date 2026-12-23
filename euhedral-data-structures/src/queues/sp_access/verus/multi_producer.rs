@@ -2,7 +2,7 @@
 //! Multi-producer initialization, reservations, and resize custody.
 
 mod coherence;
-mod custody;
+pub(in crate::queues) mod custody;
 mod head_boundary;
 mod head_cover;
 mod pre_crossing;
