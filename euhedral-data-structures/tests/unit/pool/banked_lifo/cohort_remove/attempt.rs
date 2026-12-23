@@ -17,7 +17,8 @@ use super::trusted::refs_model::{ReferenceUnits, carries_raw};
 use super::trusted::root_records::{CohortRemoval, registered_epoch};
 use super::trusted::tags::{CohortReady, MarkObservation};
 use super::trusted::{
-    ActorPhase, BankedReady, CohortRoots, RawActorRight, SlotActor, create_open_invariant_credit,
+    ActorPhase, BankedReady, CohortRoots, LinkOwner, RawActorRight, SlotActor,
+    create_open_invariant_credit, owns_write,
 };
 use super::word::{COHORT, UNINITIALIZED};
 use super::{BankedLifo, LifoHead};
@@ -36,6 +37,7 @@ broadcast use group_thread_view_axioms;
         Tracked(member): Tracked<BackedPop>, Tracked(raw): Tracked<Option<ReferenceUnits>>,
         Tracked(counter): Tracked<Option<&ReferenceCount>>, Tracked(commit): Tracked<Option<&DebtCommitted>>,
         Ghost(actor): Ghost<Option<nat>>, Tracked(sponsor): Tracked<SlotActor>, Ghost(link_ns): Ghost<int>
+        -> owner: Tracked<Option<LinkOwner>>
     requires
         head.uses(pool, link_ns), pool.record_allocation_shape(), pool.owns_debt_registry(),
         pool.epoch_storage_started(*ready), pool.free_records.started(ready.record_registration().0),
@@ -93,6 +95,13 @@ broadcast use group_thread_view_axioms;
                 &&& registered_epoch(publication.publication.value(), pool.free_epochs.keys(), head.fast.tagged.inline_registration())
             }
         },
+    ensures
+        slot.is_some() == owner@.is_some(),
+        slot.is_some() ==> {
+            &&& slot.unwrap() == observed.value().tip.0
+            &&& owner@.unwrap().publication() == observed.value().tip.1.unwrap()
+            &&& owns_write(pool.link_directory(), slot.unwrap() as nat, owner@.unwrap(), final(view)@)
+        },
 )]
 pub(in crate::pool::banked_lifo) fn retry_inline_removal(
     pool: &BankedLifo,
@@ -124,9 +133,14 @@ pub(in crate::pool::banked_lifo) fn retry_inline_removal(
         let tracked direct = pool.uncount_released(sponsor, &handle, uncount_credit);
         let tracked removal;
     }
-    proof_with! { Tracked(view), Tracked(ready), Tracked(mark), Tracked(observed), Tracked((ticket, handle)), Tracked(None),
-    Tracked(None), Tracked(commit), Ghost(None), Tracked(direct), Ghost(link_ns) => Tracked(removal) }
-    pool.remove_pinned(head, expected, available, id, epoch)
+    let result = {
+        proof_with! { Tracked(view), Tracked(ready), Tracked(mark), Tracked(observed), Tracked((ticket, handle)), Tracked(None),
+        Tracked(None), Tracked(commit), Ghost(None), Tracked(direct), Ghost(link_ns) => Tracked(removal) }
+        pool.remove_pinned(head, expected, available, id, epoch)
+    };
+    proof_decl! { let tracked owner = removal.owner; }
+    proof_with! { |= Tracked(owner) }
+    result
 }
 
 /// The first loop of a counted Pop that has not pinned: a winning removal lets the enrolled actor reach its slot.
@@ -137,7 +151,7 @@ pub(in crate::pool::banked_lifo) fn retry_inline_removal(
         Tracked(member): Tracked<BackedPop>, Tracked(raw): Tracked<Option<ReferenceUnits>>,
         Tracked(counter): Tracked<Option<&ReferenceCount>>, Tracked(commit): Tracked<Option<&DebtCommitted>>,
         Ghost(actor): Ghost<Option<nat>>, Tracked(sponsor): Tracked<SlotActor>, Ghost(link_ns): Ghost<int>
-        -> returning: Tracked<Option<SlotActor>>
+        -> returning: Tracked<(Option<SlotActor>, Option<LinkOwner>)>
     requires
         head.uses(pool, link_ns), pool.record_allocation_shape(), pool.owns_debt_registry(),
         pool.epoch_storage_started(*ready), pool.free_records.started(ready.record_registration().0),
@@ -196,11 +210,17 @@ pub(in crate::pool::banked_lifo) fn retry_inline_removal(
             }
         },
     ensures
-        returning@.is_some() == slot.is_some(),
-        returning@.is_some() ==> {
-            &&& returning@.unwrap().instance_id() == sponsor.instance_id()
-            &&& returning@.unwrap().key() == sponsor.key()
-            &&& returning@.unwrap().value() == ActorPhase::Returning(slot.unwrap())
+        slot.is_some() == returning@.1.is_some(),
+        slot.is_some() ==> {
+            &&& slot.unwrap() == observed.value().tip.0
+            &&& returning@.1.unwrap().publication() == observed.value().tip.1.unwrap()
+            &&& owns_write(pool.link_directory(), slot.unwrap() as nat, returning@.1.unwrap(), final(view)@)
+        },
+        returning@.0.is_some() == slot.is_some(),
+        returning@.0.is_some() ==> {
+            &&& returning@.0.unwrap().instance_id() == sponsor.instance_id()
+            &&& returning@.0.unwrap().key() == sponsor.key()
+            &&& returning@.0.unwrap().value() == ActorPhase::Returning(slot.unwrap())
         },
 )]
 pub(in crate::pool::banked_lifo) fn first_loop_removal(
@@ -236,7 +256,8 @@ pub(in crate::pool::banked_lifo) fn first_loop_removal(
             returning = Some(moved);
         }
     }
-    proof_with! { |= Tracked(returning) }
+    proof_decl! { let tracked checkout = (returning, removal.owner); }
+    proof_with! { |= Tracked(checkout) }
     result
 }
 
@@ -282,6 +303,8 @@ pub(in crate::pool::banked_lifo) fn first_loop_removal(
         slot.is_some() ==> attempt@.is_some(),
         attempt@.is_some() ==> {
             let receipt = attempt@.unwrap();
+            &&& receipt.owner.is_some() == slot.is_some()
+            &&& slot.is_some() ==> owns_write(pool.link_directory(), slot.unwrap() as nat, receipt.owner.unwrap(), final(view)@)
             &&& receipt.settled.is_some() == slot.is_some()
             &&& slot.is_some() ==> receipt.settled.unwrap().element() == member.1.key()
             &&& receipt.actor.is_some() && receipt.actor.unwrap().key() == sponsor.key()
