@@ -118,7 +118,7 @@ impl<T, S: SlotStorage<T>> DispatchHistory<Consumer<T, Multi, S>, T> {
 
 #[cfg(verus_keep_ghost)]
 #[verifier::external_trait_specification]
-pub trait ExSlotStorage<T>: SlotSealed<Item = T> + Sized {
+pub trait ExSlotStorage<T>: SlotSealed + super::super::chunk::returned::Publisher<T> + Sized {
     type ExternalTraitSpecificationFor: SlotStorage<T>;
 }
 

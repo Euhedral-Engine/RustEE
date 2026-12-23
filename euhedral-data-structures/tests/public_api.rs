@@ -414,3 +414,36 @@ mod consumer_auto_traits {
         tagged_aliases::<u64>();
     }
 }
+
+#[test]
+fn a_generic_caller_uses_one_slot_type_for_two_queue_parameters() {
+    use euhedral_data_structures::queues::{Multi, Queue, SlotStorage, TaggedSlot};
+
+    trait Extension {
+        fn publish_reserved() -> u64;
+    }
+
+    impl<T> Extension for TaggedSlot<T> {
+        fn publish_reserved() -> u64 {
+            7
+        }
+    }
+
+    fn round_trip<T, U, S: SlotStorage<T> + SlotStorage<U>>(left: T, right: U) -> (T, U) {
+        let first = Queue::<T, Multi, Multi, S>::new(4);
+        let second = Queue::<U, Multi, Multi, S>::new(4);
+        assert!(first.producer().offer(left).is_ok());
+        assert!(second.producer().offer(right).is_ok());
+        (
+            first.consumer().poll().unwrap(),
+            second.consumer().poll().unwrap(),
+        )
+    }
+
+    fn downstream<T, S: SlotStorage<T> + Extension>() -> u64 {
+        S::publish_reserved()
+    }
+
+    let left = downstream::<u64, TaggedSlot<u64>>();
+    assert_eq!(round_trip::<u64, u64, TaggedSlot<u64>>(left, 13), (7, 13));
+}
