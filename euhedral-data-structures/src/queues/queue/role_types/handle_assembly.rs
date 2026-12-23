@@ -87,13 +87,13 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             handles.2.carried().is_some() == consumer.is_some(),
             handles.1.carried() == producer,
             handles.1.carried_writer() == writer,
-            producer.is_some() ==> handles.1.can_release(producer_seen@),
+            producer.is_some() ==> handles.1.can_release(producer_seen@) && handles.1.droppable(producer_seen@),
             producer.is_some() ==> handles.1.release_bound() && handles.1.can_use(producer_seen@),
             producer.is_some() ==> handles.0.producer_here(&handles.1),
             handles.2.carried() == consumer,
             handles.2.carried_reader() == reader,
             consumer.is_some() ==> handles.2.release_bound(),
-            consumer.is_some() ==> handles.2.can_use(consumer_seen@) && handles.2.can_release(consumer_seen@),
+            consumer.is_some() ==> handles.2.can_use(consumer_seen@) && handles.2.can_release(consumer_seen@) && handles.2.droppable(consumer_seen@),
             consumer.is_some() ==> handles.0.consumer_here(&handles.2),
     )]
     pub(in crate::queues::queue) fn from_core_with_handles(

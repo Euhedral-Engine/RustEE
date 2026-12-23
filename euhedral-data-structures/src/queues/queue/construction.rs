@@ -350,9 +350,9 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             out.0.configured_ring_slots() == rounded_slots((capacity as u64 + 1) as u64),
             out.0.configured_ring_slots() > capacity,
             out.0.starts_bounded_with_handles(capacity as u64, seen.2@, &out.2),
-            !P::MULTI ==> out.0.producer_here(&out.1) && out.1.can_use(seen.0@@) && out.1.can_release(seen.0@@),
+            !P::MULTI ==> out.0.producer_here(&out.1) && out.1.can_use(seen.0@@) && out.1.can_release(seen.0@@) && out.1.droppable(seen.0@@),
             out.0.writer_starts_here(seen.2@, &out.1),
-            !C::MULTI ==> out.0.consumer_here(&out.2) && out.2.can_use(seen.1@@) && out.2.can_release(seen.1@@),
+            !C::MULTI ==> out.0.consumer_here(&out.2) && out.2.can_use(seen.1@@) && out.2.can_release(seen.1@@) && out.2.droppable(seen.1@@),
             forall |view: ThreadView| #[trigger] out.0.consumer_checkout_ready(view),
             forall |view: ThreadView| #[trigger] out.0.producer_checkout_ready(view),
     )]

@@ -18,8 +18,7 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
     #[verus_spec(
         with Tracked(view): Tracked<&mut ViewSeen> -> released: (Ghost<StoreData>, Tracked<FlagReleased>)
         requires
-            old(self).release_bound(),
-            old(self).can_use(old(view)@),
+            old(self).droppable(old(view)@),
         ensures
             final(self).arc() == old(self).arc(),
             final(self).carried().is_none(), final(self).carried_writer().is_none(),
@@ -69,7 +68,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
     #[verus_spec(
         with Tracked(view): Tracked<&mut ViewSeen> -> released: (Ghost<StoreData>, Tracked<FlagReleased>)
         requires
-            old(self).can_release(old(view)@),
+            old(self).droppable(old(view)@),
         ensures
             final(self).arc() == old(self).arc(),
             final(self).carried().is_none(),

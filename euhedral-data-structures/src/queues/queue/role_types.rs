@@ -238,6 +238,12 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
         ensures self.can_release(view) == (self.release_bound() && self.accessible_at(view)),
     {}
 
+    /// What the automatic drop hook assumes: the handle can be released under the dropping
+    /// thread's view. It is the precondition of `release_claim`.
+    pub open spec fn droppable(&self, view: ThreadView) -> bool {
+        self.can_release(view) && self.can_use(view)
+    }
+
     pub(in crate::queues) open spec fn release_bound(&self) -> bool {
         let flag = self.arc().role_fields().producer_flag();
         &&& self.carried() matches Some(right)
@@ -320,6 +326,12 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
     pub(in crate::queues) proof fn can_release_at(&self, view: ThreadView)
         ensures self.can_release(view) == (self.release_bound() && self.accessible_at(view)),
     {}
+
+    /// What the automatic drop hook assumes: the handle can be released under the dropping
+    /// thread's view. It is the precondition of `release_claim`.
+    pub open spec fn droppable(&self, view: ThreadView) -> bool {
+        self.can_release(view)
+    }
 
     pub(in crate::queues) open spec fn release_bound(&self) -> bool {
         &&& self.held_front().is_none()

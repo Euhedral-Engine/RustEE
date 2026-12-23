@@ -77,6 +77,7 @@ impl<T: CompactPointer> Consumer<T, Single, PointerSlot<T>> {
                 &&& next.physical()@.seen == prior.physical()@.seen
                 &&& item.is_none() ==> next.physical()@ == prior.physical()@
                     && final(self).release_bound() && final(self).held_front().is_none()
+                    && final(self).droppable(final(view)@)
                 &&& item.is_some() ==> next.held_idle_valid()
             }),
             item matches Some(item) ==> final(self).held_front() matches Some(front) && {

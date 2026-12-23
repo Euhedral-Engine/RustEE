@@ -35,6 +35,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
         ensures
             final(self).arc() == old(self).arc(), final(self).carried() == old(self).carried(),
             final(self).release_bound(), final(self).accessible_at(final(view)@),
+            final(self).droppable(final(view)@),
             final(view)@.contains(old(view)@),
             final(self).carried_reader() matches Some(lease) && {
                 let prior = old(self).carried_reader().unwrap();

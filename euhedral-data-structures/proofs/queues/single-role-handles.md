@@ -66,6 +66,13 @@ exclusion of intervening writes. The [native SPSC cases](../../tests/spsc_queue.
 exercise both roles, refusal while held, reacquisition on the same queue
 after an ordered thread handoff, and reacquisition after unwind.
 
+Each role defines one predicate, `droppable(view)`, equal to the precondition of the
+proven `release_claim`. The dispatch assumes it: Rust calls the hook once, and the handle is
+droppable under the dropping thread's view. The proven operations that return or change a
+handle ensure it: the bounded constructors, bounded offer, bounded poll and bounded peek that
+returns no front. The unbounded constructors, the partitioned checkouts and a peek that
+returns a front have no `droppable` contract yet.
+
 An enrolled bounded consumer role carries its affine physical reader in the
 handle while held and in the same flag invariant while free. Enrollment binds
 one reader identity to that flag and the shared Core's exact head counter. The matching Release returns the reader
