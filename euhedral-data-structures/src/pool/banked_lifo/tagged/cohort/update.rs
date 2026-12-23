@@ -45,7 +45,7 @@ use super::verus::candidate_install::settle_compared_actors;
 #[cfg(verus_keep_ghost)]
 use super::verus::chain_edits::apply_comparison_chain;
 #[cfg(verus_keep_ghost)]
-use super::verus::comparison_history::publish_comparison;
+use super::verus::comparison_history::{preserve_selector, publish_comparison};
 #[cfg(verus_keep_ghost)]
 use super::verus::departure::follows_root;
 #[cfg(verus_keep_ghost)]
@@ -376,6 +376,7 @@ impl TaggedHead {
             let result;
             open_atomic_invariant!(backing.inner() => registered => {
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
+                let ghost previous_contents = contents;
                 let tracked ((tagged, (mut point, ((mut chain, started), mut records))), actors) = contents;
                 let ghost before = point;
                 let ghost caller = vs@;
@@ -502,6 +503,7 @@ impl TaggedHead {
                         assert(actors.1.value().unwrap().1.dom().len() == next.0);
                         evidence = (comparison, None, retired, None, Some(effect), None, committed, Ghost(recovered_right), actor_effect, None, installed);
                         contents = ((tagged, (point, held)), actors);
+                        preserve_selector(key, previous_contents, contents);
                     } else {
                         assert(observed_message(records.value(), before, step.load_timestamp));
                         let tracked failure = self.record_roots.borrow().read_message(step.load_timestamp, &records);
