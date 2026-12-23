@@ -8,7 +8,6 @@ use crate::queues::consumer_reader::ReaderLease;
 use crate::queues::core::Core;
 use crate::queues::role_access::RoleRight;
 use crate::queues::verus::publication_registry::EnqueuedPublication;
-use crate::queues::verus::sp_credit::sees_latest;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use std::sync::Arc;
 use vstd::invariant::OpenInvariantCredit;
@@ -74,25 +73,20 @@ fn the_real_checkout_recovers_the_matching_parked_publication<T: CompactPointer>
             let tracked returned = if lease.parking_receipt().is_some() && lease.parking_receipt().unwrap().mark().is_some() {
                 let ghost prior = lease.parking_receipt().unwrap();
                 let tracked (Ghost(head), mut reader, mut receipt) = lease.into_reissued(flag.id(), fresh.stamp());
-                let ghost claim = reader@.claim.unwrap();
                 assert(observed.0.load_message_view.contains(reader@.seen));
-                let tracked (publication, readable, Ghost(point)) =
+                let tracked restored =
                     ParkedCompactFront::resume_current(&**owner, state, take, &reader, &mut receipt, &fresh, *view);
-                let ghost index = state.shared_key().index(publication.record().ticket);
-                let ghost slot = state.slot_values()[index as int];
-                assert(readable.matches(&slot, point));
-                assert(readable.stamp() == claim.stamp);
-                assert(sees_latest(point, view@, readable.stamp()));
-                if publication.registry() == enqueued.registry() && publication.record().ticket == enqueued.record().ticket {
-                    publication.agrees_with(enqueued);
-                    assert(readable.item() == packed_item(enqueued.record().payload));
-                    assert(readable.raw() == enqueued.record().message.word);
-                    assert(readable.stamp() == enqueued.record().message.stamp);
+                if restored.registry() == enqueued.registry() && restored.ticket() == enqueued.record().ticket {
+                    let ghost index = state.shared_key().index(reader@.published);
+                    let ghost slot = state.slot_values()[index as int];
+                    restored.agrees_with(&slot, state, reader, enqueued);
+                    assert(restored.item() == packed_item(enqueued.record().payload));
+                    assert(restored.payload() == enqueued.record().payload);
                 }
                 let tracked (view_credit, park_credit) = repack;
                 let ghost before_park = view@;
-                *view = ParkedCompactFront::park_current(&**owner, point, state, view_credit, park_credit,
-                    &mut reader, &mut receipt, &fresh, *view, publication, readable);
+                *view = ParkedCompactFront::park_current(&**owner, state, view_credit, park_credit,
+                    &mut reader, &mut receipt, &fresh, *view, restored);
                 ThreadView::contains_trans(view@, before_park, fresh.required_view());
                 ThreadView::contains_refl(view@);
                 let tracked lease = ReaderLease::bind(head, flag.id(), fresh.stamp(), Some(prior.id()), reader);

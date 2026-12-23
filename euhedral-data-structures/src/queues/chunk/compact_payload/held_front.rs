@@ -9,11 +9,11 @@ use crate::queues::chunk::front_selection::{compact_retains_front, front_repeat_
 use crate::queues::consumer_reader::ClaimedHistory;
 use crate::queues::core::Core;
 use crate::queues::verus::bounded_physical::FrontClaim;
-use crate::queues::verus::bounded_physical::PhysicalReader;
 use crate::queues::verus::bounded_physical::front_loan::{
     FrontWordLoan, restore_current, withdraw_current,
 };
 use crate::queues::verus::bounded_physical::{PhysicalInvariant, ReaderProgress};
+use crate::queues::verus::bounded_physical::{PhysicalKey, PhysicalReader};
 use crate::queues::verus::front_history::FrontRead;
 use crate::queues::verus::publication_registry::{ClaimedPublication, EnqueuedPublication};
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
@@ -54,14 +54,23 @@ impl<T: CompactPointer> HeldCompactFront<T> {
         readable: CompactRead<T>, claim: Claim<T>, slot: &PointerSlot<T>, reader: PhysicalReader,
         point: AtomicPointsTo<*mut u8>,
     ) -> bool {
+        &&& Self::claim_at(readable, claim, slot, reader@.published, reader@.claim, point)
+        &&& claim.record().ticket == reader@.ticket - 1
+    }
+
+    /// The part of the claim facts that a parked front keeps: the published ticket and the reader's
+    /// claim are named, so the facts do not depend on a reader.
+    pub(super) open spec fn claim_at(
+        readable: CompactRead<T>, claim: Claim<T>, slot: &PointerSlot<T>, published: int,
+        front: Option<FrontClaim>, point: AtomicPointsTo<*mut u8>,
+    ) -> bool {
         let record = claim.record();
-        &&& record.ticket == reader@.published
-        &&& record.ticket == reader@.ticket - 1
+        &&& record.ticket == published
         &&& record.cell == slot.bounded_word()
         &&& record.cell == point.loc()
         &&& point.hist().is_max_timestamp(record.message.stamp)
         &&& point.hist().get(record.message.stamp) == Some((record.message.word, record.message.message))
-        &&& reader@.claim matches Some(front)
+        &&& front matches Some(front)
         &&& front.history == ClaimedHistory::Pointer(Ghost(point))
         &&& readable.matches(slot, point)
         &&& readable.raw() == record.message.word
@@ -238,21 +247,33 @@ impl<T: CompactPointer> HeldCompactFront<T> {
         read: FrontRead<*mut u8>, point: AtomicPointsTo<*mut u8>, claim: Claim<T>,
         protocol: &CompactBoundedState<T>, reader: PhysicalReader,
     ) -> bool {
-        let key = protocol.shared_key();
-        let index = key.index(reader@.published);
+        Self::kept_at(
+            protocol.shared_key(), protocol.slot_values(), read, point, claim,
+            reader@.published, reader@.claim, reader@.seen,
+        )
+    }
+
+    /// The first Acquire of a front against the protocol's key and slots, for a reader that has
+    /// published `published`, holds `front` and has seen `seen`. A parked front keeps exactly this.
+    pub(super) open spec fn kept_at(
+        key: PhysicalKey<PublicationParts<T>, (), *mut u8>, slots: Seq<PointerSlot<T>>,
+        read: FrontRead<*mut u8>, point: AtomicPointsTo<*mut u8>, claim: Claim<T>,
+        published: int, front: Option<FrontClaim>, seen: ThreadView,
+    ) -> bool {
+        let index = key.index(published);
         &&& index < key.window.cells.len()
-        &&& reader@.claim == Some(FrontClaim {
+        &&& front == Some(FrontClaim {
             slot: key.window.cells[index as int], stamp: read.read.timestamp,
             history: (key.claim_history)(read.point),
         })
-        &&& read.at(key.window.cells[index as int], reader@.published, index, key.vacancy, read.before, read.after)
+        &&& read.at(key.window.cells[index as int], published, index, key.vacancy, read.before, read.after)
         &&& read.publication.is_some()
-        &&& read.follows_vacancy_floor(reader@.seen)
+        &&& read.follows_vacancy_floor(seen)
         &&& read.point == point
         &&& (key.payload)(read.word)
         &&& read.publication == Some(claim.record().message)
         &&& read.ticket == claim.record().ticket
-        &&& physical::records(protocol.slot_values(), index, claim.record().payload, read.point, read.publication.unwrap())
+        &&& physical::records(slots, index, claim.record().payload, read.point, read.publication.unwrap())
     }
 
     /// A repeated Acquire of the held front observes what the first one did.
@@ -364,7 +385,7 @@ pub tracked struct RestoredCompactFront<T> {
 }
 
 impl<T: CompactPointer> RestoredCompactFront<T> {
-    pub(super) closed spec fn keeps(
+    pub(in crate::queues::chunk) closed spec fn keeps(
         self, slot: &PointerSlot<T>, protocol: &CompactBoundedState<T>, reader: PhysicalReader,
     ) -> bool {
         &&& !reader@.loaned()
@@ -372,18 +393,75 @@ impl<T: CompactPointer> RestoredCompactFront<T> {
         &&& HeldCompactFront::kept_facts(self.read, self.read.point, self.claim, protocol, reader)
     }
 
-    pub(super) closed spec fn visible(self, view: ThreadView) -> bool {
+    pub(in crate::queues::chunk) closed spec fn visible(self, view: ThreadView) -> bool {
         &&& crate::queues::verus::sp_credit::sees_latest(self.read.point, view, self.readable.stamp())
         &&& view.contains(self.readable.required_view())
         &&& view.contains(self.read.after)
     }
 
-    pub(super) closed spec fn item(self) -> T { self.readable.item() }
+    pub(in crate::queues::chunk) closed spec fn item(self) -> T { self.readable.item() }
 
-    pub(super) closed spec fn read(self) -> FrontRead<*mut u8> { self.read }
+    pub(in crate::queues::chunk) closed spec fn read(self) -> FrontRead<*mut u8> { self.read }
+
+    pub(in crate::queues::chunk) closed spec fn ticket(self) -> int { self.claim.record().ticket }
+
+    /// The front's publication is the one the registry enqueued at its ticket.
+    pub(in crate::queues::chunk) proof fn agrees_with(
+        tracked &self, slot: &PointerSlot<T>, protocol: &CompactBoundedState<T>, reader: PhysicalReader,
+        tracked enqueue: &EnqueuedPublication<PublicationParts<T>, *mut u8>,
+    )
+        requires
+            self.keeps(slot, protocol, reader),
+            self.registry() == enqueue.registry(), self.ticket() == enqueue.record().ticket,
+        ensures
+            self.payload() == enqueue.record().payload,
+            self.item() == packed_item(enqueue.record().payload),
+    {
+        self.claim.agrees_with(enqueue);
+        assert(HeldCompactFront::claim_facts(self.readable, self.claim, slot, reader, self.read.point));
+    }
+
+    /// Takes the front apart for parking. The readable word and the claim keep the facts `keeps`
+    /// and `visible` state, so the parked packet can rebuild the front from them.
+    pub(super) proof fn into_parts(
+        tracked self, slot: &PointerSlot<T>, protocol: &CompactBoundedState<T>, reader: PhysicalReader,
+        view: ThreadView,
+    ) -> (tracked parts: (CompactRead<T>, Claim<T>, Ghost<FrontRead<*mut u8>>))
+        requires self.keeps(slot, protocol, reader), self.visible(view),
+        ensures
+            !reader@.loaned(),
+            parts.2@ == self.read(),
+            HeldCompactFront::claim_facts(parts.0, parts.1, slot, reader, parts.2@.point),
+            HeldCompactFront::kept_facts(parts.2@, parts.2@.point, parts.1, protocol, reader),
+            crate::queues::verus::sp_credit::sees_latest(parts.2@.point, view, parts.0.stamp()),
+            view.contains(parts.0.required_view()), view.contains(parts.2@.after),
+            parts.1.registry() == self.registry(), parts.0.item() == self.item(),
+    {
+        (self.readable, self.claim, Ghost(self.read))
+    }
+
+    /// The pieces of a front, as `into_parts` gave them, are a restored front again.
+    pub(super) proof fn rebuild(
+        tracked readable: CompactRead<T>, tracked claim: Claim<T>, read: FrontRead<*mut u8>,
+        slot: &PointerSlot<T>, protocol: &CompactBoundedState<T>, reader: PhysicalReader, view: ThreadView,
+    ) -> (tracked restored: Self)
+        requires
+            !reader@.loaned(),
+            HeldCompactFront::claim_facts(readable, claim, slot, reader, read.point),
+            HeldCompactFront::kept_facts(read, read.point, claim, protocol, reader),
+            crate::queues::verus::sp_credit::sees_latest(read.point, view, readable.stamp()),
+            view.contains(readable.required_view()), view.contains(read.after),
+        ensures
+            restored.keeps(slot, protocol, reader), restored.visible(view),
+            restored.read() == read, restored.registry() == claim.registry(),
+            restored.item() == readable.item(), restored.payload() == claim.record().payload,
+            restored.ticket() == claim.record().ticket,
+    {
+        Self { readable, claim, read }
+    }
 
     /// The readable word and the claim, for the poll that consumes the front.
-    pub(super) proof fn access(
+    pub(in crate::queues::chunk) proof fn access(
         tracked self, slot: &PointerSlot<T>, protocol: &CompactBoundedState<T>, reader: PhysicalReader,
         view: ThreadView,
     ) -> (tracked out: (CompactRead<T>, Claim<T>))
@@ -403,12 +481,12 @@ impl<T: CompactPointer> RestoredCompactFront<T> {
         (self.readable, self.claim)
     }
 
-    pub(super) closed spec fn payload(self) -> PublicationParts<T> { self.claim.record().payload }
+    pub(in crate::queues::chunk) closed spec fn payload(self) -> PublicationParts<T> { self.claim.record().payload }
 
-    pub(super) closed spec fn registry(self) -> InstanceId { self.claim.registry() }
+    pub(in crate::queues::chunk) closed spec fn registry(self) -> InstanceId { self.claim.registry() }
 
     /// The next peek or poll takes the loan again and finds the same front.
-    pub(super) proof fn reissue(
+    pub(in crate::queues::chunk) proof fn reissue(
         tracked self, tracked shared: &PhysicalInvariant<PublicationParts<T>, (), *mut u8>,
         tracked credit: OpenInvariantCredit, tracked reader: &mut PhysicalReader,
         slot: &PointerSlot<T>, protocol: &CompactBoundedState<T>, view: ThreadView,
