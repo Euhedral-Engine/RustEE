@@ -266,6 +266,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let tracked predecessor = None.tracked_unwrap();
             let tracked tag = None.tracked_unwrap();
             let tracked next = None.tracked_unwrap();
+            let tracked rest = None.tracked_unwrap();
+            let tracked cell = None.tracked_unwrap();
+            let tracked own_entry = None.tracked_unwrap();
             let tracked staged = None.tracked_unwrap();
             let tracked link = None.tracked_unwrap();
             let tracked publication = None.tracked_unwrap();
@@ -280,7 +283,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         // SAFETY: Native growing callers observed LINK at their owned consumer cursor.
         unsafe {
             proof_with! {
-                Tracked(predecessor), Tracked(tag), Tracked(next), Tracked(staged), Tracked(link),
+                Tracked(predecessor), Tracked(tag), Tracked(next), Tracked(rest), Tracked(cell),
+                Tracked(own_entry), Tracked(staged), Tracked(link),
                 Tracked(publication), Tracked(pointer), Tracked(right), Tracked(cursor),
                 Tracked(entry), Tracked(view), Tracked(ring), Tracked(returned) => (_, _, _)
             }

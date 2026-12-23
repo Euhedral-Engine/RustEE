@@ -1653,6 +1653,12 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
             "chunk reuse return: push",
         ),
         (
+            "chunk/assembly/recycling.rs",
+            "self.ring.pop(self.max, self.ring_mask)",
+            "self.ring.pop(self.ring_mask, self.max)",
+            "chunk reuse return: pop",
+        ),
+        (
             "core.rs",
             "old.next.stage(next);",
             "old.next.stage(std::ptr::null_mut());",

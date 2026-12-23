@@ -33,6 +33,11 @@ use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 
 use super::sp_access::ChunkEntry;
 
+#[allow(
+    unused_imports,
+    reason = "the proof builds reach the vacancy specs through this path"
+)]
+pub(in crate::queues) use assembly::vacancy;
 pub(crate) use assembly::{Chunk, ChunkPool};
 pub(super) use boxed_storage::ReceiverFront;
 pub use compact_payload::PointerSlot;
@@ -267,12 +272,6 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
     #[inline]
     pub(crate) fn max(&self) -> usize {
         self.max
-    }
-
-    /// A retired chunk, if one is waiting. The allocating side only.
-    #[inline]
-    pub(crate) fn pop(&self) -> Option<Box<Chunk<T, S>>> {
-        self.ring.pop(self.max, self.ring_mask)
     }
 
     /// Idle chunks at rest, or a bounded estimate during concurrent reuse.

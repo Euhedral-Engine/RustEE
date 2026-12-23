@@ -25,6 +25,8 @@ use super::{
 use crate::queues::chunk::raw_owner::ChunkLease;
 use crate::queues::chunk::raw_owner::DetachedChunk;
 use crate::queues::chunk::sealed::Sealed;
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::vacancy::{live_accepts, live_required_view};
 use crate::queues::consumer_reader::ReaderEnrollment;
 #[cfg(verus_keep_ghost)]
 use crate::queues::queue_utils::rounded_slots;
@@ -498,10 +500,6 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             proof_with! { => (Tracked(entry), Tracked(entry_seen), Tracked(slot_custody), Tracked(next), Tracked(next_ready), Ghost(next_stamp)) }
             Chunk::new(config.ring().len())
         };
-        let pool = {
-            proof_with! { Ghost(|_: Chunk<T, S>| true), Ghost(|_: Chunk<T, S>| None), Ghost(1) => Tracked(recycler) }
-            ChunkPool::new(max_pooled_chunks)
-        };
         proof_decl! {
             euhedral_weak_memory::thread_view::ThreadView::contains_refl(entry_seen@);
             let tracked credits;
@@ -518,6 +516,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         let tickets = {
             proof_with! { Tracked(&mut entry), Tracked(entry_seen) => (Tracked(credits), Tracked(head), Tracked(entry_cache), Tracked(words_seen)) }
             QueueWord::new_tickets(&config)
+        };
+        // The recycler keys on the head counter, so it is built once the tickets exist.
+        let pool = {
+            proof_with! { Ghost(live_accepts::<T, S>(config.ring_layout().slots(), tickets.1.loc())), Ghost(live_required_view::<T, S>()), Ghost(1) => Tracked(recycler) }
+            ChunkPool::new(max_pooled_chunks)
         };
         // Bind the role flags to the head while the first chunk is still boxed.
         proof_decl! { let ghost defer_writer = defer_free && writer_role; }

@@ -270,7 +270,8 @@ fn the_growing_core_samples_the_original_tail_and_epoch() {
 
 #[verus_verify]
 fn a_nonzero_recycler_has_the_original_policy_and_both_directions() {
-    use super::chunk::Chunk;
+    use super::chunk::TaggedSlot;
+    use super::chunk::vacancy::{live_accepts, live_required_view};
     use super::core::Core;
     use super::verus::chunk_reuse::capacity_limit;
 
@@ -286,8 +287,9 @@ fn a_nonzero_recycler_has_the_original_policy_and_both_directions() {
         assert(core.starts_recycler(1, recycler));
         let tracked (ring, take, give, _) = recycler;
         let ghost key = ring.constant();
-        assert(key.accepts == (|_: Chunk<u64>| true));
-        assert(key.required_view == (|_: Chunk<u64>| None));
+        assert(key.accepts == live_accepts::<u64, TaggedSlot<u64>>(
+            core.ring_layout().slots(), core.head_counter().loc()));
+        assert(key.required_view == live_required_view::<u64, TaggedSlot<u64>>());
         assert(ring.namespace() == 1);
         assert(take@.allocating && !give@.allocating);
         assert(take.id() == key.head_owner && give.id() == key.tail_owner);

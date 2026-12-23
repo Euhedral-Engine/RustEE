@@ -87,7 +87,7 @@ impl ChunkEntry {
             old(right).valid(),
             old(tickets).ready_to_stage(start),
             old(tickets).visible(old(view)@),
-            old(right).owner() == Some(old(tickets).positions().head),
+            old(right).owner().is_none() || old(right).owner() == Some(old(tickets).positions().head),
             self.loc() == old(right).word().loc(),
             self.loc() != old(tickets).active().0,
             old(right).word().get_timestamp(old(view)@).is_some(),
@@ -96,7 +96,7 @@ impl ChunkEntry {
             final(right).valid(),
             final(tickets).staged(*old(tickets), final(right).activation()),
             final(tickets).visible(final(view)@),
-            final(right).owner() == old(right).owner(),
+            final(right).owner() == Some(old(tickets).positions().head),
             final(right).word().loc() == self.loc(),
             old(right).latest() < final(right).reset(),
             !final(right).initial_entered(),
@@ -125,6 +125,7 @@ impl ChunkEntry {
                 tickets.tail.get_timestamp_monotonic(view@, seen);
                 tickets.epoch.get_timestamp_monotonic(view@, seen);
                 right.reset = Ghost(write.timestamp);
+                right.owner = Ghost(Some(tickets.positions.head));
                 right.reset_seen = Ghost(view@);
                 right.initial_entered = Ghost(false);
                 right.start = Ghost(start);

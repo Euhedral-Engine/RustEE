@@ -63,6 +63,153 @@ pub(in crate::queues) closed spec fn initialized_tagged<T>(
 
 
 
+/// The payload permission of the slot whose link word is being cleared.
+pub(in crate::queues::chunk) type LinkPayload<T> = PointsTo<T>;
+
+pub(in crate::queues) closed spec fn tagged_entry_vacant<T>(
+    slot: TaggedSlot<T>, entry: (PointsTo<T>, AtomicPointsTo<u8>, Ghost<(nat, ThreadView)>), view: ThreadView,
+) -> bool {
+    let (payload, point, clear) = entry;
+    &&& payload.id() == slot.value.id() && payload.is_uninit()
+    &&& point.loc() == slot.state.loc()
+    &&& point.hist().get_value(clear@.0) == Some(EMPTY)
+    &&& sees_latest(point, clear@.1, clear@.0)
+    &&& view.contains(clear@.1)
+}
+
+/// Every physical slot owns its latest EMPTY word and its uninitialized payload.
+pub(in crate::queues) closed spec fn vacant_tagged<T>(
+    slots: Seq<TaggedSlot<T>>, vacancy: TaggedInitialization<T>,
+) -> bool {
+    &&& forall |i: usize| #[trigger] vacancy.0.contains_key(i) <==> i < slots.len()
+    &&& forall |i: usize| i < slots.len() ==> tagged_entry_vacant(slots[i as int], #[trigger] vacancy.0[i], vacancy.1@)
+}
+
+/// Every physical slot but the one at `index` is vacant; that slot is absent.
+pub(in crate::queues) closed spec fn vacant_tagged_but<T>(
+    slots: Seq<TaggedSlot<T>>, rest: TaggedInitialization<T>, index: usize,
+) -> bool {
+    &&& forall |i: usize| #[trigger] rest.0.contains_key(i) <==> (i < slots.len() && i != index)
+    &&& forall |i: usize| i < slots.len() && i != index ==>
+        tagged_entry_vacant(slots[i as int], #[trigger] rest.0[i], rest.1@)
+}
+
+/// Every physical slot outside `excluded` is vacant; the excluded slots are absent.
+pub(in crate::queues::chunk) closed spec fn vacant_tagged_except<T>(
+    slots: Seq<TaggedSlot<T>>, rest: TaggedInitialization<T>, excluded: spec_fn(usize) -> bool,
+) -> bool {
+    &&& forall |i: usize| #[trigger] rest.0.contains_key(i) <==> (i < slots.len() && !excluded(i))
+    &&& forall |i: usize| i < slots.len() && !excluded(i) ==>
+        tagged_entry_vacant(slots[i as int], #[trigger] rest.0[i], rest.1@)
+}
+
+/// Nothing is vacant yet: every slot below the length is excluded.
+pub(in crate::queues::chunk) proof fn no_tagged_vacancy<T>(
+    slots: Seq<TaggedSlot<T>>, tracked seen: ViewSeen,
+) -> (tracked rest: TaggedInitialization<T>)
+    ensures vacant_tagged_except(slots, rest, (|i: usize| i < slots.len())), rest.1@ == seen@,
+{
+    let tracked map = Map::<usize, (PointsTo<T>, AtomicPointsTo<u8>, Ghost<(nat, ThreadView)>)>::tracked_empty();
+    (map, seen)
+}
+
+/// A slot leaves the excluded set once its payload and its latest EMPTY word are returned.
+pub(in crate::queues::chunk) proof fn add_tagged_vacancy<T>(
+    slots: Seq<TaggedSlot<T>>, tracked rest: TaggedInitialization<T>, excluded: spec_fn(usize) -> bool, index: usize,
+    tracked payload: PointsTo<T>, tracked tag: AtomicPointsTo<u8>, stamp: nat, tracked seen: ViewSeen,
+) -> (tracked more: TaggedInitialization<T>)
+    requires
+        vacant_tagged_except(slots, rest, excluded), index < slots.len(), excluded(index),
+        payload.id() == slots[index as int].value.id(), payload.is_uninit(),
+        tag.loc() == slots[index as int].state.loc(), tag.hist().get_value(stamp) == Some(EMPTY),
+        sees_latest(tag, seen@, stamp), seen@.contains(rest.1@),
+    ensures
+        vacant_tagged_except(slots, more, |i: usize| excluded(i) && i != index),
+        more.1@ == seen@,
+{
+    let tracked (mut map, view) = rest;
+    let tracked joined = seen;
+    let ghost old_view = view@;
+    map.tracked_insert(index, (payload, tag, Ghost((stamp, seen@))));
+    assert forall |i: usize| i < slots.len() && !(excluded(i) && i != index) implies
+        tagged_entry_vacant(slots[i as int], #[trigger] map[i], joined@) by {
+        if i != index {
+            ThreadView::contains_trans(joined@, old_view, map[i].2@.1);
+        }
+    };
+    assert forall |i: usize| #[trigger] map.contains_key(i) <==>
+        (i < slots.len() && !(excluded(i) && i != index)) by {};
+    (map, joined)
+}
+
+/// With one excluded slot, the exclusion is the completion lemma's "all but `index`".
+pub(in crate::queues::chunk) proof fn vacancy_but_one<T>(
+    slots: Seq<TaggedSlot<T>>, rest: TaggedInitialization<T>, excluded: spec_fn(usize) -> bool, index: usize,
+)
+    requires vacant_tagged_except(slots, rest, excluded), forall |i: usize| #[trigger] excluded(i) <==> i == index,
+    ensures vacant_tagged_but(slots, rest, index),
+{
+    assert forall |i: usize| #[trigger] rest.0.contains_key(i) <==> (i < slots.len() && i != index) by {};
+}
+
+/// The slot at `index` joins the vacant ones once its link word is cleared to its latest EMPTY.
+pub(in crate::queues::chunk) proof fn complete_tagged_vacancy<T>(
+    slots: Seq<TaggedSlot<T>>, tracked rest: TaggedInitialization<T>, index: usize,
+    tracked payload: PointsTo<T>, tracked tag: AtomicPointsTo<u8>, stamp: nat, tracked seen: ViewSeen,
+) -> (tracked full: TaggedInitialization<T>)
+    requires
+        vacant_tagged_but(slots, rest, index), index < slots.len(),
+        payload.id() == slots[index as int].value.id(), payload.is_uninit(),
+        tag.loc() == slots[index as int].state.loc(), tag.hist().get_value(stamp) == Some(EMPTY),
+        sees_latest(tag, seen@, stamp), seen@.contains(rest.1@),
+    ensures
+        vacant_tagged(slots, full), full.1@ == seen@,
+{
+    let tracked (mut map, view) = rest;
+    let tracked joined = seen;
+    let ghost old_view = view@;
+    let ghost entry = (payload, tag, Ghost((stamp, seen@)));
+    map.tracked_insert(index, (payload, tag, Ghost((stamp, seen@))));
+    assert forall |i: usize| i < slots.len() implies
+        tagged_entry_vacant(slots[i as int], #[trigger] map[i], joined@) by {
+        if i != index {
+            ThreadView::contains_trans(joined@, old_view, map[i].2@.1);
+        }
+    };
+    assert forall |i: usize| #[trigger] map.contains_key(i) <==> i < slots.len() by {};
+    (map, joined)
+}
+
+pub(in crate::queues::chunk) proof fn initial_tagged_vacancies<T>(
+    slots: Seq<TaggedSlot<T>>, initial: TaggedInitialization<T>,
+)
+    requires initialized_tagged(slots, initial.0, initial.1@),
+    ensures vacant_tagged(slots, initial),
+{
+    assert forall |i: usize| i < slots.len() implies {
+        let (_, point, ready) = #[trigger] initial.0[i];
+        point.hist().get_value(ready@.0) == Some(EMPTY)
+    } by {
+        let (_, point, ready) = initial.0[i];
+        assert(point.hist().is_singleton(ready@.0, (EMPTY, ready@.1)));
+    };
+}
+
+pub(in crate::queues::chunk) proof fn project_tagged_vacancy<T>(
+    slots: Seq<TaggedSlot<T>>, vacancy: TaggedInitialization<T>, index: usize,
+)
+    requires vacant_tagged(slots, vacancy), index < slots.len(),
+    ensures
+        vacancy.0.contains_key(index),
+        vacancy.0[index].0.id() == slots[index as int].value.id(),
+        vacancy.0[index].0.is_uninit(),
+        vacancy.0[index].1.loc() == slots[index as int].state.loc(),
+        vacancy.0[index].1.hist().get_value(vacancy.0[index].2@.0) == Some(EMPTY),
+        sees_latest(vacancy.0[index].1, vacancy.1@, vacancy.0[index].2@.0),
+{
+    vacancy.0[index].1.get_timestamp_monotonic(vacancy.1@, vacancy.0[index].2@.1);
+}
+
 pub(in crate::queues::chunk) proof fn project_initial_tag<T>(
     slots: Seq<TaggedSlot<T>>, initial: TaggedInitialization<T>, index: usize,
 )
