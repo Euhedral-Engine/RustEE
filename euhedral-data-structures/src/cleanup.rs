@@ -5,10 +5,12 @@
 use crate::collections::vec_support::allocated_capacity;
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+pub(crate) use native::caught_panic;
+#[cfg(verus_keep_ghost)]
+use native::remaining;
 pub(crate) use native::{PanicPayload, catch_slot_drop, drop_value, resume, run_quietly};
 use native::{VecDropRange, catch_drop, drop_vec_next, forget_secondary, take_vec_slots};
-#[cfg(verus_keep_ghost)]
-use native::{caught_panic, remaining};
 
 mod native;
 #[allow(dead_code, reason = "the receipt's value is read only by proofs")]
@@ -40,12 +42,14 @@ pub ghost struct QuietDrop<T> {
     pub value: T,
     pub caught: Option<PanicPayload>,
     pub disposal: Option<PanicDisposal>,
+    pub dropped: Dropped<T>,
 }
 
 impl<T> QuietDrop<T> {
     pub open spec fn valid(self) -> bool {
         &&& self.caught.is_some() == self.disposal.is_some()
         &&& self.disposal matches Some(disposal) ==> self.caught == Some(disposal.input()) && disposal.dropped()
+        &&& self.dropped.value() == self.value
     }
 }
 
@@ -57,13 +61,13 @@ pub(crate) fn drop_and_record<T>(value: T) -> (receipt: Ghost<QuietDrop<T>>)
     no_unwind
 {
     let ghost original = value;
-    let (result, Tracked(_dropped)) = catch_drop(value);
+    let (result, Tracked(dropped)) = catch_drop(value);
     match result {
-        Ok(()) => Ghost(QuietDrop { value: original, caught: None, disposal: None }),
+        Ok(()) => Ghost(QuietDrop { value: original, caught: None, disposal: None, dropped }),
         Err(payload) => {
             let ghost caught = payload;
             let Ghost(disposal) = discard_panic_and_record(payload);
-            Ghost(QuietDrop { value: original, caught: Some(caught), disposal: Some(disposal) })
+            Ghost(QuietDrop { value: original, caught: Some(caught), disposal: Some(disposal), dropped })
         }
     }
 }

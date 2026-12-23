@@ -28,7 +28,7 @@ pub(super) struct VecDropRange<'a, T> {
 
 pub(super) uninterp spec fn remaining<T>(range: VecDropRange<'_, T>) -> Seq<T>;
 
-/// The payload was caught from a destructor, not made elsewhere.
+/// The payload was caught by one of the native catches, not made elsewhere.
 pub uninterp spec fn caught_panic(payload: PanicPayload) -> bool;
 
 #[verifier::external_body]
@@ -70,11 +70,13 @@ pub(super) fn drop_vec_next<T>(range: &mut VecDropRange<'_, T>)
 
 #[verifier::external_body]
 pub(crate) fn catch_slot_drop<T>(slots: &mut Vec<Option<T>>, occupied: usize, vacant: usize)
-    -> Result<(), PanicPayload>
+    -> (result: Result<(), PanicPayload>)
     requires
         occupied < old(slots)@.len(), vacant < old(slots)@.len(), occupied != vacant,
         old(slots)@[occupied as int].is_some(), old(slots)@[vacant as int].is_none(),
-    ensures final(slots)@ == old(slots)@.update(occupied as int, None),
+    ensures
+        final(slots)@ == old(slots)@.update(occupied as int, None),
+        result matches Err(payload) ==> caught_panic(payload),
     no_unwind
 {
     let data = slots.as_mut_ptr();
@@ -98,13 +100,16 @@ pub(super) fn catch_drop<T>(value: T) -> ((result, dropped): (Result<(), PanicPa
 }
 
 #[verifier::external_body]
-pub(crate) fn drop_value<T>(value: T)
+pub(crate) fn drop_value<T>(value: T) -> (dropped: Tracked<Dropped<T>>)
+    ensures dropped@.value() == value,
 {
     drop(value);
+    Tracked::assume_new()
 }
 
 #[verifier::external_body]
 pub(crate) fn resume(payload: PanicPayload) -> !
+    requires caught_panic(payload),
 {
     resume_unwind(payload.0)
 }

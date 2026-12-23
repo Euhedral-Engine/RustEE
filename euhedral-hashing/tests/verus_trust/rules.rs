@@ -691,8 +691,8 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
                             (false, Ghost(ReturnDisposition::DiscardedQuietly(dropped)))
                         } else {
                             let ghost item = rejected;
-                            drop_value(rejected);
-                            (false, Ghost(ReturnDisposition::Discarded(item)))
+                            let Tracked(dropped) = drop_value(rejected);
+                            (false, Ghost(ReturnDisposition::Discarded(item, dropped)))
                         }
                     }
                 }",
@@ -921,13 +921,13 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             (
                 "drop_and_record",
                 "let ghost original = value;
-                let (result, Tracked(_dropped)) = catch_drop(value);
+                let (result, Tracked(dropped)) = catch_drop(value);
                 match result {
-                    Ok(()) => Ghost(QuietDrop { value: original, caught: None, disposal: None }),
+                    Ok(()) => Ghost(QuietDrop { value: original, caught: None, disposal: None, dropped }),
                     Err(payload) => {
                         let ghost caught = payload;
                         let Ghost(disposal) = discard_panic_and_record(payload);
-                        Ghost(QuietDrop { value: original, caught: Some(caught), disposal: Some(disposal) })
+                        Ghost(QuietDrop { value: original, caught: Some(caught), disposal: Some(disposal), dropped })
                     }
                 }",
             ),
@@ -988,7 +988,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 "let result = catch_unwind(AssertUnwindSafe(move || drop(value))).map_err(PanicPayload);
                 (result, Tracked::assume_new())",
             ),
-            ("drop_value", "drop(value);"),
+            ("drop_value", "drop(value); Tracked::assume_new()"),
             ("resume", "resume_unwind(payload.0)"),
             ("forget_secondary", "forget(payload);"),
             (
