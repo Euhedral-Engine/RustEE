@@ -73,6 +73,16 @@ and each remaining publication's recorded Release view. The receiving view
 belongs to the same adopted allocation and is used only during destruction.
 Each link in a growing queue needs its own allocation custody.
 
+`quiesce` takes the slot custody out of the bounded invariant once the
+producer right is returned and no reservation is held. What it returns,
+`TaggedQuiescent` or `CompactQuiescent`, says that every slot holds a current
+publication or is vacant, so no slot is unknown, and that the reader is
+unclaimed. `into_terminal` turns that state and the final receiving view into
+the terminal scan's input, and requires the view to cover the allocation's
+initialization, the reader's clear history and each publication's Release
+view. Still assumed by the caller: the parked reader is supplied as an input,
+and no production caller of `quiesce` exists until the cleanup hook is wired.
+
 The [compiled regressions](../../tests/automatic_cleanup.rs) check exact
 destructor calls across chunks, partitions, and the object pool's separate
 storage during normal drop and an active unwind. They also check preservation

@@ -92,6 +92,26 @@ pub(in crate::queues) mod sealed {
         idle matches Some(receipt) ==> receipt.mark().is_none() && Some(receipt.id()) == id
     }
 
+    #[allow(private_interfaces, reason = "the sealed contract names queue-local permissions")]
+    pub closed spec fn writer_idle(writer: PhysicalWriter) -> bool {
+        !writer@.reserved
+    }
+
+    #[allow(private_interfaces, reason = "the sealed contract names queue-local permissions")]
+    pub closed spec fn reader_unclaimed(reader: Option<PhysicalReader>, reader_id: Loc) -> bool {
+        reader matches Some(r) ==> r.id() == reader_id && !r@.claimed()
+    }
+
+    #[allow(private_interfaces, reason = "the sealed contract names queue-local permissions")]
+    pub(in crate::queues) proof fn quiescent_inputs(
+        writer: PhysicalWriter, reader: Option<PhysicalReader>, reader_id: Loc,
+    )
+        requires writer_idle(writer), reader_unclaimed(reader, reader_id),
+        ensures
+            !writer@.reserved,
+            reader matches Some(r) ==> r.id() == reader_id && !r@.claimed(),
+    {}
+
     pub(in crate::queues) proof fn idle_parking_parts(idle: Option<ParkingReceipt>, id: Option<Loc>)
         ensures matches_idle_parking(idle, id) <==>
             (idle matches Some(receipt) ==> receipt.mark().is_none() && Some(receipt.id()) == id),
@@ -133,6 +153,33 @@ pub(in crate::queues) mod sealed {
                 initial_slot_progress(out.1, out.2@, out.3, window, floor, seen@),
                 out.2@.contains(seen@), out.2@.contains(allocation_seen@);
 
+        /// The slot custody withdrawn from the shared invariant at quiescence.
+        type Quiescent;
+
+        spec fn quiescent_valid(quiescent: Self::Quiescent) -> bool;
+
+        spec fn quiescent_slots(quiescent: Self::Quiescent) -> Seq<Self>;
+
+        spec fn quiescent_covered(quiescent: Self::Quiescent, seen: ThreadView) -> bool;
+
+        #[allow(private_interfaces, reason = "the sealed proof contract uses only queue-local permissions")]
+        proof fn quiesce_slots(
+            tracked protocol: Self::BoundedProtocol, slots: Seq<Self>, key: BoundedKey,
+            namespace: int, reader_id: Loc, writer_id: Loc, initial: ThreadView,
+            tracked writer: PhysicalWriter, tracked reader: Option<PhysicalReader>,
+        ) -> (tracked out: Self::Quiescent)
+            requires
+                Self::bounded_slots_match(protocol, slots, key, namespace, reader_id, writer_id, initial),
+                writer.id() == writer_id, writer_idle(writer),
+                reader_unclaimed(reader, reader_id),
+            ensures Self::quiescent_valid(out), Self::quiescent_slots(out) == slots,
+            opens_invariants any;
+
+        proof fn terminal_of_quiescent(tracked quiescent: Self::Quiescent, tracked seen: ViewSeen)
+            -> (tracked out: <Self as SlotRetirement>::Terminal)
+            requires Self::quiescent_valid(quiescent), Self::quiescent_covered(quiescent, seen@),
+            ensures Self::suffix(Self::quiescent_slots(quiescent), out, 0, seen@);
+
         #[allow(private_interfaces, reason = "the sealed initializer supplies erased parking custody")]
         proof fn move_held_parking(
             tracked protocol: &mut Self::BoundedProtocol, slots: Seq<Self>, key: BoundedKey,
@@ -163,6 +210,8 @@ pub(in crate::queues) mod sealed {
     }
 }
 
+#[cfg(verus_keep_ghost)]
+use super::retirement::sealed::SlotRetirement;
 use super::{CompactPointer, PointerSlot, TaggedSlot, compact_allocation, tagged_allocation};
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::HeadFloor;
@@ -197,6 +246,36 @@ impl<T: CompactPointer> sealed::FrontStorage<PointerSlot<T>> for super::compact_
 impl<T> Sealed for TaggedSlot<T> {
     type Initialization = tagged_allocation::TaggedInitialization<T>;
     type BoundedProtocol = super::tagged_payload::TaggedBoundedState<T>;
+
+    type Quiescent = super::boxed_storage::TaggedQuiescent<T>;
+
+    closed spec fn quiescent_valid(quiescent: Self::Quiescent) -> bool { quiescent.valid() }
+
+    closed spec fn quiescent_slots(quiescent: Self::Quiescent) -> Seq<Self> { quiescent.slot_values() }
+
+    closed spec fn quiescent_covered(quiescent: Self::Quiescent, seen: ThreadView) -> bool {
+        quiescent.covered_by(seen)
+    }
+
+    #[allow(private_interfaces, reason = "the sealed proof contract uses only queue-local permissions")]
+    proof fn quiesce_slots(
+        tracked protocol: Self::BoundedProtocol, slots: Seq<Self>, key: BoundedKey,
+        namespace: int, reader_id: Loc, writer_id: Loc, initial: ThreadView,
+        tracked writer: PhysicalWriter, tracked reader: Option<PhysicalReader>,
+    ) -> (tracked out: Self::Quiescent) {
+        assert(Self::bounded_slots_match(protocol, slots, key, namespace, reader_id, writer_id, initial));
+        assert(protocol.matches_physical_slots());
+        assert(protocol.slot_values() == slots);
+        sealed::quiescent_inputs(writer, reader, reader_id);
+        assert(protocol.writer_id() == writer_id && protocol.reader_id() == reader_id);
+        protocol.quiesce(writer, reader)
+    }
+
+    proof fn terminal_of_quiescent(tracked quiescent: Self::Quiescent, tracked seen: ViewSeen)
+        -> (tracked out: <Self as SlotRetirement>::Terminal)
+    {
+        quiescent.into_terminal(seen)
+    }
 
     closed spec fn physical_cell(slot: Self) -> CellId { slot.bounded_word() }
 
@@ -264,6 +343,36 @@ impl<T> Sealed for TaggedSlot<T> {
 impl<T: CompactPointer> Sealed for PointerSlot<T> {
     type Initialization = compact_allocation::CompactInitialization;
     type BoundedProtocol = super::compact_payload::CompactBoundedState<T>;
+
+    type Quiescent = super::boxed_storage::CompactQuiescent<T>;
+
+    closed spec fn quiescent_valid(quiescent: Self::Quiescent) -> bool { quiescent.valid() }
+
+    closed spec fn quiescent_slots(quiescent: Self::Quiescent) -> Seq<Self> { quiescent.slot_values() }
+
+    closed spec fn quiescent_covered(quiescent: Self::Quiescent, seen: ThreadView) -> bool {
+        quiescent.covered_by(seen)
+    }
+
+    #[allow(private_interfaces, reason = "the sealed proof contract uses only queue-local permissions")]
+    proof fn quiesce_slots(
+        tracked protocol: Self::BoundedProtocol, slots: Seq<Self>, key: BoundedKey,
+        namespace: int, reader_id: Loc, writer_id: Loc, initial: ThreadView,
+        tracked writer: PhysicalWriter, tracked reader: Option<PhysicalReader>,
+    ) -> (tracked out: Self::Quiescent) {
+        assert(Self::bounded_slots_match(protocol, slots, key, namespace, reader_id, writer_id, initial));
+        assert(protocol.matches_physical_slots());
+        assert(protocol.slot_values() == slots);
+        sealed::quiescent_inputs(writer, reader, reader_id);
+        assert(protocol.writer_id() == writer_id && protocol.reader_id() == reader_id);
+        protocol.quiesce(writer, reader)
+    }
+
+    proof fn terminal_of_quiescent(tracked quiescent: Self::Quiescent, tracked seen: ViewSeen)
+        -> (tracked out: <Self as SlotRetirement>::Terminal)
+    {
+        quiescent.into_terminal(seen)
+    }
 
     closed spec fn physical_cell(slot: Self) -> CellId { slot.bounded_word() }
 

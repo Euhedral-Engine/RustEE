@@ -9,14 +9,19 @@ use super::{
     CompactLease, CompactPointer, CompactPublication, LINK_ADDRESS, Ordering, PointerSlot,
 };
 use crate::queues::chunk::compact_allocation::{self, CompactInitialization};
+use crate::queues::chunk::retirement::packet::{CompactTerminal, compact_key, prepare_complete};
+use crate::queues::chunk::retirement::sealed::SlotRetirement;
+use crate::queues::chunk::retirement::slots::pack_compact;
 use crate::queues::core::Core;
 use crate::queues::core::assembly::activation::BoundedStart;
 use crate::queues::core::assembly::activation::physical::physical_cells;
 use crate::queues::sp_access::verus::EntryCache;
 use crate::queues::sp_access::verus::HeadFloor;
-use crate::queues::verus::bounded_physical::live::{PhysicalWriter, WriterProgress};
+use crate::queues::verus::bounded_physical::live::{
+    PhysicalWriter, WriterProgress, live_parts_valid,
+};
 use crate::queues::verus::bounded_physical::{
-    PhysicalInvariant, PhysicalKey, PhysicalReader, ReaderProgress,
+    PhysicalInterval, PhysicalInvariant, PhysicalKey, PhysicalParts, PhysicalReader, ReaderProgress,
 };
 use crate::queues::verus::bounded_spsc::{BoundedKey, Window};
 use crate::queues::verus::front_history::FrontMessage;
@@ -26,6 +31,7 @@ use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use euhedral_weak_memory::atomic_weak::{PeekPublication, StoreData, store_release};
 use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, ViewSeen};
 use std::ptr;
+use vstd::invariant::InvariantPredicate;
 use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
 use vstd::resource::Loc;
@@ -249,6 +255,32 @@ impl<T: CompactPointer> CompactBoundedState<T> {
         &&& self.window_key().matches_core(core)
     }
 
+    /// Takes the slot state out of the shared invariant at quiescence. The reader is the parked one when the
+    /// invariant holds it, otherwise the one the caller withdrew from the consumer flag.
+    pub(in crate::queues::chunk) proof fn quiesce(
+        tracked self, tracked writer: PhysicalWriter, tracked reader: Option<PhysicalReader>,
+    ) -> (tracked out: CompactQuiescent<T>)
+        requires
+            self.matches_physical_slots(),
+            writer.id() == self.writer_id(),
+            !writer@.reserved,
+            reader matches Some(r) ==> r.id() == self.reader_id() && !r@.claimed(),
+        ensures
+            out.valid(),
+            out.slot_values() == self.slot_values(),
+            out.key() == self.shared_key(),
+        opens_invariants [self.namespace()]
+    {
+        let ghost key = self.shared_key();
+        let ghost values = self.values;
+        let tracked live = self.slots.into_inner();
+        live_parts_valid(key, live);
+        let tracked (parts, (authority, (parked, _journal))) = live;
+        authority.agree(&writer);
+        let tracked reader = if parked.is_some() { parked } else { reader };
+        CompactQuiescent { key, values, parts, reader }
+    }
+
     pub(in crate::queues::chunk) proof fn registry_matches_key(&self)
         requires self.matches_physical_slots(),
         ensures self.shared_key().registry == Some(self.registry_id()),
@@ -406,6 +438,53 @@ pub(in crate::queues) proof fn check_initial_activation<T: CompactPointer>(
     let tracked (state, ..) = CompactBoundedState::activate(core, capacity, 0, start);
     assert(state.matches_core(core));
     assert(state.has_typed_custody());
+}
+
+} // verus!
+
+verus! {
+
+/// The slot state of a quiescent bounded queue: every cell a publication or a vacancy, with no reservation.
+#[verifier::reject_recursive_types(T)]
+pub tracked struct CompactQuiescent<T: CompactPointer> {
+    ghost key: PhysicalKey<PublicationParts<T>, (), *mut u8>,
+    ghost values: Seq<PointerSlot<T>>,
+    tracked parts: PhysicalParts<PublicationParts<T>, (), *mut u8>,
+    tracked reader: Option<PhysicalReader>,
+}
+
+impl<T: CompactPointer> CompactQuiescent<T> {
+    pub(in crate::queues::chunk) closed spec fn slot_values(&self) -> Seq<PointerSlot<T>> { self.values }
+
+    pub(in crate::queues::chunk) closed spec fn key(&self) -> PhysicalKey<PublicationParts<T>, (), *mut u8> { self.key }
+
+    pub(in crate::queues::chunk) closed spec fn valid(&self) -> bool {
+        &&& compact_key(self.values, self.key)
+        &&& PhysicalInterval::inv(self.key, self.parts)
+        &&& Window::from_parts(self.parts.0).reservation().is_none()
+        &&& self.reader matches Some(r) ==> r.id() == self.key.reader && !r@.claimed()
+    }
+
+    /// The final receiving view covers the allocation's initialization, the reader's clear history and the Release
+    /// view of every remaining publication, and the reader is present.
+    pub(in crate::queues::chunk) closed spec fn covered_by(&self, seen: ThreadView) -> bool {
+        &&& self.reader matches Some(r) && seen.contains(r@.seen)
+        &&& seen.contains(self.key.initial)
+        &&& forall |i: usize| #[trigger] self.parts.1.1.0@.contains_key(i)
+            ==> seen.contains(self.parts.1.1.0@[i].1.message)
+    }
+
+    /// The terminal packet the scan consumes, built from the quiescent state and the final view.
+    pub(in crate::queues::chunk) proof fn into_terminal(tracked self, tracked seen: ViewSeen) -> (tracked out: CompactTerminal<T>)
+        requires self.valid(), self.covered_by(seen@),
+        ensures PointerSlot::<T>::suffix(self.slot_values(), out, 0, seen@),
+    {
+        let tracked CompactQuiescent { key, values, parts, reader } = self;
+        let tracked state = prepare_complete(key, parts, reader.tracked_unwrap(), seen@);
+        assert(key.window.cells.len() == values.len());
+        assert(key.window.cells.len() <= usize::MAX);
+        pack_compact(values, key, state, seen@)
+    }
 }
 
 } // verus!
