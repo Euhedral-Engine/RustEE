@@ -1626,7 +1626,7 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
             "core.rs",
             "unsafe { self.producer.observe_tail_entry(waiting_for_entry) };",
             "",
-            "chunk successor dispatch: sp_grow",
+            "chunk successor dispatch: sp_make_room",
         ),
         (
             "core/storage/entry.rs",
@@ -1644,13 +1644,13 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
             "core.rs",
             "ChunkEntry::wait_for_entry(waiting_for_entry);",
             "",
-            "chunk successor dispatch: sp_grow",
+            "chunk successor dispatch: sp_make_room",
         ),
         (
             "core.rs",
-            "unsafe { self.producer.advance_linked_chunk(next, tail, &self.config) }",
-            "unsafe { self.producer.advance_linked_chunk(old, tail, &self.config) }",
-            "chunk successor dispatch: sp_grow",
+            "Some(unsafe { self.producer.advance_linked_chunk(next, tail, &self.config) })",
+            "Some(unsafe { self.producer.advance_linked_chunk(old, tail, &self.config) })",
+            "chunk successor dispatch: sp_make_room",
         ),
         (
             "core/storage.rs",

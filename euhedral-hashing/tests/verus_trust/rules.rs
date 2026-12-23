@@ -1409,7 +1409,8 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         if !one_pool_item(
             tokens,
             "impl<T, S: SlotStorage<T>> Chunk<T, S> {",
-            "pub(crate) fn with_consumer_entry(len: usize, entered: bool) -> Box<Self> {
+            "#[inline(never)]
+             pub(crate) fn with_consumer_entry(len: usize, entered: bool) -> Box<Self> {
                  Self::assemble(empty_slots::boxed_empty::<S>(len), entered)
              } }",
         ) {
@@ -1906,24 +1907,17 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                     "sp_make_room",
                     "if self.config.is_bounded() { return unsafe { self.sp_refresh_credit(tail) }; }
                      let waiting_for_entry = unsafe { self.producer.waiting() };
+                     if *waiting_for_entry {
+                        unsafe { self.producer.observe_tail_entry(waiting_for_entry) };
+                     }
                      if !*waiting_for_entry && let Some(epoch) = unsafe { self.sp_refresh_credit(tail) } {
                         return Some(epoch);
-                     }
-                     Some(unsafe { self.sp_grow(tail, waiting_for_entry) })",
-                ),
-                (
-                    "sp_grow",
-                    "if *waiting_for_entry {
-                        unsafe { self.producer.observe_tail_entry(waiting_for_entry) };
-                        if !*waiting_for_entry && let Some(epoch) = unsafe { self.sp_refresh_credit(tail) } {
-                           return epoch;
-                        }
                      }
                      let old = self.producer.read_chunk();
                      let next = self.allocate_chunk::<false>();
                      ChunkEntry::wait_for_entry(waiting_for_entry);
                      unsafe { self.link(old, next, tail) };
-                     unsafe { self.producer.advance_linked_chunk(next, tail, &self.config) }",
+                     Some(unsafe { self.producer.advance_linked_chunk(next, tail, &self.config) })",
                 ),
                 (
                     "mp_resize",

@@ -249,6 +249,8 @@ impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {
 }
 
 impl<T, S: SlotStorage<T>> Chunk<T, S> {
+    // Keep fresh allocation out of the inline budget for pooled offers.
+    #[inline(never)]
     pub(crate) fn with_consumer_entry(len: usize, entered: bool) -> Box<Self> {
         Self::assemble(empty_slots::boxed_empty::<S>(len), entered)
     }
