@@ -4,7 +4,9 @@
 use crate::queues::chunk::raw_owner::ChunkLease;
 use crate::queues::chunk::{Chunk, SlotStorage};
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
-use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::ThreadView;
+use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(verus_keep_ghost)]
 use std::ptr;
 #[cfg(verus_keep_ghost)]
@@ -20,11 +22,11 @@ pub(in crate::queues) tracked struct InitialChunk<T, S: SlotStorage<T>> {
     tracked visible: ViewSeen,
     tracked next: AtomicPointsTo<*mut Chunk<T, S>>,
     ghost next_stamp: nat,
-    ghost next_view: ThreadView,
+    tracked next_view: ViewSeen,
     tracked head: PointsTo<*mut Chunk<T, S>>,
     tracked tail: AtomicPointsTo<*mut Chunk<T, S>>,
     ghost tail_stamp: nat,
-    ghost tail_view: ThreadView,
+    tracked tail_view: ViewSeen,
 }
 
 impl<T, S: SlotStorage<T>> InitialChunk<T, S> {
@@ -34,14 +36,15 @@ impl<T, S: SlotStorage<T>> InitialChunk<T, S> {
         &&& self.allocation.binds(pointer)
         &&& self.visible@.contains(self.allocation.initialized_at())
         &&& self.next.loc() == self.allocation.chunk_value().successor_location()
-        &&& self.next.hist().is_singleton(self.next_stamp, (ptr::null_mut::<Chunk<T, S>>(), self.next_view))
+        &&& self.next.hist().is_singleton(self.next_stamp, (ptr::null_mut::<Chunk<T, S>>(), self.next_view@))
+        &&& self.next.get_timestamp(self.next_view@) == Some(self.next_stamp)
         &&& self.allocation.chunk_value().slot_values() == slots
         &&& self.allocation.chunk_value().terminal_empty()
         &&& self.head.id() == head
         &&& *self.head.value() == pointer
         &&& self.tail.loc() == tail
-        &&& self.tail.hist().is_singleton(self.tail_stamp, (pointer, self.tail_view))
-        &&& self.tail.get_timestamp(self.tail_view) == Some(self.tail_stamp)
+        &&& self.tail.hist().is_singleton(self.tail_stamp, (pointer, self.tail_view@))
+        &&& self.tail.get_timestamp(self.tail_view@) == Some(self.tail_stamp)
     }
 
     pub(super) closed spec fn pointer(&self) -> *mut Chunk<T, S> { *self.head.value() }
@@ -86,6 +89,30 @@ impl<T, S: SlotStorage<T>> InitialChunk<T, S> {
         (&self.allocation, &self.tail, Ghost(self.tail_stamp))
     }
 
+    /// Move each cursor and the sole allocation lease into the growing queue's protocol.
+    pub(super) proof fn into_cursors(
+        tracked self, head: CellId, tail: CellId, pointer: *mut Chunk<T, S>, slots: Seq<S>,
+    ) -> (tracked out: (
+        ChunkLease<T, S>, ViewSeen, PointsTo<*mut Chunk<T, S>>,
+        AtomicPointsTo<*mut Chunk<T, S>>, ViewSeen, Ghost<nat>,
+        AtomicPointsTo<*mut Chunk<T, S>>, ViewSeen, Ghost<nat>,
+    ))
+        requires self.binds(head, tail, pointer, slots),
+        ensures
+            out.0.binds(pointer), out.0.chunk_value().slot_values() == slots,
+            out.0.chunk_value().entry_location() == self.entry_location(), out.0.chunk_value().terminal_empty(),
+            out.1@.contains(out.0.initialized_at()),
+            out.2.id() == head, *out.2.value() == pointer,
+            out.3.loc() == tail, out.3.hist().is_singleton(out.5@, (pointer, out.4@)),
+            out.3.get_timestamp(out.4@) == Some(out.5@),
+            out.6.loc() == out.0.chunk_value().successor_location(),
+            out.6.hist().is_singleton(out.8@, (ptr::null_mut::<Chunk<T, S>>(), out.7@)),
+            out.6.get_timestamp(out.7@) == Some(out.8@),
+    {
+        (self.allocation, self.visible, self.head, self.tail, self.tail_view, Ghost(self.tail_stamp),
+            self.next, self.next_view, Ghost(self.next_stamp))
+    }
+
     pub(super) proof fn into_retirement(
         tracked self, head: CellId, tail: CellId, pointer: *mut Chunk<T, S>, slots: Seq<S>,
     ) -> (tracked out: (ChunkLease<T, S>, PointsTo<*mut Chunk<T, S>>, AtomicPointsTo<*mut Chunk<T, S>>))
@@ -111,20 +138,21 @@ impl<T, S: SlotStorage<T>> InitialChunk<T, S> {
         tracked allocation: ChunkLease<T, S>,
         tracked visible: ViewSeen,
         tracked next: AtomicPointsTo<*mut Chunk<T, S>>,
-        next_stamp: nat, next_view: ThreadView,
+        next_stamp: nat, tracked next_view: ViewSeen,
         tracked head: PointsTo<*mut Chunk<T, S>>,
         tracked tail: AtomicPointsTo<*mut Chunk<T, S>>,
-        tail_stamp: nat, tail_view: ThreadView,
+        tail_stamp: nat, tracked tail_view: ViewSeen,
     ) -> (tracked initial: Self)
         requires
             allocation.binds(allocation.pointer()),
             allocation.chunk_value().terminal_empty(),
             visible@.contains(allocation.initialized_at()),
             next.loc() == allocation.chunk_value().successor_location(),
-            next.hist().is_singleton(next_stamp, (ptr::null_mut::<Chunk<T, S>>(), next_view)),
+            next.hist().is_singleton(next_stamp, (ptr::null_mut::<Chunk<T, S>>(), next_view@)),
+            next.get_timestamp(next_view@) == Some(next_stamp),
             *head.value() == allocation.pointer(),
-            tail.hist().is_singleton(tail_stamp, (allocation.pointer(), tail_view)),
-            tail.get_timestamp(tail_view) == Some(tail_stamp),
+            tail.hist().is_singleton(tail_stamp, (allocation.pointer(), tail_view@)),
+            tail.get_timestamp(tail_view@) == Some(tail_stamp),
         ensures
             initial.binds(head.id(), tail.loc(), allocation.pointer(),
                 allocation.chunk_value().slot_values()),
