@@ -17,6 +17,8 @@ use vstd::prelude::*;
 
 use super::{MpEpochHistory, MpTailHistory};
 use crate::queues::queue_utils::RESIZING;
+use crate::queues::verus::sp_credit::{TICKET_PERIOD, represents};
+use vstd::arithmetic::div_mod::lemma_fundamental_div_mod;
 
 verus! {
 
@@ -44,6 +46,11 @@ pub(in crate::queues) open spec fn coherent(
     &&& forall |e: nat| #![trigger epochs.positions()[e]]
         epochs.positions().contains_key(e)
             ==> epochs.positions()[e] <= tails.positions()[tails.tip()] + window
+    &&& forall |s: nat| #![trigger tails.positions().contains_key(s)]
+        tails.positions().contains_key(s) && tail.hist().value(s) & RESIZING == 0
+            ==> tails.positions()[s] % 2 == 0
+    &&& forall |e: nat| #![trigger epochs.positions()[e]]
+        epochs.positions().contains_key(e) ==> epochs.positions()[e] % 2 == 0
 }
 
 /// After an acquire of an unfrozen tail write, a later load of the epoch is covered by that write.
@@ -93,6 +100,7 @@ pub(in crate::queues) proof fn unfrozen_append_keeps(
         after_tails.positions() == tails.positions().insert(write, position),
         stored & RESIZING == 0,
         epochs.positions().contains_key(credit), position <= epochs.positions()[credit],
+        position % 2 == 0,
         message.contains(carried),
         seen_by(epoch, carried, credit),
     ensures coherent(after_tails, after, epochs, epoch, window),
@@ -167,7 +175,7 @@ pub(in crate::queues) proof fn epoch_append_keeps(
         coherent(tails, tail, epochs, epoch, window),
         store_insert_history(epoch, after, stored, write, message),
         after_epochs.positions() == epochs.positions().insert(write, position),
-        position <= tails.positions()[tails.tip()] + window,
+        position <= tails.positions()[tails.tip()] + window, position % 2 == 0,
     ensures coherent(tails, tail, after_epochs, after, window),
 {
     epochs.positions_cover(epoch);
@@ -197,6 +205,56 @@ pub(in crate::queues) proof fn epoch_append_keeps(
             assert(epochs.positions().contains_key(e));
         }
     };
+}
+
+/// Positions in a window below one period that carry the same ticket are equal.
+proof fn same_ticket_same_position(value: i64, a: int, b: int)
+    requires represents(value, a), represents(value, b), -TICKET_PERIOD < a - b < TICKET_PERIOD,
+    ensures a == b,
+{
+    lemma_fundamental_div_mod(a - value as int, TICKET_PERIOD);
+    lemma_fundamental_div_mod(b - value as int, TICKET_PERIOD);
+    let qa = (a - value as int) / TICKET_PERIOD;
+    let qb = (b - value as int) / TICKET_PERIOD;
+    assert(a - b == TICKET_PERIOD * (qa - qb)) by (nonlinear_arith)
+        requires
+            a - value as int == TICKET_PERIOD * qa,
+            b - value as int == TICKET_PERIOD * qb;
+    assert(qa == qb) by (nonlinear_arith)
+        requires
+            a - b == TICKET_PERIOD * (qa - qb),
+            -TICKET_PERIOD < a - b < TICKET_PERIOD,
+            TICKET_PERIOD > 0;
+}
+
+/// Within the no-wrap bound, every epoch write that holds one value has one logical position.
+///
+/// A renewal can write the same value again with the same position while the tail is frozen, so
+/// the stamp is not unique. The position is.
+pub(in crate::queues) proof fn epoch_value_fixes_position(
+    epochs: MpEpochHistory, epoch: AtomicPointsTo<i64>, view: ThreadView, value: i64, a: nat, b: nat,
+)
+    requires
+        epochs.valid(epoch), epoch_no_wrap(epochs, epoch, view),
+        epoch.hist().get_value(a) == Some(value), epoch.hist().get_value(b) == Some(value),
+        epoch.get_timestamp(view) matches Some(floor) ==> floor <= a && floor <= b,
+    ensures epochs.positions()[a] == epochs.positions()[b],
+{
+    epochs.positions_cover(epoch);
+    let oldest = choose |oldest: nat| #![trigger epochs.before_recurrence(oldest)]
+        epochs.before_recurrence(oldest) && match epoch.get_timestamp(view) {
+            Some(floor) => oldest <= floor,
+            None => oldest == 0,
+        };
+    assert(oldest <= a && oldest <= b);
+    assert(epoch.hist().contains_timestamp(a) && epoch.hist().contains_timestamp(b));
+    assert(epoch.hist().contains_timestamp(epochs.tip()));
+    if oldest < a { assert(epochs.positions()[oldest] <= epochs.positions()[a]); }
+    if oldest < b { assert(epochs.positions()[oldest] <= epochs.positions()[b]); }
+    if a < epochs.tip() { assert(epochs.positions()[a] <= epochs.positions()[epochs.tip()]); }
+    if b < epochs.tip() { assert(epochs.positions()[b] <= epochs.positions()[epochs.tip()]); }
+    assert(epoch.hist().value(a) == value && epoch.hist().value(b) == value);
+    same_ticket_same_position(value, epochs.positions()[a], epochs.positions()[b]);
 }
 
 /// Every stamp a load from this view may read is within one period of the latest tail write.

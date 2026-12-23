@@ -172,6 +172,12 @@ The queue-level proof still needs to establish these properties.
   after a full wrap as well. The loop carries it as an invariant over the
   view. A load keeps it, a later view keeps it while the history is
   unchanged, and a view that sees the latest write has it.
+  A renewal can write the epoch again with the same value and the same logical
+  position while the tail is frozen, so a value does not fix a stamp. Within
+  the no-wrap bound it does fix the logical position, which is what the renewal
+  requires of the head distance. Tail positions of unfrozen writes and all
+  epoch positions are even, which the claim needs; the history states this as
+  part of its coherence.
 - **Chunk and slot custody.** The [generation ledger](../../src/queues/sp_access/verus/multi_producer/custody.rs)
   ties the sampled generation to the live chunk. It names, for every tail
   write, the chunk write that generation owns, and keeps one custody
