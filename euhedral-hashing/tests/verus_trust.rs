@@ -731,6 +731,17 @@ fn only_the_bounded_link_follower_may_require_false() {
         &proven_file("#[verus_spec(requires false)]\nfn f() {}\n"),
         "unreachable scope"
     ));
+    for hidden in [
+        "#[verus_spec(requires x > 0, false)]\nfn f() {}\n",
+        "#[verus_spec(requires (false))]\nfn f() {}\n",
+        "#[verus_spec(requires x > 0,\n    ((false)),\n  ensures true)]\nfn f() {}\n",
+    ] {
+        assert!(names(&proven_file(hidden), "unreachable scope"), "{hidden}");
+    }
+    assert_eq!(
+        proven_file("#[verus_spec(requires x > 0, !false)]\nfn f() {}\n"),
+        Vec::<String>::new()
+    );
     let path = "euhedral-data-structures/src/queues/core/assembly/slot_selection.rs";
     let check_scope = |body: &str| {
         check(

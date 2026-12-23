@@ -122,6 +122,8 @@ The bounded clients exercise `poll_bounded_checked`. The public loop
 still needs to carry the same slot custody through its native poll path.
 
 The [public peek](../../src/queues/queue/spsc.rs) calls `Core::sc_peek`.
+`Core::sc_peek` calls `sc_slot` without proof arguments; only proof clients
+call `peek_first_bounded`.
 The checked first-peek adapter installs the receiver custody for a
 selection at the published head, and the slot loop proves that selection
 for bounded queues only: its LINK follower states `requires false`, so the

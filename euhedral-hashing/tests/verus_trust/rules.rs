@@ -228,7 +228,7 @@ pub(super) fn proven_problems(
                 format!("`{name}` makes Verus take code unchecked; it belongs in a trusted file"),
             );
         } else if name == "requires"
-            && text(at + 1) == "false"
+            && requires_a_false_clause(tokens, at)
             && !allows_unreachable_scope(path, tokens, at)
         {
             add(
@@ -2814,7 +2814,46 @@ fn unique_item_start(tokens: &[Token], head: &[Token]) -> Option<usize> {
     Some(start)
 }
 
-/// Each CAS retry can lose to another writer or fail spuriously.
+/// Whether a `requires` list has a clause that is `false` or a parenthesized `false`.
+/// The check is textual: it cannot catch every contradiction, only the plain mistake.
+fn requires_a_false_clause(tokens: &[Token], at: usize) -> bool {
+    const NEXT_CLAUSE: &[&str] = &[
+        "ensures",
+        "returns",
+        "decreases",
+        "opens_invariants",
+        "no_unwind",
+        "recommends",
+    ];
+    let mut clause: Vec<&str> = Vec::new();
+    let mut depth = 0_usize;
+    let is_false = |clause: &[&str]| {
+        let opens = clause.iter().take_while(|text| **text == "(").count();
+        clause.len() == 2 * opens + 1
+            && clause[opens] == "false"
+            && clause[opens + 1..].iter().all(|text| *text == ")")
+    };
+    for token in &tokens[at + 1..] {
+        let text = token.text.as_str();
+        match text {
+            "(" | "[" => depth += 1,
+            ")" | "]" if depth > 0 => depth -= 1,
+            ")" | "]" | "}" | "{" | ";" => break,
+            _ if depth == 0 && NEXT_CLAUSE.contains(&text) => break,
+            "," if depth == 0 => {
+                if is_false(&clause) {
+                    return true;
+                }
+                clause.clear();
+                continue;
+            }
+            _ => {}
+        }
+        clause.push(text);
+    }
+    is_false(&clause)
+}
+
 /// The one function whose contract is `requires false`: the growing LINK follower that bounded callers cannot reach.
 fn allows_unreachable_scope(path: &str, tokens: &[Token], at: usize) -> bool {
     path == "euhedral-data-structures/src/queues/core/assembly/slot_selection.rs"
@@ -2824,6 +2863,7 @@ fn allows_unreachable_scope(path: &str, tokens: &[Token], at: usize) -> bool {
             .is_some_and(|pair| pair[1].text == "follow_selected_link")
 }
 
+/// Each CAS retry can lose to another writer or fail spuriously.
 fn allows_atomic_cas_retry(path: &str, tokens: &[Token], start: usize) -> bool {
     const ATTRIBUTE: &[&str] = &[
         "#",
