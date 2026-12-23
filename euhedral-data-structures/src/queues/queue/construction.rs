@@ -269,7 +269,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
 
     /// `born_with_pool`, returning the first-chunk custody as a plain value so that code outside
     /// the attribute style can hold it.
-    #[inline(always)]
+    #[inline(never)]
     #[verus_spec(out =>
         requires Self::supported_pool_limit(max_pooled_chunks),
         ensures
@@ -292,7 +292,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     }
 
     /// `born_with_pool_and_handles`, returning the first-chunk custody as a plain value.
-    #[inline(always)]
+    #[inline(never)]
     #[verus_spec(out =>
         requires Self::supported_pool_limit(max_pooled_chunks),
         ensures
