@@ -14,6 +14,8 @@ use crate::queues::consumer_claim::{Checkout, ConsumerRight, FlagRefused, FlagRe
 #[cfg(verus_keep_ghost)]
 use crate::queues::consumer_claim::{belongs_to, claim_namespace};
 use crate::queues::consumer_reader::ReaderLease;
+#[cfg(verus_keep_ghost)]
+use crate::queues::core::assembly::activation::GrowingStart;
 use crate::queues::role_access::RoleRight;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ThreadView;
@@ -587,3 +589,22 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
 }
 
 } // verus!
+
+#[verus_verify]
+impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
+    /// Borrows the actual writer's core under its original growing startup.
+    #[inline(always)]
+    #[allow(
+        dead_code,
+        reason = "verified callers carry the original growing permissions"
+    )]
+    #[verus_spec(core =>
+        with Ghost(max): Ghost<usize>, Tracked(start): Tracked<&GrowingStart<T, S>>
+        requires self.arc().starts_growing(true, max, *start),
+        ensures *core == *self.arc(), core.starts_growing(true, max, *start),
+    )]
+    pub(in crate::queues) fn growing_core(&self) -> &Core<T, S> {
+        proof! { self.bind_arc(); }
+        &self.core
+    }
+}

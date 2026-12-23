@@ -129,6 +129,7 @@ const _: fn() = || {
             check.write_text(candidate)
             found = {
                 ("euhedral-data-structures/src/queues/core/assembly/activation.rs", "BoundedStart"),
+                ("euhedral-data-structures/src/queues/core/assembly/activation.rs", "GrowingStart"),
                 ("euhedral-data-structures/src/queues/core/assembly/activation.rs", "InitialQueueWords"),
                 ("euhedral-data-structures/src/queues/core/assembly/activation/handles.rs", "BoundedActors"),
                 ("euhedral-data-structures/src/queues/core/assembly/activation/handles.rs", "BoundedHandleStart"),
@@ -149,6 +150,8 @@ const _: fn() = || {
             check.write_text(candidate.replace("InitialQueueWords", "AnotherType"))
             self.assertEqual(objective_audit.local_inherited_exclusions(found), set())
             check.write_text(candidate.replace("BoundedActors<u64,", "BoundedActors<u128,"))
+            self.assertEqual(objective_audit.local_inherited_exclusions(found), set())
+            check.write_text(candidate.replace("GrowingStart<u64,", "GrowingStart<u128,"))
             self.assertEqual(objective_audit.local_inherited_exclusions(found), set())
 
             check.write_text(candidate.replace("SlotRight<u64,", "SlotRight<u128,"))

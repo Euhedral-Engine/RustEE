@@ -3,7 +3,7 @@
 
 use super::{Consumer, Core, Producer, Queue, Role, SlotStorage};
 #[cfg(verus_keep_ghost)]
-use crate::queues::core::assembly::activation::{BoundedHandleStart, BoundedStart};
+use crate::queues::core::assembly::activation::{BoundedHandleStart, BoundedStart, GrowingStart};
 use crate::queues::core::initial_chunk::InitialChunk;
 #[cfg(verus_keep_ghost)]
 use crate::queues::queue_utils::{MAX_SIZE, rounded_slots};
@@ -63,6 +63,18 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         proof { self.bind_arc(); }
         self.core.max_pooled_chunks()
     }
+
+    /// The original chunk, counters, entry and recycler all belong to this queue.
+    pub closed spec fn starts_growing(&self, max: usize, start: GrowingStart<T, S>) -> bool {
+        self.arc().starts_growing(P::MULTI, max, start)
+    }
+
+    pub(in crate::queues) proof fn bind_growing(&self, max: usize, start: GrowingStart<T, S>)
+        requires self.starts_growing(max, start),
+        ensures
+            self.arc().starts_growing(P::MULTI, max, start),
+            self.arc().ring_layout().slots() == self.configured_ring_slots(),
+    {}
 
     pub closed spec fn starts_bounded(&self, capacity: u64, start: BoundedStart<T, S>) -> bool {
         self.arc().starts_bounded(capacity, start)
@@ -207,14 +219,24 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     ///
     /// Panics if the chunk's slot allocation exceeds `isize::MAX` bytes.
     #[verus_spec(queue =>
+        with -> birth: Tracked<GrowingStart<T, S>>
         ensures
+            queue.starts_growing(0, birth@),
+            queue.configured_ring_slots() == rounded_slots(if chunk_size < 2 { 2 } else { chunk_size as u64 }),
+            queue.pool_limit() == 0,
             queue.requested_bounded_capacity().is_none(),
             forall |view: ThreadView| #[trigger] queue.consumer_checkout_ready(view),
             forall |view: ThreadView| #[trigger] queue.producer_checkout_ready(view),
     )]
     pub fn new(chunk_size: usize) -> Self {
         proof! { crate::queues::verus::chunk_reuse::capacity_limit(); }
-        Self::with_pool(chunk_size, 0)
+        proof_decl! { let tracked birth; }
+        let queue = {
+            proof_with! { => Tracked(birth) }
+            Self::with_pool(chunk_size, 0)
+        };
+        proof_with! { |= Tracked(birth) }
+        queue
     }
 
     /// Like [`new`](Self::new), keeping up to `max_pooled_chunks` retired chunks for reuse.
@@ -224,22 +246,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     /// Panics if rounding `max_pooled_chunks` up to a power of two would overflow, such as with
     /// `usize::MAX`, or if the chunk or pool storage exceeds `isize::MAX` bytes.
     #[verus_spec(queue =>
-        requires Self::supported_pool_limit(max_pooled_chunks),
-        ensures
-            queue.requested_bounded_capacity().is_none(),
-            forall |view: ThreadView| #[trigger] queue.consumer_checkout_ready(view),
-            forall |view: ThreadView| #[trigger] queue.producer_checkout_ready(view),
-    )]
-    pub fn with_pool(chunk_size: usize, max_pooled_chunks: usize) -> Self {
-        proof_decl! { let tracked _birth; }
-        proof_with! { => Tracked(_birth) }
-        Self::born_with_pool(chunk_size, max_pooled_chunks)
-    }
-
-    /// `with_pool`, also naming the stored parameters and returning the custody that only this
-    /// queue's first chunk can provide.
-    #[verus_spec(queue =>
-        with -> birth: Tracked<InitialChunk<T, S>>
+        with -> birth: Tracked<GrowingStart<T, S>>
         requires Self::supported_pool_limit(max_pooled_chunks),
         ensures
             queue.requested_bounded_capacity().is_none(),
@@ -247,9 +254,9 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             forall |view: ThreadView| #[trigger] queue.producer_checkout_ready(view),
             queue.configured_ring_slots() == rounded_slots(if chunk_size < 2 { 2 } else { chunk_size as u64 }),
             queue.pool_limit() == max_pooled_chunks,
-            birth@.head_cell() == queue.arc().head_chunk_id(),
+            queue.starts_growing(max_pooled_chunks, birth@),
     )]
-    pub(in crate::queues) fn born_with_pool(chunk_size: usize, max_pooled_chunks: usize) -> Self {
+    pub fn with_pool(chunk_size: usize, max_pooled_chunks: usize) -> Self {
         proof_decl! {
             let tracked _producer;
             let tracked _producer_seen;
@@ -258,27 +265,30 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             let tracked first_slots;
             let tracked pending;
             let tracked access;
-            let tracked _words;
+            let tracked words;
+            let tracked entry;
             let tracked first_owner;
-            let tracked _recycler;
+            let tracked recycler;
         }
         let core = {
-            proof_with! { Ghost(P::MULTI) => (Tracked(_producer), Tracked(_producer_seen), Tracked(_consumer), Tracked(_consumer_seen), Tracked(first_slots), Tracked(pending), Tracked(_words), Tracked(first_owner), _, Tracked(_recycler), Tracked(access)) }
+            proof_with! { Ghost(P::MULTI) => (Tracked(_producer), Tracked(_producer_seen), Tracked(_consumer), Tracked(_consumer_seen), Tracked(first_slots), Tracked(pending), Tracked(words), Tracked(first_owner), Tracked(entry), Tracked(recycler), Tracked(access)) }
             Core::new(chunk_size, max_pooled_chunks, false, false)
         };
         proof_decl! {
             core.first_owner_head(first_slots.0@, first_owner);
+            let tracked birth = GrowingStart {
+                slots: first_slots, words, owner: first_owner, entry, recycler,
+            };
         }
         let queue = {
             proof_with! { Tracked(pending), Tracked(access) }
             Self::from_core(core)
         };
-        proof_with! { |= Tracked(first_owner) }
+        proof_with! { |= Tracked(birth) }
         queue
     }
 
-    /// `born_with_pool`, returning the first-chunk custody as a plain value so that code outside
-    /// the attribute style can hold it.
+    /// Keep the original head permission while comparing partition identities.
     #[inline(always)]
     #[verus_spec(out =>
         requires Self::supported_pool_limit(max_pooled_chunks),
@@ -296,12 +306,13 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         proof_decl! { let tracked birth; }
         let queue = {
             proof_with! { => Tracked(birth) }
-            Self::born_with_pool(chunk_size, max_pooled_chunks)
+            Self::with_pool(chunk_size, max_pooled_chunks)
         };
-        (queue, verus_exec_expr! { Tracked(birth) })
+        proof! { queue.bind_growing(max_pooled_chunks, birth); }
+        (queue, verus_exec_expr! { Tracked(birth.owner) })
     }
 
-    /// `born_with_pool_and_handles`, returning the first-chunk custody as a plain value.
+    /// Keep the original head permission alongside the initial handles.
     #[inline(always)]
     #[verus_spec(out =>
         requires Self::supported_pool_limit(max_pooled_chunks),
@@ -320,10 +331,11 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     ) -> BornHandles<T, P, C, S> {
         proof_decl! { let tracked birth; }
         let (queue, producer, consumer) = {
-            proof_with! { => (Tracked(birth), _) }
-            Self::born_with_pool_and_handles(chunk_size, max_pooled_chunks)
+            proof_with! { => (_, _, Tracked(birth)) }
+            Self::with_pool_and_handles(chunk_size, max_pooled_chunks)
         };
         proof_decl! {
+            queue.bind_growing(max_pooled_chunks, birth);
             queue.producer_origin(&producer);
             queue.consumer_origin(&consumer);
         }
@@ -331,7 +343,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             queue,
             producer,
             consumer,
-            verus_exec_expr! { Tracked(birth) },
+            verus_exec_expr! { Tracked(birth.owner) },
         )
     }
 
@@ -398,13 +410,18 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     ///
     /// Panics if the chunk's slot allocation exceeds `isize::MAX` bytes.
     #[verus_spec(out =>
-        with -> seen: (Tracked<ViewSeen>, Tracked<ViewSeen>)
+        with -> seen: (Tracked<ViewSeen>, Tracked<ViewSeen>, Tracked<GrowingStart<T, S>>)
         ensures
+            out.0.starts_growing(0, seen.2@),
+            out.0.configured_ring_slots() == rounded_slots(if chunk_size < 2 { 2 } else { chunk_size as u64 }),
+            out.0.pool_limit() == 0,
+            out.0.issued_producer(&out.1),
+            out.0.issued_consumer(&out.2),
             out.0.requested_bounded_capacity().is_none(),
             out.1.requested_bounded_capacity().is_none(),
             out.2.requested_bounded_capacity().is_none(),
-            !P::MULTI ==> out.0.producer_here(&out.1) && out.1.can_use(seen.0@@),
-            !C::MULTI ==> out.0.consumer_here(&out.2) && out.2.can_use(seen.1@@),
+            !P::MULTI ==> out.0.producer_here(&out.1) && out.1.can_use(seen.0@@) && out.1.can_release(seen.0@@) && out.1.droppable(seen.0@@),
+            !C::MULTI ==> out.0.consumer_here(&out.2) && out.2.can_use(seen.1@@) && out.2.can_release(seen.1@@) && out.2.droppable(seen.1@@),
             forall |view: ThreadView| #[trigger] out.0.consumer_checkout_ready(view),
             forall |view: ThreadView| #[trigger] out.0.producer_checkout_ready(view),
     )]
@@ -413,12 +430,13 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             crate::queues::verus::chunk_reuse::capacity_limit();
             let tracked producer_seen;
             let tracked consumer_seen;
+            let tracked birth;
         }
         let out = {
-            proof_with! { => (Tracked(producer_seen), Tracked(consumer_seen)) }
+            proof_with! { => (Tracked(producer_seen), Tracked(consumer_seen), Tracked(birth)) }
             Self::with_pool_and_handles(chunk_size, 0)
         };
-        proof_with! { |= (Tracked(producer_seen), Tracked(consumer_seen)) }
+        proof_with! { |= (Tracked(producer_seen), Tracked(consumer_seen), Tracked(birth)) }
         out
     }
 
@@ -429,54 +447,23 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     /// Panics if rounding `max_pooled_chunks` up to a power of two would overflow, such as with
     /// `usize::MAX`, or if the chunk or pool storage exceeds `isize::MAX` bytes.
     #[verus_spec(out =>
-        with -> seen: (Tracked<ViewSeen>, Tracked<ViewSeen>)
+        with -> seen: (Tracked<ViewSeen>, Tracked<ViewSeen>, Tracked<GrowingStart<T, S>>)
         requires Self::supported_pool_limit(max_pooled_chunks),
         ensures
+            out.0.starts_growing(max_pooled_chunks, seen.2@),
+            out.0.configured_ring_slots() == rounded_slots(if chunk_size < 2 { 2 } else { chunk_size as u64 }),
+            out.0.pool_limit() == max_pooled_chunks,
+            out.0.issued_producer(&out.1),
+            out.0.issued_consumer(&out.2),
             out.0.requested_bounded_capacity().is_none(),
             out.1.requested_bounded_capacity().is_none(),
             out.2.requested_bounded_capacity().is_none(),
-            !P::MULTI ==> out.0.producer_here(&out.1) && out.1.can_use(seen.0@@),
-            !C::MULTI ==> out.0.consumer_here(&out.2) && out.2.can_use(seen.1@@),
+            !P::MULTI ==> out.0.producer_here(&out.1) && out.1.can_use(seen.0@@) && out.1.can_release(seen.0@@) && out.1.droppable(seen.0@@),
+            !C::MULTI ==> out.0.consumer_here(&out.2) && out.2.can_use(seen.1@@) && out.2.can_release(seen.1@@) && out.2.droppable(seen.1@@),
             forall |view: ThreadView| #[trigger] out.0.consumer_checkout_ready(view),
             forall |view: ThreadView| #[trigger] out.0.producer_checkout_ready(view),
     )]
     pub fn with_pool_and_handles(
-        chunk_size: usize,
-        max_pooled_chunks: usize,
-    ) -> (Self, Producer<T, P, S>, Consumer<T, C, S>) {
-        proof_decl! {
-            let tracked _birth;
-            let tracked producer_seen;
-            let tracked consumer_seen;
-        }
-        let out = {
-            proof_with! { => (Tracked(_birth), (Tracked(producer_seen), Tracked(consumer_seen))) }
-            Self::born_with_pool_and_handles(chunk_size, max_pooled_chunks)
-        };
-        proof_with! { |= (Tracked(producer_seen), Tracked(consumer_seen)) }
-        out
-    }
-
-    /// `with_pool_and_handles`, also naming the stored parameters and returning the custody that
-    /// only this queue's first chunk can provide.
-    #[verus_spec(out =>
-        with -> born: (Tracked<InitialChunk<T, S>>, (Tracked<ViewSeen>, Tracked<ViewSeen>))
-        requires Self::supported_pool_limit(max_pooled_chunks),
-        ensures
-            out.0.requested_bounded_capacity().is_none(),
-            out.1.requested_bounded_capacity().is_none(),
-            out.2.requested_bounded_capacity().is_none(),
-            !P::MULTI ==> out.0.producer_here(&out.1) && out.1.can_use(born.1.0@@),
-            !C::MULTI ==> out.0.consumer_here(&out.2) && out.2.can_use(born.1.1@@),
-            forall |view: ThreadView| #[trigger] out.0.consumer_checkout_ready(view),
-            forall |view: ThreadView| #[trigger] out.0.producer_checkout_ready(view),
-            out.0.configured_ring_slots() == rounded_slots(if chunk_size < 2 { 2 } else { chunk_size as u64 }),
-            out.0.pool_limit() == max_pooled_chunks,
-            born.0@.head_cell() == out.0.arc().head_chunk_id(),
-            out.1.arc() == out.0.arc(), out.0.issued_producer(&out.1),
-            out.2.arc() == out.0.arc(), out.0.issued_consumer(&out.2),
-    )]
-    pub(in crate::queues) fn born_with_pool_and_handles(
         chunk_size: usize,
         max_pooled_chunks: usize,
     ) -> (Self, Producer<T, P, S>, Consumer<T, C, S>) {
@@ -488,16 +475,20 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             let tracked first_slots;
             let tracked pending;
             let tracked access;
-            let tracked _words;
+            let tracked words;
+            let tracked entry;
             let tracked first_owner;
-            let tracked _recycler;
+            let tracked recycler;
         }
         let core = {
-            proof_with! { Ghost(P::MULTI) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(first_slots), Tracked(pending), Tracked(_words), Tracked(first_owner), _, Tracked(_recycler), Tracked(access)) }
+            proof_with! { Ghost(P::MULTI) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(first_slots), Tracked(pending), Tracked(words), Tracked(first_owner), Tracked(entry), Tracked(recycler), Tracked(access)) }
             Core::new(chunk_size, max_pooled_chunks, !P::MULTI, !C::MULTI)
         };
         proof_decl! {
             core.first_owner_head(first_slots.0@, first_owner);
+            let tracked birth = GrowingStart {
+                slots: first_slots, words, owner: first_owner, entry, recycler,
+            };
         }
         let out = {
             proof_with! { Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(pending), Tracked(None), Tracked(None), Tracked(access) }
@@ -508,8 +499,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             out.1.can_use_at(producer_seen@);
             out.0.consumer_origin(&out.2);
             out.2.can_use_at(consumer_seen@);
+            out.1.can_release_at(producer_seen@);
+            out.2.can_release_at(consumer_seen@);
         }
-        proof_with! { |= (Tracked(first_owner), (Tracked(producer_seen), Tracked(consumer_seen))) }
+        proof_with! { |= (Tracked(producer_seen), Tracked(consumer_seen), Tracked(birth)) }
         out
     }
 

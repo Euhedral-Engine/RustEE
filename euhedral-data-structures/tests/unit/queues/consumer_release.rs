@@ -59,7 +59,10 @@ fn an_issued_single_consumer_can_release_its_exact_role<P: Role>(queue: &Queue<u
 
 #[verus_verify]
 fn an_unbounded_constructor_allows_checkout_and_release_from_an_empty_view() {
-    let queue = SpscQueue::<u64>::new(4);
+    let queue = {
+        proof_with! { => _ }
+        SpscQueue::<u64>::new(4)
+    };
     proof_decl! { let tracked view = ViewSeen::new(); }
     proof_with! { Tracked(view), Ghost(None) }
     an_issued_single_consumer_can_release_its_exact_role(&queue);
