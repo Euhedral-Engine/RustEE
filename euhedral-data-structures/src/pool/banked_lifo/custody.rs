@@ -248,6 +248,10 @@ impl LifoHead {
         (self.fast.tagged.loc(), self.fast.tagged.history_id())
     }
 
+    pub(super) proof fn project_selector_identity(&self)
+        ensures self.selector_identity() == (self.fast.tagged.loc(), self.fast.tagged.history_id()),
+    {}
+
     pub(in crate::pool) closed spec fn cohort_location(&self) -> CellId {
         self.fast.tagged.cohort_loc()
     }

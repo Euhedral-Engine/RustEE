@@ -72,7 +72,7 @@ const LAST_STAMP: u32 = (FROZEN - 2) >> 1;
 impl BankedLifo {
     pub(super) fn push(&self, head: &LifoHead, slot: u32) {
         if let Err(cohort) = self.push_tagged(head, slot) {
-            self.prepare_cohort(head, cohort);
+            self.start_cohort(head, cohort);
             self.push_cohort(head, slot);
         }
     }
@@ -119,7 +119,7 @@ impl BankedLifo {
             Ok(result) => return result,
             Err(cohort) => cohort,
         };
-        self.prepare_cohort(head, tagged);
+        self.start_cohort(head, tagged);
         self.pop_cohort(head)
     }
 
