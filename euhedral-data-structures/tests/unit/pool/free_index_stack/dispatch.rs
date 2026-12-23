@@ -57,17 +57,26 @@ pub(super) fn index_return(stack: &FreeIndexStack, idx: u32) -> Result<bool, u64
         let tracked pushed;
     }
     let result = {
-        proof_with! { Tracked(view), Ghost(constructor_namespaces(namespace).links), Tracked(&start.actor_census),
+        proof_with! { Tracked(&mut *view), Ghost(constructor_namespaces(namespace).links), Tracked(&start.actor_census),
         Tracked(input) => Tracked(pushed) }
         stack.lifo.push_tagged(head, idx)
     };
-    proof_decl! { let tracked receipt = (reserved.1, Ghost(acquired), Some(pushed.0), pushed.1); }
-    let out = match result {
-        Ok(()) => Ok(true),
-        Err(word) => Err(word),
-    };
-    proof_with! { |= Tracked(receipt) }
-    out
+    match result {
+        Ok(()) => {
+            proof_decl! { let tracked receipt = (reserved.1, Ghost(acquired), Some(pushed.0), pushed.1); }
+            proof_with! { |= Tracked(receipt) }
+            Ok(true)
+        }
+        Err(word) => {
+            proof_decl! { let tracked prepared; }
+            proof_with! { Tracked(view), Ghost(constructor_namespaces(namespace).links),
+            Tracked(pushed), Ghost(Some(idx)) => Tracked(prepared) }
+            stack.lifo.start_cohort(head, word);
+            proof_decl! { let tracked receipt = (reserved.1, Ghost(acquired), Some(prepared.0), prepared.1); }
+            proof_with! { |= Tracked(receipt) }
+            Err(word)
+        }
+    }
 }
 
 /// A successful head removal deposits its own slot in the checkout bitmap.
@@ -110,7 +119,11 @@ pub(super) fn index_checkout(stack: &FreeIndexStack) -> Result<Option<u32>, u64>
             Ok(returned)
         }
         Err(word) => {
-            proof_decl! { let tracked receipt = (popped.0, Ghost(removed), Ghost(None)); }
+            proof_decl! { let tracked prepared; }
+            proof_with! { Tracked(&mut *view), Ghost(constructor_namespaces(namespace).links),
+            Tracked(popped), Ghost(None) => Tracked(prepared) }
+            stack.lifo.start_cohort(head, word);
+            proof_decl! { let tracked receipt = (prepared.0, Ghost(view@), Ghost(None)); }
             proof_with! { |= Tracked(receipt) }
             Err(word)
         }

@@ -4,6 +4,8 @@
 #[cfg(verus_keep_ghost)]
 use super::tagged::tag;
 #[cfg(verus_keep_ghost)]
+use super::trusted::tags::CohortReady;
+#[cfg(verus_keep_ghost)]
 use super::trusted::{ActorPhase, LinkOwner, RosterInvariant};
 #[cfg(verus_keep_ghost)]
 use super::word::{COHORT, END, FROZEN};
@@ -70,6 +72,48 @@ impl LifoHead {
 
 #[verus_verify]
 impl BankedLifo {
+    #[inline]
+    #[verus_spec(
+        with Tracked(view): Tracked<&mut ViewSeen>, Ghost(link_ns): Ghost<int>,
+            Tracked(rollover): Tracked<(TaggedStep, Option<SlotCustody>)>, Ghost(slot): Ghost<Option<u32>>
+            -> prepared: Tracked<(TaggedStep, Option<SlotCustody>, CohortReady)>
+        requires
+            head.uses(self, link_ns), head.rolled_over(word, rollover.0, old(view)@),
+            rollover.1.is_some() == slot.is_some(),
+            slot.is_some() ==> self.holds_slot(slot.unwrap(), rollover.1.unwrap(),
+                ActorPhase::Reserved(slot.unwrap()), old(view)@),
+        ensures
+            final(view)@.contains(old(view)@),
+            prepared@.0 == rollover.0, prepared@.1 == rollover.1,
+            prepared@.2.instance_id() == head.selector_identity().1,
+            head.rolled_over(word, prepared@.0, final(view)@),
+            slot.is_some() ==> self.holds_slot(slot.unwrap(), prepared@.1.unwrap(),
+                ActorPhase::Reserved(slot.unwrap()), final(view)@),
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "the proof returns the rollover stamp and any reserved slot with cohort readiness"
+    )]
+    pub(in crate::pool) fn start_cohort(&self, head: &LifoHead, word: u64) {
+        proof_decl! {
+            let ghost before = view@;
+            head.project_selector_identity();
+            let tracked (step, held) = rollover;
+            let tracked marker = step.2.tracked_borrow().clone();
+            let tracked ready;
+        }
+        proof_with! { Tracked(&mut *view), Tracked(marker), Ghost(link_ns) => Tracked(ready) }
+        self.prepare_cohort(head, word);
+        proof! {
+            step.2.unwrap().element().1.preserve_links(before, view@);
+            if held.is_some() {
+                held.unwrap().0.point.get_timestamp_monotonic(view@, before);
+            }
+        }
+        proof_with! { |= Tracked((step, held, ready)) }
+        ()
+    }
+
     #[inline]
     #[verus_spec(out =>
         with Tracked(view): Tracked<&mut ViewSeen>, Ghost(link_ns): Ghost<int>,
