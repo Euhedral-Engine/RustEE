@@ -369,6 +369,7 @@ proven = [
     "src/queues/verus/growing_physical/parts.rs",
     "src/queues/verus/growing_physical/producer.rs",
     "src/queues/verus/growing_physical/ring.rs",
+    "src/queues/verus/growing_physical/shares.rs",
     "src/queues/verus/growing_physical/tickets.rs",
     "src/queues/verus/mod.rs",
     "src/queues/verus/ownership.rs",

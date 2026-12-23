@@ -2598,6 +2598,9 @@ fn a_proven_file_outside_the_exempt_folder_names_only_listed_vstd_paths() {
         "use vstd::invariant::*;\n",
         "use vstd;\n",
         "use vstd::resource::frac::*;\n",
+        "use vstd::resource::frac_opt::*;\n",
+        "use vstd::resource::frac_opt::Empty;\n",
+        "use vstd::resource::storage_protocol::StorageResource;\n",
         "use vstd::seq_lib::lemma_seq_skip_contains;\n",
         "use vstd::std_specs::cmp::ExPartialEq;\n",
         "use vstd::std_specs::iter::ExDoubleEndedIterator;\n",
@@ -2607,6 +2610,7 @@ fn a_proven_file_outside_the_exempt_folder_names_only_listed_vstd_paths() {
         assert!(names(&proven_file(body), "vstd name"), "{body}");
     }
     let listed = "use vstd::prelude::*;\nuse vstd::invariant::InvariantPredicate;\n\
+                  use vstd::resource::frac_opt::Frac;\n\
                   type K = vstd::tokens::InstanceId;\n";
     assert_eq!(proven_file(listed), Vec::<String>::new());
     let listed_for_list = "use vstd::resource::frac::FracGhost;\n\

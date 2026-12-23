@@ -6,14 +6,19 @@
 //! winning claim ties a relaxed pointer read to its generation. A borrow also needs
 //! the matching live lease.
 
+use crate::queues::verus::growing_physical::life::{Life, LifeKey, PosState, SlotRight};
+use crate::queues::verus::growing_physical::shares::{Guarded, guarded_key, remaining};
 use euhedral_weak_memory::atomic_weak::{
     AtomicPointsTo, StoreData, UpdateData, group_view_history, store_insert_history, store_relaxed,
     update_success,
 };
-use euhedral_weak_memory::thread_view::ThreadView;
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use std::sync::atomic::Ordering;
 use vstd::cell::CellId;
 use vstd::prelude::*;
+use vstd::resource::Loc;
+use vstd::resource::frac_opt::Frac;
+use vstd::tokens::ElementToken;
 
 use super::{ResizeClaim, ResizeSample, TailReservation};
 use crate::queues::chunk::raw_owner::ChunkLease;
@@ -37,6 +42,37 @@ pub(in crate::queues) tracked struct ChunkGenerations<T, S: SlotStorage<T>> {
     ghost generation: Map<nat, nat>,
     ghost staged: Option<nat>,
     ghost identities: Map<nat, ChunkLease<T, S>>,
+}
+
+/// Only the successful slot withdrawal can pair the live allocation share with its FIFO right.
+#[verifier::reject_recursive_types(A)]
+pub(in crate::queues) tracked struct SlotGrant<A> {
+    tracked right: SlotRight,
+    tracked share: Frac<A>,
+    ghost winner: TailReservation,
+    ghost generation: nat,
+}
+
+impl<A> SlotGrant<A> {
+    pub(in crate::queues) closed spec fn right(self) -> SlotRight { self.right }
+
+    pub(in crate::queues) closed spec fn share(self) -> Frac<A> { self.share }
+
+    pub(in crate::queues) closed spec fn issued_for(self, winner: TailReservation, generation: nat) -> bool {
+        self.winner == winner && self.generation == generation
+    }
+
+    pub(in crate::queues) proof fn slot(tracked &self) -> (tracked right: &SlotRight)
+        ensures *right == self.right(),
+    {
+        &self.right
+    }
+
+    pub(in crate::queues) proof fn into_parts(tracked self) -> (tracked parts: (SlotRight, Frac<A>))
+        ensures parts.0 == self.right(), parts.1 == self.share(),
+    {
+        (self.right, self.share)
+    }
 }
 
 pub(in crate::queues) proof fn resizing_is_set(ticket: i64)
@@ -569,19 +605,58 @@ impl<T, S: SlotStorage<T>> ChunkGenerations<T, S> {
         assert(self.identities.contains_key(owned));
     }
 
-    /// A reservation names the generation of the successful write. The live owner
-    /// supplies the borrow independently of the historical pointer observation.
+    /// Lend the next FIFO cell and its allocation share only inside a winning interval.
+    pub(in crate::queues) proof fn claim_slot<R, E, V>(
+        tracked &self, tracked winner: &TailReservation, stamp: nat,
+        tracked life: &mut Life<Guarded<R, ChunkLease<T, S>>, Guarded<E, ChunkLease<T, S>>, V>,
+        key: LifeKey<R, E, V>, id: Loc, tracked seen: ViewSeen,
+    ) -> (tracked out: (SlotGrant<ChunkLease<T, S>>, E))
+        requires
+            winner.interval().0 == self.tail(), self.has_tail(winner.interval().1),
+            self.generation_at(winner.interval().1) == stamp, self.knows(stamp),
+            winner.interval().2 <= 2 * old(life).end,
+            2 * old(life).end + 2 <= winner.interval().3,
+            old(life).valid(), old(life).frozen.is_none(),
+            old(life).key == guarded_key(key, self.identity(stamp), id),
+            old(life).end - old(life).consumed < key.slots(),
+            seen@.contains(old(life).next_seen()),
+            key.slots() == self.identity(stamp).chunk_value().slot_values().len(),
+            key.cells[key.index(old(life).end) as int] ==
+                S::physical_cell(self.identity(stamp).chunk_value().slot_values()[key.index(old(life).end) as int]),
+        ensures
+            final(life).valid(), final(life).key == old(life).key, final(life).instance == old(life).instance,
+            final(life).consumed == old(life).consumed, final(life).end == old(life).end + 1, final(life).frozen.is_none(),
+            final(life).points == old(life).points, final(life).vacated == old(life).vacated,
+            final(life).vacant == old(life).vacant.remove(key.index(old(life).end)),
+            out.0.issued_for(*winner, stamp),
+            out.0.right().position == old(life).end, out.0.right().ticket.instance_id() == key.registry,
+            out.0.right().mark@.seen == old(life).next_seen(), out.0.right().mark@.granted == seen@,
+            (key.vacant)(key.index(out.0.right().position), out.1, out.0.right().mark@.seen),
+            out.0.share().resource() == self.identity(stamp), out.0.share().valid(id, remaining((key.index(out.0.right().position) + 1) as nat)),
+            final(life).state(out.0.right().position) == PosState::Claimed,
+    {
+        let tracked (right, (payload, guard)) = life.claim(seen@);
+        ThreadView::contains_trans(seen@, right.mark@.seen, guard.thread_view());
+        let tracked grant = SlotGrant {
+            right, share: guard.into_inner(seen), winner: *winner, generation: stamp,
+        };
+        (grant, payload)
+    }
+
+    /// A historical mapping alone cannot lend the allocation.
     pub(in crate::queues) proof fn borrow_for_claim<'a>(
-        tracked &self, tracked winner: &TailReservation, tracked live: &'a ChunkLease<T, S>,
-        stamp: nat,
+        tracked &self, tracked winner: &TailReservation,
+        tracked grant: &'a SlotGrant<ChunkLease<T, S>>, stamp: nat,
     ) -> (tracked lease: &'a ChunkLease<T, S>)
         requires
             winner.interval().0 == self.tail(), self.has_tail(winner.interval().1),
             self.generation_at(winner.interval().1) == stamp,
-            self.knows(stamp), self.identity(stamp) == *live,
+            self.knows(stamp), self.identity(stamp) == grant.share().resource(),
+            grant.issued_for(*winner, stamp),
+            winner.interval().2 <= 2 * grant.right().position, 2 * grant.right().position + 2 <= winner.interval().3,
         ensures *lease == self.identity(stamp),
     {
-        live
+        grant.share.borrow()
     }
 
     /// A successful CAS at the unfrozen tail identifies the relaxed pointer read
