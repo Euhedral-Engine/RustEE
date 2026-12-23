@@ -1800,6 +1800,12 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
         ),
         (
             "core/assembly/chunk_link.rs",
+            "self.core().slot_at(chunk, position)",
+            "self.core().slot_at(chunk, position.wrapping_add(2))",
+            "chunk successor dispatch: link",
+        ),
+        (
+            "core/assembly/chunk_link.rs",
             "chunk.successor().stage(next);",
             "chunk.successor().stage(std::ptr::null_mut());",
             "chunk successor dispatch: link",
