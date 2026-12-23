@@ -17,8 +17,9 @@ use vstd::wrapping::i64_specs::wrapping_add;
 use super::coherence::{
     claim_keeps, coherent, coherent_epoch_bounds, epoch_append_keeps, epoch_load_before_recurrence,
     epoch_no_wrap, epoch_no_wrap_after_gap_write, epoch_no_wrap_at_tip, epoch_no_wrap_later,
-    frozen_append_keeps, read_credit, seen_by, tail_load_before_recurrence, tail_no_wrap,
-    tail_no_wrap_at_tip, tail_no_wrap_later, tip_sees_install, unfrozen_append_keeps,
+    frozen_append_keeps, read_credit, same_ticket_same_position, seen_by,
+    tail_load_before_recurrence, tail_no_wrap, tail_no_wrap_at_tip, tail_no_wrap_later,
+    tip_sees_install, unfrozen_append_keeps,
 };
 use super::head_cover::{
     head_covered, head_covered_after_tail_write, head_covered_at, head_load_bound, head_no_wrap,
@@ -28,7 +29,7 @@ use super::head_cover::{
 use super::{MpEpochHistory, MpTailHistory};
 use crate::queues::queue_utils::{INCREMENT, RESIZING};
 use crate::queues::sp_access::verus::{HeadRight, TicketEvidence};
-use crate::queues::verus::sp_credit::TICKET_PERIOD;
+use crate::queues::verus::sp_credit::{TICKET_PERIOD, represents};
 
 verus! {
 
@@ -170,6 +171,23 @@ pub(in crate::queues) proof fn head_loaded(
 {
     head_load_bound(epochs, head, before, after, stamp);
     state_later(tails, tail, epochs, epoch, head, window, before, after);
+}
+
+/// A renewal lies above the tail position the renewer read and at most one window above it.
+///
+/// The tail ticket equals the epoch ticket the renewer read, and the epoch position is within a
+/// window above the tail position, so both are one position. The renewed position is a window
+/// above the sampled head, which the epoch position exceeds by less than a window.
+pub(in crate::queues) proof fn renewal_above_tail(
+    current: i64, tail_pos: int, epoch_pos: int, head_pos: int, window: int,
+)
+    requires
+        represents(current, tail_pos), represents(current, epoch_pos),
+        tail_pos <= epoch_pos <= tail_pos + window, 0 < window < TICKET_PERIOD,
+        0 <= epoch_pos - head_pos < window,
+    ensures 0 < head_pos + window - tail_pos <= window,
+{
+    same_ticket_same_position(current, tail_pos, epoch_pos);
 }
 
 /// The premises of an epoch renewal, from the renewer having seen the latest install.

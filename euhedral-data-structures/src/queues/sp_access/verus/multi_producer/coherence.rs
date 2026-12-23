@@ -444,7 +444,7 @@ pub(in crate::queues) proof fn epoch_append_keeps(
 }
 
 /// Positions in a window below one period that carry the same ticket are equal.
-proof fn same_ticket_same_position(value: i64, a: int, b: int)
+pub(in crate::queues) proof fn same_ticket_same_position(value: i64, a: int, b: int)
     requires represents(value, a), represents(value, b), -TICKET_PERIOD < a - b < TICKET_PERIOD,
     ensures a == b,
 {

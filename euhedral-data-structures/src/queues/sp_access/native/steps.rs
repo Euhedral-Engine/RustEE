@@ -13,7 +13,8 @@ use super::super::verus::{
     ResizeSample, TailReservation, TicketEvidence, TicketObservation, claim_ticket_unfrozen,
     claim_won, epoch_loaded, epoch_position_bound, epoch_tip_bound, finish_won,
     freeze_ticket_frozen, freeze_won, head_loaded, install_won, producer_state,
-    producer_state_valid, renewal_premises, renewal_won, state_later, tail_loaded,
+    producer_state_valid, renewal_above_tail, renewal_premises, renewal_won, state_later,
+    tail_loaded,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::core_config::Config;
@@ -219,6 +220,13 @@ impl QueueWord {
             unsigned_ticket_distance(current, head_ticket) < window as u64,
             old(epochs).before_recurrence(epoch_read.observation().stamp),
             old(epochs).sees_install(*old(epoch), old(view)@),
+            progress.positions().contains_key(tail_read.observation().stamp),
+            represents(current, progress.positions()[tail_read.observation().stamp]),
+            progress.positions()[tail_read.observation().stamp]
+                <= old(epochs).positions()[epoch_read.observation().stamp],
+            tail.hist().is_max_timestamp(tail_read.observation().stamp)
+                ==> old(epochs).positions()[epoch_read.observation().stamp]
+                    <= progress.positions()[tail_read.observation().stamp] + window,
             old(epochs).positions()[old(epochs).tip()]
                 - head.positions()[head_read.observation().stamp] < TICKET_PERIOD,
         ensures
@@ -238,6 +246,8 @@ impl QueueWord {
                     &&& progress.positions().contains_key(tail_read.observation().stamp)
                     &&& final(epochs).positions()[renewed.0@.unwrap().observation().stamp]
                         <= progress.positions()[tail_read.observation().stamp] + window
+                    &&& progress.positions()[tail_read.observation().stamp]
+                        < final(epochs).positions()[renewed.0@.unwrap().observation().stamp]
                 }
                 &&& producer_state(*progress, *tail, *final(epochs), *final(epoch), *head,
                     window, final(view)@)
@@ -286,6 +296,8 @@ impl QueueWord {
                 epochs.represents_observed(*epoch, renewal.unwrap(), view@);
                 producer_state_valid(*progress, *tail, *epochs, *epoch, *head, window, view@);
                 if tail.hist().is_max_timestamp(tail_read.observation().stamp) {
+                    renewal_above_tail(current, progress.positions()[tail_read.observation().stamp],
+                        positions.0, positions.1, window);
                     epoch_position_bound(*progress, *tail, *epochs, *epoch, *head, window, view@,
                         renewal.unwrap().observation().stamp, tail_read.observation().stamp);
                 }

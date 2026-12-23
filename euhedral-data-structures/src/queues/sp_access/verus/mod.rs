@@ -21,9 +21,9 @@ pub(in crate::queues) use multi_producer::{
     epoch_no_wrap_later, epoch_no_wrap_latest, epoch_position_bound, epoch_tip_bound, finish_won,
     freeze_ticket_frozen, freeze_won, head_append_keeps, head_covered,
     head_covered_after_tail_write, head_covered_initial, head_loaded, head_no_wrap, install_won,
-    producer_state, producer_state_valid, read_credit, renewal_distance, renewal_premises,
-    renewal_won, seen_by, state_later, tail_load_before_recurrence, tail_loaded, tail_no_wrap,
-    tail_no_wrap_later, tail_no_wrap_latest,
+    producer_state, producer_state_valid, read_credit, renewal_above_tail, renewal_distance,
+    renewal_premises, renewal_won, seen_by, state_later, tail_load_before_recurrence, tail_loaded,
+    tail_no_wrap, tail_no_wrap_later, tail_no_wrap_latest,
 };
 pub(in crate::queues) use single_producer::{
     CreditRenewal, ProducerParts, ProducerPositions, ProducerTickets,
