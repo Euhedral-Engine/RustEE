@@ -16,6 +16,7 @@ pub(in crate::queues) use history::{
 };
 pub(in crate::queues) use multi_producer::{
     ChunkGenerations, MpQueueWords, ResizeClaim, ResizeSample, TailReservation,
+    claim_keeps, coherent, distinct_tickets_differ_in_position, epoch_append_keeps, read_credit,
     epoch_load_before_recurrence, epoch_no_wrap, epoch_no_wrap_later, epoch_no_wrap_latest,
     tail_load_before_recurrence, tail_no_wrap, tail_no_wrap_later, tail_no_wrap_latest,
 };

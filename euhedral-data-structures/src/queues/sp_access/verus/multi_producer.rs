@@ -14,7 +14,8 @@ use vstd::cell::CellId;
 use vstd::prelude::*;
 
 pub(in crate::queues) use coherence::{
-    epoch_load_before_recurrence, epoch_no_wrap, epoch_no_wrap_later, epoch_no_wrap_latest,
+    claim_keeps, coherent, distinct_tickets_differ_in_position, epoch_append_keeps,
+    epoch_load_before_recurrence, read_credit, epoch_no_wrap, epoch_no_wrap_later, epoch_no_wrap_latest,
     tail_load_before_recurrence, tail_no_wrap, tail_no_wrap_later, tail_no_wrap_latest,
 };
 pub(in crate::queues) use custody::ChunkGenerations;

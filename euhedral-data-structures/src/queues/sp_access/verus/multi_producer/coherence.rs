@@ -10,8 +10,8 @@
 //! `[tail, tail + window]`.
 
 use euhedral_weak_memory::atomic_weak::{
-    AtomicPointsTo, UpdateData, group_view_history, load_timestamp_in_view, store_insert_history,
-    update_success,
+    AtomicPointsTo, LoadData, UpdateData, group_view_history, load_acquire, load_timestamp_in_view,
+    store_insert_history, update_success,
 };
 use std::sync::atomic::Ordering;
 use crate::queues::sp_access::verus::TicketEvidence;
@@ -258,6 +258,42 @@ pub(in crate::queues) proof fn epoch_value_fixes_position(
     if b < epochs.tip() { assert(epochs.positions()[b] <= epochs.positions()[epochs.tip()]); }
     assert(epoch.hist().value(a) == value && epoch.hist().value(b) == value);
     same_ticket_same_position(value, epochs.positions()[a], epochs.positions()[b]);
+}
+
+/// What a producer knows about its tail read and the epoch it read next.
+///
+/// The tail position is even, the epoch position is even and at least the tail's, and for the
+/// latest tail write it is at most one window above.
+pub(in crate::queues) proof fn read_credit(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory, epoch: AtomicPointsTo<i64>,
+    window: int, tail_read: TicketEvidence, epoch_read: TicketEvidence,
+    mid: ThreadView, after: ThreadView, epoch_load: LoadData,
+)
+    requires
+        tails.valid(tail), epochs.valid(epoch), coherent(tails, tail, epochs, epoch, window),
+        tail_read.recorded(tail, mid), tail_read.observation().ticket & RESIZING == 0,
+        load_acquire(epoch, mid, after, epoch_read.observation().ticket, epoch_load.timestamp,
+            epoch_load.message_view),
+        epoch_read.observation().stamp == epoch_load.timestamp,
+    ensures
+        tails.positions()[tail_read.observation().stamp] % 2 == 0,
+        epochs.positions()[epoch_read.observation().stamp] % 2 == 0,
+        tails.positions()[tail_read.observation().stamp] <= epochs.positions()[epoch_read.observation().stamp],
+        tail.hist().is_max_timestamp(tail_read.observation().stamp)
+            ==> epochs.positions()[epoch_read.observation().stamp]
+                <= tails.positions()[tail_read.observation().stamp] + window,
+{
+    let stamp = tail_read.observation().stamp;
+    tails.positions_cover(tail);
+    epochs.positions_cover(epoch);
+    assert(tail.hist().contains_timestamp(stamp));
+    assert(tail.hist().value(stamp) == tail_read.observation().ticket);
+    ThreadView::contains_trans(mid, tail_read.observation().seen, tail_read.observation().message);
+    assert(tail.hist().thread_view(stamp) == tail_read.observation().message);
+    assert(epoch.hist().contains_timestamp(epoch_load.timestamp));
+    read_in_range(
+        tails, tail, epochs, epoch, window, stamp, epoch_load.timestamp, mid, after,
+    );
 }
 
 /// A ticket pair that differ and sit within one window of each other are not at one position.
