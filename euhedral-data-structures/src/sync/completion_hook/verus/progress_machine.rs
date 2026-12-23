@@ -187,7 +187,8 @@ tokenized_state_machine!(CompletionProgress {
     }
 
     transition! {
-        invoke_callback(operation: nat, id: nat, held: Set<nat>) {
+        invoke_callback(operation: nat, id: nat, held: Set<nat>, first: nat) {
+            have first_claim >= Some(first);
             require held.contains(id);
             remove hands -= [operation => held];
             add hands += [operation => held.remove(id)];
@@ -454,7 +455,7 @@ tokenized_state_machine!(CompletionProgress {
 
     #[inductive(invoke_callback)]
     fn invoke_callback_inductive(
-        pre: Self, post: Self, operation: nat, id: nat, held: Set<nat>,
+        pre: Self, post: Self, operation: nat, id: nat, held: Set<nat>, first: nat,
     ) {
         assert(pre.hand_contents.dom().contains(operation));
         assert(post.hand_contents.dom() =~= pre.hand_contents.dom());

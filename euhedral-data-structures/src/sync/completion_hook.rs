@@ -201,7 +201,7 @@ impl CompletionHook {
         ticket: Tracked<Pending>,
         (site, started): (Tracked<ReleaseSite>, Tracked<RegistrationStart>),
     ) -> Result<(), Callback> {
-        let (result, callback, _, ticket, trace, recorded, _) = registration::finish(
+        let (result, callback, _, ticket, trace, recorded, _, _) = registration::finish(
             &self.protocol.fired,
             &self.protocol.slot,
             slot,
@@ -216,7 +216,7 @@ impl CompletionHook {
             result,
             callback,
             registration::with_recheck(trace),
-            (recorded, started),
+            (recorded, started, Tracked::assume_new()),
             |callback| callback(),
         )
         .0

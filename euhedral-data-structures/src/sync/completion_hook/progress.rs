@@ -5,6 +5,7 @@
 use super::progress_journal::{CompletedCalls, TraceJournal, copy_call, save_call, saved_contents};
 #[cfg(verus_keep_ghost)]
 use super::progress_machine::{CompletionProgress, advances};
+use super::registration::Entry;
 pub(super) use super::{
     FirstClaim, FirstFireReceipt, FirstGate, Invoked, Pending, Placed, RecordedCall,
     RegistrationDecision, RegistrationStart, Submission,
@@ -236,11 +237,14 @@ impl Progress {
         &self,
         Tracked(ticket): Tracked<Pending>,
         Tracked(submission): Tracked<Submission>,
+        Tracked(claim): Tracked<&FirstClaim>,
         Ghost(runner): Ghost<C>,
-        Ghost(value): Ghost<T>,
+        Ghost(entry): Ghost<Entry<T>>,
     ) -> ((remaining, receipt): (Tracked<Pending>, Tracked<Invoked>))
         requires
-            call_ensures(runner, (value,), ()),
+            call_ensures(runner, (entry.value(),), ()),
+            entry.permit() == submission,
+            claim.instance_id() == self.id(),
             self.wf(),
             self.owns(ticket),
             ticket.element().1 == Phase::Invoking,
@@ -258,9 +262,9 @@ impl Progress {
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
             proof {
                 let tracked (Tracked(held), Tracked(invoked)) = self.instance.borrow().invoke_callback(
-                    ticket.element().0, submission.element(), ticket.callbacks(),
+                    ticket.element().0, submission.element(), ticket.callbacks(), claim.value(),
                     ticket.held, &mut state.1.1.0.0,
-                    submission, &mut state.1.0.0.0.0, &mut state.1.0.0.0.1,
+                    submission, &mut state.1.0.0.0.0, &mut state.1.0.0.0.1, claim,
                 );
                 remaining = Pending { phase: ticket.phase, held };
                 receipt = invoked;

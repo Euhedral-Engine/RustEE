@@ -34,7 +34,7 @@ type RegistrationBeginning<'a, T> = (
 );
 type PreparedRegistration<T> = (
     Result<(), Entry<T>>, Option<Entry<T>>, Ghost<bool>, Tracked<Pending>, Tracked<RecheckTrace>, Tracked<RecordedSite>,
-    Tracked<Option<Placed>>,
+    Tracked<Option<Placed>>, Tracked<Option<FirstClaim>>,
 );
 type PreparedFire<T> = (
     bool, Option<Entry<T>>, Tracked<Pending>, Tracked<FireTrace>, Tracked<RecordedSite>, Tracked<FirstClaim>,
@@ -42,9 +42,11 @@ type PreparedFire<T> = (
 type Installed<T> = (Result<(), Entry<T>>, Tracked<Pending>, Tracked<Option<Placed>>);
 type Invocation<T> = Ghost<Option<(T, nat)>>;
 type DeliveryObservation = Ghost<(bool, bool, Option<bool>)>;
-type FireResult<T> = (bool, Invocation<T>, Tracked<Option<FirstFireReceipt>>, Tracked<Option<Invoked>>);
+type FireResult<T> = (
+    bool, Invocation<T>, Tracked<Option<FirstFireReceipt>>, Tracked<Option<Invoked>>, Tracked<Option<Already>>,
+);
 type Registered<T> = (Result<(), T>, Invocation<T>, Tracked<RegistrationDecision>, Tracked<Option<Invoked>>);
-type Registering<T> = (Result<(), T>, Tracked<RegistrationDecision>, Tracked<Option<Evidence>>, Invocation<T>, Tracked<Option<Invoked>>);
+type Registering<T> = (Result<(), T>, Tracked<RegistrationDecision>, Tracked<Evidence>, Invocation<T>, Tracked<Option<Invoked>>);
 
 #[allow(dead_code, reason = "the trace is erased in native builds")]
 pub tracked struct DrainRelease {
@@ -62,6 +64,15 @@ pub tracked struct FireTrace {
 }
 
 impl FireTrace {
+    pub open spec fn later_write(self, key: ProtocolKey) -> bool {
+        &&& self.publication.occurred()
+        &&& self.publication.execution() == execution()
+        &&& match self.publication.kind() {
+            EventKind::Write { timestamp, .. } => key.initial + 1 < timestamp,
+            _ => false,
+        }
+    }
+
     pub open spec fn failed_in(self, key: ProtocolKey) -> bool {
         &&& self.first
         &&& self.publication.occurred()
@@ -245,26 +256,30 @@ impl<T> Hook<T> {
 
     #[inline]
     pub(super) fn register<C: FnOnce(T)>(&self, offered: T, runner: C)
-        -> ((result, decision, refusal, called, invoked): Registering<T>)
+        -> ((result, decision, evidence, called, invoked): Registering<T>)
         requires self.wf(), forall|callback: T| #[trigger] call_requires(runner, (callback,)),
         ensures
             result.is_err() ==> result.unwrap_err() == offered,
             decision@.instance_id() == self.fired.ledger().id(),
             decision@.element().1 == result.is_ok(),
-            refusal@.is_some() == result.is_err(),
-            refusal@.is_some() ==> refusal@.unwrap().refusal(
+            result.is_err() ==> evidence@.refusal(
                 self.fired.ledger().key(), self.fired.ledger().id(), decision@.element().0,
             ),
+            result.is_ok() ==> {
+                ||| called@.is_some() && called@.unwrap().0 == offered && called@.unwrap().1 == decision@.element().0
+                ||| evidence@.placed_own(self.fired.ledger().id(), decision@.element().0)
+            },
             called@.is_some() ==> call_ensures(runner, (called@.unwrap().0,), ()),
             invoked@.is_some() == called@.is_some(),
             invoked@.is_some() ==> {
                 &&& invoked@.unwrap().instance_id() == self.fired.ledger().id()
                 &&& invoked@.unwrap().element() == called@.unwrap().1
+                &&& evidence@.fired(self.fired.ledger().id())
             },
         opens_invariants any
     {
         let mut order = LocalOrder::begin();
-        let (decision, view, ticket, submission, site, started, Tracked(evidence)) = begin(&self.fired, &self.slot, &mut order);
+        let (decision, view, ticket, submission, site, started, Tracked(begun)) = begin(&self.fired, &self.slot, &mut order);
         let entry = Entry::new(offered, submission);
         let progress = self.fired.progress();
         proof {
@@ -272,40 +287,47 @@ impl<T> Hook<T> {
             assert(self.slot.valid(Some(entry)));
             assert(self.slot.valid(None));
         }
-        let tracked refusal;
+        let tracked evidence;
         let (result, called, completed, invoked) = match decision {
             Registration::Run => {
-                proof { refusal = None; }
-                finish_registration(progress, ticket, Ok(()), Some(entry), without_recheck(), (unused_site(site), started), runner)
+                proof { evidence = begun; }
+                finish_registration(
+                    progress, ticket, Ok(()), Some(entry), without_recheck(),
+                    (unused_site(site), started, Tracked(&evidence.claim)), runner,
+                )
             }
             Registration::Refused => {
-                proof { refusal = Some(evidence); }
-                finish_registration(progress, ticket, Err(entry), None, without_recheck(), (unused_site(site), started), runner)
+                proof { evidence = begun; }
+                finish_registration(
+                    progress, ticket, Err(entry), None, without_recheck(),
+                    (unused_site(site), started, Tracked(&evidence.claim)), runner,
+                )
             }
             Registration::Held(guard) => {
-                let (result, pending, _, ticket, trace, recorded, Tracked(placed)) =
+                let (result, pending, _, ticket, trace, recorded, Tracked(placed), Tracked(fire_claim)) =
                     finish(&self.fired, &self.slot, guard, entry, &mut order, view, (ticket, site));
                 proof {
                     if pending.is_some() { progress.submission_owner_agrees(pending.unwrap().permit()); }
-                    refusal = if result.is_err() {
-                        Some(Evidence { claim: None, occupant: placed, failed: None, attempt: None, read: None })
-                    } else {
-                        None
-                    };
+                    evidence = Evidence { claim: fire_claim, occupant: placed, failed: None, attempt: None, read: None };
                 }
-                finish_registration(progress, ticket, result, pending, with_recheck(trace), (recorded, started), runner)
+                finish_registration(
+                    progress, ticket, result, pending, with_recheck(trace),
+                    (recorded, started, Tracked(&evidence.claim)), runner,
+                )
             }
         };
-        (result, completed, Tracked(refusal), called, invoked)
+        (result, completed, Tracked(evidence), called, invoked)
     }
 
     #[inline]
-    pub(super) fn fire<C: FnOnce(T)>(&self, runner: C) -> ((first, called, receipt, invoked): FireResult<T>)
+    pub(super) fn fire<C: FnOnce(T)>(&self, runner: C) -> ((first, called, receipt, invoked, already): FireResult<T>)
         requires self.wf(), forall|callback: T| #[trigger] call_requires(runner, (callback,)),
         ensures
             called@.is_some() ==> call_ensures(runner, (called@.unwrap().0,), ()),
             receipt@.is_some() == first,
             receipt@.is_some() ==> receipt@.unwrap().instance_id() == self.fired.ledger().id(),
+            already@.is_some() == !first,
+            already@.is_some() ==> already@.unwrap().holds(self.fired.ledger().key(), self.fired.ledger().id()),
             !first ==> called@.is_none(),
             invoked@.is_some() == called@.is_some(),
             invoked@.is_some() ==> {
@@ -345,7 +367,7 @@ pub(super) fn check_delivery<T, C: FnOnce(T), F: FnOnce(T)>(
     opens_invariants any
 {
     let (result, Tracked(decision), _, _, _) = hook.register(offered, register_runner);
-    let (first, _, Tracked(receipt), _) = hook.fire(fire_runner);
+    let (first, _, Tracked(receipt), _, _) = hook.fire(fire_runner);
     let tracked receipt_ref = if receipt.is_some() { Some(receipt.tracked_borrow()) } else { None };
     let ghost cut = sample_terminal(
         &hook.fired, &hook.slot, slot_credit, ledger_credit, Some(&decision), receipt_ref,
@@ -402,12 +424,12 @@ pub(super) fn begin<'a, T>(
         let tracked evidence = Evidence { claim: fire_claim, occupant: None, failed: None, attempt: None, read: None };
         return (Registration::Run, Tracked(view), ticket, submission, site, started, Tracked(evidence));
     }
-    let (claim, Ghost(attempt), _, Tracked(failed)) = slot.try_claim_event(order, Tracked(&mut view));
+    let (claim, Ghost(attempt), Tracked(claimed_by), Tracked(failed)) = slot.try_claim_event(order, Tracked(&mut view));
     if let Some(guard) = claim {
         let tracked evidence = Evidence { claim: None, occupant: None, failed: None, attempt: None, read: None };
         return (Registration::Held(guard), Tracked(view), ticket, submission, site, started, Tracked(evidence));
     }
-    let (already, Ghost(read), _, Tracked(fire_claim)) = fired.recheck(order, Tracked(&mut view));
+    let (already, Ghost(read), Tracked(read_by), Tracked(fire_claim)) = fired.recheck(order, Tracked(&mut view));
     if already {
         let ticket = fired.progress().advance(ticket, Ghost(Phase::Invoking));
         let tracked evidence = Evidence { claim: fire_claim, occupant: None, failed: None, attempt: None, read: None };
@@ -417,6 +439,7 @@ pub(super) fn begin<'a, T>(
         proof {
             fired.protocol_key_agrees();
             slot.failure_witness_identity(failed.unwrap(), attempt);
+            claimed_by.agrees(read_by);
         }
         let tracked evidence = Evidence {
             claim: None, occupant: None, failed, attempt: Some(attempt), read: Some(read),
@@ -426,10 +449,6 @@ pub(super) fn begin<'a, T>(
 }
 
 #[inline]
-#[allow(
-    clippy::redundant_pattern_matching,
-    reason = "Verus rejects `Result::is_err` where this function opens invariants"
-)]
 pub(super) fn install<T>(
     guard: &mut ClaimGuard<'_, Option<Entry<T>>>,
     offered: Entry<T>,
@@ -453,6 +472,9 @@ pub(super) fn install<T>(
             Ok(()) => {
                 &&& old(guard).payload_value().is_none() && *final(guard).payload_value() == Some(offered)
                 &&& pending@.callbacks() == ticket@.callbacks().remove(offered.permit().element())
+                &&& occupant@.is_some()
+                &&& occupant@.unwrap().instance_id() == progress.id()
+                &&& occupant@.unwrap().element() == offered.permit().element()
             },
             Err(refused) => {
                 &&& refused == offered && *old(guard).payload_value() == *final(guard).payload_value()
@@ -477,13 +499,19 @@ pub(super) fn install<T>(
         assert(guard.occupancy().unwrap().value() == callback_id(before));
     }
     let tracked occupant;
-    if let Err(_) = &result {
-        let Tracked(seen) = progress.observe_occupied(Tracked(ticket.borrow()), guard.tracker());
-        proof { occupant = Some(seen); }
-    } else {
-        proof { occupant = None; }
-    }
-    let ticket = progress.place(ticket, guard.tracker(), Ghost(placed));
+    let ticket = match &result {
+        Err(_) => {
+            let Tracked(seen) = progress.observe_occupied(Tracked(ticket.borrow()), guard.tracker());
+            proof { occupant = Some(seen); }
+            progress.place(ticket, guard.tracker(), Ghost(placed))
+        }
+        Ok(_) => {
+            let ticket = progress.place(ticket, guard.tracker(), Ghost(placed));
+            let Tracked(seen) = progress.observe_occupied(Tracked(ticket.borrow()), guard.tracker());
+            proof { occupant = Some(seen); }
+            ticket
+        }
+    };
     (result, ticket, Tracked(occupant))
 }
 
@@ -596,6 +624,7 @@ pub(super) fn prepare_fire<T>(
         trace@.valid(fired.ledger().key()),
         claim@.instance_id() == fired.ledger().id(),
         first ==> claim@.value() == pending@.element().0,
+        !first ==> trace@.later_write(fired.ledger().key()),
     opens_invariants [fired.namespace(), slot.namespace()]
     no_unwind
 {
@@ -684,7 +713,7 @@ pub(super) fn finish<'a, T>(
     order: &mut LocalOrder,
     Tracked(view): Tracked<ViewSeen>,
     (ticket, site): (Tracked<Pending>, Tracked<ReleaseSite>),
-) -> ((result, callback, rechecked, pending, trace, recorded, placed): PreparedRegistration<T>)
+) -> ((result, callback, rechecked, pending, trace, recorded, placed, fire_claim): PreparedRegistration<T>)
     requires
         fired.wf(),
         slot.wf(),
@@ -723,17 +752,20 @@ pub(super) fn finish<'a, T>(
         pending@.element().1 == if callback.is_some() { Phase::Invoking } else { Phase::Returning },
         fired.timestamp(guard.claim_view()).is_some()
             && fired.initial() < fired.timestamp(guard.claim_view()).unwrap() ==> rechecked@,
-        result.is_err() ==> {
-            &&& placed@.is_some()
-            &&& placed@.unwrap().instance_id() == fired.ledger().id()
-            &&& placed@.unwrap().element() != offered.permit().element()
+        placed@.is_some(),
+        placed@.unwrap().instance_id() == fired.ledger().id(),
+        result.is_err() ==> placed@.unwrap().element() != offered.permit().element(),
+        result.is_ok() ==> placed@.unwrap().element() == offered.permit().element(),
+        callback.is_some() ==> {
+            &&& fire_claim@.is_some()
+            &&& fire_claim@.unwrap().instance_id() == fired.ledger().id()
         },
     opens_invariants [fired.namespace(), slot.namespace()]
     no_unwind
 {
     let (result, ticket, occupant) = install(&mut guard, offered, Tracked(view), fired.progress(), ticket);
     let ticket = fired.progress().advance(ticket, Ghost(Phase::Rechecking));
-    let (_rechecked, claim, _unlock, _fence, _read, _retry, Tracked(failed), view, ticket, Tracked(unlocked), recorded) =
+    let (_rechecked, claim, _unlock, _fence, _read, _retry, Tracked(failed), view, ticket, Tracked(unlocked), recorded, Tracked(fire_claim)) =
         fired.recheck_and_retry(slot, guard, order, Tracked(view), ticket, site);
     let tracked drained;
     let (callback, ticket) = match claim {
@@ -765,7 +797,7 @@ pub(super) fn finish<'a, T>(
         }
     }
     let tracked trace = RecheckTrace { unlock: _unlock@, unlocked, fence: _fence@, read: _read@, fired: _rechecked, retry: _retry@, failed, drained };
-    (result, callback, Ghost(_rechecked), ticket, Tracked(trace), recorded, occupant)
+    (result, callback, Ghost(_rechecked), ticket, Tracked(trace), recorded, occupant, Tracked(fire_claim))
 }
 
 #[inline]
@@ -774,11 +806,13 @@ pub(super) fn deliver<R, T, C: FnOnce(T)>(
     ticket: Tracked<Pending>,
     result: R,
     pending: Option<Entry<T>>,
+    Tracked(claim): Tracked<&Option<FirstClaim>>,
     runner: C,
 ) -> ((returned, called, completed, receipt): (R, Invocation<T>, Tracked<Pending>, Tracked<Option<Invoked>>))
     requires
         progress.wf(),
         progress.owns(ticket@),
+        pending.is_some() ==> (*claim).is_some() && (*claim).unwrap().instance_id() == progress.id(),
         ticket@.element().1 == if pending.is_some() { Phase::Invoking } else { Phase::Returning },
         pending.is_some() ==> {
             &&& progress.owns_submission(pending.unwrap().permit())
@@ -802,12 +836,15 @@ pub(super) fn deliver<R, T, C: FnOnce(T)>(
     match pending {
         Some(entry) => {
             let ghost id = entry.permit().element();
+            let ghost whole = entry;
             let value = entry.value;
             let permit = entry.permit;
             let ghost invoked = value;
             let ghost witness = runner;
             runner(value);
-            let (ticket, Tracked(receipt)) = progress.invoked::<T, C>(ticket, permit, Ghost(witness), Ghost(invoked));
+            let (ticket, Tracked(receipt)) = progress.invoked::<T, C>(
+                ticket, permit, Tracked(claim.tracked_borrow()), Ghost(witness), Ghost(whole),
+            );
             let ticket = progress.advance(ticket, Ghost(Phase::Returning));
             (result, Ghost(Some((invoked, id))), ticket, Tracked(Some(receipt)))
         }
@@ -850,7 +887,7 @@ pub(super) fn finish_registration<T, C: FnOnce(T)>(
     result: Result<(), Entry<T>>,
     pending: Option<Entry<T>>,
     Tracked(recheck): Tracked<Option<RecheckTrace>>,
-    release: (Tracked<RecordedSite>, Tracked<RegistrationStart>),
+    release: (Tracked<RecordedSite>, Tracked<RegistrationStart>, Tracked<&Option<FirstClaim>>),
     runner: C,
 ) -> ((returned, called, decision, invoked): Registered<T>)
     requires
@@ -880,6 +917,8 @@ pub(super) fn finish_registration<T, C: FnOnce(T)>(
         pending.is_some() ==> {
             &&& progress.owns_submission(pending.unwrap().permit())
             &&& call_requires(runner, (pending.unwrap().value(),))
+            &&& (*release.2@).is_some()
+            &&& (*release.2@).unwrap().instance_id() == progress.id()
         },
     ensures
         returned.is_ok() == result.is_ok(),
@@ -897,7 +936,8 @@ pub(super) fn finish_registration<T, C: FnOnce(T)>(
 {
     let Tracked(site) = release.0;
     let Tracked(started) = release.1;
-    let (outcome, called, ticket, invoked) = deliver(progress, ticket, result, pending, runner);
+    let Tracked(claim) = release.2;
+    let (outcome, called, ticket, invoked) = deliver(progress, ticket, result, pending, Tracked(claim), runner);
     let tracked refused;
     let returned = match outcome {
         Ok(()) => {
@@ -928,13 +968,13 @@ pub(super) fn finish_fire<T, C: FnOnce(T)>(
     Tracked(site): Tracked<RecordedSite>,
     Tracked(claim): Tracked<FirstClaim>,
     runner: C,
-) -> ((result, called, completed, invoked): FireResult<T>)
+) -> ((result, called, completed, invoked, already): FireResult<T>)
     requires
         progress.wf(),
         progress.owns(ticket@),
         claim.instance_id() == progress.id(),
         first ==> claim.value() == ticket@.element().0,
-        !first ==> pending.is_none(),
+        !first ==> pending.is_none() && fire.later_write(progress.key()),
         ticket@.callbacks() =~= callback_set(pending),
         fire.valid(progress.key()),
         first == fire.first,
@@ -954,6 +994,8 @@ pub(super) fn finish_fire<T, C: FnOnce(T)>(
             &&& completed@.unwrap().instance_id() == progress.id()
             &&& completed@.unwrap().element() == ticket@.element().0
         },
+        already@.is_some() == !first,
+        already@.is_some() ==> already@.unwrap().holds(progress.key(), progress.id()),
         !first ==> called@.is_none(),
         invoked@.is_some() == called@.is_some(),
         invoked@.is_some() ==> {
@@ -962,11 +1004,23 @@ pub(super) fn finish_fire<T, C: FnOnce(T)>(
         },
     opens_invariants any
 {
-    let (result, called, ticket, invoked) = deliver(progress, ticket, first, pending, runner);
+    let tracked shown = Some(claim);
+    let (result, called, ticket, invoked) = deliver(progress, ticket, first, pending, Tracked(&shown), runner);
+    let ghost publication = fire.publication;
     let tracked receipt = RecordedCall { id: ticket@.element().0, fire: Some(fire), site, recheck: None };
-    let tracked first_claim = if first { Some(claim) } else { None };
+    let tracked first_claim;
+    let tracked already;
+    proof {
+        if first {
+            first_claim = shown;
+            already = None;
+        } else {
+            first_claim = None;
+            already = Some(Already { claim: shown.tracked_unwrap(), publication });
+        }
+    }
     let (_, completed) = progress.finish(ticket, Tracked(receipt), Tracked(None), Tracked(first_claim));
-    (result, called, completed, invoked)
+    (result, called, completed, invoked, Tracked(already))
 }
 
 /// Why a registration took the path it took. A registration that ran at once holds the first
@@ -996,6 +1050,7 @@ impl Evidence {
         &&& self.attempt.is_some()
         &&& self.read.is_some()
         &&& key.failed(self.failed.unwrap(), self.attempt.unwrap())
+        &&& sequenced_before(self.attempt.unwrap(), self.read.unwrap())
         &&& self.read.unwrap().occurred()
         &&& self.read.unwrap().execution() == execution()
         &&& match self.read.unwrap().kind() {
@@ -1004,9 +1059,35 @@ impl Evidence {
         }
     }
 
+    pub open spec fn placed_own(self, ledger: InstanceId, own: nat) -> bool {
+        &&& self.occupant.is_some()
+        &&& self.occupant.unwrap().instance_id() == ledger
+        &&& self.occupant.unwrap().element() == own
+    }
+
     pub open spec fn fired(self, ledger: InstanceId) -> bool {
         &&& self.claim.is_some()
         &&& self.claim.unwrap().instance_id() == ledger
+    }
+}
+
+/// What a call that found the hook already fired holds: the first fire's claim and the later
+/// publication write that it read.
+#[allow(dead_code, reason = "the evidence is erased in native builds")]
+pub tracked struct Already {
+    pub tracked claim: FirstClaim,
+    pub ghost publication: Event,
+}
+
+impl Already {
+    pub open spec fn holds(self, key: ProtocolKey, ledger: InstanceId) -> bool {
+        &&& self.claim.instance_id() == ledger
+        &&& self.publication.occurred()
+        &&& self.publication.execution() == execution()
+        &&& match self.publication.kind() {
+            EventKind::Write { timestamp, .. } => key.initial + 1 < timestamp,
+            _ => false,
+        }
     }
 }
 
