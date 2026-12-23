@@ -56,6 +56,7 @@ impl BankedLifo {
             self.debt_namespace() != self.backing_namespace(), self.debt_namespace() != head.fast.tagged.namespace(),
         ensures
             final(view)@.contains(old(view)@), claimed == receipt@.1.is_some(), claimed == receipt@.2.is_some(),
+            claimed == receipt@.3.is_some(),
             {
                 let cas = receipt@.0;
                 let after = ((prior.0 - 1) as u32, prior.1);
@@ -95,7 +96,7 @@ impl BankedLifo {
                     &&& {
                         let (actor, idle) = receipt@.2.unwrap();
                         let catalog = self.slot_actor_id();
-                        &&& receipt@.3.is_some() && receipt@.3.unwrap().instance_id() == catalog
+                        &&& receipt@.3.unwrap().instance_id() == catalog
                         &&& receipt@.3.unwrap().element() == actor.key()
                         &&& actor.key() < self.capacity()
                         &&& actor.instance_id() == catalog
