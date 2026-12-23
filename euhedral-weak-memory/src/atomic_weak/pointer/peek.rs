@@ -61,7 +61,12 @@ impl PeekPublication {
     }
 }
 
+} // verus!
+
+verus! {
+
 impl PAtomicWeakPtr<u8> {
+    #[verifier::atomic]
     #[inline(always)]
     pub fn store_for_peek(
         &self, value: *mut u8, Tracked(point): Tracked<&mut AtomicPointsTo<*mut u8>>,
@@ -82,7 +87,13 @@ impl PAtomicWeakPtr<u8> {
         }
         Tracked(PeekPublication { location: self.loc(), value, release })
     }
+}
 
+}
+
+verus! {
+
+impl PAtomicWeakPtr<u8> {
     /// Keeps the permission inside one atomic opening and seals the receipt of the real Release.
     #[inline(always)]
     pub fn store_for_peek_in<K, S: Objective, P: InvariantPredicate<K, S>, R: PeekWriteTransition<K, S, P>>(
