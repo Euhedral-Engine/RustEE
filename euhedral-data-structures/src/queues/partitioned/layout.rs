@@ -406,9 +406,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
             let (handle, Tracked(refused)) = A::checkout(&self.queues[producers.len()]);
             if handle.is_none() {
                 let ghost taken = producers@.len() as int;
-                let tracked refusal = match refused {
-                    Some(refused) => Some(PartitionRefusal { refused, partition: taken }),
-                    None => None,
+                let tracked refusal = if refused is Some {
+                    Some(PartitionRefusal { refused: refused.tracked_unwrap(), partition: taken })
+                } else {
+                    None
                 };
                 let (complete, packed, history) = self.pack_producer(producers);
                 return (complete, packed, history, Tracked(refusal));
@@ -484,9 +485,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
             let (handle, Tracked(refused)) = A::checkout(&self.queues[consumers.len()]);
             if handle.is_none() {
                 let ghost taken = consumers@.len() as int;
-                let tracked refusal = match refused {
-                    Some(refused) => Some(PartitionRefusal { refused, partition: taken }),
-                    None => None,
+                let tracked refusal = if refused is Some {
+                    Some(PartitionRefusal { refused: refused.tracked_unwrap(), partition: taken })
+                } else {
+                    None
                 };
                 let (complete, packed, history) = self.pack_consumer(consumers);
                 return (complete, packed, history, Tracked(refusal));
