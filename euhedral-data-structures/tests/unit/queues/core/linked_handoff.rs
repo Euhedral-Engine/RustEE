@@ -10,8 +10,8 @@
 //! consumer recovers the right on observing LINK. The logical head stays at the boundary.
 //!
 //! Inputs the fixture does not build, each stated as a requirement and named with its owner:
-//! - the predecessor lease, successor word, vacant link slot and remaining vacant slots
-//!   (supplied by the caller and held across publication in this one step);
+//! - the predecessor lease, successor word and vacant link slot (held across publication);
+//! - the remaining vacant slots (held separately by the consumer until retirement);
 //! - the producer's exhausted tickets and the ring's take side (the producer);
 //! - the old chunk's marker right, head word, cursor, pointer and ring return side (the consumer).
 
@@ -46,6 +46,7 @@ broadcast use {group_view_history, group_thread_view_axioms};
         Tracked(own_entry): Tracked<EntryRight>, Tracked(cview): Tracked<&mut ViewSeen>,
         Tracked(credits): Tracked<(OpenInvariantCredit, OpenInvariantCredit, OpenInvariantCredit)>,
         Tracked(prior): Tracked<ChunkLease<u64>>, Tracked(slot): Tracked<SlotRight<u64, TaggedSlot<u64>>>,
+        Tracked(rest): Tracked<<TaggedSlot<u64> as Sealed>::Initialization>,
         Tracked(successor): Tracked<AtomicPointsTo<*mut Chunk<u64>>>,
         Ghost(empty): Ghost<nat>, Ghost(vacant): Ghost<nat>, Ghost(start): Ghost<int>,
         Tracked(pointer): Tracked<&mut HeadChunkPointsTo<*mut Chunk<u64>>>,
@@ -75,7 +76,8 @@ broadcast use {group_view_history, group_thread_view_axioms};
         sees_latest(slot.tag, old(view)@, vacant),
         sees_latest(slot.tag, old(cview)@, vacant),
         old(view)@.contains(slot.tag.hist().thread_view(vacant)),
-        old(view)@.contains(TaggedSlot::<u64>::vacancy_view(slot.rest)),
+        TaggedSlot::<u64>::slots_vacant_but(prior.chunk_value().slot_values(), rest, core.slot_index(head) as usize),
+        old(cview)@.contains(TaggedSlot::<u64>::vacancy_view(rest)),
         successor.loc() == prior.chunk_value().successor_location(),
         successor.hist().is_max_timestamp(empty),
         successor.hist().get_value(empty) == Some(ptr::null_mut::<Chunk<u64>>()),
@@ -132,7 +134,6 @@ unsafe fn the_allocated_and_linked_chunk_is_advanced(
     }
     proof_decl! {
         let tracked mut tag = slot.tag;
-        let tracked rest = slot.rest;
         let tracked cell = slot.cell;
         let tracked released_claim = release(&marker, claim, credits.1);
         publication.expose_record(tag);
@@ -161,6 +162,7 @@ unsafe fn the_allocated_and_linked_chunk_is_advanced(
         proof_decl! {
             tag.get_timestamp_monotonic(cview@, before_read);
             assert(link_read.timestamp == publication.receipt().timestamp);
+            assert(cview@.contains(TaggedSlot::<u64>::vacancy_view(rest)));
             let tracked link = observed.tracked_unwrap();
             let ghost transfer;
             let tracked dropped;

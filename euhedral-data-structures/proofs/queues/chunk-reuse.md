@@ -138,13 +138,15 @@ a payload advances that head.
 
 The fixture starts with the predecessor lease, successor word, vacant
 `SlotRight`, entry right, exhausted producer tickets, consumer head word
-and cursor, head chunk pointer, and both sides of the recycler. It registers
-the active entry right, releases the producer's claim after linking and
-recovers that right at retirement. The slot and successor permissions span
-the call to link. A concurrent slot loop still has to transfer ownership at
-the release store and supply those permissions to the native consumer
-dispatch. This one step establishes neither credit exhaustion nor a full
-consumer loop.
+and cursor, head chunk pointer, and both sides of the recycler. The consumer
+also holds the remaining slot vacancies and sees them in its own view.
+It keeps them separately until it acquires LINK and retires the chunk.
+The fixture registers the active entry right, releases the producer's
+claim after linking and recovers that right at retirement. The slot and
+successor permissions span the call to link. A concurrent slot loop still
+has to transfer ownership at the release store and supply those permissions
+to the native consumer dispatch. This one step establishes neither credit
+exhaustion nor a full consumer loop.
 
 Exclusive teardown consumes both idle rights and takes the exact head and
 tail snapshot while preserving the physical ring. Its wrapping distance is
@@ -205,8 +207,9 @@ The checked call returns the staged successor and LINK publication. Its
 staged link has no producer cursor source. The call neither binds that cursor
 nor establishes a released-successor receipt for advancing the producer.
 
-The slot right includes the vacancy of every other slot. The checked
-handoff therefore covers a drained predecessor. A producer can also link
-while earlier payloads remain unread. Covering that case requires the
-live slot ledger to keep each unread payload's permission and collect
-the remaining vacancies as the consumer reaches the link.
+The producer's slot right covers only the selected payload cell and its
+LINK word. Earlier payloads can remain unread when the producer links.
+Their permissions stay with the live slots. Retirement requires the
+consumer to collect every other vacancy and see the corresponding
+writes by the time it follows LINK. The one-step handoff starts with
+those vacancies already available to the consumer.

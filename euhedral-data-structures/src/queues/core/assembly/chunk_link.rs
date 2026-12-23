@@ -27,13 +27,12 @@ verus! {
 
 broadcast use group_thread_view_axioms;
 
-/// The exclusive right to one vacant slot of a chunk: the slot's payload cell, its LINK word and
-/// the initialization of every other slot of the chunk.
+/// Exclusive ownership of the vacant slot's payload cell and LINK word.
+/// Earlier payloads may still be live in other slots of the chunk.
 #[verifier::reject_recursive_types(T)]
 #[allow(dead_code, reason = "the right erases from native Rust")]
 pub(in crate::queues) tracked struct SlotRight<T, S: SlotStorage<T>> {
     pub phantom: core::marker::PhantomData<T>,
-    pub tracked rest: S::Initialization,
     pub tracked cell: S::LinkCell,
     pub tracked tag: AtomicPointsTo<S::MarkerWord>,
 }
@@ -43,7 +42,6 @@ impl<T, S: SlotStorage<T>> SlotRight<T, S> {
     /// recorded at `stamp`, the latest write to that word.
     pub(in crate::queues) open spec fn vacant_at(self, chunk: Chunk<T, S>, index: int, stamp: nat) -> bool {
         &&& 0 <= index < chunk.slot_values().len()
-        &&& S::slots_vacant_but(chunk.slot_values(), self.rest, index as usize)
         &&& S::link_cell_vacant(chunk.slot_values(), index as usize, self.cell)
         &&& self.tag.loc() == chunk.slot_values()[index].link_location()
         &&& self.tag.hist().is_max_timestamp(stamp)
@@ -51,23 +49,20 @@ impl<T, S: SlotStorage<T>> SlotRight<T, S> {
     }
 }
 
-/// The vacant right of one slot of a chunk, taken with `S::take_slot` or left over from
-/// `S::assemble_but`, is the right to link at that slot.
+/// Extract the two permissions from a single slot's vacancy at the view that saw it.
 pub(in crate::queues) proof fn slot_right<T, S: SlotStorage<T>>(
-    chunk: Chunk<T, S>, index: usize, tracked rest: S::Initialization, tracked slot: S::VacantSlot,
+    chunk: Chunk<T, S>, index: usize, seen: ThreadView, tracked slot: S::VacantSlot,
 ) -> (tracked built: (SlotRight<T, S>, Ghost<nat>))
     requires
         index < chunk.slot_values().len(),
-        S::slots_vacant_but(chunk.slot_values(), rest, index),
-        S::slot_vacant(chunk.slot_values(), index, slot, S::vacancy_view(rest)),
+        S::slot_vacant(chunk.slot_values(), index, slot, seen),
     ensures
         built.0.vacant_at(chunk, index as int, built.1@),
-        built.0.rest == rest,
-        sees_latest(built.0.tag, S::vacancy_view(rest), built.1@),
-        S::vacancy_view(rest).contains(built.0.tag.hist().thread_view(built.1@)),
+        sees_latest(built.0.tag, seen, built.1@),
+        seen.contains(built.0.tag.hist().thread_view(built.1@)),
 {
-    let tracked (cell, tag, stamp) = S::slot_parts(chunk.slot_values(), index, slot, S::vacancy_view(rest));
-    (SlotRight { phantom: core::marker::PhantomData, rest, cell, tag }, stamp)
+    let tracked (cell, tag, stamp) = S::slot_parts(chunk.slot_values(), index, slot, seen);
+    (SlotRight { phantom: core::marker::PhantomData, cell, tag }, stamp)
 }
 
 /// A view that contains the one the right is seen under sees the same latest write.
@@ -91,7 +86,7 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
     ///
     /// # Safety
     ///
-    /// The caller must own that slot, which is free, and `next` must be a fresh chunk.
+    /// The caller must own that slot, which is free, and hold the vacant successor `next` exclusively.
     #[allow(
         clippy::unused_unit,
         reason = "the proof returns the staged and published receipts"
@@ -122,7 +117,7 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
             },
         ensures
             final(view)@.contains(old(view)@),
-            final(slot).rest == old(slot).rest, final(slot).cell == old(slot).cell,
+            final(slot).cell == old(slot).cell,
             final(slot).tag.loc() == old(slot).tag.loc(),
             final(successor).loc() == old(successor).loc(),
             linked.0@.matches(*final(successor)),
