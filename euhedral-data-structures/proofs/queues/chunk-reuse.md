@@ -159,3 +159,18 @@ the first right's value). The unproven single-producer caller must supply the
 ticket state with `positions().head` at the head counter's word, and that active
 right. The weak-memory right-separation check now also ensures that the
 checked right is unchanged; it was already a ghost-only check.
+
+### One right per slot
+
+A vacant chunk's `Initialization` splits per slot. `Sealed::VacantSlot` is the
+vacant right of one slot: for the tagged layout the payload permission, the
+latest empty state word and the view it is seen under, for the compact layout
+the empty link word and that view; it is exactly one entry of the
+initialization's map. `Sealed::take_slot(slots, full, index)` takes the right
+of one slot out of a vacant chunk and returns the remainder, which satisfies
+`slots_vacant_but` at that index with the same view. `Sealed::assemble_but(slots,
+vacant, seen, index)` is the converse: the vacant rights of every slot but one
+(a map keyed by slot, with exactly those keys, each satisfying `slot_vacant`
+under the view of `seen`) form that remainder. Both live in the sealed trait
+in `chunk/empty_slots.rs`; the entries are checked by `tagged_entry_vacant` and
+`compact_entry_vacant`.

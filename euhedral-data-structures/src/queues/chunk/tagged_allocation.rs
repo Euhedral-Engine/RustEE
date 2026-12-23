@@ -66,6 +66,9 @@ pub(in crate::queues) closed spec fn initialized_tagged<T>(
 /// The payload permission of the slot whose link word is being cleared.
 pub(in crate::queues::chunk) type LinkPayload<T> = PointsTo<T>;
 
+/// The right to one vacant slot: its payload permission and its latest EMPTY word.
+pub(in crate::queues) type TaggedVacantSlot<T> = (PointsTo<T>, AtomicPointsTo<u8>, Ghost<(nat, ThreadView)>);
+
 pub(in crate::queues) closed spec fn tagged_entry_vacant<T>(
     slot: TaggedSlot<T>, entry: (PointsTo<T>, AtomicPointsTo<u8>, Ghost<(nat, ThreadView)>), view: ThreadView,
 ) -> bool {
@@ -178,6 +181,33 @@ pub(in crate::queues::chunk) proof fn complete_tagged_vacancy<T>(
     };
     assert forall |i: usize| #[trigger] map.contains_key(i) <==> i < slots.len() by {};
     (map, joined)
+}
+
+/// The vacant rights of every slot but `index`, with the view they are seen under, form the remainder.
+pub(in crate::queues::chunk) proof fn assemble_tagged_but<T>(
+    slots: Seq<TaggedSlot<T>>, tracked vacant: Map<usize, TaggedVacantSlot<T>>, tracked seen: ViewSeen, index: usize,
+) -> (tracked rest: TaggedInitialization<T>)
+    requires
+        forall |i: usize| #[trigger] vacant.contains_key(i) <==> (i < slots.len() && i != index),
+        forall |i: usize| i < slots.len() && i != index ==> tagged_entry_vacant(slots[i as int], #[trigger] vacant[i], seen@),
+    ensures vacant_tagged_but(slots, rest, index), rest.1@ == seen@,
+{
+    (vacant, seen)
+}
+
+/// The vacant right of the slot at `index` leaves a vacant chunk.
+pub(in crate::queues::chunk) proof fn take_tagged_slot<T>(
+    slots: Seq<TaggedSlot<T>>, tracked full: TaggedInitialization<T>, index: usize,
+) -> (tracked taken: (TaggedInitialization<T>, TaggedVacantSlot<T>))
+    requires vacant_tagged(slots, full), index < slots.len(),
+    ensures
+        vacant_tagged_but(slots, taken.0, index), taken.0.1@ == full.1@,
+        tagged_entry_vacant(slots[index as int], taken.1, full.1@),
+{
+    let tracked (mut map, view) = full;
+    let tracked slot = map.tracked_remove(index);
+    assert forall |i: usize| #[trigger] map.contains_key(i) <==> (i < slots.len() && i != index) by {};
+    (( map, view), slot)
 }
 
 pub(in crate::queues::chunk) proof fn initial_tagged_vacancies<T>(

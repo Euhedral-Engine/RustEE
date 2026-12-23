@@ -66,6 +66,9 @@ pub(in crate::queues) closed spec fn initialized_compact<T: CompactPointer>(
 }
 
 
+/// The right to one vacant slot: its latest null word.
+pub(in crate::queues) type CompactVacantSlot = (AtomicPointsTo<*mut u8>, Ghost<(nat, ThreadView)>);
+
 pub(in crate::queues) closed spec fn compact_entry_vacant<T: CompactPointer>(
     slot: PointerSlot<T>, entry: (AtomicPointsTo<*mut u8>, Ghost<(nat, ThreadView)>), view: ThreadView,
 ) -> bool {
@@ -117,6 +120,33 @@ pub(in crate::queues::chunk) proof fn complete_compact_vacancy<T: CompactPointer
     };
     assert forall |i: usize| #[trigger] map.contains_key(i) <==> i < slots.len() by {};
     (map, joined)
+}
+
+/// The vacant rights of every slot but `index`, with the view they are seen under, form the remainder.
+pub(in crate::queues::chunk) proof fn assemble_compact_but<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>, tracked vacant: Map<usize, CompactVacantSlot>, tracked seen: ViewSeen, index: usize,
+) -> (tracked rest: CompactInitialization)
+    requires
+        forall |i: usize| #[trigger] vacant.contains_key(i) <==> (i < slots.len() && i != index),
+        forall |i: usize| i < slots.len() && i != index ==> compact_entry_vacant(slots[i as int], #[trigger] vacant[i], seen@),
+    ensures vacant_compact_but(slots, rest, index), rest.1@ == seen@,
+{
+    (vacant, seen)
+}
+
+/// The vacant right of the slot at `index` leaves a vacant chunk.
+pub(in crate::queues::chunk) proof fn take_compact_slot<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>, tracked full: CompactInitialization, index: usize,
+) -> (tracked taken: (CompactInitialization, CompactVacantSlot))
+    requires vacant_compact(slots, full), index < slots.len(),
+    ensures
+        vacant_compact_but(slots, taken.0, index), taken.0.1@ == full.1@,
+        compact_entry_vacant(slots[index as int], taken.1, full.1@),
+{
+    let tracked (mut map, view) = full;
+    let tracked slot = map.tracked_remove(index);
+    assert forall |i: usize| #[trigger] map.contains_key(i) <==> (i < slots.len() && i != index) by {};
+    ((map, view), slot)
 }
 
 pub(in crate::queues::chunk) proof fn initial_compact_vacancies<T: CompactPointer>(

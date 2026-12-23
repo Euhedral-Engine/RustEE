@@ -131,6 +131,31 @@ pub(in crate::queues) mod sealed {
         /// The payload of the slot at `index` is uninitialized.
         spec fn link_cell_vacant(slots: Seq<Self>, index: usize, cell: Self::LinkCell) -> bool;
 
+        /// The vacant right of one slot: its payload permission and its latest empty link word.
+        type VacantSlot;
+
+        /// `slot` is the vacant right of the slot at `index`, seen under `seen`.
+        spec fn slot_vacant(slots: Seq<Self>, index: usize, slot: Self::VacantSlot, seen: ThreadView) -> bool;
+
+        /// `vacant` holds the vacant right of every slot but `index`, each seen under `seen`.
+        spec fn vacant_but_all(slots: Seq<Self>, vacant: Map<usize, Self::VacantSlot>, seen: ThreadView, index: usize) -> bool;
+
+        /// The vacant rights of every slot but `index`, all seen under `seen`, form the remainder.
+        proof fn assemble_but(
+            slots: Seq<Self>, tracked vacant: Map<usize, Self::VacantSlot>, tracked seen: ViewSeen, index: usize,
+        ) -> (tracked rest: Self::Initialization)
+            requires Self::vacant_but_all(slots, vacant, seen@, index),
+            ensures Self::slots_vacant_but(slots, rest, index), Self::vacancy_view(rest) == seen@;
+
+        /// The vacant right of the slot at `index` leaves a vacant chunk; the rest stays vacant.
+        proof fn take_slot(slots: Seq<Self>, tracked full: Self::Initialization, index: usize)
+            -> (tracked taken: (Self::Initialization, Self::VacantSlot))
+            requires Self::slots_vacant(slots, full), index < slots.len(),
+            ensures
+                Self::slots_vacant_but(slots, taken.0, index),
+                Self::vacancy_view(taken.0) == Self::vacancy_view(full),
+                Self::slot_vacant(slots, index, taken.1, Self::vacancy_view(full));
+
         /// Clearing the link word of the one missing slot completes the vacancy of every slot.
         proof fn complete_vacancy(
             slots: Seq<Self>, tracked rest: Self::Initialization, index: usize,
@@ -312,6 +337,32 @@ impl<T> Sealed for TaggedSlot<T> {
         tagged_allocation::initial_tagged_vacancies(slots, initial);
     }
 
+    type VacantSlot = tagged_allocation::TaggedVacantSlot<T>;
+
+    closed spec fn slot_vacant(slots: Seq<Self>, index: usize, slot: Self::VacantSlot, seen: ThreadView) -> bool {
+        tagged_allocation::tagged_entry_vacant(slots[index as int], slot, seen)
+    }
+
+    closed spec fn vacant_but_all(slots: Seq<Self>, vacant: Map<usize, Self::VacantSlot>, seen: ThreadView, index: usize) -> bool {
+        (forall |i: usize| #[trigger] vacant.contains_key(i) <==> (i < slots.len() && i != index))
+        && (forall |i: usize| i < slots.len() && i != index ==> tagged_allocation::tagged_entry_vacant(slots[i as int], #[trigger] vacant[i], seen))
+    }
+
+    proof fn assemble_but(
+        slots: Seq<Self>, tracked vacant: Map<usize, Self::VacantSlot>, tracked seen: ViewSeen, index: usize,
+    ) -> (tracked rest: Self::Initialization) {
+        let tracked rest = tagged_allocation::assemble_tagged_but(slots, vacant, seen, index);
+        assert(Self::slots_vacant_but(slots, rest, index));
+        rest
+    }
+
+    proof fn take_slot(slots: Seq<Self>, tracked full: Self::Initialization, index: usize)
+        -> (tracked taken: (Self::Initialization, Self::VacantSlot)) {
+        let tracked (rest, slot) = tagged_allocation::take_tagged_slot(slots, full, index);
+        assert(Self::slots_vacant_but(slots, rest, index));
+        (rest, slot)
+    }
+
     type LinkCell = tagged_allocation::LinkPayload<T>;
 
     closed spec fn slots_vacant_but(slots: Seq<Self>, rest: Self::Initialization, index: usize) -> bool {
@@ -418,6 +469,32 @@ impl<T: CompactPointer> Sealed for PointerSlot<T> {
 
     proof fn initial_vacancies(slots: Seq<Self>, initial: Self::Initialization) {
         compact_allocation::initial_compact_vacancies(slots, initial);
+    }
+
+    type VacantSlot = compact_allocation::CompactVacantSlot;
+
+    closed spec fn slot_vacant(slots: Seq<Self>, index: usize, slot: Self::VacantSlot, seen: ThreadView) -> bool {
+        compact_allocation::compact_entry_vacant(slots[index as int], slot, seen)
+    }
+
+    closed spec fn vacant_but_all(slots: Seq<Self>, vacant: Map<usize, Self::VacantSlot>, seen: ThreadView, index: usize) -> bool {
+        (forall |i: usize| #[trigger] vacant.contains_key(i) <==> (i < slots.len() && i != index))
+        && (forall |i: usize| i < slots.len() && i != index ==> compact_allocation::compact_entry_vacant(slots[i as int], #[trigger] vacant[i], seen))
+    }
+
+    proof fn assemble_but(
+        slots: Seq<Self>, tracked vacant: Map<usize, Self::VacantSlot>, tracked seen: ViewSeen, index: usize,
+    ) -> (tracked rest: Self::Initialization) {
+        let tracked rest = compact_allocation::assemble_compact_but(slots, vacant, seen, index);
+        assert(Self::slots_vacant_but(slots, rest, index));
+        rest
+    }
+
+    proof fn take_slot(slots: Seq<Self>, tracked full: Self::Initialization, index: usize)
+        -> (tracked taken: (Self::Initialization, Self::VacantSlot)) {
+        let tracked (rest, slot) = compact_allocation::take_compact_slot(slots, full, index);
+        assert(Self::slots_vacant_but(slots, rest, index));
+        (rest, slot)
     }
 
     type LinkCell = ();
