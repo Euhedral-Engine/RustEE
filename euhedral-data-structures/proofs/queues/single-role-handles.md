@@ -22,7 +22,7 @@ for each Release store and refused compare-exchange. On `None`, public
 `try_consumer` returns a tracked refusal that identifies the flag, cell,
 observed held write and caller's before and after views. The role flag
 proves these history facts for both roles. The producer's acquisition
-helper only promises a refusal for the matching flag and cell.
+helper also checks both views of its refusal on the matching flag and cell.
 `try_producer` forwards its result and keeps the receipt private.
 A Relaxed load and constructed update metadata could satisfy the same
 failure relation. The relation alone cannot identify or count executed

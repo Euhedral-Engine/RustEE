@@ -16,10 +16,19 @@ use std::sync::Arc;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+use euhedral_weak_memory::thread_view::ThreadView;
+use euhedral_weak_memory::thread_view::ViewSeen;
 
-type FirstProducer<T, P, S> = (Option<Producer<T, P, S>>, Tracked<Option<FlagRefused>>);
-type FirstConsumer<T, C, S> = (Option<Consumer<T, C, S>>, Tracked<Option<FlagRefused>>);
+type FirstProducer<T, P, S> = (
+    Option<Producer<T, P, S>>,
+    Tracked<Option<FlagRefused>>,
+    Tracked<ViewSeen>,
+);
+type FirstConsumer<T, C, S> = (
+    Option<Consumer<T, C, S>>,
+    Tracked<Option<FlagRefused>>,
+    Tracked<ViewSeen>,
+);
 
 #[verus_verify]
 impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
@@ -407,8 +416,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         requires self.producer_checkout_ready(ThreadView::empty()),
         ensures
             P::MULTI ==> out.0.is_some(),
-            out.0 matches Some(handle) ==> self.issued_producer(&handle),
+            out.0 matches Some(handle) ==> self.issued_producer(&handle)
+                && (!P::MULTI ==> handle.droppable(out.2@@)),
             out.0.is_none() ==> (out.1@ matches Some(refusal)
+                && refusal.attempted(ThreadView::empty(), out.2@@)
                 && refusal.flag() == self.arc().role_fields().producer_flag().id()
                 && refusal.cell() == self.arc().role_fields().producer_flag().loc()),
     )]
@@ -421,7 +432,17 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             proof_with! { Tracked(&mut view) => Tracked(refused) }
             self.try_issue_producer()
         };
-        (taken, verus_exec_expr! { Tracked(refused) })
+        proof! {
+            if let Some(handle) = &taken {
+                handle.can_use_at(view@);
+                handle.can_release_at(view@);
+            }
+        }
+        (
+            taken,
+            verus_exec_expr! { Tracked(refused) },
+            verus_exec_expr! { Tracked(view) },
+        )
     }
 
     /// `try_issue_consumer` for a thread that has seen nothing, with the refusal returned as a
@@ -431,8 +452,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         requires self.consumer_checkout_ready(ThreadView::empty()),
         ensures
             C::MULTI ==> out.0.is_some(),
-            out.0 matches Some(handle) ==> self.issued_consumer(&handle),
+            out.0 matches Some(handle) ==> self.issued_consumer(&handle)
+                && (!C::MULTI ==> handle.droppable(out.2@@)),
             out.0.is_none() ==> (out.1@ matches Some(refusal)
+                && refusal.attempted(ThreadView::empty(), out.2@@)
                 && refusal.flag() == self.arc().role_fields().consumer_flag().id()
                 && refusal.cell() == self.arc().role_fields().consumer_flag().loc()),
     )]
@@ -445,7 +468,11 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             proof_with! { Tracked(&mut view) => Tracked(refused) }
             self.try_issue_consumer()
         };
-        (taken, verus_exec_expr! { Tracked(refused) })
+        (
+            taken,
+            verus_exec_expr! { Tracked(refused) },
+            verus_exec_expr! { Tracked(view) },
+        )
     }
 }
 

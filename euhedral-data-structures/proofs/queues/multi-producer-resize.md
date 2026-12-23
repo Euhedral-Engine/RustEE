@@ -249,7 +249,9 @@ The queue-level proof still needs to establish these properties.
   [share of the allocation](../../src/queues/verus/growing_physical/shares.rs).
   The [checked MP schedule](../../tests/unit/queues/core/mp_custody.rs)
   calls `MpmcQueue::new(2)`, then `producer()` and `consumer()`. Both
-  handles share the original core. Its [construction](../../src/queues/queue/construction.rs)
+  handles share the original core. The consumer handle establishes that
+  identity only. The receive step uses slot permissions from startup.
+  The public consumer operation remains open. [Construction](../../src/queues/queue/construction.rs)
   passes the original permissions through Arc adoption, including the
   recycler for the selected producer role. On the producer's core,
   [startup](../../src/queues/core/assembly/activation.rs)

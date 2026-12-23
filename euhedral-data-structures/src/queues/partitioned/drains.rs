@@ -11,6 +11,7 @@ use super::trusted::{
     CallbackHistory, CallbackReceipt, DispatchHistory, drain_multi, drain_single,
 };
 use super::{Consumer, Multi, Role, Single, SlotStorage, TaggedSlot};
+use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::prelude::*;
 use vstd::resource::frac::FracGhost;
 
@@ -23,6 +24,7 @@ verus! {
 pub struct PartitionedConsumer<T, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
     pub(super) consumers: Vec<Consumer<T, C, S>>,
     pub(super) _identity: Ghost<FracGhost<()>>,
+    pub(super) _views: (Ghost<Map<int, ViewSeen>>, Tracked<ViewSeen>),
 }
 
 pub type PartitionReceipt<P, C> = CallbackReceipt<C, Seq<(usize, PartitionEvent<P>)>>;

@@ -12,7 +12,8 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::chunk_reuse::capacity_fits;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+use euhedral_weak_memory::thread_view::ThreadView;
+use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(verus_keep_ghost)]
 use vstd::arithmetic::power2::lemma_pow2_strictly_increases;
 #[cfg(verus_keep_ghost)]
@@ -23,6 +24,8 @@ type BornHandles<T, P, C, S> = (
     Producer<T, P, S>,
     Consumer<T, C, S>,
     Tracked<InitialChunk<T, S>>,
+    Tracked<ViewSeen>,
+    Tracked<ViewSeen>,
 );
 
 verus! {
@@ -322,6 +325,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             out.0.configured_ring_slots() == rounded_slots(if chunk_size < 2 { 2 } else { chunk_size as u64 }),
             out.0.pool_limit() == max_pooled_chunks,
             out.3@.head_cell() == out.0.arc().head_chunk_id(),
+            !P::MULTI ==> out.1.droppable(out.4@@),
+            !C::MULTI ==> out.2.droppable(out.5@@),
             out.0.issued_producer(&out.1),
             out.0.issued_consumer(&out.2),
     )]
@@ -329,9 +334,9 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         chunk_size: usize,
         max_pooled_chunks: usize,
     ) -> BornHandles<T, P, C, S> {
-        proof_decl! { let tracked birth; }
+        proof_decl! { let tracked birth; let tracked produced; let tracked consumed; }
         let (queue, producer, consumer) = {
-            proof_with! { => (_, _, Tracked(birth)) }
+            proof_with! { => (Tracked(produced), Tracked(consumed), Tracked(birth)) }
             Self::with_pool_and_handles(chunk_size, max_pooled_chunks)
         };
         proof_decl! {
@@ -344,6 +349,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             producer,
             consumer,
             verus_exec_expr! { Tracked(birth.owner) },
+            verus_exec_expr! { Tracked(produced) },
+            verus_exec_expr! { Tracked(consumed) },
         )
     }
 
