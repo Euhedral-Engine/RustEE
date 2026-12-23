@@ -21,6 +21,8 @@ pub(in crate::pool) use proof::{SlotCustody, TaggedStep, slot_custody};
 
 verus! {
 
+pub(in crate::pool) type ReadyOnRollover = Option<CohortReady>;
+
 impl BankedLifo {
     pub(in crate::pool) open spec fn holds_slot(
         &self, slot: u32, held: SlotCustody, phase: ActorPhase, view: ThreadView,
