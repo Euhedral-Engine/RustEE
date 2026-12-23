@@ -268,4 +268,30 @@ fn the_growing_core_samples_the_original_tail_and_epoch() {
     }
 }
 
+#[verus_verify]
+fn a_nonzero_recycler_has_the_original_policy_and_both_directions() {
+    use super::chunk::Chunk;
+    use super::core::Core;
+    use super::verus::chunk_reuse::capacity_limit;
+
+    proof_decl! {
+        capacity_limit();
+        let tracked recycler;
+    }
+    let core = {
+        proof_with! { => (_, _, _, _, _, _, _, _, _, Tracked(recycler)) }
+        Core::<u64>::new(4, 1, true, false)
+    };
+    proof! {
+        assert(core.starts_recycler(1, recycler));
+        let tracked (ring, take, give, _) = recycler;
+        let ghost key = ring.constant();
+        assert(key.accepts == (|_: Chunk<u64>| true));
+        assert(key.required_view == (|_: Chunk<u64>| None));
+        assert(ring.namespace() == 1);
+        assert(take@.allocating && !give@.allocating);
+        assert(take.id() == key.head_owner && give.id() == key.tail_owner);
+    }
+}
+
 mod multi_producer_epoch;

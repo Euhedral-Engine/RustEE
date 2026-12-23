@@ -19,9 +19,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         let (ring, take, give, seen) = start;
         &&& self.growing_recycler().ring_matches(ring)
         &&& self.growing_recycler().max_spec() == max
+        &&& ring.constant().accepts == (|_: Chunk<T, S>| true)
+        &&& ring.constant().required_view == (|_: Chunk<T, S>| None)
+        &&& ring.namespace() == 1
         &&& ring.constant().head_owner == take.id()
         &&& ring.constant().tail_owner == give.id()
         &&& ring.constant().head_owner != ring.constant().tail_owner
+        &&& take@.allocating && !give@.allocating
         &&& take@.position == 0 && give@.position == 0
         &&& take@.peer_position == 0 && give@.peer_position == 0
         &&& !take@.pending && !give@.pending
