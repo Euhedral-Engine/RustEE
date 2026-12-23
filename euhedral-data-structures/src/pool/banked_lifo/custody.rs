@@ -178,6 +178,7 @@ impl LifoHead {
         ensures
             self.fast.wf(), self.fast.uses_links(lifo.links@, link_ns),
             lifo.links@.len() == lifo.capacity() < END,
+            lifo.link_directory().dom() == Set::<nat>::range(0, lifo.links@.len()),
             describes_links(lifo.link_directory(), lifo.links@),
             forall|index: int| 0 <= index < lifo.links@.len() ==> {
                 let link = #[trigger] lifo.links@[index];

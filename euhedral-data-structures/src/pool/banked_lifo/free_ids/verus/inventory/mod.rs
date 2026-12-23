@@ -556,6 +556,17 @@ pub ghost struct Revision {
     pub snapshot: InventorySnapshot,
 }
 
+impl OccupationId {
+    /// The bitmap set the slot available again for this exact occupation.
+    pub open spec fn returned_by(self, receipt: bitmap_inventory::samples) -> bool {
+        let sample = receipt.value();
+        &&& receipt.instance_id() == self.inventory && receipt.key() == sample.revision
+        &&& sample.valid() && sample.changed_birth == Some(self.birth)
+        &&& sample.change.is_some() && sample.change.unwrap().available
+        &&& sample.change.unwrap().index() == self.index
+    }
+}
+
 impl Revision {
     pub open spec fn of(token: bitmap_inventory::samples) -> Self {
         Self { inventory: token.instance_id(), snapshot: token.value() }
