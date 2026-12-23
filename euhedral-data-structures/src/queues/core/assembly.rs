@@ -170,6 +170,17 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         padded_get(&self.mc_lock).try_take()
     }
 
+    /// Releases the multi-consumer claim taken from this core.
+    #[inline(always)]
+    pub(in crate::queues) fn release_claim_right(&self, Tracked(right): Tracked<ConsumerRight>)
+        requires belongs_to(right, self.claim_flag()),
+        opens_invariants [claim_namespace()]
+        no_unwind
+    {
+        proof { use_type_invariant(self); }
+        let _ = padded_get(&self.mc_lock).release_right(Tracked(right));
+    }
+
     spec fn configuration(&self) -> Config { padded_inner(self.config) }
 
     pub(in crate::queues) closed spec fn without_bounded_protocol(&self) -> bool {

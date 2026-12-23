@@ -84,10 +84,6 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         use_lock()
     }
 
-    pub(super) fn consumer_claim(&self) -> &QueueClaim {
-        &self.mc_lock
-    }
-
     /// The element count at rest within the counter range, or an estimate during concurrent changes.
     #[inline]
     pub(crate) fn size_long(&self) -> u64 {

@@ -226,7 +226,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
         }
     }
 
-    /// One partition whose chunks hold `chunk_size` slots, with no chunk pooling.
+    /// One partition whose chunks hold `chunk_size` slots rounded up to a power of two (at least
+    /// two, at most `2^30`), with no chunk pooling.
     pub fn new(chunk_size: usize) -> (queue: Self)
         ensures queue.configured().len() == 1, queue.has_parameters(chunk_size, 0), queue.configured().no_duplicates(),
     {
@@ -234,7 +235,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
         Self::with_pool(1, chunk_size, 0)
     }
 
-    /// `partitions` partitions, without chunk pooling.
+    /// `partitions` partitions, without chunk pooling. Chunk sizes are rounded as in [`Self::new`].
     pub fn with_partitions(partitions: usize, chunk_size: usize) -> (queue: Self)
         requires partitions > 0,
         ensures queue.configured().len() == partitions, queue.has_parameters(chunk_size, 0), queue.configured().no_duplicates(),
@@ -244,10 +245,12 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
     }
 
     /// `partitions` partitions, each keeping up to `max_pooled_chunks` retired chunks for reuse.
+    /// Chunk sizes are rounded as in [`Self::new`].
     ///
     /// # Panics
     ///
-    /// Panics if `partitions` is zero.
+    /// Panics if `partitions` is zero or rounding `max_pooled_chunks` up to a power of two
+    /// would overflow, such as with `usize::MAX`.
     pub fn with_pool(partitions: usize, chunk_size: usize, max_pooled_chunks: usize) -> (queue: Self)
         requires partitions > 0, Queue::<T, P, C, S>::supported_pool_limit(max_pooled_chunks),
         ensures queue.configured().len() == partitions, queue.has_parameters(chunk_size, max_pooled_chunks), queue.configured().no_duplicates(),
@@ -718,7 +721,8 @@ partition_sample!(
 
 #[verus_verify]
 impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
-    /// Creates partitions with chunk pooling and issues their initial handles.
+    /// Creates partitions with chunk pooling and issues their initial handles. Chunk sizes are
+    /// rounded as in [`Self::new`].
     ///
     /// # Panics
     ///

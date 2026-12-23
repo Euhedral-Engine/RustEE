@@ -2,7 +2,7 @@
 //! Bounded queue ownership contracts pending the queue proofs.
 
 use crate::collections::vec_support::vec_push_reserved;
-use crate::queues::{Consumer, Multi, Producer, Queue, Role, Single};
+use crate::queues::{ClearReceipt, Consumer, Multi, Producer, Queue, Role, Single, TaggedSlot};
 use std::marker::PhantomData;
 use vstd::prelude::*;
 
@@ -99,6 +99,7 @@ pub ghost struct SharedClear<T> {
 }
 
 type ObservedPoll<T> = (Option<T>, Ghost<Option<ReadBatch<T>>>, Tracked<Option<OwnsOccurrence<T>>>);
+type SharedCleared<T> = (bool, Ghost<SharedClear<T>>, Tracked<ClearReceipt<T, TaggedSlot<T>>>);
 type ObservedClear<T> = (bool, Ghost<SharedClear<T>>, Ghost<Option<ReadBatch<T>>>);
 
 type BoundedRoles<T, C> = (Consumer<T, C>, Producer<T, Multi>, QueueAccess<T>, Tracked<QueueFresh>);
@@ -196,18 +197,19 @@ pub(super) fn clear_single<T>(consumer: &mut Consumer<T, Single>, _access: &Queu
 
 #[inline]
 pub(super) fn clear_shared<T>(consumer: &Consumer<T, Multi>)
-    -> ((cleared, observed): (bool, Ghost<SharedClear<T>>))
+    -> ((cleared, observed, receipt): SharedCleared<T>)
     ensures
+        receipt@.backs(*consumer, cleared),
         observed@.queue == consumer_id(*consumer),
         observed@.attempts == seq![(*consumer, cleared)],
         cleared ==> observed@.discarded == seq![*consumer] && observed@.released == seq![*consumer],
         !cleared ==> observed@.discarded.len() == 0 && observed@.released.len() == 0,
     opens_invariants any
 {
-    let (cleared, Ghost(claims), Tracked(_receipt)) = consumer.clear_single_evidence();
+    let (cleared, Ghost(claims), receipt) = consumer.clear_single_evidence();
     (cleared, Ghost(SharedClear {
         queue: consumer_id(*consumer), attempts: claims.0, discarded: claims.1, released: claims.2,
-    }))
+    }), receipt)
 }
 
 #[verifier::external_body]
@@ -226,7 +228,7 @@ pub(super) fn clear_shared_batch<T>(consumer: &Consumer<T, Multi>, _access: &Que
         batch@ matches Some(read) ==> read.observes(_access.id(), _access.capacity(), read.steps.len() + 1),
     opens_invariants any
 {
-    let (cleared, observed) = clear_shared(consumer);
+    let (cleared, observed, _receipt) = clear_shared(consumer);
     (cleared, observed, Ghost::assume_new())
 }
 

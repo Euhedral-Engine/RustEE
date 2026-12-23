@@ -7,8 +7,8 @@ use super::queue::{Consumer, Multi, Producer, Queue, Role, Single};
 pub use drains::PartitionedConsumer;
 pub use layout::{PartitionRefusal, PartitionedQueue};
 pub use producers::PartitionedProducer;
+pub(super) use trusted::CallbackHistory;
 pub use trusted::DispatchHistory;
-pub(super) use trusted::{CallbackHistory, ClearPermit};
 pub use trusted::{CallbackReceipt, Dispatch};
 
 mod accessors;

@@ -315,6 +315,16 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         self.core.try_take_claim()
     }
 
+    /// Releases the multi-consumer claim taken from this queue.
+    #[inline(always)]
+    pub(in crate::queues) fn release_claim_right(&self, Tracked(right): Tracked<ConsumerRight>)
+        requires belongs_to(right, self.arc().claim_flag()),
+        opens_invariants [claim_namespace()]
+        no_unwind
+    {
+        self.core.release_claim_right(Tracked(right))
+    }
+
 
     pub(in crate::queues) closed spec fn carried(&self) -> Option<RoleRight> { self.custody@ }
 

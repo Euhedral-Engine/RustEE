@@ -14,9 +14,11 @@ use crate::queues::queue_utils::{MAX_SIZE, rounded_slots};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::chunk_reuse::capacity_fits;
-#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+#[cfg(verus_keep_ghost)]
+use vstd::arithmetic::power2::lemma_pow2_strictly_increases;
+#[cfg(verus_keep_ghost)]
+use vstd::arithmetic::power2::pow2;
 
 type BornHandles<T, P, C, S> = (
     Queue<T, P, C, S>,
@@ -28,13 +30,27 @@ type BornHandles<T, P, C, S> = (
 verus! {
 
 impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
-    pub closed spec fn supported_pool_limit(max: usize) -> bool { capacity_fits(max) }
+    /// The pool limits a queue is built with: up to half the range of `usize`.
+    pub open spec fn supported_pool_limit(max: usize) -> bool {
+        max <= pow2((usize::BITS - 1) as nat)
+    }
+
+    /// Every limit up to `2^31` is supported.
+    pub proof fn small_pool_limit_supported(max: usize)
+        requires max <= 0x8000_0000,
+        ensures Self::supported_pool_limit(max),
+    {
+        assert(pow2(31) == 0x8000_0000) by {
+            reveal_with_fuel(vstd::arithmetic::power::pow, 32);
+        }
+        lemma_pow2_strictly_increases(31, 63);
+    }
 
     /// Pooling nothing is always a supported limit.
     pub(in crate::queues) proof fn no_pooling_supported()
         ensures Self::supported_pool_limit(0),
     {
-        crate::queues::verus::chunk_reuse::capacity_limit();
+        Self::small_pool_limit_supported(0);
     }
 
     pub closed spec fn requested_bounded_capacity(&self) -> Option<u64> {
@@ -229,7 +245,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
 
     /// `with_pool`, also naming the stored parameters and returning the custody that only this
     /// queue's first chunk can provide.
-    #[inline(always)]
+    #[inline(never)]
     #[verus_spec(queue =>
         with -> birth: Tracked<InitialChunk<T, S>>
         requires Self::supported_pool_limit(max_pooled_chunks),
@@ -269,7 +285,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
 
     /// `born_with_pool`, returning the first-chunk custody as a plain value so that code outside
     /// the attribute style can hold it.
-    #[inline(never)]
+    #[inline(always)]
     #[verus_spec(out =>
         requires Self::supported_pool_limit(max_pooled_chunks),
         ensures
@@ -292,7 +308,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     }
 
     /// `born_with_pool_and_handles`, returning the first-chunk custody as a plain value.
-    #[inline]
+    #[inline(always)]
     #[verus_spec(out =>
         requires Self::supported_pool_limit(max_pooled_chunks),
         ensures
@@ -441,7 +457,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
 
     /// `with_pool_and_handles`, also naming the stored parameters and returning the custody that
     /// only this queue's first chunk can provide.
-    #[inline(always)]
+    #[inline(never)]
     #[verus_spec(out =>
         with -> born: (Tracked<InitialChunk<T, S>>, (Tracked<ViewSeen>, Tracked<ViewSeen>))
         requires Self::supported_pool_limit(max_pooled_chunks),

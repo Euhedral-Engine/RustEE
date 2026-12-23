@@ -17,7 +17,9 @@ The public single-queue clear states what it observed: one claim attempt on
 that queue with the result it returned, and, when the claim was taken, the
 queue in both its acquired and its released claims. A refused clear lists no
 acquired or released claim. A clear that returns without trying the claim does
-not verify.
+not verify. The clear also returns a receipt that only the checked clear creates: the
+finished drain when it cleared, or the claim flag's refusal when it did not. The clear
+of a set of queues returns one in the same way, naming the queue it stopped at.
 
 A multi-consumer clear drains the available FIFO prefix of each claimed
 queue. A single consumer repeats its drain until one takes no items.
