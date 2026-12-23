@@ -43,8 +43,8 @@ use progress_journal::TraceReceipt as RecordedCall;
 #[cfg(verus_keep_ghost)]
 use progress_machine::{
     Call, CallState, FirstClaim, FirstFireReceipt, FirstGate, Instance as ProgressInstance,
-    Invoked, MaybeRan, Offer, Pending, Phase, Placed, ProgressInvariant, ProgressSeed, Ran,
-    RegistrationDecision, RegistrationStart, Runs, Submission,
+    Invoked, MaybeRan, Offer, Pending, Phase, Placed, ProgressInvariant, ProgressSeed, Publication,
+    PublishPermit, Ran, RegistrationDecision, RegistrationStart, Runs, Submission,
 };
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type ProgressInstance = ();
@@ -66,6 +66,10 @@ type RegistrationDecision = ();
 type FirstFireReceipt = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type FirstGate = ();
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+type PublishPermit = ();
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+type Publication = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type FirstClaim = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
