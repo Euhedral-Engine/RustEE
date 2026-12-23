@@ -1,26 +1,38 @@
 // verus: proven
 //! What a claimant of a position does: take its slot, publish an item or end the life with LINK.
 
-use super::life::{Life, LinkRight, Mark, PosState, SlotRight};
+use super::life::{Life, LinkRight, Mark, PosState, SlotRight, release_into_empty, seen_at};
+use super::tickets::{Ticket, TicketInstance, TicketNext};
 use crate::queues::sp_access::verus::{HeadFloor, HeadRight};
 use crate::queues::verus::bounded_reuse_view::{SlotRetirement, covers_head_message, head_carries};
+use crate::queues::verus::front_history::{FrontMessage, front_history};
 use core::sync::atomic::Ordering;
-use euhedral_weak_memory::atomic_weak::StoreData;
+use euhedral_weak_memory::atomic_weak::{
+    AtomicPointsTo, StoreData, group_view_history, store_release,
+};
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use vstd::prelude::*;
 use vstd::resource::ghost_var::GhostVar;
 use vstd::resource::ghost_var::GhostVarAuth;
+use vstd::tokens::ElementToken;
+use vstd::tokens::ValueToken;
 
 verus! {
 
-broadcast use group_thread_view_axioms;
+broadcast use {group_thread_view_axioms, group_view_history};
 
-impl<R, E> Life<R, E> {
-    /// The ledger holds the mark of `position`, which `mark` is the variable of.
-    pub(in crate::queues) open spec fn holds(self, position: int, mark: GhostVar<Mark>) -> bool {
-        self.marks.contains_key(position) && self.marks[position].id() == mark.id()
-    }
+/// A ticket names a position the record of tickets has handed out.
+proof fn observe_right(tracked instance: &TicketInstance, tracked next: &mut TicketNext, tracked ticket: &Ticket)
+    requires
+        ticket.instance_id() == instance.id(), old(next).instance_id() == instance.id(),
+    ensures
+        final(next).instance_id() == old(next).instance_id(), final(next).value() == old(next).value(),
+        instance.first() <= ticket.element().0 < old(next).value(),
+{
+    instance.observe(ticket.element(), next, ticket);
+}
 
+impl<R, E, V> Life<R, E, V> {
     /// The view the next claimant must contain: the one the next slot was last cleared at.
     pub(in crate::queues) open spec fn next_seen(self) -> ThreadView {
         self.vacated[self.key.index(self.end)].seen
@@ -52,138 +64,235 @@ impl<R, E> Life<R, E> {
             producer.contains(old(self).next_seen()),
         ensures
             final(self).valid(), final(self).key == old(self).key, final(self).consumed == old(self).consumed,
-            final(self).frozen.is_none(), final(self).link_view == old(self).link_view, final(self).floor == old(self).floor, final(self).vacated == old(self).vacated,
+            final(self).frozen.is_none(), final(self).link_view == old(self).link_view,
+            final(self).floor == old(self).floor, final(self).vacated == old(self).vacated,
             final(self).end == old(self).end + 1,
+            final(self).records == old(self).records, final(self).links == old(self).links,
+            final(self).taken == old(self).taken, final(self).shelved == old(self).shelved,
+            final(self).points == old(self).points, final(self).empties == old(self).empties,
+            final(self).messages == old(self).messages,
+            final(self).vacant == old(self).vacant.remove(old(self).key.index(old(self).end)),
+            final(self).marks.dom() == old(self).marks.dom().insert(old(self).end),
+            forall |p: int| old(self).marks.contains_key(p) ==> #[trigger] final(self).marks[p] == old(self).marks[p],
             out.0.position == old(self).end,
-            out.0.vacated.ticket == old(self).end - old(self).key.slots(),
-            out.0.vacated.seen == old(self).next_seen(),
-            (old(self).key.vacant)(old(self).key.index(old(self).end), out.1, out.0.vacated.seen),
-            final(self).holds(out.0.position, out.0.mark),
+            out.0.mark@.seen == old(self).next_seen(), out.0.mark@.granted == producer,
+            (old(self).key.vacant)(old(self).key.index(old(self).end), out.1, out.0.mark@.seen),
+            final(self).marks[out.0.position].id() == out.0.mark.id(),
             final(self).state(out.0.position) == PosState::Claimed,
-            forall |p: int| old(self).marks.contains_key(p) ==> #[trigger] final(self).state(p) == old(self).state(p) && final(self).stamp(p) == old(self).stamp(p),
-            forall |p: int| old(self).marks.contains_key(p) ==>
-                final(self).marks.contains_key(p) && #[trigger] final(self).marks[p].id() == old(self).marks[p].id(),
+            final(self).tickets[out.0.position] == out.0.ticket,
+            out.0.ticket.instance_id() == old(self).key.registry,
     {
         self.next_slot_is_vacant();
         let ghost slots = self.key.slots();
         let ghost position = self.end;
         let ghost slot = self.key.index(position);
-        let ghost vacated = self.vacated[slot];
+        let ghost seen = self.vacated[slot].seen;
         let ghost first = self.key.first;
-        let tracked (auth, mark) = GhostVarAuth::new(Mark { first, position, state: PosState::Claimed, stamp: 0 });
+        let tracked (auth, mark) = GhostVarAuth::new(Mark { first, position, state: PosState::Claimed, stamp: 0, seen, granted: producer });
+        let tracked ticket = self.instance.append(position, Ghost(auth.id()), &mut self.next);
         let tracked vacancy = self.vacant.tracked_remove(slot);
         self.marks.tracked_insert(position, auth);
+        self.tickets.tracked_insert(position, ticket);
         self.end = position + 1;
         assert forall |i: usize| #[trigger] self.vacant.contains_key(i) <==> (i < slots && !self.occupied(i)) by {
             if i == slot {
                 assert(self.key.index(position) == i);
                 assert(self.occupied(i));
             } else if i < slots && self.occupied(i) {
-                let q = choose |q: int| self.consumed <= q < self.end && #[trigger] self.key.index(q) == i;
+                let q = choose |q: int| self.live(q) && #[trigger] self.key.index(q) == i;
                 assert(q < position);
                 assert(old(self).occupied(i));
             }
             if i != slot && i < slots && !self.occupied(i) {
                 assert(!old(self).occupied(i)) by {
                     if old(self).occupied(i) {
-                        let q = choose |q: int| old(self).consumed <= q < old(self).end && #[trigger] old(self).key.index(q) == i;
+                        let q = choose |q: int| old(self).live(q) && #[trigger] old(self).key.index(q) == i;
                         assert(self.key.index(q) == i);
                     }
                 }
             }
         }
-        (SlotRight { first, position, vacated, mark }, vacancy)
+        (SlotRight { position, ticket, mark }, vacancy)
     }
 
-    /// Publishes an item at a claimed position with the Release store receipt of its slot.
+    /// Publishes an item at a claimed position: the Release store of the slot's word that the
+    /// record is about, at a view that contains the one the slot was last cleared at.
     pub(in crate::queues) proof fn publish(
-        tracked &mut self, tracked right: SlotRight, tracked record: R, store: StoreData,
+        tracked &mut self, tracked right: SlotRight, tracked record: R, tracked point: AtomicPointsTo<V>,
+        word: V, store: StoreData, start: ThreadView, after: ThreadView,
     )
         requires
-            old(self).valid(), old(self).holds(right.position, right.mark),
-            store.order == Ordering::Release,
-            (old(self).key.records)(old(self).key.index(right.position), record, store.timestamp),
+            old(self).valid(), right.ticket.instance_id() == old(self).key.registry,
+            word == old(self).key.full, store.order == Ordering::Release,
+            start.contains(right.mark@.seen), start.contains(right.mark@.granted),
+            old(self).points.contains_key(old(self).key.index(right.position)),
+            store_release(old(self).points[old(self).key.index(right.position)], point, start, after, word,
+                store.timestamp, store.message_view),
+            (old(self).key.records)(old(self).key.index(right.position), record, point,
+                FrontMessage { stamp: store.timestamp, word, message: store.message_view }),
         ensures
             final(self).valid(), final(self).key == old(self).key, final(self).consumed == old(self).consumed,
             final(self).end == old(self).end, final(self).frozen == old(self).frozen,
-            final(self).floor == old(self).floor, final(self).vacated == old(self).vacated, final(self).link_view == old(self).link_view,
+            final(self).floor == old(self).floor, final(self).vacated == old(self).vacated,
+            final(self).link_view == old(self).link_view, final(self).vacant == old(self).vacant,
+            final(self).links == old(self).links, final(self).taken == old(self).taken,
+            final(self).empties == old(self).empties,
+            final(self).records == old(self).records.insert(right.position, record),
+            final(self).points == old(self).points.insert(old(self).key.index(right.position), point),
+            final(self).messages == old(self).messages.insert(old(self).key.index(right.position),
+                Some(FrontMessage { stamp: store.timestamp, word, message: store.message_view })),
+            final(self).marks.dom() == old(self).marks.dom(),
+            forall |p: int| old(self).marks.contains_key(p) ==> #[trigger] final(self).marks[p].id() == old(self).marks[p].id(),
+            forall |p: int| old(self).marks.contains_key(p) && p != right.position ==>
+                #[trigger] final(self).marks[p] == old(self).marks[p],
             final(self).state(right.position) == PosState::Published,
             final(self).stamp(right.position) == store.timestamp,
-            forall |p: int| old(self).marks.contains_key(p) && p != right.position ==>
-                #[trigger] final(self).state(p) == old(self).state(p) && final(self).stamp(p) == old(self).stamp(p),
-            forall |p: int| old(self).marks.contains_key(p) && p != right.position ==>
-                final(self).marks.contains_key(p) && #[trigger] final(self).marks[p].id() == old(self).marks[p].id(),
+            store.message_view.contains(right.mark@.granted),
     {
         use_type_invariant(&right);
         let ghost position = right.position;
+        let ghost slot = self.key.index(position);
+        observe_right(&self.instance, &mut self.next, &right.ticket);
+        self.right_state(&right.ticket, &right.mark);
+        assert(self.live(position));
+        self.key.index_is_mod(position);
+        assert(slot < self.key.slots());
+        assert(self.empties.contains_key(slot) && self.vacated.contains_key(slot));
+        assert(self.state(position) is Claimed);
+        assert(self.message(position) is None);
+        assert(self.messages[slot] == None::<FrontMessage<V>>);
+        assert(front_history(self.points[slot], self.empties[slot], self.key.empty, None));
+        assert(self.marks[position]@.seen == self.vacated[slot].seen);
+        let ghost seen = right.mark@.seen;
+        let ghost granted = right.mark@.granted;
+        let ghost full = FrontMessage { stamp: store.timestamp, word, message: store.message_view };
+        self.points[slot].get_timestamp_monotonic(start, seen);
+        assert(seen_at(self.points[slot], seen, self.empties[slot]));
+        assert(seen_at(self.points[slot], start, self.empties[slot]));
+        release_into_empty(self.points[slot], point, self.empties[slot], self.key.empty, start, after, word, store);
         let tracked SlotRight { mark, .. } = right;
-        self.marks.tracked_borrow(position).agree(&mark);
         let tracked mut auth = self.marks.tracked_remove(position);
         let tracked mut var = mark;
-        auth.update(&mut var, Mark { first: self.key.first, position, state: PosState::Published, stamp: store.timestamp });
+        auth.update(&mut var, Mark { first: self.key.first, position, state: PosState::Published, stamp: store.timestamp, seen, granted });
         self.marks.tracked_insert(position, auth);
         self.shelved.tracked_insert(position, var);
         self.records.tracked_insert(position, record);
+        let tracked _stale = self.points.tracked_remove(slot);
+        self.points.tracked_insert(slot, point);
+        self.messages = self.messages.insert(slot, Some(full));
+        assert(self.marks[position]@.granted == granted);
+        assert(self.message(position).unwrap().message.contains(self.marks[position]@.granted));
+        assert(self.rights_valid());
+        assert(self.records_valid());
+        assert(self.words_valid());
+        assert(self.vacancies_valid());
     }
-
     /// Closes the claim line behind the last claimed position: it is the one that stores LINK.
     pub(in crate::queues) proof fn freeze(tracked &mut self, tracked right: SlotRight) -> (tracked link: LinkRight)
         requires
-            old(self).valid(), old(self).holds(right.position, right.mark),
+            old(self).valid(), right.ticket.instance_id() == old(self).key.registry,
             old(self).frozen.is_none(), right.position == old(self).end - 1,
         ensures
             final(self).valid(), final(self).key == old(self).key, final(self).consumed == old(self).consumed,
-            final(self).end == old(self).end, final(self).frozen == Some(right.position), final(self).link_view == old(self).link_view,
-            final(self).floor == old(self).floor, final(self).vacated == old(self).vacated,
-            link.position == right.position, link.vacated == right.vacated,
-            final(self).holds(link.position, link.mark),
+            final(self).end == old(self).end, final(self).frozen == Some(right.position),
+            final(self).link_view == old(self).link_view, final(self).floor == old(self).floor,
+            final(self).vacated == old(self).vacated, final(self).vacant == old(self).vacant,
+            final(self).records == old(self).records, final(self).links == old(self).links,
+            final(self).taken == old(self).taken, final(self).points == old(self).points,
+            final(self).empties == old(self).empties, final(self).messages == old(self).messages,
+            final(self).marks.dom() == old(self).marks.dom(),
+            forall |p: int| old(self).marks.contains_key(p) ==> #[trigger] final(self).marks[p].id() == old(self).marks[p].id(),
+            forall |p: int| old(self).marks.contains_key(p) && p != right.position ==>
+                #[trigger] final(self).marks[p] == old(self).marks[p],
+            link.position == right.position, link.mark@.seen == right.mark@.seen,
+            link.mark@.granted == right.mark@.granted,
+            link.ticket.instance_id() == old(self).key.registry,
             final(self).state(link.position) == PosState::Freezing,
-            forall |p: int| old(self).marks.contains_key(p) && p != right.position ==>
-                #[trigger] final(self).state(p) == old(self).state(p) && final(self).stamp(p) == old(self).stamp(p),
-            forall |p: int| old(self).marks.contains_key(p) && p != right.position ==>
-                final(self).marks.contains_key(p) && #[trigger] final(self).marks[p].id() == old(self).marks[p].id(),
     {
         use_type_invariant(&right);
         let ghost position = right.position;
-        let tracked SlotRight { first, vacated, mark, .. } = right;
-        self.marks.tracked_borrow(position).agree(&mark);
+        observe_right(&self.instance, &mut self.next, &right.ticket);
+        self.right_state(&right.ticket, &right.mark);
+        let tracked SlotRight { ticket, mark, .. } = right;
+        let ghost seen = mark@.seen;
+        let ghost granted = mark@.granted;
         let tracked mut auth = self.marks.tracked_remove(position);
         let tracked mut var = mark;
-        auth.update(&mut var, Mark { first, position, state: PosState::Freezing, stamp: 0 });
+        auth.update(&mut var, Mark { first: self.key.first, position, state: PosState::Freezing, stamp: 0, seen, granted });
         self.marks.tracked_insert(position, auth);
         self.frozen = Some(position);
-        LinkRight { first, position, vacated, mark: var }
+        LinkRight { position, ticket, mark: var }
     }
 
-    /// Stores LINK: the Release store receipt of the link word ends the life.
-    pub(in crate::queues) proof fn link(tracked &mut self, tracked right: LinkRight, tracked record: R, store: StoreData)
+    /// Stores LINK: the Release store of the slot's word ends the life.
+    pub(in crate::queues) proof fn link(
+        tracked &mut self, tracked right: LinkRight, tracked record: R, tracked point: AtomicPointsTo<V>,
+        word: V, store: StoreData, start: ThreadView, after: ThreadView,
+    )
         requires
-            old(self).valid(), old(self).holds(right.position, right.mark),
-            old(self).frozen == Some(right.position), store.order == Ordering::Release,
-            (old(self).key.link_records)(old(self).key.index(right.position), record, store.timestamp),
+            old(self).valid(), right.ticket.instance_id() == old(self).key.registry,
+            word == old(self).key.link, store.order == Ordering::Release,
+            start.contains(right.mark@.seen), start.contains(right.mark@.granted),
+            old(self).points.contains_key(old(self).key.index(right.position)),
+            store_release(old(self).points[old(self).key.index(right.position)], point, start, after, word,
+                store.timestamp, store.message_view),
+            (old(self).key.link_records)(old(self).key.index(right.position), record, point,
+                FrontMessage { stamp: store.timestamp, word, message: store.message_view }),
         ensures
             final(self).valid(), final(self).key == old(self).key, final(self).consumed == old(self).consumed,
             final(self).end == old(self).end, final(self).frozen == old(self).frozen,
             final(self).floor == old(self).floor, final(self).vacated == old(self).vacated,
+            final(self).vacant == old(self).vacant, final(self).records == old(self).records,
+            final(self).taken == old(self).taken, final(self).empties == old(self).empties,
+            final(self).links == old(self).links.insert(right.position, record),
+            final(self).points == old(self).points.insert(old(self).key.index(right.position), point),
+            final(self).messages == old(self).messages.insert(old(self).key.index(right.position),
+                Some(FrontMessage { stamp: store.timestamp, word, message: store.message_view })),
+            final(self).link_view == Some(store.message_view),
+            final(self).marks.dom() == old(self).marks.dom(),
+            forall |p: int| old(self).marks.contains_key(p) ==> #[trigger] final(self).marks[p].id() == old(self).marks[p].id(),
+            forall |p: int| old(self).marks.contains_key(p) && p != right.position ==>
+                #[trigger] final(self).marks[p] == old(self).marks[p],
             final(self).state(right.position) == PosState::Linked,
             final(self).stamp(right.position) == store.timestamp,
-            final(self).link_view == Some(store.message_view), final(self).vacated == old(self).vacated,
-            forall |p: int| old(self).marks.contains_key(p) && p != right.position ==>
-                #[trigger] final(self).state(p) == old(self).state(p) && final(self).stamp(p) == old(self).stamp(p),
-            forall |p: int| old(self).marks.contains_key(p) && p != right.position ==>
-                final(self).marks.contains_key(p) && #[trigger] final(self).marks[p].id() == old(self).marks[p].id(),
+            store.message_view.contains(right.mark@.granted),
     {
         use_type_invariant(&right);
         let ghost position = right.position;
+        let ghost slot = self.key.index(position);
+        observe_right(&self.instance, &mut self.next, &right.ticket);
+        self.right_state(&right.ticket, &right.mark);
+        assert(self.live(position));
+        self.key.index_is_mod(position);
+        assert(slot < self.key.slots());
+        assert(self.empties.contains_key(slot) && self.vacated.contains_key(slot));
+        assert(self.state(position) is Freezing);
+        assert(self.frozen == Some(position));
+        assert(self.message(position) is None);
+        assert(self.messages[slot] == None::<FrontMessage<V>>);
+        assert(front_history(self.points[slot], self.empties[slot], self.key.empty, None));
+        let ghost seen = right.mark@.seen;
+        let ghost granted = right.mark@.granted;
+        let ghost full = FrontMessage { stamp: store.timestamp, word, message: store.message_view };
+        self.points[slot].get_timestamp_monotonic(start, seen);
+        assert(seen_at(self.points[slot], seen, self.empties[slot]));
+        assert(seen_at(self.points[slot], start, self.empties[slot]));
+        release_into_empty(self.points[slot], point, self.empties[slot], self.key.empty, start, after, word, store);
         let tracked LinkRight { mark, .. } = right;
-        self.marks.tracked_borrow(position).agree(&mark);
         let tracked mut auth = self.marks.tracked_remove(position);
         let tracked mut var = mark;
-        auth.update(&mut var, Mark { first: self.key.first, position, state: PosState::Linked, stamp: store.timestamp });
+        auth.update(&mut var, Mark { first: self.key.first, position, state: PosState::Linked, stamp: store.timestamp, seen, granted });
         self.marks.tracked_insert(position, auth);
         self.shelved.tracked_insert(position, var);
         self.links.tracked_insert(position, record);
+        let tracked _stale = self.points.tracked_remove(slot);
+        self.points.tracked_insert(slot, point);
+        self.messages = self.messages.insert(slot, Some(full));
         self.link_view = Some(store.message_view);
+        assert(self.rights_valid());
+        assert(self.records_valid());
+        assert(self.words_valid());
+        assert(self.vacancies_valid());
     }
 
     /// The claimant's view contains the view its slot was last cleared at: the head sample it holds by
@@ -195,8 +304,8 @@ impl<R, E> Life<R, E> {
         requires
             self.valid(), self.end - self.consumed < self.key.slots(),
             covers_head_message(head, floor), producer.contains(floor.seen),
-            2 * (self.end - self.key.slots()) < floor.position,
             self.end - self.key.slots() >= self.key.first ==> {
+                &&& 2 * (self.end - self.key.slots()) < floor.position
                 &&& head_carries(head, retirement)
                 &&& retirement.ticket == self.end - self.key.slots()
                 &&& retirement.seen == self.next_seen()

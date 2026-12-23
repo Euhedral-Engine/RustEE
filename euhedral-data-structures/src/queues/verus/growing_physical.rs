@@ -1,7 +1,8 @@
 // verus: proven
 //! The slot ledger of a growing queue: one life per chunk allocation.
 
+pub(in crate::queues) mod consumer;
 pub(in crate::queues) mod life;
 pub(in crate::queues) mod producer;
-pub(in crate::queues) mod consumer;
 mod ring;
+pub(in crate::queues) mod tickets;
