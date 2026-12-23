@@ -58,6 +58,11 @@ impl LifoHead {
         let debt = lifo.debt_namespace();
         &&& lifo.record_storage_started(ready)
         &&& counters != head && counters != inventory
+        &&& ready.epoch_registration().1.0 != head && ready.epoch_registration().1.1 != head
+        &&& self.inline_namespaces().0 != head && self.inline_namespaces().1 != head
+        &&& counters != ready.epoch_registration().1.1
+        &&& ready.record_registration().1.0 != backing && ready.record_registration().1.2 != backing
+        &&& debt != ready.record_registration().1.0 && debt != counters
         &&& inventory != head && inventory != backing
         &&& backing != head && debt != backing && debt != head
     }
@@ -316,7 +321,7 @@ impl BankedLifo {
     pub(in crate::pool::banked_lifo) proof fn record_allocation_range(&self, ready: BankedReady)
         requires self.storage_ready(ready),
         ensures self.record_allocation_shape(), self.free_records.started(ready.record_registration().0),
-            self.epoch_storage_started(ready), self.record_storage_started(ready),
+            self.epoch_storage_started(ready), self.record_storage_started(ready), self.owns_debt_registry(),
             self.free_records.wf(), self.free_records.capacity() == self.records@.len(),
     {}
 

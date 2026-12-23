@@ -144,14 +144,21 @@ revalidated. This covers one such attempt given startup and charge
 rights. Other exits, the enclosing loops, and coverage of every
 outstanding predecessor and surviving reference remain open.
 
-A nonempty Push prepares its candidate from the real record bitmap,
-the borrowed prior record, and the new link write. A live prior pin
-excludes the candidate's zero-count authority for that same record.
-A winning comparison installs the exact proposal and parks its actor.
-On a loss the proposal decrement either returns that exact bitmap
-occupation or authenticates a surviving raw payer. The cleanup returns
-the reserved actor, the source pin or idle right, and the unchanged
-root edit to the enclosing attempt.
+A [nonempty push](../../src/pool/banked_lifo/cohort_push/extend.rs)
+uses the predecessor revalidated after pinning. The earlier availability
+sample can name another occupation of the same numeric index. The live
+unit identifies the revalidated record by publication and birth, and
+excludes a simultaneous proposal claim on that record. A winning comparison
+installs the reserved slot above the revalidated tip. Its debt records the
+exact predecessor publication for a counted record. The inline predecessor
+needs no counted unit.
+
+A record miss leaves the link unchanged. A lost comparison leaves the
+reserved actor with the new link write. At the proposal decrement, either
+the bitmap recovers the proposal's occupation or surviving raw pins cover
+the remaining references. On either retry the caller also releases its
+predecessor pin and recovers its idle right. The bitmap recovers that
+predecessor occupation exactly when the decrement leaves zero references.
 
 A winning Push or Remove checks that its candidate still owns the
 same bitmap occupation. The comparison borrows the census token from
