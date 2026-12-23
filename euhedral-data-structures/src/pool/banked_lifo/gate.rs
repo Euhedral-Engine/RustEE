@@ -16,7 +16,7 @@ use crate::pool::trusted::history::{advance, contiguous, last_is_unique, last_of
 
 #[cfg(verus_keep_ghost)]
 use super::trusted::gate_model::{
-    Activation, Closure, Departure, GateRefusal, ReaderLease, Reopened, carries_floor,
+    Activation, Closure, Departure, GateRefusal, ReaderLease, Reopened, Reopening, carries_floor,
 };
 
 #[cfg(verus_keep_ghost)]
@@ -354,7 +354,9 @@ impl BankGate {
                 && result->Err_0 != CLOSED
                 && outcome@.1.unwrap().during(self.loc(), old(vs)@, final(vs)@),
             outcome@.0.is_some() ==> outcome@.0.unwrap().activation.instance_id() == self.id()
-                && !outcome@.0.unwrap().activation.value().1,
+                && !outcome@.0.unwrap().activation.value().1
+                && outcome@.0.unwrap().step.generation == outcome@.0.unwrap().activation.value().0
+                && outcome@.0.unwrap().step.during(self.loc(), old(vs)@, final(vs)@),
             outcome@.0.is_some() && outcome@.0.unwrap().floor.is_some() ==>
                 final(vs)@.contains(outcome@.0.unwrap().floor.unwrap()),
             outcome@.0.is_some() && outcome@.0.unwrap().retired.is_some() ==>
@@ -380,6 +382,10 @@ impl BankGate {
                     if out.is_ok() {
                         advance(prior, pt, first, last, CLOSED, 0u64, step);
                         last_is_unique(pt, first, last + 1);
+                        contiguous_is_max(prior.hist(), first, last);
+                        contiguous_is_max(pt.hist(), first, last + 1);
+                        ThreadView::contains_refl(invoked);
+                        ThreadView::contains_refl(vs@);
                         self.instance.borrow().state_count_in_range(&state);
                         assert(state.value().closed);
                         assert(state.value().count == 0);
@@ -401,7 +407,11 @@ impl BankGate {
                         if let Some(seal) = &retired_head {
                             seal.older_view(floor.unwrap(), vs@);
                         }
-                        reopened = Some(Reopened { activation, floor, retired: retired_head });
+                        let opening = Reopening {
+                            generation: activation.value().0, before: prior, after: pt, event: step,
+                            entered: invoked, exited: vs@,
+                        };
+                        reopened = Some(Reopened { activation, floor, retired: retired_head, step: opening });
                     } else {
                         ThreadView::contains_refl(invoked);
                         ThreadView::contains_refl(vs@);

@@ -25,7 +25,7 @@ use super::trusted::gate_model::{Activation, BankSwitch, Closure, HeadLoss};
 #[cfg(verus_keep_ghost)]
 use super::trusted::tags::{DependentRead, MarkObservation, TaggedMutation};
 #[cfg(verus_keep_ghost)]
-use super::word::END;
+use super::word::{CLOSED, END};
 use super::word::{COHORT, FROZEN, advance_tag, cursor};
 
 #[cfg(verus_keep_ghost)]
@@ -213,7 +213,32 @@ impl FastHead {
         ensures
             final(vs)@.contains(old(vs)@),
             switch@.replaced(self.tagged.loc(), self.tagged.history_id(), frozen, old(vs)@, final(vs)@),
-            switch@.won.is_some() ==> switch@.won.unwrap().published.element().1.word as u32 == frozen as u32,
+            switch@.ordered(),
+            switch@.published_generation(),
+            switch@.won.is_some() ==> {
+                let word = switch@.won.unwrap().published.element().1.word;
+                &&& word as u32 == frozen as u32
+                &&& (tag(word) == COHORT || tag(word) < 2)
+                &&& tag(word) < 2 ==> switch@.at_gate(self.banks[tag(word) as int].loc(), old(vs)@, final(vs)@)
+            },
+            switch@.earlier_refusal.is_some() ==> {
+                &&& switch@.earlier_refusal.unwrap().during(self.banks[0].loc(), old(vs)@, final(vs)@)
+                &&& switch@.earlier_refusal.unwrap().word != CLOSED
+            },
+            switch@.fell_back() ==> {
+                &&& switch@.earlier_refusal.is_some()
+                &&& switch@.refused.is_some()
+                &&& switch@.refused.unwrap().during(self.banks[1].loc(), old(vs)@, final(vs)@)
+                &&& switch@.refused.unwrap().word != CLOSED
+            },
+            !switch@.fell_back() ==> {
+                &&& switch@.reopening.is_some()
+                &&& if switch@.earlier_refusal.is_some() {
+                    switch@.at_gate(self.banks[1].loc(), old(vs)@, final(vs)@)
+                } else {
+                    switch@.at_gate(self.banks[0].loc(), old(vs)@, final(vs)@)
+                }
+            },
         opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace()]
         no_unwind
     )]
@@ -222,29 +247,38 @@ impl FastHead {
         reason = "the receipt is attached to the tail expression"
     )]
     pub(super) fn change_bank(&self, frozen: u64) {
-        proof_decl! { let ghost invoked = vs@; let tracked switch; let tracked fallback; }
+        proof_decl! { let ghost invoked = vs@; let tracked first; let tracked second; let tracked fallback; }
         let claimed = {
-            proof_with! { Tracked(&mut *vs) => Tracked(switch) }
+            proof_with! { Tracked(&mut *vs) => Tracked(first) }
             self.activate_bank(frozen, 0)
         };
         if claimed {
             return {
-                proof_with! { |= Tracked(switch) }
+                proof_with! { |= Tracked(first) }
                 ()
             };
         }
-        proof_decl! { let ghost middle = vs@; let tracked second; }
+        proof_decl! { let ghost middle = vs@; }
         let claimed = {
             proof_with! { Tracked(&mut *vs) => Tracked(second) }
             self.activate_bank(frozen, 1)
         };
         if claimed {
             proof! {
+                ThreadView::contains_refl(invoked);
                 ThreadView::contains_refl(vs@);
                 second.extend_head(self.tagged.loc(), self.tagged.history_id(), frozen, middle, vs@, invoked, vs@);
+                second.extend_gate(self.banks[1].loc(), middle, vs@, invoked, vs@);
+                first.refused.unwrap().extend(self.banks[0].loc(), invoked, middle, invoked, vs@);
+            }
+            proof_decl! {
+                let tracked joined = BankSwitch {
+                    won: second.won, lost: second.lost, closed: second.closed, refused: second.refused,
+                    reopening: second.reopening, earlier_refusal: first.refused,
+                };
             }
             return {
-                proof_with! { |= Tracked(second) }
+                proof_with! { |= Tracked(joined) }
                 ()
             };
         }
@@ -252,10 +286,20 @@ impl FastHead {
         proof_with! { Tracked(&mut *vs) => Tracked(fallback) }
         self.use_fallback(frozen);
         proof! {
+            ThreadView::contains_refl(invoked);
             ThreadView::contains_refl(vs@);
+            ThreadView::contains_trans(vs@, last, middle);
             fallback.extend_head(self.tagged.loc(), self.tagged.history_id(), frozen, last, vs@, invoked, vs@);
+            second.refused.unwrap().extend(self.banks[1].loc(), middle, last, invoked, vs@);
+            first.refused.unwrap().extend(self.banks[0].loc(), invoked, middle, invoked, vs@);
         }
-        proof_with! { |= Tracked(fallback) }
+        proof_decl! {
+            let tracked joined = BankSwitch {
+                won: fallback.won, lost: fallback.lost, closed: fallback.closed, refused: second.refused,
+                reopening: None, earlier_refusal: first.refused,
+            };
+        }
+        proof_with! { |= Tracked(joined) }
         ()
     }
 
@@ -266,17 +310,19 @@ impl FastHead {
         ensures
             final(vs)@.contains(old(vs)@),
             claimed == switch@.refused.is_none(),
-            claimed == switch@.reopened.is_some(),
-            switch@.closed.is_some() ==> switch@.closed.unwrap().generation == switch@.reopened.unwrap(),
+            claimed == switch@.reopening.is_some(),
+            switch@.earlier_refusal.is_none(),
+            switch@.at_gate(self.banks[bank as int].loc(), old(vs)@, final(vs)@),
+            switch@.ordered(),
+            switch@.published_generation(),
             claimed ==> switch@.replaced(self.tagged.loc(), self.tagged.history_id(), frozen, old(vs)@, final(vs)@),
             claimed ==> switch@.won.is_some() ==> {
                 let word = switch@.won.unwrap().published.element().1.word;
                 word as u32 == frozen as u32 && tag(word) == bank as u32
             },
             claimed ==> (switch@.closed.is_some() <==> switch@.lost.is_some()),
-            switch@.closed.is_some() ==> switch@.closed.unwrap().during(self.banks[bank as int].loc(), old(vs)@, final(vs)@),
+            switch@.refused.is_some() ==> switch@.refused.unwrap().word != CLOSED,
             !claimed ==> switch@.won.is_none() && switch@.lost.is_none() && switch@.closed.is_none(),
-            switch@.refused.is_some() ==> switch@.refused.unwrap().during(self.banks[bank as int].loc(), old(vs)@, final(vs)@),
         opens_invariants [self.tagged.namespace(), self.banks[bank as int].namespace()]
         no_unwind
     )]
@@ -290,7 +336,9 @@ impl FastHead {
         let Ok(_) = opened else {
             proof_decl! {
                 let tracked (_reopened, refusal) = outcome;
-                let tracked switch = BankSwitch { won: None, lost: None, closed: None, refused: refusal, reopened: None };
+                let tracked switch = BankSwitch {
+                    won: None, lost: None, closed: None, refused: refusal, reopening: None, earlier_refusal: None,
+                };
             }
             return {
                 proof_with! { |= Tracked(switch) }
@@ -301,7 +349,7 @@ impl FastHead {
         proof_decl! {
             let tracked (reopened, _refusal) = outcome;
             let tracked opened = reopened.tracked_unwrap();
-            let ghost generation = opened.activation.value().0;
+            let ghost opening = opened.step;
             let tracked permit = Some(opened.activation);
             let ghost reopened_view = vs@;
         }
@@ -332,9 +380,14 @@ impl FastHead {
                     requires proposed == (((bank_tag as u64) << 32) | slot as u64), bank_tag <= 1,;
                 ThreadView::contains_refl(vs@);
                 receipt.4.unwrap().extend(self.tagged.loc(), self.tagged.history_id(), reopened_view, vs@, invoked, vs@);
+                ThreadView::contains_refl(invoked);
+                opening.extend(gate.loc(), invoked, reopened_view, invoked, vs@);
             }
             proof_decl! {
-                let tracked switch = BankSwitch { won: receipt.4, lost: None, closed: None, refused: None, reopened: Some(generation) };
+                let tracked switch = BankSwitch {
+                    won: receipt.4, lost: None, closed: None, refused: None, reopening: Some(opening),
+                    earlier_refusal: None,
+                };
             }
             return {
                 proof_with! { |= Tracked(switch) }
@@ -348,6 +401,11 @@ impl FastHead {
         proof! {
             ThreadView::contains_refl(vs@);
             ThreadView::contains_trans(replaced_view, reopened_view, invoked);
+            ThreadView::contains_trans(vs@, replaced_view, reopened_view);
+            ThreadView::contains_refl(invoked);
+            opening.extend(gate.loc(), invoked, reopened_view, invoked, vs@);
+            ThreadView::contains_trans(closure.entered, replaced_view, reopened_view);
+            ThreadView::contains_trans(closure.entered, reopened_view, opening.exited);
             closure.extend(gate.loc(), replaced_view, vs@, invoked, vs@);
         }
         proof_decl! {
@@ -355,7 +413,10 @@ impl FastHead {
                 actual: result->Err_0, before: seen.0, after: seen.1, event: seen.2,
                 entered: reopened_view, exited: replaced_view,
             };
-            let tracked switch = BankSwitch { won: None, lost: Some(loss), closed: Some(closure), refused: None, reopened: Some(generation) };
+            let tracked switch = BankSwitch {
+                won: None, lost: Some(loss), closed: Some(closure), refused: None, reopening: Some(opening),
+                earlier_refusal: None,
+            };
         }
         proof_with! { |= Tracked(switch) }
         true
@@ -409,9 +470,13 @@ impl FastHead {
                 before: seen.0, after: seen.1, event: seen.2, entered: invoked, exited: vs@,
             };
             let tracked switch = if _result.is_ok() {
-                BankSwitch { won: receipt.4, lost: None, closed: None, refused: None, reopened: None }
+                BankSwitch {
+                    won: receipt.4, lost: None, closed: None, refused: None, reopening: None, earlier_refusal: None,
+                }
             } else {
-                BankSwitch { won: None, lost: Some(loss), closed: None, refused: None, reopened: None }
+                BankSwitch {
+                    won: None, lost: Some(loss), closed: None, refused: None, reopening: None, earlier_refusal: None,
+                }
             };
         }
         proof_with! { |= Tracked(switch) }
@@ -438,6 +503,8 @@ impl FastHead {
             replaced@.3.is_some() == (changed && tag(expected) >= FROZEN - 2),
             replaced@.3.is_some() ==> replaced@.3.unwrap().during(
                 self.banks[(tag(expected) & 1) as int].loc(), old(vs)@, final(vs)@),
+            replaced@.3.is_some() ==> replaced@.0.unwrap().published.element().1.retirement
+                == Some((tag(expected) & 1, replaced@.3.unwrap().generation)),
             changed ==> {
                 let mutation = replaced@.0.unwrap();
                 &&& replaced@.2.describes(edit, self.tagged.actor_registration().0, self.capacity(),

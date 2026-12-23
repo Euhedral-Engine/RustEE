@@ -86,6 +86,7 @@ euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs GateRefusal objectiv
 euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs GateState objective
 euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs HeadLoss objective
 euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs Reopened objective
+euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs Reopening objective
 euhedral-data-structures/src/pool/banked_lifo/free_ids/verus/inventory/mod.rs Inventory objective
 euhedral-data-structures/src/pool/banked_lifo/free_ids/verus/inventory/mod.rs InventoryChange objective
 euhedral-data-structures/src/pool/banked_lifo/free_ids/verus/inventory/mod.rs InventorySample objective
