@@ -303,7 +303,8 @@ impl BankedLifo {
     }
 
     pub(in crate::pool) closed spec fn owns_debt_registry(&self) -> bool {
-        self.debt_custody@.constant().0 == self.free_records.start_id()
+        &&& self.debt_custody@.constant().0 == self.free_records.start_id()
+        &&& self.debt_custody@.constant().2 == self.backing_id()
     }
 
     pub(in crate::pool) closed spec fn debt_namespace(&self) -> int {
@@ -365,7 +366,7 @@ impl BankedLifo {
 
     pub(super) proof fn allocator_debts(tracked &self) -> (tracked debts: &DebtInvariant)
         requires self.owns_debt_registry(),
-        ensures debts.constant() == (self.free_records.start_id(), self.debt_id()),
+        ensures debts.constant() == (self.free_records.start_id(), self.debt_id(), self.backing_id()),
             debts.namespace() == self.debt_namespace(),
     {
         self.debt_custody.borrow()

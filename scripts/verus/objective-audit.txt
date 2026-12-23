@@ -48,6 +48,8 @@ euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtOrigin obj
 euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtResult objective
 euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtSettlement objective
 euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs BackingLedger objective
+euhedral-data-structures/src/pool/banked_lifo/verus/backings/first_positions.rs FirstPositionKind objective
+euhedral-data-structures/src/pool/banked_lifo/verus/backings/first_positions.rs FirstPosition objective
 euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs ChargeKey objective
 euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs ChargeRole objective
 euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs MemberId objective
