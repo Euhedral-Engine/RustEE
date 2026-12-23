@@ -57,8 +57,11 @@ admitted reference. A counted admission keeps its backing reference
 until completion or promotion to a retained epoch pin. An inline
 admission can carry no counted reference. The detached pop checks the
 cursor loop, exact link ownership, and return of its direct charge
-permit. The terminal checkout carries that same slot into Returning
-and restores the counted permit before releasing its epoch pin.
+permit. Terminal checkout restores the counted permit before releasing
+its epoch pin. The physical release returns the charge to the shared
+inventory. Checkout then consumes the recovered actor ticket and
+carries the exact slot into Returning. An inline admission retains its
+ticket through checkout without withdrawing a charge.
 [Detached pop](../../src/pool/banked_lifo/cohort_detached/pop.rs)
 [Terminal checkout](../../src/pool/banked_lifo/cohort_detached/finish.rs)
 
@@ -78,6 +81,15 @@ counted record gives it to its epoch pin. Last release finishes epoch
 cleanup and publishes the record charge with the same bitmap return.
 A claimant withdraws all of that custody together. Startup allocates a
 disjoint range of charges for direct epoch pins.
+
+In the [direct charge inventory](../../src/pool/banked_lifo/verus/epoch_charges.rs),
+position 2*N+i belongs to slot actor i. Each position holds its unused
+charge or the actor's unique ticket. A shared caller exchanges the ticket
+for the charge and recovers the ticket only with the same budget and
+position. A push suspends its idle raw-pin right for the ticket and must
+recover that right to publish. A pop receives its ticket at admission so
+it can still pin records while retaining the epoch. Both forms of admitted pop
+checkout require the ticket. A drain receives none.
 
 Release verification covers the
 individual operations. The enclosing retry loops still need to deliver

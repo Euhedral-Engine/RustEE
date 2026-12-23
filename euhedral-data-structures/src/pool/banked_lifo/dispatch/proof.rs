@@ -3,4 +3,4 @@
 
 mod verus;
 
-pub(in crate::pool) use verus::{SlotCustody, TaggedStep, slot_custody};
+pub(in crate::pool) use verus::{ReadyOnRollover, SlotCustody, TaggedStep, slot_custody};

@@ -10,7 +10,9 @@ use super::super::refs_model::{CleanBirth, ReferenceUnits, ref_model};
 use super::super::rejected_records::{
     RejectedKey, RejectedRecord, rejected_lanes_match, update_rejected_lanes,
 };
-use super::super::slot_actors::{ActorPhase, RawActorRight, RawLane, SlotActor, SlotActorCatalog};
+use super::super::slot_actors::{
+    ActorPhase, DirectRight, RawActorRight, RawLane, SlotActor, SlotActorCatalog,
+};
 use super::{
     BackingKey, BackingLedger, BackingPred, BackingState, ChargeKey, ChargeRole, ChargeTicket,
     CompletedBacking, MemberHandle, MemberId, MemberKey, MemberMode, MemberReceipt, MemberSupport,
@@ -731,10 +733,12 @@ impl BackingPred {
     /// Sends an enrolled actor to its slot; only a settled member row lets it leave the census.
     pub(in crate::pool::banked_lifo) proof fn checkout_enrolled(
         tracked state: &mut BackingState, tracked catalog: &SlotActorCatalog, tracked actor: SlotActor,
-        tracked settled: &SettledBacking, member: MemberKey, slot: u32,
+        tracked settled: &SettledBacking, member: MemberKey, slot: u32, tracked direct: Option<DirectRight>,
     ) -> (tracked returning: SlotActor)
         requires
             Self::well_formed(*old(state), old(state).0.id()), settled.instance_id() == old(state).0.id(),
+            direct.is_some() == matches!(member.member, MemberId::Pop(_)),
+            direct.is_some() ==> direct.unwrap().instance_id() == catalog.id() && direct.unwrap().element() == actor.key(),
             settled.element() == member,
             actor.instance_id() == old(state).0.catalog(), actor.value() == ActorPhase::for_member(member),
             catalog.id() == old(state).0.catalog(), slot < catalog.capacity(),
@@ -749,7 +753,11 @@ impl BackingPred {
         state.0.settled_is_final(member, &state.1.0, settled);
         catalog.enrolled_at(actor.key(), member, &actor, &state.1.1.0.1);
         let ghost before = state.1.1.0.1.value();
-        let tracked returning = catalog.checkout_enrolled(actor.key(), member, slot, actor, &mut state.1.1.0.1);
+        let tracked returning = if direct.is_some() {
+            catalog.checkout_enrolled(actor.key(), member, slot, actor, direct.tracked_unwrap(), &mut state.1.1.0.1)
+        } else {
+            catalog.checkout_drain(actor.key(), member, slot, actor, &mut state.1.1.0.1)
+        };
         assert(Self::covered(*state)) by {
             let ledger = state.1.0.value();
             let after = state.1.1.0.1.value();

@@ -248,7 +248,7 @@ impl slot_actors::Instance {
         tracked &self, head: nat, selector: InstanceId, member: MemberKey,
         tracked parked: &mut HeadActors, tracked ticket: HeadRoster, tracked census: &mut ParkedActors,
         tracked enrolled: &mut EnrolledActors,
-    ) -> (tracked result: (SlotActor, RawActorRight, HeadRoster))
+    ) -> (tracked result: (SlotActor, RawActorRight, HeadRoster, slot_actors::direct_rights))
         requires
             registered_roster(*self, head, selector, *old(parked), ticket), !old(parked).dom().is_empty(),
             old(census).instance_id() == self.id(), old(enrolled).instance_id() == self.id(),
@@ -265,6 +265,7 @@ impl slot_actors::Instance {
             final(enrolled).instance_id() == self.id(),
             final(enrolled).value() == old(enrolled).value().insert(result.0.key(), member),
             !old(enrolled).value().dom().contains(result.0.key()),
+            result.3.instance_id() == self.id() && result.3.element() == result.0.key(),
             result.1 == old(parked)[result.0.key()].1,
             result.1.instance_id() == self.id(),
             result.1.key() == result.0.key(), result.1.value().is_none(),
@@ -275,9 +276,9 @@ impl slot_actors::Instance {
         assert(prior.dom().contains(actor.key()));
         assert(actor.key() < self.capacity());
         self.available_unenrolled(actor.key(), head, &actor, enrolled);
-        let tracked (Tracked(granted), Tracked(next)) = self.grant_pop(actor.key(), head, selector, members, member, actor, census, enrolled, ticket);
+        let tracked (Tracked(granted), Tracked(direct), Tracked(next)) = self.grant_pop(actor.key(), head, selector, members, member, actor, census, enrolled, ticket);
         self.project_roster(head, selector, *parked, &next, census);
-        (granted, idle, next)
+        (granted, idle, next, direct)
     }
 
     pub(in crate::pool::banked_lifo) proof fn return_available_actor(

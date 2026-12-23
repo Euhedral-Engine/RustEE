@@ -6,7 +6,7 @@ use super::super::{
     ActorPhase, FreeIndexStack, FreeIndexStackInitial, SlotCustody, ThreadView, ViewSeen,
     WordMutation, constructor_namespaces, padded_get, padded_inner, slot_custody,
 };
-use crate::pool::banked_lifo::dispatch::TaggedStep;
+use crate::pool::banked_lifo::dispatch::{ReadyOnRollover, TaggedStep};
 use euhedral_weak_memory::thread_view::group_thread_view_axioms;
 use vstd::prelude::*;
 
@@ -20,13 +20,14 @@ broadcast use group_thread_view_axioms;
 #[verus_spec(out =>
     with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<&mut ViewSeen>,
         Tracked(start): Tracked<&FreeIndexStackInitial>, Ghost(created): Ghost<ThreadView>
-        -> receipt: Tracked<(Ghost<Option<WordMutation>>, Ghost<ThreadView>, Option<TaggedStep>, Option<SlotCustody>)>
+        -> receipt: Tracked<(Ghost<Option<WordMutation>>, Ghost<ThreadView>, Option<TaggedStep>, Option<SlotCustody>, ReadyOnRollover)>
     requires stack.wf(namespace), stack.actor_startup(namespace, start.full, *start, created),
     ensures
         final(view)@.contains(old(view)@),
         stack.witnessed_return(idx, out != Ok(false), old(view)@, receipt@.1@, receipt@.0@),
         receipt@.2.is_some() == (out != Ok(false)),
-        receipt@.3.is_some() == out.is_err(),
+        receipt@.3.is_some() == out.is_err(), receipt@.4.is_some() == out.is_err(),
+        receipt@.4.is_some() ==> receipt@.4.unwrap().instance_id() == padded_inner(stack.head).selector_identity().1,
         match out {
             Ok(true) => padded_inner(stack.head).inserted(idx, receipt@.2.unwrap(), receipt@.1@, final(view)@),
             Ok(false) => receipt@.1@ == final(view)@,
@@ -46,7 +47,7 @@ pub(super) fn index_return(stack: &FreeIndexStack, idx: u32) -> Result<bool, u64
     proof_decl! { let ghost acquired = view@; }
     if !accepted {
         return {
-            proof_decl! { let tracked failed = (reserved.1, Ghost(acquired), None, None); }
+            proof_decl! { let tracked failed = (reserved.1, Ghost(acquired), None, None, None); }
             proof_with! { |= Tracked(failed) }
             Ok(false)
         };
@@ -63,7 +64,7 @@ pub(super) fn index_return(stack: &FreeIndexStack, idx: u32) -> Result<bool, u64
     };
     match result {
         Ok(()) => {
-            proof_decl! { let tracked receipt = (reserved.1, Ghost(acquired), Some(pushed.0), pushed.1); }
+            proof_decl! { let tracked receipt = (reserved.1, Ghost(acquired), Some(pushed.0), pushed.1, None); }
             proof_with! { |= Tracked(receipt) }
             Ok(true)
         }
@@ -72,7 +73,7 @@ pub(super) fn index_return(stack: &FreeIndexStack, idx: u32) -> Result<bool, u64
             proof_with! { Tracked(view), Ghost(constructor_namespaces(namespace).links),
             Tracked(pushed), Ghost(Some(idx)) => Tracked(prepared) }
             stack.lifo.start_cohort(head, word);
-            proof_decl! { let tracked receipt = (reserved.1, Ghost(acquired), Some(prepared.0), prepared.1); }
+            proof_decl! { let tracked receipt = (reserved.1, Ghost(acquired), Some(prepared.0), prepared.1, Some(prepared.2)); }
             proof_with! { |= Tracked(receipt) }
             Err(word)
         }
@@ -84,12 +85,14 @@ pub(super) fn index_return(stack: &FreeIndexStack, idx: u32) -> Result<bool, u64
 #[verus_spec(out =>
     with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<&mut ViewSeen>,
         Tracked(start): Tracked<&FreeIndexStackInitial>, Ghost(created): Ghost<ThreadView>
-        -> receipt: Tracked<(TaggedStep, Ghost<ThreadView>, Ghost<Option<WordMutation>>)>
+        -> receipt: Tracked<(TaggedStep, Ghost<ThreadView>, Ghost<Option<WordMutation>>, ReadyOnRollover)>
     requires stack.wf(namespace), stack.actor_startup(namespace, start.full, *start, created),
     ensures
         final(view)@.contains(old(view)@),
         receipt@.2@.is_some() == (out.is_ok() && out.unwrap().is_some()),
         receipt@.2@.is_none() ==> receipt@.1@ == final(view)@,
+        receipt@.3.is_some() == out.is_err(),
+        receipt@.3.is_some() ==> receipt@.3.unwrap().instance_id() == padded_inner(stack.head).selector_identity().1,
         match out {
             Ok(index) => {
                 &&& padded_inner(stack.head).popped(index, receipt@.0, old(view)@, receipt@.1@)
@@ -114,7 +117,7 @@ pub(super) fn index_checkout(stack: &FreeIndexStack) -> Result<Option<u32>, u64>
                 proof_with! { Ghost(namespace), Tracked(view), Tracked(popped.1) => Ghost(event) }
                 stack.finish_checkout(index)
             };
-            proof_decl! { let tracked receipt = (popped.0, Ghost(removed), Ghost(event)); }
+            proof_decl! { let tracked receipt = (popped.0, Ghost(removed), Ghost(event), None); }
             proof_with! { |= Tracked(receipt) }
             Ok(returned)
         }
@@ -123,7 +126,7 @@ pub(super) fn index_checkout(stack: &FreeIndexStack) -> Result<Option<u32>, u64>
             proof_with! { Tracked(&mut *view), Ghost(constructor_namespaces(namespace).links),
             Tracked(popped), Ghost(None) => Tracked(prepared) }
             stack.lifo.start_cohort(head, word);
-            proof_decl! { let tracked receipt = (prepared.0, Ghost(view@), Ghost(None)); }
+            proof_decl! { let tracked receipt = (prepared.0, Ghost(view@), Ghost(None), Some(prepared.2)); }
             proof_with! { |= Tracked(receipt) }
             Err(word)
         }

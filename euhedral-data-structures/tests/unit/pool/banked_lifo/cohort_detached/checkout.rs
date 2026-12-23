@@ -87,8 +87,8 @@ pub(in crate::pool::banked_lifo) fn drain_batch_returns(
     proof! {
         open_atomic_invariant_in_proof!(credit => backing.inner() => registered => {
             BackingPred::opened(backing.constant(), &registered);
-            left = BackingPred::checkout_enrolled(&mut registered, catalog, one, &settled, key, slots[0]);
-            right = BackingPred::checkout_enrolled(&mut registered, catalog, two, &settled, key, slots[1]);
+            left = BackingPred::checkout_enrolled(&mut registered, catalog, one, &settled, key, slots[0], None);
+            right = BackingPred::checkout_enrolled(&mut registered, catalog, two, &settled, key, slots[1], None);
         });
     }
     proof_with! { |= Tracked((chain, left, right)) }
