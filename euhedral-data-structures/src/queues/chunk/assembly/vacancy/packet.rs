@@ -38,6 +38,29 @@ pub(in crate::queues) open spec fn vacant_chunk<T, S: SlotStorage<T>>(
     &&& sees_latest(packet.3.word(), view, packet.3.latest())
 }
 
+/// The pieces `Chunk::new` hands back for a fresh chunk, seen at a view that holds every view
+/// they were made at, form the same packet as a recycled chunk's.
+pub(in crate::queues) proof fn fresh_vacant_chunk<T, S: SlotStorage<T>>(
+    chunk: Chunk<T, S>, packet: VacantChunk<T, S>, view: ThreadView, next_view: ThreadView,
+)
+    requires
+        S::slots_initialized(chunk.slot_values(), packet.0),
+        packet.1.loc() == chunk.successor_location(),
+        packet.1.hist().is_singleton(packet.2@, (ptr::null_mut::<Chunk<T, S>>(), next_view)),
+        packet.1.get_timestamp(next_view) == Some(packet.2@),
+        packet.3.valid(), packet.3.entry().is_none(),
+        packet.3.word().loc() == chunk.entry_location(),
+        packet.3.word().get_timestamp(packet.3.reset_seen()) == Some(packet.3.reset()),
+        view.contains(S::vacancy_view(packet.0)),
+        view.contains(next_view),
+        view.contains(packet.3.reset_seen()),
+    ensures vacant_chunk(chunk, packet, view),
+{
+    S::initial_vacancies(chunk.slot_values(), packet.0);
+    packet.1.get_timestamp_monotonic(view, next_view);
+    packet.3.word().get_timestamp_monotonic(view, packet.3.reset_seen());
+}
+
 pub(in crate::queues) proof fn later_vacancy<T, S: SlotStorage<T>>(
     chunk: Chunk<T, S>, packet: VacantChunk<T, S>, earlier: ThreadView, current: ThreadView,
 )

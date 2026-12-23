@@ -114,6 +114,10 @@ pub(in crate::queues) mod sealed {
 
         spec fn vacancy_view(vacancy: Self::Initialization) -> ThreadView;
 
+        /// The view the initialization holds, as a permission.
+        proof fn vacancy_seen(tracked rest: &Self::Initialization) -> (tracked seen: ViewSeen)
+            ensures seen@ == Self::vacancy_view(*rest);
+
         proof fn initial_vacancies(slots: Seq<Self>, initial: Self::Initialization)
             requires Self::slots_initialized(slots, initial),
             ensures Self::slots_vacant(slots, initial);
@@ -300,6 +304,10 @@ impl<T> Sealed for TaggedSlot<T> {
         vacancy.1@
     }
 
+    proof fn vacancy_seen(tracked rest: &Self::Initialization) -> (tracked seen: ViewSeen) {
+        rest.1
+    }
+
     proof fn initial_vacancies(slots: Seq<Self>, initial: Self::Initialization) {
         tagged_allocation::initial_tagged_vacancies(slots, initial);
     }
@@ -402,6 +410,10 @@ impl<T: CompactPointer> Sealed for PointerSlot<T> {
 
     closed spec fn vacancy_view(vacancy: Self::Initialization) -> ThreadView {
         vacancy.1@
+    }
+
+    proof fn vacancy_seen(tracked rest: &Self::Initialization) -> (tracked seen: ViewSeen) {
+        rest.1
     }
 
     proof fn initial_vacancies(slots: Seq<Self>, initial: Self::Initialization) {
