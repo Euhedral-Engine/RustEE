@@ -9,13 +9,13 @@
 //! above the latest tail write. A latest tail write therefore sees an epoch in
 //! `[tail, tail + window]`.
 
+use crate::queues::sp_access::verus::TicketEvidence;
 use euhedral_weak_memory::atomic_weak::{
     AtomicPointsTo, LoadData, UpdateData, group_view_history, load_acquire, load_timestamp_in_view,
     store_insert_history, update_success,
 };
-use std::sync::atomic::Ordering;
-use crate::queues::sp_access::verus::TicketEvidence;
 use euhedral_weak_memory::thread_view::ThreadView;
+use std::sync::atomic::Ordering;
 use vstd::prelude::*;
 
 use super::{MpEpochHistory, MpTailHistory};
@@ -131,6 +131,24 @@ pub(in crate::queues) proof fn unfrozen_append_keeps(
             assert(after.hist().thread_view(s) == tail.hist().thread_view(s));
         }
     };
+}
+
+/// No unfrozen tail position is above the latest epoch position.
+pub(in crate::queues) proof fn unfrozen_below_epoch_tip(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory, epoch: AtomicPointsTo<i64>,
+    window: int, write: nat,
+)
+    requires
+        tails.valid(tail), epochs.valid(epoch), coherent(tails, tail, epochs, epoch, window),
+        tails.positions().contains_key(write), tail.hist().value(write) & RESIZING == 0,
+    ensures tails.positions()[write] <= epochs.positions()[epochs.tip()],
+{
+    epochs.positions_cover(epoch);
+    let c = choose |c: nat| #![trigger epochs.positions()[c]]
+        epochs.positions().contains_key(c)
+        && tails.positions()[write] <= epochs.positions()[c]
+        && seen_by(epoch, tail.hist().thread_view(write), c);
+    assert(epoch.hist().contains_timestamp(c));
 }
 
 /// A freeze write needs no authorization: producers never claim from a frozen value.

@@ -4,6 +4,7 @@
 mod coherence;
 mod custody;
 mod head_boundary;
+mod head_cover;
 mod pre_crossing;
 
 use euhedral_weak_memory::atomic_weak::{
@@ -15,10 +16,15 @@ use vstd::prelude::*;
 
 pub(in crate::queues) use coherence::{
     claim_keeps, coherent, distinct_tickets_differ_in_position, epoch_append_keeps,
-    epoch_load_before_recurrence, read_credit, epoch_no_wrap, epoch_no_wrap_later, epoch_no_wrap_latest,
-    tail_load_before_recurrence, tail_no_wrap, tail_no_wrap_later, tail_no_wrap_latest,
+    epoch_load_before_recurrence, epoch_no_wrap, epoch_no_wrap_later, epoch_no_wrap_latest,
+    read_credit, tail_load_before_recurrence, tail_no_wrap, tail_no_wrap_later,
+    tail_no_wrap_latest,
 };
 pub(in crate::queues) use custody::ChunkGenerations;
+pub(in crate::queues) use head_cover::{
+    head_append_keeps, head_covered, head_covered_after_tail_write, head_covered_initial,
+    head_no_wrap, renewal_distance,
+};
 
 use super::{MpEpochHistory, MpTailHistory, ProducerTickets, ticket_fields};
 use crate::queues::chunk::successor::verus::LinkPublication;

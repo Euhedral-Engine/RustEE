@@ -163,8 +163,20 @@ The queue-level proof still needs to establish these properties.
   within one window above it. The upper bound is the head floor and holds
   because a renewal is a sampled head plus the window, and the head never
   passes the tail. Each native tail and epoch write has a lemma that keeps
-  these facts. The renewal lemma takes the head-not-past-tail premise from the
-  consumer side as a requirement.
+  these facts.
+  The [head cover](../../src/queues/sp_access/verus/multi_producer/head_cover.rs)
+  states the head-not-past-tail fact: the message view of every head write
+  contains an unfrozen tail write whose logical position is at least the
+  head's (`head_covered`). With it, the latest epoch write that reads the
+  renewal's `current` has a position at or above the sampled head, and the
+  distance is within one period under the same no-wrap form, stated on the
+  view floor of the head (`head_no_wrap`). That is the forall the renewal
+  requires. It holds only for the latest write, because a consumer may pass an
+  old tail sample. It also needs the view to have seen the last install.
+  OPEN, consumer side: when the consumer publishes a head, its storing view
+  contains an unfrozen tail write whose logical position is at least the new
+  head (the premise of `head_append_keeps`). The consumer proof has not
+  discharged it yet.
   The no-wrap premise is stated on the view floor, in the form the histories
   already use: a stamp the view can still load is within one ticket period of
   the latest write (`before_recurrence`). A successful claim cannot supply it,
