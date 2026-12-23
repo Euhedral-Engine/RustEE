@@ -106,6 +106,7 @@ impl CensusSource<'_> {
             self.roster.constant() == (head.0, capacity),
             self.backing.constant().2 == head.0, self.debts.constant().2 == self.backing.constant().1,
             self.records.proposal_registry().is_some(), self.records.proposal_registry().unwrap().0 == head.0,
+            self.records.proposal_registry().unwrap().1 == self.backing.constant().1,
             self.backing.namespace() != self.records.inventory_namespace(),
             self.backing.namespace() != self.epochs.inventory_namespace(),
             self.backing.namespace() != self.roster.namespace(),
@@ -138,7 +139,7 @@ impl CensusSource<'_> {
                     earlier.project_registry(self.debts.constant().1, self.records.inventory_id());
                     (earlier.floor(), Some(earlier.evidence()))
                 } else { (None, None) };
-                let tracked proposals = records.sample_proposals(record_credit, &held.0, &current.1, floor);
+                let tracked proposals = records.sample_proposals(record_credit, &backing, &held.0, &current.1, floor);
                 let tracked epochs = epochs.sample_current(epoch_credit);
                 let tracked predecessors = PredecessorCensus::read(&anchor, proposals.borrow_records(), self.debts, debt,
                     history, &backing, &held.0, &current.1, debt_credit);
@@ -356,6 +357,7 @@ impl CohortCensus {
         &&& source.records.proposal_registry().is_some()
         &&& self.proposal_book() == source.records.proposal_registry().unwrap().2
         &&& self.proposal_positions_match(capacity)
+        &&& self.proposal_origin().in_first_positions(self.predecessors().first_positions())
         &&& rejected_lanes_match(self.rejected(), self.raw_lanes())
         &&& forall|key: RejectedKey| #[trigger] self.rejected().dom().contains(key)
             ==> self.rejected()[key].valid(key) && self.rejected()[key].catalog == head.0

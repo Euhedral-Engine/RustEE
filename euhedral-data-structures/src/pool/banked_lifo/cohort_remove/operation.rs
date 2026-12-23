@@ -422,7 +422,6 @@ impl BankedLifo {
             let tracked loan = prepared.4.tracked_unwrap();
             let tracked candidate_count = prepared.6.tracked_unwrap();
             let tracked inventory = self.free_records.inventory();
-            let tracked settlement_credit = create_open_invariant_credit();
             self.project_record_at(proposed);
             self.record_startup_namespaces(*ready, proposed);
             let ghost published = candidate.0.value();
@@ -499,7 +498,7 @@ impl BankedLifo {
                 let tracked loan = compared.9.tracked_unwrap();
                 let tracked released;
             }
-            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(rejected) => Tracked(released) }
+            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(rejected), Tracked(loan) => Tracked(released) }
             self.release_proposed_record(proposed, available);
             proof_decl! {
                 let tracked retry = compared.3.tracked_unwrap().ticket.tracked_unwrap();
@@ -508,12 +507,6 @@ impl BankedLifo {
                 } else if id != FIRST_EPOCH {
                     retry.1.value().record().unwrap().forward(counter.unwrap(), before_cas, view@, 1);
                 }
-                let tracked available_actor = if released.0@.1.is_some() {
-                    let (bit, entered) = released.0@.1.unwrap();
-                    loan.retired(inventory, settlement_credit, &self.free_records, proposed, bit, released.1.tracked_borrow(), entered, view@)
-                } else {
-                    loan.transferred(inventory, settlement_credit, released.3.tracked_borrow(), self.backing_id(), released.0@.0, released.2@.unwrap())
-                };
                 if released.2@.is_some() {
                     let retainer = released.2@.unwrap();
                     let decrement = released.0@.0;
@@ -521,7 +514,7 @@ impl BankedLifo {
                 }
                 let tracked result = CohortRemoval {
                     settlement,
-                    actor: Some(available_actor), transferred_candidate: released.3, retired_candidate: released.1, retainer: released.2@, owner: None, retry: Some((retry, pinned)),
+                    actor: Some(released.4), transferred_candidate: released.3, retired_candidate: released.1, retainer: released.2@, owner: None, retry: Some((retry, pinned)),
                     epoch_permit: None, raw_permit: None, comparison: Some(compared.0),
                     allocation, missed_words: None, allocation_views, proposed: proposed_origin, compared: pair,
                     release: Some(released.0@),

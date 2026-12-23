@@ -24,6 +24,7 @@ use vstd::prelude::*;
 
 pub(super) mod candidate_install;
 pub(super) mod chain_edits;
+pub(super) mod comparison_history;
 pub(super) mod departure;
 pub(super) mod predecessor_debt;
 pub(super) mod reference_support;
