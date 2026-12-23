@@ -33,6 +33,7 @@ use vstd::prelude::*;
 
 mod extension;
 mod extension_debt;
+mod first;
 mod settlement;
 
 verus! {

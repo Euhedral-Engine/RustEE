@@ -1,0 +1,29 @@
+// verus: proven
+//! The candidate's exact allocation, publication or rejection, and remaining custody.
+
+use super::super::settlement::PushSettlement;
+use crate::pool::banked_lifo::dispatch::SlotCustody;
+use crate::pool::banked_lifo::trusted::epoch_retirement::EpochRetirement;
+use crate::pool::banked_lifo::trusted::inventory::{WordObservation, bitmap_inventory};
+use crate::pool::banked_lifo::trusted::rejected_records::RejectedHandoff;
+use crate::pool::banked_lifo::trusted::startup::RecordAllocation;
+use euhedral_weak_memory::thread_view::ThreadView;
+use vstd::prelude::*;
+
+verus! {
+
+pub(in crate::pool::banked_lifo) tracked struct FirstPush {
+    pub ghost allocation: RecordAllocation,
+    pub ghost reserved: ThreadView,
+    pub ghost retries: Seq<(WordObservation, WordObservation)>,
+    pub ghost last_scan: ThreadView,
+    pub ghost before_release: ThreadView,
+    pub ghost retired: Option<EpochRetirement>,
+    pub ghost compared_from: ThreadView,
+    pub ghost settlement: Option<PushSettlement>,
+    pub tracked retry: Option<SlotCustody>,
+    pub tracked revision: Option<bitmap_inventory::samples>,
+    pub tracked handoff: Option<RejectedHandoff>,
+}
+
+} // verus!
