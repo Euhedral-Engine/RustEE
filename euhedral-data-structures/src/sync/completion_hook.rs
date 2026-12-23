@@ -19,6 +19,9 @@ mod fired;
 #[cfg(not(loom))]
 mod progress;
 #[cfg(not(loom))]
+#[path = "../../tests/unit/sync/completion_hook/publication.rs"]
+mod publication;
+#[cfg(not(loom))]
 mod registration;
 mod slot;
 
@@ -280,7 +283,9 @@ impl CompletionHook {
     pub fn fire(&self) -> bool {
         #[cfg(not(loom))]
         {
-            self.protocol.fire(|callback| callback()).0
+            self.protocol
+                .fire(|callback| callback(), verus_exec_expr! { Tracked(None) })
+                .0
         }
         #[cfg(loom)]
         {

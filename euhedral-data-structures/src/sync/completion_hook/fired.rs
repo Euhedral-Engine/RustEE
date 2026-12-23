@@ -109,6 +109,20 @@ impl FiredFlag {
         self.inv@.constant().0.get_timestamp(view)
     }
 
+    /// The swap advances the publisher's view past every write it had already seen.
+    pub(super) open spec fn advances_publication(
+        &self, write: Publication, before: ThreadView, after: ThreadView,
+    ) -> bool {
+        &&& self.timestamp(after).is_some()
+        &&& match write.value().kind() {
+            EventKind::Write { timestamp, .. } => {
+                &&& timestamp <= self.timestamp(after).unwrap()
+                &&& self.timestamp(before).is_some() ==> self.timestamp(before).unwrap() < timestamp
+            },
+            _ => false,
+        }
+    }
+
     pub proof fn timestamp_monotone(&self, before: ThreadView, after: ThreadView)
         requires
             after.contains(before),
@@ -177,6 +191,7 @@ impl FiredFlag {
             (claim@.value() == ticket.element().0) == !already,
             publication@.instance_id() == self.ledger().id(),
             publication@.key() == ticket.element().0,
+            self.advances_publication(publication@, old(view)@, final(view)@),
             publication@.value().occurred(),
             publication@.value().thread() == thread@@,
             final(local).last() == Some(publication@.value()),
@@ -204,6 +219,7 @@ impl FiredFlag {
         let tracked claim;
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
             let ghost before = state.0.hist();
+            proof { self.inv@.constant().0.get_timestamp_loc(state.0, view@); }
             let (previous, Ghost(update), Ghost(written), witness) = self.atomic.swap_sc_event(
                 true, local, Tracked(view), Tracked(&mut state.0),
             );
@@ -391,6 +407,7 @@ impl FiredFlag {
         slot: &'a ClaimCell<T>,
         local: &mut LocalOrder,
         Tracked(call): Tracked<&mut Call>,
+        Tracked(publisher): Tracked<&mut ViewSeen>,
     ) -> ((already, guard, publication, attempted, failed, final_view, ticket, recorded, claim): FireAttempt<'a, T>)
         requires
             self.wf(),
@@ -403,6 +420,7 @@ impl FiredFlag {
             (claim@.value() == ticket@.element().0) == !already,
             publication@.instance_id() == self.ledger().id(),
             publication@.key() == ticket@.element().0,
+            self.advances_publication(publication@, old(publisher)@, final(publisher)@),
             self.ledger().owns(ticket@),
             ticket@.callbacks().is_empty(),
             ticket@.ran().is_empty(),
@@ -447,8 +465,8 @@ impl FiredFlag {
     {
         broadcast use group_view_history;
         let (ticket, recorded, permit) = self.progress().begin_fire(Tracked(call));
-        let tracked mut view = ViewSeen::new();
-        let (already, publication, _publisher, claim) = self.publish(local, Tracked(&mut view), Tracked(ticket.borrow()), permit);
+        let (already, publication, _publisher, claim) = self.publish(local, Tracked(&mut *publisher), Tracked(ticket.borrow()), permit);
+        let tracked mut view = *publisher;
         if already {
             return (already, None, publication, Ghost(None), Tracked(None), Tracked(view), ticket, recorded, claim);
         }

@@ -51,7 +51,7 @@ type PreparedFire<T> = (
 type Installed<T> = (Result<(), Entry<T>>, Tracked<Pending>, Tracked<Option<Placed>>);
 type Invocation<T> = Ghost<Option<(T, nat)>>;
 type FireResult<T> = (
-    bool, Invocation<T>, Tracked<Option<FirstFireReceipt>>, Tracked<MaybeRan<T>>, Tracked<Option<Already>>, Tracked<Runs>, Tracked<Publication>,
+    bool, Invocation<T>, Tracked<Option<FirstFireReceipt>>, Tracked<MaybeRan<T>>, Tracked<Option<Already>>, Tracked<Runs>, Tracked<Publication>, Tracked<ViewSeen>,
 );
 type Registered<T> = (
     Result<(), T>, Invocation<T>, Tracked<RegistrationDecision>, Tracked<MaybeRan<T>>, Tracked<Runs>,
@@ -262,11 +262,15 @@ impl<T> Hook<T> {
     }
 
     #[inline]
-    pub(super) fn fire<C: FnOnce(T)>(&self, runner: C) -> ((first, called, receipt, invoked, already, runs, publication): FireResult<T>)
+    pub(super) fn fire<C: FnOnce(T)>(&self, runner: C, Tracked(previous): Tracked<Option<ViewSeen>>)
+        -> ((first, called, receipt, invoked, already, runs, publication, observed): FireResult<T>)
         requires self.wf(), forall|callback: T| #[trigger] call_requires(runner, (callback,)),
         ensures
             called@.is_some() ==> call_ensures(runner, (called@.unwrap().0,), ()),
             self.fired.ledger().published(publication@, runs@.key(), first),
+            self.fired.advances_publication(
+                publication@, if previous.is_some() { previous.unwrap()@ } else { ThreadView::empty() }, observed@@,
+            ),
             receipt@.is_some() == first,
             receipt@.is_some() ==> receipt@.unwrap().instance_id() == self.fired.ledger().id(),
             already@.is_some() == !first,
@@ -286,7 +290,8 @@ impl<T> Hook<T> {
         opens_invariants any
     {
         let Tracked(mut call) = self.fired.progress().open_call();
-        self.fire_call(runner, Tracked(&mut call))
+        let tracked initial = if previous.is_some() { previous.tracked_unwrap() } else { ViewSeen::new() };
+        self.fire_call(runner, Tracked(&mut call), Tracked(initial))
     }
 
     /// Does the one operation of a `register`: it is handed an idle right and must give it back done.
@@ -365,12 +370,15 @@ impl<T> Hook<T> {
 
     /// Does the one operation of a `fire`: it is handed an idle right and must give it back done.
     #[inline]
-    pub(super) fn fire_call<C: FnOnce(T)>(&self, runner: C, Tracked(call): Tracked<&mut Call>) -> ((first, called, receipt, invoked, already, runs, publication): FireResult<T>)
+    pub(super) fn fire_call<C: FnOnce(T)>(
+        &self, runner: C, Tracked(call): Tracked<&mut Call>, Tracked(initial): Tracked<ViewSeen>,
+    ) -> ((first, called, receipt, invoked, already, runs, publication, observed): FireResult<T>)
         requires self.wf(), self.fired.ledger().call_is(*old(call), CallState::idle()), forall|callback: T| #[trigger] call_requires(runner, (callback,)),
         ensures
             self.fired.ledger().call_is(*final(call), CallState::done(runs@.key())),
             called@.is_some() ==> call_ensures(runner, (called@.unwrap().0,), ()),
             self.fired.ledger().published(publication@, runs@.key(), first),
+            self.fired.advances_publication(publication@, initial@, observed@@),
             receipt@.is_some() == first,
             receipt@.is_some() ==> receipt@.unwrap().instance_id() == self.fired.ledger().id(),
             already@.is_some() == !first,
@@ -391,10 +399,16 @@ impl<T> Hook<T> {
     {
         let mut order = LocalOrder::begin();
         assert(self.slot.valid(None));
-        let (first, pending, ticket, trace, recorded, claim, publication) = prepare_fire(&self.fired, &self.slot, &mut order, Tracked(&mut *call));
+        let tracked mut publisher = initial;
+        let (first, pending, ticket, trace, recorded, claim, publication) = prepare_fire(
+            &self.fired, &self.slot, &mut order, Tracked(&mut *call), Tracked(&mut publisher),
+        );
         let progress = self.fired.progress();
         proof { if pending.is_some() { progress.submission_owner_agrees(pending.unwrap().permit()); } }
-        finish_fire(progress, Tracked(&mut *call), ticket, first, pending, trace, recorded, claim, publication, runner)
+        finish_fire(
+            progress, Tracked(&mut *call), ticket, first, pending, trace, recorded, claim, publication,
+            Tracked(publisher), runner,
+        )
     }
 }
 
@@ -654,6 +668,7 @@ pub(super) fn prepare_fire<T>(
     slot: &ClaimCell<Option<Entry<T>>>,
     order: &mut LocalOrder,
     Tracked(call): Tracked<&mut Call>,
+    publisher: Tracked<&mut ViewSeen>,
 ) -> ((first, callback, pending, trace, recorded, claim, publication): PreparedFire<T>)
     requires fired.wf(), fired.ledger().call_is(*old(call), CallState::idle()), slot.intact(), fired.ledger().key().names(slot), slot.valid(None),
         slot.occupant_owner() == Some(fired.ledger().occupant_owner()),
@@ -675,12 +690,13 @@ pub(super) fn prepare_fire<T>(
         claim@.instance_id() == fired.ledger().id(),
         (claim@.value() == pending@.element().0) == first,
         fired.ledger().published(publication@, pending@.element().0, first),
+        fired.advances_publication(publication@, old(publisher@)@, final(publisher@)@),
         trace@.publication == publication@.value(),
         !first ==> trace@.later_write(fired.ledger().key()),
     opens_invariants [fired.namespace(), slot.namespace()]
     no_unwind
 {
-    let (already, claim, publication, _attempted, Tracked(failed), view, pending, recorded, first_claim) = fired.publish_and_claim(slot, order, Tracked(call));
+    let (already, claim, publication, _attempted, Tracked(failed), view, pending, recorded, first_claim) = fired.publish_and_claim(slot, order, Tracked(call), publisher);
     let tracked drained;
     let (callback, pending) = match claim {
         Some(guard) => {
@@ -1017,8 +1033,9 @@ pub(super) fn finish_fire<T, C: FnOnce(T)>(
     Tracked(site): Tracked<RecordedSite>,
     Tracked(claim): Tracked<FirstClaim>,
     publication: Tracked<Publication>,
+    publisher: Tracked<ViewSeen>,
     runner: C,
-) -> ((result, called, completed, invoked, already, runs, write): FireResult<T>)
+) -> ((result, called, completed, invoked, already, runs, write, observed): FireResult<T>)
     requires
         progress.wf(),
         progress.owns(ticket@),
@@ -1047,6 +1064,7 @@ pub(super) fn finish_fire<T, C: FnOnce(T)>(
         runs@.key() == ticket@.element().0,
         progress.published(write@, runs@.key(), result),
         write@ == publication@,
+        observed@ == publisher@,
         write@.value() == fire.publication,
         !result ==> already@.unwrap().publication == write@.value(),
         !result ==> already@.unwrap().claim.value() != runs@.key(),
@@ -1086,7 +1104,7 @@ pub(super) fn finish_fire<T, C: FnOnce(T)>(
         }
     }
     let (_, completed, runs) = progress.finish(Tracked(call), ticket, Tracked(receipt), Tracked(Some(publication.borrow())), Tracked(None), Tracked(first_claim));
-    (result, called, completed, invoked, Tracked(already), runs, publication)
+    (result, called, completed, invoked, Tracked(already), runs, publication, publisher)
 }
 
 /// Why a registration took the path it took. A registration that ran at once holds the first
@@ -1159,56 +1177,6 @@ impl Already {
             _ => false,
         }
     }
-}
-
-/// Both ordinary calls identify their swaps. Once one wins, a repeat can only publish later.
-#[allow(dead_code, reason = "checks the public result of two generic calls")]
-fn fire_and_repeat(Ghost(namespace): Ghost<int>) -> ((won, repeated): (bool, bool))
-    ensures won ==> !repeated,
-    opens_invariants any
-{
-    let hook = Hook::<u64>::new(Ghost(namespace));
-    let (won, _, Tracked(first), _, Tracked(already), Tracked(runs), Tracked(write)) = hook.fire(|_| {});
-    let (repeated, _, Tracked(second), _, Tracked(later), Tracked(next_runs), Tracked(next_write)) = hook.fire(|_| {});
-    proof {
-        hook.fired.protocol_key_agrees();
-        let tracked ledger = hook.fired.tracked_ledger();
-        let initial = hook.fired.initial();
-        let location = hook.fired.loc();
-        let first_write = EventKind::Write { location, timestamp: initial + 1, seq_cst: true };
-        assert(write.value().occurred());
-        assert(write.value().execution() == execution());
-        assert(write.instance_id() == ledger.id() && write.key() == runs.key());
-        assert(won == (write.value().kind() == first_write));
-        assert(next_write.value().occurred() && next_write.value().execution() == execution());
-        assert(next_write.instance_id() == ledger.id() && next_write.key() == next_runs.key());
-        assert(repeated == (next_write.value().kind() == first_write));
-        if won {
-            let tracked mut receipt = first.tracked_unwrap();
-            assert(receipt.element() == write.key());
-            if repeated {
-                ledger.one_first_fire(&mut receipt, second.tracked_borrow());
-            }
-            let tracked prior = later.tracked_unwrap();
-            ledger.first_receipt_matches_claim(&receipt, &prior.claim);
-            assert(prior.claim.value() == write.key());
-            assert(next_write.key() != write.key());
-            assert(prior.publication == next_write.value());
-            assert(match prior.publication.kind() {
-                EventKind::Write { location: loc, timestamp, seq_cst } =>
-                    loc == location && seq_cst && initial + 1 < timestamp,
-                _ => false,
-            });
-        } else {
-            assert(already.unwrap().publication == write.value());
-            assert(match write.value().kind() {
-                EventKind::Write { location: loc, timestamp, seq_cst } =>
-                    loc == location && seq_cst && initial + 1 < timestamp,
-                _ => false,
-            });
-        }
-    }
-    (won, repeated)
 }
 
 } // verus!

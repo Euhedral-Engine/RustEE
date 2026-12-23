@@ -84,12 +84,21 @@ returned publication token, the journal entry and the operation's `Runs`
 all use that id. The journal records the same event the caller gets.
 These guarantees need no terminal observation or other thread's receipt.
 
-`fire_and_repeat` constructs a hook and calls the ordinary generic method
-twice. It checks the publication on both returns. When the first call
-returns true, the repeat must return false and name the first call as
-the winner. The shared-reference contract supplies no exclusive right
-to publish first. It does not prove that the first call after construction
-wins just because the client has yet to share the hook.
+Every normal fire returns a tracked view that includes its publication.
+A caller can start with no previous view. To prove what happens on a
+repeat, the caller passes the returned view to the next generic fire on
+the same hook. The swap must read at least the timestamp in that view
+and write at the next timestamp after its read. Its write is therefore
+strictly later than the previous call's write, so it returns false. No
+other caller has to finish in between.
+
+The [verified client](../../tests/unit/sync/completion_hook/publication.rs)
+constructs a hook and makes both calls. It proves that they have distinct
+writes and operation ids. When the first call won, the repeat names that
+call as the winner. When both calls lost, they name the same third
+operation as the winner, even if it has yet to return. The shared-reference
+contract supplies no exclusive right to publish first, so the client
+cannot prove that its initial call wins solely from construction.
 
 ## What a caller can derive about delivery
 
@@ -195,6 +204,8 @@ guarantee the caller also needs the following evidence.
   body. A proven caller reaches the guarantees through the generic `Hook`
   with a runner it can prove. The native wrappers pass `|callback| callback()`
   and return the generic decision or Boolean while dropping the receipts.
+  The boxed fire supplies no previous view. The view and the publication
+  evidence are erased in native builds.
   Native tests exercise the first and repeated returns, callback identity,
   reentrancy, panic propagation and racing calls.
 - The Rust guard lifetime and the boxed dispatch are part of the reviewed
