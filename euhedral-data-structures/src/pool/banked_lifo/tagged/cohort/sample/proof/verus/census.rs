@@ -25,7 +25,7 @@ use crate::pool::banked_lifo::trusted::slot_actor_roster::{
 use crate::pool::banked_lifo::trusted::slot_actors::{RawLane, members_of};
 use crate::pool::banked_lifo::trusted::{CohortRoots, MetadataKey, lemma_len_subset};
 
-pub(in crate::pool::banked_lifo) use super::member_census::MemberCensus;
+pub(in crate::pool::banked_lifo) use super::member_census::{HeldMember, MemberCensus};
 pub(in crate::pool::banked_lifo) use super::outstanding::{
     OutstandingLane, OutstandingPosition, OutstandingSponsor,
 };
@@ -45,6 +45,7 @@ pub(in crate::pool::banked_lifo) tracked struct CensusSource<'a> {
     pub tracked sponsor: Option<OutstandingSponsor<'a>>,
     pub tracked survivor: Option<MemberSurvivor<'a>>,
     pub tracked history: Option<PaymentHistory<'a>>,
+    pub tracked holder: Option<HeldMember<'a>>,
 }
 
 pub(in crate::pool::banked_lifo) tracked struct CohortCensus {
@@ -69,6 +70,7 @@ impl CensusSource<'_> {
     pub(in crate::pool::banked_lifo) open spec fn authority_visible(self, entered: ThreadView) -> bool {
         &&& self.sponsor.is_some() ==> entered.contains(self.sponsor.unwrap().view())
         &&& self.survivor.is_some() ==> entered.contains(self.survivor.unwrap().view())
+        &&& self.holder.is_some() ==> entered.contains(self.holder.unwrap().view())
     }
 
     pub(in crate::pool::banked_lifo) open spec fn registered(
@@ -90,6 +92,7 @@ impl CensusSource<'_> {
         &&& head_ns != record_ns && head_ns != epoch_ns && head_ns != roster_ns
         &&& self.sponsor.is_some() ==> self.sponsor.unwrap().registered(records, backing, catalog)
         &&& self.survivor.is_some() ==> self.survivor.unwrap().registered(records, backing, catalog)
+        &&& self.holder.is_some() ==> self.holder.unwrap().registered(backing, catalog)
         &&& self.history.is_some() ==> self.history.unwrap().registered(debts, self.records.inventory_id())
         &&& self.debts.constant() == (records, debts, backing)
         &&& self.debts.namespace() != head_ns
@@ -119,6 +122,7 @@ impl CensusSource<'_> {
                 self.records.start_id(), self.backing.constant().1, head.0),
             self.survivor.is_some() ==> self.survivor.unwrap().registered(
                 self.records.start_id(), self.backing.constant().1, head.0),
+            self.holder.is_some() ==> self.holder.unwrap().registered(self.backing.constant().1, head.0),
             self.history.is_some() ==> self.history.unwrap().registered(self.debts.constant().1, self.records.inventory_id()),
             held.0.id() == head.0 && held.0.capacity() == capacity,
             registered_roster(held.0, head.1, head.2, held.1, held.2),
@@ -160,6 +164,9 @@ impl CensusSource<'_> {
                         self.backing.constant().1, &held.0, &current.1, &backing.1.1.1)
                 } else { None };
                 let memberships = MemberCensus::read(proposals.borrow_records(), &held.0, &backing, &current.1);
+                if self.holder.is_some() {
+                    memberships.hold(self.holder.tracked_borrow(), &held.0, &backing);
+                }
                 let tracked actors = RawLaneSnapshot::read(anchor, &held.0, &backing, &current.1);
                 sampled = CohortCensus { epochs, head, root, actors, available: held.1.dom(), proposals, predecessors, outstanding, member, memberships };
             });
@@ -349,6 +356,7 @@ impl CohortCensus {
         &&& self.outstanding_at(source.sponsor, capacity)
         &&& self.member_remainder_at(source.survivor, capacity)
         &&& self.memberships().projects(self.records(), capacity, self.parked())
+        &&& source.holder.is_some() ==> self.memberships().holds(source.holder.unwrap())
         &&& source.history.is_some() ==> source.history.unwrap().seen(
             self.predecessors().ledger(), Revision::of(self.records()))
         &&& self.records().instance_id() == source.records.inventory_id()
