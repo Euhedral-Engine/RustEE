@@ -49,10 +49,6 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         self.config.capacity()
     }
 
-    pub(crate) fn max_pooled_chunks(&self) -> usize {
-        self.shared.pool.max()
-    }
-
     pub(crate) fn pooled_chunks(&self) -> usize {
         self.shared.pool.len()
     }

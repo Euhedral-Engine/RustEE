@@ -146,6 +146,14 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// The atomic cell of the multi-consumer claim flag.
     pub(in crate::queues) closed spec fn claim_cell(&self) -> CellId { padded_inner(self.mc_lock).loc() }
 
+    /// The most retired chunks the growing recycler keeps.
+    pub(in crate::queues) fn max_pooled_chunks(&self) -> (max: usize)
+        ensures max == self.growing_recycler().max_spec(),
+    {
+        proof { self.expose_growing_recycler(); }
+        padded_get(&self.shared).pool.max()
+    }
+
     /// Takes the multi-consumer claim, or returns the refusal of the claim flag's load.
     #[inline(always)]
     pub(in crate::queues) fn try_take_claim(&self)

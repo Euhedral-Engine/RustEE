@@ -62,6 +62,8 @@ counts items up to that limit when each partition is within its
 [idle-size bounds](sizing-and-indexing.md#idle-queue-size). During concurrent activity, the samples can
 come from different times, and a nonzero sample can include an unpublished
 reservation. The emptiness report checks whether each size estimate is zero.
+The pool limit a partition reports is a proven read of the limit its recycler
+stores, which the constructors set to the requested value.
 The sampled queue and value pairs are ghost values that the verified loop
 builds from what the concurrent queue's sampling functions return, but a
 verified body can build such a pair itself, so the proof does not yet rule out

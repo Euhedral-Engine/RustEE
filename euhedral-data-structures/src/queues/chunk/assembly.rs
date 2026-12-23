@@ -212,6 +212,14 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
 
     pub(in crate::queues) closed spec fn max_spec(&self) -> usize { self.max }
 
+    /// The most retired chunks the pool keeps.
+    #[inline]
+    pub(in crate::queues) fn max(&self) -> (max: usize)
+        ensures max == self.max_spec(),
+    {
+        self.max
+    }
+
     pub(in crate::queues) closed spec fn rounded_len(&self) -> nat { self.ring.cells@.len() }
 }
 

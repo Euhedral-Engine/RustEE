@@ -45,8 +45,16 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         self.arc().ring_layout().slots()
     }
 
-    pub(in crate::queues) closed spec fn pool_limit(&self) -> usize {
+    pub closed spec fn pool_limit(&self) -> usize {
         self.arc().growing_recycler().max_spec()
+    }
+
+    /// The most retired chunks the queue keeps for reuse.
+    pub fn max_pooled_chunks(&self) -> (max: usize)
+        ensures max == self.pool_limit(),
+    {
+        proof { self.bind_arc(); }
+        self.core.max_pooled_chunks()
     }
 
     pub closed spec fn starts_bounded(&self, capacity: u64, start: BoundedStart<T, S>) -> bool {

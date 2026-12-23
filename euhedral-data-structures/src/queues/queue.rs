@@ -81,10 +81,6 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         self.core.capacity()
     }
 
-    pub fn max_pooled_chunks(&self) -> usize {
-        self.core.max_pooled_chunks()
-    }
-
     /// Retired chunks idle in the pool at rest, or a bounded estimate during concurrent reuse.
     pub fn pooled_chunks(&self) -> usize {
         self.core.pooled_chunks()

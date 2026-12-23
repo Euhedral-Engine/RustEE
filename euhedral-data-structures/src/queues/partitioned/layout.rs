@@ -5,7 +5,7 @@ use super::super::queue::role_types::{
 };
 use super::super::queue::{Multi, Single};
 use super::trusted::DispatchHistory;
-use super::trusted::{queue_is_empty, queue_max_pool, queue_size};
+use super::trusted::{queue_is_empty, queue_size};
 use super::{Consumer, PartitionedConsumer, PartitionedProducer, Producer};
 use super::{Queue, Role, SlotStorage, TaggedSlot};
 use crate::queues::consumer_claim::FlagRefused;
@@ -899,8 +899,9 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
             capacity == queue_parameters(self.configured()[0]).1,
     )]
     pub fn max_pooled_chunks(&self) -> usize {
-        let (capacity, _observation) = queue_max_pool(&self.queues[0]);
-        proof_with! { |= _observation }
+        let capacity = self.queues[0].max_pooled_chunks();
+        proof_decl! { let ghost first = self.configured()[0]; }
+        proof_with! { |= Ghost((first, capacity)) }
         capacity
     }
 

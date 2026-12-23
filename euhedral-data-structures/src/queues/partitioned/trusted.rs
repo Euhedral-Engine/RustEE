@@ -10,7 +10,7 @@ use super::super::queue::consumer_claims::{ClearObservation, clear_all};
 #[cfg(verus_keep_ghost)]
 use super::drains::callbacks_ready;
 #[cfg(verus_keep_ghost)]
-use super::layout::{DispatchIssuer, queue_parameters};
+use super::layout::DispatchIssuer;
 use super::{Consumer, Multi, Producer, Queue, Role, Single, SlotStorage};
 use crate::atomics::thread_random;
 use vstd::prelude::*;
@@ -536,18 +536,6 @@ pub(super) fn clear_partition_set<T, S: SlotStorage<T>>(
     let (cleared, Ghost(actions)) = clear_all(consumers, Tracked(permit));
     proof { history.append(Dispatch::ClearAll(actions.0, actions.1, actions.2, cleared)); }
     (cleared, Ghost(actions))
-}
-
-#[verifier::external_body]
-#[inline]
-pub(super) fn queue_max_pool<T, P: Role, C: Role, S: SlotStorage<T>>(queue: &Queue<T, P, C, S>)
-    -> ((capacity, observation): QueueSample<usize, Queue<T, P, C, S>>)
-    ensures
-        observation@ == (*queue, capacity),
-        capacity == queue_parameters(*queue).1,
-{
-    let capacity = queue.max_pooled_chunks();
-    (capacity, Ghost((*queue, capacity)))
 }
 
 } // verus!

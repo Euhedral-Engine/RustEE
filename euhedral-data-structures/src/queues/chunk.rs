@@ -262,11 +262,6 @@ impl<T, S: SlotStorage<T>> Drop for Chunk<T, S> {
 }
 
 impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
-    #[inline]
-    pub(crate) fn max(&self) -> usize {
-        self.max
-    }
-
     /// A retired chunk, if one is waiting. The allocating side only.
     #[inline]
     pub(crate) fn pop(&self) -> Option<Box<Chunk<T, S>>> {
