@@ -305,6 +305,7 @@ impl QueueWord {
                         current, wrapping_add(current, count), Ordering::AcqRel, observed.1@)
                     &&& producer_state(*final(progress), *final(tail), *epochs, *epoch, *head,
                         window, final(view)@)
+                    &&& epochs.sees_install(*epoch, final(view)@)
                 },
                 Err(_) => {
                     &&& *final(progress) == *old(progress)
@@ -407,6 +408,7 @@ impl QueueWord {
                         == sample.logical_tail + RESIZING
                     &&& producer_state(*final(progress), *final(tail), *epochs, *epoch, *head,
                         window, final(view)@)
+                    &&& epochs.sees_install(*epoch, final(view)@)
                 },
                 Err(_) => {
                     &&& *final(progress) == *old(progress)
@@ -489,6 +491,7 @@ impl QueueWord {
             final(claim).frozen(*tail, final(view)@),
             final(view)@.contains(old(view)@),
             final(epochs).positions().contains_key(write@.timestamp),
+            final(epochs).installed() == write@.timestamp,
             final(epochs).positions()[write@.timestamp] == old(claim).sample().logical_tail + window,
             final(epoch).loc() == old(epoch).loc(),
             sees_latest(*final(epoch), final(view)@, write@.timestamp),
@@ -511,6 +514,8 @@ impl QueueWord {
             let ghost write;
             producer_state_valid(*progress, *tail, *epochs, *epoch, *head, state_window, before);
             epoch_tip_bound(*progress, *tail, *epochs, *epoch, *head, state_window, before);
+            freeze_ticket_frozen(claim.sample().ticket);
+            assert(tail.hist().value(progress.tip()) & RESIZING != 0);
             reveal(RESIZING);
             reveal(INCREMENT);
             assert(RESIZING == 1) by (compute_only);
@@ -554,6 +559,7 @@ impl QueueWord {
             represents(claim.sample().ticket, claim.sample().logical_tail),
             claim.sample().logical_tail % 2 == 0, 2 <= window,
             epochs.positions().contains_key(claim.installed().unwrap().0.timestamp),
+            epochs.installed() == claim.installed().unwrap().0.timestamp,
             epochs.positions()[claim.installed().unwrap().0.timestamp]
                 == claim.sample().logical_tail + window,
             sees_latest(*epoch, claim.installed().unwrap().1, claim.installed().unwrap().0.timestamp),

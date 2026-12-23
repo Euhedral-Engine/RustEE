@@ -18,7 +18,7 @@ use super::coherence::{
     claim_keeps, coherent, coherent_epoch_bounds, epoch_append_keeps, epoch_load_before_recurrence,
     epoch_no_wrap, epoch_no_wrap_after_gap_write, epoch_no_wrap_at_tip, epoch_no_wrap_later,
     frozen_append_keeps, read_credit, seen_by, tail_load_before_recurrence, tail_no_wrap,
-    tail_no_wrap_at_tip, tail_no_wrap_later, unfrozen_append_keeps,
+    tail_no_wrap_at_tip, tail_no_wrap_later, tip_sees_install, unfrozen_append_keeps,
 };
 use super::head_cover::{
     head_covered, head_covered_after_tail_write, head_covered_at, head_no_wrap,
@@ -200,6 +200,7 @@ pub(in crate::queues) proof fn renewal_won(
         after_epochs.tip() == if epochs.tip() < event.load_timestamp + 1 {
             event.load_timestamp + 1
         } else { epochs.tip() },
+        after_epochs.installed() == epochs.installed(),
     ensures producer_state(tails, tail, after_epochs, after, head, window, new_view),
 {
     let write = (event.load_timestamp + 1) as nat;
@@ -255,6 +256,7 @@ pub(in crate::queues) proof fn install_won(
         head_read.recorded(head.word(), old_view),
         head.positions().contains_key(head_read.observation().stamp),
         position - head.positions()[head_read.observation().stamp] < TICKET_PERIOD,
+        tail.hist().value(tails.tip()) & RESIZING != 0,
     ensures producer_state(tails, tail, after_epochs, after, head, window, new_view),
 {
     epochs.positions_cover(epoch);
@@ -266,6 +268,24 @@ pub(in crate::queues) proof fn install_won(
     tail_no_wrap_later(tails, tail, old_view, new_view);
     epoch_no_wrap_at_tip(after_epochs, after, new_view, write.timestamp);
     head_no_wrap_installed(after_epochs, head, new_view, head_read);
+}
+
+/// An acquiring update that read an unfrozen latest tail write has seen the latest install.
+pub(in crate::queues) proof fn update_sees_install(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, after: AtomicPointsTo<i64>,
+    epochs: MpEpochHistory, epoch: AtomicPointsTo<i64>, window: int, old_view: ThreadView,
+    new_view: ThreadView, current: i64, stored: i64, event: UpdateData,
+)
+    requires
+        tails.valid(tail), coherent(tails, tail, epochs, epoch, window),
+        update_success(tail, after, old_view, new_view, current, stored, Ordering::AcqRel, event),
+        tails.tip() == event.load_timestamp, current & RESIZING == 0,
+    ensures epochs.sees_install(epoch, new_view),
+{
+    assert(tail.hist().value(tails.tip()) == current);
+    assert(tail.hist().thread_view(tails.tip()) == event.load_message_view);
+    ThreadView::contains_trans(new_view, event.store_message_view, event.load_message_view);
+    tip_sees_install(tails, tail, epochs, epoch, window, new_view);
 }
 
 /// A claim that wrote the tail with credit from an observed epoch write.
@@ -284,8 +304,14 @@ pub(in crate::queues) proof fn claim_won(
         stored & RESIZING == 0, position % 2 == 0,
         credit.recorded(epoch, old_view), epochs.positions().contains_key(credit.observation().stamp),
         position <= epochs.positions()[credit.observation().stamp],
-    ensures producer_state(after_tails, after, epochs, epoch, head, window, new_view),
+        current & RESIZING == 0,
+    ensures
+        producer_state(after_tails, after, epochs, epoch, head, window, new_view),
+        epochs.sees_install(epoch, new_view),
 {
+    update_sees_install(
+        tails, tail, after, epochs, epoch, window, old_view, new_view, current, stored, event,
+    );
     claim_keeps(
         tails, tail, epochs, epoch, window, after_tails, after, old_view, new_view, current,
         stored, event, credit, position,
@@ -320,8 +346,10 @@ pub(in crate::queues) proof fn finish_won(
         epochs.positions().contains_key(install_stamp), position <= epochs.positions()[install_stamp],
         event.store_message_view.contains(installed_view),
         seen_by(epoch, installed_view, install_stamp),
+        epochs.installed() <= install_stamp, current & RESIZING != 0,
     ensures producer_state(after_tails, after, epochs, epoch, head, window, new_view),
 {
+    assert(tail.hist().value(tails.tip()) == current);
     unfrozen_append_keeps(
         tails, tail, epochs, epoch, window, after_tails, after, stored, event.load_timestamp + 1,
         event.store_message_view, position, install_stamp, installed_view,
@@ -350,9 +378,14 @@ pub(in crate::queues) proof fn freeze_won(
         update_success(tail, after, old_view, new_view, current, stored, Ordering::AcqRel, event),
         tails.tip() == event.load_timestamp, after_tails.tip() == event.load_timestamp + 1,
         after_tails.positions() == tails.positions().insert(event.load_timestamp + 1, position),
-        stored & RESIZING != 0,
-    ensures producer_state(after_tails, after, epochs, epoch, head, window, new_view),
+        stored & RESIZING != 0, current & RESIZING == 0,
+    ensures
+        producer_state(after_tails, after, epochs, epoch, head, window, new_view),
+        epochs.sees_install(epoch, new_view),
 {
+    update_sees_install(
+        tails, tail, after, epochs, epoch, window, old_view, new_view, current, stored, event,
+    );
     frozen_append_keeps(
         tails, tail, epochs, epoch, window, after_tails, after, stored, event.load_timestamp + 1,
         event.store_message_view, position,
