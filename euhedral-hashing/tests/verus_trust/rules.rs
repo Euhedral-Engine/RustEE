@@ -1400,6 +1400,66 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         }
     }
 
+    let reservation_loads: &[(&str, &str)] = match file {
+        "queues/sp_access/native/shared_sample.rs" => &[
+            (
+                "mp_read_tail",
+                "self.0.load(Ordering::Acquire, Tracked(&mut *view), Tracked(&cursor.0))",
+            ),
+            (
+                "mp_read_epoch",
+                "self.0.load(Ordering::Acquire, Tracked(&mut *view), Tracked(&words.0))",
+            ),
+        ],
+        "queues/core/storage/mp_sample.rs" => &[(
+            "mp_read_chunk",
+            "self.tail_chunk.load(Ordering::Relaxed, Tracked(&mut *view), Tracked(&words.1))",
+        )],
+        _ => &[],
+    };
+    for (method, effect) in reservation_loads {
+        if !one_word_effect(tokens, method, effect) {
+            problems.push((
+                1,
+                format!("queue reservation: {method} must read its word once"),
+            ));
+        }
+    }
+    // The verified active window excludes a frozen tail and a renewed epoch. Keep the
+    // executable branches pinned for callers outside that window too.
+    if file == "queues/core/storage/mp_sample.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[
+                (
+                    "mp_sample",
+                    "
+                let tail = { self.tail_word().mp_read_tail::<T, S>() };
+                if tail & RESIZING != 0 { return { None }; }
+                let epoch = { self.epoch_word().mp_read_epoch::<T, S>() };
+                let chunk = { self.producer_cursor().mp_read_chunk() };
+                Some((tail, epoch, chunk))",
+                ),
+                (
+                    "mp_try_claim",
+                    "
+                let count = if SINGLE {
+                    INCREMENT
+                } else {
+                    let room = mp_room(limit, tail);
+                    if room <= 0 { return { None }; }
+                    mp_min_count(wanted, room)
+                };
+                let claim = { self.tail_word().mp_claim_shared::<T, S, SINGLE>(tail, count) };
+                match claim {
+                    Ok(_) => Some((chunk, tail, count)),
+                    Err(_) => None,
+                }",
+                ),
+            ],
+            "queue reservation",
+        ));
+    }
     let resize_epoch_access = match file {
         "queues/sp_access/native/resize.rs" => Some((
             "mp_install_epoch",

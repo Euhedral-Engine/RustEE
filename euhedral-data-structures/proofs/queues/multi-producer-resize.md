@@ -242,15 +242,21 @@ The queue-level proof still needs to establish these properties.
   pointer is staged, the tail is frozen. The reopening Release update
   carries the new chunk's initialization and floor to the next generation.
   The ledger keeps only historical identities.
-- **Competing claims.** Both offer and fill use the
-  [shared tail CAS](../../src/queues/sp_access/native/shared_claim.rs)
-  in the ordinary reservation branch. The source check covers that
-  dispatch. Verus checks the actual strong CAS and the
-  [slot grants](../../src/queues/sp_access/verus/multi_producer/shared.rs)
-  in one atomic step. Contenders share one sampled open tail and
-  epoch within the first pass through a chunk. A win grants every
-  position of the interval in order, each with its generation, slot
-  registry, vacant cell and [allocation share](../../src/queues/verus/growing_physical/shares.rs).
+- **Competing claims.** A source check connects the offer and fill loop to
+  [sampling and claiming](../../src/queues/core/storage/mp_sample.rs).
+  Verus checks those operations within the first pass through a chunk
+  while the generation and credit limit stay fixed. Each producer
+  acquires the tail and epoch and reads the chunk pointer with Relaxed
+  ordering. Each load opens the invariant separately. A
+  [receipt](../../src/queues/sp_access/verus/multi_producer/observations.rs)
+  ties the tail stamp and logical position to this queue even if another
+  producer wins before the next load. With credit remaining, the producer
+  selects one item or a prefix within the observed limit. The
+  [strong CAS](../../src/queues/sp_access/native/shared_claim.rs) grants
+  [all positions](../../src/queues/sp_access/verus/multi_producer/shared.rs)
+  in that interval in one atomic step. Each position has its own slot
+  ticket, vacant cell and [allocation share](../../src/queues/verus/growing_physical/shares.rs).
+  The native result retains the sampled pointer, start and exact count.
   A failed attempt leaves the rights unchanged and returns no grant.
 - **A paused winner.**
   The [checked MP schedule](../../tests/unit/queues/core/mp_custody.rs)
@@ -268,8 +274,10 @@ The queue-level proof still needs to establish these properties.
   slot after the clone tries the stale ticket. The two producers cannot
   both win it. To force the initial success in the serial case, the
   caller keeps an optional witness of the exact invariant contents.
-  After the clone fails, that caller takes the invariant apart.
-  The tail freezes and the producer pointer changes while the first
+  Either a single request or a fill can win the available slot. After
+  the clone loses, a fresh sample in the winner's view sees the new
+  tail at the credit limit. The caller then takes the invariant apart
+  and freezes the sampled tail. The producer pointer changes while the first
   claimant still holds its slot. The winning ticket and the same share
   authorize a raw borrow before and after that change. The winner
   publishes through the original slot. On observing FULL the reader
@@ -292,9 +300,9 @@ The reopening Release carries that store's message, independent of
 whether the consumer has acquired LINK.
 
 The [reservation loop](../../src/queues/core.rs) still needs to supply
-the sampled window and resize inputs. Carrying the shared state across
-fresh tail samples, renewal, slot reuse and the successor's first grant
-remains open. Staging currently transfers
+the active window and resize inputs. Retry control, renewal, slot
+reuse and the successor's first grant still need to carry the shared
+state through the loop. Staging currently transfers
 the whole successor lease. Concurrent producer access needs the slot
 shares before the consumer follows LINK. The loop must connect each
 successful reservation to the matching publication and reader.

@@ -3,6 +3,7 @@
 
 mod boundary;
 mod entry;
+mod mp_sample;
 
 use super::{Config, QueueWord};
 #[cfg(verus_keep_ghost)]

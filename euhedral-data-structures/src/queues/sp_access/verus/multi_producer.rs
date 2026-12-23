@@ -5,6 +5,7 @@ mod coherence;
 pub(in crate::queues) mod custody;
 mod head_boundary;
 mod head_cover;
+pub(in crate::queues) mod observations;
 mod pre_crossing;
 mod producer_state;
 pub(in crate::queues) mod shared;
