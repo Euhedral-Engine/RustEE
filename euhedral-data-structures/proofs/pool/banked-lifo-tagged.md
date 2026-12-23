@@ -17,10 +17,14 @@ of the terminal CAS can stay paused without preventing that transition.
 
 Verus checks the [live bank counter](../../src/pool/banked_lifo/gate.rs)
 on its actual acquire-release atomics. Entering issues one reader lease
-tied to the gate and its incarnation. Leaving consumes that lease.
-Reopening issues one activation receipt only at a closed, zero-reader
-gate. Closing consumes the activation receipt. A reader admitted after
-reopening acquires the view published by the previous close. The
+tied to the gate and its incarnation. A refused entry or reopen returns
+the gate word it read, tied to the gate's history. Leaving consumes the
+lease and returns a receipt that names the admission it consumed and the
+one decrement of the gate word. Reopening issues one activation receipt
+only at a closed, zero-reader gate. Closing consumes the activation
+receipt and returns a receipt for that activation: the update that set the
+closed bit and the message it stored. A reader admitted after reopening
+acquires the view published by the previous close. The
 [gate model](../../src/pool/banked_lifo/verus/gate.rs) relates the physical
 count to the exact set of readers and prevents two incarnations from
 holding live reader leases concurrently. A rejected refresh consumes
@@ -109,9 +113,12 @@ actor and right. Rollovers and samples preserve the roster.
 The link constructor collects one write authority per allocated slot and a
 view covering its initial write.
 
-Verus checks the admission loops on return. A failed strong admission
-CAS observes a changed gate word. A frozen or saturated path attempts
-an actual head transition before resampling it. A closed-bank observation
+Verus checks the admission loops on return. A frozen head or a saturated
+gate runs an attempt to move the head before resampling it. The attempt
+states either the head compare-and-exchange that replaced the frozen word
+or the later head word that made it lose, and a bank that was activated
+but not installed is closed again. Advancing past the last tag states that
+the gate it leaves is closed. A closed-bank observation
 can come from old history. The latest head sample acquires the current
 active publication, including the preceding gate reopening. A subsequent
 observation of a closed gate for that incarnation requires a later head
