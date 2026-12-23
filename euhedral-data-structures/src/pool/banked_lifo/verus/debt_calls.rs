@@ -15,6 +15,9 @@ use vstd::tokens::InstanceId;
 
 use super::super::custody::{DebtPaymentDone, DebtReleaseSeal};
 use super::super::encoding::{Encoding, FIRST_EPOCH};
+use super::backings::{
+    BackingPred, BackingState, FirstPosition, FirstPositionKind, FirstPositionTicket,
+};
 
 use super::super::record::NO_DEBT;
 use super::UniqueKeyValueToken;
@@ -131,7 +134,7 @@ pub type DebtCommitted = debt_storage::committed;
 pub(in crate::pool::banked_lifo) type DebtPayment = debt_storage::paying;
 pub(in crate::pool::banked_lifo) type DebtDischarged = debt_storage::discharged;
 pub type DebtState = (debt_storage::Instance, debt_storage::state);
-pub type DebtInvariant = ObjectiveInvariant<(InstanceId, InstanceId), DebtState, DebtCustody>;
+pub type DebtInvariant = ObjectiveInvariant<(InstanceId, InstanceId, InstanceId), DebtState, DebtCustody>;
 
 pub ghost struct DebtInstall {
     pub encoding: Encoding,
@@ -259,10 +262,24 @@ pub ghost struct PayingDebt {
     pub actor: Option<SlotActor>,
 }
 
+pub open spec fn position_for_payment(
+    ticket: FirstPositionTicket, backing: InstanceId, key: DebtKey, payment: PayingDebt,
+) -> bool {
+    &&& ticket.instance_id() == backing
+    &&& payment.actor.is_some() && ticket.key() == payment.actor.unwrap().key()
+    &&& payment.actor.unwrap().value().can_pay_debt()
+    &&& ticket.value() == (FirstPosition {
+        occupation: payment.units.occupation(),
+        kind: FirstPositionKind::Payment(key),
+        actor: payment.actor.unwrap(),
+    })
+}
+
 pub ghost struct DebtLedger {
     pub origins: Map<DebtKey, DebtOrigin>,
     pub paid: Map<DebtKey, ref_model::exchanges>,
     pub paying: Map<DebtKey, PayingDebt>,
+    pub positions: Map<DebtKey, FirstPositionTicket>,
     pub discharged: Map<DebtKey, DebtPaymentDone>,
     pub seals: Map<DebtKey, DebtReleaseSeal>,
     pub drafts: Map<DebtKey, DebtDraft>,
@@ -297,9 +314,10 @@ impl DebtLedger {
 
 pub struct DebtCustody;
 
-impl InvariantPredicate<(InstanceId, InstanceId), DebtState> for DebtCustody {
-    open spec fn inv(key: (InstanceId, InstanceId), state: DebtState) -> bool {
+impl InvariantPredicate<(InstanceId, InstanceId, InstanceId), DebtState> for DebtCustody {
+    open spec fn inv(key: (InstanceId, InstanceId, InstanceId), state: DebtState) -> bool {
         state.0.id() == key.1 && state.1.instance_id() == key.1 && state.0.registry() == key.0
+            && state.0.backing() == key.2
     }
 }
 
@@ -310,6 +328,8 @@ tokenized_state_machine! {
         fields {
             #[sharding(constant)]
             pub registry: InstanceId,
+            #[sharding(constant)]
+            pub backing: InstanceId,
             #[sharding(variable)]
             pub state: DebtLedger,
             #[sharding(persistent_map)]
@@ -327,20 +347,21 @@ tokenized_state_machine! {
             #[sharding(storage_map)]
             pub drafts: Map<DebtKey, DebtDraft>,
             #[sharding(storage_map)]
-            pub actors: Map<DebtKey, SlotActor>,
+            pub actors: Map<DebtKey, FirstPositionTicket>,
         }
 
         #[invariant]
         pub fn payment_actors(&self) -> bool {
+            &&& self.actors == self.state.positions
             &&& self.actors.dom().subset_of(self.paying.dom())
-            &&& forall|key: DebtKey| #[trigger] self.paying.dom().contains(key)
-                ==> self.actors.get(key) == self.paying[key].actor
-            &&& forall|key: DebtKey| #[trigger] self.actors.dom().contains(key)
-                ==> self.actors[key].value().can_pay_debt()
+            &&& forall|key: DebtKey| #[trigger] self.paying.dom().contains(key) ==> {
+                let payment = self.paying[key];
+                &&& self.actors.dom().contains(key) == payment.actor.is_some()
+                &&& payment.actor.is_some() ==> position_for_payment(self.actors[key], self.backing, key, payment)
+            }
             &&& forall|a: DebtKey, b: DebtKey| a != b && #[trigger] self.actors.dom().contains(a)
                 && #[trigger] self.actors.dom().contains(b) ==>
-                    (self.actors[a].instance_id(), self.actors[a].key()) !=
-                    (self.actors[b].instance_id(), self.actors[b].key())
+                    self.actors[a].key() != self.actors[b].key()
         }
 
         #[invariant]
@@ -381,9 +402,10 @@ tokenized_state_machine! {
         }
 
         init! {
-            start(registry: InstanceId) {
+            start(registry: InstanceId, backing: InstanceId) {
                 init registry = registry;
-                init state = DebtLedger { origins: Map::empty(), paid: Map::empty(), paying: Map::empty(), discharged: Map::empty(), seals: Map::empty(), drafts: Map::empty() };
+                init backing = backing;
+                init state = DebtLedger { origins: Map::empty(), paid: Map::empty(), paying: Map::empty(), positions: Map::empty(), discharged: Map::empty(), seals: Map::empty(), drafts: Map::empty() };
                 init committed = Map::empty();
                 init paying = Map::empty();
                 init discharged = Map::empty();
@@ -409,27 +431,28 @@ tokenized_state_machine! {
         }
 
         transition! {
-            withdraw(key: DebtKey, origin: DebtOrigin, exchange: ref_model::exchanges, actor: Option<SlotActor>) {
+            withdraw(key: DebtKey, origin: DebtOrigin, exchange: ref_model::exchanges, ticket: Option<FirstPositionTicket>) {
+                let actor = if ticket.is_some() { Some(ticket.unwrap().value().actor) } else { None };
                 have committed >= [key => origin];
                 require(!pre.state.paid.dom().contains(key));
                 require(paid_matches(key, origin, exchange));
-                require(actor.is_some() ==> origin.units.is_some() && actor.unwrap().value().can_pay_debt());
-                require(actor.is_some() ==> forall|prior: DebtKey| #[trigger] pre.state.paying.dom().contains(prior)
-                    && pre.state.paying[prior].actor.is_some() ==>
-                        (pre.state.paying[prior].actor.unwrap().instance_id(), pre.state.paying[prior].actor.unwrap().key())
-                            != (actor.unwrap().instance_id(), actor.unwrap().key()));
+                require(ticket.is_some() ==> origin.units.is_some() && position_for_payment(ticket.unwrap(),
+                    pre.backing, key, PayingDebt { units: origin.units.unwrap(), actor }));
+                require(ticket.is_some() ==> forall|prior: DebtKey| #[trigger] pre.state.paying.dom().contains(prior)
+                    && pre.state.paying[prior].actor.is_some() ==> pre.state.paying[prior].actor.unwrap().key() != ticket.unwrap().key());
                 withdraw outstanding -= [key => origin.units];
                 deposit exchanges += [key => exchange];
                 let added = if origin.units.is_some() {
                     Map::empty().insert(key, PayingDebt { units: origin.units.unwrap(), actor })
                 } else { Map::empty() };
                 add paying += (added);
-                let rights = if actor.is_some() { Map::empty().insert(key, actor.unwrap()) } else { Map::empty() };
+                let rights = if ticket.is_some() { Map::empty().insert(key, ticket.unwrap()) } else { Map::empty() };
                 deposit actors += (rights);
                 let paying = if origin.units.is_some() {
                     pre.state.paying.insert(key, PayingDebt { units: origin.units.unwrap(), actor })
                 } else { pre.state.paying };
-                update state = DebtLedger { paid: pre.state.paid.insert(key, exchange), paying, ..pre.state };
+                let positions = if ticket.is_some() { pre.state.positions.insert(key, ticket.unwrap()) } else { pre.state.positions };
+                update state = DebtLedger { paid: pre.state.paid.insert(key, exchange), paying, positions, ..pre.state };
             }
         }
 
@@ -438,11 +461,13 @@ tokenized_state_machine! {
                 let done = seal.done();
                 require(done.key() == key && seal.bitmap_sample() == done.bitmap_receipt());
                 remove paying -= [key => PayingDebt { units: done.units(), actor }];
-                let rights = if actor.is_some() { Map::empty().insert(key, actor.unwrap()) } else { Map::empty() };
+                assert(actor.is_some() ==> position_for_payment(pre.state.positions[key], pre.backing, key,
+                    PayingDebt { units: done.units(), actor }));
+                let rights = if actor.is_some() { Map::empty().insert(key, pre.state.positions[key]) } else { Map::empty() };
                 withdraw actors -= (rights);
                 deposit seals += [key => seal];
                 add discharged (union)= [key => done];
-                update state = DebtLedger { paying: pre.state.paying.remove(key),
+                update state = DebtLedger { paying: pre.state.paying.remove(key), positions: pre.state.positions.remove(key),
                     discharged: pre.state.discharged.insert(key, done), seals: pre.state.seals.insert(key, seal), ..pre.state };
             }
         }
@@ -452,6 +477,11 @@ tokenized_state_machine! {
             assert(post.paying =~= pre.paying.remove(key));
             assert(post.discharged =~= pre.discharged.insert(key, seal.done()));
             assert(post.seals.dom() =~= post.discharged.dom());
+            assert(pre.actors.dom().contains(key) == actor.is_some());
+            assert(post.actors =~= pre.actors.remove(key));
+            assert(post.actors =~= post.state.positions);
+            assert(post.actors.dom().subset_of(post.paying.dom()));
+            assert(post.payment_actors());
         }
 
         property! {
@@ -480,10 +510,11 @@ tokenized_state_machine! {
         }
 
         property! {
-            payment_actor(key: DebtKey, actor: SlotActor) {
-                require(pre.state.paying.dom().contains(key) && pre.state.paying[key].actor == Some(actor));
-                guard actors >= [key => actor];
-                assert(actor.value().can_pay_debt());
+            payment_ticket(key: DebtKey) {
+                require(pre.state.paying.dom().contains(key) && pre.state.paying[key].actor.is_some());
+                let ticket = pre.state.positions[key];
+                assert(position_for_payment(ticket, pre.backing, key, pre.state.paying[key]));
+                guard actors >= [key => ticket];
             }
         }
 
@@ -526,7 +557,7 @@ tokenized_state_machine! {
         }
 
         #[inductive(start)]
-        fn start_inductive(post: Self, registry: InstanceId) {
+        fn start_inductive(post: Self, registry: InstanceId, backing: InstanceId) {
             assert(post.outstanding.dom() =~= post.committed.dom().difference(post.exchanges.dom()));
         }
 
@@ -538,9 +569,26 @@ tokenized_state_machine! {
         }
 
         #[inductive(withdraw)]
-        fn withdraw_inductive(pre: Self, post: Self, key: DebtKey, origin: DebtOrigin, exchange: ref_model::exchanges, actor: Option<SlotActor>) {
+        fn withdraw_inductive(pre: Self, post: Self, key: DebtKey, origin: DebtOrigin, exchange: ref_model::exchanges, ticket: Option<FirstPositionTicket>) {
             assert(post.outstanding.dom() =~= post.committed.dom().difference(post.exchanges.dom()));
             assert(post.paying =~= post.state.paying);
+            assert(!pre.paying.dom().contains(key));
+            assert(!pre.actors.dom().contains(key));
+            assert(post.actors =~= post.state.positions);
+            assert(post.actors.dom().subset_of(post.paying.dom()));
+            assert forall|active: DebtKey| #[trigger] post.paying.dom().contains(active) implies {
+                let payment = post.paying[active];
+                &&& post.actors.dom().contains(active) == payment.actor.is_some()
+                &&& payment.actor.is_some() ==> position_for_payment(post.actors[active], post.backing, active, payment)
+            } by {
+                if active == key {
+                    assert(origin.units.is_some());
+                } else {
+                    assert(pre.paying.dom().contains(active));
+                    assert(post.paying[active] == pre.paying[active]);
+                }
+            }
+            assert(post.payment_actors());
         }
     }
 }
@@ -566,14 +614,14 @@ impl DebtCustody {
         state.0.registered_ledger(&state.1);
     }
 
-    pub(in crate::pool::banked_lifo) proof fn initialize(registry: InstanceId, namespace: int)
+    pub(in crate::pool::banked_lifo) proof fn initialize(registry: InstanceId, backing: InstanceId, namespace: int)
         -> (tracked custody: DebtInvariant)
-        ensures custody.constant().0 == registry, custody.namespace() == namespace,
+        ensures custody.constant().0 == registry, custody.constant().2 == backing, custody.namespace() == namespace,
     {
         let tracked (Tracked(instance), Tracked(state), _, _, _) =
-            debt_storage::Instance::start(registry, Map::tracked_empty(), Map::tracked_empty(),
+            debt_storage::Instance::start(registry, backing, Map::tracked_empty(), Map::tracked_empty(),
                 Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty());
-        let ghost key = (registry, instance.id());
+        let ghost key = (registry, instance.id(), backing);
         ObjectiveInvariant::new(key, (instance, state), namespace)
     }
 
@@ -582,7 +630,7 @@ impl DebtCustody {
         tracked predecessor: Option<ReferenceUnits>, commit: DebtInstall,
     ) -> (tracked receipt: DebtCommitted)
         requires
-            Self::inv((candidate.value().binding.key.registry, old(state).0.id()), *old(state)),
+            Self::inv((candidate.value().binding.key.registry, old(state).0.id(), old(state).0.backing()), *old(state)),
             candidate.value().binding.key.refs.1 == candidate.instance_id(),
             commit.witnessed(candidate.value()),
             predecessor.is_some() == (commit.previous != FIRST_EPOCH),
@@ -595,7 +643,7 @@ impl DebtCustody {
                 &&& units.acquired_for(key, commit.finished, (commit.available + 2) as u64) && units.ordinary()
             },
         ensures
-            Self::inv((candidate.value().binding.key.registry, old(state).0.id()), *final(state)), final(state).0 == old(state).0,
+            Self::inv((candidate.value().binding.key.registry, old(state).0.id(), old(state).0.backing()), *final(state)), final(state).0 == old(state).0,
             receipt.instance_id() == final(state).0.id(), receipt.key() == (candidate.instance_id(), candidate.key()),
             receipt.value().candidate == candidate.value(), receipt.value().units == predecessor,
             receipt.value().install == commit, receipt.value().installed(),
@@ -668,11 +716,13 @@ impl DebtCustody {
     }
 
     pub(in crate::pool::banked_lifo) proof fn discharge(
-        tracked state: &mut DebtState, tracked payment: DebtPayment, tracked seal: DebtReleaseSeal,
+        tracked state: &mut DebtState, tracked backing: &mut BackingState,
+        tracked payment: DebtPayment, tracked seal: DebtReleaseSeal,
     ) -> (tracked completed: (DebtDischarged, Option<SlotActor>))
         requires
             old(state).0.id() == old(state).1.instance_id(),
             payment.instance_id() == old(state).0.id(),
+            BackingPred::well_formed(*old(backing), old(state).0.backing()),
             seal.instance_id() == payment.instance_id(),
             payment.key() == seal.done().key(), payment.value().units == seal.done().units(),
             payment.value().actor == seal.done().actor(),
@@ -683,13 +733,20 @@ impl DebtCustody {
             completed.0.instance_id() == payment.instance_id(),
             completed.0.key() == payment.key(), completed.0.value() == seal.done(),
             completed.1 == payment.value().actor,
+            BackingPred::well_formed(*final(backing), old(state).0.backing()),
+            final(backing).0 == old(backing).0,
     {
         let key = payment.key();
         let actor = payment.value().actor;
+        BackingPred::project_rejected_census(*backing);
         state.0.checkout(key, payment.value(), &state.1, &payment);
         let tracked (Tracked(receipt), Tracked(mut returned)) =
             state.0.discharge(key, seal, actor, &mut state.1, payment, seal);
-        let tracked actor = if actor.is_some() { Some(returned.tracked_remove(key)) } else { None };
+        let tracked actor = if actor.is_some() {
+            let tracked ticket = returned.tracked_remove(key);
+            Some(backing.0.return_first_position(&mut backing.1.0, ticket))
+        } else { None };
+        BackingPred::seal_rejected_census(*backing);
         (receipt, actor)
     }
 }

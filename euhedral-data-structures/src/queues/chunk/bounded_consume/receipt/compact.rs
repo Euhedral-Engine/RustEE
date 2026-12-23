@@ -16,7 +16,11 @@ use super::{
     types::BoundedPollRead,
 };
 #[cfg(verus_keep_ghost)]
+use crate::queues::chunk::compact_payload::HeldCompactFront;
+#[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_spsc::BoundedKey;
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::front_history::FrontRead;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::front_history::poll::{CompactReload, PollReceipt};
 #[cfg(verus_keep_ghost)]
@@ -52,6 +56,30 @@ closed spec fn describe_publication<T: CompactPointer>(
         registry, ticket: record.ticket, cell: record.cell, message: record.message,
         item: crate::queues::chunk::compact_payload::physical::packed_item(record.payload),
     }
+}
+
+pub(in crate::queues) proof fn compact_registry_matches_core<T: CompactPointer>(
+    core: &Core<T, PointerSlot<T>>,
+)
+    requires !core.without_bounded_protocol(), core.compact_bounded_protocol().matches_core(core),
+    ensures PointerSlot::<T>::registry(core) == Some(core.compact_bounded_protocol().registry_id()),
+{
+    core.compact_bounded_protocol().registry_matches_key();
+}
+
+pub(in crate::queues) proof fn compact_peek_agrees_with_enqueue<T: CompactPointer>(
+    tracked held: &HeldCompactFront<T>, tracked enqueue: &CompactEnqueueEvidence<T>, read: FrontRead<*mut u8>,
+)
+    requires
+        held.observed(read),
+        held.registry() == PointerSlot::<T>::enqueued(*enqueue).registry,
+        read.ticket == PointerSlot::<T>::enqueued(*enqueue).ticket,
+    ensures
+        held.item() == PointerSlot::<T>::enqueued(*enqueue).item,
+        read.point.loc() == PointerSlot::<T>::enqueued(*enqueue).cell,
+        read.publication == Some(PointerSlot::<T>::enqueued(*enqueue).message),
+{
+    held.agree_with_publication(&enqueue.witness, read);
 }
 
 pub(in crate::queues::chunk) proof fn retain_compact_enqueue<T: CompactPointer>(

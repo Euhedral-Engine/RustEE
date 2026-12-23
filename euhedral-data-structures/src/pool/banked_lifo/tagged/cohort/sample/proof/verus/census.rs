@@ -89,7 +89,7 @@ impl CensusSource<'_> {
         &&& self.sponsor.is_some() ==> self.sponsor.unwrap().registered(records, backing, catalog)
         &&& self.survivor.is_some() ==> self.survivor.unwrap().registered(records, backing, catalog)
         &&& self.history.is_some() ==> self.history.unwrap().registered(debts, self.records.inventory_id())
-        &&& self.debts.constant() == (records, debts)
+        &&& self.debts.constant() == (records, debts, backing)
         &&& self.debts.namespace() != head_ns
         &&& self.debts.namespace() != roster_ns && self.debts.namespace() != self.backing.namespace()
     }
@@ -104,7 +104,7 @@ impl CensusSource<'_> {
         requires
             self.records.wf(), self.epochs.wf(),
             self.roster.constant() == (head.0, capacity),
-            self.backing.constant().2 == head.0,
+            self.backing.constant().2 == head.0, self.debts.constant().2 == self.backing.constant().1,
             self.records.proposal_registry().is_some(), self.records.proposal_registry().unwrap().0 == head.0,
             self.backing.namespace() != self.records.inventory_namespace(),
             self.backing.namespace() != self.epochs.inventory_namespace(),
@@ -141,7 +141,7 @@ impl CensusSource<'_> {
                 let tracked proposals = records.sample_proposals(record_credit, &held.0, &current.1, floor);
                 let tracked epochs = epochs.sample_current(epoch_credit);
                 let tracked predecessors = PredecessorCensus::read(&anchor, proposals.borrow_records(), self.debts, debt,
-                    history, &held.0, &current.1, debt_credit);
+                    history, &backing, &held.0, &current.1, debt_credit);
                 if self.history.is_some() {
                     let earlier = self.history.unwrap();
                     predecessors.project(root, proposals.records(), self.debts.constant());
