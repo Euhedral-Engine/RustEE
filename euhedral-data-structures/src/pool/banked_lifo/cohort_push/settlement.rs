@@ -79,6 +79,8 @@ impl BankedLifo {
                     loan.occupation(), &head.fast.tagged, settled@.comparison, old(view)@, settled@.compared)
                 &&& settled@.comparison.roots.unwrap().1.value().publication == Some(proposal.0.value())
                 &&& settled@.comparison.roots.unwrap().1.value().identity == Some(candidate_key(proposal.0))
+                &&& settled@.comparison.roots.unwrap().1.value().tip_describes(
+                    self.encoding, (self.link_directory(), self.capacity()), (available, id))
                 &&& settled@.comparison.roots.unwrap().1.value().tip.1 == Some(edit.owner.unwrap().publication())
                 &&& settled@.comparison.before.hist().is_max_timestamp(settled@.comparison.event.load_timestamp)
                 &&& settled@.comparison.after.hist().is_max_timestamp(settled@.comparison.event.load_timestamp + 1)
