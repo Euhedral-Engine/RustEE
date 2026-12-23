@@ -10,8 +10,11 @@
 //! `[tail, tail + window]`.
 
 use euhedral_weak_memory::atomic_weak::{
-    AtomicPointsTo, group_view_history, load_timestamp_in_view, store_insert_history,
+    AtomicPointsTo, UpdateData, group_view_history, load_timestamp_in_view, store_insert_history,
+    update_success,
 };
+use std::sync::atomic::Ordering;
+use crate::queues::sp_access::verus::TicketEvidence;
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::prelude::*;
 
@@ -255,6 +258,63 @@ pub(in crate::queues) proof fn epoch_value_fixes_position(
     if b < epochs.tip() { assert(epochs.positions()[b] <= epochs.positions()[epochs.tip()]); }
     assert(epoch.hist().value(a) == value && epoch.hist().value(b) == value);
     same_ticket_same_position(value, epochs.positions()[a], epochs.positions()[b]);
+}
+
+/// A ticket pair that differ and sit within one window of each other are not at one position.
+pub(in crate::queues) proof fn distinct_tickets_differ_in_position(
+    tail_ticket: i64, epoch_ticket: i64, tail_position: int, epoch_position: int, window: int,
+)
+    requires
+        represents(tail_ticket, tail_position), represents(epoch_ticket, epoch_position),
+        tail_position <= epoch_position <= tail_position + window, 0 < window < TICKET_PERIOD,
+        tail_ticket != epoch_ticket,
+    ensures tail_position < epoch_position,
+{
+    if tail_position == epoch_position {
+        lemma_fundamental_div_mod(tail_position - (tail_ticket as int), TICKET_PERIOD);
+        lemma_fundamental_div_mod(tail_position - (epoch_ticket as int), TICKET_PERIOD);
+        let tt = tail_ticket as int;
+        let et = epoch_ticket as int;
+        let qa = (tail_position - tt) / TICKET_PERIOD;
+        let qb = (tail_position - et) / TICKET_PERIOD;
+        assert(et - tt == TICKET_PERIOD * (qa - qb)) by (nonlinear_arith)
+            requires
+                tail_position - tt == TICKET_PERIOD * qa,
+                tail_position - et == TICKET_PERIOD * qb;
+        assert(qa == qb) by (nonlinear_arith)
+            requires
+                et - tt == TICKET_PERIOD * (qa - qb),
+                -TICKET_PERIOD < et - tt, et - tt < TICKET_PERIOD,
+                TICKET_PERIOD > 0;
+    }
+}
+
+/// A claim's CAS success appends an unfrozen tail write that the credit epoch authorizes.
+pub(in crate::queues) proof fn claim_keeps(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory, epoch: AtomicPointsTo<i64>,
+    window: int, after_tails: MpTailHistory, after: AtomicPointsTo<i64>,
+    old_view: ThreadView, new_view: ThreadView, current: i64, stored: i64, event: UpdateData,
+    credit: TicketEvidence, position: int,
+)
+    requires
+        tails.valid(tail), after_tails.valid(after), coherent(tails, tail, epochs, epoch, window),
+        update_success(tail, after, old_view, new_view, current, stored, Ordering::AcqRel, event),
+        tails.tip() == event.load_timestamp,
+        after_tails.tip() == event.load_timestamp + 1,
+        after_tails.positions() == tails.positions().insert(event.load_timestamp + 1, position),
+        stored & RESIZING == 0, position % 2 == 0,
+        credit.recorded(epoch, old_view), epochs.positions().contains_key(credit.observation().stamp),
+        position <= epochs.positions()[credit.observation().stamp],
+    ensures coherent(after_tails, after, epochs, epoch, window),
+{
+    assert(event.store_message_view.contains(new_view));
+    ThreadView::contains_strict_contains(new_view, event.intermediate_thread_view);
+    ThreadView::contains_trans(event.store_message_view, new_view, event.intermediate_thread_view);
+    ThreadView::contains_trans(event.store_message_view, event.intermediate_thread_view, old_view);
+    unfrozen_append_keeps(
+        tails, tail, epochs, epoch, window, after_tails, after, stored, event.load_timestamp + 1,
+        event.store_message_view, position, credit.observation().stamp, old_view,
+    );
 }
 
 /// Every stamp a load from this view may read is within one period of the latest tail write.
