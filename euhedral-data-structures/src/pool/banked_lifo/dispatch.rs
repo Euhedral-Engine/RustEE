@@ -4,22 +4,92 @@
 #[cfg(verus_keep_ghost)]
 use super::tagged::tag;
 #[cfg(verus_keep_ghost)]
+use super::trusted::active_chain::{EpochRegistration, root_epoch};
+#[cfg(verus_keep_ghost)]
 use super::trusted::tags::CohortReady;
 #[cfg(verus_keep_ghost)]
-use super::trusted::{ActorPhase, LinkOwner, RosterInvariant};
+use super::trusted::{ActorPhase, BankedReady, LinkOwner, RosterInvariant};
 #[cfg(verus_keep_ghost)]
 use super::word::{COHORT, END, FROZEN};
 use super::{BankedLifo, LifoHead};
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
+#[cfg(verus_keep_ghost)]
+use proof::CohortPublication;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 mod proof;
 #[cfg(verus_keep_ghost)]
-pub(in crate::pool) use proof::{ReadyOnRollover, SlotCustody, TaggedStep, slot_custody};
+pub(in crate::pool) use proof::{Pushed, ReadyOnRollover, SlotCustody, TaggedStep, slot_custody};
 
 verus! {
+
+broadcast use group_thread_view_axioms;
+
+/// Read the installed tip from the winning CAS, even when the head has since changed.
+pub(in crate::pool) closed spec fn installed_slot(receipt: Pushed) -> u32 {
+    if receipt.fallback.is_none() {
+        receipt.tagged.0.unwrap().published.element().1.word as u32
+    } else {
+        let step = receipt.fallback.unwrap().installed;
+        if step.first.is_some() {
+            step.first.unwrap().settlement.unwrap().comparison.roots.unwrap().1.value().tip.0
+        } else {
+            step.extension.unwrap().settlement.unwrap().comparison.roots.unwrap().1.value().tip.0
+        }
+    }
+}
+
+proof fn project_installation(
+    receipt: Pushed, lifo: &BankedLifo, head: &LifoHead, slot: u32, input: SlotCustody,
+    invoked: ThreadView, returned: ThreadView,
+)
+    requires witnessed_push(receipt, lifo, head, slot, input, invoked, returned),
+    ensures installed_slot(receipt) == slot,
+{
+    if receipt.fallback.is_some() {
+        let step = receipt.fallback.unwrap().installed;
+        if step.first.is_some() {
+            reveal(BankedLifo::first_push_result);
+            assert(step.first.unwrap().settlement.is_some());
+            assert(step.first.unwrap().settlement.unwrap().comparison.roots.is_some());
+        } else {
+            reveal(BankedLifo::extended_push_result);
+            assert(step.extension.is_some());
+            assert(step.extension.unwrap().settlement.is_some());
+            assert(step.extension.unwrap().settlement.unwrap().comparison.roots.is_some());
+            let installed = step.extension.unwrap().settlement.unwrap().comparison.roots.unwrap().1.value();
+            let prior = step.pin.unwrap().sample.unwrap().message.value();
+            assert(EpochRegistration::from_record(installed.publication.unwrap())
+                == root_epoch(head.fast.tagged.inline_registration(), prior.publication));
+        }
+    }
+}
+
+pub(in crate::pool) closed spec fn witnessed_push(
+    receipt: Pushed, lifo: &BankedLifo, head: &LifoHead, slot: u32, input: SlotCustody,
+    invoked: ThreadView, returned: ThreadView,
+) -> bool {
+    &&& receipt.checked.contains(invoked) && returned.contains(receipt.checked)
+    &&& lifo.holds_slot(slot, input, ActorPhase::Reserved(slot), invoked)
+    &&& if receipt.fallback.is_none() {
+        &&& receipt.checked == returned && head.inserted(slot, receipt.tagged, invoked, returned)
+    } else {
+        let path = receipt.fallback.unwrap();
+        &&& head.rolled_over(path.word, receipt.tagged, receipt.checked)
+        &&& head.rolled_over(path.word, receipt.tagged, path.entered)
+        &&& path.ready.instance_id() == head.selector_identity().1
+        &&& path.entered.contains(receipt.checked) && path.before.contains(path.entered)
+        &&& lifo.holds_slot(slot, path.input, ActorPhase::Reserved(slot), receipt.checked)
+        &&& lifo.holds_slot(slot, path.input, ActorPhase::Reserved(slot), path.entered)
+        &&& path.input.1 == input.1 && path.input.2 == input.2
+        &&& lifo.push_retries(head, slot, path.input, path.entered, path.retries, path.held, path.before)
+        &&& lifo.holds_slot(slot, path.held, ActorPhase::Reserved(slot), path.before)
+        &&& path.held.1 == input.1
+        &&& path.installed.witnessed(lifo, head, slot, path.held, path.before, returned, true)
+    }
+}
 
 impl BankedLifo {
     pub(in crate::pool) open spec fn holds_slot(
@@ -72,6 +142,65 @@ impl LifoHead {
 
 #[verus_verify]
 impl BankedLifo {
+    #[verus_spec(
+        with Tracked(view): Tracked<&mut ViewSeen>, Ghost(link_ns): Ghost<int>, Ghost(initial): Ghost<ThreadView>,
+            Tracked(ready): Tracked<&BankedReady>, Tracked(roster): Tracked<&RosterInvariant>, Tracked(input): Tracked<SlotCustody>
+            -> result: Ghost<Pushed<'a>>
+        requires
+            head.uses(self, link_ns), head.record_operations_ready(self, *ready), head.census_ready(self, *roster),
+            self.storage_ready(*ready), head.inline_visible(initial), old(view)@.contains(initial),
+            self.holds_slot(slot, input, ActorPhase::Reserved(slot), old(view)@),
+        ensures
+            final(view)@.contains(old(view)@),
+            witnessed_push(result@, self, head, slot, input, old(view)@, final(view)@), installed_slot(result@) == slot,
+    )]
+    #[allow(
+        clippy::unused_unit,
+        clippy::needless_lifetimes,
+        reason = "the proof returns the selector and the complete publication history"
+    )]
+    pub(in crate::pool) fn push<'a>(&'a self, head: &LifoHead, slot: u32) {
+        proof_decl! { let ghost original = input; let ghost invoked = view@; let tracked selected; }
+        let selection = {
+            proof_with! { Tracked(&mut *view), Ghost(link_ns), Tracked(roster), Tracked(input) => Tracked(selected) }
+            self.push_tagged(head, slot)
+        };
+        proof_decl! { let ghost checked = view@; }
+        if let Err(cohort) = selection {
+            proof_decl! { let tracked prepared; }
+            proof_with! { Tracked(&mut *view), Ghost(link_ns), Tracked(selected), Ghost(Some(slot)) => Tracked(prepared) }
+            self.start_cohort(head, cohort);
+            proof_decl! {
+                head.project_selector_identity();
+                head.carry_inline(initial, view@);
+                self.storage_quota(*ready);
+                let ghost entered = view@;
+                let tracked (tagged, reservation, active) = prepared;
+                let tracked held = reservation.tracked_unwrap();
+                let tracked pushed;
+            }
+            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(&active), Tracked(tagged.2.tracked_borrow()),
+            Tracked(roster), Tracked(held), Ghost(link_ns) => Tracked(pushed) }
+            self.push_cohort(head, slot);
+            return {
+                proof_decl! {
+                    let ghost path = CohortPublication {
+                        word: cohort, ready: active, entered, input: held,
+                        retries: pushed.0@, before: pushed.1@, held: pushed.2@, installed: pushed.3,
+                    };
+                }
+                proof_decl! { let ghost result = Pushed { tagged, checked, fallback: Some(path) }; }
+                proof! { project_installation(result, self, head, slot, original, invoked, view@); }
+                proof_with! { |= Ghost(result) }
+                ()
+            };
+        }
+        proof_decl! { let ghost result = Pushed { tagged: selected.0, checked, fallback: None }; }
+        proof! { project_installation(result, self, head, slot, original, invoked, view@); }
+        proof_with! { |= Ghost(result) }
+        ()
+    }
+
     #[inline]
     #[verus_spec(
         with Tracked(view): Tracked<&mut ViewSeen>, Ghost(link_ns): Ghost<int>,

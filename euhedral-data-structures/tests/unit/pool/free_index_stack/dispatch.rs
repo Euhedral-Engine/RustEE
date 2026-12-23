@@ -132,3 +132,48 @@ pub(super) fn index_checkout(stack: &FreeIndexStack) -> Result<Option<u32>, u64>
         }
     }
 }
+
+/// Either constructor supplies the startup rights for the real public push.
+/// An accepted reservation names the published tip even after an intervening pop.
+#[verus_verify]
+#[verus_spec(out =>
+    with Ghost(namespace): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
+        -> installed: Ghost<Option<u32>>
+    ensures
+        installed@ == if out == Some(true) { Some(idx) } else { None },
+        out == Some(true) ==> idx < capacity,
+)]
+pub(super) fn constructed_return(capacity: u32, full: bool, idx: u32) -> Option<bool> {
+    proof_decl! { let tracked state; }
+    let built = if full {
+        proof_with! { Ghost(namespace), Tracked(initial) => Tracked(state) }
+        FreeIndexStack::new_full(capacity)
+    } else {
+        proof_with! { Ghost(namespace), Tracked(initial) => Tracked(state) }
+        FreeIndexStack::new_empty(capacity)
+    };
+    let Ok(stack) = built else {
+        return {
+            proof_with! { |= Ghost(None) }
+            None
+        };
+    };
+    proof_decl! {
+        let tracked (mut view, startup, _) = state;
+        let tracked start = startup.tracked_unwrap();
+        let ghost invoked = view@;
+        let ghost receipt;
+    }
+    let accepted = {
+        proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&start) => Ghost(receipt) }
+        stack.push(idx)
+    };
+    proof! {
+        assert(stack.push_ready(namespace, start, view@));
+        assert(stack.pushed(idx, accepted, invoked, view@, receipt));
+        assert(receipt.checked_out() == if idx < capacity { Some(accepted) } else { None });
+    }
+    proof_decl! { let ghost installed = receipt.installed(); }
+    proof_with! { |= Ghost(installed) }
+    Some(accepted)
+}

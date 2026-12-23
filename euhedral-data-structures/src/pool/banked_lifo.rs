@@ -70,13 +70,6 @@ const _: () = assert!(align_of::<Record>() == align_of::<AtomicU64>());
 const LAST_STAMP: u32 = (FROZEN - 2) >> 1;
 
 impl BankedLifo {
-    pub(super) fn push(&self, head: &LifoHead, slot: u32) {
-        if let Err(cohort) = self.push_tagged(head, slot) {
-            self.start_cohort(head, cohort);
-            self.push_cohort(head, slot);
-        }
-    }
-
     pub(super) fn pop(&self, head: &LifoHead) -> Option<u32> {
         let tagged = match self.pop_tagged(head) {
             Ok(result) => return result,
