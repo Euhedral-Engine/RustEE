@@ -324,6 +324,8 @@ impl<T> Slab<T> {
                 Ok(index) => final(self).size() == old(self).size() + 1
                     && final(self).vacancy_order() == old(self).vacancy_after_insert()
                     && index == old(self).next_slot()
+                    && index <= old(self).slots_model().len()
+                    && (index < old(self).slots_model().len() ==> old(self).slots_model()[index as int] is None)
                     && final(self).slots_model() == if index == old(self).slots_model().len() {
                         old(self).slots_model().push(Some(value))
                     } else {
@@ -358,6 +360,8 @@ impl<T> Slab<T> {
                 Ok(index) => final(self).size() == old(self).size() + 1
                     && final(self).vacancy_order() == old(self).vacancy_after_insert()
                     && index == old(self).next_slot()
+                    && index <= old(self).slots_model().len()
+                    && (index < old(self).slots_model().len() ==> old(self).slots_model()[index as int] is None)
                     && call_ensures(f, (index,), final(self).slots_model()[index as int].unwrap())
                     && final(self).slots_model() == if index == old(self).slots_model().len() {
                         old(self).slots_model().push(final(self).slots_model()[index as int])
@@ -380,6 +384,8 @@ impl<T> Slab<T> {
     fn insert_at_next(&mut self, index: usize, value: T)
         requires old(self).well_formed(), old(self).has_insert_room(), index == old(self).next_slot(),
         ensures
+            index <= old(self).slots_model().len(),
+            index < old(self).slots_model().len() ==> old(self).slots_model()[index as int] is None,
             final(self).well_formed(),
             final(self).reserved_slots() == old(self).reserved_slots(),
             final(self).size() == old(self).size() + 1,
@@ -419,6 +425,11 @@ impl<T> Slab<T> {
         self.len += 1;
         proof {
             inserted(before, vacancies, len, head, value);
+            assert(old(self).slots_model().len() == before.len());
+            if head != NONE {
+                assert(index < before.len());
+                assert(old(self).slots_model()[index as int] is None);
+            }
             if head == NONE {
                 assert(self.slots_model() =~= old(self).slots_model().push(Some(value)));
             } else {
