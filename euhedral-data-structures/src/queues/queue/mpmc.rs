@@ -37,15 +37,20 @@ impl<T, S: SlotStorage<T>> Clone for Producer<T, Multi, S> {
 }
 
 impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
-    /// Appends `item`, or returns it if a bounded queue is full.
+    /// Appends `item`. If the producer sees no free slot, a bounded queue may return
+    /// `Err(item)` with the original item unchanged. A consumer may still be publishing
+    /// free space or may free it after the check.
+    /// On an unbounded queue, a normal return is always `Ok(())`.
     #[inline]
     pub fn offer(&self, item: T) -> Result<(), T> {
         // SAFETY: a queue with multiple producers never uses the single-producer methods.
         unsafe { self.core.mp_offer(item) }
     }
 
-    /// Moves items from the front of `items` into the queue and returns how many it took. Items it
-    /// could not take (a bounded queue filled up) stay in `items`, in order.
+    /// Moves a prefix of `items` into the queue and returns the number moved.
+    /// A bounded queue may stop when the producer sees no free slot, leaving the remaining
+    /// items in order. A consumer may still be publishing free space or may free it later.
+    /// On an unbounded queue, a normal return leaves `items` empty and returns its original length.
     #[inline]
     pub fn fill(&self, items: &mut Vec<T>) -> usize {
         // SAFETY: as for `offer`.

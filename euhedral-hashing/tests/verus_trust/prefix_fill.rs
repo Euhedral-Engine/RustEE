@@ -89,6 +89,12 @@ fn queue_fill_uses_the_reserved_prefix_and_publishes_each_item() {
         ),
         (
             "core.rs",
+            "if growing.core().tail.mp_freeze(tail).is_ok() {",
+            "if !self.config.is_bounded() { return Reservation::Full; } if growing.core().tail.mp_freeze(tail).is_ok() {",
+            "mp_reserve",
+        ),
+        (
+            "core.rs",
             "let tail = self.tail.mp_observe();",
             "let _ = self.shared.pool.pop(); let tail = self.tail.mp_observe();",
             "mp_reserve",

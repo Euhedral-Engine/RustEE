@@ -169,7 +169,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 
     // ----- Single producer -----
 
-    /// Appends `item`, or hands it back if a bounded queue is full.
+    /// Appends `item`, or returns it when a bounded queue has no visible space.
     ///
     /// # Safety
     ///
@@ -188,7 +188,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         Ok(())
     }
 
-    /// Moves items from the front of `items` until the queue is full, returning how many.
+    /// Moves the available prefix and leaves any unaccepted suffix in order.
     ///
     /// # Safety
     ///
@@ -264,7 +264,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 
     // ----- Multiple producers -----
 
-    /// Appends `item`, or hands it back if a bounded queue is full.
+    /// Appends `item`, or returns it when a bounded queue has no visible space.
     ///
     /// # Safety
     ///
@@ -281,7 +281,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         }
     }
 
-    /// Moves items from the front of `items` until the queue is full, returning how many.
+    /// Moves the available prefix and leaves any unaccepted suffix in order.
     ///
     /// # Safety
     ///

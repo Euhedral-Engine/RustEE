@@ -5,6 +5,7 @@ use euhedral_data_structures::queues::{
     Consumer, MpmcQueue, MpscQueue, Multi, Producer, Queue, Role, Single, SpmcQueue, SpscQueue,
 };
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 /// The producer operations the model uses, whatever the role's receiver type.
 trait ModelProducer {
@@ -229,6 +230,50 @@ macro_rules! model_tests {
     ($module:ident, $queue:ident) => {
         mod $module {
             use super::*;
+
+            #[test]
+            fn bounded_refusal_preserves_items_until_the_consumer_publishes_room() {
+                let (_, producer, consumer) = &mut $queue::bounded_with_handles(1);
+                let original = Arc::new(0);
+                producer.offer(Arc::clone(&original)).unwrap();
+                let mut items = vec![Arc::new(1), Arc::new(2)];
+                let expected = items.clone();
+
+                // The callback owns the item before the drain publishes the new head.
+                let drained = consumer.drain(
+                    |item| {
+                        let returned = producer.offer(item).unwrap_err();
+                        assert!(Arc::ptr_eq(&returned, &original));
+                        assert_eq!(producer.fill(&mut items), 0);
+                    },
+                    1,
+                );
+                assert_eq!(drained, 1);
+                assert_eq!(items, expected);
+                assert_eq!(producer.fill(&mut items), 1);
+                assert!(Arc::ptr_eq(&consumer.poll().unwrap(), &expected[0]));
+                assert_eq!(items.len(), 1);
+                assert!(Arc::ptr_eq(&items[0], &expected[1]));
+            }
+
+            #[test]
+            fn unbounded_offers_and_fills_succeed_before_the_consumer_publishes_room() {
+                let (_, producer, consumer) = &mut $queue::new_with_handles(2);
+                producer.offer(0).unwrap();
+                let mut items = vec![2, 3];
+                let drained = consumer.drain(
+                    |_| {
+                        assert_eq!(producer.offer(1), Ok(()));
+                        assert_eq!(producer.fill(&mut items), 2);
+                    },
+                    1,
+                );
+                assert_eq!(drained, 1);
+                assert!(items.is_empty());
+                for expected in 1..=3 {
+                    assert_eq!(consumer.poll(), Some(expected));
+                }
+            }
 
             #[test]
             fn unbounded_queues_match_a_vecdeque_over_random_operations() {

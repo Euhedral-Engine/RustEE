@@ -208,7 +208,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         Self::from_core(core)
     }
 
-    /// A queue that holds exactly `capacity` elements: `offer` fails when it is full.
+    /// A queue with room for exactly `capacity` elements. Producers may refuse an item
+    /// or stop a fill when they see no free slot.
     ///
     /// # Panics
     ///

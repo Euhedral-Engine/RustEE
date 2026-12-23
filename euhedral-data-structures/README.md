@@ -37,7 +37,12 @@ So `MpscQueue<T>` gives a cloneable `Producer<T, Multi>` and one `Consumer<T, Si
 
 ### Chunked queues
 
-An unbounded queue (`Queue::new(chunk_size)`) grows as needed; `with_pool` reuses retired chunks. A bounded queue (`Queue::bounded(capacity)`) holds exactly `capacity` elements, and `offer` hands the element back when it is full. A consumer that sees an element sees everything its producer wrote before offering it.
+An unbounded queue (`Queue::new(chunk_size)`) grows as needed. On normal return, `offer` accepts
+the item and `fill` takes the entire input. A bounded queue (`Queue::bounded(capacity)`) holds
+exactly `capacity` elements. When the producer sees no free slot, `offer` may return the original
+item and `fill` may leave an ordered suffix, even while a consumer is freeing space.
+`with_pool` reuses retired chunks. A consumer that sees an element sees everything its producer
+wrote before offering it.
 
 Multi-producer reservation and resize proofs require the counter to advance less than one full cycle
 from each tail or epoch write actually observed to a compare-and-exchange that depends on it. A full
