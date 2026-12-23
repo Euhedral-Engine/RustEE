@@ -72,12 +72,13 @@ The target: a callback that a registration accepts runs exactly once, after
 the first fire, on whichever call finds it, and a refused callback comes back
 unrun. These are the statements of the verified generic protocol
 (`Hook::register`, `Hook::fire`, `sample_terminal`); each is an `ensures` that
-a mutation of the body breaks. The caller that derives the target is
-`check_delivery`, which calls `register` and `fire` twice, returns the
-decision, the `Invoked` tokens and the first-fire receipt, and states its
-`ensures` over them and over the terminal cut. A "proven caller" can only be
-inside this module: `Hook` is `pub(super)`, and the public `CompletionHook`
-hands out no receipts.
+a mutation of the body breaks. No verified client composes them: `Hook` is
+`pub(super)`, the public `CompletionHook` hands out no receipts, and a client
+that returned only a ghost summary of the terminal cut would not be tied to
+the hook by any token. What follows is what the contracts and the machine
+give a caller that holds the tokens; the proof of `Progress::one_first_fire`
+and `Progress::refused_was_not_run` are lemmas about the machine, not
+exercised by a client.
 
 - A refusal has a reason. A refused registration returns its callback
   unchanged together with evidence of one of two things: the slot held another
@@ -93,16 +94,18 @@ hands out no receipts.
   timestamp after the first publication's. A first-fire receipt is unique: two
   cannot exist for one hook.
 - An invocation is exported, and the exported set must match the call. The
-  step that records an invocation requires the postcondition of the runner
-  call on the entry that was taken, the entry's own submission and the first
-  fire's claim. That step alone does not prove the runner is the operation's
-  own: it accepts any runner and any entry. What binds it is the per-operation
-  set of ids the machine ran. Each recorded invocation adds the callback's id
-  to that set, `finish` exports it as a persistent `Runs` token, and `register`
-  and `fire` ensure that its value is exactly the set of ids they return in
-  `called` (empty when `called` is none). A path that drops a taken callback,
-  runs it with a different runner and reports none, or invents an entry, makes
-  the exported set differ from `called` and fails the contract. A callback
+  step that records an invocation is private to `progress.rs`, and the only
+  function that uses it, `Progress::deliver`, calls the runner it was given
+  and records the entry it was given, right there. The step requires the
+  postcondition of that call on that entry, the entry's own submission and the
+  first fire's claim. Each recorded invocation adds the callback's id to the
+  per-operation set of ids the machine ran, `finish` exports it as a
+  persistent `Runs` token, and `register` and `fire` ensure that its value is
+  exactly the set of ids they return in `called` (empty when `called` is
+  none). `deliver` is fed the operation's own runner and the callback the
+  operation took, so a path that takes a callback and drops it, or runs it
+  with another runner and reports none, makes the exported set differ from
+  `called`. A callback
   cannot leave the machine without being recorded, because `finish` requires
   no callback outstanding. The `Invoked` token is unique per callback: two for
   one callback cannot exist, so a callback runs at most once. A call that is
@@ -114,16 +117,13 @@ hands out no receipts.
   first-fire receipts a caller presents belong to completed operations. When
   `active` is empty, the unresolved callbacks are exactly the one the slot
   holds, or none.
-- Hence a caller that holds one accepted registration and one true fire, and
+- A caller that holds one accepted registration and one true fire, and
   samples the terminal cut with no operation active and the slot observed free,
   derives that the accepted callback's recorded outcome is "ran" (the machine
-  records a run exactly when an `Invoked` token exists). Of the three calls
-  it makes, at most one runs a given callback. If the registration is refused,
-  none of the three calls runs its callback: the refusal and a run record
-  opposite outcomes for one operation, and the machine rules out both. A run
-  by the registration call comes with evidence that the hook had fired; a run
-  by a fire call implies that call was the first fire. Two fires cannot both be
-  first.
+  records a run exactly when an `Invoked` token exists). If the registration is
+  refused, no run of its callback is recorded: the refusal and a run record
+  opposite outcomes for one operation, and the machine rules out both. Two
+  first-fire receipts cannot coexist.
 
 ## Hypotheses the caller still supplies
 
@@ -163,5 +163,4 @@ hands out no receipts.
   first. The proof does not say which operation was first, beyond the
   first-fire claim every such call carries.
 - The Rust guard lifetime and the boxed dispatch are part of the reviewed
-  boundary. `check_delivery` is verified but never run: native code does not
-  call it.
+  boundary.

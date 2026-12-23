@@ -6,6 +6,8 @@ use super::progress_journal::{CompletedCalls, TraceJournal, copy_call, save_call
 #[cfg(verus_keep_ghost)]
 use super::progress_machine::{CompletionProgress, advances};
 use super::registration::Entry;
+#[cfg(verus_keep_ghost)]
+use super::registration::{callback_set, identity};
 pub(super) use super::{
     FirstClaim, FirstFireReceipt, FirstGate, Invoked, Pending, Placed, RecordedCall,
     RegistrationDecision, RegistrationStart, Runs, Submission,
@@ -45,6 +47,8 @@ pub(super) struct Progress {
     #[allow(dead_code, reason = "the operation ledger is erased")]
     inv: Tracked<ProgressInvariant>,
 }
+
+type Delivered<R, T> = (R, Ghost<Option<(T, nat)>>, Tracked<Pending>, Tracked<Option<Invoked>>);
 
 impl Progress {
     pub closed spec fn wf(&self) -> bool {
@@ -251,7 +255,7 @@ impl Progress {
     }
 
     #[inline]
-    pub(super) fn invoked<T, C: FnOnce(T)>(
+    fn invoked<T, C: FnOnce(T)>(
         &self,
         Tracked(ticket): Tracked<Pending>,
         Tracked(submission): Tracked<Submission>,
@@ -615,6 +619,59 @@ impl Progress {
             }
         });
         (Tracked(decision), Tracked(fire), Tracked(runs))
+    }
+
+    #[inline]
+    #[allow(clippy::unnecessary_unwrap, reason = "a match on the option would move the enum, which the VIR audit scopes by function")]
+    pub(super) fn deliver<R, T, C: FnOnce(T)>(
+        &self,
+        ticket: Tracked<Pending>,
+        result: R,
+        pending: Option<Entry<T>>,
+        Tracked(claim): Tracked<&Option<FirstClaim>>,
+        runner: C,
+    ) -> ((returned, called, completed, receipt): Delivered<R, T>)
+        requires
+            self.wf(),
+            self.owns(ticket@),
+            pending.is_some() ==> (*claim).is_some() && (*claim).unwrap().instance_id() == self.id(),
+            ticket@.element().1 == if pending.is_some() { Phase::Invoking } else { Phase::Returning },
+            pending.is_some() ==> {
+                &&& self.owns_submission(pending.unwrap().permit())
+                &&& ticket@.callbacks().contains(pending.unwrap().permit().element())
+                &&& call_requires(runner, (pending.unwrap().value(),))
+            },
+        ensures
+            returned == result,
+            self.owns(completed@),
+            completed@.element() == (ticket@.element().0, Phase::Returning),
+            completed@.callbacks() =~= ticket@.callbacks().difference(callback_set(pending)),
+            completed@.ran() == ticket@.ran().union(callback_set(pending)),
+            called@ == identity(pending),
+            called@.is_some() ==> call_ensures(runner, (called@.unwrap().0,), ()),
+            receipt@.is_some() == pending.is_some(),
+            receipt@.is_some() ==> {
+                &&& receipt@.unwrap().instance_id() == self.id()
+                &&& receipt@.unwrap().element() == pending.unwrap().permit().element()
+            },
+        opens_invariants any
+    {
+        if pending.is_some() {
+            let entry = pending.unwrap();
+            let ghost id = entry.permit().element();
+            let ghost whole = entry;
+            let (value, permit) = entry.into_parts();
+            let ghost invoked = value;
+            let ghost witness = runner;
+            runner(value);
+            let (ticket, Tracked(receipt)) = self.invoked::<T, C>(
+                ticket, permit, Tracked(claim.tracked_borrow()), Ghost(witness), Ghost(whole),
+            );
+            let ticket = self.advance(ticket, Ghost(Phase::Returning));
+            (result, Ghost(Some((invoked, id))), ticket, Tracked(Some(receipt)))
+        } else {
+            (result, Ghost(None), ticket, Tracked(None))
+        }
     }
 }
 

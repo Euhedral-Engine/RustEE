@@ -2,7 +2,7 @@
 //! Connects the registration decision and slot access to the same acquired view.
 
 #[cfg(verus_keep_ghost)]
-use super::{Phase, ProtocolKey, progress::RecordedCall, wake::sample_terminal};
+use super::{Phase, ProtocolKey, progress::RecordedCall};
 use super::{
     fired::FiredFlag,
     progress::{
@@ -21,6 +21,7 @@ use euhedral_weak_memory::atomic_weak::full_fence::{EventKind, execution, sequen
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ThreadView;
 use euhedral_weak_memory::thread_view::ViewSeen;
+#[cfg(verus_keep_ghost)]
 use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
@@ -47,11 +48,6 @@ type FireResult<T> = (
     bool, Invocation<T>, Tracked<Option<FirstFireReceipt>>, Tracked<Option<Invoked>>, Tracked<Option<Already>>, Tracked<Runs>,
 );
 type Registered<T> = (Result<(), T>, Invocation<T>, Tracked<RegistrationDecision>, Tracked<Option<Invoked>>, Tracked<Runs>);
-type CheckedRuns = (Option<Invoked>, Option<Invoked>, Option<Invoked>);
-type CheckedDelivery<T> = (
-    Result<(), T>, bool, bool, Ghost<Delivery>, Tracked<RegistrationDecision>, Tracked<CheckedRuns>,
-    Tracked<Option<FirstFireReceipt>>,
-);
 type Registering<T> = (
     Result<(), T>, Tracked<RegistrationDecision>, Tracked<Evidence>, Invocation<T>, Tracked<Option<Invoked>>, Tracked<Runs>,
 );
@@ -205,6 +201,15 @@ impl<T> Entry<T> {
         no_unwind
     {
         Self { value, permit }
+    }
+
+    #[inline]
+    pub(super) fn into_parts(self) -> (parts: (T, Tracked<Submission>))
+        ensures parts.0 == self.value(), parts.1@ == self.permit(),
+        opens_invariants none
+        no_unwind
+    {
+        (self.value, self.permit)
     }
 }
 
@@ -361,138 +366,6 @@ impl<T> Hook<T> {
         let progress = self.fired.progress();
         proof { if pending.is_some() { progress.submission_owner_agrees(pending.unwrap().permit()); } }
         finish_fire(progress, ticket, first, pending, trace, recorded, claim, runner)
-    }
-}
-
-/// What a caller of one registration and two fires can derive, from the contracts of `register`,
-/// `fire` and the terminal cut alone. Callers outside this module cannot reach `Hook`; the
-/// native hook drops the receipts, so this is the only caller that uses them.
-#[allow(dead_code, reason = "the delivery is read by the proof only")]
-pub(super) ghost struct Delivery {
-    pub id: nat,
-    pub no_pending: bool,
-    pub free_slot: bool,
-    pub fired_at_register: bool,
-    pub outcome: Option<bool>,
-    pub ran: (Option<nat>, Option<nat>, Option<nat>),
-}
-
-impl Delivery {
-    pub(super) open spec fn runs_of(self, id: nat) -> nat {
-        (if self.ran.0 == Some(id) { 1nat } else { 0 })
-            + (if self.ran.1 == Some(id) { 1nat } else { 0 })
-            + (if self.ran.2 == Some(id) { 1nat } else { 0 })
-    }
-}
-
-#[allow(dead_code, reason = "checks composition of the native hook paths with the delivery receipt")]
-pub(super) fn check_delivery<T, C: FnOnce(T), F: FnOnce(T), G: FnOnce(T)>(
-    hook: &Hook<T>,
-    offered: T,
-    register_runner: C,
-    fire_runner: F,
-    second_runner: G,
-    Tracked(slot_credit): Tracked<OpenInvariantCredit>,
-    Tracked(ledger_credit): Tracked<OpenInvariantCredit>,
-) -> ((result, first, again, delivery, decision, runs, receipt): CheckedDelivery<T>)
-    requires
-        hook.wf(),
-        forall|callback: T| #[trigger] call_requires(register_runner, (callback,)),
-        forall|callback: T| #[trigger] call_requires(fire_runner, (callback,)),
-        forall|callback: T| #[trigger] call_requires(second_runner, (callback,)),
-    ensures
-        result.is_err() ==> result.unwrap_err() == offered,
-        decision@.instance_id() == hook.fired.ledger().id(),
-        decision@.element() == (delivery@.id, result.is_ok()),
-        runs@.0.is_some() == delivery@.ran.0.is_some(),
-        runs@.1.is_some() == delivery@.ran.1.is_some(),
-        runs@.2.is_some() == delivery@.ran.2.is_some(),
-        runs@.0.is_some() ==> {
-            &&& runs@.0.unwrap().instance_id() == hook.fired.ledger().id()
-            &&& Some(runs@.0.unwrap().element()) == delivery@.ran.0
-        },
-        runs@.1.is_some() ==> {
-            &&& runs@.1.unwrap().instance_id() == hook.fired.ledger().id()
-            &&& Some(runs@.1.unwrap().element()) == delivery@.ran.1
-        },
-        runs@.2.is_some() ==> {
-            &&& runs@.2.unwrap().instance_id() == hook.fired.ledger().id()
-            &&& Some(runs@.2.unwrap().element()) == delivery@.ran.2
-        },
-        receipt@.is_some() == first,
-        receipt@.is_some() ==> receipt@.unwrap().instance_id() == hook.fired.ledger().id(),
-        !(first && again),
-        delivery@.runs_of(delivery@.id) <= 1,
-        result.is_err() ==> delivery@.runs_of(delivery@.id) == 0,
-        delivery@.ran.0.is_some() ==> delivery@.fired_at_register,
-        delivery@.ran.1.is_some() ==> first,
-        delivery@.ran.2.is_some() ==> again,
-        first && delivery@.no_pending && delivery@.free_slot ==> delivery@.outcome == Some(result.is_ok()),
-    opens_invariants any
-{
-    let (result, Tracked(decision), Tracked(seen), _ran_register, Tracked(run_register), _) = hook.register(offered, register_runner);
-    let (first, _ran_first, Tracked(mut receipt), Tracked(run_first), _, _) = hook.fire(fire_runner);
-    let (again, _ran_again, Tracked(second_receipt), Tracked(run_again), _, _) = hook.fire(second_runner);
-    let ghost id = decision.element().0;
-    proof {
-        hook.fired.protocol_key_agrees();
-        if receipt.is_some() && second_receipt.is_some() {
-            let tracked mut one = receipt.tracked_unwrap();
-            hook.fired.tracked_ledger().one_first_fire(&mut one, second_receipt.tracked_borrow());
-            receipt = Some(one);
-        }
-    }
-    let tracked run_register = distinct_runs(run_register, &run_first);
-    let tracked run_register = distinct_runs(run_register, &run_again);
-    let tracked run_first = distinct_runs(run_first, &run_again);
-    proof {
-        let tracked progress = hook.fired.tracked_ledger();
-        refused_run_absent(progress, &decision, &run_register);
-        refused_run_absent(progress, &decision, &run_first);
-        refused_run_absent(progress, &decision, &run_again);
-    }
-    let ghost ran = (
-        if _ran_register@.is_some() { Some(_ran_register@.unwrap().1) } else { None },
-        if _ran_first@.is_some() { Some(_ran_first@.unwrap().1) } else { None },
-        if _ran_again@.is_some() { Some(_ran_again@.unwrap().1) } else { None },
-    );
-    let tracked receipt_ref = if receipt.is_some() { Some(receipt.tracked_borrow()) } else { None };
-    let ghost cut = sample_terminal(
-        &hook.fired, &hook.slot, slot_credit, ledger_credit, Some(&decision), receipt_ref,
-    );
-    let ghost observed = if cut.outcomes.dom().contains(id) { Some(cut.outcomes[id]) } else { None };
-    let tracked runs = (run_register, run_first, run_again);
-    (result, first, again, Ghost(Delivery {
-        id, no_pending: cut.active.is_empty(), free_slot: cut.payload.is_some(),
-        fired_at_register: seen.fired(hook.fired.ledger().id()), outcome: observed, ran,
-    }), Tracked(decision), Tracked(runs), Tracked(receipt))
-}
-
-proof fn refused_run_absent(tracked progress: &Progress, tracked decision: &RegistrationDecision, tracked run: &Option<Invoked>)
-    requires
-        progress.wf(), decision.instance_id() == progress.id(),
-        run.is_some() ==> run.unwrap().instance_id() == progress.id(),
-    ensures
-        !decision.element().1 && run.is_some() ==> run.unwrap().element() != decision.element().0,
-{
-    if !decision.element().1 && run.is_some() && run.unwrap().element() == decision.element().0 {
-        progress.refused_was_not_run(decision, run.tracked_borrow());
-    }
-}
-
-proof fn distinct_runs(tracked first: Option<Invoked>, tracked second: &Option<Invoked>) -> (tracked kept: Option<Invoked>)
-    requires
-        first.is_some() && second.is_some() ==> first.unwrap().instance_id() == second.unwrap().instance_id(),
-    ensures
-        kept == first,
-        first.is_some() && second.is_some() ==> first.unwrap().element() != second.unwrap().element(),
-{
-    if first.is_some() && second.is_some() {
-        let tracked mut one = first.tracked_unwrap();
-        one.unique(second.tracked_borrow());
-        Some(one)
-    } else {
-        first
     }
 }
 
@@ -928,59 +801,6 @@ pub(super) fn finish<'a, T>(
 }
 
 #[inline]
-pub(super) fn deliver<R, T, C: FnOnce(T)>(
-    progress: &Progress,
-    ticket: Tracked<Pending>,
-    result: R,
-    pending: Option<Entry<T>>,
-    Tracked(claim): Tracked<&Option<FirstClaim>>,
-    runner: C,
-) -> ((returned, called, completed, receipt): (R, Invocation<T>, Tracked<Pending>, Tracked<Option<Invoked>>))
-    requires
-        progress.wf(),
-        progress.owns(ticket@),
-        pending.is_some() ==> (*claim).is_some() && (*claim).unwrap().instance_id() == progress.id(),
-        ticket@.element().1 == if pending.is_some() { Phase::Invoking } else { Phase::Returning },
-        pending.is_some() ==> {
-            &&& progress.owns_submission(pending.unwrap().permit())
-            &&& ticket@.callbacks().contains(pending.unwrap().permit().element())
-            &&& call_requires(runner, (pending.unwrap().value(),))
-        },
-    ensures
-        returned == result,
-        progress.owns(completed@),
-        completed@.element() == (ticket@.element().0, Phase::Returning),
-        completed@.callbacks() =~= ticket@.callbacks().difference(callback_set(pending)),
-        completed@.ran() == ticket@.ran().union(callback_set(pending)),
-        called@ == identity(pending),
-        called@.is_some() ==> call_ensures(runner, (called@.unwrap().0,), ()),
-        receipt@.is_some() == pending.is_some(),
-        receipt@.is_some() ==> {
-            &&& receipt@.unwrap().instance_id() == progress.id()
-            &&& receipt@.unwrap().element() == pending.unwrap().permit().element()
-        },
-    opens_invariants any
-{
-    match pending {
-        Some(entry) => {
-            let ghost id = entry.permit().element();
-            let ghost whole = entry;
-            let value = entry.value;
-            let permit = entry.permit;
-            let ghost invoked = value;
-            let ghost witness = runner;
-            runner(value);
-            let (ticket, Tracked(receipt)) = progress.invoked::<T, C>(
-                ticket, permit, Tracked(claim.tracked_borrow()), Ghost(witness), Ghost(whole),
-            );
-            let ticket = progress.advance(ticket, Ghost(Phase::Returning));
-            (result, Ghost(Some((invoked, id))), ticket, Tracked(Some(receipt)))
-        }
-        None => (result, Ghost(None), ticket, Tracked(None)),
-    }
-}
-
-#[inline]
 #[allow(dead_code, reason = "used by the test-only native entry")]
 pub(super) fn claim_ref(_claim: &Tracked<Option<FirstClaim>>) -> (shared: Tracked<&Option<FirstClaim>>)
     ensures *shared@ == _claim@,
@@ -1079,7 +899,7 @@ pub(super) fn finish_registration<T, C: FnOnce(T)>(
     let Tracked(site) = release.0;
     let Tracked(started) = release.1;
     let Tracked(claim) = release.2;
-    let (outcome, called, ticket, invoked) = deliver(progress, ticket, result, pending, Tracked(claim), runner);
+    let (outcome, called, ticket, invoked) = progress.deliver(ticket, result, pending, Tracked(claim), runner);
     let tracked refused;
     let returned = match outcome {
         Ok(()) => {
@@ -1151,7 +971,7 @@ pub(super) fn finish_fire<T, C: FnOnce(T)>(
     opens_invariants any
 {
     let tracked shown = Some(claim);
-    let (result, called, ticket, invoked) = deliver(progress, ticket, first, pending, Tracked(&shown), runner);
+    let (result, called, ticket, invoked) = progress.deliver(ticket, first, pending, Tracked(&shown), runner);
     let ghost publication = fire.publication;
     let tracked receipt = RecordedCall { id: ticket@.element().0, fire: Some(fire), site, recheck: None };
     let tracked first_claim;

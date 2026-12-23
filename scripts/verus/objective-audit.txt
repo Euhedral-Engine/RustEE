@@ -260,7 +260,6 @@ euhedral-data-structures/src/sync/claim_cell/verus/release_site.rs ReleaseSite o
 euhedral-data-structures/src/sync/completion_hook/registration.rs Already objective
 euhedral-data-structures/src/sync/completion_hook/registration.rs DrainRelease objective
 euhedral-data-structures/src/sync/completion_hook/registration.rs Evidence objective
-euhedral-data-structures/src/sync/completion_hook/registration.rs Delivery objective
 euhedral-data-structures/src/sync/completion_hook/registration.rs FireTrace objective
 euhedral-data-structures/src/sync/completion_hook/registration.rs RecheckTrace objective
 euhedral-data-structures/src/sync/completion_hook/verus/progress_journal.rs CompletedCalls objective

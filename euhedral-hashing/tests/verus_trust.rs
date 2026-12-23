@@ -275,12 +275,11 @@ fn synchronization_user_dispatch_allows_arbitrary_invariant_effects_and_unwind()
             &[
                 "register",
                 "fire",
-                "check_delivery",
-                "deliver",
                 "finish_registration",
                 "finish_fire",
             ],
         ),
+        ("sync/completion_hook/progress.rs", &["deliver"]),
     ];
     for &(path, names) in functions {
         let parsed = tokens(&fs::read_to_string(source.join(path)).unwrap());
