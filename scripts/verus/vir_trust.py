@@ -480,13 +480,29 @@ class ProvenFile:
         self.module = module
         self.requires_body = requires_body
         self.machines, self.objective_modules = set(), set()
-        for owner, macro, prefix in source_macro_calls(text, module, outer_rules, externs):
+        self.generic_machines = {}
+        for owner, macro, prefix, span in source_macro_calls(text, module, outer_rules, externs):
             if macro == "tokenized_state_machine":
-                if len(prefix) == 2 and IDENTIFIER.fullmatch(prefix[0]) and prefix[1] == "{":
-                    self.machines.add(f"{owner}::{prefix[0].removeprefix('r#')}")
+                if len(prefix) == 2 and IDENTIFIER.fullmatch(prefix[0]):
+                    name = f"{owner}::{prefix[0].removeprefix('r#')}"
+                    if prefix[1] == "{":
+                        self.machines.add(name)
+                    elif span is not None:
+                        self.generic_machines[name] = f"{path}:{span}"
             elif macro == "objective_tokens":
                 self.objective_modules.add(owner)
         self.defines_fn = FN.search(code) is not None
+
+    def generic_machine_span(self, module, pattern):
+        """Only the machine itself emits checks. Two direct children also emit external token methods."""
+        if pattern not in ("external_body", "assume"):
+            return None
+        if module in self.generic_machines:
+            return self.generic_machines[module]
+        parent, _, child = module.rpartition("::")
+        if pattern == "external_body" and child in ("show", "take_step"):
+            return self.generic_machines.get(parent)
+        return None
 
 
 def read_proven(root):
@@ -526,17 +542,21 @@ def read_proven(root):
     return found, sourced
 
 
+EXPANSION = re.compile(r'"([^"]+:\d+:\d+: \d+:\d+) \(#([1-9][0-9]*)\)"')
+
+
 def function_paths(items, crate):
-    """The crate function paths, source files, modes and presence of an Exec or Proof body."""
+    """Return crate paths, files, body records and the unique compiler expansions of generated functions."""
     paths, files = set(), set()
     records = []
+    expansions, contexts = {}, {}
     for item in items:
         function = spanned(item, "Function")
         if function is None:
             continue
         path = fun_path(field(function, ":name"))
         if path is not None and path.startswith(crate + "::"):
-            paths.add(module_name(path))
+            name = module_name(path)
             file = item[1].strip('"').split(":", 1)[0]
             files.add(file)
             # Verus retains the relative #[path] spelling in mounted source spans.
@@ -546,8 +566,19 @@ def function_paths(items, crate):
             has_body = mode in ("Exec", "Proof") and isinstance(body, list) and bool(body)
             owning_module = field(function, ":owning_module")
             owner_name = module_name(owning_module) if isinstance(owning_module, str) else None
-            records.append((source, module_name(path), owner_name, mode, has_body))
-    return paths, files, records
+            records.append((source, name, owner_name, mode, has_body))
+            # Only a unique function from a single compiler expansion can belong to a generic machine.
+            # Source-written proofs inside the invocation have their own spans.
+            if name in paths:
+                expansions.pop(name, None)
+            elif match := EXPANSION.fullmatch(item[1]):
+                span, context = match.groups()
+                if contexts.setdefault(span, context) != context:
+                    contexts[span] = None
+                expansions[name] = (owner_name, span)
+            paths.add(name)
+    generated = {name: origin for name, origin in expansions.items() if contexts[origin[1]] is not None}
+    return paths, files, records, generated
 
 
 def nearest_module(module, modules):
@@ -633,7 +664,7 @@ def check(logs, proven, crates=(), sourced=None):
             problems.append(f"{crate}: VIR log has the same contents as {previous}")
         items = parse(text)
         crate_files = proven.get(crate, [])
-        functions, files, records = function_paths(items, crate)
+        functions, files, records, generated = function_paths(items, crate)
         proven_paths = {file.path for file in crate_files}
         if crate in crates and not any(has_body and source in proven_paths for source, _, _, _, has_body in records):
             problems.append(f"{crate}: no Exec or Proof function body from a proven file in its VIR log")
@@ -659,7 +690,11 @@ def check(logs, proven, crates=(), sourced=None):
             file, machine = owner(crate_files, module, (sourced or {}).get(crate, ()))
             if pattern not in UNCHECKED or file is None or machine:
                 continue
+            span = file.generic_machine_span(module, pattern)
             for item in sorted(names):
+                origin = generated.get(f"{module}::{item}")
+                if span and origin == (module, span) and re.fullmatch(r"(?:impl&%[0-9]+::)?[^:]+", item):
+                    continue
                 if not accepted(file, module, pattern, item, functions, mounted):
                     problems.append(f"{file.path}: `{item}` is `{pattern}`, which a proven file may not hold")
     return problems

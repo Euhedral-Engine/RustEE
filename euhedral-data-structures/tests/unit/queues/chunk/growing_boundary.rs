@@ -23,6 +23,7 @@ use crate::queues::sp_access::verus::{
 };
 use crate::queues::verus::chunk_window::{RingInvariant, SideRight};
 use crate::queues::verus::growing_physical::life::{Hold, PosState, Reader};
+use crate::queues::verus::growing_physical::loan;
 use crate::queues::verus::growing_physical::shares::guarded_key;
 use crate::queues::verus::sp_credit::sees_latest;
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
@@ -85,7 +86,7 @@ fn publish_before_link(slot: &TaggedSlot<u64>) {
     }
     proof! {
         let tracked record = filled.pack_recorded(slots, 0, tag);
-        ThreadView::contains_trans(filled.receipt().message_view, filled.staged_view(), guard.thread_view());
+        ThreadView::contains_trans(filled.receipt().message_view, filled.staged_view(), guard.0.thread_view());
         life.publish(claimed, claim, (record, guard), tag, FULL, filled.receipt(), filled.staged_view(), seen@);
     }
     proof_decl! { let ghost stamp = filled.receipt().timestamp; }
@@ -125,10 +126,12 @@ fn consume_before_link(slot: &TaggedSlot<u64>) {
         let ghost acquired;
         let ghost before_read = seen@;
     }
-    let state = {
-        proof_with! { Tracked(last_tag), Tracked(seen), Tracked(None) => (_, Ghost(acquired)) }
-        slot.state.observe_link::<Chunk<u64>>()
+    let (state, (_, observed_load)) = verus_exec_expr! {
+        slot.state.observe_link::<Chunk<u64>>(Tracked(last_tag), Tracked(seen), Tracked(None))
     };
+    proof! {
+        acquired = observed_load@;
+    }
     proof_decl! {
         assert(load_acquire(*last_tag, before_read, seen@, state, acquired.timestamp, acquired.message_view));
         assert(acquired.timestamp == stamp);
@@ -150,7 +153,7 @@ fn consume_before_link(slot: &TaggedSlot<u64>) {
     proof! {
         assert(item == 37);
         match_tagged_vacancy(slots_seq, 0, retired0, seen@);
-        ThreadView::contains_trans(seen@, before_clear, guard.thread_view());
+        ThreadView::contains_trans(seen@, before_clear, guard.0.thread_view());
         let tracked cell = life.take(loaned, reader, (retired0, guard), last_tag, last_clear, before_clear, prior_slot_seen, seen@);
         life.retire(reader, cell);
         assert(last_tag.hist().get_value(last_clear.timestamp) == Some(EMPTY));
@@ -350,7 +353,7 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves(stall: bool) {
             let ghost write = published.receipt();
             let tracked record = (link_cell, Ghost((write, tag.loc())));
             tagged_vacancy_later(slots_seq, 1, link_cell, frozen.mark@.seen, write.message_view);
-            ThreadView::contains_trans(write.message_view, before_link, guard.thread_view());
+            ThreadView::contains_trans(write.message_view, before_link, guard.0.thread_view());
             life.link(before_store, frozen, (record, guard), tag, LINK, write, before_link, seen@);
             assert(life.consumed == 0 && life.state(0) == PosState::Published);
             assert(life.frozen == Some(1) && life.state(1) == PosState::Linked);
@@ -409,10 +412,13 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves(stall: bool) {
             let tracked point = life.points.tracked_borrow(1);
             point.get_timestamp_monotonic(seen@, producer_view@);
         }
-        let word = {
-            proof_with! { Tracked(point), Tracked(&mut seen), Tracked(Some(&published)) => (Tracked(observed), Ghost(link_read)) }
-            slot.state.observe_link::<Chunk<u64>>()
+        let (word, (token, observed_load)) = verus_exec_expr! {
+            slot.state.observe_link::<Chunk<u64>>(Tracked(point), Tracked(&mut seen), Tracked(Some(&published)))
         };
+        proof! {
+            observed = token.get();
+            link_read = observed_load@;
+        }
         proof_decl! {
             assert(word == LINK);
             assert(link_read.timestamp == published.receipt().timestamp);
@@ -462,7 +468,7 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves(stall: bool) {
                 begin_tagged_life(later_slots, second_initial, &mut later_seen, new_owner, 1);
             later_life.first_round_seen();
             let tracked (later_right, (cell, share)) = later_life.claim(later_seen@);
-            let tracked paused = share.into_inner(later_seen);
+            let tracked paused = loan::receive(share, later_seen);
         }
         {
             proof_with! { Tracked(&mut head_point), Tracked(&mut head_right), Tracked(&mut cursor),

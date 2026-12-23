@@ -1,4 +1,4 @@
-//! Source check for the queue's checked head and FULL stores.
+//! Source check for the queue's checked head and tagged-slot operations.
 
 use super::tokens::{Token, tokens};
 
@@ -6,6 +6,41 @@ pub(super) const SOURCE: &str = "euhedral-data-structures/src/queues/sp_access/n
 
 pub(super) const TAG_SOURCE: &str =
     "euhedral-data-structures/src/queues/chunk/slot_link/tagged_release.rs";
+
+pub(super) const OBSERVE_SOURCE: &str = "euhedral-data-structures/src/queues/chunk/slot_link.rs";
+
+const OBSERVE_LEAF: &str = r#"verus! {
+
+impl ByteTag {
+    #[verifier::atomic]
+    #[inline(always)]
+    #[allow(clippy::type_complexity, reason = "the receipts erase from the physical access")]
+    pub(super) fn observe_link<T>(
+        &self, Tracked(point): Tracked<&AtomicPointsTo<u8>>, Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(published): Tracked<Option<&LinkPublication<T, u8>>>,
+    ) -> (observed: (u8, (Tracked<Option<LinkHandoff<T>>>, Ghost<LoadData>)))
+        requires
+            self.loc() == point.loc(),
+            published matches Some(release) ==> release.recorded_by(*point),
+        ensures
+            observed.1.1@.order == Ordering::Acquire,
+            load_acquire(*point, old(view)@, final(view)@, observed.0, observed.1.1@.timestamp, observed.1.1@.message_view),
+            observed.1.0@.is_some() == (
+                published matches Some(release) && observed.1.1@.timestamp == release.receipt().timestamp
+            ),
+            observed.1.0@ matches Some(handoff) ==> {
+                &&& observed.0 == published.unwrap().marker()
+                &&& handoff.receipt() == observed.1.1@
+                &&& handoff.acquired_from(published.unwrap(), final(view)@)
+            },
+        opens_invariants none
+        no_unwind
+    {
+        native::observe_byte_link::<T>(&self.atomic, Tracked(point), Tracked(view), Tracked(published))
+    }
+}
+
+}"#;
 
 const TAG_LEAF: &str = "verus! {
 
@@ -51,9 +86,11 @@ const LEAF: &str = "verus! {
 
 /// Finds the permitted annotation on the one top-level implementation and exact body.
 pub(super) fn attribute(path: &str, source: &[Token]) -> Option<usize> {
-    let (body, name) = match path {
-        SOURCE => (LEAF, "release_head_word"),
-        TAG_SOURCE => (TAG_LEAF, "publish_tag"),
+    let (body, name, count) = match path {
+        SOURCE => (LEAF, "release_head_word", 1),
+        TAG_SOURCE => (TAG_LEAF, "publish_tag", 1),
+        // PointerTag retains its own checked implementation.
+        OBSERVE_SOURCE => (OBSERVE_LEAF, "observe_link", 2),
         _ => return None,
     };
     let leaf = tokens(body);
@@ -62,7 +99,7 @@ pub(super) fn attribute(path: &str, source: &[Token]) -> Option<usize> {
     let declarations = source
         .windows(2)
         .filter(|pair| pair[0].text == "fn" && pair[1].text == name);
-    (declarations.count() == 1).then_some(start + mark)
+    (declarations.count() == count).then_some(start + mark)
 }
 
 #[test]
@@ -190,6 +227,66 @@ fn the_shared_tag_store_publishes_full_once_with_release() {
             cleanup_effect_problems(caller, &tokens(&mutant))
                 .iter()
                 .any(|(_, issue)| issue.contains("publish_payload must execute"))
+        );
+    }
+}
+
+#[test]
+fn the_tagged_front_returns_the_word_from_its_one_acquire() {
+    use super::rules::{cleanup_effect_problems, proven_problems};
+    use super::workspace::workspace;
+    use std::fs;
+
+    let source = fs::read_to_string(workspace().join(OBSERVE_SOURCE)).unwrap();
+    let call = "native::observe_byte_link::<T>(&self.atomic, Tracked(point), Tracked(view), Tracked(published))";
+    assert_eq!(source.matches(call).count(), 1);
+    for mutant in [
+        source.replacen(call, &format!("{call}; {call}"), 1),
+        source.replacen(call, &format!("let (_, proof) = {call}; (FULL, proof)"), 1),
+        source.replacen(call, &call.replace("&self.atomic", "&other.atomic"), 1),
+        source.replacen(OBSERVE_LEAF, &format!("#[cfg(any())] {OBSERVE_LEAF}"), 1),
+    ] {
+        assert_ne!(source, mutant);
+        let changed = tokens(&mutant);
+        assert!(
+            proven_problems(OBSERVE_SOURCE, &changed, false, true, None)
+                .iter()
+                .any(|(_, issue)| issue.contains("`verifier::atomic`"))
+        );
+        assert!(
+            cleanup_effect_problems(OBSERVE_SOURCE, &changed)
+                .iter()
+                .any(|(_, issue)| issue == "tagged front must use the checked Acquire")
+        );
+    }
+    let caller = "euhedral-data-structures/src/queues/chunk/slot_link/bounded_consumer.rs";
+    let source = fs::read_to_string(workspace().join(caller)).unwrap();
+    let call = "self.observe_link::<()>(Tracked(point), Tracked(view), Tracked(None))";
+    assert_eq!(source.matches(call).count(), 1);
+    for mutant in [
+        source.replacen(call, &format!("{call}; {call}"), 1),
+        source.replacen(
+            call,
+            "self.atomic.load(Ordering::Relaxed, Tracked(view), Tracked(point))",
+            1,
+        ),
+        source.replacen(
+            call,
+            &format!("{call}; core::sync::atomic::fence(Ordering::SeqCst)"),
+            1,
+        ),
+        source.replacen(
+            call,
+            &format!("{call}; self.atomic.fetch_add(0, Ordering::Acquire)"),
+            1,
+        ),
+        source.replacen("observed = raw;", "observed = FULL;", 1),
+    ] {
+        assert_ne!(source, mutant);
+        assert!(
+            cleanup_effect_problems(caller, &tokens(&mutant))
+                .iter()
+                .any(|(_, issue)| issue.contains("bounded slot state must read"))
         );
     }
 }

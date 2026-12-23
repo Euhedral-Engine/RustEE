@@ -2,7 +2,6 @@
 #![cfg(verus_keep_ghost)]
 //! Shared tagged chunk setup and access to its byte tag for the checked clients.
 
-use crate::queues::chunk::empty_slots::tagged_physical_cell_matches;
 use crate::queues::chunk::link_clear::{LinkWord, expose_tagged_link_words};
 use crate::queues::chunk::raw_owner::ChunkLease;
 use crate::queues::chunk::retirement::verus::{Cell, Record, TaggedLife, tagged_key};
@@ -12,9 +11,8 @@ use crate::queues::chunk::tagged_allocation::{
     TaggedInitialization, initialized_tagged, match_tagged_vacancy, project_initial_tag,
     tagged_vacancy_later,
 };
-use crate::queues::chunk::tagged_payload::physical::{PublicationParts, TaggedCell};
 use crate::queues::chunk::{Chunk, EMPTY, LINK, TaggedSlot};
-use crate::queues::verus::growing_physical::life::{Hold, Life, LifeKey, Reader};
+use crate::queues::verus::growing_physical::life::{Hold, Life, Reader};
 use crate::queues::verus::growing_physical::shares::{distribute, guarded_key, remaining};
 use crate::queues::verus::growing_physical::tickets::empty_tickets;
 use crate::queues::verus::sp_credit::sees_latest;
@@ -130,31 +128,12 @@ pub(in crate::queues::chunk) proof fn begin_tagged_life(
         #[trigger] (key.vacant)(i, e, a) && #[trigger] b.contains(a)
         implies (key.vacant)(i, e, b) by {
         tagged_vacancy_later(slots_seq, i, e.0, a, b);
-        ThreadView::contains_trans(b, a, e.1.thread_view());
+        ThreadView::contains_trans(b, a, e.1.0.thread_view());
     }
     assert(key.sound());
     let tracked life = Life::begin(key, instance, ticket, reader_auth, vacant, points, empty);
     (life, reader, consumer)
 }
+}
 
-/// Expose the first physical cell and its initial credit to the winning-ticket client.
-pub(in crate::queues) proof fn first_life(
-    tracked initial: TaggedInitialization<u64>, tracked seen: &mut ViewSeen, tracked owner: ChunkLease<u64>,
-) -> (tracked out: (TaggedLife<u64>, Ghost<LifeKey<PublicationParts<u64>, TaggedCell<u64>, u8>>, Frac<ChunkLease<u64>>))
-    requires
-        owner.chunk_value().slot_values().len() == 2, old(seen)@.contains(initial.1@),
-        initialized_tagged(owner.chunk_value().slot_values(), initial.0, initial.1@),
-    ensures
-        final(seen)@.contains(old(seen)@),
-        out.2.resource() == owner, out.0.valid(), out.0.key == guarded_key(out.1@, owner, out.2.id()),
-        out.1@.slots() == 2, out.1@.first == 0, out.1@.initial == final(seen)@,
-        out.1@.cells[0] == TaggedSlot::<u64>::physical_cell(owner.chunk_value().slot_values()[0]),
-        out.0.end == 0, out.0.consumed == 0, out.0.frozen.is_none(),
-{
-    let ghost slots = owner.chunk_value().slot_values();
-    let tracked (life, reader, consumer) = begin_tagged_life(slots, initial, seen, owner, 0);
-    tagged_physical_cell_matches(slots[0]);
-    slots[0].bounded_word_is_tag();
-    (life, Ghost(tagged_key(slots, 0, seen@, life.key.registry, reader.id())), consumer)
-}
-}
+pub(in crate::queues) mod claimed;

@@ -221,6 +221,102 @@ class MountedProofClients(unittest.TestCase):
             vir_trust.read_proven(self.root)
 
 
+class GenericMachine(unittest.TestCase):
+    """The one-parameter form needs an authentic call, its exact compiler span and its declaring module."""
+
+    IMPORT = "use verus_state_machines_macros::tokenized_state_machine;\n"
+    CALL = "tokenized_state_machine! { Rights<T> { fields {} } }"
+    OWNER = "c::t%m::t%Rights"
+
+    def check(self, source, log):
+        files = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", source)]}
+        return vir_trust.check({"c": function("c::t%m::lemma", "c::t%m") + log}, files)
+
+    def output(self, span, name="issue_asserts", owner=OWNER, *, external=False):
+        path = f"{owner}::impl&%2::{name}"
+        item = function(path, owner, external_body=external).replace("c/src/m.rs:1:1: 1:2 (#0)", span)
+        if not external:
+            body = "(Block (> AssertAssume :is_assume true :expr (False) :msg None))"
+            item = item.replace(":attrs", f":mode Proof :body {body} :attrs")
+        return item
+
+    def test_the_generic_machine_owns_its_generated_checks_and_token_methods(self):
+        span = f"c/src/m.rs:2:1: 2:{len(self.CALL) + 1} (#77)"
+        log = self.output(span) + self.output(span, "issue", external=True)
+        self.assertEqual(self.check(self.IMPORT + self.CALL, log), [])
+        call = "machine! { Rights<A> {\n    fields {}\n} }"
+        source = (
+            "use ::verus_state_machines_macros::{tokenized_state_machine as machine};\n"
+            "use vstd::prelude::*;\nverus! {\n    " + call + "\n}"
+        )
+        self.assertEqual(self.check(source, self.output("c/src/m.rs:4:5: 6:4 (#91)")), [])
+
+    def test_generic_machine_checks_and_external_bodies_stay_in_their_generated_modules(self):
+        span = f"c/src/m.rs:2:1: 2:{len(self.CALL) + 1} (#77)"
+        source = self.IMPORT + self.CALL
+        for child in ("show", "take_step"):
+            owner = self.OWNER + "::t%" + child
+            body = self.output(span, "issue", owner, external=True).replace("impl&%2::", "")
+            self.assertEqual(self.check(source, body), [])
+            self.assertTrue(self.check(source, self.output(span, owner=owner)))
+        for child in ("wrong", "wrong::t%show", "show::t%wrong", "take_step::t%show", "nested::t%take_step"):
+            owner = self.OWNER + "::t%" + child
+            for external in (False, True):
+                with self.subTest(child=child, external=external):
+                    suspect = self.output(span, owner=owner, external=external)
+                    self.assertTrue(self.check(source, suspect))
+                    # A forged parent owner cannot hide the descendant in the function path.
+                    forged = suspect.replace(f":owning_module {owner}", f":owning_module {self.OWNER}")
+                    self.assertTrue(self.check(source, forged))
+
+    def test_handwritten_methods_and_other_expansions_are_checked_even_with_generated_names(self):
+        call = "tokenized_state_machine! { Rights<T> { fn issue_asserts() { other!(); } } }"
+        source = self.IMPORT + call
+        span = f"c/src/m.rs:2:1: 2:{len(call) + 1} (#77)"
+        honest = self.output(span, "issue", external=True)
+        self.assertEqual(self.check(source, honest), [])
+        for suspect in (
+            self.output(span.replace("#77", "#0")),
+            self.output(span.replace("#77", "#other")),
+            self.output(span.replace("#77", "#9")),
+            self.output(span.replace("#77", "#07")),
+            self.output(span.replace(" (#77)", "")),
+            self.output(span.replace("m.rs", "neighbor.rs")),
+            self.output("c/src/m.rs:2:40: 2:70 (#0)"),
+            self.output("c/src/m.rs:2:61: 2:69 (#81)"),
+            self.output(span, owner="c::t%m"),
+            self.output(span).replace(":owning_module c::t%m::t%Rights", ":owning_module c::t%m"),
+            self.output(span, owner="c::t%m::t%elsewhere::t%Rights"),
+            self.output(span) + self.output(span),
+        ):
+            with self.subTest(suspect=suspect):
+                failures = self.check(source, honest + suspect)
+                self.assertTrue(any("::issue_asserts` is `assume`" in entry for entry in failures), failures)
+
+    def test_only_the_simple_generic_header_is_recognized(self):
+        for header in (
+            "<>", "<_>", "<'a>", "<A,>", "<A,B>", "<A: Copy>", "<A = B>", "<const N: usize>",
+            "<A> where A: Copy", "<A> {} extra", "<A> { } Rights",
+        ):
+            with self.subTest(header=header):
+                call = self.CALL.replace("<T>", header)
+                span = f"c/src/m.rs:2:1: 2:{len(call) + 1} (#77)"
+                self.assertTrue(self.check(self.IMPORT + call, self.output(span)))
+
+    def test_inactive_or_shadowed_machine_calls_cannot_own_a_matching_expansion(self):
+        for prefix, suffix in (
+            ("", ""), ("use crate::other as tokenized_state_machine;\n", ""),
+            (self.IMPORT + "macro_rules! tokenized_state_machine { () => {} }\n", ""),
+            (self.IMPORT + "#[cfg(any())]\n", ""), (self.IMPORT + "#[cfg(test)]\n", ""),
+            (self.IMPORT + "other! {\n", "\n}"), (self.IMPORT + "/*\n", "\n*/"),
+            (self.IMPORT + "mod sibling {\nuse verus_state_machines_macros::tokenized_state_machine;\n", "\n}"),
+        ):
+            with self.subTest(prefix=prefix):
+                line = prefix.count("\n") + 1
+                span = f"c/src/m.rs:{line}:1: {line}:{len(self.CALL) + 1} (#77)"
+                self.assertTrue(self.check(prefix + self.CALL + suffix, self.output(span)))
+
+
 class VirTrust(unittest.TestCase):
     def test_only_the_compilers_enum_temporary_resolution_is_accepted(self):
         datatype = "(Dt Path core::t%option::t%Option)"
