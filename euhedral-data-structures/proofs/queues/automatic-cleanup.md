@@ -101,10 +101,44 @@ only that some item with that ticket was dropped. The offer is the
 `TaggedOffer` or `CompactOffer` that wraps the registry's record; no production
 code wraps one yet, so only the clients call the lemma.
 
-Still assumed by the caller: that the consumer flag's claim state matches the
-parked receipt (supplied with the slot front), the final view's provenance (the
-last `Arc` drop's acquire), and that no production caller of `quiesce` exists
-until the cleanup hook is wired.
+`teardown_bounded` (one per payload kind, beside the payload's physical state)
+composes these steps for a Core that owns its protocol: it takes the bounded
+protocol out of the Core, quiesces it, joins the final view, installs the
+terminal packet in the original first chunk and returns that chunk, whose plain
+destructor then runs the scan once. It is proven, with no trusted body. Its
+contract: the chunk comes back terminal-ready, with the protocol's slots, and
+its remaining items are exactly the tickets from the reader's ticket to the
+writer's end. The first chunk's all-vacant state is carried from the initial
+allocation, so the install needs no extra assumption. The one new
+`requires` about visibility is that the final view contains the initial
+allocation's view, the writer's view and the reader's view; for a Core that
+came from an `Arc`, the last handle's release followed by the acquire fence is
+what supplies it, and that fence is the reviewed native assumption, not
+something the proof derives. An exclusive read of the role flag cannot supply
+the view instead: the weak-memory atomic has no exclusive read, because no
+rule of the underlying model has the premise it would need.
+
+Still assumed by the caller:
+- Both role flags are free when the Core is dropped, and the writer and the
+  unparked reader are the ones the flags hold. A live handle holds an `Arc`, so
+  the Core is not dropped while one exists, and a leaked handle leaks the Core;
+  neither is a fact in the proof. A queue with a multi role has no enrolled
+  reader or writer in the flag, so the same premise has to be stated for the
+  multi-role state when that path is wired.
+- The way to take the writer and the reader out of the flags needs an accessor
+  on the flag's claim state, which that file owns; the proof takes them as
+  inputs.
+- The consumer flag's claim state matches the parked receipt (supplied with the
+  slot front), and the final view's provenance (the last `Arc` drop's acquire).
+- A front the reader still holds claimed at the last drop (peek, drop the
+  handle, drop the queue) is not covered: `quiesce` takes an unclaimed reader.
+  The claimed cell would count as ticket first minus one, with its item from
+  the parked packet's readable right, and the terminal state would be the
+  window plus that cell. That needs a terminal preparation for a claimed
+  reader in the bounded physical state and the final contract of the parked
+  front packet; neither exists yet.
+- No production caller of `teardown_bounded` exists until `Drop for Core`
+  dispatches to it for bounded queues.
 
 The [compiled regressions](../../tests/automatic_cleanup.rs) check exact
 destructor calls across chunks, partitions, and the object pool's separate
