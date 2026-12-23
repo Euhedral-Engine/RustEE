@@ -190,6 +190,7 @@ proven = [
     "src/pool/banked_lifo/word.rs",
     "src/pool/capacity.rs",
     "src/pool/free_index_stack.rs",
+    "src/pool/free_index_stack/verus/access.rs",
     "src/pool/free_index_stack/verus/bitmap.rs",
     "src/pool/free_index_stack/verus/construction.rs",
     "src/pool/object.rs",

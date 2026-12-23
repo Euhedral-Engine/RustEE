@@ -216,6 +216,7 @@ euhedral-data-structures/src/pool/banked_lifo/verus/tags.rs LatestSample objecti
 euhedral-data-structures/src/pool/banked_lifo/verus/tags.rs ReadGuard objective
 euhedral-data-structures/src/pool/banked_lifo/verus/tags.rs TagHistory objective
 euhedral-data-structures/src/pool/banked_lifo/verus/tags.rs TaggedMutation objective
+euhedral-data-structures/src/pool/free_index_stack/verus/access.rs FreeIndexAccess objective
 euhedral-data-structures/src/pool/free_index_stack/verus/bitmap.rs FreeIndexPush objective
 euhedral-data-structures/src/pool/free_index_stack/verus/bitmap.rs WordInitialization objective
 euhedral-data-structures/src/pool/free_index_stack/verus/bitmap.rs WordMutation objective
