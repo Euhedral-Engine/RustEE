@@ -34,24 +34,29 @@ impl<T> Core<T, TaggedSlot<T>> {
     )]
     #[verus_spec(owned =>
         with Tracked(producer): Tracked<FreeRoles>, Tracked(consumer): Tracked<FreeRoles>,
-            Tracked(view): Tracked<ViewSeen>, Tracked(offer): Tracked<&TaggedOffer<T>>
+            Tracked(view): Tracked<ViewSeen>, Tracked(offer): Tracked<Option<&TaggedOffer<T>>>
         requires
             !old(self).without_bounded_protocol(),
             old(self).tagged_bounded_protocol().matches_core(old(self)),
             !producer.locked(), !consumer.locked(),
+            producer.holds_writer_role(), consumer.holds_reader_role(), consumer.reader_unparked(),
             producer.visible_in(view@), consumer.visible_in(view@),
-            producer.has_writer(), producer.writer_id() == old(self).tagged_bounded_protocol().writer_id(),
-            consumer.has_idle_reader(), consumer.reader_id() == old(self).tagged_bounded_protocol().reader_id(),
+            producer.writer_id() == old(self).tagged_bounded_protocol().writer_id(),
+            consumer.reader_id() == old(self).tagged_bounded_protocol().reader_id(),
             old(self).initial_allocation_view() matches Some(initial) && view@.contains(initial),
-            offer.registry() == old(self).tagged_bounded_protocol().registry_id(),
-            consumer.first() <= offer.ticket() < producer.writer_end(),
+            offer matches Some(o) ==> {
+                &&& o.registry() == old(self).tagged_bounded_protocol().registry_id()
+                &&& consumer.first() <= o.ticket() < producer.writer_end()
+            },
         ensures
             owned.terminal_ready(), final(self).allocation_retired(),
             owned.slot_values() == old(self).tagged_bounded_protocol().slot_values(),
             forall |t: int| #[trigger] owned.terminal_items().contains_key(t)
                 <==> consumer.first() <= t < producer.writer_end(),
-            owned.terminal_items().contains_key(offer.ticket()),
-            owned.terminal_items()[offer.ticket()] == offer.item(),
+            offer matches Some(o) ==> {
+                &&& owned.terminal_items().contains_key(o.ticket())
+                &&& owned.terminal_items()[o.ticket()] == o.item()
+            },
         opens_invariants [old(self).tagged_bounded_protocol().namespace()]
         no_unwind
     )]
@@ -75,7 +80,7 @@ impl<T> Core<T, TaggedSlot<T>> {
         };
         owned.slot_count_fits();
         proof_decl! {
-            quiescent.offered_is_item(offer);
+            if offer.is_some() { quiescent.offered_is_item(offer.tracked_unwrap()); }
             quiescent.covered_from_views(view@);
             quiescent.items_cover_window();
             let tracked terminal = quiescent.into_terminal(view@);

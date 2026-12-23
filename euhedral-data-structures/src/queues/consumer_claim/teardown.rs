@@ -36,11 +36,16 @@ pub(in crate::queues) tracked struct FreeRoles {
     ghost startup: Option<ThreadView>,
     ghost parking: Option<Loc>,
     ghost flag: Loc,
+    ghost enrolled: bool,
+    ghost writer_role: bool,
+    ghost reader_role: bool,
 }
 
 impl FreeRoles {
     #[verifier::type_invariant]
     closed spec fn covered(&self) -> bool {
+        &&& self.enrolled && !self.locked && self.writer_role ==> self.writer.is_some()
+        &&& self.enrolled && !self.locked && self.reader_role ==> self.reader.is_some()
         &&& self.writer matches Some(w) ==> {
             &&& self.reaches(w.thread_view())
             &&& w.value().valid()
@@ -61,6 +66,12 @@ impl FreeRoles {
 
     /// A handle still held the flag when it was last written.
     pub(in crate::queues) closed spec fn locked(&self) -> bool { self.locked }
+
+    /// The flag was enrolled and parks a writer when it is free.
+    pub(in crate::queues) closed spec fn holds_writer_role(&self) -> bool { self.enrolled && self.writer_role }
+
+    /// The flag was enrolled and parks a reader when it is free.
+    pub(in crate::queues) closed spec fn holds_reader_role(&self) -> bool { self.enrolled && self.reader_role }
 
     pub(in crate::queues) closed spec fn writer(&self) -> Option<ViewAt<WriterState>> { self.writer }
 
@@ -84,6 +95,11 @@ impl FreeRoles {
         self.reader matches Some(r) && r.1.1.is_none()
     }
 
+    /// The reader the flag holds, if any, has no parking receipt standing for it.
+    pub(in crate::queues) closed spec fn reader_unparked(&self) -> bool {
+        self.reader matches Some(r) ==> r.1.1.is_none()
+    }
+
     /// The end of the idle writer's window.
     pub(in crate::queues) closed spec fn writer_end(&self) -> int { self.writer.unwrap().value().writer()@.end as int }
 
@@ -98,8 +114,9 @@ impl FreeRoles {
 
     /// The idle writer, for a destructor whose view includes the flag's last write.
     pub(in crate::queues) proof fn into_writer(tracked self, tracked view: ViewSeen) -> (tracked out: PhysicalWriter)
-        requires self.visible_in(view@), self.has_writer(),
+        requires self.visible_in(view@), !self.locked(), self.holds_writer_role(),
         ensures
+            self.has_writer(),
             out.id() == self.writer_id(), !out@.reserved, view@.contains(out@.seen), out@.end == self.writer_end(),
     {
         use_type_invariant(&self);
@@ -119,8 +136,9 @@ impl FreeRoles {
 
     /// The idle reader, for a destructor whose view includes the flag's last write.
     pub(in crate::queues) proof fn into_reader(tracked self, tracked view: ViewSeen) -> (tracked out: PhysicalReader)
-        requires self.visible_in(view@), self.has_idle_reader(),
+        requires self.visible_in(view@), !self.locked(), self.holds_reader_role(), self.reader_unparked(),
         ensures
+            self.has_idle_reader(),
             out.id() == self.reader_id(), !out@.claimed(), !out@.parked, view@.contains(out@.seen), out@.ticket == self.first(),
     {
         use_type_invariant(&self);
@@ -155,6 +173,8 @@ impl QueueClaim {
             final(self).writer_head() == old(self).writer_head(),
             final(self).enrollment_id() == old(self).enrollment_id(),
             roles@.startup() == old(self).initial_reader_view(),
+            roles@.holds_writer_role() == (enrollment is Some && old(self).writer_role()),
+            roles@.holds_reader_role() == (enrollment is Some && old(self).reader_role()),
             !old(self).writer_role() || roles@.locked() ==> roles@.writer().is_none(),
             !old(self).reader_role() || roles@.locked() ==> roles@.reader().is_none(),
             enrollment is Some && !roles@.locked() ==> {
@@ -188,7 +208,8 @@ impl QueueClaim {
                 enrolled.agree(&witness.token);
             }
             let ghost startup = if key.4.is_some() { Some(key.4.unwrap().1) } else { None };
-            roles = FreeRoles { writer, reader, locked, latest: view, startup, parking: parking_id, flag: key.1 };
+            roles = FreeRoles { writer, reader, locked, latest: view, startup, parking: parking_id, flag: key.1,
+                enrolled: enrollment.is_some(), writer_role: self.writer_role(), reader_role: self.reader_role() };
         }
         Tracked(roles)
     }
