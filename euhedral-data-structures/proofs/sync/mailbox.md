@@ -16,6 +16,14 @@ authority before reading the pointer, and disposal retains the occurrence's
 value witness. An ordinary
 update can wait for the next tick.
 
+The [stop protocol checks](../../src/sync/mailbox/protocol.rs) are standing theorems:
+running code does not call them, so the caller supplies every condition. `release_and_recheck`
+requires a well-formed head and slot, an active guard on that slot whose custody matches, and the
+slot's `valid` and `valid_release` conditions for the guard's payload. `check_stop_release`
+requires the same, and also the stop publication with its event, the failed-claim witness, and
+their order: the publication and the failed claim lie in one execution, which is the full-fence
+execution, and the publication is sequenced before the failed claim.
+
 The stopping publication and the consumer's recheck use the native SeqCst
 pointer operations. If the stopping publisher failed its claim, an ordered
 recheck after the final claim release must read at or after that publication.

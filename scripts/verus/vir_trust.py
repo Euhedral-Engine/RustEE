@@ -63,11 +63,10 @@ INFERRED_SPEC_READ = ["UnfinalizedReadKind", ":preliminary_kind", ["ReadKind", "
 # None is a verifier-created temporary. A string is a named Rust local.
 SCOPED_ENUM_MOVES = {
     "euhedral_data_structures::sync::completion_hook::registration": {
-        "impl&%3::register": (("hook_claim", "decision"),),
+        "impl&%2::register_call": (("hook_claim", "decision"),),
         "begin": (("slot_claim", "claim"),),
         "finish": (("slot_claim", "claim"),),
         "prepare_fire": (("slot_claim", "claim"),),
-        "deliver": (("slot_callback", "pending"),),
         "finish_registration": (("registration_refusal", "outcome"),),
     },
     "euhedral_data_structures::pool::banked_lifo::trusted::chain": {
@@ -98,8 +97,8 @@ SCOPED_ENUM_MOVES = {
         "finish_return": (("result_value", "result"),),
     },
     "euhedral_data_structures::cleanup": {
-        "drop_and_record": (("result_panic", None),),
-        "discard_panic_and_record": (("result_panic", None),),
+        "drop_and_record": (("result_panic", "result"),),
+        "discard_panic_and_record": (("result_panic", "result"),),
         "clear_remaining": (("result_panic", "result"),),
         "discard_remaining": (("result_panic", "result"),),
     },
@@ -133,7 +132,7 @@ CHAIN_MOVES = {
     "chain_push": ('"Push"', ["Typ", "Datatype", ["Dt", "Path", LINK_MODEL + "::t%LinkOwner"], [], []]),
     "chain_pop": ('"Pop"', ["Typ", "Datatype", ["Dt", "Path", LINK_MODEL + "::t%SeenLink"], [], []]),
 }
-ENTRY = ["Dt", "Path", "euhedral_data_structures::t%sync::t%completion_hook::t%registration::t%Entry"]
+ENTRY = ["Dt", "Path", "euhedral_data_structures::t%sync::t%completion_hook::t%progress::t%Entry"]
 OFFERED_ENTRY = ["Typ", "Datatype", ENTRY, [POOL_PARAM], []]
 SLOT_CLAIM = [
     "Typ", "Datatype", ["Dt", "Path", "euhedral_data_structures::t%sync::t%claim_cell::t%ClaimGuard"],

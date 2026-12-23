@@ -6,11 +6,17 @@ use crate::collections::vec_support::allocated_capacity;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
+pub(crate) use native::caught_panic;
+#[cfg(verus_keep_ghost)]
 use native::remaining;
 pub(crate) use native::{PanicPayload, catch_slot_drop, drop_value, resume, run_quietly};
 use native::{VecDropRange, catch_drop, drop_vec_next, forget_secondary, take_vec_slots};
 
 mod native;
+#[allow(dead_code, reason = "the receipt's value is read only by proofs")]
+mod receipt;
+
+pub(crate) use receipt::Dropped;
 
 verus! {
 
@@ -19,12 +25,16 @@ verus! {
 pub ghost struct PanicDisposal {
     input: PanicPayload,
     secondary: Option<PanicPayload>,
+    dropped: Dropped<PanicPayload>,
 }
 
 impl PanicDisposal {
     pub closed spec fn input(self) -> PanicPayload { self.input }
 
     pub closed spec fn forgotten(self) -> Option<PanicPayload> { self.secondary }
+
+    /// The payload was dropped, and `forgotten` is what that drop panicked with.
+    pub closed spec fn dropped(self) -> bool { self.dropped.value() == self.input }
 }
 
 #[allow(dead_code, reason = "disposal receipts are used only by proofs")]
@@ -32,12 +42,14 @@ pub ghost struct QuietDrop<T> {
     pub value: T,
     pub caught: Option<PanicPayload>,
     pub disposal: Option<PanicDisposal>,
+    pub dropped: Dropped<T>,
 }
 
 impl<T> QuietDrop<T> {
     pub open spec fn valid(self) -> bool {
         &&& self.caught.is_some() == self.disposal.is_some()
-        &&& self.disposal matches Some(disposal) ==> self.caught == Some(disposal.input())
+        &&& self.disposal matches Some(disposal) ==> self.caught == Some(disposal.input()) && disposal.dropped()
+        &&& self.dropped.value() == self.value
     }
 }
 
@@ -49,12 +61,13 @@ pub(crate) fn drop_and_record<T>(value: T) -> (receipt: Ghost<QuietDrop<T>>)
     no_unwind
 {
     let ghost original = value;
-    match catch_drop(value) {
-        Ok(()) => Ghost(QuietDrop { value: original, caught: None, disposal: None }),
+    let (result, Tracked(dropped)) = catch_drop(value);
+    match result {
+        Ok(()) => Ghost(QuietDrop { value: original, caught: None, disposal: None, dropped }),
         Err(payload) => {
             let ghost caught = payload;
             let Ghost(disposal) = discard_panic_and_record(payload);
-            Ghost(QuietDrop { value: original, caught: Some(caught), disposal: Some(disposal) })
+            Ghost(QuietDrop { value: original, caught: Some(caught), disposal: Some(disposal), dropped })
         }
     }
 }
@@ -68,16 +81,19 @@ pub(crate) fn discard_panic(payload: PanicPayload)
 
 #[cold]
 pub(crate) fn discard_panic_and_record(payload: PanicPayload) -> (receipt: Ghost<PanicDisposal>)
-    ensures receipt@.input() == payload,
+    ensures
+        receipt@.input() == payload,
+        receipt@.dropped(),
     no_unwind
 {
     let ghost input = payload;
-    if let Err(secondary) = catch_drop(payload) {
+    let (result, Tracked(dropped)) = catch_drop(payload);
+    if let Err(secondary) = result {
         let ghost forgotten = secondary;
         forget_secondary(secondary);
-        Ghost(PanicDisposal { input, secondary: Some(forgotten) })
+        Ghost(PanicDisposal { input, secondary: Some(forgotten), dropped })
     } else {
-        Ghost(PanicDisposal { input, secondary: None })
+        Ghost(PanicDisposal { input, secondary: None, dropped })
     }
 }
 
@@ -108,12 +124,23 @@ fn clear_remaining<T>(drain: &mut VecDropRange<'_, T>)
         let (dropped, result) = drop_vec_next(drain);
         if let Err(panic) = result {
             discard_remaining(drain);
-            resume(panic);
+            resume_cleared(drain, panic);
         }
         if !dropped {
             return;
         }
     }
+}
+
+/// Re-raises a destructor panic once every remaining item has been dropped.
+#[inline(always)]
+#[allow(unused_variables, reason = "the drained range appears only in the precondition")]
+fn resume_cleared<T>(drain: &VecDropRange<'_, T>, panic: PanicPayload) -> !
+    requires
+        remaining(*drain).len() == 0,
+        caught_panic(panic),
+{
+    resume(panic)
 }
 
 fn discard_remaining<T>(drain: &mut VecDropRange<'_, T>)

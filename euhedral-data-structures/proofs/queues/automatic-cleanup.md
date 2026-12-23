@@ -29,7 +29,11 @@ avoid another destructor call. The boundary relies on Rust's unwind and
 destructor dispatch and allocates no storage on the successful path. Rust's
 panic hook still runs for caught panics. Automatic concurrent queue destruction
 uses the native chunk chain and one in-place scan per chunk. The source audit
-pins that dispatch and the native panic operations.
+pins that dispatch and the native panic operations. It also
+pins that `clear_remaining` discards the remaining items before it resumes: `resume`
+requires only a caught payload, so a caller that skips the discard is refused by that
+rule, not by the proof. A disposal receipt names the value it was made for; a second,
+equal value is not told apart from it.
 
 A new concurrent queue Core has a single adoption permission bound to its
 actual head-chunk cell and a fresh lifecycle location. The ordinary queue

@@ -319,12 +319,13 @@ fn synchronization_user_dispatch_allows_arbitrary_invariant_effects_and_unwind()
             &[
                 "register",
                 "fire",
-                "check_delivery",
-                "deliver",
+                "register_call",
+                "fire_call",
                 "finish_registration",
                 "finish_fire",
             ],
         ),
+        ("sync/completion_hook/progress.rs", &["deliver"]),
     ];
     for &(path, names) in functions {
         let parsed = tokens(&fs::read_to_string(source.join(path)).unwrap());
@@ -1143,8 +1144,8 @@ fn object_pool_return_audit_requires_the_automatic_cleanup_policy() {
                     (false, Ghost(ReturnDisposition::DiscardedQuietly(dropped)))
                 } else {
                     let ghost item = rejected;
-                    drop_value(rejected);
-                    (false, Ghost(ReturnDisposition::Discarded(item)))
+                    let Tracked(dropped) = drop_value(rejected);
+                    (false, Ghost(ReturnDisposition::Discarded(item, dropped)))
                 }
             }
         }
@@ -1158,6 +1159,10 @@ fn object_pool_return_audit_requires_the_automatic_cleanup_policy() {
             "finish_return(result, true)",
         ),
         cleanup.replace("drop_and_record(rejected);", "drop_value(rejected);"),
+        cleanup.replace(
+            "let Tracked(dropped) = drop_value(rejected);",
+            "let Tracked(dropped) = Tracked::assume_new();",
+        ),
     ] {
         assert_eq!(check(&changed).len(), 1);
     }
@@ -1220,9 +1225,10 @@ fn automatic_cleanup_audit_requires_the_original_payload_and_one_secondary_dispo
         result.map_err(PanicPayload)
     }
     fn catch_drop<T>(value: T) -> Result<(), PanicPayload> {
-        catch_unwind(AssertUnwindSafe(move || drop(value))).map_err(PanicPayload)
+        let result = catch_unwind(AssertUnwindSafe(move || drop(value))).map_err(PanicPayload);
+        (result, Tracked::assume_new())
     }
-    fn drop_value<T>(value: T) { drop(value); }
+    fn drop_value<T>(value: T) { drop(value); Tracked::assume_new() }
     fn resume(payload: PanicPayload) -> ! { resume_unwind(payload.0) }
     fn forget_secondary(payload: PanicPayload) { forget(payload); }
     fn run_quietly(cleanup: impl FnOnce()) {

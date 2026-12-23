@@ -89,6 +89,23 @@ impl PaddedAtomicLongArray {
         self.slots.values()[self.layout().resolve(idx).unwrap()].location()
     }
 
+    /// The timestamp of the initial message of the slot at `idx`, which holds zero.
+    pub closed spec fn first_timestamp(&self, idx: usize) -> nat
+        recommends self.valid_index(idx),
+    {
+        self.slots.values()[self.layout().resolve(idx).unwrap()].first_timestamp()
+    }
+
+    proof fn initial_is_zero(&self, idx: usize)
+        requires
+            self.valid(),
+            self.valid_index(idx),
+            0 <= self.layout().resolve(idx).unwrap() < self.slots.values().len(),
+        ensures
+            self.slots.values()[self.layout().resolve(idx).unwrap()].initial_value() == 0,
+    {
+    }
+
     pub closed spec fn logical_word(&self, idx: int) -> AtomicLong
         recommends 0 <= idx < self.layout().logical_length(),
     {
@@ -253,6 +270,7 @@ impl PaddedAtomicLongArray {
         requires self.valid(), self.valid_index(idx),
         ensures
             receipt@.0.loc() == self.location(idx),
+            receipt@.0.hist().get_value(self.first_timestamp(idx)) == Some(0i64),
             receipt@.1.order == Ordering::SeqCst,
             load_acquire(receipt@.0, old(view)@, final(view)@, result, receipt@.1.timestamp, receipt@.1.message_view),
         opens_invariants [self.index_namespace(idx)]
@@ -263,6 +281,7 @@ impl PaddedAtomicLongArray {
         let (result, _receipt) = verus_exec_expr! {
             self.slots.slot(idx).load(Ordering::SeqCst, Tracked(view))
         };
+        proof! { self.initial_is_zero(idx); }
         proof_with! { |= _receipt }
         result
     }
@@ -273,6 +292,7 @@ impl PaddedAtomicLongArray {
         requires self.valid(), self.valid_index(idx),
         ensures
             receipt@.0.loc() == self.location(idx),
+            receipt@.0.hist().get_value(self.first_timestamp(idx)) == Some(0i64),
             receipt@.1.order == Ordering::Acquire,
             load_acquire(receipt@.0, old(view)@, final(view)@, result, receipt@.1.timestamp, receipt@.1.message_view),
         opens_invariants [self.index_namespace(idx)]
@@ -283,6 +303,7 @@ impl PaddedAtomicLongArray {
         let (result, _receipt) = verus_exec_expr! {
             self.slots.slot(idx).load(Ordering::Acquire, Tracked(view))
         };
+        proof! { self.initial_is_zero(idx); }
         proof_with! { |= _receipt }
         result
     }
@@ -293,6 +314,7 @@ impl PaddedAtomicLongArray {
         requires self.valid(), self.valid_index(idx),
         ensures
             receipt@.0.loc() == self.location(idx),
+            receipt@.0.hist().get_value(self.first_timestamp(idx)) == Some(0i64),
             receipt@.1.order == Ordering::Relaxed,
             load_relaxed(receipt@.0, old(view)@, final(view)@, result, receipt@.1.timestamp, receipt@.1.message_view),
         opens_invariants [self.index_namespace(idx)]
@@ -303,6 +325,7 @@ impl PaddedAtomicLongArray {
         let (result, _receipt) = verus_exec_expr! {
             self.slots.slot(idx).load(Ordering::Relaxed, Tracked(view))
         };
+        proof! { self.initial_is_zero(idx); }
         proof_with! { |= _receipt }
         result
     }
@@ -313,6 +336,7 @@ impl PaddedAtomicLongArray {
         requires self.valid(), self.valid_index(idx),
         ensures
             receipt@.0.loc() == self.location(idx),
+            receipt@.0.hist().get_value(self.first_timestamp(idx)) == Some(0i64),
             receipt@.1.order == Ordering::Relaxed,
             load_relaxed(receipt@.0, old(view)@, final(view)@, result, receipt@.1.timestamp, receipt@.1.message_view),
         opens_invariants [self.index_namespace(idx)]
@@ -323,6 +347,7 @@ impl PaddedAtomicLongArray {
         let (result, _receipt) = verus_exec_expr! {
             self.slots.slot(idx).load(Ordering::Relaxed, Tracked(view))
         };
+        proof! { self.initial_is_zero(idx); }
         proof_with! { |= _receipt }
         result
     }

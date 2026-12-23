@@ -1,6 +1,7 @@
 // verus: trusted
 //! Native panic capture and disposal.
 
+use super::Dropped;
 use std::any::Any;
 use std::marker::PhantomData;
 use std::mem::forget;
@@ -27,6 +28,9 @@ pub(super) struct VecDropRange<'a, T> {
 
 pub(super) uninterp spec fn remaining<T>(range: VecDropRange<'_, T>) -> Seq<T>;
 
+/// The payload was caught by one of the native catches, not made elsewhere.
+pub uninterp spec fn caught_panic(payload: PanicPayload) -> bool;
+
 #[verifier::external_body]
 pub(super) fn take_vec_slots<T>(values: &mut Vec<T>) -> (range: VecDropRange<'_, T>)
     ensures
@@ -50,6 +54,7 @@ pub(super) fn drop_vec_next<T>(range: &mut VecDropRange<'_, T>)
         dropped == (remaining(*old(range)).len() > 0),
         dropped ==> remaining(*final(range)) == remaining(*old(range)).skip(1),
         !dropped ==> remaining(*final(range)) == remaining(*old(range)) && result.is_ok(),
+        result matches Err(payload) ==> caught_panic(payload),
     no_unwind
 {
     if range.next == range.len {
@@ -65,11 +70,13 @@ pub(super) fn drop_vec_next<T>(range: &mut VecDropRange<'_, T>)
 
 #[verifier::external_body]
 pub(crate) fn catch_slot_drop<T>(slots: &mut Vec<Option<T>>, occupied: usize, vacant: usize)
-    -> Result<(), PanicPayload>
+    -> (result: Result<(), PanicPayload>)
     requires
         occupied < old(slots)@.len(), vacant < old(slots)@.len(), occupied != vacant,
         old(slots)@[occupied as int].is_some(), old(slots)@[vacant as int].is_none(),
-    ensures final(slots)@ == old(slots)@.update(occupied as int, None),
+    ensures
+        final(slots)@ == old(slots)@.update(occupied as int, None),
+        result matches Err(payload) ==> caught_panic(payload),
     no_unwind
 {
     let data = slots.as_mut_ptr();
@@ -84,20 +91,25 @@ pub(crate) fn catch_slot_drop<T>(slots: &mut Vec<Option<T>>, occupied: usize, va
 }
 
 #[verifier::external_body]
-pub(super) fn catch_drop<T>(value: T) -> Result<(), PanicPayload>
+pub(super) fn catch_drop<T>(value: T) -> ((result, dropped): (Result<(), PanicPayload>, Tracked<Dropped<T>>))
+    ensures dropped@.value() == value,
     no_unwind
 {
-    catch_unwind(AssertUnwindSafe(move || drop(value))).map_err(PanicPayload)
+    let result = catch_unwind(AssertUnwindSafe(move || drop(value))).map_err(PanicPayload);
+    (result, Tracked::assume_new())
 }
 
 #[verifier::external_body]
-pub(crate) fn drop_value<T>(value: T)
+pub(crate) fn drop_value<T>(value: T) -> (dropped: Tracked<Dropped<T>>)
+    ensures dropped@.value() == value,
 {
     drop(value);
+    Tracked::assume_new()
 }
 
 #[verifier::external_body]
 pub(crate) fn resume(payload: PanicPayload) -> !
+    requires caught_panic(payload),
 {
     resume_unwind(payload.0)
 }

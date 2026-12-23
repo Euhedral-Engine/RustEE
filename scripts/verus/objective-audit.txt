@@ -8,6 +8,7 @@ euhedral-data-structures/src/cleanup.rs PanicDisposal objective
 euhedral-data-structures/src/cleanup.rs QuietDrop objective
 euhedral-data-structures/src/cleanup/native.rs PanicPayload objective
 euhedral-data-structures/src/cleanup/native.rs VecDropRange objective
+euhedral-data-structures/src/cleanup/receipt.rs Dropped objective
 euhedral-data-structures/src/collections/intrusive_list.rs LinkProjection objective
 euhedral-data-structures/src/collections/vec_support.rs WholeVecDrain objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochStartPublication objective
@@ -356,16 +357,21 @@ euhedral-data-structures/src/sync/claim_cell/verus/ownership.rs ReleaseData obje
 euhedral-data-structures/src/sync/claim_cell/verus/ownership.rs ReleaseOwner objective
 euhedral-data-structures/src/sync/claim_cell/verus/ownership.rs ReleaseRole objective
 euhedral-data-structures/src/sync/claim_cell/verus/release_site.rs ReleaseSite objective
+euhedral-data-structures/src/sync/completion_hook/registration.rs Already objective
 euhedral-data-structures/src/sync/completion_hook/registration.rs DrainRelease objective
+euhedral-data-structures/src/sync/completion_hook/registration.rs Evidence objective
 euhedral-data-structures/src/sync/completion_hook/registration.rs FireTrace objective
 euhedral-data-structures/src/sync/completion_hook/registration.rs RecheckTrace objective
 euhedral-data-structures/src/sync/completion_hook/verus/progress_journal.rs CompletedCalls objective
 euhedral-data-structures/src/sync/completion_hook/verus/progress_journal.rs FireFacts objective
 euhedral-data-structures/src/sync/completion_hook/verus/progress_journal.rs RecheckFacts objective
 euhedral-data-structures/src/sync/completion_hook/verus/progress_journal.rs TraceReceipt objective
+euhedral-data-structures/src/sync/completion_hook/verus/progress_machine.rs CallState objective
 euhedral-data-structures/src/sync/completion_hook/verus/progress_machine.rs Phase objective
+euhedral-data-structures/src/sync/completion_hook/verus/progress_machine.rs Offer objective
 euhedral-data-structures/src/sync/completion_hook/verus/progress_machine.rs Pending objective
 euhedral-data-structures/src/sync/completion_hook/verus/progress_machine.rs ProgressSeed objective
+euhedral-data-structures/src/sync/completion_hook/verus/progress_machine.rs Ran objective
 euhedral-data-structures/src/sync/completion_hook/verus/protocol_key.rs ProtocolKey objective
 euhedral-data-structures/src/sync/completion_hook/verus/wake.rs TerminalCut objective
 euhedral-data-structures/src/sync/owned/trusted.rs RawCell objective
@@ -378,6 +384,7 @@ euhedral-data-structures/src/sync/mailbox/head.rs DropReady objective
 euhedral-data-structures/src/sync/mailbox/head.rs Ticket objective
 euhedral-data-structures/src/sync/mailbox/verus/history.rs Exchange objective
 euhedral-data-structures/src/sync/owned/verus/permission.rs OwnedPermission objective
+euhedral-data-structures/src/sync/take_all/raw.rs FreshLink objective
 euhedral-data-structures/src/sync/take_all/verus/epochs.rs EpochPublication objective
 euhedral-data-structures/src/sync/take_all/verus/epochs.rs HeadVersion objective
 euhedral-data-structures/src/sync/take_all/verus/head_state.rs HeadFacts objective

@@ -44,6 +44,11 @@ impl PaddedAtomicLong {
     pub closed spec fn initial_value(&self) -> i64 {
         padded_inner(self.value).initial_value()
     }
+
+    /// The timestamp of the initial message of the history, which holds `initial_value`.
+    pub closed spec fn first_timestamp(&self) -> nat {
+        padded_inner(self.value).first_timestamp()
+    }
 }
 
 } // verus!
@@ -67,6 +72,7 @@ impl PaddedAtomicLong {
         with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<LoadWitness<i64>>
         ensures
             receipt@.0.loc() == self.location(),
+            receipt@.0.hist().get_value(self.first_timestamp()) == Some(self.initial_value()),
             receipt@.1.order == Ordering::SeqCst,
             load_acquire(receipt@.0, old(view)@, final(view)@, result, receipt@.1.timestamp, receipt@.1.message_view),
         opens_invariants [self.namespace()]
@@ -86,6 +92,7 @@ impl PaddedAtomicLong {
         with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<LoadWitness<i64>>
         ensures
             receipt@.0.loc() == self.location(),
+            receipt@.0.hist().get_value(self.first_timestamp()) == Some(self.initial_value()),
             receipt@.1.order == Ordering::Acquire,
             load_acquire(receipt@.0, old(view)@, final(view)@, result, receipt@.1.timestamp, receipt@.1.message_view),
         opens_invariants [self.namespace()]
@@ -105,6 +112,7 @@ impl PaddedAtomicLong {
         with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<LoadWitness<i64>>
         ensures
             receipt@.0.loc() == self.location(),
+            receipt@.0.hist().get_value(self.first_timestamp()) == Some(self.initial_value()),
             receipt@.1.order == Ordering::Relaxed,
             load_relaxed(receipt@.0, old(view)@, final(view)@, result, receipt@.1.timestamp, receipt@.1.message_view),
         opens_invariants [self.namespace()]
@@ -124,6 +132,7 @@ impl PaddedAtomicLong {
         with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<LoadWitness<i64>>
         ensures
             receipt@.0.loc() == self.location(),
+            receipt@.0.hist().get_value(self.first_timestamp()) == Some(self.initial_value()),
             receipt@.1.order == Ordering::Relaxed,
             load_relaxed(receipt@.0, old(view)@, final(view)@, result, receipt@.1.timestamp, receipt@.1.message_view),
         opens_invariants [self.namespace()]

@@ -57,7 +57,7 @@ event keeps its ordering, reads-from edge, and place in modification order. The
 gpfsl `AtomicSeen_CON_XCHG_aux_int` rule describes an exchange loop with a
 preliminary load. The native update relies on the event correspondence and the
 primitive's value semantics, including wrapping arithmetic modulo `2^width`
-and min/max comparisons with the type's signedness.
+and bitwise operations.
 
 A spurious weak compare-exchange failure, including one that reads the expected
 value, is a load under the failure ordering. It follows the AT-READ-SN or

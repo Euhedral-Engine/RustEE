@@ -744,8 +744,8 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
                             (false, Ghost(ReturnDisposition::DiscardedQuietly(dropped)))
                         } else {
                             let ghost item = rejected;
-                            drop_value(rejected);
-                            (false, Ghost(ReturnDisposition::Discarded(item)))
+                            let Tracked(dropped) = drop_value(rejected);
+                            (false, Ghost(ReturnDisposition::Discarded(item, dropped)))
                         }
                     }
                 }",
@@ -2284,12 +2284,13 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             (
                 "drop_and_record",
                 "let ghost original = value;
-                match catch_drop(value) {
-                    Ok(()) => Ghost(QuietDrop { value: original, caught: None, disposal: None }),
+                let (result, Tracked(dropped)) = catch_drop(value);
+                match result {
+                    Ok(()) => Ghost(QuietDrop { value: original, caught: None, disposal: None, dropped }),
                     Err(payload) => {
                         let ghost caught = payload;
                         let Ghost(disposal) = discard_panic_and_record(payload);
-                        Ghost(QuietDrop { value: original, caught: Some(caught), disposal: Some(disposal) })
+                        Ghost(QuietDrop { value: original, caught: Some(caught), disposal: Some(disposal), dropped })
                     }
                 }",
             ),
@@ -2300,11 +2301,12 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             (
                 "discard_panic_and_record",
                 "let ghost input = payload;
-                if let Err(secondary) = catch_drop(payload) {
+                let (result, Tracked(dropped)) = catch_drop(payload);
+                if let Err(secondary) = result {
                     let ghost forgotten = secondary;
                     forget_secondary(secondary);
-                    Ghost(PanicDisposal { input, secondary: Some(forgotten) })
-                } else { Ghost(PanicDisposal { input, secondary: None }) }",
+                    Ghost(PanicDisposal { input, secondary: Some(forgotten), dropped })
+                } else { Ghost(PanicDisposal { input, secondary: None, dropped }) }",
             ),
             (
                 "discard_vec",
@@ -2318,10 +2320,11 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 "clear_remaining",
                 "loop decreases remaining(*drain).len(), {
                     let (dropped, result) = drop_vec_next(drain);
-                    if let Err(panic) = result { discard_remaining(drain); resume(panic); }
+                    if let Err(panic) = result { discard_remaining(drain); resume_cleared(drain, panic); }
                     if !dropped { return; }
                 }",
             ),
+            ("resume_cleared", "resume(panic)"),
             (
                 "discard_remaining",
                 "loop decreases remaining(*drain).len(), {
@@ -2345,9 +2348,10 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 result.map_err(PanicPayload)"),
             (
                 "catch_drop",
-                "catch_unwind(AssertUnwindSafe(move || drop(value))).map_err(PanicPayload)",
+                "let result = catch_unwind(AssertUnwindSafe(move || drop(value))).map_err(PanicPayload);
+                (result, Tracked::assume_new())",
             ),
-            ("drop_value", "drop(value);"),
+            ("drop_value", "drop(value); Tracked::assume_new()"),
             ("resume", "resume_unwind(payload.0)"),
             ("forget_secondary", "forget(payload);"),
             (

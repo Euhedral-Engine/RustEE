@@ -81,6 +81,9 @@ impl<T> OwnedPermission<T> {
             right.fraction() == self.fraction() / 2real,
             after@.contains(left.thread_view()),
             after@.contains(right.thread_view()),
+            left.thread_view().contains(seen@),
+            right.thread_view().contains(seen@),
+            after@.contains(seen@),
     {
         broadcast use euhedral_weak_memory::thread_view::group_thread_view_axioms;
 

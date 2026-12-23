@@ -6,6 +6,7 @@
     reason = "the state machine macro names its module after the machine"
 )]
 
+use super::slot_occupancy::SlotSide;
 use super::{PayloadPointsTo, RecordedSite, SlotToken};
 use euhedral_weak_memory::atomic_weak::{AtomicHistory, AtomicPointsTo, group_view_history};
 use euhedral_weak_memory::objective_tokens;
@@ -294,10 +295,12 @@ impl<T> InvariantPredicate<
             &&& key.4 == Some(state.1.1.0.1.unwrap().instance_id())
             &&& state.1.1.0.1.unwrap().element() == (tag.owner.operation, Some(tag))
         }
-        &&& state.1.1.1.is_some() == (state.1.1.0.0.is_some() && key.6.is_some())
-        &&& state.1.1.1.is_some() ==> {
-            &&& Some(state.1.1.1.unwrap().instance_id()) == key.6
+        &&& state.1.1.1.is_some() == key.6.is_some()
+        &&& state.1.1.1.is_some() ==> if state.1.1.0.0.is_some() {
+            &&& state.1.1.1.unwrap().holds_slot(key.6.unwrap())
             &&& state.1.1.1.unwrap().value() == (key.7)(*state.1.1.0.0.unwrap().value().value())
+        } else {
+            state.1.1.1.unwrap().holds_visit(key.6.unwrap())
         }
         &&& state.1.1.0.0.is_some() == !state.1.0.value().1
         &&& state.1.1.0.0.is_some() ==> {
