@@ -139,14 +139,16 @@ impl BankedLifo {
             outcome@.released.is_some() ==> {
                 let released = outcome@.released.unwrap();
                 let previous = outcome@.raw.unwrap().units.unwrap();
+                &&& outcome@.raw.is_some() && outcome@.raw.unwrap().units.is_some()
                 &&& released.0.subject == ((previous.publication.instance_id(), previous.birth), previous.publication.value())
                 &&& released.0.witnessed(self.records@[id as int].ref_count(), 1, outcome@.sampled.unwrap().1)
                 &&& released.0.before >= 1 && final(vs)@.contains(released.0.view)
-                &&& released.1.is_some() ==> {
+                &&& if released.1.is_some() {
                     let (bit, returned) = released.1.unwrap();
+                    &&& bit.occupation == released.0.subject.1.binding.occupation
                     &&& returned.contains(released.0.view)
                     &&& self.free_records.released(id, bit, returned, final(vs)@)
-                }
+                } else { final(vs)@ == released.0.view }
                 &&& released.1.is_some() == (released.0.before == 1)
             },
         no_unwind
