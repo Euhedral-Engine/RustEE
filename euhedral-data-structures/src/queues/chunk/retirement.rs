@@ -4,6 +4,8 @@
 #[cfg(verus_keep_ghost)]
 pub(super) mod packet;
 pub(super) mod slots;
+#[cfg(verus_keep_ghost)]
+pub(super) mod verus;
 
 pub(in crate::queues) mod sealed {
     use crate::cleanup::Dropped;

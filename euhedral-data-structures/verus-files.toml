@@ -239,6 +239,7 @@ proven = [
     "src/queues/chunk/retirement.rs",
     "src/queues/chunk/retirement/packet.rs",
     "src/queues/chunk/retirement/slots.rs",
+    "src/queues/chunk/retirement/verus/mod.rs",
     "src/queues/chunk/reuse.rs",
     "src/queues/chunk/ring.rs",
     "src/queues/chunk/slot_link.rs",

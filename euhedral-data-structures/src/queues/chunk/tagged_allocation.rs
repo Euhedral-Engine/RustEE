@@ -236,6 +236,15 @@ pub(in crate::queues) closed spec fn tagged_vacancy<T>(
 }
 
 
+pub(in crate::queues::chunk) proof fn tagged_vacancy_later<T>(
+    slots: Seq<TaggedSlot<T>>, index: usize, value: ViewAt<PointsTo<T>>, before: ThreadView, after: ThreadView,
+)
+    requires tagged_vacancy(slots, index, value, before), after.contains(before),
+    ensures tagged_vacancy(slots, index, value, after),
+{
+    ThreadView::contains_trans(after, before, value.thread_view());
+}
+
 pub(in crate::queues::chunk) proof fn match_tagged_vacancy<T>(
     slots: Seq<TaggedSlot<T>>, index: usize, value: ViewAt<PointsTo<T>>, floor: ThreadView,
 )

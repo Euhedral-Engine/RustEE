@@ -74,6 +74,16 @@ idle side rights and the view that covers their initialization. The
 narrow native boundary. Its audited contract preserves the initialized
 cells in order.
 
+The [tagged retirement proof](../../src/queues/chunk/retirement/verus/mod.rs)
+starts with a matching Acquire read of LINK at the reader's position.
+Given the physical chunk state and a view covering the other slots' EMPTY
+writes, it recovers every other vacant payload with its latest EMPTY tag.
+It leaves the LINK tag and its uninitialized payload separate for the clear.
+The [two-slot fixture](../../tests/unit/queues/chunk/growing_boundary.rs)
+publishes LINK while the first item is unread, takes and clears that item,
+then follows LINK at the same logical head. This checked schedule owns both
+roles. The concurrent growing slot loop still needs to supply these rights.
+
 The [cold consumer handoff](../../src/queues/core/assembly/growing_handoff.rs)
 borrows the original predecessor while following its acquired LINK.
 The [sealed slot clear](../../src/queues/chunk/link_clear.rs) checks the
