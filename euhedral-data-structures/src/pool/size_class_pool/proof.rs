@@ -4,3 +4,4 @@
 mod verus;
 
 pub use verus::ReturnRights;
+pub(super) use verus::{PairChain, SlotPair};

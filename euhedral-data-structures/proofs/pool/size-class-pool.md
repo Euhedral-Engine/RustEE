@@ -112,6 +112,32 @@ holds each pair until it is returned, including if the callback unwinds.
 These obligations also apply when the head changes representation while
 an operation is delayed.
 
+## Paired custody
+
+The [pair chain model](../src/pool/size_class_pool/proof/verus/custody.rs)
+holds the published value lease and the link permission of one index as a
+single pair, one pair for each index of a stack or detached chain. Both
+parts are held at the chain's view, and the link's successor is the next
+index of the chain. Pushing a pair requires that its link names the
+previous top as successor and installs it as the new top. Popping gives
+back exactly the top pair, held at the popper's view, and the remaining
+chain no longer holds that index. Detaching moves the whole chain, in
+order, and leaves the stack empty. No step splits a pair or yields it
+twice.
+
+The class stack's functions are not yet proven, and a proven function
+cannot call them. The model therefore states what it needs from them:
+
+- Push consumes the pair and the reserved actor of the index, and the
+  stack's published view then contains the pusher's view and the previous
+  chain's view.
+- Pop acquires and detach acquires and releases. The returned view
+  contains the stack's published view, and the pair returned for an index
+  is the pair stored for that index.
+- The stack carries the pair as an opaque per-index payload beside its link
+  owner. Detach returns the payloads in chain order, and each index's actor
+  arrives as returning, ready for the checked slot return.
+
 ## Drain return rights
 
 The caller uses the startup issuer to preissue a batch of independent

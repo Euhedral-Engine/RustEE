@@ -4,6 +4,10 @@
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
+mod custody;
+
+pub(in crate::pool::size_class_pool) use custody::{PairChain, SlotPair};
+
 use super::super::{CreditCall, CreditRequest, SizeClassPool, SizeClassPoolInitial};
 
 verus! {
