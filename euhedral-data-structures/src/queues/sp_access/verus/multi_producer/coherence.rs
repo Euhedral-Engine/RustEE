@@ -32,14 +32,6 @@ pub(in crate::queues) open spec fn seen_by(point: AtomicPointsTo<i64>, view: Thr
     point.get_timestamp(view) matches Some(seen) && c <= seen
 }
 
-/// No tail write above `s` carries the resizing bit.
-pub(in crate::queues) closed spec fn all_unfrozen_after(
-    tails: MpTailHistory, tail: AtomicPointsTo<i64>, s: nat,
-) -> bool {
-    forall |t: nat| #![trigger tails.positions().contains_key(t)]
-        s < t && tails.positions().contains_key(t) ==> tail.hist().value(t) & RESIZING == 0
-}
-
 /// No epoch write has a smaller stamp than `e`.
 pub(in crate::queues) closed spec fn first_install(epochs: MpEpochHistory, e: nat) -> bool {
     forall |x: nat| #![trigger epochs.positions().contains_key(x)]
@@ -112,49 +104,26 @@ pub(in crate::queues) closed spec fn coherent(
             ==> tails.positions()[s] % 2 == 0
     &&& forall |e: nat| #![trigger epochs.positions()[e]]
         epochs.positions().contains_key(e) ==> epochs.positions()[e] % 2 == 0
-    // A tail write of the current open stretch (unfrozen, with no frozen write above it) carries
-    // a view that has seen the latest install: the reopening store publishes the installer's
-    // view, and every claim or freeze after it takes over the view of the write it read.
-    &&& forall |s: nat| #![trigger tails.positions().contains_key(s)]
-        tails.positions().contains_key(s) && tail.hist().value(s) & RESIZING == 0
-        && all_unfrozen_after(tails, tail, s)
-            ==> seen_by(epoch, tail.hist().thread_view(s), epochs.installed())
     &&& installs_seen(tails, tail, epochs, epoch, window)
 }
 
-/// A view that has seen a tail write of the current open stretch has seen the latest install.
-pub(in crate::queues) proof fn open_stretch_sees_install(
-    tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
-    epoch: AtomicPointsTo<i64>, window: int, s: nat, view: ThreadView,
-)
-    requires
-        coherent(tails, tail, epochs, epoch, window),
-        tails.positions().contains_key(s), tail.hist().value(s) & RESIZING == 0,
-        all_unfrozen_after(tails, tail, s), view.contains(tail.hist().thread_view(s)),
-    ensures epochs.sees_install(epoch, view),
-{
-    epoch.get_timestamp_monotonic(view, tail.hist().thread_view(s));
-}
-
-/// The latest tail write, when unfrozen, is in the open stretch.
+/// A view that has seen the latest tail write, when unfrozen, has seen the latest install.
 pub(in crate::queues) proof fn tip_sees_install(
     tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
     epoch: AtomicPointsTo<i64>, window: int, view: ThreadView,
 )
     requires
-        tails.valid(tail), coherent(tails, tail, epochs, epoch, window),
+        tails.valid(tail), epochs.valid(epoch), coherent(tails, tail, epochs, epoch, window),
         tail.hist().value(tails.tip()) & RESIZING == 0,
         view.contains(tail.hist().thread_view(tails.tip())),
     ensures epochs.sees_install(epoch, view),
 {
-    tails.positions_cover(tail);
-    assert forall |t: nat| #![trigger tails.positions().contains_key(t)]
-        tails.tip() < t && tails.positions().contains_key(t)
-        implies tail.hist().value(t) & RESIZING == 0 by {
-        assert(tail.hist().contains_timestamp(t));
-    };
-    assert(all_unfrozen_after(tails, tail, tails.tip()));
-    open_stretch_sees_install(tails, tail, epochs, epoch, window, tails.tip(), view);
+    epochs.positions_cover(epoch);
+    unfrozen_tip_sees_all(tails, tail, epochs, epoch, window, view);
+    assert(epochs.positions().contains_key(epochs.installed()));
+    assert(install_stamp(epochs, epochs.installed()));
+    assert(first_install(epochs, epochs.installed()) || install_stamp(epochs, epochs.installed()));
+    assert(seen_by(epoch, view, epochs.installed()));
 }
 
 /// The latest tail write, when unfrozen, has seen every install.
@@ -505,40 +474,6 @@ pub(in crate::queues) proof fn unfrozen_append_keeps(
             assert(after.hist().thread_view(s) == tail.hist().thread_view(s));
         }
     };
-    assert forall |s: nat| #![trigger after_tails.positions().contains_key(s)]
-        after_tails.positions().contains_key(s) && after.hist().value(s) & RESIZING == 0
-        && all_unfrozen_after(after_tails, after, s)
-        implies seen_by(epoch, after.hist().thread_view(s), epochs.installed())
-    by {
-        if s == write {
-            assert(after.hist().thread_view(write) == message);
-            if tail.hist().value(tails.tip()) & RESIZING == 0 {
-                assert(tails.positions().contains_key(tails.tip()));
-                assert(all_unfrozen_after(tails, tail, tails.tip())) by {
-                    assert forall |t: nat| #![trigger tails.positions().contains_key(t)]
-                        tails.tip() < t && tails.positions().contains_key(t)
-                        implies tail.hist().value(t) & RESIZING == 0 by {
-                        assert(tail.hist().contains_timestamp(t));
-                    };
-                };
-                epoch.get_timestamp_monotonic(message, tail.hist().thread_view(tails.tip()));
-            } else {
-                epoch.get_timestamp_monotonic(message, carried);
-            }
-        } else {
-            assert(tails.positions().contains_key(s));
-            assert(after.hist().value(s) == tail.hist().value(s));
-            assert(after.hist().thread_view(s) == tail.hist().thread_view(s));
-            assert(all_unfrozen_after(tails, tail, s)) by {
-                assert forall |t: nat| #![trigger tails.positions().contains_key(t)]
-                    s < t && tails.positions().contains_key(t)
-                    implies tail.hist().value(t) & RESIZING == 0 by {
-                    assert(after_tails.positions().contains_key(t));
-                    assert(after.hist().value(t) == tail.hist().value(t));
-                };
-            };
-        }
-    };
     assert(!tails.positions().contains_key(write));
     assert(sees_all_installs(epochs, epoch, message)) by {
         if tail.hist().value(tails.tip()) & RESIZING == 0 {
@@ -667,21 +602,6 @@ pub(in crate::queues) proof fn frozen_append_keeps(
         assert(tails.positions().contains_key(s));
         assert(after.hist().value(s) == tail.hist().value(s));
         assert(after.hist().thread_view(s) == tail.hist().thread_view(s));
-    };
-    assert forall |s: nat| #![trigger after_tails.positions().contains_key(s)]
-        after_tails.positions().contains_key(s) && after.hist().value(s) & RESIZING == 0
-        && all_unfrozen_after(after_tails, after, s)
-        implies seen_by(epoch, after.hist().thread_view(s), epochs.installed())
-    by {
-        assert(s != write);
-        assert(s < write) by {
-            assert(tails.positions().contains_key(s));
-            tails.positions_cover(tail);
-            assert(tail.hist().contains_timestamp(s));
-            assert(s <= tails.tip());
-        };
-        assert(after_tails.positions().contains_key(write));
-        assert(after.hist().value(write) & RESIZING != 0);
     };
     assert(!tails.positions().contains_key(write));
     unfrozen_tip_sees_all(tails, tail, epochs, epoch, window, message);
@@ -876,23 +796,6 @@ pub(in crate::queues) proof fn epoch_append_keeps(
             assert(epochs.positions().contains_key(e));
         }
     };
-    assert forall |s: nat| #![trigger tails.positions().contains_key(s)]
-        tails.positions().contains_key(s) && tail.hist().value(s) & RESIZING == 0
-        && all_unfrozen_after(tails, tail, s)
-        implies seen_by(after, tail.hist().thread_view(s), after_epochs.installed())
-    by {
-        if after_epochs.installed() == epochs.installed() {
-            epoch.get_timestamp_loc(after, tail.hist().thread_view(s));
-        } else {
-            assert(s < tails.tip()) by {
-                tails.positions_cover(tail);
-            assert(tail.hist().contains_timestamp(s));
-            assert(s <= tails.tip());
-            };
-            assert(tails.positions().contains_key(tails.tip()));
-            assert(tail.hist().value(tails.tip()) & RESIZING != 0);
-        }
-    };
     assert forall |view: ThreadView, e: nat| #![trigger seen_by(after, view, e)]
         seen_by(epoch, view, e) implies seen_by(after, view, e)
     by {
@@ -935,36 +838,6 @@ pub(in crate::queues) proof fn same_ticket_same_position(value: i64, a: int, b: 
             a - b == TICKET_PERIOD * (qa - qb),
             -TICKET_PERIOD < a - b < TICKET_PERIOD,
             TICKET_PERIOD > 0;
-}
-
-/// Within the no-wrap bound, every epoch write that holds one value has one logical position.
-///
-/// A renewal can write the same value again with the same position while the tail is frozen, so
-/// the stamp is not unique. The position is.
-pub(in crate::queues) proof fn epoch_value_fixes_position(
-    epochs: MpEpochHistory, epoch: AtomicPointsTo<i64>, view: ThreadView, value: i64, a: nat, b: nat,
-)
-    requires
-        epochs.valid(epoch), epoch_no_wrap(epochs, epoch, view),
-        epoch.hist().get_value(a) == Some(value), epoch.hist().get_value(b) == Some(value),
-        epoch.get_timestamp(view) matches Some(floor) ==> floor <= a && floor <= b,
-    ensures epochs.positions()[a] == epochs.positions()[b],
-{
-    epochs.positions_cover(epoch);
-    let oldest = choose |oldest: nat| #![trigger epochs.before_recurrence(oldest)]
-        epochs.before_recurrence(oldest) && match epoch.get_timestamp(view) {
-            Some(floor) => oldest <= floor,
-            None => oldest == 0,
-        };
-    assert(oldest <= a && oldest <= b);
-    assert(epoch.hist().contains_timestamp(a) && epoch.hist().contains_timestamp(b));
-    assert(epoch.hist().contains_timestamp(epochs.tip()));
-    if oldest < a { assert(epochs.positions()[oldest] <= epochs.positions()[a]); }
-    if oldest < b { assert(epochs.positions()[oldest] <= epochs.positions()[b]); }
-    if a < epochs.tip() { assert(epochs.positions()[a] <= epochs.positions()[epochs.tip()]); }
-    if b < epochs.tip() { assert(epochs.positions()[b] <= epochs.positions()[epochs.tip()]); }
-    assert(epoch.hist().value(a) == value && epoch.hist().value(b) == value);
-    same_ticket_same_position(value, epochs.positions()[a], epochs.positions()[b]);
 }
 
 /// Two epoch writes of one value at or above a stamp within one period of the tip share a

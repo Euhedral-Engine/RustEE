@@ -353,7 +353,7 @@ pub(in crate::queues) proof fn update_sees_install(
     new_view: ThreadView, current: i64, stored: i64, event: UpdateData,
 )
     requires
-        tails.valid(tail), coherent(tails, tail, epochs, epoch, window),
+        tails.valid(tail), epochs.valid(epoch), coherent(tails, tail, epochs, epoch, window),
         update_success(tail, after, old_view, new_view, current, stored, Ordering::AcqRel, event),
         tails.tip() == event.load_timestamp, current & RESIZING == 0,
     ensures epochs.sees_install(epoch, new_view),
