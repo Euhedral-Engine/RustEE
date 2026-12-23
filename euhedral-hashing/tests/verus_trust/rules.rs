@@ -67,6 +67,7 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::float::FloatBitsProperties",
     "vstd::invariant::InvariantPredicate",
     "vstd::invariant::OpenInvariantCredit",
+    "vstd::invariant::create_open_invariant_credit",
     "vstd::modes::tracked_swap",
     "vstd::multiset::Multiset",
     "vstd::multiset::group_multiset_axioms",
