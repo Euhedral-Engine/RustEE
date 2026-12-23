@@ -41,18 +41,28 @@ impl<T, S: SlotStorage<T>> Chunk<T, S> {
     pub(in crate::queues) closed spec fn slot_values(&self) -> Seq<S> { self.slots@ }
 
     /// The item of every publication left in the terminal packet, by ticket.
-    pub(in crate::queues::chunk) closed spec fn terminal_items(&self) -> Map<int, S::Item> {
+    pub(in crate::queues) closed spec fn terminal_items(&self) -> Map<int, S::Item> {
         match self.terminal@ {
             Some((state, view)) => S::items(state),
             None => Map::empty(),
         }
     }
 
+    /// A boxed slice never holds more slots than a `usize` counts.
+    #[inline(always)]
+    pub(in crate::queues) fn slot_count_fits(&self)
+        ensures self.slot_values().len() <= usize::MAX,
+        opens_invariants none
+        no_unwind
+    {
+        let _count = self.slots.len();
+    }
+
     pub(in crate::queues) closed spec fn terminal_empty(&self) -> bool {
         self.terminal@.is_none()
     }
 
-    pub(in crate::queues::chunk) closed spec fn terminal_ready(&self) -> bool {
+    pub(in crate::queues) closed spec fn terminal_ready(&self) -> bool {
         &&& self.slot_values().len() <= usize::MAX
         &&& self.terminal@ matches Some((state, view)) && S::suffix(self.slot_values(), state, 0, view@)
     }
@@ -100,6 +110,7 @@ impl<T, S: SlotStorage<T>> Chunk<T, S> {
         )
         ensures
             (*result).slot_values().len() == len,
+            result.terminal_empty(),
             (*result).successor_location() == entered.3@.loc(),
             entered.3@.hist().is_singleton(entered.5@, (ptr::null_mut::<Self>(), entered.4@@)),
             entered.3@.get_timestamp(entered.4@@) == Some(entered.5@),

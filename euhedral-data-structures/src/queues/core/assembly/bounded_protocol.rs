@@ -144,6 +144,25 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         }
     }
 
+    /// Moves the bounded protocol out of the exclusively owned Core; the rest of the Core is unchanged.
+    #[inline(always)]
+    #[allow(dead_code, reason = "the checked bounded destructor dispatch is composed separately")]
+    pub(in crate::queues) fn take_bounded_protocol(&mut self) -> (protocol: Tracked<S::BoundedProtocol>)
+        requires !old(self).without_bounded_protocol(),
+        ensures
+            protocol@ == old(self).bounded_state(),
+            forall |pointer: *mut crate::queues::chunk::Chunk<T, S>, slots: Seq<S>| #[trigger] final(self).retains_first_chunk(pointer, slots)
+                == old(self).retains_first_chunk(pointer, slots),
+            final(self).initial_allocation_view() == old(self).initial_allocation_view(),
+            final(self).head_chunk_id() == old(self).head_chunk_id(),
+            final(self).tail_chunk_loc() == old(self).tail_chunk_loc(),
+        opens_invariants none
+        no_unwind
+    {
+        proof { use_type_invariant(&*self); }
+        Tracked(self.bounded_protocol.borrow_mut().tracked_take())
+    }
+
     pub(super) proof fn expose_bounded_state(&self)
         ensures
             self.without_bounded_protocol() == self.bounded_protocol@.is_none(),

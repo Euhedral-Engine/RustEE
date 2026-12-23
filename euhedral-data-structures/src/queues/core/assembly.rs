@@ -572,6 +572,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             first == lease.pointer(),
             first.addr() != 0,
             lease.chunk_value().slot_values().len() == config.ring_layout().slots(),
+            lease.chunk_value().terminal_empty(),
             S::slots_initialized(lease.chunk_value().slot_values(), slot_custody),
             ready@.contains(lease.initialized_at()),
             next.loc() == lease.chunk_value().successor_location(),

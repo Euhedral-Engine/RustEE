@@ -1092,8 +1092,11 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         .iter()
         .filter(|token| token.text == "install_terminal")
         .count();
-    let expected_terminal_install_sites =
-        usize::from(file == "queues/chunk/assembly/retirement.rs");
+    let expected_terminal_install_sites = usize::from(
+        file == "queues/chunk/assembly/retirement.rs"
+            || file == "queues/chunk/tagged_payload/bounded_teardown.rs"
+            || file == "queues/chunk/compact_payload/bounded_teardown.rs",
+    );
     if terminal_install_sites != expected_terminal_install_sites {
         problems.push((
             1,

@@ -3,6 +3,7 @@
 
 mod bounded_poll;
 pub(super) mod bounded_release;
+mod bounded_teardown;
 mod claim_front;
 #[cfg(verus_keep_ghost)]
 pub(super) mod held_front;

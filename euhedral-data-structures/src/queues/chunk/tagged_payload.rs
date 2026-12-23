@@ -115,6 +115,7 @@ use vstd::cell::pcell_maybe_uninit::PointsTo;
 
 mod bounded_poll;
 mod bounded_release;
+mod bounded_teardown;
 
 #[cfg(verus_keep_ghost)]
 pub(in crate::queues) mod physical;
