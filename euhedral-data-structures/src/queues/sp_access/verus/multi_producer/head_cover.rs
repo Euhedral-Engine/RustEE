@@ -5,7 +5,7 @@
 //! A consumer publishes a head only after it has acquired the release store of every slot
 //! below it, and that store follows the producer's tail write that granted the place. The
 //! consumer side states this as `head_covered`: the message view of each head write contains
-//! an unfrozen tail write whose logical position is at least the head's. The consumer
+//! the view of an unfrozen tail write whose logical position is at least the head's. The consumer
 //! discharges the append premise of `head_append_keeps` when it publishes a head.
 
 use euhedral_weak_memory::atomic_weak::{
@@ -14,9 +14,7 @@ use euhedral_weak_memory::atomic_weak::{
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::prelude::*;
 
-use super::coherence::{
-    coherent, epoch_value_fixes_position_from, seen_by, unfrozen_below_epoch_tip,
-};
+use super::coherence::{coherent, epoch_value_fixes_position_from, unfrozen_below_epoch_tip};
 use super::{MpEpochHistory, MpTailHistory};
 use crate::queues::queue_utils::RESIZING;
 use crate::queues::sp_access::verus::HeadRight;
@@ -27,7 +25,8 @@ verus! {
 
 broadcast use group_view_history;
 
-/// Every head write's message view contains an unfrozen tail write at or above its position.
+/// Every head write's message view contains the view of an unfrozen tail write at or above its
+/// position.
 pub(in crate::queues) closed spec fn head_covered(
     tails: MpTailHistory, tail: AtomicPointsTo<i64>, head: HeadRight,
 ) -> bool {
@@ -35,7 +34,7 @@ pub(in crate::queues) closed spec fn head_covered(
         head.positions().contains_key(h) ==> exists |t: nat| #![trigger tails.positions()[t]]
             tails.positions().contains_key(t) && tail.hist().value(t) & RESIZING == 0
             && head.positions()[h] <= tails.positions()[t]
-            && seen_by(tail, head.word().hist().thread_view(h), t)
+            && head.word().hist().thread_view(h).contains(tail.hist().thread_view(t))
 }
 
 /// A head write is less than one period below the latest epoch position, as seen from a view
@@ -61,20 +60,21 @@ pub(in crate::queues) proof fn head_covered_initial(
         head.positions().dom() == set![first],
         tails.positions().contains_key(covering), tail.hist().value(covering) & RESIZING == 0,
         head.positions()[first] <= tails.positions()[covering],
-        seen_by(tail, head.word().hist().thread_view(first), covering),
+        head.word().hist().thread_view(first).contains(tail.hist().thread_view(covering)),
     ensures head_covered(tails, tail, head),
 {
     assert forall |h: nat| #![trigger head.positions()[h]]
         head.positions().contains_key(h) implies exists |t: nat| #![trigger tails.positions()[t]]
             tails.positions().contains_key(t) && tail.hist().value(t) & RESIZING == 0
             && head.positions()[h] <= tails.positions()[t]
-            && seen_by(tail, head.word().hist().thread_view(h), t)
+            && head.word().hist().thread_view(h).contains(tail.hist().thread_view(t))
     by {
         assert(h == first);
     };
 }
 
-/// A head write whose storing view contains a tail write at or above it keeps the heads covered.
+/// A head write whose storing view contains the view of a tail write at or above it keeps the
+/// heads covered.
 pub(in crate::queues) proof fn head_append_keeps(
     tails: MpTailHistory, tail: AtomicPointsTo<i64>, head: HeadRight, after: HeadRight,
     stored: i64, write: nat, message: ThreadView, covering: nat,
@@ -86,14 +86,14 @@ pub(in crate::queues) proof fn head_append_keeps(
         forall |h: nat| head.positions().contains_key(h) ==> #[trigger] after.positions()[h] == head.positions()[h],
         tails.positions().contains_key(covering), tail.hist().value(covering) & RESIZING == 0,
         after.positions()[write] <= tails.positions()[covering],
-        seen_by(tail, message, covering),
+        message.contains(tail.hist().thread_view(covering)),
     ensures head_covered(tails, tail, after),
 {
     assert forall |h: nat| #![trigger after.positions()[h]]
         after.positions().contains_key(h) implies exists |t: nat| #![trigger tails.positions()[t]]
             tails.positions().contains_key(t) && tail.hist().value(t) & RESIZING == 0
             && after.positions()[h] <= tails.positions()[t]
-            && seen_by(tail, after.word().hist().thread_view(h), t)
+            && after.word().hist().thread_view(h).contains(tail.hist().thread_view(t))
     by {
         if h == write {
             assert(after.word().hist().thread_view(write) == message);
@@ -102,7 +102,7 @@ pub(in crate::queues) proof fn head_append_keeps(
             let t = choose |t: nat| #![trigger tails.positions()[t]]
                 tails.positions().contains_key(t) && tail.hist().value(t) & RESIZING == 0
                 && head.positions()[h] <= tails.positions()[t]
-                && seen_by(tail, head.word().hist().thread_view(h), t);
+                && head.word().hist().thread_view(h).contains(tail.hist().thread_view(t));
             assert(after.word().hist().thread_view(h) == head.word().hist().thread_view(h));
         }
     };
@@ -186,7 +186,7 @@ pub(in crate::queues) proof fn head_covered_at(
         exists |t: nat| #![trigger tails.positions()[t]]
             tails.positions().contains_key(t) && tail.hist().value(t) & RESIZING == 0
             && head.positions()[h] <= tails.positions()[t]
-            && seen_by(tail, head.word().hist().thread_view(h), t),
+            && head.word().hist().thread_view(h).contains(tail.hist().thread_view(t)),
 {
 }
 
@@ -206,27 +206,27 @@ pub(in crate::queues) proof fn head_covered_after_tail_write(
         head.positions().contains_key(h) implies exists |t: nat| #![trigger after_tails.positions()[t]]
             after_tails.positions().contains_key(t) && after.hist().value(t) & RESIZING == 0
             && head.positions()[h] <= after_tails.positions()[t]
-            && seen_by(after, head.word().hist().thread_view(h), t)
+            && head.word().hist().thread_view(h).contains(after.hist().thread_view(t))
     by {
         assert(head.positions().contains_key(h));
         head_covered_at(tails, tail, head, h);
         let t = choose |t: nat| #![trigger tails.positions()[t]]
             tails.positions().contains_key(t) && tail.hist().value(t) & RESIZING == 0
             && head.positions()[h] <= tails.positions()[t]
-            && seen_by(tail, head.word().hist().thread_view(h), t);
+            && head.word().hist().thread_view(h).contains(tail.hist().thread_view(t));
         tails.positions_cover(tail);
         assert(tail.hist().contains_timestamp(t));
         assert(!tail.hist().contains_timestamp(write));
         assert(t != write);
         assert(after.hist().value(t) == tail.hist().value(t));
         assert(after_tails.positions().contains_key(t));
-        tail.get_timestamp_loc(after, head.word().hist().thread_view(h));
+        assert(after.hist().thread_view(t) == tail.hist().thread_view(t));
         assert(after_tails.positions()[t] == tails.positions()[t]);
         assert(after.hist().value(t) & RESIZING == 0);
-        assert(seen_by(after, head.word().hist().thread_view(h), t));
+        assert(head.word().hist().thread_view(h).contains(after.hist().thread_view(t)));
         assert(after_tails.positions().contains_key(t) && after.hist().value(t) & RESIZING == 0
             && head.positions()[h] <= after_tails.positions()[t]
-            && seen_by(after, head.word().hist().thread_view(h), t));
+            && head.word().hist().thread_view(h).contains(after.hist().thread_view(t)));
     };
 }
 
@@ -301,7 +301,7 @@ pub(in crate::queues) proof fn renewal_distance(
         let covering = choose |t: nat| #![trigger tails.positions()[t]]
             tails.positions().contains_key(t) && tail.hist().value(t) & RESIZING == 0
             && head.positions()[head_stamp] <= tails.positions()[t]
-            && seen_by(tail, head.word().hist().thread_view(head_stamp), t);
+            && head.word().hist().thread_view(head_stamp).contains(tail.hist().thread_view(t));
         unfrozen_below_epoch_tip(tails, tail, epochs, epoch, window, covering);
     };
 }
