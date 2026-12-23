@@ -24,7 +24,7 @@ pub(super) fn prefix_fill_source_problems(
             (
                 tokens,
                 "mp_reserve",
-                "4f93df9bec4b546b1c4d1c719793d5c0eeaff26ee0ea3b8d0b95c2f0cbc17de4",
+                "e999441c2d1ec5320c681d08af7a3ad704ee76a5edae10059632c35de16ab9cd",
             ),
         ],
         "euhedral-data-structures/src/queues/vec_prefix.rs" => &[(
@@ -79,6 +79,18 @@ fn queue_fill_uses_the_reserved_prefix_and_publishes_each_item() {
             "core.rs",
             "count: INCREMENT,",
             "count: 2 * INCREMENT,",
+            "mp_reserve",
+        ),
+        (
+            "core.rs",
+            "\n                    let Some(growing) = self.growing() else {",
+            "\n                    let growing = self.growing().unwrap(); if false {",
+            "mp_reserve",
+        ),
+        (
+            "core.rs",
+            "let tail = self.tail.mp_observe();",
+            "let _ = self.shared.pool.pop(); let tail = self.tail.mp_observe();",
             "mp_reserve",
         ),
         (

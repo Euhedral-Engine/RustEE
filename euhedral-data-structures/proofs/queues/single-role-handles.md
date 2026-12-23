@@ -81,6 +81,23 @@ Capacity reporting alone does not establish admission, offer or size.
 The Rust `Clone` and `with_max_consume_batch` wrappers have
 [native coverage](../../tests/multi_consumer_queues.rs) only.
 
+A bounded `offer` uses the existing slots. The
+[checked growth decision](../../src/queues/core/assembly/growth.rs)
+returns `None` exactly when the core is bounded. Otherwise it returns a
+private receiver for that same unbounded core. Acquiring a fresh or pooled
+chunk, linking it and installing it as the producer's new chunk require
+that receiver.
+
+The [offer dispatch audit](../../../euhedral-hashing/tests/verus_trust/rules.rs)
+checks the plain Rust calls from both public offers into the core. A single
+producer with exhausted credit returns from the bounded branch after the
+credit check. The [multi-producer reservation](../../../euhedral-hashing/tests/verus_trust/prefix_fill.rs)
+retries or reports full on the bounded branch before any freeze or resize.
+Both paths publish into the current chunk on ordinary success. These source
+checks rely on review for name resolution and the provenance of raw chunk
+pointers. Verus checks the growth decision and receiver invariant. It does
+not verify the full offer bodies, admission limits or FIFO through these calls.
+
 [Owned state](../sync/owned.md) expresses the transfer requirement as local
 `ViewSeen` evidence covering the previous owner's view. The proof of a moved
 handle's readiness uses the receiver's view from a matching Acquire. The

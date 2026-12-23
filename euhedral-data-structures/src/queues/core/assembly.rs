@@ -11,6 +11,7 @@ mod bounded_protocol;
 mod bounded_refresh;
 mod bounded_retirement;
 mod growing_handoff;
+pub(super) mod growth;
 mod producer_credit;
 mod producer_slot;
 #[cfg(verus_keep_ghost)]
