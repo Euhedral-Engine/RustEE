@@ -13,6 +13,12 @@ prefix before discarding any items and releases precisely the acquired
 claims on refusal or unwind. The [partition adapter](../../src/queues/queue/consumer_claims/trusted.rs)
 still ties those rights to the native queue and invokes its discard.
 
+The public single-queue clear states what it observed: one claim attempt on
+that queue with the result it returned, and, when the claim was taken, the
+queue in both its acquired and its released claims. A refused clear lists no
+acquired or released claim. A clear that returns without trying the claim does
+not verify.
+
 A multi-consumer clear drains the available FIFO prefix of each claimed
 queue. A single consumer repeats its drain until one takes no items.
 An unpublished front item can end either clear with later items still

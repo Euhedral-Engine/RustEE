@@ -270,12 +270,18 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     /// Drains the available FIFO prefix under one consumer claim. An unpublished front item
     /// ends the drain and leaves later items queued.
     /// Returns false without draining if a consumer is active.
-    #[verus_spec(
-        with Tracked(permit): Tracked<ClearPermit<Self>>
+    #[verus_spec(cleared =>
+        with Tracked(permit): Tracked<ClearPermit<Self>> -> observed: Ghost<ClearObservation<Self>>
         requires permit.consumers() == seq![*self],
+        ensures
+            observed@.0 == seq![(*self, cleared)],
+            cleared ==> observed@.1 == seq![*self] && observed@.2 == seq![*self],
+            !cleared ==> observed@.1.len() == 0 && observed@.2.len() == 0,
     )]
     #[inline]
     pub fn clear(&self) -> bool {
-        verus_exec_expr!(clear_all(singleton(self), Tracked(permit)).0)
+        let (cleared, _observed) = self.clear_single_observed();
+        proof_with! { |= _observed }
+        cleared
     }
 }
