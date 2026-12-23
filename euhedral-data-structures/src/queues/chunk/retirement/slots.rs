@@ -3,8 +3,8 @@
 
 #[cfg(verus_keep_ghost)]
 use super::packet::{
-    CompactKey, CompactParts, TaggedKey, TaggedParts, advance_scan, compact_key, remaining_from,
-    tagged_key,
+    CompactHeld, CompactKey, CompactParts, TaggedKey, TaggedParts, advance_held, advance_scan,
+    compact_key, held_matches, held_ticket, remaining_from, tagged_key,
 };
 use super::sealed::{CleanupKey, SlotRetirement};
 use crate::cleanup::Dropped;
@@ -21,7 +21,7 @@ use crate::queues::chunk::{CompactPointer, PointerSlot, TaggedSlot};
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::{EMPTY, FULL, LINK_ADDRESS};
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::bounded_physical::terminal::{take_terminal, terminal_valid};
+use crate::queues::verus::bounded_physical::terminal::{take_held, take_terminal, terminal_valid};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ThreadView;
 use euhedral_weak_memory::thread_view::ViewSeen;
@@ -32,7 +32,7 @@ verus! {
 pub(in crate::queues::chunk) proof fn pack_tagged<T>(
     slots: Seq<TaggedSlot<T>>, key: TaggedKey<T>, tracked state: TaggedParts<T>, seen: ThreadView,
 ) -> (tracked packet: TaggedTerminal<T>)
-    requires tagged_key(slots, key), terminal_valid(key, state, seen), remaining_from(key, state, 0),
+    requires tagged_key(slots, key), terminal_valid(key, state, seen, None), remaining_from(key, state, 0, None),
     ensures
         TaggedSlot::<T>::suffix(slots, packet, 0, seen),
         TaggedSlot::<T>::items(packet).dom() == state.1.dom(),
@@ -49,8 +49,8 @@ impl<T> SlotRetirement for TaggedSlot<T> {
     closed spec fn suffix(original: Seq<Self>, terminal: Self::Terminal, first: int, seen: ThreadView) -> bool {
         let key = terminal.key;
         &&& tagged_key(original, key)
-        &&& terminal_valid(key, terminal.state, seen)
-        &&& remaining_from(key, terminal.state, first)
+        &&& terminal_valid(key, terminal.state, seen, None)
+        &&& remaining_from(key, terminal.state, first, None)
     }
 
     closed spec fn drained(terminal: Self::Terminal) -> bool {
@@ -114,8 +114,8 @@ fn drop_tagged_terminal<T>(
         let ghost index = _index@;
         let tracked TaggedTerminal { key, state } = _state.get();
         let tracked view = _view.get();
-        let tracked (rest, point, tip, result) = take_terminal(key, state, index, view@);
-        advance_scan(key, state, rest, index, view@);
+        let tracked (rest, point, tip, result) = take_terminal(key, state, index, view@, None);
+        advance_scan(key, state, rest, index, view@, None);
         let tracked readable = if result is Ok {
             let tracked full = result.tracked_unwrap();
             let ghost receipt = state.3@.0[index].1;
@@ -144,15 +144,20 @@ verus! {
 
 pub(in crate::queues::chunk) proof fn pack_compact<T: CompactPointer>(
     slots: Seq<PointerSlot<T>>, key: CompactKey<T>, tracked state: CompactParts<T>, seen: ThreadView,
+    tracked held: Option<CompactHeld<T>>,
 ) -> (tracked packet: CompactTerminal<T>)
-    requires compact_key(slots, key), terminal_valid(key, state, seen), remaining_from(key, state, 0),
+    requires
+        compact_key(slots, key), terminal_valid(key, state, seen, held_ticket(held)),
+        remaining_from(key, state, 0, held_ticket(held)), held_matches(slots, key, state, held),
     ensures
         PointerSlot::<T>::suffix(slots, packet, 0, seen),
-        PointerSlot::<T>::items(packet).dom() == state.1.dom(),
-        forall |t: int| #[trigger] state.1.contains_key(t)
+        forall |t: int| #[trigger] PointerSlot::<T>::items(packet).contains_key(t)
+            <==> state.1.contains_key(t) || held_ticket(held) == Some(t),
+        forall |t: int| #[trigger] state.1.contains_key(t) && held_ticket(held) != Some(t)
             ==> PointerSlot::<T>::items(packet)[t] == packed_item(state.1[t].0),
+        held matches Some(h) ==> PointerSlot::<T>::items(packet)[h.ticket] == h.read.item(),
 {
-    CompactTerminal { key, state }
+    CompactTerminal { key, state, held }
 }
 
 impl<T: CompactPointer> SlotRetirement for PointerSlot<T> {
@@ -161,19 +166,26 @@ impl<T: CompactPointer> SlotRetirement for PointerSlot<T> {
 
     closed spec fn suffix(original: Seq<Self>, terminal: Self::Terminal, first: int, seen: ThreadView) -> bool {
         let key = terminal.key;
+        let held = held_ticket(terminal.held);
         &&& compact_key(original, key)
-        &&& terminal_valid(key, terminal.state, seen)
-        &&& remaining_from(key, terminal.state, first)
+        &&& terminal_valid(key, terminal.state, seen, held)
+        &&& remaining_from(key, terminal.state, first, held)
+        &&& held_matches(original, key, terminal.state, terminal.held)
     }
 
     closed spec fn drained(terminal: Self::Terminal) -> bool {
         let state = terminal.state;
         state.0.dom().is_empty() && state.1.dom().is_empty() && state.2.dom().is_empty()
+            && terminal.held is None
     }
 
     closed spec fn items(terminal: Self::Terminal) -> Map<int, Self::Item> {
         let tickets = terminal.state.1;
-        Map::new(tickets.dom(), |ticket: int| packed_item(tickets[ticket].0))
+        let kept = Map::new(tickets.dom(), |ticket: int| packed_item(tickets[ticket].0));
+        match terminal.held {
+            Some(h) => kept.insert(h.ticket, h.read.item()),
+            None => kept,
+        }
     }
 
     closed spec fn slot_ticket(terminal: Self::Terminal, index: int) -> Option<int> {
@@ -225,40 +237,60 @@ fn drop_compact_terminal<T: CompactPointer>(
         broadcast use euhedral_weak_memory::atomic_weak::group_view_history;
         let ghost slots = _slots@;
         let ghost index = _index@;
-        let tracked CompactTerminal { key, state } = _state.get();
+        let tracked CompactTerminal { key, state, held } = _state.get();
         let tracked view = _view.get();
-        let tracked (rest, point, tip, result) = take_terminal(key, state, index, view@);
-        advance_scan(key, state, rest, index, view@);
-        let ghost was_full = result is Ok;
-        let tracked readable = if result is Ok {
-            let tracked full = result.tracked_unwrap();
-            let ghost receipt = state.3@.0[index].1;
-            let ghost parts = full;
-            assert(parts == state.1[state.3@.0[index].0].0);
-            let tracked published = CompactPublication::unpack_recorded(slots, index, full, point, receipt);
-            assert(published.item() == packed_item(parts));
-            published.recorded_message(&*slot, point);
-            assert(receipt.word.addr() != 0 && receipt.word.addr() != LINK_ADDRESS);
-            let tracked access = published.access(&*slot, point, view);
-            assert(access.item() == packed_item(parts));
-            Some(access)
+        let ghost publication = state.3@.0;
+        let ghost held_at = publication.contains_key(index)
+            && Some(publication[index].0) == held_ticket(held);
+        let tracked rest;
+        let tracked point;
+        let ghost tip_stamp;
+        let tracked readable;
+        let tracked rest_held;
+        if held_at {
+            let tracked (left, word, stamp) = take_held(key, state, index, view@, publication[index].0);
+            advance_held(key, state, left, index, view@, publication[index].0);
+            rest = left;
+            point = word;
+            tip_stamp = stamp@;
+            let tracked CompactHeld { ticket: _ticket, read } = held.tracked_unwrap();
+            readable = Some(read);
+            rest_held = None;
         } else {
-            result.tracked_unwrap_err();
-            assert(point.hist().value(tip@).addr() == 0);
-            None
-        };
+            let tracked (left, word, stamp, result) = take_terminal(key, state, index, view@, held_ticket(held));
+            advance_scan(key, state, left, index, view@, held_ticket(held));
+            rest = left;
+            point = word;
+            tip_stamp = stamp@;
+            rest_held = held;
+            readable = if result is Ok {
+                let tracked full = result.tracked_unwrap();
+                let ghost receipt = state.3@.0[index].1;
+                let ghost parts = full;
+                assert(parts == state.1[state.3@.0[index].0].0);
+                let tracked published = CompactPublication::unpack_recorded(slots, index, full, point, receipt);
+                assert(published.item() == packed_item(parts));
+                published.recorded_message(&*slot, point);
+                assert(receipt.word.addr() != 0 && receipt.word.addr() != LINK_ADDRESS);
+                let tracked access = published.access(&*slot, point, view);
+                assert(access.item() == packed_item(parts));
+                Some(access)
+            } else {
+                result.tracked_unwrap_err();
+                assert(point.hist().value(tip_stamp).addr() == 0);
+                None
+            };
+        }
         assert(state.0[index].0.loc() == key.window.cells[index as int]);
         assert(point.loc() == slots[index as int].bounded_word());
         slot.bounded_word_is_tag();
-        let ghost before = CompactTerminal { key, state };
-        let ghost after = CompactTerminal { key, state: rest };
-        if was_full {
-            let ghost ticket = state.3@.0[index].0;
+        let ghost before = CompactTerminal { key, state, held };
+        let ghost after = CompactTerminal { key, state: rest, held: rest_held };
+        if publication.contains_key(index) {
+            let ghost ticket = publication[index].0;
             assert(PointerSlot::<T>::slot_ticket(before, index as int) == Some(ticket));
             assert(PointerSlot::<T>::items(before).contains_key(ticket));
             assert(PointerSlot::<T>::items(after) =~= PointerSlot::<T>::items(before).remove(ticket));
-            assert(readable matches Some(read) && read.item() == packed_item(state.1[ticket].0));
-            assert(PointerSlot::<T>::items(before)[ticket] == packed_item(state.1[ticket].0));
             assert(readable matches Some(read) && read.item() == PointerSlot::<T>::items(before)[ticket]);
         } else {
             assert(PointerSlot::<T>::slot_ticket(before, index as int) is None);
@@ -267,7 +299,7 @@ fn drop_compact_terminal<T: CompactPointer>(
     }
 
     proof_decl! { let tracked dropped; }
-    proof_with! { Tracked(point), Tracked(readable), Tracked(view), Ghost(tip@) => Tracked(dropped) }
+    proof_with! { Tracked(point), Tracked(readable), Tracked(view), Ghost(tip_stamp) => Tracked(dropped) }
     slot.drop_payload_if_full();
-    verus_exec_expr! { (Tracked(CompactTerminal { key, state: rest }), Tracked(dropped)) }
+    verus_exec_expr! { (Tracked(CompactTerminal { key, state: rest, held: rest_held }), Tracked(dropped)) }
 }

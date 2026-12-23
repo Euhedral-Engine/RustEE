@@ -92,7 +92,7 @@ fn cleanup_compact_chunk<T: CompactPointer>(chunk: &mut Chunk<T, PointerSlot<T>>
         let tracked state = prepare_complete(key, parts, reader, view@);
         assert(chunk.slot_values().len() == key.window.cells.len());
         assert(key.window.cells.len() <= usize::MAX);
-        let tracked terminal = pack_compact(chunk.slot_values(), key, state, view@);
+        let tracked terminal = pack_compact(chunk.slot_values(), key, state, view@, None);
         let tracked dropped: Map<int, Dropped<T>>;
     }
     verus_exec_expr! { chunk.install_terminal(Tracked(terminal), Tracked(view)) };

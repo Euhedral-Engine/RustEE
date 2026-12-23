@@ -630,7 +630,7 @@ impl<T: CompactPointer> CompactQuiescent<T> {
         let tracked state = prepare_complete(key, parts, reader.tracked_unwrap(), seen);
         assert(key.window.cells.len() == values.len());
         assert(key.window.cells.len() <= usize::MAX);
-        let tracked out = pack_compact(values, key, state, seen);
+        let tracked out = pack_compact(values, key, state, seen, None);
         assert(PointerSlot::<T>::items(out) =~= items);
         out
     }
