@@ -1,6 +1,8 @@
 // verus: proven
 //! Relates the current physical word to exclusive ownership of its checked-out links.
 
+pub(in crate::pool) mod access;
+
 use std::sync::atomic::Ordering;
 
 use euhedral_weak_memory::atomic_weak::*;
@@ -76,9 +78,10 @@ verus! {
 
 broadcast use group_view_history;
 
-pub(in crate::pool) type Owners = Map<u32, SlotCustody>;
+pub(in crate::pool) type SlotOwners = Map<u32, SlotCustody>;
+pub(in crate::pool) type Owners = (SlotOwners, access::WordRight);
 pub(in crate::pool) type Key = (CellId, nat, nat, u32, LinkDirectory, InstanceId, WordInitialization, InstanceId);
-pub(in crate::pool) type State = (AtomicPointsTo<u64>, bitmap_owners::resident);
+pub(in crate::pool) type State = (AtomicPointsTo<u64>, (bitmap_owners::resident, access::WordRight));
 
 pub(in crate::pool) open spec fn word_count(capacity: nat) -> nat {
     ((capacity + 63) / 64) as nat
@@ -121,14 +124,14 @@ pub(in crate::pool) open spec fn outside(
 }
 
 pub(in crate::pool) open spec fn valid_owners(
-    owners: Owners, directory: LinkDirectory, catalog: InstanceId, word: nat, width: u32, view: ThreadView,
+    owners: SlotOwners, directory: LinkDirectory, catalog: InstanceId, word: nat, width: u32, view: ThreadView,
 ) -> bool {
     forall|bit: u32| #[trigger] owners.dom().contains(bit) ==>
         bit < width && outside(owners[bit], directory, catalog, index(word, bit), view)
 }
 
 pub(in crate::pool) open spec fn matches_word(
-    owners: Owners, directory: LinkDirectory, catalog: InstanceId, word: nat, width: u32, bits: u64,
+    owners: SlotOwners, directory: LinkDirectory, catalog: InstanceId, word: nat, width: u32, bits: u64,
     view: ThreadView,
 ) -> bool {
     &&& valid_owners(owners, directory, catalog, word, width, view)
@@ -136,7 +139,7 @@ pub(in crate::pool) open spec fn matches_word(
 }
 
 pub(in crate::pool) open spec fn initial_owners(
-    owners: Owners, directory: LinkDirectory, catalog: InstanceId, word: nat, width: u32, full: bool,
+    owners: SlotOwners, directory: LinkDirectory, catalog: InstanceId, word: nat, width: u32, full: bool,
     view: ThreadView,
 ) -> bool {
     &&& valid_owners(owners, directory, catalog, word, width, view)
@@ -179,8 +182,9 @@ pub(in crate::pool) ghost struct WordInitialization {
     pub point: AtomicPointsTo<u64>,
     pub bits: u64,
     pub view: ThreadView,
-    pub owners: Owners,
+    pub owners: SlotOwners,
     pub full: bool,
+    pub access: InstanceId,
 }
 
 pub(in crate::pool) open spec fn initial_value(width: u32, full: bool) -> u64 {
@@ -188,7 +192,7 @@ pub(in crate::pool) open spec fn initial_value(width: u32, full: bool) -> u64 {
 }
 
 pub(in crate::pool) open spec fn indexed_owners(
-    local: Owners, original: Map<nat, SlotCustody>, word: nat,
+    local: SlotOwners, original: Map<nat, SlotCustody>, word: nat,
 ) -> bool {
     forall|bit: u32| #[trigger] local.dom().contains(bit) ==>
         original.dom().contains(index(word, bit)) && local[bit] == original[index(word, bit)]
@@ -204,7 +208,7 @@ pub(in crate::pool) proof fn carry_link(
 }
 
 pub(in crate::pool) proof fn carry_word(
-    owners: Owners, directory: LinkDirectory, catalog: InstanceId, word: nat, width: u32, before: ThreadView, after: ThreadView,
+    owners: SlotOwners, directory: LinkDirectory, catalog: InstanceId, word: nat, width: u32, before: ThreadView, after: ThreadView,
 )
     requires valid_owners(owners, directory, catalog, word, width, before), after.contains(before),
     ensures valid_owners(owners, directory, catalog, word, width, after),
@@ -317,7 +321,7 @@ pub(in crate::pool) proof fn extract_owners(
     tracked remaining: &mut Map<nat, SlotCustody>, original: Map<nat, SlotCustody>, directory: LinkDirectory,
     catalog: InstanceId,
     word: nat, capacity: nat, full: bool, initial: ThreadView, current: ThreadView,
-) -> (tracked owners: Owners)
+) -> (tracked owners: SlotOwners)
     requires
         word < word_count(capacity),
         pending_owners(*old(remaining), original, directory, catalog, index(word, 0), capacity, full, initial),
