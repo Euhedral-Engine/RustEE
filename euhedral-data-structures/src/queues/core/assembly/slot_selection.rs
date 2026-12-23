@@ -60,6 +60,7 @@ trait ObserveHeadSlot<T, S: SlotStorage<T>> {
 
 impl<T, S: SlotStorage<T>> Core<T, S> {
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     unsafe fn sc_slot_loop(
         &self, head: i64, Ghost(binding): Ghost<FirstChunkBinding<T, S>>,
         Tracked(shared): Tracked<&SelectionInvariant<S>>, Tracked(role): Tracked<&RoleRight>,
