@@ -73,28 +73,32 @@ These are the statements of the verified generic protocol (`Hook::register`,
 body breaks.
 
 - A refusal has a reason. A refused registration returns its callback
-  unchanged together with evidence of one of three things: the hook had fired
-  and the callback runs, so it is not refused; the slot held another callback
-  (its permit is the occupant); or the registration's claim failed and a
-  recheck then read the unfired initial value.
+  unchanged together with evidence of one of two things: the slot held another
+  callback (its permit is the occupant), or the registration's claim failed and
+  a recheck then read the unfired initial value. A registration that sees the
+  hook fired is never refused; it runs the callback.
 - "Already fired" is a fact. A registration or recheck that reports fired
   carries a persistent claim to the one first publication. All claims of one
   hook agree on the same operation id, and only a call that swapped false
   to true holds the first-fire receipt.
-- An invocation is exported. Each run of a callback returns an `Invoked`
-  token for the operation that owned it, only when a callback was taken. The
-  machine records the token in `invoked`, and `invoked` holds an id exactly
-  when its callback's outcome is recorded as run. A call that is not the first
-  fire returns no callback and no invoked token.
+- An invocation is exported, and it needs a real call. The step that records an
+  invocation requires the postcondition of the runner call on that callback, so
+  a path that skips the runner cannot record one. Each run returns an `Invoked`
+  token for the operation that owned the callback, and the machine's `invoked`
+  holds an id exactly when its outcome is recorded as run. A call that is not
+  the first fire returns no callback and no invoked token.
 - The terminal cut is tied to the machine. Every operation id below
   `issued` is exactly one of `active` and `completed`. The decision and
   first-fire receipts a caller presents belong to completed operations. When
   `active` is empty, the unresolved callbacks are exactly the one the slot
   holds, or none.
-- Hence a caller that holds the receipts of all operations it started, and
-  knows no other operation exists, derives that `active` is empty, and from
-  the recorded decision and the first fire that its accepted callback ran
-  exactly once.
+- Hence a caller that holds one accepted registration and one true fire, and
+  samples the terminal cut with no operation active and the slot observed,
+  derives that the accepted callback's recorded outcome is "ran". The caller
+  must supply "no operation active" itself: the cut ties `active` and
+  `completed` to the operations started, but a caller holding only its own two
+  receipts cannot show that no other operation is running. This hypothesis is
+  open.
 
 ## What is not derived
 

@@ -232,12 +232,15 @@ impl Progress {
     }
 
     #[inline]
-    pub(super) fn invoked(
+    pub(super) fn invoked<T, C: FnOnce(T)>(
         &self,
         Tracked(ticket): Tracked<Pending>,
         Tracked(submission): Tracked<Submission>,
+        Ghost(runner): Ghost<C>,
+        Ghost(value): Ghost<T>,
     ) -> ((remaining, receipt): (Tracked<Pending>, Tracked<Invoked>))
         requires
+            call_ensures(runner, (value,), ()),
             self.wf(),
             self.owns(ticket),
             ticket.element().1 == Phase::Invoking,

@@ -805,8 +805,9 @@ pub(super) fn deliver<R, T, C: FnOnce(T)>(
             let value = entry.value;
             let permit = entry.permit;
             let ghost invoked = value;
+            let ghost witness = runner;
             runner(value);
-            let (ticket, Tracked(receipt)) = progress.invoked(ticket, permit);
+            let (ticket, Tracked(receipt)) = progress.invoked::<T, C>(ticket, permit, Ghost(witness), Ghost(invoked));
             let ticket = progress.advance(ticket, Ghost(Phase::Returning));
             (result, Ghost(Some((invoked, id))), ticket, Tracked(Some(receipt)))
         }
