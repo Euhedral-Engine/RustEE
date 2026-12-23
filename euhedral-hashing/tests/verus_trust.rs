@@ -1692,6 +1692,48 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
         ),
         (
             "core.rs",
+            "let (tail, exhausted) = self.sp_sample_offer_credit();",
+            "let _ = self.shared.pool.pop(); let (tail, exhausted) = self.sp_sample_offer_credit();",
+            "chunk successor dispatch: sp_offer",
+        ),
+        (
+            "core.rs",
+            "match unsafe { self.mp_reserve::<true>(INCREMENT) }",
+            "let _ = self.shared.pool.pop(); match unsafe { self.mp_reserve::<true>(INCREMENT) }",
+            "chunk successor dispatch: mp_offer",
+        ),
+        (
+            "core.rs",
+            "\n        let Some(growing) = self.growing() else {",
+            "\n        let growing = self.growing().unwrap(); if false {",
+            "chunk successor dispatch: sp_make_room",
+        ),
+        (
+            "core/assembly/growth.rs",
+            "(&'a Core<T, S>);",
+            "(pub(in crate::queues::core) &'a Core<T, S>);",
+            "bounded offer dispatch: the growth receiver must keep its core private",
+        ),
+        (
+            "queue/spsc.rs",
+            "pub fn offer(",
+            "#[cfg(any())] pub fn offer(",
+            "bounded offer dispatch: expected an unconditional producer method",
+        ),
+        (
+            "queue/spsc.rs",
+            "unsafe { self.core.sp_offer(item) }",
+            "unsafe { self.core.mp_offer(item) }",
+            "bounded offer dispatch: offer",
+        ),
+        (
+            "queue/mpmc.rs",
+            "unsafe { self.core.mp_offer(item) }",
+            "unsafe { self.core.sp_offer(item) }",
+            "bounded offer dispatch: offer",
+        ),
+        (
+            "core.rs",
             "old.next.stage(next);",
             "old.next.stage(std::ptr::null_mut());",
             "chunk successor dispatch: link",
@@ -1718,13 +1760,13 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
             "core.rs",
             "ChunkEntry::wait_for_entry(waiting_for_entry);",
             "",
-            "chunk successor dispatch: sp_make_room",
+            "chunk successor dispatch: sp_grow",
         ),
         (
             "core.rs",
-            "Some(unsafe { self.producer.advance_linked_chunk(next, tail, &self.config) })",
-            "Some(unsafe { self.producer.advance_linked_chunk(old, tail, &self.config) })",
-            "chunk successor dispatch: sp_make_room",
+            "unsafe { core.producer.advance_linked_chunk(next, tail, &core.config) }",
+            "unsafe { core.producer.advance_linked_chunk(old, tail, &core.config) }",
+            "chunk successor dispatch: sp_grow",
         ),
         (
             "core/storage.rs",
@@ -1759,7 +1801,7 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
         (
             "core.rs",
             "unsafe { self.link(old, next, tail) };\n        // Clears",
-            "self.tail.mp_finish_resize();\n        unsafe { self.link(old, next, tail) };\n        // Clears",
+            "core.tail.mp_finish_resize();\n        unsafe { self.link(old, next, tail) };\n        // Clears",
             "chunk successor dispatch: mp_resize",
         ),
         (
