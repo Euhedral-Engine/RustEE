@@ -1409,9 +1409,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             unique_item_body(tokens, "impl<T, S: SlotStorage<T>> ChunkPool<T, S> {").unwrap_or(&[]);
         problems.extend(required_effects(
             pool,
-            &[
-                ("len", "self.ring.len(self.max)"),
-            ],
+            &[("len", "self.ring.len(self.max)")],
             "chunk reuse dispatch",
         ));
 

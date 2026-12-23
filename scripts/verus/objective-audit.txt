@@ -331,6 +331,16 @@ euhedral-data-structures/src/queues/verus/front_history/poll.rs PollHit objectiv
 euhedral-data-structures/src/queues/verus/front_history/poll.rs SlotClear objective
 euhedral-data-structures/src/queues/verus/front_history/poll.rs CompactReload objective
 euhedral-data-structures/src/queues/verus/front_history/poll.rs HeadRelease objective
+euhedral-data-structures/src/queues/verus/growing_physical/life.rs Handoff objective
+euhedral-data-structures/src/queues/verus/growing_physical/life.rs Hold objective
+euhedral-data-structures/src/queues/verus/growing_physical/life.rs Life objective
+euhedral-data-structures/src/queues/verus/growing_physical/life.rs LifeKey objective
+euhedral-data-structures/src/queues/verus/growing_physical/life.rs LinkRight objective
+euhedral-data-structures/src/queues/verus/growing_physical/life.rs Mark objective
+euhedral-data-structures/src/queues/verus/growing_physical/life.rs PosState objective
+euhedral-data-structures/src/queues/verus/growing_physical/life.rs Reader objective
+euhedral-data-structures/src/queues/verus/growing_physical/life.rs SlotRight objective
+euhedral-data-structures/src/queues/verus/growing_physical/life.rs Vacated objective
 euhedral-data-structures/src/queues/verus/ownership.rs LedgerEvent objective
 euhedral-data-structures/src/queues/verus/ownership.rs Occurrence objective
 euhedral-data-structures/src/queues/verus/ownership.rs OwnsOccurrence objective
