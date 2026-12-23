@@ -495,3 +495,20 @@ fn a_bounded_multi_consumer_queue_keeps_its_capacity() {
     assert_eq!(producer.offer(9), Ok(()));
     assert_eq!(queue.capacity(), 3);
 }
+
+#[test]
+fn configured_queues_and_cloned_handles_report_the_original_capacity() {
+    for (queue, expected) in [
+        (MpmcQueue::<u64>::bounded(3), 3),
+        (MpmcQueue::with_pool(4, 2), u64::MAX),
+    ] {
+        let queue = queue.with_max_consume_batch(1);
+        let producer = queue.producer();
+        let consumer = queue.consumer();
+        assert_eq!(queue.capacity(), expected);
+        assert_eq!(producer.capacity(), expected);
+        assert_eq!(consumer.capacity(), expected);
+        assert_eq!(producer.clone().capacity(), expected);
+        assert_eq!(consumer.clone().capacity(), expected);
+    }
+}

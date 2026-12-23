@@ -30,8 +30,9 @@ impl Config {
     pub(super) closed spec fn batch_limit(&self) -> u64 { self.max_consume_batch }
 
     #[verifier::type_invariant]
-    closed spec fn bounded_credit_window(&self) -> bool {
-        self.bounded_mode() ==> self.credit_window() as int == 2 * self.configured_capacity() as int
+    closed spec fn capacity_matches_mode(&self) -> bool {
+        &&& self.bounded_mode() ==> self.credit_window() as int == 2 * self.configured_capacity() as int
+        &&& !self.bounded_mode() ==> self.configured_capacity() == u64::MAX
     }
 
     pub(in crate::queues) open spec fn valid_credit_window(&self) -> bool {
@@ -110,10 +111,13 @@ impl Config {
 
     #[inline]
     pub(super) fn capacity(&self) -> (capacity: u64)
-        ensures capacity == self.configured_capacity(),
+        ensures
+            capacity == self.configured_capacity(),
+            !self.bounded_mode() ==> capacity == u64::MAX,
         opens_invariants none
         no_unwind
     {
+        proof { use_type_invariant(self); }
         self.capacity
     }
 

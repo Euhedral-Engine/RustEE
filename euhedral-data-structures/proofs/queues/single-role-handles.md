@@ -66,6 +66,21 @@ the matching raw box lease and returns them with the first chunk's pointer,
 slot sequence, and head cell binding. Shared queue operations still need to
 take custody of these slot rights and the cursor and recycler rights.
 
+The [public capacity readers](../../src/queues/queue/role_types.rs) on
+the queue, producer and consumer call the checked Core reader. Both bounded
+constructors preserve the requested item count through ring rounding. All four
+unbounded constructors report `u64::MAX` regardless of chunk size or pool
+limit. These guarantees apply to returned queues and initial handles for
+every role and slot type. Later [handle issuance](../../src/queues/queue/role_types/handle_assembly.rs)
+preserves the same bound on successful single-role checkout, multi-role
+issuance and the internal clone helper.
+
+[Public contract checks](../../tests/unit/queue_checkout.rs) cover a bound
+of three on four slots, later handles and both unbounded pool choices.
+Capacity reporting alone does not establish admission, offer or size.
+The Rust `Clone` and `with_max_consume_batch` wrappers have
+[native coverage](../../tests/multi_consumer_queues.rs) only.
+
 [Owned state](../sync/owned.md) expresses the transfer requirement as local
 `ViewSeen` evidence covering the previous owner's view. The proof of a moved
 handle's readiness uses the receiver's view from a matching Acquire. The

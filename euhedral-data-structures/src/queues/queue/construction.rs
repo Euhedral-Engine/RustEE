@@ -16,11 +16,7 @@ use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 verus! {
 
 impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
-    pub closed spec fn supported_pool_limit(max: usize) -> bool { capacity_fits(max) }
-
-    pub closed spec fn requested_bounded_capacity(&self) -> Option<u64> {
-        self.arc().bounded_capacity()
-    }
+    pub open spec fn supported_pool_limit(max: usize) -> bool { capacity_fits(max) }
 
     pub closed spec fn configured_ring_slots(&self) -> usize {
         self.arc().ring_layout().slots()
@@ -170,6 +166,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     /// Panics if the chunk's slot allocation exceeds `isize::MAX` bytes.
     #[verus_spec(queue =>
         ensures
+            queue.requested_bounded_capacity().is_none(),
             forall |view: ThreadView| #[trigger] queue.consumer_checkout_ready(view),
             forall |view: ThreadView| #[trigger] queue.producer_checkout_ready(view),
     )]
@@ -187,6 +184,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     #[verus_spec(queue =>
         requires Self::supported_pool_limit(max_pooled_chunks),
         ensures
+            queue.requested_bounded_capacity().is_none(),
             forall |view: ThreadView| #[trigger] queue.consumer_checkout_ready(view),
             forall |view: ThreadView| #[trigger] queue.producer_checkout_ready(view),
     )]
@@ -274,6 +272,9 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     #[verus_spec(out =>
         with -> seen: (Tracked<ViewSeen>, Tracked<ViewSeen>)
         ensures
+            out.0.requested_bounded_capacity().is_none(),
+            out.1.requested_bounded_capacity().is_none(),
+            out.2.requested_bounded_capacity().is_none(),
             !P::MULTI ==> out.0.producer_here(&out.1) && out.1.can_use(seen.0@@),
             !C::MULTI ==> out.0.consumer_here(&out.2) && out.2.can_use(seen.1@@),
             forall |view: ThreadView| #[trigger] out.0.consumer_checkout_ready(view),
@@ -303,6 +304,9 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         with -> seen: (Tracked<ViewSeen>, Tracked<ViewSeen>)
         requires Self::supported_pool_limit(max_pooled_chunks),
         ensures
+            out.0.requested_bounded_capacity().is_none(),
+            out.1.requested_bounded_capacity().is_none(),
+            out.2.requested_bounded_capacity().is_none(),
             !P::MULTI ==> out.0.producer_here(&out.1) && out.1.can_use(seen.0@@),
             !C::MULTI ==> out.0.consumer_here(&out.2) && out.2.can_use(seen.1@@),
             forall |view: ThreadView| #[trigger] out.0.consumer_checkout_ready(view),
@@ -350,6 +354,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         requires 1 <= capacity < MAX_SIZE,
         ensures
             out.0.requested_bounded_capacity() == Some(capacity as u64),
+            out.1.requested_bounded_capacity() == Some(capacity as u64),
+            out.2.requested_bounded_capacity() == Some(capacity as u64),
             out.0.configured_ring_slots() == rounded_slots((capacity as u64 + 1) as u64),
             out.0.configured_ring_slots() > capacity,
             out.0.starts_bounded_with_handles(capacity as u64, seen.2@, &out.2),

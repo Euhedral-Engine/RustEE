@@ -44,11 +44,6 @@ unsafe impl<T: Send, S: SlotStorage<T>> Send for Core<T, S> {}
 unsafe impl<T: Send, S: SlotStorage<T>> Sync for Core<T, S> {}
 
 impl<T, S: SlotStorage<T>> Core<T, S> {
-    #[inline]
-    pub(crate) fn capacity(&self) -> u64 {
-        self.config.capacity()
-    }
-
     pub(crate) fn max_pooled_chunks(&self) -> usize {
         self.shared.pool.max()
     }
