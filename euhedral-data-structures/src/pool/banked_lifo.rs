@@ -23,6 +23,8 @@ mod completed;
 mod drain_checkout;
 #[path = "../../tests/unit/pool/banked_lifo/custody/raw_release.rs"]
 mod raw_release;
+#[path = "../../tests/unit/pool/banked_lifo/cohort_remove/attempt.rs"]
+mod removal_attempt;
 
 mod banks;
 mod custody;
