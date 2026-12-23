@@ -1050,6 +1050,9 @@ fn slot_word_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
             }
         }
         TAGS => {
+            if head_release::attribute(path, tokens).is_none() {
+                problems.push((1, "tagged front must use the checked Acquire".to_owned()));
+            }
             for (tag, publish, observe) in [
                 (
                     "ByteTag",
@@ -1057,10 +1060,7 @@ fn slot_word_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
                     let receipts = verus_exec_expr! { native::publish_byte_link::<T>(
                         &self.atomic, Tracked(point), Tracked(view), Tracked(staged), Tracked(successor), Ghost(vacant),
                     ) }; ()"#,
-                    r#"#[allow(unused_variables, reason = "the receipts erase from native Rust")]
-                    let (result, receipts) = verus_exec_expr! { native::observe_byte_link::<T>(
-                        &self.atomic, Tracked(point), Tracked(view), Tracked(published),
-                    ) }; result"#,
+                    None,
                 ),
                 (
                     "PointerTag",
@@ -1068,7 +1068,9 @@ fn slot_word_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
                     let receipts = verus_exec_expr! { native::publish_pointer_link::<T>(
                         &self.atomic, marker, Tracked(point), Tracked(view), Tracked(staged), Tracked(successor), Ghost(vacant),
                     ) }; ()"#,
-                    "let result = { native::observe_pointer_link::<T>(&self.atomic) }; result",
+                    Some(
+                        "let result = { native::observe_pointer_link::<T>(&self.atomic) }; result",
+                    ),
                 ),
             ] {
                 let implementation =
@@ -1077,10 +1079,16 @@ fn slot_word_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
                 problems.extend(required_effects(
                     implementation,
                     &[("word_for_drop", "verus_exec_expr! { self.atomic.word_for_drop(Tracked(point), Ghost(tip)) }"),
-                      ("publish_link", publish),
-                      ("observe_link", observe)],
+                      ("publish_link", publish)],
                     "checked slot tag dispatch",
                 ));
+                if let Some(observe) = observe {
+                    problems.extend(required_effects(
+                        implementation,
+                        &[("observe_link", observe)],
+                        "checked slot tag dispatch",
+                    ));
+                }
             }
             let pointer =
                 unique_item_body(tokens, "#[verus_verify] impl PointerTag {").unwrap_or(&[]);
@@ -1943,6 +1951,9 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         let load = super::tokens::tokens(
             "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point))",
         );
+        let tagged = super::tokens::tokens(
+            "let (raw, (_, Ghost(read))) = self.observe_link::<()>(Tracked(point), Tracked(view), Tracked(None)); observed = raw;",
+        );
         let claims = tokens
             .windows(2)
             .enumerate()
@@ -1951,7 +1962,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             })
             .collect::<Vec<_>>();
         if claims.len() != 2
-            || claims.into_iter().any(|start| {
+            || claims.into_iter().zip([tagged, load]).any(|(start, load)| {
                 let Some(open) = (start + 2..tokens.len()).find(|&at| tokens[at].text == "{")
                 else {
                     return true;
@@ -1979,6 +1990,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                                 | "store_relaxed"
                         ) || pair[0].text.starts_with("fetch_"))
                             && pair[1].text == "("
+                            || pair[0].text == "observe_link"
                     })
                     .count();
                 calls != 1

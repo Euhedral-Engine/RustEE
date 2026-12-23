@@ -64,10 +64,12 @@ fn a_full_old_slot_can_only_advance_to_the_boundary<T>(
         let tracked mut cursor = cursor;
         let ghost read;
     }
-    let tag_word = {
-        proof_with! { Tracked(&*tag), Tracked(view), Tracked(None) => (_, Ghost(read)) }
-        slot.state.observe_link::<Chunk<T>>()
+    let (tag_word, (_, observed_load)) = verus_exec_expr! {
+        slot.state.observe_link::<Chunk<T>>(Tracked(&*tag), Tracked(view), Tracked(None))
     };
+    proof! {
+        read = observed_load@;
+    }
     proof_decl! {
         let ghost after_read = view@;
         published.recorded_tag(slot, *tag);

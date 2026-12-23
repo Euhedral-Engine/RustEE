@@ -126,10 +126,13 @@ fn the_vacancy_floor_allows_empty_or_the_matching_successor<T>(
         let tracked observed;
         let ghost read;
     }
-    let word = {
-        proof_with! { Tracked(&*tag), Tracked(view), Tracked(Some(&publication)) => (Tracked(observed), Ghost(read)) }
-        slot.state.observe_link::<Chunk<T>>()
+    let (word, (token, observed_load)) = verus_exec_expr! {
+        slot.state.observe_link::<Chunk<T>>(Tracked(&*tag), Tracked(view), Tracked(Some(&publication)))
     };
+    proof! {
+        observed = token.get();
+        read = observed_load@;
+    }
     proof_decl! {
         claim.classify_boundary_load(*tag, vacant, before_acquire, view@, word, read);
         let ghost acquired_view = view@;

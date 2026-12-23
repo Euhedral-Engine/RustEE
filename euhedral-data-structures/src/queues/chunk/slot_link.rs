@@ -13,7 +13,7 @@ pub(super) use tagged_release::TaggedCommit;
 pub(super) use tagged_release::TaggedRelease;
 
 use super::boxed_storage::link_types::{
-    Exchange, LinkOffer, LinkPublication, Progress, ReleasedSuccessor, StagedLink,
+    Exchange, LinkHandoff, LinkOffer, LinkPublication, Progress, ReleasedSuccessor, StagedLink,
 };
 use super::link_clear::LinkPublisher;
 #[cfg(verus_keep_ghost)]
@@ -27,8 +27,6 @@ use super::{CompactPointer, LINK_ADDRESS, PointerSlot, TaggedSlot};
 #[cfg(verus_keep_ghost)]
 use super::{EMPTY, LINK};
 #[cfg(verus_keep_ghost)]
-use crate::queues::chunk::successor::verus::LinkHandoff;
-#[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::live::live_parts_valid;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::{
@@ -40,12 +38,11 @@ use crate::queues::verus::front_history::{FrontRead, classify_acquire};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::sees_latest;
 use core::ptr;
-use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use euhedral_weak_memory::atomic_weak::PeekPublication;
+use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, LoadData};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{
-    LoadData, StoreData, group_view_history, load_acquire, load_relaxed, store_relaxed,
-    store_release,
+    StoreData, group_view_history, load_acquire, load_relaxed, store_relaxed, store_release,
 };
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use euhedral_weak_memory::invariant::pointer_publication::PeekWriteTransition;
@@ -66,6 +63,39 @@ pub(super) struct ByteTag { atomic: PAtomicWeakU8 }
 impl ByteTag {
     pub(super) closed spec fn loc(&self) -> CellId { self.atomic.loc() }
 }
+}
+
+verus! {
+
+impl ByteTag {
+    #[verifier::atomic]
+    #[inline(always)]
+    #[allow(clippy::type_complexity, reason = "the receipts erase from the physical access")]
+    pub(super) fn observe_link<T>(
+        &self, Tracked(point): Tracked<&AtomicPointsTo<u8>>, Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(published): Tracked<Option<&LinkPublication<T, u8>>>,
+    ) -> (observed: (u8, (Tracked<Option<LinkHandoff<T>>>, Ghost<LoadData>)))
+        requires
+            self.loc() == point.loc(),
+            published matches Some(release) ==> release.recorded_by(*point),
+        ensures
+            observed.1.1@.order == Ordering::Acquire,
+            load_acquire(*point, old(view)@, final(view)@, observed.0, observed.1.1@.timestamp, observed.1.1@.message_view),
+            observed.1.0@.is_some() == (
+                published matches Some(release) && observed.1.1@.timestamp == release.receipt().timestamp
+            ),
+            observed.1.0@ matches Some(handoff) ==> {
+                &&& observed.0 == published.unwrap().marker()
+                &&& handoff.receipt() == observed.1.1@
+                &&& handoff.acquired_from(published.unwrap(), final(view)@)
+            },
+        opens_invariants none
+        no_unwind
+    {
+        native::observe_byte_link::<T>(&self.atomic, Tracked(point), Tracked(view), Tracked(published))
+    }
+}
+
 }
 
 #[verus_verify]
@@ -159,46 +189,6 @@ impl ByteTag {
         ) };
         proof_with! { |= receipts }
         ()
-    }
-
-    #[inline(always)]
-    #[verus_spec(result =>
-        with Tracked(point): Tracked<&AtomicPointsTo<u8>>, Tracked(view): Tracked<&mut ViewSeen>,
-            Tracked(published): Tracked<Option<&LinkPublication<T, u8>>>
-            -> observed: (Tracked<Option<LinkHandoff<T>>>, Ghost<LoadData>)
-        requires
-            self.loc() == point.loc(),
-            published matches Some(release) ==> release.recorded_by(*point),
-        ensures
-            observed.1@.order == Ordering::Acquire,
-            load_acquire(*point, old(view)@, final(view)@, result,
-                observed.1@.timestamp, observed.1@.message_view),
-            observed.0@.is_some() == (
-                published matches Some(release) && observed.1@.timestamp == release.receipt().timestamp
-            ),
-            observed.0@ matches Some(handoff) ==> {
-                &&& result == published.unwrap().marker()
-                &&& handoff.receipt() == observed.1@
-                &&& handoff.acquired_from(published.unwrap(), final(view)@)
-            },
-        opens_invariants none
-        no_unwind
-    )]
-    #[allow(
-        clippy::extra_unused_type_parameters,
-        reason = "LINK custody erases from native code"
-    )]
-    #[allow(
-        dead_code,
-        reason = "checked growing and slot proof callers inspect this observation"
-    )]
-    pub(super) fn observe_link<T>(&self) -> u8 {
-        #[allow(unused_variables, reason = "the receipts erase from native Rust")]
-        let (result, receipts) = verus_exec_expr! { native::observe_byte_link::<T>(
-            &self.atomic, Tracked(point), Tracked(view), Tracked(published),
-        ) };
-        proof_with! { |= receipts }
-        result
     }
 
     /// A vacancy observation retains the exchange. The matching LINK transfers its tag and claim.

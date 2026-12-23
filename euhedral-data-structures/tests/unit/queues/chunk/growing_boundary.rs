@@ -125,10 +125,12 @@ fn consume_before_link(slot: &TaggedSlot<u64>) {
         let ghost acquired;
         let ghost before_read = seen@;
     }
-    let state = {
-        proof_with! { Tracked(last_tag), Tracked(seen), Tracked(None) => (_, Ghost(acquired)) }
-        slot.state.observe_link::<Chunk<u64>>()
+    let (state, (_, observed_load)) = verus_exec_expr! {
+        slot.state.observe_link::<Chunk<u64>>(Tracked(last_tag), Tracked(seen), Tracked(None))
     };
+    proof! {
+        acquired = observed_load@;
+    }
     proof_decl! {
         assert(load_acquire(*last_tag, before_read, seen@, state, acquired.timestamp, acquired.message_view));
         assert(acquired.timestamp == stamp);
@@ -409,10 +411,13 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves(stall: bool) {
             let tracked point = life.points.tracked_borrow(1);
             point.get_timestamp_monotonic(seen@, producer_view@);
         }
-        let word = {
-            proof_with! { Tracked(point), Tracked(&mut seen), Tracked(Some(&published)) => (Tracked(observed), Ghost(link_read)) }
-            slot.state.observe_link::<Chunk<u64>>()
+        let (word, (token, observed_load)) = verus_exec_expr! {
+            slot.state.observe_link::<Chunk<u64>>(Tracked(point), Tracked(&mut seen), Tracked(Some(&published)))
         };
+        proof! {
+            observed = token.get();
+            link_read = observed_load@;
+        }
         proof_decl! {
             assert(word == LINK);
             assert(link_read.timestamp == published.receipt().timestamp);
