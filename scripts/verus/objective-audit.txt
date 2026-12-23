@@ -236,6 +236,7 @@ euhedral-data-structures/src/queues/core/assembly/bounded_admission/receipt.rs B
 euhedral-data-structures/src/queues/core/assembly/arc_adoption.rs ArcAdoption objective
 euhedral-data-structures/src/queues/core/assembly/arc_adoption.rs Unpublished objective
 euhedral-data-structures/src/queues/core/assembly.rs FirstChunkBinding objective
+euhedral-data-structures/src/queues/core/assembly/chunk_link.rs LinkedClaim objective
 euhedral-data-structures/src/queues/core/assembly/chunk_link.rs SlotRight contains-negative
 euhedral-data-structures/src/queues/core/initial_chunk.rs InitialChunk contains-negative
 euhedral-data-structures/src/queues/partitioned/layout.rs DispatchIssuer objective

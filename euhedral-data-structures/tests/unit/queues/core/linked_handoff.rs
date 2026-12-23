@@ -6,7 +6,7 @@
 //! and calls `sc_advance_chunk` only if its acquire observes LINK.
 //!
 //! The prior chunk's entry right goes into its own invariant. The producer borrows a claim to
-//! distinguish it from the allocated marker, then releases the claim after publishing LINK. The
+//! distinguish it from the allocated marker, then releases the claim before publishing LINK. The
 //! consumer recovers the right on observing LINK. The logical head stays at the boundary.
 //!
 //! Inputs the fixture does not build, each stated as a requirement and named with its owner:
@@ -23,11 +23,11 @@ use crate::queues::chunk::sealed::Sealed;
 use crate::queues::chunk::vacancy::{live_accepts, live_required_view};
 use crate::queues::core::Core;
 use crate::queues::core::assembly::HeadChunkPointsTo;
-use crate::queues::core::assembly::chunk_link::SlotRight;
+use crate::queues::core::assembly::chunk_link::{SlotRight, acquire_claim};
 use crate::queues::queue_utils::LINK;
 use crate::queues::sp_access::verus::{EntryRight, HeadCursor, HeadRight, ProducerTickets};
 use crate::queues::verus::chunk_window::{RingInvariant, SideRight};
-use crate::queues::verus::entry_markers::{register, release, retire};
+use crate::queues::verus::entry_markers::{register, retire};
 use crate::queues::verus::sp_credit::sees_latest;
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, group_view_history, load_acquire};
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
@@ -123,19 +123,19 @@ unsafe fn the_allocated_and_linked_chunk_is_advanced(
         let ghost before_link = view@;
         let tracked staged;
         let tracked publication;
+        let tracked linked_claim;
         successor.get_timestamp_monotonic(view@, before_link);
     }
     // SAFETY: The caller owns the vacant slot and `next` is the vacant chunk just acquired.
     unsafe {
         proof_with! { Tracked(&prior), Tracked(lease), Tracked(ready), Tracked(&mut successor), Tracked(&mut *view),
-        Tracked(Some(&entry)), Tracked(&mut slot), Ghost(empty), Ghost(vacant) =>
-        (Tracked(staged), Tracked(publication)) }
+        Tracked(Some(&entry)), Tracked(Some((&marker, claim, credits.1))), Tracked(&mut slot), Ghost(empty), Ghost(vacant) =>
+        (Tracked(staged), Tracked(publication), Tracked(linked_claim)) }
         growing.link(chunk, next, head);
     }
     proof_decl! {
         let tracked mut tag = slot.tag;
         let tracked cell = slot.cell;
-        let tracked released_claim = release(&marker, claim, credits.1);
         publication.expose_record(tag);
     }
     // SAFETY: The caller's lease matches the old chunk, which stays live through the advance.
@@ -167,6 +167,9 @@ unsafe fn the_allocated_and_linked_chunk_is_advanced(
             let ghost transfer;
             let tracked dropped;
             let tracked advanced;
+            let tracked released_claim = acquire_claim(
+                linked_claim.tracked_unwrap(), &marker, &publication, &link, *cview,
+            );
             let tracked own_entry = retire(&marker, released_claim, &entered, cview@, credits.2);
         }
         // SAFETY: The sole consumer owns the cursor and the predecessor, whose slot at `head` acquired LINK.
