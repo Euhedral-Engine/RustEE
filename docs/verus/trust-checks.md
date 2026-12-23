@@ -38,14 +38,25 @@ bodies and their partial-correctness contracts. The
 [banked stack proof](../../euhedral-data-structures/proofs/pool/banked-lifo.md)
 records the remaining progress obligations.
 
-The raw pin attempt `Pin::try_pin_record` in `pool/banked_lifo/pin.rs` also
+The raw pin attempt `BankedLifo::try_pin_record` in `pool/banked_lifo/pin.rs` also
 carries the decreases exception. Verus checks its executable body and
-partial-correctness contract; its retry loop has no checked progress argument.
+partial-correctness contract. Its retry loop has no checked progress argument.
 
 The metadata bitmap uses a checked `FreeIds::claim_word` retry loop. Its
 source exception covers the decreases clause and the proof-only loop
 attribute. The fixed-length initialization and prefix loops use checked
 decreases clauses.
+
+The [epoch allocation retry](../../euhedral-data-structures/src/pool/banked_lifo/epoch_allocate.rs)
+uses the decreases exception only on `BankedLifo::new_epoch`. The source
+check requires its verified receiver, native signature, single retry
+loop, bounded allocation call and progress check. A pin on the method
+body checks that the returned history is the same accumulator extended
+on every miss. Verus ties success to the charged allocation.
+Each miss preserves that charge and witnesses
+a later bitmap revision. A caller can lose repeatedly while other
+threads change the bitmap. System-wide progress still needs a separate
+argument.
 
 `NextLink::allocate` has one bounded initialization loop in
 `pool/banked_lifo/link.rs`. The source check permits the proof-only loop

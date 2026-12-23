@@ -12,13 +12,13 @@ use super::trusted::BankedReady;
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_charges::epoch_charges;
 #[cfg(verus_keep_ghost)]
-use super::trusted::inventory::bitmap_inventory;
+use super::trusted::inventory::{WordObservation, bitmap_inventory};
 #[cfg(verus_keep_ghost)]
 use super::trusted::quota::stable_sample;
 #[cfg(verus_keep_ghost)]
 use super::trusted::startup::{EpochAllocation, StartedEpoch};
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
 use vstd::prelude::*;
 
 verus! {
@@ -29,6 +29,67 @@ broadcast use group_thread_view_axioms;
 
 #[verus_verify]
 impl BankedLifo {
+    // Keep the caller's unused direct charge across failed scans.
+    #[verus_spec(id =>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
+            Tracked(charge): Tracked<epoch_charges::slots>
+            -> result: Tracked<(StartedEpoch, Ghost<ThreadView>, Ghost<Seq<(WordObservation, WordObservation)>>)>
+        requires
+            self.epoch_storage_started(*ready), self.quota_layout(self.capacity()),
+            charge.instance_id() == self.backing_budget(),
+            self.records@.len() <= charge.element() < self.epochs@.len(),
+        ensures
+            result@.1@.contains(old(vs)@), final(vs)@.contains(result@.1@),
+            self.witnessed_epoch_start(*ready, id, result@.0, charge, result@.1@, final(vs)@),
+            self.epoch_retries(result@.2@, old(vs)@, result@.1@),
+    )]
+    #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
+    pub(super) fn new_epoch(&self) -> usize {
+        proof_decl! {
+            let ghost entered = vs@;
+            let tracked mut held = charge;
+            let tracked mut floor: Option<bitmap_inventory::samples> = None;
+            let ghost mut misses: Seq<(WordObservation, WordObservation)> = Seq::empty();
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                self.epoch_storage_started(*ready), self.quota_layout(self.capacity()),
+                held == charge, charge.instance_id() == self.backing_budget(),
+                self.records@.len() <= charge.element() < self.epochs@.len(),
+                entered == old(vs)@, vs@.contains(entered),
+                floor.is_some() == (misses.len() > 0),
+                floor.is_some() ==> floor.unwrap().instance_id() == self.free_epochs.inventory_id(),
+                floor.is_some() ==> floor.unwrap() == misses.last().1.snapshot,
+                self.epoch_retries(misses, entered, vs@),
+        ))]
+        loop {
+            proof_decl! {
+                let ghost before = vs@;
+                let tracked prior = if floor.is_some() { Some(floor.tracked_borrow()) } else { None };
+                let tracked attempt;
+            }
+            let next = {
+                proof_with! { Tracked(&mut *vs), Tracked(ready), Tracked(held), Tracked(prior) => Tracked(attempt) }
+                self.try_allocate_epoch()
+            };
+            if let Some(id) = next {
+                proof_decl! { let tracked result = (attempt.started.tracked_unwrap(), Ghost(before), Ghost(misses)); }
+                return {
+                    proof_with! { |= Tracked(result) }
+                    id
+                };
+            }
+            proof! {
+                let tracked (reservation, revision, progress) =
+                    self.resume_epoch_scan(ready, attempt, floor, before, vs@);
+                self.append_epoch_miss(misses, entered, before, vs@, progress@);
+                held = reservation;
+                floor = Some(revision);
+                misses = misses.push(progress@);
+            }
+        }
+    }
+
     #[inline]
     #[verus_spec(id =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,

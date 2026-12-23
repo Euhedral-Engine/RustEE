@@ -14,6 +14,61 @@ verus! {
 broadcast use group_thread_view_axioms;
 
 impl BankedLifo {
+    pub(in crate::pool::banked_lifo) open spec fn epoch_miss_progress(
+        &self, observed: (WordObservation, WordObservation), entered: ThreadView, returned: ThreadView,
+    ) -> bool {
+        let (first, last) = observed;
+        let bound = self.epochs@.len();
+        let word = (ceil_words(bound) - 1) as nat;
+        let directory = self.free_epochs.directory().1;
+        &&& 0 < word < directory.len()
+        &&& first.witnessed(self.free_epochs.inventory_id(), bound, self.free_epochs.locations(),
+            0, directory[0].0, directory[0].1)
+        &&& last.witnessed(self.free_epochs.inventory_id(), bound, self.free_epochs.locations(),
+            word, directory[word as int].0, directory[word as int].1)
+        &&& first.entered.contains(entered) && returned.contains(last.returned)
+        &&& last.entered.contains(first.returned)
+        &&& first.snapshot.key() < last.snapshot.key()
+        &&& last.snapshot.value().change.is_some()
+        &&& self.free_epochs.registered_change(last.snapshot.value().change.unwrap())
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn epoch_retries(
+        &self, misses: Seq<(WordObservation, WordObservation)>, entered: ThreadView, returned: ThreadView,
+    ) -> bool {
+        forall|i: int| 0 <= i < misses.len() ==> {
+            let miss = #[trigger] misses[i];
+            &&& self.epoch_miss_progress(miss, entered, returned)
+            &&& i > 0 ==> misses[i - 1].1.snapshot.key() < miss.1.snapshot.key()
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn append_epoch_miss(
+        &self, misses: Seq<(WordObservation, WordObservation)>, entered: ThreadView,
+        before: ThreadView, after: ThreadView, progress: (WordObservation, WordObservation),
+    )
+        requires
+            self.epoch_retries(misses, entered, before), before.contains(entered), after.contains(before),
+            self.epoch_miss_progress(progress, before, after),
+            misses.len() > 0 ==> misses.last().1.snapshot.key() < progress.1.snapshot.key(),
+        ensures self.epoch_retries(misses.push(progress), entered, after),
+    {
+        let extended = misses.push(progress);
+        assert forall|i: int| 0 <= i < extended.len() implies {
+            let miss = #[trigger] extended[i];
+            &&& self.epoch_miss_progress(miss, entered, after)
+            &&& i > 0 ==> extended[i - 1].1.snapshot.key() < miss.1.snapshot.key()
+        } by {
+            if i == misses.len() {
+                if i > 0 { assert(extended[i - 1] == misses.last()); }
+                assert(progress.0.entered.contains(entered));
+            } else {
+                assert(misses[i] == extended[i]);
+                assert(after.contains(misses[i].1.returned));
+            }
+        }
+    }
+
     pub(in crate::pool::banked_lifo) proof fn resume_epoch_scan(
         &self, tracked ready: &BankedReady, tracked missed: EpochAllocation,
         prior: Option<bitmap_inventory::samples>, entered: ThreadView, returned: ThreadView,
@@ -33,6 +88,7 @@ impl BankedLifo {
             prior.is_some() ==> FreeIds::follows_floor(prior.unwrap(), missed.sweep.unwrap().first),
         ensures
             retry.0 == missed.charge.unwrap(),
+            self.epoch_miss_progress(retry.2@, entered, returned),
             retry.1.instance_id() == self.free_epochs.inventory_id(),
             retry.1.key() == retry.1.value().revision,
             retry.1.value().valid(),
@@ -41,16 +97,7 @@ impl BankedLifo {
                 let (first, last) = retry.2@;
                 let bound = self.epochs@.len();
                 let word = (ceil_words(bound) - 1) as nat;
-                let directory = self.free_epochs.directory().1;
-                &&& 0 < word < directory.len()
                 &&& first == missed.inspected[0nat] && last == missed.inspected[word]
-                &&& first.witnessed(self.free_epochs.inventory_id(), bound, self.free_epochs.locations(),
-                    0, directory[0].0, directory[0].1)
-                &&& last.witnessed(self.free_epochs.inventory_id(), bound, self.free_epochs.locations(),
-                    word, directory[word as int].0, directory[word as int].1)
-                &&& first.entered.contains(entered) && returned.contains(last.returned)
-                &&& last.entered.contains(first.returned)
-                &&& first.snapshot.key() < retry.1.key()
                 &&& retry.1 == last.snapshot
                 &&& first.observed() == missed.sweep.unwrap().first
                 &&& Revision::of(retry.1) == missed.sweep.unwrap().later.unwrap()
