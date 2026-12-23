@@ -23,6 +23,7 @@ mod commit;
 mod compact_link;
 mod follow;
 mod producer_progress;
+mod recycler_view;
 
 verus! {
 broadcast use {group_view_history, group_thread_view_axioms};
@@ -106,7 +107,7 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
         let ghost accepts = |chunk: Chunk<u64>| chunk == original.chunk_value();
     }
     let recycler = {
-        proof_with! { Ghost(accepts), Ghost(71) => Tracked(recycle_parts) }
+        proof_with! { Ghost(accepts), Ghost(|_: Chunk<u64>| None), Ghost(71) => Tracked(recycle_parts) }
         ChunkPool::<u64>::new(1)
     };
     proof_decl! {
@@ -356,6 +357,7 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
         next.hist().is_max_timestamp(reset.timestamp),
         recycler.ring_matches(*ring), recycler.max_spec() == 1,
         (ring.constant().accepts)(original.chunk_value()),
+        (ring.constant().required_view)(original.chunk_value()).is_none(),
         old(side).id() == ring.constant().tail_owner, !old(side)@.pending,
         old(side)@.position == 0, old(side)@.peer_position == 0,
         old(view)@.contains(old(side)@.view),

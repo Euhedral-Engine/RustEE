@@ -177,6 +177,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             ThreadView::contains_trans(before_return, after_reset, before);
             assert(before_return.contains(after_reset));
             next_word.get_timestamp_monotonic(before_return, after_reset);
+            ring.constant().keep_payload_view(predecessor.chunk_value(), before, before_return);
         }
         // SAFETY: No reference to the detached predecessor survives into the recycler.
         unsafe {

@@ -221,12 +221,17 @@ fn the_growing_core_samples_the_original_tail_and_epoch() {
         let tracked slots;
         let tracked first_owner;
         let tracked initial_entry;
+        let tracked recycler;
     }
     let core = {
-        proof_with! { => (Tracked(producer), Tracked(producer_seen), _, _, Tracked(slots), _, Tracked(words), Tracked(first_owner), Tracked(initial_entry)) }
+        proof_with! { => (Tracked(producer), Tracked(producer_seen), _, _, Tracked(slots), _, Tracked(words), Tracked(first_owner), Tracked(initial_entry), Tracked(recycler)) }
         Core::<u64>::new(4, 0, true, false)
     };
     proof_decl! {
+        assert(core.starts_recycler(0, recycler));
+        assert(recycler.0.constant().head_owner == recycler.1.id());
+        assert(recycler.0.constant().tail_owner == recycler.2.id());
+        assert(recycler.1.id() != recycler.2.id());
         let tracked (tickets, head, entry, words_seen) = core.into_growing_start_words(words);
         let tracked mut seen = words_seen;
         let ghost before = seen@;
