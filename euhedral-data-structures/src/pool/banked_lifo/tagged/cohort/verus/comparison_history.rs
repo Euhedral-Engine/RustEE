@@ -7,15 +7,39 @@ use super::{
     CohortHeld, Key, advance_cohort, chain_at_pair, cohort_encoding, cohort_valid,
     project_unreserved,
 };
+use crate::pool::banked_lifo::tagged::{Contents, TagPred};
 use crate::pool::banked_lifo::trusted::root_records::{
     CohortCas, CohortRecords, exact_debt, registered_epoch, registered_publication,
 };
+use crate::pool::banked_lifo::trusted::slot_actors::registered_roster;
 use crate::pool::banked_lifo::trusted::{CohortRoots, EpochRegistration};
 use crate::pool::banked_lifo::word::UNINITIALIZED;
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, UpdateData, store_insert_history};
+use vstd::invariant::InvariantPredicate;
 use vstd::prelude::*;
 
 verus! {
+
+/// A cohort exchange retains the selector and replaces only the cohort state and roster.
+pub(in crate::pool::banked_lifo::tagged::cohort) proof fn preserve_selector(
+    key: Key, before: Contents, after: Contents,
+)
+    requires
+        TagPred::inv(key, before),
+        before.0.0 == after.0.0,
+        before.0.1.1.0.1 == after.0.1.1.0.1,
+        before.0.1.1.1.value().inline_tip == after.0.1.1.1.value().inline_tip,
+        cohort_valid(key, after.0.1), after.0.1.1.0.1.value().is_some(),
+        after.1.0.id() == key.16.2, after.1.1.instance_id() == key.16.2, after.1.1.value().is_some(),
+        {
+            let actors = after.1.1.value().unwrap();
+            &&& actors.0.id() == key.16.0 && actors.0.capacity() == key.2
+            &&& registered_roster(actors.0, key.16.1, key.4, actors.1, actors.2)
+            &&& actors.1.dom().len() == after.0.1.1.0.0.value().unwrap().unreserved()
+        },
+    ensures TagPred::inv(key, after),
+{
+}
 
 pub(in crate::pool::banked_lifo::tagged::cohort) proof fn publish_comparison(
     tracked roots: &CohortRoots::Instance, key: Key, before: AtomicPointsTo<u64>, after: &AtomicPointsTo<u64>,
