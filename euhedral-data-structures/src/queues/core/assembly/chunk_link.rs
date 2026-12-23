@@ -147,6 +147,7 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
             linked.0@.matches(*final(successor)),
             linked.0@.custody() == next_lease,
             linked.0@.write() == linked.1@.successor(),
+            linked.0@.write().cell.loc() == old(successor).loc(),
             linked.0@.write().activation == successor_activation(entry),
             linked.1@.recorded_by(linked.2@),
             S::is_link(linked.1@.marker()),
@@ -155,6 +156,7 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
             sees_latest(linked.2@, final(view)@, linked.1@.receipt().timestamp),
             vacant < linked.1@.receipt().timestamp,
             linked.1@.receipt().message_view.contains(old(view)@),
+            linked.1@.receipt().message_view == final(view)@,
             store_insert_history(shared.constant().prior, linked.2@, linked.1@.marker(),
                 linked.1@.receipt().timestamp, linked.1@.receipt().message_view),
         opens_invariants any

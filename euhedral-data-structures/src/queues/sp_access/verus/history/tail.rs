@@ -48,7 +48,27 @@ impl MpTailHistory {
         &&& self.positions()[self.tip()] - self.positions()[stamp] < TICKET_PERIOD
     }
 
-    pub(in crate::queues::sp_access) proof fn represents_observed(
+    /// The positions cover exactly the written stamps and grow strictly with the stamp.
+    pub(in crate::queues) proof fn positions_cover(self, point: AtomicPointsTo<i64>)
+        requires self.valid(point),
+        ensures
+            forall |stamp: nat| #[trigger] point.hist().contains_timestamp(stamp)
+                <==> self.positions().contains_key(stamp),
+            point.hist().is_max_timestamp(self.tip()),
+            self.positions().contains_key(self.tip()),
+            forall |stamp: nat| #[trigger] self.positions().contains_key(stamp)
+                ==> represents(point.hist().value(stamp), self.positions()[stamp]),
+            forall |older: nat, newer: nat| older < newer && self.positions().contains_key(older)
+                && self.positions().contains_key(newer)
+                ==> #[trigger] self.positions()[older] < #[trigger] self.positions()[newer],
+    {
+        assert forall |stamp: nat| #[trigger] point.hist().contains_timestamp(stamp)
+            <==> self.positions().contains_key(stamp) by {
+            assert(self.positions().dom().contains(stamp) <==> point.hist().dom().contains(stamp));
+        };
+    }
+
+    pub(in crate::queues) proof fn represents_observed(
         self, point: AtomicPointsTo<i64>, receipt: TicketEvidence, seen: ThreadView,
     )
         requires self.valid(point), receipt.recorded(point, seen),

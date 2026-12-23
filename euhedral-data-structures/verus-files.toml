@@ -281,6 +281,7 @@ proven = [
     "src/queues/core/assembly/growing_handoff.rs",
     "src/queues/core/assembly/growing_handoff/receipts.rs",
     "src/queues/core/assembly/growth.rs",
+    "src/queues/core/assembly/mp_resize.rs",
     "src/queues/core/assembly/producer_credit.rs",
     "src/queues/core/assembly/producer_slot.rs",
     "src/queues/core/assembly/recycler.rs",
@@ -322,6 +323,7 @@ proven = [
     "src/queues/sp_access/native/multi_producer.rs",
     "src/queues/sp_access/native/resize.rs",
     "src/queues/sp_access/native/single_producer.rs",
+    "src/queues/sp_access/native/steps.rs",
     "src/queues/sp_access/verus/consumer.rs",
     "src/queues/sp_access/verus/entry.rs",
     "src/queues/sp_access/verus/history.rs",
@@ -330,8 +332,12 @@ proven = [
     "src/queues/sp_access/verus/history/tail.rs",
     "src/queues/sp_access/verus/mod.rs",
     "src/queues/sp_access/verus/multi_producer.rs",
+    "src/queues/sp_access/verus/multi_producer/coherence.rs",
+    "src/queues/sp_access/verus/multi_producer/custody.rs",
     "src/queues/sp_access/verus/multi_producer/head_boundary.rs",
+    "src/queues/sp_access/verus/multi_producer/head_cover.rs",
     "src/queues/sp_access/verus/multi_producer/pre_crossing.rs",
+    "src/queues/sp_access/verus/multi_producer/producer_state.rs",
     "src/queues/sp_access/verus/single_producer.rs",
     "src/queues/vec_prefix.rs",
     "src/queues/verus/bounded_fifo.rs",
@@ -444,6 +450,7 @@ proven = [
     "tests/unit/queues/consumer_release.rs",
     "tests/unit/queues/core/actual_arc_role_control.rs",
     "tests/unit/queues/core/linked_handoff.rs",
+    "tests/unit/queues/core/mp_custody.rs",
     "tests/unit/queues/core/multi_producer_epoch.rs",
     "tests/unit/queues/core/multi_producer_epoch/induction.rs",
     "tests/unit/queues/core/raw_chunk_retirement.rs",
@@ -477,11 +484,12 @@ proven = [
 "src/queues/chunk/compact_payload/native.rs" = "de5def3a07a45c3e8f107b6d9577c4b489ac14bb78c31da89ace1d5858508b65"
 "src/queues/chunk/raw_owner/native.rs" = "3384068594c0b2fc0758dfef67532df4dd165d41b297def53ac80eb75bc74e38"
 "src/queues/chunk/tagged_payload/drop.rs" = "3779275add87b4949773b0458685aa8dfe01520ced6a598c75730d1b9c16633c"
-"src/queues/mod.rs" = "38ae506575b6a6250b91f429230266150f988fea0f4b53cd751a4ad2a503d9bf"
+"src/queues/mod.rs" = "b2b94f0859219ff7ede9933100ddc203a66c846345fca3a8f6bb437cae662c4c"
 "src/queues/partitioned/trusted.rs" = "0f6b53e19eb922666f8c68d13efba62905f1bac8204de760c2fc27a4b2528fbc"
 "src/queues/plain_queue/std_glue.rs" = "1cd745af1c12473f302c933cfd294c238913f3520595cdeeb2885ad9699f044a"
 "src/queues/queue/consumer_claims/trusted.rs" = "b5bc916043d8587c3354b075245c1cd9919b4c243ad41d3d4388ba622c3f9066"
 "src/queues/queue/role_types/role_drop.rs" = "1f9ab47ccf1328584dab6e17b2a6256a5917f260dce4e7589b74eafc11d7cb72"
+"src/queues/sp_access/verus/specifications.rs" = "7cf57efaf1e96ddf1e38cb352709227ac7dec20ab9c268d8a2af64f550df8b7f"
 "src/queues/vec_prefix/storage.rs" = "5546bac87be312e5c55355701fa9b4fb6a2c23ced8f54614301859a3d39a25c0"
 "src/sync/claim_cell.rs" = "5eac2e5001d6e6b7409ae375b01ef5125fd0fd3232df765151634c16e0fae7bb"
 "src/sync/completion_hook.rs" = "769d3930ae04b651ea2fd34c2e64d76770db281636b437024826e100f9d997e0"

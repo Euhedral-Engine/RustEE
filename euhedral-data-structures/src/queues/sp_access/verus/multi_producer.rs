@@ -1,8 +1,12 @@
 // verus: proven
 //! Multi-producer initialization, reservations, and resize custody.
 
+mod coherence;
+pub(in crate::queues) mod custody;
 mod head_boundary;
+mod head_cover;
 mod pre_crossing;
+mod producer_state;
 
 use euhedral_weak_memory::atomic_weak::{
     AtomicPointsTo, StoreData, UpdateData, group_view_history,
@@ -10,6 +14,24 @@ use euhedral_weak_memory::atomic_weak::{
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::cell::CellId;
 use vstd::prelude::*;
+
+pub(in crate::queues) use coherence::{
+    claim_keeps, coherent, distinct_tickets_differ_in_position, epoch_append_keeps,
+    epoch_load_before_recurrence, epoch_no_wrap, epoch_no_wrap_later, epoch_no_wrap_latest,
+    read_credit, seen_by, tail_load_before_recurrence, tail_no_wrap, tail_no_wrap_later,
+    tail_no_wrap_latest,
+};
+pub(in crate::queues) use custody::ChunkGenerations;
+pub(in crate::queues) use head_cover::{
+    head_append_keeps, head_covered, head_covered_after_tail_write, head_covered_initial,
+    head_no_wrap, renewal_distance,
+};
+pub(in crate::queues) use producer_state::{
+    claim_ticket_unfrozen, claim_won, epoch_loaded, epoch_position_bound, epoch_tip_bound,
+    finish_won, freeze_ticket_frozen, freeze_won, head_loaded, install_won, producer_state,
+    producer_state_start, producer_state_valid, renewal_above_tail, renewal_premises, renewal_won,
+    state_later, tail_loaded,
+};
 
 use super::{MpEpochHistory, MpTailHistory, ProducerTickets, ticket_fields};
 use crate::queues::chunk::successor::verus::LinkPublication;

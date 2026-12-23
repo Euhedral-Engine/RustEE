@@ -58,6 +58,10 @@ mod actual_role_ordered_view;
 mod bounded_activation;
 
 #[cfg(verus_keep_ghost)]
+#[path = "../../tests/unit/queues/core/mp_custody.rs"]
+mod mp_custody;
+
+#[cfg(verus_keep_ghost)]
 #[path = "../../tests/unit/queues/core/raw_chunk_retirement.rs"]
 mod raw_chunk_retirement;
 
@@ -95,6 +99,10 @@ const _: fn() = || {
         crate::queues::chunk::TaggedSlot<u64>,
     > as AmbiguousIfObjective<_>>::check;
     let _ = <crate::queues::core::initial_chunk::InitialChunk<
+        u64,
+        crate::queues::chunk::TaggedSlot<u64>,
+    > as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::sp_access::verus::multi_producer::custody::ChunkGenerations<
         u64,
         crate::queues::chunk::TaggedSlot<u64>,
     > as AmbiguousIfObjective<_>>::check;

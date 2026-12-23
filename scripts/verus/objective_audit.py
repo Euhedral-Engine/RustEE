@@ -53,6 +53,8 @@ CORE_STORAGE_TYPES = {
         "<u64,crate::queues::chunk::TaggedSlot<u64>>",
     "euhedral_data_structures::queues::core::initial_chunk::InitialChunk":
         "<u64,crate::queues::chunk::TaggedSlot<u64>>",
+    "euhedral_data_structures::queues::sp_access::verus::multi_producer::custody::ChunkGenerations":
+        "<u64,crate::queues::chunk::TaggedSlot<u64>>",
 }
 
 # The whole compile check consists of the ambiguity trait and its type probes.

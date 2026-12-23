@@ -7,6 +7,8 @@ use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, store_insert_history};
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, ViewSeen};
 use vstd::invariant::InvariantPredicate;
+use vstd::invariant::OpenInvariantCredit;
+use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 use vstd::resource::Loc;
 use vstd::resource::ghost_var::GhostVar;
@@ -67,13 +69,20 @@ pub(in crate::queues) open spec fn offered(marker: Option<MarkerInvariant>, clai
     &&& claim matches Some(held) ==> held.value().of(marker.unwrap()) && view.contains(held.thread_view())
 }
 
+pub(in crate::queues) open spec fn published<C, A>(
+    key: ExchangeKey<A>, point: AtomicPointsTo<A>, publication: LinkPublication<C, A>,
+) -> bool {
+    &&& publication.recorded_by(point)
+    &&& (key.link)(publication.marker())
+    &&& point.hist().is_max_timestamp(publication.receipt().timestamp)
+    &&& store_insert_history(key.prior, point, publication.marker(), publication.receipt().timestamp,
+        publication.receipt().message_view)
+}
+
 pub(in crate::queues) open spec fn delivered<C, A>(
     key: ExchangeKey<A>, point: AtomicPointsTo<A>, msg: Message<C, A>,
 ) -> bool {
-    &&& msg.0@.recorded_by(point)
-    &&& (key.link)(msg.0@.marker())
-    &&& point.hist().is_max_timestamp(msg.0@.receipt().timestamp)
-    &&& store_insert_history(key.prior, point, msg.0@.marker(), msg.0@.receipt().timestamp, msg.0@.receipt().message_view)
+    &&& published(key, point, msg.0@)
     &&& offered(key.marker, msg.1, msg.0@.receipt().message_view)
 }
 
@@ -81,6 +90,7 @@ impl<C, A> InvariantPredicate<ExchangeKey<A>, State<C, A>> for Transfer {
     closed spec fn inv(key: ExchangeKey<A>, state: State<C, A>) -> bool {
         let ((sender, receiver), slot) = state;
         &&& sender.id() == key.sender && receiver.id() == key.receiver
+        &&& sender@ matches Some((receipt, point)) ==> published(key, point, receipt)
         &&& if let Some((point, packet)) = slot {
             &&& receiver@.is_none()
             &&& if let Some(msg) = packet {
@@ -141,6 +151,28 @@ pub(in crate::queues) proof fn deposit<C, A>(
     let tracked (mut sender, receiver) = owners;
     sender.update(writer, Some((publication, point)));
     ((sender, receiver), Some((point, Some((Ghost(publication), claim)))))
+}
+
+/// Confirm the sender's publication without waiting for the consumer. The
+/// invariant keeps this evidence even after the tag and claim are withdrawn.
+pub(in crate::queues) proof fn writer_publication<C, A>(
+    tracked shared: &Exchange<C, A>, tracked writer: &Progress<C, A>, tracked credit: OpenInvariantCredit,
+) -> (tracked receipt: LinkPublication<C, A>)
+    requires writer.id() == shared.constant().sender, writer@.is_some(),
+    ensures
+        receipt == writer@.unwrap().0,
+        published(shared.constant(), writer@.unwrap().1, receipt),
+    opens_invariants [shared.namespace()]
+{
+    let tracked receipt;
+    open_atomic_invariant_in_proof!(credit => shared.inner() => state => {
+        let tracked ((mut sender, receiver), slot) = state;
+        sender.agree(writer);
+        let ghost p = sender@.unwrap().0;
+        receipt = LinkPublication { successor: Ghost(p.successor@), marker: Ghost(p.marker@), release: Ghost(p.release@) };
+        state = ((sender, receiver), slot);
+    });
+    receipt
 }
 
 /// Expose the stored receipt for the Acquire while the claim stays in the exchange.

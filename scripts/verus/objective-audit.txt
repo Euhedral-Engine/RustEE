@@ -284,6 +284,7 @@ euhedral-data-structures/src/queues/sp_access/verus/multi_producer.rs MpQueueWor
 euhedral-data-structures/src/queues/sp_access/verus/multi_producer.rs ResizeClaim objective
 euhedral-data-structures/src/queues/sp_access/verus/multi_producer.rs ResizeSample objective
 euhedral-data-structures/src/queues/sp_access/verus/multi_producer.rs TailReservation objective
+euhedral-data-structures/src/queues/sp_access/verus/multi_producer/custody.rs ChunkGenerations contains-negative
 euhedral-data-structures/src/queues/sp_access/verus/single_producer.rs CreditRenewal objective
 euhedral-data-structures/src/queues/sp_access/verus/single_producer.rs ProducerPositions objective
 euhedral-data-structures/src/queues/sp_access/verus/single_producer.rs ProducerTickets objective

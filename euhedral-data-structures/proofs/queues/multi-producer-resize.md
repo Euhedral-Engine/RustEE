@@ -69,14 +69,17 @@ and the available room for a current same-generation sample. Tail
 history starts with one write and stays consecutive through reservation,
 freeze, and reopening. A successful update cannot insert its write after
 an earlier stamp, since that write stamp would already exist. A failed
-CAS gives a Relaxed read and no claim. The producer retries from a new
-tail sample.
+CAS gives a Relaxed read and no claim. That sample grants no right to
+dereference the chunk. The producer retries from a new tail sample.
 
 An epoch update grants room for producers to compete for. A successful
 tail CAS gives one producer the interval. The producer can publish its
 items later through their slots. The consumer stops at the first empty
 reserved slot, even if a later reserved slot is ready. The head stays
-with that unready slot and the consumer keeps its chunk live.
+with that unready slot and the consumer keeps its chunk live. Other
+producers can link a successor and publish there while the winner is
+paused. FIFO prevents retirement until the winner publishes and the
+consumer reaches the link.
 
 ## Resize publication
 
@@ -89,8 +92,9 @@ exist or open before the successor is linked. The [source audit](../../../euhedr
 checks this decision. The [resize race test](../../tests/unit/queues/core.rs)
 drains the original chunk between the full observation and the freeze.
 The checked access returns the exact read and write event on success.
-Success establishes that the sampled epoch and tail have the same
-logical position. Failure returns the value and event of a Relaxed
+A later epoch renewal alone does not invalidate a successful freeze.
+The freeze checks the tail. Its proof needs the sampled epoch and tail
+to have the same logical position if that tail is current. Failure returns the value and event of a Relaxed
 read, preserves both prior samples, and grants no resize claim.
 
 The resizer installs the producer's new chunk pointer, stores the new
@@ -161,5 +165,123 @@ The queue-level proof still needs to establish these properties.
   positions and must see the preceding install. CAS writes are consecutive
   after that install, so the next install follows the whole suffix, including
   renewals outside the resizer's view.
-- **Chunk and slot custody.** Tie the sampled generation and reserved
-  positions to the live chunk and its slots.
+  The [coherence lemmas](../../src/queues/sp_access/verus/multi_producer/coherence.rs)
+  state the two facts the credit check needs. Every unfrozen tail write names
+  an epoch write that authorized it, and a producer that acquires that tail
+  write and then loads the epoch reads that epoch write or a later one, so its
+  position is at least the tail's. Every epoch write sits at most one window
+  above the latest tail write, so for the latest tail write the epoch lies
+  within one window above it. The upper bound is the head floor and holds
+  because a renewal is a sampled head plus the window, and the head never
+  passes the tail. Each native tail and epoch write has a lemma that keeps
+  these facts.
+  The [head cover](../../src/queues/sp_access/verus/multi_producer/head_cover.rs)
+  states the head-not-past-tail fact: the message view of every head write
+  contains the view of an unfrozen tail write whose logical position is at least the
+  head's (`head_covered`). With it, the epoch write that reads the
+  renewal's `current` has a position at or above the sampled head, and the
+  distance is within one period under the same no-wrap form, stated on the
+  view floor of the head (`head_no_wrap`). That is the forall the renewal
+  requires. The renewal is a delayed write into a free place, so it can land
+  below an install that its renewer never saw. Two facts cover it, and neither
+  needs the renewer to have seen the latest install.
+  The head write is covered by an unfrozen tail write, and the renewer
+  loaded the head, so its view contains that tail write's view. That tail
+  write has seen the epoch write that authorized it, so the epoch write the
+  renewer renews is at or above it, hence at or above the sampled head
+  (`renewal_distance`).
+  For the fit above later epoch writes (`renewal_fits_from_head`), take the
+  first install above the free place. Every install has a frozen tail write
+  one above the logical tail it follows (`F + 1`, with `F` the install position
+  minus the window), and every tail write above that has seen the install
+  (`installs_seen`, a conjunct of `coherent`). The first epoch write is seen
+  by every tail write. If the sampled head is at or below `F`, the renewal
+  position is at or below the install position. Otherwise the covering tail
+  write is above `F`, so the renewer's view has seen the install, which
+  contradicts its write landing below it.
+  The latest install is tracked beside the ones that follow a gap, so a claim or
+  freeze that acquires an unfrozen latest tail write has seen it
+  (`tip_sees_install`), which is what the resize needs of its freezer. A claim
+  or freeze takes over the view of the write it read, the install is a Release
+  store by the thread that holds the frozen tail, and the finishing Release
+  `fetch_add` publishes that view. The first state is built from the
+  construction (`producer_state_start`): the three words are created in the
+  order epoch, tail, head, each from the view of the one before it, so the
+  initial tail write's view has seen the initial epoch write
+  (`coherent_initial`) and the initial head write's view has seen the tail
+  write (`head_covered_initial`). The creating view, which the first loop
+  iteration starts from, has seen all three writes, which gives the three
+  no-wrap premises; the window is below one ticket period because the
+  configuration bounds it by twice the largest queue size.
+  OPEN, consumer side: when the consumer publishes a head, its storing view
+  contains the view of an unfrozen tail write whose logical position is at least the new
+  head (the premise of `head_append_keeps`: the head store's message view
+  contains `tail.hist().thread_view(covering)`). The consumer proof has not
+  discharged it yet.
+  The renewed epoch is above the tail position the renewer read and at most a
+  window above it (`renewal_above_tail`), which is the credit bound the claim
+  needs.
+  The no-wrap premise is stated on the view floor, in the form the histories
+  already use: a stamp the view can still load is within one ticket period of
+  the latest write (`before_recurrence`). A successful claim cannot supply it,
+  because success only shows the sampled write is the latest, which holds
+  after a full wrap as well. The loop carries it as an invariant over the
+  view. A load keeps it, a later view keeps it while the history is
+  unchanged, and a view that sees the latest write has it.
+  A renewal can write the epoch again with the same value and the same logical
+  position while the tail is frozen, so a value does not fix a stamp. Within
+  the no-wrap bound it does fix the logical position, which is what the renewal
+  requires of the head distance. Tail positions of unfrozen writes and all
+  epoch positions are even, which the claim needs; the history states this as
+  part of its coherence.
+- **Chunk and slot custody.** The [generation ledger](../../src/queues/sp_access/verus/multi_producer/custody.rs)
+  maps each tail write to its generation's chunk write. Given a successful
+  claim on the latest unfrozen tail, the relaxed pointer read names that
+  generation and its initialization is visible. A resize sample names the
+  slot at the frozen ticket and that chunk's successor cell. While a new
+  pointer is staged, the tail is frozen. The reopening Release update
+  carries the new chunk's initialization and floor to the next generation.
+  The [checked schedule](../../tests/unit/queues/core/mp_custody.rs)
+  starts with the actual queue words, borrows the chunk after one
+  successful claim, rejects a stale claim, freezes and stages the next
+  pointer, then borrows the predecessor again with the winning ticket.
+  The ledger keeps only historical identities. The schedule keeps the
+  initial lease live separately. The reservation loop still needs to
+  derive that lifetime from the winner's outstanding FIFO positions.
+
+## Premises of the reservation loop
+
+The [checked steps](../../src/queues/sp_access/native/steps.rs) cover
+loads, a claim, renewal, refusal, freeze, installation and reopening
+under their individual preconditions. Renewal checks that the tail
+sample belongs to the actual tail history. Installation preserves the
+head identity from the resize claim. The [resize body](../../src/queues/core/assembly/mp_resize.rs)
+composes [allocation](../../src/queues/core/assembly/chunk_allocation.rs),
+pointer staging, epoch installation, [LINK](../../src/queues/core/assembly/chunk_link.rs)
+and reopening. The successor lease moves into staged custody. The
+resizer authenticates its own store with the shared LINK invariant.
+The reopening Release carries that store's message, independent of
+whether the consumer has acquired LINK.
+
+The [reservation loop](../../src/queues/core.rs) still needs to supply
+the resize inputs and tie the selected generation to the lifetime of
+every outstanding grant. An uncommitted trial used stand-ins for
+allocation and LINK and assumed two counter bounds. It provides no
+verification of the native loop.
+
+| Premise | Supplied by | State |
+| --- | --- | --- |
+| `producer_state` at the first iteration | `producer_state_start` (`sp_access/verus/multi_producer/producer_state.rs`) from the `new_tickets` ensures (`sp_access/native.rs`) | checked in the generation schedule with the actual head, tail and epoch words. The handoff from `Core` assembly to the loop remains open |
+| Window is even, positive and at most `2 * (MAX_SIZE - 1)` | `Config::valid_credit_window` (`queues/core_config.rs`), stated by the loop as an invariant | open at the caller of `mp_reserve` |
+| `0 < slots()` and `ledger.slots() == ring_slots()` | `slots_are_power_of_two` (`queues/queue_utils.rs`) and the construction of the ledger | open at the caller of `mp_reserve` |
+| Ledger valid for the tail and chunk words, base view contained in the loop view, nothing staged | construction of the ledger in `Core` assembly (`core/assembly.rs`) | open |
+| Words located at the `Core` counters (`tail_counter`, `epoch_counter`, `head_counter`, `tail_chunk_loc`) | `Core` assembly (`core/assembly.rs`) | open |
+| `wanted` positive and even, equal to `INCREMENT` for one consumer | callers of `mp_reserve` (`core.rs`) | open |
+| Resize head distance: frozen tail plus window minus the observed head is below one period (`counter-limits.md`, "Observed head distance at a resize") | no function: `head_no_wrap` bounds the head against the epoch tip, and the resize installs above it, so it needs a whole-queue bound on tail minus head | open, assumed in the trial |
+| Bounded refusal: observed head minus observed tail is below one period minus the window (`counter-limits.md`, "Bounded refusal") | no function: the check needs the same whole-queue bound | open, assumed in the trial; premise of `mp_refuse_full` |
+| A head store's message view contains the view of an unfrozen tail write at or above the new head (`head_append_keeps`) | consumer head publication, growing-slots work | open |
+| `allocate_chunk` returns a chunk bound to a fresh lease with `slot_values().len() == slots()` and an initialization view the loop view contains | `core/assembly/chunk_allocation.rs` | verified for `Growing::allocate_chunk` under its recycler and view preconditions |
+| The recycler matches the queue and the producer holds the take right and its view, with no single-producer tickets | the frozen resizer | required on entry to resize and checked at allocation |
+| The installed resize claim records the LINK store for the staged successor before the tail reopens | `Growing::link` publishes the tag and returns the writer's receipt | verified in the resize body. The caller must supply the shared tag, vacant boundary slot, predecessor lease and successor word |
+| Distinct slots within one grant, and a claim in the new generation | the schedule of the consumer and the epoch renewal | open in the reservation loop |
+| `std::hint::spin_loop` changes no ghost state | trusted specification, `sp_access/verus/specifications.rs` | trusted |
