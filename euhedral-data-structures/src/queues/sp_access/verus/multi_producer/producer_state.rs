@@ -6,8 +6,8 @@
 //! The loop body then holds only native calls and one lemma call per branch.
 
 use euhedral_weak_memory::atomic_weak::{
-    AtomicPointsTo, LoadData, UpdateData, group_view_history, load_acquire, load_timestamp_in_view,
-    update_success,
+    AtomicPointsTo, LoadData, StoreData, UpdateData, group_view_history, load_acquire,
+    load_timestamp_in_view, store_release, update_success,
 };
 use euhedral_weak_memory::thread_view::ThreadView;
 use std::sync::atomic::Ordering;
@@ -17,12 +17,12 @@ use vstd::wrapping::i64_specs::wrapping_add;
 use super::coherence::{
     claim_keeps, coherent, epoch_append_keeps, epoch_load_before_recurrence, epoch_no_wrap,
     epoch_no_wrap_after_gap_write, epoch_no_wrap_at_tip, epoch_no_wrap_later, frozen_append_keeps,
-    read_credit, tail_load_before_recurrence, tail_no_wrap, tail_no_wrap_at_tip,
-    tail_no_wrap_later,
+    read_credit, seen_by, tail_load_before_recurrence, tail_no_wrap, tail_no_wrap_at_tip,
+    tail_no_wrap_later, unfrozen_append_keeps,
 };
 use super::head_cover::{
-    head_covered, head_covered_after_tail_write, head_covered_at, head_no_wrap, head_no_wrap_later,
-    head_no_wrap_renewed, head_no_wrap_same_position,
+    head_covered, head_covered_after_tail_write, head_covered_at, head_no_wrap,
+    head_no_wrap_installed, head_no_wrap_later, head_no_wrap_renewed, head_no_wrap_same_position,
 };
 use super::{MpEpochHistory, MpTailHistory};
 use crate::queues::queue_utils::{INCREMENT, RESIZING};
@@ -199,6 +199,37 @@ pub(in crate::queues) proof fn renewal_won(
     }
 }
 
+/// The install of the successor epoch by a resizer that froze the tail: one window above the
+/// frozen logical tail, and less than one period above a sampled head.
+pub(in crate::queues) proof fn install_won(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
+    epoch: AtomicPointsTo<i64>, head: HeadRight, window: int, after_epochs: MpEpochHistory,
+    after: AtomicPointsTo<i64>, old_view: ThreadView, new_view: ThreadView, stored: i64,
+    write: StoreData, position: int, head_read: TicketEvidence,
+)
+    requires
+        producer_state(tails, tail, epochs, epoch, head, window, old_view),
+        after_epochs.valid(after),
+        store_release(epoch, after, old_view, new_view, stored, write.timestamp, write.message_view),
+        after_epochs.positions() == epochs.positions().insert(write.timestamp, position),
+        after_epochs.tip() == write.timestamp, epochs.tip() < write.timestamp,
+        position <= tails.positions()[tails.tip()] + window, position % 2 == 0,
+        head_read.recorded(head.word(), old_view),
+        head.positions().contains_key(head_read.observation().stamp),
+        position - head.positions()[head_read.observation().stamp] < TICKET_PERIOD,
+    ensures producer_state(tails, tail, after_epochs, after, head, window, new_view),
+{
+    epochs.positions_cover(epoch);
+    tails.positions_cover(tail);
+    epoch_append_keeps(
+        tails, tail, epochs, epoch, window, after_epochs, after, stored, write.timestamp,
+        write.message_view, position,
+    );
+    tail_no_wrap_later(tails, tail, old_view, new_view);
+    epoch_no_wrap_at_tip(after_epochs, after, new_view, write.timestamp);
+    head_no_wrap_installed(after_epochs, head, new_view, head_read);
+}
+
 /// A claim that wrote the tail with credit from an observed epoch write.
 pub(in crate::queues) proof fn claim_won(
     tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
@@ -220,6 +251,42 @@ pub(in crate::queues) proof fn claim_won(
     claim_keeps(
         tails, tail, epochs, epoch, window, after_tails, after, old_view, new_view, current,
         stored, event, credit, position,
+    );
+    head_covered_after_tail_write(
+        tails, tail, after_tails, after, head, stored, event.load_timestamp + 1,
+        event.store_message_view, position,
+    );
+    tail_no_wrap_at_tip(after_tails, after, new_view, event.load_timestamp + 1);
+    ThreadView::contains_strict_contains(new_view, event.intermediate_thread_view);
+    ThreadView::contains_trans(new_view, event.intermediate_thread_view, old_view);
+    epoch_no_wrap_later(epochs, epoch, old_view, new_view);
+    head_no_wrap_later(epochs, head, old_view, new_view);
+}
+
+/// The reopening write of a resizer: the tail unfrozen again at the next place, authorized by
+/// the epoch write the resizer installed, whose view the reopening store carries.
+pub(in crate::queues) proof fn finish_won(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
+    epoch: AtomicPointsTo<i64>, head: HeadRight, window: int, after_tails: MpTailHistory,
+    after: AtomicPointsTo<i64>, old_view: ThreadView, new_view: ThreadView, current: i64,
+    stored: i64, event: UpdateData, installed_view: ThreadView, install_stamp: nat,
+    position: int,
+)
+    requires
+        producer_state(tails, tail, epochs, epoch, head, window, old_view),
+        after_tails.valid(after),
+        update_success(tail, after, old_view, new_view, current, stored, Ordering::Release, event),
+        tails.tip() == event.load_timestamp, after_tails.tip() == event.load_timestamp + 1,
+        after_tails.positions() == tails.positions().insert(event.load_timestamp + 1, position),
+        stored & RESIZING == 0, position % 2 == 0,
+        epochs.positions().contains_key(install_stamp), position <= epochs.positions()[install_stamp],
+        event.store_message_view.contains(installed_view),
+        seen_by(epoch, installed_view, install_stamp),
+    ensures producer_state(after_tails, after, epochs, epoch, head, window, new_view),
+{
+    unfrozen_append_keeps(
+        tails, tail, epochs, epoch, window, after_tails, after, stored, event.load_timestamp + 1,
+        event.store_message_view, position, install_stamp, installed_view,
     );
     head_covered_after_tail_write(
         tails, tail, after_tails, after, head, stored, event.load_timestamp + 1,

@@ -18,7 +18,7 @@ use vstd::prelude::*;
 pub(in crate::queues) use coherence::{
     claim_keeps, coherent, distinct_tickets_differ_in_position, epoch_append_keeps,
     epoch_load_before_recurrence, epoch_no_wrap, epoch_no_wrap_later, epoch_no_wrap_latest,
-    read_credit, tail_load_before_recurrence, tail_no_wrap, tail_no_wrap_later,
+    read_credit, seen_by, tail_load_before_recurrence, tail_no_wrap, tail_no_wrap_later,
     tail_no_wrap_latest,
 };
 pub(in crate::queues) use custody::ChunkGenerations;
@@ -27,8 +27,8 @@ pub(in crate::queues) use head_cover::{
     head_no_wrap, renewal_distance,
 };
 pub(in crate::queues) use producer_state::{
-    claim_ticket_unfrozen, claim_won, epoch_loaded, freeze_ticket_frozen, freeze_won,
-    producer_state, producer_state_valid, renewal_won, state_later, tail_loaded,
+    claim_ticket_unfrozen, claim_won, epoch_loaded, finish_won, freeze_ticket_frozen, freeze_won,
+    install_won, producer_state, producer_state_valid, renewal_won, state_later, tail_loaded,
 };
 
 use super::{MpEpochHistory, MpTailHistory, ProducerTickets, ticket_fields};

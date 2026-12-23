@@ -162,6 +162,21 @@ pub(in crate::queues) proof fn head_no_wrap_renewed(
     assert(head.positions().contains_key(stamp));
 }
 
+/// An epoch tip less than one period above a recorded head write keeps the head premise.
+pub(in crate::queues) proof fn head_no_wrap_installed(
+    after_epochs: MpEpochHistory, head: HeadRight, view: ThreadView, head_read: TicketEvidence,
+)
+    requires
+        head.valid(), head_read.recorded(head.word(), view),
+        head.positions().contains_key(head_read.observation().stamp),
+        after_epochs.positions()[after_epochs.tip()]
+            - head.positions()[head_read.observation().stamp] < TICKET_PERIOD,
+    ensures head_no_wrap(after_epochs, head, view),
+{
+    let stamp = head_read.observation().stamp;
+    assert(head.positions().contains_key(stamp));
+}
+
 /// The tail write covering one recorded head write.
 pub(in crate::queues) proof fn head_covered_at(
     tails: MpTailHistory, tail: AtomicPointsTo<i64>, head: HeadRight, h: nat,
