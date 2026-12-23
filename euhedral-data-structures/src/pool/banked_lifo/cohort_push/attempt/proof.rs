@@ -6,6 +6,7 @@ use crate::pool::banked_lifo::cohort_push::extend::ExtendedPush;
 use crate::pool::banked_lifo::cohort_push::first::FirstPush;
 use crate::pool::banked_lifo::dispatch::SlotCustody;
 use crate::pool::banked_lifo::encoding::FIRST_EPOCH;
+use crate::pool::banked_lifo::trusted::refs_model::carries_raw;
 use crate::pool::banked_lifo::trusted::root_records::{CohortPin, CohortSample};
 use crate::pool::banked_lifo::trusted::{ActorPhase, SlotActor};
 use crate::pool::banked_lifo::{BankedLifo, LifoHead};
@@ -132,9 +133,18 @@ impl CohortPin<'_> {
         &&& pin.raw.is_some() == (id != FIRST_EPOCH)
         &&& pin.raw.is_some() ==> {
             let raw = pin.raw.unwrap();
-            raw.witnessed(lifo.records@[id as int].ref_count(), sampled, raw.terminal.returned)
+            &&& raw.witnessed(lifo.records@[id as int].ref_count(), sampled, raw.terminal.returned)
+            &&& checked.contains(raw.terminal.returned)
+            &&& raw.units.is_some() ==> {
+                let units = raw.units.unwrap();
+                &&& units.raw_actor() == Some(actor.key()) && carries_raw(units.token.multiset(), Some(actor.key()))
+                &&& units.epoch_registered(lifo.free_epochs.start_id())
+            }
         }
+        &&& pin.zero.is_some() == (pin.raw.is_some() && pin.raw.unwrap().units.is_none())
+        &&& pin.sample.is_some() == (id == FIRST_EPOCH || pin.raw.unwrap().units.is_some())
         &&& pin.sample.is_some() == pin.sampled.is_some()
+        &&& pin.released.is_some() == (!matched && id != FIRST_EPOCH && pin.sample.is_some())
         &&& pin.sample.is_some() ==> {
             let read = pin.sample.unwrap();
             let (before, after) = pin.sampled.unwrap();
@@ -160,14 +170,19 @@ impl CohortPin<'_> {
                 &&& pin.zero.unwrap().conflicts(initial, lifo.records@[id as int].ref_count(), initial.before.loc())
             } else {
                 &&& validated.value().word != expected
-                &&& pin.released.is_some() == (id != FIRST_EPOCH)
                 &&& pin.released.is_some() ==> {
                     let (dec, returned) = pin.released.unwrap();
                     let held = pin.raw.unwrap().units.unwrap();
+                    &&& pin.raw.is_some() && pin.raw.unwrap().units.is_some()
                     &&& dec.subject == ((held.publication.instance_id(), held.birth), held.publication.value())
                     &&& dec.witnessed(lifo.records@[id as int].ref_count(), 1, pin.sampled.unwrap().1)
                     &&& returned.is_some() == (dec.before == 1)
-                    &&& returned.is_some() ==> lifo.free_records.released(id, returned.unwrap().0, returned.unwrap().1, checked)
+                    &&& dec.before >= 1 && checked.contains(dec.view)
+                    &&& if returned.is_some() {
+                        let (bit, entered) = returned.unwrap();
+                        &&& bit.occupation == dec.subject.1.binding.occupation && entered.contains(dec.view)
+                        &&& lifo.free_records.released(id, bit, entered, checked)
+                    } else { checked == dec.view }
                 }
             }
         }
