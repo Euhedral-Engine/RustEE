@@ -76,12 +76,25 @@ Each link in a growing queue needs its own allocation custody.
 `quiesce` takes the slot custody out of the bounded invariant once the
 producer right is returned and no reservation is held. What it returns,
 `TaggedQuiescent` or `CompactQuiescent`, says that every slot holds a current
-publication or is vacant, so no slot is unknown, and that the reader is
-unclaimed. `into_terminal` turns that state and the final receiving view into
-the terminal scan's input, and requires the view to cover the allocation's
-initialization, the reader's clear history and each publication's Release
-view. Still assumed by the caller: the parked reader is supplied as an input,
-and no production caller of `quiesce` exists until the cleanup hook is wired.
+publication or is vacant, so no slot is unknown, and that a reader is present
+and unclaimed. The reader is either the parked one, taken back with its
+parking receipt, or the unparked one the caller withdrew from the consumer
+flag; exactly one of the two is given. The state exports the item of every
+remaining publication, equal to the payload each right of the window holds,
+the window's first ticket (the reader's ticket) and its end (the producer's
+end), and the views of the producer and the reader. A final view that covers
+those two views is enough: `covered_by` follows, because the producer's view
+covers every remaining publication and the reader's covers the initialization.
+`into_terminal` turns that state and the final receiving view into the
+terminal scan's input and keeps the items. The proven clients in
+`terminal_scan.rs`, one per payload kind, go from these inputs through
+`quiesce_slots`, `covered_from_views` and `terminal_of_quiescent` to the scan
+and conclude that the dropped tickets are exactly the window's.
+
+Still assumed by the caller: that the consumer flag's claim state matches the
+parked receipt (supplied with the slot front), the final view's provenance (the
+last `Arc` drop's acquire), and that no production caller of `quiesce` exists
+until the cleanup hook is wired.
 
 The [compiled regressions](../../tests/automatic_cleanup.rs) check exact
 destructor calls across chunks, partitions, and the object pool's separate

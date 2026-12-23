@@ -5,6 +5,8 @@
 use crate::cleanup::Dropped;
 use crate::queues::chunk::compact_payload::physical as compact;
 use crate::queues::chunk::compact_payload::physical::packed_item;
+use crate::queues::chunk::empty_slots::sealed::{self, Sealed};
+use crate::queues::chunk::empty_slots::{compact_reader_parking, tagged_reader_parking};
 use crate::queues::chunk::retirement::packet::{
     CompactKey, TaggedKey, compact_key, prepare_complete, tagged_key,
 };
@@ -12,11 +14,15 @@ use crate::queues::chunk::retirement::slots::{pack_compact, pack_tagged};
 use crate::queues::chunk::tagged_payload::physical as tagged;
 use crate::queues::chunk::{Chunk, CompactPointer, PointerSlot, TaggedSlot};
 use crate::queues::core::assembly::FirstChunkBinding;
+use crate::queues::verus::bounded_physical::live::PhysicalWriter;
+use crate::queues::verus::bounded_physical::parked::ParkedReceipt;
 use crate::queues::verus::bounded_physical::{PhysicalInterval, PhysicalParts, PhysicalReader};
+use crate::queues::verus::bounded_spsc::BoundedKey;
 use crate::queues::verus::bounded_spsc::Window;
-use euhedral_weak_memory::thread_view::ViewSeen;
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::invariant::InvariantPredicate;
 use vstd::prelude::*;
+use vstd::resource::Loc;
 
 #[verus_verify]
 #[verus_spec(
@@ -87,6 +93,118 @@ fn cleanup_compact_chunk<T: CompactPointer>(chunk: &mut Chunk<T, PointerSlot<T>>
         assert(chunk.slot_values().len() == key.window.cells.len());
         assert(key.window.cells.len() <= usize::MAX);
         let tracked terminal = pack_compact(chunk.slot_values(), key, state, view@);
+        let tracked dropped: Map<int, Dropped<T>>;
+    }
+    verus_exec_expr! { chunk.install_terminal(Tracked(terminal), Tracked(view)) };
+    {
+        proof_with! { => Tracked(dropped) }
+        chunk.drop_slots();
+    }
+    proof_with! { |= Tracked(dropped) }
+    ()
+}
+
+/// From the state a quiescent bounded queue is left in, through the quiescent slot state, the covering view and the
+/// terminal packet, to the single scan: the scanned items are the tickets from the reader's ticket to the writer's end.
+#[verus_verify]
+#[verus_spec(
+    with Ghost(slots): Ghost<Seq<TaggedSlot<T>>>,
+        Tracked(protocol): Tracked<<TaggedSlot<T> as Sealed>::BoundedProtocol>,
+        Ghost(key): Ghost<BoundedKey>, Ghost(namespace): Ghost<int>,
+        Ghost(reader_id): Ghost<Loc>, Ghost(writer_id): Ghost<Loc>, Ghost(initial): Ghost<ThreadView>,
+        Tracked(writer): Tracked<PhysicalWriter>, Tracked(reader): Tracked<Option<PhysicalReader>>,
+        Tracked(receipt): Tracked<Option<ParkedReceipt>>, Tracked(view): Tracked<ViewSeen>
+        -> dropped: Tracked<Map<int, Dropped<T>>>
+    requires
+        old(chunk).terminal_empty(), old(chunk).slot_values() == slots, slots.len() <= usize::MAX,
+        TaggedSlot::<T>::bounded_slots_match(protocol, slots, key, namespace, reader_id, writer_id, initial),
+        writer.id() == writer_id, !writer@.reserved,
+        reader matches Some(r) ==> r.id() == reader_id && !r@.claimed() && !r@.parked,
+        receipt matches Some(c) ==> {
+            &&& reader.is_none()
+            &&& c.id() == protocol.reader_parking_id()
+            &&& c.mark() matches Some(m) && m.reader == reader_id && !m.progress.claimed()
+        },
+        receipt.is_none() ==> reader.is_some(),
+        view@.contains(writer@.seen),
+        view@.contains(match receipt {
+            Some(c) => c.mark().unwrap().progress.seen,
+            None => reader.unwrap()@.seen,
+        }),
+    ensures
+        final(chunk).terminal_empty(),
+        forall |t: int| #[trigger] dropped@.contains_key(t) <==> (match receipt {
+            Some(c) => c.mark().unwrap().progress.ticket,
+            None => reader.unwrap()@.ticket,
+        }) <= t < writer@.end,
+    opens_invariants any
+    no_unwind
+)]
+fn scan_quiescent_tagged<T>(chunk: &mut Chunk<T, TaggedSlot<T>>) {
+    proof_decl! {
+        tagged_reader_parking::<T>(protocol);
+        sealed::quiescent_inputs(writer, reader, receipt, protocol.reader_parking_id(), reader_id);
+        let tracked quiescent = TaggedSlot::<T>::quiesce_slots(
+            protocol, slots, key, namespace, reader_id, writer_id, initial, writer, reader, receipt);
+        TaggedSlot::<T>::quiescent_covered_from_views(quiescent, view@);
+        TaggedSlot::<T>::quiescent_items_cover_window(quiescent);
+        let tracked terminal = TaggedSlot::<T>::terminal_of_quiescent(quiescent, view@);
+        let tracked dropped: Map<int, Dropped<T>>;
+    }
+    verus_exec_expr! { chunk.install_terminal(Tracked(terminal), Tracked(view)) };
+    {
+        proof_with! { => Tracked(dropped) }
+        chunk.drop_slots();
+    }
+    proof_with! { |= Tracked(dropped) }
+    ()
+}
+
+/// From the state a quiescent bounded queue is left in, through the quiescent slot state, the covering view and the
+/// terminal packet, to the single scan: the scanned items are the tickets from the reader's ticket to the writer's end.
+#[verus_verify]
+#[verus_spec(
+    with Ghost(slots): Ghost<Seq<PointerSlot<T>>>,
+        Tracked(protocol): Tracked<<PointerSlot<T> as Sealed>::BoundedProtocol>,
+        Ghost(key): Ghost<BoundedKey>, Ghost(namespace): Ghost<int>,
+        Ghost(reader_id): Ghost<Loc>, Ghost(writer_id): Ghost<Loc>, Ghost(initial): Ghost<ThreadView>,
+        Tracked(writer): Tracked<PhysicalWriter>, Tracked(reader): Tracked<Option<PhysicalReader>>,
+        Tracked(receipt): Tracked<Option<ParkedReceipt>>, Tracked(view): Tracked<ViewSeen>
+        -> dropped: Tracked<Map<int, Dropped<T>>>
+    requires
+        old(chunk).terminal_empty(), old(chunk).slot_values() == slots, slots.len() <= usize::MAX,
+        PointerSlot::<T>::bounded_slots_match(protocol, slots, key, namespace, reader_id, writer_id, initial),
+        writer.id() == writer_id, !writer@.reserved,
+        reader matches Some(r) ==> r.id() == reader_id && !r@.claimed() && !r@.parked,
+        receipt matches Some(c) ==> {
+            &&& reader.is_none()
+            &&& c.id() == protocol.reader_parking_id()
+            &&& c.mark() matches Some(m) && m.reader == reader_id && !m.progress.claimed()
+        },
+        receipt.is_none() ==> reader.is_some(),
+        view@.contains(writer@.seen),
+        view@.contains(match receipt {
+            Some(c) => c.mark().unwrap().progress.seen,
+            None => reader.unwrap()@.seen,
+        }),
+    ensures
+        final(chunk).terminal_empty(),
+        forall |t: int| #[trigger] dropped@.contains_key(t) <==> (match receipt {
+            Some(c) => c.mark().unwrap().progress.ticket,
+            None => reader.unwrap()@.ticket,
+        }) <= t < writer@.end,
+    opens_invariants any
+    no_unwind
+)]
+fn scan_quiescent_compact<T: CompactPointer>(chunk: &mut Chunk<T, PointerSlot<T>>) {
+    proof_decl! {
+        compact_reader_parking::<T>(protocol);
+        sealed::quiescent_inputs(writer, reader, receipt, protocol.reader_parking_id(), reader_id);
+        let tracked quiescent = PointerSlot::<T>::quiesce_slots(
+            protocol, slots, key, namespace, reader_id, writer_id, initial, writer, reader, receipt);
+        PointerSlot::<T>::quiescent_covered_from_views(quiescent, view@);
+        PointerSlot::<T>::quiescent_items_cover_window(quiescent);
+        let tracked terminal = PointerSlot::<T>::terminal_of_quiescent(quiescent, view@);
         let tracked dropped: Map<int, Dropped<T>>;
     }
     verus_exec_expr! { chunk.install_terminal(Tracked(terminal), Tracked(view)) };

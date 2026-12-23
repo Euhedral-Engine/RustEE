@@ -143,6 +143,8 @@ impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, LiveInterval> f
         &&& sees_latest(point, write.2, pending.empty@.0)
         &&& !parts.1.0.contains_key(index) && !parts.1.1.1.1.contains_key(index)
         &&& parts.1.1.1.0.0.id() == key.reader
+        &&& forall |j: usize| #[trigger] parts.1.1.0@.contains_key(j)
+            ==> self.writer@.seen.contains(parts.1.1.0@[j].1.message)
         &&& reader_matches_head(window, parts.1.1.1.0.0@)
         &&& pending.registry == self.registry
         &&& key.registry == Some(pending.registry.id())
@@ -237,6 +239,15 @@ impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, LiveInterval> f
         progress.tickets.epoch_word().get_timestamp_monotonic(after, progress.seen);
         authority.update(&mut writer, WriterProgress { end: progress.end + 1, seen: after, ..progress });
         assert(writer_matches(Window::from_parts(next.0), key.window.capacity, writer@));
+        assert(after.contains(write.2));
+        assert forall |j: usize| #[trigger] next.1.1.0@.contains_key(j)
+            implies writer@.seen.contains(next.1.1.0@[j].1.message) by {
+            if j != i {
+                assert(publications@.contains_key(j));
+                ThreadView::contains_trans(write.2, progress.seen, publications@[j].1.message);
+                ThreadView::contains_trans(after, write.2, publications@[j].1.message);
+            }
+        }
         (assemble(key, next, authority, parked, journal), (role, writer, Ghost(receipt), enqueued))
     }
 }

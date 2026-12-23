@@ -518,6 +518,8 @@ impl<T> Ring<T> {
             old(view)@.contains(returner@.view),
         ensures
             *final(self) == *old(self), final(view)@.contains(old(view)@), out.0@.leased.is_empty(),
+            out.2@.valid(invariant.constant()), out.0@.cells == out.2@.cells,
+            out.2@.first() == taker@.position, out.2@.end() == returner@.position,
             forall|t: int| #[trigger] out.1@.contains_key(t)
                 <==> taker@.position <= t < returner@.position,
             forall|t: int| #[trigger] out.1@.contains_key(t)

@@ -92,6 +92,8 @@ impl<R: Objective, E: Objective, V> InvariantPredicate<PhysicalKey<R, E, V>, Liv
         &&& writer.id() == key.writer
         &&& writer_matches(Window::from_parts(parts.0), key.window.capacity, writer@)
         &&& writer@.reserved ==> !parts.1.1.1.1.contains_key(key.index(writer@.end))
+        &&& forall |i: usize| #[trigger] parts.1.1.0@.contains_key(i)
+            ==> writer@.seen.contains(parts.1.1.0@[i].1.message)
         &&& parked_well_formed(parked) && parked_mark_id(parked) == key.parking
         &&& parked_reader(parked).is_some() == parts.1.1.1.0.0@.parked
         &&& parked_reader(parked) matches Some(reader) ==> {
@@ -114,6 +116,8 @@ pub(in crate::queues) proof fn live_parts_valid<R: Objective, E: Objective, V>(
         live.1.0.id() == key.writer,
         writer_matches(Window::from_parts(live.0.0), key.window.capacity, live.1.0@),
         live.1.0@.reserved ==> !live.0.1.1.1.1.contains_key(key.index(live.1.0@.end)),
+        forall |i: usize| #[trigger] live.0.1.1.0@.contains_key(i)
+            ==> live.1.0@.seen.contains(live.0.1.1.0@[i].1.message),
         parked_well_formed(live.1.1.0) && parked_mark_id(live.1.1.0) == key.parking,
         parked_reader(live.1.1.0).is_some() == live.0.1.1.1.0.0@.parked,
         parked_reader(live.1.1.0) matches Some(reader) ==> {
@@ -135,6 +139,8 @@ pub(in crate::queues) proof fn assemble<R: Objective, E: Objective, V>(
         reader_matches_head(Window::from_parts(parts.0), parts.1.1.1.0.0@),
         writer_matches(Window::from_parts(parts.0), key.window.capacity, writer@),
         writer@.reserved ==> !parts.1.1.1.1.contains_key(key.index(writer@.end)),
+        forall |i: usize| #[trigger] parts.1.1.0@.contains_key(i)
+            ==> writer@.seen.contains(parts.1.1.0@[i].1.message),
         parked_well_formed(parked) && parked_mark_id(parked) == key.parking,
         parked_reader(parked).is_some() == parts.1.1.1.0.0@.parked,
         parked_reader(parked) matches Some(reader) ==> reader.id() == key.reader

@@ -118,23 +118,64 @@ pub(in crate::queues) mod sealed {
         &&& receipt.is_none() ==> reader.is_some()
     }
 
+    /// The producer's view when the state was quiescent.
+    #[allow(private_interfaces, reason = "the sealed contract names queue-local permissions")]
+    pub closed spec fn writer_view(writer: PhysicalWriter) -> ThreadView {
+        writer@.seen
+    }
+
+    /// The view the withdrawn reader carries: the recorded one when it was parked, otherwise its own.
+    #[allow(private_interfaces, reason = "the sealed contract names queue-local permissions")]
+    pub closed spec fn reader_view(reader: Option<PhysicalReader>, receipt: Option<ParkedReceipt>) -> ThreadView {
+        match receipt {
+            Some(c) => c.mark().unwrap().progress.seen,
+            None => reader.unwrap()@.seen,
+        }
+    }
+
+    /// The producer's end ticket when the state was quiescent.
+    #[allow(private_interfaces, reason = "the sealed contract names queue-local permissions")]
+    pub closed spec fn writer_end(writer: PhysicalWriter) -> int {
+        writer@.end
+    }
+
+    /// The ticket the withdrawn reader waits at, which is the first ticket of the window.
+    #[allow(private_interfaces, reason = "the sealed contract names queue-local permissions")]
+    pub closed spec fn reader_ticket(reader: Option<PhysicalReader>, receipt: Option<ParkedReceipt>) -> int {
+        match receipt {
+            Some(c) => c.mark().unwrap().progress.ticket,
+            None => reader.unwrap()@.ticket,
+        }
+    }
+
+    /// Unfolds every closed helper above both ways, so a caller can establish and use them from the plain facts.
     #[allow(private_interfaces, reason = "the sealed contract names queue-local permissions")]
     pub(in crate::queues) proof fn quiescent_inputs(
         writer: PhysicalWriter, reader: Option<PhysicalReader>, receipt: Option<ParkedReceipt>,
         parking_id: Loc, reader_id: Loc,
     )
-        requires
-            writer_idle(writer), reader_unclaimed(reader, reader_id),
-            receipt_parked(receipt, reader, parking_id, reader_id),
         ensures
-            !writer@.reserved,
-            reader matches Some(r) ==> r.id() == reader_id && !r@.claimed() && !r@.parked,
-            receipt matches Some(c) ==> {
-                &&& reader.is_none()
-                &&& c.id() == parking_id
-                &&& c.mark() matches Some(m) && m.reader == reader_id && !m.progress.claimed()
-            },
-            receipt.is_none() ==> reader.is_some(),
+            writer_idle(writer) <==> !writer@.reserved,
+            reader_unclaimed(reader, reader_id)
+                <==> (reader matches Some(r) ==> r.id() == reader_id && !r@.claimed() && !r@.parked),
+            receipt_parked(receipt, reader, parking_id, reader_id) <==> ({
+                &&& receipt matches Some(c) ==> {
+                    &&& reader.is_none()
+                    &&& c.id() == parking_id
+                    &&& c.mark() matches Some(m) && m.reader == reader_id && !m.progress.claimed()
+                }
+                &&& receipt.is_none() ==> reader.is_some()
+            }),
+            writer_view(writer) == writer@.seen,
+            writer_end(writer) == writer@.end,
+            reader_ticket(reader, receipt) == (match receipt {
+                Some(c) => c.mark().unwrap().progress.ticket,
+                None => reader.unwrap()@.ticket,
+            }),
+            reader_view(reader, receipt) == (match receipt {
+                Some(c) => c.mark().unwrap().progress.seen,
+                None => reader.unwrap()@.seen,
+            }),
     {}
 
     pub(in crate::queues) proof fn idle_parking_parts(idle: Option<ParkingReceipt>, id: Option<Loc>)
@@ -191,6 +232,31 @@ pub(in crate::queues) mod sealed {
 
         spec fn quiescent_covered(quiescent: Self::Quiescent, seen: ThreadView) -> bool;
 
+        /// The item of every remaining publication, by ticket.
+        spec fn quiescent_items(quiescent: Self::Quiescent) -> Map<int, <Self as SlotRetirement>::Item>;
+
+        spec fn quiescent_writer_seen(quiescent: Self::Quiescent) -> ThreadView;
+
+        spec fn quiescent_reader_seen(quiescent: Self::Quiescent) -> ThreadView;
+
+        spec fn quiescent_first(quiescent: Self::Quiescent) -> int;
+
+        spec fn quiescent_end(quiescent: Self::Quiescent) -> int;
+
+        /// A final view that covers the producer's last publication and the reader's view is a covering one.
+        proof fn quiescent_covered_from_views(quiescent: Self::Quiescent, seen: ThreadView)
+            requires
+                Self::quiescent_valid(quiescent),
+                seen.contains(Self::quiescent_writer_seen(quiescent)),
+                seen.contains(Self::quiescent_reader_seen(quiescent)),
+            ensures Self::quiescent_covered(quiescent, seen);
+
+        /// The remaining publications are exactly the tickets of the window.
+        proof fn quiescent_items_cover_window(quiescent: Self::Quiescent)
+            requires Self::quiescent_valid(quiescent),
+            ensures forall |t: int| #[trigger] Self::quiescent_items(quiescent).contains_key(t)
+                <==> Self::quiescent_first(quiescent) <= t < Self::quiescent_end(quiescent);
+
         #[allow(private_interfaces, reason = "the sealed proof contract uses only queue-local permissions")]
         proof fn quiesce_slots(
             tracked protocol: Self::BoundedProtocol, slots: Seq<Self>, key: BoundedKey,
@@ -203,13 +269,20 @@ pub(in crate::queues) mod sealed {
                 writer.id() == writer_id, writer_idle(writer),
                 reader_unclaimed(reader, reader_id),
                 receipt_parked(receipt, reader, Self::reader_parking(protocol), reader_id),
-            ensures Self::quiescent_valid(out), Self::quiescent_slots(out) == slots,
+            ensures
+                Self::quiescent_valid(out), Self::quiescent_slots(out) == slots,
+                Self::quiescent_writer_seen(out) == writer_view(writer),
+                Self::quiescent_reader_seen(out) == reader_view(reader, receipt),
+                Self::quiescent_end(out) == writer_end(writer),
+                Self::quiescent_first(out) == reader_ticket(reader, receipt),
             opens_invariants any;
 
-        proof fn terminal_of_quiescent(tracked quiescent: Self::Quiescent, tracked seen: ViewSeen)
+        proof fn terminal_of_quiescent(tracked quiescent: Self::Quiescent, seen: ThreadView)
             -> (tracked out: <Self as SlotRetirement>::Terminal)
-            requires Self::quiescent_valid(quiescent), Self::quiescent_covered(quiescent, seen@),
-            ensures Self::suffix(Self::quiescent_slots(quiescent), out, 0, seen@);
+            requires Self::quiescent_valid(quiescent), Self::quiescent_covered(quiescent, seen),
+            ensures
+                Self::suffix(Self::quiescent_slots(quiescent), out, 0, seen),
+                Self::items(out) == Self::quiescent_items(quiescent);
 
         #[allow(private_interfaces, reason = "the sealed initializer supplies erased parking custody")]
         proof fn move_held_parking(
@@ -286,6 +359,30 @@ impl<T> Sealed for TaggedSlot<T> {
 
     closed spec fn quiescent_slots(quiescent: Self::Quiescent) -> Seq<Self> { quiescent.slot_values() }
 
+    closed spec fn quiescent_items(quiescent: Self::Quiescent) -> Map<int, <Self as SlotRetirement>::Item> {
+        quiescent.items()
+    }
+
+    closed spec fn quiescent_writer_seen(quiescent: Self::Quiescent) -> ThreadView { quiescent.writer_seen() }
+
+    closed spec fn quiescent_reader_seen(quiescent: Self::Quiescent) -> ThreadView { quiescent.reader_seen() }
+
+    closed spec fn quiescent_first(quiescent: Self::Quiescent) -> int { quiescent.first() }
+
+    closed spec fn quiescent_end(quiescent: Self::Quiescent) -> int { quiescent.end() }
+
+    proof fn quiescent_covered_from_views(quiescent: Self::Quiescent, seen: ThreadView) {
+        assert(Self::quiescent_valid(quiescent) == quiescent.valid());
+        assert(Self::quiescent_writer_seen(quiescent) == quiescent.writer_seen());
+        assert(Self::quiescent_reader_seen(quiescent) == quiescent.reader_seen());
+        quiescent.covered_from_views(seen);
+        assert(Self::quiescent_covered(quiescent, seen) == quiescent.covered_by(seen));
+    }
+
+    proof fn quiescent_items_cover_window(quiescent: Self::Quiescent) {
+        quiescent.items_cover_window()
+    }
+
     closed spec fn quiescent_covered(quiescent: Self::Quiescent, seen: ThreadView) -> bool {
         quiescent.covered_by(seen)
     }
@@ -306,7 +403,7 @@ impl<T> Sealed for TaggedSlot<T> {
         protocol.quiesce(writer, reader, receipt)
     }
 
-    proof fn terminal_of_quiescent(tracked quiescent: Self::Quiescent, tracked seen: ViewSeen)
+    proof fn terminal_of_quiescent(tracked quiescent: Self::Quiescent, seen: ThreadView)
         -> (tracked out: <Self as SlotRetirement>::Terminal)
     {
         quiescent.into_terminal(seen)
@@ -387,6 +484,30 @@ impl<T: CompactPointer> Sealed for PointerSlot<T> {
 
     closed spec fn quiescent_slots(quiescent: Self::Quiescent) -> Seq<Self> { quiescent.slot_values() }
 
+    closed spec fn quiescent_items(quiescent: Self::Quiescent) -> Map<int, <Self as SlotRetirement>::Item> {
+        quiescent.items()
+    }
+
+    closed spec fn quiescent_writer_seen(quiescent: Self::Quiescent) -> ThreadView { quiescent.writer_seen() }
+
+    closed spec fn quiescent_reader_seen(quiescent: Self::Quiescent) -> ThreadView { quiescent.reader_seen() }
+
+    closed spec fn quiescent_first(quiescent: Self::Quiescent) -> int { quiescent.first() }
+
+    closed spec fn quiescent_end(quiescent: Self::Quiescent) -> int { quiescent.end() }
+
+    proof fn quiescent_covered_from_views(quiescent: Self::Quiescent, seen: ThreadView) {
+        assert(Self::quiescent_valid(quiescent) == quiescent.valid());
+        assert(Self::quiescent_writer_seen(quiescent) == quiescent.writer_seen());
+        assert(Self::quiescent_reader_seen(quiescent) == quiescent.reader_seen());
+        quiescent.covered_from_views(seen);
+        assert(Self::quiescent_covered(quiescent, seen) == quiescent.covered_by(seen));
+    }
+
+    proof fn quiescent_items_cover_window(quiescent: Self::Quiescent) {
+        quiescent.items_cover_window()
+    }
+
     closed spec fn quiescent_covered(quiescent: Self::Quiescent, seen: ThreadView) -> bool {
         quiescent.covered_by(seen)
     }
@@ -407,7 +528,7 @@ impl<T: CompactPointer> Sealed for PointerSlot<T> {
         protocol.quiesce(writer, reader, receipt)
     }
 
-    proof fn terminal_of_quiescent(tracked quiescent: Self::Quiescent, tracked seen: ViewSeen)
+    proof fn terminal_of_quiescent(tracked quiescent: Self::Quiescent, seen: ThreadView)
         -> (tracked out: <Self as SlotRetirement>::Terminal)
     {
         quiescent.into_terminal(seen)
@@ -484,6 +605,16 @@ impl<T: CompactPointer> Sealed for PointerSlot<T> {
         slots
     }
 }
+
+/// The parking identity the quiescent contract names is the one the tagged protocol carries.
+pub(in crate::queues) proof fn tagged_reader_parking<T>(protocol: <TaggedSlot<T> as Sealed>::BoundedProtocol)
+    ensures TaggedSlot::<T>::reader_parking(protocol) == protocol.reader_parking_id(),
+{}
+
+/// The parking identity the quiescent contract names is the one the compact protocol carries.
+pub(in crate::queues) proof fn compact_reader_parking<T: CompactPointer>(protocol: <PointerSlot<T> as Sealed>::BoundedProtocol)
+    ensures PointerSlot::<T>::reader_parking(protocol) == protocol.reader_parking_id(),
+{}
 
 pub(in crate::queues) proof fn tagged_bounded_slots_match<T>(
     protocol: <TaggedSlot<T> as Sealed>::BoundedProtocol, slots: Seq<TaggedSlot<T>>, key: BoundedKey,
