@@ -199,4 +199,5 @@ const _: fn() = || {
     impl<T: Objective> AmbiguousIfObjective<u8> for T {}
 
     let _ = <crate::queues::chunk::compact_payload::held_front::HeldCompactFront<u64> as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::chunk::compact_payload::held_front::RestoredCompactFront<u64> as AmbiguousIfObjective<_>>::check;
 };
