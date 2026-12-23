@@ -440,6 +440,8 @@ pub(in crate::pool::banked_lifo) tracked struct BankSwitch {
     pub ghost lost: Option<HeadLoss>,
     pub ghost closed: Option<Closure>,
     pub ghost refused: Option<GateRefusal>,
+    /// The generation of the activation this attempt reopened, when it reopened one.
+    pub ghost reopened: Option<nat>,
 }
 
 impl BankSwitch {

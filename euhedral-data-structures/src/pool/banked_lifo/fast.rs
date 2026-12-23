@@ -266,6 +266,8 @@ impl FastHead {
         ensures
             final(vs)@.contains(old(vs)@),
             claimed == switch@.refused.is_none(),
+            claimed == switch@.reopened.is_some(),
+            switch@.closed.is_some() ==> switch@.closed.unwrap().generation == switch@.reopened.unwrap(),
             claimed ==> switch@.replaced(self.tagged.loc(), self.tagged.history_id(), frozen, old(vs)@, final(vs)@),
             claimed ==> switch@.won.is_some() ==> {
                 let word = switch@.won.unwrap().published.element().1.word;
@@ -288,7 +290,7 @@ impl FastHead {
         let Ok(_) = opened else {
             proof_decl! {
                 let tracked (_reopened, refusal) = outcome;
-                let tracked switch = BankSwitch { won: None, lost: None, closed: None, refused: refusal };
+                let tracked switch = BankSwitch { won: None, lost: None, closed: None, refused: refusal, reopened: None };
             }
             return {
                 proof_with! { |= Tracked(switch) }
@@ -299,6 +301,7 @@ impl FastHead {
         proof_decl! {
             let tracked (reopened, _refusal) = outcome;
             let tracked opened = reopened.tracked_unwrap();
+            let ghost generation = opened.activation.value().0;
             let tracked permit = Some(opened.activation);
             let ghost reopened_view = vs@;
         }
@@ -331,7 +334,7 @@ impl FastHead {
                 receipt.4.unwrap().extend(self.tagged.loc(), self.tagged.history_id(), reopened_view, vs@, invoked, vs@);
             }
             proof_decl! {
-                let tracked switch = BankSwitch { won: receipt.4, lost: None, closed: None, refused: None };
+                let tracked switch = BankSwitch { won: receipt.4, lost: None, closed: None, refused: None, reopened: Some(generation) };
             }
             return {
                 proof_with! { |= Tracked(switch) }
@@ -352,7 +355,7 @@ impl FastHead {
                 actual: result->Err_0, before: seen.0, after: seen.1, event: seen.2,
                 entered: reopened_view, exited: replaced_view,
             };
-            let tracked switch = BankSwitch { won: None, lost: Some(loss), closed: Some(closure), refused: None };
+            let tracked switch = BankSwitch { won: None, lost: Some(loss), closed: Some(closure), refused: None, reopened: Some(generation) };
         }
         proof_with! { |= Tracked(switch) }
         true
@@ -406,9 +409,9 @@ impl FastHead {
                 before: seen.0, after: seen.1, event: seen.2, entered: invoked, exited: vs@,
             };
             let tracked switch = if _result.is_ok() {
-                BankSwitch { won: receipt.4, lost: None, closed: None, refused: None }
+                BankSwitch { won: receipt.4, lost: None, closed: None, refused: None, reopened: None }
             } else {
-                BankSwitch { won: None, lost: Some(loss), closed: None, refused: None }
+                BankSwitch { won: None, lost: Some(loss), closed: None, refused: None, reopened: None }
             };
         }
         proof_with! { |= Tracked(switch) }
