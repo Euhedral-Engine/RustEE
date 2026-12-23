@@ -10,7 +10,7 @@ use super::super::refs_model::{CleanBirth, ReferenceUnits, ref_model};
 use super::super::rejected_records::{
     RejectedKey, RejectedRecord, rejected_lanes_match, update_rejected_lanes,
 };
-use super::super::slot_actors::{ActorPhase, RawActorRight, RawLane, SlotActor};
+use super::super::slot_actors::{ActorPhase, RawActorRight, RawLane, SlotActor, SlotActorCatalog};
 use super::{
     BackingKey, BackingLedger, BackingPred, BackingState, ChargeKey, ChargeRole, ChargeTicket,
     CompletedBacking, MemberHandle, MemberKey, MemberMode, MemberSupport, MemberTicket,
@@ -426,6 +426,7 @@ impl BackingPred {
             Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
             idle.instance_id() == right.instance_id() && idle.key() == right.key() && idle.value().is_none(),
             final(state).1.1.0.1.value() == old(state).1.1.0.1.value(),
+            !Self::rejected_census(*final(state)).1.dom().contains(right.key()),
     {
         Self::project_rejected_census(*state);
         let ghost before = Self::rejected_census(*state);
@@ -449,6 +450,35 @@ impl BackingPred {
         update_rejected_lanes(before, after, key, Some(actor));
         Self::seal_rejected_census(*state);
         idle
+    }
+
+    /// While an actor holds the right of its raw lane, a sample of the backings counts the lane.
+    pub(in crate::pool::banked_lifo) proof fn lane_sampled(tracked state: &BackingState, tracked right: &RawActorRight)
+        requires
+            Self::well_formed(*state, state.0.id()), right.instance_id() == state.0.catalog(), right.value().is_some(),
+        ensures Self::rejected_census(*state).1.get(right.key()) == right.value(),
+    {
+        Self::project_rejected_census(*state);
+        state.1.1.0.0.observed_raw_lane(right.key(), right.value(), right, &state.1.1.1);
+    }
+
+    /// A raw pin's final decrement: every sample before its slot is returned counts the lane,
+    /// and the lane is gone once the slot is back.
+    pub(in crate::pool::banked_lifo) proof fn final_decrement_sampled(
+        tracked state: &mut BackingState, tracked right: RawActorRight, tracked clean: &CleanBirth,
+    ) -> (tracked idle: RawActorRight)
+        requires
+            Self::well_formed(*old(state), old(state).0.id()), clean.well_formed(),
+            right.instance_id() == old(state).0.catalog(), right.value().is_some(),
+            right.value().unwrap().origin == (clean.model.id(), clean.birth()),
+        ensures
+            Self::rejected_census(*old(state)).1.get(right.key()) == right.value(),
+            Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
+            idle.instance_id() == right.instance_id() && idle.key() == right.key() && idle.value().is_none(),
+            !Self::rejected_census(*final(state)).1.dom().contains(right.key()),
+    {
+        Self::lane_sampled(state, &right);
+        Self::finish_clean_lane(state, right, clean)
     }
 
     /// Moves an enrolled actor whose member holds no record out of the counted members.
@@ -564,6 +594,7 @@ impl BackingPred {
             settled.instance_id() == old(state).0.id(), settled.element() == right.key(),
             final(state).1.0.value().members == old(state).1.0.value().members,
             final(state).1.0.value().released == old(state).1.0.value().released.remove(right.key()),
+            final(state).1.1.0.1.value() == old(state).1.1.0.1.value(),
     {
         let key = right.key();
         let ghost record = right.value();
@@ -618,6 +649,7 @@ impl BackingPred {
             settled.instance_id() == old(state).0.id(), settled.element() == right.key(),
             final(state).1.0.value().members == old(state).1.0.value().members,
             final(state).1.0.value().released == old(state).1.0.value().released.remove(right.key()),
+            final(state).1.1.0.1.value() == old(state).1.1.0.1.value(),
     {
         Self::settle_row(state, right)
     }
@@ -671,13 +703,14 @@ impl BackingPred {
 
     /// Sends an enrolled actor to its slot; only a settled member row lets it leave the census.
     pub(in crate::pool::banked_lifo) proof fn checkout_enrolled(
-        tracked state: &mut BackingState, tracked actor: SlotActor, tracked settled: &SettledBacking, member: MemberKey, slot: u32,
+        tracked state: &mut BackingState, tracked catalog: &SlotActorCatalog, tracked actor: SlotActor,
+        tracked settled: &SettledBacking, member: MemberKey, slot: u32,
     ) -> (tracked returning: SlotActor)
         requires
             Self::well_formed(*old(state), old(state).0.id()), settled.instance_id() == old(state).0.id(),
             settled.element() == member,
             actor.instance_id() == old(state).0.catalog(), actor.value() == ActorPhase::for_member(member),
-            slot < old(state).1.1.0.0.capacity(),
+            catalog.id() == old(state).0.catalog(), slot < catalog.capacity(),
         ensures
             Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
             returning.instance_id() == actor.instance_id() && returning.key() == actor.key(),
@@ -687,9 +720,9 @@ impl BackingPred {
     {
         Self::project_rejected_census(*state);
         state.0.settled_is_final(member, &state.1.0, settled);
-        state.1.1.0.0.enrolled_at(actor.key(), member, &actor, &state.1.1.0.1);
+        catalog.enrolled_at(actor.key(), member, &actor, &state.1.1.0.1);
         let ghost before = state.1.1.0.1.value();
-        let tracked returning = state.1.1.0.0.checkout_enrolled(actor.key(), member, slot, actor, &mut state.1.1.0.1);
+        let tracked returning = catalog.checkout_enrolled(actor.key(), member, slot, actor, &mut state.1.1.0.1);
         assert(Self::covered(*state)) by {
             let ledger = state.1.0.value();
             let after = state.1.1.0.1.value();
@@ -710,6 +743,32 @@ impl BackingPred {
         }
         Self::seal_rejected_census(*state);
         returning
+    }
+
+    /// A Drain batch is one key and one row: once it settles, every actor enrolled under the key can reach its slot.
+    pub(in crate::pool::banked_lifo) proof fn drain_batch_returns(
+        tracked state: &mut BackingState, tracked catalog: &SlotActorCatalog, tracked right: ReleaseRight,
+        tracked first: SlotActor, tracked second: SlotActor, slots: (u32, u32),
+    ) -> (tracked returning: (SlotActor, SlotActor))
+        requires
+            Self::well_formed(*old(state), right.instance_id()), right.instance_id() == old(state).0.id(),
+            right.value().is_none(),
+            catalog.id() == old(state).0.catalog(), slots.0 < catalog.capacity(), slots.1 < catalog.capacity(),
+            first.instance_id() == catalog.id(), second.instance_id() == catalog.id(), first.key() != second.key(),
+            first.value() == ActorPhase::for_member(right.key()), second.value() == ActorPhase::for_member(right.key()),
+        ensures
+            Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
+            returning.0.instance_id() == first.instance_id() && returning.0.key() == first.key(),
+            returning.1.instance_id() == second.instance_id() && returning.1.key() == second.key(),
+            returning.0.value() == ActorPhase::Returning(slots.0),
+            returning.1.value() == ActorPhase::Returning(slots.1),
+            final(state).1.1.0.1.value() == old(state).1.1.0.1.value().remove(first.key()).remove(second.key()),
+    {
+        let ghost member = right.key();
+        let tracked settled = Self::settle_inert(state, right);
+        let tracked one = Self::checkout_enrolled(state, catalog, first, &settled, member, slots.0);
+        let tracked two = Self::checkout_enrolled(state, catalog, second, &settled, member, slots.1);
+        (one, two)
     }
 
     pub(in crate::pool::banked_lifo) proof fn vacant_epoch(
