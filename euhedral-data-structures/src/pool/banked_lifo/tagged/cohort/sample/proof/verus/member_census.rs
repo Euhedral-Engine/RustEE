@@ -1,5 +1,5 @@
 // verus: proven
-//! Live counted memberships and raw lanes at one cohort RMW.
+//! Counted memberships, live or completed and not yet settled, and raw lanes at one cohort RMW.
 
 use vstd::prelude::*;
 
@@ -72,54 +72,6 @@ impl<'a> HeldMember<'a> {
     }
 }
 
-/// An ordinary Remove winner's actor and the member units it still holds until the release.
-///
-/// The winning comparison removes the member from the ledger while the units stay live
-/// in the bitmap, so this actor keeps the second position until the bitmap return.
-pub(in crate::pool::banked_lifo) tracked struct RetiringMember<'a> {
-    tracked actor: &'a SlotActor,
-    tracked units: &'a ReferenceUnits,
-    ghost view: ThreadView,
-}
-
-impl<'a> RetiringMember<'a> {
-    pub(in crate::pool::banked_lifo) closed spec fn actor(self) -> SlotActor { *self.actor }
-
-    pub(in crate::pool::banked_lifo) closed spec fn units(self) -> ReferenceUnits { *self.units }
-
-    pub(in crate::pool::banked_lifo) closed spec fn view(self) -> ThreadView { self.view }
-
-    pub(in crate::pool::banked_lifo) closed spec fn registered(self, catalog: InstanceId) -> bool {
-        &&& self.actor.instance_id() == catalog
-        &&& self.actor.value().can_pay_debt()
-    }
-
-    pub(in crate::pool::banked_lifo) proof fn borrow(
-        tracked actor: &'a SlotActor, tracked units: &'a ReferenceUnits, view: ThreadView,
-    ) -> (tracked retiring: Self)
-        requires actor.value().can_pay_debt(),
-        ensures
-            retiring.actor() == *actor, retiring.units() == *units, retiring.view() == view,
-            retiring.registered(actor.instance_id()),
-    {
-        Self { actor, units, view }
-    }
-
-    /// The occupation the released units name.
-    pub(in crate::pool::banked_lifo) closed spec fn occupation(self) -> OccupationId {
-        self.units.occupation()
-    }
-
-    pub(super) proof fn project(tracked &self, tracked catalog: &SlotActorCatalog, tracked parked: &ParkedActors)
-        requires self.registered(catalog.id()), parked.instance_id() == catalog.id(),
-        ensures
-            self.actor().key() < catalog.capacity(),
-            !parked.value().dom().contains(self.actor().key()),
-    {
-        catalog.payer_unparked(self.actor().key(), self.actor().value(), self.actor, parked);
-    }
-}
-
 impl MemberCensus {
     pub(in crate::pool::banked_lifo) closed spec fn members(self) -> Map<nat, CountedMember> { self.members }
 
@@ -167,7 +119,8 @@ impl MemberCensus {
         requires
             BackingPred::well_formed(*backing, backing.0.id()),
             held.registered(backing.0.id(), catalog.id()), backing.0.catalog() == catalog.id(),
-            self.enrolled() == backing.1.1.0.1.value(), self.ledger() == backing.1.0.value().members,
+            self.enrolled() == backing.1.1.0.1.value(),
+            self.ledger() == backing.1.0.value().released.union_prefer_right(backing.1.0.value().members),
         ensures
             self.holds(*held),
             !backing.1.1.1.value().dom().contains(held.actor().key()),
@@ -177,18 +130,8 @@ impl MemberCensus {
         catalog.lanes_uncounted_scope(&backing.1.1.0.1, &backing.1.1.1);
     }
 
-    /// The retiring holder keeps its second position while its occupation is live in the sample.
-    pub(in crate::pool::banked_lifo) closed spec fn retiring_position(
-        self, raw: Map<nat, RawLane>, retiring: RetiringMember<'_>,
-    ) -> Option<OccupationId> {
-        let actor = retiring.actor().key();
-        let occupation = retiring.occupation();
-        if Revision::of(self.records).has_occupation(occupation)
-            && (!raw.dom().contains(actor) || raw[actor].occupation == occupation)
-        { Some(occupation) } else { None }
-    }
-
-    /// `members` is exactly the enrolled actors with a live ledger record, named by that record.
+    /// `members` is exactly the enrolled actors whose ledger row, live or completed and not yet settled,
+    /// has a record live in the sample, named by that record.
     pub(in crate::pool::banked_lifo) closed spec fn projects(
         self, records: bitmap_inventory::samples, capacity: u32, parked: Map<nat, nat>,
     ) -> bool {
@@ -217,14 +160,14 @@ impl MemberCensus {
         ensures
             sample.projects(*records, catalog.capacity(), parked.value()),
             sample.enrolled() == backing.1.1.0.1.value(),
-            sample.ledger() == backing.1.0.value().members,
+            sample.ledger() == backing.1.0.value().released.union_prefer_right(backing.1.0.value().members),
             sample.members().dom().disjoint(backing.1.1.1.value().dom()),
     {
         let tracked current = &backing.1.1.0.1;
         catalog.enrolled_scope(parked, current);
         catalog.lanes_uncounted_scope(current, &backing.1.1.1);
         let enrolled = current.value();
-        let support = backing.1.0.value().members;
+        let support = backing.1.0.value().released.union_prefer_right(backing.1.0.value().members);
         let revision = Revision::of(*records);
         let live = enrolled.dom().filter(|actor: nat| {
             let key = enrolled[actor];
@@ -283,24 +226,6 @@ impl CohortCensus {
     pub(in crate::pool::banked_lifo) open spec fn second_position(self, actor: nat) -> Option<OccupationId> {
         self.memberships().second_position(actor)
     }
-
-    /// A retiring holder is charged for its occupation exactly while the bitmap still names it.
-    pub(in crate::pool::banked_lifo) proof fn project_retiring_member(
-        self, source: CensusSource<'_>, head: (InstanceId, nat, InstanceId),
-        capacity: u32, available: u32, root: CohortRoots::messages,
-    )
-        requires self.at(source, head, capacity, available, root), source.retiring.is_some(),
-        ensures ({
-            let retiring = source.retiring.unwrap();
-            let actor = retiring.actor().key();
-            let live = Revision::of(self.records()).has_occupation(retiring.occupation());
-            &&& actor < capacity && !self.parked().dom().contains(actor)
-            &&& self.memberships().retiring_position(self.raw_lanes(), retiring)
-                == if live && (!self.raw_lanes().dom().contains(actor)
-                    || self.raw_lanes()[actor].occupation == retiring.occupation())
-                { Some(retiring.occupation()) } else { None }
-        }),
-    {}
 
     /// A running holder's counted position exists exactly while its record occupation is live.
     pub(in crate::pool::banked_lifo) proof fn project_held_member(
