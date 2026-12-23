@@ -393,6 +393,10 @@ impl FiredFlag {
             publication@.occurred(),
             publication@.execution() == euhedral_weak_memory::atomic_weak::full_fence::execution(),
             already ==> guard.is_none() && attempted@.is_none() && failed@.is_none(),
+            already ==> match publication@.kind() {
+                EventKind::Write { timestamp, .. } => self.initial() + 1 < timestamp,
+                _ => false,
+            },
             !already ==> {
                 &&& attempted@.is_some()
                 &&& attempted@.unwrap().occurred()

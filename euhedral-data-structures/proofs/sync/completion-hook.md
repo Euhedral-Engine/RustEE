@@ -105,9 +105,10 @@ body breaks.
   with a runner it can prove, not through the public type. The native public
   functions are the reviewed boundary: they pass `|callback| callback()` and
   drop the receipts.
-- Operation ids come from a per-hook counter, so two true fires are shown to
-  carry the same operation id only through the first-fire claim, not through
-  a global history of calls.
+- A call that reports "already fired" is shown to have read a later write than
+  the first publication, and one that does not is shown to have written the
+  first. The proof does not say which operation was first, beyond the
+  first-fire claim every such call carries.
 - The Rust guard lifetime and the boxed dispatch are part of the reviewed
   boundary. The checked client `check_delivery` is dead code that only
   exercises the shapes of the generic functions.
