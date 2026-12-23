@@ -934,6 +934,16 @@ pub(super) fn deliver<R, T, C: FnOnce(T)>(
 }
 
 #[inline]
+#[allow(dead_code, reason = "used by the test-only native entry")]
+pub(super) fn claim_ref(_claim: &Tracked<Option<FirstClaim>>) -> (shared: Tracked<&Option<FirstClaim>>)
+    ensures *shared@ == _claim@,
+    opens_invariants none
+    no_unwind
+{
+    Tracked(_claim.borrow())
+}
+
+#[inline]
 pub(super) fn unused_site(Tracked(site): Tracked<ReleaseSite>) -> (recorded: Tracked<RecordedSite>)
     requires site.wf(),
     ensures recorded@.instance_id() == site.instance.id(), recorded@.element() == (site.site.element(), None),

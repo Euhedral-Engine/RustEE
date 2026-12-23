@@ -201,7 +201,7 @@ impl CompletionHook {
         ticket: Tracked<Pending>,
         (site, started): (Tracked<ReleaseSite>, Tracked<RegistrationStart>),
     ) -> Result<(), Callback> {
-        let (result, callback, _, ticket, trace, recorded, _, _) = registration::finish(
+        let (result, callback, _, ticket, trace, recorded, _, fire_claim) = registration::finish(
             &self.protocol.fired,
             &self.protocol.slot,
             slot,
@@ -216,7 +216,7 @@ impl CompletionHook {
             result,
             callback,
             registration::with_recheck(trace),
-            (recorded, started, Tracked::assume_new()),
+            (recorded, started, registration::claim_ref(&fire_claim)),
             |callback| callback(),
         )
         .0
@@ -239,6 +239,7 @@ impl CompletionHook {
                 slot,
                 offered,
                 order,
+                // Assumed: a fresh view token; the native test entry has no caller view to pass on.
                 Tracked::assume_new(),
                 ticket,
                 (site, started),
@@ -279,6 +280,7 @@ impl CompletionHook {
     fn load_fired(&self, _order: &mut HookOrder) -> bool {
         #[cfg(not(loom))]
         {
+            // Assumed: a fresh view token; this test-only read has no caller view to pass on.
             self.protocol.fired.recheck(_order, Tracked::assume_new()).0
         }
         #[cfg(loom)]

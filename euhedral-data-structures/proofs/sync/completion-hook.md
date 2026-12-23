@@ -127,6 +127,13 @@ contracts. A "proven caller" can only be inside this module: `Hook` is
 
 ## What is not derived
 
+- Trusted boundary in `completion_hook.rs` (test-only, `// verus: trusted`): the
+  native test entry `register_claimed` and the test read `load_fired` assume a
+  fresh `ViewSeen` token, because they have no caller view to pass on; the hook
+  is built with an assumed ghost state. The first-fire claim that
+  `register_with_view` hands to `finish_registration` is the real one that
+  `finish` returns, not an assumed value.
+
 - The public `CompletionHook::register` and `fire` hand out no receipts. Their
   callback type is `Box<dyn FnOnce() + Send>`, which Verus cannot see (a dyn
   with two traits), so no verified function can wrap them without a trusted
