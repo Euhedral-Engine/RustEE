@@ -131,10 +131,18 @@ for a record-bearing member identifies the completed row and proves
 that at least one actor is enrolled under its key. An inline release
 right carries no record and gives no such actor guarantee. The proof
 requires both the census and the matching release right.
-The checked first removal uses its settled key to send the enrolled
-actor to its slot. A Drain batch shares a single settled key. The
-enclosing public loops and coverage of every outstanding predecessor
-and surviving reference remain open.
+
+A [first removal](../../tests/unit/pool/banked_lifo/cohort_remove/attempt.rs)
+uses its settled key to send the enrolled actor to its slot. A Drain
+batch shares a single settled key. On a counted retry the actor retains
+the epoch, releases its member record, and leaves enrollment before
+using its idle raw lane. If the new head names an available record and
+the pin succeeds, the actor reads that record's epoch. When the index
+matches, the two live references establish the same epoch generation.
+Removal uses the publication and predecessor debt that the pin
+revalidated. This covers one such attempt given startup and charge
+rights. Other exits, the enclosing loops, and coverage of every
+outstanding predecessor and surviving reference remain open.
 
 A nonempty Push prepares its candidate from the real record bitmap,
 the borrowed prior record, and the new link write. A live prior pin
