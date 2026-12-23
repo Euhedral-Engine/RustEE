@@ -9,7 +9,7 @@ use crate::queues::core::Core;
 use crate::queues::verus::bounded_physical::PhysicalReader;
 use crate::queues::verus::bounded_physical::front_loan::FrontWordLoan;
 use crate::queues::verus::front_history::FrontRead;
-use crate::queues::verus::publication_registry::ClaimedPublication;
+use crate::queues::verus::publication_registry::{ClaimedPublication, EnqueuedPublication};
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::prelude::*;
@@ -65,7 +65,7 @@ impl<T: CompactPointer> HeldCompactFront<T> {
         ensures held.matches(slot, reader), held.visible(view), held.item() == readable.item(),
             held.registry() == claim.registry(),
             held.point() == word.cell().0, held.message() == claim.record().message,
-            held.ticket() == claim.record().ticket,
+            held.ticket() == claim.record().ticket, held.describes_claim_record(),
     {
         Self { word, readable, claim }
     }
@@ -119,13 +119,34 @@ impl<T: CompactPointer> HeldCompactFront<T> {
     {}
 
     pub(in crate::queues) closed spec fn observed(self, read: FrontRead<*mut u8>) -> bool {
+        &&& self.describes_claim_record()
         &&& self.point() == read.point
         &&& self.ticket() == read.ticket
         &&& read.publication == Some(self.message())
     }
 
+    pub(in crate::queues::chunk) proof fn agree_with_publication(
+        tracked &self, tracked enqueue: &EnqueuedPublication<PublicationParts<T>, *mut u8>,
+        read: FrontRead<*mut u8>,
+    )
+        requires
+            self.observed(read), self.registry() == enqueue.registry(),
+            read.ticket == enqueue.record().ticket,
+        ensures
+            self.item() == packed_item(enqueue.record().payload),
+            read.point.loc() == enqueue.record().cell,
+            read.publication == Some(enqueue.record().message),
+    {
+        self.claim.agrees_with(enqueue);
+    }
+
+    pub(super) closed spec fn describes_claim_record(self) -> bool {
+        self.item() == packed_item(self.claim.record().payload) && self.point().loc() == self.claim.record().cell
+    }
+
     pub(super) proof fn bind_read(self, read: FrontRead<*mut u8>)
-        requires self.point() == read.point, self.ticket() == read.ticket, read.publication == Some(self.message()),
+        requires self.describes_claim_record(), self.point() == read.point, self.ticket() == read.ticket,
+            read.publication == Some(self.message()),
         ensures self.observed(read),
     {}
 
