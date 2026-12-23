@@ -45,15 +45,13 @@ use super::super::cohort_encoding;
 #[cfg(verus_keep_ghost)]
 use super::verus::candidate_install::{project_compared_root, settle_candidate_actor};
 #[cfg(verus_keep_ghost)]
-use super::verus::chain_edits::apply_root_chain;
+use super::verus::chain_edits::apply_comparison_chain;
 #[cfg(verus_keep_ghost)]
 use super::verus::departure::follows_root;
 #[cfg(verus_keep_ghost)]
 use super::verus::predecessor_debt::settle_predecessor;
 #[cfg(verus_keep_ghost)]
-use super::verus::reference_support::{
-    previous_reference, validate_member_support, validate_root_ref,
-};
+use super::verus::reference_support::validate_previous_root;
 #[cfg(verus_keep_ghost)]
 use super::verus::{advance_cohort, chain_at_pair, observed_message, recover_chain};
 #[cfg(verus_keep_ghost)]
@@ -401,11 +399,9 @@ impl TaggedHead {
                             budget.forward(right.value(), right.key(), key.13, next.0, caller, step.store_message_view);
                         }
                         if dependency.is_some() || member_counter.is_some() || push_pin.is_some() {
-                            let tracked (count, pin, Ghost(amount)) = previous_reference(
-                                &dependency, &member_counter, &edit, &push_pin, &registered, self.backing_id(),
-                            );
-                            validate_root_ref(self.record_roots.borrow(), &records, &registered, count, pin,
-                                credit, previous.0, amount, step.load_message_view, caller, vs@);
+                            validate_previous_root(self.record_roots.borrow(), &records, &registered,
+                                &dependency, &member_counter, &edit, &push_pin, credit,
+                                previous.0, step.load_message_view, caller, vs@);
                         }
                         let ghost previous_chain = chain.value().unwrap();
                         recover_chain(key, previous_chain, records.value(), expected, previous, step.load_message_view);
@@ -421,25 +417,9 @@ impl TaggedHead {
                             epoch.forward_cursor(caller, step.store_message_view);
 
                         }
-                        let retained = previous.1 == next.1;
-                        let tracked member_unit = if retained {
-                            self.record_roots.borrow().withdraw_members(&mut records, encoding, previous,
-                                (previous.0 - next.0) as u32, step.load_message_view, step.store_message_view)
-                        } else { None };
-                        let tracked hold;
-                        if retained && member_unit.is_some() {
-                            let tracked current = self.record_roots.borrow().live_budget(records.value().budget.unwrap(), &records);
-                            hold = if current.hold.is_some() { Some(current.hold.tracked_borrow()) } else { None };
-                        } else {
-                            hold = None;
-                        }
-                        if retained {
-                            validate_member_support(key.9, records.value(), key.13, next.0,
-                                step.store_message_view, member_unit, hold);
-                        }
-                        let tracked (updated, effect) = apply_root_chain(key, self.record_roots.borrow(), &records,
+                        let tracked (updated, effect) = apply_comparison_chain(key, self.record_roots.borrow(), &mut records,
                             current_chain, edit, proposal, action, previous, next,
-                            step.load_message_view, caller, step.store_message_view, &mut registered, member_unit, hold);
+                            step.load_message_view, caller, step.store_message_view, &mut registered);
                         let ghost tip = updated.tip();
                         self.rooted_chain.borrow().put(updated, &mut chain, updated);
                         let tracked (mut retired, draft, escrow) = self.record_roots.borrow().edit_root(&mut records, encoding, registry,

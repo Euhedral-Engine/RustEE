@@ -86,6 +86,61 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn validate_root_ref(
     count.agree_live(held, pin, credit, acquired, (root_view, caller), weight, amount);
 }
 
+pub(in crate::pool::banked_lifo::tagged::cohort) open spec fn supplied_reference<'a>(
+    dependency: Option<RootDependency<'a>>, member_counter: Option<&'a ReferenceCount>,
+    edit: RootEdit, push_pin: Option<(&'a ReferenceCount, ReferenceUnits)>,
+) -> (&'a ReferenceCount, ReferenceUnits, u64) {
+    if dependency.is_some() {
+        let supplied = dependency.unwrap();
+        (supplied.count, supplied.snapshot().unwrap(), supplied.amount)
+    } else if member_counter.is_some() {
+        (member_counter.unwrap(), edit.ticket.unwrap().1.value().record().unwrap(), 1)
+    } else {
+        (push_pin.unwrap().0, push_pin.unwrap().1, 1)
+    }
+}
+
+/// Uses the caller's dependency to identify the record observed by the comparison.
+pub(in crate::pool::banked_lifo::tagged::cohort) proof fn validate_previous_root(
+    tracked roots: &CohortRoots::Instance, tracked records: &CohortRoots::state,
+    tracked backing: &BackingState, tracked dependency: &Option<RootDependency<'_>>,
+    tracked member_counter: &Option<&ReferenceCount>, tracked edit: &RootEdit,
+    tracked push_pin: &Option<(&ReferenceCount, ReferenceUnits)>, tracked credit: OpenInvariantCredit,
+    available: u32, root_view: ThreadView, caller: ThreadView, acquired: ThreadView,
+)
+    requires
+        dependency.is_some() || member_counter.is_some() || push_pin.is_some(),
+        records.instance_id() == roots.id(), records.value().root.is_some(), records.value().publication().is_some(),
+        records.value().budget.is_some(),
+        records.value().budget.unwrap().describes(
+            records.value().publication().unwrap(), records.value().root.unwrap().1,
+            records.value().backing, available, root_view),
+        BackingPred::well_formed(*backing, records.value().backing),
+        dependency.is_some() ==> dependency.unwrap().snapshot().is_some() && dependency.unwrap().for_backing(records.value().backing),
+        member_counter.is_some() ==> {
+            &&& edit.ticket.is_some()
+            &&& edit.ticket.unwrap().1.instance_id() == records.value().backing
+            &&& edit.ticket.unwrap().1.value().record().is_some()
+        },
+        {
+            let (count, supplied, amount) = supplied_reference(*dependency, *member_counter, *edit, *push_pin);
+            &&& count.wf() && count.backing_id() == records.value().backing
+            &&& records.value().publication().unwrap().binding.key == count.key()
+            &&& supplied.acquired(count, caller, amount) && acquired.contains(root_view) && acquired.contains(caller)
+        },
+    ensures {
+        let (_, supplied, _) = supplied_reference(*dependency, *member_counter, *edit, *push_pin);
+        &&& supplied.birth == records.value().root.unwrap().1
+        &&& Some(supplied.publication.value()) == records.value().publication()
+    },
+    opens_invariants [supplied_reference(*dependency, *member_counter, *edit, *push_pin).0.namespace()]
+{
+    let tracked (count, pin, Ghost(amount)) = previous_reference(
+        dependency, member_counter, edit, push_pin, backing, records.value().backing,
+    );
+    validate_root_ref(roots, records, backing, count, pin, credit, available, amount, root_view, caller, acquired);
+}
+
 /// Match a withdrawn member reference to the structural hold of the same root.
 pub(in crate::pool::banked_lifo::tagged::cohort) proof fn validate_member_support(
     inline: EpochRegistration, row: CohortRecords, registry: InstanceId,
