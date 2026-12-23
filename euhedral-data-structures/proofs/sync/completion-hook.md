@@ -59,7 +59,7 @@ receipts. Its key binds the fired allocation and the slot's allocation and
 claim instance. The terminal observation samples the journal and slot
 invariants together. A one-shot site token ties each native registration
 release to its normally completed receipt. A firing call that returns
-true carries a persistent receipt for its completed journal entry. The
+true carries a unique receipt for its completed journal entry. The
 terminal observation uses it to recover that call's publication and
 claim trace. If the observed slot is free and no operations are pending,
 the slot is empty and every submission has resolved. The proof excludes a
@@ -68,75 +68,81 @@ ownership to rule out a remaining callback elsewhere.
 
 ## What a caller can derive
 
-The target: a callback that a registration accepts runs exactly once, after
-the first fire, on whichever call finds it, and a refused callback comes back
-unrun. These are the statements of the verified generic protocol
-(`Hook::register`, `Hook::fire`, `sample_terminal`); each is an `ensures` that
-a mutation of the body breaks. No verified client composes them: `Hook` is
-`pub(super)`, the public `CompletionHook` hands out no receipts, and a client
-that returned only a ghost summary of the terminal cut would not be tied to
-the hook by any token. What follows is what the contracts and the machine
-give a caller that holds the tokens; the proof of `Progress::one_first_fire`
-and `Progress::refused_was_not_run` are lemmas about the machine, not
-exercised by a client.
+The promise: a callback that a registration accepts runs exactly once, after
+the first fire began, on whichever call finds it, and a refused callback comes
+back unrun. `accepted_ran_once_refused_never` in `verus/wake.rs` states it for
+a client of the verified generic protocol. The client passes the hook, the
+decision a `Hook::register` returned, the receipt the first `Hook::fire`
+returned, and the `Runs` that any `register` or `fire` returned. It gets the
+terminal cut and learns:
 
+- Accepted: if the cut has no active operation and sees the slot free, the cut
+  carries the `Runs` token of a finished operation that ran the callback. The
+  `Runs` the client passed contains the callback exactly when it belongs to
+  that same operation. Asking this of each returned `Runs` shows that one call
+  ran the callback and no other did.
+- Refused: the `Runs` the client passed does not contain the callback. This
+  needs no cut.
+
+A callback is named by the id of the registration that offered it. `called` in
+the result of `register` and `fire` gives the id together with the value the
+runner was called with, and the `Runs` of the call holds exactly that id.
+When a registration runs its own callback, its contract also says that the
+value is the one offered. When another call runs it, the contract gives only
+the id, not that the value equals the one offered.
+
+What the pieces say:
+
+- One operation per call. `register` and `fire` open a ghost right that is
+  idle. Beginning an operation makes the right busy with that operation, and
+  only finishing that operation makes it done. `register_call` and `fire_call`
+  must return the right done with the operation that their `Runs` name, and an
+  operation can finish only when it holds no callback. So a body that takes a
+  callback and abandons the operation does not verify. A body could still open
+  a second right on purpose and abandon an operation begun with that one.
 - A refusal has a reason. A refused registration returns its callback
   unchanged together with evidence of one of two things: the slot held another
   callback (its permit is the occupant), or the registration's claim failed and
   a recheck, sequenced after that claim, read the unfired initial value. A
-  registration that sees the hook fired is never refused; it runs the callback.
+  registration that finds the slot occupied is refused even when its recheck
+  then sees the hook fired. In that case it may run the callback it found.
 - An accepted registration is accounted for. It either ran its own callback
   (the id and value it offered), or its own id was placed in the slot.
-- "Already fired" is a fact. A registration or recheck that reports fired
-  carries a persistent claim to the one first publication. A `fire` that
-  reports an earlier fire returns that fire's claim and its own write: the
-  sequentially consistent swap on the hook's publication location, at a
-  timestamp after the first publication's. A first-fire receipt is unique: two
-  cannot exist for one hook.
-- An invocation is exported, and the exported set must match the call. The
-  step that records an invocation is private to `progress.rs`, and the only
-  function that uses it, `Progress::deliver`, calls the runner it was given
-  and records the entry it was given, right there. The step requires the
-  postcondition of that call on that entry, the entry's own submission and the
-  first fire's claim. Each recorded invocation adds the callback's id to the
-  per-operation set of ids the machine ran, `finish` exports it as a
-  persistent `Runs` token, and `register` and `fire` ensure that its value is
-  exactly the set of ids they return in `called` (empty when `called` is
-  none). `deliver` is fed the operation's own runner and the callback the
-  operation took, so a path that takes a callback and drops it, or runs it
-  with another runner and reports none, makes the exported set differ from
-  `called`. A callback
-  cannot leave the machine without being recorded, because `finish` requires
-  no callback outstanding. The `Invoked` token is unique per callback: two for
-  one callback cannot exist, so a callback runs at most once. A call that is
-  not the first fire returns no callback and no invoked token. A registration
-  that returns an invoked token also returns the first fire's claim. A dropped
-  `Invoked` token fails the `invoked.is_some() == called.is_some()` clause.
-- The terminal cut is tied to the machine. Every operation id below
-  `issued` is exactly one of `active` and `completed`. The decision and
-  first-fire receipts a caller presents belong to completed operations. When
-  `active` is empty, the unresolved callbacks are exactly the one the slot
-  holds, or none.
-- A caller that holds one accepted registration and one true fire, and
-  samples the terminal cut with no operation active and the slot observed free,
-  derives that the accepted callback's recorded outcome is "ran" (the machine
-  records a run exactly when an `Invoked` token exists). If the registration is
-  refused, no run of its callback is recorded: the refusal and a run record
-  opposite outcomes for one operation, and the machine rules out both. Two
-  first-fire receipts cannot coexist.
+- "Already fired" is a fact. A `fire` that returns false returns the claim of
+  the first publication and its own write: the sequentially consistent swap on
+  the hook's publication location, at a timestamp after the first
+  publication's. A first-fire receipt is unique: `Progress::one_first_fire`
+  shows that two cannot exist for one hook.
+- A run is recorded where the runner is called. `Progress::deliver` calls the
+  runner it was given on the entry it was given, and it is the only user of
+  the private step that records a run. The step requires the postcondition of
+  that call, the entry's own submission and the first fire's claim. It adds
+  the callback's id to the set of ids the operation ran, and finishing the
+  operation exports that set as the persistent `Runs` token. The submission is
+  used up, so a callback runs at most once.
+- The machine keeps every recorded run in the set of exactly one operation,
+  active or finished. With no operation active, a callback whose outcome is
+  "ran" is therefore in the `Runs` of a finished operation.
+- The terminal cut is tied to the machine. Every operation id below `started`
+  is in exactly one of `active` and `completed`. The decision and first-fire
+  receipts a caller presents belong to completed operations. When `active` is
+  empty and the slot is seen free, the unresolved callbacks are exactly the one
+  the slot holds, or none. With the first fire's receipt there is none.
 
 ## Hypotheses the caller still supplies
 
+- The calls return normally. A call that panics or never returns hands out no
+  tokens, and its operation stays active.
 - No operation is active at the cut. The cut ties `active` and `completed` to
   the operations started, but a caller holding only its own receipts cannot
   show that no other thread is inside `register` or `fire`.
-- The terminal outcome is stated for the first fire's receipt. A caller whose
-  fires were both not first has no receipt to present and derives nothing
-  about the outcome from the cut.
-- The slot is observed free (the cut holds its payload). A claim is held only
-  inside an operation, so this follows from the first hypothesis in the
-  running code, but the claim cell does not record which operation holds a
-  claim, so the contract cannot derive it.
+- A fire returned true, and the caller holds its receipt. A caller whose fires
+  all returned false has no receipt to present and derives nothing about the
+  accepted callback from the cut.
+- The slot is observed free (the cut holds its payload). The running code holds
+  a claim only inside an operation, but the claim cell does not record which
+  operation holds a claim, so the contract cannot derive this from the
+  hypothesis that no operation is active.
 
 ## What is not derived
 
@@ -144,13 +150,11 @@ exercised by a client.
   code: `Hook::new(Ghost::assume_new())` builds the hook with an assumed ghost
   slot namespace. It is harmless because the ghost value is erased in native
   builds and the proof of `Hook::new` takes the namespace as a free
-  parameter, so the assumed value is never relied on beyond its being some
-  integer. Test-only code: the native test entry `register_claimed` and the
-  test read `load_fired` assume a fresh `ViewSeen` token, because they have no
-  caller view to pass on. The first-fire claim that `register_with_view` hands
-  to `finish_registration` is the real one that `finish` returns, not an
-  assumed value.
-
+  parameter, so nothing relies on which integer it is. Test-only code: the
+  native test entry `register_claimed` and the test read `load_fired` assume an
+  arbitrary `ViewSeen` token, because they have no caller view to pass on. The
+  first-fire claim that `register_with_view` hands to `finish_registration` is
+  the real one that `finish` returns, not an assumed value.
 - The public `CompletionHook::register` and `fire` hand out no receipts. Their
   callback type is `Box<dyn FnOnce() + Send>`, which Verus cannot see (a dyn
   with two traits), so no verified function can wrap them without a trusted
@@ -158,9 +162,8 @@ exercised by a client.
   with a runner it can prove, not through the public type. The native public
   functions are the reviewed boundary: they pass `|callback| callback()` and
   drop the receipts.
-- A call that reports "already fired" is shown to have made a later write (its own
-  swap) than the first publication, and one that does not is shown to have written the
-  first. The proof does not say which operation was first, beyond the
-  first-fire claim every such call carries.
+- `Hook::fire` does not state that a call returning true wrote the first
+  publication. It returns the first-fire receipt of its operation. Only a call
+  that returns false exports its write.
 - The Rust guard lifetime and the boxed dispatch are part of the reviewed
   boundary.
