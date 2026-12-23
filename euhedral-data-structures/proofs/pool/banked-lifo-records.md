@@ -58,7 +58,7 @@ This identifies the correct epoch during final cleanup without using a
 head observation. The final record decrement returns the lease and
 writer with the zero receipt. Recycling uses directory agreement to
 identify the original bitmap word and bit. Slot and epoch reads can
-use a raw reference or the reference held by an admitted member. Both
+use a raw reference or the reference held by an enrolled member. Both
 identify the exact published incarnation and its acquired view. The
 epoch read carries the actual record counter for subsequent validation
 and can also use the retired record's zero receipt and exclusive lease.
@@ -109,6 +109,15 @@ return. The proposal sample seals the actual book identity and the captured
 rows together with the exact bitmap revision. The cohort census keeps
 that packet and projects only the live positions from its captured rows. A rejected row contributes a separate raw payer
 while its exact occupation remains live.
+
+The census names a counted member for each enrolled actor whose ledger
+record occupation is live in the sampled bitmap, with the publication
+and occupation taken from that record. The enrolled-actor map is not the
+set of current members. A winning Remove leaves its actor enrolled, a
+Drain batch has no checkout so its entries stay, and the detached Pop
+finish has no verified caller yet. A raw retry shares a position with a
+counted member only when both name the same occupation. Two births at one
+index are different occupations.
 
 A nonempty Push prepares its candidate from the real record bitmap,
 the borrowed prior record, and the new link write. A live prior pin

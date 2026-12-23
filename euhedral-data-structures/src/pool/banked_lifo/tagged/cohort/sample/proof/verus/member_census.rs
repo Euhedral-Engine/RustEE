@@ -24,7 +24,7 @@ pub(in crate::pool::banked_lifo) ghost struct CountedMember {
 
 pub(in crate::pool::banked_lifo) ghost struct MemberCensus {
     members: Map<nat, CountedMember>,
-    admitted: Map<nat, MemberKey>,
+    enrolled: Map<nat, MemberKey>,
     ledger: Map<MemberKey, MemberSupport>,
     records: bitmap_inventory::samples,
 }
@@ -32,31 +32,31 @@ pub(in crate::pool::banked_lifo) ghost struct MemberCensus {
 impl MemberCensus {
     pub(in crate::pool::banked_lifo) closed spec fn members(self) -> Map<nat, CountedMember> { self.members }
 
-    pub(in crate::pool::banked_lifo) closed spec fn admitted(self) -> Map<nat, MemberKey> { self.admitted }
+    pub(in crate::pool::banked_lifo) closed spec fn enrolled(self) -> Map<nat, MemberKey> { self.enrolled }
 
-    /// The ledger record of an admitted actor whose occupation is live in the sample.
+    /// The ledger record of an enrolled actor whose occupation is live in the sample.
     pub(in crate::pool::banked_lifo) closed spec fn live_record(self, actor: nat) -> Option<ReferenceUnits> {
-        if self.admitted.dom().contains(actor) {
-            let key = self.admitted[actor];
+        if self.enrolled.dom().contains(actor) {
+            let key = self.enrolled[actor];
             if self.ledger.dom().contains(key) && self.ledger[key].record.is_some()
                 && Revision::of(self.records).has_occupation(self.ledger[key].record.unwrap().occupation())
             { self.ledger[key].record } else { None }
         } else { None }
     }
 
-    /// `members` is exactly the admitted actors with a live ledger record, named by that record.
+    /// `members` is exactly the enrolled actors with a live ledger record, named by that record.
     pub(in crate::pool::banked_lifo) closed spec fn projects(
         self, records: bitmap_inventory::samples, capacity: u32, parked: Map<nat, nat>,
     ) -> bool {
         &&& self.records == records
-        &&& self.admitted.dom().disjoint(parked.dom())
-        &&& self.admitted.dom().subset_of(Set::<nat>::range(0, capacity as nat))
-        &&& self.members.dom().subset_of(self.admitted.dom())
+        &&& self.enrolled.dom().disjoint(parked.dom())
+        &&& self.enrolled.dom().subset_of(Set::<nat>::range(0, capacity as nat))
+        &&& self.members.dom().subset_of(self.enrolled.dom())
         &&& forall|actor: nat| #[trigger] self.members.dom().contains(actor) <==> self.live_record(actor).is_some()
         &&& forall|actor: nat| #[trigger] self.members.dom().contains(actor) ==> {
             let counted = self.members[actor];
             let units = self.live_record(actor).unwrap();
-            &&& counted.member == self.admitted[actor]
+            &&& counted.member == self.enrolled[actor]
             &&& counted.publication == (units.publication.instance_id(), units.birth)
             &&& counted.occupation == units.occupation()
             &&& Revision::of(records).has_occupation(counted.occupation)
@@ -72,31 +72,31 @@ impl MemberCensus {
             backing.0.catalog() == catalog.id(), parked.instance_id() == catalog.id(),
         ensures
             sample.projects(*records, catalog.capacity(), parked.value()),
-            sample.admitted() == backing.1.1.0.1.value(),
+            sample.enrolled() == backing.1.1.0.1.value(),
     {
         let tracked current = &backing.1.1.0.1;
-        catalog.admitted_scope(parked, current);
-        let admitted = current.value();
+        catalog.enrolled_scope(parked, current);
+        let enrolled = current.value();
         let support = backing.1.0.value().members;
         let revision = Revision::of(*records);
-        let live = admitted.dom().filter(|actor: nat| {
-            let key = admitted[actor];
+        let live = enrolled.dom().filter(|actor: nat| {
+            let key = enrolled[actor];
             &&& support.dom().contains(key) && support[key].record.is_some()
             &&& revision.has_occupation(support[key].record.unwrap().occupation())
         });
         let members = Map::new(live, |actor: nat| {
-            let key = admitted[actor];
+            let key = enrolled[actor];
             let units = support[key].record.unwrap();
             CountedMember { member: key, publication: (units.publication.instance_id(), units.birth), occupation: units.occupation() }
         });
-        assert(members.dom().subset_of(admitted.dom()));
+        assert(members.dom().subset_of(enrolled.dom()));
         assert forall|actor: nat| #[trigger] members.dom().contains(actor) implies {
-            &&& members[actor].member == admitted[actor]
+            &&& members[actor].member == enrolled[actor]
             &&& revision.has_occupation(members[actor].occupation)
         } by { assert(live.contains(actor)); }
-        let sample = Self { members, admitted, ledger: support, records: *records };
+        let sample = Self { members, enrolled, ledger: support, records: *records };
         assert forall|actor: nat| #[trigger] sample.members.dom().contains(actor) <==> sample.live_record(actor).is_some() by {
-            if admitted.dom().contains(actor) { assert(live.contains(actor) == sample.live_record(actor).is_some()); }
+            if enrolled.dom().contains(actor) { assert(live.contains(actor) == sample.live_record(actor).is_some()); }
         }
         sample
     }
@@ -118,7 +118,7 @@ impl MemberCensus {
     )
         requires self.projects(records, capacity, parked), self.second_position(raw, actor).is_some(),
         ensures
-            self.admitted().get(actor) == Some(self.members()[actor].member),
+            self.enrolled().get(actor) == Some(self.members()[actor].member),
             actor < capacity && !parked.dom().contains(actor),
             Revision::of(records).has_occupation(self.second_position(raw, actor).unwrap()),
             raw.dom().contains(actor) ==> raw[actor].occupation == self.second_position(raw, actor).unwrap(),
@@ -138,7 +138,7 @@ impl CohortCensus {
             self.memberships().projects(self.records(), capacity, self.parked()),
             self.second_position(actor).is_some(),
         ensures
-            self.memberships().admitted().get(actor) == Some(self.memberships().members()[actor].member),
+            self.memberships().enrolled().get(actor) == Some(self.memberships().members()[actor].member),
             actor < capacity && !self.parked().dom().contains(actor),
             Revision::of(self.records()).has_occupation(self.second_position(actor).unwrap()),
             self.raw_lanes().dom().contains(actor) ==> self.raw_lanes()[actor].occupation == self.second_position(actor).unwrap(),

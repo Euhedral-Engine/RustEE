@@ -14,7 +14,7 @@ euhedral_weak_memory::objective_tokens!(slot_actors {
     actors,
     raw_rights,
     raw_lanes,
-    admitted,
+    enrolled,
     parked,
     heads
 });
@@ -25,7 +25,7 @@ pub ghost enum ActorPhase {
     Outside(u32),
     Reserved(u32),
     Available(nat),
-    Admitted(MemberKey),
+    Enrolled(MemberKey),
     Detached(nat, InstanceId, nat),
     Returning(u32),
 }
@@ -59,23 +59,23 @@ impl HeadRosterValue {
 
 impl ActorPhase {
     pub open spec fn for_member(member: MemberKey) -> Self {
-        Self::Admitted(member)
+        Self::Enrolled(member)
     }
 
     pub open spec fn can_pin(self) -> bool {
-        matches!(self, Self::Reserved(_) | Self::Admitted(_))
+        matches!(self, Self::Reserved(_) | Self::Enrolled(_))
     }
 
     pub open spec fn can_sponsor_record(self) -> bool {
         match self {
             Self::Reserved(_) => true,
-            Self::Admitted(member) => matches!(member.member, MemberId::Pop(_)),
+            Self::Enrolled(member) => matches!(member.member, MemberId::Pop(_)),
             _ => false,
         }
     }
 
     pub open spec fn can_pay_debt(self) -> bool {
-        matches!(self, Self::Reserved(_) | Self::Admitted(_) | Self::Detached(_, _, _))
+        matches!(self, Self::Reserved(_) | Self::Enrolled(_) | Self::Detached(_, _, _))
     }
 
     pub open spec fn can_hold_pin(self) -> bool {
@@ -85,7 +85,7 @@ impl ActorPhase {
     pub open spec fn in_range(self, capacity: u32) -> bool {
         match self {
             Self::Outside(slot) | Self::Reserved(slot) | Self::Returning(slot) => slot < capacity,
-            Self::Available(_) | Self::Admitted(_) | Self::Detached(_, _, _) => true,
+            Self::Available(_) | Self::Enrolled(_) | Self::Detached(_, _, _) => true,
         }
     }
 }
@@ -104,7 +104,7 @@ tokenized_state_machine! {
             #[sharding(variable)]
             pub parked: Map<nat, nat>,
             #[sharding(variable)]
-            pub admitted: Map<nat, MemberKey>,
+            pub enrolled: Map<nat, MemberKey>,
             #[sharding(constant)]
             pub head_count: nat,
             #[sharding(map)]
@@ -148,14 +148,14 @@ tokenized_state_machine! {
         }
 
         #[invariant]
-        pub fn admitted_actors(&self) -> bool {
-            &&& self.admitted.dom().subset_of(self.actors.dom())
+        pub fn enrolled_actors(&self) -> bool {
+            &&& self.enrolled.dom().subset_of(self.actors.dom())
             &&& forall|id: nat| #[trigger] self.actors.dom().contains(id) ==> {
-                &&& self.admitted.dom().contains(id) == match self.actors[id] {
-                    ActorPhase::Admitted(_) => true,
+                &&& self.enrolled.dom().contains(id) == match self.actors[id] {
+                    ActorPhase::Enrolled(_) => true,
                     _ => false,
                 }
-                &&& self.admitted.dom().contains(id) ==> self.actors[id] == ActorPhase::for_member(self.admitted[id])
+                &&& self.enrolled.dom().contains(id) ==> self.actors[id] == ActorPhase::for_member(self.enrolled[id])
             }
         }
 
@@ -175,7 +175,7 @@ tokenized_state_machine! {
                 init heads = Map::new(Set::<nat>::range(0, head_count), |_head: nat| HeadRosterValue::unbound());
                 init capacity = capacity;
                 init parked = Map::empty();
-                init admitted = Map::empty();
+                init enrolled = Map::empty();
                 init actors = Map::new(Set::<nat>::range(0, capacity as nat), |actor: nat| ActorPhase::Outside(actor as u32));
                 init raw_rights = Map::new(Set::<nat>::range(0, capacity as nat), |actor: nat| None);
                 init raw_lanes = Map::empty();
@@ -223,7 +223,7 @@ tokenized_state_machine! {
                 remove actors -= [actor => ActorPhase::Available(head)];
                 update parked = pre.parked.remove(actor);
                 add actors += [actor => ActorPhase::for_member(member)];
-                update admitted = pre.admitted.insert(actor, member);
+                update enrolled = pre.enrolled.insert(actor, member);
             }
         }
 
@@ -249,7 +249,7 @@ tokenized_state_machine! {
                 remove actors -= (Map::new(ids, |_id: nat| ActorPhase::Available(head)));
                 update parked = pre.parked.remove_keys(ids);
                 add actors += (Map::new(ids, |_id: nat| ActorPhase::for_member(member)));
-                update admitted = pre.admitted.union_prefer_right(Map::new(ids, |_id: nat| member));
+                update enrolled = pre.enrolled.union_prefer_right(Map::new(ids, |_id: nat| member));
             }
         }
 
@@ -269,7 +269,7 @@ tokenized_state_machine! {
                 require(slot < pre.capacity);
                 remove actors -= [actor => ActorPhase::for_member(member)];
                 add actors += [actor => ActorPhase::Returning(slot)];
-                update admitted = pre.admitted.remove(actor);
+                update enrolled = pre.enrolled.remove(actor);
             }
         }
 
@@ -324,16 +324,16 @@ tokenized_state_machine! {
         }
 
         property! {
-            admitted_scope() {
-                assert(pre.admitted.dom().subset_of(Set::<nat>::range(0, pre.capacity as nat)));
-                assert(pre.admitted.dom().disjoint(pre.parked.dom()));
+            enrolled_scope() {
+                assert(pre.enrolled.dom().subset_of(Set::<nat>::range(0, pre.capacity as nat)));
+                assert(pre.enrolled.dom().disjoint(pre.parked.dom()));
             }
         }
 
         property! {
-            admitted_at(actor: nat, member: MemberKey) {
+            enrolled_at(actor: nat, member: MemberKey) {
                 have actors >= [actor => ActorPhase::for_member(member)];
-                assert(pre.admitted.get(actor) == Some(member));
+                assert(pre.enrolled.get(actor) == Some(member));
             }
         }
 
@@ -460,11 +460,11 @@ tokenized_state_machine! {
                 if ids.contains(id) {
                     post.actors[id] == ActorPhase::for_member(member)
                         && post.parked.get(id).is_none()
-                        && post.admitted.get(id) == Some(member)
+                        && post.enrolled.get(id) == Some(member)
                 } else {
                     post.actors[id] == pre.actors[id]
                         && post.parked.get(id) == pre.parked.get(id)
-                        && post.admitted.get(id) == pre.admitted.get(id)
+                        && post.enrolled.get(id) == pre.enrolled.get(id)
                 }
             } by {}
             assert(pre.heads[head].members == ids);
@@ -507,7 +507,7 @@ verus! {
 
 pub(in crate::pool) type SlotActor = slot_actors::actors;
 pub(in crate::pool) type RawActorRight = slot_actors::raw_rights;
-pub(in crate::pool::banked_lifo) type AdmittedActors = slot_actors::admitted;
+pub(in crate::pool::banked_lifo) type EnrolledActors = slot_actors::enrolled;
 pub(in crate::pool::banked_lifo) type RawLaneCensus = slot_actors::raw_lanes;
 pub(in crate::pool) type SlotActorCatalog = slot_actors::Instance;
 
