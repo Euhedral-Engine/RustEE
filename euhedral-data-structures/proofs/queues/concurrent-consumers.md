@@ -17,8 +17,9 @@ A [clear receipt](../../src/queues/queue/consumer_claims.rs) records the
 completed drain or the claim flag that refused the attempt. Clearing a set
 of queues also identifies the partition where acquisition stopped. For
 each acquired claim the receipt retains a Release store on that same flag
-and atomic cell. Its timestamp follows acquisition and its message covers
-the view acquired with that claim. On refusal these stores cover exactly
+and atomic cell. The last locked timestamp before that store must equal
+the timestamp of that claim. The store publishes a view covering the
+one acquired with the claim. On refusal these stores cover exactly
 the acquired prefix. On success they cover every queue.
 
 The [checked release](../../src/queues/consumer_claim.rs) consumes the

@@ -51,6 +51,7 @@ impl<T, S: SlotStorage<T>> Clone for PartitionedProducer<T, Multi, S> {
         Self {
             producers: self.producers.clone(),
             _identity: self._identity,
+            _views: self._views,
         }
     }
 }
@@ -60,6 +61,7 @@ impl<T, S: SlotStorage<T>> Clone for PartitionedConsumer<T, Multi, S> {
         Self {
             consumers: self.consumers.clone(),
             _identity: self._identity,
+            _views: self._views,
         }
     }
 }

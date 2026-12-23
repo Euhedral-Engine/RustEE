@@ -30,13 +30,13 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk(independent: bool
         MpmcQueue::<u64>::new(2)
     };
     let writer = queue.producer();
-    let reader = queue.consumer();
+    let consumer_handle = queue.consumer();
     proof_decl! {
         Multi::permits_shared_ownership();
         queue.bind_growing(0, start);
         queue.producer_origin(&writer);
-        queue.consumer_origin(&reader);
-        assert(writer.arc() == reader.arc() && writer.arc() == queue.arc());
+        queue.consumer_origin(&consumer_handle);
+        assert(writer.arc() == consumer_handle.arc() && writer.arc() == queue.arc());
     }
     let core = {
         proof_with! { Ghost(0), Tracked(&start) }

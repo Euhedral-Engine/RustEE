@@ -101,26 +101,20 @@ drain must return a count at most its budget and leave consumers in the
 same slots. The concurrent queue still owns FIFO within
 each partition, each delivery's identity, the callback's observed result and
 state, and role release.
-A single-role queue-wide checkout takes each partition's role in order and
-drops the acquired prefix on the first refusal. Each partition is built by the
-proven queue constructors, which promise that its role flags are ready for a
-thread that has seen nothing; the partition table keeps that as an invariant, so
-every checkout calls the queue's checked issue operation. When a partition
-refuses, the checkout returns that operation's refusal, and the queue-wide
-checkout reports the index of the partition and the producer or consumer flag
-it refused. A handle belongs to a queue when it shares the queue's core, which
-is a definition and not a promise of the wrappers. The partitions' stored
-parameters are the ring's slot count (the chunk size rounded up, at least two)
-and the recycler's pool limit; the table's `has_parameters` states exactly
-those, so the requested chunk size is only known rounded. Two partitions never share a queue because the first-chunk custody that
-each constructor returns is exclusive and names the queue's head cell; the
-table holds the earlier partitions' custody while it builds the next.
-Rolling back the acquired prefix on a refusal is still not proven; the
-[partitioned queue tests](../../tests/partitioned_queues.rs) cover it.
-A multi-consumer clear takes its claim through a checked operation that
-returns the refusal of the claim flag, and the claim flag's initial state is
-part of the shared Core's invariant. The single-queue clear returns the drain
-progress when it cleared and that refusal when it did not.
-Those operations and partial acquisition rollback remain covered by the
-[partitioned queue tests](../../tests/partitioned_queues.rs) pending the concurrent
-queue proofs.
+
+Each partition starts with an exclusive head cell. The constructor holds
+all earlier cells while creating the next partition, proving that the cores
+are distinct. Both initial and later handles refer to the configured core
+at the same index. A single-role handle also carries that core's role right.
+
+Single-role checkout attempts the partitions in order. A refusal names
+the exact partition, role flag, cell and compare-exchange observation,
+including the attempt's before and after views. Each earlier handle is
+droppable under its recorded checkout view. The wrapper retains a joined
+view covering those acquisitions. The same checks apply when every
+partition succeeds.
+
+Automatic drop of the vector on refusal and the per-handle Drop dispatch
+remain outside this proof. The [native tests](../../tests/partitioned_queues.rs)
+hold one role at each index in turn and immediately reacquire every
+earlier role after refusal, without interference.
