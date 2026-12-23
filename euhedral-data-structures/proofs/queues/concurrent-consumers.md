@@ -21,6 +21,19 @@ not verify. The clear also returns a receipt that only the checked clear creates
 finished drain when it cleared, or the claim flag's refusal when it did not. The clear
 of a set of queues returns one in the same way, naming the queue it stopped at.
 
+Releasing a claim is verified. A claim carries a type invariant that ties its
+right to the claim flag of the consumer it was taken from, and the release
+passes that right to a small helper on the core. Three helpers stay outside
+the proof: the discard calls the native drain, which is unsafe and unverified;
+the one-element slice wraps `std::slice::from_ref`; and the empty-claims
+forget wraps `mem::forget`.
+
+A receipt is a tracked value, and a tracked value may be dropped. A body that
+takes the claim, loses it, and then returns a second refusal in its place
+still verifies, because nothing makes the claim itself owed back. The receipt
+shows that the clear it came from really drained or really was refused. It does
+not show that every claim was released.
+
 A multi-consumer clear drains the available FIFO prefix of each claimed
 queue. A single consumer repeats its drain until one takes no items.
 An unpublished front item can end either clear with later items still
