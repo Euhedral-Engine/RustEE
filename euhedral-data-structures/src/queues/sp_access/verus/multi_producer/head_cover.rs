@@ -14,7 +14,9 @@ use euhedral_weak_memory::atomic_weak::{
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::prelude::*;
 
-use super::coherence::{coherent, epoch_value_fixes_position_from, unfrozen_below_epoch_tip};
+use super::coherence::{
+    coherent, epoch_value_fixes_position_from, renewal_sees_install, seen_by, tail_write_credit,
+};
 use super::{MpEpochHistory, MpTailHistory};
 use crate::queues::queue_utils::RESIZING;
 use crate::queues::sp_access::verus::HeadRight;
@@ -255,54 +257,135 @@ pub(in crate::queues) proof fn head_load_bound(
     }
 }
 
+/// The unfrozen tail write that covers a sampled head, with its view inside the view that
+/// loaded the head.
+pub(in crate::queues) proof fn covering_in_view(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, head: HeadRight, view: ThreadView,
+    head_read: TicketEvidence,
+) -> (covering: nat)
+    requires
+        head_covered(tails, tail, head),
+        head_read.recorded(head.word(), view),
+        head.positions().contains_key(head_read.observation().stamp),
+    ensures
+        tails.positions().contains_key(covering), tail.hist().value(covering) & RESIZING == 0,
+        head.positions()[head_read.observation().stamp] <= tails.positions()[covering],
+        view.contains(tail.hist().thread_view(covering)),
+{
+    let stamp = head_read.observation().stamp;
+    let covering = choose |t: nat| #![trigger tails.positions()[t]]
+        tails.positions().contains_key(t) && tail.hist().value(t) & RESIZING == 0
+        && head.positions()[stamp] <= tails.positions()[t]
+        && head.word().hist().thread_view(stamp).contains(tail.hist().thread_view(t));
+    let message = head_read.observation().message;
+    assert(head.word().hist().thread_view(stamp) == message);
+    ThreadView::contains_trans(view, head_read.observation().seen, message);
+    ThreadView::contains_trans(view, message, tail.hist().thread_view(covering));
+    covering
+}
+
 /// The premise of an epoch renewal about the logical distance to the sampled head.
 ///
-/// Among the writes a view may still see, the latest one that reads `current` carries the
-/// position of the epoch stamp the producer read. The sampled head is at or below a tail
-/// write, which is at or below that latest epoch position, and within one period of it.
+/// The head write is covered by an unfrozen tail write, which has seen an epoch write at or
+/// above its position. The renewer loaded the head, so it has seen that epoch write too: the
+/// epoch write it renews is at or above it, and so at or above the head. It is also within
+/// one period of the sampled head, because the latest epoch position is.
 pub(in crate::queues) proof fn renewal_distance(
     tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
     epoch: AtomicPointsTo<i64>, head: HeadRight, window: int, current: i64, epoch_stamp: nat,
-    head_stamp: nat, later: ThreadView,
+    head_read: TicketEvidence, later: ThreadView,
 )
     requires
         tails.valid(tail), epochs.valid(epoch), head.valid(),
         coherent(tails, tail, epochs, epoch, window), head_covered(tails, tail, head),
-        epochs.sees_install(epoch, later),
+        head_read.recorded(head.word(), later),
         epoch.hist().get_value(epoch_stamp) == Some(current),
         epochs.before_recurrence(epoch_stamp),
         epoch.get_timestamp(later) matches Some(floor) && epoch_stamp <= floor,
-        head.positions().contains_key(head_stamp),
-        epochs.positions()[epochs.tip()] - head.positions()[head_stamp] < TICKET_PERIOD,
+        head.positions().contains_key(head_read.observation().stamp),
+        epochs.positions()[epochs.tip()] - head.positions()[head_read.observation().stamp]
+            < TICKET_PERIOD,
     ensures
         forall |read: nat| #[trigger] epoch.hist().get_value(read) == Some(current)
             && (epoch.get_timestamp(later) matches Some(floor) && floor <= read)
             && !epoch.hist().contains_timestamp(read + 1)
-            ==> 0 <= epochs.positions()[epoch_stamp] - head.positions()[head_stamp]
+            ==> 0 <= epochs.positions()[epoch_stamp] - head.positions()[head_read.observation().stamp]
                 < TICKET_PERIOD,
 {
     epochs.positions_cover(epoch);
     tails.positions_cover(tail);
+    let head_stamp = head_read.observation().stamp;
     assert forall |read: nat| #[trigger] epoch.hist().get_value(read) == Some(current)
         && (epoch.get_timestamp(later) matches Some(floor) && floor <= read)
         && !epoch.hist().contains_timestamp(read + 1)
         implies 0 <= epochs.positions()[epoch_stamp] - head.positions()[head_stamp]
             < TICKET_PERIOD by {
-        let installed = epochs.installed();
-        assert(installed <= epoch.get_timestamp(later).unwrap());
         assert(epoch.hist().contains_timestamp(read));
-        assert(read <= epochs.tip());
-        if read < epochs.tip() {
-            assert(installed <= read + 1 <= epochs.tip());
-            assert(epoch.hist().contains_timestamp(read + 1));
+        let covering = covering_in_view(tails, tail, head, later, head_read);
+        assert(tails.positions().contains_key(covering));
+        assert(tail.hist().value(covering) & RESIZING == 0);
+        let credit = tail_write_credit(tails, tail, epochs, epoch, window, covering);
+        epoch.get_timestamp_monotonic(later, tail.hist().thread_view(covering));
+        assert(tails.positions().contains_key(covering));
+        assert(seen_by(epoch, later, credit));
+        assert(credit <= read);
+        assert(epochs.positions().contains_key(read));
+        if credit < read {
+            assert(epochs.positions()[credit] <= epochs.positions()[read]);
         }
-        assert(read == epochs.tip());
         epoch_value_fixes_position_from(epochs, epoch, current, epoch_stamp, read);
-        let covering = choose |t: nat| #![trigger tails.positions()[t]]
-            tails.positions().contains_key(t) && tail.hist().value(t) & RESIZING == 0
-            && head.positions()[head_stamp] <= tails.positions()[t]
-            && head.word().hist().thread_view(head_stamp).contains(tail.hist().thread_view(t));
-        unfrozen_below_epoch_tip(tails, tail, epochs, epoch, window, covering);
+        assert(epoch.hist().contains_timestamp(epoch_stamp));
+        assert(epoch_stamp <= epochs.tip());
+        if epoch_stamp < epochs.tip() {
+            assert(epochs.positions()[epoch_stamp] <= epochs.positions()[epochs.tip()]);
+        }
+    };
+}
+
+/// A renewal sampled from a covered head fits above every later epoch write.
+///
+/// A delayed renewal can only write into a free place that sits below an install. The tail
+/// write that covers the head is above the logical tail of that install, or the head is at or
+/// below it. In the first case the renewer has seen the install, so it cannot write below it;
+/// in the second the renewal position is at or below the install position.
+pub(in crate::queues) proof fn renewal_fits_from_head(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
+    epoch: AtomicPointsTo<i64>, head: HeadRight, window: int, view: ThreadView,
+    head_read: TicketEvidence, expected: i64,
+)
+    requires
+        tails.valid(tail), epochs.valid(epoch), head.valid(),
+        coherent(tails, tail, epochs, epoch, window), head_covered(tails, tail, head),
+        head_read.recorded(head.word(), view),
+        head.positions().contains_key(head_read.observation().stamp),
+        0 < window,
+    ensures
+        epochs.renewal_fits(epoch, view, expected,
+            head.positions()[head_read.observation().stamp] + window),
+{
+    epochs.positions_cover(epoch);
+    tails.positions_cover(tail);
+    let head_stamp = head_read.observation().stamp;
+    let position = head.positions()[head_stamp] + window;
+    assert forall |read: nat, later: nat|
+        #![trigger epoch.hist().get_value(read), epochs.positions()[later]]
+        epoch.hist().get_value(read) == Some(expected)
+        && (epoch.get_timestamp(view) matches Some(floor) && floor <= read)
+        && !epoch.hist().contains_timestamp(read + 1)
+        && read < later && epochs.positions().contains_key(later)
+        implies position <= epochs.positions()[later]
+    by {
+        assert(epoch.hist().contains_timestamp(read));
+        let install = renewal_sees_install(tails, tail, epochs, epoch, window, read, later);
+        if install < later {
+            assert(epochs.positions()[install] <= epochs.positions()[later]);
+        }
+        let covering = covering_in_view(tails, tail, head, view, head_read);
+        if head.positions()[head_stamp] > epochs.positions()[install] - window {
+            epoch.get_timestamp_monotonic(view, tail.hist().thread_view(covering));
+            assert(seen_by(epoch, tail.hist().thread_view(covering), install));
+            assert(false);
+        }
     };
 }
 

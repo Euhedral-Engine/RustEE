@@ -185,6 +185,83 @@ pub(in crate::queues) proof fn unfrozen_tip_sees_all(
     };
 }
 
+/// An unfrozen tail write names the epoch write that authorized it, and has seen it.
+pub(in crate::queues) proof fn tail_write_credit(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
+    epoch: AtomicPointsTo<i64>, window: int, s: nat,
+) -> (credit: nat)
+    requires
+        coherent(tails, tail, epochs, epoch, window),
+        tails.positions().contains_key(s), tail.hist().value(s) & RESIZING == 0,
+    ensures
+        epochs.positions().contains_key(credit),
+        tails.positions()[s] <= epochs.positions()[credit],
+        seen_by(epoch, tail.hist().thread_view(s), credit),
+{
+    choose |c: nat| #![trigger epochs.positions()[c]]
+        epochs.positions().contains_key(c)
+        && tails.positions()[s] <= epochs.positions()[c]
+        && seen_by(epoch, tail.hist().thread_view(s), c)
+}
+
+/// The install that closes a free place: the first epoch write above `read` that has no
+/// write right below it.
+pub(in crate::queues) proof fn install_above_free(
+    epochs: MpEpochHistory, read: nat, later: nat,
+) -> (install: nat)
+    requires
+        epochs.positions().contains_key(read), !epochs.positions().contains_key(read + 1),
+        read < later, epochs.positions().contains_key(later),
+    ensures
+        read < install <= later, epochs.positions().contains_key(install),
+        gap_before(epochs, install), !first_install(epochs, install),
+    decreases later - read,
+{
+    assert(later != read + 1);
+    if !epochs.positions().contains_key((later - 1) as nat) {
+        assert(!first_install(epochs, later));
+        later
+    } else {
+        install_above_free(epochs, read, (later - 1) as nat)
+    }
+}
+
+/// A delayed epoch write into a free place below `later` sits below an install, and every
+/// unfrozen tail write above the logical tail of that install has seen it.
+pub(in crate::queues) proof fn renewal_sees_install(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
+    epoch: AtomicPointsTo<i64>, window: int, read: nat, later: nat,
+) -> (install: nat)
+    requires
+        tails.valid(tail), coherent(tails, tail, epochs, epoch, window),
+        epochs.positions().contains_key(read), !epochs.positions().contains_key(read + 1),
+        read < later, epochs.positions().contains_key(later),
+    ensures
+        read < install <= later, epochs.positions().contains_key(install),
+        forall |s: nat| #![trigger tails.positions().contains_key(s)]
+            tails.positions().contains_key(s) && tail.hist().value(s) & RESIZING == 0
+            && tails.positions()[s] > epochs.positions()[install] - window
+                ==> seen_by(epoch, tail.hist().thread_view(s), install),
+{
+    let install = install_above_free(epochs, read, later);
+    let f = choose |f: nat| #![trigger tails.positions()[f]]
+        tails.positions().contains_key(f) && tail.hist().value(f) & RESIZING != 0
+        && tails.positions()[f] == epochs.positions()[install] - window + 1;
+    tails.positions_cover(tail);
+    assert forall |s: nat| #![trigger tails.positions().contains_key(s)]
+        tails.positions().contains_key(s) && tail.hist().value(s) & RESIZING == 0
+        && tails.positions()[s] > epochs.positions()[install] - window
+        implies seen_by(epoch, tail.hist().thread_view(s), install)
+    by {
+        assert(s != f);
+        if s < f {
+            assert(tails.positions()[s] < tails.positions()[f]);
+        }
+        assert(tails.positions()[s] > epochs.positions()[install] - window + 1);
+    };
+    install
+}
+
 /// A view that has seen the latest install has seen every install.
 pub(in crate::queues) proof fn latest_install_sees_all(
     epochs: MpEpochHistory, epoch: AtomicPointsTo<i64>, view: ThreadView, credit: nat,

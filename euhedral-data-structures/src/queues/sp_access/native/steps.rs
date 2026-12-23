@@ -191,8 +191,9 @@ impl QueueWord {
     }
 
     /// Renew the epoch from a sampled head: the state holds with the renewed epoch history on
-    /// a win, and with the later view on a loss. The renewer must have seen the latest install,
-    /// which is what makes the renewal fit above every later epoch write.
+    /// a win, and with the later view on a loss. A renewal that reads an
+    /// older epoch fits above every later epoch write because the sampled head is covered by a
+    /// tail write whose view the renewer has loaded.
     #[inline(always)]
     #[allow(dead_code, reason = "called by the producer loop once it is ported")]
     #[verus_spec(result =>
@@ -219,7 +220,6 @@ impl QueueWord {
             represents(head_ticket, head.positions()[head_read.observation().stamp]),
             unsigned_ticket_distance(current, head_ticket) < window as u64,
             old(epochs).before_recurrence(epoch_read.observation().stamp),
-            old(epochs).sees_install(*old(epoch), old(view)@),
             progress.positions().contains_key(tail_read.observation().stamp),
             represents(current, progress.positions()[tail_read.observation().stamp]),
             progress.positions()[tail_read.observation().stamp]
@@ -278,9 +278,7 @@ impl QueueWord {
             producer_state_valid(*progress, *tail, *epochs, *epoch, *head, window, before);
             assert(epoch.hist().get_value(epoch_read.observation().stamp) == Some(current));
             renewal_premises(*progress, *tail, *epochs, *epoch, *head, window, before, current,
-                epoch_read.observation().stamp, head_read.observation().stamp);
-            epochs.renewal_after_install_fits(*epoch, before, current,
-                head.positions()[head_read.observation().stamp] + window);
+                epoch_read.observation().stamp, head_read);
         }
         let (next, result) = {
             proof_with! { Tracked(&mut *epoch), Tracked(&mut *epochs), Tracked(&mut *view),
