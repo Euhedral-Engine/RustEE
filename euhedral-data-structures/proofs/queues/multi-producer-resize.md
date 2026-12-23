@@ -171,9 +171,10 @@ The queue-level proof still needs to establish these properties.
   renewal's `current` has a position at or above the sampled head, and the
   distance is within one period under the same no-wrap form, stated on the
   view floor of the head (`head_no_wrap`). That is the forall the renewal
-  requires, and `renewal_premises` derives it, together with the fit of the
-  renewal above every later epoch write, from one fact: the renewer's view has
-  seen the latest install (`sees_install`).
+  requires, and `renewal_premises` derives it from one fact: the renewer's view
+  has seen the latest install (`sees_install`). The fit of the renewal above
+  every later epoch write follows from the same fact inside the renewing
+  step.
   The install is carried by the open stretch, the unfrozen tail writes with no
   frozen write above them. The message view of each of them has seen the latest
   install (a conjunct of `coherent`). A claim or freeze reads its immediate
