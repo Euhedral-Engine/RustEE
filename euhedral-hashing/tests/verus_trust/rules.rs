@@ -1444,7 +1444,8 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         if !one_pool_item(
             tokens,
             "impl<T, S: SlotStorage<T>> Chunk<T, S> {",
-            "pub(crate) fn with_consumer_entry(len: usize, entered: bool) -> Box<Self> {
+            "#[inline(never)]
+             pub(crate) fn with_consumer_entry(len: usize, entered: bool) -> Box<Self> {
                  Self::assemble(empty_slots::boxed_empty::<S>(len), entered)
              } }",
         ) {
