@@ -9,10 +9,13 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use super::super::verus::{
-    ChunkGenerations, HeadRight, MpEpochHistory, MpQueueWords, MpTailHistory, TailReservation,
-    TicketEvidence, TicketObservation, claim_ticket_unfrozen, claim_won, producer_state,
-    producer_state_valid, renewal_won, state_later, tail_loaded,
+    ChunkGenerations, HeadRight, MpEpochHistory, MpQueueWords, MpTailHistory, ResizeClaim,
+    ResizeSample, TailReservation, TicketEvidence, TicketObservation, claim_ticket_unfrozen,
+    claim_won, freeze_ticket_frozen, freeze_won, producer_state, producer_state_valid, renewal_won,
+    state_later, tail_loaded,
 };
+#[cfg(verus_keep_ghost)]
+use crate::queues::core_config::Config;
 #[cfg(verus_keep_ghost)]
 use crate::queues::queue_utils::{INCREMENT, RESIZING};
 #[cfg(verus_keep_ghost)]
@@ -267,6 +270,92 @@ impl QueueWord {
             }
         }
         proof_with! { |= (Tracked(reservation), Ghost(event)) }
+        result
+    }
+}
+
+#[verus_verify]
+impl QueueWord {
+    /// Freeze the tail at an exhausted sample: on a win the state holds with the frozen tail
+    /// write, and the resize right records that this thread's view sees it.
+    #[inline(always)]
+    #[allow(dead_code, reason = "called by the producer loop once it is ported")]
+    #[verus_spec(result =>
+        with Tracked(tail): Tracked<&mut AtomicPointsTo<i64>>, Tracked(epoch): Tracked<&AtomicPointsTo<i64>>,
+            Tracked(progress): Tracked<&mut MpTailHistory>, Tracked(epochs): Tracked<&MpEpochHistory>,
+            Tracked(head): Tracked<&HeadRight>, Tracked(view): Tracked<&mut ViewSeen>,
+            Ghost(tail_read): Ghost<TicketEvidence>, Ghost(epoch_read): Ghost<TicketEvidence>,
+            Ghost(sample): Ghost<ResizeSample>, Ghost(config): Ghost<Config>,
+            Ghost(words): Ghost<MpQueueWords>, Ghost(window): Ghost<int>
+            -> frozen: (Tracked<Option<ResizeClaim>>, Ghost<UpdateData>)
+        requires
+            self.loc() == old(tail).loc(), self.loc() == sample.tail, self.loc() == words.tail(),
+            epoch.loc() == sample.epoch, epoch.loc() == words.epoch(),
+            producer_state(*old(progress), *old(tail), *epochs, *epoch, *head, window, old(view)@),
+            sample.ticket == current, current & RESIZING == 0,
+            represents(current, sample.logical_tail),
+            config.valid_credit_window(), !config.bounded_mode(), sample.window == config.credit_window(),
+            !words.bounded(), sample.window == words.window(), window == words.window(),
+            tail_read.recorded(*old(tail), old(view)@),
+            tail_read.observation().ticket == current,
+            tail_read.observation().stamp == sample.tail_stamp,
+            old(progress).before_recurrence(sample.tail_stamp),
+            old(progress).positions()[sample.tail_stamp] == sample.logical_tail,
+            epoch_read.recorded(*epoch, old(view)@),
+            epoch_read.observation().ticket == current,
+            epoch_read.observation().stamp == sample.epoch_stamp,
+            old(tail).hist().is_max_timestamp(sample.tail_stamp)
+                ==> epochs.positions()[sample.epoch_stamp] == sample.logical_tail,
+        ensures
+            final(view)@.contains(old(view)@),
+            frozen.0@.is_some() == result.is_ok(),
+            match result {
+                Ok(previous) => {
+                    let claim = frozen.0@.unwrap();
+                    &&& previous == current
+                    &&& claim.sample() == sample
+                    &&& claim.head() == words.head()
+                    &&& claim.freeze() == frozen.1@
+                    &&& claim.installed().is_none()
+                    &&& claim.linked().is_none()
+                    &&& claim.frozen(*final(tail), final(view)@)
+                    &&& final(progress).positions()[frozen.1@.load_timestamp + 1]
+                        == sample.logical_tail + RESIZING
+                    &&& producer_state(*final(progress), *final(tail), *epochs, *epoch, *head,
+                        window, final(view)@)
+                },
+                Err(_) => producer_state(*final(progress), *final(tail), *epochs, *epoch, *head,
+                    window, final(view)@),
+            },
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::queues) fn mp_freeze_won(&self, current: i64) -> Result<i64, i64> {
+        proof_decl! {
+            let ghost before = view@;
+            let ghost tails_before = *progress;
+            let ghost tail_before = *tail;
+            let tracked claim;
+            let ghost event;
+            producer_state_valid(*progress, *tail, *epochs, *epoch, *head, window, before);
+        }
+        let result = {
+            proof_with! { Tracked(&mut *tail), Tracked(epoch), Tracked(&mut *progress),
+            Tracked(epochs), Tracked(&mut *view), Ghost(tail_read), Ghost(epoch_read),
+            Ghost(sample), Ghost(config), Ghost(words) => (Tracked(claim), Ghost(event)) }
+            self.mp_freeze(current)
+        };
+        proof! {
+            if result.is_ok() {
+                freeze_ticket_frozen(current);
+                freeze_won(tails_before, tail_before, *epochs, *epoch, *head, window, *progress,
+                    *tail, before, view@, current, current | RESIZING, event,
+                    sample.logical_tail + RESIZING);
+            } else {
+                state_later(*progress, *tail, *epochs, *epoch, *head, window, before, view@);
+            }
+        }
+        proof_with! { |= (Tracked(claim), Ghost(event)) }
         result
     }
 }
