@@ -4,6 +4,7 @@ use super::super::queue_utils::unsigned_multiply_high;
 use super::trusted::Dispatch;
 use super::trusted::{DispatchHistory, offer_multi, offer_single, partition_seed};
 use super::{Multi, Producer, Role, Single, SlotStorage, TaggedSlot};
+use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::resource::Loc;
@@ -18,6 +19,7 @@ verus! {
 pub struct PartitionedProducer<T, P: Role, S: SlotStorage<T> = TaggedSlot<T>> {
     pub(super) producers: Vec<Producer<T, P, S>>,
     pub(super) _identity: Ghost<FracGhost<()>>,
+    pub(super) _views: (Ghost<Map<int, ViewSeen>>, Tracked<ViewSeen>),
 }
 
 pub type OfferObservation<T, H> = Option<(usize, H, T, Result<(), T>)>;
