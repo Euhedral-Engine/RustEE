@@ -1,6 +1,7 @@
 // verus: proven
 //! Multi-producer initialization, reservations, and resize custody.
 
+mod coherence;
 mod custody;
 mod head_boundary;
 mod pre_crossing;

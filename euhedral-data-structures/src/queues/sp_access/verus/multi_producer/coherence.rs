@@ -1,0 +1,236 @@
+// verus: proven
+//! The epoch a producer reads after its tail read covers that tail write and is within one
+//! window of it.
+//!
+//! Every unfrozen tail write names an epoch write that authorized it: that epoch's logical
+//! position is at least the tail write's, and the tail write's message carries a view that has
+//! seen the epoch write. A producer that acquires a tail write and then loads the epoch reads
+//! that authorizing epoch write or a later one. Every epoch write sits at most one window
+//! above the latest tail write. A latest tail write therefore sees an epoch in
+//! `[tail, tail + window]`.
+
+use euhedral_weak_memory::atomic_weak::{
+    AtomicPointsTo, group_view_history, load_timestamp_in_view, store_insert_history,
+};
+use euhedral_weak_memory::thread_view::ThreadView;
+use vstd::prelude::*;
+
+use super::{MpEpochHistory, MpTailHistory};
+use crate::queues::queue_utils::RESIZING;
+
+verus! {
+
+broadcast use group_view_history;
+
+/// A view has seen the epoch write at stamp `c` or a later one.
+pub(in crate::queues) open spec fn seen_by(point: AtomicPointsTo<i64>, view: ThreadView, c: nat) -> bool {
+    point.get_timestamp(view) matches Some(seen) && c <= seen
+}
+
+/// The tail and epoch histories agree on credit.
+///
+/// The upper bound is the head floor: an epoch is a sampled head plus the window, or a new
+/// chunk's first tail plus the window, and a sampled head is never ahead of the tail.
+pub(in crate::queues) open spec fn coherent(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory, epoch: AtomicPointsTo<i64>,
+    window: int,
+) -> bool {
+    &&& forall |s: nat| #![trigger tails.positions().contains_key(s)]
+        tails.positions().contains_key(s) && tail.hist().value(s) & RESIZING == 0
+            ==> exists |c: nat| #![trigger epochs.positions()[c]]
+                epochs.positions().contains_key(c)
+                && tails.positions()[s] <= epochs.positions()[c]
+                && seen_by(epoch, tail.hist().thread_view(s), c)
+    &&& forall |e: nat| #![trigger epochs.positions()[e]]
+        epochs.positions().contains_key(e)
+            ==> epochs.positions()[e] <= tails.positions()[tails.tip()] + window
+}
+
+/// After an acquire of an unfrozen tail write, a later load of the epoch is covered by that write.
+pub(in crate::queues) proof fn read_in_range(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory, epoch: AtomicPointsTo<i64>,
+    window: int, tail_stamp: nat, epoch_stamp: nat, mid: ThreadView, after: ThreadView,
+)
+    requires
+        tails.valid(tail), epochs.valid(epoch), coherent(tails, tail, epochs, epoch, window),
+        tail.hist().contains_timestamp(tail_stamp), tail.hist().value(tail_stamp) & RESIZING == 0,
+        mid.contains(tail.hist().thread_view(tail_stamp)),
+        load_timestamp_in_view(epoch, mid, after, epoch_stamp),
+        epoch.hist().contains_timestamp(epoch_stamp),
+    ensures
+        tails.positions()[tail_stamp] <= epochs.positions()[epoch_stamp],
+        tail.hist().is_max_timestamp(tail_stamp)
+            ==> epochs.positions()[epoch_stamp] <= tails.positions()[tail_stamp] + window,
+{
+    tails.positions_cover(tail);
+    epochs.positions_cover(epoch);
+    assert(tails.positions().contains_key(tail_stamp));
+    let c = choose |c: nat| #![trigger epochs.positions()[c]]
+        epochs.positions().contains_key(c)
+        && tails.positions()[tail_stamp] <= epochs.positions()[c]
+        && seen_by(epoch, tail.hist().thread_view(tail_stamp), c);
+    epoch.get_timestamp_monotonic(mid, tail.hist().thread_view(tail_stamp));
+    assert(c <= epoch_stamp);
+    assert(epochs.positions().contains_key(epoch_stamp));
+    if c < epoch_stamp {
+        assert(epochs.positions()[c] <= epochs.positions()[epoch_stamp]);
+    }
+    if tail.hist().is_max_timestamp(tail_stamp) {
+        assert(tails.tip() == tail_stamp);
+    }
+}
+
+/// A claim's tail write is authorized by the epoch write its credit named.
+pub(in crate::queues) proof fn unfrozen_append_keeps(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory, epoch: AtomicPointsTo<i64>,
+    window: int, after_tails: MpTailHistory, after: AtomicPointsTo<i64>,
+    stored: i64, write: nat, message: ThreadView, position: int, credit: nat, carried: ThreadView,
+)
+    requires
+        tails.valid(tail), after_tails.valid(after), coherent(tails, tail, epochs, epoch, window),
+        store_insert_history(tail, after, stored, write, message),
+        after_tails.tip() == write, tails.tip() < write,
+        after_tails.positions() == tails.positions().insert(write, position),
+        stored & RESIZING == 0,
+        epochs.positions().contains_key(credit), position <= epochs.positions()[credit],
+        message.contains(carried),
+        seen_by(epoch, carried, credit),
+    ensures coherent(after_tails, after, epochs, epoch, window),
+{
+    tails.positions_cover(tail);
+    after_tails.positions_cover(after);
+    assert(tail.hist().contains_timestamp(tails.tip()));
+    assert(after.hist().contains_timestamp(write));
+    assert(after_tails.positions().contains_key(tails.tip()));
+    assert(after_tails.positions()[tails.tip()] < after_tails.positions()[write]);
+    assert forall |s: nat| #![trigger after_tails.positions().contains_key(s)]
+        after_tails.positions().contains_key(s) && after.hist().value(s) & RESIZING == 0
+        implies exists |c: nat| #![trigger epochs.positions()[c]]
+            epochs.positions().contains_key(c)
+            && after_tails.positions()[s] <= epochs.positions()[c]
+            && seen_by(epoch, after.hist().thread_view(s), c)
+    by {
+        if s == write {
+            epoch.get_timestamp_monotonic(message, carried);
+            assert(after.hist().thread_view(write) == message);
+            assert(epochs.positions().contains_key(credit));
+        } else {
+            assert(tails.positions().contains_key(s));
+            assert(after.hist().value(s) == tail.hist().value(s));
+            assert(after.hist().thread_view(s) == tail.hist().thread_view(s));
+        }
+    };
+}
+
+/// A freeze write needs no authorization: producers never claim from a frozen value.
+pub(in crate::queues) proof fn frozen_append_keeps(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory, epoch: AtomicPointsTo<i64>,
+    window: int, after_tails: MpTailHistory, after: AtomicPointsTo<i64>,
+    stored: i64, write: nat, message: ThreadView, position: int,
+)
+    requires
+        tails.valid(tail), after_tails.valid(after), coherent(tails, tail, epochs, epoch, window),
+        store_insert_history(tail, after, stored, write, message),
+        after_tails.tip() == write, tails.tip() < write,
+        after_tails.positions() == tails.positions().insert(write, position),
+        stored & RESIZING != 0,
+    ensures coherent(after_tails, after, epochs, epoch, window),
+{
+    tails.positions_cover(tail);
+    after_tails.positions_cover(after);
+    assert(tail.hist().contains_timestamp(tails.tip()));
+    assert(after.hist().contains_timestamp(write));
+    assert(after_tails.positions().contains_key(tails.tip()));
+    assert(after_tails.positions()[tails.tip()] < after_tails.positions()[write]);
+    assert forall |s: nat| #![trigger after_tails.positions().contains_key(s)]
+        after_tails.positions().contains_key(s) && after.hist().value(s) & RESIZING == 0
+        implies exists |c: nat| #![trigger epochs.positions()[c]]
+            epochs.positions().contains_key(c)
+            && after_tails.positions()[s] <= epochs.positions()[c]
+            && seen_by(epoch, after.hist().thread_view(s), c)
+    by {
+        assert(s != write);
+        assert(tails.positions().contains_key(s));
+        assert(after.hist().value(s) == tail.hist().value(s));
+        assert(after.hist().thread_view(s) == tail.hist().thread_view(s));
+    };
+}
+
+/// An epoch write at or below one window above the latest tail write keeps the histories coherent.
+pub(in crate::queues) proof fn epoch_append_keeps(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory, epoch: AtomicPointsTo<i64>,
+    window: int, after_epochs: MpEpochHistory, after: AtomicPointsTo<i64>,
+    stored: i64, write: nat, message: ThreadView, position: int,
+)
+    requires
+        tails.valid(tail), epochs.valid(epoch), after_epochs.valid(after),
+        coherent(tails, tail, epochs, epoch, window),
+        store_insert_history(epoch, after, stored, write, message),
+        after_epochs.positions() == epochs.positions().insert(write, position),
+        position <= tails.positions()[tails.tip()] + window,
+    ensures coherent(tails, tail, after_epochs, after, window),
+{
+    epochs.positions_cover(epoch);
+    after_epochs.positions_cover(after);
+    assert(!epoch.hist().contains_timestamp(write));
+    tails.positions_cover(tail);
+    assert forall |s: nat| #![trigger tails.positions().contains_key(s)]
+        tails.positions().contains_key(s) && tail.hist().value(s) & RESIZING == 0
+        implies exists |c: nat| #![trigger after_epochs.positions()[c]]
+            after_epochs.positions().contains_key(c)
+            && tails.positions()[s] <= after_epochs.positions()[c]
+            && seen_by(after, tail.hist().thread_view(s), c)
+    by {
+        let c = choose |c: nat| #![trigger epochs.positions()[c]]
+            epochs.positions().contains_key(c)
+            && tails.positions()[s] <= epochs.positions()[c]
+            && seen_by(epoch, tail.hist().thread_view(s), c);
+        epoch.get_timestamp_loc(after, tail.hist().thread_view(s));
+        assert(after_epochs.positions().contains_key(c));
+        assert(after_epochs.positions()[c] == epochs.positions()[c]);
+    };
+    assert forall |e: nat| #![trigger after_epochs.positions()[e]]
+        after_epochs.positions().contains_key(e)
+        implies after_epochs.positions()[e] <= tails.positions()[tails.tip()] + window
+    by {
+        if e != write {
+            assert(epochs.positions().contains_key(e));
+        }
+    };
+}
+
+/// A stamp read at or after the view's floor is within one period of the tip when the floor is.
+pub(in crate::queues) proof fn tail_read_before_recurrence(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, view: ThreadView, stamp: nat,
+)
+    requires
+        tails.valid(tail), tail.hist().contains_timestamp(stamp),
+        tail.get_timestamp(view) matches Some(floor) && tails.before_recurrence(floor) && floor <= stamp,
+    ensures tails.before_recurrence(stamp),
+{
+    let floor = tail.get_timestamp(view).unwrap();
+    tails.positions_cover(tail);
+    assert(tails.positions().contains_key(stamp));
+    if floor < stamp {
+        assert(tails.positions()[floor] < tails.positions()[stamp]);
+    }
+}
+
+/// The same for the epoch history.
+pub(in crate::queues) proof fn epoch_read_before_recurrence(
+    epochs: MpEpochHistory, epoch: AtomicPointsTo<i64>, view: ThreadView, stamp: nat,
+)
+    requires
+        epochs.valid(epoch), epoch.hist().contains_timestamp(stamp),
+        epoch.get_timestamp(view) matches Some(floor) && epochs.before_recurrence(floor) && floor <= stamp,
+    ensures epochs.before_recurrence(stamp),
+{
+    let floor = epoch.get_timestamp(view).unwrap();
+    epochs.positions_cover(epoch);
+    assert(epochs.positions().contains_key(stamp));
+    if floor < stamp {
+        assert(epochs.positions()[floor] <= epochs.positions()[stamp]);
+    }
+}
+
+} // verus!
