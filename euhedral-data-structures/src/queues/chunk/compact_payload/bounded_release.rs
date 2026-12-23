@@ -14,11 +14,15 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use super::physical::{CompactBoundedState, CompactCommit, PublicationParts};
 #[cfg(verus_keep_ghost)]
+use crate::queues::consumer_reader::ReaderProgress;
+#[cfg(verus_keep_ghost)]
 use crate::queues::role_access::RoleRight;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::PhysicalReader;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::live::{PhysicalWriter, WriterProgress, park_reader};
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::bounded_physical::parked::ParkedReceipt;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
 use vstd::open_atomic_invariant;
@@ -125,22 +129,36 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
     )]
     #[verus_spec(
         with Tracked(reader): Tracked<PhysicalReader>
+            -> receipt: Tracked<ParkedReceipt>
         requires
             !self.without_bounded_protocol(),
             self.compact_bounded_protocol().matches_core(self),
             reader.id() == self.compact_bounded_protocol().reader_id(),
             !reader@.claimed(), !reader@.parked,
+        ensures
+            receipt@.records(
+                self.compact_bounded_protocol().reader_parking_id(), reader.id(),
+                ReaderProgress { parked: true, ..reader@ },
+            ),
         opens_invariants [self.compact_bounded_protocol().namespace()]
         no_unwind
     )]
     pub(in crate::queues::chunk) fn return_compact_bounded_reader(&self) {
         let _protocol = verus_exec_expr! { self.borrow_compact_bounded_protocol() };
-        proof_decl! { let tracked shared = _protocol.get().borrow_slots(self); }
+        proof_decl! {
+            let tracked shared = _protocol.get().borrow_slots(self);
+            let tracked receipt;
+        }
         verus_exec_expr! {{
             open_atomic_invariant!(shared.inner() => state => {
-                proof { state = park_reader(shared.constant(), state, reader); }
+                proof {
+                    let tracked (next, parked) = park_reader(shared.constant(), state, reader);
+                    state = next;
+                    receipt = parked;
+                }
             });
         }};
+        proof_with! { |= Tracked(receipt) }
         ()
     }
 }

@@ -106,6 +106,17 @@ returns the idle receipt with the reader. A marked receipt carries the
 view of the original compact publication through the flag's Release
 and the next successful Acquire.
 
+Returning the reader parks it in the queue's protocol. The slot's parked
+state holds the reader, and an authority for the mark `(reader id, parked
+progress)` that is created with the protocol and never replaced. Parking
+hands the caller a `ParkedReceipt`, taken from the idle token. The
+`return_compact_bounded_reader` and `return_tagged_bounded_reader` ensures
+state `receipt.records(parking id, reader id, parked progress)`. A receipt
+agrees with the authority, so it can be neither stale nor invented, and
+`unpark_reader` takes it back to return the reader with its progress. The
+claim side is still open: the flag's invariant does not yet store the receipt
+on release, so a winning claim cannot take it out and unpark the reader.
+
 The [public poll](../../src/queues/queue/spsc.rs) calls `Core::sc_poll`.
 The bounded clients exercise `poll_bounded_checked`. The public loop
 still needs to carry the same slot custody through its native poll path.

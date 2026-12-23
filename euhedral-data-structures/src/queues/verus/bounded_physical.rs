@@ -5,6 +5,7 @@ mod cell_custody;
 pub(in crate::queues) mod front_loan;
 pub(in crate::queues) mod initialization;
 pub(in crate::queues) mod live;
+pub(in crate::queues) mod parked;
 pub(in crate::queues) mod publications;
 pub(in crate::queues) mod rear;
 pub(in crate::queues) mod terminal;
@@ -61,6 +62,7 @@ pub(in crate::queues) ghost struct PhysicalKey<R, E, V> {
     pub initial: ThreadView,
     pub reader: Loc,
     pub writer: Loc,
+    pub parking: Loc,
     pub registry: Option<InstanceId>,
 }
 

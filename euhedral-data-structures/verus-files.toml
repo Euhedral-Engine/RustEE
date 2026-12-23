@@ -325,6 +325,7 @@ proven = [
     "src/queues/verus/bounded_physical/front_loan/shared.rs",
     "src/queues/verus/bounded_physical/initialization.rs",
     "src/queues/verus/bounded_physical/live.rs",
+    "src/queues/verus/bounded_physical/parked.rs",
     "src/queues/verus/bounded_physical/publications.rs",
     "src/queues/verus/bounded_physical/rear.rs",
     "src/queues/verus/bounded_physical/terminal.rs",

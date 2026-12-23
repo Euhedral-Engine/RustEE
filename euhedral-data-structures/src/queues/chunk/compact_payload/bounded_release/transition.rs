@@ -9,6 +9,9 @@ use crate::queues::verus::bounded_physical::live::{
     LiveInterval, LiveParts, PhysicalWriter, WriterProgress, assemble, live_parts_valid,
     reader_matches_head, writer_matches,
 };
+use crate::queues::verus::bounded_physical::parked::{
+    parked_mark_id, parked_reader, parked_well_formed,
+};
 use crate::queues::verus::bounded_physical::publications::{active_matches, record_released};
 use crate::queues::verus::bounded_physical::{
     PhysicalKey, all_cells, distinct_slots, finish_release, frame_insert, frame_replace,
@@ -149,8 +152,9 @@ impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, LiveInterval> f
         &&& (parts.1.1.1.0.1@ matches Some((front, _)) ==> front != index)
         &&& physical_valid(key, window, all_cells(parts.1.0, parts.1.1.1.0.1@).insert(index, (point, pending.empty)),
             parts.1.1.0@, parts.1.1.1.0.0@, parts.1.1.1.1)
-        &&& parked.is_some() == parts.1.1.1.0.0@.parked
-        &&& (parked matches Some(reader) ==> reader.id() == key.reader
+        &&& parked_well_formed(parked) && parked_mark_id(parked) == key.parking
+        &&& parked_reader(parked).is_some() == parts.1.1.1.0.0@.parked
+        &&& (parked_reader(parked) matches Some(reader) ==> reader.id() == key.reader
             && reader@ == parts.1.1.1.0.0@ && !reader@.claimed())
     }
 

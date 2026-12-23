@@ -121,6 +121,11 @@ impl<T> TaggedBoundedState<T> {
         self.slots.constant().writer
     }
 
+    /// The identity of the parking custody every parking receipt of this protocol agrees with.
+    pub(in crate::queues) closed spec fn reader_parking_id(&self) -> vstd::resource::Loc {
+        self.slots.constant().parking
+    }
+
     pub(in crate::queues) closed spec fn initial_view(&self) -> ThreadView {
         self.slots.constant().initial
     }
@@ -184,6 +189,7 @@ impl<T> TaggedBoundedState<T> {
             shared.constant().claim_history == (|point: AtomicPointsTo<u8>| crate::queues::consumer_reader::ClaimedHistory::Tag(Ghost(point))),
             shared.constant().reader == self.reader_id(),
             shared.constant().writer == self.writer_id(),
+            shared.constant().parking == self.reader_parking_id(),
             shared.constant().initial == self.initial_view(),
             shared.constant().records == (|i: usize, right: PublicationParts<T>, point: AtomicPointsTo<u8>, message: FrontMessage<u8>|
                 records(self.slot_values(), i, right, point, message)),
