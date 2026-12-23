@@ -11,18 +11,20 @@ use vstd::tokens::InstanceId;
 use crate::pool::banked_lifo::free_ids::FreeIds;
 use crate::pool::banked_lifo::tagged::cohort::verus::CensusAnchor;
 use crate::pool::banked_lifo::trusted::backings::{BackingInvariant, BackingPred};
-use crate::pool::banked_lifo::trusted::debt_calls::{DebtCommitted, DebtInvariant};
+use crate::pool::banked_lifo::trusted::debt_calls::{DebtCommitted, DebtInvariant, DebtPayment};
 use crate::pool::banked_lifo::trusted::id_model::OccupationId;
 use crate::pool::banked_lifo::trusted::inventory::{Revision, bitmap_inventory};
-use crate::pool::banked_lifo::trusted::proposal_custody::{InstalledOccupation, ProposalSample};
+use crate::pool::banked_lifo::trusted::proposal_custody::{
+    InstalledOccupation, ProposalSample, SponsoredProposal,
+};
 use crate::pool::banked_lifo::trusted::rejected_records::{
-    RejectedKey, RejectedRecord, rejected_lanes_match,
+    RejectedKey, RejectedRecord, RejectedRow, rejected_lanes_match,
 };
 use crate::pool::banked_lifo::trusted::root_records::exact_debt;
 use crate::pool::banked_lifo::trusted::slot_actor_roster::{
     HeadActorState, RosterInvariant, registered_roster,
 };
-use crate::pool::banked_lifo::trusted::slot_actors::{RawLane, members_of};
+use crate::pool::banked_lifo::trusted::slot_actors::{RawActorRight, RawLane, members_of};
 use crate::pool::banked_lifo::trusted::{CohortRoots, MetadataKey, lemma_len_subset};
 
 pub(in crate::pool::banked_lifo) use super::member_census::{
@@ -49,6 +51,10 @@ pub(in crate::pool::banked_lifo) tracked struct CensusSource<'a> {
     pub tracked history: Option<PaymentHistory<'a>>,
     pub tracked holder: Option<HeldMember<'a>>,
     pub tracked retiring: Option<RetiringMember<'a>>,
+    pub tracked raw: Option<&'a RawActorRight>,
+    pub tracked rejected: Option<&'a RejectedRow>,
+    pub tracked proposal: Option<&'a SponsoredProposal>,
+    pub tracked payment: Option<&'a DebtPayment>,
 }
 
 pub(in crate::pool::banked_lifo) tracked struct CohortCensus {
@@ -68,6 +74,12 @@ impl CensusSource<'_> {
     pub(in crate::pool::banked_lifo) open spec fn namespaces(self) -> ISet<int> {
         iset![self.records.inventory_namespace(), self.epochs.inventory_namespace(), self.roster.namespace(),
             self.backing.namespace(), self.debts.namespace()]
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn owns_proposal(self, claim: SponsoredProposal) -> bool {
+        &&& self.records.proposal_registry().is_some()
+        &&& claim.custody() == self.records.proposal_registry().unwrap().2
+        &&& claim.occupation().inventory == self.records.inventory_id()
     }
 
     pub(in crate::pool::banked_lifo) open spec fn authority_visible(self, entered: ThreadView) -> bool {
@@ -99,6 +111,10 @@ impl CensusSource<'_> {
         &&& self.holder.is_some() ==> self.holder.unwrap().registered(backing, catalog)
         &&& self.retiring.is_some() ==> self.retiring.unwrap().registered(catalog)
         &&& self.history.is_some() ==> self.history.unwrap().registered(debts, self.records.inventory_id())
+        &&& self.raw.is_some() ==> self.raw.unwrap().instance_id() == catalog
+        &&& self.rejected.is_some() ==> self.rejected.unwrap().instance_id() == backing
+        &&& self.proposal.is_some() ==> self.owns_proposal(*self.proposal.unwrap())
+        &&& self.payment.is_some() ==> self.payment.unwrap().instance_id() == debts
         &&& self.debts.constant() == (records, debts, backing)
         &&& self.debts.namespace() != head_ns
         &&& self.debts.namespace() != roster_ns && self.debts.namespace() != self.backing.namespace()
@@ -130,6 +146,10 @@ impl CensusSource<'_> {
             self.holder.is_some() ==> self.holder.unwrap().registered(self.backing.constant().1, head.0),
             self.retiring.is_some() ==> self.retiring.unwrap().registered(head.0),
             self.history.is_some() ==> self.history.unwrap().registered(self.debts.constant().1, self.records.inventory_id()),
+            self.raw.is_some() ==> self.raw.unwrap().instance_id() == head.0,
+            self.rejected.is_some() ==> self.rejected.unwrap().instance_id() == self.backing.constant().1,
+            self.proposal.is_some() ==> self.owns_proposal(*self.proposal.unwrap()),
+            self.payment.is_some() ==> self.payment.unwrap().instance_id() == self.debts.constant().1,
             held.0.id() == head.0 && held.0.capacity() == capacity,
             registered_roster(held.0, head.1, head.2, held.1, held.2),
             held.1.dom().len() == available,
@@ -151,10 +171,10 @@ impl CensusSource<'_> {
                     earlier.project_registry(self.debts.constant().1, self.records.inventory_id());
                     (earlier.floor(), Some(earlier.evidence()))
                 } else { (None, None) };
-                let tracked proposals = records.sample_proposals(record_credit, &backing, &held.0, &current.1, floor);
+                let tracked proposals = records.sample_proposals(record_credit, &backing, &held.0, &current.1, floor, self.proposal);
                 let tracked epochs = epochs.sample_current(epoch_credit);
                 let tracked predecessors = PredecessorCensus::read(&anchor, proposals.borrow_records(), self.debts, debt,
-                    history, &backing, &held.0, &current.1, debt_credit);
+                    history, self.payment, &backing, &held.0, &current.1, debt_credit);
                 if self.history.is_some() {
                     let earlier = self.history.unwrap();
                     predecessors.project(root, proposals.records(), self.debts.constant());
@@ -176,7 +196,7 @@ impl CensusSource<'_> {
                 if self.holder.is_some() {
                     memberships.hold(self.holder.tracked_borrow(), &held.0, &backing);
                 }
-                let tracked actors = RawLaneSnapshot::read(anchor, &held.0, &backing, &current.1);
+                let tracked actors = RawLaneSnapshot::read(anchor, &held.0, &backing, &current.1, self.raw, self.rejected);
                 sampled = CohortCensus { epochs, head, root, actors, available: held.1.dom(), proposals, predecessors, outstanding, member, memberships };
             });
             assert(sampled.parked() == current.1.value());
@@ -244,6 +264,22 @@ impl CohortCensus {
 
     pub(in crate::pool::banked_lifo) closed spec fn lanes_at(self, root: CohortRoots::messages, catalog: InstanceId) -> bool {
         self.actors.at(root, catalog)
+    }
+
+    pub(in crate::pool::banked_lifo) closed spec fn holds_lane(self, right: RawActorRight) -> bool {
+        self.actors.holds_lane(right)
+    }
+
+    pub(in crate::pool::banked_lifo) closed spec fn holds_row(self, row: RejectedRow) -> bool {
+        self.actors.holds_row(row)
+    }
+
+    pub(in crate::pool::banked_lifo) closed spec fn holds_proposal(self, proposal: SponsoredProposal) -> bool {
+        self.proposals.holds(proposal)
+    }
+
+    pub(in crate::pool::banked_lifo) closed spec fn holds_payment(self, payment: DebtPayment) -> bool {
+        self.predecessors.holds_payment(payment)
     }
 
     pub(in crate::pool::banked_lifo) closed spec fn pending_proposals(self) -> Map<nat, OccupationId> {
@@ -370,6 +406,10 @@ impl CohortCensus {
             let actor = source.retiring.unwrap().actor().key();
             actor < capacity && !self.parked().dom().contains(actor)
         }
+        &&& source.raw.is_some() ==> self.holds_lane(*source.raw.unwrap())
+        &&& source.rejected.is_some() ==> self.holds_row(*source.rejected.unwrap())
+        &&& source.proposal.is_some() ==> self.holds_proposal(*source.proposal.unwrap())
+        &&& source.payment.is_some() ==> self.holds_payment(*source.payment.unwrap())
         &&& source.history.is_some() ==> source.history.unwrap().seen(
             self.predecessors().ledger(), Revision::of(self.records()))
         &&& self.records().instance_id() == source.records.inventory_id()

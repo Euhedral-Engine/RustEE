@@ -10,7 +10,7 @@ use crate::pool::banked_lifo::tagged::cohort::verus::CensusAnchor;
 use crate::pool::banked_lifo::trusted::CohortRoots;
 use crate::pool::banked_lifo::trusted::backings::{BackingState, FirstPosition, FirstPositionKind};
 use crate::pool::banked_lifo::trusted::debt_calls::{
-    DebtCommitted, DebtCustody, DebtDischarged, DebtInvariant, DebtKey, DebtLedger,
+    DebtCommitted, DebtCustody, DebtDischarged, DebtInvariant, DebtKey, DebtLedger, DebtPayment,
 };
 use crate::pool::banked_lifo::trusted::id_model::OccupationId;
 use crate::pool::banked_lifo::trusted::inventory::{Revision, bitmap_inventory};
@@ -82,6 +82,12 @@ impl PredecessorCensus {
         &&& self.ledger().paying.dom().contains(key)
         &&& occupation.is_some()
         &&& self.revision().has_occupation(occupation.unwrap())
+    }
+
+    /// A held payment is in the ledger as paid and paying, unchanged.
+    pub(in crate::pool::banked_lifo) closed spec fn holds_payment(self, payment: DebtPayment) -> bool {
+        &&& self.ledger.paying.get(payment.key()) == Some(payment.value())
+        &&& self.ledger.paid.dom().contains(payment.key())
     }
 
     pub(in crate::pool::banked_lifo) closed spec fn first_positions(self) -> Map<nat, FirstPosition> { self.positions }
@@ -173,6 +179,7 @@ impl PredecessorCensus {
         tracked anchor: &CensusAnchor, tracked records: &bitmap_inventory::samples,
         tracked debts: &DebtInvariant, tracked current: Option<&DebtCommitted>,
         tracked history: Option<(&DebtCommitted, Option<&DebtDischarged>)>,
+        tracked payment: Option<&DebtPayment>,
         tracked backing: &BackingState,
         tracked catalog: &SlotActorCatalog, tracked parked: &ParkedActors, tracked credit: OpenInvariantCredit,
     ) -> (tracked snapshot: Self)
@@ -180,6 +187,7 @@ impl PredecessorCensus {
             exact_debt(if current.is_some() { Some(*current.unwrap()) } else { None },
                 anchor.root().value(), debts.constant().1),
             parked.instance_id() == catalog.id(),
+            payment.is_some() ==> payment.unwrap().instance_id() == debts.constant().1,
             backing.0.id() == debts.constant().2 && backing.1.0.instance_id() == backing.0.id(),
             history.is_some() ==> {
                 let (origin, paid) = history.unwrap();
@@ -190,6 +198,7 @@ impl PredecessorCensus {
             snapshot.at(anchor.root(), *records, debts.constant()),
             snapshot.payers_at(catalog.id(), catalog.capacity(), parked.value()),
             snapshot.first_positions() == backing.1.0.value().first_positions,
+            payment.is_some() ==> snapshot.holds_payment(*payment.unwrap()),
             history.is_some() ==> {
                 let (origin, paid) = history.unwrap();
                 &&& snapshot.ledger().origins.get(origin.key()) == Some(origin.value())
@@ -205,6 +214,9 @@ impl PredecessorCensus {
             DebtCustody::unparked_payers(&state, backing, catalog, parked, state.1.value().paying.dom());
             if current.is_some() {
                 DebtCustody::confirm(&state, current.tracked_unwrap());
+            }
+            if payment.is_some() {
+                DebtCustody::confirm_payment(&state, payment.tracked_unwrap());
             }
             if history.is_some() {
                 let tracked (origin, paid) = history.tracked_unwrap();
