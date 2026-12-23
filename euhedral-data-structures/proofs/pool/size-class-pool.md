@@ -134,7 +134,14 @@ the slot, in that order. The callback runs after the step, so the cursor
 already names the next pair when the callback runs. Each step returns the
 receipt for the slot it popped, and the remaining chain keeps its other pairs.
 Plain pop and drain call these proofs in place of the same operations in the
-same order. The loop that repeats the drain step is not yet proven.
+same order.
+
+The [drain walk](../../src/pool/size_class_pool/settle.rs) repeats the drain
+step while the cursor names a pair. Every pair of the detached chain is
+read and returned once, in chain order, and each return leaves its receipt.
+The proof assumes the callback may be called with every value; a plain
+closure meets this. The cursor already names the next pair when the
+callback runs, so it always names the first pair not yet returned.
 
 The class stack's functions are not yet proven, and a proven function
 cannot call them. The model therefore states what it needs from them:

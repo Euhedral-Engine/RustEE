@@ -79,7 +79,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
     ///
     /// Does nothing if `class >= CLASSES` or the class is empty. If `f` panics, any remaining
     /// detached entries are still recycled before unwinding.
-    pub fn drain_class(&self, class: usize, mut f: impl FnMut(u64)) {
+    pub fn drain_class(&self, class: usize, f: impl FnMut(u64)) {
         let Some(head) = self.find_class_head(class) else {
             return;
         };
@@ -87,9 +87,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             pool: self,
             next: self.lifo.detach(head),
         };
-        while guard.next != EMPTY_INDEX {
-            f(self.walk_step(&mut guard.next));
-        }
+        self.drain_walk(&mut guard.next, f);
     }
 }
 

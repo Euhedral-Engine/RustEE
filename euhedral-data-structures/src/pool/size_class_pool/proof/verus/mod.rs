@@ -7,7 +7,8 @@ use vstd::tokens::InstanceId;
 mod custody;
 
 pub(in crate::pool::size_class_pool) use custody::{
-    PairChain, SlotPair, actors_after_pop, actors_ready, top,
+    PairChain, SlotPair, actors_after_pop, actors_ready, receipts_after_return, receipts_ready,
+    skip_step, top,
 };
 
 use super::super::{CreditCall, CreditRequest, SizeClassPool, SizeClassPoolInitial};

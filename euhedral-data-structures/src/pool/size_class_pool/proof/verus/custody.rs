@@ -124,6 +124,18 @@ pub(in crate::pool::size_class_pool) open spec fn actors_ready(
     }
 }
 
+/// The first `done` indices of `order0` were returned, one receipt each, from call `first` on.
+pub(in crate::pool::size_class_pool) open spec fn receipts_ready(
+    order0: Seq<u32>, first: nat, done: int, receipts: Map<nat, SlotReturn>, credit: InstanceId,
+) -> bool {
+    forall|k: int| 0 <= k < done ==> {
+        &&& #[trigger] receipts.dom().contains((first + k) as nat)
+        &&& receipts[(first + k) as nat].receipt.instance_id() == credit
+        &&& receipts[(first + k) as nat].receipt.element().0 == first + k
+        &&& receipts[(first + k) as nat].receipt.element().2.returned_slot == Some(order0[k] as nat)
+    }
+}
+
 /// Taking the actor of the top index leaves the actors of the rest.
 pub(in crate::pool::size_class_pool) proof fn actors_after_pop(
     order: Seq<u32>, actors: Map<nat, SlotActors>, taken: Map<nat, SlotActors>, catalog: InstanceId,
@@ -142,6 +154,41 @@ pub(in crate::pool::size_class_pool) proof fn actors_after_pop(
         assert(order[at + 1] == slot);
         assert(order.contains(slot));
         assert(slot != order[0]);
+    }
+}
+
+/// Dropping the top of a suffix of `order0` gives the next suffix.
+pub(in crate::pool::size_class_pool) proof fn skip_step(
+    order0: Seq<u32>, done: int, suffix: Seq<u32>, rest: Seq<u32>,
+)
+    requires 0 <= done < order0.len(), suffix == order0.skip(done), rest == suffix.drop_first(),
+    ensures rest == order0.skip(done + 1),
+{
+    assert(rest =~= order0.skip(done + 1));
+}
+
+/// One more return, for the next index of `order0`, extends the receipts.
+pub(in crate::pool::size_class_pool) proof fn receipts_after_return(
+    order0: Seq<u32>, first: nat, done: int, before: Map<nat, SlotReturn>, returned: SlotReturn,
+    after: Map<nat, SlotReturn>, credit: InstanceId,
+)
+    requires
+        0 <= done < order0.len(), receipts_ready(order0, first, done, before, credit),
+        returned.receipt.instance_id() == credit,
+        returned.receipt.element().0 == first + done,
+        returned.receipt.element().2.returned_slot == Some(order0[done] as nat),
+        after == before.insert((first + done) as nat, returned),
+    ensures receipts_ready(order0, first, done + 1, after, credit),
+{
+    assert forall|k: int| 0 <= k < done + 1 implies {
+        &&& #[trigger] after.dom().contains((first + k) as nat)
+        &&& after[(first + k) as nat].receipt.instance_id() == credit
+        &&& after[(first + k) as nat].receipt.element().0 == first + k
+        &&& after[(first + k) as nat].receipt.element().2.returned_slot == Some(order0[k] as nat)
+    } by {
+        if k < done {
+            assert(before.dom().contains((first + k) as nat));
+        }
     }
 }
 

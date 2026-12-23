@@ -7,16 +7,17 @@ use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::EMPTY_INDEX;
-#[cfg(verus_keep_ghost)]
 use super::ReturnRights;
-use super::SizeClassPool;
 #[cfg(verus_keep_ghost)]
 use super::construction::{class_link_namespace, startup_bitmap_namespace};
 #[cfg(verus_keep_ghost)]
-use super::proof::{PairChain, SlotPair, actors_after_pop, actors_ready, top as chain_top};
+use super::proof::{
+    PairChain, SlotPair, actors_after_pop, actors_ready, receipts_after_return, receipts_ready,
+    skip_step, top as chain_top,
+};
 #[cfg(verus_keep_ghost)]
 use super::value_slots::{SlotActors, SlotReturn};
+use super::{EMPTY_INDEX, SizeClassPool};
 #[cfg(verus_keep_ghost)]
 use crate::pool::banked_lifo::trusted::ActorPhase;
 
@@ -178,5 +179,100 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         }
         proof_with! { |= Tracked((rest, actors, spent, returned)) }
         value
+    }
+
+    /// Walks a detached chain from the top: each pair is read, its successor loaded, its slot
+    /// returned, and only then is the callback run. The pairs are returned once each, in chain
+    /// order, and `next` always names the first pair not yet returned.
+    #[inline]
+    #[allow(
+        clippy::unused_unit,
+        reason = "the proof returns the receipts and remaining rights"
+    )]
+    #[verus_spec(
+        with Ghost(base): Ghost<int>, Ghost(class): Ghost<nat>, Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(chain): Tracked<PairChain>, Tracked(actors): Tracked<Map<nat, SlotActors>>,
+            Tracked(rights): Tracked<ReturnRights>
+            -> out: Tracked<(Map<nat, SlotReturn>, ReturnRights)>
+        requires
+            self.slots.well_formed(startup_bitmap_namespace(base)),
+            self.walks_class(class, base),
+            chain.valid(&self.slots),
+            *old(next) == chain_top(chain.order),
+            old(view)@.contains(chain.view),
+            actors_ready(chain.order, actors, self.slots.slot_actor_id()),
+            rights.valid_for(self.credit_id()),
+            rights.next_id() + chain.order.len() <= rights.end_id(),
+            forall|g: F, v: u64| call_requires(g, (v,)),
+        ensures
+            *final(next) == EMPTY_INDEX,
+            out@.1.valid_for(self.credit_id()),
+            out@.1.next_id() == rights.next_id() + chain.order.len(),
+            receipts_ready(chain.order, rights.next_id(), chain.order.len() as int, out@.0, self.credit_id()),
+            final(view)@.contains(old(view)@),
+    )]
+    pub(super) fn drain_walk<F: FnMut(u64)>(&self, next: &mut u32, mut f: F) {
+        proof_decl! {
+            let tracked mut chain = chain;
+            let tracked mut actors = actors;
+            let tracked mut rights = rights;
+            let ghost order0 = chain.order;
+            let ghost first = rights.next_id();
+            let ghost view0 = view@;
+            ThreadView::contains_refl(view0);
+            let tracked mut receipts = Map::<nat, SlotReturn>::tracked_empty();
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                self.slots.well_formed(startup_bitmap_namespace(base)),
+                self.walks_class(class, base),
+                chain.valid(&self.slots),
+                *next == chain_top(chain.order),
+                view@.contains(view0),
+                view@.contains(chain.view),
+                actors_ready(chain.order, actors, self.slots.slot_actor_id()),
+                rights.valid_for(self.credit_id()),
+                first <= rights.next_id(),
+                rights.next_id() - first + chain.order.len() == order0.len(),
+                rights.next_id() + chain.order.len() <= rights.end_id(),
+                chain.order == order0.skip(rights.next_id() - first),
+                receipts_ready(order0, first, rights.next_id() - first, receipts, self.credit_id()),
+                forall|g: F, v: u64| call_requires(g, (v,)),
+            decreases chain.order.len(),
+        ))]
+        while *next != EMPTY_INDEX {
+            proof_decl! {
+                let ghost rights_before = rights;
+                let ghost chain_before = chain;
+                let ghost receipts_before = receipts;
+                let ghost before = view@;
+                let tracked both;
+            }
+            let value = {
+                proof_with! {
+                    Ghost(base), Ghost(class), Tracked(view), Tracked(chain), Tracked(actors),
+                        Tracked(rights) => Tracked(both)
+                }
+                self.walk_step(next)
+            };
+            proof_decl! {
+                let tracked (rest, rest_actors, spent, returned) = both;
+                chain = rest;
+                actors = rest_actors;
+                rights = spent;
+                receipts.tracked_insert(rights_before.next_id(), returned);
+                receipts_after_return(
+                    order0, first, rights_before.next_id() - first, receipts_before, returned,
+                    receipts, self.credit_id(),
+                );
+                skip_step(order0, rights_before.next_id() - first, chain_before.order, chain.order);
+                ThreadView::contains_trans(view@, before, view0);
+                ThreadView::contains_trans(view@, before, chain_before.view);
+            }
+            f(value);
+        }
+        proof_decl! { assert(chain.order.len() == 0); }
+        proof_with! { |= Tracked((receipts, rights)) }
+        ()
     }
 }
