@@ -138,6 +138,7 @@ impl BankedLifo {
                     &&& changed.value().describes(self.encoding, self.free_records.start_id(), following)
                     &&& changed.value().identity == Some(candidate_key(proposal.0))
                     &&& changed.value().publication == Some(proposal.0.value())
+                    &&& changed.value().tip_describes(self.encoding, (self.link_directory(), self.capacity()), following)
                     &&& changed.value().tip.1 == Some(edit.owner.unwrap().publication())
                     &&& receipt@.1.is_none() && receipt@.2.is_none() && receipt@.3.is_none()
                     &&& receipt@.5.actor.is_none() && receipt@.5.idle.is_none()

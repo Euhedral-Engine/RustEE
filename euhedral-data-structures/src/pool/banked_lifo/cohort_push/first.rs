@@ -63,6 +63,7 @@ impl BankedLifo {
             !pushed ==> self.holds_slot(slot, receipt@.retry.unwrap(), ActorPhase::Reserved(slot), final(view)@)
                 && receipt@.retry.unwrap().1 == input.1,
             receipt@.settlement.is_some() == receipt@.allocation.claim.is_some(),
+            receipt@.link.is_some() == receipt@.settlement.is_some(),
             receipt@.retired.is_some() == receipt@.settlement.is_some(),
             if receipt@.settlement.is_none() {
                 let bound = self.encoding.physical_bound(1) as usize;
@@ -79,7 +80,10 @@ impl BankedLifo {
                 let result = receipt@.settlement.unwrap();
                 let claim = receipt@.allocation.claim.unwrap();
                 let cas = result.comparison;
+                let link = receipt@.link.unwrap();
                 let charge = receipt@.retired.unwrap().charge();
+                &&& link.id == input.0.write.instance_id() && link.point.loc() == node.loc()
+                &&& link.witnessed() && link.write.successor == END && link.write.at > input.0.write.value().at
                 &&& self.witnessed_record_claim(claim.key.index, self.encoding.physical_bound(1) as usize,
                     claim, old(view)@, receipt@.reserved)
                 &&& self.epoch_retries(receipt@.retries, receipt@.reserved, receipt@.last_scan)
@@ -98,6 +102,7 @@ impl BankedLifo {
                     &&& result.handoff.is_none() && result.revision.is_none()
                     &&& cas.roots.unwrap().0.value().describes(self.encoding, self.free_records.start_id(), (0, self.encoding.empty_id()))
                     &&& installed.describes(self.encoding, self.free_records.start_id(), (1, claim.key.index))
+                    &&& installed.tip == (slot, receipt@.link) && link.seen(installed.view)
                     &&& installed.publication.is_some()
                     &&& installed.publication.unwrap().binding.occupation == claim.bit.occupation_id()
                     &&& installed.publication.unwrap().fields.slot.point.hist()
@@ -116,16 +121,23 @@ impl BankedLifo {
                     &&& receipt@.retired.unwrap().witnessed(dec.subject.1.epoch.key.refs.0, &self.free_epochs,
                         dec.subject.1.epoch.index(), receipt@.before_release, receipt@.compared_from)
                     &&& dec.witnessed(self.records@[claim.key.index as int].ref_count(), 2, result.compared)
+                    &&& final(view)@.contains(dec.view)
+                    &&& returned.is_some() == (dec.before == 2)
+                    &&& returned.is_some() == dec.zero.is_some()
+                    &&& result.retainer.is_some() == returned.is_none()
                     &&& receipt@.revision.is_some() == returned.is_some()
                     &&& receipt@.handoff.is_some() == returned.is_none()
                     &&& if returned.is_some() {
                         let (bit, released) = returned.unwrap();
+                        &&& released.contains(dec.view)
                         &&& bit.occupation == claim.bit.occupation_id()
                         &&& self.free_records.released_at_revision(claim.key.index, bit, receipt@.revision.unwrap(), released, final(view)@)
                     } else {
-                        &&& result.retainer.is_some()
+                        &&& final(view)@ == dec.view
+                        &&& result.retainer.unwrap().witnessed(dec, (self.slot_actor_id(), self.capacity()), 2)
                         &&& covers_handoff(receipt@.handoff.unwrap(), self.backing_id(), dec, result.retainer.unwrap())
                     }
+                    &&& receipt@.retry.unwrap().0.publication() == link
                     &&& receipt@.retry.unwrap().0.write.value().successor == END
                 }
             },
@@ -166,7 +178,7 @@ impl BankedLifo {
                 let tracked idle = self.resume_push(ready, charge, suspended, create_open_invariant_credit());
                 owner.point.get_timestamp_monotonic(view@, entered);
                 let tracked missed = FirstPush {
-                    allocation, reserved, retries: Seq::empty(), last_scan: reserved, before_release: reserved, retired: None,
+                    allocation, reserved, retries: Seq::empty(), last_scan: reserved, link: None, before_release: reserved, retired: None,
                     compared_from: reserved, settlement: None, handoff: None, revision: None,
                     retry: Some((owner, attempt.2.tracked_unwrap(), idle)),
                 };
@@ -196,6 +208,7 @@ impl BankedLifo {
         proof_with! { Tracked(&mut *view), Tracked(&mut owner) => Ghost(written) }
         node.store(END);
         proof_decl! {
+            let ghost link = Some(owner.publication());
             let ghost linked = view@;
             lifetime.forward(before_link, linked);
             claim.vacancy.forward(claim.key, reserved, linked);
@@ -237,7 +250,7 @@ impl BankedLifo {
                 Some((owner, settled.actor.tracked_unwrap(), settled.idle.tracked_unwrap()))
             };
             let tracked receipt = FirstPush {
-                allocation, reserved, retries: started.2@, last_scan: started.1@, before_release, retired, compared_from, settlement, retry,
+                allocation, reserved, retries: started.2@, last_scan: started.1@, link, before_release, retired, compared_from, settlement, retry,
                 revision: settled.revision, handoff: settled.handoff,
             };
         }
