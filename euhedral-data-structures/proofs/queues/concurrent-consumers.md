@@ -31,8 +31,9 @@ forget wraps `mem::forget`.
 A receipt is a tracked value, and a tracked value may be dropped. A body that
 takes the claim, loses it, and then returns a second refusal in its place
 still verifies, because nothing makes the claim itself owed back. The receipt
-shows that the clear it came from really drained or really was refused. It does
-not show that every claim was released.
+shows that the clear it came from really drained, or was really refused after
+releasing exactly the claims taken before the refusal. It does not show that the
+claim of a refused attempt was never taken and lost.
 
 A multi-consumer clear drains the available FIFO prefix of each claimed
 queue. A single consumer repeats its drain until one takes no items.

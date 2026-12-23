@@ -245,7 +245,6 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
 
     /// `with_pool`, also naming the stored parameters and returning the custody that only this
     /// queue's first chunk can provide.
-    #[inline(never)]
     #[verus_spec(queue =>
         with -> birth: Tracked<InitialChunk<T, S>>
         requires Self::supported_pool_limit(max_pooled_chunks),
@@ -457,7 +456,6 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
 
     /// `with_pool_and_handles`, also naming the stored parameters and returning the custody that
     /// only this queue's first chunk can provide.
-    #[inline(never)]
     #[verus_spec(out =>
         with -> born: (Tracked<InitialChunk<T, S>>, (Tracked<ViewSeen>, Tracked<ViewSeen>))
         requires Self::supported_pool_limit(max_pooled_chunks),

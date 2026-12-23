@@ -86,11 +86,14 @@ proof records release and discard at those operations and checks their
 complete ordered sequences. Acquisition stores each claim in the guard as
 it succeeds. Normal completion and refusal explicitly release through the
 same checked routine used by Drop. A discard requires a full claim set.
-Both clears return the receipt of the checked clear that ran. The set clear's
-receipt holds the finished drain of every partition when it cleared, or the refusal of
-the claim flag of the partition it stopped at; the partition clear's receipt holds the
-same for its one partition. The dispatch history records a clear only through
-appends that take that receipt, and the clear helpers sit in a verified file.
+For Multi consumers both clears return the receipt of the checked clear that ran.
+The set clear's receipt holds the finished drain of every partition when it cleared,
+or, when it did not, the refusal of the claim flag of the partition it stopped at and
+the release of exactly the claims taken before it; the partition clear's receipt holds
+the same for its one partition. The dispatch history records a Multi clear only
+through appends that take that receipt, and the Multi clear helpers sit in a verified
+file. Single consumers hold no claim; their clear still goes through the trusted
+`clear_single` and returns no receipt.
 
 Each concurrent offer must return a refused item intact. Each concurrent
 drain must return a count at most its budget and leave consumers in the
