@@ -49,6 +49,33 @@ pub(in crate::queues) closed spec fn producer_state(
     &&& head_no_wrap(epochs, head, view)
 }
 
+/// The creation order and singleton writes required to start the multi-producer histories.
+pub(in crate::queues) open spec fn ready_for_mp(tickets: ProducerTickets, head: HeadRight, view: ThreadView) -> bool {
+    &&& tickets.valid() && tickets.positions().pending.is_none() && tickets.positions().current.is_none()
+    &&& tickets.tail_word().hist().is_singleton(tickets.positions().tail_stamp,
+        (tickets.tail_word().hist().value(tickets.positions().tail_stamp),
+         tickets.tail_word().hist().thread_view(tickets.positions().tail_stamp)))
+    &&& tickets.epoch_word().hist().is_singleton(tickets.positions().epoch_stamp,
+        (tickets.epoch_word().hist().value(tickets.positions().epoch_stamp),
+         tickets.epoch_word().hist().thread_view(tickets.positions().epoch_stamp)))
+    &&& tickets.positions().tail == 0 && tickets.positions().epoch == tickets.positions().window
+    &&& tickets.positions().window <= 2 * ((MAX_SIZE as int) - 1)
+    &&& head.valid() && head.word().loc() == tickets.positions().head
+    &&& head.positions() == Map::empty().insert(head.tip(), 0int)
+    &&& tickets.tail_word().hist().thread_view(tickets.positions().tail_stamp).contains(
+        tickets.epoch_word().hist().thread_view(tickets.positions().epoch_stamp))
+    &&& head.word().hist().thread_view(head.tip()).contains(
+        tickets.tail_word().hist().thread_view(tickets.positions().tail_stamp))
+    &&& view.contains(head.word().hist().thread_view(head.tip()))
+    &&& tickets.tail_word().get_timestamp(
+        tickets.tail_word().hist().thread_view(tickets.positions().tail_stamp))
+        == Some(tickets.positions().tail_stamp)
+    &&& tickets.epoch_word().get_timestamp(
+        tickets.epoch_word().hist().thread_view(tickets.positions().epoch_stamp))
+        == Some(tickets.positions().epoch_stamp)
+    &&& head.word().get_timestamp(head.word().hist().thread_view(head.tip())) == Some(head.tip())
+}
+
 /// The first state of the loop, built from the construction's postcondition: the three words
 /// are created in the order epoch, tail, head, each from the view of the one before, and the
 /// creating view is the view the first loop iteration starts from.
@@ -57,30 +84,7 @@ pub(in crate::queues) proof fn producer_state_start(
 ) -> (tracked words: (
     AtomicPointsTo<i64>, AtomicPointsTo<i64>, Ghost<MpQueueWords>, MpTailHistory, MpEpochHistory,
 ))
-    requires
-        tickets.valid(), tickets.positions().pending.is_none(), tickets.positions().current.is_none(),
-        tickets.tail_word().hist().is_singleton(tickets.positions().tail_stamp,
-            (tickets.tail_word().hist().value(tickets.positions().tail_stamp),
-             tickets.tail_word().hist().thread_view(tickets.positions().tail_stamp))),
-        tickets.epoch_word().hist().is_singleton(tickets.positions().epoch_stamp,
-            (tickets.epoch_word().hist().value(tickets.positions().epoch_stamp),
-             tickets.epoch_word().hist().thread_view(tickets.positions().epoch_stamp))),
-        tickets.positions().tail == 0, tickets.positions().epoch == tickets.positions().window,
-        tickets.positions().window <= 2 * ((MAX_SIZE as int) - 1),
-        head.valid(), head.word().loc() == tickets.positions().head,
-        head.positions() == Map::empty().insert(head.tip(), 0int),
-        tickets.tail_word().hist().thread_view(tickets.positions().tail_stamp).contains(
-            tickets.epoch_word().hist().thread_view(tickets.positions().epoch_stamp)),
-        head.word().hist().thread_view(head.tip()).contains(
-            tickets.tail_word().hist().thread_view(tickets.positions().tail_stamp)),
-        view.contains(head.word().hist().thread_view(head.tip())),
-        tickets.tail_word().get_timestamp(
-            tickets.tail_word().hist().thread_view(tickets.positions().tail_stamp))
-            == Some(tickets.positions().tail_stamp),
-        tickets.epoch_word().get_timestamp(
-            tickets.epoch_word().hist().thread_view(tickets.positions().epoch_stamp))
-            == Some(tickets.positions().epoch_stamp),
-        head.word().get_timestamp(head.word().hist().thread_view(head.tip())) == Some(head.tip()),
+    requires ready_for_mp(tickets, head, view),
     ensures
         words.0 == tickets.tail_word(), words.1 == tickets.epoch_word(),
         words.2@.tail() == words.0.loc(), words.2@.epoch() == words.1.loc(),

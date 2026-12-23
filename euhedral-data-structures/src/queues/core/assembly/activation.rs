@@ -10,11 +10,21 @@ pub(in crate::queues) use handles::{
 };
 
 use super::{Config, Core, FirstChunkSlots, QueueWord};
-use crate::queues::chunk::SlotStorage;
+use crate::queues::chunk::raw_owner::ChunkLease;
+use crate::queues::chunk::{Chunk, SlotStorage};
+use crate::queues::core::initial_chunk::InitialChunk;
 use crate::queues::core::storage::PointsTo;
-use crate::queues::sp_access::verus::{EntryCache, EntryRight, HeadRight, ProducerTickets};
+use crate::queues::queue_utils::RESIZING;
+use crate::queues::sp_access::verus::multi_producer::{producer_state_start, ready_for_mp};
+use crate::queues::sp_access::verus::{
+    ChunkGenerations, EntryCache, EntryRight, HeadRight, MpEpochHistory, MpQueueWords,
+    MpTailHistory, ProducerTickets, producer_state, state_later,
+};
 use crate::queues::verus::bounded_reuse_view::covers_head_message;
-use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+use crate::queues::verus::sp_credit::sees_latest;
+use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, group_view_history};
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
+use std::ptr;
 use vstd::prelude::*;
 
 verus! {
@@ -39,11 +49,12 @@ impl InitialQueueWords {
     pub(super) open spec fn matches(
         &self, config: Config, tail: QueueWord, head: QueueWord, epoch: QueueWord,
     ) -> bool {
+        &&& !config.bounded_mode() ==> ready_for_mp(self.producer, self.head, self.seen@)
         &&& self.producer.valid()
         &&& self.head.valid()
         &&& self.head.word().loc() == head.loc()
         &&& self.head.positions()[self.head.tip()] == 0
-        &&& crate::queues::verus::sp_credit::sees_latest(self.head.word(), self.seen@, self.head.tip())
+        &&& sees_latest(self.head.word(), self.seen@, self.head.tip())
         &&& self.producer.tail_word().loc() == tail.loc()
         &&& self.producer.epoch_word().loc() == epoch.loc()
         &&& self.producer.positions().head == head.loc()
@@ -98,6 +109,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         requires self.has_growing_start_words(words),
         ensures
             (parts.0, parts.1, parts.2, parts.3@) == words.snapshot(),
+            ready_for_mp(parts.0, parts.1, parts.3@),
             parts.0.valid(), parts.0.visible(parts.3@),
             parts.0.tail_word().loc() == self.tail_counter().loc(),
             parts.0.epoch_word().loc() == self.epoch_counter().loc(),
@@ -112,6 +124,86 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     {
         let tracked InitialQueueWords { producer, head, entry, seen } = words;
         (producer, head, entry, seen)
+    }
+}
+
+type MpCounters = (AtomicPointsTo<i64>, AtomicPointsTo<i64>, Ghost<MpQueueWords>, MpTailHistory, MpEpochHistory);
+type MpCursors<T, S> = (
+    ChunkLease<T, S>, PointsTo<*mut Chunk<T, S>>, AtomicPointsTo<*mut Chunk<T, S>>,
+    AtomicPointsTo<*mut Chunk<T, S>>, Ghost<nat>,
+);
+pub(in crate::queues) type MpStart<T, S> = (MpCounters, MpCursors<T, S>, ChunkGenerations<T, S>, HeadRight, EntryCache, ViewSeen);
+
+impl<T, S: SlotStorage<T>> Core<T, S> {
+    pub(in crate::queues) open spec fn mp_started(
+        &self, first: FirstChunkSlots<T, S>, initial: InitialQueueWords, owner: InitialChunk<T, S>, start: MpStart<T, S>,
+    ) -> bool {
+        let ((tail, epoch, words, tails, epochs), (lease, front, chunk, next, vacant), ledger, head, entry, seen) = start;
+        let (tickets, initial_head, marker, before) = initial.snapshot();
+        let stamp = tickets.positions().tail_stamp;
+        let limit = tickets.positions().epoch_stamp;
+        &&& head == initial_head && entry == marker && entry.current_for(tickets) && entry.entered(head)
+        &&& tail == tickets.tail_word() && epoch == tickets.epoch_word()
+        &&& tail.loc() == self.tail_counter().loc() && epoch.loc() == self.epoch_counter().loc()
+        &&& head.word().loc() == self.head_counter().loc()
+        &&& words@.tail() == tail.loc() && words@.epoch() == epoch.loc() && words@.head() == head.word().loc()
+        &&& !words@.bounded() && words@.window() == self.configuration().credit_window()
+        &&& tails.tip() == stamp && tails.positions() == Map::empty().insert(stamp, 0int)
+        &&& epochs.tip() == limit && epochs.installed() == limit
+        &&& epochs.positions() == Map::empty().insert(limit, words@.window() as int)
+        &&& tail.hist().is_singleton(stamp, (0, tail.hist().thread_view(stamp)))
+        &&& epoch.hist().is_singleton(limit, (words@.window(), epoch.hist().thread_view(limit)))
+        &&& producer_state(tails, tail, epochs, epoch, head, words@.window() as int, seen@)
+        &&& seen@.contains(before) && seen@.contains(lease.initialized_at())
+        &&& lease.binds(first.0@.pointer()) && lease.chunk_value().slot_values() == first.0@.slot_values()
+        &&& lease.chunk_value().entry_location() == owner.entry_location() && lease.chunk_value().terminal_empty()
+        &&& front.id() == self.head_chunk_id() && *front.value() == first.0@.pointer()
+        &&& next.loc() == lease.chunk_value().successor_location()
+        &&& next.hist().is_singleton(vacant@, (ptr::null_mut::<Chunk<T, S>>(), next.hist().thread_view(vacant@)))
+        &&& sees_latest(next, seen@, vacant@) && seen@.contains(next.hist().thread_view(vacant@))
+        &&& next.get_timestamp(next.hist().thread_view(vacant@)) == Some(vacant@)
+        &&& chunk.loc() == self.tail_chunk_loc()
+        &&& sees_latest(chunk, seen@, ledger.generation_at(stamp))
+        &&& sees_latest(tail, seen@, stamp) && sees_latest(epoch, seen@, limit)
+        &&& sees_latest(head.word(), seen@, head.tip())
+        &&& ledger.valid(chunk, tail) && ledger.tail() == tail.loc() && ledger.chunk() == chunk.loc()
+        &&& ledger.base() == seen@ && ledger.slots() == self.ring_layout().slots()
+        &&& ledger.tip() == stamp && ledger.staged().is_none()
+        &&& ledger.knows(ledger.generation_at(stamp)) && ledger.identity(ledger.generation_at(stamp)) == lease
+        &&& chunk.hist().is_singleton(ledger.generation_at(stamp),
+            (first.0@.pointer(), chunk.hist().thread_view(ledger.generation_at(stamp))))
+    }
+
+    /// Consume the original words and cursors once. Slot permissions, entry and recycler rights stay with the caller.
+    pub(in crate::queues) proof fn start_mp(
+        &self, first: FirstChunkSlots<T, S>, tracked initial: InitialQueueWords, tracked owner: InitialChunk<T, S>,
+    ) -> (tracked start: MpStart<T, S>)
+        requires
+            self.owns_first_chunk_slots(first), self.has_growing_start_words(initial),
+            self.growing_first_chunk_matches(first.0@, owner),
+        ensures self.mp_started(first, initial, owner, start),
+    {
+        broadcast use {group_view_history, group_thread_view_axioms};
+        self.first_slot_custody(first);
+        let pointer = first.0@.pointer();
+        let tracked (lease, ready, front, chunk, published, Ghost(chunk_stamp), next, empty, vacant) =
+            owner.into_cursors(self.head_chunk_id(), self.tail_chunk_loc(), pointer, first.0@.slot_values());
+        let tracked (tickets, head, entry, before) = self.into_growing_start_words(initial);
+        let tracked counters = producer_state_start(tickets, head, before@);
+        let tracked seen = before.join(ready).join(published).join(empty);
+        let (tail, epoch, words, tails, epochs) = counters;
+        state_later(tails, tail, epochs, epoch, head, words@.window() as int, before@, seen@);
+        let stamp = tickets.positions().tail_stamp;
+        assert(tail.hist().value(stamp) == 0);
+        assert(0i64 & RESIZING == 0) by (compute);
+        let tracked ledger = ChunkGenerations::start(chunk, tail, chunk_stamp, stamp, pointer, published@, seen@, &lease);
+        next.get_timestamp_monotonic(seen@, empty@);
+        chunk.get_timestamp_monotonic(seen@, published@);
+        tail.get_timestamp_monotonic(seen@, before@);
+        epoch.get_timestamp_monotonic(seen@, before@);
+        head.word().get_timestamp_monotonic(seen@, before@);
+        ThreadView::contains_trans(seen@, ready@, lease.initialized_at());
+        (counters, (lease, front, chunk, next, vacant), ledger, head, entry, seen)
     }
 }
 

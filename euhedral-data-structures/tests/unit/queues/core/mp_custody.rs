@@ -6,12 +6,10 @@ use crate::queues::chunk::Chunk;
 use crate::queues::chunk::empty_slots::tagged_initialization_matches;
 use crate::queues::chunk::linked_handoff::claimed;
 use crate::queues::chunk::raw_owner::{DetachedChunk, borrow_raw};
-use crate::queues::core::ProducerState;
-use crate::queues::core_config::Config;
+use crate::queues::core::Core;
 use crate::queues::queue_utils::{FULL, INCREMENT, RESIZING, rounded_power_of_two};
-use crate::queues::sp_access::QueueWord;
-use crate::queues::sp_access::verus::multi_producer::producer_state_start;
-use crate::queues::sp_access::verus::{ChunkGenerations, ResizeSample, producer_state_valid};
+use crate::queues::sp_access::verus::{ResizeSample, producer_state_valid};
+use crate::queues::verus::chunk_reuse::capacity_limit;
 use crate::queues::verus::growing_physical::life::PosState;
 use crate::queues::verus::growing_physical::shares::guarded_key;
 use crate::queues::verus::sp_credit::{represents, sees_latest};
@@ -27,7 +25,38 @@ broadcast use {group_view_history, group_thread_view_axioms};
 
 #[verus_verify]
 fn a_winning_reservation_borrows_the_sampled_generations_chunk(independent: bool) {
-    let config = Config::new(2);
+    proof_decl! {
+        capacity_limit();
+        let tracked first;
+        let tracked cursors;
+        let tracked permissions;
+        let tracked initial_entry;
+        let tracked recycler;
+    }
+    let core = {
+        proof_with! { Ghost(true) => (_, _, _, _, Tracked(first), _, Tracked(permissions),
+        Tracked(cursors), Tracked(initial_entry), Tracked(recycler), _) }
+        Core::<u64>::new(2, 0, false, false)
+    };
+    let tail_word = core.tail_word();
+    let head_word = core.head_word();
+    let producer = core.producer_cursor();
+    proof_decl! {
+        let ghost config = core.configuration();
+        core.first_slot_custody(first);
+        let ghost initial = permissions.snapshot().0.positions();
+        let tracked ((mut tail, mut epoch, Ghost(words), mut progress, mut epochs),
+            (lease, head_chunk, mut chunk_word, successor, Ghost(successor_stamp)), mut ledger, head, entry, seen) =
+            core.start_mp(first, permissions, cursors);
+        let tracked (_, slots) = first;
+        let ghost base = seen@;
+        assert(core.starts_recycler(true, 0, recycler));
+        assert(head == permissions.snapshot().1 && entry == permissions.snapshot().2);
+        assert(head_chunk.id() == core.head_chunk_id());
+        assert(successor.loc() == lease.chunk_value().successor_location());
+        assert(sees_latest(successor, seen@, successor_stamp));
+        assert(initial_entry.0.word().loc() == lease.chunk_value().entry_location());
+    }
     proof_decl! {
         assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
         lemma_pow2_unfold(1);
@@ -38,62 +67,17 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk(independent: bool
         assert(RESIZING == 1) by (compute);
         assert(0i64 & RESIZING == 0) by (compute);
         assert(2i64 & RESIZING == 0) by (compute);
-        let tracked mut entry;
-        let tracked slots;
-        let tracked entry_seen;
-    }
-    let first_chunk = {
-        proof_with! { => (Tracked(entry), Tracked(entry_seen), Tracked(slots), _, _, _) }
-        Chunk::<u64>::new(2)
-    };
-    proof_decl! {
-        ThreadView::contains_refl(entry_seen@);
-        let tracked ready;
-        let tracked lease;
-    }
-    let owner = {
-        proof_with! { => Tracked(ready) }
-        DetachedChunk::from_box(first_chunk)
-    };
-    let pointer = {
-        proof_with! { => Tracked(lease) }
-        owner.into_raw_parts()
-    };
-    proof_decl! {
-        let tracked tickets;
-        let tracked mut head;
-        let tracked mut seen;
-    }
-    let (tail_word, head_word, epoch_word) = {
-        proof_with! { Tracked(&mut entry), Tracked(entry_seen) => (Tracked(tickets), Tracked(head), _, Tracked(seen)) }
-        QueueWord::new_tickets(&config)
-    };
-    proof_decl! {
-        let tracked mut chunk_word;
-        let tracked chunk_seen;
-        let ghost chunk_stamp;
-    }
-    let producer = {
-        proof_with! { => (Tracked(chunk_word), Tracked(chunk_seen), Ghost(chunk_stamp), _) }
-        ProducerState::<Chunk<u64>>::new(epoch_word, pointer)
-    };
-    proof_decl! {
-        let ghost initial = tickets.positions();
-        let tracked (mut tail, mut epoch, Ghost(words), mut progress, mut epochs) =
-            producer_state_start(tickets, head, seen@);
         assert(words.head() == head_word.loc());
         producer_state_valid(progress, tail, epochs, epoch, head, words.window() as int, seen@);
         // Every producer starts from the queue's publication, which carries the first chunk.
-        let tracked mut seen = seen.join(ready).join(chunk_seen).join(slots.1);
+        let tracked mut seen = seen.join(slots.1);
+        let ghost slot_view = seen@;
         let ghost original = lease;
         tagged_initialization_matches(original.chunk_value().slot_values(), slots);
         let tracked (mut life, Ghost(key), consumer, reader) = claimed::first_life(slots, &mut seen, lease);
-        let ghost base = seen@;
+        ThreadView::contains_trans(seen@, slot_view, base);
         let tracked reader_view = seen;
         assert(tail.hist().value(initial.tail_stamp) == 0);
-        let tracked mut ledger = ChunkGenerations::start(
-            chunk_word, tail, chunk_stamp, initial.tail_stamp, pointer, chunk_seen@, base, consumer.borrow(),
-        );
         assert(ledger.tail() == words.tail() && words.tail() == tail.loc() && words.epoch() == epoch.loc());
         let ghost first_tail;
         let ghost first_epoch;
@@ -337,7 +321,7 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk(independent: bool
 
     proof_decl! {
         assert(life.key == guarded_key(key, original, consumer.id()));
-        life.points[0].get_timestamp_monotonic(seen@, base);
+        life.points[0].get_timestamp_monotonic(seen@, life.key.initial);
         let ghost claimed_share = grant.share();
         let ghost claimed_mark = grant.right().mark.id();
         let ghost to_publish = seen@;

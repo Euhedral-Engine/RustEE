@@ -170,7 +170,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         padded_get(&self.mc_lock).try_take()
     }
 
-    pub(super) closed spec fn configuration(&self) -> Config { padded_inner(self.config) }
+    pub(in crate::queues) closed spec fn configuration(&self) -> Config { padded_inner(self.config) }
 
     pub(in crate::queues) closed spec fn without_bounded_protocol(&self) -> bool {
         self.bounded_protocol@.is_none()
@@ -358,6 +358,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         requires capacity_fits(max_pooled_chunks),
         ensures
             core.bounded_capacity().is_none(),
+            !core.configuration().bounded_mode(), core.configuration().valid_credit_window(),
+            core.ring_layout().slots() == rounded_slots(if chunk_size < 2 { 2 } else { chunk_size as u64 }),
+            core.configuration().credit_window() == 2 * (core.ring_layout().slots() as int - 1),
             initialized_for(&core.role_fields().producer_flag(), (roles.0, roles.1), producer_held),
             initialized_for(&core.role_fields().consumer_flag(), (roles.2, roles.3), consumer_held),
             core.role_fields().consumer_flag().ready(),
@@ -639,6 +642,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             ready@.contains(lease.initialized_at()),
             next.loc() == lease.chunk_value().successor_location(),
             next.hist().is_singleton(next_stamp, (ptr::null_mut::<Chunk<T, S>>(), next_ready@)),
+            next.get_timestamp(next_ready@) == Some(next_stamp),
         ensures
             core.role_fields() == roles,
             core.growing_recycler() == pool,
@@ -702,8 +706,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 }),
                 slot_custody,
             );
-            let tracked initial = InitialChunk::new(lease, ready, next, next_stamp, next_ready@,
-                head_initial, tail_initial, tail_stamp, tail_view@);
+            let tracked initial = InitialChunk::new(lease, ready, next, next_stamp, next_ready,
+                head_initial, tail_initial, tail_stamp, tail_view);
             let tracked (bounded_chunk, growing_owner) = if config.bounded_mode() {
                 (Some(initial), None)
             } else {
@@ -786,7 +790,17 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         no_unwind
     )]
     pub(in crate::queues) fn epoch_word(&self) -> &QueueWord {
-        crate::atomics::padding::padded_get(&self.producer).epoch_word_ref()
+        self.producer_cursor().epoch_word_ref()
+    }
+
+    #[inline(always)]
+    #[verus_spec(cursor =>
+        ensures cursor.tail_chunk_loc() == self.tail_chunk_loc(), cursor.epoch_word() == self.epoch_counter(),
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::queues) fn producer_cursor(&self) -> &ProducerState<Chunk<T, S>> {
+        padded_get(&self.producer)
     }
 
     #[inline(always)]
