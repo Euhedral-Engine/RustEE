@@ -275,12 +275,20 @@ impl LifoHead {
         ensures self.cohort_namespace() == self.fast.tagged.namespace(),
     {}
 
+    pub(in crate::pool) closed spec fn inline_namespaces(&self) -> (int, int) {
+        (self.initial_epoch.namespace(), self.initial_epoch.ref_count().namespace())
+    }
+
+    pub(super) proof fn project_inline_namespaces(&self)
+        ensures self.inline_namespaces() == (self.initial_epoch.namespace(), self.initial_epoch.ref_count().namespace()),
+    {}
+
     pub(in crate::pool) proof fn project_started_cohort_namespace(
         &self, lifo: &BankedLifo, view: ThreadView, owners: Map<nat, LinkOwner>,
         link_ns: int, head_ns: (int, int, int), epoch_ns: (int, int), full: bool,
     )
         requires self.started(lifo, view, owners, link_ns, head_ns, epoch_ns, full),
-        ensures self.cohort_namespace() == head_ns.0,
+        ensures self.cohort_namespace() == head_ns.0, self.inline_namespaces() == epoch_ns,
     {}
 
     pub(in crate::pool) closed spec fn started(

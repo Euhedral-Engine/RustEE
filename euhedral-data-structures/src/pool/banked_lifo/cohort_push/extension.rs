@@ -120,6 +120,8 @@ impl BankedLifo {
                 &&& final(owner).write.value().successor == observed.value().tip.0
                 &&& final(owner).write.value().at > old(owner).write.value().at
                 &&& counter == self.records@[index as int].ref_count()
+                &&& proposal.0.value().initial_references() == available as nat + 2
+                &&& proposal.0.instance_id() == proposal.0.value().binding.key.refs.1
                 &&& proposal.0.value().binding.key == self.records@[index as int].key()
                 &&& proposal.0.value().binding.matches(&self.free_records, index)
                 &&& proposal.0.value().view == final(view)@

@@ -31,6 +31,7 @@ use euhedral_weak_memory::atomic_weak::{group_view_history, update_fail, update_
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::prelude::*;
 
+mod extend;
 mod extension;
 mod extension_debt;
 mod first;
@@ -136,6 +137,13 @@ impl BankedLifo {
                     &&& prior.key() == at && changed.key() == at + 1
                     &&& prior.value().view == cas.event.load_message_view && changed.value().view == cas.event.store_message_view
                     &&& prior.value().describes(self.encoding, self.free_records.start_id(), previous)
+                    &&& edit.observed.is_some() ==> {
+                        let observed = edit.observed.unwrap().value();
+                        let predecessor = prior.value();
+                        &&& predecessor.identity == observed.identity
+                        &&& predecessor.publication == observed.publication
+                        &&& predecessor.tip == observed.tip
+                    }
                     &&& changed.value().describes(self.encoding, self.free_records.start_id(), following)
                     &&& changed.value().identity == Some(candidate_key(proposal.0))
                     &&& changed.value().publication == Some(proposal.0.value())
@@ -150,6 +158,12 @@ impl BankedLifo {
                         &&& Some(debt.value()) == changed.value().debt
                         &&& debt.value().install.before == cas.before && debt.value().install.after == cas.after
                         &&& debt.value().install.event == cas.event
+                        &&& ({
+                            let old_root = prior.value();
+                            debt.value().install.previous_origin == if old_root.identity.is_some() {
+                                Some((old_root.identity.unwrap(), old_root.publication.unwrap()))
+                            } else { None }
+                        })
                         &&& debt_on_head(debt.value(), self.encoding,
                             self.free_records.keys(), self.backing_id(), self.free_epochs.keys(), tagged.inline_registration())
                     }

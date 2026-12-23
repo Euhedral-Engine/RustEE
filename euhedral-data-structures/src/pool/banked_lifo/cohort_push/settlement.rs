@@ -25,7 +25,7 @@ use super::super::{BankedLifo, LifoHead};
 #[cfg(verus_keep_ghost)]
 use core::sync::atomic::Ordering::{AcqRel, Acquire};
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::{group_view_history, update_fail};
+use euhedral_weak_memory::atomic_weak::{group_view_history, update_fail, update_success};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::prelude::*;
@@ -82,6 +82,14 @@ impl BankedLifo {
                 &&& settled@.comparison.roots.unwrap().1.value().tip_describes(
                     self.encoding, (self.link_directory(), self.capacity()), (available, id))
                 &&& settled@.comparison.roots.unwrap().1.value().tip.1 == Some(edit.owner.unwrap().publication())
+                &&& ({
+                    let cas = settled@.comparison;
+                    let (prior, changed) = cas.roots.unwrap();
+                    &&& prior.instance_id() == head.fast.tagged.record_log_id() && changed.instance_id() == prior.instance_id()
+                    &&& prior.key() == cas.event.load_timestamp && changed.key() == prior.key() + 1
+                    &&& update_success(cas.before, cas.after, old(view)@, settled@.compared,
+                        expected, self.encoding.word(available, id), AcqRel, cas.event)
+                })
                 &&& settled@.comparison.before.hist().is_max_timestamp(settled@.comparison.event.load_timestamp)
                 &&& settled@.comparison.after.hist().is_max_timestamp(settled@.comparison.event.load_timestamp + 1)
                 &&& settled@.retry.is_none() && settled@.raw.is_none()
@@ -89,6 +97,13 @@ impl BankedLifo {
                 &&& settled@.revision.is_none() && settled@.retainer.is_none() && settled@.handoff.is_none()
                 &&& settled@.debt.is_some() == (previous.1 != self.encoding.empty_id())
                 &&& settled@.comparison.roots.unwrap().0.value().describes(self.encoding, self.free_records.start_id(), previous)
+                &&& edit.observed.is_some() ==> {
+                    let observed = edit.observed.unwrap().value();
+                    let predecessor = settled@.comparison.roots.unwrap().0.value();
+                    &&& predecessor.identity == observed.identity
+                    &&& predecessor.publication == observed.publication
+                    &&& predecessor.tip == observed.tip
+                }
                 &&& settled@.comparison.roots.unwrap().1.value().describes(self.encoding, self.free_records.start_id(), (available, id))
                 &&& settled@.debt.is_some() ==> {
                     let debt = settled@.debt.unwrap();
@@ -98,6 +113,12 @@ impl BankedLifo {
                     &&& debt.value().install.before == settled@.comparison.before
                     &&& debt.value().install.after == settled@.comparison.after
                     &&& debt.value().install.event == settled@.comparison.event
+                    &&& ({
+                        let old_root = settled@.comparison.roots.unwrap().0.value();
+                        debt.value().install.previous_origin == if old_root.identity.is_some() {
+                            Some((old_root.identity.unwrap(), old_root.publication.unwrap()))
+                        } else { None }
+                    })
                     &&& debt_on_head(debt.value(), self.encoding, self.free_records.keys(),
                         self.backing_id(), self.free_epochs.keys(), head.fast.tagged.inline_registration())
                 }
