@@ -1,5 +1,5 @@
 // verus: proven
-//! One owner drives native slots through a refused transfer and another poll.
+//! One owner checks each sink outcome and the next poll after a refusal.
 
 use crate::queues::chunk::compact_payload::{CompactPublication, physical as compact};
 use crate::queues::chunk::tagged_payload::{PublishedValue, physical as tagged};
@@ -20,9 +20,17 @@ broadcast use {group_view_history, group_thread_view_axioms};
 
 #[verus_verify]
 #[verus_spec(result =>
-    ensures result == value,
+    with -> snapshot: Ghost<Result<(), T>>
+    requires push.requires((value,)),
+    ensures
+        push.ensures((value,), snapshot@),
+        match snapshot@ { Ok(()) => result.is_none(), Err(returned) => result == Some(returned) },
+        snapshot@ == Err(value) ==> result == Some(value),
 )]
-fn a_refusal_returns_the_same_tagged_item<T>(value: T) -> T {
+fn a_tagged_slot_republishes_the_sink_return<T>(
+    value: T,
+    push: impl FnOnce(T) -> Result<(), T>,
+) -> Option<T> {
     proof_decl! {
         let tracked cell;
         let tracked point;
@@ -97,71 +105,88 @@ fn a_refusal_returns_the_same_tagged_item<T>(value: T) -> T {
         let ghost clear;
         let ghost cleared;
     }
-    let refused = {
+    let offered = {
         proof_with! { Tracked(readable), Tracked(&mut point), Tracked(&mut view)
         => (Tracked(empty), Ghost(clear), Ghost(cleared)) }
         slot.take_payload()
     };
     proof_decl! {
-        assert(refused == value);
+        assert(offered == value);
         let tracked vacancy = life.take(loaned, &mut reader, empty, point, clear, start, cleared, view@);
     }
-    proof_decl! {
-        let tracked cell = vacancy.into_inner(view);
-        let ghost before = life;
-        let tracked mut point = life.extract_word(0);
-        let tracked published;
-    }
-    {
-        proof_with! { Tracked(cell), Tracked(&mut point), Tracked(&mut view), Ghost(before.empties[0]) => Tracked(published) }
-        slot.publish_payload(refused);
-    }
-    proof_decl! {
-        let tracked record = published.pack_recorded(slots, 0, point);
-        life.republish(before, &mut reader, record, point, FULL,
-            published.receipt(), published.staged_view(), view@);
-        let ghost start = view@;
-        let tracked point = life.points.tracked_borrow(0);
-        let tracked handoff;
-        let ghost load;
-    }
-    let observed = {
-        proof_with! { Tracked(point), Tracked(&mut view), Tracked(None) => (Tracked(handoff), Ghost(load)) }
-        slot.state.observe_link::<u8>()
+    let outcome = push(offered);
+    let delivery = if outcome.is_ok() {
+        proof! { life.retire(&mut reader, vacancy); }
+        None
+    } else {
+        let returned = outcome.unwrap_err();
+        proof_decl! {
+            let tracked cell = vacancy.into_inner(view);
+            let ghost before = life;
+            let tracked mut point = life.extract_word(0);
+            let tracked published;
+        }
+        {
+            proof_with! { Tracked(cell), Tracked(&mut point), Tracked(&mut view), Ghost(before.empties[0]) => Tracked(published) }
+            slot.publish_payload(returned);
+        }
+        proof_decl! {
+            let tracked record = published.pack_recorded(slots, 0, point);
+            life.republish(before, &mut reader, record, point, FULL,
+                published.receipt(), published.staged_view(), view@);
+            let ghost start = view@;
+            let tracked point = life.points.tracked_borrow(0);
+            let tracked handoff;
+            let ghost load;
+        }
+        let observed = {
+            proof_with! { Tracked(point), Tracked(&mut view), Tracked(None) => (Tracked(handoff), Ghost(load)) }
+            slot.state.observe_link::<u8>()
+        };
+        proof_decl! {
+            assert(observed == FULL);
+            let tracked record = life.lend(&mut reader, load, start, view@, observed);
+            let tracked publication = PublishedValue::unpack_recorded(
+                slots, 0, record, life.points[0], life.messages[0].unwrap(),
+            );
+            let tracked readable = publication.access(&slot, life.points[0], view);
+            let ghost loaned = life;
+            let tracked mut point = life.extract_word(0);
+            let ghost start = view@;
+            let tracked empty;
+            let ghost clear;
+            let ghost cleared;
+        }
+        let delivered = {
+            proof_with! { Tracked(readable), Tracked(&mut point), Tracked(&mut view)
+            => (Tracked(empty), Ghost(clear), Ghost(cleared)) }
+            slot.take_payload()
+        };
+        proof_decl! {
+            assert(outcome == Err(delivered));
+            let tracked vacancy = life.take(loaned, &mut reader, empty, point, clear, start, cleared, view@);
+        }
+        proof! { life.retire(&mut reader, vacancy); }
+        Some(delivered)
     };
-    proof_decl! {
-        assert(observed == FULL);
-        let tracked record = life.lend(&mut reader, load, start, view@, observed);
-        let tracked publication = PublishedValue::unpack_recorded(
-            slots, 0, record, life.points[0], life.messages[0].unwrap(),
-        );
-        let tracked readable = publication.access(&slot, life.points[0], view);
-        let ghost loaned = life;
-        let tracked mut point = life.extract_word(0);
-        let ghost start = view@;
-        let tracked empty;
-        let ghost clear;
-        let ghost cleared;
-    }
-    let delivered = {
-        proof_with! { Tracked(readable), Tracked(&mut point), Tracked(&mut view)
-        => (Tracked(empty), Ghost(clear), Ghost(cleared)) }
-        slot.take_payload()
-    };
-    proof_decl! {
-        assert(delivered == value);
-        let tracked vacancy = life.take(loaned, &mut reader, empty, point, clear, start, cleared, view@);
-    }
-    proof! { life.retire(&mut reader, vacancy); }
-    delivered
+    proof_with! { |= Ghost(outcome) }
+    delivery
 }
 
 #[verus_verify]
 #[verus_spec(result =>
-    requires link.addr() == LINK_ADDRESS,
-    ensures result == value,
+    with -> snapshot: Ghost<Result<(), T>>
+    requires link.addr() == LINK_ADDRESS, push.requires((value,)),
+    ensures
+        push.ensures((value,), snapshot@),
+        match snapshot@ { Ok(()) => result.is_none(), Err(returned) => result == Some(returned) },
+        snapshot@ == Err(value) ==> result == Some(value),
 )]
-fn a_refusal_returns_the_same_compact_item<T: CompactPointer>(value: T, link: *mut u8) -> T {
+fn a_compact_slot_republishes_the_sink_return<T: CompactPointer>(
+    value: T,
+    push: impl FnOnce(T) -> Result<(), T>,
+    link: *mut u8,
+) -> Option<T> {
     proof_decl! {
         let tracked point;
         let tracked initial;
@@ -231,60 +256,69 @@ fn a_refusal_returns_the_same_compact_item<T: CompactPointer>(value: T, link: *m
         let ghost clear;
         let ghost loaded;
     }
-    let refused = {
+    let offered = {
         proof_with! { Tracked(readable), Tracked(&mut point), Tracked(&mut view)
         => (Ghost(clear), Ghost(read), Ghost(loaded)) }
         slot.take_payload()
     };
     proof_decl! {
-        assert(refused == value);
+        assert(offered == value);
         let tracked vacancy = life.take(loaned, &mut reader, (), point, clear, loaded, view@, view@);
     }
-    proof_decl! {
-        let ghost before = life;
-        let tracked mut point = life.extract_word(0);
-        let tracked published;
-    }
-    {
-        proof_with! { Tracked(&mut point), Tracked(&mut view), Ghost(before.empties[0]) => Tracked(published) }
-        slot.publish_payload(refused);
-    }
-    proof_decl! {
-        let tracked record = published.pack_recorded(slots, 0, point);
-        life.republish(before, &mut reader, record, point, published.raw(),
-            published.receipt(), published.staged_view(), view@);
-        let ghost start = view@;
-        let tracked point = life.points.tracked_borrow(0);
-        let tracked handoff;
-        let ghost load;
-    }
-    let observed = {
-        proof_with! { Tracked(point), Tracked(&mut view), Tracked(None) => (Tracked(handoff), Ghost(load)) }
-        slot.ptr.observe_link::<u8>()
+    let outcome = push(offered);
+    let delivery = if outcome.is_ok() {
+        proof! { life.retire(&mut reader, vacancy); }
+        None
+    } else {
+        let returned = outcome.unwrap_err();
+        proof_decl! {
+            let ghost before = life;
+            let tracked mut point = life.extract_word(0);
+            let tracked published;
+        }
+        {
+            proof_with! { Tracked(&mut point), Tracked(&mut view), Ghost(before.empties[0]) => Tracked(published) }
+            slot.publish_payload(returned);
+        }
+        proof_decl! {
+            let tracked record = published.pack_recorded(slots, 0, point);
+            life.republish(before, &mut reader, record, point, published.raw(),
+                published.receipt(), published.staged_view(), view@);
+            let ghost start = view@;
+            let tracked point = life.points.tracked_borrow(0);
+            let tracked handoff;
+            let ghost load;
+        }
+        let observed = {
+            proof_with! { Tracked(point), Tracked(&mut view), Tracked(None) => (Tracked(handoff), Ghost(load)) }
+            slot.ptr.observe_link::<u8>()
+        };
+        proof_decl! {
+            assert(observed == published.raw());
+            let tracked record = life.lend(&mut reader, load, start, view@, observed);
+            let tracked publication = CompactPublication::unpack_recorded(
+                slots, 0, record, life.points[0], life.messages[0].unwrap(),
+            );
+            let tracked readable = publication.access(&slot, life.points[0], view);
+            let ghost loaned = life;
+            let tracked mut point = life.extract_word(0);
+            let ghost start = view@;
+            let ghost read;
+            let ghost clear;
+            let ghost loaded;
+        }
+        let delivered = {
+            proof_with! { Tracked(readable), Tracked(&mut point), Tracked(&mut view)
+            => (Ghost(clear), Ghost(read), Ghost(loaded)) }
+            slot.take_payload()
+        };
+        proof_decl! {
+            assert(outcome == Err(delivered));
+            let tracked vacancy = life.take(loaned, &mut reader, (), point, clear, loaded, view@, view@);
+        }
+        proof! { life.retire(&mut reader, vacancy); }
+        Some(delivered)
     };
-    proof_decl! {
-        assert(observed == published.raw());
-        let tracked record = life.lend(&mut reader, load, start, view@, observed);
-        let tracked publication = CompactPublication::unpack_recorded(
-            slots, 0, record, life.points[0], life.messages[0].unwrap(),
-        );
-        let tracked readable = publication.access(&slot, life.points[0], view);
-        let ghost loaned = life;
-        let tracked mut point = life.extract_word(0);
-        let ghost start = view@;
-        let ghost read;
-        let ghost clear;
-        let ghost loaded;
-    }
-    let delivered = {
-        proof_with! { Tracked(readable), Tracked(&mut point), Tracked(&mut view)
-        => (Ghost(clear), Ghost(read), Ghost(loaded)) }
-        slot.take_payload()
-    };
-    proof_decl! {
-        assert(delivered == value);
-        let tracked vacancy = life.take(loaned, &mut reader, (), point, clear, loaded, view@, view@);
-    }
-    proof! { life.retire(&mut reader, vacancy); }
-    delivered
+    proof_with! { |= Ghost(outcome) }
+    delivery
 }

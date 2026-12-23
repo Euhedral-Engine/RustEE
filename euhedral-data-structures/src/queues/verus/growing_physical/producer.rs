@@ -63,7 +63,7 @@ impl<R, E, V> Life<R, E, V> {
             old(self).end - old(self).consumed < old(self).key.slots(),
             producer.contains(old(self).next_seen()),
         ensures
-            final(self).reader@.taken == old(self).reader@.taken,
+            final(self).reader@ == old(self).reader@,
             final(self).instance == old(self).instance,
             final(self).valid(), final(self).key == old(self).key, final(self).consumed == old(self).consumed,
             final(self).frozen.is_none(), final(self).link_view == old(self).link_view,
@@ -135,7 +135,7 @@ impl<R, E, V> Life<R, E, V> {
             (before.key.records)(before.key.index(right.position), record, point,
                 FrontMessage { stamp: store.timestamp, word, message: store.message_view }),
         ensures
-            final(self).reader@.taken == before.reader@.taken,
+            final(self).reader@ == before.reader@,
             final(self).instance == before.instance,
             final(self).valid(), final(self).key == before.key, final(self).consumed == before.consumed,
             final(self).end == before.end, final(self).frozen == before.frozen,
@@ -203,7 +203,7 @@ impl<R, E, V> Life<R, E, V> {
             old(self).valid(), right.ticket.instance_id() == old(self).key.registry,
             old(self).frozen.is_none(), right.position == old(self).end - 1,
         ensures
-            final(self).reader@.taken == old(self).reader@.taken,
+            final(self).reader@ == old(self).reader@,
             final(self).instance == old(self).instance,
             final(self).valid(), final(self).key == old(self).key, final(self).consumed == old(self).consumed,
             final(self).end == old(self).end, final(self).frozen == Some(right.position),
@@ -254,7 +254,7 @@ impl<R, E, V> Life<R, E, V> {
             (before.key.link_records)(before.key.index(right.position), record, point,
                 FrontMessage { stamp: store.timestamp, word, message: store.message_view }),
         ensures
-            final(self).reader@.taken == before.reader@.taken,
+            final(self).reader@ == before.reader@,
             final(self).instance == before.instance,
             final(self).valid(), final(self).key == before.key, final(self).consumed == before.consumed,
             final(self).end == before.end, final(self).frozen == before.frozen,

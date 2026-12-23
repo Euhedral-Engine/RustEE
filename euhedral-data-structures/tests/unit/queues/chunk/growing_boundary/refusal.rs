@@ -36,8 +36,9 @@ type Observation = GhostVarAuth<Option<FrontMessage<*mut u8>>>;
 type SharedKey = LifeContext<Payload, Payload, *mut u8, Observation>;
 type SharedState = (Parts, Observation);
 
-fn refusal_preserves_payload(first: *mut u8, second: *mut u8, link: *mut u8)
+fn refusal_preserves_the_sink_return(first: *mut u8, second: *mut u8, link: *mut u8, outcome: Result<(), *mut u8>)
     requires link.addr() == LINK_ADDRESS, first.addr() > 1, second.addr() > 1, first.addr() != second.addr(),
+        outcome matches Err(returned) && returned.addr() > 1,
 {
     let empty = ptr::null_mut::<u8>();
     let (word, Tracked(point), Tracked(mut view), Ghost(empty_stamp)) =
@@ -122,8 +123,8 @@ fn refusal_preserves_payload(first: *mut u8, second: *mut u8, link: *mut u8)
 
     let tracked mut permission = record.into_inner(view);
     assert(permission@ == Some(first));
-    let ghost refused = permission@.unwrap();
-    assert(refused == first);
+    let ghost offered = permission@.unwrap();
+    assert(offered == first);
     proof { permission.update(&mut payload, None); }
     let tracked (permission, mut view) = ViewAt::new_incl(permission, view);
     let tracked vacant;
@@ -148,7 +149,11 @@ fn refusal_preserves_payload(first: *mut u8, second: *mut u8, link: *mut u8)
     let tracked mut permission = vacant.into_inner(view);
     assert(permission@ == None::<*mut u8>);
 
-    proof { permission.update(&mut payload, Some(refused)); }
+    let returned = match outcome {
+        Err(item) => item,
+        Ok(()) => return,
+    };
+    proof { permission.update(&mut payload, Some(returned)); }
     let tracked (permission, mut view) = ViewAt::new_incl(permission, view);
     open_atomic_invariant!(shared.inner() => state => {
         let tracked (mut life, mut publication) = PayloadLife::open_shared(context, state, tickets.clone());
@@ -160,8 +165,8 @@ fn refusal_preserves_payload(first: *mut u8, second: *mut u8, link: *mut u8)
         let ghost taken = life;
         let tracked mut slot = life.extract_word(0);
         let ghost start = view@;
-        let Ghost(store) = word.store(first, Ordering::Release, Tracked(&mut view), Tracked(&mut slot));
-        proof { life.republish(taken, &mut reader, permission, slot, refused, store, start, view@); }
+        let Ghost(store) = word.store(returned, Ordering::Release, Tracked(&mut view), Tracked(&mut slot));
+        proof { life.republish(taken, &mut reader, permission, slot, returned, store, start, view@); }
         proof {
             publication.update(&mut latest, life.messages[0]);
             state = life.share(context, publication);
@@ -179,7 +184,7 @@ fn refusal_preserves_payload(first: *mut u8, second: *mut u8, link: *mut u8)
         let ghost start = view@;
         let tracked slot = life.points.tracked_borrow(0);
         let (observed, Ghost(load)) = word.load(Ordering::Acquire, Tracked(&mut view), Tracked(slot));
-        assert(observed == first);
+        assert(observed == returned);
         proof { record = life.lend(&mut reader, load, start, view@, observed); }
         proof {
             publication.update(&mut latest, life.messages[0]);
@@ -188,9 +193,10 @@ fn refusal_preserves_payload(first: *mut u8, second: *mut u8, link: *mut u8)
     });
 
     let tracked mut permission = record.into_inner(view);
-    assert(permission@ == Some(first));
+    assert(permission@ == Some(returned));
     let ghost delivered = permission@.unwrap();
-    assert(delivered == first);
+    assert(outcome == Err(delivered));
+    assert(outcome == Err(offered) ==> delivered == first);
     proof { permission.update(&mut payload, None); }
     let tracked (permission, mut view) = ViewAt::new_incl(permission, view);
     let tracked held;
@@ -277,6 +283,110 @@ fn tagged_link_transfers_the_frozen_position() {
     let tracked handoff = life.read_link(&reader, load, start, view@, observed);
     assert(handoff.position == 0);
     assert(handoff.stamp == store.timestamp);
+}
+
+type Item = GhostVarAuth<int>;
+type TaggedLife = Life<Item, (), u8>;
+type Progress = GhostVarAuth<int>;
+type TaggedContext = LifeContext<Item, (), u8, Progress>;
+type TaggedState = (LifeParts<Item, (), u8>, Progress);
+
+fn producers_preserve_the_outstanding_loan() {
+    let (front, Tracked(p0), Tracked(v0), Ghost(t0)) = PAtomicWeakU8::new(EMPTY);
+    let (back, Tracked(p1), Tracked(v1), Ghost(t1)) = PAtomicWeakU8::new(EMPTY);
+    let (last, Tracked(p2), Tracked(v2), Ghost(t2)) = PAtomicWeakU8::new(EMPTY);
+    let tracked mut view = v0.join(v1).join(v2);
+    let ghost initial = view@;
+    proof {
+        p0.get_timestamp_monotonic(initial, v0@);
+        p1.get_timestamp_monotonic(initial, v1@);
+        p2.get_timestamp_monotonic(initial, v2@);
+    }
+    let tracked (tickets, next) = empty_tickets(0);
+    let tracked (auth, mut reader) = GhostVarAuth::new(
+        Reader { consumed: 0, floor: initial, hold: Hold::Free, taken: None::<()>, lent: None::<Item> },
+    );
+    let ghost key = LifeKey {
+        cells: seq![front.loc(), back.loc(), last.loc()], first: 0, initial, registry: tickets.id(), reader: reader.id(),
+        empty: EMPTY, full: |v: u8| v == FULL, link: LINK,
+        vacant: |_, _: (), _| true,
+        records: |_, _: Item, _, message: FrontMessage<u8>| message.word == FULL,
+        link_records: |_, _: Item, _, message: FrontMessage<u8>| message.word == LINK,
+    };
+    let tracked mut vacant = Map::tracked_empty();
+    let tracked mut points = Map::tracked_empty();
+    proof {
+        vacant.tracked_insert(0usize, ());
+        vacant.tracked_insert(1usize, ());
+        vacant.tracked_insert(2usize, ());
+        points.tracked_insert(0usize, p0);
+        points.tracked_insert(1usize, p1);
+        points.tracked_insert(2usize, p2);
+    }
+    let ghost empties = Map::empty().insert(0usize, t0).insert(1usize, t1).insert(2usize, t2);
+    let tracked mut life = Life::begin(key, tickets.clone(), next, auth, vacant, points, empties);
+    proof { life.first_round_seen(); }
+    let tracked (right, _) = life.claim(view@);
+    let tracked (item, _) = GhostVarAuth::new(10int);
+    let ghost claimed = life;
+    let tracked mut slot = life.extract_word(0);
+    let ghost start = view@;
+    let Ghost(store) = front.store(FULL, Ordering::Release, Tracked(&mut view), Tracked(&mut slot));
+    proof { life.publish(claimed, right, item, slot, FULL, store, start, view@); }
+    let ghost start = view@;
+    let tracked point = life.points.tracked_borrow(0);
+    let (observed, Ghost(load)) = front.load(Ordering::Acquire, Tracked(&mut view), Tracked(point));
+    let tracked record = life.lend(&mut reader, load, start, view@, observed);
+    let ghost loan = life.reader@;
+    assert(loan.lent == Some(item));
+
+    // Only the outer invariant identifies the consumer's loan during the producer steps.
+    let tracked (progress, mut end) = GhostVarAuth::new(1int);
+    let ghost counter = end.id();
+    let ghost context = (key, tickets, |ledger: TaggedLife, progress: Progress|
+        ledger.reader@ == loan && progress.id() == counter && progress@ == ledger.end
+            && (ledger.end < 3 ==> ledger.frozen.is_none()));
+    let tracked shared = ObjectiveInvariant::<TaggedContext, TaggedState, SharedLife>::new(
+        context, life.share(context, progress), 0,
+    );
+    open_atomic_invariant!(shared.inner() => state => {
+        let tracked (mut life, mut progress) = TaggedLife::open_shared(context, state, tickets.clone());
+        proof { progress.agree(&end); life.first_round_seen(); }
+        let tracked (right, _) = life.claim(view@);
+        assert(life.reader@ == loan);
+        let tracked (next, _) = GhostVarAuth::new(11int);
+        let ghost claimed = life;
+        let tracked mut slot = life.extract_word(1);
+        let ghost start = view@;
+        let Ghost(store) = back.store(FULL, Ordering::Release, Tracked(&mut view), Tracked(&mut slot));
+        proof {
+            life.publish(claimed, right, next, slot, FULL, store, start, view@);
+            progress.update(&mut end, life.end);
+            state = life.share(context, progress);
+        }
+    });
+    open_atomic_invariant!(shared.inner() => state => {
+        let tracked (mut life, mut progress) = TaggedLife::open_shared(context, state, tickets.clone());
+        proof { progress.agree(&end); life.first_round_seen(); }
+        let tracked (right, _) = life.claim(view@);
+        assert(life.reader@ == loan);
+        let tracked right = life.freeze(right);
+        assert(life.reader@ == loan);
+        let tracked (next, _) = GhostVarAuth::new(12int);
+        let ghost claimed = life;
+        let tracked mut slot = life.extract_word(2);
+        let ghost start = view@;
+        let Ghost(store) = last.store(LINK, Ordering::Release, Tracked(&mut view), Tracked(&mut slot));
+        proof {
+            life.link(claimed, right, next, slot, LINK, store, start, view@);
+            progress.update(&mut end, life.end);
+            state = life.share(context, progress);
+        }
+    });
+    let tracked (mut life, _) = TaggedLife::open_shared(context, shared.into_inner(), tickets);
+    assert(life.reader@.lent == Some(record));
+    proof { life.give_back(&mut reader, record); }
+    assert(life.records[0] == item);
 }
 
 } // verus!

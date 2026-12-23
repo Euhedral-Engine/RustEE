@@ -383,9 +383,7 @@ impl<R, E, V> Life<R, E, V> {
         }
     }
 
-    /// Publishes the taken item again with a new record and a new Release store, at the same position.
-    /// The payload take stores EMPTY with Relaxed before the refused item is published again, so the
-    /// operation starts from Taken.
+    /// Publishes a new record at the taken position. The transfer caller ties it to the sink's Err value.
     pub(in crate::queues) proof fn republish(
         tracked &mut self, before: Life<R, E, V>, tracked reader: &mut GhostVar<Reader<R, E>>, tracked record: R,
         tracked point: AtomicPointsTo<V>, word: V, store: StoreData, start: ThreadView, after: ThreadView,
