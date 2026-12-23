@@ -26,6 +26,8 @@ pub ghost enum ActorPhase {
     Reserved(u32),
     Available(nat),
     Enrolled(MemberKey),
+    /// A member whose record was exchanged for an epoch pin: it holds no counted record.
+    Direct(MemberKey),
     Detached(nat, InstanceId, nat),
     Returning(u32),
 }
@@ -63,19 +65,20 @@ impl ActorPhase {
     }
 
     pub open spec fn can_pin(self) -> bool {
-        matches!(self, Self::Reserved(_) | Self::Enrolled(_))
+        matches!(self, Self::Reserved(_) | Self::Direct(_))
     }
 
     pub open spec fn can_sponsor_record(self) -> bool {
         match self {
             Self::Reserved(_) => true,
             Self::Enrolled(member) => matches!(member.member, MemberId::Pop(_)),
+            Self::Direct(member) => matches!(member.member, MemberId::Pop(_)),
             _ => false,
         }
     }
 
     pub open spec fn can_pay_debt(self) -> bool {
-        matches!(self, Self::Reserved(_) | Self::Enrolled(_) | Self::Detached(_, _, _))
+        matches!(self, Self::Reserved(_) | Self::Enrolled(_) | Self::Direct(_) | Self::Detached(_, _, _))
     }
 
     pub open spec fn can_hold_pin(self) -> bool {
@@ -85,7 +88,7 @@ impl ActorPhase {
     pub open spec fn in_range(self, capacity: u32) -> bool {
         match self {
             Self::Outside(slot) | Self::Reserved(slot) | Self::Returning(slot) => slot < capacity,
-            Self::Available(_) | Self::Enrolled(_) | Self::Detached(_, _, _) => true,
+            Self::Available(_) | Self::Enrolled(_) | Self::Direct(_) | Self::Detached(_, _, _) => true,
         }
     }
 }
@@ -157,6 +160,11 @@ tokenized_state_machine! {
                 }
                 &&& self.enrolled.dom().contains(id) ==> self.actors[id] == ActorPhase::for_member(self.enrolled[id])
             }
+        }
+
+        #[invariant]
+        pub fn lanes_uncounted(&self) -> bool {
+            self.raw_lanes.dom().disjoint(self.enrolled.dom())
         }
 
         #[invariant]
@@ -267,8 +275,15 @@ tokenized_state_machine! {
         transition! {
             checkout(actor: nat, member: MemberKey, slot: u32) {
                 require(slot < pre.capacity);
-                remove actors -= [actor => ActorPhase::for_member(member)];
+                remove actors -= [actor => ActorPhase::Direct(member)];
                 add actors += [actor => ActorPhase::Returning(slot)];
+            }
+        }
+
+        transition! {
+            uncount(actor: nat, member: MemberKey) {
+                remove actors -= [actor => ActorPhase::for_member(member)];
+                add actors += [actor => ActorPhase::Direct(member)];
                 update enrolled = pre.enrolled.remove(actor);
             }
         }
@@ -320,6 +335,12 @@ tokenized_state_machine! {
                 assert(pre.raw_lanes.dom().subset_of(Set::<nat>::range(0, pre.capacity as nat)));
                 assert(forall|actor: nat| #[trigger] pre.raw_lanes.dom().contains(actor)
                     ==> !pre.parked.dom().contains(actor));
+            }
+        }
+
+        property! {
+            lanes_uncounted_scope() {
+                assert(pre.raw_lanes.dom().disjoint(pre.enrolled.dom()));
             }
         }
 
@@ -488,6 +509,11 @@ tokenized_state_machine! {
 
         #[inductive(checkout)]
         fn checkout_inductive(pre: Self, post: Self, actor: nat, member: MemberKey, slot: u32) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+        }
+
+        #[inductive(uncount)]
+        fn uncount_inductive(pre: Self, post: Self, actor: nat, member: MemberKey) {
             assert(post.actors.dom() =~= pre.actors.dom());
         }
 

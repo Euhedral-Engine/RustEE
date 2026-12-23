@@ -4,7 +4,7 @@
 #[cfg(verus_keep_ghost)]
 use super::super::encoding::FIRST_EPOCH;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::backings::{BackingPred, MemberId, MemberKey, MemberMode};
+use super::super::trusted::backings::{MemberId, MemberKey, MemberMode};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::epoch_refs::EpochLifetime;
 #[cfg(verus_keep_ghost)]
@@ -66,7 +66,7 @@ impl BankedLifo {
                 &&& pop.1.value() == MemberMode::Direct(Some(lifetime.pin().unwrap().charge_key()))
             },
             actors.0.instance_id() == self.slot_actor_id(),
-            actors.0.value() == ActorPhase::for_member(pop.1.key()),
+            actors.0.value() == ActorPhase::Direct(pop.1.key()),
             actors.1.instance_id() == self.slot_actor_id(),
             actors.1.key() == actors.0.key() && actors.1.value().is_none(),
         ensures
@@ -115,18 +115,7 @@ impl BankedLifo {
             let tracked catalog = self.slot_actor_catalog();
             catalog.expose(&actor);
             assert(slot < catalog.capacity());
-            let tracked backing = self.allocator_backing();
-            let tracked credit = super::super::trusted::create_open_invariant_credit();
-            let tracked returning;
-        }
-        proof! {
-            open_atomic_invariant_in_proof!(credit => backing.inner() => registered => {
-                BackingPred::opened(backing.constant(), &registered);
-                BackingPred::project_rejected_census(registered);
-                returning = catalog.checkout(actor.key(), pop.1.key(), slot, actor,
-                    &mut registered.1.1.0.1);
-                BackingPred::seal_rejected_census(registered);
-            });
+            let tracked returning = catalog.checkout(actor.key(), pop.1.key(), slot, actor);
         }
         proof_decl! {
             let tracked owner = removed.owner;

@@ -402,6 +402,8 @@ impl CohortCensus {
         &&& self.member_remainder_at(source.survivor, capacity)
         &&& self.memberships().projects(self.records(), capacity, self.parked())
         &&& source.holder.is_some() ==> self.memberships().holds(source.holder.unwrap())
+        &&& self.memberships().members().dom().disjoint(self.raw_lanes().dom())
+        &&& source.holder.is_some() ==> !self.raw_lanes().dom().contains(source.holder.unwrap().actor().key())
         &&& source.retiring.is_some() ==> {
             let actor = source.retiring.unwrap().actor().key();
             actor < capacity && !self.parked().dom().contains(actor)

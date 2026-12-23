@@ -168,10 +168,13 @@ impl MemberCensus {
             BackingPred::well_formed(*backing, backing.0.id()),
             held.registered(backing.0.id(), catalog.id()), backing.0.catalog() == catalog.id(),
             self.enrolled() == backing.1.1.0.1.value(), self.ledger() == backing.1.0.value().members,
-        ensures self.holds(*held),
+        ensures
+            self.holds(*held),
+            !backing.1.1.1.value().dom().contains(held.actor().key()),
     {
         let tracked record = BackingPred::member_record(backing, held.member);
         catalog.enrolled_at(held.actor.key(), held.member.key(), held.actor, &backing.1.1.0.1);
+        catalog.lanes_uncounted_scope(&backing.1.1.0.1, &backing.1.1.1);
     }
 
     /// The retiring holder keeps its second position while its occupation is live in the sample.
@@ -215,9 +218,11 @@ impl MemberCensus {
             sample.projects(*records, catalog.capacity(), parked.value()),
             sample.enrolled() == backing.1.1.0.1.value(),
             sample.ledger() == backing.1.0.value().members,
+            sample.members().dom().disjoint(backing.1.1.1.value().dom()),
     {
         let tracked current = &backing.1.1.0.1;
         catalog.enrolled_scope(parked, current);
+        catalog.lanes_uncounted_scope(current, &backing.1.1.1);
         let enrolled = current.value();
         let support = backing.1.0.value().members;
         let revision = Revision::of(*records);
@@ -243,27 +248,19 @@ impl MemberCensus {
         sample
     }
 
-    /// The member can share its second position only with a raw lane for the same occupation.
-    pub(in crate::pool::banked_lifo) open spec fn second_position(
-        self, raw: Map<nat, RawLane>, actor: nat,
-    ) -> Option<OccupationId> {
-        if self.members().dom().contains(actor) {
-            let occupation = self.members()[actor].occupation;
-            if !raw.dom().contains(actor) || raw[actor].occupation == occupation {
-                Some(occupation)
-            } else { None }
-        } else { None }
+    /// A counted member holds its second position alone: its actor has no raw lane.
+    pub(in crate::pool::banked_lifo) open spec fn second_position(self, actor: nat) -> Option<OccupationId> {
+        if self.members().dom().contains(actor) { Some(self.members()[actor].occupation) } else { None }
     }
 
     pub(super) proof fn project_second_position(
-        self, records: bitmap_inventory::samples, capacity: u32, parked: Map<nat, nat>, raw: Map<nat, RawLane>, actor: nat,
+        self, records: bitmap_inventory::samples, capacity: u32, parked: Map<nat, nat>, actor: nat,
     )
-        requires self.projects(records, capacity, parked), self.second_position(raw, actor).is_some(),
+        requires self.projects(records, capacity, parked), self.second_position(actor).is_some(),
         ensures
             self.enrolled().get(actor) == Some(self.members()[actor].member),
             actor < capacity && !parked.dom().contains(actor),
-            Revision::of(records).has_occupation(self.second_position(raw, actor).unwrap()),
-            raw.dom().contains(actor) ==> raw[actor].occupation == self.second_position(raw, actor).unwrap(),
+            Revision::of(records).has_occupation(self.second_position(actor).unwrap()),
     {
         assert(self.members().dom().contains(actor));
     }
@@ -272,7 +269,7 @@ impl MemberCensus {
 impl CohortCensus {
     /// The position the member shares with its raw lane, from this sample's own records and lanes.
     pub(in crate::pool::banked_lifo) open spec fn second_position(self, actor: nat) -> Option<OccupationId> {
-        self.memberships().second_position(self.raw_lanes(), actor)
+        self.memberships().second_position(actor)
     }
 
     /// A retiring holder is charged for its occupation exactly while the bitmap still names it.
@@ -305,8 +302,8 @@ impl CohortCensus {
             &&& actor < capacity && !self.parked().dom().contains(actor)
             &&& self.memberships().members().dom().contains(actor)
                 == Revision::of(self.records()).has_occupation(holder.occupation())
+            &&& !self.raw_lanes().dom().contains(actor)
             &&& self.second_position(actor) == if Revision::of(self.records()).has_occupation(holder.occupation())
-                && (!self.raw_lanes().dom().contains(actor) || self.raw_lanes()[actor].occupation == holder.occupation())
                 { Some(holder.occupation()) } else { None }
         }),
     {
@@ -318,14 +315,15 @@ impl CohortCensus {
     pub(in crate::pool::banked_lifo) proof fn project_second_position(self, capacity: u32, actor: nat)
         requires
             self.memberships().projects(self.records(), capacity, self.parked()),
+            self.memberships().members().dom().disjoint(self.raw_lanes().dom()),
             self.second_position(actor).is_some(),
         ensures
             self.memberships().enrolled().get(actor) == Some(self.memberships().members()[actor].member),
             actor < capacity && !self.parked().dom().contains(actor),
             Revision::of(self.records()).has_occupation(self.second_position(actor).unwrap()),
-            self.raw_lanes().dom().contains(actor) ==> self.raw_lanes()[actor].occupation == self.second_position(actor).unwrap(),
+            !self.raw_lanes().dom().contains(actor),
     {
-        self.memberships().project_second_position(self.records(), capacity, self.parked(), self.raw_lanes(), actor);
+        self.memberships().project_second_position(self.records(), capacity, self.parked(), actor);
     }
 }
 

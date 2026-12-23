@@ -37,6 +37,8 @@ use super::trusted::link_model::{describes_links, matches_publication};
 use super::trusted::root_records::{RootBudget, has_predecessor};
 #[cfg(verus_keep_ghost)]
 use super::trusted::tags::{CohortAvailability, CohortReady, MarkObservation};
+#[cfg(verus_keep_ghost)]
+use super::trusted::{ActorPhase, SlotActor};
 use super::trusted::{BackingInvariant, DebtInvariant, SlotActorCatalog};
 #[cfg(verus_keep_ghost)]
 use super::trusted::{LinkDirectory, LinkOwner, owns_write};
@@ -951,9 +953,12 @@ impl BankedLifo {
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(inline): Tracked<Option<&EpochLifetime>>,
             Tracked(member): Tracked<MemberHandle>, Tracked(charge): Tracked<Option<epoch_charges::slots>>,
-            Tracked(epochs): Tracked<Option<&IdStart::ready>> -> retained: Tracked<(EpochLifetime, Option<ReferenceUnits>, MemberHandle)>
+            Tracked(epochs): Tracked<Option<&IdStart::ready>>, Tracked(actor): Tracked<SlotActor>
+            -> retained: Tracked<(EpochLifetime, Option<ReferenceUnits>, MemberHandle, SlotActor)>
         requires
             member.instance_id() == self.backing_id(), self.epoch_at(id, member.key().epoch),
+            self.backing_catalog() == self.slot_actor_id(),
+            actor.instance_id() == self.slot_actor_id(), actor.value() == ActorPhase::for_member(member.key()),
             self.epoch_charge(id, charge), inline.is_some() == (id == FIRST_EPOCH),
             id != FIRST_EPOCH ==> epochs.is_some() && self.free_epochs.started(*epochs.unwrap()),
             member.value().record().is_some() == (record != FIRST_EPOCH),
@@ -982,6 +987,8 @@ impl BankedLifo {
             retained@.2.key() == member.key(), retained@.2.instance_id() == member.instance_id(),
             retained@.2.value() == MemberMode::Direct(if id == FIRST_EPOCH { None } else { Some(retained@.0.pin().unwrap().charge_key()) }),
             id != FIRST_EPOCH ==> retained@.0.pin().unwrap().permit.is_none(),
+            retained@.3.instance_id() == actor.instance_id() && retained@.3.key() == actor.key(),
+            retained@.3.value() == ActorPhase::Direct(member.key()),
         no_unwind
     )]
     #[allow(
@@ -992,20 +999,28 @@ impl BankedLifo {
         if id == FIRST_EPOCH {
             proof_decl! {
                 let tracked credit = create_open_invariant_credit();
+                let tracked uncount_credit = create_open_invariant_credit();
+                let tracked kept;
+                let tracked direct;
                 let tracked retained;
             }
             proof! {
                 let tracked inline = inline.tracked_unwrap().clone_inline(vs@);
+                let tracked backing = self.backing.borrow();
                 if member.value().record().is_some() {
-                    let tracked backing = self.backing.borrow();
                     open_atomic_invariant_in_proof!(credit => backing.inner() => registered => {
                         BackingPred::opened(backing.constant(), &registered);
                         let tracked (unit, promoted) = BackingPred::move_to_direct(&mut registered, member, None);
-                        retained = (inline, Some(unit), promoted);
+                        kept = (inline, Some(unit), promoted);
                     });
                 } else {
-                    retained = (inline, None, member);
+                    kept = (inline, None, member);
                 }
+                open_atomic_invariant_in_proof!(uncount_credit => backing.inner() => registered => {
+                    BackingPred::opened(backing.constant(), &registered);
+                    direct = BackingPred::uncount(&mut registered, actor, &kept.2);
+                });
+                retained = (kept.0, kept.1, kept.2, direct);
             }
             return {
                 proof_with! { |= Tracked(retained) }
@@ -1023,7 +1038,18 @@ impl BankedLifo {
         proof_with! { Tracked(vs), Tracked(member), Tracked(charge), Tracked(self.backing.borrow()),
         Tracked(bitmap), Tracked(epochs) => Tracked(retained) }
         epoch.count().retain_from_record(snapshot.count());
-        proof_decl! { let tracked lifetime = (retained.0, Some(retained.2), retained.3); }
+        proof_decl! {
+            let tracked uncount_credit = create_open_invariant_credit();
+            let tracked direct;
+        }
+        proof! {
+            let tracked backing = self.backing.borrow();
+            open_atomic_invariant_in_proof!(uncount_credit => backing.inner() => registered => {
+                BackingPred::opened(backing.constant(), &registered);
+                direct = BackingPred::uncount(&mut registered, actor, &retained.3);
+            });
+        }
+        proof_decl! { let tracked lifetime = (retained.0, Some(retained.2), retained.3, direct); }
         proof_with! { |= Tracked(lifetime) }
         ()
     }

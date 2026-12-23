@@ -7,7 +7,7 @@ use super::super::metadata::MetadataKey;
 use super::super::pending::MemberIssue;
 use super::super::refs_model::{ReferenceUnits, ref_model};
 use super::super::rejected_records::{RejectedKey, RejectedRecord, rejected_lanes_match};
-use super::super::slot_actors::RawLane;
+use super::super::slot_actors::{ActorPhase, RawLane, SlotActor};
 use super::{
     BackingKey, BackingLedger, BackingPred, BackingState, ChargeKey, ChargeRole, ChargeTicket,
     MemberHandle, MemberKey, MemberMode, MemberSupport, MemberTicket, ReleasedBacking, RootHold,
@@ -343,6 +343,26 @@ impl BackingPred {
         assert(support.matches(key));
         let tracked (Tracked(handle), Tracked(old)) = state.0.transfer(key, member.value().record().unwrap(), support, &mut state.1.0, member, support);
         (old.record.tracked_unwrap(), handle)
+    }
+
+    /// Moves an enrolled actor whose member holds no record out of the counted members.
+    pub(in crate::pool::banked_lifo) proof fn uncount(
+        tracked state: &mut BackingState, tracked actor: SlotActor, tracked member: &MemberHandle,
+    ) -> (tracked direct: SlotActor)
+        requires
+            Self::well_formed(*old(state), member.instance_id()), member.value().record().is_none(),
+            actor.instance_id() == old(state).0.catalog(), actor.value() == ActorPhase::for_member(member.key()),
+        ensures
+            Self::well_formed(*final(state), member.instance_id()), final(state).0 == old(state).0,
+            direct.instance_id() == actor.instance_id() && direct.key() == actor.key(),
+            direct.value() == ActorPhase::Direct(member.key()),
+            final(state).1.1.1.value() == old(state).1.1.1.value(),
+            final(state).1.1.0.1.value() == old(state).1.1.0.1.value().remove(actor.key()),
+    {
+        Self::project_rejected_census(*state);
+        let tracked direct = state.1.1.0.0.uncount(actor.key(), member.key(), actor, &mut state.1.1.0.1);
+        Self::seal_rejected_census(*state);
+        direct
     }
 
     pub(in crate::pool::banked_lifo) proof fn complete(
