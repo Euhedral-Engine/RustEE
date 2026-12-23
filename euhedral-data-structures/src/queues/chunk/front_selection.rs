@@ -44,6 +44,7 @@ pub(in crate::queues) open spec fn selection_completed<S: FrontWord>(
     &&& read.at(cell, prior.published, key.index(prior.published), key.vacancy, start, after)
     &&& read.follows_vacancy_floor(prior.seen)
     &&& state == if read.publication.is_some() { FULL } else { EMPTY }
+    &&& read.publication.is_some() ==> (key.payload)(read.word)
     &&& evidence.0.is_some() == (previous.is_none() && read.publication.is_some())
     &&& evidence.2.is_some() == (previous.is_none() && read.publication.is_some())
     &&& evidence.2 matches Some(claim) ==> {
@@ -171,6 +172,12 @@ impl<T: CompactPointer> FrontWord for PointerSlot<T> {
 
     closed spec fn retains_front() -> bool { true }
 }
+
+/// A compact receiver can hold the selected front across repeated selections. A repeated peek is
+/// the one client of the retained-front arm of `front_repeat_ready`.
+pub(in crate::queues) proof fn compact_retains_front<T: CompactPointer>()
+    ensures <PointerSlot<T> as FrontWord>::retains_front(),
+{}
 
 /// The compact protocol's shared key is the key its slot selection expects, and its window
 /// cells are the selected slots' own words.

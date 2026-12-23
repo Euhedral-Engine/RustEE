@@ -36,7 +36,7 @@ fn poll_and_return<T, S: SlotStorage<T> + BoundedConsume<T>>(handle: &mut Consum
     }
     // SAFETY: The handle owns the reader enrolled in this stationary bounded queue.
     let item = unsafe {
-        proof_with! { Tracked(view) => Tracked(evidence) }
+        proof_with! { Tracked(view), Tracked(None) => Tracked(evidence) }
         handle.poll_bounded_checked()
     };
     proof! {
@@ -61,9 +61,9 @@ fn poll_and_return<T, S: SlotStorage<T> + BoundedConsume<T>>(handle: &mut Consum
         }
         handle.can_release_at(view@);
     }
-    proof_decl! { let ghost release; }
+    proof_decl! { let ghost release; let tracked _flag_released; }
     {
-        proof_with! { Tracked(view) => Ghost(release) }
+        proof_with! { Tracked(view) => (Ghost(release), Tracked(_flag_released)) }
         handle.release_claim();
     }
     proof! {

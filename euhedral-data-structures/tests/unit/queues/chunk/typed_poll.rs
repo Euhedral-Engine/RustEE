@@ -131,7 +131,7 @@ fn releases_the_original_compact_item_into_the_adopted_bounded_allocation<T: Com
     let recovered = unsafe {
         proof_with! {
             Tracked(protocol), Tracked(&consumer), Tracked(&mut reader), Tracked(&mut seen),
-            Tracked(cursor), Ghost(head_read) => (Ghost(events), _)
+            Tracked(cursor), Ghost(head_read), Tracked(None), Tracked(None) => (Ghost(events), _)
         }
         front.poll_bounded_payload(core, head)
     };

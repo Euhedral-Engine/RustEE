@@ -45,9 +45,9 @@ fn an_issued_single_consumer_can_release_its_exact_role<P: Role>(queue: &Queue<u
                 assert(ReaderLease::reader_id(handle.carried_reader()) == expected);
             }
         }
-        proof_decl! { let ghost release; }
+        proof_decl! { let ghost release; let tracked _flag_released; }
         {
-            proof_with! { Tracked(&mut view) => Ghost(release) }
+            proof_with! { Tracked(&mut view) => (Ghost(release), Tracked(_flag_released)) }
             handle.release_claim()
         }
         proof! {

@@ -128,7 +128,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 impl<T, S: SlotStorage<T>> Core<T, S> {
     /// Returns the first published slot, following LINK while growing.
     ///
-    /// The proof covers bounded queues at the published head only; LINK following is not proven.
+    /// The proof covers bounded queues only, at the published head or at a kept compact front;
+    /// LINK following is not proven.
     ///
     /// # Safety
     ///
@@ -164,7 +165,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 
     /// Samples the advertised head and selects the front through the actual consumer loop.
     ///
-    /// A retained front observes the same slot again through the same Acquire.
+    /// A compact front the receiver keeps is observed again through the same Acquire and names
+    /// the same slot; `repeat_compact_front` is that client. A tagged front is not kept.
     ///
     /// # Safety
     ///

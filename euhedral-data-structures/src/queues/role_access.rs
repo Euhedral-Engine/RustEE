@@ -10,6 +10,8 @@ use super::WriterLease;
 use super::WriterState;
 use super::consumer_claim::{Claim, QueueClaim};
 #[cfg(verus_keep_ghost)]
+use super::consumer_claim::{FlagRefused, FlagReleased};
+#[cfg(verus_keep_ghost)]
 use super::consumer_reader::ReaderLease;
 use super::consumer_reader::{PhysicalReader, ReaderEnrollment};
 
@@ -305,7 +307,7 @@ impl RoleFlag {
     #[inline]
     #[verus_spec(acquired =>
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(live): Tracked<Option<&RoleRight>>,
-            Tracked(receipt): Tracked<Option<&ReaderEnrollment>> -> acquired_role: (Tracked<Option<RoleRight>>, Ghost<(UpdateData, AtomicHistory<bool>)>, Tracked<Option<ReaderLease>>, Tracked<Option<WriterLease>>)
+            Tracked(receipt): Tracked<Option<&ReaderEnrollment>> -> acquired_role: (Tracked<Option<RoleRight>>, Ghost<(UpdateData, AtomicHistory<bool>)>, Tracked<Option<ReaderLease>>, Tracked<Option<WriterLease>>, Tracked<Option<FlagRefused>>)
         requires
             self.ready(), self.covers_startup(old(view)@),
             live matches Some(right) ==> right.matches(self),
@@ -356,6 +358,9 @@ impl RoleFlag {
             acquired_role.1@.0.weak == Some(false),
             acquired_role.1@.1.get(acquired_role.1@.0.load_timestamp)
                 == Some((!acquired, acquired_role.1@.0.load_message_view)),
+            acquired ==> acquired_role.4@.is_none(),
+            !acquired ==> (acquired_role.4@ matches Some(refusal) && refusal.flag() == self.id() && refusal.cell() == self.loc()
+                && refusal.load() == acquired_role.1@.0 && refusal.history() == acquired_role.1@.1),
             final(view)@.contains(old(view)@),
         opens_invariants [self.namespace()]
         no_unwind
@@ -368,7 +373,7 @@ impl RoleFlag {
                 None => None,
             };
         }
-        let (acquired, _claim, _receipt, _reader, _writer) = verus_exec_expr! {
+        let (acquired, _claim, _receipt, _reader, _writer, _refusal) = verus_exec_expr! {
             self.0.try_acquire(Tracked(view), Tracked(held), Tracked(receipt))
         };
         proof_decl! {
@@ -378,7 +383,7 @@ impl RoleFlag {
                 None
             };
         }
-        proof_with! { |= (Tracked(right), _receipt, _reader, _writer) }
+        proof_with! { |= (Tracked(right), _receipt, _reader, _writer, _refusal) }
         acquired
     }
 
@@ -530,7 +535,7 @@ impl RoleFlag {
     )]
     #[verus_spec(
         with Tracked(right): Tracked<RoleRight>, Tracked(view): Tracked<&mut ViewSeen>,
-            Tracked(reader): Tracked<Option<ReaderLease>>, Tracked(writer): Tracked<Option<WriterLease>> -> released: Ghost<StoreData>
+            Tracked(reader): Tracked<Option<ReaderLease>>, Tracked(writer): Tracked<Option<WriterLease>> -> released: (Ghost<StoreData>, Tracked<FlagReleased>)
         requires
             right.matches(self), old(view)@.contains(right.required_view()),
             self.reader_role() ==> ReaderLease::reader_id(reader) == right.reader_id(),
@@ -543,9 +548,10 @@ impl RoleFlag {
                 && (self.initial_reader_view().is_none() && lease.parking_id().is_some() ==> lease.parking_receipt().is_some())
                 && old(view)@.contains(lease.required_view()),
         ensures
-            released@.order == Ordering::Release,
-            released@.timestamp > right.stamp(),
-            released@.message_view == final(view)@,
+            released.0@.order == Ordering::Release,
+            released.0@.timestamp > right.stamp(),
+            released.0@.message_view == final(view)@,
+            released.1@.flag() == self.id(), released.1@.store() == released.0@,
             final(view)@.contains(old(view)@),
         opens_invariants [self.namespace()]
         no_unwind

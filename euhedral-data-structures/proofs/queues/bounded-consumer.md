@@ -118,17 +118,50 @@ claim side is still open: the flag's invariant does not yet store the receipt
 on release, so a winning claim cannot take it out and unpark the reader.
 
 The [public poll](../../src/queues/queue/spsc.rs) calls `Core::sc_poll`.
-The bounded clients exercise `poll_bounded_checked`. The public loop
+The bounded clients exercise `poll_bounded_checked`.
+When the handle holds a compact front from a peek, the same checked poll
+takes that front and its credit (ghost parameters only), repeats the front's
+Acquire and returns exactly the held item; the handle then holds no front and
+its lease is home again. `BoundedRead::held_ready` and `held_item` state this
+for each slot type: the tagged slot lends no front, so none is ready. A client
+peeks, peeks again, polls the held item and polls normally; the second poll
+reads the next ticket. The public loop
 still needs to carry the same slot custody through its native poll path.
 
 The [public peek](../../src/queues/queue/spsc.rs) calls `Core::sc_peek`.
+`Core::sc_peek` calls `sc_slot` without proof arguments; only proof clients
+call `peek_first_bounded`.
 The checked first-peek adapter installs the receiver custody for a
 selection at the published head, and the slot loop proves that selection
 for bounded queues only: its LINK follower states `requires false`, so the
-growing successor step is not proven. A repeated peek must sample the
-advertised head and acquire the same slot, and a poll after a peek must
-restore the word first. The selection contract covers only a reader at the
-published head until those are proven.
+growing successor step is not proven.
+
+For a compact queue a held front carries the Acquire that selected it and the
+reader's claim. `repeat_compact_front` selects it again through the same
+adapter, with the held point as the retained front, and proves that the second
+selection names the same slot and leaves the reader and the held front
+unchanged. The second selection also yields an observation that matches the
+held front. The tagged adapter keeps no front or loan: its peek borrows, and a
+repeated tagged selection claims again.
+
+A held front is given back and taken again by two ghost transitions. `restore`
+returns its word to the shared custody through the front loan (the reader is
+no longer loaned, and keeps its claim), and `reissue` withdraws the word again
+for a later peek of the same front; the same-claim history ties the returned word
+to the same point. The compact poll takes an optional held front with the credit
+that restores it: it repeats the front's Acquire, restores the word, and
+consumes exactly that front, ending with the reader at the next ticket and no
+claim or loan. With no held front it claims as before.
+
+`Consumer::peek_again_bounded` is the caller of `repeat_compact_front`. It
+opens the loaned reader lease with `ReaderLease::into_held`, repeats the
+selection, and closes the lease again with the same reader progress, parking
+receipt and held front; the item it returns is the held front's item. The lease
+keeps `held_idle_valid`: its reader is loaned and any parking receipt is idle.
+
+The held arm of the compact poll is still reached only with no held front, and
+the consumer's own drop does not yet restore the word of a front it still holds. The growing
+slot loop is not covered.
 
 The slot loop's contract needs the slot's key to match the protocol and the
 window cells to equal the link-location view of the slots.

@@ -181,6 +181,17 @@ impl<T: CompactPointer> CompactPublication<T> {
         Self::unpack_physical(parts)
     }
 
+    /// What a recorded payload says about the published message.
+    pub(in crate::queues::chunk) proof fn records_message(
+        slots: Seq<PointerSlot<T>>, index: usize, parts: PublicationParts<T>,
+        point: AtomicPointsTo<*mut u8>, message: FrontMessage<*mut u8>,
+    )
+        requires records(slots, index, parts, point, message),
+        ensures
+            parts.1@.value() == message.word, parts.1@.timestamp() == message.stamp,
+            parts.1@.message_view() == message.message,
+    {}
+
     pub(in crate::queues::chunk) proof fn pack_recorded(
         tracked self, slots: Seq<PointerSlot<T>>, index: usize, point: AtomicPointsTo<*mut u8>,
     ) -> (tracked parts: PublicationParts<T>)
@@ -323,6 +334,7 @@ impl<T: CompactPointer> CompactBoundedState<T> {
     pub(in crate::queues::chunk) proof fn registry_matches_key(&self)
         requires self.matches_physical_slots(),
         ensures self.shared_key().registry == Some(self.registry_id()),
+            self.window_key() == self.shared_key().window,
     {}
 
     pub(in crate::queues::chunk) proof fn publication_instance(tracked &self)

@@ -10,6 +10,9 @@ mod role_drop;
 use super::{Core, SlotStorage, TaggedSlot};
 use crate::queues::WriterLease;
 use crate::queues::chunk::ReceiverFront;
+use crate::queues::consumer_claim::{ConsumerRight, FlagRefused};
+#[cfg(verus_keep_ghost)]
+use crate::queues::consumer_claim::{belongs_to, claim_namespace};
 use crate::queues::consumer_reader::ReaderLease;
 use crate::queues::role_access::RoleRight;
 #[cfg(verus_keep_ghost)]
@@ -235,6 +238,12 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
         ensures self.can_release(view) == (self.release_bound() && self.accessible_at(view)),
     {}
 
+    /// What the automatic drop hook assumes: the handle can be released under the dropping
+    /// thread's view. It is the precondition of `release_claim`.
+    pub open spec fn droppable(&self, view: ThreadView) -> bool {
+        self.can_release(view) && self.can_use(view)
+    }
+
     pub(in crate::queues) open spec fn release_bound(&self) -> bool {
         let flag = self.arc().role_fields().producer_flag();
         &&& self.carried() matches Some(right)
@@ -268,6 +277,21 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
     proof fn bind_arc(&self)
         ensures self.arc() == self.core,
     {}
+
+    /// Takes the queue's multi-consumer claim, or returns the refusal of the claim flag.
+    #[inline(always)]
+    pub(in crate::queues) fn try_take_claim(&self)
+        -> ((acquired, right, refused): (bool, Tracked<Option<ConsumerRight>>, Tracked<Option<FlagRefused>>))
+        ensures
+            acquired == right@.is_some(),
+            acquired ==> belongs_to(right@.unwrap(), self.arc().claim_flag()),
+            !acquired ==> (refused@ matches Some(refusal) && refusal.flag() == self.arc().claim_flag()
+                && refusal.cell() == self.arc().claim_cell()),
+        opens_invariants [claim_namespace()]
+        no_unwind
+    {
+        self.core.try_take_claim()
+    }
 
 
     pub(in crate::queues) closed spec fn carried(&self) -> Option<RoleRight> { self.custody@ }
@@ -303,8 +327,21 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         ensures self.can_release(view) == (self.release_bound() && self.accessible_at(view)),
     {}
 
+    /// What the automatic drop hook assumes: the handle can be released under the dropping
+    /// thread's view. It is the precondition of `release_claim`.
+    pub open spec fn droppable(&self, view: ThreadView) -> bool {
+        self.can_release(view)
+    }
+
     pub(in crate::queues) open spec fn release_bound(&self) -> bool {
         &&& self.held_front().is_none()
+        &&& self.role_bound()
+        &&& self.carried_reader() matches Some(reader) ==> reader.ready_to_return()
+    }
+
+    /// The handle carries the right and the reader of its flag, whether or not the reader is
+    /// lent to a held front: `release_bound` adds that no front is held and the reader is home.
+    pub(in crate::queues) open spec fn role_bound(&self) -> bool {
         &&& self.arc().role_fields().consumer_flag().ready()
         &&& self.carried() matches Some(right)
         &&& right.matches(&self.arc().role_fields().consumer_flag())
@@ -312,7 +349,6 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         &&& self.carried_reader() matches Some(reader) ==> {
             &&& reader.matches(self.arc().role_fields().consumer_flag().id(), right.stamp())
             &&& reader.head() == self.arc().head_counter().loc()
-            &&& reader.ready_to_return()
             &&& reader.parking_id() == right.parking_id()
             &&& self.arc().role_fields().consumer_flag().initial_reader_view().is_none() && reader.parking_id().is_some()
                 ==> reader.parking_receipt().is_some()

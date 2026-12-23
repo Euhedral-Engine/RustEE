@@ -80,7 +80,13 @@ Slot selection proves bounded queues only. Its LINK follower,
 `follow_selected_link` in `slot_selection.rs`, states `requires false`, so a
 proven caller can reach it only from code Verus shows dead, and the growing
 queue's successor step is not proven there. The source check refuses
-`requires false` in every proven file except that one function. The
+`requires false` in every proven file except that one function. The check
+is textual: it refuses a clause that is `false`, `!true` or a parenthesized
+`false`, as well as the last expression of a block that is one of the clauses
+(`({ let k = ..; &&& a &&& false })`). It does not look inside a call, a
+generic argument list or a struct literal (`s == S { a: 1 }, false` and
+`x matches S { a, .. } && b, false` are not caught), so it cannot catch every
+contradiction. It guards against honest mistakes. The
 live-vacancy work removes the exception when it proves the growing step.
 
 The queue's inline `QueueWord::release_head_word` performs one Release store.
