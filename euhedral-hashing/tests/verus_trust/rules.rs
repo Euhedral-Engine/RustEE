@@ -2819,8 +2819,8 @@ fn unique_item_start(tokens: &[Token], head: &[Token]) -> Option<usize> {
 
 /// Whether a `requires` list has a clause that is `false` or `!true`, alone or as one of its `&&&` or `&&` parts,
 /// at any parenthesis depth of that part. The check is textual and stops honest mistakes, not every contradiction:
-/// a `&&&` line or `&&` part with `||`, `==>` or `<==` beside it is never judged, a `false` inside a block, a call
-/// or a generic argument list is not a clause, and a list ends at the first `{` outside parentheses that follows a
+/// a `&&&` line or `&&` part with `||`, `==>` or `<==` beside it is never judged, a block's last expression counts as
+/// its clauses, a `false` inside a call, a generic argument list, or a struct literal is not a clause, and a list ends at the first `{` outside parentheses that follows a
 /// name or a closing bracket, unless an `if` or `match` of the same clause is still waiting for its block.
 fn requires_a_false_clause(tokens: &[Token], at: usize) -> bool {
     const NEXT_CLAUSE: &[&str] = &[
@@ -2944,7 +2944,29 @@ fn is_contradictory_part(part: &[&str]) -> bool {
     {
         return is_contradiction(inner);
     }
+    if let [first, inner @ .., last] = part
+        && *first == "{"
+        && *last == "}"
+        && closes_at_end(part)
+    {
+        return is_contradiction(block_value(inner));
+    }
     matches!(part, ["false"] | ["!", "true"])
+}
+
+/// The tokens after the last top-level `;` of a block's contents: the block's value is its clauses.
+fn block_value<'a>(inner: &'a [&'a str]) -> &'a [&'a str] {
+    let mut depth = 0_usize;
+    let mut start = 0_usize;
+    for (at, text) in inner.iter().enumerate() {
+        match *text {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth = depth.saturating_sub(1),
+            ";" if depth == 0 => start = at + 1,
+            _ => {}
+        }
+    }
+    &inner[start..]
 }
 
 /// Whether the opening parenthesis of `part` is closed by its last token.

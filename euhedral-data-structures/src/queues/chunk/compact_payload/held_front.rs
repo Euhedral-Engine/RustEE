@@ -206,6 +206,18 @@ impl<T: CompactPointer> HeldCompactFront<T> {
         self.word.matches_same_progress(before, after);
     }
 
+    /// The front stays at its core for a reader of the same identity and progress.
+    pub(in crate::queues) proof fn at_core_same_progress(
+        self, core: &Core<T, PointerSlot<T>>, before: PhysicalReader, after: PhysicalReader,
+    )
+        requires self.at_core(core, before), before.id() == after.id(), before@ == after@,
+        ensures self.at_core(core, after),
+    {
+        let protocol = core.compact_bounded_protocol();
+        let index = (before@.published % protocol.window_key().cells.len() as int) as usize;
+        self.word.matches_same_progress(before, after);
+    }
+
     /// The Acquire that selected this front.
     pub(in crate::queues) closed spec fn read(self) -> FrontRead<*mut u8> { self.read }
 
@@ -314,8 +326,8 @@ impl<T: CompactPointer> HeldCompactFront<T> {
         (self.word.borrow_point(), &self.readable)
     }
 
-    /// The front is given back: the reader keeps its claim, but the word returns to the shared
-    /// custody, so the producer side and the reader's park or release see it as before the peek.
+    /// The front is given back: the reader keeps its claim and only the loan ends, so the word is back
+    /// in the shared custody. The reader is still claimed, so it cannot be parked until the claim ends.
     pub(super) proof fn restore(
         tracked self, tracked shared: &PhysicalInvariant<PublicationParts<T>, (), *mut u8>,
         tracked credit: OpenInvariantCredit, tracked reader: &mut PhysicalReader,

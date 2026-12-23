@@ -745,6 +745,8 @@ fn only_the_bounded_link_follower_may_require_false() {
         "#[verus_spec(requires &&& a ==> b\n    &&& false)]\nfn f() {}\n",
         "#[verus_spec(requires &&& false\n    &&& a || b)]\nfn f() {}\n",
         "fn f() requires x > 0, false, { body }\n",
+        "#[verus_spec(requires ({ let k = 1; &&& a\n    &&& false }), b)]\nfn f() {}\n",
+        "#[verus_spec(requires a, ({ let k = 1; false }))]\nfn f() {}\n",
     ] {
         assert!(names(&proven_file(hidden), "unreachable scope"), "{hidden}");
     }
@@ -758,6 +760,8 @@ fn only_the_bounded_link_follower_may_require_false() {
         "#[verus_spec(requires a == false, b)]\nfn f() {}\n",
         "fn f() requires x > 0, { false }\n",
         "fn f() requires x > 0 { false }\n",
+        "#[verus_spec(requires ({ let k = 1; false; a }))]\nfn f() {}\n",
+        "#[verus_spec(requires ({ let k = 1; &&& a\n    &&& b ==> false }))]\nfn f() {}\n",
     ] {
         assert_eq!(proven_file(honest), Vec::<String>::new(), "{honest}");
     }

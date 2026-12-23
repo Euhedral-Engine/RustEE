@@ -149,6 +149,7 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
                 &&& held.matches(slot, *final(reader))
                 &&& held.visible(final(view)@)
             },
+            held.at_core(self, *final(reader)), held.repeats(&self.compact_bounded_protocol(), *final(reader)),
         opens_invariants any
     )]
     pub(in crate::queues) unsafe fn repeat_compact_front(&self) -> Option<&PointerSlot<T>> {
@@ -188,6 +189,9 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
                 held.same_progress(slot.unwrap(), protocol, prior, *reader);
                 held.observes_repeat(slot.unwrap(), protocol, *reader, acquire);
             }
+            held.at_core_same_progress(self, prior, *reader);
+            held.same_progress(&protocol.slot_values()[
+                (prior@.published % protocol.window_key().cells.len() as int) as int], protocol, prior, *reader);
         }
         proof_with! { |= Ghost(BoundedFrontRead { head, slot: acquire }) }
         slot
