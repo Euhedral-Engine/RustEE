@@ -508,6 +508,7 @@ tokenized_state_machine! {
         #[invariant]
         pub fn departing_rows(&self) -> bool {
             forall|key: MemberKey| #[trigger] self.state.departing.dom().contains(key) ==> {
+                &&& key.member != MemberId::Drain
                 &&& self.state.members.dom().contains(key) && self.state.members[key].record.is_none()
                 &&& self.state.editing != Some(key)
             }
@@ -963,6 +964,7 @@ tokenized_state_machine! {
 
         transition! {
             transfer(key: MemberKey, record: ReferenceUnits, next: MemberSupport) {
+                require(key.member != MemberId::Drain);
                 require(pre.state.editing.is_none());
                 remove handles -= [key => MemberMode::Record(record)];
                 add handles += [key => next.mode(Some(record))];
@@ -1017,6 +1019,7 @@ tokenized_state_machine! {
                 assert(pre.state.members[key].matches(key));
                 assert(pre.state.members[key].record == mode.record());
                 assert(pre.state.unit_of(key) == mode.unit());
+                assert(mode.departing() ==> key.member != MemberId::Drain);
                 assert(!pre.state.released.dom().contains(key));
             }
         }

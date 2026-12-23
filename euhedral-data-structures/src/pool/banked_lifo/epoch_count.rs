@@ -29,7 +29,7 @@ use vstd::invariant::OpenInvariantCredit;
 use super::trusted::LinkDirectory;
 #[cfg(verus_keep_ghost)]
 use super::trusted::backings::{
-    BackingInvariant, BackingPred, BackingState, ChargeKey, MemberHandle, MemberMode,
+    BackingInvariant, BackingPred, BackingState, ChargeKey, MemberHandle, MemberId, MemberMode,
 };
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_charges::epoch_charges;
@@ -564,6 +564,7 @@ impl EpochCount {
             -> acquired: Tracked<(EpochLifetime, Ghost<RetainEvent>, ReferenceUnits, MemberHandle)>
         requires
             _refs.wf(), self.wf(), member.value().record().is_some(),
+            member.key().member != MemberId::Drain,
             member.value().record().unwrap().acquired(_refs, old(vs)@, 1),
             member.key().epoch.birth.is_some(), member.key().epoch.key == self.key().0,
             _refs.namespace() != self.namespace(), self.accepts(incoming),

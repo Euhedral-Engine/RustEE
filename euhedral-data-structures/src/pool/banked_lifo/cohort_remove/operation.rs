@@ -141,6 +141,7 @@ impl BankedLifo {
             head.record_operations_ready(self, *ready),
             counter.is_some() == (id != FIRST_EPOCH),
             sponsor.instance_id() == self.slot_actor_id(),
+            !member.1.value().departing(),
             if raw.is_some() { sponsor.value() == ActorPhase::Direct(member.1.key()) }
                 else if id == FIRST_EPOCH { sponsor.value().holds_member(member.1.key()) }
                 else { sponsor.value() == ActorPhase::for_member(member.1.key()) },

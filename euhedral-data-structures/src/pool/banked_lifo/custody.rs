@@ -22,7 +22,7 @@ use super::trusted::CohortRoots;
 #[cfg(verus_keep_ghost)]
 use super::trusted::active_chain::EpochRegistration;
 #[cfg(verus_keep_ghost)]
-use super::trusted::backings::{BackingPred, MemberHandle, MemberMode, RecordSupport};
+use super::trusted::backings::{BackingPred, MemberHandle, MemberId, MemberMode, RecordSupport};
 #[cfg(verus_keep_ghost)]
 use super::trusted::chain::{initial_directory, initial_order};
 #[cfg(verus_keep_ghost)]
@@ -982,6 +982,7 @@ impl BankedLifo {
             -> retained: Tracked<(EpochLifetime, Option<ReferenceUnits>, MemberHandle)>
         requires
             member.instance_id() == self.backing_id(), self.epoch_at(id, member.key().epoch),
+            member.key().member != MemberId::Drain,
             self.epoch_charge(id, charge), inline.is_some() == (id == FIRST_EPOCH),
             id != FIRST_EPOCH ==> epochs.is_some() && self.free_epochs.started(*epochs.unwrap()),
             member.value().record().is_some() == (record != FIRST_EPOCH),

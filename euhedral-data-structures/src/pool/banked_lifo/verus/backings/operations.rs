@@ -13,7 +13,7 @@ use super::super::rejected_records::{
 use super::super::slot_actors::{ActorPhase, RawActorRight, RawLane, SlotActor, SlotActorCatalog};
 use super::{
     BackingKey, BackingLedger, BackingPred, BackingState, ChargeKey, ChargeRole, ChargeTicket,
-    CompletedBacking, MemberHandle, MemberKey, MemberMode, MemberSupport, MemberTicket,
+    CompletedBacking, MemberHandle, MemberId, MemberKey, MemberMode, MemberSupport, MemberTicket,
     ReleaseRight, ReleasedBacking, RootHold, RootKey, SettledBacking, SettledRow, UnitRow,
     positive_units, released_for, same_member_units, same_record_units,
 };
@@ -394,6 +394,7 @@ impl BackingPred {
     ) -> (tracked result: (ReferenceUnits, MemberHandle))
         requires
             Self::well_formed(*old(state), member.instance_id()), member.value().record().is_some(),
+            member.key().member != MemberId::Drain,
             permit.is_some() == member.key().epoch.birth.is_some(),
             permit.is_some() ==> {
                 &&& permit.unwrap().instance_id() == member.instance_id()
