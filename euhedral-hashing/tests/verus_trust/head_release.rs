@@ -1,4 +1,4 @@
-//! Source check for the queue's checked head and tagged-slot operations.
+//! Source check for the queue's checked head and slot operations.
 
 use super::tokens::{Token, tokens};
 
@@ -8,6 +8,36 @@ pub(super) const TAG_SOURCE: &str =
     "euhedral-data-structures/src/queues/chunk/slot_link/tagged_release.rs";
 
 pub(super) const OBSERVE_SOURCE: &str = "euhedral-data-structures/src/queues/chunk/slot_link.rs";
+
+pub(super) const COMPACT_SOURCE: &str = "euhedral-weak-memory/src/atomic_weak/pointer/peek.rs";
+
+const COMPACT_LEAF: &str = "verus! {
+
+impl PAtomicWeakPtr<u8> {
+    #[verifier::atomic]
+    #[inline(always)]
+    pub fn store_for_peek(
+        &self, value: *mut u8, Tracked(point): Tracked<&mut AtomicPointsTo<*mut u8>>,
+        Tracked(view): Tracked<&mut ViewSeen>,
+    ) -> (publication: Tracked<PeekPublication>)
+        requires self.loc() == old(point).loc(),
+        ensures
+            publication@.recorded_by(*final(point)),
+            publication@.value() == value,
+            store_release(*old(point), *final(point), old(view)@, final(view)@, value,
+                publication@.timestamp(), publication@.message_view()),
+        opens_invariants none
+        no_unwind
+    {
+        let Ghost(release) = self.store(value, Ordering::Release, Tracked(view), Tracked(point));
+        proof {
+            assert(point.hist().contains_timestamp(release.timestamp));
+        }
+        Tracked(PeekPublication { location: self.loc(), value, release })
+    }
+}
+
+}";
 
 const OBSERVE_LEAF: &str = r#"verus! {
 
@@ -88,6 +118,7 @@ const LEAF: &str = "verus! {
 pub(super) fn attribute(path: &str, source: &[Token]) -> Option<usize> {
     let (body, name, count) = match path {
         SOURCE => (LEAF, "release_head_word", 1),
+        COMPACT_SOURCE => (COMPACT_LEAF, "store_for_peek", 1),
         TAG_SOURCE => (TAG_LEAF, "publish_tag", 1),
         // PointerTag retains its own checked implementation.
         OBSERVE_SOURCE => (OBSERVE_LEAF, "observe_link", 2),
@@ -289,4 +320,53 @@ fn the_tagged_front_returns_the_word_from_its_one_acquire() {
                 .any(|(_, issue)| issue.contains("bounded slot state must read"))
         );
     }
+}
+
+#[test]
+fn the_compact_publication_seals_one_release_of_the_given_pointer() {
+    use super::rules::{cleanup_effect_problems, proven_problems};
+    use super::workspace::workspace;
+    use std::fs;
+
+    let source = fs::read_to_string(workspace().join(COMPACT_SOURCE)).unwrap();
+    let store = "self.store(value, Ordering::Release, Tracked(view), Tracked(point))";
+    let checked = tokens(&source);
+    assert!(proven_problems(COMPACT_SOURCE, &checked, false, false, None).is_empty());
+    assert!(cleanup_effect_problems(COMPACT_SOURCE, &checked).is_empty());
+    assert_eq!(source.matches(store).count(), 1);
+    for mutant in [
+        source.replacen(store, &store.replace("Release", "Relaxed"), 1),
+        source.replacen(store, &store.replace("value", "other"), 1),
+        source.replacen(store, &format!("{store}; {store}"), 1),
+        source.replacen(store, "Ghost(release)", 1),
+        source.replacen("fn store_for_peek(", "fn unrelated(", 1),
+        source.replacen(COMPACT_LEAF, &format!("#[cfg(any())] {COMPACT_LEAF}"), 1),
+        format!("{source} fn store_for_peek() {{}}"),
+        format!("mod concealed {{ {source} }}"),
+        source.replacen("#[verifier::atomic]", "", 1),
+    ] {
+        assert_ne!(mutant, source);
+        let changed = tokens(&mutant);
+        if mutant.contains("#[verifier::atomic]") {
+            assert!(
+                proven_problems(COMPACT_SOURCE, &changed, false, false, None)
+                    .iter()
+                    .any(|(_, issue)| issue.contains("`verifier::atomic`"))
+            );
+        }
+        assert!(
+            cleanup_effect_problems(COMPACT_SOURCE, &changed)
+                .iter()
+                .any(|(_, issue)| issue == "compact peek publication must store once with Release")
+        );
+    }
+    let widened = source.replace(
+        "pub fn store_for_peek_in",
+        "#[verifier::atomic] pub fn store_for_peek_in",
+    );
+    assert!(
+        proven_problems(COMPACT_SOURCE, &tokens(&widened), false, false, None)
+            .iter()
+            .any(|(_, issue)| issue.contains("`verifier::atomic`"))
+    );
 }
