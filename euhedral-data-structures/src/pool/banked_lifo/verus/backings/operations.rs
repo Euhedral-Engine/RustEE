@@ -4,14 +4,15 @@
 use super::super::UniqueElementToken;
 use super::super::epoch_refs::epoch_refs;
 use super::super::metadata::MetadataKey;
-use super::super::pending::MemberIssue;
+use super::super::pending::{MemberIssue, MemberSpent, PendingModel};
 use super::super::refs_model::{ReferenceUnits, ref_model};
 use super::super::rejected_records::{RejectedKey, RejectedRecord, rejected_lanes_match};
 use super::super::slot_actors::{ActorPhase, RawLane, SlotActor};
 use super::{
     BackingKey, BackingLedger, BackingPred, BackingState, ChargeKey, ChargeRole, ChargeTicket,
-    MemberHandle, MemberKey, MemberMode, MemberSupport, MemberTicket, ReleasedBacking, RootHold,
-    RootKey, positive_units, released_for, same_member_units,
+    CompletedBacking, MemberHandle, MemberKey, MemberMode, MemberSupport, MemberTicket,
+    ReleaseRight, ReleasedBacking, RootHold, RootKey, SettledBacking, positive_units, released_for,
+    same_member_units,
 };
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::invariant::InvariantPredicate;
@@ -47,7 +48,20 @@ impl BackingPred {
         ensures Self::accounts_rejected(state),
     {}
 
+    /// Every completed row has its spent proof joined.
     pub open spec fn well_formed(state: BackingState, registry: InstanceId) -> bool {
+        &&& Self::base_formed(state, registry)
+        &&& state.1.0.value().released.dom().subset_of(state.1.0.value().spent.dom())
+    }
+
+    /// `well_formed` while one completed row still waits for its spent proof.
+    pub open spec fn awaiting_spent(state: BackingState, registry: InstanceId, key: MemberKey) -> bool {
+        &&& Self::base_formed(state, registry)
+        &&& state.1.0.value().released.dom().contains(key) && !state.1.0.value().spent.dom().contains(key)
+        &&& state.1.0.value().released.dom().remove(key).subset_of(state.1.0.value().spent.dom())
+    }
+
+    pub open spec fn base_formed(state: BackingState, registry: InstanceId) -> bool {
         &&& state.0.id() == registry && state.1.0.instance_id() == registry
         &&& Self::catalog_matches(state) && Self::accounts_rejected(state)
         &&& state.1.0.value().editing.is_none()
@@ -155,6 +169,20 @@ impl BackingPred {
         assert(key.matches(*existing));
         state.0.remove_root(key, &mut state.1.0, hold)
     }
+    /// A key whose issue was spent is never issued again: pending refutes the second right.
+    proof fn spent_key_is_not_reissued(tracked state: &BackingState, key: MemberKey, tracked issue: &MemberIssue)
+        requires Self::well_formed(*state, state.0.id()),
+            issue.instance_id() == key.pending && issue.element() == key.member,
+        ensures !state.1.0.value().spent.dom().contains(key),
+    {
+        if state.1.0.value().spent.dom().contains(key) {
+            let ghost joined = state.1.0.value().spent[key];
+            assert(state.1.0.value().spent.get(key) == Some(joined));
+            let tracked stored = state.0.guard_spent(key, joined, &state.1.0);
+            stored.1.spent_is_not_live(key.member, issue, &stored.0);
+        }
+    }
+
     pub(in crate::pool::banked_lifo) proof fn add_inline_member(
         tracked state: &mut BackingState, key: MemberKey, tracked mut issue: MemberIssue,
     ) -> (tracked member: (MemberTicket, MemberHandle))
@@ -173,6 +201,7 @@ impl BackingPred {
             issue.unique(duplicate);
             assert(false);
         }
+        Self::spent_key_is_not_reissued(state, key, &issue);
         let tracked support = MemberSupport { record: None, charge: None, direct: None };
         assert(support.matches(key));
         let tracked (Tracked(ticket), Tracked(handle)) = state.0.issue(
@@ -216,6 +245,7 @@ impl BackingPred {
             issue.unique(duplicate);
             assert(false);
         }
+        Self::spent_key_is_not_reissued(state, key, &issue);
         let tracked support = MemberSupport { record: Some(record), charge, direct: None };
         assert(support.matches(key));
         let tracked (Tracked(ticket), Tracked(handle)) = state.0.issue(key, support, issue, &mut state.1.0, support, issue);
@@ -293,6 +323,7 @@ impl BackingPred {
             Self::catalog_matches(*old(state)), Self::accounts_rejected(*old(state)),
             old(state).1.0.value().editing == Some(key),
             old(state).1.0.value().members.dom().contains(key),
+            old(state).1.0.value().released.dom().subset_of(old(state).1.0.value().spent.dom()),
             support.matches(key), support.record.is_some(),
             {
                 let previous = old(state).1.0.value().members[key];
@@ -367,26 +398,33 @@ impl BackingPred {
 
     pub(in crate::pool::banked_lifo) proof fn complete(
         tracked state: &mut BackingState, tracked member: MemberTicket, tracked handle: MemberHandle,
-    ) -> (tracked discharged: (MemberIssue, ReleasedBacking))
+    ) -> (tracked discharged: (MemberIssue, CompletedBacking))
         requires
             Self::well_formed(*old(state), member.instance_id()),
             handle.instance_id() == member.instance_id() && handle.key() == member.element(),
         ensures
-            Self::well_formed(*final(state), member.instance_id()), final(state).0 == old(state).0,
+            Self::awaiting_spent(*final(state), member.instance_id(), member.element()),
+            final(state).0 == old(state).0,
             discharged.0.instance_id() == member.element().pending, discharged.0.element() == member.element().member,
-            released_for(discharged.1, handle),
-            discharged.1.0 == handle.value().record(),
-            discharged.1.1.is_some() == old(state).1.0.value().members[member.element()].direct.is_some(),
-            discharged.1.1.is_some() ==> {
-                let permit = discharged.1.1.unwrap();
+            discharged.1.right.instance_id() == member.instance_id() && discharged.1.right.element() == handle.key(),
+            discharged.1.units == handle.value().record(),
+            released_for((discharged.1.units, discharged.1.permit, discharged.1.right), handle),
+            discharged.1.permit.is_some() == old(state).1.0.value().members[member.element()].direct.is_some(),
+            discharged.1.permit.is_some() ==> {
+                let permit = discharged.1.permit.unwrap();
                 &&& permit.instance_id() == member.instance_id() && permit.value() == ChargeRole::Idle
                 &&& Some(permit.key()) == old(state).1.0.value().members[member.element()].charge
             },
+            final(state).1.0.value().released == old(state).1.0.value().released.insert(
+                member.element(), old(state).1.0.value().members[member.element()]),
+            final(state).1.0.value().spent == old(state).1.0.value().spent,
+            final(state).1.0.value().members == old(state).1.0.value().members.remove(member.element()),
     {
         let key = member.element();
         state.0.current_member(key, &state.1.0, &member);
+        state.0.unspent_member(key, &state.1.0, &member);
         state.0.current_handle(key, handle.value(), &state.1.0, &handle);
-        let tracked (Tracked(removed), Tracked(issue)) = state.0.remove_member(key, handle.value(), &mut state.1.0, member, handle);
+        let tracked (Tracked(right), Tracked(removed), Tracked(issue)) = state.0.remove_member(key, handle.value(), &mut state.1.0, member, handle);
         let tracked idle;
         if removed.direct.is_some() {
             let tracked direct = removed.direct.tracked_unwrap();
@@ -396,8 +434,45 @@ impl BackingPred {
         } else {
             idle = None;
         }
-        (issue, (removed.record, idle))
+        (issue, CompletedBacking { units: removed.record, permit: idle, right })
     }
+
+    /// Joins the spent proof of the key's issue to its completed row; only then may it settle.
+    pub(in crate::pool::banked_lifo) proof fn join_spent(
+        tracked state: &mut BackingState, tracked completed: CompletedBacking, tracked spent: MemberSpent,
+        tracked model: PendingModel,
+    ) -> (tracked released: ReleasedBacking)
+        requires
+            Self::awaiting_spent(*old(state), completed.right.instance_id(), completed.right.element()),
+            completed.right.instance_id() == old(state).0.id(),
+            spent.instance_id() == completed.right.element().pending, spent.element() == completed.right.element().member,
+            model.id() == completed.right.element().pending,
+        ensures
+            Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
+            released.2 == completed.right, released.0 == completed.units, released.1 == completed.permit,
+    {
+        let key = completed.right.element();
+        let tracked CompletedBacking { units, permit, right } = completed;
+        state.0.join_spent(key, spent, model, &mut state.1.0, (spent, model));
+        (units, permit, right)
+    }
+
+    /// Settles a completed row once its units are accounted for, and yields the persistent proof.
+    pub(in crate::pool::banked_lifo) proof fn settle(
+        tracked state: &mut BackingState, tracked right: ReleaseRight,
+    ) -> (tracked settled: SettledBacking)
+        requires Self::well_formed(*old(state), right.instance_id()), right.instance_id() == old(state).0.id(),
+        ensures
+            Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
+            settled.instance_id() == old(state).0.id(), settled.element() == right.element(),
+            final(state).1.0.value().members == old(state).1.0.value().members,
+            final(state).1.0.value().released == old(state).1.0.value().released.remove(right.element()),
+    {
+        let key = right.element();
+        state.0.released_row(key, &state.1.0, &right);
+        state.0.settle(key, &mut state.1.0, right)
+    }
+
     pub(in crate::pool::banked_lifo) proof fn vacant_epoch(
         tracked state: &BackingState, tracked model: &epoch_refs::Instance,
         tracked count: &epoch_refs::state, key: MetadataKey,

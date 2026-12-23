@@ -478,7 +478,7 @@ impl BankedLifo {
         if changed.is_ok() {
             proof_decl! {
                 let tracked effect = compared.4.tracked_unwrap();
-                let tracked (admission, permit) = effect.released.tracked_unwrap();
+                let tracked (admission, permit, right) = effect.released.tracked_unwrap();
                 let tracked operation = if pinned.is_some() {
                     pinned.unwrap().forward(counter.unwrap(), before_cas, view@, 1);
                     pinned

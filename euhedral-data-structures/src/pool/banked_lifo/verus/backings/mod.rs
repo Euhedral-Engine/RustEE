@@ -11,7 +11,7 @@ use super::epoch_refs::{EpochIdentity, epoch_refs};
 use super::id_model::OccupationId;
 use super::inventory::bitmap_inventory;
 use super::metadata::MetadataKey;
-use super::pending::MemberIssue;
+use super::pending::{MemberIssue, MemberSpent, PendingModel};
 use super::refs_model::{
     CoverageUpdate, RecordPublication, ReferenceUnits, RejectedBirth, RejectedCoverage,
 };
@@ -26,6 +26,8 @@ euhedral_weak_memory::objective_tokens!(backings {
     charges,
     members,
     handles,
+    releases,
+    settled,
     roots,
     rejected_rows,
     rejected_retirements,
@@ -192,6 +194,10 @@ pub ghost struct BackingLedger {
     pub retiring_raw: Map<RejectedKey, RawActorRight>,
     pub retired_rejections: Map<RejectedKey, (bitmap_inventory::samples, nat)>,
     pub first_positions: Map<nat, FirstPosition>,
+    /// Completed members whose units are still live, kept as ghost rows until settled.
+    pub released: Map<MemberKey, MemberSupport>,
+    /// The spent proof joined to each completed key, kept for good.
+    pub spent: Map<MemberKey, (MemberSpent, PendingModel)>,
 }
 
 impl BackingLedger {
@@ -211,7 +217,16 @@ pub type MemberTicket = backings::members;
 pub type MemberHandle = backings::handles;
 pub type ChargeTicket = backings::charges;
 pub type RootHold = backings::roots;
-pub type ReleasedBacking = (Option<ReferenceUnits>, Option<ChargeTicket>);
+pub type ReleaseRight = backings::releases;
+pub type SettledBacking = backings::settled;
+/// A completed member's units and permit, and the right to settle its row once its spent proof is joined.
+pub type ReleasedBacking = (Option<ReferenceUnits>, Option<ChargeTicket>, ReleaseRight);
+/// A completed member before its issue is spent: it cannot settle anything.
+pub tracked struct CompletedBacking {
+    pub tracked units: Option<ReferenceUnits>,
+    pub tracked permit: Option<ChargeTicket>,
+    pub tracked right: ReleaseRight,
+}
 
 pub tracked struct RecordSupport {
     pub tracked raw: Option<ReferenceUnits>,
@@ -251,6 +266,7 @@ impl RecordSupport {
 }
 
 pub open spec fn released_for(released: ReleasedBacking, handle: MemberHandle) -> bool {
+    &&& released.2.instance_id() == handle.instance_id() && released.2.element() == handle.key()
     &&& released.0 == handle.value().record()
     &&& match handle.value() {
         MemberMode::Record(_) => released.1.is_none(),
@@ -289,10 +305,10 @@ impl BackingPred {
             enrolled.instance_id() == catalog.id(), enrolled.value().is_empty(),
         ensures registry.constant().0 == budget, registry.constant().2 == catalog.id(), registry.namespace() == namespace,
     {
-        let tracked (Tracked(instance), Tracked(ledger), _, _, _, _, _, _, _, _) =
+        let tracked (Tracked(instance), Tracked(ledger), _, _, _, _, _, _, _, _, _, _) =
             backings::Instance::new(budget, catalog.id(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(),
                 Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(),
-                Map::tracked_empty(), Map::tracked_empty());
+                Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty());
         let ghost id = instance.id();
         let tracked state = (instance, (ledger, ((catalog, enrolled), raw)));
         Self::seal_rejected_census(state);
@@ -318,7 +334,13 @@ tokenized_state_machine! {
             #[sharding(map)]
             pub handles: Map<MemberKey, MemberMode>,
             #[sharding(set)]
+            pub releases: Set<MemberKey>,
+            #[sharding(persistent_set)]
+            pub settled: Set<MemberKey>,
+            #[sharding(set)]
             pub roots: Set<RootKey>,
+            #[sharding(storage_map)]
+            pub stored_spent: Map<MemberKey, (MemberSpent, PendingModel)>,
             #[sharding(storage_map)]
             pub stored_charges: Map<ChargeKey, epoch_refs::release_rights>,
             #[sharding(storage_map)]
@@ -399,11 +421,15 @@ tokenized_state_machine! {
                 init catalog = catalog;
                 init state = BackingLedger { rights: Map::empty(), roles: Map::empty(), members: Map::empty(), issues: Map::empty(), roots: Map::empty(), editing: None, rejected: Map::empty(),
                     rejected_origins: Map::empty(), rejected_edits: Map::empty(), retiring_raw: Map::empty(),
-                    retired_rejections: Map::empty(), first_positions: Map::empty() };
+                    retired_rejections: Map::empty(), first_positions: Map::empty(),
+                    released: Map::empty(), spent: Map::empty() };
                 init charges = Map::empty();
                 init members = Set::empty();
                 init handles = Map::empty();
                 init roots = Set::empty();
+                init releases = Set::empty();
+                init settled = Set::empty();
+                init stored_spent = Map::empty();
                 init stored_charges = Map::empty();
                 init stored_members = Map::empty();
                 init stored_issues = Map::empty();
@@ -417,6 +443,21 @@ tokenized_state_machine! {
                 init rejected_retirements = Map::empty();
                 init first_tickets = Map::empty();
                 init first_actors = Map::empty();
+            }
+        }
+
+        #[invariant]
+        pub fn released_rows(&self) -> bool {
+            &&& self.releases == self.state.released.dom()
+            &&& self.state.released.dom().disjoint(self.state.members.dom())
+            &&& self.stored_spent == self.state.spent
+            &&& self.state.spent.dom().disjoint(self.state.members.dom())
+            &&& self.settled.subset_of(self.state.spent.dom())
+            &&& self.settled.disjoint(self.state.released.dom())
+            &&& forall|key: MemberKey| #[trigger] self.state.spent.dom().contains(key) ==> {
+                let joined = self.state.spent[key];
+                &&& joined.0.instance_id() == key.pending && joined.0.element() == key.member
+                &&& joined.1.id() == key.pending
             }
         }
 
@@ -696,6 +737,7 @@ tokenized_state_machine! {
             issue(key: MemberKey, support: MemberSupport, issue: MemberIssue) {
                 require(pre.state.editing.is_none());
                 require !pre.state.members.dom().contains(key) && support.matches(key) && support.direct.is_none();
+                require !pre.state.spent.dom().contains(key) && !pre.state.released.dom().contains(key);
                 require support.record.is_some() || key.epoch.birth.is_none();
                 require issue.instance_id() == key.pending && issue.element() == key.member;
                 require support.charge.is_some() ==> {
@@ -720,8 +762,57 @@ tokenized_state_machine! {
                 remove handles -= [key => mode];
                 withdraw stored_members -= [key => pre.state.members[key]];
                 withdraw stored_issues -= [key => pre.state.issues[key]];
+                add releases += set { key };
                 update state = BackingLedger { members: pre.state.members.remove(key),
-                    issues: pre.state.issues.remove(key), ..pre.state };
+                    issues: pre.state.issues.remove(key),
+                    released: pre.state.released.insert(key, pre.state.members[key]), ..pre.state };
+            }
+        }
+
+        transition! {
+            join_spent(key: MemberKey, spent: MemberSpent, model: PendingModel) {
+                require pre.state.released.dom().contains(key) && !pre.state.spent.dom().contains(key);
+                require spent.instance_id() == key.pending && spent.element() == key.member && model.id() == key.pending;
+                deposit stored_spent += [key => (spent, model)];
+                update state = BackingLedger { spent: pre.state.spent.insert(key, (spent, model)), ..pre.state };
+            }
+        }
+
+        transition! {
+            settle(key: MemberKey) {
+                remove releases -= set { key };
+                require pre.state.spent.dom().contains(key);
+                add settled (union)= set { key };
+                update state = BackingLedger { released: pre.state.released.remove(key), ..pre.state };
+            }
+        }
+
+        property! {
+            unspent_member(key: MemberKey) {
+                have members >= set { key };
+                assert(!pre.state.spent.dom().contains(key) && !pre.state.released.dom().contains(key));
+            }
+        }
+
+        property! {
+            released_row(key: MemberKey) {
+                have releases >= set { key };
+                assert(pre.state.released.dom().contains(key));
+            }
+        }
+
+        property! {
+            guard_spent(key: MemberKey, joined: (MemberSpent, PendingModel)) {
+                require pre.state.spent.get(key) == Some(joined);
+                guard stored_spent >= [key => joined];
+                assert(joined.0.instance_id() == key.pending && joined.0.element() == key.member && joined.1.id() == key.pending);
+            }
+        }
+
+        property! {
+            settled_is_final(key: MemberKey) {
+                have settled >= set { key };
+                assert(!pre.state.released.dom().contains(key) && !pre.state.members.dom().contains(key));
             }
         }
 
@@ -928,6 +1019,12 @@ tokenized_state_machine! {
 
         #[inductive(issue)]
         fn issue_inductive(pre: Self, post: Self, key: MemberKey, support: MemberSupport, issue: MemberIssue) {}
+
+        #[inductive(join_spent)]
+        fn join_spent_inductive(pre: Self, post: Self, key: MemberKey, spent: MemberSpent, model: PendingModel) {}
+
+        #[inductive(settle)]
+        fn settle_inductive(pre: Self, post: Self, key: MemberKey) {}
 
         #[inductive(remove_member)]
         fn remove_member_inductive(pre: Self, post: Self, key: MemberKey, mode: MemberMode) {}

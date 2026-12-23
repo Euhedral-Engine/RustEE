@@ -609,8 +609,9 @@ impl ActiveChain {
         let tracked (ticket, handle) = pop;
         pending.observe_pop(&ticket);
         let tracked registered = pending.withdraw_support(registry, MemberId::Pop(ticket.id()));
-        let tracked (issue, released) = BackingPred::complete(backing, registered, handle);
-        pending.remove_pop(ticket, issue);
+        let tracked (issue, completed) = BackingPred::complete(backing, registered, handle);
+        let tracked spent = pending.remove_pop(ticket, issue);
+        let tracked released = BackingPred::join_spent(backing, completed, spent, pending.share_model());
         assert(pending.support_ids() == pending.supports().dom());
         let tracked edit = ChainEdit::Pop(seen, observed);
         let tracked (chain, outcome) = self.chain.apply(edit, domain.0, before, after, next);
