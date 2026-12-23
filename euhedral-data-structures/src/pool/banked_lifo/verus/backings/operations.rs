@@ -5,9 +5,11 @@ use super::super::UniqueElementToken;
 use super::super::epoch_refs::epoch_refs;
 use super::super::metadata::MetadataKey;
 use super::super::pending::{MemberIssue, MemberSpent, PendingModel};
-use super::super::refs_model::{ReferenceUnits, ref_model};
-use super::super::rejected_records::{RejectedKey, RejectedRecord, rejected_lanes_match};
-use super::super::slot_actors::{ActorPhase, RawLane, SlotActor};
+use super::super::refs_model::{CleanBirth, ReferenceUnits, ref_model};
+use super::super::rejected_records::{
+    RejectedKey, RejectedRecord, rejected_lanes_match, update_rejected_lanes,
+};
+use super::super::slot_actors::{ActorPhase, RawActorRight, RawLane, SlotActor};
 use super::{
     BackingKey, BackingLedger, BackingPred, BackingState, ChargeKey, ChargeRole, ChargeTicket,
     CompletedBacking, MemberHandle, MemberKey, MemberMode, MemberSupport, MemberTicket,
@@ -409,6 +411,43 @@ impl BackingPred {
         assert(support.matches(key));
         let tracked (Tracked(handle), Tracked(old)) = state.0.transfer(key, member.value().record().unwrap(), support, &mut state.1.0, member, support);
         (old.record.tracked_unwrap(), handle)
+    }
+
+    /// Ends the raw lane of a released birth that was never rejected, once its slot is returned.
+    pub(in crate::pool::banked_lifo) proof fn finish_clean_lane(
+        tracked state: &mut BackingState, tracked right: RawActorRight, tracked clean: &CleanBirth,
+    ) -> (tracked idle: RawActorRight)
+        requires
+            Self::well_formed(*old(state), old(state).0.id()), clean.well_formed(),
+            right.instance_id() == old(state).0.catalog(), right.value().is_some(),
+            right.value().unwrap().origin == (clean.model.id(), clean.birth()),
+        ensures
+            Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
+            idle.instance_id() == right.instance_id() && idle.key() == right.key() && idle.value().is_none(),
+            final(state).1.1.0.1.value() == old(state).1.1.0.1.value(),
+    {
+        Self::project_rejected_census(*state);
+        let ghost before = Self::rejected_census(*state);
+        let ghost key = (clean.model.id(), clean.birth());
+        let ghost lane = right.value().unwrap();
+        state.1.1.0.0.observed_raw_lane(right.key(), Some(lane), &right, &state.1.1.1);
+        if state.1.0.value().rejected.dom().contains(key) {
+            state.0.live_rejection_has_origin(key, &state.1.0);
+            let tracked rejected = state.0.borrow_rejection(key, &state.1.0);
+            assert(rejected.instance_id() == clean.model.id() && rejected.key() == clean.birth());
+            clean.excludes_rejection(rejected);
+        }
+        let ghost actor = right.key();
+        let tracked idle = state.1.1.0.0.finish_raw_pin(actor, lane, right, &mut state.1.1.1);
+        let ghost after = Self::rejected_census(*state);
+        assert(before.1.get(actor) == Some(lane));
+        assert(before.1[actor].origin == key);
+        assert(after.0 == before.0);
+        assert(after.1 =~= before.1.remove(actor));
+        assert(after.1.remove(actor) =~= before.1.remove(actor));
+        update_rejected_lanes(before, after, key, Some(actor));
+        Self::seal_rejected_census(*state);
+        idle
     }
 
     /// Moves an enrolled actor whose member holds no record out of the counted members.

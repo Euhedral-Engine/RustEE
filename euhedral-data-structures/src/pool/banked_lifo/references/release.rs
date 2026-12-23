@@ -10,8 +10,8 @@ use crate::pool::banked_lifo::trusted::backings::{BackingInvariant, BackingPred}
 use crate::pool::banked_lifo::trusted::refs_history::{apply_ref_update, preserve_history_bound};
 #[cfg(verus_keep_ghost)]
 use crate::pool::banked_lifo::trusted::refs_model::{
-    EscrowRight, RawRetainer, RecordDecrement, RecordLease, ReferenceUnits, ZeroReferenceCount,
-    carries_raw, raw_unit, release_debt_cover,
+    CleanBirth, EscrowRight, RawRetainer, RecordDecrement, RecordLease, ReferenceUnits,
+    ZeroReferenceCount, carries_raw, raw_unit, release_debt_cover,
 };
 #[cfg(verus_keep_ghost)]
 use crate::pool::banked_lifo::trusted::rejected_records::{
@@ -60,7 +60,7 @@ impl ReferenceCount {
             Tracked(raw): Tracked<Option<&SlotActorCatalog>>, Ghost(actor): Ghost<Option<nat>>,
             Tracked(unspent): Tracked<Option<EscrowRight>>, Tracked(checkout): Tracked<Option<PredecessorPayment>>
             -> receipt: Tracked<(Option<(ZeroReferenceCount, RecordLease)>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>,
-                Option<RawActorRight>, Ghost<Option<RawRetainer>>, Option<RejectedHandoff>, Option<DebtCountRelease>)>
+                Option<RawActorRight>, Ghost<Option<RawRetainer>>, Option<RejectedHandoff>, Option<DebtCountRelease>, Option<CleanBirth>)>
         requires self.wf(),
             ordinary.is_some() != checkout.is_some(),
             {
@@ -111,7 +111,16 @@ impl ReferenceCount {
                 && !(receipt@.0.is_some() && receipt@.0.unwrap().0.rejected_birth().is_some()))
             &&& receipt@.2.is_some() ==> {
                 let permit = receipt@.2.unwrap();
-                permit.instance_id() == self.slot_catalog().0 && permit.key() == actor.unwrap() && permit.value().is_none()
+                &&& permit.instance_id() == self.slot_catalog().0 && permit.key() == actor.unwrap()
+                &&& permit.value() == if receipt@.0.is_some() {
+                    Some(RawLane::of(held.publication.value().binding, held.birth))
+                } else { None }
+            }
+            &&& receipt@.6.is_some() == (receipt@.2.is_some() && receipt@.0.is_some())
+            &&& receipt@.6.is_some() ==> {
+                let clean = receipt@.6.unwrap();
+                &&& clean.well_formed() && clean.birth() == held.birth
+                &&& RawLane::of(held.publication.value().binding, held.birth).origin == (clean.model.id(), held.birth)
             }
             &&& receipt@.3@.is_some() == (unspent.is_some() && before > amount)
             &&& receipt@.4.is_some() == receipt@.3@.is_some()
@@ -163,6 +172,7 @@ impl ReferenceCount {
             let ghost retained;
             let tracked handoff;
             let tracked count_release;
+            let tracked clean;
             let tracked (held, payment) = if checkout.is_some() {
                 let tracked (units, obligation) = checkout.tracked_unwrap().release_parts();
                 (units, Some(obligation))
@@ -251,12 +261,15 @@ impl ReferenceCount {
                             }
                             assert(debt.seen(event.store_message_view));
                             let published_view = state.value().start_view;
-                            let tracked (Tracked(receipt), Tracked(mut lease), Tracked(right)) = self.model.borrow().release_last(
+                            let tracked (Tracked(receipt), Tracked(mut lease), Tracked(right), Tracked(retired)) = self.model.borrow().release_last(
                                 held.token.multiset(), region, event.store_message_view, actor, &mut state, held.token,
                             );
                             charged = if actor.is_some() {
                                 let tracked mut right = right;
                                 Some(right.tracked_remove(actor.unwrap()))
+                            } else { None };
+                            clean = if actor.is_some() && !old_model.rejected {
+                                Some(CleanBirth { model: self.model.borrow().clone(), token: retired })
                             } else { None };
                             assert(lease == old_lease);
                             debt.forward(event.store_message_view, vs@);
@@ -287,13 +300,18 @@ impl ReferenceCount {
                                 Some(right.tracked_remove(actor.unwrap()))
                             } else { None };
                             zero = None;
+                            clean = None;
                         }
                         returned = if charged.is_some() {
                             let tracked right = charged.tracked_unwrap();
                             assert(right == old_model.raw[actor.unwrap()]);
                             let tracked catalog = raw.tracked_unwrap();
                             catalog.observed_raw_lane(actor.unwrap(), Some(lane), &right, &registered.1.1.1);
-                            Some(catalog.finish_raw_pin(actor.unwrap(), lane, right, &mut registered.1.1.1))
+                            if word == amount {
+                                Some(right)
+                            } else {
+                                Some(catalog.finish_raw_pin(actor.unwrap(), lane, right, &mut registered.1.1.1))
+                            }
                         } else {
                             None
                         };
@@ -324,7 +342,7 @@ impl ReferenceCount {
                             self.model.borrow().observe_rejected_raw(&state);
                             project_live_raw_lanes(&registered.1.1.0.0, &registered.1.1.1, self.model.borrow(), &state, actors);
                         }
-                        let cleared = if returned.is_some() { actor } else { None };
+                        let cleared = if returned.is_some() && word != amount { actor } else { None };
                         let next_census = BackingPred::rejected_census(registered);
                         assert(next_census.0.remove(key) =~= census.0.remove(key));
                         if cleared.is_some() {
@@ -349,7 +367,7 @@ impl ReferenceCount {
             });
             value
         }};
-        proof_with! { |= Tracked((zero, Ghost(evidence), returned, Ghost(retained), handoff, count_release)) }
+        proof_with! { |= Tracked((zero, Ghost(evidence), returned, Ghost(retained), handoff, count_release, clean)) }
         value
     }
 }

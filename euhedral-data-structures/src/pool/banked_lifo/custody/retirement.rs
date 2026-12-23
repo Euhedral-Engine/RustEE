@@ -9,6 +9,10 @@ use super::super::trusted::IdStart;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::RawActorRight;
 #[cfg(verus_keep_ghost)]
+use super::super::trusted::backings::BackingPred;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::create_open_invariant_credit;
+#[cfg(verus_keep_ghost)]
 use super::super::trusted::debt_calls::DebtPayment;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::id_model::IdRelease;
@@ -33,6 +37,8 @@ use euhedral_weak_memory::atomic_weak::group_view_history;
 use euhedral_weak_memory::thread_view::ThreadView;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
+#[cfg(verus_keep_ghost)]
+use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
@@ -196,7 +202,20 @@ impl BankedLifo {
             proof_with! { Tracked(vs), Tracked(zero), Tracked(slot), Tracked(records), Tracked(retired), Tracked(self.backing.borrow()) => Tracked(returned) }
             record.return_slot(&self.free_records, id);
             proof_decl! {
-                let tracked ready_right = if returned.3.is_some() { returned.3 } else { released.2 };
+                let tracked ready_right = if returned.3.is_some() {
+                    returned.3
+                } else if released.2.is_some() {
+                    let tracked credit = create_open_invariant_credit();
+                    let tracked backing = self.backing.borrow();
+                    let tracked clean = released.6.tracked_unwrap();
+                    let tracked right = released.2.tracked_unwrap();
+                    let tracked finished;
+                    open_atomic_invariant_in_proof!(credit => backing.inner() => registered => {
+                        BackingPred::opened(backing.constant(), &registered);
+                        finished = BackingPred::finish_clean_lane(&mut registered, right, &clean);
+                    });
+                    Some(finished)
+                } else { None };
                 let ghost returned_at = Some((returned.0@, entered));
                 let tracked debt_release = if released.5.is_some() {
                     let tracked count = released.5.tracked_unwrap();
