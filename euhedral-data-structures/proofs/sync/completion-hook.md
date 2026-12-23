@@ -72,24 +72,24 @@ The promise: a callback that a registration accepts runs exactly once, after
 the first fire began, on whichever call finds it, and a refused callback comes
 back unrun. `accepted_ran_once_refused_never` in `verus/wake.rs` states it for
 a client of the verified generic protocol. The client passes the hook, the
-decision a `Hook::register` returned, the receipt the first `Hook::fire`
-returned, and the `Runs` that any `register` or `fire` returned. It gets the
-terminal cut and learns:
+value it offered with the decision and the `Offer` that `Hook::register`
+returned for it, the receipt the first `Hook::fire` returned, and what any one
+`register` or `fire` returned about the callback it ran: the `Runs`, the value
+and id in `called`, and the `Ran` token, which holds the `Offer` of that value.
+It gets the terminal cut and learns:
 
 - Accepted: if the cut has no active operation and sees the slot free, the cut
   carries the `Runs` token of a finished operation that ran the callback. The
-  `Runs` the client passed contains the callback exactly when it belongs to
-  that same operation. Asking this of each returned `Runs` shows that one call
-  ran the callback and no other did.
+  call the client passed is that operation exactly when it ran the offered
+  value under the offered id. Asking this of each call shows that one call ran
+  the callback, with the value that was offered, and no other did. This holds
+  also when the call that ran it is not the one that offered it.
 - Refused: the `Runs` the client passed does not contain the callback. This
   needs no cut.
 
 A callback is named by the id of the registration that offered it. `called` in
 the result of `register` and `fire` gives the id together with the value the
 runner was called with, and the `Runs` of the call holds exactly that id.
-When a registration runs its own callback, its contract also says that the
-value is the one offered. When another call runs it, the contract gives only
-the id, not that the value equals the one offered.
 
 What the pieces say:
 
@@ -100,6 +100,12 @@ What the pieces say:
   operation can finish only when it holds no callback. So a body that takes a
   callback and abandons the operation does not verify. A body could still open
   a second right on purpose and abandon an operation begun with that one.
+- An id names one value. Beginning a registration hands out a fresh id and
+  binds it, in the same transition, to the value offered. No other transition
+  binds an id, and a binding never changes. The persistent `Offer` token states
+  the binding. The slot's contract requires it of the callback stored there, so
+  it travels with the callback to whichever call runs it, and two `Offer`
+  tokens for one id name equal values.
 - A refusal has a reason. A refused registration returns its callback
   unchanged together with evidence of one of two things: the slot held another
   callback (its permit is the occupant), or the registration's claim failed and

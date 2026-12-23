@@ -43,8 +43,8 @@ use progress_journal::TraceReceipt as RecordedCall;
 #[cfg(verus_keep_ghost)]
 use progress_machine::{
     Call, CallState, FirstClaim, FirstFireReceipt, FirstGate, Instance as ProgressInstance,
-    Invoked, Pending, Phase, Placed, ProgressInvariant, ProgressSeed, RegistrationDecision,
-    RegistrationStart, Runs, Submission,
+    Invoked, MaybeRan, Offer, Pending, Phase, Placed, ProgressInvariant, ProgressSeed, Ran,
+    RegistrationDecision, RegistrationStart, Runs, Submission,
 };
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type ProgressInstance = ();
@@ -54,6 +54,10 @@ type Call = ();
 type Pending = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type Submission = ();
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+type Offer<T> = std::marker::PhantomData<T>;
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+type MaybeRan<T> = std::marker::PhantomData<T>;
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type RegistrationStart = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
@@ -239,11 +243,12 @@ impl CompletionHook {
         #[cfg(not(loom))]
         {
             let mut call = self.protocol.fired.progress().open_call();
-            let (ticket, submission, site, started) = registration::start_registration(
+            let (ticket, submission, offer, site, started) = registration::start_registration(
                 &self.protocol.fired,
                 registration::lend_call(&mut call),
+                registration::ghost_of(&callback),
             );
-            let offered = registration::Entry::new(callback, submission);
+            let offered = registration::Entry::new(callback, submission, offer);
             self.register_with_view(
                 slot,
                 offered,

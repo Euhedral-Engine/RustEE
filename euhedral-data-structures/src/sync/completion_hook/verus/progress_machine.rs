@@ -16,6 +16,9 @@ use verus_state_machines_macros::tokenized_state_machine;
 use vstd::invariant::InvariantPredicate;
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
+use vstd::resource::Loc;
+use vstd::resource::frac::FracGhost;
+use vstd::shared::Shared;
 use vstd::tokens::InstanceId;
 
 verus! {
@@ -107,6 +110,9 @@ tokenized_state_machine!(CompletionProgress {
         #[sharding(persistent_set)]
         pub registrations: Set<nat>,
 
+        #[sharding(persistent_map)]
+        pub offers: Map<nat, Loc>,
+
         #[sharding(persistent_set)]
         pub decisions: Set<(nat, bool)>,
 
@@ -150,6 +156,7 @@ tokenized_state_machine!(CompletionProgress {
             init awaiting_callback = Set::empty();
             init outcomes = Map::empty();
             init registrations = Set::empty();
+            init offers = Map::empty();
             init decisions = Set::empty();
             init first_fires = Set::empty();
             init first_gate = Some(());
@@ -169,12 +176,13 @@ tokenized_state_machine!(CompletionProgress {
     }
 
     transition! {
-        begin_registration() {
+        begin_registration(offered: Loc) {
             remove calls -= { CallState::idle() };
             add calls += { CallState::busy(pre.next) };
             add pending += set { (pre.next, Phase::Registering) };
             add callbacks += set { pre.next };
             add registrations (union)= set { pre.next };
+            add offers (union)= [pre.next => offered];
             add hands += [pre.next => Set::empty().insert(pre.next)];
             add ran_by += [pre.next => Set::empty()];
             update hand_contents = pre.hand_contents.insert(pre.next, Set::empty().insert(pre.next));
@@ -531,6 +539,11 @@ tokenized_state_machine!(CompletionProgress {
     }
 
     #[invariant]
+    pub fn offers_have_issued_ids(&self) -> bool {
+        forall|id: nat| #[trigger] self.offers.dom().contains(id) ==> id < self.next
+    }
+
+    #[invariant]
     pub fn decisions_match_outcomes(&self) -> bool {
         &&& forall|id: nat| #[trigger] self.decisions.contains((id, true))
             ==> self.completed.dom().contains(id) && self.registrations.contains(id) && !self.decisions.contains((id, false))
@@ -557,7 +570,7 @@ tokenized_state_machine!(CompletionProgress {
     fn open_call_inductive(pre: Self, post: Self) {}
 
     #[inductive(begin_registration)]
-    fn begin_registration_inductive(pre: Self, post: Self) {
+    fn begin_registration_inductive(pre: Self, post: Self, offered: Loc) {
         assert forall|id: nat| #[trigger] post.active_ids.contains(id)
             implies exists|phase: Phase| #[trigger] post.active.contains((id, phase)) by {
             let phase = if id == pre.next { Phase::Registering } else {
@@ -688,6 +701,53 @@ impl Pending {
     pub open spec fn callbacks(&self) -> Set<nat> { self.held.value() }
 
     pub open spec fn ran(&self) -> Set<nat> { self.ran.value() }
+}
+
+/// Which value was offered under one callback id. The transition that hands out the id names the
+/// agreement on its value, so an id has one value for good.
+#[verifier::reject_recursive_types(T)]
+pub tracked struct Offer<T> {
+    pub tracked name: CompletionProgress::offers,
+    pub tracked value: Shared<FracGhost<T>>,
+}
+
+impl<T> Offer<T> {
+    pub open spec fn names(&self, ledger: InstanceId, id: nat, value: T) -> bool {
+        &&& self.name.instance_id() == ledger
+        &&& self.name.key() == id
+        &&& self.name.value() == self.value@.id()
+        &&& self.value@@ == value
+    }
+
+    pub proof fn duplicate(tracked &self) -> (tracked copy: Self)
+        ensures forall|ledger: InstanceId, id: nat, value: T| #[trigger] copy.names(ledger, id, value) == self.names(ledger, id, value),
+    {
+        Offer { name: self.name.clone(), value: self.value.clone() }
+    }
+
+    /// Two offers under one id of one ledger name the same value.
+    pub proof fn agree(tracked &self, tracked other: &Self, ledger: InstanceId, id: nat, a: T, b: T)
+        requires self.names(ledger, id, a), other.names(ledger, id, b),
+        ensures a == b,
+    {
+        self.name.agree(&other.name);
+        self.value.borrow().agree(other.value.borrow());
+    }
+}
+
+/// Shows that a runner was called for one callback id, and which value that id names.
+#[verifier::reject_recursive_types(T)]
+pub tracked struct Ran<T> {
+    pub tracked receipt: Invoked,
+    pub tracked offer: Offer<T>,
+}
+
+/// The [`Ran`] token of a call that may have run nothing.
+pub type MaybeRan<T> = Option<Ran<T>>;
+
+impl<T> Ran<T> {
+    pub open spec fn instance_id(&self) -> InstanceId { self.receipt.instance_id() }
+    pub open spec fn element(&self) -> nat { self.receipt.element() }
 }
 
 pub(super) type Submission = CompletionProgress::callbacks;

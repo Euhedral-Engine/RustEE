@@ -1,10 +1,10 @@
 // verus: proven
 //! Recheck and retry obligations at a final fenced unlock.
 
-use super::ProtocolKey;
 use super::fired::FiredFlag;
-use super::progress::{FirstFireReceipt, RegistrationDecision, Runs};
+use super::progress::{FirstFireReceipt, Offer, RegistrationDecision, Runs};
 use super::registration::{Entry, FireTrace, Hook, RecheckTrace};
+use super::{ProtocolKey, Ran};
 use crate::sync::ClaimCell;
 use crate::sync::claim_cell::ReleaseOwner;
 use crate::sync::claim_cell::ownership::{
@@ -378,35 +378,49 @@ pub(super) proof fn sample_terminal<T>(
     sampled
 }
 
-/// Accepted runs exactly once, refused never. `decision` is what a `register` returned, `first`
-/// what the first `fire` returned, and `returned` the runs of any `register` or `fire`.
+/// Accepted runs exactly once and as offered, refused never. `decision` and `offer` are what a
+/// `register` of `offered` returned, `first` what the first `fire` returned, and `returned`,
+/// `called` and `ran` what any one `register` or `fire` returned.
 pub(super) proof fn accepted_ran_once_refused_never<T>(
     tracked hook: &Hook<T>,
     tracked slot_credit: OpenInvariantCredit,
     tracked ledger_credit: OpenInvariantCredit,
+    offered: T,
     tracked decision: &RegistrationDecision,
+    tracked offer: &Offer<T>,
     tracked first: &FirstFireReceipt,
     tracked returned: &Runs,
+    called: Option<(T, nat)>,
+    tracked ran: Option<&Ran<T>>,
 ) -> (tracked cut: TerminalCut<Option<Entry<T>>>)
     requires
         hook.wf(),
         decision.instance_id() == hook.fired.ledger().id(),
+        offer.names(hook.fired.ledger().id(), decision.element().0, offered),
         first.instance_id() == hook.fired.ledger().id(),
         returned.instance_id() == hook.fired.ledger().id(),
+        returned.value() == if called.is_some() { Set::empty().insert(called.unwrap().1) } else { Set::empty() },
+        ran.is_some() == called.is_some(),
+        ran.is_some() ==> ran.unwrap().offer.names(hook.fired.ledger().id(), called.unwrap().1, called.unwrap().0),
     ensures
         !decision.element().1 ==> !returned.value().contains(decision.element().0),
+        returned.value().contains(decision.element().0) ==> called == Some((offered, decision.element().0)),
         decision.element().1 && cut.active.is_empty() && cut.payload.is_some() ==> {
             &&& cut.run.is_some()
             &&& cut.run.unwrap().instance_id() == hook.fired.ledger().id()
             &&& cut.completed.contains(cut.run.unwrap().key())
             &&& cut.run.unwrap().value().contains(decision.element().0)
-            &&& returned.value().contains(decision.element().0) <==> returned.key() == cut.run.unwrap().key()
+            &&& returned.key() == cut.run.unwrap().key() <==> called == Some((offered, decision.element().0))
         },
     opens_invariants [hook.fired.namespace(), hook.slot.namespace()]
 {
     let tracked cut = sample_terminal(&hook.fired, &hook.slot, slot_credit, ledger_credit, Some(decision), Some(first));
     hook.fired.protocol_key_agrees();
     let tracked ledger = hook.fired.tracked_ledger();
+    if returned.value().contains(decision.element().0) {
+        let (value, id) = called.unwrap();
+        offer.agree(&ran.tracked_unwrap().offer, ledger.id(), id, offered, value);
+    }
     if decision.element().1 {
         if cut.run.is_some() {
             ledger.ran_once(decision.element().0, cut.run.tracked_borrow(), returned);

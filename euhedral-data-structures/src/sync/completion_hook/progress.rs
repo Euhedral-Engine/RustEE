@@ -4,15 +4,17 @@
 #[cfg(verus_keep_ghost)]
 use super::CallState;
 #[cfg(verus_keep_ghost)]
+use super::Ran;
+#[cfg(verus_keep_ghost)]
 use super::progress_journal::{CompletedCalls, TraceJournal, copy_call, save_call, saved_contents};
 #[cfg(verus_keep_ghost)]
 use super::progress_machine::{CompletionProgress, advances};
 use super::registration::Entry;
 #[cfg(verus_keep_ghost)]
-use super::registration::{callback_set, identity};
+use super::registration::{callback_set, identity, valid_callback};
 pub(super) use super::{
-    Call, FirstClaim, FirstFireReceipt, FirstGate, Invoked, Pending, Placed, RecordedCall,
-    RegistrationDecision, RegistrationStart, Runs, Submission,
+    Call, FirstClaim, FirstFireReceipt, FirstGate, Invoked, MaybeRan, Offer, Pending, Placed,
+    RecordedCall, RegistrationDecision, RegistrationStart, Runs, Submission,
 };
 use super::{Phase, ProgressInstance, ProgressInvariant, ProgressSeed, ProtocolKey};
 #[cfg(verus_keep_ghost)]
@@ -31,13 +33,17 @@ use vstd::open_atomic_invariant;
 use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
+use vstd::resource::frac::FracGhost;
+#[cfg(verus_keep_ghost)]
+use vstd::shared::Shared;
+#[cfg(verus_keep_ghost)]
 use vstd::tokens::InstanceId;
 #[cfg(verus_keep_ghost)]
 use vstd::tokens::UniqueElementToken;
 
 verus! {
 
-type StartedRegistration = (Tracked<Pending>, Tracked<Submission>, Tracked<ReleaseSite>, Tracked<RegistrationStart>);
+pub(super) type StartedRegistration<T> = (Tracked<Pending>, Tracked<Submission>, Tracked<Offer<T>>, Tracked<ReleaseSite>, Tracked<RegistrationStart>);
 type ReturningRegistration = (RegistrationStart, Option<Submission>);
 type FinishedOperation = (Tracked<Option<RegistrationDecision>>, Tracked<Option<FirstFireReceipt>>, Tracked<Runs>);
 
@@ -52,7 +58,7 @@ pub(super) struct Progress {
     inv: Tracked<ProgressInvariant>,
 }
 
-type Delivered<R, T> = (R, Ghost<Option<(T, nat)>>, Tracked<Pending>, Tracked<Option<Invoked>>);
+type Delivered<R, T> = (R, Ghost<Option<(T, nat)>>, Tracked<Pending>, Tracked<MaybeRan<T>>);
 
 impl Progress {
     pub closed spec fn wf(&self) -> bool {
@@ -109,7 +115,7 @@ impl Progress {
         let tracked (
             Tracked(instance), Tracked(next), Tracked(active), Tracked(active_ids), Tracked(completed), _, _,
             _, Tracked(hands), Tracked(stored), _, Tracked(awaiting), Tracked(outcomes), _, _, _,
-            Tracked(gate), _, _, _, _, _,
+            _, Tracked(gate), _, _, _, _, _,
         ) = CompletionProgress::Instance::empty();
         let tracked journal: TraceJournal = Map::tracked_empty();
         let tracked (Tracked(sites), Tracked(issued), _, _) = ReleaseSites::Instance::initialize();
@@ -234,8 +240,8 @@ impl Progress {
     }
 
     #[inline]
-    pub(super) fn begin_registration(&self, Tracked(call): Tracked<&mut Call>)
-        -> ((operation, submission, site, started): StartedRegistration)
+    pub(super) fn begin_registration<T>(&self, Tracked(call): Tracked<&mut Call>, Ghost(offered): Ghost<T>)
+        -> ((operation, submission, offer, site, started): StartedRegistration<T>)
         requires self.wf(), self.call_is(*old(call), CallState::idle()),
         ensures
             self.call_is(*final(call), CallState::busy(operation@.element().0)),
@@ -245,6 +251,7 @@ impl Progress {
             operation@.ran().is_empty(),
             self.owns_submission(submission@),
             submission@.element() == operation@.element().0,
+            offer@.names(self.id(), operation@.element().0, offered),
             site@.wf(),
             site@.instance.id() == self.registry(),
             site@.site.element() == operation@.element().0,
@@ -255,23 +262,26 @@ impl Progress {
     {
         let tracked operation;
         let tracked submission;
+        let tracked offer;
         let tracked site;
         let tracked started;
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
             proof {
                 let tracked idle = self.take_call(call);
-                let tracked (Tracked(busy), Tracked(op), Tracked(hand), Tracked(item), Tracked(registration), Tracked(ran)) = self.instance.borrow().begin_registration(
-                    &mut state.0.0.0, &mut state.0.0.1, &mut state.0.1.0, idle, &mut state.1.1.0.0, &mut state.1.0.0.0.0,
+                let tracked value = Shared::new(FracGhost::new(offered));
+                let tracked (Tracked(busy), Tracked(op), Tracked(hand), Tracked(item), Tracked(registration), Tracked(name), Tracked(ran)) = self.instance.borrow().begin_registration(
+                    value@.id(), &mut state.0.0.0, &mut state.0.0.1, &mut state.0.1.0, idle, &mut state.1.1.0.0, &mut state.1.0.0.0.0,
                 );
                 let tracked permit = self.sites.borrow().open(&mut state.1.0.1);
                 site = ReleaseSite { instance: self.sites.borrow().clone(), site: permit };
                 *call = busy;
                 operation = Pending { phase: op, held: hand, ran };
                 submission = item;
+                offer = Offer { name, value };
                 started = registration;
             }
         });
-        (Tracked(operation), Tracked(submission), Tracked(site), Tracked(started))
+        (Tracked(operation), Tracked(submission), Tracked(offer), Tracked(site), Tracked(started))
     }
 
     #[inline]
@@ -710,6 +720,7 @@ impl Progress {
             self.owns(ticket@),
             pending.is_some() ==> (*claim).is_some() && (*claim).unwrap().instance_id() == self.id(),
             ticket@.element().1 == if pending.is_some() { Phase::Invoking } else { Phase::Returning },
+            valid_callback(self.id(), pending),
             pending.is_some() ==> {
                 &&& self.owns_submission(pending.unwrap().permit())
                 &&& ticket@.callbacks().contains(pending.unwrap().permit().element())
@@ -727,6 +738,7 @@ impl Progress {
             receipt@.is_some() ==> {
                 &&& receipt@.unwrap().instance_id() == self.id()
                 &&& receipt@.unwrap().element() == pending.unwrap().permit().element()
+                &&& receipt@.unwrap().offer.names(self.id(), called@.unwrap().1, called@.unwrap().0)
             },
         opens_invariants any
     {
@@ -734,7 +746,7 @@ impl Progress {
             let entry = pending.unwrap();
             let ghost id = entry.permit().element();
             let ghost whole = entry;
-            let (value, permit) = entry.into_parts();
+            let (value, permit, Tracked(offer)) = entry.into_parts();
             let ghost invoked = value;
             let ghost witness = runner;
             runner(value);
@@ -742,7 +754,7 @@ impl Progress {
                 ticket, permit, Tracked(claim.tracked_borrow()), Ghost(witness), Ghost(whole),
             );
             let ticket = self.advance(ticket, Ghost(Phase::Returning));
-            (result, Ghost(Some((invoked, id))), ticket, Tracked(Some(receipt)))
+            (result, Ghost(Some((invoked, id))), ticket, Tracked(Some(Ran { receipt, offer })))
         } else {
             (result, Ghost(None), ticket, Tracked(None))
         }

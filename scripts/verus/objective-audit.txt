@@ -268,8 +268,10 @@ euhedral-data-structures/src/sync/completion_hook/verus/progress_journal.rs Rech
 euhedral-data-structures/src/sync/completion_hook/verus/progress_journal.rs TraceReceipt objective
 euhedral-data-structures/src/sync/completion_hook/verus/progress_machine.rs CallState objective
 euhedral-data-structures/src/sync/completion_hook/verus/progress_machine.rs Phase objective
+euhedral-data-structures/src/sync/completion_hook/verus/progress_machine.rs Offer objective
 euhedral-data-structures/src/sync/completion_hook/verus/progress_machine.rs Pending objective
 euhedral-data-structures/src/sync/completion_hook/verus/progress_machine.rs ProgressSeed objective
+euhedral-data-structures/src/sync/completion_hook/verus/progress_machine.rs Ran objective
 euhedral-data-structures/src/sync/completion_hook/verus/protocol_key.rs ProtocolKey objective
 euhedral-data-structures/src/sync/completion_hook/verus/wake.rs TerminalCut objective
 euhedral-data-structures/src/sync/owned/trusted.rs RawCell objective

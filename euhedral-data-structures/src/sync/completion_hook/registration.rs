@@ -6,8 +6,8 @@ use super::{CallState, Phase, ProtocolKey, progress::RecordedCall};
 use super::{
     fired::FiredFlag,
     progress::{
-        Call, FirstClaim, FirstFireReceipt, Invoked, Pending, Placed, Progress,
-        RegistrationDecision, RegistrationStart, Runs, Submission,
+        Call, FirstClaim, FirstFireReceipt, MaybeRan, Offer, Pending, Placed, Progress,
+        RegistrationDecision, RegistrationStart, Runs, StartedRegistration, Submission,
     },
     slot,
 };
@@ -32,7 +32,7 @@ use vstd::tokens::UniqueElementToken;
 verus! {
 
 type RegistrationBeginning<'a, T> = (
-    Registration<'a, T>, Tracked<ViewSeen>, Tracked<Pending>, Tracked<Submission>, Tracked<ReleaseSite>,
+    Registration<'a, T>, Tracked<ViewSeen>, Tracked<Pending>, Tracked<Submission>, Tracked<Offer<T>>, Tracked<ReleaseSite>,
     Tracked<RegistrationStart>, Tracked<Evidence>,
 );
 type PreparedRegistration<T> = (
@@ -45,11 +45,14 @@ type PreparedFire<T> = (
 type Installed<T> = (Result<(), Entry<T>>, Tracked<Pending>, Tracked<Option<Placed>>);
 type Invocation<T> = Ghost<Option<(T, nat)>>;
 type FireResult<T> = (
-    bool, Invocation<T>, Tracked<Option<FirstFireReceipt>>, Tracked<Option<Invoked>>, Tracked<Option<Already>>, Tracked<Runs>,
+    bool, Invocation<T>, Tracked<Option<FirstFireReceipt>>, Tracked<MaybeRan<T>>, Tracked<Option<Already>>, Tracked<Runs>,
 );
-type Registered<T> = (Result<(), T>, Invocation<T>, Tracked<RegistrationDecision>, Tracked<Option<Invoked>>, Tracked<Runs>);
+type Registered<T> = (
+    Result<(), T>, Invocation<T>, Tracked<RegistrationDecision>, Tracked<MaybeRan<T>>, Tracked<Runs>,
+);
 type Registering<T> = (
-    Result<(), T>, Tracked<RegistrationDecision>, Tracked<Evidence>, Invocation<T>, Tracked<Option<Invoked>>, Tracked<Runs>,
+    Result<(), T>, Tracked<RegistrationDecision>, Tracked<Evidence>, Invocation<T>, Tracked<MaybeRan<T>>, Tracked<Runs>,
+    Tracked<Offer<T>>,
 );
 
 #[allow(dead_code, reason = "the trace is erased in native builds")]
@@ -183,6 +186,7 @@ impl RecheckTrace {
 pub(super) struct Entry<T> {
     value: T,
     permit: Tracked<Submission>,
+    offer: Tracked<Offer<T>>,
 }
 
 impl<T> Entry<T> {
@@ -194,22 +198,26 @@ impl<T> Entry<T> {
         self.permit@
     }
 
-    #[inline]
-    pub(super) fn new(value: T, permit: Tracked<Submission>) -> (entry: Self)
-        ensures entry.value() == value, entry.permit() == permit@,
-        opens_invariants none
-        no_unwind
-    {
-        Self { value, permit }
+    pub(super) closed spec fn offer(&self) -> Offer<T> {
+        self.offer@
     }
 
     #[inline]
-    pub(super) fn into_parts(self) -> (parts: (T, Tracked<Submission>))
-        ensures parts.0 == self.value(), parts.1@ == self.permit(),
+    pub(super) fn new(value: T, permit: Tracked<Submission>, offer: Tracked<Offer<T>>) -> (entry: Self)
+        ensures entry.value() == value, entry.permit() == permit@, entry.offer() == offer@,
         opens_invariants none
         no_unwind
     {
-        (self.value, self.permit)
+        Self { value, permit, offer }
+    }
+
+    #[inline]
+    pub(super) fn into_parts(self) -> (parts: (T, Tracked<Submission>, Tracked<Offer<T>>))
+        ensures parts.0 == self.value(), parts.1@ == self.permit(), parts.2@ == self.offer(),
+        opens_invariants none
+        no_unwind
+    {
+        (self.value, self.permit, self.offer)
     }
 }
 
@@ -235,7 +243,11 @@ pub(super) struct Hook<T> {
 }
 
 pub(super) open spec fn valid_callback<T>(owner: InstanceId, item: Option<Entry<T>>) -> bool {
-    item.is_some() ==> item.unwrap().permit().instance_id() == owner
+    item.is_some() ==> {
+        let entry = item.unwrap();
+        &&& entry.permit().instance_id() == owner
+        &&& entry.offer().names(owner, entry.permit().element(), entry.value())
+    }
 }
 
 impl<T> Hook<T> {
@@ -273,7 +285,7 @@ impl<T> Hook<T> {
 
     #[inline]
     pub(super) fn register<C: FnOnce(T)>(&self, offered: T, runner: C)
-        -> ((result, decision, evidence, called, invoked, runs): Registering<T>)
+        -> ((result, decision, evidence, called, invoked, runs, offer): Registering<T>)
         requires self.wf(), forall|callback: T| #[trigger] call_requires(runner, (callback,)),
         ensures
             result.is_err() ==> result.unwrap_err() == offered,
@@ -292,11 +304,13 @@ impl<T> Hook<T> {
             invoked@.is_some() ==> {
                 &&& invoked@.unwrap().instance_id() == self.fired.ledger().id()
                 &&& invoked@.unwrap().element() == called@.unwrap().1
+                &&& invoked@.unwrap().offer.names(self.fired.ledger().id(), called@.unwrap().1, called@.unwrap().0)
                 &&& evidence@.fired(self.fired.ledger().id())
             },
             runs@.instance_id() == self.fired.ledger().id(),
             runs@.key() == decision@.element().0,
             runs@.value() == if called@.is_some() { Set::empty().insert(called@.unwrap().1) } else { Set::empty() },
+            offer@.names(self.fired.ledger().id(), decision@.element().0, offered),
         opens_invariants any
     {
         let Tracked(mut call) = self.fired.progress().open_call();
@@ -317,6 +331,7 @@ impl<T> Hook<T> {
             invoked@.is_some() ==> {
                 &&& invoked@.unwrap().instance_id() == self.fired.ledger().id()
                 &&& invoked@.unwrap().element() == called@.unwrap().1
+                &&& invoked@.unwrap().offer.names(self.fired.ledger().id(), called@.unwrap().1, called@.unwrap().0)
             },
             runs@.instance_id() == self.fired.ledger().id(),
             runs@.value() == if called@.is_some() { Set::empty().insert(called@.unwrap().1) } else { Set::empty() },
@@ -330,7 +345,7 @@ impl<T> Hook<T> {
     /// Does the one operation of a `register`: it is handed an idle right and must give it back done.
     #[inline]
     pub(super) fn register_call<C: FnOnce(T)>(&self, offered: T, runner: C, Tracked(call): Tracked<&mut Call>)
-        -> ((result, decision, evidence, called, invoked, runs): Registering<T>)
+        -> ((result, decision, evidence, called, invoked, runs, offer): Registering<T>)
         requires self.wf(), self.fired.ledger().call_is(*old(call), CallState::idle()), forall|callback: T| #[trigger] call_requires(runner, (callback,)),
         ensures
             self.fired.ledger().call_is(*final(call), CallState::done(runs@.key())),
@@ -350,16 +365,19 @@ impl<T> Hook<T> {
             invoked@.is_some() ==> {
                 &&& invoked@.unwrap().instance_id() == self.fired.ledger().id()
                 &&& invoked@.unwrap().element() == called@.unwrap().1
+                &&& invoked@.unwrap().offer.names(self.fired.ledger().id(), called@.unwrap().1, called@.unwrap().0)
                 &&& evidence@.fired(self.fired.ledger().id())
             },
             runs@.instance_id() == self.fired.ledger().id(),
             runs@.key() == decision@.element().0,
             runs@.value() == if called@.is_some() { Set::empty().insert(called@.unwrap().1) } else { Set::empty() },
+            offer@.names(self.fired.ledger().id(), decision@.element().0, offered),
         opens_invariants any
     {
         let mut order = LocalOrder::begin();
-        let (decision, view, ticket, submission, site, started, Tracked(begun)) = begin(&self.fired, &self.slot, &mut order, Tracked(&mut *call));
-        let entry = Entry::new(offered, submission);
+        let (decision, view, ticket, submission, Tracked(offer), site, started, Tracked(begun)) =
+            begin(&self.fired, &self.slot, &mut order, Tracked(&mut *call), Ghost(offered));
+        let entry = Entry::new(offered, submission, Tracked(offer.duplicate()));
         let progress = self.fired.progress();
         proof {
             progress.submission_owner_agrees(entry.permit());
@@ -395,7 +413,7 @@ impl<T> Hook<T> {
                 )
             }
         };
-        (result, completed, Tracked(evidence), called, invoked, runs)
+        (result, completed, Tracked(evidence), called, invoked, runs, Tracked(offer))
     }
 
     /// Does the one operation of a `fire`: it is handed an idle right and must give it back done.
@@ -414,6 +432,7 @@ impl<T> Hook<T> {
             invoked@.is_some() ==> {
                 &&& invoked@.unwrap().instance_id() == self.fired.ledger().id()
                 &&& invoked@.unwrap().element() == called@.unwrap().1
+                &&& invoked@.unwrap().offer.names(self.fired.ledger().id(), called@.unwrap().1, called@.unwrap().0)
             },
             runs@.instance_id() == self.fired.ledger().id(),
             runs@.value() == if called@.is_some() { Set::empty().insert(called@.unwrap().1) } else { Set::empty() },
@@ -442,7 +461,8 @@ pub(super) fn begin<'a, T>(
     slot: &'a ClaimCell<Option<Entry<T>>>,
     order: &mut LocalOrder,
     Tracked(call): Tracked<&mut Call>,
-) -> ((decision, view, ticket, submission, site, started, evidence): RegistrationBeginning<'a, T>)
+    Ghost(offered): Ghost<T>,
+) -> ((decision, view, ticket, submission, offer, site, started, evidence): RegistrationBeginning<'a, T>)
     requires
         fired.ledger().call_is(*old(call), CallState::idle()),
         fired.wf(),
@@ -453,6 +473,7 @@ pub(super) fn begin<'a, T>(
         fired.ledger().owns(ticket@),
         fired.ledger().owns_submission(submission@),
         submission@.element() == ticket@.element().0,
+        offer@.names(fired.ledger().id(), submission@.element(), offered),
         ticket@.callbacks() == Set::empty().insert(submission@.element()),
         ticket@.ran().is_empty(),
         site@.wf(),
@@ -471,24 +492,24 @@ pub(super) fn begin<'a, T>(
     opens_invariants [fired.namespace(), slot.namespace()]
     no_unwind
 {
-    let (ticket, submission, site, started) = start_registration(fired, Tracked(call));
+    let (ticket, submission, offer, site, started) = start_registration(fired, Tracked(call), Ghost(offered));
     let tracked mut view = ViewSeen::new();
     let (already, _, _, Tracked(fire_claim)) = fired.recheck(order, Tracked(&mut view));
     if already {
         let ticket = fired.progress().advance(ticket, Ghost(Phase::Invoking));
         let tracked evidence = Evidence { claim: fire_claim, occupant: None, failed: None, attempt: None, read: None };
-        return (Registration::Run, Tracked(view), ticket, submission, site, started, Tracked(evidence));
+        return (Registration::Run, Tracked(view), ticket, submission, offer, site, started, Tracked(evidence));
     }
     let (claim, Ghost(attempt), Tracked(claimed_by), Tracked(failed)) = slot.try_claim_event(order, Tracked(&mut view));
     if let Some(guard) = claim {
         let tracked evidence = Evidence { claim: None, occupant: None, failed: None, attempt: None, read: None };
-        return (Registration::Held(guard), Tracked(view), ticket, submission, site, started, Tracked(evidence));
+        return (Registration::Held(guard), Tracked(view), ticket, submission, offer, site, started, Tracked(evidence));
     }
     let (already, Ghost(read), Tracked(read_by), Tracked(fire_claim)) = fired.recheck(order, Tracked(&mut view));
     if already {
         let ticket = fired.progress().advance(ticket, Ghost(Phase::Invoking));
         let tracked evidence = Evidence { claim: fire_claim, occupant: None, failed: None, attempt: None, read: None };
-        (Registration::Run, Tracked(view), ticket, submission, site, started, Tracked(evidence))
+        (Registration::Run, Tracked(view), ticket, submission, offer, site, started, Tracked(evidence))
     } else {
         let ticket = fired.progress().advance(ticket, Ghost(Phase::Returning));
         proof {
@@ -499,7 +520,7 @@ pub(super) fn begin<'a, T>(
         let tracked evidence = Evidence {
             claim: None, occupant: None, failed, attempt: Some(attempt), read: Some(read),
         };
-        (Registration::Refused, Tracked(view), ticket, submission, site, started, Tracked(evidence))
+        (Registration::Refused, Tracked(view), ticket, submission, offer, site, started, Tracked(evidence))
     }
 }
 
@@ -724,8 +745,8 @@ pub(super) fn prepare_fire<T>(
 }
 
 #[inline]
-pub(super) fn start_registration(fired: &FiredFlag, Tracked(call): Tracked<&mut Call>)
-    -> ((ticket, submission, site, started): (Tracked<Pending>, Tracked<Submission>, Tracked<ReleaseSite>, Tracked<RegistrationStart>))
+pub(super) fn start_registration<T>(fired: &FiredFlag, Tracked(call): Tracked<&mut Call>, Ghost(offered): Ghost<T>)
+    -> ((ticket, submission, offer, site, started): StartedRegistration<T>)
     requires fired.wf(), fired.ledger().call_is(*old(call), CallState::idle()),
     ensures
         fired.ledger().call_is(*final(call), CallState::busy(ticket@.element().0)),
@@ -733,6 +754,7 @@ pub(super) fn start_registration(fired: &FiredFlag, Tracked(call): Tracked<&mut 
         ticket@.element().1 == Phase::Registering,
         fired.ledger().owns_submission(submission@),
         submission@.element() == ticket@.element().0,
+        offer@.names(fired.ledger().id(), submission@.element(), offered),
         ticket@.callbacks() == Set::empty().insert(submission@.element()),
         ticket@.ran().is_empty(),
         site@.wf(),
@@ -743,7 +765,7 @@ pub(super) fn start_registration(fired: &FiredFlag, Tracked(call): Tracked<&mut 
     opens_invariants [fired.namespace()]
     no_unwind
 {
-    fired.progress().begin_registration(Tracked(call))
+    fired.progress().begin_registration(Tracked(call), Ghost(offered))
 }
 
 pub(super) proof fn acquired_firing_message<T>(
@@ -887,6 +909,16 @@ pub(super) fn lend_call(_call: &mut Tracked<Call>) -> (lent: Tracked<&mut Call>)
 }
 
 #[inline]
+#[allow(dead_code, reason = "used by the test-only native entry")]
+pub(super) fn ghost_of<T>(_value: &T) -> (value: Ghost<T>)
+    ensures value@ == *_value,
+    opens_invariants none
+    no_unwind
+{
+    Ghost(*_value)
+}
+
+#[inline]
 pub(super) fn unused_site(Tracked(site): Tracked<ReleaseSite>) -> (recorded: Tracked<RecordedSite>)
     requires site.wf(),
     ensures recorded@.instance_id() == site.instance.id(), recorded@.element() == (site.site.element(), None),
@@ -952,6 +984,7 @@ pub(super) fn finish_registration<T, C: FnOnce(T)>(
             &&& progress.owns_submission(result.unwrap_err().permit())
             &&& result.unwrap_err().permit().element() == ticket@.element().0
         },
+        valid_callback(progress.id(), pending),
         pending.is_some() ==> {
             &&& progress.owns_submission(pending.unwrap().permit())
             &&& call_requires(runner, (pending.unwrap().value(),))
@@ -970,6 +1003,7 @@ pub(super) fn finish_registration<T, C: FnOnce(T)>(
         invoked@.is_some() ==> {
             &&& invoked@.unwrap().instance_id() == progress.id()
             &&& invoked@.unwrap().element() == called@.unwrap().1
+            &&& invoked@.unwrap().offer.names(progress.id(), called@.unwrap().1, called@.unwrap().0)
         },
         runs@.instance_id() == progress.id(),
         runs@.key() == ticket@.element().0,
@@ -1026,6 +1060,7 @@ pub(super) fn finish_fire<T, C: FnOnce(T)>(
         site.instance_id() == progress.registry(),
         site.element() == (ticket@.element().0, None),
         ticket@.element().1 == if pending.is_some() { Phase::Invoking } else { Phase::Returning },
+        valid_callback(progress.id(), pending),
         pending.is_some() ==> {
             &&& progress.owns_submission(pending.unwrap().permit())
             &&& call_requires(runner, (pending.unwrap().value(),))
@@ -1047,6 +1082,7 @@ pub(super) fn finish_fire<T, C: FnOnce(T)>(
         invoked@.is_some() ==> {
             &&& invoked@.unwrap().instance_id() == progress.id()
             &&& invoked@.unwrap().element() == called@.unwrap().1
+            &&& invoked@.unwrap().offer.names(progress.id(), called@.unwrap().1, called@.unwrap().0)
         },
         runs@.instance_id() == progress.id(),
         runs@.value() == if called@.is_some() { Set::empty().insert(called@.unwrap().1) } else { Set::empty() },
