@@ -157,8 +157,9 @@ the previous attempt's returned slot custody and view. A normal return
 carries the successful installation above the observed empty root or
 the revalidated tip, along with the preceding attempts.
 
-The public operations still need to connect selector rollover, bitmap or
-payload ownership, and these results. System-wide progress needs an
+[Free-index push](free-index-stack.md) connects bitmap return and
+selector rollover to the retry loop. Size-class payload ownership still
+needs this handoff. System-wide progress needs an
 argument that accounts for every occupied record at a stable miss and
 for activity across retries.
 [Startup registrations](../../src/pool/banked_lifo/verus/startup.rs)

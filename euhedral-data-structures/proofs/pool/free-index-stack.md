@@ -60,15 +60,25 @@ Rollover can also occur before the first write. A successful pop returns
 the owner of the exact slot it removed and installs its successor. An
 empty result carries the latest empty head sample.
 
+The [public push](../../src/pool/free_index_stack.rs) takes its proof
+rights from either constructor. The startup receipt identifies the
+physical selector and supplies storage registrations and the actor
+census. The caller's view covers inline epoch initialization. Those
+rights remain available after a call.
+
+The bitmap observation is absent for an invalid index. For an in-range
+index the observed checkout bit determines acceptance. Only an accepted
+reservation reaches the selector. On rollover, preparation carries that
+same reservation and stamped selector observation into the
+[cohort retry loop](banked-lifo-storage.md). The successful CAS on either
+path identifies the installed index. A concurrent pop can consume the
+publication before push returns.
+
 A [checked client](../../tests/unit/pool/free_index_stack/dispatch.rs)
-composes bitmap return with tagged push and tagged pop with bitmap
-checkout using the constructor's actor census. On rollover, both paths
-prepare the cohort from the exact observed marker. Preparation keeps
-the stamp and any push reservation visible in the resulting view and
-returns readiness for that selector history. The
-[public mutation paths](../../src/pool/free_index_stack/stack.rs) still
-need a proof that carries those resources through the fallback loops
-and returns the exact result on both paths.
+constructs either kind of stack and calls the public push. Separate
+clients check tagged push and pop through rollover preparation and
+successful pop through bitmap checkout. The public pop still needs
+composition through its fallback loop.
 
 The existing native integration tests exercise construction, word
 boundaries, duplicate and invalid returns, LIFO order, and concurrent
