@@ -92,7 +92,7 @@ tokenized_state_machine!(CompletionProgress {
         #[sharding(persistent_set)]
         pub decisions: Set<(nat, bool)>,
 
-        #[sharding(persistent_set)]
+        #[sharding(set)]
         pub first_fires: Set<nat>,
 
         #[sharding(option)]
@@ -104,7 +104,7 @@ tokenized_state_machine!(CompletionProgress {
         #[sharding(persistent_set)]
         pub placed: Set<nat>,
 
-        #[sharding(persistent_set)]
+        #[sharding(set)]
         pub invoked: Set<nat>,
     }
 
@@ -196,7 +196,7 @@ tokenized_state_machine!(CompletionProgress {
             remove callbacks -= set { id };
             update awaiting_callback = pre.awaiting_callback.remove(id);
             update outcomes = pre.outcomes.insert(id, true);
-            add invoked (union)= set { id };
+            add invoked += set { id };
         }
     }
 
@@ -239,7 +239,7 @@ tokenized_state_machine!(CompletionProgress {
             update active = pre.active.remove((id, Phase::Returning));
             update active_ids = pre.active_ids.remove(id);
             update completed = pre.completed.insert(id, true);
-            add first_fires (union)= set { id };
+            add first_fires += set { id };
         }
     }
 

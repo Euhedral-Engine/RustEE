@@ -26,6 +26,8 @@ use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::tokens::InstanceId;
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::UniqueElementToken;
 
 verus! {
 
@@ -134,12 +136,15 @@ impl Progress {
         self.instance.borrow().claim_first(ticket.element().0, &ticket.phase, gate)
     }
 
-    pub(super) proof fn first_receipts_agree(tracked &self, tracked first: &FirstFireReceipt, tracked second: &FirstFireReceipt)
+    /// Two first-fire receipts of one hook cannot both exist: they name the same operation, and a
+    /// receipt is unique per operation.
+    pub(super) proof fn one_first_fire(tracked &self, tracked first: &mut FirstFireReceipt, tracked second: &FirstFireReceipt)
         requires
-            self.wf(), first.instance_id() == self.id(), second.instance_id() == self.id(),
-        ensures first.element() == second.element(),
+            self.wf(), old(first).instance_id() == self.id(), second.instance_id() == self.id(),
+        ensures false,
     {
-        self.instance.borrow().first_receipts_agree(first.element(), second.element(), first, second);
+        self.instance.borrow().first_receipts_agree(first.element(), second.element(), &*first, second);
+        first.unique(second);
     }
 
     #[inline]

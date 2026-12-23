@@ -68,37 +68,55 @@ ownership to rule out a remaining callback elsewhere.
 
 ## What a caller can derive
 
-These are the statements of the verified generic protocol (`Hook::register`,
-`Hook::fire`, `sample_terminal`). Each is an `ensures` that a mutation of the
-body breaks.
+The target: a callback that a registration accepts runs exactly once, after
+the first fire, on whichever call finds it, and a refused callback comes back
+unrun. These are the statements of the verified generic protocol
+(`Hook::register`, `Hook::fire`, `sample_terminal`); each is an `ensures` that
+a mutation of the body breaks. The caller that derives the target is
+`check_delivery`, which calls `register` and `fire` twice and reads only their
+contracts. A "proven caller" can only be inside this module: `Hook` is
+`pub(super)`, and the public `CompletionHook` hands out no receipts.
 
 - A refusal has a reason. A refused registration returns its callback
   unchanged together with evidence of one of two things: the slot held another
   callback (its permit is the occupant), or the registration's claim failed and
-  a recheck then read the unfired initial value. A registration that sees the
-  hook fired is never refused; it runs the callback.
+  a recheck, sequenced after that claim, read the unfired initial value. A
+  registration that sees the hook fired is never refused; it runs the callback.
+- An accepted registration is accounted for. It either ran its own callback
+  (the id and value it offered), or its own id was placed in the slot.
 - "Already fired" is a fact. A registration or recheck that reports fired
-  carries a persistent claim to the one first publication. All claims of one
-  hook agree on the same operation id, and only a call that swapped false
-  to true holds the first-fire receipt.
+  carries a persistent claim to the one first publication. A `fire` that
+  reports an earlier fire returns that fire's claim and the later write it
+  read. A first-fire receipt is unique: two cannot exist for one hook.
 - An invocation is exported, and it needs a real call. The step that records an
-  invocation requires the postcondition of the runner call on that callback, so
-  a path that skips the runner cannot record one. Each run returns an `Invoked`
-  token for the operation that owned the callback, and the machine's `invoked`
-  holds an id exactly when its outcome is recorded as run. A call that is not
-  the first fire returns no callback and no invoked token.
+  invocation requires the postcondition of the runner call on the very entry
+  that was taken, the entry's own submission and the first fire's claim. So a
+  path that skips the runner, runs another value or runs before the first fire
+  cannot record one. The `Invoked` token is unique per callback: two for one
+  callback cannot exist, so a callback runs at most once. A call that is not
+  the first fire returns no callback and no invoked token. A registration that
+  returns an invoked token also returns the first fire's claim.
 - The terminal cut is tied to the machine. Every operation id below
   `issued` is exactly one of `active` and `completed`. The decision and
   first-fire receipts a caller presents belong to completed operations. When
   `active` is empty, the unresolved callbacks are exactly the one the slot
   holds, or none.
 - Hence a caller that holds one accepted registration and one true fire, and
-  samples the terminal cut with no operation active and the slot observed,
-  derives that the accepted callback's recorded outcome is "ran". The caller
-  must supply "no operation active" itself: the cut ties `active` and
-  `completed` to the operations started, but a caller holding only its own two
-  receipts cannot show that no other operation is running. This hypothesis is
-  open.
+  samples the terminal cut with no operation active and the slot observed free,
+  derives that the accepted callback's recorded outcome is "ran" (the machine
+  records a run exactly when an `Invoked` token exists). Of the three calls
+  it makes, at most one runs a given callback, and the refusing registration
+  never runs its own callback. Two fires cannot both be first.
+
+## Hypotheses the caller still supplies
+
+- No operation is active at the cut. The cut ties `active` and `completed` to
+  the operations started, but a caller holding only its own receipts cannot
+  show that no other thread is inside `register` or `fire`.
+- The slot is observed free (the cut holds its payload). A claim is held only
+  inside an operation, so this follows from the first hypothesis in the
+  running code, but the claim cell does not record which operation holds a
+  claim, so the contract cannot derive it.
 
 ## What is not derived
 
@@ -114,5 +132,5 @@ body breaks.
   first. The proof does not say which operation was first, beyond the
   first-fire claim every such call carries.
 - The Rust guard lifetime and the boxed dispatch are part of the reviewed
-  boundary. The checked client `check_delivery` is dead code that only
-  exercises the shapes of the generic functions.
+  boundary. `check_delivery` is verified but never run: native code does not
+  call it.

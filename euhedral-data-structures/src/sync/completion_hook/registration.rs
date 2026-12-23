@@ -25,6 +25,8 @@ use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::tokens::InstanceId;
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::UniqueElementToken;
 
 verus! {
 
@@ -41,7 +43,6 @@ type PreparedFire<T> = (
 );
 type Installed<T> = (Result<(), Entry<T>>, Tracked<Pending>, Tracked<Option<Placed>>);
 type Invocation<T> = Ghost<Option<(T, nat)>>;
-type DeliveryObservation = Ghost<(bool, bool, Option<bool>)>;
 type FireResult<T> = (
     bool, Invocation<T>, Tracked<Option<FirstFireReceipt>>, Tracked<Option<Invoked>>, Tracked<Option<Already>>,
 );
@@ -269,6 +270,7 @@ impl<T> Hook<T> {
                 ||| called@.is_some() && called@.unwrap().0 == offered && called@.unwrap().1 == decision@.element().0
                 ||| evidence@.placed_own(self.fired.ledger().id(), decision@.element().0)
             },
+            result.is_err() && called@.is_some() ==> called@.unwrap().1 != decision@.element().0,
             called@.is_some() ==> call_ensures(runner, (called@.unwrap().0,), ()),
             invoked@.is_some() == called@.is_some(),
             invoked@.is_some() ==> {
@@ -345,37 +347,93 @@ impl<T> Hook<T> {
     }
 }
 
+/// What a caller of one registration and two fires can derive, from the contracts of `register`,
+/// `fire` and the terminal cut alone. Callers outside this module cannot reach `Hook`; the
+/// native hook drops the receipts, so this is the only caller that uses them.
+#[allow(dead_code, reason = "the delivery is read by the proof only")]
+pub(super) ghost struct Delivery {
+    pub id: nat,
+    pub no_pending: bool,
+    pub free_slot: bool,
+    pub outcome: Option<bool>,
+    pub ran: (Option<nat>, Option<nat>, Option<nat>),
+}
+
+impl Delivery {
+    pub(super) open spec fn runs_of(self, id: nat) -> nat {
+        (if self.ran.0 == Some(id) { 1nat } else { 0 })
+            + (if self.ran.1 == Some(id) { 1nat } else { 0 })
+            + (if self.ran.2 == Some(id) { 1nat } else { 0 })
+    }
+}
+
 #[allow(dead_code, reason = "checks composition of the native hook paths with the delivery receipt")]
-pub(super) fn check_delivery<T, C: FnOnce(T), F: FnOnce(T)>(
+pub(super) fn check_delivery<T, C: FnOnce(T), F: FnOnce(T), G: FnOnce(T)>(
     hook: &Hook<T>,
     offered: T,
     register_runner: C,
     fire_runner: F,
+    second_runner: G,
     Tracked(slot_credit): Tracked<OpenInvariantCredit>,
     Tracked(ledger_credit): Tracked<OpenInvariantCredit>,
-) -> ((result, first, observation): (Result<(), T>, bool, DeliveryObservation))
+) -> ((result, first, again, delivery): (Result<(), T>, bool, bool, Ghost<Delivery>))
     requires
         hook.wf(),
         forall|callback: T| #[trigger] call_requires(register_runner, (callback,)),
         forall|callback: T| #[trigger] call_requires(fire_runner, (callback,)),
+        forall|callback: T| #[trigger] call_requires(second_runner, (callback,)),
     ensures
         result.is_err() ==> result.unwrap_err() == offered,
-        {
-            let (no_pending, free_slot, delivery) = observation@;
-            first && no_pending && free_slot ==> delivery == Some(result.is_ok())
-        },
+        !(first && again),
+        delivery@.runs_of(delivery@.id) <= 1,
+        result.is_err() ==> delivery@.ran.0 != Some(delivery@.id),
+        first && delivery@.no_pending && delivery@.free_slot ==> delivery@.outcome == Some(result.is_ok()),
     opens_invariants any
 {
-    let (result, Tracked(decision), _, _, _) = hook.register(offered, register_runner);
-    let (first, _, Tracked(receipt), _, _) = hook.fire(fire_runner);
+    let (result, Tracked(decision), _, _ran_register, Tracked(run_register)) = hook.register(offered, register_runner);
+    let (first, _ran_first, Tracked(mut receipt), Tracked(run_first), _) = hook.fire(fire_runner);
+    let (again, _ran_again, Tracked(second_receipt), Tracked(run_again), _) = hook.fire(second_runner);
+    let ghost id = decision.element().0;
+    let _progress = hook.fired.progress();
+    proof {
+        if receipt.is_some() && second_receipt.is_some() {
+            let tracked mut one = receipt.tracked_unwrap();
+            _progress.one_first_fire(&mut one, second_receipt.tracked_borrow());
+            receipt = Some(one);
+        }
+    }
+    let tracked run_register = distinct_runs(run_register, &run_first);
+    let tracked run_register = distinct_runs(run_register, &run_again);
+    let tracked run_first = distinct_runs(run_first, &run_again);
+    let ghost ran = (
+        if _ran_register@.is_some() { Some(_ran_register@.unwrap().1) } else { None },
+        if _ran_first@.is_some() { Some(_ran_first@.unwrap().1) } else { None },
+        if _ran_again@.is_some() { Some(_ran_again@.unwrap().1) } else { None },
+    );
     let tracked receipt_ref = if receipt.is_some() { Some(receipt.tracked_borrow()) } else { None };
     let ghost cut = sample_terminal(
         &hook.fired, &hook.slot, slot_credit, ledger_credit, Some(&decision), receipt_ref,
     );
-    assert(first ==> cut.first_operation == Some(receipt.unwrap().element()) && cut.first_operation.is_some());
-    let ghost id = decision.element().0;
     let ghost observed = if cut.outcomes.dom().contains(id) { Some(cut.outcomes[id]) } else { None };
-    (result, first, Ghost((cut.active.is_empty(), cut.payload.is_some(), observed)))
+    (result, first, again, Ghost(Delivery {
+        id, no_pending: cut.active.is_empty(), free_slot: cut.payload.is_some(), outcome: observed, ran,
+    }))
+}
+
+proof fn distinct_runs(tracked first: Option<Invoked>, tracked second: &Option<Invoked>) -> (tracked kept: Option<Invoked>)
+    requires
+        first.is_some() && second.is_some() ==> first.unwrap().instance_id() == second.unwrap().instance_id(),
+    ensures
+        kept == first,
+        first.is_some() && second.is_some() ==> first.unwrap().element() != second.unwrap().element(),
+{
+    if first.is_some() && second.is_some() {
+        let tracked mut one = first.tracked_unwrap();
+        one.unique(second.tracked_borrow());
+        Some(one)
+    } else {
+        first
+    }
 }
 
 #[verifier::reject_recursive_types(T)]
