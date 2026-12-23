@@ -8,7 +8,7 @@ use crate::queues::chunk::raw_owner::borrow_raw;
 use crate::queues::chunk::{Chunk, FULL, LINK};
 use crate::queues::consumer_reader::PhysicalReader;
 use crate::queues::role_access::RoleRight;
-use euhedral_weak_memory::thread_view::ViewSeen;
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::prelude::*;
 
 use super::FirstChunkBinding;
@@ -18,8 +18,6 @@ use super::activation::physical::physical_cells;
 use crate::queues::chunk::front_selection::{
     selection_completed, selection_key_matches, selection_ready,
 };
-#[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::ThreadView;
 
 verus! {
 

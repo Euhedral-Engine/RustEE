@@ -1,5 +1,5 @@
 use super::*;
-use crate::queues::chunk::EMPTY;
+use crate::queues::chunk::{EMPTY, FULL};
 use std::cell::{Cell, RefCell};
 use std::mem::{align_of, offset_of, size_of};
 use std::panic::{AssertUnwindSafe, catch_unwind};
