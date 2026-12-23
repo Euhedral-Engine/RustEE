@@ -7,21 +7,22 @@ use super::{Chunk, SlotStorage};
 use crate::queues::chunk::raw_owner::ChunkLease;
 use crate::queues::chunk::raw_owner::borrow_raw;
 #[cfg(verus_keep_ghost)]
-use crate::queues::chunk::successor::verus::{LinkHandoff, LinkPublication, StagedSuccessor};
+use crate::queues::chunk::successor::verus::exchange::{Exchange, Progress};
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::successor::verus::{LinkPublication, StagedSuccessor};
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::EntryRight;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::chunk_access::successor_activation;
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::entry_markers::{ActiveClaim, MarkerInvariant, ReleasedClaim, release};
+use crate::queues::verus::entry_markers::{ActiveClaim, MarkerInvariant, release};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::sees_latest;
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::store_insert_history;
-use euhedral_weak_memory::thread_view::ViewAt;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
+use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, ViewSeen, group_thread_view_axioms};
 #[cfg(verus_keep_ghost)]
 use std::ptr;
 #[cfg(verus_keep_ghost)]
@@ -43,6 +44,10 @@ pub(in crate::queues) tracked struct SlotRight<T, S: SlotStorage<T>> {
 }
 
 impl<T, S: SlotStorage<T>> SlotRight<T, S> {
+    pub(in crate::queues) open spec fn link_test() -> spec_fn(S::MarkerWord) -> bool {
+        |word| S::is_link(word)
+    }
+
     /// The right is for the slot at `index` of `chunk`, whose LINK word holds the vacancy
     /// recorded at `stamp`, the latest write to that word.
     pub(in crate::queues) open spec fn vacant_at(self, chunk: Chunk<T, S>, index: int, stamp: nat) -> bool {
@@ -52,33 +57,6 @@ impl<T, S: SlotStorage<T>> SlotRight<T, S> {
         &&& self.tag.hist().is_max_timestamp(stamp)
         &&& self.tag.hist().get_value(stamp) == Some(S::link_vacancy())
     }
-}
-
-/// One predecessor claim sealed to the view and receipt of the LINK store.
-#[allow(dead_code, reason = "the marker claim erases from native Rust")]
-pub(in crate::queues) tracked struct LinkedClaim<C, P> {
-    held: ViewAt<C>,
-    source: Ghost<P>,
-}
-
-pub(in crate::queues) closed spec fn claim_for<T, A>(
-    linked: LinkedClaim<ReleasedClaim, LinkPublication<T, A>>, marker: MarkerInvariant, publication: LinkPublication<T, A>,
-) -> bool {
-    &&& linked.source@ == publication
-    &&& linked.held.value().of(marker)
-    &&& publication.receipt().message_view.contains(linked.held.thread_view())
-}
-
-/// Repeated reads of LINK can recover the claim only once.
-pub(in crate::queues) proof fn acquire_claim<T, A>(
-    tracked linked: LinkedClaim<ReleasedClaim, LinkPublication<T, A>>, tracked marker: &MarkerInvariant,
-    tracked publication: &LinkPublication<T, A>, tracked link: &LinkHandoff<T>, tracked seen: ViewSeen,
-) -> (tracked claim: ReleasedClaim)
-    requires claim_for(linked, *marker, *publication), link.acquired_from(publication, seen@),
-    ensures claim.of(*marker),
-{
-    ThreadView::contains_trans(seen@, publication.receipt().message_view, linked.held.thread_view());
-    linked.held.into_inner(seen)
 }
 
 /// Extract the two permissions from a single slot's vacancy at the view that saw it.
@@ -128,16 +106,22 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
             Tracked(ready): Tracked<ViewSeen>, Tracked(successor): Tracked<&mut AtomicPointsTo<*mut Chunk<T, S>>>,
             Tracked(view): Tracked<&mut ViewSeen>, Tracked(entry): Tracked<Option<&EntryRight>>,
             Tracked(active): Tracked<Option<(&MarkerInvariant, ActiveClaim, OpenInvariantCredit)>>,
-            Tracked(slot): Tracked<&mut SlotRight<T, S>>, Ghost(empty): Ghost<nat>, Ghost(vacant): Ghost<nat>
+            Tracked(shared): Tracked<&Exchange<Chunk<T, S>, S::MarkerWord>>,
+            Tracked(writer): Tracked<&mut Progress<Chunk<T, S>, S::MarkerWord>>,
+            Tracked(cell): Tracked<&S::LinkCell>, Ghost(empty): Ghost<nat>, Ghost(vacant): Ghost<nat>
             -> linked: (Tracked<StagedSuccessor<T, S>>,
-                Tracked<LinkPublication<Chunk<T, S>, S::MarkerWord>>,
-                Tracked<Option<LinkedClaim<ReleasedClaim, LinkPublication<Chunk<T, S>, S::MarkerWord>>>>)
+                Ghost<LinkPublication<Chunk<T, S>, S::MarkerWord>>,
+                Ghost<AtomicPointsTo<S::MarkerWord>>)
         requires
             prior.binds(prev), self.target().backed_by(&prior.chunk_value()),
             old(view)@.contains(prior.initialized_at()),
-            old(slot).vacant_at(prior.chunk_value(), self.target().slot_index(position), vacant),
-            sees_latest(old(slot).tag, old(view)@, vacant),
-            old(view)@.contains(old(slot).tag.hist().thread_view(vacant)),
+            old(writer).id() == shared.constant().sender, old(writer)@.is_none(),
+            shared.constant().link == SlotRight::<T, S>::link_test(),
+            shared.constant().marker == (match active { Some((marker, _, _)) => Some(*marker), None => None }),
+            (SlotRight::<T, S> { phantom: core::marker::PhantomData, cell: *cell, tag: shared.constant().prior })
+                .vacant_at(prior.chunk_value(), self.target().slot_index(position), vacant),
+            sees_latest(shared.constant().prior, old(view)@, vacant),
+            old(view)@.contains(shared.constant().prior.hist().thread_view(vacant)),
             old(successor).loc() == prior.chunk_value().successor_location(),
             old(successor).hist().is_max_timestamp(empty),
             old(successor).hist().get_value(empty) == Some(ptr::null_mut::<Chunk<T, S>>()),
@@ -156,24 +140,22 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
                 &&& marker.constant().head == self.target().head_counter().loc()
             },
         ensures
-            linked.2@.is_some() == active.is_some(),
-            active matches Some((marker, _, _)) ==> claim_for(linked.2@.unwrap(), *marker, linked.1@),
+            final(writer).id() == shared.constant().sender, final(writer)@ == Some((linked.1@, linked.2@)),
             final(view)@.contains(old(view)@),
-            final(slot).cell == old(slot).cell,
-            final(slot).tag.loc() == old(slot).tag.loc(),
+            linked.2@.loc() == shared.constant().prior.loc(),
             final(successor).loc() == old(successor).loc(),
             linked.0@.matches(*final(successor)),
             linked.0@.custody() == next_lease,
             linked.0@.write() == linked.1@.successor(),
             linked.0@.write().activation == successor_activation(entry),
-            linked.1@.recorded_by(final(slot).tag),
+            linked.1@.recorded_by(linked.2@),
             S::is_link(linked.1@.marker()),
             linked.1@.successor().slot
                 == S::physical_cell(prior.chunk_value().slot_values()[self.target().slot_index(position)]),
-            sees_latest(final(slot).tag, final(view)@, linked.1@.receipt().timestamp),
+            sees_latest(linked.2@, final(view)@, linked.1@.receipt().timestamp),
             vacant < linked.1@.receipt().timestamp,
             linked.1@.receipt().message_view.contains(old(view)@),
-            store_insert_history(old(slot).tag, final(slot).tag, linked.1@.marker(),
+            store_insert_history(shared.constant().prior, linked.2@, linked.1@.marker(),
                 linked.1@.receipt().timestamp, linked.1@.receipt().message_view),
         opens_invariants any
     )]
@@ -194,7 +176,7 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
             verus_exec_expr! { unsafe { borrow_raw(prev, Tracked(prior), Tracked(&*view)) } };
         {
             proof_with! { Tracked(&mut *successor), Tracked(&mut *view), Tracked(next_lease), Tracked(ready), Tracked(entry),
-            Ghost(slot.tag.loc()), Ghost(empty) => (Tracked(staged), Tracked(staged_link), Ghost(stored)) }
+            Ghost(shared.constant().prior.loc()), Ghost(empty) => (Tracked(staged), Tracked(staged_link), Ghost(stored)) }
             // Published by the release store on the slot just below.
             chunk.successor().stage(next);
         }
@@ -210,24 +192,16 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
             } else {
                 None
             };
-            slot_right_seen(slot.tag, before, view@, vacant);
+            slot_right_seen(shared.constant().prior, before, view@, vacant);
         }
         // SAFETY: The caller owns this slot, which is vacant.
         #[allow(unused_variables, reason = "the receipts are read only by the proof")]
-        let (published, _freed) = verus_exec_expr! { unsafe {
+        let (published, written, _freed) = verus_exec_expr! { unsafe {
             slot_word.publish_linked::<Chunk<T, S>>(
-                Tracked(&mut slot.tag), Tracked(&mut *view), Tracked(staged_link), Tracked(&*successor), Ghost(vacant),
+                Tracked(shared), Tracked(writer), Tracked(claim), Tracked(&mut *view), Tracked(staged_link), Tracked(&*successor), Ghost(vacant),
             )
         } };
-        proof_decl! {
-            let tracked publication = published.get();
-            let tracked linked = if claim.is_some() {
-                Some(LinkedClaim { held: claim.tracked_unwrap(), source: Ghost(publication) })
-            } else {
-                None
-            };
-        }
-        proof_with! { |= (Tracked(staged), Tracked(publication), Tracked(linked)) }
+        proof_with! { |= (Tracked(staged), published, written) }
         ()
     }
 }

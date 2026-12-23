@@ -135,8 +135,11 @@ pub(super) mod bounded_offer_types {
 // The successor link receipts have no native payload.
 #[cfg(verus_keep_ghost)]
 pub(super) mod link_types {
+    pub(in crate::queues::chunk) use super::super::successor::verus::exchange::{
+        Exchange, LinkOffer, Progress,
+    };
     pub(in crate::queues::chunk) use super::super::successor::verus::{
-        LinkPublication, ReleasedSuccessor, StagedLink,
+        LinkHandoff, LinkPublication, ReleasedSuccessor, StagedLink,
     };
 }
 
@@ -144,7 +147,11 @@ pub(super) mod link_types {
 pub(super) mod link_types {
     use core::marker::PhantomData;
 
+    pub(in crate::queues::chunk) type Exchange<C, A> = PhantomData<fn() -> (C, A)>;
+    pub(in crate::queues::chunk) type Progress<C, A> = PhantomData<fn() -> (C, A)>;
+    pub(in crate::queues::chunk) type LinkOffer = PhantomData<fn()>;
     pub(in crate::queues::chunk) type StagedLink<C> = PhantomData<fn() -> C>;
+    pub(in crate::queues::chunk) type LinkHandoff<C> = PhantomData<fn() -> C>;
     pub(in crate::queues::chunk) type LinkPublication<C, M> = PhantomData<fn() -> (C, M)>;
     pub(in crate::queues::chunk) type ReleasedSuccessor<C> = PhantomData<fn() -> C>;
 }
