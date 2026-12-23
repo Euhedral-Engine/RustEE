@@ -2814,8 +2814,11 @@ fn unique_item_start(tokens: &[Token], head: &[Token]) -> Option<usize> {
     Some(start)
 }
 
-/// Whether a `requires` list has a clause that is `false` or a parenthesized `false`.
-/// The check is textual: it cannot catch every contradiction, only the plain mistake.
+/// Whether a `requires` list has a clause that is `false` or `!true`, alone or as one of its `&&&` or `&&` parts,
+/// at any parenthesis depth of that part. The check is textual and stops honest mistakes, not every contradiction:
+/// a `&&&` line or `&&` part with `||`, `==>` or `<==` beside it is never judged, a `false` inside a block, a call
+/// or a generic argument list is not a clause, and a list ends at the first `{` outside parentheses that follows a
+/// name or a closing bracket, unless an `if` or `match` of the same clause is still waiting for its block.
 fn requires_a_false_clause(tokens: &[Token], at: usize) -> bool {
     const NEXT_CLAUSE: &[&str] = &[
         "ensures",
@@ -2825,33 +2828,138 @@ fn requires_a_false_clause(tokens: &[Token], at: usize) -> bool {
         "no_unwind",
         "recommends",
     ];
+    // What may stand before the `{` of a block that is part of a clause, not the function body.
+    const BEFORE_BLOCK: &[&str] = &["=", ">", "&", "|", "(", "!", "else"];
     let mut clause: Vec<&str> = Vec::new();
-    let mut depth = 0_usize;
-    let is_false = |clause: &[&str]| {
-        let opens = clause.iter().take_while(|text| **text == "(").count();
-        clause.len() == 2 * opens + 1
-            && clause[opens] == "false"
-            && clause[opens + 1..].iter().all(|text| *text == ")")
-    };
+    let (mut depth, mut generic, mut headers) = (0_usize, 0_usize, 0_usize);
     for token in &tokens[at + 1..] {
         let text = token.text.as_str();
+        let before = clause.last().copied();
+        if generic > 0 {
+            match text {
+                "<" => generic += 1,
+                ">" => generic -= 1,
+                _ => {}
+            }
+            continue;
+        }
         match text {
+            "<" if before == Some("::") => {
+                generic = 1;
+                clause.push("G");
+                continue;
+            }
             "(" | "[" => depth += 1,
-            ")" | "]" if depth > 0 => depth -= 1,
-            ")" | "]" | "}" | "{" | ";" => break,
+            ")" | "]" | "}" if depth > 0 => depth -= 1,
+            ")" | "]" | "}" | ";" if depth == 0 => break,
+            "{" if depth > 0 => depth += 1,
+            "{" if headers > 0 => {
+                headers -= 1;
+                depth += 1;
+            }
+            "{" if before.is_some_and(|text| BEFORE_BLOCK.contains(&text)) => depth += 1,
+            "{" => break,
+            "if" | "match" if depth == 0 => headers += 1,
             _ if depth == 0 && NEXT_CLAUSE.contains(&text) => break,
             "," if depth == 0 => {
-                if is_false(&clause) {
+                if is_contradiction(&clause) {
                     return true;
                 }
                 clause.clear();
+                headers = 0;
                 continue;
             }
             _ => {}
         }
         clause.push(text);
     }
-    is_false(&clause)
+    is_contradiction(&clause)
+}
+
+/// Whether a clause, or one of its top-level `&&&` or `&&` parts, is `false` or `!true`, under any parentheses.
+/// A `&&&` list binds looser than `==>`, `||` and `<==`, and `&&` binds tighter, so a `&&&` line that has one
+/// of those is skipped before it is split on `&&`.
+fn is_contradiction(clause: &[&str]) -> bool {
+    split_at_and(clause, 3).iter().any(|line| {
+        !has_looser_operator(line)
+            && split_at_and(line, 2)
+                .iter()
+                .any(|part| is_contradictory_part(part))
+    })
+}
+
+/// The parts of `clause` between top-level runs of exactly `run` or more `&`.
+fn split_at_and<'a>(clause: &'a [&'a str], run: usize) -> Vec<&'a [&'a str]> {
+    let (mut depth, mut start, mut at) = (0_usize, 0_usize, 0_usize);
+    let mut parts = Vec::new();
+    while at < clause.len() {
+        match clause[at] {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth = depth.saturating_sub(1),
+            "&" if depth == 0 => {
+                let length = clause[at..].iter().take_while(|text| **text == "&").count();
+                if length >= run {
+                    parts.push(&clause[start..at]);
+                    start = at + length;
+                }
+                at += length;
+                continue;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    parts.push(&clause[start..]);
+    parts
+}
+
+/// Whether the top level of `clause` has `||`, `==>`, `<==` or `<==>`.
+fn has_looser_operator(clause: &[&str]) -> bool {
+    let mut depth = 0_usize;
+    for (at, text) in clause.iter().enumerate() {
+        match *text {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth = depth.saturating_sub(1),
+            "|" if depth == 0 && clause.get(at + 1) == Some(&"|") => return true,
+            "=" if depth == 0 && clause.get(at + 1..at + 3) == Some(&["=", ">"][..]) => {
+                return true;
+            }
+            "<" if depth == 0 && clause.get(at + 1..at + 3) == Some(&["=", "="][..]) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_contradictory_part(part: &[&str]) -> bool {
+    if let [first, inner @ .., last] = part
+        && *first == "("
+        && *last == ")"
+        && closes_at_end(part)
+    {
+        return is_contradiction(inner);
+    }
+    matches!(part, ["false"] | ["!", "true"])
+}
+
+/// Whether the opening parenthesis of `part` is closed by its last token.
+fn closes_at_end(part: &[&str]) -> bool {
+    let mut depth = 0_usize;
+    for (at, text) in part.iter().enumerate() {
+        match *text {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return at + 1 == part.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The one function whose contract is `requires false`: the growing LINK follower that bounded callers cannot reach.

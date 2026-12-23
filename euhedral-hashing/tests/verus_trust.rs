@@ -735,13 +735,32 @@ fn only_the_bounded_link_follower_may_require_false() {
         "#[verus_spec(requires x > 0, false)]\nfn f() {}\n",
         "#[verus_spec(requires (false))]\nfn f() {}\n",
         "#[verus_spec(requires x > 0,\n    ((false)),\n  ensures true)]\nfn f() {}\n",
+        "#[verus_spec(requires ({ x }), false)]\nfn f() {}\n",
+        "#[verus_spec(requires a matches Some(x) ==> { x > 0 }, false)]\nfn f() {}\n",
+        "#[verus_spec(requires if c { a } else { b }, false)]\nfn f() {}\n",
+        "#[verus_spec(requires &&& a\n    &&& false)]\nfn f() {}\n",
+        "#[verus_spec(requires a && false)]\nfn f() {}\n",
+        "#[verus_spec(requires a && (b &&& (false)))]\nfn f() {}\n",
+        "#[verus_spec(requires !true)]\nfn f() {}\n",
+        "#[verus_spec(requires &&& a ==> b\n    &&& false)]\nfn f() {}\n",
+        "#[verus_spec(requires &&& false\n    &&& a || b)]\nfn f() {}\n",
+        "fn f() requires x > 0, false, { body }\n",
     ] {
         assert!(names(&proven_file(hidden), "unreachable scope"), "{hidden}");
     }
-    assert_eq!(
-        proven_file("#[verus_spec(requires x > 0, !false)]\nfn f() {}\n"),
-        Vec::<String>::new()
-    );
+    for honest in [
+        "#[verus_spec(requires x > 0, !false)]\nfn f() {}\n",
+        "#[verus_spec(requires f::<A, false, B>(x))]\nfn f() {}\n",
+        "#[verus_spec(requires a ==> false)]\nfn f() {}\n",
+        "#[verus_spec(requires a ==> b && false)]\nfn f() {}\n",
+        "#[verus_spec(requires a || false)]\nfn f() {}\n",
+        "#[verus_spec(requires &&& a\n    &&& b ==> c && false)]\nfn f() {}\n",
+        "#[verus_spec(requires a == false, b)]\nfn f() {}\n",
+        "fn f() requires x > 0, { false }\n",
+        "fn f() requires x > 0 { false }\n",
+    ] {
+        assert_eq!(proven_file(honest), Vec::<String>::new(), "{honest}");
+    }
     let path = "euhedral-data-structures/src/queues/core/assembly/slot_selection.rs";
     let check_scope = |body: &str| {
         check(
