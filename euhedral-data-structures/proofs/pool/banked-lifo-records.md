@@ -118,6 +118,14 @@ its publication and occupation determine that actor's second position.
 No raw lane can occupy that position while the actor is enrolled. A
 later birth at the same index is a different occupation.
 
+The physical decrement issues a receipt for the member key, its
+departing or completed state, and its record units. A removal can release
+the member's units together with the old root's remaining units. The
+receipt requires the decrement to include the member's units from that
+publication. If the count stays positive, that receipt suffices to
+settle the row. At zero the bitmap must also show the return of the
+same occupation. A completed row without a record can settle directly.
+
 A [head sample with a release right](../../tests/unit/pool/banked_lifo/tagged/cohort/sample/completed.rs)
 for a record-bearing member identifies the completed row and proves
 that at least one actor is enrolled under its key. An inline release
