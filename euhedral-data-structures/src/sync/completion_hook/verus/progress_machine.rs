@@ -44,6 +44,13 @@ pub open spec fn held_by_someone(hands: Map<nat, Set<nat>>, callback: nat) -> bo
     exists|id: nat| #[trigger] hands.dom().contains(id) && hands[id].contains(callback)
 }
 
+pub open spec fn operations_tracked(next: nat, active: Set<nat>, completed: Map<nat, bool>) -> bool {
+    forall|id: nat| #![trigger active.contains(id)] #![trigger completed.dom().contains(id)] {
+        &&& (id < next) == (active.contains(id) || completed.dom().contains(id))
+        &&& !(active.contains(id) && completed.dom().contains(id))
+    }
+}
+
 tokenized_state_machine!(CompletionProgress {
     fields {
         #[sharding(variable)]
@@ -336,13 +343,23 @@ tokenized_state_machine!(CompletionProgress {
 
     property! {
         terminal_occupant() {
-            assert pre.active_ids.is_empty() && pre.stored.is_none() ==> pre.awaiting_callback =~= Set::empty();
+            assert pre.active_ids.is_empty() ==> pre.awaiting_callback =~= match pre.stored {
+                Some(callback) => Set::empty().insert(callback),
+                None => Set::empty(),
+            };
+        }
+    }
+
+    property! {
+        tracked_operations() {
+            assert operations_tracked(pre.next, pre.active_ids, pre.completed);
         }
     }
 
     property! {
         completed_registration(id: nat, accepted: bool) {
             have decisions >= set { (id, accepted) };
+            assert pre.completed.dom().contains(id);
             assert if accepted {
                 pre.awaiting_callback.contains(id) || (pre.outcomes.dom().contains(id) && pre.outcomes[id])
             } else {

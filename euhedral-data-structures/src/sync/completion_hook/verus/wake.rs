@@ -178,6 +178,7 @@ pub proof fn retry_precludes_a_final_register_unlock(
 
 pub(super) ghost struct TerminalCut<T> {
     pub active: Set<nat>,
+    pub completed: Set<nat>,
     pub started: nat,
     pub first_operation: Option<nat>,
     pub last: Option<ReleaseData>,
@@ -273,8 +274,21 @@ pub(super) proof fn sample_terminal<T>(
         decision.is_some() ==> decision.unwrap().instance_id() == fired.ledger().id(),
         first.is_some() ==> first.unwrap().instance_id() == fired.ledger().id(),
     ensures
+        forall|id: nat| #![trigger cut.active.contains(id)] #![trigger cut.completed.contains(id)] {
+            &&& (id < cut.started) == (cut.active.contains(id) || cut.completed.contains(id))
+            &&& !(cut.active.contains(id) && cut.completed.contains(id))
+        },
+        decision.is_some() ==> {
+            &&& cut.completed.contains(decision.unwrap().element().0)
+            &&& !cut.active.contains(decision.unwrap().element().0)
+        },
+        first.is_some() ==> {
+            &&& cut.completed.contains(first.unwrap().element())
+            &&& !cut.active.contains(first.unwrap().element())
+        },
         cut.first_operation.is_some() == first.is_some(),
         first.is_some() ==> cut.first_operation == Some(first.unwrap().element()),
+        cut.active.is_empty() && cut.payload.is_some() ==> cut.unresolved == super::registration::callback_set(cut.payload.unwrap()),
         cut.active.is_empty() && cut.first_operation.is_some() && cut.payload.is_some()
             ==> cut.payload.unwrap().is_none() && cut.unresolved.is_empty(),
         cut.active.is_empty() && cut.first_operation.is_some() && cut.last.is_some()
@@ -344,6 +358,7 @@ pub(super) proof fn sample_terminal<T>(
         }
         sampled = TerminalCut {
             active: operations.active,
+            completed: operations.completed,
             started: operations.issued,
             first_operation: operations.first_operation,
             last, payload, unresolved: operations.callbacks, outcomes: operations.outcomes, registration_record,

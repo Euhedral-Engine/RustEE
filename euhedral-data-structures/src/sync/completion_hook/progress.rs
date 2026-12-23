@@ -382,8 +382,22 @@ impl Progress {
                 &&& latest.unwrap().element().0 == operation
             },
         ensures
-            cut.active.is_empty() && occupant.is_some() && occupant.unwrap().value().is_none()
-                ==> cut.callbacks.is_empty(),
+            forall|id: nat| #![trigger cut.active.contains(id)] #![trigger cut.completed.contains(id)] {
+                &&& (id < cut.issued) == (cut.active.contains(id) || cut.completed.contains(id))
+                &&& !(cut.active.contains(id) && cut.completed.contains(id))
+            },
+            occupant.is_some() && cut.active.is_empty() ==> cut.callbacks == match occupant.unwrap().value() {
+                Some(callback) => Set::empty().insert(callback),
+                None => Set::empty(),
+            },
+            decision.is_some() ==> {
+                &&& cut.completed.contains(decision.unwrap().element().0)
+                &&& !cut.active.contains(decision.unwrap().element().0)
+            },
+            first.is_some() ==> {
+                &&& cut.completed.contains(first.unwrap().element())
+                &&& !cut.active.contains(first.unwrap().element())
+            },
             decision.is_some() && !cut.callbacks.contains(decision.unwrap().element().0) ==> {
                 let (id, accepted) = decision.unwrap().element();
                 &&& cut.outcomes.dom().contains(id)
@@ -416,10 +430,11 @@ impl Progress {
                 self.instance.borrow().terminal_occupant(active, &state.1.1.0.1, awaiting);
             }
             let tracked outcomes = &state.1.0.0.0.1;
+            self.instance.borrow().tracked_operations(next, active, completed);
             if decision.is_some() {
-                let tracked completed = *decision.tracked_borrow();
-                let (id, accepted) = completed.element();
-                self.instance.borrow().completed_registration(id, accepted, awaiting, outcomes, completed);
+                let tracked finished = *decision.tracked_borrow();
+                let (id, accepted) = finished.element();
+                self.instance.borrow().completed_registration(id, accepted, completed, awaiting, outcomes, finished);
             }
             self.instance.borrow().has_finished(operation, next, active, completed);
             let tracked sites = self.sites.borrow();
@@ -456,7 +471,7 @@ impl Progress {
                 None
             };
             cut = CompletedCalls {
-                issued: next.value(), active: active.value(), callbacks: awaiting.value(), outcomes: outcomes.value(),
+                issued: next.value(), active: active.value(), completed: completed.value().dom(), callbacks: awaiting.value(), outcomes: outcomes.value(),
                 matched_operation: matched, fired, registrar, first_operation,
             };
         });

@@ -161,6 +161,7 @@ pub(super) proof fn copy_call(tracked saved: &SavedCall) -> (tracked call: Trace
 pub(super) tracked struct CompletedCalls {
     pub ghost issued: nat,
     pub ghost active: Set<nat>,
+    pub ghost completed: Set<nat>,
     pub ghost callbacks: Set<nat>,
     pub ghost outcomes: Map<nat, bool>,
     pub ghost matched_operation: bool,
