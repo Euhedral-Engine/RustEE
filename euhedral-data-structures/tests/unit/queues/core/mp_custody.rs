@@ -8,7 +8,8 @@ use crate::queues::core::ProducerState;
 use crate::queues::core_config::Config;
 use crate::queues::queue_utils::{INCREMENT, RESIZING, rounded_power_of_two};
 use crate::queues::sp_access::QueueWord;
-use crate::queues::sp_access::verus::{ChunkGenerations, ResizeSample};
+use crate::queues::sp_access::verus::multi_producer::producer_state_start;
+use crate::queues::sp_access::verus::{ChunkGenerations, ResizeSample, producer_state_valid};
 use crate::queues::verus::sp_credit::{represents, sees_latest};
 use euhedral_weak_memory::atomic_weak::group_view_history;
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
@@ -73,7 +74,10 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk() {
     };
     proof_decl! {
         let ghost initial = tickets.positions();
-        let tracked (mut tail, mut epoch, Ghost(words), mut progress, mut epochs) = tickets.into_mp();
+        let tracked (mut tail, mut epoch, Ghost(words), mut progress, mut epochs) =
+            producer_state_start(tickets, head, seen@);
+        assert(words.head() == head_word.loc());
+        producer_state_valid(progress, tail, epochs, epoch, head, words.window() as int, seen@);
         // Every producer starts from the queue's publication, which carries the first chunk.
         let tracked mut seen = seen.join(ready).join(chunk_seen);
         let ghost base = seen@;

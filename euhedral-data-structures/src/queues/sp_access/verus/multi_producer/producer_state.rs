@@ -67,7 +67,8 @@ pub(in crate::queues) proof fn producer_state_start(
              tickets.epoch_word().hist().thread_view(tickets.positions().epoch_stamp))),
         tickets.positions().tail == 0, tickets.positions().epoch == tickets.positions().window,
         tickets.positions().window <= 2 * ((MAX_SIZE as int) - 1),
-        head.valid(), head.positions() == Map::empty().insert(head.tip(), 0int),
+        head.valid(), head.word().loc() == tickets.positions().head,
+        head.positions() == Map::empty().insert(head.tip(), 0int),
         tickets.tail_word().hist().thread_view(tickets.positions().tail_stamp).contains(
             tickets.epoch_word().hist().thread_view(tickets.positions().epoch_stamp)),
         head.word().hist().thread_view(head.tip()).contains(
@@ -83,8 +84,13 @@ pub(in crate::queues) proof fn producer_state_start(
     ensures
         words.0 == tickets.tail_word(), words.1 == tickets.epoch_word(),
         words.2@.tail() == words.0.loc(), words.2@.epoch() == words.1.loc(),
-        words.2@.window() == tickets.positions().window,
+        words.2@.head() == head.word().loc(), words.2@.window() == tickets.positions().window,
         words.2@.bounded() == tickets.positions().bounded,
+        words.3.tip() == tickets.positions().tail_stamp,
+        words.3.positions() == Map::empty().insert(tickets.positions().tail_stamp, 0int),
+        words.4.tip() == tickets.positions().epoch_stamp,
+        words.4.installed() == tickets.positions().epoch_stamp,
+        words.4.positions() == Map::empty().insert(tickets.positions().epoch_stamp, tickets.positions().epoch),
         producer_state(words.3, words.0, words.4, words.1, head, words.2@.window() as int, view),
 {
     let p = tickets.positions();

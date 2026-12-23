@@ -69,14 +69,17 @@ and the available room for a current same-generation sample. Tail
 history starts with one write and stays consecutive through reservation,
 freeze, and reopening. A successful update cannot insert its write after
 an earlier stamp, since that write stamp would already exist. A failed
-CAS gives a Relaxed read and no claim. The producer retries from a new
-tail sample.
+CAS gives a Relaxed read and no claim. That sample grants no right to
+dereference the chunk. The producer retries from a new tail sample.
 
 An epoch update grants room for producers to compete for. A successful
 tail CAS gives one producer the interval. The producer can publish its
 items later through their slots. The consumer stops at the first empty
 reserved slot, even if a later reserved slot is ready. The head stays
-with that unready slot and the consumer keeps its chunk live.
+with that unready slot and the consumer keeps its chunk live. Other
+producers can link a successor and publish there while the winner is
+paused. FIFO prevents retirement until the winner publishes and the
+consumer reaches the link.
 
 ## Resize publication
 
@@ -231,45 +234,37 @@ The queue-level proof still needs to establish these properties.
   epoch positions are even, which the claim needs; the history states this as
   part of its coherence.
 - **Chunk and slot custody.** The [generation ledger](../../src/queues/sp_access/verus/multi_producer/custody.rs)
-  ties the sampled generation to the live chunk. It names, for every tail
-  write, the chunk write that generation owns, and keeps one custody
-  lease per chunk write. A reservation that wins its CAS at a tail write
-  that is the latest and unfrozen reads exactly that generation's chunk
-  through its relaxed chunk read, and the chunk is initialized in the
-  reader's view. A resizer's chunk write while the tail is frozen lies
-  above every earlier chunk write. A sampler that read before another
-  producer moved the tail cannot win. The [schedule](../../tests/unit/queues/core/mp_custody.rs)
-  runs the winning path through the native claim and the raw chunk borrow,
-  and the freeze and chunk write through the native freeze and chunk
-  store. It is a single-thread schedule with fixed counters: it shows the
-  premises can be met together, not that the shipped loop meets them.
-  The resize sample is built from the ledger. Its LINK slot is the slot of
-  the sampled generation's chunk at the frozen ticket, and its successor
-  cell is that chunk's own. While a chunk write is staged the tail's
-  current write is frozen, so no peer's open update applies. The reopening
-  Release update turns the staged chunk write into the next generation's
-  chunk and carries its initialization and floor in the tail write's
-  message. Still open: the distinctness of the reserved slots within one
-  grant, LINK custody from the real link call, and a claim in the new
-  generation, which needs an epoch renewal.
+  maps each tail write to its generation's chunk write. Given a successful
+  claim on the latest unfrozen tail, the relaxed pointer read names that
+  generation and its initialization is visible. A resize sample names the
+  slot at the frozen ticket and that chunk's successor cell. While a new
+  pointer is staged, the tail is frozen. The reopening Release update
+  carries the new chunk's initialization and floor to the next generation.
+  The [checked schedule](../../tests/unit/queues/core/mp_custody.rs)
+  starts with the actual queue words, borrows the chunk after one
+  successful claim, rejects a stale claim, freezes and stages the next
+  pointer. Its ledger holds a lease for every chunk write. The real LINK
+  operation must move the successor lease into successor custody. The
+  schedule therefore stops before LINK. A generation identity by itself
+  cannot justify a raw borrow. The reservation loop still needs to tie a
+  winner's outstanding slots to the FIFO lifetime guarantee above.
 
 ## Premises of the reservation loop
 
-A trial loop built from the native steps (`native/steps.rs`: load tail,
-load epoch, claim, load head, renew, freeze, install, finish and the bounded
-refusal) verifies with the premises below and nothing else. The trial is
-not committed. It stands in for `allocate_chunk` and `link` with contracts
-that state only what the loop uses, and it holds two counter premises as
-assumptions inside the loop because nothing at the call site can state
-them. Its result says that a reserved chunk is bound by the lease of the
-ledger's current generation. `Core::mp_reserve`, `mp_resize` and `link` in
-`src/queues/core.rs` carry no contract yet. The machine code of the trial
-body, with the steps inlined, matches the shipped function for the single
-and the multi consumer instantiations.
+The [checked steps](../../src/queues/sp_access/native/steps.rs) cover
+loads, a claim, renewal, refusal, freeze, installation and reopening
+under their individual preconditions. Renewal checks that the tail
+sample belongs to the actual tail history. Installation preserves the
+head identity from the resize claim. The [allocation](../../src/queues/core/assembly/chunk_allocation.rs)
+and [LINK](../../src/queues/core/assembly/chunk_link.rs) operations also
+have checked contracts. The native reservation and resize bodies in
+[the queue core](../../src/queues/core.rs) still need to compose them.
+An uncommitted trial used stand-ins for allocation and LINK and assumed
+two counter bounds. It provides no verification of those bodies.
 
 | Premise | Supplied by | State |
 | --- | --- | --- |
-| `producer_state` at the first iteration | `producer_state_start` (`sp_access/verus/multi_producer/producer_state.rs`) from the `new_tickets` ensures (`sp_access/native.rs`) | lemma proven; nothing calls it yet, so the hand-off from `Core` assembly to the loop is open |
+| `producer_state` at the first iteration | `producer_state_start` (`sp_access/verus/multi_producer/producer_state.rs`) from the `new_tickets` ensures (`sp_access/native.rs`) | checked in the generation schedule with the actual head, tail and epoch words. The handoff from `Core` assembly to the loop remains open |
 | Window is even, positive and at most `2 * (MAX_SIZE - 1)` | `Config::valid_credit_window` (`queues/core_config.rs`), stated by the loop as an invariant | open at the caller of `mp_reserve` |
 | `0 < slots()` and `ledger.slots() == ring_slots()` | `slots_are_power_of_two` (`queues/queue_utils.rs`) and the construction of the ledger | open at the caller of `mp_reserve` |
 | Ledger valid for the tail and chunk words, base view contained in the loop view, nothing staged | construction of the ledger in `Core` assembly (`core/assembly.rs`) | open |
@@ -278,8 +273,8 @@ and the multi consumer instantiations.
 | Resize head distance: frozen tail plus window minus the observed head is below one period (`counter-limits.md`, "Observed head distance at a resize") | no function: `head_no_wrap` bounds the head against the epoch tip, and the resize installs above it, so it needs a whole-queue bound on tail minus head | open, assumed in the trial |
 | Bounded refusal: observed head minus observed tail is below one period minus the window (`counter-limits.md`, "Bounded refusal") | no function: the check needs the same whole-queue bound | open, assumed in the trial; premise of `mp_refuse_full` |
 | A head store's message view contains the view of an unfrozen tail write at or above the new head (`head_append_keeps`) | consumer head publication, growing-slots work | open |
-| `allocate_chunk` returns a chunk bound to a fresh lease with `slot_values().len() == slots()` and an initialization view the loop view contains | `core/assembly/chunk_allocation.rs`, live-vacancy work | open until that branch merges; stand-in in the trial |
-| `allocate_chunk` requires: ring, `take`, no tickets when `CONSUMER_ENTERED`, `mp`, `start` | the caller of `mp_reserve` | open |
-| `link` leaves the claim installed and linked with the frozen tail and a view containing the link message | live-vacancy work (`S::link`) | open until that branch merges; stand-in in the trial |
+| `allocate_chunk` returns a chunk bound to a fresh lease with `slot_values().len() == slots()` and an initialization view the loop view contains | `core/assembly/chunk_allocation.rs` | verified for `Growing::allocate_chunk` under its recycler and view preconditions |
+| The recycler matches the queue and the producer holds the take right and its view, with no single-producer tickets | the frozen resizer | open at the allocation call |
+| The installed resize claim records the LINK store for the staged successor before the tail reopens | `Growing::link` publishes the tag and returns the writer's receipt | shared store verified. Recording that receipt on the MP claim and transferring the unique successor lease remain open |
 | Distinct slots within one grant, and a claim in the new generation | the schedule of the consumer and the epoch renewal | open (see the end of the custody paragraph) |
 | `std::hint::spin_loop` changes no ghost state | trusted specification, `sp_access/verus/specifications.rs` | trusted |

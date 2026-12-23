@@ -203,7 +203,7 @@ impl QueueWord {
             Ghost(words): Ghost<MpQueueWords>, Ghost(window_int): Ghost<int>
         requires
             self.loc() == tail.loc(), self.loc() == words.tail(),
-            head.word().loc() == words.head(),
+            head.word().loc() == words.head(), epoch.loc() == words.epoch(),
             words.bounded(), 0 < window, window == words.window(), window_int == window as int,
             producer_state(*progress, *tail, *epochs, *epoch, *head, window_int, view@),
             tail_read.recorded(*tail, view@), head_read.recorded(head.word(), view@),
@@ -255,11 +255,11 @@ impl QueueWord {
         requires
             self.loc() == old(epoch).loc(), self.loc() == words.epoch(),
             producer_state(*progress, *tail, *old(epochs), *old(epoch), *head, window, old(view)@),
-            tail_read.observation().word == words.tail(), head.word().loc() == words.head(),
+            tail.loc() == words.tail(), head.word().loc() == words.head(),
+            tail_read.recorded(*tail, old(view)@),
             epoch_read.recorded(*old(epoch), old(view)@),
             head_read.recorded(head.word(), old(view)@),
             head.positions().contains_key(head_read.observation().stamp),
-            old(view)@.contains(tail_read.observation().seen),
             current == epoch_read.observation().ticket == tail_read.observation().ticket,
             head_ticket == head_read.observation().ticket,
             0 < window < TICKET_PERIOD, window % 2 == 0, window == words.window(),
@@ -369,6 +369,7 @@ impl QueueWord {
             -> observed: (Tracked<Option<TailReservation>>, Ghost<UpdateData>)
         requires
             self.loc() == old(tail).loc(), self.loc() == words.tail(), epoch.loc() == words.epoch(),
+            head.word().loc() == words.head(),
             producer_state(*old(progress), *old(tail), *epochs, *epoch, *head, window, old(view)@),
             tail_read.recorded(*old(tail), old(view)@), credit.recorded(*epoch, old(view)@),
             old(progress).positions().contains_key(tail_read.observation().stamp),
@@ -476,6 +477,7 @@ impl QueueWord {
         requires
             self.loc() == old(tail).loc(), self.loc() == sample.tail, self.loc() == words.tail(),
             epoch.loc() == sample.epoch, epoch.loc() == words.epoch(),
+            head.word().loc() == words.head(),
             producer_state(*old(progress), *old(tail), *epochs, *epoch, *head, window, old(view)@),
             sample.ticket == current, current & RESIZING == 0,
             represents(current, sample.logical_tail),
@@ -571,6 +573,7 @@ impl QueueWord {
             -> write: Ghost<StoreData>
         requires
             self.loc() == old(epoch).loc(), self.loc() == old(claim).sample().epoch,
+            head.word().loc() == old(claim).head(),
             producer_state(*progress, *tail, *old(epochs), *old(epoch), *head, state_window, old(view)@),
             old(epochs).sees_install(*old(epoch), old(view)@),
             old(epochs).positions()[old(claim).sample().epoch_stamp] == old(claim).sample().logical_tail,
@@ -590,6 +593,7 @@ impl QueueWord {
                 - head.positions()[head_read.observation().stamp] < TICKET_PERIOD,
         ensures
             final(claim).sample() == old(claim).sample(),
+            final(claim).head() == old(claim).head(),
             final(claim).freeze() == old(claim).freeze(),
             final(claim).linked().is_none(),
             final(claim).installed() == Some((write@, final(view)@)),
@@ -654,6 +658,8 @@ impl QueueWord {
         requires
             self.loc() == old(tail).loc(),
             producer_state(*old(progress), *old(tail), *epochs, *epoch, *head, window, old(view)@),
+            head.word().loc() == claim.head(), epoch.loc() == claim.sample().epoch,
+            window == claim.sample().window,
             claim.frozen(*old(tail), old(view)@),
             old(progress).tip() == claim.freeze().load_timestamp + 1,
             old(progress).positions()[claim.freeze().load_timestamp + 1]
