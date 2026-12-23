@@ -56,6 +56,8 @@ impl MpTailHistory {
                 <==> self.positions().contains_key(stamp),
             point.hist().is_max_timestamp(self.tip()),
             self.positions().contains_key(self.tip()),
+            forall |stamp: nat| #[trigger] self.positions().contains_key(stamp)
+                ==> represents(point.hist().value(stamp), self.positions()[stamp]),
             forall |older: nat, newer: nat| older < newer && self.positions().contains_key(older)
                 && self.positions().contains_key(newer)
                 ==> #[trigger] self.positions()[older] < #[trigger] self.positions()[newer],
