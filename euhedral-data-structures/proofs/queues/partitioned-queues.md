@@ -86,8 +86,9 @@ proof records release and discard at those operations and checks their
 complete ordered sequences. Acquisition stores each claim in the guard as
 it succeeds. Normal completion and refusal explicitly release through the
 same checked routine used by Drop. A discard requires a full claim set.
-Both the single-queue Multi clear entry and the set-clear helper require
-the private permit made by the dispatch-history adapters in verified code.
+The set-clear helper requires the private permit made by the dispatch-history
+adapters in verified code. The single-queue Multi clear entry takes its evidence
+from the consumer's own checked clear.
 
 Each concurrent offer must return a refused item intact. Each concurrent
 drain must return a count at most its budget and leave consumers in the
