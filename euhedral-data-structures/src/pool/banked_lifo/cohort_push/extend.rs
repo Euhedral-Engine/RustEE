@@ -34,7 +34,7 @@ use core::sync::atomic::Ordering::Acquire;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{group_view_history, update_fail};
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
 #[cfg(verus_keep_ghost)]
 mod proof;
 #[cfg(verus_keep_ghost)]
@@ -43,6 +43,131 @@ use vstd::prelude::*;
 
 verus! {
 broadcast use {group_view_history, group_thread_view_axioms};
+
+impl BankedLifo {
+    #[verifier::opaque]
+    pub(in crate::pool::banked_lifo) open spec fn extended_push_result(
+        &self, head: &LifoHead, node: &NextLink, slot: u32, expected: u64, available: u32, id: usize,
+        pin: CohortPin, owner: LinkOwner, actor: SlotActor, floor: &bitmap_inventory::samples,
+        entered: ThreadView, finished: ThreadView, pushed: bool, receipt: ExtendedPush,
+    ) -> bool {
+        &&& finished.contains(entered)
+        &&& receipt.retry.is_some() == !pushed
+        &&& !pushed ==> self.holds_slot(slot, receipt.retry.unwrap(), ActorPhase::Reserved(slot), finished)
+            && receipt.retry.unwrap().1 == actor
+        &&& receipt.paid.contains(entered) && receipt.reserved.contains(receipt.paid)
+        &&& receipt.compared_from.contains(receipt.reserved)
+        &&& receipt.released_from.contains(receipt.compared_from) && finished.contains(receipt.released_from)
+        &&& ({
+            let observed = pin.sample.unwrap();
+            let root = observed.message.value();
+            let subject = if root.publication.is_some() {
+                Some((root.identity.unwrap(), root.publication.unwrap()))
+            } else { None };
+            let commit = if observed.debt.is_some() { Some(&observed.debt.unwrap()) } else { None };
+            &&& receipt.payment.for_head(self, id, subject, commit, entered, receipt.paid)
+            &&& receipt.payment.finished() == receipt.paid
+            &&& receipt.payment.discharged().is_some()
+                ==> receipt.payment.discharged().unwrap().value().actor() == Some(actor)
+            &&& receipt.decrement.is_some() == (!pushed && id != FIRST_EPOCH)
+            &&& receipt.predecessor_revision.is_some() == receipt.returned.is_some()
+            &&& if receipt.decrement.is_some() {
+                let dec = receipt.decrement.unwrap();
+                &&& Some(dec.subject) == subject
+                &&& dec.witnessed(self.records@[id as int].ref_count(), 1, receipt.released_from)
+                &&& receipt.returned.is_some() == (dec.before == 1)
+                &&& finished.contains(dec.view)
+                &&& if receipt.returned.is_some() {
+                    let (bit, released) = receipt.returned.unwrap();
+                    &&& released.contains(dec.view) && bit.occupation == dec.subject.1.binding.occupation
+                    &&& self.free_records.released_at_revision(id, bit, receipt.predecessor_revision.unwrap(), released, finished)
+                } else { finished == dec.view }
+            } else { receipt.returned.is_none() && finished == receipt.released_from }
+        })
+        &&& receipt.settlement.is_some() == receipt.allocation.claim.is_some()
+        &&& receipt.link.is_some() == receipt.settlement.is_some()
+        &&& if receipt.settlement.is_none() {
+            let bound = self.encoding.physical_bound((available + 1) as u32) as usize;
+            let scan = receipt.allocation;
+            &&& receipt.handoff.is_none() && receipt.revision.is_none()
+            &&& !pushed && scan.sweep.is_some() && receipt.released_from == receipt.reserved
+            &&& receipt.retry.unwrap().0 == owner
+            &&& self.free_records.missed(bound, ceil_words(bound as nat), scan.inspected)
+            &&& self.free_records.completed(bound, scan.inspected, scan.sweep.unwrap())
+            &&& FreeIds::scanned_in(scan.inspected, receipt.paid, receipt.reserved)
+            &&& scan.sweep.unwrap().witnessed(self.free_records.inventory_id(), bound as nat)
+            &&& FreeIds::follows_floor(*floor, scan.sweep.unwrap().first)
+        } else {
+            let result = receipt.settlement.unwrap();
+            let claim = receipt.allocation.claim.unwrap();
+            let cas = result.comparison;
+            let link = receipt.link.unwrap();
+            &&& link.id == owner.write.instance_id() && link.point.loc() == node.loc()
+            &&& link.witnessed() && link.write.successor == pin.sample.unwrap().message.value().tip.0 && link.write.at > owner.write.value().at
+            &&& self.witnessed_record_claim(claim.key.index, self.encoding.physical_bound((available + 1) as u32) as usize,
+                claim, receipt.paid, receipt.reserved)
+            &&& cas.before.loc() == head.fast.tagged.cohort_loc() && cas.after.loc() == cas.before.loc()
+            &&& result.compared.contains(receipt.compared_from) && finished.contains(result.compared)
+            &&& cas.roots.is_some() == pushed && cas.failed.is_some() == !pushed
+            &&& result.release.is_some() == !pushed
+            &&& result.handoff == receipt.handoff && result.revision == receipt.revision
+            &&& if pushed {
+                let installed = cas.roots.unwrap().1.value();
+                &&& CandidateLoan::installation_witness(claim.bit.occupation_id(), &head.fast.tagged,
+                    cas, receipt.compared_from, finished)
+                &&& result.handoff.is_none() && result.revision.is_none()
+                &&& result.debt.is_some() && Some(result.debt.unwrap().value()) == installed.debt
+                &&& Some(result.debt.unwrap().key()) == installed.identity && result.debt.unwrap().instance_id() == self.debt_id()
+                &&& ({
+                    let observed = pin.sample.unwrap().message.value();
+                    let prior = cas.roots.unwrap().0;
+                    &&& prior.value().describes(self.encoding, self.free_records.start_id(), (available, id))
+                    &&& prior.instance_id() == head.fast.tagged.record_log_id() && prior.key() == cas.event.load_timestamp
+                    &&& prior.value().identity == observed.identity && prior.value().publication == observed.publication
+                    &&& prior.value().tip == observed.tip
+                    &&& result.debt.unwrap().value().install.previous_origin == if observed.identity.is_some() {
+                        Some((observed.identity.unwrap(), observed.publication.unwrap()))
+                    } else { None }
+                    &&& EpochRegistration::from_record(installed.publication.unwrap())
+                        == root_epoch(head.fast.tagged.inline_registration(), observed.publication)
+                })
+                &&& installed.describes(self.encoding, self.free_records.start_id(), ((available + 1) as u32, claim.key.index))
+                &&& installed.tip == (slot, receipt.link) && link.seen(installed.view)
+                &&& installed.publication.is_some()
+                &&& installed.publication.unwrap().binding.occupation == claim.bit.occupation_id()
+                &&& installed.publication.unwrap().fields.slot.point.hist()
+                    .get_value(installed.publication.unwrap().fields.slot.last) == Some(slot)
+            } else {
+                let (dec, returned) = result.release.unwrap();
+                &&& cas.failed.unwrap().value().word != expected
+                &&& cas.failed.unwrap().instance_id() == head.fast.tagged.record_log_id()
+                &&& update_fail(cas.before, cas.after, receipt.compared_from, result.compared,
+                    cas.failed.unwrap().value().word, Acquire, cas.event)
+                &&& dec.subject.1.binding.occupation == claim.bit.occupation_id()
+                &&& dec.witnessed(self.records@[claim.key.index as int].ref_count(), (available as u64 + 2) as u64, result.compared)
+                &&& receipt.released_from.contains(dec.view)
+                &&& returned.is_some() == (dec.before == available as u64 + 2)
+                &&& returned.is_some() == dec.zero.is_some()
+                &&& result.retainer.is_some() == returned.is_none()
+                &&& receipt.revision.is_some() == returned.is_some()
+                &&& receipt.handoff.is_some() == returned.is_none()
+                &&& if returned.is_some() {
+                    let (bit, released) = returned.unwrap();
+                    &&& released.contains(dec.view)
+                    &&& bit.occupation == claim.bit.occupation_id()
+                    &&& self.free_records.released_at_revision(claim.key.index, bit, receipt.revision.unwrap(), released, receipt.released_from)
+                } else {
+                    &&& receipt.released_from == dec.view
+                    &&& result.retainer.unwrap().witnessed(dec, (self.slot_actor_id(), self.capacity()), (available as u64 + 2) as u64)
+                    &&& covers_handoff(receipt.handoff.unwrap(), self.backing_id(), dec, result.retainer.unwrap())
+                }
+                &&& receipt.retry.unwrap().0.publication() == link
+                &&& receipt.retry.unwrap().0.write.value().successor == pin.sample.unwrap().message.value().tip.0
+            }
+        }
+    }
+}
+
 } // verus!
 
 #[verus_verify]
@@ -78,116 +203,8 @@ impl BankedLifo {
             receipt@.retry.is_some() == !pushed,
             !pushed ==> self.holds_slot(slot, receipt@.retry.unwrap(), ActorPhase::Reserved(slot), final(view)@)
                 && receipt@.retry.unwrap().1 == actor,
-            receipt@.paid.contains(old(view)@) && receipt@.reserved.contains(receipt@.paid),
-            receipt@.compared_from.contains(receipt@.reserved),
-            receipt@.released_from.contains(receipt@.compared_from) && final(view)@.contains(receipt@.released_from),
-            ({
-                let observed = pin.sample.unwrap();
-                let root = observed.message.value();
-                let subject = if root.publication.is_some() {
-                    Some((root.identity.unwrap(), root.publication.unwrap()))
-                } else { None };
-                let commit = if observed.debt.is_some() { Some(&observed.debt.unwrap()) } else { None };
-                &&& receipt@.payment.for_head(self, id, subject, commit, old(view)@, receipt@.paid)
-                &&& receipt@.payment.finished() == receipt@.paid
-                &&& receipt@.payment.discharged().is_some()
-                    ==> receipt@.payment.discharged().unwrap().value().actor() == Some(actor)
-                &&& receipt@.decrement.is_some() == (!pushed && id != FIRST_EPOCH)
-                &&& receipt@.predecessor_revision.is_some() == receipt@.returned.is_some()
-                &&& if receipt@.decrement.is_some() {
-                    let dec = receipt@.decrement.unwrap();
-                    &&& Some(dec.subject) == subject
-                    &&& dec.witnessed(self.records@[id as int].ref_count(), 1, receipt@.released_from)
-                    &&& receipt@.returned.is_some() == (dec.before == 1)
-                    &&& final(view)@.contains(dec.view)
-                    &&& if receipt@.returned.is_some() {
-                        let (bit, released) = receipt@.returned.unwrap();
-                        &&& released.contains(dec.view) && bit.occupation == dec.subject.1.binding.occupation
-                        &&& self.free_records.released_at_revision(id, bit, receipt@.predecessor_revision.unwrap(), released, final(view)@)
-                    } else { final(view)@ == dec.view }
-                } else { receipt@.returned.is_none() && final(view)@ == receipt@.released_from }
-            }),
-            receipt@.settlement.is_some() == receipt@.allocation.claim.is_some(),
-            receipt@.link.is_some() == receipt@.settlement.is_some(),
-            if receipt@.settlement.is_none() {
-                let bound = self.encoding.physical_bound((available + 1) as u32) as usize;
-                let scan = receipt@.allocation;
-                &&& receipt@.handoff.is_none() && receipt@.revision.is_none()
-                &&& !pushed && scan.sweep.is_some() && receipt@.released_from == receipt@.reserved
-                &&& receipt@.retry.unwrap().0 == owner
-                &&& self.free_records.missed(bound, ceil_words(bound as nat), scan.inspected)
-                &&& self.free_records.completed(bound, scan.inspected, scan.sweep.unwrap())
-                &&& FreeIds::scanned_in(scan.inspected, receipt@.paid, receipt@.reserved)
-                &&& scan.sweep.unwrap().witnessed(self.free_records.inventory_id(), bound as nat)
-                &&& FreeIds::follows_floor(*floor, scan.sweep.unwrap().first)
-            } else {
-                let result = receipt@.settlement.unwrap();
-                let claim = receipt@.allocation.claim.unwrap();
-                let cas = result.comparison;
-                let link = receipt@.link.unwrap();
-                &&& link.id == owner.write.instance_id() && link.point.loc() == node.loc()
-                &&& link.witnessed() && link.write.successor == pin.sample.unwrap().message.value().tip.0 && link.write.at > owner.write.value().at
-                &&& self.witnessed_record_claim(claim.key.index, self.encoding.physical_bound((available + 1) as u32) as usize,
-                    claim, receipt@.paid, receipt@.reserved)
-                &&& cas.before.loc() == head.fast.tagged.cohort_loc() && cas.after.loc() == cas.before.loc()
-                &&& result.compared.contains(receipt@.compared_from) && final(view)@.contains(result.compared)
-                &&& cas.roots.is_some() == pushed && cas.failed.is_some() == !pushed
-                &&& result.release.is_some() == !pushed
-                &&& result.handoff == receipt@.handoff && result.revision == receipt@.revision
-                &&& if pushed {
-                    let installed = cas.roots.unwrap().1.value();
-                    &&& CandidateLoan::installation_witness(claim.bit.occupation_id(), &head.fast.tagged,
-                        cas, receipt@.compared_from, final(view)@)
-                    &&& result.handoff.is_none() && result.revision.is_none()
-                    &&& result.debt.is_some() && Some(result.debt.unwrap().value()) == installed.debt
-                    &&& Some(result.debt.unwrap().key()) == installed.identity && result.debt.unwrap().instance_id() == self.debt_id()
-                    &&& ({
-                        let observed = pin.sample.unwrap().message.value();
-                        let prior = cas.roots.unwrap().0;
-                        &&& prior.value().describes(self.encoding, self.free_records.start_id(), (available, id))
-                        &&& prior.instance_id() == head.fast.tagged.record_log_id() && prior.key() == cas.event.load_timestamp
-                        &&& prior.value().identity == observed.identity && prior.value().publication == observed.publication
-                        &&& prior.value().tip == observed.tip
-                        &&& result.debt.unwrap().value().install.previous_origin == if observed.identity.is_some() {
-                            Some((observed.identity.unwrap(), observed.publication.unwrap()))
-                        } else { None }
-                        &&& EpochRegistration::from_record(installed.publication.unwrap())
-                            == root_epoch(head.fast.tagged.inline_registration(), observed.publication)
-                    })
-                    &&& installed.describes(self.encoding, self.free_records.start_id(), ((available + 1) as u32, claim.key.index))
-                    &&& installed.tip == (slot, receipt@.link) && link.seen(installed.view)
-                    &&& installed.publication.is_some()
-                    &&& installed.publication.unwrap().binding.occupation == claim.bit.occupation_id()
-                    &&& installed.publication.unwrap().fields.slot.point.hist()
-                        .get_value(installed.publication.unwrap().fields.slot.last) == Some(slot)
-                } else {
-                    let (dec, returned) = result.release.unwrap();
-                    &&& cas.failed.unwrap().value().word != expected
-                    &&& cas.failed.unwrap().instance_id() == head.fast.tagged.record_log_id()
-                    &&& update_fail(cas.before, cas.after, receipt@.compared_from, result.compared,
-                        cas.failed.unwrap().value().word, Acquire, cas.event)
-                    &&& dec.subject.1.binding.occupation == claim.bit.occupation_id()
-                    &&& dec.witnessed(self.records@[claim.key.index as int].ref_count(), (available as u64 + 2) as u64, result.compared)
-                    &&& receipt@.released_from.contains(dec.view)
-                    &&& returned.is_some() == (dec.before == available as u64 + 2)
-                    &&& returned.is_some() == dec.zero.is_some()
-                    &&& result.retainer.is_some() == returned.is_none()
-                    &&& receipt@.revision.is_some() == returned.is_some()
-                    &&& receipt@.handoff.is_some() == returned.is_none()
-                    &&& if returned.is_some() {
-                        let (bit, released) = returned.unwrap();
-                        &&& released.contains(dec.view)
-                        &&& bit.occupation == claim.bit.occupation_id()
-                        &&& self.free_records.released_at_revision(claim.key.index, bit, receipt@.revision.unwrap(), released, receipt@.released_from)
-                    } else {
-                        &&& receipt@.released_from == dec.view
-                        &&& result.retainer.unwrap().witnessed(dec, (self.slot_actor_id(), self.capacity()), (available as u64 + 2) as u64)
-                        &&& covers_handoff(receipt@.handoff.unwrap(), self.backing_id(), dec, result.retainer.unwrap())
-                    }
-                    &&& receipt@.retry.unwrap().0.publication() == link
-                    &&& receipt@.retry.unwrap().0.write.value().successor == pin.sample.unwrap().message.value().tip.0
-                }
-            },
+            self.extended_push_result(head, node, slot, expected, available, id, pin, owner, actor, floor,
+                old(view)@, final(view)@, pushed, receipt@),
     )]
     #[allow(
         clippy::needless_lifetimes,
@@ -203,6 +220,7 @@ impl BankedLifo {
         id: usize,
     ) -> bool {
         proof_decl! {
+            reveal(BankedLifo::extended_push_result);
             head.project_cohort(self, link_ns);
             head.project_cohort_namespace();
             head.project_record_operations(self, *ready);

@@ -1312,7 +1312,44 @@ fn epoch_retry(tokens: &[Token]) -> Option<(usize, std::ops::Range<usize>)> {
         .then_some((attribute, open + 1..end))
 }
 
+pub(super) const COHORT_PUSH: &str =
+    "euhedral-data-structures/src/pool/banked_lifo/cohort_push/retry.rs";
+
+/// The cohort caller retries exactly one checked attempt with its returned slot custody.
+fn push_retry(tokens: &[Token]) -> Option<(usize, std::ops::Range<usize>)> {
+    let implementation = super::tokens::tokens("#[verus_verify] impl BankedLifo {");
+    let owner = unconditional_item_start(tokens, &implementation)? + implementation.len() - 1;
+    let head = super::tokens::tokens(
+        "#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] pub(in crate::pool::banked_lifo) fn push_cohort<'a>(&'a self, head: &LifoHead, slot: u32) {",
+    );
+    let attribute = unique_item_start(tokens, &head)?;
+    let (_, open, end) = method_bounds(tokens, "push_cohort", None)?;
+    let body = tokens.get(open + 1..end)?;
+    let resume = super::tokens::tokens(
+        "retries = retries.push((before, prior, attempt)); held = attempt.retry.tracked_unwrap(); } }",
+    );
+    (owner < attribute
+        && end < close_of(tokens, owner)
+        && open == attribute + head.len() - 1
+        && implementation_item(tokens, attribute, &["impl", "BankedLifo", "{"])
+        && unique_item_start(body, &resume)? + resume.len() == body.len()
+        && unique_item_start(
+            body,
+            &super::tokens::tokens("self.try_push_cohort(head, node, slot)"),
+        )
+        .is_some()
+        && !body
+            .iter()
+            .any(|token| matches!(token.text.as_str(), "continue" | "while"))
+        && body.iter().filter(|token| token.text == "cfg_attr").count() == 1
+        && body.iter().filter(|token| token.text == "loop").count() == 1)
+        .then_some((attribute, open + 1..end))
+}
+
 fn allows_pool_retry_attribute(path: &str, tokens: &[Token], start: usize) -> bool {
+    if path == COHORT_PUSH {
+        return push_retry(tokens).is_some_and(|(attribute, _)| start == attribute);
+    }
     if path == EPOCH_ALLOCATION {
         return epoch_retry(tokens).is_some_and(|(attribute, _)| start == attribute);
     }
@@ -1388,6 +1425,10 @@ fn allows_pool_loop_invariant(path: &str, tokens: &[Token], start: usize) -> boo
         .take(10)
         .map(|token| token.text.as_str())
         .collect();
+    if path == COHORT_PUSH {
+        return suffix.starts_with(&[")", ")", "]", "loop", "{"])
+            && push_retry(tokens).is_some_and(|(_, body)| body.contains(&start));
+    }
     if path == EPOCH_ALLOCATION {
         return suffix.starts_with(&[")", ")", "]", "loop", "{"])
             && epoch_retry(tokens).is_some_and(|(_, body)| body.contains(&start));

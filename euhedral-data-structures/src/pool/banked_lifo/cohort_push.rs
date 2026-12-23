@@ -31,10 +31,12 @@ use euhedral_weak_memory::atomic_weak::{group_view_history, update_fail, update_
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::prelude::*;
 
+mod attempt;
 mod extend;
 mod extension;
 mod extension_debt;
 mod first;
+mod retry;
 mod sample;
 mod settlement;
 

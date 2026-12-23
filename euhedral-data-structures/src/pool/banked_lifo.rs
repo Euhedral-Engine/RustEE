@@ -77,29 +77,6 @@ impl BankedLifo {
         }
     }
 
-    fn push_cohort(&self, head: &LifoHead, slot: u32) {
-        let node = &self.links[slot as usize];
-        loop {
-            let (expected, available, id) = self.sample_push(head);
-            if expected == self.empty() {
-                if self.try_first_push(head, node, slot, expected) {
-                    return;
-                }
-                continue;
-            }
-            if !self.pin(head, expected, id) {
-                continue;
-            }
-            if available == 0 {
-                self.clear_pinned(head, expected, id);
-                continue;
-            }
-            if self.try_extend_push(head, node, slot, expected, available, id) {
-                return;
-            }
-        }
-    }
-
     pub(super) fn pop(&self, head: &LifoHead) -> Option<u32> {
         let tagged = match self.pop_tagged(head) {
             Ok(result) => return result,
