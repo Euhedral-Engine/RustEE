@@ -102,7 +102,6 @@ pub(super) fn follow_and_clear(chunk: &Chunk<u64>, slot: &TaggedSlot<u64>) -> *m
         owner.expose_allocation_identity();
         assert(tag.hist().get_value(cleared.timestamp) == Some(EMPTY));
         tag.get_timestamp_monotonic(seen@, after_clear);
-        ThreadView::contains_trans(seen@, after_clear, cleared.message_view);
         ThreadView::contains_trans(seen@, after_clear, followed_view);
         ThreadView::contains_trans(seen@, followed_view, owner.initialized_at());
         assert(tag.hist().thread_view(cleared.timestamp) == cleared.message_view);

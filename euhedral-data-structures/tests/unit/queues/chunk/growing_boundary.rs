@@ -97,6 +97,50 @@ proof fn begin_predecessor(
 
 #[verus_verify]
 #[verus_spec(
+    with Ghost(slots): Ghost<Seq<TaggedSlot<u64>>>, Tracked(initial): Tracked<TaggedInitialization<u64>>,
+        Tracked(seen): Tracked<&mut ViewSeen>
+        -> out: (Tracked<TaggedLife<u64>>, Tracked<GhostVar<Reader<PublicationParts<u64>, TaggedCell<u64>>>>, Ghost<nat>)
+    requires
+        slots.len() == 2, slots[0] == *slot,
+        initialized_tagged(slots, initial.0, initial.1@), old(seen)@.contains(initial.1@),
+    ensures
+        final(seen)@.contains(old(seen)@),
+        out.0@.valid(), out.0@.key == tagged_key(slots, 0, out.0@.floor, out.0@.key.registry, out.1@.id()),
+        out.0@.end == 1, out.0@.consumed == 0, out.0@.frozen.is_none(), final(seen)@.contains(out.0@.floor),
+        out.1@@.floor == out.0@.floor, out.1@@.hold == Hold::Free, out.1@@.consumed == 0,
+        out.0@.points[1] == initial.0[1].1, out.0@.empties[1] == initial.0[1].2@.0,
+        out.0@.state(0) == PosState::Published, out.0@.records[0].0.value().value() == 37,
+        out.0@.points[0].hist().get_value(out.2@) == Some(FULL),
+        sees_latest(out.0@.points[0], final(seen)@, out.2@),
+)]
+fn publish_before_link(slot: &TaggedSlot<u64>) {
+    proof_decl! {
+        project_initial_tag(slots, initial, 0);
+        let ghost start = initial.0[0].2@.0;
+        let tracked (mut life, reader) = begin_predecessor(slots, initial, seen);
+        life.first_round_seen();
+        let tracked (claim, cell) = life.claim(seen@);
+        let tracked value = take_tagged_vacancy(slots, 0, cell, seen@, *seen);
+        let ghost claimed = life;
+        let tracked mut tag = life.extract_word(0);
+        tag.get_timestamp_monotonic(seen@, initial.1@);
+        let tracked filled;
+    }
+    {
+        proof_with! { Tracked(value), Tracked(&mut tag), Tracked(seen), Ghost(start) => Tracked(filled) }
+        slot.publish_payload(37);
+    }
+    proof! {
+        let tracked record = filled.pack_recorded(slots, 0, tag);
+        life.publish(claimed, claim, record, tag, FULL, filled.receipt(), filled.staged_view(), seen@);
+    }
+    proof_decl! { let ghost stamp = filled.receipt().timestamp; }
+    proof_with! { |= (Tracked(life), Tracked(reader), Ghost(stamp)) }
+    ()
+}
+
+#[verus_verify]
+#[verus_spec(
     with Ghost(slots_seq): Ghost<Seq<TaggedSlot<u64>>>, Ghost(stamp): Ghost<nat>,
         Tracked(life): Tracked<&mut TaggedLife<u64>>,
         Tracked(reader): Tracked<&mut GhostVar<Reader<PublicationParts<u64>, TaggedCell<u64>>>>,
@@ -240,36 +284,26 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
     };
     proof_decl! {
         tagged_initialization_matches(original.chunk_value().slot_values(), initial);
-        project_initial_tag(original.chunk_value().slot_values(), initial, 0);
         project_initial_tag(original.chunk_value().slot_values(), initial, 1);
         let tracked slot_view = initial.1;
-        let ghost last_start = initial.0[0].2@;
         let ghost start = initial.0[1].2@;
         let tracked (ring, _, mut ring_tail, recycler_seen) = recycle_parts;
         let tracked mut seen = owned_seen.join(next_seen).join(slot_view).join(recycler_seen).join(credit_seen).join(tail_initial_view);
         ThreadView::contains_refl(owned_seen@);
         let ghost slots_seq = original.chunk_value().slot_values();
-        let tracked (mut life, mut reader) = begin_predecessor(slots_seq, initial, &mut seen);
-        life.first_round_seen();
-        let tracked (item_claim, item_cell) = life.claim(seen@);
-        let tracked last_value = take_tagged_vacancy(slots_seq, 0, item_cell, seen@, seen);
-        let ghost claimed = life;
-        let tracked mut last_tag = life.extract_word(0);
-        let tracked filled;
+        let tracked mut life;
+        let tracked mut reader;
+        let ghost filled;
     }
     {
         let chunk = verus_exec_expr! { unsafe { borrow_raw(old_pointer, Tracked(&owner), Tracked(&seen)) } };
         let slot = verus_exec_expr! { unsafe { chunk.slot_by_index(0) } };
-        proof_decl! {
-            last_tag.get_timestamp_monotonic(seen@, slot_view@);
-        }
         {
-            proof_with! { Tracked(last_value), Tracked(&mut last_tag), Tracked(&mut seen), Ghost(last_start.0) => Tracked(filled) }
-            slot.publish_payload(37);
+            proof_with! { Ghost(slots_seq), Tracked(initial), Tracked(&mut seen) =>
+            (Tracked(life), Tracked(reader), Ghost(filled)) }
+            publish_before_link(slot);
         }
         proof_decl! {
-            let tracked record = filled.pack_recorded(slots_seq, 0, last_tag);
-            life.publish(claimed, item_claim, record, last_tag, FULL, filled.receipt(), filled.staged_view(), seen@);
             assert(tickets.positions().tail == 0);
             assert(INCREMENT == 2) by (compute);
             assert(represents(2, tickets.positions().tail + 1 * INCREMENT as int));
@@ -381,7 +415,7 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
         let chunk = verus_exec_expr! { unsafe { borrow_raw(old_pointer, Tracked(&owner), Tracked(&seen)) } };
         let slot = verus_exec_expr! { unsafe { chunk.slot_by_index(0) } };
         proof_decl! { life.points[0].get_timestamp_monotonic(seen@, producer_view@); }
-        proof_with! { Ghost(slots_seq), Ghost(filled.receipt().timestamp), Tracked(&mut life), Tracked(&mut reader),
+        proof_with! { Ghost(slots_seq), Ghost(filled), Tracked(&mut life), Tracked(&mut reader),
         Tracked(&mut seen) => Ghost(prior_slot_seen) }
         consume_before_link(slot);
     }
