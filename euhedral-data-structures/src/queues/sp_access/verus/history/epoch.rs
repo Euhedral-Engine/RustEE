@@ -59,6 +59,33 @@ impl MpEpochHistory {
         &&& self.positions()[self.tip()] - self.positions()[stamp] < TICKET_PERIOD
     }
 
+    /// The positions cover exactly the written stamps and never fall as the stamp grows.
+    pub(in crate::queues) proof fn positions_cover(self, point: AtomicPointsTo<i64>)
+        requires self.valid(point),
+        ensures
+            forall |stamp: nat| #[trigger] point.hist().contains_timestamp(stamp)
+                <==> self.positions().contains_key(stamp),
+            point.hist().is_max_timestamp(self.tip()),
+            self.positions().contains_key(self.tip()),
+            forall |older: nat, newer: nat| older < newer && self.positions().contains_key(older)
+                && self.positions().contains_key(newer)
+                ==> #[trigger] self.positions()[older] <= #[trigger] self.positions()[newer],
+    {
+        assert(point.hist().contains_timestamp(self.tip()));
+    }
+
+    /// An observed epoch write carries the logical position the history records for its stamp.
+    pub(in crate::queues) proof fn represents_observed(
+        self, point: AtomicPointsTo<i64>, receipt: TicketEvidence, seen: ThreadView,
+    )
+        requires self.valid(point), receipt.recorded(point, seen),
+        ensures
+            self.positions().contains_key(receipt.observation().stamp),
+            represents(receipt.observation().ticket, self.positions()[receipt.observation().stamp]),
+    {
+        assert(point.hist().contains_timestamp(receipt.observation().stamp));
+    }
+
     pub(in crate::queues) open spec fn sees_install(self, point: AtomicPointsTo<i64>, seen: ThreadView) -> bool {
         point.get_timestamp(seen) matches Some(stamp) && self.installed() <= stamp
     }
