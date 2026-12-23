@@ -372,6 +372,9 @@ impl QueueWord {
                     &&& claim.installed().is_none()
                     &&& claim.linked().is_none()
                     &&& claim.frozen(*final(tail), final(view)@)
+                    &&& update_success(*old(tail), *final(tail), old(view)@, final(view)@,
+                        current, current | RESIZING, Ordering::AcqRel, frozen.1@)
+                    &&& old(tail).hist().is_max_timestamp(sample.tail_stamp)
                     &&& final(progress).tip() == frozen.1@.load_timestamp + 1
                     &&& final(progress).positions()[frozen.1@.load_timestamp + 1]
                         == sample.logical_tail + RESIZING
@@ -560,19 +563,20 @@ impl QueueWord {
 
 verus! {
 
-/// After a won claim the ledger still holds the sampled chunk's lease, bound to that chunk.
+/// After a won claim or freeze the ledger still holds the sampled chunk's lease, bound to that
+/// chunk, at the new tail write.
 #[allow(dead_code, reason = "called by the producer loop once it is ported")]
-pub(in crate::queues) proof fn claim_ledger<T, S: SlotStorage<T>>(
+pub(in crate::queues) proof fn won_ledger<T, S: SlotStorage<T>>(
     tracked ledger: &mut ChunkGenerations<T, S>, chunk_word: AtomicPointsTo<*mut Chunk<T, S>>,
     tail_before: AtomicPointsTo<i64>, tail_after: AtomicPointsTo<i64>, prior_view: ThreadView,
     after_view: ThreadView, before_chunk_read: ThreadView, chunk_stamp: nat,
-    chunk: *mut Chunk<T, S>, tail_read: TicketEvidence, tail_value: i64, count: i64,
+    chunk: *mut Chunk<T, S>, tail_read: TicketEvidence, tail_value: i64, stored: i64,
     event: UpdateData,
 )
     requires
         old(ledger).valid(chunk_word, tail_before),
         update_success(tail_before, tail_after, prior_view, after_view, tail_value,
-            wrapping_add(tail_value, count), Ordering::AcqRel, event),
+            stored, Ordering::AcqRel, event),
         tail_before.hist().is_max_timestamp(tail_read.observation().stamp),
         event.load_timestamp == tail_read.observation().stamp,
         tail_before.hist().value(tail_read.observation().stamp) & RESIZING == 0,
@@ -585,15 +589,19 @@ pub(in crate::queues) proof fn claim_ledger<T, S: SlotStorage<T>>(
         final(ledger).tail() == old(ledger).tail(), final(ledger).chunk() == old(ledger).chunk(),
         final(ledger).slots() == old(ledger).slots(), final(ledger).base() == old(ledger).base(),
         final(ledger).staged().is_none(),
+        final(ledger).tip() == event.load_timestamp + 1,
+        final(ledger).holds(final(ledger).generation_at(final(ledger).tip())),
+        final(ledger).lease(final(ledger).generation_at(final(ledger).tip())).binds(chunk),
         exists|s: nat| final(ledger).holds(final(ledger).generation_at(s))
             && final(ledger).lease(final(ledger).generation_at(s)).binds(chunk),
 {
     let stamp = tail_read.observation().stamp;
     ledger.sampled_generation(chunk_word, tail_before, stamp, before_chunk_read, chunk_stamp, chunk);
     let ghost before = *ledger;
+    assert(ledger.tip() == stamp);
     let ghost g = ledger.generation_at(stamp);
     ledger.advance(chunk_word, tail_before, tail_after, prior_view, after_view, tail_value,
-        wrapping_add(tail_value, count), event);
+        stored, event);
     assert(before.holds(g));
     assert(ledger.holds(g));
     assert(ledger.lease(g) == before.lease(g));
