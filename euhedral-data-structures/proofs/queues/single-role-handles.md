@@ -17,6 +17,22 @@ consumes the matching right under a view covering its held write and
 publishes the caller's view. The [concurrent consumer claim](concurrent-consumers.md)
 uses the same transitions for its operation-scoped guard.
 
+A release returns a [receipt](../../src/queues/consumer_claim/receipt.rs) that
+only the proof of the Release store can create, while the flag's invariant is
+open. It names the flag, its atomic cell, the role and the store, and every
+release and checkout states that the cell is the flag's own, so a release that
+never wrote the flag, or that wrote another cell, does not verify. A refused attempt likewise returns a receipt
+made from the failed update's own step: a relaxed or acquire load of a taken
+flag, with the history unchanged. A body that never tries the flag does not
+verify. A checkout that returns `None` hands back the refusal receipt of the
+flag it tried, and a checkout that returns a handle exports its release bound
+and its enrolled writer or reader. The model's histories are values, so a body
+that already holds a view containing a taken write could still state a
+refusal without trying the flag. The receipt does not rule that out.
+A checkout that takes the role, tries again, drops the right it holds and
+returns the second refusal also verifies: rights can be dropped, so no receipt
+can show that the flag was never left taken by the caller's own attempt.
+
 [Queue configuration](../../src/queues/core_config.rs) checks bounded and
 unbounded capacity, the producer's initial window, and the consumer batch
 cap. The [shared Core constructor](../../src/queues/core/assembly.rs) builds

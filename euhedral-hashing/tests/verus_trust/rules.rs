@@ -2126,7 +2126,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 "from_core",
                 "let queue = Self { core: Arc::new(core), roles: PhantomData, };
                  proof! { queue.bind_arc(); }
-                 verus_exec_expr! { Core::register_arc(&queue.core, Tracked(pending)) };
+                 let _published = verus_exec_expr! { Core::register_arc(&queue.core, Tracked(pending)) };
                  queue",
             )],
             "queue owning Arc construction",
@@ -2137,15 +2137,18 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             tokens,
             &[(
                 "register_arc",
-                "open_atomic_invariant!(_owner.adoption.borrow().tracked_borrow().invariant.inner() => phase => {
+                "let tracked published;
+                 open_atomic_invariant!(_owner.adoption.borrow().tracked_borrow().invariant.inner() => phase => {
                      proof {
                          let tracked Unpublished { permit: mut adopted } = pending;
                          phase.0.agree(&adopted);
                          assert(phase.1.is_none());
                          phase.0.update(&mut adopted, true);
                          phase.1 = Some(adopted);
+                         published = Published::mint(&phase.0, &phase.1, _owner.head_chunk_id());
                      }
-                 });",
+                 });
+                 Tracked(published)",
             )],
             "queue owning Arc adoption",
         ));

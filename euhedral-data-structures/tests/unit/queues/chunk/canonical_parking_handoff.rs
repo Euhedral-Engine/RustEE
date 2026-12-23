@@ -45,9 +45,10 @@ fn the_real_checkout_recovers_the_matching_parked_publication<T: CompactPointer>
     proof_decl! {
         let ghost before_release = view@;
         let ghost _release;
+        let tracked _flag_released;
     }
     {
-        proof_with! { Tracked(right), Tracked(&mut *view), Tracked(Some(lease)), Tracked(None) => Ghost(_release) }
+        proof_with! { Tracked(right), Tracked(&mut *view), Tracked(Some(lease)), Tracked(None) => (Ghost(_release), Tracked(_flag_released)) }
         flag.release()
     }
     proof_decl! {
@@ -58,9 +59,10 @@ fn the_real_checkout_recovers_the_matching_parked_publication<T: CompactPointer>
         let ghost observed;
         let tracked lease;
         let tracked _writer;
+        let tracked _refusal;
     }
     let acquired = {
-        proof_with! { Tracked(&mut *view), Tracked(None), enrollment => (Tracked(right), Ghost(observed), Tracked(lease), Tracked(_writer)) }
+        proof_with! { Tracked(&mut *view), Tracked(None), enrollment => (Tracked(right), Ghost(observed), Tracked(lease), Tracked(_writer), Tracked(_refusal)) }
         flag.try_take()
     };
 
@@ -105,8 +107,9 @@ fn the_real_checkout_recovers_the_matching_parked_publication<T: CompactPointer>
             assert(flag.reader_head() == Some(returned.head()));
             assert(view@.contains(returned.required_view()));
             let ghost _released;
+            let tracked _flag_released;
         }
-        proof_with! { Tracked(fresh), Tracked(&mut *view), Tracked(Some(returned)), Tracked(None) => Ghost(_released) }
+        proof_with! { Tracked(fresh), Tracked(&mut *view), Tracked(Some(returned)), Tracked(None) => (Ghost(_released), Tracked(_flag_released)) }
         flag.release();
     }
 }
