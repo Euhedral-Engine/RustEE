@@ -158,11 +158,12 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk() {
         assert(ledger.has_tail(winner.interval().1));
         assert(ledger.generation_at(winner.interval().1) == read.timestamp);
         life.first_round_seen();
-        let tracked (right, cell, permission) = ledger.claim_slot(
+        let tracked (grant, cell) = ledger.claim_slot(
             &winner, read.timestamp, &mut life, key, consumer.id(), seen,
         );
+        let tracked right = grant.slot();
         assert(winner.interval().2 == 2 * right.position && winner.interval().3 == 2 * right.position + 2);
-        let tracked held = ledger.borrow_for_claim(&winner, &right, &permission, read.timestamp);
+        let tracked held = ledger.borrow_for_claim(&winner, &grant, read.timestamp);
         assert(ledger.identity(read.timestamp).binds(sampled));
         assert(seen@.contains(ledger.identity(read.timestamp).initialized_at()));
     }
@@ -317,12 +318,12 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk() {
         let tracked frozen_slot = life.freeze(next);
         assert(frozen_slot.position == 1);
         assert(life.consumed == 0);
-        use_type_invariant(&right);
+        use_type_invariant(right);
         life.right_state(&right.ticket, &right.mark);
         assert(life.state(right.position) == PosState::Claimed);
         assert(!life.vacant.contains_key(0));
         assert(winner.interval().2 == 2 * right.position);
-        let tracked prior = ledger.borrow_for_claim(&winner, &right, &permission, read.timestamp);
+        let tracked prior = ledger.borrow_for_claim(&winner, &grant, read.timestamp);
     }
     // SAFETY: The outstanding slot still owns its share of the sampled allocation.
     let retained = verus_exec_expr! { unsafe {

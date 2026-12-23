@@ -44,6 +44,37 @@ pub(in crate::queues) tracked struct ChunkGenerations<T, S: SlotStorage<T>> {
     ghost identities: Map<nat, ChunkLease<T, S>>,
 }
 
+/// Only the successful slot withdrawal can pair the live allocation share with its FIFO right.
+#[verifier::reject_recursive_types(A)]
+pub(in crate::queues) tracked struct SlotGrant<A> {
+    tracked right: SlotRight,
+    tracked share: Frac<A>,
+    ghost winner: TailReservation,
+    ghost generation: nat,
+}
+
+impl<A> SlotGrant<A> {
+    pub(in crate::queues) closed spec fn right(self) -> SlotRight { self.right }
+
+    pub(in crate::queues) closed spec fn share(self) -> Frac<A> { self.share }
+
+    pub(in crate::queues) closed spec fn issued_for(self, winner: TailReservation, generation: nat) -> bool {
+        self.winner == winner && self.generation == generation
+    }
+
+    pub(in crate::queues) proof fn slot(tracked &self) -> (tracked right: &SlotRight)
+        ensures *right == self.right(),
+    {
+        &self.right
+    }
+
+    pub(in crate::queues) proof fn into_parts(tracked self) -> (tracked parts: (SlotRight, Frac<A>))
+        ensures parts.0 == self.right(), parts.1 == self.share(),
+    {
+        (self.right, self.share)
+    }
+}
+
 pub(in crate::queues) proof fn resizing_is_set(ticket: i64)
     ensures (ticket | RESIZING) & RESIZING != 0,
 {
@@ -579,7 +610,7 @@ impl<T, S: SlotStorage<T>> ChunkGenerations<T, S> {
         tracked &self, tracked winner: &TailReservation, stamp: nat,
         tracked life: &mut Life<Guarded<R, ChunkLease<T, S>>, Guarded<E, ChunkLease<T, S>>, V>,
         key: LifeKey<R, E, V>, id: Loc, tracked seen: ViewSeen,
-    ) -> (tracked out: (SlotRight, E, Frac<ChunkLease<T, S>>))
+    ) -> (tracked out: (SlotGrant<ChunkLease<T, S>>, E))
         requires
             winner.interval().0 == self.tail(), self.has_tail(winner.interval().1),
             self.generation_at(winner.interval().1) == stamp, self.knows(stamp),
@@ -597,31 +628,35 @@ impl<T, S: SlotStorage<T>> ChunkGenerations<T, S> {
             final(life).consumed == old(life).consumed, final(life).end == old(life).end + 1, final(life).frozen.is_none(),
             final(life).points == old(life).points, final(life).vacated == old(life).vacated,
             final(life).vacant == old(life).vacant.remove(key.index(old(life).end)),
-            out.0.position == old(life).end, out.0.ticket.instance_id() == key.registry,
-            out.0.mark@.seen == old(life).next_seen(), out.0.mark@.granted == seen@,
-            (key.vacant)(key.index(out.0.position), out.1, out.0.mark@.seen),
-            out.2.resource() == self.identity(stamp), out.2.valid(id, remaining((key.index(out.0.position) + 1) as nat)),
-            final(life).state(out.0.position) == PosState::Claimed,
+            out.0.issued_for(*winner, stamp),
+            out.0.right().position == old(life).end, out.0.right().ticket.instance_id() == key.registry,
+            out.0.right().mark@.seen == old(life).next_seen(), out.0.right().mark@.granted == seen@,
+            (key.vacant)(key.index(out.0.right().position), out.1, out.0.right().mark@.seen),
+            out.0.share().resource() == self.identity(stamp), out.0.share().valid(id, remaining((key.index(out.0.right().position) + 1) as nat)),
+            final(life).state(out.0.right().position) == PosState::Claimed,
     {
-        let tracked (right,(payload, guard)) = life.claim(seen@);
+        let tracked (right, (payload, guard)) = life.claim(seen@);
         ThreadView::contains_trans(seen@, right.mark@.seen, guard.thread_view());
-        (right, payload, guard.into_inner(seen))
+        let tracked grant = SlotGrant {
+            right, share: guard.into_inner(seen), winner: *winner, generation: stamp,
+        };
+        (grant, payload)
     }
 
     /// A historical mapping alone cannot lend the allocation.
     pub(in crate::queues) proof fn borrow_for_claim<'a>(
-        tracked &self, tracked winner: &TailReservation, tracked right: &SlotRight,
-        tracked live: &'a Frac<ChunkLease<T, S>>,
-        stamp: nat,
+        tracked &self, tracked winner: &TailReservation,
+        tracked grant: &'a SlotGrant<ChunkLease<T, S>>, stamp: nat,
     ) -> (tracked lease: &'a ChunkLease<T, S>)
         requires
             winner.interval().0 == self.tail(), self.has_tail(winner.interval().1),
             self.generation_at(winner.interval().1) == stamp,
-            self.knows(stamp), self.identity(stamp) == live.resource(),
-            winner.interval().2 <= 2 * right.position, 2 * right.position + 2 <= winner.interval().3,
+            self.knows(stamp), self.identity(stamp) == grant.share().resource(),
+            grant.issued_for(*winner, stamp),
+            winner.interval().2 <= 2 * grant.right().position, 2 * grant.right().position + 2 <= winner.interval().3,
         ensures *lease == self.identity(stamp),
     {
-        live.borrow()
+        grant.share.borrow()
     }
 
     /// A successful CAS at the unfrozen tail identifies the relaxed pointer read
