@@ -76,6 +76,7 @@ broadcast use group_view_history;
 impl TaggedHead {
     #[inline]
     #[verus_verify(rlimit(30))]
+    #[verus_verify(spinoff_prover)]
     #[verus_spec(result =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(proposal): Tracked<Option<RootProposal>>,
             Tracked(dependency): Tracked<Option<RootDependency<'_>>>,

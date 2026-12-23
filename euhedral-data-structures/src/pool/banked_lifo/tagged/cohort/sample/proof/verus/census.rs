@@ -198,6 +198,8 @@ impl CensusSource<'_> {
                 }
                 let tracked actors = RawLaneSnapshot::read(anchor, &held.0, &backing, &current.1, self.raw, self.rejected);
                 sampled = CohortCensus { epochs, head, root, actors, available: held.1.dom(), proposals, predecessors, outstanding, member, memberships };
+                reveal(CohortCensus::members_lane_free);
+                reveal(CohortCensus::holder_lane_free);
             });
             assert(sampled.parked() == current.1.value());
             assert(sampled.available == held.1.dom());
@@ -402,8 +404,8 @@ impl CohortCensus {
         &&& self.member_remainder_at(source.survivor, capacity)
         &&& self.memberships().projects(self.records(), capacity, self.parked())
         &&& source.holder.is_some() ==> self.memberships().holds(source.holder.unwrap())
-        &&& self.memberships().members().dom().disjoint(self.raw_lanes().dom())
-        &&& source.holder.is_some() ==> !self.raw_lanes().dom().contains(source.holder.unwrap().actor().key())
+        &&& self.members_lane_free()
+        &&& self.holder_lane_free(source)
         &&& source.retiring.is_some() ==> {
             let actor = source.retiring.unwrap().actor().key();
             actor < capacity && !self.parked().dom().contains(actor)

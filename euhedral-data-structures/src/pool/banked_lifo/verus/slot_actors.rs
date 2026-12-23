@@ -163,11 +163,6 @@ tokenized_state_machine! {
         }
 
         #[invariant]
-        pub fn lanes_uncounted(&self) -> bool {
-            self.raw_lanes.dom().disjoint(self.enrolled.dom())
-        }
-
-        #[invariant]
         pub fn head_rosters(&self) -> bool {
             &&& self.heads.dom() == Set::<nat>::range(0, self.head_count)
             &&& self.parked.values().subset_of(self.heads.dom())

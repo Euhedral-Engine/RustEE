@@ -267,6 +267,18 @@ impl MemberCensus {
 }
 
 impl CohortCensus {
+    /// No counted member's actor has a raw lane.
+    #[verifier::opaque]
+    pub(in crate::pool::banked_lifo) open spec fn members_lane_free(self) -> bool {
+        self.memberships().members().dom().disjoint(self.raw_lanes().dom())
+    }
+
+    /// The holder's actor has no raw lane.
+    #[verifier::opaque]
+    pub(in crate::pool::banked_lifo) open spec fn holder_lane_free(self, source: CensusSource<'_>) -> bool {
+        source.holder.is_some() ==> !self.raw_lanes().dom().contains(source.holder.unwrap().actor().key())
+    }
+
     /// The position the member shares with its raw lane, from this sample's own records and lanes.
     pub(in crate::pool::banked_lifo) open spec fn second_position(self, actor: nat) -> Option<OccupationId> {
         self.memberships().second_position(actor)
@@ -309,13 +321,14 @@ impl CohortCensus {
     {
         let holder = source.holder.unwrap();
         let actor = holder.actor().key();
+        reveal(CohortCensus::holder_lane_free);
         self.memberships().held_scope(holder, self.records(), capacity, self.parked());
     }
 
     pub(in crate::pool::banked_lifo) proof fn project_second_position(self, capacity: u32, actor: nat)
         requires
             self.memberships().projects(self.records(), capacity, self.parked()),
-            self.memberships().members().dom().disjoint(self.raw_lanes().dom()),
+            self.members_lane_free(),
             self.second_position(actor).is_some(),
         ensures
             self.memberships().enrolled().get(actor) == Some(self.memberships().members()[actor].member),
@@ -323,6 +336,7 @@ impl CohortCensus {
             Revision::of(self.records()).has_occupation(self.second_position(actor).unwrap()),
             !self.raw_lanes().dom().contains(actor),
     {
+        reveal(CohortCensus::members_lane_free);
         self.memberships().project_second_position(self.records(), capacity, self.parked(), actor);
     }
 }
