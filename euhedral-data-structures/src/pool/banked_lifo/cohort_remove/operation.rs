@@ -753,7 +753,6 @@ impl BankedLifo {
     }
 
     /// The first loop of a counted Pop that has not pinned: a winning removal lets the enrolled actor reach its slot.
-    #[cfg(verus_keep_ghost)]
     #[allow(
         dead_code,
         reason = "proof client of the first removal loop the unverified pop loop performs"
