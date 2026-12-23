@@ -180,6 +180,8 @@ euhedral-data-structures/src/pool/banked_lifo/tagged/cohort/sample/proof/verus/c
 euhedral-data-structures/src/pool/banked_lifo/tagged/cohort/sample/proof/verus/census.rs CohortCensus objective
 euhedral-data-structures/src/pool/banked_lifo/tagged/cohort/sample/proof/verus/member_census.rs CountedMember objective
 euhedral-data-structures/src/pool/banked_lifo/tagged/cohort/sample/proof/verus/member_census.rs MemberCensus objective
+euhedral-data-structures/src/pool/banked_lifo/tagged/cohort/sample/proof/verus/member_census.rs HeldMember objective
+euhedral-data-structures/src/pool/banked_lifo/tagged/cohort/sample/proof/verus/member_census.rs RetiringMember objective
 euhedral-data-structures/src/pool/banked_lifo/tagged/cohort/sample/proof/verus/predecessors.rs PredecessorCensus objective
 euhedral-data-structures/src/pool/banked_lifo/tagged/cohort/sample/proof/verus/raw_lanes.rs RawLaneSnapshot objective
 euhedral-data-structures/src/pool/banked_lifo/tagged/cohort/verus/mod.rs CensusAnchor objective

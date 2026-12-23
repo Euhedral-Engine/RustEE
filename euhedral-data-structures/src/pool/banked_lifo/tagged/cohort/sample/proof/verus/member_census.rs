@@ -3,18 +3,18 @@
 
 use vstd::prelude::*;
 
+use crate::pool::banked_lifo::trusted::CohortRoots;
 use crate::pool::banked_lifo::trusted::backings::{
     BackingPred, BackingState, MemberHandle, MemberKey, MemberSupport,
 };
-use crate::pool::banked_lifo::trusted::{ActorPhase, SlotActor};
-use euhedral_weak_memory::thread_view::ThreadView;
-use vstd::tokens::InstanceId;
 use crate::pool::banked_lifo::trusted::id_model::OccupationId;
 use crate::pool::banked_lifo::trusted::inventory::{Revision, bitmap_inventory};
 use crate::pool::banked_lifo::trusted::refs_model::ReferenceUnits;
 use crate::pool::banked_lifo::trusted::root_records::PublicationKey;
-use crate::pool::banked_lifo::trusted::CohortRoots;
 use crate::pool::banked_lifo::trusted::slot_actors::{ParkedActors, RawLane, SlotActorCatalog};
+use crate::pool::banked_lifo::trusted::{ActorPhase, SlotActor};
+use euhedral_weak_memory::thread_view::ThreadView;
+use vstd::tokens::InstanceId;
 
 use super::census::{CensusSource, CohortCensus};
 
@@ -72,6 +72,54 @@ impl<'a> HeldMember<'a> {
     }
 }
 
+/// An ordinary Remove winner's actor and the member units it still holds until the release.
+///
+/// The winning comparison removes the member from the ledger while the units stay live
+/// in the bitmap, so this actor keeps the second position until the bitmap return.
+pub(in crate::pool::banked_lifo) tracked struct RetiringMember<'a> {
+    tracked actor: &'a SlotActor,
+    tracked units: &'a ReferenceUnits,
+    ghost view: ThreadView,
+}
+
+impl<'a> RetiringMember<'a> {
+    pub(in crate::pool::banked_lifo) closed spec fn actor(self) -> SlotActor { *self.actor }
+
+    pub(in crate::pool::banked_lifo) closed spec fn units(self) -> ReferenceUnits { *self.units }
+
+    pub(in crate::pool::banked_lifo) closed spec fn view(self) -> ThreadView { self.view }
+
+    pub(in crate::pool::banked_lifo) closed spec fn registered(self, catalog: InstanceId) -> bool {
+        &&& self.actor.instance_id() == catalog
+        &&& self.actor.value().can_pay_debt()
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn borrow(
+        tracked actor: &'a SlotActor, tracked units: &'a ReferenceUnits, view: ThreadView,
+    ) -> (tracked retiring: Self)
+        requires actor.value().can_pay_debt(),
+        ensures
+            retiring.actor() == *actor, retiring.units() == *units, retiring.view() == view,
+            retiring.registered(actor.instance_id()),
+    {
+        Self { actor, units, view }
+    }
+
+    /// The occupation the released units name.
+    pub(in crate::pool::banked_lifo) closed spec fn occupation(self) -> OccupationId {
+        self.units.occupation()
+    }
+
+    pub(super) proof fn project(tracked &self, tracked catalog: &SlotActorCatalog, tracked parked: &ParkedActors)
+        requires self.registered(catalog.id()), parked.instance_id() == catalog.id(),
+        ensures
+            self.actor().key() < catalog.capacity(),
+            !parked.value().dom().contains(self.actor().key()),
+    {
+        catalog.payer_unparked(self.actor().key(), self.actor().value(), self.actor, parked);
+    }
+}
+
 impl MemberCensus {
     pub(in crate::pool::banked_lifo) closed spec fn members(self) -> Map<nat, CountedMember> { self.members }
 
@@ -124,6 +172,17 @@ impl MemberCensus {
     {
         let tracked record = BackingPred::member_record(backing, held.member);
         catalog.enrolled_at(held.actor.key(), held.member.key(), held.actor, &backing.1.1.0.1);
+    }
+
+    /// The retiring holder keeps its second position while its occupation is live in the sample.
+    pub(in crate::pool::banked_lifo) closed spec fn retiring_position(
+        self, raw: Map<nat, RawLane>, retiring: RetiringMember<'_>,
+    ) -> Option<OccupationId> {
+        let actor = retiring.actor().key();
+        let occupation = retiring.occupation();
+        if Revision::of(self.records).has_occupation(occupation)
+            && (!raw.dom().contains(actor) || raw[actor].occupation == occupation)
+        { Some(occupation) } else { None }
     }
 
     /// `members` is exactly the enrolled actors with a live ledger record, named by that record.
@@ -215,6 +274,24 @@ impl CohortCensus {
     pub(in crate::pool::banked_lifo) open spec fn second_position(self, actor: nat) -> Option<OccupationId> {
         self.memberships().second_position(self.raw_lanes(), actor)
     }
+
+    /// A retiring holder is charged for its occupation exactly while the bitmap still names it.
+    pub(in crate::pool::banked_lifo) proof fn project_retiring_member(
+        self, source: CensusSource<'_>, head: (InstanceId, nat, InstanceId),
+        capacity: u32, available: u32, root: CohortRoots::messages,
+    )
+        requires self.at(source, head, capacity, available, root), source.retiring.is_some(),
+        ensures ({
+            let retiring = source.retiring.unwrap();
+            let actor = retiring.actor().key();
+            let live = Revision::of(self.records()).has_occupation(retiring.occupation());
+            &&& actor < capacity && !self.parked().dom().contains(actor)
+            &&& self.memberships().retiring_position(self.raw_lanes(), retiring)
+                == if live && (!self.raw_lanes().dom().contains(actor)
+                    || self.raw_lanes()[actor].occupation == retiring.occupation())
+                { Some(retiring.occupation()) } else { None }
+        }),
+    {}
 
     /// A running holder's counted position exists exactly while its record occupation is live.
     pub(in crate::pool::banked_lifo) proof fn project_held_member(
