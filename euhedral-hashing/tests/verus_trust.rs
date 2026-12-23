@@ -1787,15 +1787,15 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
             "fresh chunk assembly: with_consumer_entry",
         ),
         (
-            "chunk/link_clear.rs",
+            "chunk/slot_link.rs",
             "ptr::null_mut::<u8>().with_addr(LINK_ADDRESS)",
             "ptr::null_mut::<u8>()",
             "chunk LINK publication: publish_linked",
         ),
         (
-            "chunk/link_clear.rs",
-            "self.state.publish_link::<C>();",
-            "self.state.clear_link();",
+            "chunk/slot_link.rs",
+            "native::publish_byte_link::<C>(",
+            "native::observe_byte_link::<C>(",
             "chunk LINK publication: publish_linked",
         ),
         (
@@ -1917,6 +1917,20 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
         assert!(problems[0].1.contains(diagnostic), "{file}: {problems:?}");
     }
 
+    let path = "euhedral-data-structures/src/queues/chunk/slot_link.rs";
+    let source = sources.iter().find(|source| source.path == path).unwrap();
+    let deposit = "state = deposit(shared.constant(), owners, writer, point, publication, claim);";
+    assert_eq!(source.text.matches(deposit).count(), 2);
+    for (start, _) in source.text.match_indices(deposit) {
+        let mut mutant = source.text.clone();
+        mutant.replace_range(start..start + deposit.len(), "");
+        assert!(
+            cleanup_effect_problems(path, &tokens(&mutant))
+                .iter()
+                .any(|(_, issue)| issue.contains("chunk LINK publication: publish_linked"))
+        );
+    }
+
     let path = "euhedral-data-structures/src/queues/core/storage/boundary.rs";
     let source = sources.iter().find(|source| source.path == path).unwrap();
     let write_pointer = "self.write_chunk(next);";
@@ -1967,8 +1981,8 @@ fn compact_slots_borrow_only_their_existing_words() {
         ),
         (
             "euhedral-data-structures/src/queues/chunk/slot_link.rs",
-            "native::publish_pointer_link::<T>(&self.atomic, marker);",
-            "native::publish_pointer_link::<T>(&self.atomic, core::ptr::null_mut());",
+            "&self.atomic, marker, Tracked(point), Tracked(view), Tracked(staged)",
+            "&self.atomic, core::ptr::null_mut(), Tracked(point), Tracked(view), Tracked(staged)",
             "checked slot tag dispatch: publish_link",
         ),
         (
@@ -2081,6 +2095,33 @@ fn sealed_link_evidence_uses_release_and_acquire_for_both_tags() {
         .text;
     let check = |body: &str| cleanup_effect_problems(path, &tokens(body));
     assert!(check(source).is_empty());
+    for method in [
+        "publish_byte_link",
+        "observe_byte_link",
+        "publish_pointer_link",
+    ] {
+        let receiver = format!("fn {method}<T>(tag: &");
+        let changed = source.replacen(&receiver, &format!("{receiver}Other"), 1);
+        assert!(
+            check(&changed)
+                .iter()
+                .any(|(_, issue)| issue.contains(method))
+        );
+    }
+    for operation in [
+        "tag.store(LINK, Ordering::Release, Tracked(view), Tracked(point))",
+        "tag.store(marker, Ordering::Release, Tracked(view), Tracked(point))",
+        "tag.load(Ordering::Acquire, Tracked(view), Tracked(point))",
+    ] {
+        let twice = source.replacen(operation, &format!("{operation}; {operation}"), 1);
+        assert_ne!(twice, *source);
+        assert!(!check(&twice).is_empty());
+        assert!(
+            proven_problems(path, &tokens(&twice), false, true, None)
+                .iter()
+                .any(|(_, issue)| issue.contains("verifier::atomic"))
+        );
+    }
     let read = "tag.load(Ordering::Acquire";
     let reads: Vec<_> = source.match_indices(read).collect();
     assert_eq!(reads.len(), 2);

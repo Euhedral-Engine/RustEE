@@ -20,10 +20,11 @@ use crate::queues::chunk::TaggedSlot;
 use crate::queues::chunk::linked_handoff;
 use crate::queues::chunk::raw_owner::{ChunkLease, borrow_raw};
 use crate::queues::chunk::sealed::Sealed;
+use crate::queues::chunk::successor::verus::exchange::{acquire_claim, agree, share};
 use crate::queues::chunk::vacancy::{live_accepts, live_required_view};
 use crate::queues::core::Core;
 use crate::queues::core::assembly::HeadChunkPointsTo;
-use crate::queues::core::assembly::chunk_link::{SlotRight, acquire_claim};
+use crate::queues::core::assembly::chunk_link::SlotRight;
 use crate::queues::queue_utils::LINK;
 use crate::queues::sp_access::verus::{EntryRight, HeadCursor, HeadRight, ProducerTickets};
 use crate::queues::verus::chunk_window::{RingInvariant, SideRight};
@@ -99,7 +100,10 @@ unsafe fn the_allocated_and_linked_chunk_is_advanced(
 ) {
     proof_decl! {
         let tracked (marker, claim, entered) = register(own_entry, cview@, core.head_counter().loc(), 0);
-        let tracked mut slot = slot;
+        let tracked (shared, mut writer, mut reader) = share::<Chunk<u64>, u8>(
+            slot.tag, SlotRight::<u64, TaggedSlot<u64>>::link_test(), Some(marker), 1,
+        );
+        let tracked cell = slot.cell;
         let tracked lease;
         let tracked vac;
     }
@@ -122,21 +126,17 @@ unsafe fn the_allocated_and_linked_chunk_is_advanced(
         lease.binds_pointer(next);
         let ghost before_link = view@;
         let tracked staged;
-        let tracked publication;
-        let tracked linked_claim;
+        let ghost published;
+        let ghost written;
         successor.get_timestamp_monotonic(view@, before_link);
     }
     // SAFETY: The caller owns the vacant slot and `next` is the vacant chunk just acquired.
     unsafe {
         proof_with! { Tracked(&prior), Tracked(lease), Tracked(ready), Tracked(&mut successor), Tracked(&mut *view),
-        Tracked(Some(&entry)), Tracked(Some((&marker, claim, credits.1))), Tracked(&mut slot), Ghost(empty), Ghost(vacant) =>
-        (Tracked(staged), Tracked(publication), Tracked(linked_claim)) }
+        Tracked(Some(&entry)), Tracked(Some((&marker, claim, credits.1))),
+        Tracked(&shared), Tracked(&mut writer), Tracked(&cell), Ghost(empty), Ghost(vacant) =>
+        (Tracked(staged), Ghost(published), Ghost(written)) }
         growing.link(chunk, next, head);
-    }
-    proof_decl! {
-        let tracked mut tag = slot.tag;
-        let tracked cell = slot.cell;
-        publication.expose_record(tag);
     }
     // SAFETY: The caller's lease matches the old chunk, which stays live through the advance.
     let old_chunk =
@@ -149,21 +149,16 @@ unsafe fn the_allocated_and_linked_chunk_is_advanced(
         let ghost before_read = cview@;
     }
     let word = {
-        proof_with! { Tracked(&tag), Tracked(&mut *cview), Tracked(&publication) =>
+        proof_with! { Tracked(&shared), Tracked(&mut reader), Tracked(&mut *cview), Ghost(vacant) =>
         (Tracked(observed), Ghost(link_read)) }
         linked_handoff::acquire_boundary_link(slot_word)
     };
-    proof_decl! {
-        assert(load_acquire(tag, before_read, cview@, word, link_read.timestamp, link_read.message_view));
-    }
-    // The consumer's spin ends at the read that returns LINK. The vacancy it already saw is the
-    // only other write at or after its view, and that is not LINK.
     if word == LINK {
         proof_decl! {
-            tag.get_timestamp_monotonic(cview@, before_read);
+            let tracked (tag, publication, link, linked_claim) = observed.tracked_unwrap();
+            assert(load_acquire(tag, before_read, cview@, word, link_read.timestamp, link_read.message_view));
             assert(link_read.timestamp == publication.receipt().timestamp);
             assert(cview@.contains(TaggedSlot::<u64>::vacancy_view(rest)));
-            let tracked link = observed.tracked_unwrap();
             let ghost transfer;
             let tracked dropped;
             let tracked advanced;
@@ -171,6 +166,8 @@ unsafe fn the_allocated_and_linked_chunk_is_advanced(
                 linked_claim.tracked_unwrap(), &marker, &publication, &link, *cview,
             );
             let tracked own_entry = retire(&marker, released_claim, &entered, cview@, credits.2);
+            agree(shared, &writer, &reader);
+            assert(publication == published && tag == written);
         }
         // SAFETY: The sole consumer owns the cursor and the predecessor, whose slot at `head` acquired LINK.
         unsafe {
@@ -188,6 +185,13 @@ unsafe fn the_allocated_and_linked_chunk_is_advanced(
             assert(dropped matches Some(item) ==> item.value().installed_on(&prior.chunk_value()));
             assert(transfer matches Some((_, returned))
                 ==> returned.lease.value().same_cells(&prior.chunk_value()));
+        }
+    } else {
+        proof_decl! {
+            written.get_timestamp_loc(shared.constant().prior, before_read);
+            written.get_timestamp_loc(shared.constant().prior, cview@);
+            assert(link_read.timestamp == vacant && link_read.timestamp < published.receipt().timestamp);
+            assert(load_acquire(written, before_read, cview@, word, link_read.timestamp, link_read.message_view));
         }
     }
 }

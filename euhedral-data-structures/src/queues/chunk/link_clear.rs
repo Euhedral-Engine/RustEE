@@ -1,11 +1,14 @@
 // verus: proven
 //! The followed LINK authorizes one clear at its original slot.
 
+use super::boxed_storage::link_types::{
+    Exchange, LinkOffer, LinkPublication, Progress, ReleasedSuccessor, StagedLink,
+};
 #[cfg(verus_keep_ghost)]
-use super::LINK;
-use super::LINK_ADDRESS;
-use super::boxed_storage::link_types::{LinkPublication, ReleasedSuccessor, StagedLink};
+use super::successor::verus::exchange::offered;
 use super::{ByteTag, CompactPointer, EMPTY, PointerSlot, PointerTag, TaggedSlot};
+#[cfg(verus_keep_ghost)]
+use super::{LINK, LINK_ADDRESS};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::published_latest;
 #[cfg(verus_keep_ghost)]
@@ -95,38 +98,46 @@ pub(in crate::queues::chunk) proof fn expose_compact_link_words<T: CompactPointe
 
 /// Publishes the LINK marker of one vacant slot.
 pub(in crate::queues) trait LinkPublisher: LinkWord {
-    #[allow(clippy::type_complexity, reason = "the ghost receipts erase from the plain build")]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity, reason = "the ghost receipts erase from the plain build")]
     unsafe fn publish_linked<C>(
         &self,
-        Tracked(point): Tracked<&mut AtomicPointsTo<Self::MarkerWord>>,
+        Tracked(shared): Tracked<&Exchange<C, Self::MarkerWord>>,
+        Tracked(writer): Tracked<&mut Progress<C, Self::MarkerWord>>,
+        Tracked(claim): Tracked<LinkOffer>,
         Tracked(view): Tracked<&mut ViewSeen>,
         Tracked(staged): Tracked<StagedLink<C>>,
         Tracked(successor): Tracked<&AtomicPointsTo<*mut C>>,
         Ghost(vacant): Ghost<nat>,
-    ) -> (published: (Tracked<LinkPublication<C, Self::MarkerWord>>, Tracked<Option<ReleasedSuccessor<C>>>))
+    ) -> (published: (Ghost<LinkPublication<C, Self::MarkerWord>>, Ghost<AtomicPointsTo<Self::MarkerWord>>,
+        Tracked<Option<ReleasedSuccessor<C>>>))
         requires
-            old(point).loc() == self.link_location(),
+            old(writer).id() == shared.constant().sender, old(writer)@.is_none(),
+            offered(shared.constant().marker, claim, old(view)@),
+            shared.constant().link == (|marker| Self::is_link(marker)),
+            shared.constant().prior.loc() == self.link_location(),
             self.link_location() == staged.write().slot,
             staged.write().cell.matches(*successor),
             staged.source().is_some() ==> staged.write().activation == staged.source().unwrap().2.positions().pending,
             old(view)@.contains(staged.write().cell.stored_at()),
-            sees_latest(*old(point), old(view)@, vacant),
-            old(view)@.contains(old(point).hist().thread_view(vacant)),
-            old(point).hist().get_value(vacant) == Some(Self::link_vacancy()),
+            sees_latest(shared.constant().prior, old(view)@, vacant),
+            old(view)@.contains(shared.constant().prior.hist().thread_view(vacant)),
+            shared.constant().prior.hist().get_value(vacant) == Some(Self::link_vacancy()),
         ensures
-            final(point).loc() == old(point).loc(),
-            sees_latest(*final(point), final(view)@, published.0@.receipt().timestamp),
+            final(writer).id() == shared.constant().sender,
+            final(writer)@ == Some((published.0@, published.1@)),
+            published.1@.loc() == shared.constant().prior.loc(),
+            sees_latest(published.1@, final(view)@, published.0@.receipt().timestamp),
             vacant < published.0@.receipt().timestamp,
             published.0@.receipt().order == Ordering::Release,
-            published.0@.receipt().message_view.contains(old(point).hist().thread_view(vacant)),
+            published.0@.receipt().message_view.contains(shared.constant().prior.hist().thread_view(vacant)),
             published.0@.successor() == staged.write(),
             Self::is_link(published.0@.marker()),
-            published.0@.recorded_by(*final(point)),
-            store_release(*old(point), *final(point), old(view)@, final(view)@, published.0@.marker(),
+            published.0@.recorded_by(published.1@),
+            store_release(shared.constant().prior, published.1@, old(view)@, final(view)@, published.0@.marker(),
                 published.0@.receipt().timestamp, published.0@.receipt().message_view),
-            ReleasedSuccessor::issued(staged, published.0@.receipt(), published.1@),
+            ReleasedSuccessor::issued(staged, published.0@.receipt(), published.2@),
             final(view)@.contains(old(view)@),
-        opens_invariants none
+        opens_invariants [shared.namespace()]
         no_unwind;
 }
 
@@ -181,80 +192,6 @@ impl<T: CompactPointer> LinkClearance for PointerSlot<T> {
             published_latest(before.0, *tag, before.1, view@, ptr::null_mut(), _acquired@.timestamp, write);
         }
         verus_exec_expr! { Ghost(write) }
-    }
-}
-
-#[verus_verify]
-impl<T> LinkPublisher for TaggedSlot<T> {
-    #[allow(
-        clippy::type_complexity,
-        reason = "the ghost receipts erase from the plain build"
-    )]
-    #[inline(always)]
-    unsafe fn publish_linked<C>(
-        &self,
-        _point: Tracked<&mut AtomicPointsTo<u8>>,
-        _view: Tracked<&mut ViewSeen>,
-        _staged: Tracked<StagedLink<C>>,
-        _successor: Tracked<&AtomicPointsTo<*mut C>>,
-        _vacant: Ghost<nat>,
-    ) -> (
-        Tracked<LinkPublication<C, u8>>,
-        Tracked<Option<ReleasedSuccessor<C>>>,
-    ) {
-        proof_decl! {
-            let tracked point = _point.get();
-            let tracked view = _view.get();
-            let tracked staged = _staged.get();
-            let tracked successor = _successor.get();
-            let ghost vacant = _vacant@;
-            let tracked made;
-            let tracked freed;
-            expose_tagged_link_words(self, 0u8);
-        }
-        {
-            proof_with! { Tracked(point), Tracked(view), Tracked(staged), Tracked(successor), Ghost(vacant) => (Tracked(made), Tracked(freed)) }
-            self.state.publish_link::<C>();
-        }
-        verus_exec_expr! { (Tracked(made), Tracked(freed)) }
-    }
-}
-
-#[verus_verify]
-impl<T: CompactPointer> LinkPublisher for PointerSlot<T> {
-    #[allow(
-        clippy::type_complexity,
-        reason = "the ghost receipts erase from the plain build"
-    )]
-    #[inline(always)]
-    unsafe fn publish_linked<C>(
-        &self,
-        _point: Tracked<&mut AtomicPointsTo<*mut u8>>,
-        _view: Tracked<&mut ViewSeen>,
-        _staged: Tracked<StagedLink<C>>,
-        _successor: Tracked<&AtomicPointsTo<*mut C>>,
-        _vacant: Ghost<nat>,
-    ) -> (
-        Tracked<LinkPublication<C, *mut u8>>,
-        Tracked<Option<ReleasedSuccessor<C>>>,
-    ) {
-        proof_decl! {
-            let tracked point = _point.get();
-            let tracked view = _view.get();
-            let tracked staged = _staged.get();
-            let tracked successor = _successor.get();
-            let ghost vacant = _vacant@;
-            let tracked made;
-            let tracked freed;
-            expose_compact_link_words(self, ptr::null_mut::<u8>());
-        }
-        // Strict provenance: the marker is the null pointer moved to the LINK address.
-        let marker = ptr::null_mut::<u8>().with_addr(LINK_ADDRESS);
-        {
-            proof_with! { Tracked(point), Tracked(view), Tracked(staged), Tracked(successor), Ghost(vacant) => (Tracked(made), Tracked(freed)) }
-            self.ptr.publish_link::<C>(marker);
-        }
-        verus_exec_expr! { (Tracked(made), Tracked(freed)) }
     }
 }
 

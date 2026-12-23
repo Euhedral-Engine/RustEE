@@ -236,7 +236,6 @@ euhedral-data-structures/src/queues/core/assembly/bounded_admission/receipt.rs B
 euhedral-data-structures/src/queues/core/assembly/arc_adoption.rs ArcAdoption objective
 euhedral-data-structures/src/queues/core/assembly/arc_adoption.rs Unpublished objective
 euhedral-data-structures/src/queues/core/assembly.rs FirstChunkBinding objective
-euhedral-data-structures/src/queues/core/assembly/chunk_link.rs LinkedClaim objective
 euhedral-data-structures/src/queues/core/assembly/chunk_link.rs SlotRight contains-negative
 euhedral-data-structures/src/queues/core/initial_chunk.rs InitialChunk contains-negative
 euhedral-data-structures/src/queues/partitioned/layout.rs DispatchIssuer objective
@@ -316,6 +315,8 @@ euhedral-data-structures/src/queues/chunk/tagged_payload.rs ReadableValue contai
 euhedral-data-structures/src/queues/chunk/tagged_payload/physical.rs TaggedBoundedState objective
 euhedral-data-structures/src/queues/chunk/tagged_payload/physical.rs TaggedOffer objective
 euhedral-data-structures/src/queues/chunk/tagged_payload/physical.rs TaggedQuiescent objective
+euhedral-data-structures/src/queues/chunk/successor/verus/exchange.rs ExchangeKey objective
+euhedral-data-structures/src/queues/chunk/successor/verus/exchange.rs LinkedClaim objective
 euhedral-data-structures/src/queues/chunk/successor/verus/mod.rs LinkHandoff objective
 euhedral-data-structures/src/queues/chunk/successor/verus/mod.rs LinkPublication objective
 euhedral-data-structures/src/queues/chunk/successor/verus/mod.rs ReleasedSuccessor objective

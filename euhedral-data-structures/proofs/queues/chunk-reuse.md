@@ -151,18 +151,20 @@ The fixture starts with the predecessor lease, successor word, vacant
 and cursor, head chunk pointer, and both sides of the recycler. The consumer
 also holds the remaining slot vacancies and sees them in its own view.
 It keeps them separately until it acquires LINK and retires the chunk.
-The fixture registers the predecessor's entry right. After staging the
-successor and before storing LINK, `Growing::link` releases the producer's
-claim at a view covered by the release store. It returns a token for
-that exact LINK publication directly to the fixture. Recovering the
-claim consumes the token and requires a matching acquire and its view.
-The consumer can then retire the marker with its own entry token.
+The [shared LINK invariant](../../src/queues/chunk/successor/verus/exchange.rs)
+owns the vacant tag before allocation. After staging the successor,
+`Growing::link` releases the producer's claim at a view covered by the
+LINK store. That store deposits the claim with its exact publication and
+tag history. A tagged Acquire that reads the vacancy leaves the exchange
+intact. Reading LINK transfers the tag and claim once. The consumer uses
+its own entry token and the acquired view to retire the marker. Only
+then does the fixture compare both witnesses to the physical write.
 
-The fixture keeps the slot and successor permissions across the call to
-link. A concurrent slot loop still has to transfer these permissions
-and the token through a shared invariant at the store and load. The
-native consumer dispatch still needs those rights. This one step
-establishes neither credit exhaustion nor a full consumer loop.
+The store proof covers both tag representations. The shared read covers
+the byte tag. The fixture still provides the predecessor lease, payload
+cell, remaining vacancies, successor word and staged successor separately.
+The public growing loop still needs to obtain those rights while earlier
+payloads may be live and retry the same head after following LINK.
 
 Exclusive teardown consumes both idle rights and takes the exact head and
 tail snapshot while preserving the physical ring. Its wrapping distance is
