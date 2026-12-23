@@ -195,7 +195,7 @@ pub(in crate::pool::banked_lifo) proof fn rejected_charge_matches_raw_remainder(
     assert(charges[position] == census.raw_remainder_position(debt, actor).unwrap().1);
 }
 
-/// The paying helper's proposal position is occupied until it finishes settling the predecessor.
+/// The paying helper holds its first position through predecessor settlement.
 pub(in crate::pool::banked_lifo) proof fn live_payment_position(
     tracked census: &CohortCensus, source: CensusSource<'_>, head: (InstanceId, nat, InstanceId),
     capacity: u32, available: u32, root: CohortRoots::messages, key: DebtKey,
@@ -207,7 +207,9 @@ pub(in crate::pool::banked_lifo) proof fn live_payment_position(
         record_positions(Set::<nat>::range(0, capacity as nat).difference(census.available()))
             .contains(census.predecessors().payment_position(key).unwrap().0),
         Revision::of(census.records()).has_occupation(census.predecessors().payment_position(key).unwrap().1),
+        !census.proposals().dom().contains(census.predecessors().payment_position(key).unwrap().0),
 {
+    census.payment_position_excludes_proposal(source, head, capacity, available, root, key);
     let predecessors = census.predecessors();
     predecessors.project(root, census.records(), source.debts.constant());
     predecessors.project_payment_position(key, head.0, capacity, census.parked());

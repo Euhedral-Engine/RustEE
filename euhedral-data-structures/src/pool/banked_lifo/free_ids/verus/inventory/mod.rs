@@ -3,6 +3,7 @@
 
 use core::sync::atomic::Ordering;
 
+use crate::pool::banked_lifo::trusted::backings::{BackingPred, BackingState};
 use euhedral_weak_memory::atomic_weak::{
     AtomicPointsTo, UpdateData, group_view_history, update_success,
 };
@@ -849,7 +850,7 @@ impl Inventory {
 
     pub(in crate::pool::banked_lifo) proof fn reserve(
         tracked &self, tracked credit: OpenInvariantCredit, tracked word: bitmap_inventory::words,
-        change: InventoryChange, tracked actor: SlotActor,
+        change: InventoryChange, tracked actor: SlotActor, tracked backing: &mut BackingState,
     ) -> (tracked result: (
         bitmap_inventory::words, bitmap_inventory::samples, bitmap_inventory::occupations, bitmap_inventory::census,
         SponsoredProposal,
@@ -857,6 +858,8 @@ impl Inventory {
         requires
             self.valid(), self.anchor_budget().is_none(), change.valid(), !change.available, change.registered(self.capacity(), self.locations()),
             self.proposal_registry().is_some(), self.proposal_registry().unwrap().0 == actor.instance_id(),
+            BackingPred::well_formed(*old(backing), self.proposal_registry().unwrap().1),
+            actor.instance_id() == old(backing).0.catalog(),
             change.record_sponsor == Some((actor.instance_id(), actor.key())), actor.value().can_sponsor_record(),
             word.instance_id() == self.id(), word.key() == change.word,
             word.value() == (Some(change.before.loc()), change.prior, change.event.load_timestamp),
@@ -874,6 +877,8 @@ impl Inventory {
             result.4.custody() == self.proposal_registry().unwrap().2,
             result.4.occupation() == (OccupationId { inventory: self.id(), index: result.2.key(), birth: result.2.value() }),
             result.4.actor() == actor,
+            BackingPred::well_formed(*final(backing), self.proposal_registry().unwrap().1),
+            final(backing).0 == old(backing).0,
             result.4.claim_right().instance_id() == self.id() && result.4.claim_right().key() == result.2.value(),
             result.4.claim_right().value() == (change.index(), actor.instance_id(), actor.key()),
         opens_invariants [self.namespace()]
@@ -892,7 +897,7 @@ impl Inventory {
             let origin = OccupationId { inventory: self.id(), index: occupation.key(), birth: occupation.value() };
             let tracked mut book = state.1.1.tracked_take();
             let roles = ProposalCustody::installed(book);
-            let tracked proposal = ProposalCustody::lodge(&mut book, origin, actor, authority);
+            let tracked proposal = ProposalCustody::lodge(&mut book, backing, origin, actor, authority);
             assert(!roles.dom().contains(change.index())) by {
                 if roles.dom().contains(change.index()) {
                     assert(before.occupations.get(change.index()) == Some(roles[change.index()].occupation.birth));
