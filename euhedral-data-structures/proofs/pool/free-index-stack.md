@@ -54,10 +54,11 @@ result reflects the selected observation under concurrent updates.
 The [shared tagged operations](../../src/pool/banked_lifo/dispatch.rs)
 bind the physical head and link directory to that same stack. A successful
 push publishes the reserved slot above the previous top. Rollover hands
-back the slot's updated link owner, the same reserved actor, and the same
-idle raw-pin right. A successful pop returns the owner of the exact slot
-it removed and installs its successor. An empty result carries the
-latest empty head sample.
+back the current link owner, the same reserved actor, and the same idle
+raw-pin right. The owner covers any link writes from failed attempts.
+Rollover can also occur before the first write. A successful pop returns
+the owner of the exact slot it removed and installs its successor. An
+empty result carries the latest empty head sample.
 
 A [checked client](../../tests/unit/pool/free_index_stack/dispatch.rs)
 composes bitmap return with tagged push and tagged pop with bitmap
