@@ -42,8 +42,8 @@ mod progress_machine;
 use progress_journal::TraceReceipt as RecordedCall;
 #[cfg(verus_keep_ghost)]
 use progress_machine::{
-    FirstFireReceipt, Instance as ProgressInstance, Pending, Phase, ProgressInvariant,
-    ProgressSeed, RegistrationDecision, RegistrationStart, Submission,
+    FirstClaim, FirstFireReceipt, FirstGate, Instance as ProgressInstance, Pending, Phase, Placed,
+    ProgressInvariant, ProgressSeed, RegistrationDecision, RegistrationStart, Submission,
 };
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type ProgressInstance = ();
@@ -57,6 +57,12 @@ type RegistrationStart = ();
 type RegistrationDecision = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type FirstFireReceipt = ();
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+type FirstGate = ();
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+type FirstClaim = ();
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+type Placed = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type RecordedCall = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
@@ -80,8 +86,15 @@ type FireInvariant = euhedral_weak_memory::invariant::ObjectiveInvariant<
     (
         euhedral_weak_memory::atomic_weak::AtomicPointsTo<bool>,
         vstd::prelude::nat,
+        vstd::tokens::InstanceId,
     ),
-    euhedral_weak_memory::atomic_weak::AtomicPointsTo<bool>,
+    (
+        euhedral_weak_memory::atomic_weak::AtomicPointsTo<bool>,
+        (
+            Option<progress_machine::FirstGate>,
+            Option<progress_machine::FirstClaim>,
+        ),
+    ),
     fired_history::FirePredicate,
 >;
 #[cfg(loom)]
@@ -186,7 +199,7 @@ impl CompletionHook {
         ticket: Tracked<Pending>,
         (site, started): (Tracked<ReleaseSite>, Tracked<RegistrationStart>),
     ) -> Result<(), Callback> {
-        let (result, callback, _, ticket, trace, recorded) = registration::finish(
+        let (result, callback, _, ticket, trace, recorded, _) = registration::finish(
             &self.protocol.fired,
             &self.protocol.slot,
             slot,

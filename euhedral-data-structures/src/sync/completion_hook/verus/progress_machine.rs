@@ -87,6 +87,15 @@ tokenized_state_machine!(CompletionProgress {
 
         #[sharding(persistent_set)]
         pub first_fires: Set<nat>,
+
+        #[sharding(option)]
+        pub first_gate: Option<()>,
+
+        #[sharding(persistent_option)]
+        pub first_claim: Option<nat>,
+
+        #[sharding(persistent_set)]
+        pub placed: Set<nat>,
     }
 
     init! {
@@ -105,6 +114,9 @@ tokenized_state_machine!(CompletionProgress {
             init registrations = Set::empty();
             init decisions = Set::empty();
             init first_fires = Set::empty();
+            init first_gate = Some(());
+            init first_claim = None;
+            init placed = Set::empty();
         }
     }
 
@@ -144,6 +156,15 @@ tokenized_state_machine!(CompletionProgress {
     }
 
     transition! {
+        witness_placed(operation: nat, held: Set<nat>, occupant: nat) {
+            have hands >= [operation => held];
+            require pre.stored == Some(occupant);
+            assert !held.contains(occupant);
+            add placed (union)= set { occupant };
+        }
+    }
+
+    transition! {
         withdraw(operation: nat, claimed: nat, held: Set<nat>) {
             require pre.stored == Some(claimed);
             remove hands -= [operation => held];
@@ -176,6 +197,14 @@ tokenized_state_machine!(CompletionProgress {
     }
 
     transition! {
+        claim_first(id: nat) {
+            have pending >= set { (id, Phase::Publishing) };
+            remove first_gate -= Some(());
+            add first_claim (union)= Some(id);
+        }
+    }
+
+    transition! {
         finish(id: nat) {
             remove pending -= set { (id, Phase::Returning) };
             remove hands -= [id => Set::empty()];
@@ -189,6 +218,7 @@ tokenized_state_machine!(CompletionProgress {
 
     transition! {
         finish_first_fire(id: nat) {
+            have first_claim >= Some(id);
             remove pending -= set { (id, Phase::Returning) };
             remove hands -= [id => Set::empty()];
             update hand_contents = pre.hand_contents.remove(id);
@@ -247,6 +277,29 @@ tokenized_state_machine!(CompletionProgress {
             have first_fires >= set { id };
             assert pre.completed.dom().contains(id) && pre.completed[id];
         }
+    }
+
+    property! {
+        first_receipts_agree(first: nat, second: nat) {
+            have first_fires >= set { first };
+            have first_fires >= set { second };
+            assert first == second;
+        }
+    }
+
+    #[invariant]
+    pub fn first_claim_follows_gate(&self) -> bool {
+        self.first_gate.is_some() == self.first_claim.is_none()
+    }
+
+    #[invariant]
+    pub fn first_fires_are_claimed(&self) -> bool {
+        forall|id: nat| #[trigger] self.first_fires.contains(id) ==> self.first_claim == Some(id)
+    }
+
+    #[invariant]
+    pub fn placed_callbacks_were_issued(&self) -> bool {
+        forall|id: nat| #[trigger] self.placed.contains(id) ==> id < self.next
     }
 
     #[invariant]
@@ -387,6 +440,14 @@ tokenized_state_machine!(CompletionProgress {
         assert(post.hands =~= post.hand_contents);
     }
 
+    #[inductive(witness_placed)]
+    fn witness_placed_inductive(pre: Self, post: Self, operation: nat, held: Set<nat>, occupant: nat) {
+        assert(pre.awaiting_callback.contains(occupant));
+    }
+
+    #[inductive(claim_first)]
+    fn claim_first_inductive(pre: Self, post: Self, id: nat) {}
+
     #[inductive(withdraw)]
     fn withdraw_inductive(pre: Self, post: Self, operation: nat, claimed: nat, held: Set<nat>) {
         assert(pre.hand_contents.dom().contains(operation));
@@ -446,7 +507,7 @@ tokenized_state_machine!(CompletionProgress {
     }
 });
 
-objective_tokens!(CompletionProgress { next, active, active_ids, completed, pending, hands, hand_contents, stored, callbacks, awaiting_callback, outcomes });
+objective_tokens!(CompletionProgress { next, active, active_ids, completed, pending, hands, hand_contents, stored, callbacks, awaiting_callback, outcomes, first_gate, first_claim });
 
 pub(super) type Instance = CompletionProgress::Instance;
 pub tracked struct Pending {
@@ -470,6 +531,9 @@ pub(super) type Submission = CompletionProgress::callbacks;
 pub(super) type RegistrationStart = CompletionProgress::registrations;
 pub(super) type RegistrationDecision = CompletionProgress::decisions;
 pub(super) type FirstFireReceipt = CompletionProgress::first_fires;
+pub(super) type FirstGate = CompletionProgress::first_gate;
+pub(super) type FirstClaim = CompletionProgress::first_claim;
+pub(super) type Placed = CompletionProgress::placed;
 type State = (
     ((CompletionProgress::next, CompletionProgress::active), (CompletionProgress::active_ids, CompletionProgress::completed)),
     (
@@ -483,6 +547,7 @@ pub(super) tracked struct ProgressSeed {
     pub tracked sites: ReleaseSites::Instance,
     pub tracked occupancy: SlotOccupancy::Instance,
     pub tracked state: State,
+    pub tracked gate: FirstGate,
 }
 
 impl ProgressSeed {
@@ -491,7 +556,8 @@ impl ProgressSeed {
     }
 
     pub(super) open spec fn wf(&self, key: ProtocolKey) -> bool {
-        ProgressPredicate::inv((self.id(), key, self.sites.id(), self.occupancy.id()), self.state)
+        &&& self.gate.instance_id() == self.id()
+        &&& ProgressPredicate::inv((self.id(), key, self.sites.id(), self.occupancy.id()), self.state)
     }
 }
 
