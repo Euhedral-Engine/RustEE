@@ -46,19 +46,6 @@ impl FreeIndexStack {
     pub fn pop(&self) -> Option<u32> {
         self.finish_checkout(self.lifo.pop(&self.head))
     }
-
-    /// Returns `idx` to the stack.
-    ///
-    /// Returns `true` if `idx` was checked out and is now available to [`pop`](Self::pop), or
-    /// `false` without mutating the stack if `idx >= capacity` or `idx` is already free.
-    #[inline]
-    pub fn push(&self, idx: u32) -> bool {
-        if !self.try_return(idx) {
-            return false;
-        }
-        self.lifo.push(&self.head, idx);
-        true
-    }
 }
 
 impl fmt::Debug for FreeIndexStack {

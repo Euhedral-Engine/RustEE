@@ -32,6 +32,8 @@ use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::prelude::*;
 
 mod attempt;
+#[cfg(verus_keep_ghost)]
+pub(super) use attempt::{PushAttempt, PushHistory};
 mod extend;
 mod extension;
 mod extension_debt;

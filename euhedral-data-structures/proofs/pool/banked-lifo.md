@@ -18,8 +18,9 @@ Release verification covers tagged push, pop, and detach, cohort admission,
 root removal and clear, suffix installation, and detached pop.
 The actual head CAS proofs track transfers of slot actors and idle
 raw-pin rights. The actor census still needs to account for occupied
-metadata IDs at the same sampled revision. The outer pop loops and
-public push, pop, and drain custody still need composition. The
-free-index and size-class bitmap proofs cover their
-own checkout and return boundaries.
+metadata IDs at the same sampled revision. The shared push connects both
+selector paths to public free-index return. The public pop and drain
+loops and size-class payload handoff still need composition. The
+free-index and size-class bitmap proofs cover their own checkout and
+return boundaries.
 [Free-index bitmap](free-index-stack.md) | [Size-class slot ownership](size-class-pool.md)

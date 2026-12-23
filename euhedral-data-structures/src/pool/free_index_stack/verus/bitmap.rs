@@ -12,6 +12,7 @@ use vstd::set_lib::range_set_properties;
 use vstd::tokens::InstanceId;
 use vstd::tokens::UniqueValueToken;
 
+use crate::pool::banked_lifo::dispatch::{Pushed, installed_slot};
 pub(in crate::pool) use crate::pool::banked_lifo::dispatch::{SlotCustody, slot_custody};
 use crate::pool::banked_lifo::trusted::{
     ActorPhase, LinkDirectory, LinkOwner, SlotActorPermits, owns_write,
@@ -397,6 +398,39 @@ pub(in crate::pool) ghost struct WordMutation {
     pub event: UpdateData,
     pub bit: u32,
     pub observed: u64,
+}
+
+/// The reservation is linked to the selector publication that consumed it.
+pub ghost struct FreeIndexPush<'a> {
+    pub(in crate::pool) bitmap: Option<WordMutation>,
+    pub(in crate::pool) checked: ThreadView,
+    pub(in crate::pool) publication: Option<(SlotCustody, Pushed<'a>)>,
+}
+
+impl FreeIndexPush<'_> {
+    pub(in crate::pool) proof fn project(self)
+        ensures
+            self.installed() == if self.publication.is_some() {
+                Some(installed_slot(self.publication.unwrap().1))
+            } else { None },
+            self.checked_out() == if self.bitmap.is_some() {
+                Some(set_bit(self.bitmap.unwrap().observed, self.bitmap.unwrap().bit))
+            } else { None },
+    {}
+
+
+    /// The prior checkout bit at the bitmap RMW. Out-of-range requests skip that RMW.
+    pub closed spec fn checked_out(self) -> Option<bool> {
+        if self.bitmap.is_some() {
+            let event = self.bitmap.unwrap();
+            Some(set_bit(event.observed, event.bit))
+        } else { None }
+    }
+
+    /// The tip installed by this push. A concurrent pop can remove it before return.
+    pub closed spec fn installed(self) -> Option<u32> {
+        if self.publication.is_some() { Some(installed_slot(self.publication.unwrap().1)) } else { None }
+    }
 }
 
 impl WordMutation {
