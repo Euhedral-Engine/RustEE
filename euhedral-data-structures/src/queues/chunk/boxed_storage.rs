@@ -21,6 +21,14 @@ pub(in crate::queues) type ReceiverFront<S> =
 #[cfg(not(verus_keep_ghost))]
 pub(in crate::queues) type ReceiverFront<S> = core::marker::PhantomData<fn() -> S>;
 
+// The native slot observer uses erased witnesses for its selected physical row.
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) use super::front_selection::proof::{SelectionInvariant, SlotObservation};
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type SelectionInvariant<S> = core::marker::PhantomData<fn() -> S>;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type SlotObservation<S> = core::marker::PhantomData<fn() -> S>;
+
 // The compact receiver's front loan exists only in the proof.
 #[cfg(verus_keep_ghost)]
 pub(super) use super::compact_payload::HeldCompactFront as CompactFrontLoan;
