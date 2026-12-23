@@ -98,8 +98,10 @@ registry at a ticket in the window, `offered_is_item` proves the item kept for
 the ticket is the item that was offered. The clients take such an offer and
 conclude that the receipt dropped for its ticket holds the offered value, not
 only that some item with that ticket was dropped. The offer is the
-`TaggedOffer` or `CompactOffer` that wraps the registry's record; no production
-code wraps one yet, so only the clients call the lemma.
+`TaggedOffer` or `CompactOffer` that wraps the record the registry returns
+with each accepted push (`record_released`); the push path hands that record to
+its caller and nothing keeps it, so wrapping one is a proof-side step for
+whoever holds it, and only the clients and `teardown_bounded` take an offer.
 
 `teardown_bounded` (one per payload kind, beside the payload's physical state)
 composes these steps for a Core that owns its protocol: it takes the bounded
@@ -108,7 +110,8 @@ terminal packet in the original first chunk and returns that chunk, whose plain
 destructor then runs the scan once. It is proven, with no trusted body. Its
 contract: the chunk comes back terminal-ready, with the protocol's slots, and
 its remaining items are exactly the tickets from the reader's ticket to the
-writer's end. The first chunk's all-vacant state is carried from the initial
+writer's end; for an offer of the same registry at a ticket in that range, the
+item installed for the ticket is the offered item. The first chunk's all-vacant state is carried from the initial
 allocation, so the install needs no extra assumption. The one new
 `requires` about visibility is that the final view contains the initial
 allocation's view, the writer's view and the reader's view; for a Core that

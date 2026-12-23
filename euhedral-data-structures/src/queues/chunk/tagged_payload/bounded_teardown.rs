@@ -7,7 +7,7 @@ use crate::queues::core::Core;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::physical::TaggedBoundedState;
+use super::physical::{TaggedBoundedState, TaggedOffer};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::PhysicalReader;
 #[cfg(verus_keep_ghost)]
@@ -37,7 +37,8 @@ impl<T> Core<T, TaggedSlot<T>> {
     )]
     #[verus_spec(owned =>
         with Tracked(writer): Tracked<PhysicalWriter>, Tracked(reader): Tracked<Option<PhysicalReader>>,
-            Tracked(receipt): Tracked<Option<ParkedReceipt>>, Tracked(view): Tracked<ViewSeen>
+            Tracked(receipt): Tracked<Option<ParkedReceipt>>, Tracked(view): Tracked<ViewSeen>,
+            Tracked(offer): Tracked<&TaggedOffer<T>>
         requires
             !old(self).without_bounded_protocol(),
             old(self).tagged_bounded_protocol().matches_core(old(self)),
@@ -51,6 +52,11 @@ impl<T> Core<T, TaggedSlot<T>> {
             receipt.is_none() ==> reader.is_some(),
             old(self).initial_allocation_view() matches Some(initial) && view@.contains(initial),
             view@.contains(writer@.seen),
+            offer.registry() == old(self).tagged_bounded_protocol().registry_id(),
+            (match receipt {
+                Some(c) => c.mark().unwrap().progress.ticket,
+                None => reader.unwrap()@.ticket,
+            }) <= offer.ticket() < writer@.end,
             view@.contains(match receipt {
                 Some(c) => c.mark().unwrap().progress.seen,
                 None => reader.unwrap()@.seen,
@@ -62,6 +68,8 @@ impl<T> Core<T, TaggedSlot<T>> {
                 Some(c) => c.mark().unwrap().progress.ticket,
                 None => reader.unwrap()@.ticket,
             }) <= t < writer@.end,
+            owned.terminal_items().contains_key(offer.ticket()),
+            owned.terminal_items()[offer.ticket()] == offer.item(),
         opens_invariants [old(self).tagged_bounded_protocol().namespace()]
         no_unwind
     )]
@@ -83,6 +91,7 @@ impl<T> Core<T, TaggedSlot<T>> {
         };
         owned.slot_count_fits();
         proof_decl! {
+            quiescent.offered_is_item(offer);
             quiescent.covered_from_views(view@);
             quiescent.items_cover_window();
             let tracked terminal = quiescent.into_terminal(view@);

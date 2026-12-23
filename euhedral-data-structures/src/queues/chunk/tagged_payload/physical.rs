@@ -157,7 +157,7 @@ impl<T> TaggedBoundedState<T> {
         &&& key.vacant == (|i: usize, right: Vacancy<T>, seen: ThreadView| tagged_vacancy(data, i, right, seen))
     }
 
-    pub(in crate::queues::chunk) closed spec fn registry_id(&self) -> InstanceId { self.registry.id() }
+    pub(in crate::queues) closed spec fn registry_id(&self) -> InstanceId { self.registry.id() }
 
     pub(in crate::queues) closed spec fn window_key(&self) -> BoundedKey {
         self.shared_key().window
@@ -350,11 +350,21 @@ pub tracked struct TaggedOffer<T> {
 }
 
 impl<T> TaggedOffer<T> {
-    pub(in crate::queues::chunk) closed spec fn registry(&self) -> InstanceId { self.publication.registry() }
+    /// Wraps the publication a producer was handed when its push was accepted.
+    pub(in crate::queues::chunk) proof fn new(tracked publication: EnqueuedPublication<PublicationParts<T>, u8>)
+        -> (tracked out: Self)
+        ensures
+            out.registry() == publication.registry(), out.ticket() == publication.record().ticket,
+            out.item() == publication.record().payload.0.value().value(),
+    {
+        Self { publication }
+    }
 
-    pub(in crate::queues::chunk) closed spec fn ticket(&self) -> int { self.publication.record().ticket }
+    pub(in crate::queues) closed spec fn registry(&self) -> InstanceId { self.publication.registry() }
 
-    pub(in crate::queues::chunk) closed spec fn item(&self) -> T { self.publication.record().payload.0.value().value() }
+    pub(in crate::queues) closed spec fn ticket(&self) -> int { self.publication.record().ticket }
+
+    pub(in crate::queues) closed spec fn item(&self) -> T { self.publication.record().payload.0.value().value() }
 }
 
 #[verifier::reject_recursive_types(T)]

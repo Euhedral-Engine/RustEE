@@ -491,11 +491,21 @@ pub tracked struct CompactOffer<T: CompactPointer> {
 }
 
 impl<T: CompactPointer> CompactOffer<T> {
-    pub(in crate::queues::chunk) closed spec fn registry(&self) -> InstanceId { self.publication.registry() }
+    /// Wraps the publication a producer was handed when its push was accepted.
+    pub(in crate::queues::chunk) proof fn new(tracked publication: EnqueuedPublication<PublicationParts<T>, *mut u8>)
+        -> (tracked out: Self)
+        ensures
+            out.registry() == publication.registry(), out.ticket() == publication.record().ticket,
+            out.item() == packed_item(publication.record().payload),
+    {
+        Self { publication }
+    }
 
-    pub(in crate::queues::chunk) closed spec fn ticket(&self) -> int { self.publication.record().ticket }
+    pub(in crate::queues) closed spec fn registry(&self) -> InstanceId { self.publication.registry() }
 
-    pub(in crate::queues::chunk) closed spec fn item(&self) -> T { packed_item(self.publication.record().payload) }
+    pub(in crate::queues) closed spec fn ticket(&self) -> int { self.publication.record().ticket }
+
+    pub(in crate::queues) closed spec fn item(&self) -> T { packed_item(self.publication.record().payload) }
 }
 
 /// The slot state of a quiescent bounded queue: every cell a publication or a vacancy, with no reservation.
