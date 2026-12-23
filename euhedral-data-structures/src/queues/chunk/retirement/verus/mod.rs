@@ -8,7 +8,7 @@ use crate::queues::chunk::sealed::Sealed;
 use crate::queues::chunk::successor::verus::{LinkHandoff, LinkPublication};
 use crate::queues::chunk::tagged_allocation::{
     LinkPayload, TaggedInitialization, add_tagged_vacancy, no_tagged_vacancy, tagged_vacancy,
-    take_tagged_vacancy, vacancy_but_one, vacant_tagged_except,
+    tagged_vacancy_later, take_tagged_vacancy, vacancy_but_one, vacant_tagged_except,
 };
 use crate::queues::chunk::tagged_payload::physical::{PublicationParts, TaggedCell, records};
 use crate::queues::chunk::{Chunk, EMPTY, FULL, LINK};
@@ -23,11 +23,17 @@ use vstd::resource::Loc;
 use vstd::resource::ghost_var::GhostVar;
 use vstd::tokens::InstanceId;
 
+use crate::queues::chunk::raw_owner::ChunkLease;
+use crate::queues::verus::growing_physical::shares::{Guarded, guarded_key, recover, remaining};
+use vstd::resource::frac_opt::Frac;
+
 verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};
 
-pub(in crate::queues::chunk) type TaggedLife<T> = Life<PublicationParts<T>, TaggedCell<T>, u8>;
+pub(in crate::queues::chunk) type Record<T> = Guarded<PublicationParts<T>, ChunkLease<T>>;
+pub(in crate::queues::chunk) type Cell<T> = Guarded<TaggedCell<T>, ChunkLease<T>>;
+pub(in crate::queues::chunk) type TaggedLife<T> = Life<Record<T>, Cell<T>, u8>;
 
 pub(in crate::queues::chunk) open spec fn tagged_key<T>(
     slots: Seq<TaggedSlot<T>>, first: int, initial: ThreadView, registry: InstanceId, reader: Loc,
@@ -103,12 +109,14 @@ proof fn collect<T>(
 
 pub(in crate::queues::chunk) proof fn read_tagged_link<T>(
     slots: Seq<TaggedSlot<T>>, tracked life: TaggedLife<T>,
-    tracked reader: &GhostVar<Reader<PublicationParts<T>, TaggedCell<T>>>,
+    tracked reader: &GhostVar<Reader<Record<T>, Cell<T>>>, tracked owner: &Frac<ChunkLease<T>>,
     tracked publication: &LinkPublication<Chunk<T>, u8>, tracked acquired: &LinkHandoff<Chunk<T>>,
     start: ThreadView, tracked seen: ViewSeen,
-) -> (tracked out: (TaggedInitialization<T>, LinkPayload<T>, AtomicPointsTo<u8>))
+) -> (tracked out: (TaggedInitialization<T>, LinkPayload<T>, AtomicPointsTo<u8>, Frac<ChunkLease<T>>))
     requires
-        life.valid(), life.key == tagged_key(slots, life.key.first, life.key.initial, life.key.registry, reader.id()),
+        life.valid(), owner.resource().chunk_value().slot_values() == slots, owner.frac() == remaining(slots.len()),
+        life.key == guarded_key(
+            tagged_key(slots, life.key.first, life.key.initial, life.key.registry, reader.id()), owner.resource(), owner.id()),
         reader@.hold == Hold::Free, start.contains(reader@.floor),
         acquired.receipt().order == Ordering::Acquire,
         acquired.acquired_from(publication, seen@), publication.marker() == LINK,
@@ -118,6 +126,7 @@ pub(in crate::queues::chunk) proof fn read_tagged_link<T>(
         forall |i: usize| i < slots.len() && i != life.key.index(reader@.consumed)
             ==> start.contains(#[trigger] life.points[i].hist().thread_view(life.empties[i])),
     ensures
+        out.3.valid(owner.id(), 1 as real - owner.frac()),
         life.consumed == reader@.consumed, life.frozen == Some(life.consumed),
         out.2 == life.points[life.key.index(life.consumed)],
         out.2.loc() == slots[life.key.index(life.consumed) as int].link_location(),
@@ -132,7 +141,14 @@ pub(in crate::queues::chunk) proof fn read_tagged_link<T>(
     life.key.index_is_mod(life.consumed);
     assert(link < slots.len());
     life.slot_words(link);
-    let tracked handoff = life.read_link(reader, acquired.receipt(), start, seen@, LINK);
+    let ghost key = tagged_key(slots, life.key.first, life.key.initial, life.key.registry, reader.id());
+    let tracked guarded = life.read_link(reader, acquired.receipt(), start, seen@, LINK);
+    assert forall |i: usize, e: TaggedCell<T>, a: ThreadView, b: ThreadView|
+        #[trigger] (key.vacant)(i, e, a) && #[trigger] b.contains(a)
+        implies (key.vacant)(i, e, b) by {
+        tagged_vacancy_later(slots, i, e, a, b);
+    }
+    let tracked (recovered, handoff) = recover(key, owner, seen, guarded);
     let tracked mut points = handoff.points;
     let tracked tag = points.tracked_remove(link);
     assert forall |i: usize| i < slots.len() && i != link implies
@@ -140,6 +156,7 @@ pub(in crate::queues::chunk) proof fn read_tagged_link<T>(
         assert(life.empties.contains_key(i));
         life.slot_words(i);
         assert(handoff.rest.contains_key(i));
+        assert(guarded.rest.contains_key(i));
         assert(tagged_vacancy(slots, i, handoff.rest[i], seen@));
         assert(points.contains_key(i) && points[i] == life.points[i]);
         assert(points[i].loc() == slots[i as int].state.loc());
@@ -154,6 +171,6 @@ pub(in crate::queues::chunk) proof fn read_tagged_link<T>(
     vacancy_but_one(slots, rest, pending(slots.len(), link, slots.len()), link);
     let tracked cell = take_tagged_vacancy(slots, link, handoff.link.0, handoff.message.message, seen);
     tagged_vacancy_but_matches(slots, rest, link, cell);
-    (rest, cell, tag)
+    (rest, cell, tag, recovered)
 }
 }
