@@ -257,6 +257,7 @@ proven = [
     "src/queues/core/assembly/activation/handles.rs",
     "src/queues/core/assembly/activation/physical.rs",
     "src/queues/core/assembly/arc_adoption.rs",
+    "src/queues/core/assembly/arc_adoption/published.rs",
     "src/queues/core/assembly/bounded_admission.rs",
     "src/queues/core/assembly/bounded_admission/receipt.rs",
     "src/queues/core/assembly/bounded_free.rs",

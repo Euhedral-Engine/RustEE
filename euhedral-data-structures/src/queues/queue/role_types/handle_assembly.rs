@@ -36,7 +36,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             roles: PhantomData,
         };
         proof! { queue.bind_arc(); }
-        verus_exec_expr! { Core::register_arc(&queue.core, Tracked(pending)) };
+        let _published = verus_exec_expr! { Core::register_arc(&queue.core, Tracked(pending)) };
         queue
     }
 
