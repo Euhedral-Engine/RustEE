@@ -35,13 +35,16 @@ impl<T, S: SlotStorage<T>> Producer<T, Single, S> {
 
 impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
     /// Removes and returns the first item if it has been published.
+    /// Returns `None` at an unpublished front even if a later item is ready.
     #[inline]
     pub fn poll(&mut self) -> Option<T> {
         // SAFETY: this is the only live single-consumer handle, and `&mut self` excludes concurrent use.
         unsafe { self.core.sc_poll() }
     }
 
-    /// Borrows the first item if it has been published. The borrow ends before the next poll or drain.
+    /// Borrows the first item if it has been published, leaving it queued.
+    /// Returns `None` at an unpublished front even if a later item is ready.
+    /// The borrow ends before the next poll or drain.
     #[inline]
     pub fn peek(&mut self) -> Option<&T> {
         // SAFETY: as for `poll`; the returned borrow keeps `&mut self` alive, so nothing can consume it.
@@ -50,6 +53,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
 
     /// Hands up to `limit` elements to `consume` in FIFO order and returns how many.
     /// Stops at the first unavailable item.
+    /// Publishes progress at chunk crossings and when each batch ends.
     #[inline]
     pub fn drain(&mut self, mut consume: impl FnMut(T), limit: u64) -> u64 {
         // SAFETY: as for `poll`.

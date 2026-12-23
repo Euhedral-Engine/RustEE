@@ -56,13 +56,17 @@ item cap. These proof conditions have no runtime enforcement, and safe-API behav
 remains unresolved.
 [Multi-producer proof scope](proofs/queues/multi-producer-resize.md#counter-cycle-scope)
 
-A consumer can `poll` one element, `peek` at it, `drain` up to a limit into a closure, `drain_while`
-up to the first element a `stop` predicate matches (leaving it queued), or `drain_to` another
-queue's producer or a `Vec`. Peek and poll can return `None` when the first item is unavailable.
-Drain stops at that position and leaves later items queued. A `Multi` consumer can also return
+A consumer inspects the published front with `peek` (single consumer) or `peek_with` (multiple
+consumers), leaving it queued. `poll` removes and returns it. If a producer reserves the front
+but has yet to publish it, these calls return `None` even if a later item is ready.
+
+`drain` hands the published FIFO prefix to a closure up to a limit and returns the count.
+`drain_while` also stops before the first item matching its stop predicate. A consumer publishes
+its progress at chunk crossings and when a batch ends. A `Multi` consumer can also return
 `None` or stop draining when another consumer is active. `with_max_consume_batch` caps how many
 elements one consumer takes at a time.
 
+`drain_to` moves items to another queue's producer or a `Vec`.
 An unpublished front item can also stop `drain_to` or end a `clear`, leaving later items queued.
 A sink refusal stops `drain_to` and keeps the refused item at the front.
 

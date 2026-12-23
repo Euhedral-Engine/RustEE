@@ -147,3 +147,7 @@ impl QueuedBatch {
         item
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/queues/queue.rs"]
+mod tests;

@@ -89,6 +89,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
 
     /// Hands up to `limit` elements to `consume` in FIFO order and returns how many.
     /// Stops at the first unavailable item or when another consumer is active.
+    /// Publishes progress at chunk crossings and when each batch ends.
     #[inline]
     pub fn drain(&self, consume: impl FnMut(T), limit: u64) -> u64 {
         self.drain_while(consume, |_| false, limit)
