@@ -1,6 +1,8 @@
 // verus: proven
 //! Checks installation and single-pass cleanup of both physical terminal packets.
 
+#[cfg(verus_keep_ghost)]
+use crate::cleanup::Dropped;
 use crate::queues::chunk::compact_payload::physical as compact;
 use crate::queues::chunk::retirement::packet::{
     CompactKey, TaggedKey, compact_key, prepare_complete, tagged_key,
@@ -15,14 +17,12 @@ use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::invariant::InvariantPredicate;
 use vstd::prelude::*;
 
-verus! {
-
-fn cleanup_tagged_chunk<T>(
-    chunk: &mut Chunk<T, TaggedSlot<T>>, Ghost(binding): Ghost<FirstChunkBinding<T, TaggedSlot<T>>>,
-    Ghost(key): Ghost<TaggedKey<T>>,
-    Tracked(parts): Tracked<PhysicalParts<tagged::PublicationParts<T>, tagged::Vacancy<T>, u8>>,
-    Tracked(reader): Tracked<PhysicalReader>, Tracked(view): Tracked<ViewSeen>,
-)
+#[verus_verify]
+#[verus_spec(
+    with Ghost(binding): Ghost<FirstChunkBinding<T, TaggedSlot<T>>>,
+        Ghost(key): Ghost<TaggedKey<T>>,
+        Tracked(parts): Tracked<PhysicalParts<tagged::PublicationParts<T>, tagged::Vacancy<T>, u8>>,
+        Tracked(reader): Tracked<PhysicalReader>, Tracked(view): Tracked<ViewSeen>,
     requires
         old(chunk).terminal_empty(),
         old(chunk).slot_values() == binding.slot_values(), tagged_key(binding.slot_values(), key),
@@ -34,21 +34,28 @@ fn cleanup_tagged_chunk<T>(
     ensures final(chunk).terminal_empty(),
     opens_invariants any
     no_unwind
-{
-    let tracked state = prepare_complete(key, parts, reader, view@);
-    assert(chunk.slot_values().len() == key.window.cells.len());
-    assert(key.window.cells.len() <= usize::MAX);
-    let tracked terminal = pack_tagged(chunk.slot_values(), key, state, view@);
-    chunk.install_terminal(Tracked(terminal), Tracked(view));
-    chunk.drop_slots();
+)]
+fn cleanup_tagged_chunk<T>(chunk: &mut Chunk<T, TaggedSlot<T>>) {
+    proof_decl! {
+        let tracked state = prepare_complete(key, parts, reader, view@);
+        assert(chunk.slot_values().len() == key.window.cells.len());
+        assert(key.window.cells.len() <= usize::MAX);
+        let tracked terminal = pack_tagged(chunk.slot_values(), key, state, view@);
+        let tracked dropped: Map<int, Dropped<T>>;
+    }
+    verus_exec_expr! { chunk.install_terminal(Tracked(terminal), Tracked(view)) };
+    {
+        proof_with! { => Tracked(dropped) }
+        chunk.drop_slots();
+    }
 }
 
-fn cleanup_compact_chunk<T: CompactPointer>(
-    chunk: &mut Chunk<T, PointerSlot<T>>, Ghost(binding): Ghost<FirstChunkBinding<T, PointerSlot<T>>>,
-    Ghost(key): Ghost<CompactKey<T>>,
-    Tracked(parts): Tracked<PhysicalParts<compact::PublicationParts<T>, (), *mut u8>>,
-    Tracked(reader): Tracked<PhysicalReader>, Tracked(view): Tracked<ViewSeen>,
-)
+#[verus_verify]
+#[verus_spec(
+    with Ghost(binding): Ghost<FirstChunkBinding<T, PointerSlot<T>>>,
+        Ghost(key): Ghost<CompactKey<T>>,
+        Tracked(parts): Tracked<PhysicalParts<compact::PublicationParts<T>, (), *mut u8>>,
+        Tracked(reader): Tracked<PhysicalReader>, Tracked(view): Tracked<ViewSeen>,
     requires
         old(chunk).terminal_empty(),
         old(chunk).slot_values() == binding.slot_values(), compact_key(binding.slot_values(), key),
@@ -60,12 +67,18 @@ fn cleanup_compact_chunk<T: CompactPointer>(
     ensures final(chunk).terminal_empty(),
     opens_invariants any
     no_unwind
-{
-    let tracked state = prepare_complete(key, parts, reader, view@);
-    assert(chunk.slot_values().len() == key.window.cells.len());
-    assert(key.window.cells.len() <= usize::MAX);
-    let tracked terminal = pack_compact(chunk.slot_values(), key, state, view@);
-    chunk.install_terminal(Tracked(terminal), Tracked(view));
-    chunk.drop_slots();
+)]
+fn cleanup_compact_chunk<T: CompactPointer>(chunk: &mut Chunk<T, PointerSlot<T>>) {
+    proof_decl! {
+        let tracked state = prepare_complete(key, parts, reader, view@);
+        assert(chunk.slot_values().len() == key.window.cells.len());
+        assert(key.window.cells.len() <= usize::MAX);
+        let tracked terminal = pack_compact(chunk.slot_values(), key, state, view@);
+        let tracked dropped: Map<int, Dropped<T>>;
+    }
+    verus_exec_expr! { chunk.install_terminal(Tracked(terminal), Tracked(view)) };
+    {
+        proof_with! { => Tracked(dropped) }
+        chunk.drop_slots();
+    }
 }
-} // verus!

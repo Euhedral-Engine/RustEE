@@ -14,6 +14,8 @@ pub(in crate::queues) use super::boxed_storage::CompactBoundedState;
 pub(in crate::queues) use held_front::HeldCompactFront;
 
 use super::{CompactPointer, Ordering, PointerTag};
+#[cfg(verus_keep_ghost)]
+use crate::cleanup::Dropped;
 use core::marker::PhantomData;
 use core::ptr;
 use euhedral_weak_memory::atomic_weak::PeekPublication;
@@ -347,16 +349,24 @@ impl<T: CompactPointer> PointerSlot<T> {
     #[verus_spec(
         with Tracked(point): Tracked<AtomicPointsTo<*mut u8>>, Tracked(readable): Tracked<Option<CompactRead<T>>>,
             Tracked(view): Tracked<ViewSeen>, Ghost(tip): Ghost<nat>
+            -> dropped: Tracked<Option<Dropped<T>>>
         requires old(self).ptr.loc() == point.loc(), point.hist().is_max_timestamp(tip),
             readable.is_some() == (point.hist().value(tip).addr() != 0
                 && point.hist().value(tip).addr() != LINK_ADDRESS),
             readable matches Some(full) ==> full.matches(old(self), point)
                 && full.stamp() == tip && view@.contains(full.required_view()),
+        ensures
+            dropped@.is_some() == readable.is_some(),
+            readable matches Some(full) ==> dropped@ matches Some(item) && item.value() == full.item(),
         opens_invariants any
         no_unwind
     )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "Verus returns a proof receipt alongside this unit"
+    )]
     pub(super) fn drop_payload_if_full(&mut self) {
-        proof_decl! { let ghost snapshot = point; }
+        proof_decl! { let ghost snapshot = point; let tracked mut dropped = None; }
         let word = {
             proof_with! { Tracked(point), Ghost(tip) }
             self.ptr.word_for_drop()
@@ -367,7 +377,10 @@ impl<T: CompactPointer> PointerSlot<T> {
             proof_decl! { let tracked full = readable.tracked_unwrap(); }
             proof! { full.write.recorded_message(snapshot); }
             // SAFETY: The exclusive latest FULL word supplies the matching still-owned lease.
-            verus_exec_expr! { unsafe { native::discard::<T>(raw, Tracked(full.lease), Tracked(&view)) } };
+            let _discarded = verus_exec_expr! { unsafe { native::discard::<T>(raw, Tracked(full.lease), Tracked(&view)) } };
+            proof_decl! { dropped = Some(_discarded.get()); }
         }
+        proof_with! { |= Tracked(dropped) }
+        ()
     }
 }

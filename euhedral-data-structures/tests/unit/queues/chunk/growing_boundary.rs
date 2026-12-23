@@ -413,7 +413,7 @@ fn enter_and_return_predecessor(
     unsafe {
         proof_with! { Tracked(original), Tracked(next), Ghost(linked_next), Ghost(followed),
         Ghost(reset), Ghost((before_reset, after_reset)), Tracked(ring), Tracked(side), Tracked(view)
-        => Ghost(inserted) }
+        => (Ghost(inserted), _dropped) }
         recycler.return_retired(old_pointer);
     }
     proof! {

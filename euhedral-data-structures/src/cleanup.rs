@@ -11,6 +11,9 @@ pub(crate) use native::{PanicPayload, catch_slot_drop, drop_value, resume, run_q
 use native::{VecDropRange, catch_drop, drop_vec_next, forget_secondary, take_vec_slots};
 
 mod native;
+mod receipt;
+
+pub(crate) use receipt::Dropped;
 
 verus! {
 

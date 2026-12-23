@@ -13,8 +13,9 @@ queue's separately ordered head handoff.
 permission cell for the payload and a separate atomic byte. Its
 [exclusive destructor](../../src/queues/chunk/tagged_payload/drop.rs)
 consumes the initialized permission and destroys the value in place
-under panic containment. The tagged slot is Send for Send items and
-remains !Sync.
+under panic containment and returns a `Dropped` receipt naming the
+destroyed value. The tagged slot is Send for Send items and remains
+!Sync.
 
 [Compact storage](../../src/queues/chunk/compact_payload.rs) keeps the
 actual pointer and its provenance in one atomic word. Its
@@ -22,7 +23,8 @@ actual pointer and its provenance in one atomic word. Its
 rely on the lossless CompactPointer contract for pointer conversions and
 the shared representation cast. Permitted changes to the separate
 pointee remain visible on recovery. Exclusive cleanup clears the word
-and consumes the lease under guarded destruction.
+and consumes the lease under guarded destruction, returning the same
+kind of `Dropped` receipt.
 
 An acquired right retains thread-specific permissions. Compact encoding
 binds the lease to its initialization view, and each native operation

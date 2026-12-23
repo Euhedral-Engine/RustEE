@@ -1,6 +1,7 @@
 // verus: trusted
 //! Native panic capture and disposal.
 
+use super::Dropped;
 use std::any::Any;
 use std::marker::PhantomData;
 use std::mem::forget;
@@ -91,9 +92,11 @@ pub(super) fn catch_drop<T>(value: T) -> Result<(), PanicPayload>
 }
 
 #[verifier::external_body]
-pub(crate) fn drop_value<T>(value: T)
+pub(crate) fn drop_value<T>(value: T) -> (dropped: Tracked<Dropped<T>>)
+    ensures dropped@.value() == value,
 {
     drop(value);
+    Tracked::assume_new()
 }
 
 #[verifier::external_body]

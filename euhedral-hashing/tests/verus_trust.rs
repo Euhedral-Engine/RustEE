@@ -1222,7 +1222,7 @@ fn automatic_cleanup_audit_requires_the_original_payload_and_one_secondary_dispo
     fn catch_drop<T>(value: T) -> Result<(), PanicPayload> {
         catch_unwind(AssertUnwindSafe(move || drop(value))).map_err(PanicPayload)
     }
-    fn drop_value<T>(value: T) { drop(value); }
+    fn drop_value<T>(value: T) { drop(value); Tracked::assume_new() }
     fn resume(payload: PanicPayload) -> ! { resume_unwind(payload.0) }
     fn forget_secondary(payload: PanicPayload) { forget(payload); }
     fn run_quietly(cleanup: impl FnOnce()) {
@@ -2871,8 +2871,8 @@ fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
         ),
         (
             LEAF,
-            "slot.drop_payload_if_full();\n    verus_exec_expr! { Tracked(CompactTerminal",
-            "verus_exec_expr! { Tracked(CompactTerminal",
+            "slot.drop_payload_if_full();\n    verus_exec_expr! { (Tracked(CompactTerminal",
+            "verus_exec_expr! { (Tracked(CompactTerminal",
             "chunk slot scan must invoke the native leaf",
         ),
         (

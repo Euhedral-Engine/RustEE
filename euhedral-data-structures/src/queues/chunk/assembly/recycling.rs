@@ -3,6 +3,8 @@
 
 use super::{Chunk, ChunkPool, SlotStorage};
 #[cfg(verus_keep_ghost)]
+use crate::cleanup::Dropped;
+#[cfg(verus_keep_ghost)]
 use crate::queues::chunk::raw_owner::ChunkLease;
 use crate::queues::chunk::raw_owner::recover_raw;
 #[cfg(verus_keep_ghost)]
@@ -29,7 +31,8 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
     #[verus_spec(
         with Tracked(invariant): Tracked<&RingInvariant<Chunk<T, S>>>,
             Tracked(owner): Tracked<&mut SideRight>, Tracked(view): Tracked<&mut ViewSeen>
-            -> transfer: Ghost<Option<(int, CellLease<Chunk<T, S>>)>>
+            -> out: (Ghost<Option<(int, CellLease<Chunk<T, S>>)>>,
+                Tracked<Option<Dropped<Box<Chunk<T, S>>>>>)
         requires
             self.ring_matches(*invariant), (invariant.constant().accepts)(*chunk),
             (invariant.constant().covers_payload(*chunk, old(view)@)),
@@ -40,25 +43,27 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
             final(owner)@.position == old(owner)@.position
                 + if self.max_spec() > 0 && old(owner)@.position - final(owner)@.peer_position
                     < self.max_spec() { 1int } else { 0int },
-            transfer@.is_some() <==> final(owner)@.position == old(owner)@.position + 1,
+            out.0@.is_some() <==> final(owner)@.position == old(owner)@.position + 1,
             old(owner)@.peer_position <= final(owner)@.peer_position,
-            transfer@ matches Some((ticket, lease)) ==> {
+            out.0@ matches Some((ticket, lease)) ==> {
                 &&& ticket == old(owner)@.position
                 &&& invariant.constant().index(ticket) < invariant.constant().cells.len()
                 &&& lease.loc() == invariant.constant().cells[invariant.constant().index(ticket) as int]
                 &&& lease.lease.value() == *chunk
                 &&& lease.lease.pointer().addr() != 0
             },
+            out.1@.is_some() <==> out.0@.is_none(),
+            out.1@ matches Some(item) ==> *item.value() == *chunk,
             final(view)@.contains(final(owner)@.view), final(view)@.contains(old(view)@),
         opens_invariants any
     )]
     pub(in crate::queues) fn push(&self, chunk: Box<Chunk<T, S>>) {
-        proof_decl! { let ghost transfer; }
+        proof_decl! { let ghost transfer; let tracked dropped; }
         {
-            proof_with! { Tracked(invariant), Tracked(owner), Tracked(view) => Ghost(transfer) }
+            proof_with! { Tracked(invariant), Tracked(owner), Tracked(view) => (Ghost(transfer), Tracked(dropped)) }
             self.ring.push(self.max, self.ring_mask, chunk);
         }
-        proof_with! { |= Ghost(transfer) }
+        proof_with! { |= (Ghost(transfer), Tracked(dropped)) }
         ()
     }
 
@@ -80,7 +85,8 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
             Ghost(reset_views): Ghost<(ThreadView, ThreadView)>,
             Tracked(invariant): Tracked<&RingInvariant<Chunk<T, S>>>,
             Tracked(owner): Tracked<&mut SideRight>, Tracked(view): Tracked<&mut ViewSeen>
-            -> transfer: Ghost<Option<(int, CellLease<Chunk<T, S>>)>>
+            -> out: (Ghost<Option<(int, CellLease<Chunk<T, S>>)>>,
+                Tracked<Option<Dropped<Box<Chunk<T, S>>>>>)
         requires
             custody.binds(pointer), old(view)@.contains(custody.initialized_at()),
             next.loc() == custody.chunk_value().successor_location(),
@@ -99,15 +105,17 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
             final(owner)@.position == old(owner)@.position
                 + if self.max_spec() > 0 && old(owner)@.position - final(owner)@.peer_position
                     < self.max_spec() { 1int } else { 0int },
-            transfer@.is_some() <==> final(owner)@.position == old(owner)@.position + 1,
+            out.0@.is_some() <==> final(owner)@.position == old(owner)@.position + 1,
             old(owner)@.peer_position <= final(owner)@.peer_position,
-            transfer@ matches Some((ticket, lease)) ==> {
+            out.0@ matches Some((ticket, lease)) ==> {
                 &&& ticket == old(owner)@.position
                 &&& invariant.constant().index(ticket) < invariant.constant().cells.len()
                 &&& lease.loc() == invariant.constant().cells[invariant.constant().index(ticket) as int]
                 &&& lease.lease.value() == custody.chunk_value()
                 &&& lease.lease.pointer().addr() != 0
             },
+            out.1@.is_some() <==> out.0@.is_none(),
+            out.1@ matches Some(item) ==> *item.value() == custody.chunk_value(),
             final(view)@.contains(final(owner)@.view), final(view)@.contains(old(view)@),
         opens_invariants any
     )]
@@ -115,12 +123,12 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
         // SAFETY: The consumer transfers the exact allocation after its last access.
         let chunk =
             verus_exec_expr! { unsafe { recover_raw(pointer, Tracked(custody), Tracked(*view)) } };
-        proof_decl! { let ghost transfer; }
+        proof_decl! { let ghost transfer; let tracked dropped; }
         {
-            proof_with! { Tracked(invariant), Tracked(owner), Tracked(view) => Ghost(transfer) }
+            proof_with! { Tracked(invariant), Tracked(owner), Tracked(view) => (Ghost(transfer), Tracked(dropped)) }
             self.push(chunk);
         }
-        proof_with! { |= Ghost(transfer) }
+        proof_with! { |= (Ghost(transfer), Tracked(dropped)) }
         ()
     }
 }

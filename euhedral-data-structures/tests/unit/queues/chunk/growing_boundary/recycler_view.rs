@@ -47,7 +47,7 @@ fn taking_a_boxed_slot_imports_the_staged_vacancy_view() {
         let ghost staged;
     }
     {
-        proof_with! { Tracked(&shared), Tracked(&mut give), Tracked(&mut returning) => Ghost(staged) }
+        proof_with! { Tracked(&shared), Tracked(&mut give), Tracked(&mut returning) => (Ghost(staged), _dropped) }
         ring.push(1, 0, Box::new(slot));
     }
     proof_decl! { assert(staged.is_some()); let ghost transfer; }

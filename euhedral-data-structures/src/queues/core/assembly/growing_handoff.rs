@@ -183,7 +183,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         unsafe {
             proof_with! { Tracked(predecessor), Tracked(&*next_word), Ghost(prior_next), Ghost(follow_receipt),
             Ghost(reset), Ghost((before_reset, after_reset)), Tracked(ring), Tracked(return_side),
-            Tracked(view) => Ghost(transfer) }
+            Tracked(view) => (Ghost(transfer), _retired_drop) }
             padded_get(&self.shared).pool.return_retired(chunk_ptr);
         }
         proof_decl! {

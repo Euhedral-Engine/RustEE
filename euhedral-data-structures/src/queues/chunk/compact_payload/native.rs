@@ -2,7 +2,7 @@
 //! Native operations supplied by the public CompactPointer contract.
 
 use super::super::CompactPointer;
-use crate::cleanup::run_quietly;
+use crate::cleanup::{Dropped, run_quietly};
 use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::prelude::*;
 
@@ -28,7 +28,7 @@ pub(in crate::queues::chunk) tracked struct CompactLease<T> {
 impl<T> CompactLease<T> {
     pub(super) closed spec fn pointer(&self) -> *mut u8 { self.raw }
     /// The value represented by this pointer word. Mutable pointee state follows its own permissions.
-    pub(super) closed spec fn value(&self) -> T { self.value }
+    pub(in crate::queues::chunk) closed spec fn value(&self) -> T { self.value }
     pub(super) closed spec fn initialized_at(&self) -> ThreadView { self.initialized@ }
 }
 
@@ -84,12 +84,15 @@ pub(super) unsafe fn recover<T: CompactPointer>(raw: *mut u8, Tracked(lease): Tr
 #[inline(always)]
 #[verifier::external_body]
 pub(super) unsafe fn discard<T: CompactPointer>(raw: *mut u8, Tracked(lease): Tracked<CompactLease<T>>, Tracked(view): Tracked<&ViewSeen>)
+    -> (dropped: Tracked<Dropped<T>>)
     requires raw == lease.pointer(), view@.contains(lease.initialized_at()),
+    ensures dropped@.value() == lease.value(),
     opens_invariants any
     no_unwind
 {
     // SAFETY: The matching lease is consumed, including if the recovered value's destructor panics.
     run_quietly(|| drop(unsafe { T::from_raw(raw) }));
+    Tracked::assume_new()
 }
 
 }

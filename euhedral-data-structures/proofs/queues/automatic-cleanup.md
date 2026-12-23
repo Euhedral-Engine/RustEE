@@ -52,6 +52,13 @@ The [bounded scan clients](../../tests/unit/queues/chunk/terminal_scan.rs)
 consume the exact terminal permissions for the recovered slot sequence. Their
 single pass checks tagged and compact disposal in place, visits every slot,
 and accounts for each current publication or vacancy without unwinding.
+Each slot's disposal returns the `Dropped` receipt of the value it destroyed,
+and the whole pass returns a map from ticket to receipt whose domain is
+exactly the full tickets of the terminal state. A slot function that skipped
+a payload could not produce its receipt. The same holds for the bounded ring:
+a refused push returns the receipt of the box it destroyed, and the ring's
+teardown returns receipts for exactly the entries between the taker and
+returner positions, without naming their values.
 Automatic Core destruction still needs to transfer the actual quiescent slot
 state and its matching unclaimed reader to that scan. Final visibility must
 cover the recovered allocation's initialization, the reader's clear history,

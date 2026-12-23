@@ -1,6 +1,8 @@
 // verus: proven
 //! The initialized value in an ordinary tagged slot.
 
+#[cfg(verus_keep_ghost)]
+use crate::cleanup::Dropped;
 use core::marker::PhantomData;
 use vstd::cell::pcell_maybe_uninit::PCell;
 use vstd::prelude::*;
@@ -363,16 +365,25 @@ impl<T> TaggedSlot<T> {
     #[verus_spec(
         with Tracked(tag): Tracked<AtomicPointsTo<u8>>, Tracked(readable): Tracked<Option<ReadableValue<T>>>,
             Tracked(view): Tracked<ViewSeen>, Ghost(tip): Ghost<nat>
+            -> dropped: Tracked<Option<Dropped<T>>>
         requires
             old(self).state.loc() == tag.loc(),
             tag.hist().is_max_timestamp(tip),
             readable.is_some() == (tag.hist().value(tip) == FULL),
             readable matches Some(full) ==> full.matches(old(self), tag)
                 && full.receipt().timestamp == tip && view@.contains(full.receipt().message_view),
+        ensures
+            dropped@.is_some() == readable.is_some(),
+            readable matches Some(full) ==> dropped@ matches Some(item) && item.value() == full.item(),
         opens_invariants any
         no_unwind
     )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "Verus returns a proof receipt alongside this unit"
+    )]
     pub(super) fn drop_payload_if_full(&mut self) {
+        proof_decl! { let tracked mut dropped = None; }
         let state = {
             proof_with! { Tracked(tag), Ghost(tip) }
             self.state.word_for_drop()
@@ -383,11 +394,15 @@ impl<T> TaggedSlot<T> {
                 let tracked full = readable.tracked_unwrap();
                 let tracked permission = full.value;
             }
+            proof_decl! { let tracked item; }
             // SAFETY: The tag matched the exact initialized permission and has been retired.
             unsafe {
-                proof_with! { Tracked(permission) }
+                proof_with! { Tracked(permission) => Tracked(item) }
                 self.value.drop_in_place()
             };
+            proof_decl! { dropped = Some(item); }
         }
+        proof_with! { |= Tracked(dropped) }
+        ()
     }
 }

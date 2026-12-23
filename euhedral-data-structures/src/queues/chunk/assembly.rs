@@ -40,6 +40,14 @@ verus! {
 impl<T, S: SlotStorage<T>> Chunk<T, S> {
     pub(in crate::queues) closed spec fn slot_values(&self) -> Seq<S> { self.slots@ }
 
+    /// The item of every publication left in the terminal packet, by ticket.
+    pub(in crate::queues::chunk) closed spec fn terminal_items(&self) -> Map<int, S::Item> {
+        match self.terminal@ {
+            Some((state, view)) => S::items(state),
+            None => Map::empty(),
+        }
+    }
+
     pub(in crate::queues) closed spec fn terminal_empty(&self) -> bool {
         self.terminal@.is_none()
     }
