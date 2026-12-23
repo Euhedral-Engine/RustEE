@@ -17,10 +17,14 @@ of the terminal CAS can stay paused without preventing that transition.
 
 Verus checks the [live bank counter](../../src/pool/banked_lifo/gate.rs)
 on its actual acquire-release atomics. Entering issues one reader lease
-tied to the gate and its incarnation. Leaving consumes that lease.
-Reopening issues one activation receipt only at a closed, zero-reader
-gate. Closing consumes the activation receipt. A reader admitted after
-reopening acquires the view published by the previous close. The
+tied to the gate and its incarnation. A refused entry or reopen returns
+the gate word it read, tied to the gate's history. Leaving consumes the
+lease and returns a receipt that names the admission it consumed and the
+one decrement of the gate word. Reopening issues one activation receipt
+only at a closed, zero-reader gate. Closing consumes the activation
+receipt and returns a receipt for that activation: the update that set the
+closed bit and the message it stored. A reader admitted after reopening
+acquires the view published by the previous close. The
 [gate model](../../src/pool/banked_lifo/verus/gate.rs) relates the physical
 count to the exact set of readers and prevents two incarnations from
 holding live reader leases concurrently. A rejected refresh consumes
@@ -109,9 +113,28 @@ actor and right. Rollovers and samples preserve the roster.
 The link constructor collects one write authority per allocated slot and a
 view covering its initial write.
 
-Verus checks the admission loops on return. A failed strong admission
-CAS observes a changed gate word. A frozen or saturated path attempts
-an actual head transition before resampling it. A closed-bank observation
+Verus checks the bank switch that the admission loops run. A frozen head
+or a saturated gate runs an attempt to move the head before resampling it.
+`change_bank` tries bank 0 and then bank 1, and takes the permanent
+fallback only with a refusal from both banks, each showing a gate word that
+is not closed. Its result says which tag won. An activation names the
+compare-and-exchange that reopened the gate. A win on the head is tied to
+that reopening: the published mark carries its generation. A loss on the head
+returns the later head word that made it lose and the closure of the bank
+that was activated but not installed. That closure is ordered after the
+reopening and carries the generation that the reopening set. Advancing
+past the last tag returns the closure of the gate it leaves, and its
+generation is the retirement the frozen mark recorded. `guard_current` and
+`current_tagged` return, in their ghost result, the attempts they made
+(each a `change_bank` or a fallback, settled on the head as above), each
+inside the interval of that call. The list can be empty, and a missing
+entry is not detected: the statement is that each listed attempt is settled
+and belongs to the call, not that every attempt is listed. `replace_guarded`
+returns the closure of `advance`. These outcomes stop at those three
+functions: their callers drop them, so no caller-level result states which
+switch ran. A receipt can be copied, so it proves that the event happened,
+not that it happened once.
+A closed-bank observation
 can come from old history. The latest head sample acquires the current
 active publication, including the preceding gate reopening. A subsequent
 observation of a closed gate for that incarnation requires a later head

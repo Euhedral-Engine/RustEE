@@ -79,9 +79,7 @@ hands back the proposed actor and any raw pin.
 
 The first cursor CAS takes the rooted chain and its
 actual membership ledger. Release verification covers these operations.
-An isolated last-admission fixture checks the membership and exact
-predecessor through adoption and cleanup when an available direct charge
-is supplied. The enclosing retry loops remain open.
+The enclosing retry loops remain open.
 
 The installed record can carry the former root's references for a later
 helper to release. [Predecessor debt](banked-lifo-debt.md)

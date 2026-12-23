@@ -1,17 +1,23 @@
 // verus: proven
 //! Incarnations and reader ownership of one reusable bank.
 
+use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use euhedral_weak_memory::atomic_weak::UpdateData;
+use euhedral_weak_memory::atomic_weak::update_fail;
+use euhedral_weak_memory::atomic_weak::update_success;
 use euhedral_weak_memory::thread_view::ThreadView;
 use verus_state_machines_macros::tokenized_state_machine;
+use vstd::cell::CellId;
 use vstd::multiset::Multiset;
 use vstd::multiset::group_multiset_axioms;
 use vstd::prelude::*;
+use vstd::tokens::InstanceId;
 
-use super::super::word::MAX_READERS;
+use super::super::tagged::tag;
+use super::super::word::{CLOSED, COHORT, MAX_READERS};
 use super::lemma_multiset_empty_len;
-use super::tags::FrozenObservation;
+use super::tags::{FrozenObservation, TaggedMutation};
 
 verus! {
 
@@ -284,6 +290,7 @@ pub(in crate::pool::banked_lifo) tracked struct Reopened {
     pub tracked activation: Activation,
     pub ghost floor: Option<ThreadView>,
     pub tracked retired: Option<FrozenObservation>,
+    pub ghost step: Reopening,
 }
 
 pub(in crate::pool::banked_lifo) tracked struct Admission {
@@ -292,6 +299,381 @@ pub(in crate::pool::banked_lifo) tracked struct Admission {
     pub tracked retired: Option<FrozenObservation>,
 }
 
+
+/// One reader's decrement of the gate word: the only step of the gate's history that consumed the admission.
+pub(in crate::pool::banked_lifo) tracked struct Departure {
+    pub ghost admission: (nat, Option<nat>),
+    pub ghost before: AtomicPointsTo<u64>,
+    pub ghost after: AtomicPointsTo<u64>,
+    pub ghost event: UpdateData,
+    pub ghost entered: ThreadView,
+    pub ghost exited: ThreadView,
+}
+
+impl Departure {
+    pub(in crate::pool::banked_lifo) open spec fn during(self, loc: CellId, invoked: ThreadView, returned: ThreadView) -> bool {
+        let time = self.event.load_timestamp;
+        let word = self.before.hist().value(time);
+        &&& self.before.loc() == loc
+        &&& self.after.loc() == loc
+        &&& self.before.hist().is_max_timestamp(time)
+        &&& self.after.hist().is_max_timestamp(time + 1)
+        &&& word != 0 && word != CLOSED
+        &&& update_success(self.before, self.after, self.entered, self.exited, word, (word - 1) as u64,
+            Ordering::AcqRel, self.event)
+        &&& self.entered.contains(invoked)
+        &&& returned.contains(self.exited)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn extend(
+        &self, loc: CellId, earlier: ThreadView, later: ThreadView, invoked: ThreadView, returned: ThreadView,
+    )
+        requires self.during(loc, earlier, later), earlier.contains(invoked), returned.contains(later),
+        ensures self.during(loc, invoked, returned),
+    {
+        ThreadView::contains_trans(self.entered, earlier, invoked);
+        ThreadView::contains_trans(returned, later, self.exited);
+    }
+}
+
+/// The step that cleared the closed bit of an empty gate word and opened the next activation.
+pub(in crate::pool::banked_lifo) tracked struct Reopening {
+    pub ghost generation: nat,
+    pub ghost before: AtomicPointsTo<u64>,
+    pub ghost after: AtomicPointsTo<u64>,
+    pub ghost event: UpdateData,
+    pub ghost entered: ThreadView,
+    pub ghost exited: ThreadView,
+}
+
+impl Reopening {
+    pub(in crate::pool::banked_lifo) open spec fn during(self, loc: CellId, invoked: ThreadView, returned: ThreadView) -> bool {
+        let time = self.event.load_timestamp;
+        &&& self.before.loc() == loc
+        &&& self.after.loc() == loc
+        &&& self.before.hist().is_max_timestamp(time)
+        &&& self.after.hist().is_max_timestamp(time + 1)
+        &&& update_success(self.before, self.after, self.entered, self.exited, CLOSED, 0u64,
+            Ordering::AcqRel, self.event)
+        &&& self.entered.contains(invoked)
+        &&& returned.contains(self.exited)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn extend(
+        &self, loc: CellId, earlier: ThreadView, later: ThreadView, invoked: ThreadView, returned: ThreadView,
+    )
+        requires self.during(loc, earlier, later), earlier.contains(invoked), returned.contains(later),
+        ensures self.during(loc, invoked, returned),
+    {
+        ThreadView::contains_trans(self.entered, earlier, invoked);
+        ThreadView::contains_trans(returned, later, self.exited);
+    }
+}
+
+/// The step that set the closed bit of the gate word for one activation, and the message it stored.
+pub(in crate::pool::banked_lifo) tracked struct Closure {
+    pub ghost generation: nat,
+    pub ghost before: AtomicPointsTo<u64>,
+    pub ghost after: AtomicPointsTo<u64>,
+    pub ghost event: UpdateData,
+    pub ghost entered: ThreadView,
+    pub ghost exited: ThreadView,
+}
+
+impl Closure {
+    pub(in crate::pool::banked_lifo) open spec fn message(self) -> nat {
+        self.event.load_timestamp + 1
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn during(self, loc: CellId, invoked: ThreadView, returned: ThreadView) -> bool {
+        let time = self.event.load_timestamp;
+        let word = self.before.hist().value(time);
+        &&& self.before.loc() == loc
+        &&& self.after.loc() == loc
+        &&& self.before.hist().is_max_timestamp(time)
+        &&& self.after.hist().is_max_timestamp(self.message())
+        &&& self.after.hist().value(self.message()) & CLOSED == CLOSED
+        &&& update_success(self.before, self.after, self.entered, self.exited, word, word | CLOSED,
+            Ordering::AcqRel, self.event)
+        &&& self.entered.contains(invoked)
+        &&& returned.contains(self.exited)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn extend(
+        &self, loc: CellId, earlier: ThreadView, later: ThreadView, invoked: ThreadView, returned: ThreadView,
+    )
+        requires self.during(loc, earlier, later), earlier.contains(invoked), returned.contains(later),
+        ensures self.during(loc, invoked, returned),
+    {
+        ThreadView::contains_trans(self.entered, earlier, invoked);
+        ThreadView::contains_trans(returned, later, self.exited);
+    }
+}
+
+/// The word a refused entry or reopen read from the gate's history.
+pub(in crate::pool::banked_lifo) tracked struct GateRefusal {
+    pub ghost word: u64,
+    pub ghost before: AtomicPointsTo<u64>,
+    pub ghost event: UpdateData,
+    pub ghost entered: ThreadView,
+    pub ghost exited: ThreadView,
+}
+
+impl GateRefusal {
+    pub(in crate::pool::banked_lifo) open spec fn during(self, loc: CellId, invoked: ThreadView, returned: ThreadView) -> bool {
+        &&& self.before.loc() == loc
+        &&& update_fail(self.before, self.before, self.entered, self.exited, self.word, Ordering::Acquire,
+            self.event)
+        &&& self.entered.contains(invoked)
+        &&& returned.contains(self.exited)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn extend(
+        &self, loc: CellId, earlier: ThreadView, later: ThreadView, invoked: ThreadView, returned: ThreadView,
+    )
+        requires self.during(loc, earlier, later), earlier.contains(invoked), returned.contains(later),
+        ensures self.during(loc, invoked, returned),
+    {
+        ThreadView::contains_trans(self.entered, earlier, invoked);
+        ThreadView::contains_trans(returned, later, self.exited);
+    }
+}
+
+/// The head word another thread had already replaced when a compare-and-swap lost.
+pub(in crate::pool::banked_lifo) tracked struct HeadLoss {
+    pub ghost actual: u64,
+    pub ghost before: AtomicPointsTo<u64>,
+    pub ghost after: AtomicPointsTo<u64>,
+    pub ghost event: UpdateData,
+    pub ghost entered: ThreadView,
+    pub ghost exited: ThreadView,
+}
+
+impl HeadLoss {
+    pub(in crate::pool::banked_lifo) open spec fn during(self, loc: CellId, invoked: ThreadView, returned: ThreadView) -> bool {
+        &&& self.before.loc() == loc
+        &&& self.after.loc() == loc
+        &&& update_fail(self.before, self.after, self.entered, self.exited, self.actual, Ordering::Acquire,
+            self.event)
+        &&& self.entered.contains(invoked)
+        &&& returned.contains(self.exited)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn extend(
+        &self, loc: CellId, earlier: ThreadView, later: ThreadView, invoked: ThreadView, returned: ThreadView,
+    )
+        requires self.during(loc, earlier, later), earlier.contains(invoked), returned.contains(later),
+        ensures self.during(loc, invoked, returned),
+    {
+        ThreadView::contains_trans(self.entered, earlier, invoked);
+        ThreadView::contains_trans(returned, later, self.exited);
+    }
+}
+
+/// What one attempt to move the frozen head word to the next bank, or to the fallback, did.
+pub(in crate::pool::banked_lifo) tracked struct BankSwitch {
+    pub ghost won: Option<TaggedMutation>,
+    pub ghost lost: Option<HeadLoss>,
+    pub ghost closed: Option<Closure>,
+    pub ghost refused: Option<GateRefusal>,
+    /// The step that reopened the bank this attempt claimed.
+    pub ghost reopening: Option<Reopening>,
+    /// The refusal of the bank tried before this one, when the attempt came after one.
+    pub ghost earlier_refusal: Option<GateRefusal>,
+}
+
+impl BankSwitch {
+    /// The attempt either replaced the head word `from` or found another word there.
+    pub(in crate::pool::banked_lifo) open spec fn replaced(
+        self, head: CellId, history: InstanceId, from: u64, invoked: ThreadView, returned: ThreadView,
+    ) -> bool {
+        &&& self.won.is_some() != self.lost.is_some()
+        &&& self.won.is_some() ==> {
+            let change = self.won.unwrap();
+            &&& change.during(head, history, invoked, returned)
+            &&& change.previous.element().1.word == from
+        }
+        &&& self.lost.is_some() ==> {
+            let loss = self.lost.unwrap();
+            &&& loss.during(head, invoked, returned)
+            &&& loss.actual != from
+        }
+    }
+
+    /// Every step this attempt took on the gate `gate` happened between `invoked` and `returned`.
+    pub(in crate::pool::banked_lifo) open spec fn at_gate(
+        self, gate: CellId, invoked: ThreadView, returned: ThreadView,
+    ) -> bool {
+        &&& self.reopening.is_some() ==> self.reopening.unwrap().during(gate, invoked, returned)
+        &&& self.closed.is_some() ==> self.closed.unwrap().during(gate, invoked, returned)
+        &&& self.refused.is_some() ==> self.refused.unwrap().during(gate, invoked, returned)
+    }
+
+    /// A gate that was reopened and then closed again was closed after the reopening step.
+    pub(in crate::pool::banked_lifo) open spec fn ordered(self) -> bool {
+        self.closed.is_some() ==> self.reopening.is_some()
+            && self.closed.unwrap().entered.contains(self.reopening.unwrap().exited)
+            && self.closed.unwrap().generation == self.reopening.unwrap().generation
+    }
+
+    /// A head word published for a reopened bank carries the generation that was reopened.
+    pub(in crate::pool::banked_lifo) open spec fn published_generation(self) -> bool {
+        self.won.is_some() && self.reopening.is_some() ==>
+            self.won.unwrap().published.element().1.generation == Some(self.reopening.unwrap().generation)
+    }
+
+    /// The head word went to the fallback, or the attempt to move it there lost.
+    pub(in crate::pool::banked_lifo) open spec fn fell_back(self) -> bool {
+        ||| self.won.is_some() && tag(self.won.unwrap().published.element().1.word) == COHORT
+        ||| self.lost.is_some() && self.closed.is_none()
+    }
+
+    /// What `change_bank` says about the banks `bank0` and `bank1`: the tag that won, the refusals that
+    /// preceded the fallback, and the reopening of the bank it claimed.
+    pub(in crate::pool::banked_lifo) open spec fn banked(
+        self, bank0: CellId, bank1: CellId, invoked: ThreadView, returned: ThreadView,
+    ) -> bool {
+        &&& self.won.is_some() ==> {
+            let word = self.won.unwrap().published.element().1.word;
+            &&& tag(word) == COHORT || tag(word) < 2
+            &&& tag(word) < 2 ==> self.at_gate(if tag(word) == 0 { bank0 } else { bank1 }, invoked, returned)
+        }
+        &&& self.earlier_refusal.is_some() ==> {
+            &&& self.earlier_refusal.unwrap().during(bank0, invoked, returned)
+            &&& self.earlier_refusal.unwrap().word != CLOSED
+        }
+        &&& self.fell_back() ==> {
+            &&& self.earlier_refusal.is_some()
+            &&& self.refused.is_some()
+            &&& self.refused.unwrap().during(bank1, invoked, returned)
+            &&& self.refused.unwrap().word != CLOSED
+        }
+        &&& !self.fell_back() ==> {
+            &&& self.reopening.is_some()
+            &&& if self.earlier_refusal.is_some() {
+                self.at_gate(bank1, invoked, returned)
+            } else {
+                self.at_gate(bank0, invoked, returned)
+            }
+        }
+    }
+
+    /// The same statement about a longer interval that contains the one it was made about.
+    pub(in crate::pool::banked_lifo) proof fn extend_head(
+        &self, head: CellId, history: InstanceId, from: u64,
+        earlier: ThreadView, later: ThreadView, invoked: ThreadView, returned: ThreadView,
+    )
+        requires
+            self.replaced(head, history, from, earlier, later),
+            earlier.contains(invoked), returned.contains(later),
+        ensures self.replaced(head, history, from, invoked, returned),
+    {
+        if self.won.is_some() {
+            self.won.unwrap().extend(head, history, earlier, later, invoked, returned);
+        }
+        if self.lost.is_some() {
+            self.lost.unwrap().extend(head, earlier, later, invoked, returned);
+        }
+    }
+
+    /// The same statement about a longer interval that contains the one it was made about.
+    pub(in crate::pool::banked_lifo) proof fn extend_gate(
+        &self, gate: CellId, earlier: ThreadView, later: ThreadView, invoked: ThreadView, returned: ThreadView,
+    )
+        requires
+            self.at_gate(gate, earlier, later),
+            earlier.contains(invoked), returned.contains(later),
+        ensures self.at_gate(gate, invoked, returned),
+    {
+        if self.reopening.is_some() {
+            self.reopening.unwrap().extend(gate, earlier, later, invoked, returned);
+        }
+        if self.closed.is_some() {
+            self.closed.unwrap().extend(gate, earlier, later, invoked, returned);
+        }
+        if self.refused.is_some() {
+            self.refused.unwrap().extend(gate, earlier, later, invoked, returned);
+        }
+    }
+}
+
+/// One call of `change_bank` (or, when `direct`, of `use_fallback`) on the head word `from`, with the views
+/// around it.
+pub(in crate::pool::banked_lifo) ghost struct SwitchAttempt {
+    pub from: u64,
+    pub direct: bool,
+    pub invoked: ThreadView,
+    pub returned: ThreadView,
+    pub switch: BankSwitch,
+}
+
+impl SwitchAttempt {
+    /// The attempt replaced the head word `from` or found another word there, in order, and carries the
+    /// facts its function states.
+    pub(in crate::pool::banked_lifo) open spec fn settled(
+        self, head: CellId, history: InstanceId, bank0: CellId, bank1: CellId,
+    ) -> bool {
+        &&& self.switch.replaced(head, history, self.from, self.invoked, self.returned)
+        &&& self.switch.ordered()
+        &&& self.switch.published_generation()
+        &&& if self.direct {
+            &&& self.switch.reopening.is_none() && self.switch.earlier_refusal.is_none()
+            &&& self.switch.closed.is_none() && self.switch.refused.is_none()
+            &&& self.switch.won.is_some() ==> tag(self.switch.won.unwrap().published.element().1.word) == COHORT
+        } else {
+            self.switch.banked(bank0, bank1, self.invoked, self.returned)
+        }
+    }
+}
+
+/// Every attempt in the sequence is settled on the head.
+pub(in crate::pool::banked_lifo) open spec fn all_settled(
+    attempts: Seq<SwitchAttempt>, head: CellId, history: InstanceId, bank0: CellId, bank1: CellId,
+) -> bool {
+    forall|i: int| 0 <= i < attempts.len() ==> #[trigger] attempts[i].settled(head, history, bank0, bank1)
+}
+
+/// Every attempt in the sequence began after `entry` and ended by `exit`.
+pub(in crate::pool::banked_lifo) open spec fn within_call(
+    attempts: Seq<SwitchAttempt>, entry: ThreadView, exit: ThreadView,
+) -> bool {
+    forall|i: int| 0 <= i < attempts.len() ==> {
+        &&& (#[trigger] attempts[i]).invoked.contains(entry)
+        &&& exit.contains(attempts[i].returned)
+    }
+}
+
+pub(in crate::pool::banked_lifo) proof fn push_settled(
+    attempts: Seq<SwitchAttempt>, attempt: SwitchAttempt, head: CellId, history: InstanceId,
+    bank0: CellId, bank1: CellId, entry: ThreadView, exit: ThreadView,
+)
+    requires
+        all_settled(attempts, head, history, bank0, bank1), attempt.settled(head, history, bank0, bank1),
+        within_call(attempts, entry, exit),
+        attempt.invoked.contains(entry), exit.contains(attempt.returned),
+    ensures
+        all_settled(attempts.push(attempt), head, history, bank0, bank1),
+        within_call(attempts.push(attempt), entry, exit),
+{
+    let pushed = attempts.push(attempt);
+    assert forall|i: int| 0 <= i < pushed.len() implies #[trigger] pushed[i].settled(head, history, bank0, bank1) by {
+        if i < attempts.len() {
+            assert(pushed[i] == attempts[i]);
+        } else {
+            assert(pushed[i] == attempt);
+        }
+    }
+    assert forall|i: int| 0 <= i < pushed.len() implies {
+        &&& (#[trigger] pushed[i]).invoked.contains(entry)
+        &&& exit.contains(pushed[i].returned)
+    } by {
+        if i < attempts.len() {
+            assert(pushed[i] == attempts[i]);
+        } else {
+            assert(pushed[i] == attempt);
+        }
+    }
+}
 
 pub(in crate::pool::banked_lifo) proof fn publish_bank(
     tracked model: &gate_model::Instance,

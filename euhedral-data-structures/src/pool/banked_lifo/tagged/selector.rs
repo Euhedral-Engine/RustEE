@@ -420,6 +420,10 @@ impl TaggedHead {
                     &&& change.event == observation@.2
                     &&& change.previous.element().1 == observation@.3
                     &&& change.published.element().1.word == new
+                    &&& tag(new) == FROZEN ==> change.published.element().1.retirement
+                        == Some((tag(expected) & 1, returned.unwrap().value().0))
+                    &&& tag(expected) == FROZEN && tag(new) < FROZEN ==>
+                        change.published.element().1.generation == Some(input.unwrap().value().0)
                     &&& (match edit {
                         ChainEdit::Push(owner) => change.published.element().1.successor == Some(owner.publication()),
                         _ => true,
