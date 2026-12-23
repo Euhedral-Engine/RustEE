@@ -123,6 +123,14 @@ cannot be present at the later sample, even if the same index has been
 reserved again.
 [Bitmap occupation history](../../src/pool/banked_lifo/free_ids/verus/inventory/history.rs)
 
+Debt checkout places the actual paying actor in shared backing custody.
+Its ticket names the predecessor's exact bitmap occupation and debt key.
+The cohort sample can charge that first position while the occupation is
+live. If the final decrement has returned the bitmap slot, the position
+stays booked until discharge, and that birth is no longer billable.
+Discharge consumes the ticket and returns the original actor.
+[First-position custody](../../src/pool/banked_lifo/verus/backings/first_positions.rs)
+
 A later cohort RMW can confirm which actor paid an earlier predecessor.
 The caller lends the committed debt and the discharge receipt from
 settlement. The sampled ledger checks the same debt key and records

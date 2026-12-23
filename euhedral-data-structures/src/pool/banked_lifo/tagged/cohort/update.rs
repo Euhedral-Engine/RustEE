@@ -93,7 +93,7 @@ impl TaggedHead {
         requires
             self.wf(), expected != UNINITIALIZED, new != UNINITIALIZED,
             backing.constant().1 == self.backing_id(), backing.namespace() != self.namespace(),
-            debts.constant() == (self.record_registry(), self.debt_id()),
+            (debts.constant().0, debts.constant().1) == (self.record_registry(), self.debt_id()),
             debts.namespace() != self.namespace() && debts.namespace() != backing.namespace(),
             actor_edit.actor.is_none(),
             proposal_loan.is_some() == matches!(action, CohortAction::Push | CohortAction::Remove),

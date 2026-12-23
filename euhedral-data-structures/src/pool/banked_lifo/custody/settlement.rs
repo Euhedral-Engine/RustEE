@@ -8,7 +8,7 @@ use super::super::trusted::IdStart;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::SlotActor;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::backings::RecordSupport;
+use super::super::trusted::backings::{BackingPred, RecordSupport};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::create_open_invariant_credit;
 #[cfg(verus_keep_ghost)]
@@ -168,7 +168,10 @@ impl BankedLifo {
             proof! { born = Some((birth_read.0, birth_read.1, birth, entered)); }
             proof_with! { Tracked(&mut *vs), Tracked(None), Tracked(records), Tracked(epochs), Ghost(None), Tracked(None), Tracked(paid.2) => Tracked(released) }
             self.release_record(debt, birth as u64 + 1);
-            proof_decl! { let tracked discharge_credit = create_open_invariant_credit(); }
+            proof_decl! {
+                let tracked discharge_credit = create_open_invariant_credit();
+                let tracked backing_credit = create_open_invariant_credit();
+            }
             proof! {
                 returned = released.0@.1;
                 if released.0@.0.is_some() {
@@ -178,11 +181,15 @@ impl BankedLifo {
                     decremented = Some((entered, decrement));
                     let tracked (paying, seal) = released.6.tracked_unwrap();
                     let tracked custody = self.debt_custody.borrow();
-                    open_atomic_invariant_in_proof!(discharge_credit => custody.inner() => state => {
-                        let tracked (completion, returned_actor) = DebtCustody::discharge(&mut state, paying, seal);
-                        available_actor = returned_actor;
-                        bitmap = DebtCustody::settled_bitmap(&state, &completion);
-                        discharged = Some(completion);
+                    let tracked backing = self.backing.borrow();
+                    open_atomic_invariant_in_proof!(backing_credit => backing.inner() => registered => {
+                        BackingPred::opened(backing.constant(), &registered);
+                        open_atomic_invariant_in_proof!(discharge_credit => custody.inner() => state => {
+                            let tracked (completion, returned_actor) = DebtCustody::discharge(&mut state, &mut registered, paying, seal);
+                            available_actor = returned_actor;
+                            bitmap = DebtCustody::settled_bitmap(&state, &completion);
+                            discharged = Some(completion);
+                        });
                     });
                 }
             }

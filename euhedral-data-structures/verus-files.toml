@@ -128,6 +128,7 @@ proven = [
     "src/pool/banked_lifo/tagged/cohort/verus/reference_support.rs",
     "src/pool/banked_lifo/tagged/selector.rs",
     "src/pool/banked_lifo/verus/active_chain.rs",
+    "src/pool/banked_lifo/verus/backings/first_positions.rs",
     "src/pool/banked_lifo/verus/backings/mod.rs",
     "src/pool/banked_lifo/verus/backings/operations.rs",
     "src/pool/banked_lifo/verus/chain.rs",

@@ -952,7 +952,7 @@ pub(in crate::pool::banked_lifo) proof fn commit_predecessor(
 ) -> (tracked receipt: DebtCommitted)
     requires
         old(records).instance_id() == roots.id(),
-        debts.constant() == (draft.value().binding.key.registry, old(records).value().debt_registry),
+        (debts.constant().0, debts.constant().1) == (draft.value().binding.key.registry, old(records).value().debt_registry),
         old(records).value().root == Some((draft.instance_id(), draft.key())),
         old(records).value().publication() == Some(draft.value()),
         old(records).value().used.dom().contains((draft.instance_id(), draft.key())),
