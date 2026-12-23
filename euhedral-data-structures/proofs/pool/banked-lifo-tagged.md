@@ -113,12 +113,24 @@ actor and right. Rollovers and samples preserve the roster.
 The link constructor collects one write authority per allocated slot and a
 view covering its initial write.
 
-Verus checks the admission loops on return. A frozen head or a saturated
-gate runs an attempt to move the head before resampling it. The attempt
-states either the head compare-and-exchange that replaced the frozen word
-or the later head word that made it lose, and a bank that was activated
-but not installed is closed again. Advancing past the last tag states that
-the gate it leaves is closed. A closed-bank observation
+Verus checks the bank switch that the admission loops run. A frozen head
+or a saturated gate runs an attempt to move the head before resampling it.
+`change_bank` tries bank 0 and then bank 1, and takes the permanent
+fallback only with a refusal from both banks, each showing a gate word that
+is not closed. Its result says which tag won. An activation names the
+compare-and-exchange that reopened the gate. A win on the head is tied to
+that reopening: the published mark carries its generation. A loss on the head
+returns the later head word that made it lose and the closure of the bank
+that was activated but not installed, ordered after the reopening. Advancing
+past the last tag returns the closure of the gate it leaves, and its
+generation is the retirement the frozen mark recorded. `guard_current` and
+`current_tagged` return each attempt (a `change_bank` or a fallback that did
+not hand back a bank at once) in their ghost result, and `replace_guarded`
+returns the closure of `advance`. These outcomes stop at those three
+functions: their callers drop them, so no caller-level result states which
+switch ran. A receipt can be copied, so it proves that the event happened,
+not that it happened once.
+A closed-bank observation
 can come from old history. The latest head sample acquires the current
 active publication, including the preceding gate reopening. A subsequent
 observation of a closed gate for that incarnation requires a later head

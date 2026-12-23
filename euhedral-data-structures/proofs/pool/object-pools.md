@@ -35,7 +35,7 @@ recycler cannot enter the offer path, the caller keeps the original
 occurrence. Checked
 `close` gives the caller a witness for the gate transition. A retained
 recycler with that witness refuses any new return with its original item.
-`SharedPool::new` states the capacity, namespace and queue credential of the new pool; the proof does not state that the shared queue starts empty, because the pool exposes no content specification for it. Cloning a recycler preserves its producer identity, queue capacity, and gate.
+`SharedPool::new` states the capacity, namespace and queue credential of the new pool and returns the linear `QueueFresh` right tied to that credential. A poll with that right ensures `None`, and offers need `QueueShared`, which only consuming `QueueFresh` makes; `shared_fresh_factory_composition` proves the miss. So emptiness is carried by that right and rests on the trusted queue contract. Whether a producer exists is not evidenced: `upgrade` ensures only the `Some` case. Cloning a recycler preserves its producer identity, queue capacity, and gate.
 
 The [boxed guard](../../src/pool/pooled.rs) keeps the occurrence selected
 by checkout or factory creation, along with the originating queue,

@@ -566,6 +566,46 @@ impl BankSwitch {
     }
 }
 
+/// One call of `change_bank` or `use_fallback` on the head word `from`, with the views around it.
+pub(in crate::pool::banked_lifo) ghost struct SwitchAttempt {
+    pub from: u64,
+    pub invoked: ThreadView,
+    pub returned: ThreadView,
+    pub switch: BankSwitch,
+}
+
+impl SwitchAttempt {
+    /// The attempt replaced the head word `from` or found another word there, in order.
+    pub(in crate::pool::banked_lifo) open spec fn settled(self, head: CellId, history: InstanceId) -> bool {
+        &&& self.switch.replaced(head, history, self.from, self.invoked, self.returned)
+        &&& self.switch.ordered()
+        &&& self.switch.published_generation()
+    }
+}
+
+/// Every attempt in the sequence is settled on the head.
+pub(in crate::pool::banked_lifo) open spec fn all_settled(
+    attempts: Seq<SwitchAttempt>, head: CellId, history: InstanceId,
+) -> bool {
+    forall|i: int| 0 <= i < attempts.len() ==> #[trigger] attempts[i].settled(head, history)
+}
+
+pub(in crate::pool::banked_lifo) proof fn push_settled(
+    attempts: Seq<SwitchAttempt>, attempt: SwitchAttempt, head: CellId, history: InstanceId,
+)
+    requires all_settled(attempts, head, history), attempt.settled(head, history),
+    ensures all_settled(attempts.push(attempt), head, history),
+{
+    let pushed = attempts.push(attempt);
+    assert forall|i: int| 0 <= i < pushed.len() implies #[trigger] pushed[i].settled(head, history) by {
+        if i < attempts.len() {
+            assert(pushed[i] == attempts[i]);
+        } else {
+            assert(pushed[i] == attempt);
+        }
+    }
+}
+
 pub(in crate::pool::banked_lifo) proof fn publish_bank(
     tracked model: &gate_model::Instance,
     tracked prior: &Option<Published>,

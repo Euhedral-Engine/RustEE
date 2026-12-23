@@ -434,6 +434,7 @@ impl FastHead {
                 word as u32 == expected as u32 && tag(word) == COHORT
             },
             switch@.closed.is_none() && switch@.refused.is_none(),
+            switch@.reopening.is_none() && switch@.earlier_refusal.is_none(),
         opens_invariants [self.tagged.namespace()]
         no_unwind
     )]
