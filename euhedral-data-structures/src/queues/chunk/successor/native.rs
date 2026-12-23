@@ -1,6 +1,9 @@
 // verus: proven
 //! Native successor pointer and custody through a LINK handoff.
 
+use crate::queues::chunk::boxed_storage::link_types::{
+    LinkHandoff, LinkPublication, ReleasedSuccessor, StagedLink,
+};
 use crate::queues::chunk::{Chunk, SlotStorage};
 #[cfg(verus_keep_ghost)]
 use crate::queues::queue_utils::EMPTY;
@@ -11,14 +14,12 @@ use crate::queues::queue_utils::LINK_ADDRESS;
 use crate::queues::verus::sp_credit::{published_latest, sees_latest};
 use core::ptr;
 use core::sync::atomic::Ordering;
-use euhedral_weak_memory::atomic_weak::{PAtomicWeakPtr, PAtomicWeakU8};
+use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, LoadData, PAtomicWeakPtr, PAtomicWeakU8};
+use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::verus::{
-    LinkHandoff, LinkPublication, ReleasedSuccessor, StagedLink, StagedSuccessor, SuccessorRead,
-    acquired_link, published_link,
-};
+use super::verus::{StagedSuccessor, SuccessorRead, acquired_link, published_link};
 
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::raw_owner::ChunkLease;
@@ -30,11 +31,10 @@ use crate::queues::verus::chunk_access::{
 };
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{
-    AtomicPointsTo, LoadData, StoreData, group_view_history, load_acquire, load_relaxed,
-    store_relaxed, store_release,
+    StoreData, group_view_history, load_acquire, load_relaxed, store_relaxed, store_release,
 };
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, ViewSeen, group_thread_view_axioms};
+use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, group_thread_view_axioms};
 #[cfg(verus_keep_ghost)]
 use vstd::cell::CellId;
 
@@ -54,17 +54,15 @@ impl<T> ChunkNext<T> {
 
 } // verus!
 
-#[verus_verify]
+verus! {
+
+#[verifier::atomic]
 #[inline(always)]
-#[allow(
-    clippy::extra_unused_type_parameters,
-    clippy::unused_unit,
-    reason = "slot custody and receipts erase from the native tag access"
-)]
-#[verus_spec(
-    with Tracked(point): Tracked<&mut AtomicPointsTo<u8>>, Tracked(view): Tracked<&mut ViewSeen>,
-        Tracked(staged): Tracked<StagedLink<T>>, Tracked(successor): Tracked<&AtomicPointsTo<*mut T>>, Ghost(vacant): Ghost<nat>
-        -> published: (Tracked<LinkPublication<T, u8>>, Tracked<Option<ReleasedSuccessor<T>>>)
+#[allow(clippy::type_complexity, reason = "the receipts erase from the physical access")]
+pub(in crate::queues) fn publish_byte_link<T>(tag: &PAtomicWeakU8,
+    Tracked(point): Tracked<&mut AtomicPointsTo<u8>>, Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(staged): Tracked<StagedLink<T>>, Tracked(successor): Tracked<&AtomicPointsTo<*mut T>>, Ghost(vacant): Ghost<nat>,
+) -> (published: (Tracked<LinkPublication<T, u8>>, Tracked<Option<ReleasedSuccessor<T>>>))
     requires
         tag.loc() == old(point).loc(), tag.loc() == staged.write().slot,
         staged.write().cell.matches(*successor),
@@ -85,81 +83,55 @@ impl<T> ChunkNext<T> {
         ReleasedSuccessor::issued(staged, published.0@.receipt(), published.1@),
     opens_invariants none
     no_unwind
-)]
-pub(in crate::queues) fn publish_byte_link<T>(tag: &PAtomicWeakU8) {
-    proof_decl! { let ghost prior = *point; let ghost before = view@; let tracked published; let tracked producer; }
-    verus_exec_expr! {{
-        let Ghost(release) = tag.store(LINK, Ordering::Release, Tracked(view), Tracked(point));
-        proof {
-            published_latest(prior, *point, before, view@, LINK, vacant, release);
-            let tracked result = published_link(staged, prior, *point, LINK, before, view@, release);
-            published = result.0;
-            producer = result.1;
-        }
-    }};
-    proof_with! { |= (Tracked(published), Tracked(producer)) }
-    ()
+{
+    let ghost prior = *point;
+    let ghost before = view@;
+    let Ghost(release) = tag.store(LINK, Ordering::Release, Tracked(view), Tracked(point));
+    proof { published_latest(prior, *point, before, view@, LINK, vacant, release); }
+    let tracked (published, producer) = published_link(staged, prior, *point, LINK, before, view@, release);
+    (Tracked(published), Tracked(producer))
 }
 
-#[verus_verify]
+#[verifier::atomic]
 #[inline(always)]
-#[allow(
-    clippy::extra_unused_type_parameters,
-    reason = "slot custody and receipts erase from the native tag access"
-)]
-#[verus_spec(result =>
-    with Tracked(point): Tracked<&AtomicPointsTo<u8>>, Tracked(view): Tracked<&mut ViewSeen>,
-        Tracked(published): Tracked<Option<&LinkPublication<T, u8>>>
-        -> observed: (Tracked<Option<LinkHandoff<T>>>, Ghost<LoadData>)
+#[allow(clippy::type_complexity, reason = "the receipts erase from the physical access")]
+pub(in crate::queues) fn observe_byte_link<T>(tag: &PAtomicWeakU8,
+    Tracked(point): Tracked<&AtomicPointsTo<u8>>, Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(published): Tracked<Option<&LinkPublication<T, u8>>>,
+) -> (observed: (u8, (Tracked<Option<LinkHandoff<T>>>, Ghost<LoadData>)))
     requires
         tag.loc() == point.loc(),
         published matches Some(release) ==> release.recorded_by(*point),
     ensures
-        observed.1@.order == Ordering::Acquire,
-        load_acquire(*point, old(view)@, final(view)@, result, observed.1@.timestamp, observed.1@.message_view),
-        observed.0@.is_some() == (
-            published matches Some(release) && observed.1@.timestamp == release.receipt().timestamp
+        observed.1.1@.order == Ordering::Acquire,
+        load_acquire(*point, old(view)@, final(view)@, observed.0, observed.1.1@.timestamp, observed.1.1@.message_view),
+        observed.1.0@.is_some() == (
+            published matches Some(release) && observed.1.1@.timestamp == release.receipt().timestamp
         ),
-        observed.0@ matches Some(handoff) ==> {
-            &&& result == published.unwrap().marker()
-            &&& handoff.receipt() == observed.1@
+        observed.1.0@ matches Some(handoff) ==> {
+            &&& observed.0 == published.unwrap().marker()
+            &&& handoff.receipt() == observed.1.1@
             &&& handoff.acquired_from(published.unwrap(), final(view)@)
         },
     opens_invariants none
     no_unwind
-)]
-#[allow(
-    dead_code,
-    reason = "checked growing and slot proof callers inspect this observation"
-)]
-pub(in crate::queues) fn observe_byte_link<T>(tag: &PAtomicWeakU8) -> u8 {
-    proof_decl! { let ghost before = view@; let tracked handoff; let ghost observed; }
-    let value = verus_exec_expr! {{
-        let (value, Ghost(read)) = tag.load(Ordering::Acquire, Tracked(view), Tracked(point));
-        proof {
-            handoff = match published {
-                Some(release) => acquired_link(release, *point, value, before, view@, read),
-                None => None,
-            };
-            observed = read;
-        }
-        value
-    }};
-    proof_with! { |= (Tracked(handoff), Ghost(observed)) }
-    value
+{
+    let ghost before = view@;
+    let (value, Ghost(read)) = tag.load(Ordering::Acquire, Tracked(view), Tracked(point));
+    let tracked handoff = match published {
+        Some(release) => acquired_link(release, *point, value, before, view@, read),
+        None => None,
+    };
+    (value, (Tracked(handoff), Ghost(read)))
 }
 
-#[verus_verify]
+#[verifier::atomic]
 #[inline(always)]
-#[allow(
-    clippy::extra_unused_type_parameters,
-    clippy::unused_unit,
-    reason = "slot custody and receipts erase from the native tag access"
-)]
-#[verus_spec(
-    with Tracked(point): Tracked<&mut AtomicPointsTo<*mut u8>>, Tracked(view): Tracked<&mut ViewSeen>,
-        Tracked(staged): Tracked<StagedLink<T>>, Tracked(successor): Tracked<&AtomicPointsTo<*mut T>>, Ghost(vacant): Ghost<nat>
-        -> published: (Tracked<LinkPublication<T, *mut u8>>, Tracked<Option<ReleasedSuccessor<T>>>)
+#[allow(clippy::type_complexity, reason = "the receipts erase from the physical access")]
+pub(in crate::queues) fn publish_pointer_link<T>(tag: &PAtomicWeakPtr<u8>, marker: *mut u8,
+    Tracked(point): Tracked<&mut AtomicPointsTo<*mut u8>>, Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(staged): Tracked<StagedLink<T>>, Tracked(successor): Tracked<&AtomicPointsTo<*mut T>>, Ghost(vacant): Ghost<nat>,
+) -> (published: (Tracked<LinkPublication<T, *mut u8>>, Tracked<Option<ReleasedSuccessor<T>>>))
     requires
         tag.loc() == old(point).loc(), tag.loc() == staged.write().slot,
         marker.addr() == LINK_ADDRESS,
@@ -181,21 +153,16 @@ pub(in crate::queues) fn observe_byte_link<T>(tag: &PAtomicWeakU8) -> u8 {
         ReleasedSuccessor::issued(staged, published.0@.receipt(), published.1@),
     opens_invariants none
     no_unwind
-)]
-pub(in crate::queues) fn publish_pointer_link<T>(tag: &PAtomicWeakPtr<u8>, marker: *mut u8) {
-    proof_decl! { let ghost prior = *point; let ghost before = view@; let tracked published; let tracked producer; }
-    verus_exec_expr! {{
-        let Ghost(release) = tag.store(marker, Ordering::Release, Tracked(view), Tracked(point));
-        proof {
-            published_latest(prior, *point, before, view@, marker, vacant, release);
-            let tracked result = published_link(staged, prior, *point, marker, before, view@, release);
-            published = result.0;
-            producer = result.1;
-        }
-    }};
-    proof_with! { |= (Tracked(published), Tracked(producer)) }
-    ()
+{
+    let ghost prior = *point;
+    let ghost before = view@;
+    let Ghost(release) = tag.store(marker, Ordering::Release, Tracked(view), Tracked(point));
+    proof { published_latest(prior, *point, before, view@, marker, vacant, release); }
+    let tracked (published, producer) = published_link(staged, prior, *point, marker, before, view@, release);
+    (Tracked(published), Tracked(producer))
 }
+
+} // verus!
 
 #[verus_verify]
 #[inline(always)]

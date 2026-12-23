@@ -13,6 +13,8 @@ use euhedral_weak_memory::atomic_weak::{
 use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, ViewSeen};
 use vstd::prelude::*;
 
+pub(in crate::queues) mod exchange;
+
 verus! {
 
 broadcast use group_view_history;
