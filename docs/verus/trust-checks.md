@@ -155,7 +155,8 @@ external specification, and none was compiled without being verified. It accepts
 proven file: the stub `#[verus_spec]` writes beside each verified function, the token methods
 `tokenized_state_machine!` writes in the machine's module, and the `const _` of `objective_tokens!`.
 For machines with one plain type parameter, a generated method must have a unique path, the expected owner
-and the exact source span of the macro call in one compiler expansion. Handwritten proofs inside the machine
+and the exact source span of the macro call in one compiler expansion. Only the machine owns generated assumptions.
+The machine and its direct `show` and `take_step` modules own generated external bodies. Handwritten proofs inside the machine
 retain their own source spans and undergo the ordinary checks. A crate whose
 manifest sets `[package.metadata.verus] verify = true` with no log fails. The audit also
 recognizes the pinned verifier's inferred resolution records for enum moves. In the

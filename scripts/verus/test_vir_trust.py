@@ -251,6 +251,24 @@ class GenericMachine(unittest.TestCase):
         )
         self.assertEqual(self.check(source, self.output("c/src/m.rs:4:5: 6:4 (#91)")), [])
 
+    def test_generic_machine_checks_and_external_bodies_stay_in_their_generated_modules(self):
+        span = f"c/src/m.rs:2:1: 2:{len(self.CALL) + 1} (#77)"
+        source = self.IMPORT + self.CALL
+        for child in ("show", "take_step"):
+            owner = self.OWNER + "::t%" + child
+            body = self.output(span, "issue", owner, external=True).replace("impl&%2::", "")
+            self.assertEqual(self.check(source, body), [])
+            self.assertTrue(self.check(source, self.output(span, owner=owner)))
+        for child in ("wrong", "wrong::t%show", "show::t%wrong", "take_step::t%show", "nested::t%take_step"):
+            owner = self.OWNER + "::t%" + child
+            for external in (False, True):
+                with self.subTest(child=child, external=external):
+                    suspect = self.output(span, owner=owner, external=external)
+                    self.assertTrue(self.check(source, suspect))
+                    # A forged parent owner cannot hide the descendant in the function path.
+                    forged = suspect.replace(f":owning_module {owner}", f":owning_module {self.OWNER}")
+                    self.assertTrue(self.check(source, forged))
+
     def test_handwritten_methods_and_other_expansions_are_checked_even_with_generated_names(self):
         call = "tokenized_state_machine! { Rights<T> { fn issue_asserts() { other!(); } } }"
         source = self.IMPORT + call

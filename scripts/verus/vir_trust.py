@@ -493,6 +493,17 @@ class ProvenFile:
                 self.objective_modules.add(owner)
         self.defines_fn = FN.search(code) is not None
 
+    def generic_machine_span(self, module, pattern):
+        """Only the machine itself emits checks. Two direct children also emit external token methods."""
+        if pattern not in ("external_body", "assume"):
+            return None
+        if module in self.generic_machines:
+            return self.generic_machines[module]
+        parent, _, child = module.rpartition("::")
+        if pattern == "external_body" and child in ("show", "take_step"):
+            return self.generic_machines.get(parent)
+        return None
+
 
 def read_proven(root):
     """crate -> [ProvenFile] from each member's file list, and crate -> the modules of all its `src/` files."""
@@ -679,10 +690,10 @@ def check(logs, proven, crates=(), sourced=None):
             file, machine = owner(crate_files, module, (sourced or {}).get(crate, ()))
             if pattern not in UNCHECKED or file is None or machine:
                 continue
-            span = file.generic_machines.get(nearest_module(module, file.generic_machines))
+            span = file.generic_machine_span(module, pattern)
             for item in sorted(names):
                 origin = generated.get(f"{module}::{item}")
-                if span and pattern in ("external_body", "assume") and origin == (module, span):
+                if span and origin == (module, span) and re.fullmatch(r"(?:impl&%[0-9]+::)?[^:]+", item):
                     continue
                 if not accepted(file, module, pattern, item, functions, mounted):
                     problems.append(f"{file.path}: `{item}` is `{pattern}`, which a proven file may not hold")
