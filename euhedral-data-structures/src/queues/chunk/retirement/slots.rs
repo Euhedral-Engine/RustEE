@@ -33,7 +33,11 @@ pub(in crate::queues::chunk) proof fn pack_tagged<T>(
     slots: Seq<TaggedSlot<T>>, key: TaggedKey<T>, tracked state: TaggedParts<T>, seen: ThreadView,
 ) -> (tracked packet: TaggedTerminal<T>)
     requires tagged_key(slots, key), terminal_valid(key, state, seen), remaining_from(key, state, 0),
-    ensures TaggedSlot::<T>::suffix(slots, packet, 0, seen),
+    ensures
+        TaggedSlot::<T>::suffix(slots, packet, 0, seen),
+        TaggedSlot::<T>::items(packet).dom() == state.1.dom(),
+        forall |t: int| #[trigger] state.1.contains_key(t)
+            ==> TaggedSlot::<T>::items(packet)[t] == state.1[t].0.0.value().value(),
 {
     TaggedTerminal { key, state }
 }
@@ -142,7 +146,11 @@ pub(in crate::queues::chunk) proof fn pack_compact<T: CompactPointer>(
     slots: Seq<PointerSlot<T>>, key: CompactKey<T>, tracked state: CompactParts<T>, seen: ThreadView,
 ) -> (tracked packet: CompactTerminal<T>)
     requires compact_key(slots, key), terminal_valid(key, state, seen), remaining_from(key, state, 0),
-    ensures PointerSlot::<T>::suffix(slots, packet, 0, seen),
+    ensures
+        PointerSlot::<T>::suffix(slots, packet, 0, seen),
+        PointerSlot::<T>::items(packet).dom() == state.1.dom(),
+        forall |t: int| #[trigger] state.1.contains_key(t)
+            ==> PointerSlot::<T>::items(packet)[t] == packed_item(state.1[t].0),
 {
     CompactTerminal { key, state }
 }

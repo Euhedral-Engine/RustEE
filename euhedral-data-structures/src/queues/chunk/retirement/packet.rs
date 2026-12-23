@@ -120,7 +120,9 @@ pub(in crate::queues::chunk) proof fn prepare_complete<R: Objective, E: Objectiv
         seen.contains(key.initial), seen.contains(reader@.seen),
         forall |i: usize| #[trigger] parts.1.1.0@.contains_key(i)
             ==> seen.contains(parts.1.1.0@[i].1.message),
-    ensures terminal_valid(key, state, seen), remaining_from(key, state, 0),
+    ensures
+        terminal_valid(key, state, seen), remaining_from(key, state, 0),
+        state.1 == Window::from_parts(parts.0).rights,
 {
     physical_parts_valid(key, parts);
     parts.1.1.1.0.0.agree(&reader);

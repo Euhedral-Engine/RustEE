@@ -508,7 +508,7 @@ impl<T> Ring<T> {
         with Tracked(invariant): Tracked<RingInvariant<T>>,
             Tracked(taker): Tracked<SideRight>, Tracked(returner): Tracked<SideRight>,
             Tracked(view): Tracked<&mut ViewSeen>
-            -> out: (Tracked<Window<T>>, Tracked<Map<int, Dropped<Box<T>>>>)
+            -> out: (Tracked<Window<T>>, Tracked<Map<int, Dropped<Box<T>>>>, Ghost<Window<T>>)
         requires
             old(self).matches(invariant.constant(), invariant.constant().max, mask),
             taker.id() == invariant.constant().head_owner,
@@ -520,6 +520,9 @@ impl<T> Ring<T> {
             *final(self) == *old(self), final(view)@.contains(old(view)@), out.0@.leased.is_empty(),
             forall|t: int| #[trigger] out.1@.contains_key(t)
                 <==> taker@.position <= t < returner@.position,
+            forall|t: int| #[trigger] out.1@.contains_key(t)
+                ==> out.2@.leased.contains_key(t)
+                    && *out.1@[t].value() == out.2@.leased[t].0.value().value(),
         opens_invariants any
     )]
     pub(super) fn destroy(&mut self, mask: usize) {
@@ -554,6 +557,9 @@ impl<T> Ring<T> {
                 forall|t: int| #[trigger] detached.leased.contains_key(t) <==> ticket <= t < snapshot.end(),
                 forall|t: int| #[trigger] detached.leased.contains_key(t) ==> detached.leased[t] == snapshot.leased[t],
                 forall|t: int| #[trigger] receipts.contains_key(t) <==> snapshot.first() <= t < ticket,
+                forall|t: int| #[trigger] receipts.contains_key(t)
+                    ==> snapshot.leased.contains_key(t)
+                        && *receipts[t].value() == snapshot.leased[t].0.value().value(),
             decreases snapshot.end() - ticket
         ))]
         while at != tail {
@@ -591,6 +597,7 @@ impl<T> Ring<T> {
                 self.destroy_entry(index);
             }
             verus_exec_expr! { proof {
+                assert(sealed == snapshot.leased[ticket].0);
                 receipts.tracked_insert(ticket, receipt);
                 assert(recovered == snapshot.lease(ticket).lease.pointer());
                 wrapping_successor(ticket);
@@ -606,7 +613,7 @@ impl<T> Ring<T> {
             assert(taker_position == snapshot.first());
             assert(returner_position == snapshot.end());
         } }
-        proof_with! { |= (Tracked(detached), Tracked(receipts)) }
+        proof_with! { |= (Tracked(detached), Tracked(receipts), Ghost(snapshot)) }
         ()
     }
 

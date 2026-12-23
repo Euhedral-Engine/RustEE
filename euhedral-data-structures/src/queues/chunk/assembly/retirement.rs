@@ -18,7 +18,9 @@ impl<T, S: SlotStorage<T>> Chunk<T, S> {
         requires
             old(self).terminal_empty(), old(self).slot_values().len() <= usize::MAX,
             S::suffix(old(self).slot_values(), state, 0, view@),
-        ensures final(self).terminal_ready(), final(self).slot_values() == old(self).slot_values(),
+        ensures
+            final(self).terminal_ready(), final(self).slot_values() == old(self).slot_values(),
+            final(self).terminal_items() == S::items(state),
         opens_invariants none
         no_unwind
     {
