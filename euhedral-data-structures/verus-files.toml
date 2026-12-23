@@ -225,6 +225,9 @@ proven = [
     "src/sync/waiters/attempt.rs",
     "src/sync/waiters/registrations.rs",
     "src/sync/waiters/wait.rs",
+    "tests/unit/pool/banked_lifo/cohort_detached/checkout.rs",
+    "tests/unit/pool/banked_lifo/custody/raw_release.rs",
+    "tests/unit/pool/banked_lifo/tagged/cohort/sample/completed.rs",
 ]
 
 [trusted]

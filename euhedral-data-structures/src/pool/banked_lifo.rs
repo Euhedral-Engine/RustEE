@@ -17,6 +17,13 @@ use word::{CLOSED, cursor};
 #[cfg(test)]
 use word::{COHORT, FROZEN, UNINITIALIZED};
 
+#[path = "../../tests/unit/pool/banked_lifo/tagged/cohort/sample/completed.rs"]
+mod completed;
+#[path = "../../tests/unit/pool/banked_lifo/cohort_detached/checkout.rs"]
+mod drain_checkout;
+#[path = "../../tests/unit/pool/banked_lifo/custody/raw_release.rs"]
+mod raw_release;
+
 mod banks;
 mod custody;
 pub(super) use custody::{BankedLifo, LifoHead};

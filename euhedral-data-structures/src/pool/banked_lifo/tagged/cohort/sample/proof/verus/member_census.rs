@@ -5,7 +5,7 @@ use vstd::prelude::*;
 
 use crate::pool::banked_lifo::trusted::CohortRoots;
 use crate::pool::banked_lifo::trusted::backings::{
-    BackingPred, BackingState, MemberHandle, MemberKey,
+    BackingPred, BackingState, MemberHandle, MemberKey, ReleaseRight,
 };
 use crate::pool::banked_lifo::trusted::id_model::OccupationId;
 use crate::pool::banked_lifo::trusted::inventory::{Revision, bitmap_inventory};
@@ -78,6 +78,24 @@ impl MemberCensus {
     pub(in crate::pool::banked_lifo) closed spec fn enrolled(self) -> Map<nat, MemberKey> { self.enrolled }
 
     pub(in crate::pool::banked_lifo) closed spec fn ledger(self) -> Map<MemberKey, ReferenceUnits> { self.ledger }
+
+    /// A completed row still has a sponsor until its units have been released.
+    pub(in crate::pool::banked_lifo) open spec fn covered(self) -> bool {
+        forall|key: MemberKey| #[trigger] self.ledger().dom().contains(key)
+            ==> BackingPred::enrolled_under(self.enrolled(), key)
+    }
+
+    pub(super) proof fn hold_completed(
+        self, tracked right: &ReleaseRight, tracked backing: &BackingState,
+    )
+        requires
+            BackingPred::well_formed(*backing, right.instance_id()),
+            self.ledger() == backing.1.0.value().counted_units(),
+        ensures self.ledger().get(right.key()) == right.value(),
+    {
+        backing.0.released_row(right.key(), right.value(), &backing.1.0, right);
+        assert(backing.1.0.value().released.dom().contains(right.key()));
+    }
 
     /// The ledger record of an enrolled actor whose occupation is live in the sample.
     pub(in crate::pool::banked_lifo) closed spec fn live_record(self, actor: nat) -> Option<ReferenceUnits> {
@@ -160,6 +178,7 @@ impl MemberCensus {
             backing.0.catalog() == catalog.id(), parked.instance_id() == catalog.id(),
         ensures
             sample.projects(*records, catalog.capacity(), parked.value()),
+            sample.covered(),
             sample.enrolled() == backing.1.1.0.1.value(),
             sample.ledger() == backing.1.0.value().counted_units(),
             sample.members().dom().disjoint(backing.1.1.1.value().dom()),
@@ -169,6 +188,16 @@ impl MemberCensus {
         catalog.lanes_uncounted_scope(current, &backing.1.1.1);
         let enrolled = current.value();
         let ledger = backing.1.0.value().counted_units();
+        backing.0.counted_rows(&backing.1.0);
+        assert forall|key: MemberKey| #[trigger] ledger.dom().contains(key)
+            implies BackingPred::enrolled_under(enrolled, key) by {
+            let state = backing.1.0.value();
+            assert(state.unit_of(key).is_some());
+            if !state.members.dom().contains(key) {
+                assert(!state.departing.dom().contains(key));
+                assert(state.released.dom().contains(key) && state.released[key].record.is_some());
+            }
+        }
         let revision = Revision::of(*records);
         let live = enrolled.dom().filter(|actor: nat| {
             let key = enrolled[actor];
@@ -226,6 +255,33 @@ impl CohortCensus {
     /// The position the member shares with its raw lane, from this sample's own records and lanes.
     pub(in crate::pool::banked_lifo) open spec fn second_position(self, actor: nat) -> Option<OccupationId> {
         self.memberships().second_position(actor)
+    }
+
+    /// A completed Remove or Drain still occupies an enrolled actor's second position
+    /// whenever the sampled bitmap contains that exact occupation.
+    pub(in crate::pool::banked_lifo) proof fn project_completed(
+        self, source: CensusSource<'_>, head: (InstanceId, nat, InstanceId),
+        capacity: u32, available: u32, root: CohortRoots::messages, right: ReleaseRight,
+    ) -> (actor: nat)
+        requires
+            self.at(source, head, capacity, available, root),
+            source.completed.is_some(), *source.completed.unwrap() == right, right.value().is_some(),
+        ensures
+            self.memberships().ledger().get(right.key()) == right.value(),
+            self.memberships().enrolled().get(actor) == Some(right.key()),
+            actor < capacity && !self.parked().dom().contains(actor),
+            self.second_position(actor) == if Revision::of(self.records()).has_occupation(right.value().unwrap().occupation()) {
+                Some(right.value().unwrap().occupation())
+            } else { None },
+            self.second_position(actor).is_some() ==> !self.raw_lanes().dom().contains(actor),
+    {
+        let sample = self.memberships();
+        let enrolled = sample.enrolled();
+        assert(sample.ledger().dom().contains(right.key()));
+        let actor = choose|actor: nat| #[trigger] enrolled.dom().contains(actor) && enrolled[actor] == right.key();
+        assert(sample.members.dom().contains(actor) == sample.live_record(actor).is_some());
+        reveal(CohortCensus::members_lane_free);
+        actor
     }
 
     /// A running holder's counted position exists exactly while its record occupation is live.

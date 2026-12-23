@@ -933,9 +933,16 @@ tokenized_state_machine! {
         }
 
         property! {
+            counted_rows() {
+                assert(pre.state.departing.dom().subset_of(pre.state.members.dom()));
+            }
+        }
+
+        property! {
             released_row(key: MemberKey, record: Option<ReferenceUnits>) {
                 have releases >= [key => record];
                 assert(pre.state.released.dom().contains(key) && pre.state.released[key].record == record);
+                assert(pre.state.unit_of(key) == record);
             }
         }
 

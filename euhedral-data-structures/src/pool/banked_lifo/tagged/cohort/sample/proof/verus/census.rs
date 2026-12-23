@@ -10,7 +10,7 @@ use vstd::tokens::InstanceId;
 
 use crate::pool::banked_lifo::free_ids::FreeIds;
 use crate::pool::banked_lifo::tagged::cohort::verus::CensusAnchor;
-use crate::pool::banked_lifo::trusted::backings::{BackingInvariant, BackingPred};
+use crate::pool::banked_lifo::trusted::backings::{BackingInvariant, BackingPred, ReleaseRight};
 use crate::pool::banked_lifo::trusted::debt_calls::{DebtCommitted, DebtInvariant, DebtPayment};
 use crate::pool::banked_lifo::trusted::id_model::OccupationId;
 use crate::pool::banked_lifo::trusted::inventory::{Revision, bitmap_inventory};
@@ -45,6 +45,7 @@ pub(in crate::pool::banked_lifo) tracked struct CensusSource<'a> {
     pub tracked sponsor: Option<OutstandingSponsor<'a>>,
     pub tracked survivor: Option<MemberSurvivor<'a>>,
     pub tracked history: Option<PaymentHistory<'a>>,
+    pub tracked completed: Option<&'a ReleaseRight>,
     pub tracked holder: Option<HeldMember<'a>>,
     pub tracked raw: Option<&'a RawActorRight>,
     pub tracked rejected: Option<&'a RejectedRow>,
@@ -103,6 +104,7 @@ impl CensusSource<'_> {
         &&& self.sponsor.is_some() ==> self.sponsor.unwrap().registered(records, backing, catalog)
         &&& self.survivor.is_some() ==> self.survivor.unwrap().registered(records, backing, catalog)
         &&& self.holder.is_some() ==> self.holder.unwrap().registered(backing, catalog)
+        &&& self.completed.is_some() ==> self.completed.unwrap().instance_id() == backing
         &&& self.history.is_some() ==> self.history.unwrap().registered(debts, self.records.inventory_id())
         &&& self.raw.is_some() ==> self.raw.unwrap().instance_id() == catalog
         &&& self.rejected.is_some() ==> self.rejected.unwrap().instance_id() == backing
@@ -137,6 +139,7 @@ impl CensusSource<'_> {
             self.survivor.is_some() ==> self.survivor.unwrap().registered(
                 self.records.start_id(), self.backing.constant().1, head.0),
             self.holder.is_some() ==> self.holder.unwrap().registered(self.backing.constant().1, head.0),
+            self.completed.is_some() ==> self.completed.unwrap().instance_id() == self.backing.constant().1,
             self.history.is_some() ==> self.history.unwrap().registered(self.debts.constant().1, self.records.inventory_id()),
             self.raw.is_some() ==> self.raw.unwrap().instance_id() == head.0,
             self.rejected.is_some() ==> self.rejected.unwrap().instance_id() == self.backing.constant().1,
@@ -182,6 +185,9 @@ impl CensusSource<'_> {
                         self.backing.constant().1, &held.0, &current.1, &backing.1.1.1)
                 } else { None };
                 let memberships = MemberCensus::read(proposals.borrow_records(), &held.0, &backing, &current.1);
+                if self.completed.is_some() {
+                    memberships.hold_completed(self.completed.tracked_unwrap(), &backing);
+                }
                 if self.holder.is_some() {
                     memberships.hold(self.holder.tracked_borrow(), &held.0, &backing);
                 }
@@ -378,6 +384,11 @@ impl CohortCensus {
         &&& self.outstanding_at(source.sponsor, capacity)
         &&& self.member_remainder_at(source.survivor, capacity)
         &&& self.memberships().projects(self.records(), capacity, self.parked())
+        &&& self.memberships().covered()
+        &&& source.completed.is_some() ==> {
+            let right = source.completed.unwrap();
+            self.memberships().ledger().get(right.key()) == right.value()
+        }
         &&& source.holder.is_some() ==> self.memberships().holds(source.holder.unwrap())
         &&& self.members_lane_free()
         &&& self.holder_lane_free(source)

@@ -243,7 +243,7 @@ impl BankedLifo {
                     let tracked finished;
                     open_atomic_invariant_in_proof!(credit => backing.inner() => registered => {
                         BackingPred::opened(backing.constant(), &registered);
-                        finished = BackingPred::finish_clean_lane(&mut registered, right, &clean);
+                        finished = BackingPred::finish_clean_lane(&mut registered, right, &clean, &returned.1);
                     });
                     Some(finished)
                 } else { None };

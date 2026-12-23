@@ -111,14 +111,20 @@ rows together with the exact bitmap revision. The cohort census keeps
 that packet and projects only the live positions from its captured rows. A rejected row contributes a separate raw payer
 while its exact occupation remains live.
 
-The census names a counted member for each enrolled actor whose ledger
-record occupation is live in the sampled bitmap, with the publication
-and occupation taken from that record. The enrolled-actor map is not the
-set of current members. A winning Remove leaves its actor enrolled, a
-Drain batch has no checkout so its entries stay, and the detached Pop
-finish has no verified caller yet. A raw retry shares a position with a
-counted member only when both name the same occupation. Two births at one
-index are different occupations.
+A running member, a departing Pop, and a completed Remove or Drain
+keep their record rows until release. Each counted row has an enrolled
+actor. While the sampled bitmap still contains the same occupation,
+its publication and occupation determine that actor's second position.
+No raw lane can occupy that position while the actor is enrolled. A
+later birth at the same index is a different occupation.
+
+A [head sample with a release right](../../tests/unit/pool/banked_lifo/tagged/cohort/sample/completed.rs)
+identifies the completed row and an actor enrolled under its key. A
+sample without the census or the right does not provide that guarantee.
+The checked first removal uses its settled key to send the enrolled
+actor to its slot. A Drain batch shares a single settled key. The
+enclosing public loops and coverage of every outstanding predecessor
+and surviving reference remain open.
 
 A nonempty Push prepares its candidate from the real record bitmap,
 the borrowed prior record, and the new link write. A live prior pin
