@@ -466,7 +466,7 @@ impl ReferenceCount {
         proof_decl! { let tracked created; }
         let cell = verus_exec_expr! {{
             let (atomic, Tracked(point), Tracked(view), Ghost(at)) = PAtomicWeakU64::new_incl(0, Tracked(initial));
-            let tracked (Tracked(model), Tracked(state), Tracked(zero), _, _, _, _, _, _, _, _) =
+            let tracked (Tracked(model), Tracked(state), Tracked(zero), _, _, _, _, _, _, _, _, _) =
                 RefModel::Instance::start(at, view@, debt_source, catalog, writer, None, Map::tracked_empty(), Map::tracked_empty());
             let tracked (Tracked(log), Tracked(writes), _) = CountLog::initialize(at, view@);
             proof {

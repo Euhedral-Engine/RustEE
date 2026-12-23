@@ -200,9 +200,7 @@ impl BankedLifo {
             self.clear_admitted_drain(head, closed, id);
             let epoch = self.epoch(head, self.record_epoch(id));
             let current = epoch.fetch_or_cursor(u64::from(available) << 32, AcqRel);
-            let first = self.install_suffix(epoch, cursor(current as u32, available));
-            self.release_record(id, u64::from(available));
-            return first;
+            return self.finish_drain(epoch, id, cursor(current as u32, available), available);
         }
     }
 }

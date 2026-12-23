@@ -9,6 +9,10 @@ use super::super::trusted::IdStart;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::RawActorRight;
 #[cfg(verus_keep_ghost)]
+use super::super::trusted::backings::{BackingPred, SettledRow, UnitRow, same_record_units};
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::create_open_invariant_credit;
+#[cfg(verus_keep_ghost)]
 use super::super::trusted::debt_calls::DebtPayment;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::id_model::IdRelease;
@@ -33,6 +37,8 @@ use euhedral_weak_memory::atomic_weak::group_view_history;
 use euhedral_weak_memory::thread_view::ThreadView;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
+#[cfg(verus_keep_ghost)]
+use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
@@ -56,10 +62,22 @@ impl BankedLifo {
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<Option<ReferenceUnits>>,
             Tracked(records): Tracked<&IdStart::ready>, Tracked(epochs): Tracked<&IdStart::ready>, Ghost(actor): Ghost<Option<nat>>,
-            Tracked(unspent): Tracked<Option<EscrowRight>>, Tracked(payment): Tracked<Option<PredecessorPayment>>
+            Tracked(unspent): Tracked<Option<EscrowRight>>, Tracked(payment): Tracked<Option<PredecessorPayment>>,
+            Tracked(row): Tracked<Option<UnitRow>>
             -> outcome: Tracked<(Ghost<(Option<RecordDecrement>, Option<(IdRelease, ThreadView)>)>,
-                Option<RawActorRight>, Option<bitmap_inventory::samples>, Ghost<Option<RawRetainer>>, Option<RejectedHandoff>, Ghost<Option<RejectedRetirement>>, Option<(DebtPayment, DebtReleaseSeal)>)>
+                Option<RawActorRight>, Option<bitmap_inventory::samples>, Ghost<Option<RawRetainer>>, Option<RejectedHandoff>, Ghost<Option<RejectedRetirement>>, Option<(DebtPayment, DebtReleaseSeal)>,
+                Option<SettledRow>)>
         requires
+            // The row of the released unit, completed or departing, settles inside this release: a row with no record
+            // holds no unit, so it is inert and settles at once; otherwise a decrement that leaves
+            // units settles at the decrement, and the final one after the slot is returned.
+            row.is_some() ==> {
+                &&& row.unwrap().registry() == self.backing_id() && row.unwrap().well_formed()
+                &&& row.unwrap().unit().is_some() ==> {
+                    &&& held.is_some() && payment.is_none()
+                    &&& same_record_units(row.unwrap().unit().unwrap(), held.unwrap())
+                }
+            },
             release_units(held, payment).is_some() == (id != FIRST_EPOCH),
             actor.is_some() ==> held.is_some(),
             self.free_records.started(*records), self.free_epochs.started(*epochs),
@@ -84,6 +102,8 @@ impl BankedLifo {
             },
         ensures
             final(vs)@.contains(old(vs)@),
+            outcome@.7.is_some() == row.is_some(),
+            row.is_some() ==> outcome@.7.unwrap().settles(row.unwrap()),
             outcome@.1.is_some() == actor.is_some(),
             outcome@.6.is_some() == payment.is_some(),
             outcome@.6.is_some() ==> {
@@ -150,9 +170,26 @@ impl BankedLifo {
         reason = "the proof attaches record release evidence to the unit return"
     )]
     pub(in crate::pool::banked_lifo) fn release_record(&self, id: usize, refs: u64) {
+        proof_decl! {
+            let tracked (inert, counted) = if row.is_some() && row.unwrap().unit().is_none() { (row, None) } else { (None, row) };
+            let tracked settled = if inert.is_some() {
+                let tracked credit = create_open_invariant_credit();
+                let tracked backing = self.backing.borrow();
+                let tracked right = match inert.tracked_unwrap() {
+                    UnitRow::Completed(right) => right,
+                    UnitRow::Departing(_) => proof_from_false(),
+                };
+                let tracked settled;
+                open_atomic_invariant_in_proof!(credit => backing.inner() => registered => {
+                    BackingPred::opened(backing.constant(), &registered);
+                    settled = SettledRow::Completed(BackingPred::settle_inert(&mut registered, right));
+                });
+                Some(settled)
+            } else { None };
+        }
         if id == FIRST_EPOCH {
             return {
-                proof_with! { |= Tracked((Ghost((None, None)), None, None, Ghost(None), None, Ghost(None), None)) }
+                proof_with! { |= Tracked((Ghost((None, None)), None, None, Ghost(None), None, Ghost(None), None, settled)) }
                 ()
             };
         }
@@ -196,15 +233,39 @@ impl BankedLifo {
             proof_with! { Tracked(vs), Tracked(zero), Tracked(slot), Tracked(records), Tracked(retired), Tracked(self.backing.borrow()) => Tracked(returned) }
             record.return_slot(&self.free_records, id);
             proof_decl! {
-                let tracked ready_right = if returned.3.is_some() { returned.3 } else { released.2 };
+                let tracked ready_right = if returned.3.is_some() {
+                    returned.3
+                } else if released.2.is_some() {
+                    let tracked credit = create_open_invariant_credit();
+                    let tracked backing = self.backing.borrow();
+                    let tracked clean = released.6.tracked_unwrap();
+                    let tracked right = released.2.tracked_unwrap();
+                    let tracked finished;
+                    open_atomic_invariant_in_proof!(credit => backing.inner() => registered => {
+                        BackingPred::opened(backing.constant(), &registered);
+                        finished = BackingPred::finish_clean_lane(&mut registered, right, &clean);
+                    });
+                    Some(finished)
+                } else { None };
                 let ghost returned_at = Some((returned.0@, entered));
                 let tracked debt_release = if released.5.is_some() {
                     let tracked count = released.5.tracked_unwrap();
                     let tracked sample = Some(returned.1.clone());
                     Some(DebtReleaseSeal::from_release(self, count, returned_at, sample, vs@))
                 } else { None };
+                let tracked settled = if counted.is_some() {
+                    let tracked credit = create_open_invariant_credit();
+                    let tracked backing = self.backing.borrow();
+                    let tracked row = counted.tracked_unwrap();
+                    let tracked done;
+                    open_atomic_invariant_in_proof!(credit => backing.inner() => registered => {
+                        BackingPred::opened(backing.constant(), &registered);
+                        done = BackingPred::settle_returned(&mut registered, row, units, &returned.1);
+                    });
+                    Some(done)
+                } else { settled };
                 let tracked result = (Ghost((Some(decrement), returned_at)), ready_right,
-                    Some(returned.1), released.3, released.4, returned.2, debt_release);
+                    Some(returned.1), released.3, released.4, returned.2, debt_release, settled);
             }
             return {
                 proof_with! { |= Tracked(result) }
@@ -216,7 +277,18 @@ impl BankedLifo {
                 let tracked count = released.5.tracked_unwrap();
                 Some(DebtReleaseSeal::from_release(self, count, None, None, vs@))
             } else { None };
-            let tracked result = (Ghost((Some(decrement), None)), released.2, None, released.3, released.4, Ghost(None), debt_release);
+            let tracked settled = if counted.is_some() {
+                let tracked credit = create_open_invariant_credit();
+                let tracked backing = self.backing.borrow();
+                let tracked row = counted.tracked_unwrap();
+                let tracked done;
+                open_atomic_invariant_in_proof!(credit => backing.inner() => registered => {
+                    BackingPred::opened(backing.constant(), &registered);
+                    done = BackingPred::settle_decremented(&mut registered, row, units, before, refs);
+                });
+                Some(done)
+            } else { settled };
+            let tracked result = (Ghost((Some(decrement), None)), released.2, None, released.3, released.4, Ghost(None), debt_release, settled);
         }
         proof_with! { |= Tracked(result) }
         ()

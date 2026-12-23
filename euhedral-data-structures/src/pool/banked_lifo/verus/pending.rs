@@ -16,6 +16,7 @@ euhedral_weak_memory::objective_tokens!(epoch_pending {
     pops,
     drain,
     support_rights,
+    spent,
     binding,
     seal,
     suffix_notice
@@ -97,6 +98,8 @@ tokenized_state_machine! {
             pub drain: Option<u32>,
             #[sharding(set)]
             pub support_rights: Set<MemberId>,
+            #[sharding(persistent_set)]
+            pub spent: Set<MemberId>,
             #[sharding(persistent_option)]
             pub binding: Option<PendingBindingData>,
             #[sharding(persistent_option)]
@@ -123,6 +126,13 @@ tokenized_state_machine! {
             &&& self.state.suffix.is_some() ==> self.state.cut == self.state.suffix && self.state.suffix.unwrap() > 0
         }
 
+        #[invariant]
+        pub fn spent_is_retired(&self) -> bool {
+            &&& self.spent.disjoint(self.support_rights)
+            &&& forall|id: nat| #[trigger] self.spent.contains(MemberId::Pop(id)) ==> id < self.state.next
+            &&& self.spent.contains(MemberId::Drain) ==> self.state.cut.is_some() && self.state.suffix.is_none()
+        }
+
         init! {
             start(identity: EpochIdentity, domain: (LinkDirectory, u32)) {
                 init identity = identity;
@@ -134,6 +144,7 @@ tokenized_state_machine! {
                 init pops = Set::empty();
                 init drain = None;
                 init support_rights = Set::empty();
+                init spent = Set::empty();
                 init binding = None;
                 init seal = None;
                 init suffix_notice = None;
@@ -172,6 +183,7 @@ tokenized_state_machine! {
             remove_pop(id: nat) {
                 remove pops -= set { id };
                 remove support_rights -= set { MemberId::Pop(id) };
+                add spent (union)= set { MemberId::Pop(id) };
                 update state = PendingState { pops: pre.state.pops.remove(id), ..pre.state };
             }
         }
@@ -180,7 +192,16 @@ tokenized_state_machine! {
             take_suffix(cut: u32) {
                 remove drain -= Some(cut);
                 remove support_rights -= set { MemberId::Drain };
+                add spent (union)= set { MemberId::Drain };
                 update state = PendingState { suffix: None, ..pre.state };
+            }
+        }
+
+        property! {
+            spent_is_not_live(member: MemberId) {
+                have spent >= set { member };
+                have support_rights >= set { member };
+                assert(false);
             }
         }
 
@@ -283,11 +304,13 @@ tokenized_state_machine! {
         #[inductive(remove_pop)]
         fn remove_pop_inductive(pre: Self, post: Self, id: nat) {
             assert(post.support_rights =~= post.state.support_ids());
+            assert(post.spent =~= pre.spent.insert(MemberId::Pop(id)));
         }
 
         #[inductive(take_suffix)]
         fn take_suffix_inductive(pre: Self, post: Self, cut: u32) {
             assert(post.support_rights =~= post.state.support_ids());
+            assert(post.spent =~= pre.spent.insert(MemberId::Drain));
         }
     }
 }
@@ -295,6 +318,9 @@ tokenized_state_machine! {
 verus! {
 
 pub(in crate::pool::banked_lifo) type MemberIssue = epoch_pending::support_rights;
+/// A persistent proof that the member's issue went back and will never be issued again.
+pub(in crate::pool::banked_lifo) type MemberSpent = epoch_pending::spent;
+pub(in crate::pool::banked_lifo) type PendingModel = epoch_pending::Instance;
 pub(in crate::pool::banked_lifo) type BackedPop = (PendingPop, MemberHandle);
 pub(in crate::pool::banked_lifo) type BackedDrain = (DrainEntitlement, MemberHandle);
 
@@ -461,7 +487,7 @@ impl PendingEpoch {
             state.binding().is_none(), state.sealed().is_none(), state.installed().is_none(),
             forall|registry: InstanceId| #[trigger] state.covered(registry),
     {
-        let tracked (Tracked(model), Tracked(state), _, _, _, _, _, _) = epoch_pending::Instance::start(epoch, domain);
+        let tracked (Tracked(model), Tracked(state), _, _, _, _, _, _, _) = epoch_pending::Instance::start(epoch, domain);
         state.value().support_empty();
         let tracked initialized = Self { model, state, supports: Map::tracked_empty() };
         assert(initialized.supports().dom() =~= initialized.support_ids());
@@ -512,6 +538,13 @@ impl PendingEpoch {
         (DrainEntitlement { ticket, epoch: self.epoch(), domain: self.domain() }, issue)
     }
 
+    /// A copy of the persistent instance, so a ledger can refute a reissue of a spent member.
+    pub(in crate::pool::banked_lifo) proof fn share_model(tracked &self) -> (tracked model: PendingModel)
+        ensures model.id() == self.instance(),
+    {
+        self.model.clone()
+    }
+
     pub(in crate::pool::banked_lifo) proof fn observe_pop(tracked &self, tracked pop: &PendingPop)
         requires self.owns_pop(*pop),
         ensures self.pending() > 0, self.support_ids().contains(MemberId::Pop(pop.id())),
@@ -529,6 +562,7 @@ impl PendingEpoch {
     }
 
     pub(in crate::pool::banked_lifo) proof fn remove_pop(tracked &mut self, tracked pop: PendingPop, tracked issue: MemberIssue)
+        -> (tracked spent: MemberSpent)
         requires old(self).owns_pop(pop), issue.instance_id() == old(self).instance(),
             issue.element() == MemberId::Pop(pop.id()),
         ensures
@@ -540,15 +574,18 @@ impl PendingEpoch {
             final(self).installed() == old(self).installed(),
             final(self).supports() == old(self).supports(),
             final(self).support_ids() == old(self).support_ids().remove(MemberId::Pop(pop.id())),
+            spent.instance_id() == old(self).instance(), spent.element() == MemberId::Pop(pop.id()),
     {
         let ghost before = self.support_ids();
         let id = pop.ticket.element();
         self.model.observe_pop(id, &self.state, &pop.ticket);
-        self.model.remove_pop(id, &mut self.state, pop.ticket, issue);
+        let tracked spent = self.model.remove_pop(id, &mut self.state, pop.ticket, issue);
         assert(self.support_ids() =~= before.remove(MemberId::Pop(id)));
+        spent
     }
 
     pub(in crate::pool::banked_lifo) proof fn take_suffix(tracked &mut self, tracked drain: DrainEntitlement, tracked issue: MemberIssue)
+        -> (tracked spent: MemberSpent)
         requires old(self).owns_drain(drain), old(self).installed().is_some(),
             issue.instance_id() == old(self).instance(), issue.element() == MemberId::Drain,
         ensures
@@ -561,11 +598,13 @@ impl PendingEpoch {
             final(self).installed() == old(self).installed(),
             final(self).supports() == old(self).supports(),
             final(self).support_ids() == old(self).support_ids().remove(MemberId::Drain),
+            spent.instance_id() == old(self).instance(), spent.element() == MemberId::Drain,
     {
         let ghost before = self.support_ids();
         self.observe_drain(&drain);
-        self.model.take_suffix(drain.cut(), &mut self.state, drain.ticket, issue);
+        let tracked spent = self.model.take_suffix(drain.cut(), &mut self.state, drain.ticket, issue);
         assert(self.support_ids() =~= before.remove(MemberId::Drain));
+        spent
     }
     pub(in crate::pool::banked_lifo) open spec fn same_membership_ids(self, before: Self) -> bool {
         &&& self.wf()

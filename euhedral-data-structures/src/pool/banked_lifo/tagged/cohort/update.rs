@@ -76,6 +76,7 @@ broadcast use group_view_history;
 impl TaggedHead {
     #[inline]
     #[verus_verify(rlimit(30))]
+    #[verus_verify(spinoff_prover)]
     #[verus_spec(result =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(proposal): Tracked<Option<RootProposal>>,
             Tracked(dependency): Tracked<Option<RootDependency<'_>>>,
@@ -91,6 +92,7 @@ impl TaggedHead {
         requires
             self.wf(), expected != UNINITIALIZED, new != UNINITIALIZED,
             backing.constant().1 == self.backing_id(), backing.namespace() != self.namespace(),
+            matches!(action, CohortAction::Admit | CohortAction::Drain) ==> backing.constant().2 == self.actor_registration().0,
             (debts.constant().0, debts.constant().1) == (self.record_registry(), self.debt_id()),
             debts.namespace() != self.namespace() && debts.namespace() != backing.namespace(),
             actor_edit.actor.is_none(),

@@ -44,7 +44,7 @@ impl BankedLifo {
             admission.1.key() == (MemberKey {
                 epoch: admission.0.epoch(), pending: admission.0.instance(), member: MemberId::Pop(admission.0.id()),
             }),
-            rights.0.value() == ActorPhase::Admitted(admission.0.instance(), MemberId::Pop(admission.0.id())),
+            rights.0.value() == ActorPhase::for_member(admission.1.key()),
             rights.1.instance_id() == rights.0.instance_id() && rights.1.key() == rights.0.key()
                 && rights.1.value().is_none(),
         ensures
@@ -89,7 +89,7 @@ impl BankedLifo {
                 DebtSettlementReceipt, Ghost<nat>)>
         requires
             drain.0.cut() > 0 && roster.dom().len() == drain.0.cut(),
-            actors_accounted(self.slot_actor_id(), self.capacity(), ActorPhase::Admitted(drain.0.instance(), MemberId::Drain), roster),
+            actors_accounted(self.slot_actor_id(), self.capacity(), ActorPhase::for_member(drain.1.key()), roster),
             drain.0.epoch() == observed.value().closure.unwrap().epoch.identity,
             drain.0.instance() == observed.value().closure.unwrap().epoch.pending,
             drain.0.cut() == observed.value().closure.unwrap().cut,

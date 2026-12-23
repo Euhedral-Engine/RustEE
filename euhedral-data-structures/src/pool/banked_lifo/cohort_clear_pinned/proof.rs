@@ -61,7 +61,7 @@ impl BankedLifo {
             let (pop, lifetime) = retry.unwrap();
             let epoch = lifetime.identity();
             &&& push_slot.is_none()
-            &&& actor.value() == ActorPhase::Admitted(pop.0.instance(), MemberId::Pop(pop.0.id()))
+            &&& actor.value() == ActorPhase::Direct(pop.1.key())
             &&& if epoch.birth.is_some() {
                 &&& lifetime.backing() == Some(self.backing_id())
                 &&& lifetime.pin().is_some() && lifetime.pin().unwrap().permit.is_none()

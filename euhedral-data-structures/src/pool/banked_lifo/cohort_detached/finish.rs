@@ -1,27 +1,40 @@
 // verus: proven
-//! Detached pop checkout and release of its epoch lifetime.
+//! The ends of a detached cohort: the pop's checkout and the drain's release of its root record.
 
 #[cfg(verus_keep_ghost)]
 use super::super::encoding::FIRST_EPOCH;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::backings::{MemberId, MemberKey, MemberMode};
+use super::super::epoch::CursorObservation;
+use super::super::epoch::Epoch;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::backings::{
+    MemberId, MemberKey, MemberMode, SettledBacking, SettledRow, UnitRow,
+};
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::chain::OwnedChain;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::epoch_refs::EpochLifetime;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::epoch_word::EpochAccess;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::pending::BackedPop;
+use super::super::trusted::link_model::describes_links;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::pending::{BackedDrain, BackedPop};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::tagged_actors::SlotActors;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::{ActorPhase, BankedReady, UniqueKeyValueToken};
+#[cfg(verus_keep_ghost)]
+use super::super::word::END;
 use super::super::{BankedLifo, LifoHead};
 #[cfg(verus_keep_ghost)]
-use super::proof::{DetachedCheckout, DetachedPop};
+use super::proof::{DetachedCheckout, DetachedPop, InstalledSuffix};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::group_view_history;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
+#[cfg(verus_keep_ghost)]
+use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 
 verus! {
@@ -40,7 +53,7 @@ impl BankedLifo {
             -> result: Tracked<DetachedCheckout>
         requires
             head.uses(self, link_ns), self.epoch_storage_started(*ready),
-            self.slot_actor_capacity() == self.capacity(),
+            self.slot_actor_capacity() == self.capacity(), self.backing_catalog() == self.slot_actor_id(),
             lifetime.seen(old(vs)@), self.epoch_at(id, lifetime.identity()),
             {
                 let epoch = self.detached_epoch(head, id);
@@ -64,7 +77,7 @@ impl BankedLifo {
                 &&& pop.1.value() == MemberMode::Direct(Some(lifetime.pin().unwrap().charge_key()))
             },
             actors.0.instance_id() == self.slot_actor_id(),
-            actors.0.value() == ActorPhase::Admitted(pop.0.instance(), MemberId::Pop(pop.0.id())),
+            actors.0.value() == ActorPhase::Direct(pop.1.key()),
             actors.1.instance_id() == self.slot_actor_id(),
             actors.1.key() == actors.0.key() && actors.1.value().is_none(),
         ensures
@@ -113,8 +126,9 @@ impl BankedLifo {
             let tracked catalog = self.slot_actor_catalog();
             catalog.expose(&actor);
             assert(slot < catalog.capacity());
-            let tracked returning =
-                catalog.checkout(actor.key(), pop.0.instance(), MemberId::Pop(pop.0.id()), slot, actor);
+            let tracked returning = catalog.checkout(actor.key(), pop.1.key(), slot, actor);
+        }
+        proof_decl! {
             let tracked owner = removed.owner;
             if id != FIRST_EPOCH {
                 let tracked prior = retained.replace_permit(removed.backing.1, checkout);
@@ -134,5 +148,87 @@ impl BankedLifo {
         }
         proof_with! { |= Tracked(result) }
         slot
+    }
+
+    /// Installs the drained suffix and gives back the root units the drain held. The drain's row
+    /// counts its record until this release accounts for them.
+    #[inline]
+    #[verus_spec(first =>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
+            Tracked(access): Tracked<&EpochAccess>, Tracked(observed): Tracked<&CursorObservation>,
+            Tracked(drain): Tracked<BackedDrain>, Ghost(link_ns): Ghost<int>
+            -> finished: Tracked<(OwnedChain, SettledBacking, Ghost<(InstalledSuffix, ThreadView)>)>
+        requires
+            self.epoch_storage_started(*ready), self.free_records.started(ready.record_registration().0),
+            epoch.wf(), epoch.can_access(*access, old(vs)@), epoch.cursor_published(*access, old(vs)@),
+            epoch.ref_count().owns_backing(self.backing@), self.backing_namespace() != epoch.namespace(),
+            observed.ready(epoch, *access, old(vs)@), observed.word == sealed, (sealed >> 32) as u32 > 0,
+            observed.binding.value().directory == self.link_directory(),
+            self.links@.len() == observed.binding.value().limit < END,
+            describes_links(self.link_directory(), self.links@),
+            forall|index: int| 0 <= index < self.links@.len() ==> {
+                let link = #[trigger] self.links@[index];
+                link.wf() && link.namespace() == link_ns
+            },
+            drain.0.epoch() == epoch.access_identity(*access),
+            drain.0.instance() == observed.binding.instance_id(),
+            Some(drain.0.domain()) == epoch.access_domain(*access),
+            drain.1.instance_id() == self.backing_id(),
+            drain.1.key() == (MemberKey { epoch: drain.0.epoch(), pending: drain.0.instance(), member: MemberId::Drain }),
+            drain.1.value().record().is_some() == (id != FIRST_EPOCH),
+            drain.1.value().record().is_some() ==> {
+                let units = drain.1.value().record().unwrap();
+                &&& self.record_at(id) && units.ordinary()
+                &&& units.acquired(self.records@[id as int].ref_count(), old(vs)@, available as u64)
+                &&& self.epoch_at(units.publication.value().epoch.index(), units.publication.value().epoch)
+            },
+        ensures
+            final(vs)@.contains(finished@.2@.1) && finished@.2@.1.contains(old(vs)@),
+            finished@.2@.0.witnessed(epoch, *access, *observed, Some(drain), first, old(vs)@, finished@.2@.1),
+            finished@.2@.0.chain == Some(finished@.0),
+            finished@.1.instance_id() == self.backing_id(), finished@.1.element() == drain.1.key(),
+    )]
+    pub(in crate::pool::banked_lifo) fn finish_drain(
+        &self,
+        epoch: &Epoch,
+        id: usize,
+        sealed: u64,
+        available: u32,
+    ) -> u32 {
+        proof_decl! {
+            self.epoch_allocation_range(*ready);
+            let ghost entered = vs@;
+            let tracked installed;
+        }
+        let first = {
+            proof_with! {
+                Tracked(&mut *vs), Tracked(access), Tracked(observed), Tracked(Some(drain)), Ghost(link_ns)
+                    => Tracked(installed)
+            }
+            self.install_suffix(epoch, sealed)
+        };
+        proof_decl! {
+            let ghost suffix = (installed, vs@);
+            let tracked (units, _, right) = installed.released.tracked_unwrap();
+            if units.is_some() {
+                self.project_record_at(id);
+                let tracked held = units.tracked_borrow();
+                held.forward(
+                    self.records@[id as int].ref_count(), entered, vs@, available as u64);
+            }
+            let ghost completed = right;
+            let tracked released;
+        }
+        proof_with! {
+            Tracked(&mut *vs), Tracked(units), Tracked(ready.borrow_records()), Tracked(ready.borrow_epochs()),
+            Ghost(None), Tracked(None), Tracked(None), Tracked(Some(UnitRow::Completed(right))) => Tracked(released)
+        }
+        self.release_record(id, available as u64);
+        proof_decl! {
+            let tracked settled = SettledRow::into_completed(released.7, Some(completed)).tracked_unwrap();
+            let tracked finished = (installed.chain.tracked_unwrap(), settled, Ghost(suffix));
+        }
+        proof_with! { |= Tracked(finished) }
+        first
     }
 }

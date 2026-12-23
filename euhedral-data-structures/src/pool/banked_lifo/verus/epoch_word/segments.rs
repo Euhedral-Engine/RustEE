@@ -527,8 +527,9 @@ impl EpochSegments {
         successor.point.get_timestamp_loc(owner.point, read_view);
         let tracked (rest, owned) = links.pop(prior.binding, &successor, read_view, view);
         let tracked member = pending.withdraw_support(registry, MemberId::Pop(pop.id()));
-        let tracked (issue, released) = BackingPred::complete(backing, member, handle);
-        pending.remove_pop(pop, issue);
+        let tracked (issue, completed) = BackingPred::complete(backing, member, handle);
+        let tracked spent = pending.remove_pop(pop, issue);
+        let tracked released = BackingPred::join_spent(backing, completed, spent, pending.share_model());
         rest.front_bound(prior.binding);
         (rest, pending, notices, owned, released)
     }
@@ -816,8 +817,9 @@ impl EpochSegments {
         assert(links.suffix_custody().is_some());
         assert(ticket.cut() == binding.cut);
         let tracked member = pending.withdraw_support(registry, MemberId::Drain);
-        let tracked (issue, released) = BackingPred::complete(backing, member, handle);
-        pending.take_suffix(ticket, issue);
+        let tracked (issue, completed) = BackingPred::complete(backing, member, handle);
+        let tracked spent = pending.take_suffix(ticket, issue);
+        let tracked released = BackingPred::join_spent(backing, completed, spent, pending.share_model());
         let tracked (remaining, chain) = links.take_suffix(binding);
         chain.preserve_view(binding.directory, binding.origin, view);
         (remaining, pending, chain, released)

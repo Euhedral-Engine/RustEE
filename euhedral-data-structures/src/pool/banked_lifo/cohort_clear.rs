@@ -69,7 +69,7 @@ impl BankedLifo {
         &&& sponsor.value().can_pay_debt()
         &&& if held.member.is_some() {
             let member = held.member.unwrap().key();
-            sponsor.value() == ActorPhase::Admitted(member.pending, member.member)
+            sponsor.value() == ActorPhase::for_member(member)
         } else {
             &&& amount == 1 && sponsor.value().can_pin()
             &&& held.raw.is_some() ==> held.raw.unwrap().raw_actor() == Some(sponsor.key())
@@ -297,7 +297,7 @@ impl BankedLifo {
                 }
                 let tracked returned;
             }
-            proof_with! { Tracked(vs), Tracked(units), Tracked(records), Tracked(epochs), Ghost(None), Tracked(None), Tracked(None)
+            proof_with! { Tracked(vs), Tracked(units), Tracked(records), Tracked(epochs), Ghost(None), Tracked(None), Tracked(None), Tracked(None)
             => Tracked(returned) }
             self.release_record(id, 1);
             proof! {

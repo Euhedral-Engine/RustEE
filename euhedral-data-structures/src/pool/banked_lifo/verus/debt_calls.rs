@@ -696,6 +696,15 @@ impl DebtCustody {
         state.0.payment(commit.key(), commit.value(), state.1.value().paid[commit.key()], &state.1, commit)
     }
 
+    pub(in crate::pool::banked_lifo) proof fn confirm_payment(tracked state: &DebtState, tracked payment: &DebtPayment)
+        requires state.0.id() == state.1.instance_id() && state.0.id() == payment.instance_id(),
+        ensures
+            state.1.value().paying.get(payment.key()) == Some(payment.value()),
+            state.1.value().paid.dom().contains(payment.key()),
+    {
+        state.0.checkout(payment.key(), payment.value(), &state.1, payment);
+    }
+
     pub(in crate::pool::banked_lifo) proof fn confirm_discharge(
         tracked state: &DebtState, tracked receipt: &DebtDischarged,
     )

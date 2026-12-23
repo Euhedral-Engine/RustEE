@@ -326,7 +326,10 @@ impl RootChain {
             result.1.owner.is_some() == (action == CohortAction::Remove),
             result.1.released.is_some() == (action == CohortAction::Remove),
             result.1.released.is_some() ==> released_for(result.1.released.unwrap(), edit.ticket.unwrap().1),
-            BackingPred::well_formed(*final(backing), registry), final(backing).0 == old(backing).0,
+            BackingPred::mid_formed(*final(backing), registry), final(backing).0 == old(backing).0,
+        action == CohortAction::Admit ==> final(backing).1.0.value().entering == Some(result.1.pop.unwrap().1.key()),
+        action == CohortAction::Drain ==> final(backing).1.0.value().entering == Some(result.1.drain.unwrap().1.key()),
+        action != CohortAction::Admit && action != CohortAction::Drain ==> final(backing).1.0.value().entering.is_none(),
             result.0.active.is_some() ==> result.0.active.unwrap().pending.covered(registry),
             result.0.active.is_some() == (action != CohortAction::Clear),
             match action {
@@ -503,7 +506,8 @@ impl ActiveChain {
             issue.instance_id() == old(self).pending.instance(), issue.element() == member,
             member_support(old(self).pending.epoch(), old(self).pending.instance(), registry, unit, root),
         ensures
-            BackingPred::well_formed(*final(backing), registry), final(backing).0 == old(backing).0,
+            BackingPred::mid_formed(*final(backing), registry), final(backing).0 == old(backing).0,
+            final(backing).1.0.value().entering == Some(old(self).pending.support_key(member)),
             final(self).chain == old(self).chain, final(self).pending.covered(registry),
             final(self).pending.same_membership_ids(old(self).pending),
             final(self).pending.binding() == old(self).pending.binding(),
@@ -609,8 +613,9 @@ impl ActiveChain {
         let tracked (ticket, handle) = pop;
         pending.observe_pop(&ticket);
         let tracked registered = pending.withdraw_support(registry, MemberId::Pop(ticket.id()));
-        let tracked (issue, released) = BackingPred::complete(backing, registered, handle);
-        pending.remove_pop(ticket, issue);
+        let tracked (issue, completed) = BackingPred::complete(backing, registered, handle);
+        let tracked spent = pending.remove_pop(ticket, issue);
+        let tracked released = BackingPred::join_spent(backing, completed, spent, pending.share_model());
         assert(pending.support_ids() == pending.supports().dom());
         let tracked edit = ChainEdit::Pop(seen, observed);
         let tracked (chain, outcome) = self.chain.apply(edit, domain.0, before, after, next);

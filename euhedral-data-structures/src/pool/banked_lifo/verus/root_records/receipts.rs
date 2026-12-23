@@ -9,7 +9,7 @@ use super::super::super::tagged::{EpochDeparture, TaggedHead, cohort_encoding};
 use super::super::super::word::{END, UNINITIALIZED};
 use super::super::super::{BankedLifo, LifoHead};
 use super::super::active_chain::{EpochRegistration, root_epoch};
-use super::super::backings::{BackingInvariant, ChargeTicket};
+use super::super::backings::{BackingInvariant, ChargeTicket, SettledBacking};
 use super::super::chain::{LinkDirectory, publication_in};
 use super::super::debt_calls::{DebtCommitted, DebtOrigin};
 use super::super::id_model::IdRelease;
@@ -63,6 +63,7 @@ pub(in crate::pool::banked_lifo) tracked struct CohortRemoval {
     pub tracked retry: Option<(BackedPop, Option<ReferenceUnits>)>,
     pub tracked epoch_permit: Option<ChargeTicket>,
     pub tracked raw_permit: Option<RawActorRight>,
+    pub tracked settled: Option<SettledBacking>,
     pub tracked comparison: Option<CohortCas>,
     pub ghost allocation: RecordAllocation,
     pub tracked missed_words: Option<Map<nat, WordObservation>>,
