@@ -15,6 +15,11 @@ pub(in crate::queues) use super::tagged_payload::physical::TaggedQuiescent;
 pub(in crate::queues) type TaggedQuiescent<T> = core::marker::PhantomData<fn() -> T>;
 
 #[cfg(verus_keep_ghost)]
+pub(in crate::queues) use super::tagged_payload::physical::TaggedOffer;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type TaggedOffer<T> = core::marker::PhantomData<fn() -> T>;
+
+#[cfg(verus_keep_ghost)]
 pub(in crate::queues) use super::compact_payload::physical::CompactBoundedState;
 #[cfg(not(verus_keep_ghost))]
 pub(in crate::queues) type CompactBoundedState<T> = core::marker::PhantomData<fn() -> T>;
@@ -23,6 +28,11 @@ pub(in crate::queues) type CompactBoundedState<T> = core::marker::PhantomData<fn
 pub(in crate::queues) use super::compact_payload::physical::CompactQuiescent;
 #[cfg(not(verus_keep_ghost))]
 pub(in crate::queues) type CompactQuiescent<T> = core::marker::PhantomData<fn() -> T>;
+
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) use super::compact_payload::physical::CompactOffer;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type CompactOffer<T> = core::marker::PhantomData<fn() -> T>;
 
 // Native handle auto-traits depend on its Arc and role. The loan type exists only in Verus.
 #[cfg(verus_keep_ghost)]

@@ -23,6 +23,8 @@ pub(in crate::queues) mod sealed {
     use vstd::prelude::*;
     #[cfg(verus_keep_ghost)]
     use vstd::resource::Loc;
+    #[cfg(verus_keep_ghost)]
+    use vstd::tokens::InstanceId;
 
     verus! {
 
@@ -243,6 +245,29 @@ pub(in crate::queues) mod sealed {
 
         spec fn quiescent_end(quiescent: Self::Quiescent) -> int;
 
+        /// A publication handed to the queue, as the registry records it.
+        type Offered;
+
+        spec fn quiescent_registry_id(quiescent: Self::Quiescent) -> InstanceId;
+
+        spec fn protocol_registry(protocol: Self::BoundedProtocol) -> InstanceId;
+
+        spec fn offered_registry(offered: Self::Offered) -> InstanceId;
+
+        spec fn offered_ticket(offered: Self::Offered) -> int;
+
+        spec fn offered_item(offered: Self::Offered) -> <Self as SlotRetirement>::Item;
+
+        /// A publication offered at a ticket still in the queue is the item kept for that ticket.
+        proof fn quiescent_offered_is_item(tracked quiescent: &Self::Quiescent, tracked offered: &Self::Offered)
+            requires
+                Self::quiescent_valid(*quiescent),
+                Self::offered_registry(*offered) == Self::quiescent_registry_id(*quiescent),
+                Self::quiescent_first(*quiescent) <= Self::offered_ticket(*offered) < Self::quiescent_end(*quiescent),
+            ensures
+                Self::quiescent_items(*quiescent).contains_key(Self::offered_ticket(*offered)),
+                Self::quiescent_items(*quiescent)[Self::offered_ticket(*offered)] == Self::offered_item(*offered);
+
         /// A final view that covers the producer's last publication and the reader's view is a covering one.
         proof fn quiescent_covered_from_views(quiescent: Self::Quiescent, seen: ThreadView)
             requires
@@ -271,6 +296,7 @@ pub(in crate::queues) mod sealed {
                 receipt_parked(receipt, reader, Self::reader_parking(protocol), reader_id),
             ensures
                 Self::quiescent_valid(out), Self::quiescent_slots(out) == slots,
+                Self::quiescent_registry_id(out) == Self::protocol_registry(protocol),
                 Self::quiescent_writer_seen(out) == writer_view(writer),
                 Self::quiescent_reader_seen(out) == reader_view(reader, receipt),
                 Self::quiescent_end(out) == writer_end(writer),
@@ -335,6 +361,8 @@ use vstd::cell::CellId;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::resource::Loc;
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::InstanceId;
 
 #[cfg(verus_keep_ghost)]
 use super::compact_payload::ParkingReceipt;
@@ -354,6 +382,32 @@ impl<T> Sealed for TaggedSlot<T> {
     type BoundedProtocol = super::tagged_payload::TaggedBoundedState<T>;
 
     type Quiescent = super::boxed_storage::TaggedQuiescent<T>;
+
+    type Offered = super::boxed_storage::TaggedOffer<T>;
+
+    closed spec fn quiescent_registry_id(quiescent: Self::Quiescent) -> InstanceId { quiescent.registry_id() }
+
+    closed spec fn protocol_registry(protocol: Self::BoundedProtocol) -> InstanceId { protocol.registry_id() }
+
+    closed spec fn offered_registry(offered: Self::Offered) -> InstanceId { offered.registry() }
+
+    closed spec fn offered_ticket(offered: Self::Offered) -> int { offered.ticket() }
+
+    closed spec fn offered_item(offered: Self::Offered) -> <Self as SlotRetirement>::Item {
+        offered.item()
+    }
+
+    proof fn quiescent_offered_is_item(tracked quiescent: &Self::Quiescent, tracked offered: &Self::Offered) {
+        assert(Self::quiescent_valid(*quiescent) == quiescent.valid());
+        assert(Self::quiescent_registry_id(*quiescent) == quiescent.registry_id());
+        assert(Self::offered_registry(*offered) == offered.registry());
+        assert(Self::offered_ticket(*offered) == offered.ticket());
+        assert(Self::offered_item(*offered) == offered.item());
+        assert(Self::quiescent_first(*quiescent) == quiescent.first());
+        assert(Self::quiescent_end(*quiescent) == quiescent.end());
+        assert(Self::quiescent_items(*quiescent) == quiescent.items());
+        quiescent.offered_is_item(offered)
+    }
 
     closed spec fn quiescent_valid(quiescent: Self::Quiescent) -> bool { quiescent.valid() }
 
@@ -479,6 +533,32 @@ impl<T: CompactPointer> Sealed for PointerSlot<T> {
     type BoundedProtocol = super::compact_payload::CompactBoundedState<T>;
 
     type Quiescent = super::boxed_storage::CompactQuiescent<T>;
+
+    type Offered = super::boxed_storage::CompactOffer<T>;
+
+    closed spec fn quiescent_registry_id(quiescent: Self::Quiescent) -> InstanceId { quiescent.registry_id() }
+
+    closed spec fn protocol_registry(protocol: Self::BoundedProtocol) -> InstanceId { protocol.registry_id() }
+
+    closed spec fn offered_registry(offered: Self::Offered) -> InstanceId { offered.registry() }
+
+    closed spec fn offered_ticket(offered: Self::Offered) -> int { offered.ticket() }
+
+    closed spec fn offered_item(offered: Self::Offered) -> <Self as SlotRetirement>::Item {
+        offered.item()
+    }
+
+    proof fn quiescent_offered_is_item(tracked quiescent: &Self::Quiescent, tracked offered: &Self::Offered) {
+        assert(Self::quiescent_valid(*quiescent) == quiescent.valid());
+        assert(Self::quiescent_registry_id(*quiescent) == quiescent.registry_id());
+        assert(Self::offered_registry(*offered) == offered.registry());
+        assert(Self::offered_ticket(*offered) == offered.ticket());
+        assert(Self::offered_item(*offered) == offered.item());
+        assert(Self::quiescent_first(*quiescent) == quiescent.first());
+        assert(Self::quiescent_end(*quiescent) == quiescent.end());
+        assert(Self::quiescent_items(*quiescent) == quiescent.items());
+        quiescent.offered_is_item(offered)
+    }
 
     closed spec fn quiescent_valid(quiescent: Self::Quiescent) -> bool { quiescent.valid() }
 

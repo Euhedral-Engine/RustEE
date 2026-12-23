@@ -145,6 +145,22 @@ impl<R, V> ClaimedPublication<R, V> {
     }
 }
 
+/// The record kept in the registry for a ticket is the one its offer carries.
+pub(in crate::queues) proof fn stored_agrees_with<R, V>(
+    tracked stored: &StoredPublication<R, V>, tracked other: &EnqueuedPublication<R, V>,
+)
+    requires
+        stored.0.instance_id() == other.registry(),
+        stored.1@.ticket == other.record().ticket,
+        stored.0.element().0 == stored.1@.ticket,
+        stored.0.element().1@ == stored.1.id(),
+    ensures stored.1@ == other.record(),
+{
+    use_type_invariant(other);
+    other.instance.agrees(stored.0.element(), other.ticket.element(), &stored.0, &other.ticket);
+    stored.1.agree(&other.snapshot);
+}
+
 pub(in crate::queues) proof fn empty_registry()
     -> (tracked registry: (PublicationInstance, PublicationRegistry))
     ensures registry_matches(registry.1, registry.0.id(), 0),

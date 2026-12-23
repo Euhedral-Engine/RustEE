@@ -22,12 +22,14 @@ use crate::queues::verus::bounded_physical::live::{
 };
 use crate::queues::verus::bounded_physical::parked::ParkedReceipt;
 use crate::queues::verus::bounded_physical::physical_parts_valid;
+use crate::queues::verus::bounded_physical::publications::{ActivePublications, active_matches};
 use crate::queues::verus::bounded_physical::{
     PhysicalInterval, PhysicalInvariant, PhysicalKey, PhysicalParts, PhysicalReader, ReaderProgress,
 };
 use crate::queues::verus::bounded_spsc::{BoundedKey, Window};
 use crate::queues::verus::front_history::FrontMessage;
 use crate::queues::verus::publication_registry::PublicationInstance;
+use crate::queues::verus::publication_registry::{EnqueuedPublication, stored_agrees_with};
 use crate::queues::verus::sp_credit::sees_latest;
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use euhedral_weak_memory::atomic_weak::{PeekPublication, StoreData, store_release};
@@ -37,6 +39,7 @@ use vstd::invariant::InvariantPredicate;
 use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
 use vstd::resource::Loc;
+use vstd::tokens::InstanceId;
 
 verus! {
 
@@ -283,6 +286,7 @@ impl<T: CompactPointer> CompactBoundedState<T> {
         ensures
             out.valid(),
             out.slot_values() == self.slot_values(),
+            out.registry_id() == self.registry_id(),
             out.key() == self.shared_key(),
             out.writer_seen() == writer@.seen,
             out.reader_seen() == (match receipt {
@@ -307,13 +311,13 @@ impl<T: CompactPointer> CompactBoundedState<T> {
             (live, reader)
         };
         live_parts_valid(key, live);
-        let tracked (parts, (authority, (_parked, _journal))) = live;
+        let tracked (parts, (authority, (_parked, journal))) = live;
         authority.agree(&writer);
         physical_parts_valid(key, parts);
         assert(reader.is_some());
         parts.1.1.1.0.0.agree(reader.tracked_borrow());
         let ghost writer_seen = writer@.seen;
-        CompactQuiescent { key, values, writer_seen, parts, reader }
+        CompactQuiescent { key, values, writer_seen, parts, reader, journal }
     }
 
     pub(in crate::queues::chunk) proof fn registry_matches_key(&self)
@@ -480,6 +484,20 @@ pub(in crate::queues) proof fn check_initial_activation<T: CompactPointer>(
 
 verus! {
 
+/// A publication the queue accepted, as the registry recorded it.
+#[verifier::reject_recursive_types(T)]
+pub tracked struct CompactOffer<T: CompactPointer> {
+    tracked publication: EnqueuedPublication<PublicationParts<T>, *mut u8>,
+}
+
+impl<T: CompactPointer> CompactOffer<T> {
+    pub(in crate::queues::chunk) closed spec fn registry(&self) -> InstanceId { self.publication.registry() }
+
+    pub(in crate::queues::chunk) closed spec fn ticket(&self) -> int { self.publication.record().ticket }
+
+    pub(in crate::queues::chunk) closed spec fn item(&self) -> T { packed_item(self.publication.record().payload) }
+}
+
 /// The slot state of a quiescent bounded queue: every cell a publication or a vacancy, with no reservation.
 #[verifier::reject_recursive_types(T)]
 pub tracked struct CompactQuiescent<T: CompactPointer> {
@@ -488,6 +506,7 @@ pub tracked struct CompactQuiescent<T: CompactPointer> {
     ghost writer_seen: ThreadView,
     tracked parts: PhysicalParts<PublicationParts<T>, (), *mut u8>,
     tracked reader: Option<PhysicalReader>,
+    tracked journal: ActivePublications<PublicationParts<T>, *mut u8>,
 }
 
 impl<T: CompactPointer> CompactQuiescent<T> {
@@ -513,12 +532,36 @@ impl<T: CompactPointer> CompactQuiescent<T> {
         Map::new(rights.dom(), |t: int| packed_item(rights[t].0))
     }
 
+    /// The registry the publications of this queue were offered under.
+    pub(in crate::queues::chunk) closed spec fn registry_id(&self) -> InstanceId { self.key.registry.unwrap() }
+
+    /// A publication offered under this registry at a ticket still in the queue is the item kept for that ticket.
+    pub(in crate::queues::chunk) proof fn offered_is_item(tracked &self, tracked offer: &CompactOffer<T>)
+        requires
+            self.valid(), offer.registry() == self.registry_id(),
+            self.first() <= offer.ticket() < self.end(),
+        ensures
+            self.items().contains_key(offer.ticket()),
+            self.items()[offer.ticket()] == offer.item(),
+    {
+        let ghost t = offer.ticket();
+        physical_parts_valid(self.key, self.parts);
+        let ghost window = Window::from_parts(self.parts.0);
+        assert(window.rights.contains_key(t));
+        let tracked stored = self.journal.1.tracked_borrow(t);
+        assert(stored.1@.ticket == t);
+        stored_agrees_with(stored, &offer.publication);
+    }
+
     pub(in crate::queues::chunk) closed spec fn valid(&self) -> bool {
         &&& compact_key(self.values, self.key)
         &&& PhysicalInterval::inv(self.key, self.parts)
         &&& Window::from_parts(self.parts.0).reservation().is_none()
         &&& self.reader matches Some(r) && r.id() == self.key.reader && !r@.claimed()
             && r@.seen.contains(self.key.initial)
+        &&& self.key.registry is Some
+        &&& active_matches(self.key, Window::from_parts(self.parts.0), self.parts.1.1.0@, self.journal,
+            self.key.registry.unwrap())
         &&& forall |i: usize| #[trigger] self.parts.1.1.0@.contains_key(i)
             ==> self.writer_seen.contains(self.parts.1.1.0@[i].1.message)
     }
@@ -560,7 +603,7 @@ impl<T: CompactPointer> CompactQuiescent<T> {
             PointerSlot::<T>::items(out) == self.items(),
     {
         let ghost items = self.items();
-        let tracked CompactQuiescent { key, values, writer_seen, parts, reader } = self;
+        let tracked CompactQuiescent { key, values, writer_seen, parts, reader, journal } = self;
         let ghost rights = Window::from_parts(parts.0).rights;
         let tracked state = prepare_complete(key, parts, reader.tracked_unwrap(), seen);
         assert(key.window.cells.len() == values.len());

@@ -113,7 +113,8 @@ fn cleanup_compact_chunk<T: CompactPointer>(chunk: &mut Chunk<T, PointerSlot<T>>
         Ghost(key): Ghost<BoundedKey>, Ghost(namespace): Ghost<int>,
         Ghost(reader_id): Ghost<Loc>, Ghost(writer_id): Ghost<Loc>, Ghost(initial): Ghost<ThreadView>,
         Tracked(writer): Tracked<PhysicalWriter>, Tracked(reader): Tracked<Option<PhysicalReader>>,
-        Tracked(receipt): Tracked<Option<ParkedReceipt>>, Tracked(view): Tracked<ViewSeen>
+        Tracked(receipt): Tracked<Option<ParkedReceipt>>, Tracked(view): Tracked<ViewSeen>,
+        Tracked(offered): Tracked<&<TaggedSlot<T> as Sealed>::Offered>
         -> dropped: Tracked<Map<int, Dropped<T>>>
     requires
         old(chunk).terminal_empty(), old(chunk).slot_values() == slots, slots.len() <= usize::MAX,
@@ -131,8 +132,15 @@ fn cleanup_compact_chunk<T: CompactPointer>(chunk: &mut Chunk<T, PointerSlot<T>>
             Some(c) => c.mark().unwrap().progress.seen,
             None => reader.unwrap()@.seen,
         }),
+        TaggedSlot::<T>::offered_registry(*offered) == TaggedSlot::<T>::protocol_registry(protocol),
+        (match receipt {
+            Some(c) => c.mark().unwrap().progress.ticket,
+            None => reader.unwrap()@.ticket,
+        }) <= TaggedSlot::<T>::offered_ticket(*offered) < writer@.end,
     ensures
         final(chunk).terminal_empty(),
+        dropped@.contains_key(TaggedSlot::<T>::offered_ticket(*offered)),
+        dropped@[TaggedSlot::<T>::offered_ticket(*offered)].value() == TaggedSlot::<T>::offered_item(*offered),
         forall |t: int| #[trigger] dropped@.contains_key(t) <==> (match receipt {
             Some(c) => c.mark().unwrap().progress.ticket,
             None => reader.unwrap()@.ticket,
@@ -146,6 +154,7 @@ fn scan_quiescent_tagged<T>(chunk: &mut Chunk<T, TaggedSlot<T>>) {
         sealed::quiescent_inputs(writer, reader, receipt, protocol.reader_parking_id(), reader_id);
         let tracked quiescent = TaggedSlot::<T>::quiesce_slots(
             protocol, slots, key, namespace, reader_id, writer_id, initial, writer, reader, receipt);
+        TaggedSlot::<T>::quiescent_offered_is_item(&quiescent, offered);
         TaggedSlot::<T>::quiescent_covered_from_views(quiescent, view@);
         TaggedSlot::<T>::quiescent_items_cover_window(quiescent);
         let tracked terminal = TaggedSlot::<T>::terminal_of_quiescent(quiescent, view@);
@@ -169,7 +178,8 @@ fn scan_quiescent_tagged<T>(chunk: &mut Chunk<T, TaggedSlot<T>>) {
         Ghost(key): Ghost<BoundedKey>, Ghost(namespace): Ghost<int>,
         Ghost(reader_id): Ghost<Loc>, Ghost(writer_id): Ghost<Loc>, Ghost(initial): Ghost<ThreadView>,
         Tracked(writer): Tracked<PhysicalWriter>, Tracked(reader): Tracked<Option<PhysicalReader>>,
-        Tracked(receipt): Tracked<Option<ParkedReceipt>>, Tracked(view): Tracked<ViewSeen>
+        Tracked(receipt): Tracked<Option<ParkedReceipt>>, Tracked(view): Tracked<ViewSeen>,
+        Tracked(offered): Tracked<&<PointerSlot<T> as Sealed>::Offered>
         -> dropped: Tracked<Map<int, Dropped<T>>>
     requires
         old(chunk).terminal_empty(), old(chunk).slot_values() == slots, slots.len() <= usize::MAX,
@@ -187,8 +197,15 @@ fn scan_quiescent_tagged<T>(chunk: &mut Chunk<T, TaggedSlot<T>>) {
             Some(c) => c.mark().unwrap().progress.seen,
             None => reader.unwrap()@.seen,
         }),
+        PointerSlot::<T>::offered_registry(*offered) == PointerSlot::<T>::protocol_registry(protocol),
+        (match receipt {
+            Some(c) => c.mark().unwrap().progress.ticket,
+            None => reader.unwrap()@.ticket,
+        }) <= PointerSlot::<T>::offered_ticket(*offered) < writer@.end,
     ensures
         final(chunk).terminal_empty(),
+        dropped@.contains_key(PointerSlot::<T>::offered_ticket(*offered)),
+        dropped@[PointerSlot::<T>::offered_ticket(*offered)].value() == PointerSlot::<T>::offered_item(*offered),
         forall |t: int| #[trigger] dropped@.contains_key(t) <==> (match receipt {
             Some(c) => c.mark().unwrap().progress.ticket,
             None => reader.unwrap()@.ticket,
@@ -202,6 +219,7 @@ fn scan_quiescent_compact<T: CompactPointer>(chunk: &mut Chunk<T, PointerSlot<T>
         sealed::quiescent_inputs(writer, reader, receipt, protocol.reader_parking_id(), reader_id);
         let tracked quiescent = PointerSlot::<T>::quiesce_slots(
             protocol, slots, key, namespace, reader_id, writer_id, initial, writer, reader, receipt);
+        PointerSlot::<T>::quiescent_offered_is_item(&quiescent, offered);
         PointerSlot::<T>::quiescent_covered_from_views(quiescent, view@);
         PointerSlot::<T>::quiescent_items_cover_window(quiescent);
         let tracked terminal = PointerSlot::<T>::terminal_of_quiescent(quiescent, view@);

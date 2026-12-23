@@ -88,8 +88,18 @@ covers every remaining publication and the reader's covers the initialization.
 `into_terminal` turns that state and the final receiving view into the
 terminal scan's input and keeps the items. The proven clients in
 `terminal_scan.rs`, one per payload kind, go from these inputs through
-`quiesce_slots`, `covered_from_views` and `terminal_of_quiescent` to the scan
-and conclude that the dropped tickets are exactly the window's.
+`quiesce_slots`, `quiescent_covered_from_views` and `terminal_of_quiescent` to
+the scan and conclude that the dropped tickets are exactly the window's.
+
+The state also keeps the publication journal and its match with the window
+(`active_matches` is part of `valid`), and exports the registry the
+publications were offered under. For a publication that was offered under that
+registry at a ticket in the window, `offered_is_item` proves the item kept for
+the ticket is the item that was offered. The clients take such an offer and
+conclude that the receipt dropped for its ticket holds the offered value, not
+only that some item with that ticket was dropped. The offer is the
+`TaggedOffer` or `CompactOffer` that wraps the registry's record; no production
+code wraps one yet, so only the clients call the lemma.
 
 Still assumed by the caller: that the consumer flag's claim state matches the
 parked receipt (supplied with the slot front), the final view's provenance (the
