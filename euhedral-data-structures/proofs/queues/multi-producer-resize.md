@@ -166,32 +166,40 @@ The queue-level proof still needs to establish these properties.
   these facts.
   The [head cover](../../src/queues/sp_access/verus/multi_producer/head_cover.rs)
   states the head-not-past-tail fact: the message view of every head write
-  contains an unfrozen tail write whose logical position is at least the
-  head's (`head_covered`). With it, the latest epoch write that reads the
+  contains the view of an unfrozen tail write whose logical position is at least the
+  head's (`head_covered`). With it, the epoch write that reads the
   renewal's `current` has a position at or above the sampled head, and the
   distance is within one period under the same no-wrap form, stated on the
   view floor of the head (`head_no_wrap`). That is the forall the renewal
-  requires, and `renewal_premises` derives it from one fact: the renewer's view
-  has seen the latest install (`sees_install`). The fit of the renewal above
-  every later epoch write follows from the same fact inside the renewing
-  step.
-  The install is carried by the open stretch, the unfrozen tail writes with no
-  frozen write above them. The message view of each of them has seen the latest
-  install (a conjunct of `coherent`). A claim or freeze reads its immediate
-  predecessor with Acquire-Release, so the new write takes over that view. The
-  install is a Release store by the thread that holds the frozen tail, and the
-  finishing Release `fetch_add` publishes that view, so the write that reopens
-  the tail carries it. Hence a producer that wins a claim or a freeze sees the
-  latest install, which is what the resize needs of its freezer. The first
-  state holds when the initial tail write's view has seen the initial epoch
-  write (`coherent_initial`); construction must supply that.
-  A renewer whose tail sample lies outside the open stretch is not covered. A
-  delayed epoch CAS can land in a stamp gap below the latest install, and its
-  `sees_install` does not follow from the state. The renewing step takes
-  `sees_install` as a premise, and the loop must establish it for the renewer.
+  requires. The renewal is a delayed write into a free place, so it can land
+  below an install that its renewer never saw. Two facts cover it, and neither
+  needs the renewer to have seen the latest install.
+  The head write is covered by an unfrozen tail write, and the renewer
+  loaded the head, so its view contains that tail write's view. That tail
+  write has seen the epoch write that authorized it, so the epoch write the
+  renewer renews is at or above it, hence at or above the sampled head
+  (`renewal_distance`).
+  For the fit above later epoch writes (`renewal_fits_from_head`), take the
+  first install above the free place. Every install has a frozen tail write
+  one above the logical tail it follows (`F + 1`, with `F` the install position
+  minus the window), and every tail write above that has seen the install
+  (`installs_seen`, a conjunct of `coherent`). The first epoch write is seen
+  by every tail write. If the sampled head is at or below `F`, the renewal
+  position is at or below the install position. Otherwise the covering tail
+  write is above `F`, so the renewer's view has seen the install, which
+  contradicts its write landing below it.
+  The latest install is tracked beside the ones that follow a gap, so a claim or
+  freeze that acquires an unfrozen latest tail write has seen it
+  (`tip_sees_install`), which is what the resize needs of its freezer. A claim
+  or freeze takes over the view of the write it read, the install is a Release
+  store by the thread that holds the frozen tail, and the finishing Release
+  `fetch_add` publishes that view. The first state holds when the initial tail
+  write's view has seen the initial epoch write (`coherent_initial`);
+  construction must supply that.
   OPEN, consumer side: when the consumer publishes a head, its storing view
-  contains an unfrozen tail write whose logical position is at least the new
-  head (the premise of `head_append_keeps`). The consumer proof has not
+  contains the view of an unfrozen tail write whose logical position is at least the new
+  head (the premise of `head_append_keeps`: the head store's message view
+  contains `tail.hist().thread_view(covering)`). The consumer proof has not
   discharged it yet.
   The renewed epoch is above the tail position the renewer read and at most a
   window above it (`renewal_above_tail`), which is the credit bound the claim
