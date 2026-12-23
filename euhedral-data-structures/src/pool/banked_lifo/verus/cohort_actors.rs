@@ -199,7 +199,7 @@ pub(in crate::pool::banked_lifo) proof fn apply_cohort_actors(
         action == CohortAction::Admit ==> root.pop.is_some() && !actors.1.dom().is_empty()
             && root.pop.unwrap().1.key().pending == root.pop.unwrap().0.instance()
             && root.pop.unwrap().1.key().member == MemberId::Pop(root.pop.unwrap().0.id()),
-        action == CohortAction::Drain ==> root.drain.is_some()
+        action == CohortAction::Drain ==> root.drain.is_some() && !actors.1.dom().is_empty()
             && root.drain.unwrap().1.key().pending == root.drain.unwrap().0.instance()
             && root.drain.unwrap().1.key().member == MemberId::Drain,
     ensures

@@ -294,6 +294,15 @@ tokenized_state_machine! {
         }
 
         transition! {
+            checkout_enrolled(actor: nat, member: MemberKey, slot: u32) {
+                require(slot < pre.capacity);
+                remove actors -= [actor => ActorPhase::for_member(member)];
+                add actors += [actor => ActorPhase::Returning(slot)];
+                update enrolled = pre.enrolled.remove(actor);
+            }
+        }
+
+        transition! {
             uncount(actor: nat, member: MemberKey) {
                 remove actors -= [actor => ActorPhase::for_member(member)];
                 add actors += [actor => ActorPhase::Direct(member)];
@@ -522,6 +531,11 @@ tokenized_state_machine! {
 
         #[inductive(checkout)]
         fn checkout_inductive(pre: Self, post: Self, actor: nat, member: MemberKey, slot: u32) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+        }
+
+        #[inductive(checkout_enrolled)]
+        fn checkout_enrolled_inductive(pre: Self, post: Self, actor: nat, member: MemberKey, slot: u32) {
             assert(post.actors.dom() =~= pre.actors.dom());
         }
 

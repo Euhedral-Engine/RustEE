@@ -473,6 +473,28 @@ impl BackingPred {
         state.0.settle(key, &mut state.1.0, right)
     }
 
+    /// Sends an enrolled actor to its slot; only a settled member row lets it leave the census.
+    pub(in crate::pool::banked_lifo) proof fn checkout_enrolled(
+        tracked state: &mut BackingState, tracked actor: SlotActor, tracked settled: &SettledBacking, member: MemberKey, slot: u32,
+    ) -> (tracked returning: SlotActor)
+        requires
+            Self::well_formed(*old(state), old(state).0.id()), settled.instance_id() == old(state).0.id(),
+            settled.element() == member,
+            actor.instance_id() == old(state).0.catalog(), actor.value() == ActorPhase::for_member(member),
+            slot < old(state).1.1.0.0.capacity(),
+        ensures
+            Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
+            returning.instance_id() == actor.instance_id() && returning.key() == actor.key(),
+            returning.value() == ActorPhase::Returning(slot),
+            final(state).1.1.1.value() == old(state).1.1.1.value(),
+            final(state).1.1.0.1.value() == old(state).1.1.0.1.value().remove(actor.key()),
+    {
+        Self::project_rejected_census(*state);
+        let tracked returning = state.1.1.0.0.checkout_enrolled(actor.key(), member, slot, actor, &mut state.1.1.0.1);
+        Self::seal_rejected_census(*state);
+        returning
+    }
+
     pub(in crate::pool::banked_lifo) proof fn vacant_epoch(
         tracked state: &BackingState, tracked model: &epoch_refs::Instance,
         tracked count: &epoch_refs::state, key: MetadataKey,
