@@ -106,6 +106,24 @@ tokenized_state_machine!(CountMachine {
         self.count <= 0x7fff_ffff_ffff_ffff
     }
 
+    // The log holds one state per timestamp.
+    #[invariant]
+    pub fn states_are_one_per_time(&self) -> bool {
+        one_per_time(self.state_log)
+    }
+
+    // Once a state is logged closed, every later logged state is closed.
+    #[invariant]
+    pub fn closed_states_stay_closed(&self) -> bool {
+        closed_stays(self.state_log)
+    }
+
+    // A logged closed state belongs to a count that is closed.
+    #[invariant]
+    pub fn closed_states_are_closed(&self) -> bool {
+        forall|s: (nat, bool, nat)| #[trigger] self.state_log.contains(s) && s.1 ==> self.closed
+    }
+
     // A proof that a read saw the count closed is a member of the log.
     #[invariant]
     pub fn witnesses_are_logged(&self) -> bool {
@@ -273,6 +291,26 @@ tokenized_state_machine!(CountMachine {
         }
     }
 
+    // Two proofs of states at one timestamp are proofs of one state.
+    property!{
+        states_agree(a: (nat, bool, nat), b: (nat, bool, nat)) {
+            have state_at >= set { a };
+            have state_at >= set { b };
+            require(a.0 == b.0);
+            assert(a == b);
+        }
+    }
+
+    // A state that is open is earlier than any state that is closed.
+    property!{
+        open_precedes_closed(a: (nat, bool, nat), b: (nat, bool, nat)) {
+            have state_at >= set { a };
+            have state_at >= set { b };
+            require(!a.1 && b.1);
+            assert(a.0 < b.0);
+        }
+    }
+
     property!{
         witness_logged(t: nat, v: ThreadView) {
             have closed_at >= set { (t, v) };
@@ -282,6 +320,10 @@ tokenized_state_machine!(CountMachine {
 
     #[inductive(initialize)]
     fn initialize_inductive(post: Self, t0: nat, atomic: AtomicPointsTo<i64>) {
+        assert forall|a: (nat, bool, nat), b: (nat, bool, nat)|
+            #[trigger] post.state_log.contains(a) && #[trigger] post.state_log.contains(b) && a.0 == b.0
+            implies a == b by {}
+
         broadcast use vstd::multiset::group_multiset_axioms;
         assert forall|s: (nat, bool, nat)| #[trigger] post.state_log.contains(s) implies s.2 >= upto(
             post.entries,
@@ -293,6 +335,13 @@ tokenized_state_machine!(CountMachine {
 
     #[inductive(enter)]
     fn enter_inductive(pre: Self, post: Self, t: nat, v: ThreadView) {
+        lemma_insert_keeps_order(pre.state_log, (t, pre.closed, (pre.count + 1) as nat));
+        assert forall|s: (nat, bool, nat)| #[trigger] post.state_log.contains(s) && s.1 implies post.closed by {
+            if s != (t, pre.closed, (pre.count + 1) as nat) {
+                assert(pre.state_log.contains(s));
+            }
+        }
+
         broadcast use vstd::multiset::group_multiset_axioms;
         assert forall|s: (nat, bool, nat)| #[trigger] post.state_log.contains(s) implies s.2 >= upto(
             post.entries,
@@ -309,6 +358,13 @@ tokenized_state_machine!(CountMachine {
 
     #[inductive(leave)]
     fn leave_inductive(pre: Self, post: Self, held: Multiset<Entry>, t: nat) {
+        lemma_insert_keeps_order(pre.state_log, (t, pre.closed, (pre.count - held.len()) as nat));
+        assert forall|s: (nat, bool, nat)| #[trigger] post.state_log.contains(s) && s.1 implies post.closed by {
+            if s != (t, pre.closed, (pre.count - held.len()) as nat) {
+                assert(pre.state_log.contains(s));
+            }
+        }
+
         broadcast use vstd::multiset::group_multiset_axioms;
         assert(pre.entries =~= post.entries.add(held));
         assert forall|s: (nat, bool, nat)| #[trigger] post.state_log.contains(s) implies s.2 >= upto(
@@ -341,6 +397,13 @@ tokenized_state_machine!(CountMachine {
 
     #[inductive(close)]
     fn close_inductive(pre: Self, post: Self, t: nat) {
+        lemma_insert_keeps_order(pre.state_log, (t, true, pre.count));
+        assert forall|s: (nat, bool, nat)| #[trigger] post.state_log.contains(s) && s.1 implies post.closed by {
+            if s != (t, true, pre.count) {
+                assert(pre.state_log.contains(s));
+            }
+        }
+
         assert forall|s: (nat, bool, nat)| #[trigger] post.state_log.contains(s) implies s.2 >= upto(
             post.entries,
             s.0,
@@ -355,6 +418,13 @@ tokenized_state_machine!(CountMachine {
 
     #[inductive(close_if_empty)]
     fn close_if_empty_inductive(pre: Self, post: Self, t: nat) {
+        lemma_insert_keeps_order(pre.state_log, (t, true, 0nat));
+        assert forall|s: (nat, bool, nat)| #[trigger] post.state_log.contains(s) && s.1 implies post.closed by {
+            if s != (t, true, 0nat) {
+                assert(pre.state_log.contains(s));
+            }
+        }
+
         assert forall|s: (nat, bool, nat)| #[trigger] post.state_log.contains(s) implies s.2 >= upto(
             post.entries,
             s.0,
@@ -434,6 +504,50 @@ proof fn lemma_upto_insert_later(a: Multiset<Entry>, e: Entry, t: nat)
         upto(a.insert(e), t) =~= upto(a, t),
 {
     broadcast use vstd::multiset::group_multiset_axioms;
+}
+
+/// A log with one state per timestamp.
+pub open spec fn one_per_time(slog: Set<(nat, bool, nat)>) -> bool {
+    forall|a: (nat, bool, nat), b: (nat, bool, nat)|
+        #[trigger] slog.contains(a) && #[trigger] slog.contains(b) && a.0 == b.0 ==> a == b
+}
+
+/// A log in which every state after a closed one is closed.
+pub open spec fn closed_stays(slog: Set<(nat, bool, nat)>) -> bool {
+    forall|a: (nat, bool, nat), b: (nat, bool, nat)|
+        #[trigger] slog.contains(a) && #[trigger] slog.contains(b) && a.0 < b.0 && a.1 ==> b.1
+}
+
+/// A state after every logged one, which is closed when any logged one is, keeps both properties of the log.
+proof fn lemma_insert_keeps_order(slog: Set<(nat, bool, nat)>, n: (nat, bool, nat))
+    requires
+        one_per_time(slog),
+        closed_stays(slog),
+        after_all(slog, n.0),
+        forall|s: (nat, bool, nat)| #[trigger] slog.contains(s) && s.1 ==> n.1,
+    ensures
+        one_per_time(slog.insert(n)),
+        closed_stays(slog.insert(n)),
+{
+    let post = slog.insert(n);
+    assert forall|a: (nat, bool, nat), b: (nat, bool, nat)|
+        #[trigger] post.contains(a) && #[trigger] post.contains(b) && a.0 == b.0 implies a == b by {
+        if a != n {
+            assert(slog.contains(a));
+        }
+        if b != n {
+            assert(slog.contains(b));
+        }
+    }
+    assert forall|a: (nat, bool, nat), b: (nat, bool, nat)|
+        #[trigger] post.contains(a) && #[trigger] post.contains(b) && a.0 < b.0 && a.1 implies b.1 by {
+        if b != n {
+            assert(slog.contains(b));
+        }
+        if a != n {
+            assert(slog.contains(a));
+        }
+    }
 }
 
 /// Every logged state is before `t`.

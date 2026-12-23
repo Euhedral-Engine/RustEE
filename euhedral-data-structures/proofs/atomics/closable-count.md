@@ -22,6 +22,12 @@ subject to the assumptions below.
   A concurrent update can make that number stale. If a caller holds three entries and
   has seen all three increments, for example, it must read at least three.
 
+`ClosableCount::new` returns a proof that the count's first logged state is open with zero entries.
+Each `count()` returns a proof of the state it sampled, with its timestamp. The sample is never before
+that first state, never before a close the thread had already seen, and never before an entry the
+caller holds. Two proofs of states at one timestamp are proofs of one state, and a state that is open
+is earlier than any state that is closed.
+
 For example, suppose a thread sees `is_closed() == true` and then reads `count() == 0`.
 It has seen a point after the close when every earlier entry had left. The count can still
 rise again if another thread calls `enter()`. That call will return `false`.

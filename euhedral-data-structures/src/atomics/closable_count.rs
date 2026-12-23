@@ -67,8 +67,8 @@ impl ClosableCount {
         self.instance@.id()
     }
 
-    /// The first timestamp of the atomic's history.
-    closed spec fn first(&self) -> nat {
+    /// The first timestamp of the atomic's history, the one that holds the initial open count of zero.
+    pub closed spec fn first(&self) -> nat {
         self.inv@.constant().2
     }
 
@@ -107,6 +107,40 @@ impl ClosableCount {
             out = Some(r);
         });
         out.tracked_unwrap()
+    }
+
+    /// Two proofs of the count's states at one timestamp are proofs of one state.
+    pub proof fn states_agree(
+        tracked &self,
+        tracked a: &CountMachine::state_at,
+        tracked b: &CountMachine::state_at,
+    )
+        requires
+            a.instance_id() == self.id(),
+            b.instance_id() == self.id(),
+            a.element().0 == b.element().0,
+        ensures
+            a.element() == b.element(),
+    {
+        self.instance.borrow().states_agree(a.element(), b.element(), a, b);
+    }
+
+    /// A state that is open is earlier than any state that is closed: a sampled count that is open was taken
+    /// before the close that a closed one saw.
+    pub proof fn open_precedes_closed(
+        tracked &self,
+        tracked a: &CountMachine::state_at,
+        tracked b: &CountMachine::state_at,
+    )
+        requires
+            a.instance_id() == self.id(),
+            b.instance_id() == self.id(),
+            !a.element().1,
+            b.element().1,
+        ensures
+            a.element().0 < b.element().0,
+    {
+        self.instance.borrow().open_precedes_closed(a.element(), b.element(), a, b);
     }
 
     pub proof fn no_entries(tracked &self) -> (tracked entries: CountMachine::entries_multiset)
@@ -176,6 +210,7 @@ impl ClosableCount {
     /// Creates an open count of zero.
     #[verus_spec(count =>
         with Ghost(count_ns): Ghost<int>, Ghost(authority_ns): Ghost<int>, Ghost(issuer_ns): Ghost<int>
+            -> initial: Tracked<CountMachine::state_at>
         requires
             count_ns != authority_ns,
             count_ns != issuer_ns,
@@ -185,6 +220,8 @@ impl ClosableCount {
             count.count_ns() == count_ns,
             count.authority_ns() == authority_ns,
             count.issuer_ns() == issuer_ns,
+            initial@.instance_id() == count.id(),
+            initial@.element() == (count.first(), false, 0nat),
     )]
     pub fn new() -> Self {
         let (atomic, _pt, _vs, _t0) = PAtomicWeakI64::new(0);
@@ -223,6 +260,9 @@ impl ClosableCount {
             assert(states_match(pt.hist(), slog.value()));
         }
         proof_decl! {
+            let tracked initial = instance.witness_state((t0, false, 0nat), &slog);
+        }
+        proof_decl! {
             let tracked inv = ObjectiveInvariant::<K, V, Pred>::new(
                 k,
                 (pt, (closed, (count, (log, slog)))),
@@ -239,7 +279,7 @@ impl ClosableCount {
                 issuer_ns,
             );
         }
-        verus_exec_expr! {
+        let count = verus_exec_expr! {
             ClosableCount {
                 atomic: CachePadded::new(atomic),
                 instance: Tracked(instance),
@@ -247,7 +287,9 @@ impl ClosableCount {
                 authority: Tracked(authority),
                 issuer: Tracked(issuer),
             }
-        }
+        };
+        proof_with! { |= Tracked(initial) }
+        count
     }
 
     /// Counts one entry in. `false` when the count is closed; that entry is not undone.
@@ -663,9 +705,14 @@ impl ClosableCount {
             count as nat == state@.0.element().2,
             held is Some ==> count >= held->0.multiset().len(),
             seen is Some ==> state@.0.element().1,
+            seen is Some ==> seen.unwrap().0 <= state@.0.element().0,
+            held is Some ==> forall|e: Entry| #[trigger] held->0.multiset().count(e) > 0
+                ==> e.0 <= state@.0.element().0,
+            self.first() <= state@.0.element().0,
             state@.0.element().2 <= MAX_COUNT,
             state@.0.element().1 ==> state@.1 is Some && state@.1->0.instance_id() == self.id()
-                && final(vs)@ == state@.1->0.element().1,
+                && final(vs)@ == state@.1->0.element().1
+                && state@.1->0.element().0 == state@.0.element().0,
         opens_invariants [self.count_ns()]
         no_unwind
     )]
@@ -715,6 +762,10 @@ impl ClosableCount {
                 }
                 let tracked st = self.instance.borrow().witness_state((ld.timestamp, c, n), &slog);
                 state = Some(st);
+                let ghost tm = choose|tm: nat|
+                    contiguous(pt.hist(), self.first(), tm)
+                        && #[trigger] pt.hist().value(tm) as int == encode(closed.value(), count.value());
+                assert(self.first() <= ld.timestamp);
                 if x < 0 {
                     let tracked nw = self.instance.borrow().record_closed(ld.timestamp, vs@, &mut log);
                     out = Some(nw);
@@ -891,7 +942,8 @@ impl Default for ClosableCount {
             count.issuer_ns() == 2,
     )]
     fn default() -> Self {
-        proof_with! { Ghost(0), Ghost(1), Ghost(2) }
+        proof_decl! { let tracked _initial: CountMachine::state_at; }
+        proof_with! { Ghost(0), Ghost(1), Ghost(2) => Tracked(_initial) }
         Self::new()
     }
 }
