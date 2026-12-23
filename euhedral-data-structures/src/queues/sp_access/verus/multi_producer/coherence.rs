@@ -51,6 +51,12 @@ pub(in crate::queues) closed spec fn gap_before(epochs: MpEpochHistory, e: nat) 
     e == 0 || !epochs.positions().contains_key((e - 1) as nat)
 }
 
+/// An install in the sense the tail writes track: the latest one, or one with no write right
+/// below it.
+pub(in crate::queues) closed spec fn install_stamp(epochs: MpEpochHistory, e: nat) -> bool {
+    gap_before(epochs, e) || e == epochs.installed()
+}
+
 /// What every tail write has seen of the installs.
 ///
 /// The first epoch write is seen by every tail write. A later install `e` sits one window
@@ -64,12 +70,12 @@ pub(in crate::queues) closed spec fn installs_seen(
         epochs.positions().contains_key(e) && first_install(epochs, e) && tails.positions().contains_key(s)
             ==> seen_by(epoch, tail.hist().thread_view(s), e)
     &&& forall |e: nat, s: nat| #![trigger epochs.positions().contains_key(e), tails.positions().contains_key(s)]
-        epochs.positions().contains_key(e) && gap_before(epochs, e) && !first_install(epochs, e)
+        epochs.positions().contains_key(e) && install_stamp(epochs, e) && !first_install(epochs, e)
         && tails.positions().contains_key(s)
         && tails.positions()[s] > epochs.positions()[e] - window + 1
             ==> seen_by(epoch, tail.hist().thread_view(s), e)
     &&& forall |e: nat| #![trigger epochs.positions().contains_key(e)]
-        epochs.positions().contains_key(e) && gap_before(epochs, e) && !first_install(epochs, e)
+        epochs.positions().contains_key(e) && install_stamp(epochs, e) && !first_install(epochs, e)
             ==> exists |f: nat| #![trigger tails.positions()[f]]
                 tails.positions().contains_key(f) && tail.hist().value(f) & RESIZING != 0
                 && tails.positions()[f] == epochs.positions()[e] - window + 1
@@ -80,7 +86,7 @@ pub(in crate::queues) closed spec fn sees_all_installs(
     epochs: MpEpochHistory, epoch: AtomicPointsTo<i64>, view: ThreadView,
 ) -> bool {
     forall |e: nat| #![trigger epochs.positions().contains_key(e)]
-        epochs.positions().contains_key(e) && (first_install(epochs, e) || gap_before(epochs, e))
+        epochs.positions().contains_key(e) && (first_install(epochs, e) || install_stamp(epochs, e))
             ==> seen_by(epoch, view, e)
 }
 
@@ -166,7 +172,7 @@ pub(in crate::queues) proof fn unfrozen_tip_sees_all(
     let t = tails.tip();
     assert(tails.positions().contains_key(t));
     assert forall |e: nat| #![trigger epochs.positions().contains_key(e)]
-        epochs.positions().contains_key(e) && (first_install(epochs, e) || gap_before(epochs, e))
+        epochs.positions().contains_key(e) && (first_install(epochs, e) || install_stamp(epochs, e))
         implies seen_by(epoch, view, e)
     by {
         epoch.get_timestamp_monotonic(view, tail.hist().thread_view(t));
@@ -214,7 +220,7 @@ pub(in crate::queues) proof fn install_above_free(
         read < later, epochs.positions().contains_key(later),
     ensures
         read < install <= later, epochs.positions().contains_key(install),
-        gap_before(epochs, install), !first_install(epochs, install),
+        gap_before(epochs, install), install_stamp(epochs, install), !first_install(epochs, install),
     decreases later - read,
 {
     assert(later != read + 1);
@@ -273,12 +279,14 @@ pub(in crate::queues) proof fn latest_install_sees_all(
 {
     epochs.positions_cover(epoch);
     assert forall |e: nat| #![trigger epochs.positions().contains_key(e)]
-        epochs.positions().contains_key(e) && (first_install(epochs, e) || gap_before(epochs, e))
+        epochs.positions().contains_key(e) && (first_install(epochs, e) || install_stamp(epochs, e))
         implies seen_by(epoch, view, e)
     by {
         if first_install(epochs, e) {
             assert(e <= credit);
+        } else if e == epochs.installed() {
         } else {
+            assert(gap_before(epochs, e));
             assert(epoch.hist().contains_timestamp(e));
             assert(e <= epochs.tip());
             if epochs.installed() < e {
@@ -321,7 +329,7 @@ pub(in crate::queues) proof fn installs_seen_after_tail_write(
         }
     };
     assert forall |e: nat, s: nat| #![trigger epochs.positions().contains_key(e), after_tails.positions().contains_key(s)]
-        epochs.positions().contains_key(e) && gap_before(epochs, e) && !first_install(epochs, e)
+        epochs.positions().contains_key(e) && install_stamp(epochs, e) && !first_install(epochs, e)
         && after_tails.positions().contains_key(s)
         && after_tails.positions()[s] > epochs.positions()[e] - window + 1
         implies seen_by(epoch, after.hist().thread_view(s), e)
@@ -333,7 +341,7 @@ pub(in crate::queues) proof fn installs_seen_after_tail_write(
         }
     };
     assert forall |e: nat| #![trigger epochs.positions().contains_key(e)]
-        epochs.positions().contains_key(e) && gap_before(epochs, e) && !first_install(epochs, e)
+        epochs.positions().contains_key(e) && install_stamp(epochs, e) && !first_install(epochs, e)
         implies exists |f: nat| #![trigger after_tails.positions()[f]]
             after_tails.positions().contains_key(f) && after.hist().value(f) & RESIZING != 0
             && after_tails.positions()[f] == epochs.positions()[e] - window + 1
@@ -341,7 +349,10 @@ pub(in crate::queues) proof fn installs_seen_after_tail_write(
         let f = choose |f: nat| #![trigger tails.positions()[f]]
             tails.positions().contains_key(f) && tail.hist().value(f) & RESIZING != 0
             && tails.positions()[f] == epochs.positions()[e] - window + 1;
+        assert(tails.positions().contains_key(f));
         assert(after_tails.positions().contains_key(f));
+        assert(after_tails.positions()[f] == tails.positions()[f]);
+        assert(after.hist().value(f) == tail.hist().value(f));
     };
 }
 
@@ -353,7 +364,7 @@ pub(in crate::queues) proof fn sees_all_later(
     ensures sees_all_installs(epochs, epoch, later),
 {
     assert forall |e: nat| #![trigger epochs.positions().contains_key(e)]
-        epochs.positions().contains_key(e) && (first_install(epochs, e) || gap_before(epochs, e))
+        epochs.positions().contains_key(e) && (first_install(epochs, e) || install_stamp(epochs, e))
         implies seen_by(epoch, later, e)
     by {
         epoch.get_timestamp_monotonic(later, view);
@@ -692,8 +703,9 @@ pub(in crate::queues) proof fn installs_seen_after_epoch_write(
     after: AtomicPointsTo<i64>, write: nat, position: int, anchor: nat, install: bool,
 )
     requires
-        tails.valid(tail), installs_seen(tails, tail, epochs, epoch, window),
+        tails.valid(tail), epochs.valid(epoch), installs_seen(tails, tail, epochs, epoch, window),
         after_epochs.positions() == epochs.positions().insert(write, position),
+        after_epochs.installed() == if install { write } else { epochs.installed() },
         !epochs.positions().contains_key(write),
         epochs.positions().contains_key(anchor), anchor < write,
         forall |view: ThreadView, e: nat| #![trigger seen_by(after, view, e)]
@@ -709,6 +721,7 @@ pub(in crate::queues) proof fn installs_seen_after_epoch_write(
     ensures installs_seen(tails, tail, after_epochs, after, window),
 {
     tails.positions_cover(tail);
+    epochs.positions_cover(epoch);
     assert forall |e: nat, s: nat| #![trigger after_epochs.positions().contains_key(e), tails.positions().contains_key(s)]
         after_epochs.positions().contains_key(e) && first_install(after_epochs, e)
         && tails.positions().contains_key(s)
@@ -726,7 +739,7 @@ pub(in crate::queues) proof fn installs_seen_after_epoch_write(
         assert(seen_by(epoch, tail.hist().thread_view(s), e));
     };
     assert forall |e: nat, s: nat| #![trigger after_epochs.positions().contains_key(e), tails.positions().contains_key(s)]
-        after_epochs.positions().contains_key(e) && gap_before(after_epochs, e)
+        after_epochs.positions().contains_key(e) && install_stamp(after_epochs, e)
         && !first_install(after_epochs, e) && tails.positions().contains_key(s)
         && tails.positions()[s] > after_epochs.positions()[e] - window + 1
         implies seen_by(after, tail.hist().thread_view(s), e)
@@ -741,11 +754,15 @@ pub(in crate::queues) proof fn installs_seen_after_epoch_write(
                 }
             } else {
                 assert(after_epochs.positions().contains_key((write - 1) as nat));
+                assert(epochs.positions().contains_key(epochs.installed()));
+                assert(write != epochs.installed());
             }
         } else {
             assert(epochs.positions().contains_key(e));
-            assert(gap_before(epochs, e)) by {
-                if e != 0 {
+            assert(install_stamp(epochs, e)) by {
+                if e == after_epochs.installed() {
+                    assert(!install);
+                } else if e != 0 {
                     assert(!after_epochs.positions().contains_key((e - 1) as nat));
                     assert(!epochs.positions().contains_key((e - 1) as nat));
                 }
@@ -765,7 +782,7 @@ pub(in crate::queues) proof fn installs_seen_after_epoch_write(
         }
     };
     assert forall |e: nat| #![trigger after_epochs.positions().contains_key(e)]
-        after_epochs.positions().contains_key(e) && gap_before(after_epochs, e)
+        after_epochs.positions().contains_key(e) && install_stamp(after_epochs, e)
         && !first_install(after_epochs, e)
         implies exists |f: nat| #![trigger tails.positions()[f]]
             tails.positions().contains_key(f) && tail.hist().value(f) & RESIZING != 0
@@ -777,11 +794,15 @@ pub(in crate::queues) proof fn installs_seen_after_epoch_write(
                 assert(tails.positions().contains_key(tails.tip()));
             } else {
                 assert(after_epochs.positions().contains_key((write - 1) as nat));
+                assert(epochs.positions().contains_key(epochs.installed()));
+                assert(write != epochs.installed());
             }
         } else {
             assert(epochs.positions().contains_key(e));
-            assert(gap_before(epochs, e)) by {
-                if e != 0 {
+            assert(install_stamp(epochs, e)) by {
+                if e == after_epochs.installed() {
+                    assert(!install);
+                } else if e != 0 {
                     assert(!epochs.positions().contains_key((e - 1) as nat));
                 }
             };
@@ -820,6 +841,7 @@ pub(in crate::queues) proof fn epoch_append_keeps(
         after_epochs.installed() == epochs.installed()
             ==> 1 <= write && epochs.positions().contains_key((write - 1) as nat),
         after_epochs.installed() != epochs.installed() ==> {
+            &&& after_epochs.installed() == write
             &&& epochs.tip() < write
             &&& tails.positions()[tails.tip()] == position - window + 1
         },
