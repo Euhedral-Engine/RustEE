@@ -217,6 +217,12 @@ impl ReaderLease {
 
     pub(in crate::queues) closed spec fn parking_id(&self) -> Option<Loc> { self.parking_id }
 
+    pub(in crate::queues) open spec fn returned_mark(reader: Option<Self>) -> Option<ParkingMark> {
+        if reader.is_some() && reader.unwrap().parking_receipt().is_some() {
+            reader.unwrap().parking_receipt().unwrap().mark()
+        } else { None }
+    }
+
     pub(in crate::queues) closed spec fn parking_receipt(&self) -> Option<ParkingReceipt> {
         self.parking
     }
@@ -383,6 +389,9 @@ impl ReaderLease {
             } else if result.0.0.1.is_some() {
                 Some(ParkingReceipt::from_idle_value(result.0.0.1.unwrap()))
             } else { None }) == self.parking_receipt(),
+            Self::returned_mark(Some(self)) == if result.0.1.1.is_some() {
+                result.0.1.1.unwrap().value().mark()
+            } else { None },
             parked_reader_matches(result.0, flag, self.parking_id()),
             result.0.1.1 matches Some(receipt) ==> {
                 &&& receipt.value().mark().unwrap().stamp <= stamp

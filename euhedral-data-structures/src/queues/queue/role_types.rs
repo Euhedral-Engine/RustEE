@@ -10,7 +10,7 @@ mod role_drop;
 use super::{Core, SlotStorage, TaggedSlot};
 use crate::queues::WriterLease;
 use crate::queues::chunk::ReceiverFront;
-use crate::queues::consumer_claim::{ConsumerRight, FlagRefused};
+use crate::queues::consumer_claim::{Checkout, ConsumerRight, FlagRefused};
 #[cfg(verus_keep_ghost)]
 use crate::queues::consumer_claim::{belongs_to, claim_namespace};
 use crate::queues::consumer_reader::ReaderLease;
@@ -87,6 +87,8 @@ pub(in crate::queues) proof fn multi_permits_shared_ownership()
 /// separate 128-byte groups.
 pub struct Queue<T, P: Role, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
     pub(super) core: Arc<Core<T, S>>,
+    #[allow(dead_code, reason = "only the checkout proof borrows this permission")]
+    pub(super) checkout: Tracked<Option<Checkout>>,
     pub(super) roles: PhantomData<(P, C)>,
 }
 
@@ -173,12 +175,64 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         }
     }
 
+    pub closed spec fn consumer_refused(&self, receipt: &FlagRefused, before: ThreadView, after: ThreadView) -> bool {
+        self.refusal_facts(receipt, before, after)
+    }
+
+    pub(in crate::queues) open spec fn refusal_facts(&self, receipt: &FlagRefused, before: ThreadView, after: ThreadView) -> bool {
+        &&& receipt.attempted(before, after)
+        &&& receipt.flag() == self.arc().role_fields().consumer_flag().id()
+        &&& receipt.cell() == self.arc().role_fields().consumer_flag().loc()
+    }
+
+    pub(in crate::queues) proof fn consumer_refused_is(&self, receipt: &FlagRefused, before: ThreadView, after: ThreadView)
+        ensures self.consumer_refused(receipt, before, after) == self.refusal_facts(receipt, before, after),
+    {}
+
     pub closed spec fn consumer_checkout_ready(&self, view: ThreadView) -> bool {
         self.consumer_checkout_covered(view)
     }
 
+    pub(super) open spec fn shared_checkout(&self) -> bool {
+        self.checkout@ matches Some(pass) && pass.id() == self.arc().role_fields().consumer_flag().checkout_id()
+            && pass@.is_none()
+    }
+
+    pub closed spec fn reserved_checkout(&self, pass: Checkout, view: ThreadView) -> bool {
+        let flag = self.arc().role_fields().consumer_flag();
+        &&& flag.ready() && flag.covers_startup(view)
+        &&& pass.id() == flag.checkout_id()
+        &&& pass@ matches Some((stamp, seen)) && view.contains(seen)
+    }
+
+    pub closed spec fn took_reservation(&self, pass: Checkout, returned: Checkout, handle: &Consumer<T, C, S>) -> bool {
+        &&& handle.carried().unwrap().stamp() == pass@.unwrap().0 + 1
+        &&& returned.id() == self.arc().role_fields().consumer_flag().checkout_id()
+        &&& returned@.is_none()
+    }
+
+    pub(in crate::queues) proof fn reserved_checkout_is(&self, pass: Checkout, view: ThreadView)
+        ensures self.reserved_checkout(pass, view) == {
+            let flag = self.arc().role_fields().consumer_flag();
+            &&& flag.ready() && flag.covers_startup(view)
+            &&& pass.id() == flag.checkout_id()
+            &&& pass@ matches Some((stamp, seen)) && view.contains(seen)
+        },
+    {}
+
+    pub(in crate::queues) proof fn took_reservation_is(
+        &self, pass: Checkout, returned: Checkout, handle: &Consumer<T, C, S>,
+    )
+        ensures self.took_reservation(pass, returned, handle) == {
+            &&& handle.carried().unwrap().stamp() == pass@.unwrap().0 + 1
+            &&& returned.id() == self.arc().role_fields().consumer_flag().checkout_id()
+            &&& returned@.is_none()
+        },
+    {}
+
     pub(super) open spec fn consumer_checkout_covered(&self, view: ThreadView) -> bool {
         &&& self.arc().role_fields().consumer_flag().ready()
+        &&& self.shared_checkout()
         &&& self.arc().role_fields().consumer_flag().covers_startup(view)
     }
 

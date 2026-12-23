@@ -2125,7 +2125,8 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             tokens,
             &[(
                 "from_core",
-                "let queue = Self { core: Arc::new(core), roles: PhantomData, };
+                "let queue = Self { core: Arc::new(core), roles: PhantomData,
+                    checkout: verus_exec_expr! { Tracked(Some(access)) }, };
                  proof! { queue.bind_arc(); }
                  let _published = verus_exec_expr! { Core::register_arc(&queue.core, Tracked(pending)) };
                  queue",

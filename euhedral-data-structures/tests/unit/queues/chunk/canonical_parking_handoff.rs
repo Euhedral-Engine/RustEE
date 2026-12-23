@@ -4,6 +4,7 @@
 use crate::queues::chunk::compact_payload::parked_front::ParkedCompactFront;
 use crate::queues::chunk::compact_payload::physical::{PublicationParts, packed_item};
 use crate::queues::chunk::{CompactPointer, PointerSlot};
+use crate::queues::consumer_claim::Checkout;
 use crate::queues::consumer_reader::ReaderLease;
 use crate::queues::core::Core;
 use crate::queues::role_access::RoleRight;
@@ -17,9 +18,11 @@ use vstd::prelude::*;
 #[verus_spec(
     with Tracked(view): Tracked<&mut ViewSeen>, Tracked(take): Tracked<OpenInvariantCredit>,
         Tracked(repack): Tracked<(OpenInvariantCredit, OpenInvariantCredit)>,
+        Tracked(access): Tracked<&Checkout>,
         Tracked(right): Tracked<RoleRight>, Tracked(lease): Tracked<ReaderLease>,
         Tracked(enqueued): Tracked<&EnqueuedPublication<PublicationParts<T>, *mut u8>>
     requires
+        access.id() == owner.role_fields().consumer_flag().checkout_id(), access@.is_none(),
         !owner.without_bounded_protocol(),
         owner.compact_bounded_protocol().matches_core(&**owner),
         owner.reader_enrolled(owner.compact_bounded_protocol().reader_id()),
@@ -47,7 +50,7 @@ fn the_real_checkout_recovers_the_matching_parked_publication<T: CompactPointer>
         let tracked _flag_released;
     }
     {
-        proof_with! { Tracked(right), Tracked(&mut *view), Tracked(Some(lease)), Tracked(None) => (Ghost(_release), Tracked(_flag_released)) }
+        proof_with! { Tracked(right), Tracked(&mut *view), Tracked(Some(lease)), Tracked(None), Tracked(&mut None) => (Ghost(_release), Tracked(_flag_released)) }
         flag.release()
     }
     proof_decl! {
@@ -61,7 +64,7 @@ fn the_real_checkout_recovers_the_matching_parked_publication<T: CompactPointer>
         let tracked _refusal;
     }
     let acquired = {
-        proof_with! { Tracked(&mut *view), Tracked(None), enrollment => (Tracked(right), Ghost(observed), Tracked(lease), Tracked(_writer), Tracked(_refusal)) }
+        proof_with! { Tracked(&mut *view), Tracked(None), enrollment, Tracked(Some(access)), Tracked(&mut None) => (Tracked(right), Ghost(observed), Tracked(lease), Tracked(_writer), Tracked(_refusal)) }
         flag.try_take()
     };
 
@@ -103,7 +106,7 @@ fn the_real_checkout_recovers_the_matching_parked_publication<T: CompactPointer>
             let ghost _released;
             let tracked _flag_released;
         }
-        proof_with! { Tracked(fresh), Tracked(&mut *view), Tracked(Some(returned)), Tracked(None) => (Ghost(_released), Tracked(_flag_released)) }
+        proof_with! { Tracked(fresh), Tracked(&mut *view), Tracked(Some(returned)), Tracked(None), Tracked(&mut None) => (Ghost(_released), Tracked(_flag_released)) }
         flag.release();
     }
 }

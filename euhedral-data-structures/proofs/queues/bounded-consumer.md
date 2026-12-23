@@ -109,13 +109,20 @@ opens and closes its own invariant before the next step. The flag's Release
 then returns the reader with a marked parking receipt. Its history records
 one mark per free write, including an empty mark for an idle reader.
 
-The [handoff client](../../tests/unit/queues/consumer_peek.rs) uses any
-valid capacity. It offers and peeks the first item, runs the checked
-release body and calls `try_consumer`. A successful
-checkout whose Acquire read that Release owns the same reader, ticket and
-claim under a fresh role stamp. With `resume_front_checked`, the next
-checked poll returns that original enqueue's item and advances the reader
-once. A later checkout after another release can see a different front.
+The [handoff client](../../tests/unit/queues/consumer_peek.rs) uses the
+ordinary constructor at any valid capacity. It offers and peeks the first
+item, then takes the queue's exclusive checkout permission with the
+producer handle still live. After the checked release, public
+`try_consumer` succeeds and returns the same reader, published ticket
+and claim under a fresh stamp. The client also checks a second path.
+The new consumer releases without resuming, passes the exact mark on, and
+the next checkout again succeeds. On both paths, `resume_front_checked`
+and the next checked poll return the original enqueue's item and advance
+the reader once. An idle release records no mark.
+
+Shared callers borrow the permission. A successful checkout that reads
+the same Release recovers the same mark. A later checkout after another
+release may see a different front.
 
 A separate path parks a whole reader without an outstanding claim in
 the physical slot protocol. Both `return_compact_bounded_reader` and

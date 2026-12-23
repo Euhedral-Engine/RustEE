@@ -16,7 +16,7 @@ fn a_bounded_spsc_consumer_can_check_out_using_its_startup_view() {
     };
     proof_decl! { let tracked mut view = queue.bounded_checkout_view(3, &startup); }
     let consumer = {
-        proof_with! { Tracked(&mut view), Tracked(None) }
+        proof_with! { Tracked(&mut view), Tracked(None), Tracked(&mut None) => _ }
         queue.try_consumer()
     };
     proof! {
@@ -38,7 +38,7 @@ fn a_bounded_mpsc_consumer_accepts_an_empty_startup_view() {
     };
     proof_decl! { let tracked mut view = ViewSeen::new(); }
     let consumer = {
-        proof_with! { Tracked(&mut view), Tracked(None) }
+        proof_with! { Tracked(&mut view), Tracked(None), Tracked(&mut None) => _ }
         queue.try_consumer()
     };
     proof! {

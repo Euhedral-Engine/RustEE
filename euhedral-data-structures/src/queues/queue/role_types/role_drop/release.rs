@@ -7,7 +7,9 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::sealed::Sealed;
 #[cfg(verus_keep_ghost)]
-use crate::queues::consumer_claim::FlagReleased;
+use crate::queues::consumer_claim::{Checkout, FlagReleased};
+#[cfg(verus_keep_ghost)]
+use crate::queues::consumer_reader::ReaderLease;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::{
     atomic_weak::StoreData,
@@ -47,6 +49,7 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
         }
         proof_decl! {
             let tracked right = self.custody.borrow_mut().tracked_take();
+            let tracked mut exclusive = None;
             let tracked writer = if self.writer@.is_some() {
                 Some(self.writer.borrow_mut().tracked_take())
             } else {
@@ -56,7 +59,7 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
             let tracked receipt;
         }
         {
-            proof_with! { Tracked(right), Tracked(view), Tracked(None), Tracked(writer) => (Ghost(released), Tracked(receipt)) }
+            proof_with! { Tracked(right), Tracked(view), Tracked(None), Tracked(writer), Tracked(&mut exclusive) => (Ghost(released), Tracked(receipt)) }
             flag.release()
         }
         proof! {
@@ -76,10 +79,16 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
     #[inline]
     #[allow(clippy::unused_unit, reason = "Verus returns an erased atomic receipt")]
     #[verus_spec(
-        with Tracked(view): Tracked<&mut ViewSeen> -> released: (Ghost<StoreData>, Tracked<FlagReleased>)
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(exclusive): Tracked<&mut Option<Checkout>>
+            -> released: (Ghost<StoreData>, Tracked<FlagReleased>)
         requires
             old(self).droppable(old(view)@),
+            *old(exclusive) matches Some(pass) ==> pass.id() == old(self).arc().role_fields().consumer_flag().checkout_id()
+                && pass@.is_none(),
         ensures
+            final(exclusive).is_some() == old(exclusive).is_some(),
+            *final(exclusive) matches Some(pass) ==> pass.id() == old(self).arc().role_fields().consumer_flag().checkout_id()
+                && pass@ == Some((released.0@.timestamp, final(view)@)),
             final(self).arc() == old(self).arc(),
             final(self).carried().is_none(),
             final(self).carried_reader().is_none(),
@@ -90,6 +99,8 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
             released.1@.flag() == old(self).arc().role_fields().consumer_flag().id(),
             released.1@.store() == released.0@,
             released.1@.history() == old(self).arc().role_fields().consumer_flag().release_history(),
+            old(self).held_front().is_none() ==>
+                released.1@.parked() == ReaderLease::returned_mark(old(self).carried_reader()),
             old(self).held_front().is_some() ==> (released.1@.parked() matches Some(mark) && {
                 let prior = old(self).carried_reader().unwrap().physical();
                 &&& mark.stamp == old(self).carried().unwrap().stamp()
@@ -149,7 +160,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
             ThreadView::contains_trans(mid, before, right.required_view());
         }
         {
-            proof_with! { Tracked(right), Tracked(view), Tracked(reader), Tracked(None) => (Ghost(released), Tracked(receipt)) }
+            proof_with! { Tracked(right), Tracked(view), Tracked(reader), Tracked(None), Tracked(exclusive) => (Ghost(released), Tracked(receipt)) }
             flag.release()
         }
         proof! {

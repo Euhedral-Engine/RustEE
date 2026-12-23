@@ -22,7 +22,7 @@ fn public_constructor_gives_both_exact_initial_roles() {
         queue.try_producer()
     };
     let busy_c = {
-        proof_with! { Tracked(&mut consumer_seen), Tracked(Some(&consumer)) }
+        proof_with! { Tracked(&mut consumer_seen), Tracked(Some(&consumer)), Tracked(&mut None) => _ }
         queue.try_consumer()
     };
     proof! { assert(busy_p.is_none() && busy_c.is_none()); }
@@ -34,7 +34,7 @@ fn public_constructor_gives_both_exact_initial_roles() {
     requires !reader@.parked, reader@.at_published_head(), seen@.contains(reader@.seen),
 )]
 fn a_reissued_consumer_right_authenticates_its_enrolled_reader() {
-    let (roles, initial) = verus_exec_expr! { RoleFlags::with_role_start(false, true, Ghost(head), Ghost(false), Ghost(false), Ghost(false)) };
+    let (roles, initial, _pass) = verus_exec_expr! { RoleFlags::with_role_start(false, true, Ghost(head), Ghost(false), Ghost(false), Ghost(false)) };
     let flag = verus_exec_expr! { roles.consumer() };
     proof_decl! {
         let tracked mut right = initial.1.0.get().tracked_unwrap();
@@ -53,12 +53,12 @@ fn a_reissued_consumer_right_authenticates_its_enrolled_reader() {
     }
     proof_decl! { let ghost release; let tracked _flag_released; }
     {
-        proof_with! { Tracked(right), Tracked(&mut view), Tracked(Some(lease)), Tracked(None) => (Ghost(release), Tracked(_flag_released)) }
+        proof_with! { Tracked(right), Tracked(&mut view), Tracked(Some(lease)), Tracked(None), Tracked(&mut None) => (Ghost(release), Tracked(_flag_released)) }
         flag.release()
     }
     proof_decl! { let tracked checked_out; let ghost observed; let tracked received; let tracked _writer; let tracked _refusal; }
     let acquired = {
-        proof_with! { Tracked(&mut view), Tracked(None), Tracked(None) => (Tracked(checked_out), Ghost(observed), Tracked(received), Tracked(_writer), Tracked(_refusal)) }
+        proof_with! { Tracked(&mut view), Tracked(None), Tracked(None), Tracked(Some(_pass.borrow())), Tracked(&mut None) => (Tracked(checked_out), Ghost(observed), Tracked(received), Tracked(_writer), Tracked(_refusal)) }
         flag.try_take()
     };
     if acquired {
@@ -77,7 +77,7 @@ fn a_reissued_consumer_right_authenticates_its_enrolled_reader() {
                 assert(!received.unwrap().matches(flag.id(), release.timestamp));
             }
         }
-        proof_with! { Tracked(checked_out), Tracked(&mut view), Tracked(received), Tracked(None) => (Ghost(_released), Tracked(_flag_released)) }
+        proof_with! { Tracked(checked_out), Tracked(&mut view), Tracked(received), Tracked(None), Tracked(&mut None) => (Ghost(_released), Tracked(_flag_released)) }
         flag.release();
     }
 }
@@ -92,7 +92,7 @@ fn a_fresh_free_flag_hands_its_reader_to_a_covered_receiver() {
         let ghost reader_id = reader.id();
         let tracked mut view = receiving;
     }
-    let (mut flag, _, _) = verus_exec_expr! {
+    let (mut flag, _, _, _access) = verus_exec_expr! {
         super::consumer_claim::QueueClaim::initialize(false, Ghost(Some(head)), Ghost(None), Ghost(true))
     };
     let enrollment = verus_exec_expr! {
@@ -100,7 +100,7 @@ fn a_fresh_free_flag_hands_its_reader_to_a_covered_receiver() {
     };
     proof_decl! { let tracked enrollment = enrollment.get().tracked_unwrap(); }
     let (acquired, _role, _, _lease, _writer, _, _) = verus_exec_expr! {
-        flag.try_acquire(Tracked(&mut view), Tracked(None), Tracked(Some(&enrollment)))
+        flag.try_acquire(Tracked(&mut view), Tracked(None), Tracked(Some(&enrollment)), Tracked(Some(_access.borrow())), Tracked(&mut None))
     };
     if acquired {
         proof_decl! { let tracked role = _role.get().tracked_unwrap(); }
@@ -110,7 +110,7 @@ fn a_fresh_free_flag_hands_its_reader_to_a_covered_receiver() {
             assert(_lease@.unwrap().head() == head);
             assert(view@.contains(_lease@.unwrap().required_view()));
         }
-        verus_exec_expr! { flag.release(Tracked(role), Tracked(&mut view), _lease, Tracked(None)) };
+        verus_exec_expr! { flag.release(Tracked(role), Tracked(&mut view), _lease, Tracked(None), Tracked(&mut None)) };
     }
 }
 
@@ -124,7 +124,7 @@ fn an_acquired_producer_role_receives_the_enrolled_writer_view() {
     use super::consumer_claim::QueueClaim;
 
     proof_decl! { let ghost previous = state; }
-    let (flag, initial, initial_view) = verus_exec_expr! {
+    let (flag, initial, initial_view, _) = verus_exec_expr! {
         QueueClaim::initialize(true, Ghost(None), Ghost(Some(state.head())), Ghost(false))
     };
     proof_decl! {
@@ -139,13 +139,13 @@ fn an_acquired_producer_role_receives_the_enrolled_writer_view() {
         verus_exec_expr! { flag.enroll_initial_held_writer(Tracked(Some((role, lease)))) };
     proof_decl! { let tracked (role, lease, enrollment) = _enrollment.get().tracked_unwrap(); }
     let _released = verus_exec_expr! {
-        flag.release(Tracked(role), Tracked(&mut releasing), Tracked(None), Tracked(Some(lease)))
+        flag.release(Tracked(role), Tracked(&mut releasing), Tracked(None), Tracked(Some(lease)), Tracked(&mut None))
     };
     proof_decl! {
         let tracked mut acquired_view = ViewSeen::new();
     }
     let (acquired, _right, observed, _reader, received, _, _) = verus_exec_expr! {
-        flag.try_acquire(Tracked(&mut acquired_view), Tracked(None), Tracked(Some(&enrollment)))
+        flag.try_acquire(Tracked(&mut acquired_view), Tracked(None), Tracked(Some(&enrollment)), Tracked(None), Tracked(&mut None))
     };
     if acquired {
         proof! {
@@ -181,7 +181,7 @@ fn an_initially_free_producer_flag_uses_the_explicit_startup_view() {
         let tracked (parked, mut receiving) = ViewAt::new_incl(state, initial_view);
         ThreadView::contains_trans(receiving@, initial_view@, previous.required_view());
     }
-    let (mut flag, _, _) = verus_exec_expr! {
+    let (mut flag, _, _, _access) = verus_exec_expr! {
         QueueClaim::initialize(false, Ghost(None), Ghost(Some(previous.head())), Ghost(true))
     };
     let _enrollment = verus_exec_expr! {
@@ -193,7 +193,7 @@ fn an_initially_free_producer_flag_uses_the_explicit_startup_view() {
         assert(flag.covers_startup(receiving@));
     }
     let (acquired, _role, observed, _reader, writer, _, _) = verus_exec_expr! {
-        flag.try_acquire(Tracked(&mut receiving), Tracked(None), Tracked(Some(&enrollment)))
+        flag.try_acquire(Tracked(&mut receiving), Tracked(None), Tracked(Some(&enrollment)), Tracked(None), Tracked(&mut None))
     };
     if acquired {
         proof! {
@@ -224,7 +224,7 @@ fn the_growing_core_samples_the_original_tail_and_epoch() {
         let tracked recycler;
     }
     let core = {
-        proof_with! { => (Tracked(producer), Tracked(producer_seen), _, _, Tracked(slots), _, Tracked(words), Tracked(first_owner), Tracked(initial_entry), Tracked(recycler)) }
+        proof_with! { => (Tracked(producer), Tracked(producer_seen), _, _, Tracked(slots), _, Tracked(words), Tracked(first_owner), Tracked(initial_entry), Tracked(recycler), _) }
         Core::<u64>::new(4, 0, true, false)
     };
     proof_decl! {
@@ -279,7 +279,7 @@ fn a_nonzero_recycler_has_the_original_policy_and_both_directions() {
         let tracked recycler;
     }
     let core = {
-        proof_with! { => (_, _, _, _, _, _, _, _, _, Tracked(recycler)) }
+        proof_with! { => (_, _, _, _, _, _, _, _, _, Tracked(recycler), _) }
         Core::<u64>::new(4, 1, true, false)
     };
     proof! {

@@ -182,7 +182,7 @@ fn the_same_compact_slot_is_reused_after_its_previous_item_is_polled<T: CompactP
     }
     let mut core = {
         proof_with! { Ghost(false) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer),
-        Tracked(consumer_seen), Tracked(start), Tracked(pending)) }
+        Tracked(consumer_seen), Tracked(start), Tracked(pending), _) }
         Core::<T, PointerSlot<T>>::bounded(1, true, true)
     };
     proof_decl! { let tracked attached; }

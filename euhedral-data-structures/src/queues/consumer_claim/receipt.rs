@@ -9,7 +9,6 @@ use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::{AtomicHistory, StoreData, UpdateData};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, store_release, update_fail};
-#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::cell::CellId;
 use vstd::prelude::*;
@@ -81,10 +80,12 @@ impl FlagReleased {
 
 /// The flag was taken: the compare-exchange it names read `true`.
 #[allow(dead_code, reason = "only the proof reads the receipt")]
-pub(in crate::queues) tracked struct FlagRefused {
+pub tracked struct FlagRefused {
     ghost flag: Loc,
     ghost cell: CellId,
     ghost load: UpdateData,
+    ghost before: ThreadView,
+    ghost after: ThreadView,
     ghost history: AtomicHistory<bool>,
 }
 
@@ -95,6 +96,14 @@ impl FlagRefused {
 
     pub(in crate::queues) closed spec fn load(&self) -> UpdateData { self.load }
 
+    pub(in crate::queues) closed spec fn attempted(&self, before: ThreadView, after: ThreadView) -> bool {
+        &&& self.before == before && self.after == after
+        &&& self.load.success_order == Ordering::Acquire
+        &&& self.load.failure_order == Some(Ordering::Relaxed)
+        &&& self.load.weak == Some(false)
+        &&& self.history.get(self.load.load_timestamp) == Some((true, self.load.load_message_view))
+    }
+
     /// The history the refused load read from.
     pub(in crate::queues) closed spec fn history(&self) -> AtomicHistory<bool> { self.history }
 
@@ -104,13 +113,17 @@ impl FlagRefused {
         before: AtomicPointsTo<bool>, after: AtomicPointsTo<bool>, old_view: ThreadView, new_view: ThreadView,
         load: UpdateData,
     ) -> (tracked receipt: Self)
-        requires update_fail(before, after, old_view, new_view, true, Ordering::Relaxed, load),
+        requires
+            update_fail(before, after, old_view, new_view, true, Ordering::Relaxed, load),
+            load.success_order == Ordering::Acquire, load.failure_order == Some(Ordering::Relaxed),
+            load.weak == Some(false),
         ensures
             receipt.flag() == authority.id(), receipt.cell() == after.loc(),
+            receipt.attempted(old_view, new_view),
             receipt.load() == load, receipt.history() == before.hist(),
             receipt.history().get(load.load_timestamp) == Some((true, load.load_message_view)),
     {
-        Self { flag: authority.id(), cell: after.loc(), load, history: before.hist() }
+        Self { flag: authority.id(), cell: after.loc(), load, history: before.hist(), before: old_view, after: new_view }
     }
 }
 

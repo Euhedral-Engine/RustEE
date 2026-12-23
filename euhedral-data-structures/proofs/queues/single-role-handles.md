@@ -17,21 +17,26 @@ consumes the matching right under a view covering its held write and
 publishes the caller's view. The [concurrent consumer claim](concurrent-consumers.md)
 uses the same transitions for its operation-scoped guard.
 
-A release returns a [receipt](../../src/queues/consumer_claim/receipt.rs) that
-only the proof of the Release store can create, while the flag's invariant is
-open. It names the flag, its atomic cell, the role and the store, and every
-release and checkout states that the cell is the flag's own, so a release that
-never wrote the flag, or that wrote another cell, does not verify. A refused attempt likewise returns a receipt
-made from the failed update's own step: a relaxed or acquire load of a taken
-flag, with the history unchanged. A body that never tries the flag does not
-verify. A checkout that returns `None` hands back the refusal receipt of the
-flag it tried, and a checkout that returns a handle exports its release bound
-and its enrolled writer or reader. The model's histories are values, so a body
-that already holds a view containing a taken write could still state a
-refusal without trying the flag. The receipt does not rule that out.
-A checkout that takes the role, tries again, drops the right it holds and
-returns the second refusal also verifies: rights can be dropped, so no receipt
-can show that the flag was never left taken by the caller's own attempt.
+The flag proof creates a [receipt](../../src/queues/consumer_claim/receipt.rs)
+for each Release store and refused compare-exchange. Public `try_consumer`
+returns the refusal receipt in proof code on `None`. It binds the flag,
+cell and before and after views of this call to the failed strong update.
+A body that skips the attempt cannot supply it. The history alone cannot
+count attempts or exclude a body that first acquired a role and discarded
+its right. The single producer's public checkout does not yet expose
+a refusal receipt.
+
+The outer queue has a separate erased permission for consumer checkout.
+Shared attempts borrow it. Exclusive access to the queue lets a caller
+take that permission while both handles still own their Arcs. The
+[checked release](../../src/queues/queue/role_types/role_drop/release.rs)
+can record its free write in the permission and in the same flag
+invariant. While the permission is out, another checkout cannot borrow
+it. The compare-exchange must use a view containing that Release.
+It cannot fail by observing an older held write, and its success
+returns the original role under the next stamp. The caller can then
+return the permission to the queue. The reader and role right travel
+through the same flag invariant in both cases.
 
 [Queue configuration](../../src/queues/core_config.rs) checks bounded and
 unbounded capacity, the producer's initial window, and the consumer batch
@@ -59,10 +64,10 @@ evidence of the memory ordering.
 The pinned [automatic Drop dispatch](../../src/queues/queue/role_types/role_drop.rs)
 relies on Rust running the destructor and dispatching to the matching checked
 release on normal exit or unwind. Release consumes the actual handle's role
-right and uses its flag's Release store. One strong checkout succeeds when
-it reads that role's matching latest free Release. An unconditional
-reacquisition proof still needs evidence of the automatic Drop write and
-exclusion of intervening writes. The [native SPSC cases](../../tests/spsc_queue.rs)
+right and uses its flag's Release store. The exclusive consumer
+client proves reacquisition from the checked release body. Proving this
+for automatic destruction also needs evidence that Rust ran the hook
+under the required view. The [native SPSC cases](../../tests/spsc_queue.rs)
 exercise both roles, refusal while held, reacquisition on the same queue
 after an ordered thread handoff, and reacquisition after unwind.
 

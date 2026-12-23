@@ -110,7 +110,7 @@ fn the_ordered_compact_handle_poll_returns_the_offered_value<T: CompactPointer>(
     }
     proof_decl! { let ghost handback; let tracked _flag_released; }
     {
-        proof_with! { Tracked(&mut view) => (Ghost(handback), Tracked(_flag_released)) }
+        proof_with! { Tracked(&mut view), Tracked(&mut None) => (Ghost(handback), Tracked(_flag_released)) }
         consumer.release_claim();
     }
     proof! {

@@ -2896,6 +2896,12 @@ fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
         ),
         (
             HANDLE_ASSEMBLY,
+            "checkout: verus_exec_expr! { Tracked(Some(access)) },",
+            "checkout: verus_exec_expr! { Tracked(None) },",
+            "queue owning Arc construction",
+        ),
+        (
+            HANDLE_ASSEMBLY,
             "let _published = verus_exec_expr! { Core::register_arc(&queue.core, Tracked(pending)) };",
             "",
             "queue owning Arc construction",
