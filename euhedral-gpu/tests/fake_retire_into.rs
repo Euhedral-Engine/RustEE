@@ -1169,3 +1169,31 @@ fn consecutive_continuations_of_one_stream_carry_different_routing_hashes() {
         "a stream's successive retirements must spread across workers"
     );
 }
+
+#[test]
+fn dead_letters_of_stranded_continuations_stay_ordered() {
+    let gpu = FakeGpu::new();
+    let (pool, _lanes, mut streams) = rig(&gpu, &["a", "b"]);
+    let (queue, inbox) = sink_with_inbox();
+    let ordered = Arc::new(Mutex::new(Vec::new()));
+    let handle = DeadLetterHandle::new(queue.clone(), {
+        let ordered = ordered.clone();
+        move |frame, _reason: DeadLetterReason| {
+            ordered.lock().unwrap().push(frame.header().is_ordered());
+            drop(frame);
+        }
+    });
+    let seen = Seen::default();
+    retire_into(streams.remove(0), &pool, Some(&handle), record(&seen)).unwrap();
+    retire_into(streams.remove(0), &pool, Some(&handle), record(&seen)).unwrap();
+    pool.complete();
+    gpu.run_until_idle();
+    drop(pool);
+    assert_eq!(queue.size(), 2, "both stranded continuations are letters");
+    inbox::work(&queue, &inbox);
+    assert_eq!(
+        *ordered.lock().unwrap(),
+        [true, true],
+        "a dead letter keeps the ordered routing of the continuations it was made from"
+    );
+}

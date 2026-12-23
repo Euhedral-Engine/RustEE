@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
 use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::frames::FrameBox;
+use euhedral_core::frames::{FrameBox, FrameHeader};
 use euhedral_core::generics::{DownstreamSlot, LatticeReceiver, LatticeSource};
 use euhedral_core::ingest::DeadLetterHandle;
 use euhedral_core::utils::spin_wait::await_while;
@@ -686,7 +686,9 @@ pub fn retire_into_with<S: Stream, T: Send + 'static>(
         pool: Arc::downgrade(pool),
         dead_letters: dead_letters.cloned().or_else(|| pool.dead_letters.clone()),
     };
-    let frame = Continuation::frame(pool.next_seed(), parcel).into_box();
+    let mut header = FrameHeader::new(0);
+    header.randomize_hash(pool.next_seed());
+    let frame = Continuation::frame(header, parcel).into_box();
     if let Some(mut cell) = entry.frame.try_claim() {
         *cell = Some(frame);
     }
