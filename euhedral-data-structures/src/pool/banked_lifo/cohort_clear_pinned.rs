@@ -25,7 +25,7 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 mod proof;
 #[cfg(verus_keep_ghost)]
-use proof::{PinnedClear, PinnedClearEffects};
+pub(super) use proof::{PinnedClear, PinnedClearEffects};
 
 #[verus_verify]
 impl BankedLifo {

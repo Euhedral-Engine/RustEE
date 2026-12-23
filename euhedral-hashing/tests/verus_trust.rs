@@ -53,6 +53,9 @@ const CALLBACK_INVOCATIONS: &str =
 // The method returns the same accumulator that it extends after every failed epoch scan.
 const EPOCH_RETRY_SHA256: &str = "bcc0b629e8bcd21f4806df2cdef9510a424074e944c6bcff5b6640a7a7669b6b";
 
+// Preserve the complete retry history and the exact successful attempt on return.
+const PUSH_RETRY_SHA256: &str = "f70f8b3e39ab6c385d3525a878683f38c7409a0e424a730825b0e96ea7a547b5";
+
 const SIZE_CLASS_POOL: &str = "euhedral-data-structures/src/pool/size_class_pool.rs";
 const SIZE_CLASS_CONSTRUCTION: &str =
     "euhedral-data-structures/src/pool/size_class_pool/construction.rs";
@@ -128,6 +131,23 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             lines.push((
                 1,
                 "epoch retry history: the method differs from the audited accumulator and return"
+                    .to_owned(),
+            ));
+        }
+        if source.path == rules::COHORT_PUSH
+            && (found != Label::Proven
+                || rules::method_sha(
+                    &source.text.lines().collect::<Vec<_>>(),
+                    tokens,
+                    "push_cohort",
+                    None,
+                )
+                .as_deref()
+                    != Some(PUSH_RETRY_SHA256))
+        {
+            lines.push((
+                1,
+                "push retry history: the method differs from the audited accumulator and return"
                     .to_owned(),
             ));
         }
@@ -541,6 +561,52 @@ fn only_approved_pool_retry_loops_may_omit_their_decreases_clauses() {
         format!("impl Credits {{ pub fn outer() {{ {retry} }} }}"),
     ] {
         assert!(names(&check_retry(path, &wrong), "unchecked code"));
+    }
+}
+
+#[test]
+fn the_cohort_push_retries_with_its_reserved_slot_and_returns_all_attempts() {
+    let path = rules::COHORT_PUSH;
+    let file = read_source(&workspace().join(path));
+    let retry = file.strip_prefix(PROVEN).unwrap();
+    assert!(check_retry(path, retry).is_empty());
+    for wrong in [
+        retry.replace("#[verus_verify]", ""),
+        retry.replace("impl BankedLifo", "impl Other"),
+        retry.replace("fn push_cohort", "fn bogus"),
+        retry.replace(
+            "pub(in crate::pool::banked_lifo) fn push_cohort",
+            "pub fn push_cohort",
+        ),
+        retry.replace("loop {", "loop {} loop {"),
+        retry.replace("loop {", "loop { continue;"),
+        retry.replace("self.try_push_cohort(head, node, slot)", "true"),
+        retry.replace("held = attempt.retry.tracked_unwrap();", "held = input;"),
+        format!("mod other {{ {retry} }}"),
+    ] {
+        let problems = check_retry(path, &wrong);
+        assert!(names(&problems, "unchecked code"));
+        assert!(names(&problems, "build switch"));
+    }
+    for other in [
+        rules::EPOCH_ALLOCATION,
+        "euhedral-data-structures/src/pool/banked_lifo/cohort_push/attempt.rs",
+    ] {
+        assert!(names(&check_retry(other, retry), "unchecked code"));
+    }
+    for wrong in [
+        retry.replace("Ghost(retries)", "Ghost(Seq::empty())"),
+        retry.replace(
+            "let pushed = {",
+            "let ghost retries = Seq::empty(); let pushed = {",
+        ),
+        retry.replace("if pushed {", "retries = Seq::empty(); if pushed {"),
+        retry.replace(
+            "retries = retries.push((before, prior, attempt));",
+            "retries = Seq::empty();",
+        ),
+    ] {
+        assert!(names(&check_retry(path, &wrong), "push retry history"));
     }
 }
 
