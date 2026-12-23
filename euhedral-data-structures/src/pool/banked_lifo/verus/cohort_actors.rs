@@ -98,6 +98,9 @@ impl CohortActorEffect {
         &&& self.actor.is_none() && self.idle.is_none()
         &&& self.member.is_some() == (action == CohortAction::Admit)
         &&& self.drain.is_some() == (action == CohortAction::Drain)
+        &&& (self.member.is_none() && self.drain.is_none()) ==> {
+            self.enrolled.is_none() || self.enrolled.unwrap().0 == self.enrolled.unwrap().1
+        }
         &&& self.member.is_some() ==> {
             let (actor, idle) = self.member.unwrap();
             &&& actor.key() < capacity
