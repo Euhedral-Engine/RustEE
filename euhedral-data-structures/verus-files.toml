@@ -21,6 +21,7 @@ proven = [
     "src/atomics/verus/padded_index.rs",
     "src/atomics/verus/word.rs",
     "src/cleanup.rs",
+    "src/cleanup/receipt.rs",
     "src/collections/index_pool.rs",
     "src/collections/indexed_heap.rs",
     "src/collections/intrusive_list.rs",
@@ -261,7 +262,7 @@ proven = [
 "src/atomics/thread_random/state.rs" = "6269805c59d311ca1fbbc5605737e3ed03d549b3710dbd4dbfa41333243a4576"
 "src/atomics/verus/float_primitives.rs" = "c0c28a7c8cc5302ad2b6864c27113213a4e869dfa7c3731ff1ca8c68a37293ac"
 "src/atomics/verus/padding.rs" = "089639aba13b59531c3baa72c0f68bb8eeb7bf69f8a7bb4bb4f9160ab105b9d7"
-"src/cleanup/native.rs" = "c2c73e26bc5f83497a76c9583d89d3a6d8b97cc515fbb5174ecfb843cb7b5c5b"
+"src/cleanup/native.rs" = "c30d2e592b87da8730bef9013144878a7419b24593bad708dd0f30259c4dfb6f"
 "src/collections/intrusive_list/trusted.rs" = "cfb4d5cb44954f3f2b280698ef8e0a3cacf82b0fe8a8412125e21eafbfeb7926"
 "src/collections/mod.rs" = "1f30f4eb6883b5545fd88814a8ac2435ea66022e5a52515795ff116b38351b7c"
 "src/collections/u32_slot_map_support.rs" = "782cf44fff3890ac6d75e0012402182b33aa69f8c2386c43c3085230d2a01fb0"

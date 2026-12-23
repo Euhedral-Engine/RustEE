@@ -1176,7 +1176,8 @@ fn automatic_cleanup_audit_requires_the_original_payload_and_one_secondary_dispo
         result.map_err(PanicPayload)
     }
     fn catch_drop<T>(value: T) -> Result<(), PanicPayload> {
-        catch_unwind(AssertUnwindSafe(move || drop(value))).map_err(PanicPayload)
+        let result = catch_unwind(AssertUnwindSafe(move || drop(value))).map_err(PanicPayload);
+        (result, Tracked::assume_new())
     }
     fn drop_value<T>(value: T) { drop(value); }
     fn resume(payload: PanicPayload) -> ! { resume_unwind(payload.0) }

@@ -216,7 +216,7 @@ class VirTrust(unittest.TestCase):
              "euhedral_data_structures::queues::plain_queue", "impl&%1::clear_items"),
             ("option::t%Option", "Some", '"tmp"', '(Typ TypParam "T")',
              "euhedral_data_structures::pool::object", "impl&%7::_VERUS_VERIFIED_take"),
-            ("result::t%Result", "Err", '"tmp"',
+            ("result::t%Result", "Err", '"result"',
              "(Typ Datatype (Dt Path euhedral_data_structures::t%cleanup::t%native::t%PanicPayload) () ())",
              "euhedral_data_structures::cleanup", "drop_and_record"),
         )

@@ -96,8 +96,8 @@ SCOPED_ENUM_MOVES = {
         "finish_return": (("result_value", "result"),),
     },
     "euhedral_data_structures::cleanup": {
-        "drop_and_record": (("result_panic", None),),
-        "discard_panic_and_record": (("result_panic", None),),
+        "drop_and_record": (("result_panic", "result"),),
+        "discard_panic_and_record": (("result_panic", "result"),),
         "clear_remaining": (("result_panic", "result"),),
         "discard_remaining": (("result_panic", "result"),),
     },
